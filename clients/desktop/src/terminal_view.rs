@@ -375,7 +375,9 @@ impl Terminals {
 
     fn validate_mention_paste(&mut self, board: &Scene, link: u64, now: Instant) {
         if let Some(paste) = &self.mention_paste {
-            if board.closed || board.board != paste.board || board.epoch != paste.epoch || link != paste.link
+            if paste.pending.is_closed() {
+                self.mention_paste = None;
+            } else if board.closed || board.board != paste.board || board.epoch != paste.epoch || link != paste.link
                 || board.terminal(&paste.id).is_none() || self.restarting.contains_key(&paste.id)
             {
                 self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
@@ -586,28 +588,27 @@ impl Terminals {
 
 impl Viewer {
     pub(super) fn deliver_paste_mentions(
-        &mut self, id: String, paste: terminal::BracketedPaste, deadline: Instant, cx: &mut Context<Self>,
-    ) -> Result<terminal::PasteReceipt, &'static str> {
+        &mut self, id: String, pending: terminal::PendingPaste, deadline: Instant, cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
         let terms = &mut self.terminals;
         let board = self.scene.as_ref().ok_or(MENTION_PASTE_NOT_READY)?;
         terms.validate_mention_paste(board, self.link, Instant::now());
         if board.closed || board.terminal(&id).is_none() || terms.restarting.contains_key(&id)
-            || terms.mention_paste.is_some()
+            || terms.mention_paste.is_some() || pending.is_closed()
         {
             return Err(MENTION_PASTE_NOT_READY);
         }
         if let Some(entry) = terms.attached.get(&id).filter(|entry| entry.session.ready()) {
-            return entry.session.paste_confirmed(paste, deadline);
+            return entry.session.queue_paste(pending);
         }
         if terms.link.as_ref().and_then(|link| link.host.as_ref()).is_none() {
             return Err(MENTION_PASTE_NOT_READY);
         }
-        let (pending, receipt) = terminal::PendingPaste::new(paste, deadline);
         terms.mention_paste = Some(MentionPaste {
             id, board: board.board.clone(), epoch: board.epoch, link: self.link, deadline, pending,
         });
         cx.notify();
-        Ok(receipt)
+        Ok(())
     }
 
     pub(super) fn sync_terminals(&mut self, viewport: Frame, window: &Window, cx: &Context<Self>) {
@@ -1063,6 +1064,7 @@ impl Viewer {
         let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else { return };
         let Some(link) = self.live.as_ref().map(|live| live.link().clone()) else { return };
         let link_id = self.link;
+        self.composer.refuse_mention_paste_to(&id);
         self.terminals.blur();
         let (respond, answer) = smol::channel::bounded(1);
         self.restart_confirmation = Some(RestartConfirmation {
@@ -1081,9 +1083,6 @@ impl Viewer {
                     return None;
                 }
                 let terms = &mut viewer.terminals;
-                if terms.mention_paste.as_ref().is_some_and(|paste| paste.id == id) {
-                    terms.refuse_mention_paste(MENTION_PASTE_NOT_READY);
-                }
                 let ticket = terms.stamp();
                 terms.restarting.insert(id.clone(), ticket);
                 cx.notify();
@@ -1851,7 +1850,8 @@ pub(super) mod tests {
             parser.process(b"\x1b[?2004h");
             let (session, input, stopped) = terminal::record_input(Arc::new(VisibleScreen::new(parser.screen())));
             session.set_preview(false);
-            let (pending, receipt) = terminal::PendingPaste::new(terminal::BracketedPaste::new("context"), deadline);
+            let (permit, receipt) = terminal::PastePermit::new();
+            let pending = terminal::PendingPaste::new(terminal::BracketedPaste::new("context"), deadline, permit);
             terms.attached.insert("obj_target".into(), Attached {
                 session, size: pty_size(board.terminal("obj_target").unwrap().frame, 8.).unwrap(),
                 picture: None, selection: None,
@@ -1908,13 +1908,18 @@ pub(super) mod tests {
         ]), |cx, handle| {
             handle.update(cx, |viewer, window, cx| {
                 viewer.live = Some(Follower::new(Link::Socket("/fixture/restart.sock".into())));
-                let (_input, stopped) = record_terminal(viewer, "obj_term");
+                let (_input, stopped) = record_terminal_with_modes(viewer, "obj_term", b"\x1b[?2004h");
+                let (permit, receipt) = viewer.composer.track_mention_paste("obj_term");
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let pending = terminal::PendingPaste::new(terminal::BracketedPaste::new("context"), deadline, permit);
+                viewer.deliver_paste_mentions("obj_term".into(), pending, deadline, cx).unwrap();
                 assert!(viewer.can_land_attention());
 
                 viewer.restart_terminal("obj_term".into(), window, cx);
                 assert!(viewer.restart_confirmation.is_some());
                 assert!(!viewer.can_land_attention());
                 assert!(!viewer.terminals.card("obj_term").unwrap().restarting);
+                assert_eq!(smol::block_on(smol::future::poll_once(receipt.received())), Some(Err(MENTION_PASTE_NOT_READY)));
 
                 viewer.finish_restart_confirmation(RestartButton::Cancel);
                 assert!(viewer.can_land_attention());
@@ -2465,7 +2470,8 @@ pub(super) mod tests {
         let deadline = now + Duration::from_secs(10);
         Terminals::fail(&mut terms.failed, id.into(), "Terminal input timed out".into(), now);
         terms.failed.get_mut(id).unwrap().retry.observe(false);
-        let (pending, _receipt) = terminal::PendingPaste::new(terminal::BracketedPaste::new("retry"), deadline);
+        let (permit, _receipt) = terminal::PastePermit::new();
+        let pending = terminal::PendingPaste::new(terminal::BracketedPaste::new("retry"), deadline, permit);
         terms.mention_paste = Some(MentionPaste {
             id: id.into(), board: "brd_test".into(), epoch: 1, link: 1, deadline, pending,
         });
@@ -2498,7 +2504,8 @@ pub(super) mod tests {
         let deadline = now + Duration::from_secs(10);
         Terminals::fail(&mut terms.failed, id.into(), AttachFailure::Permanent("Refused".into()), now);
         let request = || {
-            let (pending, receipt) = terminal::PendingPaste::new(terminal::BracketedPaste::new("prompt"), deadline);
+            let (permit, receipt) = terminal::PastePermit::new();
+            let pending = terminal::PendingPaste::new(terminal::BracketedPaste::new("prompt"), deadline, permit);
             (MentionPaste { id: id.into(), board: "brd_test".into(), epoch: 1, link: 1, deadline, pending }, receipt)
         };
 

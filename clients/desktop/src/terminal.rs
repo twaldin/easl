@@ -343,6 +343,29 @@ impl BracketedPaste {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct PastePermit(Sender<Result<(), &'static str>>);
+
+impl PastePermit {
+    pub(crate) fn new() -> (Self, PasteReceipt) {
+        let (written, receipt) = channel::bounded(1);
+        (Self(written), PasteReceipt(receipt))
+    }
+
+    pub(crate) fn refuse(&self, reason: &'static str) {
+        self.finish(Err(reason));
+    }
+
+    fn finish(&self, result: Result<(), &'static str>) {
+        let _ = self.0.try_send(result);
+        self.0.close();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
 pub(crate) struct PasteReceipt(Receiver<Result<(), &'static str>>);
 
 impl PasteReceipt {
@@ -364,7 +387,7 @@ pub(crate) enum PasteHold {
 }
 
 struct PasteWrite {
-    written: Sender<Result<(), &'static str>>,
+    permit: PastePermit,
     deadline: Instant,
     stop: Option<Sender<()>>,
     activity: Option<Arc<Shared>>,
@@ -372,6 +395,7 @@ struct PasteWrite {
 
 impl Drop for PasteWrite {
     fn drop(&mut self) {
+        self.permit.refuse(MENTION_PASTE_UNCONFIRMED);
         if let Some(shared) = &self.activity {
             let mut activity = shared.paste_activity.lock().unwrap();
             activity.queued -= 1;
@@ -389,13 +413,16 @@ pub(crate) struct PendingPaste {
 }
 
 impl PendingPaste {
-    pub(crate) fn new(bytes: BracketedPaste, deadline: Instant) -> (Self, PasteReceipt) {
-        let (written, receipt) = channel::bounded(1);
-        (Self { bytes, write: PasteWrite { written, deadline, stop: None, activity: None } }, PasteReceipt(receipt))
+    pub(crate) fn new(bytes: BracketedPaste, deadline: Instant, permit: PastePermit) -> Self {
+        Self { bytes, write: PasteWrite { permit, deadline, stop: None, activity: None } }
     }
 
     pub(crate) fn refuse(self, reason: &'static str) {
-        let _ = self.write.written.try_send(Err(reason));
+        self.write.permit.refuse(reason);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.write.permit.is_closed()
     }
 }
 
@@ -408,9 +435,12 @@ struct QueuedInput {
 impl QueuedInput {
     fn may_start(&self, worker: &Worker<'_>) -> bool {
         let Some(paste) = &self.paste else { return true };
+        if paste.permit.is_closed() {
+            return false;
+        }
         let refusal = {
             let state = worker.state.lock().unwrap();
-            if paste.written.is_closed() || Instant::now() >= paste.deadline {
+            if Instant::now() >= paste.deadline {
                 Some(MENTION_PASTE_TIMED_OUT)
             } else if !state.ready || paste.stop.as_ref().is_some_and(Sender::is_closed) {
                 Some(MENTION_PASTE_NOT_READY)
@@ -421,10 +451,10 @@ impl QueuedInput {
             }
         };
         if let Some(reason) = refusal {
-            let _ = paste.written.try_send(Err(reason));
+            paste.permit.refuse(reason);
             false
         } else {
-            true
+            !paste.permit.is_closed()
         }
     }
 
@@ -434,7 +464,7 @@ impl QueuedInput {
                 shared.paste_activity.lock().unwrap().keep_until = Some(finished + PASTE_FORWARDING_GRACE);
             }
             let result = if finished < paste.deadline { Ok(()) } else { Err(MENTION_PASTE_TIMED_OUT) };
-            let _ = paste.written.try_send(result);
+            paste.permit.finish(result);
         }
     }
 }
@@ -573,7 +603,7 @@ enum WriteState {
 
 struct PasteLimit {
     finish_by: Instant,
-    receipt: Sender<Result<(), &'static str>>,
+    permit: PastePermit,
 }
 
 struct WriteWatch<'a> {
@@ -598,7 +628,7 @@ impl<'a> WriteWatch<'a> {
             stall_at: Instant::now() + self.timeout,
             paste: item.paste.as_ref().map(|paste| PasteLimit {
                 finish_by: paste.deadline + PASTE_FINISH_GRACE,
-                receipt: paste.written.clone(),
+                permit: paste.permit.clone(),
             }),
         };
         let _ = self.changed.0.try_send(());
@@ -635,11 +665,11 @@ impl<'a> WriteWatch<'a> {
                     let until = paste.as_ref().map_or(*stall_at, |paste| (*stall_at).min(paste.finish_by));
                     if Instant::now() >= until {
                         if let Some(paste) = paste {
-                            let _ = paste.receipt.try_send(Err(MENTION_PASTE_TIMED_OUT));
+                            paste.permit.refuse(MENTION_PASTE_TIMED_OUT);
                         }
                         for item in &self.writes.queue.lock().unwrap().fifo {
                             if let Some(paste) = &item.paste {
-                                let _ = paste.written.try_send(Err(MENTION_PASTE_TIMED_OUT));
+                                paste.permit.refuse(MENTION_PASTE_TIMED_OUT);
                             }
                         }
                         *state = WriteState::Stopped;
@@ -764,9 +794,10 @@ impl TerminalSession {
         }
     }
 
-    pub(crate) fn paste_confirmed(&self, paste: BracketedPaste, deadline: Instant) -> Result<PasteReceipt, &'static str> {
-        let (paste, receipt) = PendingPaste::new(paste, deadline);
-        self.queue_paste(paste)?;
+    #[cfg(test)]
+    fn paste_confirmed(&self, paste: BracketedPaste, deadline: Instant) -> Result<PasteReceipt, &'static str> {
+        let (permit, receipt) = PastePermit::new();
+        self.queue_paste(PendingPaste::new(paste, deadline, permit))?;
         Ok(receipt)
     }
 
@@ -1338,7 +1369,7 @@ async fn write_nonblocking_pty<T: Future>(
                 // Waiting for the first nonblocking write is safe to cancel without closing the PTY.
                 future::or(async {
                     at(paste.deadline + PASTE_FINISH_GRACE).await;
-                    let _ = paste.written.try_send(Err(MENTION_PASTE_TIMED_OUT));
+                    paste.permit.refuse(MENTION_PASTE_TIMED_OUT);
                     Ok(None)
                 }, write(&item, remaining)).await
             } else {
@@ -1486,6 +1517,11 @@ fn with_conpty_io(
                     let result = (|| {
                         let mut remaining = item.bytes.as_slice();
                         while !remaining.is_empty() && !watch.is_stopped() {
+                            if remaining.len() == item.bytes.len()
+                                && item.paste.as_ref().is_some_and(|paste| paste.permit.is_closed())
+                            {
+                                break;
+                            }
                             // Synchronous pipe writes may wait for the entire requested chunk.
                             match writer.write(&remaining[..remaining.len().min(CONPTY_WRITE_CHUNK)]) {
                                 Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
@@ -1499,14 +1535,15 @@ fn with_conpty_io(
                                 Err(err) => return Err(err),
                             }
                         }
-                        Ok(())
+                        Ok(remaining.is_empty())
                     })();
                     let finished = Instant::now();
                     if !watch.finish() {
                         break;
                     }
                     match result {
-                        Ok(()) => item.confirm(finished),
+                        Ok(true) => item.confirm(finished),
+                        Ok(false) => {}
                         Err(err) => {
                             let _ = ended.try_send(Err(format!("Write terminal PTY: {err}").into()));
                             break;
@@ -2076,11 +2113,15 @@ mod tests {
         let expired = session.paste_confirmed(BracketedPaste::new("expired"), Instant::now()).unwrap();
         let abandoned = session.paste_confirmed(BracketedPaste::new("abandoned"), Instant::now() + Duration::from_secs(30)).unwrap();
         drop(abandoned);
+        let (permit, refused) = PastePermit::new();
+        session.queue_paste(PendingPaste::new(BracketedPaste::new("revoked"), Instant::now() + Duration::from_secs(30), permit.clone())).unwrap();
+        permit.refuse(MENTION_PASTE_NOT_READY);
         session.write(b"later key".to_vec());
 
         let mut bytes = Vec::new();
         with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _, _, _| Ok(())).unwrap();
         assert_eq!(smol::block_on(expired.received()), Err(MENTION_PASTE_TIMED_OUT));
+        assert_eq!(smol::block_on(refused.received()), Err(MENTION_PASTE_NOT_READY));
         assert_eq!(bytes, b"earlier keylater key");
     }
 
@@ -2116,6 +2157,37 @@ mod tests {
         assert!(smol::block_on(future::poll_once(writer.as_mut())).is_none());
         assert_eq!(written.try_recv().unwrap(), b"next key");
         assert!(matches!(session.paste_hold(deadline + Duration::from_secs(2)), PasteHold::None));
+        assert!(session.ready());
+    }
+
+    #[test]
+    fn invalidating_a_started_paste_keeps_the_pty_frame_but_refuses_its_receipt() {
+        let (session, writes, _stopped) = record_input(Arc::clone(&BLANK));
+        let worker = output_worker(&session.shared, session.input.clone());
+        worker.output(b"\x1b[?2004h", true);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (permit, receipt) = PastePermit::new();
+        session.queue_paste(PendingPaste::new(BracketedPaste::new("context"), deadline, permit.clone())).unwrap();
+        let watch = WriteWatch::new(&writes, INPUT_WRITE_TIMEOUT);
+        let (advance, proceed) = channel::bounded(1);
+        let written = std::cell::RefCell::new(Vec::new());
+        let mut writer = std::pin::pin!(write_nonblocking_pty(&worker, &watch, async |item, bytes| {
+            if item.paste.is_some() && bytes.len() == item.bytes.len() {
+                written.borrow_mut().extend_from_slice(&bytes[..6]);
+                return Ok(Some(6));
+            }
+            proceed.recv().await.unwrap();
+            written.borrow_mut().extend_from_slice(bytes);
+            Ok(Some(bytes.len()))
+        }, |_| future::pending::<()>()));
+
+        assert!(smol::block_on(future::poll_once(writer.as_mut())).is_none());
+        assert_eq!(written.borrow().as_slice(), b"\x1b[200~");
+        permit.refuse(MENTION_PASTE_NOT_READY);
+        advance.try_send(()).unwrap();
+        assert!(smol::block_on(future::poll_once(writer.as_mut())).is_none());
+        assert_eq!(written.borrow().as_slice(), b"\x1b[200~context\x1b[201~");
+        assert_eq!(smol::block_on(receipt.received()), Err(MENTION_PASTE_NOT_READY));
         assert!(session.ready());
     }
 

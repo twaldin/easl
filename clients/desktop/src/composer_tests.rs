@@ -407,14 +407,20 @@ fn terminal_paste_consumes_only_the_delivered_chips_on_their_own_board() {
     let mut c = ready();
     c.commit_text(None, "draft @au");
     c.press(&key("enter"));
-    c.track_mention_paste();
+    let (_permit, receipt) = c.track_mention_paste("obj_shell");
+    let mut received = std::pin::pin!(receipt.received());
+    c.refuse_mention_paste_to("obj_omp");
+    assert_eq!(smol::block_on(smol::future::poll_once(received.as_mut())), None);
     assert!(c.ready_to_send().is_err());
-    assert_eq!(c.land_mention_paste(Err("paste expired")), Some("paste expired"));
+    c.refuse_mention_paste_to("obj_shell");
+    let refused = smol::block_on(received);
+    assert_eq!(refused, Err(super::MENTION_PASTE_NOT_READY));
+    assert_eq!(c.land_mention_paste(refused), Some(super::MENTION_PASTE_NOT_READY));
     assert_eq!(c.prompt_text(), "draft [1]");
     assert!(c.ready_to_send().is_ok());
     assert!(c.banner().is_none());
 
-    c.track_mention_paste();
+    c.track_mention_paste("obj_shell");
     c.commit_text(None, " @src");
     c.press(&key("enter"));
     c.switch_scope("brd_other", "/repo", None);
@@ -432,7 +438,7 @@ fn confirmed_terminal_paste_does_not_keep_the_chip_after_clipboard_rollback() {
     let mut c = ready();
     c.commit_text(None, "draft @au");
     c.press(&key("enter"));
-    c.track_mention_paste();
+    c.track_mention_paste("obj_shell");
     c.press(&key("ctrl-a"));
     let Pressed::Paste(request) = c.press(&key("ctrl-v")) else { panic!("expected a paste") };
     c.land_mention_paste(Ok(()));

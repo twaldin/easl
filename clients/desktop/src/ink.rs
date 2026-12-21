@@ -9,7 +9,7 @@
 //! Layers entirely off the view need no stroke scan, and layers that reach none of its tiles
 //! allocate no buckets.
 
-use crate::palette::OUTLINE;
+use crate::palette::drawing_color;
 use crate::viewer::{ARROW_REACH, ARROW_STROKE, Opaque, chip_bounds, opaque};
 use easl_desktop::{BoardObject, Camera, Frame, Kind, ShapeKind, Stroke};
 use std::collections::hash_map::Entry;
@@ -18,12 +18,9 @@ use std::collections::{HashMap, VecDeque};
 /// The side of a tile, in display pixels. Each tile is an image this size, far inside the least
 /// texture size a GPU gives GPUI's atlas, so that no ink is ever too large for it.
 pub(crate) const TILE: usize = 128;
-/// The work in pixels after which a frame draws no more into tiles: each tile it starts counts all
-/// of its own, each line and dot the pixels it reaches in it, and one more, and each stroke whose
-/// points it picks at a zoom one for each time that measures how far a point lies from a line. A
-/// frame starts no tile, line, dot or pick once its work reaches this, and finishes the one that
-/// crosses it, so it can end past this, starts at most 32 tiles, draws only part of one that holds
-/// more ink than this, and leaves the rest to the frames after.
+/// The pixel work before a frame pauses: tile initialization, line and dot rasterization,
+/// point simplification, and compositing a run of color. A frame finishes the operation that
+/// crosses the limit, then leaves the rest of the tile for the next frame.
 const FRAME_WORK: usize = 1 << 19;
 /// How far past its points a stroke paints on screen: a dot's radius and its anti-aliased edge.
 const INK_REACH: f64 = ARROW_STROKE as f64 + 0.5;
@@ -179,6 +176,7 @@ fn union(a: Frame, b: Frame) -> Frame {
 struct Placed {
     index: usize,
     mark: InkMark,
+    color: u32,
     origin: [f64; 2],
     tiles: [i64; 4],
 }
@@ -194,7 +192,8 @@ fn place(
 ) -> Option<Placed> {
     let object = &objects[index];
     let frame = object.drawable_frame()?;
-    let stroke = &object.shape()?.ink;
+    let shape = object.shape()?;
+    let stroke = &shape.ink;
     let screen = Frame {
         w: frame.w * zoom,
         h: frame.h * zoom,
@@ -217,6 +216,7 @@ fn place(
     Some(Placed {
         index,
         mark,
+        color: drawing_color(shape.color),
         origin,
         tiles: [
             (bounds[0] / tile).floor(),
@@ -322,17 +322,89 @@ enum Tile<I> {
 /// The list for a retained tile is unchanged by a pan: it covers the whole tile.
 struct Progress {
     alpha: Vec<u8>,
+    color: u32,
+    mixed: Option<Mixed>,
     stroke: usize,
     segment: usize,
 }
 
 impl Progress {
-    fn new() -> Self {
+    fn new(color: u32) -> Self {
         Self {
             alpha: vec![0; TILE * TILE],
+            color,
+            mixed: None,
             stroke: 0,
             segment: 0,
         }
+    }
+
+    fn select_color(&mut self, color: u32, work: &mut usize) {
+        if let Some(mixed) = &mut self.mixed {
+            *work += mixed.flush(&mut self.alpha, self.color);
+        } else {
+            let image = pixels(&self.alpha, self.color).unwrap_or_else(|| vec![0; TILE * TILE * 4]);
+            self.alpha.fill(0);
+            *work += 3 * TILE * TILE;
+            self.mixed = Some(Mixed { image, touched: Vec::new() });
+        }
+        self.color = color;
+    }
+
+    fn paint(&mut self, a: [f32; 2], b: [f32; 2], half: f32) -> usize {
+        let alpha = &mut self.alpha;
+        if let Some(mixed) = &mut self.mixed {
+            rasterize(a, b, half, |index, covered| {
+                let pixel = &mut alpha[index];
+                if *pixel == 0 && covered != 0 {
+                    mixed.touched.push(index);
+                }
+                *pixel = (*pixel).max(covered);
+            })
+        } else {
+            cover(alpha, a, b, half)
+        }
+    }
+
+    fn image(&mut self) -> Option<Vec<u8>> {
+        match self.mixed.take() {
+            Some(mixed) => mixed.image.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0).then_some(mixed.image),
+            None => pixels(&self.alpha, self.color),
+        }
+    }
+}
+
+/// A run of one color shares its coverage mask. Only a change of color composites it onto
+/// the earlier runs, so a repeated path of the same color never darkens its own edge.
+struct Mixed {
+    image: Vec<u8>,
+    touched: Vec<usize>,
+}
+
+impl Mixed {
+    fn flush(&mut self, alpha: &mut [u8], color: u32) -> usize {
+        let [_, r, g, b] = color.to_be_bytes();
+        let source = [b, g, r];
+        let count = self.touched.len();
+        let pixels = self.image.as_chunks_mut::<4>().0;
+        for index in self.touched.drain(..) {
+            let covered = std::mem::take(&mut alpha[index]);
+            let dest = &mut pixels[index];
+            if covered == 255 || dest[3] == 0 {
+                *dest = [b, g, r, covered];
+            } else {
+                let incoming = u32::from(covered) * 255;
+                let behind = u32::from(dest[3]) * (255 - u32::from(covered));
+                let sum = incoming + behind;
+                for (channel, src) in dest[..3].iter_mut().zip(source) {
+                    *channel =
+                        ((u32::from(src) * incoming + u32::from(*channel) * behind + sum / 2) / sum)
+                            as u8;
+                }
+                dest[3] = ((sum + 127) / 255) as u8;
+            }
+        }
+        count
     }
 }
 
@@ -459,7 +531,8 @@ impl<I: Clone> InkTiles<I> {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) if work < FRAME_WORK => {
                         work += TILE * TILE;
-                        entry.insert((Tile::Drawing(Progress::new()), frame))
+                        let color = layer.strokes[candidates.indices[0]].color;
+                        entry.insert((Tile::Drawing(Progress::new(color)), frame))
                     }
                     Entry::Vacant(_) => {
                         pending = true;
@@ -481,8 +554,7 @@ impl<I: Clone> InkTiles<I> {
                         pending = true;
                         continue;
                     }
-                    let pixels = pixels(std::mem::take(&mut progress.alpha));
-                    *tile = Tile::Drawn(pixels.map(&mut make));
+                    *tile = Tile::Drawn(progress.image().map(&mut make));
                 }
                 if let Tile::Drawn(Some(image)) = tile {
                     let corner = [column, row].map(|at| at * TILE as i64);
@@ -545,10 +617,16 @@ fn draw(
         if *work >= FRAME_WORK {
             return false;
         }
+        if placed.color != progress.color {
+            progress.select_color(placed.color, work);
+            if *work >= FRAME_WORK {
+                return false;
+            }
+        }
         match placed.mark {
             InkMark::Dot(point) => {
                 let center = at(point);
-                *work += 1 + cover(&mut progress.alpha, center, center, ARROW_STROKE * scale);
+                *work += 1 + progress.paint(center, center, ARROW_STROKE * scale);
             }
             InkMark::Line => {
                 let shape = objects[placed.index].shape().unwrap();
@@ -559,8 +637,7 @@ fn draw(
                         progress.segment = segment;
                         return false;
                     }
-                    *work += 1 + cover(
-                        &mut progress.alpha,
+                    *work += 1 + progress.paint(
                         at(pair[0]),
                         at(pair[1]),
                         ARROW_STROKE * scale / 2.,
@@ -571,27 +648,40 @@ fn draw(
         progress.stroke += 1;
         progress.segment = 0;
     }
+    if let Some(mixed) = &mut progress.mixed
+        && !mixed.touched.is_empty()
+    {
+        if *work >= FRAME_WORK {
+            return false;
+        }
+        *work += mixed.flush(&mut progress.alpha, progress.color);
+    }
     true
 }
 
-/// The BGRA pixels of a tile whose pixels `alpha` covers, in the palette's outline gray, each as
-/// opaque as it is covered: none where nothing is.
-fn pixels(alpha: Vec<u8>) -> Option<Vec<u8>> {
+/// The BGRA pixels of a tile with one color and its coverage mask.
+fn pixels(alpha: &[u8], color: u32) -> Option<Vec<u8>> {
     if alpha.iter().all(|&covered| covered == 0) {
         return None;
     }
-    let [_, r, g, b] = OUTLINE.to_be_bytes();
+    let [_, r, g, b] = color.to_be_bytes();
     let mut pixels = [b, g, r, 0].repeat(TILE * TILE);
-    for (pixel, covered) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
+    for (pixel, &covered) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
         pixel[3] = covered;
     }
     Some(pixels)
 }
 
-/// Covers the pixels of `alpha`, `TILE` × `TILE`, as far as the line from `a` to `b`, `half` px
-/// to either side of it, covers them, by how far each pixel's center lies from it, with an
-/// anti-aliased edge 1 px wide: a dot where `a` is `b`. Returns how many pixels it looked at.
 fn cover(alpha: &mut [u8], a: [f32; 2], b: [f32; 2], half: f32) -> usize {
+    rasterize(a, b, half, |index, covered| {
+        let pixel = &mut alpha[index];
+        *pixel = (*pixel).max(covered);
+    })
+}
+
+/// Visits the coverage of the line from `a` to `b`, `half` px to either side, with a 1 px
+/// anti-aliased edge. Returns how many pixels it looked at.
+fn rasterize(a: [f32; 2], b: [f32; 2], half: f32, mut paint: impl FnMut(usize, u8)) -> usize {
     let ([ax, ay], [bx, by]) = (a, b);
     let reach = half + 0.5;
     let side = TILE as f32;
@@ -640,8 +730,7 @@ fn cover(alpha: &mut [u8], a: [f32; 2], b: [f32; 2], half: f32) -> usize {
             let off = ox * ox + oy * oy;
             if off < reach * reach {
                 let covered = ((reach - off.sqrt()).min(1.) * 255.).round() as u8;
-                let pixel = &mut alpha[row * TILE + column];
-                *pixel = (*pixel).max(covered);
+                paint(row * TILE + column, covered);
             }
         }
     }
@@ -738,6 +827,37 @@ mod tests {
         // In a frame too small for a line, a dot is still a dot, and a line leaves its bounds.
         assert_eq!(mark(0, 1., true), Some(InkMark::Dot([4., 4.])));
         assert_eq!(mark(2, 1., true), None);
+    }
+
+    #[test]
+    fn mixed_ink_tiles_composite_antialiased_edges_in_board_order() {
+        let paint = |colors: &[&str]| {
+            let board = scene(colors.iter().map(|color| {
+                ("shape", [0., 0., 32., 32.], json!({
+                    "kind": "ink", "color": color, "points": [[8., 8.5], [18., 8.5]]
+                }))
+            }).collect());
+            let mut images = Vec::new();
+            let shown = InkTiles::default().show(
+                InkScene { objects: &board.objects, generation: 1 },
+                camera(1., [0., 0.]),
+                Frame { x: 0., y: 0., w: TILE as f64, h: TILE as f64 },
+                1.,
+                |image| {
+                    images.push(image);
+                    images.len() - 1
+                },
+                |_| {},
+            );
+            assert!(!shown.pending);
+            let at = |y: usize| -> [u8; 4] {
+                let i = (y * TILE + 12) * 4;
+                images[0][i..i + 4].try_into().unwrap()
+            };
+            [at(8), at(7)]
+        };
+        assert_eq!(paint(&["#ff0000", "#ff0000", "#0000ff"]), [[255, 0, 0, 255], [146, 0, 109, 112]]);
+        assert_eq!(paint(&["#0000ff", "#ff0000"]), [[0, 0, 255, 255], [109, 0, 146, 112]]);
     }
 
     #[test]
@@ -1347,7 +1467,7 @@ mod tests {
                         }
                     }
                 }
-                pixels(alpha).unwrap()
+                pixels(&alpha, crate::palette::OUTLINE).unwrap()
             };
             let checks: Vec<_> = layer
                 .1

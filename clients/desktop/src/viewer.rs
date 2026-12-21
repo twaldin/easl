@@ -8,6 +8,7 @@ use crate::keyboard::X11Keys;
 use crate::palette::{
     ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE,
     PANEL, RAISED, STALE, TILE,
+    drawing_color,
 };
 use crate::text_input::{self, Composing, LINES, TextInput};
 use crate::{Launch, Source};
@@ -43,6 +44,8 @@ mod code_tiles;
 mod code_syntax;
 #[path = "content_links.rs"]
 mod content_links;
+#[path = "drawing_toolbar.rs"]
+mod drawing_toolbar;
 #[path = "composer.rs"]
 mod composer;
 #[path = "connect.rs"]
@@ -85,8 +88,8 @@ use changes_tiles::ChangesTiles;
 use code_tiles::{CodeInput, CodeTiles, Layout as CodeLayout};
 use connect::Connection;
 use easl_desktop::{
-    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, Edit, Fill,
-    Follower, Frame, Host, Kind, Link, Scene, ShapeKind, TransportError, read_reply,
+    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, BodyFont, Camera, DrawingStyle, Edit,
+    Fill, Follower, Frame, Host, Kind, Link, Scene, ShapeKind, TransportError, read_reply,
 };
 use find::Find;
 use graph_tiles::GraphTiles;
@@ -197,9 +200,11 @@ pub(crate) struct Viewer {
     shortcuts: Shortcuts,
     step_keys: StepKeys,
     open_menu: Option<usize>,
+    menu_scroll: ScrollHandle,
     hide_board_chrome: bool,
     space_down: bool,
     tool: Tool,
+    drawing_style: DrawingStyle,
     drag: Option<Drag>,
     edits: Edits,
     zoom_scroll: f64,
@@ -470,9 +475,11 @@ fn open_with_config(
             shortcuts: Shortcuts::load(config_dir.as_deref().map(connect::shortcuts_path), cx),
             step_keys: Default::default(),
             open_menu: None,
+            menu_scroll: ScrollHandle::new(),
             hide_board_chrome: false,
             space_down: false,
             tool: Tool::default(),
+            drawing_style: DrawingStyle::default(),
             drag: None,
             edits: Edits::default(),
             zoom_scroll: 0.,
@@ -1716,11 +1723,13 @@ fn ellipse(
     path
 }
 
-fn interior(fill: Fill) -> Option<u32> {
-    match fill {
-        Fill::None => None,
-        Fill::Semi => Some(PANEL),
-        Fill::Solid => Some(TILE),
+fn interior(fill: Fill, color: u32) -> Option<gpui::Rgba> {
+    match (fill, color) {
+        (Fill::None, _) => None,
+        (Fill::Semi, OUTLINE) => Some(rgb(PANEL)),
+        (Fill::Solid, OUTLINE) => Some(rgb(TILE)),
+        (Fill::Semi, color) => Some(rgba((color << 8) | 0x24)),
+        (Fill::Solid, color) => Some(rgba((color << 8) | 0xd9)),
     }
 }
 
@@ -1769,41 +1778,41 @@ fn drawing_bounds(frame: Frame) -> Div {
         .h(pixels(frame.h.max(1.)))
 }
 
-fn ellipse_art(frame: Frame, fill: Option<u32>) -> Canvas<()> {
+fn ellipse_art(frame: Frame, fill: Option<gpui::Rgba>, color: u32) -> Canvas<()> {
     let size = [frame.w.max(1.) as f32, frame.h.max(1.) as f32];
     artwork(frame, 0., move |origin, window| {
-        if let Some(fill) = fill {
-            paint(
-                window,
-                ellipse(PathBuilder::fill(), origin, size, 0.).build(),
-                fill,
-            );
+        if let Some(fill) = fill
+            && let Ok(path) = ellipse(PathBuilder::fill(), origin, size, 0.).build()
+        {
+            window.paint_path(path, fill);
         }
         paint(
             window,
             ellipse(stroke(1.), origin, size, 0.5).build(),
-            OUTLINE,
+            color,
         );
     })
 }
 
-fn drawing_preview(draft: DrawingDraft<'_>, camera: Camera) -> Div {
+fn drawing_preview(draft: DrawingDraft<'_>, camera: Camera, style: DrawingStyle) -> Div {
     let world = draft.frame();
     let frame = camera.screen_frame(world);
     let bounds = drawing_bounds(frame);
+    let color = drawing_color(style.color);
+    let fill = interior(style.fill, color);
     match draft {
-        DrawingDraft::Shape(ShapeTool::Rect, _) => {
-            bounds.bg(rgb(PANEL)).border_1().border_color(rgb(OUTLINE))
-        }
-        DrawingDraft::Shape(ShapeTool::Ellipse, _) => bounds.child(ellipse_art(frame, Some(PANEL))),
-        DrawingDraft::Shape(ShapeTool::Text, _) => bounds.border_1().border_color(rgb(OUTLINE)),
+        DrawingDraft::Shape(ShapeTool::Rect, _) => bounds
+            .when_some(fill, |rect, fill| rect.bg(fill))
+            .border_1().border_color(rgb(color)),
+        DrawingDraft::Shape(ShapeTool::Ellipse, _) => bounds.child(ellipse_art(frame, fill, color)),
+        DrawingDraft::Shape(ShapeTool::Text, _) => bounds.border_1().border_color(rgb(color)),
         DrawingDraft::Arrow { path, .. } => bounds.children(
-            arrow_art(world, &path, camera.zoom(), None).map(|art| arrow_line(&art, frame)),
+            arrow_art(world, &path, camera.zoom(), None).map(|art| arrow_line(&art, frame, color)),
         ),
     }
 }
 
-fn freehand_preview(points: impl Iterator<Item = [f64; 2]>, lasso: bool) -> Canvas<()> {
+fn freehand_preview(points: impl Iterator<Item = [f64; 2]>, color: u32, lasso: bool) -> Canvas<()> {
     let mut points = points.map(|[x, y]| [x as f32, y as f32]).peekable();
     let first = points.next().unwrap();
     let origin = gpui::point(px(0.), px(0.));
@@ -1818,7 +1827,7 @@ fn freehand_preview(points: impl Iterator<Item = [f64; 2]>, lasso: bool) -> Canv
     };
     gpui::canvas(|_, _, _| {}, move |_, (), window, _| {
         if let Some(path) = path {
-            window.paint_path(path, rgb(if lasso { ACCENT } else { OUTLINE }));
+            window.paint_path(path, rgb(color));
         }
     }).absolute().size_full()
 }
@@ -1832,13 +1841,15 @@ fn ink_dot(at: gpui::Point<Pixels>) -> Option<gpui::Path> {
 /// Ink strokes are drawn with the rest of their layer in `ink`.
 fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_path: Option<&[[f64; 2]]>, moving: bool) -> Div {
     let mut bounds = drawing_bounds(frame);
+    let color = object.shape().map(|shape| shape.color).or_else(|| object.arrow().map(|arrow| arrow.color))
+        .map_or(OUTLINE, drawing_color);
     let outline = div()
         .absolute()
         .top_0()
         .left_0()
         .size_full()
         .border_1()
-        .border_color(rgb(OUTLINE));
+        .border_color(rgb(color));
     // Too small to draw a route or a curve in: its bounds stay as the outline of a square. A
     // stroke of one point is still a dot.
     let tiny = tiny(frame);
@@ -1849,7 +1860,7 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
     if let Some(arrow) = object.arrow().filter(|_| !tiny) {
         let caption = arrow.caption();
         if let Some(art) = arrow_art(object.frame, live_path.unwrap_or_else(|| arrow.path()), zoom, caption.map(chip_width)) {
-            bounds = bounds.child(arrow_line(&art, frame));
+            bounds = bounds.child(arrow_line(&art, frame, color));
             if let (Some(chip), Some(caption)) = (art.chip, caption) {
                 bounds = bounds.child(caption_chip(caption, chip));
             }
@@ -1857,8 +1868,8 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
     } else if let Some(shape) = object.shape().filter(|_| !tiny || mark.is_some()) {
         match shape.kind {
             ShapeKind::Rect | ShapeKind::Unknown => {
-                if let Some(fill) = interior(shape.fill) {
-                    bounds = bounds.bg(rgb(fill));
+                if let Some(fill) = interior(shape.fill, color) {
+                    bounds = bounds.bg(fill);
                 }
                 if !selected {
                     bounds = bounds.child(outline);
@@ -1868,13 +1879,14 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
                 }
             }
             ShapeKind::Ellipse => {
-                bounds = bounds.child(ellipse_art(frame, interior(shape.fill)));
+                bounds = bounds.child(ellipse_art(frame, interior(shape.fill, color), color));
                 if zoom >= CAPTION_ZOOM {
                     bounds = bounds.children(shape_label(&shape.text, frame, true));
                 }
             }
             ShapeKind::Text => {
-                bounds = bounds.children(text_block(&shape.text, shape.text_size, frame, zoom));
+                let color = if shape.color == easl_desktop::DrawingColor::Default { INK } else { color };
+                bounds = bounds.children(text_block(&shape.text, shape.text_size, frame, zoom, color));
             }
             ShapeKind::Ink if moving => {
                 let points = shape.ink.drawn(zoom);
@@ -1883,13 +1895,12 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
                     let path = match mark {
                         Some(ink::InkMark::Dot(point)) => ink_dot(point_in(origin, scale(point))),
                         Some(ink::InkMark::Line) => {
-                            let width = if zoom < 0.5 { 1. } else { ARROW_STROKE };
-                            polyline(origin, points.iter().copied().map(scale), width).build().ok()
+                            polyline(origin, points.iter().copied().map(scale), ARROW_STROKE).build().ok()
                         }
                         None => None,
                     };
                     if let Some(path) = path {
-                        window.paint_path(path, rgb(OUTLINE));
+                        window.paint_path(path, rgb(color));
                     }
                 }));
             }
@@ -1912,16 +1923,16 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
     bounds
 }
 
-fn arrow_line(art: &ArrowArt, frame: Frame) -> Canvas<()> {
+fn arrow_line(art: &ArrowArt, frame: Frame, color: u32) -> Canvas<()> {
     let (line, head) = (art.line.clone(), art.head);
     // The line is thinner below 50% so that a board of many arrows stays light.
     let width = if head.is_some() { ARROW_STROKE } else { 1. };
     artwork(frame, ARROW_REACH, move |origin, window| {
-        paint(window, polyline(origin, line, width).build(), OUTLINE);
+        paint(window, polyline(origin, line, width).build(), color);
         if let Some(head) = head {
             let mut fill = PathBuilder::fill();
             fill.add_polygon(&head.map(|point| point_in(origin, point)), true);
-            paint(window, fill.build(), OUTLINE);
+            paint(window, fill.build(), color);
         }
     })
 }
@@ -1959,7 +1970,7 @@ fn ink_layer(tiles: Vec<(Arc<RenderImage>, [i64; 2])>) -> Canvas<()> {
 /// A text shape's own `lines`, at its `size` times 20 px times the zoom, wrapped at the width of
 /// its `frame` on screen, as on the host. It shows the whole lines that fit the frame's height and
 /// nothing where not one does, or where its font is under 8 px.
-fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64) -> Option<Div> {
+fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64, color: u32) -> Option<Div> {
     let size = (20. * size * zoom).min(400.);
     let line = size * 1.2;
     let rows = (frame.h / line).floor();
@@ -1973,7 +1984,7 @@ fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64) -> Option<
             .overflow_hidden()
             .text_size(pixels(size))
             .line_height(pixels(line))
-            .text_color(rgb(INK))
+            .text_color(rgb(color))
             .children(lines.iter().map(|line| div().child(line.to_string())))
     })
 }
@@ -2500,11 +2511,7 @@ impl Viewer {
                                     } else {
                                         viewer.finish_edit(finished);
                                     }
-                                    while !viewer.edits.busy()
-                                        && let Some(replay) = viewer.edits.take_queued_replay()
-                                    {
-                                        viewer.replay_board_edit(replay);
-                                    }
+                                    viewer.drain_edits();
                                     cx.notify();
                                 } else if viewer.late_save(epoch, &result) {
                                     cx.notify();
@@ -2593,7 +2600,7 @@ impl Viewer {
 
     fn compact_footer(&self, width: Pixels) -> bool {
         let chrome = self.chrome_text();
-        chrome != ChromeTextSize::default() && width <= chrome.px(360.)
+        chrome != ChromeTextSize::default() && width <= chrome.px(440.)
     }
 
     fn footer_height(&self, width: Pixels) -> f64 {
@@ -2817,7 +2824,10 @@ impl Viewer {
 
     fn show_link_target_in(&mut self, id: &str, frame: Frame, viewport: Frame) {
         self.clear_walk();
-        let destination = nav_history::reveal(self.camera, frame, viewport);
+        let mut destination = nav_history::reveal(self.camera, frame, viewport);
+        if let Some(clear) = self.view_below_toolbar(viewport, destination.screen_frame(frame)) {
+            destination = nav_history::reveal(self.camera, frame, clear);
+        }
         self.navigation.jump(
             &mut self.camera,
             &mut self.selection,
@@ -4001,7 +4011,10 @@ impl Viewer {
                 self.delete_selection();
             }
             "escape" if self.entered_group.is_some() && !repeats => self.entered_group = None,
-            "escape" if !repeats => self.selection.clear(),
+            "escape" if !repeats && self.selection.len() > 0 => {
+                self.selection.clear();
+                self.edits.stroke_notice = None;
+            }
             "h" if !repeats => self.set_drawer(!self.drawer),
             "q" => window.remove_window(),
             _ => return,
@@ -4024,6 +4037,9 @@ impl Viewer {
         if self.tool != tool {
             self.release_composer();
             self.terminals.cancel_scroll(&self.browsers);
+            if matches!(tool, Tool::Draw | Tool::Shape(_) | Tool::Arrow) {
+                self.selection.clear();
+            }
         }
         self.tool = tool;
         if tool != Tool::Select {
@@ -4074,6 +4090,7 @@ impl Viewer {
             object.kind != Kind::Group && object.drawable_frame().is_some()
                 && in_group_scope(members, &object.id)
         }).map(|object| object.id.as_str()));
+        self.edits.stroke_notice = None;
     }
 
     /// The object at `point` where the viewer draws it: moved by `preview`, a move commit's
@@ -4202,12 +4219,19 @@ impl Viewer {
     }
 
     fn replay_board_edit(&mut self, replay: Replay) {
-        if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {
-            if let Some(edit) = self.edits.replay(epoch, replay) {
-                self.send_edit(edit);
-            }
+        if self.edit_scene().is_some() {
+            self.edits.queue_replay(replay);
+            self.drain_edits();
         } else {
             self.edits.notice = Some("Board editing is unavailable.".into());
+        }
+    }
+
+    fn drain_edits(&mut self) {
+        while let Some(edit) = editable(&self.availability, &self.scene)
+            .and_then(|scene| self.edits.next_queued_edit(scene))
+        {
+            self.send_edit(edit);
         }
     }
 
@@ -4291,7 +4315,8 @@ impl Viewer {
                 return Some(Drag::Draw(DrawGesture::arrow(position, object)));
             }
             Tool::Draw => {
-                scene?;
+                editable?;
+                self.edits.begin_ink();
                 return Some(Drag::Ink(Freehand::new(position)));
             }
         }
@@ -4329,7 +4354,7 @@ impl Viewer {
         }
         let Some(object) = hit else {
             if browse && self.lasso_selection() {
-                return Some(Drag::Lasso(Lasso { path: Freehand::new(position), toggle: shift }));
+                return Some(Drag::Lasso(Lasso::new(position, shift)));
             }
             if browse {
                 return Some(Drag::Marquee(Pointer::new(position)));
@@ -4351,12 +4376,15 @@ impl Viewer {
                     position,
                     zoom,
                 )),
-                None => Drag::Click(Pointer::new(position), object.id.clone()),
+                None => Drag::Click(Pointer::new(position), object.id.clone(), self.edits.stroke_failure),
             });
         }
         let drag =
             writable.map(|scene| Drag::Object(Gesture::new(scene, object, position, zoom, None)));
         self.selection.select(&object.id);
+        if clicks == 1 {
+            self.edits.stroke_notice = None;
+        }
         drag
     }
 
@@ -4380,6 +4408,7 @@ impl Viewer {
             self.clear_walk();
         }
         if self.code_press(event, window, cx) {
+            self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
             return;
         }
@@ -4387,11 +4416,15 @@ impl Viewer {
         if self.tool != Tool::Move {
             if self.browser_press(event) {
                 self.terminals.blur();
+                self.edits.stroke_notice = None;
                 self.acknowledge_selection(false, cx);
                 cx.notify();
                 return;
             }
             if self.terminal_press(event, window, cx) {
+                if self.terminals.typing().is_some() {
+                    self.edits.stroke_notice = None;
+                }
                 cx.notify();
                 return;
             }
@@ -4407,6 +4440,9 @@ impl Viewer {
         if !pan {
             cx.notify();
             if self.tool == Tool::Select {
+                if self.drag.is_none() && self.scene.is_some() {
+                    self.edits.stroke_notice = None;
+                }
                 self.acknowledge_selection(false, cx);
             }
         }
@@ -4441,6 +4477,7 @@ impl Viewer {
                 if let Some(id) = gesture.clicked() {
                     if self.tool == Tool::Select {
                         self.selection.select(id);
+                        self.edits.stroke_notice = None;
                     }
                 } else if let Some(scene) = self.edit_scene() {
                     if gesture.changed(scene) {
@@ -4463,7 +4500,7 @@ impl Viewer {
                     if let DrawingDraft::Shape(ShapeTool::Text, frame) = draft {
                         self.tool = Tool::Select;
                         self.new_shape_text(frame, (self.link, epoch), window, cx);
-                    } else if let Some(action) = draft.action() {
+                    } else if let Some(action) = draft.action(self.drawing_style) {
                         self.tool = Tool::Select;
                         let edit = self.edits.author(epoch, action);
                         self.send_edit(edit);
@@ -4471,22 +4508,28 @@ impl Viewer {
                 }
             }
             Some(Drag::Ink(mut path)) => {
-                if !self.edits.busy() && let Some(scene) = self.edit_scene() {
+                if self.edit_scene().is_some() {
                     path.motion(clip_point(self.viewport(window), at));
-                    let edit = self.edits.author(scene.epoch, path.stroke(self.camera));
-                    self.send_edit(edit);
+                    self.edits.queue_ink(path.stroke(self.camera, self.drawing_style));
+                    self.drain_edits();
+                } else {
+                    self.edits.warn_stroke("Stroke not saved.");
                 }
             }
             Some(Drag::Lasso(mut lasso)) => {
-                let viewport = self.viewport(window);
-                lasso.path.motion(clip_point(viewport, at));
-                if let Some(area) = Polygon::new(lasso.path.points().map(|p| clip_point(viewport, p)))
+                lasso.motion(at, self.viewport(window));
+                self.edits.stroke_notice = None;
+                if lasso.clicked() {
+                    if !lasso.toggle {
+                        self.selection.clear();
+                    }
+                } else if let Some(area) = Polygon::new(lasso.path.points())
                     && let Some(scene) = &self.scene
                 {
                     let camera = self.camera;
                     let preview = self.edits.preview();
                     let members = self.active_group(scene).map(BoardObject::members);
-                    let hits = scene.objects.iter().filter_map(|object| {
+                    let mut hits = scene.objects.iter().filter_map(|object| {
                         let frame = object.drawable_frame()?;
                         let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
                         (in_group_scope(members, &object.id)
@@ -4497,22 +4540,26 @@ impl Viewer {
                         for id in hits {
                             self.selection.toggle(id);
                         }
-                    } else {
-                        self.selection.replace(hits);
+                    } else if let Some(first) = hits.next() {
+                        self.selection.replace(std::iter::once(first).chain(hits));
+                    } else if !area.slender() {
+                        self.selection.clear();
                     }
                     self.acknowledge_selection(false, cx);
-                } else if !lasso.toggle {
-                    self.selection.clear();
                 }
             }
-            Some(Drag::Click(mut pointer, id)) => {
+            Some(Drag::Click(mut pointer, id, stroke_failure)) => {
                 pointer.motion(at);
                 if pointer.clicked() && self.selection.contains(&id) {
                     self.selection.select(&id);
+                    if self.edits.stroke_failure == stroke_failure {
+                        self.edits.stroke_notice = None;
+                    }
                 }
             }
             Some(Drag::Marquee(mut pointer)) => {
                 pointer.motion(at);
+                self.edits.stroke_notice = None;
                 if let Some(area) = pointer.bounds(self.viewport(window))
                     && let Some(scene) = &self.scene
                 {
@@ -4550,8 +4597,8 @@ impl Viewer {
             return;
         }
         let end = xy(event.position);
-        let freehand_end = matches!(self.drag, Some(Drag::Ink(_) | Drag::Lasso(_)))
-            .then(|| clip_point(self.viewport(window), end));
+        let freehand_viewport = matches!(self.drag, Some(Drag::Ink(_) | Drag::Lasso(_)))
+            .then(|| self.viewport(window));
         match &mut self.drag {
             Some(Drag::Pan(start)) if *start != end => {
                 self.camera.pan([end[0] - start[0], end[1] - start[1]]);
@@ -4572,12 +4619,17 @@ impl Viewer {
                     return;
                 }
             }
-            Some(Drag::Ink(path) | Drag::Lasso(Lasso { path, .. })) => {
-                if !path.motion(freehand_end.unwrap()) {
+            Some(Drag::Ink(path)) => {
+                if !path.motion(clip_point(freehand_viewport.unwrap(), end)) {
                     return;
                 }
             }
-            Some(Drag::Click(pointer, _)) => {
+            Some(Drag::Lasso(lasso)) => {
+                if !lasso.motion(end, freehand_viewport.unwrap()) {
+                    return;
+                }
+            }
+            Some(Drag::Click(pointer, ..)) => {
                 pointer.motion(end);
                 return;
             }
@@ -4709,11 +4761,11 @@ impl Viewer {
     }
 
     /// The board, with the layers of `ink` among its objects, and the footer's status.
-    fn draw_board(&mut self, viewport: Frame, label: &str, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
+    fn draw_board(&mut self, viewport: Frame, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
         let chrome = self.chrome_text();
         let notice_width = chrome.px(560.).min((window.viewport_size().width - px(48.)).max(px(0.)));
         let message = |title: &'static str, detail: &str, failed| {
-            message(title, detail, failed, notice_width, chrome)
+            message(title, detail, failed, notice_width, chrome, drawing_toolbar::NOTICE_TOP)
         };
         let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
         let Some(board) = &self.scene else {
@@ -4747,7 +4799,7 @@ impl Viewer {
                 }
                 _ => message("Opening board…", "Reading its snapshot", false),
             };
-            return (scene.child(notice), label.to_owned());
+            return (scene.child(notice), String::new());
         };
         let zoom = self.camera.zoom();
         let card_text = CardText::new(chrome, zoom);
@@ -4988,17 +5040,17 @@ impl Viewer {
                     .bg(rgba((MUTED << 8) | 0x20)),
             );
         }
-        if board.objects.is_empty() {
-            scene = scene.child(message("Board is empty", "No objects to preview", false));
-        }
         if let Some(Drag::Draw(gesture)) = &self.drag
             && let Some(draft) = self.drawing_draft(gesture, board, viewport)
         {
-            scene = scene.child(drawing_preview(draft, self.camera));
+            scene = scene.child(drawing_preview(draft, self.camera, self.drawing_style));
+        }
+        for stroke in self.edits.ink_previews() {
+            scene = scene.child(freehand_preview(stroke.screen_points(self.camera), drawing_color(stroke.style.color), false));
         }
         match &self.drag {
-            Some(Drag::Ink(path)) => scene = scene.child(freehand_preview(path.ink_points(), false)),
-            Some(Drag::Lasso(lasso)) => scene = scene.child(freehand_preview(lasso.path.points(), true)),
+            Some(Drag::Ink(path)) => scene = scene.child(freehand_preview(path.points(), drawing_color(self.drawing_style.color), false)),
+            Some(Drag::Lasso(lasso)) => scene = scene.child(freehand_preview(lasso.path.points(), ACCENT, true)),
             _ => {}
         }
         let percent = zoom * 100.;
@@ -5011,10 +5063,8 @@ impl Viewer {
         };
         let percent = percent.max(0.1);
         let mut status = format!(
-            "{label}   ·   Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
-            board.revision,
-            in_view,
-            board.objects.len()
+            "Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
+            board.revision, in_view, board.objects.len(),
         );
         if let Some(group) = group {
             status.push_str("   ·   ");
@@ -5150,7 +5200,7 @@ impl Viewer {
 }
 
 /// A notice on the empty canvas: neutral, or red for a board that could not be read.
-fn message(title: &'static str, detail: &str, failed: bool, width: Pixels, chrome: ChromeTextSize) -> Div {
+fn message(title: &'static str, detail: &str, failed: bool, width: Pixels, chrome: ChromeTextSize, top: f64) -> Div {
     let (surface, edge, heading) = if failed {
         (ERROR_SURFACE, ERROR, ERROR)
     } else {
@@ -5158,7 +5208,7 @@ fn message(title: &'static str, detail: &str, failed: bool, width: Pixels, chrom
     };
     div()
         .absolute()
-        .top(px(24.))
+        .top(pixels(top))
         .left(px(24.))
         .max_w(width)
         .bg(rgb(surface))
@@ -5182,6 +5232,16 @@ fn message(title: &'static str, detail: &str, failed: bool, width: Pixels, chrom
                 .text_color(rgb(MUTED))
                 .child(detail.to_owned()),
         )
+}
+
+fn footer_text(label: &'static str, details: String, compact_tabs: bool) -> (Option<&'static str>, SharedString) {
+    if compact_tabs && label == "Live" {
+        (Some(label), details.into())
+    } else if details.is_empty() {
+        (None, label.into())
+    } else {
+        (None, format!("{label}   ·   {details}").into())
+    }
 }
 
 impl Render for Viewer {
@@ -5251,7 +5311,7 @@ impl Render for Viewer {
             }
             None => Vec::new(),
         };
-        let (mut board, status) = self.draw_board(viewport, label, ink, window, cx);
+        let (mut board, details) = self.draw_board(viewport, ink, window, cx);
         self.refresh_snapshots(window, cx);
         let window_width = window.viewport_size().width;
         let footer_height = self.footer_height(window_width);
@@ -5264,8 +5324,10 @@ impl Render for Viewer {
         };
         let chrome = self.chrome_text();
         let status = (!self.hide_board_chrome).then(|| {
+            let compact = self.compact_footer(window_width);
+            let (badge, status) = footer_text(label, details, compact && self.live.is_some());
             let status = if self.live.is_none() {
-                format!("{}   ·   {status}", short_line(self.board_title()))
+                format!("{}   ·   {status}", short_line(self.board_title())).into()
             } else {
                 status
             };
@@ -5274,7 +5336,6 @@ impl Render for Viewer {
                 .text_size(chrome.px(13.))
                 .text_color(rgb(status_color))
                 .child(status);
-            let compact = self.compact_footer(window_width);
             let tabs = self.live.is_some().then(|| {
                 div().flex().items_center().gap_2().child(self.tab_strip(compact, window_width, cx))
             });
@@ -5303,7 +5364,8 @@ impl Render for Viewer {
             match tabs {
                 Some(tabs) if compact => {
                     let top = tabs.children(host);
-                    let row = div().flex().gap_3().items_center()
+                    let row = div().flex().gap_2().items_center()
+                        .children(badge.map(|badge| div().flex_none().text_size(chrome.px(13.)).text_color(rgb(status_color)).child(badge)))
                         .child(status.flex_1().min_w_0()).children(needs);
                     (Some(top), row, asks)
                 }
@@ -5466,7 +5528,7 @@ impl Render for Viewer {
                     .child(
                         div().flex().items_center().gap_3()
                             .child(status.flex_1().min_w_0())
-                            .children(self.edit_scene().is_some().then(|| {
+                            .children((!self.compact_footer(window_width) && self.edit_scene().is_some()).then(|| {
                                 div().flex_none().px_1().rounded(px(4.)).text_size(chrome.px(11.))
                                     .text_color(rgb(if self.tool == Tool::Move { ACCENT } else { MUTED }))
                                     .hover(|label| label.bg(rgb(HIGHLIGHT))).cursor_pointer().child("Move")
@@ -5495,7 +5557,9 @@ impl Render for Viewer {
                         div().flex().items_center().gap_2().text_size(chrome.px(11.))
                             .children(self.menu_strip(window_width, cx))
                             .child(div().min_w_0().truncate().text_color(rgb(MUTED))
-                                .child(if let Some(hint) = self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)) {
+                                .child(if let Some(notice) = self.edits.stroke_notice {
+                                    SharedString::from(notice)
+                                } else if let Some(hint) = self.edits.notice.as_ref().and_then(|notice| edit_hint(Some(notice), self.tool)) {
                                     hint
                                 } else if let Some(hint) = drawer_hint(self.drawer, asks > 0, self.answer_mode()) {
                                     SharedString::from(hint)
@@ -5511,6 +5575,7 @@ impl Render for Viewer {
                     .bg(rgb(PANEL)).text_size(chrome.px(12.)).text_color(rgb(STALE)).child(label)
             }))
             .children(self.composer_visible().then(|| self.composer.render(footer_height, drawer_width, chrome, cx)))
+            .children(self.drawing_overlay(viewport, cx))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
@@ -6097,6 +6162,140 @@ mod tests {
             }).unwrap();
             test(cx, handle);
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lasso_empty_clicks_clear_selection_but_empty_slender_sweeps_do_not() {
+        use gpui::{Modifiers, MouseMoveEvent, point};
+
+        with_keyboard_board(json!([
+            {"id":"obj_kept", "type":"note", "rev":1, "z":0,
+             "frame":{"x":220, "y":100, "w":80, "h":80}, "props":{}},
+            {"id":"obj_crossed", "type":"note", "rev":1, "z":1,
+             "frame":{"x":120, "y":40, "w":80, "h":50}, "props":{}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.lasso_selection = Some(true);
+                let position = |[x, y]: [f64; 2]| point(pixels(x), pixels(y));
+                for (motions, end, shift, expected) in [
+                    (&[][..], [24., 64.], false, None),
+                    (&[[25., 64.], [25., 66.]][..], [24., 65.], false, None),
+                    (&[][..], [30., 64.], false, None),
+                    (&[][..], [30.0001, 64.], false, None),
+                    (&[][..], [30.02, 64.], false, Some("obj_kept")),
+                    (&[[25., 64.]][..], [25., 66.], true, Some("obj_kept")),
+                    (&[[28., 64.]][..], [24., 64.], false, None),
+                    (&[[25., 65.], [23., 65.], [23., 63.], [26., 63.]][..], [24., 64.], false, None),
+                    (&[[31., 64.]][..], [24., 64.], false, Some("obj_kept")),
+                    (&[[24., 63.], [110., 63.]][..], [240., 63.], false, Some("obj_crossed")),
+                    (&[[24., 20.], [110., 20.]][..], [240., 20.], false, Some("obj_kept")),
+                ] {
+                    let start = if end[1] == 20. { [24., 20.] } else { [24., 64.] };
+                    viewer.selection.select("obj_kept");
+                    viewer.edits.stroke_notice = Some("Stroke not saved.");
+                    let modifiers = Modifiers { shift, ..Modifiers::default() };
+                    viewer.press_board(&MouseDownEvent {
+                        button: MouseButton::Left, position: position(start),
+                        modifiers, click_count: 1, first_mouse: false,
+                    }, start, window, cx);
+                    assert_eq!(viewer.edits.stroke_notice, Some("Stroke not saved."));
+                    for &at in motions {
+                        viewer.move_drag(&MouseMoveEvent {
+                            position: position(at), modifiers, pressed_button: Some(MouseButton::Left),
+                        }, window, cx);
+                    }
+                    viewer.release_drag(&MouseUpEvent {
+                        button: MouseButton::Left, position: position(end), modifiers, click_count: 1,
+                    }, window, cx);
+                    assert_eq!(viewer.selection.single(), expected, "{motions:?} -> {end:?}, shift={shift}");
+                    assert_eq!(viewer.edits.stroke_notice, None);
+                }
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selecting_a_note_or_shape_clears_only_the_stroke_failure_present_at_press() {
+        with_keyboard_board(json!([
+            {"id":"obj_note", "type":"note", "rev":1, "z":0,
+             "frame":{"x":40, "y":45, "w":100, "h":80}, "props":{}},
+            {"id":"obj_rect", "type":"shape", "rev":1, "z":1,
+             "frame":{"x":180, "y":45, "w":100, "h":80}, "props":{"kind":"rect"}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                for (id, at) in [("obj_note", [90., 55.]), ("obj_rect", [181., 85.])] {
+                    viewer.edits.warn_stroke("Stroke not saved.");
+                    let position = gpui::point(pixels(at[0]), pixels(at[1]));
+                    let button = MouseButton::Left;
+                    let modifiers = gpui::Modifiers::default();
+                    viewer.press_board(&MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false },
+                                       at, window, cx);
+                    assert_eq!(viewer.selection.single(), Some(id));
+                    assert_eq!(viewer.edits.stroke_notice, None);
+                    viewer.edits.warn_stroke("Stroke not saved.");
+                    viewer.release_drag(&MouseUpEvent { button, position, modifiers, click_count: 1 }, window, cx);
+                    assert_eq!(viewer.edits.stroke_notice, Some("Stroke not saved."));
+                }
+
+                viewer.selection.replace(["obj_note", "obj_rect"].into_iter());
+                let at = [90., 55.];
+                let position = gpui::point(pixels(at[0]), pixels(at[1]));
+                let button = MouseButton::Left;
+                let modifiers = gpui::Modifiers::default();
+                viewer.edits.queue_ink(Freehand::new(at).stroke(viewer.camera, DrawingStyle::default()));
+                viewer.edits.next_queued_edit(viewer.scene.as_ref().unwrap()).unwrap();
+                viewer.press_board(&MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false },
+                                   at, window, cx);
+                viewer.edits.finish(Err(TransportError::Unsent));
+                viewer.release_drag(&MouseUpEvent { button, position, modifiers, click_count: 1 }, window, cx);
+                assert_eq!(viewer.selection.single(), Some("obj_note"));
+                assert_eq!(viewer.edits.stroke_notice, Some("Stroke not saved."));
+            }).unwrap();
+        });
+    }
+
+    #[test]
+    fn compact_footer_keeps_live_whole_but_uses_one_truncating_status_for_retry_labels() {
+        for (availability, label) in [
+            (Availability::Unavailable("refused".into()), "Board unavailable · R: Retry"),
+            (Availability::Disconnected("offline".into()), "Disconnected · R: Retry"),
+        ] {
+            let (badge, text) = footer_text(availability.badge(None).0, String::new(), true);
+            assert_eq!(badge, None);
+            assert_eq!(text.as_ref(), label);
+        }
+        for label in ["Stale: board unavailable · R: Retry", "Reconnecting… · R: Retry now"] {
+            let (badge, text) = footer_text(label, "Rev 2".into(), true);
+            assert_eq!(badge, None);
+            assert_eq!(text.as_ref(), format!("{label}   ·   Rev 2"));
+        }
+        let (badge, text) = footer_text(Availability::Live.badge(None).0, "Rev 2".into(), true);
+        assert_eq!(badge, Some("Live"));
+        assert_eq!(text.as_ref(), "Rev 2");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn switching_tabs_expires_an_old_stroke_error_without_hiding_a_new_drop() {
+        with_keyboard_board(json!([]), |cx, handle| {
+            handle.update(cx, |viewer, window, _| {
+                viewer.edits.stroke_notice = Some("Stroke not saved.");
+                viewer.park_board();
+                assert_eq!(viewer.edits.stroke_notice, None);
+
+                viewer.install(keyboard_scene("brd_second", Some("open_second"), json!([])), viewer.viewport(window));
+                for x in [10., 40.] {
+                    viewer.edits.queue_ink(Freehand::new([x, 25.]).stroke(viewer.camera, DrawingStyle::default()));
+                }
+                viewer.edits.next_queued_edit(viewer.scene.as_ref().unwrap()).unwrap();
+                viewer.park_board();
+                assert_eq!(viewer.edits.stroke_notice, Some("Queued strokes not saved."));
+                viewer.park_board();
+                assert_eq!(viewer.edits.stroke_notice, Some("Queued strokes not saved."));
+            }).unwrap();
         });
     }
 
@@ -7089,10 +7288,10 @@ mod tests {
             handle.update(cx, |viewer, window, cx| {
                 let viewport = at([0., 0., 200., 150.]);
                 viewer.selection.select("obj_note");
-                let (_, status) = viewer.draw_board(viewport, "Live", vec![], window, cx);
+                let (_, status) = viewer.draw_board(viewport, vec![], window, cx);
                 assert!(status.contains("0 of 1 in view") && status.contains("Selected:"));
                 viewer.install(keyboard_scene("brd_keyboard", Some("open_keyboard"), json!(tiles(30.))), viewport);
-                let (_, status) = viewer.draw_board(viewport, "Live", vec![], window, cx);
+                let (_, status) = viewer.draw_board(viewport, vec![], window, cx);
                 assert!(status.contains("1 of 1 in view") && status.contains("Selected:"));
             }).unwrap();
         });
@@ -7758,14 +7957,14 @@ mod tests {
     fn a_text_shape_shows_only_the_whole_lines_its_frame_holds() {
         let text: Vec<Box<str>> = ["HIDDEN"].map(Box::from).into();
         // At 100%, a line of the 20 px font is 24 px tall, so a 5 px frame shows no text.
-        assert!(text_block(&text, 1., at([0., 0., 120., 5.]), 1.).is_none());
-        assert!(text_block(&text, 1., at([0., 0., 120., 23.9]), 1.).is_none());
-        assert!(text_block(&text, 1., at([0., 0., 120., 24.]), 1.).is_some());
-        assert!(text_block(&text, 0.5, at([0., 0., 120., 11.9]), 1.).is_none());
-        assert!(text_block(&text, 0.5, at([0., 0., 120., 12.]), 1.).is_some());
+        assert!(text_block(&text, 1., at([0., 0., 120., 5.]), 1., INK).is_none());
+        assert!(text_block(&text, 1., at([0., 0., 120., 23.9]), 1., INK).is_none());
+        assert!(text_block(&text, 1., at([0., 0., 120., 24.]), 1., INK).is_some());
+        assert!(text_block(&text, 0.5, at([0., 0., 120., 11.9]), 1., INK).is_none());
+        assert!(text_block(&text, 0.5, at([0., 0., 120., 12.]), 1., INK).is_some());
         // Nor does any frame below an 8 px font.
-        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.39).is_none());
-        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.4).is_some());
+        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.39, INK).is_none());
+        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.4, INK).is_some());
     }
 
     #[test]

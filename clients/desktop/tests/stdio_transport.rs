@@ -4,9 +4,9 @@
 //! test, then carries its stdin and stdout to the test's host socket and back, like `nc -U -N`.
 
 use easl_desktop::{
-    Answer, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate, Drawing, Edit, EditAction,
-    EditOutcome, Follower, Frame, Host, Link, OpenBoard, Relay, Scene, TransportError,
-    answer_channel, follow_board,
+    Answer, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate, Drawing, DrawingColor,
+    DrawingStyle, Edit, EditAction, EditOutcome, Fill, Follower, Frame, Host, Link, OpenBoard, Relay,
+    Scene, TransportError, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -1352,28 +1352,33 @@ fn drawings_use_v2_creation_and_replay_through_the_live_link(listener: &TcpListe
         let point = |point| ArrowEndpoint::Point { point };
         let object = |id: &str| ArrowEndpoint::Object { object: id.into() };
         let text = "Heading \"A\"\nRésumé";
+        let style = |color, fill| DrawingStyle { color, fill };
+        let default = DrawingStyle::default();
         let cases = [
             (
                 "obj_rect",
                 Drawing::Rect,
+                default,
                 "shape",
-                json!({"kind": "rect", "color": "grey", "fill": "semi"}),
+                json!({"kind": "rect"}),
                 rect.clone(),
                 None,
             ),
             (
                 "obj_ellipse",
                 Drawing::Ellipse,
+                style(DrawingColor::Blue, Fill::Semi),
                 "shape",
-                json!({"kind": "ellipse", "color": "grey", "fill": "semi"}),
+                json!({"kind": "ellipse", "color": "blue", "fill": "semi"}),
                 bounds(100.0, 10.5, 80.0, 24.0),
                 None,
             ),
             (
                 "obj_text",
                 Drawing::Text(text.into()),
+                style(DrawingColor::Red, Fill::Solid),
                 "shape",
-                json!({"kind": "text", "color": "grey", "text": text}),
+                json!({"kind": "text", "color": "red", "text": text}),
                 bounds(-40.25, 90.0, 180.0, 56.0),
                 None,
             ),
@@ -1383,10 +1388,11 @@ fn drawings_use_v2_creation_and_replay_through_the_live_link(listener: &TcpListe
                     from: point([-96.5, -24.25]),
                     to: point([-64.0, -8.0]),
                 },
+                style(DrawingColor::Hex(0xaabbcc), Fill::Solid),
                 "arrow",
                 json!({
                     "from": {"point": [-96.5, -24.25]}, "to": {"point": [-64.0, -8.0]},
-                    "route": "straight", "color": "grey"
+                    "route": "straight", "color": "#aabbcc"
                 }),
                 bounds(-96.5, -24.25, 32.5, 16.25),
                 None,
@@ -1397,13 +1403,23 @@ fn drawings_use_v2_creation_and_replay_through_the_live_link(listener: &TcpListe
                     from: object("obj_rect"),
                     to: object("obj_ellipse"),
                 },
+                default,
                 "arrow",
                 json!({
                     "from": {"object": "obj_rect"}, "to": {"object": "obj_ellipse"},
-                    "route": "straight", "color": "grey"
+                    "route": "straight"
                 }),
                 bounds(-0.25, 22.5, 140.25, 1.0),
                 Some(bounds(39.75, 22.5, 60.25, 0.0)),
+            ),
+            (
+                "obj_ink",
+                Drawing::Stroke(vec![[0., 2.], [20., 5.]].into()),
+                style(DrawingColor::Green, Fill::Solid),
+                "shape",
+                json!({"kind": "ink", "color": "green", "points": [[0., 2.], [20., 5.]]}),
+                bounds(80.0, 96.0, 20.0, 5.0),
+                None,
             ),
             (
                 "obj_mixed",
@@ -1411,6 +1427,7 @@ fn drawings_use_v2_creation_and_replay_through_the_live_link(listener: &TcpListe
                     from: object("obj_rect"),
                     to: point([-0.25, 75.0]),
                 },
+                style(DrawingColor::Grey, Fill::None),
                 "arrow",
                 json!({
                     "from": {"object": "obj_rect"}, "to": {"point": [-0.25, 75.0]},
@@ -1420,9 +1437,10 @@ fn drawings_use_v2_creation_and_replay_through_the_live_link(listener: &TcpListe
                 Some(bounds(-0.25, 34.5, 0.0, 40.5)),
             ),
         ];
-        let create = |drawing, frame: &Value| EditAction::CreateDrawing {
+        let create = |drawing, style, frame: &Value| EditAction::CreateDrawing {
             frame: serde_json::from_value(frame.clone()).unwrap(),
             drawing,
+            style,
         };
         let params = |step, kind: &str, props: &Value, frame: &Value| {
             json!({
@@ -1433,9 +1451,9 @@ fn drawings_use_v2_creation_and_replay_through_the_live_link(listener: &TcpListe
         let mut objects = vec![question("open", 2)];
         let mut revision = 4;
         let last_step = cases.len() as u64;
-        for (index, (id, drawing, kind, props, frame, routed)) in cases.into_iter().enumerate() {
+        for (index, (id, drawing, style, kind, props, frame, routed)) in cases.into_iter().enumerate() {
             let step = index as u64 + 1;
-            host.edit(stroke(epoch, step, create(drawing, &frame)))
+            host.edit(stroke(epoch, step, create(drawing, style, &frame)))
                 .unwrap();
             peer.expect_edit("object.create", params(step, kind, &props, &frame))
                 .await;
@@ -1515,14 +1533,15 @@ fn drawings_use_v2_creation_and_replay_through_the_live_link(listener: &TcpListe
         assert_eq!(scene.object("obj_a").unwrap().rev, 3);
         assert_eq!(next_edit(&updates, epoch).await.unwrap(), replayed);
 
-        host.edit(stroke(epoch, last_step + 1, create(Drawing::Rect, &rect)))
+        let solid = style(DrawingColor::Violet, Fill::Solid);
+        host.edit(stroke(epoch, last_step + 1, create(Drawing::Rect, solid, &rect)))
             .unwrap();
         peer.expect_edit(
             "object.create",
             params(
                 last_step + 1,
                 "shape",
-                &json!({"kind": "rect", "color": "grey", "fill": "semi"}),
+                &json!({"kind": "rect", "color": "violet", "fill": "solid"}),
                 &rect,
             ),
         )
@@ -1538,7 +1557,7 @@ fn drawings_use_v2_creation_and_replay_through_the_live_link(listener: &TcpListe
             next_edit(&updates, epoch).await,
             Err(TransportError::Server { code, .. }) if code == "conflict"
         ));
-        host.edit(stroke(epoch, last_step + 2, create(Drawing::Rect, &rect)))
+        host.edit(stroke(epoch, last_step + 2, create(Drawing::Rect, default, &rect)))
             .unwrap();
         assert!(matches!(
             next_edit(&updates, epoch).await,

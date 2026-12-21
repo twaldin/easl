@@ -1,12 +1,12 @@
 use super::shortcuts_config::{Action, Shortcuts};
 use super::canvas_edit::{Arrange, Edge};
 use super::{
-    ACCENT, Drag, GroupCommand, HIGHLIGHT, Keys, MUTED, PANEL, Replay, ShapeTool, Tool, Viewer,
+    ACCENT, Drag, GroupCommand, HAIRLINE, HIGHLIGHT, Keys, MUTED, PANEL, Replay, ShapeTool, Tool, Viewer,
     center, lifecycle, pixels, shortcut,
 };
 use gpui::{
-    App, Context, Div, Menu, MenuItem, MouseButton, MouseDownEvent, Pixels, Window, div, prelude::*, px,
-    rgb,
+    App, Bounds, Context, Div, Menu, MenuItem, MouseButton, MouseDownEvent, Pixels, ScrollHandle,
+    Window, div, point, prelude::*, px, rgb, size,
 };
 
 #[derive(Clone, PartialEq, gpui::Action)]
@@ -45,6 +45,20 @@ fn actions(menu: &str) -> impl Iterator<Item = Action> + '_ {
         .iter()
         .copied()
         .filter(move |action| action.group() == menu)
+}
+
+pub(super) fn scroll_cue(scroll: ScrollHandle) -> impl IntoElement {
+    gpui::canvas(|_, _, _| (), move |track, (), window, _| {
+        let max = scroll.max_offset().y;
+        let h = track.size.height;
+        if max > px(0.) && h > px(0.) {
+            let thumb = (h * (h / (h + max))).max(px(8.)).min(h);
+            let top = track.top() + (h - thumb) * (-scroll.offset().y / max).clamp(0., 1.);
+            let bounds = Bounds::new(point(track.left(), top), size(track.size.width, thumb));
+            window.paint_quad(gpui::fill(track, rgb(HAIRLINE)));
+            window.paint_quad(gpui::fill(bounds, rgb(MUTED)));
+        }
+    }).absolute().right_0().top_0().bottom_0().w(px(3.))
 }
 
 fn checked(action: Action, expanded: bool, hidden: bool, diagonal: bool, lasso: bool) -> bool {
@@ -309,6 +323,7 @@ impl Viewer {
                     if let Some(index) = self.open_menu.as_mut() {
                         *index = (*index + if name == "right" { 1 } else { MENUS.len() - 1 })
                             % MENUS.len();
+                        self.menu_scroll.set_offset(point(px(0.), px(0.)));
                     }
                 }
                 _ => return,
@@ -354,6 +369,7 @@ impl Viewer {
                                     viewer.open_menu =
                                         (viewer.open_menu != Some(index)).then_some(index);
                                     if viewer.open_menu.is_some() {
+                                        viewer.menu_scroll.set_offset(point(px(0.), px(0.)));
                                         viewer.keyboard.focus(window, cx);
                                     }
                                     cx.notify();
@@ -381,22 +397,15 @@ impl Viewer {
             // Match the panel's 4 px padding and 1 px border at each end.
             height = row_height * ((height - px(10.)) / row_height).floor() + px(10.);
         }
-        Some(
-            div()
-                .id(("app-menu", index))
-                .absolute()
-                .bottom(footer)
-                .left(left)
-                .w(width)
-                .max_h(height)
-                .overflow_y_scroll()
-                .p_1()
-                .rounded(px(5.))
-                .border_1()
-                .border_color(rgb(super::HAIRLINE))
-                .bg(rgb(PANEL))
-                .text_size(chrome.px(12.))
-                .children(actions(MENUS[index]).map(|action| {
+        let rows = div()
+            .id(("app-menu", index))
+            .max_h((height - px(2.)).max(px(0.)))
+            .overflow_y_scroll()
+            .track_scroll(&self.menu_scroll)
+            .p_1()
+            .text_size(chrome.px(12.))
+            .children(
+                actions(MENUS[index]).map(|action| {
                     let enabled = arrangement(action).is_none_or(|command| movable >= command.minimum());
                     div()
                         .flex_none()
@@ -433,7 +442,21 @@ impl Viewer {
                                 }
                             }),
                         )
-                })),
+                }),
+            );
+        Some(
+            div()
+                .absolute()
+                .bottom(footer)
+                .left(left)
+                .w(width)
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(HAIRLINE))
+                .bg(rgb(PANEL))
+                .child(rows)
+                .child(div().absolute().right_1().top_1().bottom_1().w(px(3.))
+                    .child(scroll_cue(self.menu_scroll.clone()))),
         )
     }
 }

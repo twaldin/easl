@@ -90,7 +90,7 @@ class Replay(m10.Replay):
         win = self.window
         win.xdo("windowsize", "--sync", win.id, width, win.height)
         win.width = width
-        win.canvas_height = win.height - (96 if width <= 540 else 66)
+        win.canvas_height = win.height - (96 if width <= 660 else 66)
         quiet(win.process)
 
     def menu_command(self, menu, title, scale, *, label=None, click=True, checked=None):
@@ -100,8 +100,8 @@ class Replay(m10.Replay):
         width = min(round(384 * scale / 100), win.width - 24)
         left = min(round(12 + cell * index), win.width - width - 12)
         right, bottom = left + width, win.canvas_height
-        if win.width <= 540 and scale == 150:
-            strip = (10, win.height - 36, win.width - 8, win.height - 3)
+        if win.width <= 660 and scale == 150:
+            strip = (10, win.height - 23, win.width - 8, win.height - 3)
             button = self.wait(f"{menu} button in compact footer", lambda: menu_buttons(win.capture(), strip, menu)[menu])
         else:
             button = (12 + (index + .5) * cell, bottom + 32 * scale / 100)

@@ -6038,8 +6038,8 @@ class PerfBoard:
     """Where the viewer must draw the perf board under each camera, as `Camera` in src/model.rs places it.
 
     A camera is (zoom, x, y): board point (bx, by) lands on canvas pixel (bx × zoom + x, by × zoom + y).
-    Outside the Prompt dock, check the backdrop, the tile interiors and color samples, and ink on each straight
-    arrow whose route has a visible sample clear of the tiles.
+    Outside the Prompt dock and drawing toolbar, check the backdrop, the tile interiors and color samples,
+    and ink on each straight arrow whose route has a visible sample clear of the tiles.
     """
 
     def __init__(self, objects):
@@ -6074,13 +6074,13 @@ class PerfBoard:
             return scale, cx - (cx - x) / zoom * scale, cy - (cy - y) / zoom * scale
         return zoom, x + move[0], y + move[1]
 
-    def view(self, window, camera, dock_top):
-        key = window.width, window.canvas_height, camera, dock_top
+    def view(self, window, camera, dock_top, toolbar):
+        key = window.width, window.canvas_height, camera, dock_top, toolbar
         if key not in self.views:
             self.views[key] = self.draw(*key)
         return self.views[key]
 
-    def draw(self, width, height, camera, dock_top):
+    def draw(self, width, height, camera, dock_top, toolbar):
         zoom, dx, dy = camera
         painted, drawn = Image.new("L", (width, height)), Image.new("L", (width, height))
         fill, cover = ImageDraw.Draw(painted), ImageDraw.Draw(drawn)
@@ -6137,6 +6137,11 @@ class PerfBoard:
             cover.rectangle(span, fill=255)
         colors = [((x, y), color) for (x, y), color in colors
                   if y not in dock_rows or not dock_rows[y][0] <= x <= dock_rows[y][1]]
+        if toolbar:
+            fill.rectangle(toolbar, fill=0)
+            cover.rectangle(toolbar, fill=255)
+            x0, y0, x1, y1 = toolbar
+            colors = [((x, y), color) for (x, y), color in colors if not (x0 <= x <= x1 and y0 <= y <= y1)]
         arrows = []
         for id, (ax, ay), (bx, by) in self.arrows:
             steps = max(2, math.ceil(max(abs(bx - ax), abs(by - ay)) * zoom))
@@ -6164,7 +6169,14 @@ class PerfBoard:
                 "no Prompt dock at the canvas bottom")
         top = next((y for y in range(bottom - 3, -1, -1) if not match(pixels[gutter, y], "panel")), None)
         require(top is not None and match(pixels[gutter, top], "edge"), "no top edge of Prompt dock")
-        painted, bare, colors, arrows = self.view(window, camera, top)
+        # Recognize the scale-100 toolbar by its visible swatches. Baseline builds have none.
+        center = window.width // 2
+        toolbar = None
+        if window.width >= 406 and window.canvas_height > 46 and [
+            pixels[center + dx, 29] for dx in (48, 72, 96)
+        ] == [(10, 132, 255), (50, 215, 75), (255, 159, 10)]:
+            toolbar = (center - 191, 12, center + 191, 45)
+        painted, bare, colors, arrows = self.view(window, camera, top, toolbar)
         canvas = image.crop((0, 0, window.width, window.canvas_height))
         red, green, blue = ImageChops.difference(canvas, Image.new("RGB", canvas.size, COLORS["background"])).split()
         backdrop = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: 255 if v <= 4 else 0)
@@ -6379,7 +6391,8 @@ def prove_perf(box, viewer, easld, manifest, save):
         fixture=dict(id=fixture["id"], seed=PERF_SEED, tiles=len(cards) - PERF_ARROWS, arrows=PERF_ARROWS,
                      sha256=hashlib.sha256(json.dumps(fixture, sort_keys=True).encode()).hexdigest()),
         journey=dict(laps=PERF_LAPS, phases=[dict(phase=name, key=key, lap=moves) for name, key, moves in PERF_PHASES]),
-        checkpoint=f"after each launch, key, and drag, a capture at the expected camera. Outside the Prompt dock, "
+        checkpoint="after each launch, key, and drag, a capture at the expected camera. "
+                   "Outside the Prompt dock and drawing toolbar, "
                    f"tile interiors ({PERF_INSET} px from edges, {PERF_CORNER_INSET} px from rounded corners) "
                    "must be painted, pixels clear of tiles and arrows must be backdrop, and body, header, and "
                    "visible arrow ink samples must match",

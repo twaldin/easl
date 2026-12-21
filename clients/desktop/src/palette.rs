@@ -1,6 +1,6 @@
-//! Every color the viewer paints: true neutral grays on a near-black board, and three accents
-//! that each mean one thing. Each neutral is a `gray`, with equal red, green and blue, so no
-//! surface, line or ink leans blue.
+//! Neutral chrome and semantic accents for the viewer, and the Mac palette for artwork.
+
+use easl_desktop::DrawingColor;
 
 /// A neutral gray: `value` in each of red, green and blue.
 const fn gray(value: u8) -> u32 {
@@ -27,9 +27,21 @@ pub(crate) const HIGHLIGHT: u32 = gray(0x2e);
 /// The 1 px edge of a titled tile, drawer row, notice, drawer, or footer. It only sharpens an edge
 /// that a surface step or text already marks, so it stays as quiet as a macOS separator.
 pub(crate) const HAIRLINE: u32 = gray(0x30);
-/// Group frames, the strokes and heads of shapes and arrows, and the edge of a tile without its
-/// title, which alone shows the tile is there.
+/// Group frames, default drawing outlines, and the edge of an untitled tile.
 pub(crate) const OUTLINE: u32 = gray(0x73);
+
+pub(crate) const fn drawing_color(color: DrawingColor) -> u32 {
+    match color {
+        DrawingColor::Default => OUTLINE,
+        DrawingColor::Grey => 0x98989d,
+        DrawingColor::Blue => 0x0a84ff,
+        DrawingColor::Green => 0x32d74b,
+        DrawingColor::Orange => 0xff9f0a,
+        DrawingColor::Red => 0xff453a,
+        DrawingColor::Violet => 0xbf5af2,
+        DrawingColor::Hex(rgb) => rgb & 0xffffff,
+    }
+}
 /// The ring around the highlighted drawer row and the field that has the keys, and its caret.
 pub(crate) const FOCUS_RING: u32 = gray(0x8a);
 

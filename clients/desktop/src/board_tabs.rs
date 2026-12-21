@@ -824,6 +824,10 @@ impl Viewer {
             editor.park();
             editor
         });
+        // Parking again during the same switch must keep the first reset's drop warning.
+        if self.scene.is_some() {
+            self.edits.stroke_notice = None;
+        }
         self.reset_edits("Board switched");
         self.board_tabs.landing = None;
         self.attention.reset();

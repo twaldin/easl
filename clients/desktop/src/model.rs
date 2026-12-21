@@ -8,6 +8,7 @@ use serde::{
 };
 use serde_json::{Map, Value, value::RawValue};
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{HashMap, HashSet},
     fmt,
@@ -609,6 +610,8 @@ struct Props<'a> {
     #[serde(borrow)]
     text: Option<&'a RawValue>,
     #[serde(borrow)]
+    color: Option<&'a RawValue>,
+    #[serde(borrow)]
     fill: Option<&'a RawValue>,
     #[serde(borrow)]
     points: Option<&'a RawValue>,
@@ -792,7 +795,7 @@ impl Props<'_> {
 pub const BODY_LINES: usize = 24;
 pub const BODY_COLUMNS: usize = 160;
 /// The most points of an ink stroke that a snapshot keeps.
-const INK_POINTS: usize = 257;
+pub const INK_POINTS: usize = 512;
 /// How many times a stroke is drawn with fewer points as the zoom halves: see `Stroke::drawn`.
 const STROKE_ZOOMS: usize = 8;
 /// The most lines of its text that a question keeps.
@@ -1590,6 +1593,7 @@ impl Props<'_> {
             from: end(self.from),
             to: end(self.to),
             route: style,
+            color: DrawingColor::from_prop(self.color),
             next_step,
             caption: shown,
             path: Box::default(),
@@ -1608,11 +1612,7 @@ impl Props<'_> {
             Some("ink") => ShapeKind::Ink,
             _ => ShapeKind::Unknown,
         };
-        let fill = match text(self.fill).as_deref() {
-            Some("semi") => Fill::Semi,
-            Some("solid") => Fill::Solid,
-            _ => Fill::None,
-        };
+        let fill = parse(self.fill).unwrap_or_default();
         // As on the host, text and a filled rectangle or ellipse are in an `avoid` route's way,
         // and a shape of a kind the host does not know is not.
         let blocks = match named.as_deref() {
@@ -1633,6 +1633,7 @@ impl Props<'_> {
             .map_or(1., |size| size.clamp(0.25, 8.));
         let shape = Shape {
             kind,
+            color: DrawingColor::from_prop(self.color),
             fill,
             text: lines.into(),
             ink: Stroke::new(ink),
@@ -1810,6 +1811,7 @@ pub struct Arrow {
     from: Option<End>,
     to: Option<End>,
     route: RouteStyle,
+    pub color: DrawingColor,
     caption: Option<Box<str>>,
     next_step: bool,
     path: Box<[[f64; 2]]>,
@@ -2283,17 +2285,90 @@ pub enum ShapeKind {
     Unknown,
 }
 
+/// The default ink, a Mac palette color, or a custom 24-bit RGB color.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DrawingColor {
+    #[default]
+    Default,
+    Grey,
+    Blue,
+    Green,
+    Orange,
+    Red,
+    Violet,
+    Hex(u32),
+}
+
+impl DrawingColor {
+    pub const fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Default | Self::Hex(_) => None,
+            Self::Grey => Some("grey"),
+            Self::Blue => Some("blue"),
+            Self::Green => Some("green"),
+            Self::Orange => Some("orange"),
+            Self::Red => Some("red"),
+            Self::Violet => Some("violet"),
+        }
+    }
+
+    fn from_prop(prop: Option<&RawValue>) -> Self {
+        #[derive(Deserialize)]
+        struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
+
+        let Some(Name(name)) = prop.and_then(|raw| serde_json::from_str(raw.get()).ok()) else {
+            return Self::Default;
+        };
+        match name.as_ref() {
+            "grey" => Self::Grey,
+            "blue" => Self::Blue,
+            "green" => Self::Green,
+            "orange" => Self::Orange,
+            "red" => Self::Red,
+            "violet" => Self::Violet,
+            name => {
+                let hex = name.strip_prefix('#').unwrap_or(name);
+                if hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && let Ok(rgb) = u32::from_str_radix(hex, 16)
+                {
+                    return Self::Hex(rgb);
+                }
+                Self::Default
+            }
+        }
+    }
+}
+
 /// How much of a rectangle's or ellipse's interior a shape covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Fill {
+    #[default]
     None,
     Semi,
     Solid,
 }
 
+impl Fill {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::None => Self::Semi,
+            Self::Semi => Self::Solid,
+            Self::Solid => Self::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawingStyle {
+    pub color: DrawingColor,
+    pub fill: Fill,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Shape {
     pub kind: ShapeKind,
+    pub color: DrawingColor,
     pub fill: Fill,
     /// The shape's own text, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
     pub text: Box<[Box<str>]>,
@@ -4435,6 +4510,35 @@ mod tests {
         );
         let many = "line\n".repeat(1000);
         assert_eq!(shape(json!({"kind": "rect", "text": many})).2, BODY_LINES);
+    }
+
+    #[test]
+    fn shape_and_arrow_colors_read_mac_names_hex_and_legacy_default_ink() {
+        use DrawingColor::*;
+        for (wire, expected) in [
+            (Value::Null, Default),
+            (json!("black"), Default),
+            (json!("not a color"), Default),
+            (json!("#123"), Default),
+            (json!(123456), Default),
+            (json!("grey"), Grey),
+            (json!("blue"), Blue),
+            (json!("green"), Green),
+            (json!("orange"), Orange),
+            (json!("red"), Red),
+            (json!("violet"), Violet),
+            (json!("#Ab10cd"), Hex(0xab10cd)),
+            (json!("123456"), Hex(0x123456)),
+        ] {
+            let board = scene(vec![
+                object("obj_s", "shape", [0., 0., 80., 40.], json!({"kind": "rect", "color": wire})),
+                object("obj_a", "arrow", [0., 0., 80., 40.], json!({
+                    "from": {"point": [0, 0]}, "to": {"point": [80, 40]}, "color": wire
+                })),
+            ]);
+            assert_eq!(find(&board, "obj_s").shape().unwrap().color, expected);
+            assert_eq!(find(&board, "obj_a").arrow().unwrap().color, expected);
+        }
     }
 
     #[test]
