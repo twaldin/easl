@@ -1247,23 +1247,30 @@ impl CardText {
     }
 }
 
-// Unselected square cards have no children. Paint their edge and face with two
-// opaque rectangles instead of GPUI's interior and four border strips.
-fn overview_tile(frame: Frame) -> Canvas<()> {
-    gpui::canvas(|_, _, _| {}, |bounds, (), window, _| {
-        window.paint_quad(gpui::fill(bounds, rgb(OUTLINE)));
+// Untitled cards without overlays share a canvas until something must draw between them.
+fn flush_overview(frames: &mut Vec<Frame>, children: &mut Vec<AnyElement>) {
+    if frames.is_empty() {
+        return;
+    }
+    let frames = std::mem::take(frames);
+    children.push(gpui::canvas(|_, _, _| {}, move |canvas, (), window, _| {
         let scale = window.scale_factor();
         let line = device_pixel(1., scale).max(1.);
-        let [left, top, right, bottom] = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
-            .map(|value| device_pixel(value.into(), scale));
-        if right - left > 2. * line && bottom - top > 2. * line {
-            let inner = Bounds::from_corners(
-                gpui::point(px((left + line) / scale), px((top + line) / scale)),
-                gpui::point(px((right - line) / scale), px((bottom - line) / scale)),
-            );
-            window.paint_quad(gpui::fill(inner, rgb(TILE)));
+        for frame in frames {
+            let origin = canvas.origin + gpui::point(pixels(frame.x), pixels(frame.y));
+            let bounds = Bounds::new(origin, gpui::size(pixels(frame.w), pixels(frame.h)));
+            window.paint_quad(gpui::fill(bounds, rgb(OUTLINE)));
+            let [left, top, right, bottom] = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
+                .map(|value| device_pixel(value.into(), scale));
+            if right - left > 2. * line && bottom - top > 2. * line {
+                let inner = Bounds::from_corners(
+                    gpui::point(px((left + line) / scale), px((top + line) / scale)),
+                    gpui::point(px((right - line) / scale), px((bottom - line) / scale)),
+                );
+                window.paint_quad(gpui::fill(inner, rgb(TILE)));
+            }
         }
-    }).absolute().left(pixels(frame.x)).top(pixels(frame.y)).w(pixels(frame.w)).h(pixels(frame.h))
+    }).absolute().inset_0().into_any_element());
 }
 
 struct CardContent<'a> {
@@ -4911,10 +4918,12 @@ impl Viewer {
                 .is_some_and(|layout| viewport.intersects(layout.rows))
         });
         let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
+        let mut overview = Vec::new();
         let has_attention = !self.board_tabs.active_attention().is_empty();
         for item in paint_order(candidates, ink) {
             let object = match item {
                 Paint::Ink(tiles) => {
+                    flush_overview(&mut overview, &mut children);
                     children.push(ink_layer(tiles).into_any_element());
                     continue;
                 }
@@ -5030,11 +5039,12 @@ impl Viewer {
             }
             let tile = if drawing(&object.kind) {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
-                drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving).into_any_element()
+                Some(drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving).into_any_element())
             } else if !is_selected && object.kind != Kind::Group && notice.is_none()
                 && !titled(frame, zoom) && frame.w >= 2. && frame.h >= 2.
             {
-                overview_tile(frame).into_any_element()
+                overview.push(frame);
+                None
             } else {
                 let author = (!self.hide_board_chrome && zoom >= 0.5).then(|| {
                     object.author_name(board).filter(|_| {
@@ -5046,22 +5056,27 @@ impl Viewer {
                         frame.w >= 160. + sides + 2. && frame.h >= header + 2.
                     })
                 }).flatten();
-                card(object, frame, zoom, is_selected, browser_typing && is_selected, &card_text, CardContent {
+                Some(card(object, frame, zoom, is_selected, browser_typing && is_selected, &card_text, CardContent {
                     terminal, image: art, preview: content, author,
                 })
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
                     .children(notice)
-                    .into_any_element()
+                    .into_any_element())
             };
-            children.push(tile);
+            if let Some(tile) = tile {
+                flush_overview(&mut overview, &mut children);
+                children.push(tile);
+            }
             if has_attention
                 && let Some(reason) = attention::reason(board, object)
                 && (!matches!(reason, attention::Reason::Blocked | attention::Reason::Done) || !titled(frame, zoom))
             {
+                flush_overview(&mut overview, &mut children);
                 children.push(attention::dot(reason).absolute()
                     .left(pixels(frame.x + 3.)).top(pixels(frame.y - 4.)).into_any_element());
             }
         }
+        flush_overview(&mut overview, &mut children);
         let browser_dialog = self.browsers.visible(&board.board, &browsers, window, cx);
         for (object, tier) in previews.into_iter().rev() {
             if !self.images.start(board, object, tier, window, cx) {
