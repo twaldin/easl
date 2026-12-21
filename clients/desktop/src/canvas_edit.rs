@@ -824,6 +824,12 @@ fn simplify(points: &mut Vec<Sample>, limit: usize) {
     }
     let mut links = links.into_iter();
     points.retain(|_| links.next().unwrap()[0] != usize::MAX);
+    points.dedup_by(|later, earlier| {
+        if later.at != earlier.at { return false; }
+        earlier.incoming_error = earlier.incoming_error.max(later.incoming_error);
+        earlier.order = later.order;
+        true
+    });
 }
 
 fn point_bounds(mut points: impl Iterator<Item = [f64; 2]>) -> Option<[[f64; 2]; 2]> {
@@ -1230,7 +1236,7 @@ pub(super) struct Edits {
     // API v2 accepts prop updates only in ordinary batches, not viewer-scoped history.
     styles: HashMap<u64, Vec<StyleTarget>>,
     pub(super) stroke_failure: u64,
-    pub stroke_notice: Option<&'static str>,
+    pub stroke_notice: Option<SharedString>,
     pub notice: Option<SharedString>,
 }
 
@@ -1343,9 +1349,9 @@ impl Edits {
         )
     }
 
-    pub fn warn_stroke(&mut self, notice: &'static str) {
+    pub fn warn_stroke(&mut self, notice: impl Into<SharedString>) {
         self.stroke_failure += 1;
-        self.stroke_notice = Some(notice);
+        self.stroke_notice = Some(notice.into());
     }
 
     pub fn unknown_outcome(&self) -> Option<&SharedString> {
@@ -1353,10 +1359,10 @@ impl Edits {
     }
 
     pub fn footer_notice(&self) -> Option<SharedString> {
-        let stroke = self.stroke_notice?;
+        let stroke = self.stroke_notice.as_ref()?;
         Some(match self.unknown_outcome() {
             Some(_) => format!("{UNKNOWN_EDIT} · {stroke}").into(),
-            None => stroke.into(),
+            None => stroke.clone(),
         })
     }
 
@@ -1962,6 +1968,23 @@ mod tests {
     }
 
     #[test]
+    fn exact_backtracking_saves_no_zero_length_segments() {
+        let start = [0., 200.];
+        let turn = [400., 200.];
+        let mut path = Freehand::new(start);
+        for i in 1..9000 {
+            path.motion(if i % 2 == 0 { start } else { turn });
+        }
+        let camera = Camera::default();
+        let stroke = path.stroke(camera, DrawingStyle::default());
+        let saved: Vec<_> = stroke.screen_points(camera).collect();
+        assert_eq!(saved.first(), Some(&start));
+        assert_eq!(saved.last(), Some(&turn));
+        assert!((2..=INK_POINTS).contains(&saved.len()));
+        assert!(saved.windows(2).all(|segment| segment[0] != segment[1]));
+    }
+
+    #[test]
     fn lasso_selects_frame_intersections_and_stroke_paths_but_not_a_corner_of_its_bounds() {
         let triangle = Polygon::new([[0., 0.], [100., 0.], [0., 100.]].into_iter()).unwrap();
         assert!(triangle.touches(Frame { x: 38., y: 40., w: 20., h: 20. }));
@@ -2307,7 +2330,7 @@ mod tests {
         assert_eq!(edits.finish(Err(TransportError::Unsent)), Finished::Edit);
         assert_eq!(edits.next_queued_edit(&board).unwrap().action, stroke(30.).action());
         assert_eq!(edits.finish(Ok(EditOutcome::Created("obj_stroke".into()))), Finished::Edit);
-        assert_eq!(edits.stroke_notice, Some("Stroke not saved."));
+        assert_eq!(edits.stroke_notice.as_deref(), Some("Stroke not saved."));
         assert_eq!(edits.ink_previews().count(), 0);
     }
 
@@ -2409,7 +2432,7 @@ mod tests {
             assert!(matches!(edit.action, EditAction::Batch { edit: BatchEdit::Restyle { .. }, .. }));
             edits.finish(Ok(EditOutcome::Updated));
             assert_eq!(edits.notice.as_deref(), Some("Drawing style updated."));
-            assert_eq!(edits.stroke_notice, expected_notice);
+            assert_eq!(edits.stroke_notice.as_deref(), expected_notice);
         }
     }
 
@@ -2432,7 +2455,7 @@ mod tests {
         refuse_stroke(&mut edits);
         move_note(&mut edits);
         edits.finish(Err(TransportError::Unsent));
-        assert_eq!(edits.stroke_notice, Some("Stroke not saved."));
+        assert_eq!(edits.stroke_notice.as_deref(), Some("Stroke not saved."));
 
         let moved = move_note(&mut edits);
         edits.finish(Ok(EditOutcome::Updated));

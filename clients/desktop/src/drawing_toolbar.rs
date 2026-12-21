@@ -86,12 +86,12 @@ fn glyph(icon: Icon, active: bool, diameter: Pixels) -> Canvas<()> {
     }).size_full()
 }
 
-struct Tip(SharedString, ChromeTextSize);
+pub(super) struct Tip(pub(super) SharedString, pub(super) Pixels);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().px_2().py_1().rounded(px(5.)).border_1().border_color(rgb(HAIRLINE))
-            .bg(rgb(PANEL)).text_color(rgb(INK)).text_size(self.1.px(11.)).child(self.0.clone())
+            .bg(rgb(PANEL)).text_color(rgb(INK)).text_size(self.1).max_w(px(480.)).child(self.0.clone())
     }
 }
 
@@ -206,7 +206,7 @@ impl Viewer {
                 .tooltip(move |_, cx| {
                     let key = action.and_then(|action| viewer.upgrade()?.read(cx).shortcuts.display(action));
                     let label = key.map_or_else(|| label.into(), |key| format!("{label} ({key})").into());
-                    cx.new(|_| Tip(label, chrome)).into()
+                    cx.new(|_| Tip(label, chrome.px(11.))).into()
                 })
                 .child(glyph(icon, active, chrome.px(14.)))
         };

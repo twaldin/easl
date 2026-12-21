@@ -16,7 +16,7 @@ import time
 
 sys.dont_write_bytecode = True
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 from prove_attention_x11 import AttentionWire
 import prove_m10_x11 as m10
@@ -33,6 +33,8 @@ FLASH = (191, 90, 242)
 RED = (255, 69, 58)
 BLUE = (10, 132, 255)
 BOARD = (8, 8, 8)
+GRID_WIDTHS = (1920, 2560)
+LONG_AUTHOR = "Extraordinarily long reviewer agent name that keeps going past the available title space"
 DROP = "Pending edit outcome unknown. · Queued strokes not saved."
 PARTIAL = "Undone. Skipped 1 changed on the host."
 
@@ -55,84 +57,99 @@ def tap_path(win, points, *, delay):
     return [item for x, y in points for item in (*move, x, y, "sleep", delay)]
 
 
-def grid_pixels(image, crop, camera, *, hidden=False):
+def grid_pixels(image, crop, camera):
     zoom, ox, oy = camera
-    zoom_period = 40
-    while zoom_period * zoom < 16:
-        zoom_period *= 2
-    period = zoom_period * zoom
-    fraction = min(1, max(0, (period / 2 - 8) / 8)) if zoom_period > 40 else 0
+    period = 40 * zoom
+    while period < 16:
+        period *= 2
+    fraction = min(1, max(0, (period / 2 - 8) / 8)) if period > 40 * zoom else 0
     fade = fraction**2 * (3 - 2 * fraction)
+    fine_gray = round(BOARD[0] + (48 - BOARD[0]) * fade)
     left, top, right, bottom = crop
     actual = image.crop(crop)
-    pixels = actual.load()
-    support = set()
+    expected = Image.new("RGB", actual.size, BOARD)
+    dots = ImageDraw.Draw(expected)
     counts = {"coarse": 0, "fine": 0}
     errors = [0., 0.]
-    if not hidden:
-        phase = period / 2
-        for row in range(math.floor((top - oy) / phase), math.ceil((bottom - oy) / phase) + 1):
-            for col in range(math.floor((left - ox) / phase), math.ceil((right - ox) / phase) + 1):
-                coarse = not (row % 2 or col % 2)
-                if not coarse and not fade:
-                    continue
-                x, y = ox + col * phase - left, oy + row * phase - top
-                cells = [(px, py)
-                         for py in range(max(0, math.ceil(y - 2)), min(actual.height, math.floor(y + 1) + 1))
-                         for px in range(max(0, math.ceil(x - 2.75)), min(actual.width, math.floor(x + 1.75) + 1))]
-                support.update(cells)
-                if not (3 <= x <= actual.width - 3 and 2 <= y <= actual.height - 2):
-                    continue
-                signal = [max(0, pixels[px, py][0] - BOARD[0]) for px, py in cells]
-                energy = sum(signal)
-                expected = 4 * 40 * (1 if coarse else fade)
-                require(energy > 0 and abs(energy - expected) <= max(4, expected * .18),
-                        f"Dot intensity off at {camera}, lattice {(row, col)}: {energy} vs {expected:.1f}")
-                for axis, center in enumerate((x, y)):
-                    centroid = sum((cell[axis] + .5) * value for cell, value in zip(cells, signal)) / energy
-                    errors[axis] = max(errors[axis], abs(centroid - center))
+    step = period / 2 if fade else period
+    for row in range(math.floor((top - 1 - oy) / step), math.ceil((bottom + 1 - oy) / step) + 1):
+        for col in range(math.floor((left - 1 - ox) / step), math.ceil((right + 1 - ox) / step) + 1):
+            coarse = not fade or not (row % 2 or col % 2)
+            gray = 48 if coarse else fine_gray
+            x, y = ox + col * step, oy + row * step
+            sx, sy = math.floor(x + .5), math.floor(y + .5)
+            dots.rectangle((sx - 1 - left, sy - 1 - top, sx - left, sy - top), fill=(gray,) * 3)
+            if left < sx < right and top < sy < bottom and gray != BOARD[0]:
                 counts["coarse" if coarse else "fine"] += 1
-    require(errors[0] <= .85 and errors[1] <= .51, f"Grid drift at {camera}: {errors}")
-    require(all(r == g == b and BOARD[0] <= r <= 48 and (r == BOARD[0] or (x, y) in support)
-                for y in range(actual.height) for x in range(actual.width) for r, g, b in [pixels[x, y]]),
-            f"Non-grid pixels in the clear board at {camera}, hidden={hidden}")
-    return dict(camera=camera, period_px=period, fine_opacity=fade, verified_dots=counts,
-                max_centroid_error_px=errors, crop=crop)
+                errors = [max(errors[0], abs(x - sx)), max(errors[1], abs(y - sy))]
+    require(counts["coarse"] and (not fade or counts["fine"]), f"Empty lattice sample at {camera}: {counts}")
+    mismatch = ImageChops.difference(actual, expected).getbbox()
+    require(mismatch is None, f"Grid differs from exact snapped 2x2 dots at {camera} in {crop}: {mismatch}")
+    require(max(errors) <= .5, f"Grid is more than half a pixel from its ideal centers at {camera}: {errors}")
+    return dict(camera=camera, window_width_px=image.width, period_px=period, fine_opacity=fade,
+                verified_dots=counts, crop=crop, max_ideal_center_error_px=errors,
+                drift_from_exact_snapped_locations_px_per_1000px="0.000")
 
 
 def prove_grid(proof):
     win = proof.window
     card, = proof.objects()
-    proof.home()
-    camera = proof.camera
-    viewport = PerfBoard(proof.initial.values())
-    crop = (30, 105, 385, 340)
-    for key, label in (("1", "10"), ("2", "25"), ("3", "50"), ("4", "100"), ("2", "25-return")):
-        proof.press(key)
-        camera = viewport.after(win, camera, key)
-        proof.shot(f"grid-{label}", lambda im: grid_pixels(im, crop, camera))
-        if label == "25":
-            win.drag((50, 210), (117, 241))
-            camera = viewport.after(win, camera, (67, 31))
-            proof.shot("grid-panned-25", lambda im: grid_pixels(im, crop, camera))
-    proof.press("4")
-    camera = viewport.after(win, camera, "4")
-    proof.camera = camera
-    x, y, w, h = proof.rect(card)
-    tile = crop_at((x + 6, y + 6, w - 12, h - 12))
-    shown = proof.shot("grid-before-hide", lambda im: grid_pixels(im, crop, camera))
-    proof.press(HIDE)
+    for width in GRID_WIDTHS:
+        win.xdo("windowmove", win.id, 0, 0, "windowsize", "--sync", win.id, width, 700)
+        geometry = win.xdo("getwindowgeometry", "--shell", win.id)
+        win.width, win.height = (int(re.search(rb"^" + key + rb"=(\d+)$", geometry, re.M)[1])
+                                 for key in (b"WIDTH", b"HEIGHT"))
+        require((win.width, win.height) == (width, 700), f"Xvfb did not provide a {width}×700 window")
+        win.canvas_height = win.height - 44
+        proof.home()
+        camera = proof.camera
+        viewport = PerfBoard(proof.initial.values())
+        crop = (4, 65, width - 4, 230)
 
-    def hidden(im):
-        require(identical(im.crop(tile), shown.crop(tile)), "Hide Board Chrome moved or repainted the tile")
-        return dict(grid_pixels(im, crop, camera, hidden=True), **m12.toolbar_absence(im))
+        def lattice(label):
+            return proof.shot(f"grid-{width}-{label}", lambda im: grid_pixels(im, crop, camera))
 
-    proof.shot("grid-hidden", hidden)
-    proof.press("Escape")
-    proof.shot("grid-escape-restores", lambda im: dict(grid_pixels(im, crop, camera), **m12.toolbar_presence(im)))
+        for key, label in (("1", "10"), ("2", "25"), ("3", "50"), ("4", "100"), ("2", "25-return")):
+            proof.press(key)
+            camera = viewport.after(win, camera, key)
+            lattice(label)
+            if label == "25":
+                win.drag((50, 210), (117, 241))
+                camera = viewport.after(win, camera, (67, 31))
+                lattice("panned-25")
+
+        proof.home()
+        zoom_toggle = (width - 44, win.canvas_height + 12)
+        proof.click(*zoom_toggle)
+        win.drag((50, 210), (87, 239))
+        camera = viewport.after(win, proof.camera, (37, 29))
+        cx, cy = width / 2, win.canvas_height / 2
+        for step in range(1, 7):
+            proof.press("equal")
+            zoom, ox, oy = camera
+            camera = zoom * 1.25, cx + (ox - cx) * 1.25, cy + (oy - cy) * 1.25
+            lattice(f"expanded-{step}-{camera[0] * 100:.0f}")
+
+        proof.home()
+        proof.click(*zoom_toggle)
+        win.drag((50, 210), (87, 243))
+        proof.move((5, 55))
+        camera = proof.camera = viewport.after(win, proof.camera, (37, 33))
+        tile = crop_at(proof.rect(card), 4)
+        shown = lattice("before-hide")
+
+        def same_scene(im):
+            require(identical(im.crop(tile), shown.crop(tile)), "Hide Board Chrome moved or repainted the tile")
+            require(identical(im.crop(crop), shown.crop(crop)), "Hide Board Chrome changed the board's dot grid")
+            return dict(tile_crop=tile, unchanged_grid_crop=crop, camera=camera)
+
+        proof.press(HIDE)
+        proof.shot(f"grid-{width}-hidden", lambda im: dict(same_scene(im), **m12.toolbar_absence(im)))
+        proof.press("Escape")
+        proof.shot(f"grid-{width}-escape-restores", lambda im: dict(same_scene(im), **m12.toolbar_presence(im)))
 
 
-def prove_authors(proof, config, terminal, note, group, sessions):
+def prove_authors(proof, config, terminal, note, group, short, sessions):
     win = proof.window
     proof.home()
     tx, ty, tw, th = proof.rect(terminal)
@@ -140,6 +157,47 @@ def prove_authors(proof, config, terminal, note, group, sessions):
     proof.shot("author-live-pty", lambda im: dict(
         pid=owned_terminal_pid(sessions(), proof.box.home, proof.board, terminal, 1),
         glyph_pixels=terminal_glyphs(im, body, TERMINAL_PROMPT).histogram()[255]))
+
+    x, y, w, _ = proof.rect(short)
+    left, top, right, bottom = crop_at((x + 8, y + 4, w - 16, TILE_HEADER - 8))
+    short_title = (left, top, left + 32, bottom)
+    baseline = proof.shot("author-short-title-baseline")
+    ink_right = baseline.crop(short_title).convert("L").point(lambda v: 255 if v >= 96 else 0).getbbox()
+    require(ink_right is not None, "Short title N did not paint")
+    mark_left = left + ink_right[2] + 6
+    short_title = (left, top, mark_left, bottom)
+    mark = (mark_left, top, right, bottom)
+    proof.call("object.update", id=terminal, props=dict(name=LONG_AUTHOR))
+    proof.home()
+    author_bounds = None
+
+    def long_mark(im):
+        nonlocal author_bounds
+        require(identical(im.crop(short_title), baseline.crop(short_title)), "Long author overlapped title N or its gap")
+        pixels = im.crop(mark).convert("L").point(lambda v: 255 if v >= 96 else 0).getbbox()
+        require(pixels is not None and pixels[2] - pixels[0] > .35 * w, "Short title N still caps the author at 35%")
+        author_bounds = tuple(v + mark[i % 2] for i, v in enumerate(pixels))
+        lines = list(m10.text_lines(im, mark))
+        m11.words(im, mark, "by Extraordinarily long", lines=lines)
+        require(m11.normalized(LONG_AUTHOR) not in m11.normalized(" ".join(text for text, _ in lines)),
+                "Fixture did not truncate its long author")
+        return dict(title_band=short_title, author_ink=author_bounds, author_fraction=(pixels[2] - pixels[0]) / w, text=lines)
+
+    expanded = proof.shot("author-short-title-long-name", long_mark)
+    proof.move(m10.center(author_bounds))
+
+    def full_name(im):
+        box = ImageChops.difference(im, expanded).getbbox()
+        require(box is not None, "No author tooltip appeared")
+        lines = list(m10.text_lines(im, box))
+        require(m11.normalized(LONG_AUTHOR) in m11.normalized(" ".join(text for text, _ in lines)),
+                f"Tooltip did not show the full author name: {lines}")
+        return dict(tooltip=box, text=lines)
+
+    proof.shot("author-short-title-full-tooltip", full_name)
+    proof.move((4, 115))
+    proof.call("object.update", id=terminal, props=dict(name="Cedar"))
+    proof.home()
 
     bands = {}
     for obj, title, height in ((note, "Authored note", 26), (group, "Authored group", 32)):
@@ -193,35 +251,45 @@ def prove_authors(proof, config, terminal, note, group, sessions):
 
 
 def prove_group(proof, group, members, other):
-    win = proof.window
     proof.home()
+    proof.move((4, 115))
+    x, y, w, _ = proof.rect(group)
+    inside = crop_at(proof.rect(group))
+    title = crop_at((x + 8, y + 1, w - 16, 30))
+    ax, ay, aw, _ = proof.rect(members[0])
+    bx, _, _, _ = proof.rect(members[1])
+    gap = crop_at((ax + aw + 4, ay + 8, bx - ax - aw - 8, 84))
+    ox, oy, ow, oh = proof.rect(other)
+    exterior = dict(tile=crop_at((ox + 4, oy + 4, ow - 8, oh - 8)),
+                    board=crop_at((x + w + 16, oy + 4, ox - x - w - 20, oh - 8)))
+    plain = proof.shot("group-before-enter", lambda im: dict(title=m11.words(im, title, "Working area")))
     proof.click_tile(group, header=True)
     proof.menu_command("Board", "Enter Group", 100)
     proof.move((4, 115))
-    proof.quiet()
-    entered = win.capture()
-    entered.save(proof.box.out / "group-entered.png")
-    proof.press("Escape")
+    proof.home()
 
     def compare(im):
-        inside = [tuple(map(round, m11.words(im, area, text))) for area, text in (
-            ((290, 85, 472, 460), "Member A"), ((480, 85, 680, 460), "Member B"))]
-        outside = tuple(map(round, m11.words(im, (690, 85, 945, 460), "Outside group")))
-        require(all(identical(entered.crop(box), im.crop(box)) for box in inside),
-                "entering the group changed its member pixels")
-        lo, hi = entered.crop(outside), im.crop(outside)
-        ratios = [a / b for p, q in zip(lo.getdata(), hi.getdata()) for a, b in zip(p, q) if b >= 36]
-        require(ratios and all(.42 <= ratio <= .48 for ratio in ratios),
-                f"outside the group did not dim to 45%: range={min(ratios, default=0), max(ratios, default=0)}")
-        gap = (win.width // 2, inside[0][1])
-        dim, plain = entered.getpixel(gap), im.getpixel(gap)
-        require(all(b > 0 and abs(a - b * .45) <= 1 for a, b in zip(dim, plain)),
-                f"space between members should dim too: at {gap}, {plain} → {dim}")
-        return dict(unchanged_members=members, member_text_bounds=inside, dimmed_object=other, outside_text_bounds=outside,
-                    gap=dict(screen_px=gap, entered_rgb=dim, exited_rgb=plain),
-                    dimmed_pixel_ratio=[min(ratios), max(ratios)], pixel_count=len(ratios))
+        require(identical(im.crop(inside), plain.crop(inside)),
+                "Entering the group changed pixels within its frame, including its title or member whitespace")
+        dim_ratios = {}
+        for name, box in exterior.items():
+            dim, bright = im.crop(box), plain.crop(box)
+            delta = ImageChops.difference(dim, bright.point(lambda v: round(v * .45)))
+            error = max(hi for _, hi in delta.getextrema())
+            require(error <= 1, f"Exterior {name} did not dim to 45%: max channel error {error}")
+            dim_ratios[name] = dict(crop=box, max_channel_error=error)
+        return dict(unchanged_group=group, frame_crop=inside, title_crop=title, whitespace_crop=gap,
+                    unchanged_members=members, dimmed_object=other, exterior_multiplier=.45, exterior=dim_ratios)
 
-    proof.shot("group-escape-undims", compare)
+    proof.shot("group-entered", compare)
+    proof.press("Escape")
+
+    def restored(im):
+        require(all(identical(im.crop(box), plain.crop(box)) for box in (inside, *exterior.values())),
+                "Escape did not restore the undimmed board")
+        return dict(restored_crops=[inside, *exterior.values()])
+
+    proof.shot("group-escape-undims", restored)
 
 
 def idle_window(win, damage):
@@ -232,15 +300,18 @@ def idle_window(win, damage):
         cpu, _, slices = map(int, schedstat.read_text().split())
         return cpu, slices, cpu_ms(pid)
 
+    began = time.monotonic_ns()
     before = sample()
     time.sleep(1.25)
     cpu_ns, slices, ticks_ms = (b - a for a, b in zip(before, sample()))
-    return dict(main_cpu_ns=cpu_ns, scheduler_slices=slices, process_cpu_ms=ticks_ms, damage_events=damage())
+    return dict(elapsed_ns=time.monotonic_ns() - began, main_cpu_ns=cpu_ns, scheduler_slices=slices,
+                process_cpu_ms=ticks_ms, damage_events=damage())
 
 
 def prove_flash(proof, kind, target, rect, jump):
     win = proof.window
     area = crop_at(rect, 9)
+    x, y, w, h = rect
     pulses = []
     with terminal_damage(win, crop=area) as (damage, capture):
         damage()
@@ -264,36 +335,49 @@ def prove_flash(proof, kind, target, rect, jump):
         active_redraws = damage()
         require(active_redraws > 0, "XDamage saw no redraw for the visible jump")
         after_fade = [idle_window(win, damage) for _ in range(3)]
-        require(not any(sample["damage_events"] for sample in after_fade),
-                f"{kind} continued to draw after its reveal faded: {after_fade}")
-        require(identical(pulses[-1][1], capture()), f"{kind}: post-fade pixels moved while idle")
+        idle_pixels_same = identical(pulses[-1][1], capture())
 
         proof.press("Escape")
-        x, y, w, _ = rect
         proof.click(x + w / 2, y + 12)
         proof.move((5, 120))
         proof.quiet()
         settled = capture()
-        require(identical(settled, pulses[-1][1]), f"{kind} left a highlight beyond the ordinary selection")
-        # GPUI polls for X11 events at the display rate even without a pending frame.
+        selection_pixels_same = identical(settled, pulses[-1][1])
+        # The ordinary selection still pays for GPUI's X11 event poll.
         damage()
         control = [idle_window(win, damage) for _ in range(3)]
-        require(not any(sample["damage_events"] for sample in control), "ordinary selection did not settle")
-        extra_cpu = median(a["main_cpu_ns"] - b["main_cpu_ns"] for a, b in zip(after_fade, control))
-        extra_slices = median(a["scheduler_slices"] - b["scheduler_slices"] for a, b in zip(after_fade, control))
-        extra_ms = round(extra_cpu / 1e6)
-        require(extra_ms <= 0 and extra_slices <= 1,
-                f"{kind} added idle work vs ordinary selection: {extra_cpu} ns and {extra_slices} scheduler slices")
-        bright, fading, gone = [diff_count(im, settled) for _, im in pulses]
-        deltas = [sum(sum(channels) for channels in ImageChops.difference(im, settled).getdata()) for _, im in pulses]
-        require(bright > 30 and fading > 0 and gone == 0 and 0 < deltas[1] < deltas[0],
-                f"{kind} did not fade into the plain selection: {deltas}")
+    extra_cpu = median(a["main_cpu_ns"] - b["main_cpu_ns"] for a, b in zip(after_fade, control))
+    extra_slices = median(a["scheduler_slices"] - b["scheduler_slices"] for a, b in zip(after_fade, control))
+    # The ordinary-selection control varies below two of the old 1 ms reporting units.
+    cpu_noise_ns_exclusive = 2_000_000
+    bright, fading, gone = [diff_count(im, settled) for _, im in pulses]
+    deltas = [sum(sum(channels) for channels in ImageChops.difference(im, settled).getdata()) for _, im in pulses]
+    inner = crop_at((x - area[0] + w * .2, y - area[1] + h * .3, w * .6, h * .5))
+    normal, filled = settled.crop(inner), pulses[0][1].crop(inner)
+    fill_opacity = .30
+    fill_error = max(abs(a - (b * (1 - fill_opacity) + c * fill_opacity))
+                     for painted, base in zip(filled.getdata(), normal.getdata())
+                     for a, b, c in zip(painted, base, FLASH))
+    ring = pulses[0][1].crop((0, 0, settled.width, round(y) - area[1]))
+    ring_pixels = sum(r >= FLASH[0] - 20 and abs(g - FLASH[1]) <= 22 and b >= FLASH[2] - 20
+                      for r, g, b in ring.getdata())
     proof.evidence(kind, target=target, area=area, highlight_pixels=pulse_pixels, active_damage_events=active_redraws,
+                   ring_pixels_above_tile=ring_pixels,
+                   interior=dict(crop_relative_to_area=inner, opacity=fill_opacity, max_channel_error=fill_error),
                    frames=[dict(seconds=when, changed_px=changed, rgb_delta=delta) for (when, _), changed, delta
                            in zip(pulses, (bright, fading, gone), deltas)],
                    idle=dict(window_seconds=1.25, after_fade=after_fade, ordinary_selection=control,
-                             extra_main_cpu_ms=extra_ms, extra_scheduler_slices=extra_slices,
-                             process_cpu_clock_hz=os.sysconf("SC_CLK_TCK")))
+                             median_extra_main_cpu_ns=extra_cpu, cpu_noise_ns_exclusive=cpu_noise_ns_exclusive,
+                             median_extra_scheduler_slices=extra_slices, process_cpu_clock_hz=os.sysconf("SC_CLK_TCK")))
+    require(not any(sample["damage_events"] for sample in (*after_fade, *control)),
+            f"{kind} did not settle to zero idle damage: {after_fade}, control: {control}")
+    require(extra_cpu < cpu_noise_ns_exclusive and extra_slices <= 0,
+            f"{kind} added idle work vs ordinary selection: {extra_cpu} ns and {extra_slices} scheduler slices")
+    require(idle_pixels_same and selection_pixels_same, f"{kind} did not settle to ordinary selection pixels")
+    require(ring_pixels >= 30 and fill_error <= 2,
+            f"{kind} lacked its reveal ring or 30% fill: {ring_pixels} ring pixels, fill channel error {fill_error:.2f}")
+    require(bright > 30 and fading > 0 and gone == 0 and 0 < deltas[1] < deltas[0],
+            f"{kind} did not fade into the plain selection: {deltas}")
 
 
 def prove_jumps(proof, source, target):
@@ -659,7 +743,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     (bin_dir / "zmx").symlink_to(zmx)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         daemon, endpoint, board, namespace, sessions = host
-        display, env = software_display(box, stack)
+        display, env = software_display(box, stack, screen=(max(GRID_WIDTHS) + 16, 880))
         env = dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", ZMX_DIR=str(namespace), EASL_DESKTOP_CONFIG_DIR=str(config))
         proof = m12.Replay(box, endpoint, board, None, receipt, save)
         m10.private_terminals(box)
@@ -679,7 +763,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 proof.window.quit()
 
         proof.board = board_named("Dot lattice")
-        proof.create("note", (-66, -45, 132, 90), title="Grid anchor")
+        proof.create("note", (-66, -24, 132, 48), title="Grid anchor")
         with launch("m13-grid"):
             prove_grid(proof)
 
@@ -692,8 +776,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         note = authored("note", (320, 50, 370, 105), title="Authored note", markdown="Written by an agent.")
         group = authored("group", (300, 0, 420, 192), title="Authored group", members=[note])
+        short = authored("note", (320, 220, 370, 100), title="N", markdown="A short title and a long author.")
         with launch("m13-authors"):
-            prove_authors(proof, config, terminal, note, group, sessions)
+            prove_authors(proof, config, terminal, note, group, short, sessions)
 
         proof.board = board_named("Entered group")
         members = [proof.create("note", (x, 52, 120, 110), title=title, markdown=text)

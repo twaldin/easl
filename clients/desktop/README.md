@@ -4,7 +4,7 @@ This standalone Rust workspace opens API v2 boards in a native GPUI window. On U
 
 The board uses neutral grays on near-black. Groups and tiles have a title and a quiet border. Tiles too small to show a title have a square outline with at least 3:1 contrast. A selected tile, group, shape, or arrow has a 2 px accent ring. Tile bodies show up to 40 whole rows at once. Text is antialiased in grayscale on every platform. `src/palette.rs` holds the colors; its tests check contrast and keep the grays untinted.
 
-Dots stay anchored to the board as you pan and fade between spacings as you zoom. Agent-created tiles and groups show a muted `by …` label when the title bar has room. The label follows the author terminal's name and disappears if the terminal is removed.
+The crisp 2×2-pixel dots stay anchored to the board as you pan and fade between spacings as you zoom. Agent-created tiles and groups show a muted `by …` label when the title bar has room. It uses the space the title leaves, and hovering over a truncated mark shows the full name. The label follows the author terminal's name and disappears if the terminal is removed.
 
 A question shows its text and how many options it offers, or how it closed. Other static previews use the object's properties, such as a command, path, range, or URL. Static text previews keep up to 24 lines of 160 characters.
 
@@ -183,13 +183,13 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 
 Primary is Cmd on macOS and Ctrl on Linux and Windows. **Open Board Folder…** keeps Primary+O.
 
-The **Bring to Front** and **Send to Back** menu items move the selection as one undo step, even while you type in a tile. Their keyboard shortcuts do not intercept tile input. **Hide Board Chrome** hides the dot grid and author marks and extends the canvas into the tab bar, footer, and Prompt dock without moving the camera. Press the same shortcut or Esc on the canvas to restore them.
+The **Bring to Front** and **Send to Back** menu items move the selection as one undo step, even while you type in a tile. Their keyboard shortcuts do not intercept tile input. **Hide Board Chrome** hides the author marks and extends the canvas into the tab bar, footer, and Prompt dock without moving the camera. The dot grid stays visible. Press the same shortcut or Esc on the canvas to restore the chrome.
 
 Choose **Board ▸ Draw** or press `P` on the canvas. Drag to draw a freehand stroke. In Select, click or drag the ink itself to select or move it. Strokes support copy, paste, delete, undo, and redo.
 
 **View ▸ Lasso Selection** is off by default and carries across launches. Turn it on to drag a freehand loop from empty canvas in Select mode. Release to select the objects the loop encloses or touches. Hold Shift when starting the loop to toggle those objects without clearing the rest. Esc cancels the loop. Turn the setting off to use a rectangular marquee again.
 
-**Board ▸ Enter Group** dims the canvas outside the group's members and limits clicks, marquee selection, and **Select All** to those members. Use **View ▸ Exit Group** or Esc to return to the board. **Paste** and **Duplicate Selection** each take one undo step and skip terminals and questions. Duplicate does not change the clipboard. Use **Board ▸ Copy Object ID** for IDs, or **Edit ▸ Copy Note as Markdown** for a note's source.
+**Board ▸ Enter Group** dims the canvas outside the group's padded frame. The title band and gaps between members stay bright. Clicks, marquee selection, and **Select All** are still limited to members. Use **View ▸ Exit Group** or Esc to return to the board. **Paste** and **Duplicate Selection** each take one undo step and skip terminals and questions. Duplicate does not change the clipboard. Use **Board ▸ Copy Object ID** for IDs, or **Edit ▸ Copy Note as Markdown** for a note's source.
 
 When you copy and paste in the same window on the same board, **Paste** keeps the same tile settings as **Duplicate Selection**. The viewer remembers the source board without writing it to the clipboard. For other clipboard content, **Paste** limits paths and leaves out settings such as HTML network access, browser profiles, and Git refs. The footer reports what Paste left out or skipped, using counts when the list is long. If Paste or Duplicate moves the camera, use **View ▸ Back** to return to the previous view.
 
@@ -378,7 +378,7 @@ python3 tests/prove_x11.py \
   --out /absolute/path/to/new-evidence
 ```
 
-Run `tests/prove_m13_x11.py` with the same viewer and daemon, plus `--zmx /absolute/path/to/zmx` and `--scratch-parent /absolute/path/to/private/tmp`. The replay also needs `tesseract` and `xinput`. It captures the dot grid, author marks, group focus, and reveal fade, then checks saved strokes and partial Undo against the private daemon.
+Run `tests/prove_m13_x11.py` with the same viewer and daemon, plus `--zmx /absolute/path/to/zmx` and `--scratch-parent /absolute/path/to/private/tmp`. The replay also needs `tesseract` and `xinput`. It checks dot placement on wide windows, author marks, the undimmed group frame, and reveal fade, then checks saved strokes and partial Undo against the private daemon.
 
 Add `--code` to check live code-tile pixels, range highlights, wheel ownership, window boundaries, and idle work against a private `easld`.
 

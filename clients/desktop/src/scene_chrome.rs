@@ -1,7 +1,8 @@
 use super::{Viewer, pixels, xy};
-use crate::palette::{GRID_DOT, REVEAL};
+use crate::palette::{BOARD, GRID_DOT, REVEAL};
 use easl_desktop::{Camera, Frame, Scene};
-use gpui::{Bounds, Canvas, Context, Hsla, Task, Window, canvas, fill, hsla, pattern_slash, point, prelude::*, quad, rgb};
+use gpui::{Bounds, Canvas, Context, Hsla, Pixels, Task, Window, canvas, dot_lattice, fill, hsla, point, prelude::*, quad, rgb};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 fn grid_level(zoom: f64) -> (f64, f64) {
@@ -19,58 +20,11 @@ pub(super) fn dot_grid(camera: Camera) -> Canvas<()> {
     canvas(|_, _, _| {}, move |bounds, (), window, _| {
         let [left, top] = xy(bounds.origin);
         let scale = f64::from(window.scale_factor());
-        let [x, y] = camera.offset.map(|v| v * scale);
         let period = period * scale;
-        let height = f64::from(bounds.size.height) * scale;
-        let mut row = y.rem_euclid(period) - period;
-        let color = Hsla::from(rgb(GRID_DOT));
-        let fine = color.opacity(fade as f32);
-        let rows = DotRows { scale, left: left * scale, top: top * scale, right: bounds.right() };
-        window.paint_layer(|window| {
-            while row - scale < height {
-                if row + scale > 0. {
-                    rows.paint(row, x, period, color, window);
-                    if fade > 0. {
-                        rows.paint(row, x + period / 2., period, fine, window);
-                    }
-                }
-                let mid = row + period / 2.;
-                if fade > 0. && mid + scale > 0. && mid - scale < height {
-                    rows.paint(mid, x, period / 2., fine, window);
-                }
-                row += period;
-            }
-        });
+        let origin = [left + camera.offset[0], top + camera.offset[1]]
+            .map(|at| (at * scale).rem_euclid(period) as f32);
+        window.paint_quad(fill(bounds, dot_lattice(rgb(BOARD), rgb(GRID_DOT), period as f32, origin, fade as f32)));
     }).absolute().inset_0()
-}
-
-struct DotRows {
-    scale: f64,
-    left: f64,
-    top: f64,
-    right: gpui::Pixels,
-}
-
-impl DotRows {
-    fn paint(&self, center: f64, x: f64, period: f64, color: Hsla, window: &mut Window) {
-        let from = (self.top + center - self.scale).round();
-        let to = (self.top + center + self.scale).round();
-        let left = (self.left + x.rem_euclid(period) - period + 0.5).round();
-        let width = (1.85 * self.scale) as f32;
-        let gap = ((period - f64::from(width)) + 0.5 / 255.) as f32;
-        let fill_style = pattern_slash(color, width, gap);
-        // Clipping the periodic fill to one device scanline makes a row of dots.
-        // Keep the same horizontal phase on each scanline to stack them upright.
-        let mut y = from;
-        while y < to {
-            let bounds = Bounds::from_corners(
-                point(pixels(left / self.scale), pixels(y / self.scale)),
-                point(self.right, pixels((y + 1.) / self.scale)),
-            );
-            window.paint_quad(fill(bounds, fill_style));
-            y += 1.;
-        }
-    }
 }
 
 pub(super) struct Reveal {
@@ -124,82 +78,69 @@ fn reveal_strength(seconds: f32) -> f32 {
 
 pub(super) fn flash(frame: Frame, zoom: f64, strength: f32) -> Canvas<()> {
     let pad = (3. * zoom).max(1.);
-    let color = rgb(REVEAL).opacity(strength);
+    let color = rgb(REVEAL);
     canvas(|_, _, _| {}, move |bounds, (), window, _| {
-        window.paint_quad(quad(bounds, pixels(4. * zoom), gpui::transparent_black(),
-            pixels(pad), color, Default::default()));
+        window.paint_quad(quad(bounds, pixels(4. * zoom), color.opacity(0.3 * strength),
+            pixels(pad), color.opacity(strength), Default::default()));
     }).absolute().left(pixels(frame.x - pad)).top(pixels(frame.y - pad))
         .w(pixels(frame.w + 2. * pad)).h(pixels(frame.h + 2. * pad))
 }
 
-pub(super) fn dim(members: Vec<Frame>, zoom: f64) -> Canvas<()> {
+pub(super) fn dim(frame: Frame, zoom: f64) -> Canvas<()> {
     let pad = zoom * 12.;
     let radius = zoom * 10.;
+    let hole = Frame {
+        x: frame.x - pad, y: frame.y - pad, w: frame.w + 2. * pad, h: frame.h + 2. * pad,
+    };
     canvas(|_, _, _| {}, move |bounds, (), window, _| {
         let color = hsla(0., 0., 0., 0.55);
-        if members.is_empty() {
-            window.paint_quad(fill(bounds, color));
-            return;
-        }
         let scale = f64::from(window.scale_factor());
         let width = f64::from(bounds.size.width);
         let height = (f64::from(bounds.size.height) * scale).round() as u32;
-        let mut current = Vec::with_capacity(members.len());
-        let mut previous = Vec::with_capacity(members.len());
+        let mut previous = None;
         let mut top = 0;
         for bottom in 0..height {
-            member_cutouts(&members, pad, radius, (f64::from(bottom) + 0.5) / scale, width, scale, &mut current);
-            if current == previous { continue; }
-            paint_dim_band(window, bounds, color, top, bottom, scale, &previous);
-            top = bottom;
-            std::mem::swap(&mut current, &mut previous);
+            let span = cutout(hole, radius, (f64::from(bottom) + 0.5) / scale, width, scale);
+            if span != previous {
+                paint_dim_band(window, bounds, color, top..bottom, scale, previous);
+                top = bottom;
+                previous = span;
+            }
         }
-        paint_dim_band(window, bounds, color, top, height, scale, &previous);
+        paint_dim_band(window, bounds, color, top..height, scale, previous);
     }).absolute().inset_0()
 }
 
-// Union the cutouts on each scanline: overlapping members must stay bright at the intersection.
-fn member_cutouts(members: &[Frame], pad: f64, radius: f64, y: f64, width: f64, scale: f64, spans: &mut Vec<[u32; 2]>) {
-    spans.clear();
-    for frame in members {
-        let (top, bottom) = (frame.y - pad, frame.y + frame.h + pad);
-        if y < top || y >= bottom { continue; }
-        let dy = (top + radius - y).max(y - (bottom - radius)).max(0.);
-        let inset = radius - (radius * radius - dy * dy).max(0.).sqrt();
-        let left = frame.x - pad + inset;
-        let right = frame.x + frame.w + pad - inset;
-        let [left, right] = [left, right].map(|x| (x.clamp(0., width) * scale).round() as u32);
-        if left < right { spans.push([left, right]); }
+fn cutout(hole: Frame, radius: f64, y: f64, width: f64, scale: f64) -> Option<[u32; 2]> {
+    let bottom = hole.y + hole.h;
+    if y < hole.y || y >= bottom {
+        return None;
     }
-    spans.sort_unstable();
-    let mut used = 0;
-    for i in 0..spans.len() {
-        let span = spans[i];
-        if used != 0 && spans[used - 1][1] >= span[0] {
-            spans[used - 1][1] = spans[used - 1][1].max(span[1]);
-        } else {
-            spans[used] = span;
-            used += 1;
-        }
-    }
-    spans.truncate(used);
+    let dy = (hole.y + radius - y).max(y - (bottom - radius)).max(0.);
+    let inset = radius - (radius * radius - dy * dy).sqrt();
+    let [left, right] = [hole.x + inset, hole.x + hole.w - inset]
+        .map(|x| (x.clamp(0., width) * scale).round() as u32);
+    (left < right).then_some([left, right])
 }
 
-fn paint_dim_band(window: &mut Window, bounds: Bounds<gpui::Pixels>, color: gpui::Hsla, top: u32, bottom: u32, scale: f64, holes: &[[u32; 2]]) {
-    if top == bottom { return; }
-    let top = bounds.top() + pixels(f64::from(top) / scale);
-    let bottom = bounds.top() + pixels(f64::from(bottom) / scale);
-    let mut left = bounds.left();
+fn paint_dim_band(
+    window: &mut Window, bounds: Bounds<Pixels>, color: Hsla, rows: Range<u32>, scale: f64, hole: Option<[u32; 2]>,
+) {
+    if rows.is_empty() { return; }
+    let at = |v| pixels(f64::from(v) / scale);
+    let top = bounds.top() + at(rows.start);
+    let bottom = bounds.top() + at(rows.end);
     let mut dim = |left, right| {
         if left < right {
             window.paint_quad(fill(Bounds::from_corners(point(left, top), point(right, bottom)), color));
         }
     };
-    for &[start, end] in holes {
-        dim(left, bounds.left() + pixels(f64::from(start) / scale));
-        left = bounds.left() + pixels(f64::from(end) / scale);
+    if let Some([start, end]) = hole {
+        dim(bounds.left(), bounds.left() + at(start));
+        dim(bounds.left() + at(end), bounds.right());
+    } else {
+        dim(bounds.left(), bounds.right());
     }
-    dim(left, bounds.right());
 }
 
 #[cfg(test)]
@@ -217,16 +158,13 @@ mod tests {
     }
 
     #[test]
-    fn focus_leaves_overlapping_members_bright_and_rounds_their_corners() {
-        let first = Frame { x: 40., y: 40., w: 60., h: 40. };
-        let second = Frame { x: 90., ..first };
-        let mut holes = Vec::new();
-        member_cutouts(&[first, second], 12., 10., 60., 200., 1., &mut holes);
-        assert_eq!(holes, [[28, 162]]);
-        member_cutouts(&[first, second], 12., 10., 28.5, 200., 1., &mut holes);
-        assert_eq!(holes, [[35, 155]]);
-        member_cutouts(&[first, second], 12., 10., 27.5, 200., 1., &mut holes);
-        assert!(holes.is_empty());
+    fn focus_leaves_a_single_rounded_frame_bright_and_clips_to_the_viewport() {
+        let hole = Frame { x: 28., y: 28., w: 134., h: 64. };
+        assert_eq!(cutout(hole, 10., 60., 200., 1.), Some([28, 162]));
+        assert_eq!(cutout(hole, 10., 28.5, 200., 1.), Some([35, 155]));
+        assert_eq!(cutout(hole, 10., 27.5, 200., 1.), None);
+        assert_eq!(cutout(Frame { x: -10., ..hole }, 10., 60., 100., 2.), Some([0, 200]));
+        assert_eq!(cutout(Frame { x: 201., ..hole }, 10., 60., 200., 1.), None);
     }
 
     #[test]

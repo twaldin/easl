@@ -1274,6 +1274,7 @@ fn flush_overview(frames: &mut Vec<Frame>, children: &mut Vec<AnyElement>) {
 }
 
 struct CardContent<'a> {
+    browser_typing: bool,
     terminal: Option<terminal_view::Card<'a>>,
     image: ImageArt,
     author: Option<&'a str>,
@@ -1285,9 +1286,9 @@ fn card(
     frame: Frame,
     zoom: f64,
     selected: bool,
-    browser_typing: bool,
     text: &CardText,
-    CardContent { terminal, image, preview, author }: CardContent<'_>,
+    CardContent { terminal, image, preview, author, browser_typing }: CardContent<'_>,
+    window: &Window,
 ) -> Div {
     let group = object.kind == Kind::Group;
     let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
@@ -1334,14 +1335,51 @@ fn card(
         }
     };
     if titled {
-        let author = author.map(|name| {
-            div().ml_auto().max_w(gpui::relative(0.35)).flex_none().truncate()
-                .text_size(if group { text.detail.min(text.group_title) } else { text.detail })
-                .line_height(gpui::relative(1.2)).text_color(rgb(MUTED))
-                .child(format!("by {}", short_line(name)))
+        let title: SharedString = short_line(object.title()).into();
+        let snapshot = image_tiles::rendered(&object.kind).then_some(if matches!(image, ImageArt::Preview(_)) {
+            "Snapshot"
+        } else {
+            "Snapshot unavailable"
         });
-        let title = div().truncate().child(short_line(object.title()))
-            .when(author.is_some(), |title| title.min_w_0().mr_2());
+        let author = author.and_then(|name| {
+            let (sides, title_size, weight) = if group {
+                (28. * zoom, text.group_title, gpui::FontWeight::SEMIBOLD)
+            } else {
+                (16., text.title, gpui::FontWeight::MEDIUM)
+            };
+            let mut style = window.text_style();
+            let measure = |label: SharedString, size, style: &gpui::TextStyle| {
+                let run = style.to_run(label.len());
+                window.text_system().layout_line(label, size, &[run], None).width.ceil()
+            };
+            let mut space = pixels(frame.w - sides - 2.);
+            if let Some(snapshot) = snapshot {
+                space -= px(8.) + measure(snapshot.into(), text.detail, &style);
+            }
+            if space < px(160.) {
+                return None;
+            }
+            let size = if group { text.detail.min(text.group_title) } else { text.detail };
+            let shown = short_line(name);
+            let shortened = shown != name;
+            let label: SharedString = format!("by {shown}").into();
+            let natural = measure(label.clone(), size, &style);
+            style.font_weight = weight;
+            let width = author_width(natural, measure(title.clone(), title_size, &style), space);
+            let mark = div().ml_auto().w(width).flex_none().truncate()
+                .text_size(size).line_height(gpui::relative(1.2)).text_color(rgb(MUTED))
+                .child(label);
+            Some(if width < natural || shortened {
+                let name: SharedString = name.to_owned().into();
+                mark.id(("author-mark", SharedString::from(object.id.clone())))
+                    .tooltip(move |_, cx| cx.new(|_| drawing_toolbar::Tip(name.clone(), size)).into())
+                    .into_any_element()
+            } else {
+                mark.into_any_element()
+            })
+        });
+        let title = div().truncate().child(title)
+            .when(author.is_some(), |title| title.min_w_0().mr(px(8.)));
         card = card.child(if group {
             // As on macOS, the title band scales with the board. Its text scales too, but never
             // below a tile title's size.
@@ -1375,13 +1413,10 @@ fn card(
                 .when(object.kind == Kind::Terminal, |header| {
                     header.child(terminal_view::header(object, terminal.as_ref(), text))
                 })
-                .when(image_tiles::rendered(&object.kind), |header| {
-                    header.child(terminal_label(
-                        if matches!(image, ImageArt::Preview(_)) { "Snapshot" } else { "Snapshot unavailable" }.into(),
-                        false,
-                        text.detail,
-                    ))
-                })
+                .children(snapshot.map(|label| {
+                    terminal_label(label.into(), false, text.detail)
+                        .when(author.is_some(), |status| status.flex_none())
+                }))
                 .children(author)
         });
         if !group && frame.h >= PREVIEW_HEIGHT {
@@ -1414,6 +1449,10 @@ fn card(
         );
     }
     card
+}
+
+fn author_width(natural: Pixels, title: Pixels, space: Pixels) -> Pixels {
+    natural.min((space - title - px(8.)).max(space * 0.35))
 }
 
 /// A terminal's status beside its title. Both ellipsize, so a long one on a narrow tile, such as
@@ -4832,7 +4871,7 @@ impl Viewer {
         let message = |title: &'static str, detail: &str, failed| {
             message(title, detail, failed, notice_width, chrome, drawing_toolbar::NOTICE_TOP)
         };
-        let scene = div().relative().flex_1().overflow_hidden().bg(rgb(BOARD));
+        let scene = div().relative().flex_1().overflow_hidden();
         let Some(board) = &self.scene else {
             self.board_view.take();
             self.reveal = None;
@@ -4865,11 +4904,9 @@ impl Viewer {
                 }
                 _ => message("Opening board…", "Reading its snapshot", false),
             };
-            return (scene.child(notice), String::new());
+            return (scene.bg(rgb(BOARD)).child(notice), String::new());
         };
-        let scene = scene.when(!self.hide_board_chrome, |scene| {
-            scene.child(scene_chrome::dot_grid(self.camera))
-        });
+        let scene = scene.child(scene_chrome::dot_grid(self.camera));
         let zoom = self.camera.zoom();
         let card_text = CardText::new(chrome, zoom);
         let view = PaintBounds::viewport(self.camera, viewport);
@@ -5056,9 +5093,9 @@ impl Viewer {
                         frame.w >= 160. + sides + 2. && frame.h >= header + 2.
                     })
                 }).flatten();
-                Some(card(object, frame, zoom, is_selected, browser_typing && is_selected, &card_text, CardContent {
-                    terminal, image: art, preview: content, author,
-                })
+                Some(card(object, frame, zoom, is_selected, &card_text, CardContent {
+                    terminal, image: art, preview: content, author, browser_typing: browser_typing && is_selected,
+                }, window)
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
                     .children(notice)
                     .into_any_element())
@@ -5107,18 +5144,11 @@ impl Viewer {
             }
         }
         let mut scene = scene.children(children);
-        if let Some(members) = members {
-            let pad = 12. * zoom;
-            let visible_members = Frame { x: viewport.x - pad, y: viewport.y - pad,
-                w: viewport.w + 2. * pad, h: viewport.h + 2. * pad };
-            let members = members.iter().filter_map(|id| {
-                let object = index.object(&board.objects, id)?;
-                let frame = object.drawable_frame()?;
-                let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
-                let frame = self.camera.screen_frame(frame);
-                visible_members.intersects(frame).then_some(frame)
-            }).collect();
-            scene = scene.child(scene_chrome::dim(members, zoom));
+        if let Some(group) = group
+            && let Some(frame) = group.drawable_frame()
+        {
+            let frame = preview.map_or(frame, |gesture| gesture.shown(group, frame));
+            scene = scene.child(scene_chrome::dim(self.camera.screen_frame(frame), zoom));
         }
         let flash = self.reveal.as_ref().filter(|_| self.availability.records_navigation()).and_then(|reveal| {
             let strength = reveal.strength(self.link, board, self.selection.single(), Instant::now());
@@ -5723,6 +5753,14 @@ mod tests {
 
     use easl_desktop::BoardSnapshot;
     use serde_json::json;
+
+    #[test]
+    fn author_width_uses_room_left_by_short_titles_and_reserves_a_share_for_long_titles() {
+        let space = px(300.);
+        assert_eq!(author_width(px(400.), px(10.), space), px(282.));
+        assert_eq!(author_width(px(400.), px(350.), space), px(105.));
+        assert_eq!(author_width(px(70.), px(350.), space), px(70.));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -6361,7 +6399,7 @@ mod tests {
                     assert_eq!(viewer.edits.stroke_notice, None);
                     viewer.edits.warn_stroke("Stroke not saved.");
                     viewer.release_drag(&MouseUpEvent { button, position, modifiers, click_count: 1 }, window, cx);
-                    assert_eq!(viewer.edits.stroke_notice, Some("Stroke not saved."));
+                    assert_eq!(viewer.edits.stroke_notice.as_deref(), Some("Stroke not saved."));
                 }
 
                 viewer.selection.replace(["obj_note", "obj_rect"].into_iter());

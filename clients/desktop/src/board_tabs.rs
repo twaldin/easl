@@ -923,6 +923,15 @@ impl Viewer {
     fn finish_draining_board(&mut self, link: u64) {
         let board = self.board_tabs.draining.remove(&link).unwrap();
         if let Some(notice) = board.edits.stroke_notice {
+            let origin = self.board_tabs.tabs.iter().find(|tab| tab.key == board.key);
+            let notice = if let Some(origin) = origin
+                && self.board_tabs.active_key() != Some(&board.key)
+            {
+                let message = notice.trim_end_matches('.');
+                format!("{message} on {}.", short_line(&origin.title)).into()
+            } else {
+                notice
+            };
             self.edits.warn_stroke(notice);
         }
         if let Some(notice) = board.edits.unknown_outcome() {
