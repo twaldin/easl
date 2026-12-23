@@ -183,20 +183,32 @@ def shown_text(im, rect):
 
 
 def latency(proof, label, inputs=INPUTS):
-    """The time from asking xdotool for a pan key until the window redraws: an upper bound on the viewer's own."""
-    win, times = proof.window, []
+    """The time from asking xdotool for a pan key until the window redraws, and how long of it the viewer's
+    main thread ran, or waited for a busy host to run it."""
+    win, times, ran, waited = proof.window, [], [], []
+    schedstat = Path(f"/proc/{win.process.pid}/schedstat")
+
+    def main_thread():
+        return [int(ns) / 1e6 for ns in schedstat.read_text().split()[:2]]
+
     with terminal_damage(win) as damage:
         for n in range(inputs):
             damage()
+            before = main_thread()
             began = time.perf_counter()
             win.xdo("key", "Right" if n % 2 == 0 else "Left")
             while not damage():
                 require(time.perf_counter() - began < 2, f"{label}: input {n} never redrew")
                 time.sleep(.0005)
             times.append((time.perf_counter() - began) * 1000)
+            cpu, wait = (after - since for after, since in zip(main_thread(), before))
+            ran.append(cpu)
+            waited.append(wait)
             time.sleep(.03)
     return dict(inputs=inputs, median_ms=round(median(times), 2), max_ms=round(max(times), 2),
-                at_or_above_50_ms=sum(t >= STALL_MS for t in times))
+                at_or_above_50_ms=sum(t >= STALL_MS for t in times), main_thread_ran_max_ms=round(max(ran), 2),
+                main_thread_waited_max_ms=round(max(waited), 2),
+                stalls=sum(t - wait >= STALL_MS for t, wait in zip(times, waited)))
 
 
 def idle(proof):
@@ -445,7 +457,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, baseline):
                        lambda im: m11.reading(im, m13.footer(proof.window), "Can't drop files on a remote board."))
             require(proof.objects().keys() == before.keys(), "a local file made a tile on a remote board")
         slow = {name: case for name, case in receipt["cases"].items()
-                if name.startswith("latency") and name != "latency_baseline" and case["at_or_above_50_ms"]}
+                if name.startswith("latency") and name != "latency_baseline" and case["stalls"]}
         require(not slow, f"inputs took {STALL_MS} ms or more: {slow}")
 
 

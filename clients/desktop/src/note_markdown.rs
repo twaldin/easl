@@ -489,13 +489,15 @@ fn inline_links(line: &mut Block, raw: SourceLine<'_>, following: &[SourceLine<'
                 let Some((open, image)) = brackets.pop() else { continue };
                 images -= usize::from(image);
                 let Some((url, len)) = destination(&text[at..]) else { continue };
-                let label = &text[open + 1..at - 1];
+                let label = &text[open + 1 + usize::from(image)..at - 1];
                 let dest = at;
                 at += len;
                 if images > 0 {
                     continue;
                 }
-                if image || label.trim().is_empty() || !link_destination(url) {
+                // An image shows as a link to its tile, unless it is itself the label of a link.
+                let raw = image && !(brackets.is_empty() && file_open::media_link(url));
+                if raw || label.trim().is_empty() || !link_destination(url) {
                     let start = shown.len() + dest - copied;
                     links.push(InlineLink { label: start..start + len, url: None });
                     continue;
@@ -1731,10 +1733,12 @@ mod tests {
     fn image_and_video_paths_link_in_prose_and_inline_code_but_not_in_a_fence() {
         let rows = Document::new(concat!(
             "Saved (out/a.png), `shots/b.webp`, [the run](clips/c.mov). Not *.gif or v1.2.\n\n",
+            "![Weekly revenue](e.png) and [![CI](badge.svg)](https://ci.test/)\n\n",
             "```sh\nopen d.png\n```",
         )).wrap(1200);
         assert_eq!(linked_text(&rows), [
             ("out/a.png", "out/a.png"), ("shots/b.webp", "shots/b.webp"), ("the run", "clips/c.mov"),
+            ("Weekly revenue", "e.png"), ("![CI](badge.svg)", "https://ci.test/"),
         ]);
     }
 

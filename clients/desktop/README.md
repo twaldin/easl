@@ -33,7 +33,7 @@ Choose **File ▸ New Browser Tile…** on a writable board, enter an address, a
 Click a page to type in it. Undo and Redo go to the page, not the board. Use **View ▸ Leave Tile** to give the keyboard back to the board. Scroll over a page to give it the gesture first. If the drawing host rejects the gesture, the board takes over the pan and its momentum. Hold Space and drag to pan directly. An unavailable stream shows the last known URL; select the tile and press `r` to retry.
 Browser copy and paste use the viewer's clipboard; remote cut is unavailable. Page alerts, confirmations, and prompts open in a viewer sheet. Press Enter or click OK to accept. Press Esc to acknowledge an alert or cancel a confirmation or prompt. The sheet closes if its stream ends.
 
-Note tiles show Markdown headings, lists, quotes, rules, and fenced code, with inline bold, italics, code, and strikethrough. Tables align by column; task lists show their checked state. Click a web link to open it in your browser, a `path:line` link to open that line in a Code tile, or the path of an image or video to open its tile. Inline `$…$` and display `$$…$$` math render outside code, with source shown for unsupported formulas. Exact `mermaid` fences render supported flowcharts, sequence diagrams, and state diagrams without a browser or Node.js. If a diagram is still loading or cannot render, the note shows its source.
+Note tiles show Markdown headings, lists, quotes, rules, and fenced code, with inline bold, italics, code, and strikethrough. Tables align by column; task lists show their checked state. Click a web link to open it in your browser, a `path:line` link to open that line in a Code tile, or the path of an image or video to open its tile. An image in a note, `![label](path)`, shows as such a link. Inline `$…$` and display `$$…$$` math render outside code, with source shown for unsupported formulas. Exact `mermaid` fences render supported flowcharts, sequence diagrams, and state diagrams without a browser or Node.js. If a diagram is still loading or cannot render, the note shows its source.
 
 When a live note body comes into view, the viewer reads text beyond the board snapshot's 400-character preview over a separate socket or relay. Captured boards and notes that the host cannot safely read use the available snapshot text. Scroll over a note to read more. The same gesture stays with the note through momentum; a fresh gesture at an edge can pan the board. Large notes end at a marked preview limit. A note whose Markdown shows nothing, such as an empty fence or a note saved with only a title, has no placeholder.
 
@@ -45,7 +45,7 @@ Over a socket or a relay such as `ssh`, the viewer subscribes to host events bef
 
 A malformed response or one over 32 MiB stops updates rather than displaying a partial board.
 
-`board.list`, `events.subscribe`, `board.get`, and `object.get` do not modify the host's boards. Moving, resizing, drawing, creating tiles, editing, deleting, grouping, undo or redo, and confirming an ask answer can write to the host. Following a file link creates a Code tile only when the board has no matching live tile. Switching and selecting send no board edits.
+`board.list`, `events.subscribe`, `board.get`, and `object.get` do not modify the host's boards. Moving, resizing, drawing, creating tiles, editing, deleting, grouping, undo or redo, and confirming an ask answer can write to the host. Following a file, image or video link creates a tile only when the board has no matching live tile. Dropping files creates tiles. Switching and selecting send no board edits.
 
 ## Install and launch
 
@@ -388,7 +388,7 @@ python3 tests/prove_x11.py \
 
 Run `tests/prove_m13_x11.py` with the same viewer and daemon, plus `--zmx /absolute/path/to/zmx` and `--scratch-parent /absolute/path/to/private/tmp`. The replay also needs `tesseract` and `xinput`. It checks dot placement on wide windows, author marks, the undimmed group frame, and reveal fade, then checks saved strokes and partial Undo against the private daemon.
 
-Run `tests/prove_m14_x11.py` with the same arguments. It checks image files that the host leaves to the viewer, dropped files, Open File, and images pasted and dropped into a live terminal, on a local socket and through a fake `ssh`. It fails if a pan key takes 50 ms or more to redraw, also while twelve 24-megapixel images decode, or if the idle board redraws. Add `--baseline /absolute/path/to/viewer` to capture and time an earlier build on the same board.
+Run `tests/prove_m14_x11.py` with the same arguments. It checks image files that the host leaves to the viewer, dropped files, Open File, and images pasted and dropped into a live terminal, on a local socket and through a fake `ssh`. It fails if a pan key takes 50 ms or more to redraw, also while twelve 24-megapixel images decode, or if the idle board redraws. The 50 ms leaves out time the viewer's main thread waited for a busy host to run it. Add `--baseline /absolute/path/to/viewer` to capture and time an earlier build on the same board.
 
 Add `--code` to check live code-tile pixels, range highlights, wheel ownership, window boundaries, and idle work against a private `easld`.
 
