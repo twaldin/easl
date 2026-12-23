@@ -3399,6 +3399,7 @@ mod previews {
             pending(),
         )
         .await
+        .map(|preview| preview.map(|preview| preview.image))
     }
 
     async fn rendered(link: &Link, scene: &Scene, id: &str, size: (i32, i32)) -> Arc<RenderImage> {
@@ -3421,7 +3422,7 @@ mod previews {
         image.as_bytes(0).unwrap()[at..at + 4].try_into().unwrap()
     }
 
-    fn refused(reply: Result<Option<Arc<RenderImage>>, PreviewError>, expected: &str) {
+    fn refused<T>(reply: Result<Option<T>, PreviewError>, expected: &str) {
         match reply {
             Err(PreviewError::Transport(TransportError::Server { code, message })) => {
                 assert_eq!(code, expected, "{message}");
@@ -3884,7 +3885,8 @@ with socket.socket(socket.AF_UNIX) as stream:
             )
             .await
             .unwrap_or_else(|err| panic!("escaped preview: {err}"))
-            .expect("decoded raster");
+            .expect("decoded raster")
+            .image;
             let size = image.size(0);
             assert_eq!((size.width.0, size.height.0), (2048, 682));
             assert_eq!(pixel(&image, 1024, 0), [0, 0, 255, 255]);

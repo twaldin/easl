@@ -50,6 +50,8 @@ mod drawing_toolbar;
 mod composer;
 #[path = "connect.rs"]
 mod connect;
+#[path = "file_open.rs"]
+mod file_open;
 #[path = "find.rs"]
 mod find;
 #[path = "graph_tiles.rs"]
@@ -1336,7 +1338,7 @@ fn card(
     };
     if titled {
         let title: SharedString = short_line(object.title()).into();
-        let snapshot = image_tiles::rendered(&object.kind).then_some(if matches!(image, ImageArt::Preview(_)) {
+        let snapshot = image_tiles::rendered(&object.kind).then_some(if matches!(image, ImageArt::Preview(..)) {
             "Snapshot"
         } else {
             "Snapshot unavailable"
@@ -1424,8 +1426,18 @@ fn card(
                 card.child(content)
             } else if let Some(reason) = terminal.as_ref().and_then(terminal_view::Card::reason) {
                 card.child(div().px_2().pt_2().text_size(px(12.)).text_color(rgb(MUTED)).child(reason.to_owned()))
-            } else if let ImageArt::Preview(image) = image {
-                card.child(image_tiles::paint(image, image_body(frame)))
+            } else if let ImageArt::Preview(image, span) = image {
+                let mut body = image_body(frame);
+                let caption = object.image_caption.as_deref()
+                    .filter(|_| body.h >= 2. * IMAGE_CAPTION * zoom)
+                    .map(|caption| {
+                        let height = IMAGE_CAPTION * zoom;
+                        body.h -= height;
+                        div().absolute().left_0().right_0().bottom_0().h(pixels(height)).px(pixels(10. * zoom))
+                            .line_height(pixels(height)).text_size(pixels(12. * zoom)).text_color(rgb(MUTED))
+                            .truncate().child(short_line(caption))
+                    });
+                card.child(image_tiles::paint(image, body, span * zoom as f32)).children(caption)
             } else if let Some(preview) = preview {
                 card.child(preview)
             } else {
@@ -1465,6 +1477,9 @@ fn terminal_label(label: gpui::SharedString, typing: bool, size: Pixels) -> Div 
         .text_color(rgb(if typing { FOCUS_RING } else { MUTED }))
         .child(label)
 }
+
+/// Swift's `LocalImage.captionHeight`: the one-line strip under an image, at 100%.
+const IMAGE_CAPTION: f64 = 24.;
 
 fn image_body(frame: Frame) -> Frame {
     Frame { x: 1., y: 1. + TILE_HEADER, w: frame.w - 2., h: frame.h - TILE_HEADER - 2. }
@@ -5600,6 +5615,7 @@ impl Render for Viewer {
             .text_color(rgb(INK))
             .track_focus(&self.keyboard)
             .on_action(cx.listener(Self::menu_invoke))
+            .on_drop(cx.listener(Self::drop_files))
             .when(native_arrange >= 2, |root| root.on_action(cx.listener(
                 |viewer, command: &app_menu::InvokeAlign, window, cx| {
                     viewer.menu_invoke(&app_menu::Invoke(command.0), window, cx);

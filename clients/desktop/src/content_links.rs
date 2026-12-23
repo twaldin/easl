@@ -1,3 +1,4 @@
+use super::file_open::media_link;
 use super::{CanvasHit, Tool, Viewer, center, xy};
 use easl_desktop::{BoardObject, CodeRef, EditAction, Frame, Kind};
 use gpui::{Context, Pixels, Point, Window};
@@ -46,7 +47,7 @@ pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
     }).flatten();
     let plain = plain_text.split(|c| link_boundary(c) || matches!(c, '"' | '\'' | '`'))
         .filter_map(|word| {
-            if !word.contains(':') { return None; }
+            if !word.contains([':', '.']) { return None; }
             let mut target = word.trim_start_matches(['(', '[', '{', '*', '~']).trim_end_matches(DIAGNOSTIC);
             if target.ends_with([')', ']', '}']) {
                 let mut excess = [0isize; 3];
@@ -65,7 +66,7 @@ pub(super) fn links(text: &str, code: bool) -> impl Iterator<Item = &str> {
                 });
             }
             let target = target.trim_end_matches(DIAGNOSTIC);
-            (web(target) || file_line(target).is_some()).then_some(target)
+            (web(target) || file_line(target).is_some() || media_link(target)).then_some(target)
         });
     code.chain(plain)
 }
@@ -617,7 +618,7 @@ pub(super) fn resolved<'a>(path: &'a str, root: &str) -> Cow<'a, str> {
     }
 }
 
-fn normalized(path: &str) -> (bool, Vec<&str>) {
+pub(super) fn normalized(path: &str) -> (bool, Vec<&str>) {
     let absolute = path.starts_with('/');
     let mut parts = Vec::new();
     for part in path.split('/') {
@@ -731,6 +732,14 @@ impl Viewer {
             cx.open_url(target);
         } else if let Some((path, line)) = file_line(target) {
             self.jump_code(path, line, origin, window, cx);
+        } else if media_link(target) && let Some(scene) = self.edit_scene() {
+            let path = match origin {
+                Origin::Directory(root) => {
+                    resolved(target, root.filter(|root| !root.is_empty()).unwrap_or(&scene.root))
+                }
+                Origin::Note(id) => note_destination(scene.object(id), target, &scene.root).0,
+            }.into_owned();
+            self.open_media(&path, window, cx);
         }
     }
 

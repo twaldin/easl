@@ -33,8 +33,8 @@ pub mod browser_surface;
 mod preview;
 #[cfg(feature = "viewer")]
 pub use preview::{
-    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, PreviewError,
-    changes_preview, code_preview, image_preview, note_preview, tile_render_preview,
+    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, PreviewError,
+    changes_preview, code_preview, image_original, image_preview, note_preview, tile_render_preview,
 };
 #[path = "relay.rs"]
 mod relay;

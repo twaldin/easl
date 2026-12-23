@@ -8,9 +8,11 @@ The crisp 2×2-pixel dots stay anchored to the board as you pan and fade between
 
 A question shows its text and how many options it offers, or how it closed. Other static previews use the object's properties, such as a command, path, range, or URL. Static text previews keep up to 24 lines of 160 characters.
 
-Live image tiles show a centered, aspect-fit preview in the tile body. They require an `easld` that reports the board's `opening` in `board.get` and honors `board`, `opening`, and `rev` on `image.preview`. The viewer shows static text on `easld` 0.3.14 and older instead of sending an unguarded read.
+Live image tiles show a centered, aspect-fit preview in the tile body, never larger than the image itself, above its caption. They require an `easld` that reports the board's `opening` in `board.get` and honors `board`, `opening`, and `rev` on `image.preview`. The viewer shows static text on `easld` 0.3.14 and older instead of sending an unguarded read.
 
-When the body is visible and large enough, the viewer requests a preview sized to the display and keeps the last good image while a sharper one loads. Reads use a separate socket or relay from board events and edits. An `original` reply or a failed preview can block that size while the result is cached, but the viewer can try another size as you zoom. A missing file blocks every size until the cache entry is removed. The viewer keeps already loaded images when the link drops. Without a loaded preview, it shows static text. A failed size puts a diagnostic in the error color above that text: **Image file not found**, **Image file unreadable** for a file the host cannot read or decode, **Image file too large**, **Image path refused**, or **Image preview unavailable**.
+When the body is visible and large enough, the viewer requests a preview sized to the display and keeps the last good image while a sharper one loads. Reads use a separate socket or relay from board events and edits. A failed preview can block that size while the result is cached, but the viewer can try another size as you zoom. A missing file blocks every size until the cache entry is removed. The viewer keeps already loaded images when the link drops. Without a loaded preview, it shows static text. A failed size puts a diagnostic in the error color above that text: **Image file not found**, **Image file unreadable** for a file the host cannot read or decode, **Image file too large**, **Image path refused**, or **Image preview unavailable**.
+
+The host leaves some files to the viewer: small images, GIF, WebP, SVG, and photos with a rotation or a color profile. The viewer reads those from this machine, or over the board's own SSH link, and checks again that the file is inside the board's folder and at most 4 MiB. A GIF shows its first frame. Over a custom `--relay` the viewer cannot reach the file, and the tile says **No image preview**.
 
 HTML and video tiles show **Snapshots** when an attached app can render them. The desktop requests fresh stills only for visible tile bodies, one at a time, at most twice per second across the board, and at most 512 pixels per side. An unchanged still does not redraw the canvas. If a render fails, the last good still remains; without one, the tile says **Snapshot unavailable** and shows its static preview. Snapshots are not interactive pages and do not play video or audio.
 
@@ -22,14 +24,16 @@ Live Changes tiles show the unified Git diff: added rows are green with a `+`, r
 
 On a writable board, choose **File ▸ Review Changes** to open or refresh the board folder's working-tree diff against `HEAD`. **File ▸ Review Branch** asks for a base ref. Leave it blank to compare from the merge base with the host's default branch. Enter a ref to compare directly against that ref. A missing ref or repository appears on the tile.
 
-Choose **File ▸ Open File as Code Tile…** and enter a host path. Add `:line` or `:start-end` to highlight lines. Relative paths start at the board root, even over SSH. The host authorizes the file before the viewer opens or reuses a tile. The picker refuses files over the host's 1 MiB validation limit.
+Choose **File ▸ Open File…** and enter a host path. An image or video opens in its own kind of tile, and anything else as code. Add `:line` or `:start-end` to highlight lines. Relative paths start at the board root, even over SSH. The host authorizes the file before the viewer opens or reuses a tile. The picker refuses files over the host's 1 MiB validation limit.
+
+Drop files on a board on this machine to open them where they land: images, videos, and anything else as code. Several files make one undo step. Files outside the board's folder, and drops on a remote board, are refused.
 
 Choose **File ▸ New Browser Tile…** on a writable board, enter an address, and press Enter. Browsers run on their drawing Macs; up to four visible tiles stream live pages. Use the tile's Back, Forward, Reload, and address bar. Enter navigates; Esc discards the draft address. Trackpad scrolling never navigates history.
 
 Click a page to type in it. Undo and Redo go to the page, not the board. Use **View ▸ Leave Tile** to give the keyboard back to the board. Scroll over a page to give it the gesture first. If the drawing host rejects the gesture, the board takes over the pan and its momentum. Hold Space and drag to pan directly. An unavailable stream shows the last known URL; select the tile and press `r` to retry.
 Browser copy and paste use the viewer's clipboard; remote cut is unavailable. Page alerts, confirmations, and prompts open in a viewer sheet. Press Enter or click OK to accept. Press Esc to acknowledge an alert or cancel a confirmation or prompt. The sheet closes if its stream ends.
 
-Note tiles show Markdown headings, lists, quotes, rules, and fenced code, with inline bold, italics, code, and strikethrough. Tables align by column; task lists show their checked state. Click a web link to open it in your browser, or a `path:line` link to open that line in a Code tile. Inline `$…$` and display `$$…$$` math render outside code, with source shown for unsupported formulas. Exact `mermaid` fences render supported flowcharts, sequence diagrams, and state diagrams without a browser or Node.js. If a diagram is still loading or cannot render, the note shows its source.
+Note tiles show Markdown headings, lists, quotes, rules, and fenced code, with inline bold, italics, code, and strikethrough. Tables align by column; task lists show their checked state. Click a web link to open it in your browser, a `path:line` link to open that line in a Code tile, or the path of an image or video to open its tile. Inline `$…$` and display `$$…$$` math render outside code, with source shown for unsupported formulas. Exact `mermaid` fences render supported flowcharts, sequence diagrams, and state diagrams without a browser or Node.js. If a diagram is still loading or cannot render, the note shows its source.
 
 When a live note body comes into view, the viewer reads text beyond the board snapshot's 400-character preview over a separate socket or relay. Captured boards and notes that the host cannot safely read use the available snapshot text. Scroll over a note to read more. The same gesture stays with the note through momentum; a fresh gesture at an edge can pan the board. Large notes end at a marked preview limit. A note whose Markdown shows nothing, such as an empty fence or a note saved with only a title, has no placeholder.
 
@@ -171,7 +175,7 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | Board | Bring to Front | Shift+Primary+] |
 | Board | Send to Back | Shift+Primary+[ |
 | Board | Draw | P |
-| File | Open File as Code Tile… | Alt+Primary+O |
+| File | Open File… | Alt+Primary+O |
 | File | Review Changes | Shift+Primary+R |
 | File | Review Branch | Ctrl+Alt+Cmd+R on macOS, Ctrl+Alt+Super+R on Linux, Ctrl+Alt+Win+R on Windows |
 | View | Hide Board Chrome | Ctrl+Alt+Y on Linux, Alt+Primary+T on macOS and Windows |
@@ -217,7 +221,9 @@ If an older host does not report its state directory, set `EASL_TERMINAL_HOME` t
 
 The separate SSH connections for terminal attachments and home lookups use strict host-key checking, including on loopback, without forwarding or credential delegation. They still use your SSH aliases and authentication settings. On macOS and Linux, a `ProxyJump` chain uses the same protections on each hop (with stdio forwarding for the jump itself). Jump entries can use `user@host:port`, `ssh://user@host:port` without URL escapes, or bracketed IPv6 with an optional interface scope (for example, `[fe80::1%lo]:2200`). For another address form, configure an SSH `Host` alias for that hop. The terminal refuses `ProxyCommand`, additional proxy directives on a jump host, and `ProxyJump` on Windows. Use a direct SSH alias or, on macOS and Linux, a plain `ProxyJump` chain, then select the terminal and press `r`.
 
-Click the terminal body to type. Only the typing tile receives keys. Drag to select text, double-click a word, or triple-click a line. Copy with Ctrl+Shift+C (Cmd+C on macOS), and paste with Ctrl+Shift+V (Cmd+V). Use Ctrl-click or Cmd-click to open a URL in your browser or a `path:line` link in a Code tile. When a terminal app has enabled mouse reporting, it receives the mouse; hold Shift to select text instead. Click the header or press Ctrl+Shift+Escape (Cmd+Shift+Escape) to leave the tile. The header shows agent status and a **Restart** control. Drag the header to move the tile or use its handles to resize it.
+Click the terminal body to type. Only the typing tile receives keys. Drag to select text, double-click a word, or triple-click a line. Copy with Ctrl+Shift+C (Cmd+C on macOS), and paste with Ctrl+Shift+V (Cmd+V). Use Ctrl-click or Cmd-click to open a URL in your browser, a `path:line` link in a Code tile, or the path of an image or video in its tile. An image or video outside a local board's folder opens in the system's viewer. When a terminal app has enabled mouse reporting, it receives the mouse; hold Shift to select text instead. Click the header or press Ctrl+Shift+Escape (Cmd+Shift+Escape) to leave the tile. The header shows agent status and a **Restart** control. Drag the header to move the tile or use its handles to resize it.
+
+Paste an image, or drop image files on a live terminal, to give them to the program in it. The viewer copies each image to a private folder on the terminal's host, over SSH if the terminal is remote, and pastes the path. What you type meanwhile lands after the path. The copies expire after seven days. Image paste is not available on Windows.
 
 Opening the **Restart** confirmation cancels mention pastes that have not started. A paste that has already started can still reach the terminal, but its mentions stay in Prompt. The terminal keeps running unless you confirm.
 
@@ -381,6 +387,8 @@ python3 tests/prove_x11.py \
 ```
 
 Run `tests/prove_m13_x11.py` with the same viewer and daemon, plus `--zmx /absolute/path/to/zmx` and `--scratch-parent /absolute/path/to/private/tmp`. The replay also needs `tesseract` and `xinput`. It checks dot placement on wide windows, author marks, the undimmed group frame, and reveal fade, then checks saved strokes and partial Undo against the private daemon.
+
+Run `tests/prove_m14_x11.py` with the same arguments. It checks image files that the host leaves to the viewer, dropped files, Open File, and images pasted and dropped into a live terminal, on a local socket and through a fake `ssh`. It fails if a pan key takes 50 ms or more to redraw, also while twelve 24-megapixel images decode, or if the idle board redraws. Add `--baseline /absolute/path/to/viewer` to capture and time an earlier build on the same board.
 
 Add `--code` to check live code-tile pixels, range highlights, wheel ownership, window boundaries, and idle work against a private `easld`.
 

@@ -1,4 +1,4 @@
-use super::{Block, InlineLink, content_links};
+use super::{Block, InlineLink, content_links, file_open};
 use std::{collections::HashMap, ops::Range};
 
 pub(super) const ITALIC: u8 = 1;
@@ -243,7 +243,8 @@ fn append(text: &str, at: Range<usize>, style: u8, shown: &mut String, runs: &mu
 }
 
 pub(super) fn bare_links(block: &mut Block, partial: bool) {
-    if !block.text.contains(':') {
+    let code_block = block.kind == super::NoteKind::Code;
+    if !block.text.contains(':') && (code_block || !block.text.contains('.')) {
         return;
     }
     let text = &*block.text;
@@ -252,7 +253,9 @@ pub(super) fn bare_links(block: &mut Block, partial: bool) {
     let mut additions = Vec::new();
     let cutoff = partial.then(|| block.text.rfind(char::is_whitespace).unwrap_or(0));
     let mut recognize = |range: Range<usize>, code| {
-        for target in content_links::links(&text[range], code) {
+        let part = &text[range];
+        let media = (code && file_open::media_link(part)).then_some(part);
+        for target in media.into_iter().chain(content_links::links(part, code)) {
             let start = target.as_ptr() as usize - text.as_ptr() as usize;
             let label = start..start + target.len();
             if cutoff.is_some_and(|cutoff| label.end > cutoff) {
@@ -263,7 +266,7 @@ pub(super) fn bare_links(block: &mut Block, partial: bool) {
             }
         }
     };
-    if block.kind == super::NoteKind::Code {
+    if code_block {
         recognize(0..text.len(), true);
     } else {
         let mut end = 0;

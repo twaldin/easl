@@ -1219,7 +1219,16 @@ impl Viewer {
         if let super::canvas_edit::Finished::Pasted { group, bounds, ids } = finished
             && self.entered_group == *group
         {
-            let after = super::nav_history::reveal(self.camera, *bounds, self.navigation_viewport(window));
+            let viewport = self.navigation_viewport(window);
+            let mut after = super::nav_history::reveal(self.camera, *bounds, viewport);
+            let zoom = self.camera.zoom();
+            if after.zoom() < 0.5 && zoom >= 0.5 {
+                // All of them would be bare outlines: show the first ones at the user's zoom.
+                let first = Frame {
+                    w: bounds.w.min(viewport.w * 0.75 / zoom), h: bounds.h.min(viewport.h * 0.75 / zoom), ..*bounds
+                };
+                after = super::nav_history::reveal(self.camera, first, viewport);
+            }
             if self.availability.records_navigation() {
                 self.navigation.paste_reveal(self.camera, &self.selection, after, ids);
             }

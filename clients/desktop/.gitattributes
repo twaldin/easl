@@ -1,0 +1,2 @@
+# Runs in sh on the terminal host, also from a Windows build.
+src/terminal_pty/stage_image.sh text eol=lf

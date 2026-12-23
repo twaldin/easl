@@ -170,7 +170,7 @@ actions! {
     NewTerminal => ("newTerminal", "New Terminal", "File", Some(binding("t", PRIMARY)));
     NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY_SHIFT)));
     NewBrowser => ("newBrowserTile", "New Browser Tile…", "File", Some(binding("b", PRIMARY_SHIFT)));
-    OpenFileAsCode => ("openCodeTile", "Open File as Code Tile…", "File", Some(binding("o", PRIMARY_ALT)));
+    OpenFileAsCode => ("openCodeTile", "Open File…", "File", Some(binding("o", PRIMARY_ALT)));
     ReviewChanges => ("reviewChanges", "Review Changes", "File", Some(binding("r", PRIMARY_SHIFT)));
     ReviewBranch => ("reviewBranch", "Review Branch", "File", Some(binding("r", THREE)));
     Close => ("performClose", "Close Window", "File", Some(binding("w", PRIMARY_SHIFT)));

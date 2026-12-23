@@ -29,7 +29,7 @@ smol = "2.0.2"
 gpui = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf", default-features = false, optional = true }
 gpui_platform = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf", default-features = false, optional = true }
 base64 = { version = "0.23.1", optional = true }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"], optional = true }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"], optional = true }
 oxideav-h264 = { version = "=0.2.1", optional = true }
 sha2 = { version = "0.10", optional = true }
 # Where a character as a reader sees it, an extended grapheme cluster, starts and ends, which the
@@ -68,4 +68,4 @@ gpui_platform = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d8
 # or EPS when it starts as either does; gpui's.
 objc2 = { version = "0.6", default-features = false, features = ["std"], optional = true }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSPasteboard", "NSResponder"], optional = true }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString"], optional = true }

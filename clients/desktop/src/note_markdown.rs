@@ -1,7 +1,7 @@
 use super::{Keys, MONO, PREVIEW_LINE, Tool, Viewer, pixels};
 use super::note_math::{self, Formula};
 use super::note_mermaid::{self, Diagram, Failure};
-use super::content_links;
+use super::{content_links, file_open};
 use crate::palette::{ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL};
 use easl_desktop::{BodyFont, MermaidLine, NoteKind, note_lines};
 use gpui::{
@@ -130,7 +130,7 @@ impl Document {
     fn with_row_limit(markdown: &str, row_limit: usize, rich: bool, excerpt: bool) -> Self {
         let mut truncated = markdown.len() > MAX_BYTES;
         let markdown = bounded_prefix(markdown, MAX_BYTES);
-        let may_link = rich && markdown.contains('[') && markdown.contains(':');
+        let may_link = rich && markdown.contains("](");
         let mut source = Vec::new();
         let mut blocks: Vec<Block> = Vec::new();
         let mut table_cells = 0;
@@ -529,6 +529,7 @@ fn link_destination(url: &str) -> bool {
         || url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))
             .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
         || content_links::file_line(url).is_some()
+        || file_open::media_link(url)
 }
 
 fn closing_ticks(text: &str, length: usize) -> Option<usize> {
@@ -1724,6 +1725,17 @@ mod tests {
         assert_eq!(&*fence.text, "  [label](src/fenced.rs:42) src/foo[bar]{baz}=v.rs:9 std::io::File:2 12:30");
         assert!(rows[0].text.contains("*literal*"));
         assert!(linked_text(&Document::excerpt("before https://example.org/pa…").wrap(300)).is_empty());
+    }
+
+    #[test]
+    fn image_and_video_paths_link_in_prose_and_inline_code_but_not_in_a_fence() {
+        let rows = Document::new(concat!(
+            "Saved (out/a.png), `shots/b.webp`, [the run](clips/c.mov). Not *.gif or v1.2.\n\n",
+            "```sh\nopen d.png\n```",
+        )).wrap(1200);
+        assert_eq!(linked_text(&rows), [
+            ("out/a.png", "out/a.png"), ("shots/b.webp", "shots/b.webp"), ("the run", "clips/c.mov"),
+        ]);
     }
 
     #[test]

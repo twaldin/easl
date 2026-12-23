@@ -40,6 +40,8 @@ const READS: usize = 4;
 const CLOSE: Duration = Duration::from_millis(20);
 
 pub(crate) const CANVAS_BYTES: usize = 32 * 1024 * 1024;
+/// The largest image that a terminal takes, pasted or dropped.
+pub(crate) const IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The writer of every Copy's and Cut's text.
 static WRITER: Writer = Writer::new(WRITE);
@@ -57,6 +59,39 @@ pub(crate) fn text(cx: &App, session: u64, paste: u64) -> Task<Option<Pasted>> {
 
 pub(crate) fn canvas_text(cx: &App, request: u64) -> Task<Option<Pasted>> {
     text_for(cx, request, request, true)
+}
+
+/// The clipboard's image as its owner encodes it, off the UI thread, within [`WAIT`]. Nothing on
+/// Windows.
+pub(crate) fn image(cx: &App) -> Task<Option<Vec<u8>>> {
+    let executor = cx.background_executor();
+    #[cfg(target_os = "linux")]
+    {
+        let x11 = cx.compositor_name() == "X11";
+        executor.spawn(async move {
+            if x11 {
+                return smol::unblock(|| x11::image(Instant::now() + WAIT)).await;
+            }
+            for kind in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+                let mut command = smol::process::Command::new("wl-paste");
+                command.args(["--no-newline", "--type", kind])
+                    .stdin(smol::process::Stdio::null()).stderr(smol::process::Stdio::null())
+                    .kill_on_drop(true);
+                let output = smol::future::or(async { command.output().await.ok() }, async {
+                    smol::Timer::after(WAIT).await;
+                    None
+                }).await?;
+                if output.status.success() && !output.stdout.is_empty() {
+                    return (output.stdout.len() <= IMAGE_BYTES).then_some(output.stdout);
+                }
+            }
+            None
+        })
+    }
+    #[cfg(target_os = "macos")]
+    return executor.spawn(smol::unblock(pasteboard::image));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    executor.spawn(async { None })
 }
 
 fn text_for(cx: &App, session: u64, paste: u64, canvas: bool) -> Task<Option<Pasted>> {
@@ -1362,6 +1397,7 @@ mod x11 {
         let (mut bytes, mut breaks, mut cut) = (Vec::new(), 0, None);
         let still = || look(deadline).is_some_and(|now| reader.still(id, now));
         let whole = read(
+            b"UTF8_STRING",
             deadline,
             Arc::clone(&bell),
             Some(&still),
@@ -1413,7 +1449,7 @@ mod x11 {
             return false;
         };
         let mut rest = text.as_bytes();
-        let read = read(deadline, Arc::clone(&bell), None, |page| {
+        let read = read(b"UTF8_STRING", deadline, Arc::clone(&bell), None, |page| {
             follows(&mut rest, &page)
         });
         read.is_some() && rest.is_empty()
@@ -1428,7 +1464,22 @@ mod x11 {
         true
     }
 
-    /// Reads the clipboard's UTF-8 text over a connection of its own, a page at a time into `take`,
+    /// The clipboard's image, in the first encoding of these that its owner has.
+    pub(super) fn image(deadline: Instant) -> Option<Vec<u8>> {
+        [&b"image/png"[..], b"image/jpeg", b"image/webp", b"image/gif"].into_iter().find_map(|target| {
+            let mut bytes = Vec::new();
+            read(target, deadline, bell()?, None, |page| {
+                let fits = bytes.len() + page.len() <= super::IMAGE_BYTES;
+                if fits {
+                    bytes.extend(page);
+                }
+                fits
+            })?;
+            (!bytes.is_empty()).then_some(bytes)
+        })
+    }
+
+    /// Reads what the clipboard holds as `target`, such as its UTF-8 text, over a connection of its own, a page at a time into `take`,
     /// which says whether the read goes on, until its owner has handed all of it over, by
     /// `deadline`, which ends each of the read's waits, from looking up the X server's address on;
     /// as `bell` ends each at once once it rings. A paste's read asks the owner only while `still`
@@ -1436,6 +1487,7 @@ mod x11 {
     /// clipboard has no text, or another owner, its owner refuses text or does not hand it all
     /// over in time, the read stops, or `take` ends it.
     fn read(
+        target: &[u8],
         deadline: Instant,
         bell: Bell,
         still: Option<&dyn Fn() -> bool>,
@@ -1445,7 +1497,7 @@ mod x11 {
         let (socket, peer) = connect(display.connect_instruction(), deadline, &bell)?;
         let stream = Timed::new(socket, deadline, bell);
         let conn = setup(stream, &display, &peer, xauthority().as_deref())?;
-        fetch(&conn, display.screen.into(), still, take)
+        fetch(&conn, display.screen.into(), target, still, take)
     }
 
     /// Why an address took no connection.
@@ -2337,6 +2389,7 @@ mod x11 {
     pub(super) fn fetch(
         conn: &RustConnection<Timed>,
         screen: usize,
+        target: &[u8],
         still: Option<&dyn Fn() -> bool>,
         mut take: impl FnMut(Vec<u8>) -> bool,
     ) -> Option<()> {
@@ -2357,13 +2410,13 @@ mod x11 {
         )
         .ok()?;
         let atom = |name: &[u8]| Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom);
-        let [clipboard, utf8, incr, property] =
-            [&b"CLIPBOARD"[..], b"UTF8_STRING", b"INCR", b"EASL_PASTE"].map(atom);
-        let (clipboard, utf8, incr, property) = (clipboard?, utf8?, incr?, property?);
+        let [clipboard, target, incr, property] =
+            [&b"CLIPBOARD"[..], target, b"INCR", b"EASL_PASTE"].map(atom);
+        let (clipboard, target, incr, property) = (clipboard?, target?, incr?, property?);
         if still.is_some_and(|still| !still()) {
             return None;
         }
-        conn.convert_selection(window, clipboard, utf8, property, CURRENT_TIME)
+        conn.convert_selection(window, clipboard, target, property, CURRENT_TIME)
             .ok()?;
         match still {
             // The X server has taken the ask once it answers a request after it: the ask went to
@@ -3996,7 +4049,7 @@ fn before<T, B>(
 mod pasteboard {
     use super::{Writer, before, helper};
     use objc2::rc::autoreleasepool;
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
     use objc2_foundation::NSString;
     use std::{
         env,
@@ -4071,6 +4124,18 @@ mod pasteboard {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
+        })
+    }
+
+    /// The pasteboard's image: PNG, or the TIFF that AppKit programs put there.
+    pub(super) fn image() -> Option<Vec<u8>> {
+        autoreleasepool(|_| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            // SAFETY: AppKit's constants, which it never changes.
+            let kinds = unsafe { [NSPasteboardTypePNG, NSPasteboardTypeTIFF] };
+            kinds.into_iter().find_map(|kind| pasteboard.dataForType(kind))
+                .filter(|data| data.length() <= super::IMAGE_BYTES)
+                .map(|data| data.to_vec())
         })
     }
 
@@ -6169,7 +6234,7 @@ mod tests {
             });
             let conn = x11::setup(stream, &display, &peer, None).expect("the server refused");
             let mut rest = &b"cut"[..];
-            let read = x11::fetch(&conn, 0, None, |page| x11::follows(&mut rest, &page));
+            let read = x11::fetch(&conn, 0, b"UTF8_STRING", None, |page| x11::follows(&mut rest, &page));
             let ended = Instant::now();
             drop(conn);
             server.join().unwrap();
@@ -7435,7 +7500,7 @@ mod tests {
                 if looks.get() == 1 { before } else { after }
             };
             let mut text = Vec::new();
-            let fetched = x11::fetch(&conn, 0, Some(&still), |page| {
+            let fetched = x11::fetch(&conn, 0, b"UTF8_STRING", Some(&still), |page| {
                 text.extend(page);
                 true
             });

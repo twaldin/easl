@@ -1,6 +1,6 @@
 use easl_desktop::{Link, Relay};
 use portable_pty::CommandBuilder;
-use smol::{Timer, channel::Receiver, future, io::AsyncReadExt};
+use smol::{Timer, channel::Receiver, future, io::{AsyncReadExt, AsyncWriteExt}};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -10,6 +10,9 @@ use std::time::{Duration, SystemTime};
 mod ssh_policy;
 
 const HOME_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const STAGE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Swift's `TerminalPaste.script`: a terminal's image copies, private to the user on its host.
+const STAGE_IMAGE: &str = include_str!("terminal_pty/stage_image.sh");
 pub(crate) const ATTACH_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const OWNED: &[u8] = b"EASL-OWNED";
 pub(crate) const ATTACHED: &[u8] = b"\x1b[2J\x1b[H";
@@ -122,6 +125,7 @@ enum BoardHost {
     },
 }
 
+#[derive(Clone)]
 struct Ssh {
     program: PathBuf,
     args: Vec<String>,
@@ -479,6 +483,13 @@ enum Home {
     Probe(Ssh, String),
 }
 
+/// Where the images that a terminal takes go on its host.
+pub(crate) struct ImageStage {
+    destination: Destination,
+    home: Home,
+    session: String,
+}
+
 pub(crate) struct Attach {
     destination: Destination,
     home: Home,
@@ -513,21 +524,7 @@ impl TerminalHost {
         merged: &[String],
         terminal_home: Option<&str>,
     ) -> Result<Attach, String> {
-        if !is_id(board) || !is_id(tile) {
-            return Err("Terminal board or tile ID is invalid".into());
-        }
-        let destination = match (&self.board, hosted) {
-            #[cfg(unix)]
-            (BoardHost::Local, None) => Destination::Local,
-            #[cfg(unix)]
-            (BoardHost::Local, Some(host)) => Destination::Hosted(Ssh::new("ssh", host, true)?),
-            (BoardHost::Ssh { program, target }, None) => {
-                Destination::Board(Ssh::new(program, target, true)?)
-            }
-            (BoardHost::Ssh { program, .. }, Some(host)) => {
-                Destination::Hosted(Ssh::new(program, host, true)?)
-            }
-        };
+        let destination = self.destination(board, tile, hosted, true)?;
         let home = self.home(terminal_home)?;
         Ok(Attach {
             destination,
@@ -536,6 +533,38 @@ impl TerminalHost {
             owners: std::iter::once(board.to_owned())
                 .chain(merged.iter().filter(|id| is_id(id)).cloned())
                 .collect(),
+        })
+    }
+
+    pub(crate) fn image_stage(
+        &self,
+        board: &str,
+        tile: &str,
+        hosted: Option<&str>,
+        terminal_home: Option<&str>,
+    ) -> Result<ImageStage, String> {
+        Ok(ImageStage {
+            destination: self.destination(board, tile, hosted, false)?,
+            home: self.home(terminal_home)?,
+            session: format!("{board}-canvas-{tile}"),
+        })
+    }
+
+    fn destination(&self, board: &str, tile: &str, hosted: Option<&str>, tty: bool) -> Result<Destination, String> {
+        if !is_id(board) || !is_id(tile) {
+            return Err("Terminal board or tile ID is invalid".into());
+        }
+        Ok(match (&self.board, hosted) {
+            #[cfg(unix)]
+            (BoardHost::Local, None) => Destination::Local,
+            #[cfg(unix)]
+            (BoardHost::Local, Some(host)) => Destination::Hosted(Ssh::new("ssh", host, tty)?),
+            (BoardHost::Ssh { program, target }, None) => {
+                Destination::Board(Ssh::new(program, target, tty)?)
+            }
+            (BoardHost::Ssh { program, .. }, Some(host)) => {
+                Destination::Hosted(Ssh::new(program, host, tty)?)
+            }
         })
     }
 
@@ -564,6 +593,102 @@ impl TerminalHost {
         }
         Err(format!("Terminal namespace: {HOME_OVERRIDE} must be an absolute POSIX path, or ~/path with an explicit SSH board link"))
     }
+}
+
+impl ImageStage {
+    /// Copies each image, as its name and bytes, to the terminal's host, and gives their paths
+    /// there as the words of one shell command.
+    pub(crate) async fn copy(self, images: &[(String, Vec<u8>)]) -> Result<String, String> {
+        let (_running, stop) = smol::channel::bounded(1);
+        let failed = |failure: AttachFailure| match failure {
+            AttachFailure::Permanent(reason) | AttachFailure::Transient(reason) => reason,
+        };
+        let home = match self.home {
+            Home::Absolute(path) => path,
+            Home::Probe(ssh, relative) => probe_home(ssh, &relative, &stop).await.map_err(failed)?,
+        };
+        let label = home_label(home.as_bytes());
+        let mut paths = Vec::with_capacity(images.len());
+        for (name, bytes) in images {
+            let size = bytes.len().to_string();
+            let args = ["stage", &label, &self.session, name, &size];
+            let command = match &self.destination {
+                #[cfg(unix)]
+                Destination::Local => {
+                    let mut command = std::process::Command::new("/bin/sh");
+                    command.args(["-c", STAGE_IMAGE, "easl"]).args(args).env("EASL_PASTE_BASE", &home);
+                    command
+                }
+                Destination::Board(ssh) | Destination::Hosted(ssh) => {
+                    let base = if matches!(self.destination, Destination::Board(_)) {
+                        Relay::quoted(&home)
+                    } else {
+                        r#""${EASL_PASTE_BASE:-$HOME/.local/state/easl}""#.to_owned()
+                    };
+                    let script = format!("export EASL_PASTE_BASE={base}\n{STAGE_IMAGE}");
+                    let ssh = ssh.clone().prepare(Relay::remote_command(&script, &args), &stop).await.map_err(failed)?;
+                    let mut command = std::process::Command::new(ssh.program);
+                    command.args(ssh.args);
+                    command
+                }
+            };
+            let out = feed(command, bytes).await?;
+            let path = std::str::from_utf8(&out).ok()
+                .map(|path| path.strip_suffix('\n').unwrap_or(path))
+                .filter(|path| {
+                    absolute_home(path) && path.contains("/easl-paste-")
+                        && path.ends_with(&format!("/{label}/{}/{name}", self.session))
+                })
+                .ok_or("The terminal's host returned an invalid image path.")?;
+            paths.push(Relay::quoted(path));
+        }
+        Ok(paths.join(" "))
+    }
+}
+
+/// Runs `command` on `input` and gives what it writes out, if it succeeds.
+async fn feed(command: std::process::Command, input: &[u8]) -> Result<Vec<u8>, String> {
+    use smol::process::{Command, Stdio};
+    let mut command = command;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let mut child = Command::from(command)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| format!("Couldn't copy the image: {err}"))?;
+    #[cfg(unix)]
+    let group = child.id() as libc::pid_t;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let copied = future::or(
+        async {
+            let write = async {
+                // A script that refuses the image closes its end, and says why.
+                let _ = stdin.write_all(input).await;
+                let _ = stdin.close().await;
+                drop(stdin);
+            };
+            Some(future::zip(write, child.output()).await.1)
+        },
+        async {
+            Timer::after(STAGE_TIMEOUT).await;
+            None
+        },
+    ).await;
+    let Some(output) = copied else {
+        #[cfg(unix)]
+        // The copy owns its process group, including any SSH proxy command.
+        unsafe { libc::kill(-group, libc::SIGKILL); }
+        return Err("Copying the image timed out.".into());
+    };
+    let output = output.map_err(|err| format!("Couldn't copy the image: {err}"))?;
+    if !output.status.success() {
+        let reason = diagnostic(&output.stderr).unwrap_or_else(|| output.status.to_string());
+        return Err(format!("Couldn't copy the image: {reason}"));
+    }
+    Ok(output.stdout)
 }
 
 impl Attach {
@@ -794,6 +919,28 @@ pub(super) fn diagnostic(bytes: &[u8]) -> Option<String> {
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_staged_image_is_private_on_its_host_and_a_refused_one_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("it's home");
+        std::fs::create_dir(&home).unwrap();
+        let host = TerminalHost { board: BoardHost::Local, legacy_home: None };
+        let stage = |home: &Path| host.image_stage("brd_a", "obj_b", None, home.to_str()).unwrap();
+        // Larger than a pipe holds, so that the copy must read while it is written.
+        let image = vec![7; 300_000];
+        let paths = smol::block_on(stage(&home).copy(&[("1.png".into(), image.clone()), ("2.gif".into(), b"x".to_vec())])).unwrap();
+        let words = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf '%s\\n' {paths}")]).output().unwrap().stdout;
+        let words = String::from_utf8(words).unwrap();
+        let [first, second] = words.lines().collect::<Vec<_>>()[..] else { panic!("{words}") };
+        assert_eq!(std::fs::read(first).unwrap(), image);
+        assert_eq!(std::fs::metadata(first).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(second.contains("/easl-paste-") && second.ends_with("/brd_a-canvas-obj_b/2.gif"), "{second}");
+        let refused = smol::block_on(stage(&dir.path().join("gone")).copy(&[("1.png".into(), image)])).unwrap_err();
+        assert_eq!(refused, "Couldn't copy the image: easl: staging base is unavailable");
+    }
     use crate::terminal::{Snapshot, Status, TerminalSession};
     use portable_pty::PtySize;
     use smol::channel;

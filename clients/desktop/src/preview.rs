@@ -6,8 +6,11 @@ use super::{
 };
 use crate::model::{Frame, parse_object};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use gpui::RenderImage;
-use image::{DynamicImage, ImageDecoder, Limits, RgbaImage, codecs::png::PngDecoder};
+use gpui::{DevicePixels, RenderImage, SvgRenderer, SvgSize, size};
+use image::{
+    DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage, codecs::png::PngDecoder,
+    imageops::FilterType,
+};
 use serde::Deserialize;
 use smol::{
     channel::Sender,
@@ -15,6 +18,7 @@ use smol::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
 };
 use std::{
+    borrow::Cow,
     fmt,
     future::Future,
     io::{self, Cursor},
@@ -79,8 +83,19 @@ impl fmt::Display for PreviewError {
 
 impl std::error::Error for PreviewError {}
 
+/// An image ready to paint, at most as large as the preview asked for.
+pub struct ImagePreview {
+    pub image: Arc<RenderImage>,
+    /// The image's own width over this one's: the points each pixel spans at 100%, which a tile
+    /// never exceeds.
+    pub span: f32,
+    /// Whether a larger preview would show nothing more.
+    pub whole: bool,
+}
+
 /// Run on a background executor. A separate connection keeps preview reads and large replies
-/// out of the board and terminal links. Cancellation lets the relay reap normally.
+/// out of the board and terminal links. Cancellation lets the relay reap normally. None if the
+/// host has no preview of its own to send and leaves the file to [`image_original`].
 pub async fn image_preview(
     link: &Link,
     board: &str,
@@ -89,7 +104,7 @@ pub async fn image_preview(
     rev: u64,
     max_pixels: u32,
     cancel: impl Future<Output = ()> + Send,
-) -> Result<Option<Arc<RenderImage>>, PreviewError> {
+) -> Result<Option<ImagePreview>, PreviewError> {
     let line = fetch(
         link,
         "image.preview",
@@ -104,8 +119,157 @@ pub async fn image_preview(
     .await?;
     let reply: Reply<'_> = parse_object(&line).map_err(TransportError::Json)?;
     let result = reply.rpc_result(IMAGE_ID)?;
-    let preview = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
-    decode(preview, opening, max_pixels)
+    let preview: Preview<'_> = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
+    let span = match preview {
+        Preview::Preview { natural_width, width, .. } if natural_width > 0 => {
+            natural_width as f32 / width.max(1) as f32
+        }
+        _ => f32::INFINITY,
+    };
+    Ok(decode(preview, opening, max_pixels)?.map(|image| ImagePreview { image, span, whole: false }))
+}
+
+fn file_error(code: &'static str) -> PreviewError {
+    PreviewError::Transport(TransportError::Server { code: code.into(), message: code.into() })
+}
+
+/// The path an image tile's `path` names on its host. A `file://` URL is percent-encoded.
+fn image_file(path: &str) -> Option<Cow<'_, str>> {
+    let Some(rest) = path.strip_prefix("file://") else {
+        return Some(path.into());
+    };
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest).as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    let mut at = 0;
+    while let Some(&byte) = rest.get(at) {
+        if byte == b'%' {
+            let hex = std::str::from_utf8(rest.get(at + 1..at + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(byte);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok().map(Cow::Owned)
+}
+
+/// Reads the image file itself, once the host has authorized it with [`image_preview`]: from this
+/// machine, or over the board's SSH link. Both check again that it is inside the board's root.
+/// None if neither can reach it, as over a custom relay.
+pub async fn image_original(
+    link: &Link,
+    root: &str,
+    path: &str,
+    max_pixels: u32,
+    svg: &SvgRenderer,
+    cancel: impl Future<Output = ()> + Send,
+) -> Result<Option<ImagePreview>, PreviewError> {
+    let path = image_file(path).ok_or_else(|| file_error("refused"))?;
+    let bytes = match link {
+        #[cfg(unix)]
+        Link::Socket(_) => read_image(root, &path)?,
+        Link::Relay(relay) => {
+            let Some(relay) = relay.image_file(root, &path) else {
+                return Ok(None);
+            };
+            let mut bytes = Vec::new();
+            relay
+                .run(|stream| {
+                    future::or(
+                        async {
+                            cancel.await;
+                            Err(TransportError::Unsent)
+                        },
+                        before_deadline(
+                            Instant::now() + RELAY_SUBSCRIBE_TIMEOUT,
+                            "read image",
+                            async {
+                                stream
+                                    .take(MAX_PNG as u64 + 1)
+                                    .read_to_end(&mut bytes)
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(io_error("read image"))
+                            },
+                        ),
+                    )
+                })
+                .await?;
+            bytes
+        }
+    };
+    if bytes.is_empty() {
+        return Err(file_error("unreadable"));
+    }
+    if bytes.len() > MAX_PNG {
+        return Err(file_error("too_large"));
+    }
+    decode_original(bytes, max_pixels, svg).map(Some)
+}
+
+#[cfg(unix)]
+fn read_image(root: &str, path: &str) -> Result<Vec<u8>, PreviewError> {
+    let error = |err: io::Error| {
+        file_error(if err.kind() == io::ErrorKind::NotFound { "not_found" } else { "unreadable" })
+    };
+    let root = std::fs::canonicalize(root).map_err(error)?;
+    let file = std::fs::canonicalize(root.join(path)).map_err(error)?;
+    if !file.starts_with(&root) {
+        return Err(file_error("refused"));
+    }
+    let meta = std::fs::metadata(&file).map_err(error)?;
+    if !meta.is_file() {
+        return Err(file_error("unreadable"));
+    }
+    if meta.len() > MAX_PNG as u64 {
+        return Err(file_error("too_large"));
+    }
+    std::fs::read(file).map_err(error)
+}
+
+fn decode_original(
+    bytes: Vec<u8>,
+    tier: u32,
+    svg: &SvgRenderer,
+) -> Result<ImagePreview, PreviewError> {
+    let unreadable = || file_error("unreadable");
+    let tier = tier.min(MAX_SIDE);
+    let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|_| unreadable())?;
+    if reader.format().is_none() {
+        let start = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+        if !start.contains("<svg") {
+            return Err(unreadable());
+        }
+        let parsed = svg.parse_svg(&bytes).map_err(|_| unreadable())?;
+        let draw = |width: u32| {
+            let width = size(DevicePixels(width.max(1) as i32), DevicePixels(0));
+            svg.render_parsed(&parsed, SvgSize::Size(width)).map_err(|_| unreadable())
+        };
+        let mut image = draw(tier)?;
+        let height = image.size(0).height.0 as u32;
+        if height > tier {
+            image = draw(tier * tier / height)?;
+        }
+        // A drawing has no pixels of its own to stop at.
+        return Ok(ImagePreview { image, span: f32::INFINITY, whole: false });
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|_| unreadable())?;
+    let orientation = decoder.orientation().map_err(|_| unreadable())?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| unreadable())?;
+    image.apply_orientation(orientation);
+    let natural = image.width();
+    let whole = natural.max(image.height()) <= tier;
+    if !whole {
+        image = image.resize(tier, tier, FilterType::CatmullRom);
+    }
+    let span = natural as f32 / image.width().max(1) as f32;
+    Ok(ImagePreview { image: render_image(image.into_rgba8()), span, whole })
 }
 
 /// Reads one bounded HTML or video snapshot. A stale request skips decode, but keeps its
@@ -755,6 +919,8 @@ enum Preview<'a> {
     Preview {
         #[serde(borrow)]
         opening: WireString<'a>,
+        #[serde(default, rename = "naturalWidth")]
+        natural_width: u32,
         width: u32,
         height: u32,
         #[serde(borrow)]
@@ -772,6 +938,7 @@ fn decode(
         width,
         height,
         data,
+        ..
     } = preview
     else {
         return Ok(None);
@@ -839,6 +1006,89 @@ fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
 mod tests {
     use super::*;
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    fn svg() -> SvgRenderer {
+        SvgRenderer::new(Arc::new(()))
+    }
+
+    fn file(image: DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, format).unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn originals_decode_in_every_format_and_stop_at_the_tier() {
+        use image::ImageFormat::{Bmp, Gif, Jpeg, Png, Tiff, WebP};
+        for format in [Bmp, Gif, Jpeg, Png, Tiff, WebP] {
+            let image = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(300, 100, image::Rgb([255, 0, 0])));
+            let bytes = file(image, format);
+            let whole = decode_original(bytes.clone(), 512, &svg()).unwrap();
+            assert_eq!((whole.image.size(0).width.0, whole.span, whole.whole), (300, 1., true), "{format:?}");
+            let [b, g, r, a] = whole.image.as_bytes(0).unwrap()[..4] else { unreachable!() };
+            assert!(r > 250 && g < 5 && b < 5 && a == 255, "{format:?}: {:?}", [r, g, b, a]);
+            let small = decode_original(bytes, 150, &svg()).unwrap();
+            let size = small.image.size(0);
+            assert_eq!((size.width.0, size.height.0, small.span, small.whole), (150, 50, 2., false), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_drawing_fills_the_tier_on_its_longer_side() {
+        let tall = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="40"><rect width="10" height="40" fill="blue"/></svg>"#;
+        let preview = decode_original(tall.to_vec(), 200, &svg()).unwrap();
+        let size = preview.image.size(0);
+        assert_eq!((size.width.0, size.height.0), (50, 200));
+        assert_eq!(preview.image.as_bytes(0).unwrap()[..4], [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_file_that_is_no_image_is_unreadable() {
+        for bytes in [&b"%PDF-1.7"[..], b"\x89PNG\r\n\x1a\n", b"<svg", b"fn main() {}"] {
+            let error = decode_original(bytes.to_vec(), 128, &svg()).err().unwrap();
+            assert!(matches!(error, PreviewError::Transport(TransportError::Server { code, .. }) if code == "unreadable"));
+        }
+    }
+
+    #[test]
+    fn image_paths_decode_only_file_urls() {
+        assert_eq!(image_file("a%20b.png").as_deref(), Some("a%20b.png"));
+        assert_eq!(image_file("file:///r/a%20b.png").as_deref(), Some("/r/a b.png"));
+        assert_eq!(image_file("file://localhost/r/a.png").as_deref(), Some("/r/a.png"));
+        assert_eq!(image_file("file:///r/%zz.png"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_viewer_and_the_ssh_script_read_the_same_files_inside_the_root_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("it's a board");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a b.png"), b"inside").unwrap();
+        std::fs::write(dir.path().join("out.png"), b"outside").unwrap();
+        std::fs::write(root.join("big.png"), vec![1; MAX_PNG + 9]).unwrap();
+        std::os::unix::fs::symlink(root.join("sub/a b.png"), root.join("in-link.png")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("out.png"), root.join("out-link.png")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), root.join("out-folder")).unwrap();
+        let root = root.to_str().unwrap();
+        let absolute = format!("{root}/sub/a b.png");
+        let script = |path: &str| {
+            let args = super::super::relay::read_image_command(root, path);
+            let output = std::process::Command::new("/bin/sh").args(["-c", &args]).output().unwrap();
+            output.status.success().then_some(output.stdout)
+        };
+        for path in ["sub/a b.png", "in-link.png", &absolute] {
+            assert_eq!(read_image(root, path).ok().as_deref(), Some(&b"inside"[..]), "{path}");
+            assert_eq!(script(path).as_deref(), Some(&b"inside"[..]), "{path}");
+        }
+        let outside = dir.path().join("out.png");
+        for path in ["../out.png", "out-link.png", "out-folder/out.png", "sub", "gone.png", outside.to_str().unwrap()] {
+            assert!(read_image(root, path).is_err(), "{path}");
+            assert_eq!(script(path), None, "{path}");
+        }
+        assert!(read_image(root, "big.png").is_err());
+        assert_eq!(script("big.png").unwrap().len(), MAX_PNG + 1);
+    }
 
     #[test]
     fn code_rows_require_matching_opening_revision_and_window() {
@@ -925,6 +1175,7 @@ mod tests {
     fn result(width: u32, data: &str) -> Preview<'_> {
         Preview::Preview {
             opening: WireString("test".into()),
+            natural_width: width,
             width,
             height: 1,
             data: WireString(data.into()),
