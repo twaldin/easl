@@ -1445,16 +1445,19 @@ impl Edits {
             }
             return;
         };
-        let Some(old) = self.reviews.get_mut(&step) else { return };
         let Some(review) = done else {
-            if std::mem::replace(&mut old.refused, true) {
+            if let Some(old) = self.reviews.get_mut(&step)
+                && std::mem::replace(&mut old.refused, true)
+            {
                 passed.push(step);
                 self.passed = passed;
                 self.queued.push_front((QueuedEdit::Replay(direction), self.stroke_failure));
             }
             return;
         };
-        *old = review;
+        // An edit that landed meanwhile forgot the step with the other redos.
+        self.reviews.insert(step, review);
+        self.next = self.next.max(step);
         self.undo.retain(|&local| local != step);
         self.redo.retain(|&local| local != step);
         match direction {
@@ -1760,11 +1763,16 @@ impl Edits {
     }
 
     fn landed(&mut self, step: u64) {
-        for step in &self.redo {
-            self.styles.remove(step);
-            self.reviews.remove(step);
-        }
-        self.redo.clear();
+        // Git can end while the host still answers a redo, which needs its step.
+        let waits = self.pending.as_ref().map(|pending| pending.step);
+        self.redo.retain(|local| {
+            let keep = Some(*local) == waits;
+            if !keep {
+                self.styles.remove(local);
+                self.reviews.remove(local);
+            }
+            keep
+        });
         self.push_undo(step);
     }
 
@@ -1857,10 +1865,11 @@ impl Edits {
             }
             (PendingAction::StyleReplay { direction, skipped }, Ok(EditOutcome::Updated)) => {
                 let skipped_count = skipped.len();
-                if !skipped.is_empty() {
+                // Its step can have gone while the host answered, if the history was full.
+                if let Some(targets) = self.styles.get_mut(&pending.step) {
                     let mut skipped = skipped.into_iter().peekable();
                     let mut index = 0;
-                    self.styles.get_mut(&pending.step).unwrap().retain(|_| {
+                    targets.retain(|_| {
                         let keep = skipped.next_if_eq(&index).is_none();
                         index += 1;
                         keep

@@ -798,6 +798,8 @@ impl Page {
         let Context { id: context } = serde_json::from_str(context.get()).map_err(|_| Fault::Gone)?;
         let (attach, attached) = channel::bounded(1);
         client.opening.lock().unwrap().insert(context.clone(), attach);
+        // A page saves no files, whatever this browser does by default.
+        client.post(None, "Browser.setDownloadBehavior", json!({"behavior": "deny", "browserContextId": context}));
         let mut target = view.metrics(client.display);
         target["url"] = "about:blank".into();
         target["browserContextId"] = context.clone().into();

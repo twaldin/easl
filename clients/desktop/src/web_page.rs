@@ -34,6 +34,9 @@ use std::{
 
 /// How much of a file one answer carries; the page asks for the rest of a video as it plays.
 const CHUNK: u64 = 1024 * 1024;
+/// The same of a file from an SSH host, which every answer copies whole again. Larger, and two of the
+/// largest would not fit in [`IN_FLIGHT`].
+const COPIED_CHUNK: u64 = 8 * CHUNK;
 /// The largest file a page loads whole, and the largest that it loads from an SSH host at all.
 const WHOLE: u64 = 32 * 1024 * 1024;
 /// How long a page gets to say that it has drawn, before it is shown as it is.
@@ -371,13 +374,13 @@ fn mime(path: &str) -> &'static str {
     }
 }
 
-/// The bytes that a `Range` header asks for of `size`, at most [`CHUNK`] of them: where they
-/// start, and how many. None without a range that this can serve.
-fn range(header: Option<&str>, size: u64) -> Option<(u64, u64)> {
+/// The bytes that a `Range` header asks for of `size`, at most `most` of them: where they start,
+/// and how many. None without a range that this can serve.
+fn range(header: Option<&str>, size: u64, most: u64) -> Option<(u64, u64)> {
     let (start, end) = header?.strip_prefix("bytes=")?.split_once('-')?;
     let start: u64 = start.parse().ok()?;
     let end = if end.is_empty() { size.checked_sub(1)? } else { end.parse::<u64>().ok()?.min(size.checked_sub(1)?) };
-    (start <= end).then(|| (start, (end - start + 1).min(CHUNK)))
+    (start <= end).then(|| (start, (end - start + 1).min(most)))
 }
 
 /// The file `path` of `root` as it was at `commit`, up to [`EXCERPT_BYTES`].
@@ -569,7 +572,7 @@ impl Session {
         };
         let size = file.size();
         let header = request.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("range")).and_then(|(_, value)| value.as_str());
-        let part = range(header, size);
+        let part = range(header, size, if matches!(file, File::Memory(_)) { COPIED_CHUNK } else { CHUNK });
         if header.is_some() && part.is_none() {
             return self.fulfill(&id, 416, "text/plain", b"", &[("Content-Range", format!("bytes */{size}"))]).await;
         }
@@ -1628,14 +1631,14 @@ mod tests {
 
     #[test]
     fn ranges_stay_inside_the_file_and_one_answer() {
-        assert_eq!(range(Some("bytes=0-"), 10), Some((0, 10)));
-        assert_eq!(range(Some("bytes=4-6"), 10), Some((4, 3)));
-        assert_eq!(range(Some("bytes=4-600"), 10), Some((4, 6)));
-        assert_eq!(range(Some("bytes=5-"), 3 * CHUNK), Some((5, CHUNK)));
+        assert_eq!(range(Some("bytes=0-"), 10, CHUNK), Some((0, 10)));
+        assert_eq!(range(Some("bytes=4-6"), 10, CHUNK), Some((4, 3)));
+        assert_eq!(range(Some("bytes=4-600"), 10, CHUNK), Some((4, 6)));
+        assert_eq!(range(Some("bytes=5-"), 3 * CHUNK, CHUNK), Some((5, CHUNK)));
         for header in ["bytes=10-", "bytes=6-4", "bytes=-5", "bytes=a-b", "items=0-1"] {
-            assert_eq!(range(Some(header), 10), None, "{header}");
+            assert_eq!(range(Some(header), 10, CHUNK), None, "{header}");
         }
-        assert_eq!(range(Some("bytes=0-"), 0), None);
+        assert_eq!(range(Some("bytes=0-"), 0, CHUNK), None);
     }
 
     #[test]

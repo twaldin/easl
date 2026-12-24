@@ -573,7 +573,8 @@ impl ChangesKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::canvas_edit::Edits;
+    use super::super::canvas_edit::{Edits, Selection};
+    use easl_desktop::{DrawingChange, DrawingColor, EditOutcome};
     use gpui::Keystroke;
     use serde_json::json;
 
@@ -594,6 +595,61 @@ mod tests {
         let tile = replay.review.tile.clone();
         edits.finish_review(Some(replay), Some(step(&scene.board, &tile)));
         Some(tile)
+    }
+
+    /// `brd_one` with two shapes in these colors.
+    fn shapes(first: &str, second: &str) -> Scene {
+        let objects = [("obj_a", first), ("obj_b", second)].map(|(id, color)| json!({
+            "id": id, "type": "shape", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 80, "h": 60},
+            "props": {"kind": "rect", "color": color},
+        }));
+        let snapshot = json!({"board": "brd_one", "root": "/r", "opening": "one", "revision": 1, "objects": objects});
+        Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    }
+
+    /// Colors both shapes blue on the host.
+    fn color(edits: &mut Edits) {
+        let mut selection = Selection::default();
+        selection.toggle("obj_a");
+        selection.toggle("obj_b");
+        edits.queue_style(&selection, DrawingChange::Color(DrawingColor::Blue));
+        edits.next_queued_edit(&shapes("red", "red")).unwrap();
+        edits.finish(Ok(EditOutcome::Updated));
+    }
+
+    #[test]
+    fn a_redo_by_git_can_be_undone_even_if_an_edit_landed_meanwhile() {
+        let one = board("brd_one");
+        let mut edits = Edits::default();
+        edits.finish_review(None, Some(step("brd_one", "tile")));
+        assert_eq!(replay(&mut edits, &one, Replay::Undo).as_deref(), Some("tile"));
+        edits.queue_replay(Replay::Redo);
+        edits.next_queued_edit(&one);
+        let redo = edits.take_review_replay().unwrap();
+        color(&mut edits);
+        edits.finish_review(Some(redo), Some(step("brd_one", "tile")));
+        assert_eq!(replay(&mut edits, &one, Replay::Undo).as_deref(), Some("tile"));
+    }
+
+    #[test]
+    fn an_action_by_git_leaves_a_redo_that_the_host_still_answers_its_step() {
+        let (red, blue) = (shapes("red", "red"), shapes("blue", "blue"));
+        let mut edits = Edits::default();
+        color(&mut edits);
+        edits.queue_replay(Replay::Undo);
+        edits.next_queued_edit(&blue).unwrap();
+        edits.finish(Ok(EditOutcome::Updated));
+        // Another viewer changed one of the shapes, which the redo skips.
+        edits.queue_replay(Replay::Redo);
+        edits.next_queued_edit(&shapes("red", "green")).unwrap();
+        edits.finish_review(None, Some(step("brd_one", "tile")));
+        edits.finish(Ok(EditOutcome::Updated));
+        assert_eq!(edits.notice.as_deref(), Some("Redone. Skipped 1 changed on the host."));
+        // Both can be undone, the later one first.
+        edits.queue_replay(Replay::Undo);
+        edits.next_queued_edit(&shapes("blue", "green")).expect("the undo of the color");
+        edits.finish(Ok(EditOutcome::Updated));
+        assert_eq!(replay(&mut edits, &red, Replay::Undo).as_deref(), Some("tile"));
     }
 
     #[test]
