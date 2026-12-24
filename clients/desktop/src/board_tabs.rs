@@ -1,6 +1,7 @@
 use super::{Availability, ChromeTextSize, Viewer, center, connect::{self, HostKey}, note_editor::NoteEditor, short_line};
 use super::attention::{self, Item, Landing};
 use super::canvas_edit::Edits;
+use super::notifications;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{ACCENT, HIGHLIGHT, INK, MUTED, RAISED};
@@ -191,14 +192,38 @@ fn board_missing(error: &TransportError) -> bool {
     matches!(error, TransportError::Server { code, .. } if code == "not_found")
 }
 
-async fn watch_board_attention(key: &BoardKey, scope: &Mutex<TabScope>, send: smol::channel::Sender<TabAttention>) {
+enum NotificationUpdate {
+    Sample(notifications::Sample, bool),
+    Forget,
+}
+
+async fn watch_board_attention(
+    key: &BoardKey, scope: &Mutex<TabScope>, notify: bool,
+    send: smol::channel::Sender<(TabAttention, Option<NotificationUpdate>)>,
+) {
     let (snapshot, updates) = smol::channel::bounded(1);
     let publish = async {
         let mut summary = TabAttention::default();
         let mut published = None;
+        let mut continued = false;
         while let Ok(update) = updates.recv().await {
-            if summary.update(update) && published.as_ref() != Some(&summary) {
-                if send.send(summary.clone()).await.is_err() { break }
+            let notice = if notify {
+                match &update {
+                    BoardUpdate::AttentionSample(sample) if !sample.closed => Some(NotificationUpdate::Sample(
+                        notifications::Sample::new(&sample.root, sample.opening.as_deref(), &sample.objects),
+                        std::mem::replace(&mut continued, true),
+                    )),
+                    BoardUpdate::AttentionSample(_) | BoardUpdate::Closed | BoardUpdate::Unavailable(_) => {
+                        continued = false;
+                        Some(NotificationUpdate::Forget)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if summary.update(update) && (notice.is_some() || published.as_ref() != Some(&summary)) {
+                if send.send((summary.clone(), notice)).await.is_err() { break }
                 published = Some(summary.clone());
             }
         }
@@ -633,7 +658,10 @@ impl Viewer {
     }
 
     pub(super) fn land_on_tab(&mut self, key: BoardKey, landing: Landing, window: &mut Window, cx: &mut Context<Self>) {
-        if self.board_tabs.landing.is_some() || !self.can_land_attention() {
+        if matches!(landing, Landing::Notification(_)) {
+            self.board_tabs.landing = None;
+        }
+        if self.board_tabs.landing.is_some() || !self.can_land_on_tab(&landing) {
             return;
         }
         let Some(tab) = self.board_tabs.tabs.iter().find(|tab| tab.key == key) else { return };
@@ -667,12 +695,20 @@ impl Viewer {
         }));
     }
 
+    fn can_land_on_tab(&self, landing: &Landing) -> bool {
+        if matches!(landing, Landing::Notification(_)) {
+            self.can_change_tab()
+        } else {
+            self.can_land_attention()
+        }
+    }
+
     fn finish_tab_landing(
         &mut self, pending: PendingLanding, sample: Result<Scene, bool>, window: &mut Window, cx: &mut Context<Self>,
     ) {
         let PendingLanding { from, key, generation, intent, target, mut live, receive, host, answers } = pending;
         self.board_tabs.landing = None;
-        if self.board_tabs.active_key() != Some(&from) || !self.can_land_attention() {
+        if self.board_tabs.active_key() != Some(&from) || !self.can_land_on_tab(&intent) {
             return;
         }
         let history = if let Landing::History(step) = intent {
@@ -703,7 +739,7 @@ impl Viewer {
                 return;
             }
         };
-        let visit = if let Landing::Visit(id) = &intent {
+        let visit = if let Landing::Visit(id) | Landing::Notification(id) = &intent {
             let mut camera = self.board_tabs.parked.get(&key).and_then(|p| p.camera)
                 .unwrap_or_else(|| {
                     let mut camera = Camera::default();
@@ -722,7 +758,7 @@ impl Viewer {
             self.decline_tab_landing(intent, true, window, cx);
             return;
         }
-        if matches!(intent, Landing::Visit(_)) && visit.is_none() {
+        if matches!(intent, Landing::Visit(_) | Landing::Notification(_)) && visit.is_none() {
             drop(scope);
             self.board_tabs.tabs[index].attention = TabAttention::live(attention::items(&scene));
             self.edits.notice = Some("That tile no longer needs you".into());
@@ -783,6 +819,7 @@ impl Viewer {
             } else if tab.watch.is_none() {
                 let key = tab.key.clone();
                 let scope = tab.scope.clone();
+                let notify = self.notifications.enabled();
                 tab.watch = Some(cx.spawn_in(window, async move |this, cx| {
                     let mut failures = 0;
                     loop {
@@ -790,11 +827,17 @@ impl Viewer {
                         let endpoint = key.clone();
                         let scope = scope.clone();
                         cx.background_executor().spawn(async move {
-                            watch_board_attention(&endpoint, &scope, send).await;
+                            watch_board_attention(&endpoint, &scope, notify, send).await;
                         }).detach();
-                        while let Ok(needs) = receive.recv().await {
+                        while let Ok((needs, notice)) = receive.recv().await {
                             failures = 0;
-                            if this.update_in(cx, |viewer, _, cx| {
+                            if this.update_in(cx, |viewer, window, cx| {
+                                match notice {
+                                    Some(NotificationUpdate::Sample(sample, continued)) =>
+                                        viewer.notifications.observe(&key, sample, continued, window, cx),
+                                    Some(NotificationUpdate::Forget) => viewer.notifications.forget(&key),
+                                    None => {}
+                                }
                                 if let Some(tab) = viewer.board_tabs.tabs.iter_mut().find(|tab| tab.key == key)
                                     && tab.attention != needs
                                 {
@@ -804,6 +847,7 @@ impl Viewer {
                             }).is_err() { return }
                         }
                         if this.update_in(cx, |viewer, _, cx| {
+                            viewer.notifications.forget(&key);
                             if let Some(tab) = viewer.board_tabs.tabs.iter_mut().find(|tab| tab.key == key)
                                 && tab.attention.needs().is_some()
                             {
@@ -858,6 +902,7 @@ impl Viewer {
             self.park_board();
         }
         let closing = &self.board_tabs.tabs[index].key;
+        self.notifications.forget(closing);
         if let Some((&link, board)) = self.board_tabs.draining.iter_mut().find(|(_, board)| &board.key == closing) {
             board.edits.reset("Tab closed");
             self.finish_draining_board(link);
@@ -875,6 +920,7 @@ impl Viewer {
 
     pub(super) fn board_was_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.board_tabs.active;
+        self.forget_active_notifications();
         self.park_board();
         if let Some(next) = active.and_then(|index| self.board_tabs.remove(index)) {
             self.availability = Availability::EmptyHost;
@@ -896,7 +942,8 @@ impl Viewer {
         let follower = self.live.replace(Follower::new(follower.link().clone())).unwrap();
         let host = self.host.take().unwrap();
         let updates = self.updates.take().unwrap();
-        let edits = std::mem::take(&mut self.edits);
+        let mut edits = std::mem::take(&mut self.edits);
+        self.edits.keep_reviews(&mut edits);
         let scene = self.park_board_state().unwrap();
         self.board_tabs.draining.insert(self.link, DrainingBoard { key, scene, edits, host, follower, updates });
         true
@@ -1427,7 +1474,7 @@ mod tests {
                 let watch_key = b.clone();
                 let watch_scope = scope.clone();
                 let _watcher = smol::spawn(async move {
-                    watch_board_attention(&watch_key, &watch_scope, summaries).await;
+                    watch_board_attention(&watch_key, &watch_scope, false, summaries).await;
                 });
                 smol::block_on(future::or(async {
                     let (stream, _) = listener.accept().await.unwrap();
@@ -1482,14 +1529,14 @@ mod tests {
 
                 smol::block_on(future::or(async {
                     for tile in ["obj_first", "obj_second"] {
-                        let summary = receive.recv().await.unwrap();
+                        let (summary, _) = receive.recv().await.unwrap();
                         assert_eq!(summary.needs().unwrap()[0].id(), tile);
                     }
                     if lifecycle == "new opening snapshot" {
-                        let summary = receive.recv().await.unwrap();
+                        let (summary, _) = receive.recv().await.unwrap();
                         assert_eq!(summary.needs().unwrap()[0].id(), "obj_new");
                     } else if closed {
-                        let summary = receive.recv().await.unwrap();
+                        let (summary, _) = receive.recv().await.unwrap();
                         assert!(summary.needs().is_none());
                     }
                     assert!(receive.recv().await.is_err());

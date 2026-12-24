@@ -3391,7 +3391,7 @@ fn window_id() -> String {
     format!("vw_{}", unique_tail())
 }
 
-fn submission_id() -> String {
+pub(super) fn submission_id() -> String {
     format!("sub_{}", unique_tail())
 }
 
@@ -3449,7 +3449,7 @@ fn clip(text: &str, limit: usize) -> String {
     out
 }
 
-fn rfc3339(secs: i64) -> String {
+pub(super) fn rfc3339(secs: i64) -> String {
     let secs = secs.max(0) as u64;
     let days = secs / 86_400;
     let tod = secs % 86_400;

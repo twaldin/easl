@@ -48,17 +48,16 @@ const SSH_OPTIONS: [&str; 8] = [
     "-o",
     "ServerAliveCountMax=3",
 ];
-/// Writes out the regular file `$2`, resolved against the root `$1` that it must be inside, up to
-/// the host's 4 MiB image limit and the byte past it that tells it is larger.
+/// Finds the regular file `$2`, resolved against the root `$1` that it must be inside, as `$file`.
 #[cfg(feature = "viewer")]
-const READ_IMAGE: &str = r#"root=$(cd -P -- "$1" && pwd -P) || exit 3
+const CONFINED_FILE: &str = r#"root=$(cd -P -- "$1" && pwd -P) || exit 3
 case $2 in /*) file=$2 ;; *) file=$root/$2 ;; esac
 [ ! -L "$file" ] || file=$(readlink -f -- "$file") || exit 3
 folder=$(cd -P -- "$(dirname -- "$file")" && pwd -P) || exit 3
 file=${folder%/}/$(basename -- "$file")
 case $file in "${root%/}"/*) ;; *) exit 3 ;; esac
 [ -f "$file" ] && [ ! -L "$file" ] || exit 3
-exec head -c 4194305 < "$file""#;
+"#;
 /// How long a relay that ended the link has to exit by itself, and then for its stderr to end.
 const GRACE: Duration = Duration::from_millis(500);
 #[cfg(not(target_os = "macos"))]
@@ -105,11 +104,32 @@ impl Relay {
     /// `root`, instead of one that relays the socket.
     #[cfg(feature = "viewer")]
     pub(super) fn image_file(&self, root: &str, path: &str) -> Option<Self> {
+        self.running(read_image_command(root, path))
+    }
+
+    /// The same SSH link running a script that writes out how many bytes the file `path` under
+    /// `root` has, on a line, and then up to `limit` of them and one more.
+    #[cfg(feature = "viewer")]
+    pub(super) fn sized_file(&self, root: &str, path: &str, limit: u64) -> Option<Self> {
+        let script = format!("{CONFINED_FILE}wc -c < \"$file\" && exec head -c {} < \"$file\"", limit + 1);
+        self.running(Self::remote_command(&script, &[root, path]))
+    }
+
+    /// The same SSH link running `command` on the host. None over a custom relay.
+    #[cfg(feature = "viewer")]
+    pub(super) fn running(&self, command: String) -> Option<Self> {
         self.ssh_endpoint()?;
         let target = self.args.iter().position(|arg| arg == "--")? + 1;
         let mut args = self.args[..=target].to_vec();
-        args.push(read_image_command(root, path));
+        args.push(command);
         Some(Self { program: self.program.clone(), args, ssh_endpoint: None })
+    }
+
+    /// `script` with `args` in a shell on this machine.
+    #[cfg(all(unix, feature = "viewer"))]
+    pub(super) fn local_script(script: &str, args: &[&str]) -> Self {
+        let args = ["-c", script, "easl"].iter().chain(args).map(|arg| (*arg).to_owned()).collect();
+        Self { program: "/bin/sh".into(), args, ssh_endpoint: None }
     }
 
     /// `word` as one word of a POSIX shell command.
@@ -501,7 +521,9 @@ fn remote_path(path: &str) -> Result<String, String> {
 
 #[cfg(feature = "viewer")]
 pub(super) fn read_image_command(root: &str, path: &str) -> String {
-    Relay::remote_command(READ_IMAGE, &[root, path])
+    // The host's 4 MiB image limit and the byte past it that tells it is larger.
+    let script = format!("{CONFINED_FILE}exec head -c 4194305 < \"$file\"");
+    Relay::remote_command(&script, &[root, path])
 }
 
 /// `RemoteHost.quote`: a safe word as it is, anything else in single quotes.

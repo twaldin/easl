@@ -47,7 +47,7 @@ fn inside(path: &str, root: &str) -> Option<String> {
 
 /// The spot nearest `frame` that is clear of the tiles in `taken`, beside one of them unless
 /// `frame` is clear itself.
-fn clear_spot(frame: Frame, taken: &[Frame]) -> Frame {
+pub(super) fn clear_spot(frame: Frame, taken: &[Frame]) -> Frame {
     let clear = |at: Frame| {
         let room = Frame { x: at.x - GAP + 1., y: at.y - GAP + 1., w: at.w + 2. * GAP - 2., h: at.h + 2. * GAP - 2. };
         !taken.iter().any(|tile| tile.intersects(room))
@@ -90,7 +90,7 @@ fn tile(path: String, at: [f64; 2], taken: &mut Vec<Frame>, group: Option<&str>)
     }
 }
 
-fn taken(scene: &Scene) -> Vec<Frame> {
+pub(super) fn taken(scene: &Scene) -> Vec<Frame> {
     scene.objects.iter()
         .filter(|object| object.kind != Kind::Group && !super::drawing(&object.kind))
         .filter_map(|object| object.drawable_frame())
@@ -115,8 +115,9 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Creates `tiles` in one step, unless the board moved on from `scope` while they were found.
-    fn create_files(&mut self, scope: (u64, u64), tiles: Vec<PasteObject>, cx: &mut Context<Self>) {
+    /// Creates `tiles` in `group` in one step, unless the board moved on from `scope` while they
+    /// were found.
+    fn create_files(&mut self, scope: (u64, u64), tiles: Vec<PasteObject>, group: Option<String>, cx: &mut Context<Self>) {
         let Some(scene) = self.edit_scene().filter(|scene| (self.link, scene.epoch) == scope) else { return };
         if self.edits.busy() {
             return self.say("Another edit is still saving.", cx);
@@ -124,7 +125,7 @@ impl Viewer {
         let notice = if tiles.len() == 1 { "Opened file.".into() } else { format!("Opened {} files.", tiles.len()) };
         let action = EditAction::Batch {
             rev: scene.revision,
-            edit: BatchEdit::Paste { objects: tiles, notice, group: self.entered_group.clone() },
+            edit: BatchEdit::Paste { objects: tiles, notice, group },
         };
         let edit = self.edits.author(scope.1, action);
         self.send_edit(edit);
@@ -151,6 +152,7 @@ impl Viewer {
         let scope = (self.link, scene.epoch);
         let (root, mut taken) = (scene.root.clone(), taken(scene));
         let (at, group) = (self.camera.world(position), self.entered_group.clone());
+        let into = group.clone();
         let paths = paths.to_vec();
         let found = cx.background_executor().spawn(async move {
             dropped(&root, &paths).into_iter()
@@ -163,7 +165,7 @@ impl Viewer {
                 if tiles.is_empty() {
                     viewer.say("Not in the board folder.", cx);
                 } else {
-                    viewer.create_files(scope, tiles, cx);
+                    viewer.create_files(scope, tiles, into, cx);
                 }
             });
         }).detach();
@@ -201,6 +203,7 @@ impl Viewer {
         let on_disk = local.then(|| Path::new(&scene.root).join(&file));
         let [x, y] = self.camera.world(center(self.navigation_viewport(window)));
         let group = self.entered_group.clone();
+        let into = group.clone();
         self.leave_tile(window, cx);
         let found = cx.background_executor().spawn(async move {
             let missing = on_disk.is_some_and(|file| !file.is_file());
@@ -209,7 +212,7 @@ impl Viewer {
         cx.spawn(async move |this, cx| {
             let tile = found.await;
             let _ = this.update(cx, |viewer, cx| match tile {
-                Some(tile) => viewer.create_files(scope, vec![tile], cx),
+                Some(tile) => viewer.create_files(scope, vec![tile], into, cx),
                 None => viewer.say("File not found.", cx),
             });
         }).detach();

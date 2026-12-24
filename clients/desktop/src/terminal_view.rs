@@ -1219,7 +1219,7 @@ impl Viewer {
                 let read = clipboard::text(cx, session, self.terminals.stamp());
                 cx.spawn(async move |this, cx| {
                     let read = read.await;
-                    if read.is_none() {
+                    if read.as_ref().is_none_or(|text| text.len() == 0) {
                         let image = this.update(cx, |viewer, cx| {
                             viewer.terminal_takes_paste(session).then(|| clipboard::image(cx))
                         });
@@ -1428,6 +1428,7 @@ impl Viewer {
                     return true;
                 }
                 ScrollRoute::Code { id, rev, layout } => {
+                    self.code.follow_interaction(id, *rev);
                     if self.code.scroll(id, *rev, CodeTiles::scroll_delta(event.delta), *layout)
                         || self.code.retry_due(id, *rev)
                     {
@@ -1525,9 +1526,16 @@ impl Viewer {
             match object.kind {
                 Kind::Code
                     if let Some(layout) = CodeLayout::new(object, frame, zoom)
-                        && layout.rows.contains(position)
-                        && self.code.can_scroll(id, rev, delta, layout) =>
+                        && layout.rows.contains(position) =>
                 {
+                    let rev = self.code.follow_interaction(id, rev);
+                    if !self.code.can_scroll(id, rev, delta, layout) {
+                        if object.followed_terminal().is_some() {
+                            return true;
+                        }
+                        self.terminals.scroll.as_mut().unwrap().route = Some(ScrollRoute::Canvas);
+                        return false;
+                    }
                     let moved = self.code.scroll(id, rev, delta, layout);
                     if moved || self.code.retry_due(id, rev) {
                         cx.notify();

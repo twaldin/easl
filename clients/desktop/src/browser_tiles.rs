@@ -1,6 +1,8 @@
 use super::browser_dialog::PageDialog;
 use super::canvas_edit::Replay;
-use super::{CanvasHit, HIGHLIGHT, MUTED, PANEL, PREVIEW_HEIGHT, Tool, Viewer, image_body, image_tiles, titled, xy};
+use super::{
+    CanvasHit, HIGHLIGHT, MUTED, PANEL, PREVIEW_HEIGHT, Tool, Viewer, graph_body, image_body, image_tiles, titled, xy,
+};
 use crate::answering::typed_key;
 use easl_desktop::browser_surface::{Answer, AnswerValue, DialogKind, Input, Output, Picture, stream};
 use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
@@ -14,6 +16,8 @@ use smol::channel::{self, Receiver, Sender, TrySendError};
 use std::collections::{HashMap, VecDeque};
 
 const STREAMS: usize = 4;
+/// The slot after the host's streams is for the one page this viewer runs itself.
+pub(super) const LOCAL: usize = STREAMS;
 const INPUTS: usize = 256;
 const DISPLAY_EDGE: f64 = 1280.;
 const DIALOGS: usize = 16;
@@ -25,7 +29,7 @@ pub(super) struct Browsers {
     scope: Option<(u64, u64)>,
     next: u64,
     next_gesture: u64,
-    jobs: [Option<Job>; STREAMS],
+    jobs: [Option<Job>; STREAMS + 1],
     failed: HashMap<String, Option<String>>,
     drawers: Vec<(String, String)>,
     typing: Option<u64>,
@@ -34,6 +38,17 @@ pub(super) struct Browsers {
     releases: HashMap<u8, (u64, Value)>,
     fallback_releases: HashMap<String, (u64, Value)>,
     dialogs: VecDeque<PageDialog>,
+}
+
+/// A slot's ends for the worker that fills it.
+pub(super) struct Opening {
+    pub(super) ticket: u64,
+    pub(super) input: Receiver<Input>,
+    pub(super) sender: Sender<Input>,
+    pub(super) output: Sender<Output>,
+    pub(super) shown: Receiver<Output>,
+    /// Dropped once nothing of the worker is left.
+    pub(super) finish: Sender<()>,
 }
 
 struct Job {
@@ -250,7 +265,7 @@ impl Browsers {
         if self.scope.is_none() {
             return false;
         }
-        for job in self.jobs.iter_mut().flatten() {
+        for job in self.jobs[..STREAMS].iter_mut().flatten() {
             if job.input.is_some() && !visible.iter().any(|(object, _)| job.shows(object)) {
                 job.cancel();
                 job.clear_picture(window);
@@ -264,7 +279,7 @@ impl Browsers {
             self.blur();
         }
         for &(object, scale) in visible.iter().rev() {
-            let Some(slot) = self.jobs.iter().position(Option::is_none) else {
+            let Some(slot) = self.jobs[..STREAMS].iter().position(Option::is_none) else {
                 break;
             };
             if self.failed.get(&object.id) == Some(&object.drawing_machine)
@@ -291,26 +306,44 @@ impl Browsers {
         };
         let board = board.to_owned();
         let id = object.id.clone();
-        let (input, receive) = channel::bounded(INPUTS);
-        let (send, outputs) = channel::bounded(DIALOGS);
+        let Opening { input, sender, output, shown, finish, .. } = self.occupy(slot, object);
+        cx.background_executor()
+            .spawn(async move {
+                let _ = stream(&link, &board, &id, scale, input, sender, output).await;
+                drop(finish);
+            })
+            .detach();
+        self.watch(slot, shown, |_, _| {}, window, cx);
+    }
+
+    pub(super) fn occupy(&mut self, slot: usize, object: &BoardObject) -> Opening {
+        let (sender, input) = channel::bounded(INPUTS);
+        let (output, shown) = channel::bounded(DIALOGS);
         let (finish, done) = channel::bounded::<()>(1);
         self.next += 1;
         self.jobs[slot] = Some(Job {
             ticket: self.next,
             id: object.id.clone(),
             drawer: object.drawing_machine.clone(),
-            input: Some(input.clone()),
+            input: Some(sender.clone()),
             picture: None,
             notice: None,
-            scroll_gestures: false,
-            done: done.clone(),
+            scroll_gestures: slot == LOCAL,
+            done,
         });
-        cx.background_executor()
-            .spawn(async move {
-                let _ = stream(&link, &board, &id, scale, receive, input, send).await;
-                drop(finish);
-            })
-            .detach();
+        Opening { ticket: self.next, input, sender, output, shown, finish }
+    }
+
+    /// Shows what the worker of `slot` sends until it ends. `ended` runs before its last picture goes.
+    pub(super) fn watch(
+        &self,
+        slot: usize,
+        outputs: Receiver<Output>,
+        ended: impl FnOnce(&mut Viewer, &mut Window) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Viewer>,
+    ) {
+        let done = self.jobs[slot].as_ref().unwrap().done.clone();
         cx.spawn_in(window, async move |viewer, cx| {
             while let Ok(output) = outputs.recv().await {
                 if viewer
@@ -323,9 +356,10 @@ impl Browsers {
                 }
             }
             let _ = viewer.update_in(cx, |viewer, window, cx| {
+                ended(viewer, window);
                 let browsers = &mut viewer.browsers;
                 let job = browsers.jobs[slot].as_mut().unwrap();
-                if job.input.is_some() {
+                if slot != LOCAL && job.input.is_some() {
                     browsers
                         .failed
                         .insert(std::mem::take(&mut job.id), job.drawer.take());
@@ -369,6 +403,38 @@ impl Browsers {
                 let _ = done.recv().await;
             }
         }
+    }
+
+    /// Whether the slot of the viewer's own page is free: a page that ended still draws its last still.
+    pub(super) fn local_free(&self) -> bool {
+        self.jobs[LOCAL].is_none()
+    }
+
+    /// Shows `picture` where the viewer's own page will be, so that a click there is already the page's.
+    pub(super) fn show_local(&mut self, picture: Picture) {
+        if let Some(job) = &mut self.jobs[LOCAL] {
+            job.picture = Some(picture);
+        }
+    }
+
+    /// Ends the viewer's own page. Its last picture stays until its still is there.
+    pub(super) fn end_local(&mut self) {
+        if let Some(input) = self.jobs[LOCAL].as_ref().and_then(|job| job.input.as_ref()) {
+            input.close();
+        }
+    }
+
+    pub(super) fn local_image(&self) -> Option<&std::sync::Arc<gpui::RenderImage>> {
+        Some(&self.jobs[LOCAL].as_ref()?.picture.as_ref()?.image)
+    }
+
+    pub(super) fn is_local(&self, ticket: u64) -> bool {
+        self.jobs[LOCAL].as_ref().is_some_and(|job| job.ticket == ticket)
+    }
+
+    pub(super) fn type_in(&mut self, ticket: u64) {
+        self.typing = Some(ticket);
+        self.send(ticket, json!({"kind":"focus", "on":true}));
     }
 
     fn active(&self, ticket: u64) -> Option<&Job> {
@@ -543,8 +609,7 @@ impl Browsers {
 
     pub(super) fn resume_typing(&mut self, ticket: u64, single: Option<&str>) {
         if single.is_some() && self.active(ticket).map(|job| job.id.as_str()) == single {
-            self.typing = Some(ticket);
-            self.send(ticket, json!({"kind":"focus", "on":true}));
+            self.type_in(ticket);
         }
     }
 
@@ -811,7 +876,11 @@ impl Viewer {
     }
 
     fn browser_target(&self, job: &Job, picture: &Picture, frame: Frame) -> Option<(Frame, Target)> {
-        let body = body(frame, self.camera.zoom())?;
+        let body = if self.browsers.is_local(job.ticket) {
+            (titled(frame, self.camera.zoom()) && frame.h >= PREVIEW_HEIGHT).then(|| graph_body(frame))
+        } else {
+            body(frame, self.camera.zoom())
+        }?;
         let raster = picture.image.size(0);
         let fit = fit(body, [f64::from(raster.width.0), f64::from(raster.height.0)]);
         Some((body, Target { ticket: job.ticket, fit, size: picture.size }))
@@ -857,9 +926,7 @@ impl Viewer {
         if self.browsers.typing != Some(target.ticket) {
             self.selection.select(&job.id);
             self.browsers.blur();
-            self.browsers.typing = Some(target.ticket);
-            self.browsers
-                .send(target.ticket, json!({"kind":"focus", "on":true}));
+            self.browsers.type_in(target.ticket);
         }
         self.browsers.clear_notice(target.ticket);
         self.drag = None;
@@ -953,8 +1020,11 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let stroke = typed_key(event);
-        if crate::terminal::release_focus(&stroke) {
+        if crate::terminal::release_focus(&stroke) || stroke.key == "escape" && self.web.loading(ticket) {
             self.browsers.blur();
+            if self.browsers.is_local(ticket) {
+                self.browsers.end_local();
+            }
             self.latch_key();
             cx.notify();
         } else if stroke.key != "space"

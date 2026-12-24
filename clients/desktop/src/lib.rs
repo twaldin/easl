@@ -9,7 +9,7 @@ pub use model::{
     RouteStyle, Scene, Shape, ShapeKind, Stroke,
 };
 #[cfg(feature = "viewer")]
-pub use model::{MermaidLine, NoteKind, Problem, note_lines};
+pub use model::{Comparison, MermaidLine, NoteKind, Problem, note_lines};
 #[cfg(unix)]
 pub use transport::probe_local_socket;
 #[cfg(feature = "viewer")]
@@ -17,10 +17,14 @@ pub use transport::{AttentionLifecycle, BrowserCommand, browser_call, browser_su
 #[cfg(feature = "viewer")]
 pub use transport::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, PreviewError,
-    changes_preview, code_preview, image_original, image_preview, media_file, note_preview, tile_render_preview,
+    changes_preview, code_preview, expand_tabs, image_original, image_preview, media_file, note_preview, tile_render_preview,
+    api_call, copy_host_file,
+    FollowPlace, follow_history, reaim_follow_file,
 };
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
+#[cfg(feature = "viewer")]
+pub use transport::{CodeAnswer, CodeHost, LanguageServer, Place, Position, Question, ServerConfig, Symbol};
 pub use transport::{ClipboardObject, PasteObject};
 pub use transport::{
     Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate,

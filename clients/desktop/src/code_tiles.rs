@@ -1,9 +1,13 @@
 #[path = "code_interaction.rs"]
 mod interaction;
 pub(super) use interaction::CodeInput;
+#[path = "follow_files.rs"]
+mod follow_files;
+pub(super) use follow_files::follow_deletion;
 
 use super::{MONO, TILE_HEADER, Viewer, pixels, titled};
 use super::code_syntax::{self, Language};
+use follow_files::Reading;
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE};
 use easl_desktop::{
     BoardObject, CODE_WINDOW, CodePreview, CodeRequest, Frame, Link, PreviewError, Scene,
@@ -42,7 +46,8 @@ impl Layout {
             return None;
         }
         let header = object.body().is_some_and(|body| !body.lines.is_empty());
-        let top = 1. + TILE_HEADER + 4. + if header { ROW } else { 0. };
+        let top = 1. + TILE_HEADER + 4. + if header { ROW } else { 0. }
+            + if object.follow_history_present() { follow_files::STRIP } else { 0. };
         let count = (((frame.h - top - 1.) / ROW).floor() as usize).min(MAX_ROWS);
         (count > 0).then_some(Self {
             rows: Frame {
@@ -75,7 +80,6 @@ pub(super) trait Source: Sized + 'static {
         read: Read,
         cancel: Sender<()>,
     ) -> impl Future<Output = ResultCode> + Send + 'static;
-    fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64, cx: Option<&Context<Viewer>>) -> Div;
 }
 
 pub(super) struct Read {
@@ -112,10 +116,6 @@ impl Source for CodeSource {
         };
         code_preview(&link, request, cancel.closed()).await
     }
-
-    fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64, _: Option<&Context<Viewer>>) -> Div {
-        paint(object, layout, window, offset, None, None)
-    }
 }
 
 struct Job {
@@ -149,6 +149,11 @@ struct Entry {
     revealed: Option<usize>,
     direction: f64,
     notice: Option<gpui::SharedString>,
+    /// Which of the tiles' reads its newest window came from.
+    edition: u64,
+    /// The windows show what was there before; the next read replaces them.
+    reload: bool,
+    follow: Option<Box<Reading>>,
 }
 
 impl Entry {
@@ -165,6 +170,9 @@ impl Entry {
             revealed: None,
             direction: 1.,
             notice: None,
+            edition: 0,
+            reload: false,
+            follow: None,
         }
     }
 
@@ -199,8 +207,9 @@ impl Entry {
         let target = self
             .target
             .unwrap_or_else(|| {
-                latest.highlight.map_or(latest.start - 1, |(first, _)| {
-                    first.saturating_sub(1 + 3.min(rows - 1))
+                latest.highlight.map_or(latest.start - 1, |(first, last)| {
+                    let context = rows.saturating_sub(last.saturating_sub(first) + 1).min(3);
+                    first.saturating_sub(1 + context)
                 }) as f64
             })
             .clamp(0., max_start);
@@ -236,6 +245,9 @@ impl Entry {
         self.target = Some(target);
         if !self.can_request(retry_at) {
             return Some((shown, None));
+        }
+        if self.reload {
+            return Some((shown, Some((target - PREFETCH).max(0.).floor() as usize + 1)));
         }
         let max_start = self.max_start(rows);
         let probe = (target + self.direction * PREFETCH).clamp(0., max_start);
@@ -279,6 +291,11 @@ impl Entry {
                     self.windows[1] = None;
                 }
                 self.windows[0] = Some(window);
+                if let Some(reading) = &mut self.follow
+                    && reading.flash.is_none()
+                {
+                    reading.flash = Some(now + follow_files::FLASH);
+                }
             }
             Err(PreviewError::Transport(TransportError::Server { code, .. }))
                 if permanent.contains(&code.as_str()) =>
@@ -317,6 +334,7 @@ pub(super) struct PreviewTiles<K> {
     completion_frame: u64,
     waiting_for_slot: bool,
     unsupported: bool,
+    editions: u64,
     entries: HashMap<String, Entry>,
     jobs: [Option<Job>; PARALLEL],
     pending_jump: Option<(String, usize)>,
@@ -333,6 +351,7 @@ impl<K> Default for PreviewTiles<K> {
             completion_frame: 0,
             waiting_for_slot: false,
             unsupported: false,
+            editions: 0,
             entries: HashMap::new(),
             jobs: [None, None],
             pending_jump: None,
@@ -361,7 +380,8 @@ impl<K: Source> PreviewTiles<K> {
             if let Some(scene) = scene {
                 for object in scene.on_board() {
                     if let Some(entry) = self.entries.get_mut(&object.id)
-                        && K::key(object).is_some_and(|key| (object.rev, key) == entry.version)
+                        && K::key(object).is_some_and(|key| (object.rev, key) == entry.version
+                            || object.followed_terminal().is_some() && entry.held())
                     {
                         entry.sample = sample;
                     }
@@ -403,16 +423,11 @@ impl<K: Source> PreviewTiles<K> {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn observe(&mut self, object: &BoardObject, layout: Layout) -> (Option<Div>, Option<Request>) {
-        self.observe_interactive(object, layout, None)
-    }
-
-    pub(super) fn observe_interactive(
-        &mut self, object: &BoardObject, layout: Layout, cx: Option<&Context<Viewer>>,
+    pub(super) fn observe_with(
+        &mut self, object: &BoardObject, layout: Layout, paint: impl FnOnce(&CodePreview, f64) -> Div,
     ) -> (Option<Div>, Option<Request>) {
         let (shown, request) = self.visible_window(object, layout);
-        let body = shown.map(|(entry, window)| K::paint(object, layout, window, entry.shown, cx));
+        let body = shown.map(|(entry, window)| paint(window, entry.shown));
         let body = body.or_else(|| {
             let notice = self.entries.get(&object.id)?.notice.clone()?;
             Some(div().px_2().pt_1().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(notice))
@@ -476,6 +491,9 @@ impl<K: Source> PreviewTiles<K> {
         let entry = self.entries.entry(id.clone()).or_insert_with(|| {
             Entry::new((rev, K::key(object).unwrap()), self.sample, self.frame)
         });
+        if object.followed_terminal().is_some() && entry.follow.is_none() {
+            entry.follow = Some(Box::new(Reading::new(object, &scene.board)));
+        }
         let link = self.link.as_ref().unwrap().clone();
         let read = Read {
             board: scene.board.clone(),
@@ -540,6 +558,13 @@ impl<K: Source> PreviewTiles<K> {
                 repaint |= notice.is_some() && entry.windows[0].is_none();
                 entry.notice = notice.map(|notice| super::short_line(notice).into());
                 repaint |= result.is_ok();
+                if result.is_ok() {
+                    self.editions += 1;
+                    entry.edition = self.editions;
+                    if std::mem::take(&mut entry.reload) {
+                        entry.windows = [None, None];
+                    }
+                }
                 entry.receive(result, now, K::PERMANENT);
             }
         }
@@ -595,6 +620,45 @@ impl<K: Source> PreviewTiles<K> {
         }
     }
 
+    /// Reads the tile again, and shows what it has in the same place until then.
+    pub(super) fn reload(&mut self, id: &str) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.reload = true;
+            entry.retry = Retry::Ready(RETRY_INITIAL);
+            if let Some(slot) = entry.slot.take() {
+                self.jobs[slot].as_mut().unwrap().cancel = None;
+            }
+        }
+    }
+
+    pub(super) fn reloading(&self, id: &str) -> bool {
+        self.entries.get(id).is_some_and(|entry| entry.reload)
+    }
+
+    /// What the tile holds of its preview, and which read last changed that.
+    pub(super) fn held_windows(&self, id: &str) -> Option<(u64, impl Iterator<Item = &CodePreview>)> {
+        let entry = self.entries.get(id)?;
+        entry.windows[0].as_ref()?;
+        Some((entry.edition, entry.windows.iter().flatten()))
+    }
+
+    /// The first row that shows.
+    pub(super) fn offset(&self, id: &str) -> Option<f64> {
+        self.entries.get(id)?.target
+    }
+
+    /// Scrolls just enough to show `rows`, or as many as fit from the first.
+    pub(super) fn show_rows(&mut self, id: &str, rows: std::ops::Range<usize>, count: usize) {
+        if let Some(entry) = self.entries.get_mut(id)
+            && let Some(at) = entry.target
+        {
+            let (top, bottom) = (rows.start as f64, rows.end as f64 - count as f64);
+            let to = if top < at || bottom > top { top } else { at.max(bottom) };
+            entry.direction = if to < at { -1. } else { 1. };
+            entry.target = Some(to);
+        }
+    }
+
     pub(super) fn refresh(&mut self, id: &str) {
         if let Some(slot) = self.entries.remove(id).and_then(|entry| entry.slot) {
             self.jobs[slot].as_mut().unwrap().cancel = None;
@@ -631,12 +695,24 @@ impl CodeTiles {
     }
 
     pub(super) fn observe_code(
-        &mut self, object: &BoardObject, layout: Layout, input: &CodeInput,
+        &mut self, object: &BoardObject, layout: Layout, input: &CodeInput, cx: Option<&Context<Viewer>>,
     ) -> (Option<Div>, Option<Request>) {
+        let held = cx.is_some_and(|cx| self.prepare_follow(object, cx));
         let (shown, request) = self.visible_window(object, layout);
-        (shown.map(|(entry, window)| {
-            paint(object, layout, window, entry.shown, entry.revealed.map(|line| line.min(window.total)), Some(input))
-        }), request)
+        let show_strip = cx.filter(|_| object.follow_history_present());
+        let body = shown.map(|(entry, window)| {
+            paint(object, layout, window, entry.shown, Some(entry), Some(input))
+        });
+        let body = if let Some(cx) = show_strip {
+            let range = shown.and_then(|(_, window)| window.highlight.map(|(a, b)| [a, b]));
+            let reading = self.entries.get(&object.id).and_then(|entry| entry.follow.as_ref());
+            let places = reading.map_or(&[][..], |reading| reading.history.as_slice());
+            let title = reading.map_or_else(|| object.title(), |reading| reading.title.as_str());
+            Some(div().child(follow_files::strip(object, places, held, (title, range), cx)).children(body))
+        } else {
+            body
+        };
+        (body, if held { None } else { request })
     }
 }
 
@@ -674,7 +750,7 @@ fn gutter(total: usize) -> f32 {
 
 fn paint(
     object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64,
-    revealed: Option<usize>, input: Option<&CodeInput>,
+    entry: Option<&Entry>, input: Option<&CodeInput>,
 ) -> Div {
     let mut code = div().relative()
         .pt(px(4.))
@@ -700,7 +776,13 @@ fn paint(
     }
     let first = offset.floor() as usize + 1;
     let gutter = gutter(window.total);
-    let language = Language::of(object.title());
+    let rev = entry.map_or(object.rev, |entry| entry.version.0);
+    let title = entry.and_then(|entry| entry.follow.as_ref())
+        .map_or_else(|| object.title(), |reading| reading.title.as_str());
+    let language = Language::of(title);
+    let revealed = entry.and_then(|entry| entry.revealed).map(|line| line.min(window.total));
+    let edits = object.follow_edits().filter(|_| rev == object.rev
+        && entry.and_then(|entry| entry.follow.as_ref()?.flash).is_some_and(|until| until > Instant::now()));
     let rows = code.child(
         div()
             .relative()
@@ -728,18 +810,24 @@ fn paint(
                                 let marked = revealed == Some(line) || window
                                     .highlight
                                     .is_some_and(|(a, b)| (a..=b).contains(&line));
+                                let edited = edits.is_some_and(|edits| if edits.is_empty() {
+                                    window.highlight.is_none_or(|(a, b)| (a..=b).contains(&line))
+                                } else {
+                                    let at = edits.partition_point(|&[start, _]| start <= line);
+                                    at > 0 && line <= edits[at - 1][1]
+                                });
                                 let (selected, found) = input.map_or((None, None), |input| {
-                                    input.style(&object.id, object.rev, line, text)
+                                    input.style(&object.id, rev, line, text)
                                 });
                                 let row =
-                                    div().relative().h(pixels(ROW)).flex().when(marked, |row| {
+                                    div().relative().h(pixels(ROW)).flex().when(marked || edited, |row| {
                                         row.bg(rgb(HIGHLIGHT)).child(
                                             div()
                                                 .absolute()
                                                 .left_0()
-                                                .w(px(2.))
+                                                .w(px(if edited { 3. } else { 2. }))
                                                 .h(pixels(ROW))
-                                                .bg(rgb(OUTLINE)),
+                                                .bg(rgb(if edited { MUTED } else { OUTLINE })),
                                         )
                                     });
                                 Some(
@@ -769,7 +857,9 @@ fn paint(
                     ),
             ),
     );
-    rows.children(input.and_then(|input| input.bar(&object.id, object.rev)))
+    rows.children(input.and_then(|input| input.bar(&object.id, rev)).map(|bar| {
+        bar.when(object.follow_history_present(), |bar| bar.top(pixels(1. - TILE_HEADER - follow_files::STRIP)))
+    }))
 }
 
 #[cfg(test)]
@@ -863,19 +953,19 @@ mod tests {
         code.complete(slot, &other.id, Ok(Ok(preview(1, 1, vec!["other".into()]))), now);
         let slot = code.pending(&tile);
         code.complete(slot, &tile.id, Ok(stale), now);
-        assert!(code.observe_code(&tile, layout, &input).1.is_none());
+        assert!(code.observe_code(&tile, layout, &input, None).1.is_none());
         let late = code.pending(&tile);
 
         code.refresh_at(&tile.id, 3);
-        let (shown, request) = code.observe_code(&tile, layout, &input);
+        let (shown, request) = code.observe_code(&tile, layout, &input, None);
         assert!(shown.is_none());
         let start = request.unwrap().0.unwrap();
         assert_eq!(start, 2);
-        assert!(code.observe_code(&other, layout, &input).0.is_some());
+        assert!(code.observe_code(&other, layout, &input, None).0.is_some());
         let slot = code.pending(&tile);
         code.complete(late, &tile.id, Ok(server_failure("not_found")), now);
         code.complete(slot, &tile.id, Ok(Ok(preview(start, 3, vec!["second".into(), "now readable".into()]))), now);
-        assert!(code.observe_code(&tile, layout, &input).0.is_some());
+        assert!(code.observe_code(&tile, layout, &input, None).0.is_some());
         let (entry, window) = code.visible_window(&tile, layout).0.unwrap();
         assert_eq!(entry.revealed, Some(3));
         assert_eq!(entry.shown, 1.);

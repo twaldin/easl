@@ -1,4 +1,5 @@
 use super::Viewer;
+use super::changes_actions::ReviewStep;
 use easl_desktop::{
     Arrow, ArrowEndpoint, BatchEdit, BoardObject, Camera, Drawing, DrawingChange, DrawingStyle,
     Edit, EditAction, EditOutcome, Frame, INK_POINTS, Kind, Scene, ShapeKind, TransportError,
@@ -1235,12 +1236,23 @@ pub(super) struct Edits {
     queued: VecDeque<(QueuedEdit, u64)>,
     // API v2 accepts prop updates only in ordinary batches, not viewer-scoped history.
     styles: HashMap<u64, Vec<StyleTarget>>,
+    // Git's, not the host's, so they outlive the connection and the board's opening.
+    reviews: HashMap<u64, Arc<ReviewStep>>,
+    reviewing: bool,
+    review_replay: Option<ReviewReplay>,
     pub(super) stroke_failure: u64,
     pub stroke_notice: Option<SharedString>,
     pub notice: Option<SharedString>,
 }
 
 const UNKNOWN_EDIT: &str = "Pending edit outcome unknown.";
+
+/// A Stage, Unstage or Discard to take back or repeat.
+pub(super) struct ReviewReplay {
+    step: u64,
+    pub direction: Replay,
+    pub review: Arc<ReviewStep>,
+}
 
 struct Pending {
     step: u64,
@@ -1285,6 +1297,8 @@ enum PendingAction {
     Style(Vec<StyleTarget>),
     StyleReplay { direction: Replay, skipped: Vec<usize> },
     Delete,
+    FollowFiles { enabled: bool, terminal: String },
+    FollowCleanup,
     Group,
     Paste { notice: String, group: Option<String> },
     Ungroup(Selection),
@@ -1381,10 +1395,65 @@ impl Edits {
             return;
         }
         self.viewer.clear();
-        self.undo.clear();
-        self.redo.clear();
+        self.undo.retain(|step| self.reviews.contains_key(step));
+        self.redo.retain(|step| self.reviews.contains_key(step));
         self.styles.clear();
-        self.next = 0;
+        if self.reviews.is_empty() {
+            self.next = 0;
+        }
+    }
+
+    /// Stage, Unstage, Discard, or the undo of one runs. Board edits do not wait for it.
+    pub fn reviewing(&self) -> bool {
+        self.reviewing
+    }
+
+    pub fn begin_review(&mut self) {
+        self.reviewing = true;
+        self.notice = None;
+    }
+
+    pub fn take_review_replay(&mut self) -> Option<ReviewReplay> {
+        self.review_replay.take()
+    }
+
+    /// What git did, unless it refused. A replay refused for good leaves the history.
+    pub fn finish_review(&mut self, replay: Option<ReviewReplay>, done: Option<ReviewStep>, again: bool) {
+        self.reviewing = false;
+        let Some(replay) = replay else {
+            if let Some(review) = done {
+                self.next += 1;
+                self.landed(self.next);
+                self.reviews.insert(self.next, Arc::new(review));
+            }
+            return;
+        };
+        let step = replay.step;
+        if done.is_none() && again || !self.reviews.contains_key(&step) {
+            return;
+        }
+        self.undo.retain(|&local| local != step);
+        self.redo.retain(|&local| local != step);
+        let Some(review) = done else {
+            self.reviews.remove(&step);
+            return;
+        };
+        self.reviews.insert(step, Arc::new(review));
+        match replay.direction {
+            Replay::Undo => self.redo.push(step),
+            Replay::Redo => self.push_undo(step),
+        }
+    }
+
+    /// Takes the reviews of `parked`, whose board keeps only the strokes it still sends.
+    pub fn keep_reviews(&mut self, parked: &mut Self) {
+        let kept = |step: &u64| parked.reviews.contains_key(step);
+        self.undo = parked.undo.iter().copied().filter(kept).collect();
+        self.redo = parked.redo.iter().copied().filter(kept).collect();
+        self.reviews = std::mem::take(&mut parked.reviews);
+        self.reviewing = std::mem::take(&mut parked.reviewing);
+        self.review_replay = parked.review_replay.take();
+        self.next = parked.next;
     }
 
     pub fn preview(&self) -> Option<&Gesture> {
@@ -1462,6 +1531,7 @@ impl Edits {
     pub fn author(&mut self, epoch: u64, action: EditAction) -> Edit {
         self.next += 1;
         let pending = match action {
+            EditAction::FollowFiles { enabled, ref id, .. } => PendingAction::FollowFiles { enabled, terminal: id.clone() },
             EditAction::Delete { .. }
             | EditAction::Batch {
                 edit: BatchEdit::Delete { .. },
@@ -1483,6 +1553,20 @@ impl Edits {
             _ => PendingAction::Note(saved(&action)),
         };
         self.request(epoch, self.next, action, pending)
+    }
+
+    pub(super) fn follow_cleanup(&mut self, scene: &Scene) -> Option<Edit> {
+        let Pending { step, action: PendingAction::FollowFiles { enabled: false, terminal }, .. } = self.pending.as_ref()? else {
+            return None;
+        };
+        if scene.terminal(terminal)?.terminal_follows {
+            return None;
+        }
+        // A report may have created its tile just before the host set follow=false.
+        let action = super::code_tiles::follow_deletion(scene, terminal)?;
+        let step = *step;
+        self.landed(step);
+        Some(self.request(scene.epoch, step, action, PendingAction::FollowCleanup))
     }
 
     pub fn group(&mut self, epoch: u64, edit: GroupEdit) -> Edit {
@@ -1550,6 +1634,9 @@ impl Edits {
 
     pub fn next_queued_edit(&mut self, scene: &Scene) -> Option<Edit> {
         while !self.busy() {
+            if self.reviewing && matches!(self.queued.front(), Some((QueuedEdit::Replay(_), _))) {
+                return None;
+            }
             let (queued, stroke_failure) = self.queued.pop_front()?;
             let next = match queued {
                 QueuedEdit::Replay(direction) => self.replay(scene.epoch, direction, Some(scene)),
@@ -1608,14 +1695,22 @@ impl Edits {
             self.queue_replay(direction);
             return None;
         }
+        // Another board's reviews wait for that board.
+        let here = |step: &&u64| self.reviews.get(step)
+            .is_none_or(|review| scene.is_some_and(|scene| scene.board == review.board));
         let (step, action, empty) = match direction {
-            Replay::Undo => (self.undo.back(), EditAction::Undo, "Nothing to undo."),
-            Replay::Redo => (self.redo.last(), EditAction::Redo, "Nothing to redo."),
+            Replay::Undo => (self.undo.iter().rev().find(here), EditAction::Undo, "Nothing to undo."),
+            Replay::Redo => (self.redo.iter().rev().find(here), EditAction::Redo, "Nothing to redo."),
         };
         let Some(&step) = step else {
             self.notice = Some(empty.into());
             return None;
         };
+        if let Some(review) = self.reviews.get(&step) {
+            self.review_replay = Some(ReviewReplay { step, direction, review: review.clone() });
+            self.begin_review();
+            return None;
+        }
         if let Some(targets) = self.styles.get(&step) {
             let (action, skipped) = Self::style_action(scene?, targets, direction);
             if let Some(action) = action {
@@ -1623,8 +1718,8 @@ impl Edits {
             }
             self.styles.remove(&step);
             match direction {
-                Replay::Undo => { self.undo.pop_back(); }
-                Replay::Redo => { self.redo.pop(); }
+                Replay::Undo => self.undo.retain(|&local| local != step),
+                Replay::Redo => self.redo.retain(|&local| local != step),
             }
             self.notice = Some("Drawing style changed on the host.".into());
             return None;
@@ -1637,6 +1732,7 @@ impl Edits {
             && let Some(step) = self.undo.pop_front()
         {
             self.styles.remove(&step);
+            self.reviews.remove(&step);
         }
         self.undo.push_back(step);
     }
@@ -1644,6 +1740,7 @@ impl Edits {
     fn landed(&mut self, step: u64) {
         for step in &self.redo {
             self.styles.remove(step);
+            self.reviews.remove(step);
         }
         self.redo.clear();
         self.push_undo(step);
@@ -1748,12 +1845,12 @@ impl Edits {
                 }
                 let done = match direction {
                     Replay::Undo => {
-                        self.undo.pop_back();
+                        self.undo.retain(|&local| local != pending.step);
                         self.redo.push(pending.step);
                         "Undone."
                     }
                     Replay::Redo => {
-                        self.redo.pop();
+                        self.redo.retain(|&local| local != pending.step);
                         self.push_undo(pending.step);
                         "Redone."
                     }
@@ -1768,6 +1865,11 @@ impl Edits {
                 self.landed(pending.step);
                 "Deleted."
             }
+            (PendingAction::FollowFiles { enabled, .. }, Ok(EditOutcome::Updated)) => {
+                self.landed(pending.step);
+                if enabled { "Following files." } else { "Stopped following files." }
+            }
+            (PendingAction::FollowCleanup, Ok(EditOutcome::Deleted)) => "Stopped following files.",
             (PendingAction::Arrange, Ok(EditOutcome::Updated)) => {
                 self.landed(pending.step);
                 "Arranged."
@@ -1821,14 +1923,16 @@ impl Edits {
                     kept,
                 }),
             ) => {
+                // The host's history knows nothing of the reviews between its own steps.
+                let reviews = &self.reviews;
                 match (direction, step, retired) {
-                    (Replay::Undo, Some(step), false) => self.undo.retain(|&local| local < step),
-                    (Replay::Undo, Some(step), true) => self.undo.retain(|&local| local != step),
-                    (Replay::Undo, None, _) => self.undo.clear(),
-                    (Replay::Redo, Some(_), _) => {
-                        self.redo.pop();
+                    (Replay::Undo, Some(step), false) => {
+                        self.undo.retain(|local| *local < step || reviews.contains_key(local));
                     }
-                    (Replay::Redo, None, _) => self.redo.clear(),
+                    (Replay::Undo, Some(step), true) => self.undo.retain(|&local| local != step),
+                    (Replay::Undo, None, _) => self.undo.retain(|local| reviews.contains_key(local)),
+                    (Replay::Redo, Some(_), _) => self.redo.retain(|&local| local != pending.step),
+                    (Replay::Redo, None, _) => self.redo.retain(|local| reviews.contains_key(local)),
                 }
                 if let Some(step) = step.filter(|_| pushed && !retired) {
                     match direction {
@@ -1886,6 +1990,23 @@ impl Edits {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn follow_files_removes_a_tile_reported_during_disable_in_the_same_undo_step() {
+        let snapshot = json!({"board":"brd_edit", "root":"/edit", "revision":2, "objects":[
+            {"id":"obj_term","type":"terminal","z":1,"rev":2,"frame":{"x":0,"y":0,"w":220,"h":140},"props":{"follow":false}},
+            {"id":"obj_follow","type":"code","z":2,"rev":1,"frame":{"x":240,"y":0,"w":220,"h":140},
+                "props":{"followOf":"obj_term","path":"src/main.rs"}},
+        ]});
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let mut edits = Edits::default();
+        let disable = edits.author(scene.epoch, EditAction::FollowFiles { id: "obj_term".into(), rev: 1, enabled: false });
+        let removal = edits.follow_cleanup(&scene).unwrap();
+        assert_eq!((removal.step, &removal.viewer), (disable.step, &disable.viewer));
+        assert_eq!(removal.action, EditAction::Delete { id: "obj_follow".into() });
+        edits.finish(Ok(EditOutcome::Deleted));
+        assert_eq!(edits.undo.into_iter().collect::<Vec<_>>(), [disable.step]);
+    }
 
     #[test]
     fn long_freehand_strokes_keep_endpoints_in_board_coordinates() {

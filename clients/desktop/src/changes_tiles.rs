@@ -1,12 +1,14 @@
 use super::code_tiles::{Layout, PreviewTiles, ROW, Read, ResultCode, Source, preview_rows};
+use super::changes_actions::{Action, BUTTONS_WIDTH, Mark, Review, unquoted};
 use super::{MONO, Viewer, center, pixels};
-use crate::palette::{HAIRLINE, INK, MUTED, OUTLINE, RAISED};
+use crate::palette::{ACCENT, BOARD, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, RAISED, TILE};
 use easl_desktop::{
     BoardObject, ChangesRequest, CodePreview, EditAction, Frame, Kind, Link, PreviewError, Scene,
     TransportError, changes_preview,
 };
 use gpui::{
-    ClickEvent, Context, Div, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px, rgb,
+    ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, div,
+    prelude::*, px, rgb,
 };
 use smol::channel::Sender;
 
@@ -57,16 +59,6 @@ impl Source for ChangesSource {
         };
         changes_preview(&link, request, cancel.closed()).await
     }
-
-    fn paint(
-        object: &BoardObject,
-        layout: Layout,
-        window: &CodePreview,
-        offset: f64,
-        cx: Option<&Context<Viewer>>,
-    ) -> Div {
-        paint(object, layout, window, offset, cx)
-    }
 }
 
 fn matching_review<'a>(scene: &'a Scene, base: &str) -> Option<(&'a str, Frame)> {
@@ -102,6 +94,7 @@ impl Viewer {
             self.edits.notice = None;
             self.show_link_target_in(&id, frame, self.navigation_viewport(window));
             self.changes.refresh(&id);
+            self.review.forget(&id);
             return;
         }
         let [x, y] = self.camera.world(center(self.navigation_viewport(window)));
@@ -146,12 +139,13 @@ fn kind(text: &str, in_hunk: bool) -> Line {
 fn file_name(text: &str) -> String {
     let rest = text.split_once(' ').map_or(text, |(_, rest)| rest);
     let rest = rest.strip_prefix("--git ").or_else(|| rest.strip_prefix("--cc ")).unwrap_or(rest);
-    match rest.strip_prefix("a/").zip(rest.rfind(" b/")) {
-        Some((_, split)) if split >= 2 => {
-            let (old, new) = (&rest[2..split], &rest[split + 3..]);
-            if old == new { new.to_owned() } else { format!("{old} → {new}") }
-        }
-        _ => rest.to_owned(),
+    let name = |name: &str, side| unquoted(name.as_bytes())?.strip_prefix(side).map(str::to_owned);
+    // Git quotes each name on its own if it has a quote, a backslash or a control character.
+    let split = rest.rfind(if rest.ends_with('"') { " \"b/" } else { " b/" });
+    match split.and_then(|split| name(&rest[..split], "a/").zip(name(&rest[split + 1..], "b/"))) {
+        Some((old, new)) if old == new => new,
+        Some((old, new)) => format!("{old} → {new}"),
+        None => rest.to_owned(),
     }
 }
 
@@ -192,12 +186,131 @@ fn row(text: &SharedString, in_hunk: bool) -> Div {
     }
 }
 
-fn paint(
+/// One of a header's buttons.
+fn button(
+    source: &SharedString, line: usize, label: &'static str, action: Action, mark: &Mark, busy: bool,
+    cx: &Context<Viewer>,
+) -> Stateful<Div> {
+    let asked = mark.asked && action == Action::Discard;
+    let (model, file, hunk) = (mark.model, mark.file, mark.hunk);
+    let surface = rgb(if asked { ERROR } else { HIGHLIGHT });
+    div()
+        .id(SharedString::from(format!("{source} {line} {}", if action == Action::Discard { "discard" } else { "index" })))
+        .w(px(58.))
+        .h(px(14.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .bg(surface)
+        .border_1()
+        .border_color(surface)
+        .text_color(rgb(if asked { BOARD } else if busy { MUTED } else { INK }))
+        .font_family(".SystemUIFont")
+        .font_weight(if asked { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+        .when(!busy, |button| button.cursor_pointer().when(!asked, |button| button.hover(|button| button.border_color(rgb(OUTLINE)))))
+        .child(label)
+        .on_mouse_down(MouseButton::Left, cx.listener({
+            let source = source.clone();
+            move |viewer, event: &MouseDownEvent, window, cx| {
+                if viewer.content_hit(&source, event.position, window) {
+                    cx.stop_propagation();
+                }
+            }
+        }))
+        .on_click(cx.listener({
+            let source = source.clone();
+            move |viewer, event: &ClickEvent, window, cx| {
+                if let ClickEvent::Mouse(event) = event
+                    && viewer.content_hit(&source, event.down.position, window)
+                    && viewer.content_hit(&source, event.up.position, window)
+                {
+                    cx.stop_propagation();
+                    viewer.press_change(&source, action, (model, file, hunk), window, cx);
+                }
+            }
+        }))
+        .when(asked, |button| {
+            button.on_mouse_down_out(cx.listener(|viewer, _: &MouseDownEvent, _, cx| {
+                if viewer.review.drop_question() {
+                    cx.notify();
+                }
+            }))
+        })
+}
+
+/// A file's or a hunk's header with what git has of it, and what it can do about it while the
+/// pointer is over it or it is the current hunk.
+fn header(
+    item: Div, source: &SharedString, line: usize, mark: Mark, busy: bool, cx: &Context<Viewer>,
+) -> Stateful<Div> {
+    let group = SharedString::from(format!("{source} {line}"));
+    let surface = if mark.hunk.is_none() || mark.current { RAISED } else { TILE };
+    let state = |text: &'static str| div().flex_none().pl_2().text_color(rgb(MUTED)).child(text);
+    let shown = mark.current || mark.asked;
+    let index = mark.index.map(|action| {
+        let label = if action == Action::Stage { "Stage" } else { "Unstage" };
+        button(source, line, label, action, &mark, busy, cx)
+    });
+    let discard = mark.discard.then(|| {
+        button(source, line, if mark.asked { "Discard?" } else { "Discard" }, Action::Discard, &mark, busy, cx)
+    });
+    let (model, file, hunk) = (mark.model, mark.file, mark.hunk);
+    let source = source.clone();
+    let mut item = item
+        .bg(rgb(surface))
+        .when(mark.current, |item| {
+            item.child(div().absolute().left_0().top_0().w(px(2.)).h(pixels(ROW)).bg(rgb(ACCENT)))
+        })
+        .children(mark.state.map(|text| state(text).pr_2()))
+        .id(group.clone())
+        .group(group.clone())
+        .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+            if !event.modifiers.shift && viewer.content_hit(&source, event.position, window) {
+                cx.stop_propagation();
+                viewer.enter_changes(&source, model, Some((file, hunk.unwrap_or(0))), window, cx);
+            }
+        }));
+    if index.is_some() || discard.is_some() {
+        let actions = div()
+            .id(SharedString::from(format!("{group} actions")))
+            .absolute()
+            .right_0()
+            .top(px(1.))
+            .h(pixels(ROW - 1.))
+            .pr_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .bg(rgb(surface))
+            .children(mark.state.map(|text| state(text).pr_1()))
+            .children(index)
+            .children(discard);
+        item = item.child(if shown {
+            actions
+        } else {
+            actions.invisible().group_hover(group, |actions| actions.visible())
+        });
+    }
+    item
+}
+
+/// What the tile's headers offer, from what git has of the diff.
+#[derive(Clone, Copy)]
+pub(super) struct Actions<'a> {
+    pub review: &'a Review,
+    /// A changes tile has the keyboard.
+    pub keys: bool,
+    pub busy: bool,
+}
+
+pub(super) fn paint(
     object: &BoardObject,
     layout: Layout,
     window: &CodePreview,
     offset: f64,
-    cx: Option<&Context<Viewer>>,
+    actions: Option<(Actions<'_>, &Context<Viewer>)>,
 ) -> Div {
     let mut diff = div()
         .pt(px(4.))
@@ -219,9 +332,9 @@ fn paint(
     }
     let first = offset.floor() as usize + 1;
     let total = preview_rows(window);
-    let interaction = cx.zip(window.changes.as_ref()).map(|(cx, nav)| {
-        (cx, nav, SharedString::from(object.id.clone()))
-    });
+    let source = SharedString::from(object.id.clone());
+    let interaction = actions.zip(window.changes.as_ref()).map(|((_, cx), nav)| (cx, nav, source.clone()));
+    let actions = actions.filter(|_| layout.rows.w >= BUTTONS_WIDTH);
     let mut rows = div().relative().h(pixels(layout.rows.h)).overflow_hidden().child(
         div()
             .absolute()
@@ -243,6 +356,12 @@ fn paint(
                     let index = line.checked_sub(window.start)?;
                     let target = window.changes.as_ref().and_then(|nav| nav.target(index));
                     let item = row(window.lines.get(index)?, target.is_some());
+                    if target.is_none()
+                        && let Some((actions, cx)) = actions
+                        && let Some(mark) = actions.review.mark(&object.id, line - 1, actions.keys)
+                    {
+                        return Some(header(item, &source, line, mark, actions.busy, cx).into_any_element());
+                    }
                     let Some((cx, nav, source)) = interaction.as_ref().filter(|_| target.is_some()) else {
                         return Some(item.into_any_element());
                     };
@@ -313,9 +432,16 @@ fn thumb(total: usize, shown: usize, offset: f64, height: f64) -> Option<(f64, f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::palette::{TILE, contrast};
+    use super::super::code_tiles::Request;
+    use crate::palette::contrast;
     use serde_json::json;
     use std::time::Instant;
+
+    impl ChangesTiles {
+        fn observe(&mut self, object: &BoardObject, layout: Layout) -> (Option<Div>, Option<Request>) {
+            self.observe_with(object, layout, |window, offset| paint(object, layout, window, offset, None))
+        }
+    }
 
     fn scene(rev: u64, opening: &str) -> Scene {
         let snapshot = json!({
@@ -489,6 +615,9 @@ mod tests {
         assert_eq!(file_name("diff --git a/src/app.rs b/src/app.rs"), "src/app.rs");
         assert_eq!(file_name("diff --git a/old name.rs b/new name.rs"), "old name.rs → new name.rs");
         assert_eq!(file_name("diff --cc src/merge.rs"), "src/merge.rs");
+        let quoted = r#"diff --git "a/say \"hi\".txt" "b/say \"hi\".txt""#;
+        assert_eq!(file_name(quoted), r#"say "hi".txt"#);
+        assert_eq!(file_name(r#"diff --git a/plain.txt "b/tab\there.txt""#), "plain.txt → tab\there.txt");
     }
 
     #[test]

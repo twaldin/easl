@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["viewer"]
-viewer = ["dep:base64", "dep:gpui", "dep:gpui_platform", "dep:image", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:rustix", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:portable-pty", "dep:vt100"]
+viewer = ["dep:base64", "dep:gpui", "dep:gpui_platform", "dep:image", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:regex", "dep:rustix", "dep:zbus", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:portable-pty", "dep:vt100", "dep:windows", "dep:windows-registry"]
 
 [[bin]]
 name = "easl-desktop"
@@ -37,6 +37,7 @@ sha2 = { version = "0.10", optional = true }
 unicode-segmentation = { version = "1.13", optional = true }
 portable-pty = { version = "0.9", optional = true }
 vt100 = { version = "0.16.2", optional = true }
+regex = { version = "1", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -49,6 +50,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_System_WinRT"], optional = true }
+windows-registry = { version = "0.6", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf", default-features = false, optional = true, features = ["wayland", "x11"] }
@@ -61,6 +64,7 @@ x11rb = { version = "0.13", features = ["allow-unsafe-code", "xinput", "xkb"], o
 xkbcommon = { version = "0.8", default-features = false, features = ["x11"], optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 rustix = { version = "1", default-features = false, features = ["std", "event", "net"], optional = true }
+zbus = { version = "5", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf", default-features = false, optional = true, features = ["font-kit", "runtime_shaders"] }
@@ -68,4 +72,6 @@ gpui_platform = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d8
 # or EPS when it starts as either does; gpui's.
 objc2 = { version = "0.6", default-features = false, features = ["std"], optional = true }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSPasteboard", "NSResponder"], optional = true }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSError", "NSObject", "NSString"], optional = true }
+block2 = { version = "0.6", optional = true }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter"], optional = true }

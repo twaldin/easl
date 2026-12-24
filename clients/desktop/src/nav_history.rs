@@ -102,6 +102,18 @@ pub(super) struct Origin {
     pub(super) focus: Focus,
 }
 
+/// Which rows a code tile shows: the first, and the line that it marks.
+pub(super) type CodeView = (f64, Option<usize>);
+
+/// A jump to another line in a code tile that was already on the board.
+#[derive(Clone)]
+pub(super) struct CodeJump {
+    pub(super) id: String,
+    /// None if the tile was not read yet.
+    pub(super) before: Option<CodeView>,
+    pub(super) after: CodeView,
+}
+
 struct Jump {
     before: Camera,
     selected: Selection,
@@ -109,6 +121,7 @@ struct Jump {
     target: LandingSelection,
     boards: Option<(BoardKey, BoardKey)>,
     attention: Option<(Focus, Focus)>,
+    code: Option<CodeJump>,
 }
 
 enum LandingSelection {
@@ -121,6 +134,8 @@ pub(super) struct History {
     jumps: VecDeque<Jump>,
     cursor: usize,
     pub(super) board: Option<BoardKey>,
+    /// The line that the next jump goes to in its target.
+    pub(super) code: Option<CodeJump>,
 }
 
 impl History {
@@ -132,8 +147,10 @@ impl History {
         target: &str,
         record: bool,
     ) {
+        let code = self.code.take();
         if record
-            && (camera.offset != after.offset
+            && (code.is_some()
+                || camera.offset != after.offset
                 || camera.zoom() != after.zoom()
                 || selection.single() != Some(target))
         {
@@ -144,6 +161,7 @@ impl History {
                 target: LandingSelection::Target(target.to_owned()),
                 boards: self.board.clone().map(|key| (key.clone(), key)),
                 attention: None,
+                code,
             });
         }
         *camera = after;
@@ -163,6 +181,7 @@ impl History {
             target: LandingSelection::Pasted(pasted),
             boards: self.board.clone().map(|key| (key.clone(), key)),
             attention: None,
+            code: None,
         });
     }
 
@@ -196,6 +215,7 @@ impl History {
             target: LandingSelection::Target(target.to_owned()),
             boards: boards.or_else(|| self.board.clone().map(|key| (key.clone(), key))),
             attention: Some((origin.focus, focus)),
+            code: None,
         });
     }
 
@@ -226,6 +246,12 @@ impl History {
     pub(super) fn focus(&self, dest: Destination) -> Option<Focus> {
         let (before, after) = self.jumps[dest.index].attention.as_ref()?;
         Some(match dest.step { Step::Back => before, Step::Forward => after }.clone())
+    }
+
+    /// The code tile that `dest` scrolls, and where to.
+    pub(super) fn code(&self, dest: Destination) -> Option<(String, CodeView)> {
+        let jump = self.jumps[dest.index].code.clone()?;
+        Some((jump.id, match dest.step { Step::Back => jump.before?, Step::Forward => jump.after }))
     }
 
     #[cfg(test)]
@@ -364,6 +390,23 @@ mod tests {
         }
         assert!(Target::note(&format!("easl:key/{}", "%41".repeat(1024))).is_some());
         assert!(Target::note(&format!("easl:key/{}", "é".repeat(513))).is_none());
+    }
+
+    #[test]
+    fn a_jump_within_a_code_tile_goes_back_to_the_rows_it_left() {
+        let (mut history, mut camera, mut selection) = (History::default(), Camera::default(), Selection::default());
+        selection.select("obj_code");
+        let code = CodeJump { id: "obj_code".into(), before: Some((41.5, None)), after: (8., Some(9)) };
+        history.code = Some(code);
+        history.jump(&mut camera, &mut selection, Camera::default(), "obj_code", true);
+        history.jump(&mut camera, &mut selection, Camera::default(), "obj_code", true);
+        let back = history.destination(Step::Back, |_| true).unwrap();
+        assert_eq!(history.code(back), Some(("obj_code".into(), (41.5, None))));
+        let scene = Scene::from_snapshot(serde_json::from_str(r#"{"board":"brd_a","root":"/","revision":1,"objects":[]}"#).unwrap());
+        history.apply(back, &mut camera, &mut selection, &scene, [0.; 2]);
+        assert!(!history.can_step(Step::Back));
+        let forward = history.destination(Step::Forward, |_| true).unwrap();
+        assert_eq!(history.code(forward), Some(("obj_code".into(), (8., Some(9)))));
     }
 
     #[test]

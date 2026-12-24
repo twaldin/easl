@@ -50,6 +50,8 @@ pub(super) enum Art {
     Fallback(&'static str),
     /// Why the image cannot show: its file is missing or unreadable, or its preview failed.
     Failed(&'static str),
+    /// What the viewer drew of a page or a video itself, and what to say of it.
+    Local(Option<Arc<RenderImage>>, Option<gpui::SharedString>),
 }
 
 const UNAVAILABLE: &str = "Image preview unavailable";
@@ -91,6 +93,7 @@ pub(super) fn paint_presented(
                 ),
                 image_size,
             );
+            let fit = crisp(fit, (w, h), window.scale_factor());
             // Only an image that reaches the tile's rounded corners follows them.
             let reaches = fit.left() - bounds.left() < px(7.) && bounds.bottom() - fit.bottom() < px(7.);
             let corner = px(if reaches { 7. } else { 0. });
@@ -103,6 +106,17 @@ pub(super) fn paint_presented(
     .top(px(body.y as f32))
     .w(px(body.w as f32))
     .h(px(body.h as f32))
+}
+
+/// `fit`, on whole pixels of the display if the image has about as many as it covers there, so
+/// that text in it stays sharp.
+fn crisp(fit: Bounds<gpui::Pixels>, (w, h): (f32, f32), scale: f32) -> Bounds<gpui::Pixels> {
+    let covers = |length: gpui::Pixels, pixels: f32| (f32::from(length) * scale - pixels).abs() < 1.5;
+    if !covers(fit.size.width, w) || !covers(fit.size.height, h) {
+        return fit;
+    }
+    let whole = |at: gpui::Pixels| px((f32::from(at) * scale).round() / scale);
+    Bounds::new(point(whole(fit.origin.x), whole(fit.origin.y)), size(px(w / scale), px(h / scale)))
 }
 
 struct Snapshot {
@@ -392,6 +406,17 @@ impl Images {
 
     pub(super) fn observe(&mut self, object: &BoardObject, tier: u32) -> (Art, bool) {
         self.cache.observe(object, tier)
+    }
+
+    /// Whether no Mac app draws this page or video.
+    pub(super) fn undrawn(&self, id: &str) -> bool {
+        self.no_renderer || self.cache.entries.get(id)
+            .is_some_and(|entry| entry.image.is_none() && entry.unavailable_tiers != 0)
+    }
+
+    /// The picture that an HTML or a video tile has now.
+    pub(super) fn snapshot(&self, id: &str) -> Option<&Arc<RenderImage>> {
+        self.cache.entries.get(id)?.image.as_ref().map(|(_, image)| image)
     }
 
     pub(super) fn renderer_changed(&mut self) {

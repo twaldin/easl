@@ -33,6 +33,7 @@ const PRIMARY_SHIFT: Modifiers = Modifiers {
     shift: true,
     ..PRIMARY
 };
+const CONTROL_COMMAND: Modifiers = Modifiers { control: true, platform: true, ..PLAIN };
 // Keep Command and Control distinct when mapping ⌃⌥⌘ to non-Mac keyboards.
 const THREE: Modifiers = Modifiers {
     control: true,
@@ -170,6 +171,7 @@ actions! {
     NewTerminal => ("newTerminal", "New Terminal", "File", Some(binding("t", PRIMARY)));
     NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY_SHIFT)));
     NewBrowser => ("newBrowserTile", "New Browser Tile…", "File", Some(binding("b", PRIMARY_SHIFT)));
+    NewHtml => ("newHtmlTile", "New HTML Tile", "File", Some(binding("h", PRIMARY_SHIFT)));
     OpenFileAsCode => ("openCodeTile", "Open File…", "File", Some(binding("o", PRIMARY_ALT)));
     ReviewChanges => ("reviewChanges", "Review Changes", "File", Some(binding("r", PRIMARY_SHIFT)));
     ReviewBranch => ("reviewBranch", "Review Branch", "File", Some(binding("r", THREE)));
@@ -235,6 +237,11 @@ actions! {
     Arrow => ("arrowTool", "Arrow", "Board", Some(binding("a", PLAIN)));
     Text => ("textTool", "Text", "Board", Some(binding("t", PLAIN)));
     Draw => ("drawTool", "Draw", "Board", Some(binding("p", PLAIN)));
+    FollowFiles => ("toggleFollowFiles", "Follow Files", "Object", None);
+    GoToDefinition => ("goToDefinition", "Go to Definition", "Code", Some(binding("j", CONTROL_COMMAND)));
+    OpenDefinitionInNewTile => ("openDefinitionInNewTile", "Open Definition in New Tile", "Code", Some(binding("j", THREE)));
+    FindReferences => ("findReferences", "Find References", "Code", Some(binding("r", CONTROL_COMMAND)));
+    ShowOutline => ("showOutline", "Outline", "Code", Some(binding("o", CONTROL_COMMAND)));
     Minimize => ("performMiniaturize", "Minimize", "Window", Some(binding("m", PRIMARY)));
 }
 
@@ -465,6 +472,7 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::OpenBoardFolder,
         Action::CloseBoard,
         Action::NewNote,
+        Action::NewHtml,
         Action::Close,
         Action::StepLeft,
         Action::StepRight,

@@ -1146,6 +1146,7 @@ name = "easl-desktop"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "block2 0.6.2",
  "gpui",
  "gpui_platform",
  "image",
@@ -1153,9 +1154,11 @@ dependencies = [
  "objc2 0.6.3",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "oxideav-h264",
  "portable-pty",
  "raw-window-handle",
+ "regex",
  "rustix",
  "serde",
  "serde_json",
@@ -1164,9 +1167,12 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "vt100",
+ "windows 0.62.2",
+ "windows-registry",
  "windows-sys 0.61.2",
  "x11rb",
  "xkbcommon",
+ "zbus",
 ]
 
 [[package]]

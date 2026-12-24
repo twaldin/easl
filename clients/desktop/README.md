@@ -14,7 +14,9 @@ When the body is visible and large enough, the viewer requests a preview sized t
 
 The host leaves some files to the viewer: small images, GIF, WebP, SVG, and photos with a rotation or a color profile. The viewer reads those from this machine, or over the board's own SSH link, and checks again that the file is inside the board's folder and at most 4 MiB. A GIF shows its first frame. Over a custom `--relay` the viewer cannot reach the file, and the tile says **No image preview**.
 
-HTML and video tiles show **Snapshots** when an attached app can render them. The desktop requests fresh stills only for visible tile bodies, one at a time, at most twice per second across the board, and at most 512 pixels per side. An unchanged still does not redraw the canvas. If a render fails, the last good still remains; without one, the tile says **Snapshot unavailable** and shows its static preview. Snapshots are not interactive pages and do not play video or audio.
+HTML and video tiles show stills from an attached Mac app, requested only for visible tiles, or else from the Chrome, Chromium, or Edge installed on this machine. Select a tile, then click into it or press Enter to use it. Esc or **View ▸ Leave Tile** returns to the board, and the tile keeps its last frame. In a video, Space plays and pauses, ← and → seek 5 seconds, and M mutes. **File ▸ New HTML Tile** adds an empty page.
+
+The browser runs hidden, in its own sandbox and with a temporary profile, never your own. It starts when a tile first needs it and ends a minute after the last use. Set `EASL_BROWSER` to use another Chromium-based browser. Without one, a tile says **Needs Chrome**. A page reaches only the hosts in its `allowNetwork`, and none on an `--ssh` board. It can save state, submit, open code, and go to other tiles; `canvasKit.send` is not supported. An `--ssh` board's video, up to 512 MB, is copied to a temporary file before it plays. On Windows these tiles show stills from a Mac only.
 
 A tile that lacks what its kind shows says so in the error color at the top of its body, and the viewer reads nothing for it: **Missing markdown** on a note without `markdown`, such as a legacy note, **Empty markdown** on an agent's note of only white space, **Missing image path** or **Missing video path** without a `path` that names a file, and **Missing html** on an HTML tile without its page.
 
@@ -23,6 +25,10 @@ Live Code tiles highlight syntax and line ranges. Drag over text and press Ctrl+
 Live Changes tiles show the unified Git diff: added rows are green with a `+`, removed rows are red with a `-`, and context rows are plain. Click a row to open a Code tile at that line in the working tree. A removed row opens at its former position, or tells you when the file no longer exists. Changes scroll like Code tiles and show a footer where the host's 1 MiB scan stops. If the host cannot read the diff, the tile still shows its base and paths.
 
 On a writable board, choose **File ▸ Review Changes** to open or refresh the board folder's working-tree diff against `HEAD`. **File ▸ Review Branch** asks for a base ref. Leave it blank to compare from the merge base with the host's default branch. Enter a ref to compare directly against that ref. A missing ref or repository appears on the tile.
+
+Point at a file or hunk header in a Changes tile to **Stage**, **Unstage**, or **Discard** it. Or click a header, then press `s`, `u`, or `r`. Discard asks first: click **Discard?** or press Ctrl+Backspace (Cmd+Delete on macOS) to confirm, or do anything else to keep the change. `j` and `k` move between hunks, `J` and `K` between files, Enter opens the code, and Esc leaves the tile. Undo takes back each action, including the discard of an untracked file, until you quit. Git runs on the board's host, also with `--ssh`. If a file changed since the tile was read, nothing is touched and the tile reloads. Committed hunks, conflicts, and submodules are read-only.
+
+Ctrl-click a name in a Code tile (Cmd-click on macOS) to go to its definition. The **Code** menu also has **Open Definition in New Tile**, **Find References**, and **Outline**. Type to filter a list, then press Enter to go to a line. **Back** returns to where you were. The viewer uses `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, or `sourcekit-lsp` from the `PATH` of the board's host, starts it at the first question, and ends it after five idle minutes. Without one it searches the text and says **text search**. A tile pinned to another commit has no code navigation.
 
 Choose **File ▸ Open File…** and enter a host path. An image or video opens in its own kind of tile, and anything else as code. Add `:line` or `:start-end` to highlight lines. Relative paths start at the board root, even over SSH. The host authorizes the file before the viewer opens or reuses a tile. The picker refuses files over the host's 1 MiB validation limit.
 
@@ -178,6 +184,7 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | File | Open File… | Alt+Primary+O |
 | File | Review Changes | Shift+Primary+R |
 | File | Review Branch | Ctrl+Alt+Cmd+R on macOS, Ctrl+Alt+Super+R on Linux, Ctrl+Alt+Win+R on Windows |
+| File | New HTML Tile | Shift+Primary+H |
 | View | Hide Board Chrome | Ctrl+Alt+Y on Linux, Alt+Primary+T on macOS and Windows |
 | View | Increase, Decrease, Reset Chrome Text Size | Alt+Primary+=, Alt+Primary+−, Alt+Primary+0 |
 | View | Allow Diagonal Board Scrolling | Unbound |
@@ -186,6 +193,9 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | Edit | Duplicate Selection | Primary+D |
 | Edit | Write Prompt | Primary+I |
 | Edit | Mention, Remove Last Mention | Shift+Primary+M, Alt+Shift+Primary+M |
+| Object | Follow Files | Unbound |
+| Code | Go to Definition, Open in New Tile | Ctrl+Cmd+J, Ctrl+Alt+Cmd+J on macOS; Super or Win instead of Cmd elsewhere |
+| Code | Find References, Outline | Ctrl+Cmd+R, Ctrl+Cmd+O on macOS; Super or Win instead of Cmd elsewhere |
 
 Primary is Cmd on macOS and Ctrl on Linux and Windows. **Open Board Folder…** keeps Primary+O.
 
@@ -230,6 +240,10 @@ Opening the **Restart** confirmation cancels mention pastes that have not starte
 Scroll over the body to read scrollback. A wheel burst stays with its first owner until a 250 ms gap. Ctrl+scroll (Cmd+scroll on macOS) starts a canvas zoom when the canvas owns the scroll. The viewer detaches terminals outside the viewport or below 50% zoom and leaves the host session running. If attachment fails, the tile shows why. Select it and press `r` to retry. A failed connection also retries once after two seconds while the tile is visible, or once when it comes back into view. Configuration errors and ownership refusals require a manual retry.
 
 Scrollback defaults to 10,000 lines. Set `EASL_TERMINAL_SCROLLBACK` before launch to change it (0 disables it; the maximum is 100,000).
+
+Select a terminal and choose **Object ▸ Follow Files** to turn its follow tile on or off. The tile shows the file and lines the agent last read or edited, marks an edit briefly, and lists recent places to click. While you scroll or select in it, it stays where it is for 10 seconds. Closing the tile turns Follow Files off; Undo brings it back.
+
+When no easl window is active, an agent that finishes or needs you sends a system notification, also from another open board tab. Click it to go to that terminal. The notification goes away when the agent moves on. On macOS, allow notifications when asked. Set `EASL_NO_ACTIVATE=1` to turn them off.
 
 ### Select and group
 
@@ -389,6 +403,8 @@ python3 tests/prove_x11.py \
 Run `tests/prove_m13_x11.py` with the same viewer and daemon, plus `--zmx /absolute/path/to/zmx` and `--scratch-parent /absolute/path/to/private/tmp`. The replay also needs `tesseract` and `xinput`. It checks dot placement on wide windows, author marks, the undimmed group frame, and reveal fade, then checks saved strokes and partial Undo against the private daemon.
 
 Run `tests/prove_m14_x11.py` with the same arguments. It checks image files that the host leaves to the viewer, dropped files, Open File, and images pasted and dropped into a live terminal, on a local socket and through a fake `ssh`. It fails if a pan key takes 50 ms or more to redraw, also while twelve 24-megapixel images decode, or if the idle board redraws. The 50 ms leaves out time the viewer's main thread waited for a busy host to run it. Add `--baseline /absolute/path/to/viewer` to capture and time an earlier build on the same board.
+
+These take the same arguments and check one feature each: `tests/prove_notifications_x11.py` (needs `dbus-daemon`), `tests/prove_follow_files_x11.py`, `tests/prove_changes_actions_x11.py`, `tests/prove_code_nav_x11.py` (needs `rust-analyzer`), and `tests/prove_live_web_x11.py` (needs Chrome and FFmpeg).
 
 Add `--code` to check live code-tile pixels, range highlights, wheel ownership, window boundaries, and idle work against a private `easld`.
 

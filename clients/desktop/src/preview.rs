@@ -30,6 +30,7 @@ const IMAGE_ID: &str = "easl-viewer-image";
 const CODE_ID: &str = "easl-viewer-code";
 const CHANGES_ID: &str = "easl-viewer-changes";
 const RENDER_ID: &str = "easl-viewer-tile-render";
+const CALL_ID: &str = "easl-viewer-call";
 // Swift's RenderMath.tileTitleHeight, in canvas points regardless of the content zoom.
 const HOST_TITLE_HEIGHT: f64 = 26.;
 pub const CODE_WINDOW: usize = 200;
@@ -208,6 +209,69 @@ pub async fn image_original(
     decode_original(bytes, max_pixels, svg).map(Some)
 }
 
+/// Copies the file `path` under the board's `root` from the SSH host into `to`, up to `limit`
+/// bytes, and tells `progress` how many of how many it has. None if the link has no SSH host.
+pub async fn copy_host_file(
+    link: &Link,
+    root: &str,
+    path: &str,
+    limit: u64,
+    to: &mut (impl AsyncWrite + Unpin),
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Option<u64>, PreviewError> {
+    let path = media_file(path).ok_or_else(|| file_error("refused"))?;
+    let relay = match link {
+        Link::Relay(relay) => relay.sized_file(root, &path, limit),
+        #[cfg(unix)]
+        Link::Socket(_) => None,
+    };
+    let Some(relay) = relay else { return Ok(None) };
+    let (mut copied, mut total) = (0, None);
+    relay.run(|stream| async {
+        let deadline = || Instant::now() + RELAY_SUBSCRIBE_TIMEOUT;
+        let mut stream = BufReader::with_capacity(256 * 1024, stream);
+        let mut line = Vec::new();
+        before_deadline(deadline(), "read host file", async {
+            (&mut stream).take(32).read_until(b'\n', &mut line).await.map_err(io_error("read host file"))
+        }).await?;
+        let Some(size) = std::str::from_utf8(&line).ok().and_then(|line| line.trim().parse::<u64>().ok()) else {
+            return Ok(());
+        };
+        total = Some(size);
+        progress(0, size);
+        if size > limit {
+            return Ok(());
+        }
+        loop {
+            let read = before_deadline(deadline(), "read host file", async {
+                let bytes = stream.fill_buf().await.map_err(io_error("read host file"))?;
+                to.write_all(bytes).await.map_err(io_error("write host file"))?;
+                Ok(bytes.len())
+            }).await?;
+            if read == 0 {
+                return to.flush().await.map_err(io_error("write host file"));
+            }
+            stream.consume(read);
+            copied += read as u64;
+            progress(copied, size);
+        }
+    }).await?;
+    match total {
+        None => Err(file_error("not_found")),
+        Some(size) if size > limit => Err(file_error("too_large")),
+        Some(size) if size != copied => Err(file_error("unreadable")),
+        Some(size) => Ok(Some(size)),
+    }
+}
+
+/// One call to the board's API on a connection of its own: the reply's result as it is.
+pub async fn api_call(link: &Link, method: &'static str, params: serde_json::Value) -> Result<serde_json::Value, TransportError> {
+    let request = serde_json::json!({"id": CALL_ID, "method": method, "params": params});
+    let line = fetch(link, method, MAX_REPLY_BYTES, request, future::pending()).await?;
+    let reply: Reply<'_> = parse_object(&line).map_err(TransportError::Json)?;
+    serde_json::from_str(reply.rpc_result(CALL_ID)?.get()).map_err(TransportError::Json)
+}
+
 #[cfg(unix)]
 fn read_image(root: &str, path: &str) -> Result<Vec<u8>, PreviewError> {
     use std::io::Read as _;
@@ -232,6 +296,24 @@ fn read_image(root: &str, path: &str) -> Result<Vec<u8>, PreviewError> {
     Ok(bytes)
 }
 
+/// Whether a drawing has an image that the renderer would read from a path of the drawing's own
+/// choosing, wherever that is and however long it takes. A compressed drawing is not read to tell.
+fn svg_reads_files(svg: &[u8]) -> bool {
+    let Ok(svg) = std::str::from_utf8(svg) else { return true };
+    svg.split('<').skip(1).any(|tag| {
+        // An entity can spell out a whole tag or a path.
+        if tag.starts_with("!ENTITY") {
+            return tag.contains('&');
+        }
+        let name = tag.split(|c: char| c.is_whitespace() || matches!(c, '/' | '>')).next().unwrap_or("");
+        matches!(name.rsplit(':').next(), Some("image" | "feImage"))
+            && tag.split("href").skip(1).any(|rest| {
+                let value = rest.trim_start().strip_prefix('=').map(|rest| rest.trim_start().trim_start_matches(['"', '\'']));
+                value.is_some_and(|value| !value.trim_start().starts_with(['#']) && !value.trim_start().starts_with("data:"))
+            })
+    })
+}
+
 fn decode_original(
     bytes: Vec<u8>,
     tier: u32,
@@ -242,7 +324,7 @@ fn decode_original(
     let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|_| unreadable())?;
     if reader.format().is_none() {
         let start = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
-        if !start.contains("<svg") {
+        if !start.contains("<svg") || svg_reads_files(&bytes) {
             return Err(unreadable());
         }
         let parsed = svg.parse_svg(&bytes).map_err(|_| unreadable())?;
@@ -251,9 +333,9 @@ fn decode_original(
             svg.render_parsed(&parsed, SvgSize::Size(width)).map_err(|_| unreadable())
         };
         let mut image = draw(tier)?;
-        let height = image.size(0).height.0 as u32;
+        let [width, height] = [image.size(0).width.0, image.size(0).height.0].map(|side| side as u32);
         if height > tier {
-            image = draw(tier * tier / height)?;
+            image = draw(width * tier / height)?;
         }
         // A drawing has no pixels of its own to stop at.
         return Ok(ImagePreview { image, span: f32::INFINITY, whole: false });
@@ -530,6 +612,81 @@ pub async fn note_preview(
     Ok(note)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowPlace {
+    pub path: gpui::SharedString,
+    pub range: Option<[usize; 2]>,
+    pub edited: bool,
+}
+
+fn decode_follow_history(raw: &serde_json::value::RawValue) -> Vec<FollowPlace> {
+    use serde_json::value::RawValue;
+    #[derive(Deserialize)]
+    struct Place<'a> {
+        path: String,
+        #[serde(borrow)]
+        range: Option<&'a RawValue>,
+        #[serde(borrow)]
+        action: Option<&'a RawValue>,
+    }
+    serde_json::from_str::<Vec<&RawValue>>(raw.get()).unwrap_or_default().into_iter()
+        .filter_map(|entry| {
+            let Place { path, range, action } = parse_object(entry.get().as_bytes()).ok()?;
+            if path.trim().is_empty() || path.len() > 4096 { return None; }
+            let edited = matches!(action.and_then(|a| serde_json::from_str::<Cow<'_, str>>(a.get()).ok()).as_deref(),
+                Some("edit" | "write"));
+            Some(FollowPlace { path: path.into(), range: crate::model::follow_span(range), edited })
+        }).take(8).collect()
+}
+
+pub async fn follow_history(
+    link: &Link, board: &str, id: &str, rev: u64, cancel: impl Future<Output = ()> + Send,
+) -> Result<Vec<FollowPlace>, TransportError> {
+    use serde_json::value::RawValue;
+    #[derive(Deserialize)]
+    struct Fetched<'a> {
+        #[serde(borrow)]
+        object: FollowObject<'a>,
+    }
+    #[derive(Deserialize)]
+    struct FollowObject<'a> {
+        #[serde(borrow)]
+        id: WireString<'a>,
+        rev: u64,
+        #[serde(borrow)]
+        props: FollowProps<'a>,
+    }
+    #[derive(Deserialize)]
+    struct FollowProps<'a> {
+        #[serde(borrow)]
+        history: Option<&'a RawValue>,
+    }
+    let line = fetch(link, "object.get", MAX_CODE_REPLY, serde_json::json!({
+        "id": CODE_ID, "method": "object.get", "params": { "board": board, "id": id }
+    }), cancel).await?;
+    let reply: Reply<'_> = parse_object(&line).map_err(TransportError::Json)?;
+    let result = reply.rpc_result(CODE_ID)?;
+    let Fetched { object } = parse_object(result.get().as_bytes()).map_err(TransportError::Json)?;
+    if object.id.0 != id || object.rev != rev {
+        return Err(TransportError::InvalidReply("follow history revision changed"));
+    }
+    Ok(object.props.history.map_or_else(Vec::new, decode_follow_history))
+}
+
+pub async fn reaim_follow_file(
+    link: &Link, board: &str, opening: &str, id: &str, rev: u64, place: &FollowPlace,
+) -> Result<(), TransportError> {
+    let range = place.range.map(|[start, end]| serde_json::json!({"start": start, "end": end}));
+    let line = fetch(link, "object.update", MAX_CODE_REPLY, serde_json::json!({
+        "id": CODE_ID, "method": "object.update", "params": {
+            "board": board, "opening": opening, "id": id, "rev": rev,
+            "props": { "path": &*place.path, "range": range, "lastAction": null, "lastChanges": null }
+        }
+    }), std::future::pending()).await?;
+    let reply: Reply<'_> = parse_object(&line).map_err(TransportError::Json)?;
+    reply.rpc_result(CODE_ID).map(|_| ())
+}
+
 pub struct CodeRequest<'a> {
     pub board: &'a str,
     pub opening: &'a str,
@@ -797,7 +954,8 @@ impl ChangesReply {
     }
 }
 
-fn expand_tabs(line: String) -> String {
+/// `line` as a tile shows it.
+pub fn expand_tabs(line: String) -> String {
     if !line.contains(['\t', '\r', '\u{2028}', '\u{2029}']) {
         return line;
     }
@@ -1011,6 +1169,24 @@ mod tests {
     use super::*;
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
+    #[test]
+    fn follow_files_history_preserves_usable_places_in_order() {
+        let raw = serde_json::value::RawValue::from_string(r#"[
+            null, {"range":{"start":5}}, {"path":"  "},
+            {"path":"src/b.rs","range":{"start":9,"end":7},"action":"write"},
+            {"path":"src/a.rs","range":{"start":2.5,"end":3},"action":"read"},
+            {"path":"src/a.rs","range":{"start":2.0,"end":5},"action":"edit"},
+            {"path":"/other/src/lib.rs"}
+        ]"#.into()).unwrap();
+        let places = decode_follow_history(&raw);
+        assert_eq!(places, [
+            FollowPlace { path: "src/b.rs".into(), range: Some([9, 9]), edited: true },
+            FollowPlace { path: "src/a.rs".into(), range: None, edited: false },
+            FollowPlace { path: "src/a.rs".into(), range: Some([2, 5]), edited: true },
+            FollowPlace { path: "/other/src/lib.rs".into(), range: None, edited: false },
+        ]);
+    }
+
     fn svg() -> SvgRenderer {
         SvgRenderer::new(Arc::new(()))
     }
@@ -1051,6 +1227,21 @@ mod tests {
         for bytes in [&b"%PDF-1.7"[..], b"\x89PNG\r\n\x1a\n", b"<svg", b"fn main() {}"] {
             let error = decode_original(bytes.to_vec(), 128, &svg()).err().unwrap();
             assert!(matches!(error, PreviewError::Transport(TransportError::Server { code, .. }) if code == "unreadable"));
+        }
+    }
+
+    #[test]
+    fn a_drawing_reads_no_file_but_its_own() {
+        let drawing = |inner: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" width="4" height="4">{inner}</svg>"#);
+        for inner in [r#"<image href="/dev/zero"/>"#, r#"<image width="4" x:href = '../a.png'/>"#, r#"<image href="&#47;dev/zero"/>"#,
+            r#"<filter id="f"><feImage href="/dev/zero"/></filter>"#] {
+            assert!(svg_reads_files(drawing(inner).as_bytes()), "{inner}");
+            assert!(decode_original(drawing(inner).into_bytes(), 128, &svg()).is_err(), "{inner}");
+        }
+        let entity = format!(r#"<!DOCTYPE svg [<!ENTITY p "&#60;image href='/dev/zero'/>">]>{}"#, drawing("&p;"));
+        assert!(svg_reads_files(entity.as_bytes()));
+        for inner in [r##"<image href="data:image/png;base64,AA=="/><use href="#a"/>"##, r#"<a href="https://e.test/image"><text>image href</text></a>"#] {
+            assert!(!svg_reads_files(drawing(inner).as_bytes()), "{inner}");
         }
     }
 
