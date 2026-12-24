@@ -1499,7 +1499,7 @@ mod session_tests {
         let Rig { session, queues, calls, input, inputs, .. } = rig(local());
         let key = |plain: &str| {
             let key = json!({"kind": "key", "action": "down", "code": 0, "plain": plain, "chars": plain, "repeat": false, "mods": 0});
-            input.try_send(Input::Event(key))
+            input.try_send(Input::Event(key)).is_ok()
         };
         let (output, shown) = channel::bounded(4);
         let (_control, controls) = channel::bounded(1);
@@ -1515,11 +1515,11 @@ mod session_tests {
             let used = smol::spawn(used(session, queues, inputs, output, controls, None));
             page.page.feed("Runtime.executionContextCreated", json!({"context": {"id": 1, "auxData": {"isDefault": true, "frameId": "T"}}}));
             // Nobody has seen this page: the still may be of an older one.
-            key("a").unwrap();
+            assert!(key("a"));
             let ready = json!([1, {"type": "view.rendered"}]).to_string();
             page.page.feed("Runtime.bindingCalled", json!({"name": "easlPost", "executionContextId": 1, "payload": ready}));
             call("Page.startScreencast").await;
-            key("b").unwrap();
+            assert!(key("b"));
             let mut png = Vec::new();
             image::RgbaImage::new(4, 2).write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png).unwrap();
             page.page.feed("Page.screencastFrame", json!({
@@ -1528,7 +1528,7 @@ mod session_tests {
             let Ok(Output::Picture(picture)) = shown.recv().await else { panic!("no picture") };
             picture.painted.send(true).await.unwrap();
             call("Page.screencastFrameAck").await;
-            key("c").unwrap();
+            assert!(key("c"));
             assert_eq!(call("Input.dispatchKeyEvent").await["text"], "c");
             // A paste that is still being read when the page goes.
             let (text, read) = channel::bounded::<String>(1);
@@ -1539,7 +1539,7 @@ mod session_tests {
             page.adopt(html(6, json!({"html": "<input autofocus>"})));
             let _ = text.try_send("secret".into());
             // The page may have ended by now, and takes no more input then.
-            let _ = key("d");
+            key("d");
             assert!(matches!(used.await, Ok(Left::Changed(_))));
             let rest: Vec<Value> = std::iter::from_fn(|| calls.try_recv().ok()).map(|call| sent(&call)["method"].clone()).collect();
             assert_eq!(rest, ["Target.disposeBrowserContext"], "the page went on");
