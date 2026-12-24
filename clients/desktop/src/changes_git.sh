@@ -434,7 +434,8 @@ build() {
   if [ -w "$fresh" ]; then
     cat -- "$keep/new" >"$fresh"
   else
-    chmod u+w -- "$fresh" && cat -- "$keep/new" >"$fresh" && chmod u-w -- "$fresh"
+    # On a Mac, `--` after the mode would be a file. $fresh starts with `./`.
+    chmod u+w "$fresh" && cat -- "$keep/new" >"$fresh" && chmod u-w "$fresh"
   fi || return
   case $op$exec in
   discard+)
@@ -442,9 +443,9 @@ build() {
     x=$(ls -ld -- "$fresh") who=u
     case $x in ????r*) who=${who}g ;; esac
     case $x in ???????r*) who=${who}o ;; esac
-    chmod "$who+x" -- "$fresh"
+    chmod "$who+x" "$fresh"
     ;;
-  discard-) chmod a-x -- "$fresh" ;;
+  discard-) chmod a-x "$fresh" ;;
   esac
 }
 
