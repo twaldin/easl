@@ -33,8 +33,8 @@ pub mod browser_surface;
 mod preview;
 #[cfg(feature = "viewer")]
 pub use preview::{
-    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, PreviewError,
-    changes_preview, code_preview, image_preview, note_preview, tile_render_preview,
+    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, PreviewError,
+    changes_preview, code_preview, image_original, image_preview, media_file, note_preview, tile_render_preview,
 };
 #[path = "relay.rs"]
 mod relay;
@@ -255,7 +255,8 @@ pub enum EditOutcome {
     Updated,
     /// The ID of the object the host created.
     Created(String),
-    Pasted { ids: Vec<String>, bounds: Frame },
+    /// `first` is the frame nearest the top left corner of `bounds`, which has all of them.
+    Pasted { ids: Vec<String>, bounds: Frame, first: Frame },
     Deleted,
     Restacked { disconnected: bool },
     Replayed {
@@ -1546,26 +1547,27 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
                 BatchEdit::Paste { objects, .. } => {
                     let mut all = HashSet::with_capacity(objects.len());
                     let mut ids = Vec::new();
-                    let mut bounds: Option<Frame> = None;
+                    let mut placed: Option<(Frame, Frame)> = None;
                     for (entry, raw) in objects.iter().zip(applied.results) {
                         let object = written(raw.get().as_bytes())?;
                         if object.id.0.is_empty() || !all.insert(object.id.0.clone()) {
                             return Err(TransportError::InvalidReply("object.batch returned invalid pasted IDs"));
                         }
                         let frame = object.frame;
-                        bounds = Some(bounds.map_or(frame, |a| {
+                        placed = Some(placed.map_or((frame, frame), |(a, first)| {
                             let (x, y) = (a.x.min(frame.x), a.y.min(frame.y));
-                            Frame { x, y, w: (a.x + a.w).max(frame.x + frame.w) - x,
-                                h: (a.y + a.h).max(frame.y + frame.h) - y }
+                            let bounds = Frame { x, y, w: (a.x + a.w).max(frame.x + frame.w) - x,
+                                h: (a.y + a.h).max(frame.y + frame.h) - y };
+                            (bounds, if frame.x + frame.y < first.x + first.y { frame } else { first })
                         }));
                         if entry.selected {
                             ids.push(object.id.0.into_owned());
                         }
                     }
-                    let Some(bounds) = bounds else {
+                    let Some((bounds, first)) = placed else {
                         return Err(TransportError::InvalidReply("object.batch returned no pasted objects"));
                     };
-                    Ok(EditOutcome::Pasted { ids, bounds })
+                    Ok(EditOutcome::Pasted { ids, bounds, first })
                 }
             };
         }
@@ -1734,8 +1736,22 @@ mod paste_tests {
         ]}}).to_string();
         assert_eq!(
             decode_edit(parse_object(raw.as_bytes()).unwrap(), &paste()).unwrap(),
-            EditOutcome::Pasted { ids: vec!["obj_group_new".into()], bounds: Frame { x: 4., y: 8., w: 95., h: 80. } },
+            EditOutcome::Pasted { ids: vec!["obj_group_new".into()], bounds: Frame { x: 4., y: 8., w: 95., h: 80. },
+                first: Frame { x: 4., y: 8., w: 95., h: 80. } },
         );
+    }
+
+    #[test]
+    fn a_paste_names_a_tile_near_the_corner_that_its_bounds_leave_empty() {
+        let raw = json!({"id": EDIT_ID, "ok": true, "result": {"revision": 5, "results": [
+            {"object": {"id": "obj_low", "rev": 1, "frame": {"x": 0, "y": 10_000, "w": 100, "h": 100}}},
+            {"object": {"id": "obj_right", "rev": 1, "frame": {"x": 9_000, "y": 0, "w": 100, "h": 100}}},
+        ]}}).to_string();
+        let Ok(EditOutcome::Pasted { bounds, first, .. }) = decode_edit(parse_object(raw.as_bytes()).unwrap(), &paste()) else {
+            panic!("the paste failed");
+        };
+        assert_eq!((bounds.x, bounds.y), (0., 0.));
+        assert_eq!(first, Frame { x: 9_000., y: 0., w: 100., h: 100. });
     }
 }
 

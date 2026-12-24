@@ -1,7 +1,7 @@
 use super::Viewer;
 use easl_desktop::{
-    BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, image_preview,
-    tile_render_preview,
+    BoardObject, Frame, Kind, Link, ImagePreview, PreviewError, Scene, TransportError,
+    image_original, image_preview, tile_render_preview,
 };
 use gpui::{
     Bounds, Canvas, Context, Corners, RenderImage, Window, canvas, point, prelude::*, px, size,
@@ -44,7 +44,8 @@ pub(super) fn rendered(kind: &Kind) -> bool {
 pub(super) enum Art {
     #[default]
     Static,
-    Preview(Arc<RenderImage>),
+    /// The preview, and how many points each of its pixels spans at most, at 100%.
+    Preview(Arc<RenderImage>, f32),
     /// Why the host sent no preview of a file it could read.
     Fallback(&'static str),
     /// Why the image cannot show: its file is missing or unreadable, or its preview failed.
@@ -66,13 +67,14 @@ fn failure(error: &PreviewError) -> &'static str {
     }
 }
 
-pub(super) fn paint(image: Arc<RenderImage>, body: Frame) -> Canvas<()> {
-    paint_presented(image, body, |_| {})
+pub(super) fn paint(image: Arc<RenderImage>, body: Frame, span: f32) -> Canvas<()> {
+    paint_presented(image, body, span, |_| {})
 }
 
 pub(super) fn paint_presented(
     image: Arc<RenderImage>,
     body: Frame,
+    span: f32,
     presented: impl FnOnce(bool) + 'static,
 ) -> Canvas<()> {
     canvas(
@@ -80,7 +82,7 @@ pub(super) fn paint_presented(
         move |bounds, (), window, _| {
             let pixels = image.size(0);
             let (w, h) = (pixels.width.0 as f32, pixels.height.0 as f32);
-            let scale = (f32::from(bounds.size.width) / w).min(f32::from(bounds.size.height) / h);
+            let scale = (f32::from(bounds.size.width) / w).min(f32::from(bounds.size.height) / h).min(span);
             let image_size = size(px(w * scale), px(h * scale));
             let fit = Bounds::new(
                 point(
@@ -89,11 +91,10 @@ pub(super) fn paint_presented(
                 ),
                 image_size,
             );
-            let corners = Corners {
-                bottom_left: px(7.),
-                bottom_right: px(7.),
-                ..Corners::default()
-            };
+            // Only an image that reaches the tile's rounded corners follows them.
+            let reaches = fit.left() - bounds.left() < px(7.) && bounds.bottom() - fit.bottom() < px(7.);
+            let corner = px(if reaches { 7. } else { 0. });
+            let corners = Corners { bottom_left: corner, bottom_right: corner, ..Corners::default() };
             presented(window.paint_image(bounds, fit, corners, image, 0, false).is_ok());
         },
     )
@@ -117,6 +118,7 @@ struct Entry {
     seen: u64,
     pending: Option<usize>,
     image: Option<(u32, Arc<RenderImage>)>,
+    span: f32,
     missing: bool,
     // The tier sizes are powers of two, so each size is also its own flag.
     original_tiers: u32,
@@ -135,7 +137,7 @@ impl Entry {
 
     fn matches(&self, object: &BoardObject) -> bool {
         self.rev == object.rev
-            && self.path == object.image_path
+            && self.path == object.media_path
             && match &self.snapshot {
                 Some(snapshot) => rendered(&object.kind) && snapshot.frame == object.frame,
                 None => object.kind == Kind::Image,
@@ -199,11 +201,11 @@ impl Cache {
 
     fn observe(&mut self, object: &BoardObject, tier: u32) -> (Art, bool) {
         let Some(entry) = self.entries.get_mut(&object.id) else {
-            return (Art::Static, object.image_path.is_some() || rendered(&object.kind));
+            return (Art::Static, object.media_path.is_some() || rendered(&object.kind));
         };
         entry.seen = self.frame;
         let art = match &entry.image {
-            Some((_, image)) => Art::Preview(Arc::clone(image)),
+            Some((_, image)) => Art::Preview(Arc::clone(image), entry.span),
             None if rendered(&object.kind) => Art::Static,
             None if entry.missing => Art::Failed("Image file not found"),
             None if (entry.unavailable_tiers & tier) != 0 => Art::Failed(entry.failure),
@@ -268,7 +270,7 @@ impl Cache {
             self.entries.insert(
                 object.id.clone(),
                 Entry {
-                    path: object.image_path.clone(),
+                    path: object.media_path.clone(),
                     rev: object.rev,
                     snapshot: rendered(&object.kind).then(|| Snapshot {
                         frame: object.frame,
@@ -278,6 +280,7 @@ impl Cache {
                     seen: self.frame,
                     pending: Some(slot),
                     image: None,
+                    span: f32::INFINITY,
                     missing: false,
                     original_tiers: 0,
                     unavailable_tiers: 0,
@@ -327,7 +330,7 @@ impl Cache {
     }
 }
 
-type ResultImage = Result<Option<Arc<RenderImage>>, PreviewError>;
+type ResultImage = Result<Option<ImagePreview>, PreviewError>;
 
 struct RenderJob {
     id: String,
@@ -498,6 +501,9 @@ impl Images {
             return;
         }
         let link = self.link.as_ref().unwrap().clone();
+        let root = scene.root.clone();
+        let path = object.media_path.clone();
+        let svg = cx.svg_renderer();
         let board = scene.board.clone();
         let opening = scene.opening.clone();
         let frame = object.frame;
@@ -536,11 +542,16 @@ impl Images {
                             previous.as_ref().is_none_or(|last| {
                                 last.size(0) != frame.size(0) || last.as_bytes(0) != frame.as_bytes(0)
                             })
-                        }))
+                        }).map(|image| ImagePreview { image, span: f32::INFINITY, whole: false }))
                     } else {
-                        image_preview(
+                        match image_preview(
                             &link, &board, opening.as_deref().unwrap(), &id, rev, tier, canceled.closed(),
-                        ).await
+                        ).await {
+                            Ok(None) => image_original(
+                                &link, &root, path.as_deref().unwrap_or_default(), tier, &svg, canceled.closed(),
+                            ).await,
+                            preview => preview,
+                        }
                     };
                     let _ = send.try_send(result);
                 }
@@ -587,7 +598,14 @@ impl Images {
         if matches!(result, Err(PreviewError::NoRenderer)) {
             self.no_renderer = true;
         }
-        self.cache.finish(id, tier, result, drop_image)
+        let mut tier = tier;
+        if let Ok(Some(preview)) = &result {
+            self.cache.entries.get_mut(id).unwrap().span = preview.span;
+            if preview.whole {
+                tier = u32::MAX;
+            }
+        }
+        self.cache.finish(id, tier, result.map(|preview| preview.map(|preview| preview.image)), drop_image)
     }
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {

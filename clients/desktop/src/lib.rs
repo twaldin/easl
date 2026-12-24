@@ -16,8 +16,8 @@ pub use transport::probe_local_socket;
 pub use transport::{AttentionLifecycle, BrowserCommand, browser_call, browser_surface, follow_board_attention};
 #[cfg(feature = "viewer")]
 pub use transport::{
-    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, PreviewError,
-    changes_preview, code_preview, image_preview, note_preview, tile_render_preview,
+    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, PreviewError,
+    changes_preview, code_preview, image_original, image_preview, media_file, note_preview, tile_render_preview,
 };
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};

@@ -63,7 +63,7 @@ impl Item {
         let path = if object.kind == Kind::Code {
             object.title().to_owned()
         } else {
-            object.image_path.clone().unwrap_or_default()
+            object.media_path.clone().unwrap_or_default()
         };
         Self {
             id: object.id.clone(),

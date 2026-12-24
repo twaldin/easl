@@ -123,7 +123,11 @@ pub struct BoardObject {
     #[cfg(feature = "viewer")]
     pub key: Option<String>,
     #[cfg(feature = "viewer")]
-    pub image_path: Option<String>,
+    /// The file an image or a video shows, as its props have it.
+    pub media_path: Option<String>,
+    /// The one line under an image.
+    #[cfg(feature = "viewer")]
+    pub image_caption: Option<String>,
     /// What it lacks of what its kind shows, which its tile names in its place.
     #[cfg(feature = "viewer")]
     problem: Option<Problem>,
@@ -498,7 +502,11 @@ impl<'de> Deserialize<'de> for BoardObject {
         #[cfg(feature = "viewer")]
         let terminal_cwd = (kind == Kind::Terminal).then(|| text(props.cwd)).flatten();
         #[cfg(feature = "viewer")]
-        let image_path = (kind == Kind::Image && problem.is_none()).then(|| text(props.path)).flatten();
+        let media_path = (matches!(kind, Kind::Image | Kind::Video) && problem.is_none())
+            .then(|| text(props.path)).flatten();
+        #[cfg(feature = "viewer")]
+        let image_caption = media_path.as_ref().filter(|_| kind == Kind::Image).and_then(|_| text(props.caption))
+            .filter(|caption| !caption.trim().is_empty());
         #[cfg(feature = "viewer")]
         let drawing_machine = (kind == Kind::Browser)
             .then(|| parse::<DrawingMachine>(props.drawing_machine).map(|machine| machine.id))
@@ -545,7 +553,9 @@ impl<'de> Deserialize<'de> for BoardObject {
             #[cfg(feature = "viewer")]
             key: text(props.key).filter(|key| !key.is_empty()),
             #[cfg(feature = "viewer")]
-            image_path,
+            media_path,
+            #[cfg(feature = "viewer")]
+            image_caption,
             #[cfg(feature = "viewer")]
             problem,
             body: body.map(Box::new),

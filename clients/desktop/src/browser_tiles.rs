@@ -449,6 +449,7 @@ impl Browsers {
         Some(image_tiles::paint_presented(
             picture.image.clone(),
             body,
+            f32::INFINITY,
             move |ok| {
                 let _ = painted.try_send(ok);
                 painted.close();

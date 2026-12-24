@@ -48,6 +48,17 @@ const SSH_OPTIONS: [&str; 8] = [
     "-o",
     "ServerAliveCountMax=3",
 ];
+/// Writes out the regular file `$2`, resolved against the root `$1` that it must be inside, up to
+/// the host's 4 MiB image limit and the byte past it that tells it is larger.
+#[cfg(feature = "viewer")]
+const READ_IMAGE: &str = r#"root=$(cd -P -- "$1" && pwd -P) || exit 3
+case $2 in /*) file=$2 ;; *) file=$root/$2 ;; esac
+[ ! -L "$file" ] || file=$(readlink -f -- "$file") || exit 3
+folder=$(cd -P -- "$(dirname -- "$file")" && pwd -P) || exit 3
+file=${folder%/}/$(basename -- "$file")
+case $file in "${root%/}"/*) ;; *) exit 3 ;; esac
+[ -f "$file" ] && [ ! -L "$file" ] || exit 3
+exec head -c 4194305 < "$file""#;
 /// How long a relay that ended the link has to exit by itself, and then for its stderr to end.
 const GRACE: Duration = Duration::from_millis(500);
 #[cfg(not(target_os = "macos"))]
@@ -88,6 +99,22 @@ impl Relay {
         self.ssh_endpoint
             .as_ref()
             .map(|(target, socket)| (target.as_str(), socket.as_str()))
+    }
+
+    /// The same SSH link running a script that writes out the image `path` under the board's
+    /// `root`, instead of one that relays the socket.
+    #[cfg(feature = "viewer")]
+    pub(super) fn image_file(&self, root: &str, path: &str) -> Option<Self> {
+        self.ssh_endpoint()?;
+        let target = self.args.iter().position(|arg| arg == "--")? + 1;
+        let mut args = self.args[..=target].to_vec();
+        args.push(read_image_command(root, path));
+        Some(Self { program: self.program.clone(), args, ssh_endpoint: None })
+    }
+
+    /// `word` as one word of a POSIX shell command.
+    pub fn quoted(word: &str) -> String {
+        quote(word)
     }
 
     /// Arguments for a private SSH command used by a terminal attach or its home probe.
@@ -470,6 +497,11 @@ fn remote_path(path: &str) -> Result<String, String> {
         Some(rest) => format!("\"$HOME\"/{}", quote(rest)),
         None => quote(path),
     })
+}
+
+#[cfg(feature = "viewer")]
+pub(super) fn read_image_command(root: &str, path: &str) -> String {
+    Relay::remote_command(READ_IMAGE, &[root, path])
 }
 
 /// `RemoteHost.quote`: a safe word as it is, anything else in single quotes.

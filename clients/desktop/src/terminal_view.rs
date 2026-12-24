@@ -16,6 +16,7 @@ use gpui::{
 use portable_pty::PtySize;
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -65,6 +66,62 @@ struct Attached {
     size: PtySize,
     picture: Option<(Arc<VisibleScreen>, Arc<Picture>)>,
     selection: Option<TextRange>,
+    /// The copy of an image on its way here, and what the user typed after it.
+    held: Option<(u64, Vec<u8>)>,
+}
+
+impl Attached {
+    fn write(&mut self, bytes: Vec<u8>) {
+        match &mut self.held {
+            Some((_, held)) => held.extend(bytes),
+            None => self.session.write(bytes),
+        }
+    }
+}
+
+/// An image a terminal takes, off the clipboard or as a dropped file.
+pub(super) enum ImageInput {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+impl ImageInput {
+    /// Its name on the terminal's host, and its bytes in an encoding that agents read.
+    fn encoded(self, ticket: u64, n: usize) -> Result<(String, Vec<u8>), String> {
+        use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+        use std::io::Read as _;
+        const UNREADABLE: &str = "The image couldn't be read.";
+        let bytes = match self {
+            Self::Bytes(bytes) => bytes,
+            Self::File(path) => {
+                if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                    return Err(UNREADABLE.into());
+                }
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .and_then(|file| file.take(clipboard::IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes))
+                    .map_err(|_| UNREADABLE)?;
+                if bytes.len() > clipboard::IMAGE_BYTES {
+                    return Err("The image is too large.".into());
+                }
+                bytes
+            }
+        };
+        let (extension, bytes) = match image::guess_format(&bytes) {
+            Ok(Png) => ("png", bytes),
+            Ok(Jpeg) => ("jpg", bytes),
+            Ok(Gif) => ("gif", bytes),
+            Ok(WebP) => ("webp", bytes),
+            _ => {
+                let image = image::load_from_memory(&bytes).map_err(|_| UNREADABLE)?;
+                let mut png = Vec::new();
+                image.write_to(&mut std::io::Cursor::new(&mut png), Png).map_err(|_| UNREADABLE)?;
+                ("png", png)
+            }
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_nanos());
+        Ok((format!("{now:x}-{:x}-{n}.{extension}", ticket & 0xffff_ffff), bytes))
+    }
 }
 
 struct MentionPaste {
@@ -428,7 +485,7 @@ impl Terminals {
         });
         match session {
             Ok(session) => {
-                self.attached.insert(paste.id.clone(), Attached { session, size, picture: None, selection: None });
+                self.attached.insert(paste.id.clone(), Attached { session, size, picture: None, selection: None, held: None });
             }
             Err(reason) => {
                 Self::fail(&mut self.failed, paste.id.clone(), reason, Instant::now());
@@ -747,7 +804,8 @@ impl Viewer {
                 clipboard::abandon(stamp);
             }
             if board.terminal(id).is_some() {
-                let keep = if paste_id == Some(id.as_str()) {
+                // Until its image's copy ends, a terminal holds what the user typed since.
+                let keep = if paste_id == Some(id.as_str()) || entry.held.is_some() {
                     true
                 } else {
                     match entry.session.paste_hold(now) {
@@ -832,6 +890,7 @@ impl Viewer {
                                 size,
                                 picture: None,
                                 selection: None,
+                                held: None,
                             },
                         );
                     }
@@ -1159,7 +1218,23 @@ impl Viewer {
                 let session = *session;
                 let read = clipboard::text(cx, session, self.terminals.stamp());
                 cx.spawn(async move |this, cx| {
-                    let paste = read.await.filter(|paste| paste.len() <= NOTE_BYTES);
+                    let read = read.await;
+                    if read.is_none() {
+                        let image = this.update(cx, |viewer, cx| {
+                            viewer.terminal_takes_paste(session).then(|| clipboard::image(cx))
+                        });
+                        if let Ok(Some(image)) = image && let Some(image) = image.await {
+                            let _ = this.update(cx, |viewer, cx| {
+                                if viewer.terminal_takes_paste(session)
+                                    && let Some(id) = viewer.terminals.typing().map(str::to_owned)
+                                {
+                                    viewer.paste_images(id, vec![ImageInput::Bytes(image)], cx);
+                                }
+                            });
+                        }
+                        return;
+                    }
+                    let paste = read.filter(|paste| paste.len() <= NOTE_BYTES);
                     if let Some(paste) = paste {
                         let _ = this.update(cx, |viewer, cx| {
                             let terms = &mut viewer.terminals;
@@ -1170,7 +1245,7 @@ impl Viewer {
                             {
                                 let snapshot = entry.session.snapshot();
                                 if matches!(snapshot.status, Status::Ready) {
-                                    entry.session.write(terminal::paste(
+                                    entry.write(terminal::paste(
                                         &paste.into_text(),
                                         snapshot.screen.bracketed_paste,
                                     ));
@@ -1191,11 +1266,91 @@ impl Viewer {
             if matches!(snapshot.status, Status::Ready)
                 && let Some(bytes) = terminal::key(&key, snapshot.screen.application_cursor)
             {
-                entry.session.write(bytes);
+                entry.write(bytes);
                 if entry.selection.take().is_some() { cx.notify(); }
                 self.acknowledge_selection(true, cx);
             }
         }
+        true
+    }
+
+    fn terminal_takes_paste(&self, session: u64) -> bool {
+        self.terminals.typing.as_ref().is_some_and(|(id, stamp)| {
+            *stamp == session && self.selection.single() == Some(id.as_str())
+        })
+    }
+
+    /// Copies images to the terminal's host and pastes their paths, before anything typed after.
+    pub(super) fn paste_images(&mut self, id: String, images: Vec<ImageInput>, cx: &mut Context<Self>) {
+        let stage = {
+            let Some(board) = self.scene.as_ref().filter(|board| !board.closed) else { return };
+            let Some(host) = self.terminals.link.as_ref().and_then(|link| link.host.as_ref()) else { return };
+            let Some(object) = board.terminal(&id) else { return };
+            host.image_stage(&board.board, &id, object.terminal_host.as_deref(), board.terminal_home.as_deref())
+        };
+        let ticket = self.terminals.stamp();
+        let Some(entry) = self.terminals.attached.get_mut(&id) else { return };
+        if entry.held.is_some() || !matches!(entry.session.snapshot().status, Status::Ready) {
+            self.edits.notice = Some("The terminal isn't ready.".into());
+            cx.notify();
+            return;
+        }
+        entry.held = Some((ticket, Vec::new()));
+        self.edits.notice = Some(if images.len() == 1 { "Copying image…" } else { "Copying images…" }.into());
+        cx.notify();
+        let copy = cx.background_executor().spawn(async move {
+            let images = smol::unblock(move || {
+                images.into_iter().enumerate().map(|(n, image)| image.encoded(ticket, n)).collect::<Result<Vec<_>, _>>()
+            }).await?;
+            stage?.copy(&images).await
+        });
+        cx.spawn(async move |this, cx| {
+            let copied = copy.await;
+            let _ = this.update(cx, |viewer, cx| {
+                let entry = viewer.terminals.attached.get_mut(&id)
+                    .filter(|entry| entry.held.as_ref().is_some_and(|(held, _)| *held == ticket));
+                viewer.edits.notice = match (entry, copied) {
+                    (Some(entry), copied) => {
+                        let (_, held) = entry.held.take().unwrap();
+                        let notice = match copied {
+                            Ok(paths) => {
+                                let bracketed = entry.session.snapshot().screen.bracketed_paste;
+                                entry.session.write(terminal::paste(&paths, bracketed));
+                                entry.selection = None;
+                                None
+                            }
+                            Err(reason) => Some(super::short_line(&reason).into()),
+                        };
+                        if !held.is_empty() {
+                            entry.session.write(held);
+                        }
+                        notice
+                    }
+                    (None, _) => Some("The terminal closed.".into()),
+                };
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// Images dropped at `position`, if a live terminal is there: whether one is.
+    pub(super) fn drop_on_terminal(
+        &mut self, position: [f64; 2], paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self.terminal_at(position, true).map(|(id, _)| id.to_owned()) else { return false };
+        if self.terminals.restarting.contains_key(&id) {
+            return true;
+        }
+        if paths.iter().any(|path| super::file_open::media(&path.to_string_lossy()) != Some(super::file_open::Media::Image)) {
+            self.edits.notice = Some("Images only.".into());
+            cx.notify();
+            return true;
+        }
+        self.release_composer();
+        self.selection.select(&id);
+        self.terminals.focus(id.clone());
+        self.keyboard.focus(window, cx);
+        self.paste_images(id, paths.iter().cloned().map(ImageInput::File).collect(), cx);
         true
     }
 
@@ -1854,7 +2009,7 @@ pub(super) mod tests {
             let pending = terminal::PendingPaste::new(terminal::BracketedPaste::new("context"), deadline, permit);
             terms.attached.insert("obj_target".into(), Attached {
                 session, size: pty_size(board.terminal("obj_target").unwrap().frame, 8.).unwrap(),
-                picture: None, selection: None,
+                picture: None, selection: None, held: None,
             });
             terms.mention_paste = Some(MentionPaste {
                 id: "obj_target".into(), board: board_id.into(), epoch, link, deadline, pending,
@@ -1890,7 +2045,7 @@ pub(super) mod tests {
         let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
         let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
         viewer.terminals.attached.insert(id.into(), Attached {
-            session, size, picture: Some((screen, picture)), selection: None,
+            session, size, picture: Some((screen, picture)), selection: None, held: None,
         });
         (writes, stopped)
     }
@@ -2488,7 +2643,7 @@ pub(super) mod tests {
         parser.process(b"\x1b[?2004h");
         let (session, writes, _stopped) = terminal::record_input(Arc::new(VisibleScreen::new(parser.screen())));
         terms.attached.insert(id.into(), Attached {
-            session, size: PtySize::default(), picture: None, selection: None,
+            session, size: PtySize::default(), picture: None, selection: None, held: None,
         });
         terms.drive_mention_paste(&board, None);
         assert_eq!(writes.try_recv().unwrap(), b"\x1b[200~retry\x1b[201~");

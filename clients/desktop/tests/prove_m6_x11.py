@@ -15,7 +15,7 @@ from prove_x11 import (
     LiveWire, PerfBoard, SIGNALS, Window, active_tab, bright_pixels, canvas_outline, card,
     changes_git, code_source_line, drawer_state, frame, interrupts, isolate, match, quiet, record,
     require, rpc, scrimmed, seed, sha256, software_display, switcher_state, tab_chips, terminal_damage, until,
-    walkthrough_dock_top,
+    prompt_dock_top,
 )
 
 
@@ -156,7 +156,7 @@ class Replay:
             for y in (window.canvas_height - 9, window.height - 9):
                 require(match(image.getpixel((22, y)), "background"), f"hidden chrome still paints dock at y={y}")
             return dict(chrome_hidden=True, tabs=0)
-        dock = walkthrough_dock_top(image, window.canvas_height)
+        dock = prompt_dock_top(image, window.canvas_height)
         return dict(chrome_hidden=False, dock_top=dock, active_tab=active_tab(window, image), tabs=tab_count)
 
     def note_pixels(self, image, *, top=FRONT, selected=(), tiles=CARDS):

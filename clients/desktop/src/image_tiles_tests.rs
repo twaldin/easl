@@ -24,6 +24,10 @@ fn pixels(side: u32) -> Arc<RenderImage> {
     )]))
 }
 
+fn preview(image: Arc<RenderImage>) -> ImagePreview {
+    ImagePreview { image, span: f32::INFINITY, whole: false }
+}
+
 fn discard(_: Option<usize>, image: Option<(u32, Arc<RenderImage>)>, bytes: &mut usize) {
     release(image, bytes, drop);
 }
@@ -49,12 +53,12 @@ fn visible_tiles_upgrade_without_a_blank_and_never_downgrade() {
     assert!(cache.observe(object, 256).1);
     assert!(cache.admit(object, 0, 256 * 256 * 4, drop));
     assert!(
-        matches!(cache.observe(object, 256), (Art::Preview(image), false) if Arc::ptr_eq(&image, &low))
+        matches!(cache.observe(object, 256), (Art::Preview(image, _), false) if Arc::ptr_eq(&image, &low))
     );
     let high = pixels(128);
     cache.finish(&object.id, 256, Ok(Some(high.clone())), drop);
     assert!(
-        matches!(cache.observe(object, 128), (Art::Preview(image), false) if Arc::ptr_eq(&image, &high))
+        matches!(cache.observe(object, 128), (Art::Preview(image, _), false) if Arc::ptr_eq(&image, &high))
     );
     assert_eq!(cache.bytes, 128 * 128 * 4);
 }
@@ -83,13 +87,13 @@ fn original_only_blocks_its_tier_and_never_hides_a_preview() {
     let low = pixels(256);
     cache.finish("image", 256, Ok(Some(low.clone())), drop);
     assert!(
-        matches!(cache.observe(object, 1024), (Art::Preview(image), true) if Arc::ptr_eq(&image, &low))
+        matches!(cache.observe(object, 1024), (Art::Preview(image, _), true) if Arc::ptr_eq(&image, &low))
     );
     assert!(cache.admit(object, 0, 1024 * 1024 * 4, drop));
     cache.finish("image", 1024, Ok(None), drop);
     for tier in [1024, 512, 256, 128, 512] {
         assert!(
-            matches!(cache.observe(object, tier), (Art::Preview(image), false) if Arc::ptr_eq(&image, &low))
+            matches!(cache.observe(object, tier), (Art::Preview(image, _), false) if Arc::ptr_eq(&image, &low))
         );
     }
     cache.sync(Some((1, 2)), 2, Some(&board), discard);
@@ -117,7 +121,7 @@ fn a_failed_large_tier_does_not_block_a_smaller_preview() {
     let smaller = pixels(1024);
     cache.finish("image", 1024, Ok(Some(smaller.clone())), drop);
     assert!(
-        matches!(cache.observe(object, 2048), (Art::Preview(image), false) if Arc::ptr_eq(&image, &smaller))
+        matches!(cache.observe(object, 2048), (Art::Preview(image, _), false) if Arc::ptr_eq(&image, &smaller))
     );
 }
 
@@ -186,7 +190,7 @@ fn a_reservation_that_cannot_fit_keeps_the_offscreen_raster() {
     assert!(!cache.admit(object(4), 1, 2 * reserved, drop));
     for (id, tier) in [(2, 2048), (3, 1024)] {
         assert!(
-            matches!(cache.observe(object(id), tier), (Art::Preview(image), false) if Arc::ptr_eq(&image, &small))
+            matches!(cache.observe(object(id), tier), (Art::Preview(image, _), false) if Arc::ptr_eq(&image, &small))
         );
     }
 }
@@ -269,12 +273,12 @@ fn a_finished_worker_can_install_its_image_but_an_ended_opening_cannot() {
         }
         drop(worker);
         let result = pixels(64);
-        images.complete(0, &object.id, 128, Ok(Ok(Some(result.clone()))), drop);
+        images.complete(0, &object.id, 128, Ok(Ok(Some(preview(result.clone())))), drop);
         let (art, wanted) = images.observe(object, 128);
         if next.is_some() {
             assert!(matches!(art, Art::Static) && wanted);
         } else {
-            assert!(matches!(art, Art::Preview(image) if Arc::ptr_eq(&image, &result)) && !wanted);
+            assert!(matches!(art, Art::Preview(image, _) if Arc::ptr_eq(&image, &result)) && !wanted);
         }
     }
 }
@@ -414,7 +418,7 @@ fn snapshots_cancel_stale_jobs_but_wait_for_the_worker_before_replacing_them() {
         images.sync(Some((1, 1)), 1, Some(&board), drop);
         let retained = pixels(128);
         let _worker = start_snapshot(&mut images, video);
-        assert!(images.complete(RENDER_SLOT, &video.id, SNAPSHOT_SIDE, Ok(Ok(Some(retained.clone()))), drop));
+        assert!(images.complete(RENDER_SLOT, &video.id, SNAPSHOT_SIDE, Ok(Ok(Some(preview(retained.clone())))), drop));
         let worker = start_snapshot(&mut images, video);
         match reason {
             "hidden" | "tier" => images.cancel_hidden_render(|_, tier| reason == "tier" && tier == 128),
@@ -433,12 +437,12 @@ fn snapshots_cancel_stale_jobs_but_wait_for_the_worker_before_replacing_them() {
         }
         assert!(worker.is_closed(), "{reason}");
         assert!(images.next_snapshot([(video, SNAPSHOT_SIDE)].into_iter()).is_none());
-        assert!(!images.complete(RENDER_SLOT, &video.id, SNAPSHOT_SIDE, Ok(Ok(Some(pixels(256)))), drop));
+        assert!(!images.complete(RENDER_SLOT, &video.id, SNAPSHOT_SIDE, Ok(Ok(Some(preview(pixels(256))))), drop));
         if matches!(reason, "revision" | "geometry" | "switch") {
             assert!(matches!(images.observe(video, SNAPSHOT_SIDE).0, Art::Static));
         } else {
             assert!(matches!(images.observe(video, SNAPSHOT_SIDE).0,
-                Art::Preview(image) if Arc::ptr_eq(&image, &retained)), "{reason}");
+                Art::Preview(image, _) if Arc::ptr_eq(&image, &retained)), "{reason}");
         }
     }
 }
@@ -458,12 +462,12 @@ fn snapshot_failures_keep_last_good_pixels_or_static_fallback_without_redrawing(
     assert!(images.next_snapshot(visible()).is_some());
     let retained = pixels(SNAPSHOT_SIDE);
     let _worker = start_snapshot(&mut images, html);
-    assert!(images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(Ok(Some(retained.clone()))), drop));
+    assert!(images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(Ok(Some(preview(retained.clone())))), drop));
     for result in [Ok(None), Err(PreviewError::Invalid("invalid PNG"))] {
         let _worker = start_snapshot(&mut images, html);
         assert!(!images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(result), drop));
         assert!(matches!(images.observe(html, SNAPSHOT_SIDE).0,
-            Art::Preview(image) if Arc::ptr_eq(&image, &retained)));
+            Art::Preview(image, _) if Arc::ptr_eq(&image, &retained)));
     }
     assert_eq!(images.cache.bytes, retained.as_bytes(0).unwrap().len());
     assert!(images.next_snapshot(visible()).is_some());
@@ -490,4 +494,20 @@ fn repeated_snapshots_share_the_raster_budget_and_evict_oldest_offscreen() {
     cache.finish(&object(count).id, SNAPSHOT_SIDE, Ok(Some(image)), drop);
     assert_eq!(cache.bytes, CACHE_BYTES);
     assert!(!cache.admit(object(count), RENDER_SLOT, bytes, drop));
+}
+
+#[test]
+fn a_whole_image_keeps_its_size_and_is_not_read_again_for_a_larger_tile() {
+    let board = scene(vec![tile("image", "a.png", 1)]);
+    let object = board.object("image").unwrap();
+    let mut images = Images::default();
+    images.sync(Some((1, 1)), 1, Some(&board), drop);
+    let (cancel, _stopped) = channel::bounded(1);
+    let (_send, outcome) = channel::bounded(1);
+    let _cancel = cancel;
+    images.jobs[0] = Some(Job { cancel: Some(_stopped), outcome, reserved: 0, render: None });
+    assert!(images.cache.admit(object, 0, 0, drop));
+    let whole = ImagePreview { image: pixels(64), span: 1., whole: true };
+    assert!(images.complete(0, "image", 128, Ok(Ok(Some(whole))), drop));
+    assert!(matches!(images.observe(object, 2048), (Art::Preview(_, 1.), false)));
 }

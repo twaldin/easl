@@ -13288,11 +13288,12 @@ def image_tile_pixels(image, rect):
     return samples
 
 
-IMAGE_HINTS = {"No image preview": (15, 36, 46), "Image file not found": (36, 17, 19, 33)}
+IMAGE_HINTS = {"No image preview": (15, 36, 46), "Image file not found": (36, 17, 19, 33),
+               "Image file unreadable": (36, 17, 67)}
 # A failure is a diagnostic in the body's first row: error ink on the error surface, in the hint's 12 px medium face, so
 # its words keep their widths. ERROR text reaches a red of 143 on its surface at the coverage where INK reaches 125 on a
 # tile: 43 + (125 - 25) / (237 - 25) * (255 - 43).
-IMAGE_FAILURES = {"Image file not found"}
+IMAGE_FAILURES = {"Image file not found", "Image file unreadable"}
 DIAGNOSTIC_RED = 143
 
 
@@ -13416,17 +13417,17 @@ def prove_images(box, viewer, easld, receipt, save):
                            fill=IMAGE_SWATCHES[name])
     # easld returns original when a preview would not save bytes, even if the raster needs scaling.
     source.save(root / "swatches.png", compress_level=0)
-    (root / "vector.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"/>',
-                                    encoding="utf-8")
+    # A header that easld leaves to the viewer, which reads the file over a socket and cannot decode it.
+    (root / "photo.heic").write_bytes(b"\0\0\0\x18ftypheic" + bytes(64))
     tiles = {
         "main": ((390, 120, 376, 168), "swatches.png", "Preview pixel fixture"),
         "short": ((820, 96, 180, 78), "swatches.png", "Short image"),
         "outside": ((1190, 120, 176, 76), "swatches.png", "Initially offscreen at 100%"),
-        "original": ((820, 214, 280, 136), "vector.svg", "Unsupported vector artwork"),
+        "original": ((820, 214, 320, 136), "photo.heic", "Unsupported photo"),
         "missing": ((820, 368, 280, 136), "missing.png", "Image file unavailable"),
     }
-    cards = [card(f"obj_image_{name}", "image", rect, 2, 1, title=caption, path=path, caption=caption)
-             for name, (rect, path, caption) in tiles.items()]
+    cards = [card(f"obj_image_{name}", "image", rect, 2, 1, title=title, path=path)
+             for name, (rect, path, title) in tiles.items()]
     # Fix the fit bounds to 1400 × 520 so the board starts at 50%, with the short tiles title-only.
     cards += [card("obj_fit_origin", "note", (0, 0, 40, 40), 1, 1),
               card("obj_fit_extent", "note", (1360, 480, 40, 40), 1, 1)]
@@ -13437,7 +13438,7 @@ def prove_images(box, viewer, easld, receipt, save):
         daemon = stack.enter_context(box.daemon("images-easld", easld, endpoint, trace_host_reads=True))
         require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "image board did not open")
         require(rpc(endpoint, "image.preview", id="obj_image_original", maxPixels=128)["kind"] == "original",
-                "SVG fixture did not select the original fallback")
+                "HEIC fixture did not select the original fallback")
         rpc(endpoint, "image.preview", id="obj_image_missing", maxPixels=128, error="not_found")
         display, env = software_display(box, stack)
 
@@ -13508,7 +13509,8 @@ def prove_images(box, viewer, easld, receipt, save):
                     detail["previews"][label] = until(label, proc, check)
                     save()
 
-                fallback = dict(original="No image preview", missing="Image file not found")
+                fallback = dict(original="No image preview" if mode == "relay" else "Image file unreadable",
+                                missing="Image file not found")
                 fitted = dict(fallback, main="pixels", short="title", outside="title")
                 expected = dict(main=[256], original=[256], missing=[256])
                 look("fit-50", .5, fitted)

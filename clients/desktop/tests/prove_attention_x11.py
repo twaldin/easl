@@ -16,7 +16,7 @@ from prove_x11 import (
     bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline,
     drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
     require, rpc, scrimmed, setup_scope, software_display, switcher_state, tab_chips, terminal_glyphs, until,
-    view_menu_rows, walkthrough_dock_top, walkthrough_stop_pixels,
+    view_menu_rows, prompt_dock_top, walkthrough_stop_pixels,
 )
 
 BADGE_COLORS = {
@@ -186,7 +186,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         def landed(label, target, *, typing=True, original=None, count=2, flash=False):
             def check(image):
                 require(not scrimmed(window, image), "a dialog covers the board")
-                dock = walkthrough_dock_top(image, window.canvas_height)
+                dock = prompt_dock_top(image, window.canvas_height)
                 w, h = (target["frame"][key] for key in "wh")
                 rect = original or ((window.width - w) / 2, (dock - h) / 2, w, h)
                 if typing is None:
@@ -343,7 +343,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+9")
 
         def overview(image):
-            bounds = (0, 0, window.width, walkthrough_dock_top(image, window.canvas_height))
+            bounds = (0, 0, window.width, prompt_dock_top(image, window.canvas_height))
             badges = {name: dots(image, bounds, color) for name, color in BADGE_COLORS.items()}
             if {name: len(found) for name, found in badges.items()} != dict(blocked=2, question=1, marked=3, done=1):
                 press("ctrl+9")

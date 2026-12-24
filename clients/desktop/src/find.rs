@@ -829,7 +829,11 @@ impl Find {
                         Some(range) => short_line(&format!("{path}:{}-{}", range.start(), range.end())),
                         None => short_line(path),
                     };
-                    let state = self.go_to.as_ref().map_or("Code", |mode| mode.code.detail());
+                    let state = match super::file_open::media(path).filter(|_| self.code_picker() && range.is_none()) {
+                        Some(super::file_open::Media::Image) => "Image",
+                        Some(super::file_open::Media::Video) => "Video",
+                        None => self.go_to.as_ref().map_or("Code", |mode| mode.code.detail()),
+                    };
                     (title, state.into())
                 } else {
                     let more = self.found - self.matches.len();
@@ -923,7 +927,7 @@ impl Find {
             .max_w(chrome.px(480.))
             .text_size(chrome.px(16.))
             .child(if picker {
-                div().font_weight(gpui::FontWeight::SEMIBOLD).child("Open File as Code Tile")
+                div().font_weight(gpui::FontWeight::SEMIBOLD).child("Open File")
             } else if self.is_go_to() {
                 div().font_weight(gpui::FontWeight::SEMIBOLD).child("Go to")
             } else {
@@ -1183,7 +1187,13 @@ impl Viewer {
             if let Destination::Code(path, range) = destination
                 && find.source(scene).is_some_and(|(wanted_path, wanted_range)| wanted_path == path && &wanted_range == range)
             {
-                self.check_go_to_code(CodeCheck::Initial);
+                if range.is_none() && super::file_open::media(path).is_some() {
+                    self.find = None;
+                    self.terminals.cancel_scroll_for_go_to(&self.browsers);
+                    self.open_media(path, window, cx);
+                } else {
+                    self.check_go_to_code(CodeCheck::Initial);
+                }
                 cx.notify();
             }
             return;
