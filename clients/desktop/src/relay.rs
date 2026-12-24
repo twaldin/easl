@@ -48,17 +48,61 @@ const SSH_OPTIONS: [&str; 8] = [
     "-o",
     "ServerAliveCountMax=3",
 ];
-/// Writes out the regular file `$2`, resolved against the root `$1` that it must be inside, up to
-/// the host's 4 MiB image limit and the byte past it that tells it is larger.
+/// Finds the regular file `$2`, resolved against the root `$1` that it must be inside, as `$file`.
 #[cfg(feature = "viewer")]
-const READ_IMAGE: &str = r#"root=$(cd -P -- "$1" && pwd -P) || exit 3
+const CONFINED_FILE: &str = r#"root=$(cd -P -- "$1" && pwd -P) || exit 3
 case $2 in /*) file=$2 ;; *) file=$root/$2 ;; esac
 [ ! -L "$file" ] || file=$(readlink -f -- "$file") || exit 3
 folder=$(cd -P -- "$(dirname -- "$file")" && pwd -P) || exit 3
 file=${folder%/}/$(basename -- "$file")
 case $file in "${root%/}"/*) ;; *) exit 3 ;; esac
 [ -f "$file" ] && [ ! -L "$file" ] || exit 3
-exec head -c 4194305 < "$file""#;
+"#;
+/// Puts the real directory `$2` in `$1` in place of `$1`, and `$3` in place of `$2`. It must be in
+/// the board's own directory `$1` or in a worktree of its repository. A linked worktree counts only
+/// where the repository lists it, as `web_files::repository` has it.
+#[cfg(feature = "viewer")]
+const BOARD_ROOT: &str = r#"board=$(cd -P -- "$1" && pwd -P) || exit 3
+root=$(cd -P -- "$2" && pwd -P) || exit 3
+repository() {
+  dir=${1%/}
+  while [ ! -e "$dir/.git" ] && [ ! -L "$dir/.git" ]; do
+    [ -n "$dir" ] || return 1
+    dir=${dir%/*}
+  done
+  [ ! -L "$dir/.git" ] || return 1
+  if [ -d "$dir/.git" ]; then printf '%s\n' "$dir/.git"; return; fi
+  [ -f "$dir/.git" ] || return 1
+  git=$(head -c 4096 < "$dir/.git" | sed -n 's/^gitdir: *//p')
+  git=$(cd -P -- "$dir/" && cd -P -- "$git" && pwd -P) && [ -f "$git/gitdir" ] || return 1
+  listed=$(head -c 4096 < "$git/gitdir")
+  listed=$(cd -P -- "$git" && cd -P -- "${listed%/*}" && pwd -P)/${listed##*/}
+  worktrees=${git%/*}
+  [ "$listed" = "$dir/.git" ] && [ "${worktrees##*/}" = worktrees ] && printf '%s\n' "${worktrees%/*}"
+}
+case $root/ in
+  "${board%/}/"*) ;;
+  *) shared=$(repository "$root") && [ "$shared" = "$(repository "$board")" ] || exit 3 ;;
+esac
+set -- "$root" "$3"
+"#;
+/// Opens `$file` once, and goes on only if what is open is in the root `$1`: by its path where
+/// there is a `/proc`, else because a directory in there has that very file. The script enters that
+/// directory, as a path could turn into another between two looks, and asks where it is with
+/// `/bin/pwd`, as a shell's own may repeat what it was told.
+/// Then a line with its size and a stamp of that very version, and its bytes.
+#[cfg(feature = "viewer")]
+const OPENED_FILE: &str = r#"[ "$root" = "$1" ] || exit 3
+exec 5< "$file" || exit 3
+if [ -e /proc/self/fd ]; then
+  place=$(readlink /proc/self/fd/0 <&5) || exit 3
+else
+  cd -P -- "${file%/*}/" && place=$(/bin/pwd -P)/ || exit 3
+  open=$(stat -f '%d:%i' <&5) && [ "$(stat -f '%d:%i' "./${file##*/}")" = "$open" ] || exit 3
+fi
+case $place in "${root%/}"/*) ;; *) exit 3 ;; esac
+{ stat -L -c '%s %y %z %i' /proc/self/fd/0 || stat -f '%z %Fm %Fc %i'; } <&5 2>/dev/null || exit 3
+"#;
 /// How long a relay that ended the link has to exit by itself, and then for its stderr to end.
 const GRACE: Duration = Duration::from_millis(500);
 #[cfg(not(target_os = "macos"))]
@@ -105,11 +149,24 @@ impl Relay {
     /// `root`, instead of one that relays the socket.
     #[cfg(feature = "viewer")]
     pub(super) fn image_file(&self, root: &str, path: &str) -> Option<Self> {
+        self.running(read_image_command(root, path))
+    }
+
+    /// The same SSH link running `command` on the host. None over a custom relay.
+    #[cfg(feature = "viewer")]
+    pub(super) fn running(&self, command: String) -> Option<Self> {
         self.ssh_endpoint()?;
         let target = self.args.iter().position(|arg| arg == "--")? + 1;
         let mut args = self.args[..=target].to_vec();
-        args.push(read_image_command(root, path));
+        args.push(command);
         Some(Self { program: self.program.clone(), args, ssh_endpoint: None })
+    }
+
+    /// `script` with `args` in a shell on this machine.
+    #[cfg(all(unix, feature = "viewer"))]
+    pub(super) fn local_script(script: &str, args: &[&str]) -> Self {
+        let args = ["-c", script, "easl"].iter().chain(args).map(|arg| (*arg).to_owned()).collect();
+        Self { program: "/bin/sh".into(), args, ssh_endpoint: None }
     }
 
     /// `word` as one word of a POSIX shell command.
@@ -499,9 +556,30 @@ fn remote_path(path: &str) -> Result<String, String> {
     })
 }
 
+/// A file on the board's host: `path` under `root`, a directory of the board in `board`.
+#[cfg(feature = "viewer")]
+#[derive(Clone, Copy)]
+pub struct HostFile<'a> {
+    pub board: &'a str,
+    pub root: &'a str,
+    pub path: &'a str,
+}
+
+#[cfg(feature = "viewer")]
+impl HostFile<'_> {
+    /// Writes out a line with the file's size and a stamp of its version, and then up to `limit`
+    /// of its bytes and one more. Nothing if it may not be read.
+    pub fn command(&self, limit: u64) -> String {
+        let script = format!("{BOARD_ROOT}{CONFINED_FILE}{OPENED_FILE}exec head -c {} <&5", limit + 1);
+        Relay::remote_command(&script, &[self.board, self.root, self.path])
+    }
+}
+
 #[cfg(feature = "viewer")]
 pub(super) fn read_image_command(root: &str, path: &str) -> String {
-    Relay::remote_command(READ_IMAGE, &[root, path])
+    // The host's 4 MiB image limit and the byte past it that tells it is larger.
+    let script = format!("{CONFINED_FILE}exec head -c 4194305 < \"$file\"");
+    Relay::remote_command(&script, &[root, path])
 }
 
 /// `RemoteHost.quote`: a safe word as it is, anything else in single quotes.
@@ -556,6 +634,34 @@ fn split(line: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folder of a file turns into a link to another one right after it was found to be inside.
+    #[cfg(all(unix, feature = "viewer"))]
+    #[test]
+    fn a_file_that_leaves_the_root_before_it_is_opened_is_not_read() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| fs::canonicalize(dir.path()).unwrap().join(path).to_str().unwrap().to_owned();
+        for (folder, text) in [("board/sub", "inside"), ("secret", "secret"), ("bin", "")] {
+            fs::create_dir_all(at(folder)).unwrap();
+            fs::write(at(folder) + "/a.txt", text).unwrap();
+        }
+        let read = |path: &str| {
+            let command = HostFile { board: &at("board"), root: &at("board"), path: "sub/a.txt" }.command(64);
+            let output = std::process::Command::new("/bin/sh").args(["-c", &command]).env("PATH", path).output().unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            text.split_once('\n').map(|(_, text)| text.to_owned())
+        };
+        assert_eq!(read("/usr/bin:/bin").as_deref(), Some("inside"));
+        // `basename` is the last program that runs before the file is opened.
+        let swap = format!("#!/bin/sh\nPATH=/usr/bin:/bin\nbasename \"$@\"\nmv '{}' '{}'\nln -s '{}' '{}'\n",
+            at("board/sub"), at("board/was"), at("secret"), at("board/sub"));
+        fs::write(at("bin/basename"), swap).unwrap();
+        fs::set_permissions(at("bin/basename"), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = at("bin") + ":/usr/bin:/bin";
+        assert_eq!(read(&path), None);
+        assert_eq!(fs::read_link(dir.path().join("board/sub")).unwrap().to_str(), Some(&*at("secret")), "nothing was swapped");
+    }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]

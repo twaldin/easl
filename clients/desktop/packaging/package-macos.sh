@@ -16,9 +16,10 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/easl-desktop.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 
 app="$stage/easl-desktop.app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 0755 "$1" "$app/Contents/MacOS/easl-desktop"
 cp "$packaging/Info.plist.in" "$app/Contents/Info.plist"
+cp "$packaging/../../../resources/kit/vendor/THIRD_PARTY_LICENSES.txt" "$app/Contents/Resources/"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
 codesign --force --sign - "$app"

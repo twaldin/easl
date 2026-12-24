@@ -34,10 +34,17 @@ mod preview;
 #[cfg(feature = "viewer")]
 pub use preview::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, PreviewError,
-    changes_preview, code_preview, image_original, image_preview, media_file, note_preview, tile_render_preview,
+    changes_preview, code_preview, expand_tabs, image_original, image_preview, media_file, note_preview, tile_render_preview,
+    api_call, copy_host_file,
+    FollowPlace, follow_history, reaim_follow_file,
 };
 #[path = "relay.rs"]
 mod relay;
+#[cfg(feature = "viewer")]
+#[path = "language_server.rs"]
+mod language_server;
+#[cfg(feature = "viewer")]
+pub use language_server::{Answer as CodeAnswer, CodeHost, LanguageServer, Place, Position, Question, ServerConfig, Symbol};
 #[cfg(unix)]
 pub use live::probe_local_socket;
 pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt};
@@ -46,6 +53,8 @@ pub use live::{AttentionLifecycle, follow_board_attention};
 #[cfg(feature = "viewer")]
 pub use live::{BrowserCommand, browser_call};
 pub use relay::Relay;
+#[cfg(feature = "viewer")]
+pub use relay::HostFile;
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use relay::{LinuxProcessGroup, RunningRelay as LinuxSshProbe, spawn_group_leader};
 
@@ -200,6 +209,11 @@ pub enum EditAction {
         rev: u64,
         prop: &'static str,
         text: String,
+    },
+    FollowFiles {
+        id: String,
+        rev: u64,
+        enabled: bool,
     },
     Delete {
         id: String,
@@ -1072,9 +1086,8 @@ fn edit_request(
         step: edit.step,
     };
     let method = match edit.action {
-        EditAction::Frame { .. } | EditAction::Note { .. } | EditAction::Label { .. } => {
-            "object.update"
-        }
+        EditAction::Frame { .. } | EditAction::Note { .. } | EditAction::Label { .. }
+        | EditAction::FollowFiles { .. } => "object.update",
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
         | EditAction::CreateBrowser { .. }
@@ -1262,6 +1275,16 @@ fn edit_request(
                 props: HashMap::from([(*prop, titled(text))]),
             },
         ),
+        EditAction::FollowFiles { id, rev, enabled } => encode(
+            method,
+            Write {
+                replay: params,
+                id,
+                opening,
+                rev: *rev,
+                props: serde_json::json!({"follow": enabled}),
+            },
+        ),
         EditAction::Delete { id } => encode(
             method,
             Delete {
@@ -1443,7 +1466,8 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
     match &edit.action {
         EditAction::Frame { id, rev, .. }
         | EditAction::Note { id, rev, .. }
-        | EditAction::Label { id, rev, .. } => {
+        | EditAction::Label { id, rev, .. }
+        | EditAction::FollowFiles { id, rev, .. } => {
             let object = written(result)?;
             if object.id.0 != id.as_str() || object.rev.get() < *rev {
                 return Err(TransportError::InvalidReply(
@@ -1547,27 +1571,31 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
                 BatchEdit::Paste { objects, .. } => {
                     let mut all = HashSet::with_capacity(objects.len());
                     let mut ids = Vec::new();
-                    let mut placed: Option<(Frame, Frame)> = None;
+                    let mut bounds: Option<Frame> = None;
+                    let mut first: Option<Frame> = None;
                     for (entry, raw) in objects.iter().zip(applied.results) {
                         let object = written(raw.get().as_bytes())?;
                         if object.id.0.is_empty() || !all.insert(object.id.0.clone()) {
                             return Err(TransportError::InvalidReply("object.batch returned invalid pasted IDs"));
                         }
                         let frame = object.frame;
-                        placed = Some(placed.map_or((frame, frame), |(a, first)| {
+                        bounds = Some(bounds.map_or(frame, |a| {
                             let (x, y) = (a.x.min(frame.x), a.y.min(frame.y));
-                            let bounds = Frame { x, y, w: (a.x + a.w).max(frame.x + frame.w) - x,
-                                h: (a.y + a.h).max(frame.y + frame.h) - y };
-                            (bounds, if frame.x + frame.y < first.x + first.y { frame } else { first })
+                            Frame { x, y, w: (a.x + a.w).max(frame.x + frame.w) - x,
+                                h: (a.y + a.h).max(frame.y + frame.h) - y }
                         }));
+                        // A group's own corner may be as empty as the corner of them all.
+                        if entry.kind != "group" && first.is_none_or(|first| frame.x + frame.y < first.x + first.y) {
+                            first = Some(frame);
+                        }
                         if entry.selected {
                             ids.push(object.id.0.into_owned());
                         }
                     }
-                    let Some((bounds, first)) = placed else {
+                    let Some(bounds) = bounds else {
                         return Err(TransportError::InvalidReply("object.batch returned no pasted objects"));
                     };
-                    Ok(EditOutcome::Pasted { ids, bounds, first })
+                    Ok(EditOutcome::Pasted { ids, bounds, first: first.unwrap_or(bounds) })
                 }
             };
         }
@@ -1737,7 +1765,7 @@ mod paste_tests {
         assert_eq!(
             decode_edit(parse_object(raw.as_bytes()).unwrap(), &paste()).unwrap(),
             EditOutcome::Pasted { ids: vec!["obj_group_new".into()], bounds: Frame { x: 4., y: 8., w: 95., h: 80. },
-                first: Frame { x: 4., y: 8., w: 95., h: 80. } },
+                first: Frame { x: 10., y: 30., w: 60., h: 50. } },
         );
     }
 
@@ -1747,7 +1775,10 @@ mod paste_tests {
             {"object": {"id": "obj_low", "rev": 1, "frame": {"x": 0, "y": 10_000, "w": 100, "h": 100}}},
             {"object": {"id": "obj_right", "rev": 1, "frame": {"x": 9_000, "y": 0, "w": 100, "h": 100}}},
         ]}}).to_string();
-        let Ok(EditOutcome::Pasted { bounds, first, .. }) = decode_edit(parse_object(raw.as_bytes()).unwrap(), &paste()) else {
+        let mut edit = paste();
+        let EditAction::Batch { edit: BatchEdit::Paste { objects, .. }, .. } = &mut edit.action else { unreachable!() };
+        objects[1].kind = "note".into();
+        let Ok(EditOutcome::Pasted { bounds, first, .. }) = decode_edit(parse_object(raw.as_bytes()).unwrap(), &edit) else {
             panic!("the paste failed");
         };
         assert_eq!((bounds.x, bounds.y), (0., 0.));

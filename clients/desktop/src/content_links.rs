@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 const DIAGNOSTIC: &[char] = &[':', '.', ',', ';', '!', '*', '~'];
 
-fn web(target: &str) -> bool {
+pub(super) fn web(target: &str) -> bool {
     target
         .strip_prefix("https://")
         .or_else(|| target.strip_prefix("http://"))
@@ -634,20 +634,26 @@ pub(super) fn normalized(path: &str) -> (bool, Vec<&str>) {
     (absolute, parts)
 }
 
-fn existing_code(scene: &easl_desktop::Scene, path: &str) -> Option<(String, Frame)> {
+/// The file on disk that a code tile shows, or None if it shows another version of it.
+pub(super) fn live_code_path(object: &BoardObject, board_root: &str) -> Option<String> {
+    if object.kind != Kind::Code || !object.live_code_source || object.archived() {
+        return None;
+    }
+    // The host refuses these saved spellings before it cleans the path.
+    let saved_path = object.own_title()?;
+    if saved_path.starts_with('~') || saved_path.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    let root = object.file_root.as_deref().filter(|root| !root.is_empty())
+        .map_or(Cow::Borrowed(board_root), |root| resolved(root, board_root));
+    Some(resolved(saved_path, &root).into_owned())
+}
+
+/// The first tile that shows the file `path`, or `first` if it does.
+pub(super) fn existing_code(scene: &easl_desktop::Scene, path: &str, first: Option<&str>) -> Option<(String, Frame)> {
     let mut wanted = None;
-    scene.on_board().find_map(|object| {
-        if object.kind != Kind::Code || !object.live_code_source || object.archived() {
-            return None;
-        }
-        // The host refuses these saved spellings before it cleans the path.
-        let saved_path = object.own_title()?;
-        if saved_path.starts_with('~') || saved_path.contains(['\0', '\r', '\n']) {
-            return None;
-        }
-        let root = object.file_root.as_deref().filter(|root| !root.is_empty())
-            .map_or(Cow::Borrowed(scene.root.as_str()), |root| resolved(root, &scene.root));
-        let file = resolved(saved_path, &root);
+    first.and_then(|id| scene.object(id)).into_iter().chain(scene.on_board()).find_map(|object| {
+        let file = live_code_path(object, &scene.root)?;
         if file != path && normalized(&file) != *wanted.get_or_insert_with(|| normalized(path)) {
             return None;
         }
@@ -773,7 +779,7 @@ impl Viewer {
             Origin::Note(id) => note_destination(scene.object(id), path, &scene.root),
         };
         let existing = if reference.is_none() {
-            existing_code(scene, &destination)
+            existing_code(scene, &destination, None)
         } else {
             None
         };
@@ -1092,9 +1098,9 @@ mod tests {
         };
         let wanted = "/repo/justfile";
         for path in ["~/../justfile", "bad\0/../justfile", "bad\r/../justfile", "bad\n/../justfile"] {
-            assert_eq!(existing_code(&scene(path), wanted), None, "{path:?}");
+            assert_eq!(existing_code(&scene(path), wanted, None), None, "{path:?}");
         }
-        let reused = existing_code(&scene("./~/../justfile"), wanted).map(|(id, _)| id);
+        let reused = existing_code(&scene("./~/../justfile"), wanted, None).map(|(id, _)| id);
         assert_eq!(reused.as_deref(), Some("obj_code"));
     }
 }

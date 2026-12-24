@@ -300,7 +300,7 @@ fn reading_order(a: &BoardObject, b: &BoardObject) -> Ordering {
         .then_with(|| a.id.cmp(&b.id))
 }
 
-fn union(a: Frame, b: Frame) -> Frame {
+pub(super) fn union(a: Frame, b: Frame) -> Frame {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
     Frame {

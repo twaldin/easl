@@ -5657,12 +5657,14 @@ mod tests {
         ]);
         let asked = Instant::now();
         let first = OWN.write(sink, "one".into());
-        assert!(asked.elapsed() < Duration::from_millis(50), "a copy waited");
+        assert!(asked.elapsed() < Duration::from_millis(250), "a copy waited");
         // Once the first write's helper has its text, the next copies wait for it to end.
         while fs::read_to_string(&written).unwrap_or_default() != "one\n" {
             assert!(asked.elapsed() < Duration::from_secs(20), "no first write");
             thread::sleep(Duration::from_millis(5));
         }
+        // The helper's own start does not count: a copy that waited for its end would take 300 ms.
+        let asked = Instant::now();
         let [two, three, four, five] =
             ["two", "three", "four", "five"].map(|text| OWN.write(sink, text.into()));
         assert!(
@@ -5707,8 +5709,9 @@ mod tests {
             let pid = scratch(name);
             let asked = Instant::now();
             let heard = OWN.write(sink, "x".repeat(1 << 20));
+            // Half the write's time: a copy that waited for the helper would take all of it.
             assert!(
-                asked.elapsed() < Duration::from_millis(50),
+                asked.elapsed() < Duration::from_millis(500),
                 "{name}: the copy waited"
             );
             assert!(!hear(heard), "{name}: the clipboard took the text");

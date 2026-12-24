@@ -95,7 +95,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           packaging/package-linux.sh target/release/easl-desktop dist
-          test "$(tar -tzf "dist/$ARCHIVE")" = "$(printf '%s\n' easl-desktop easl-desktop.desktop README.md)"
+          test "$(tar -tzf "dist/$ARCHIVE")" = "$(printf '%s\n' easl-desktop easl-desktop.desktop README.md THIRD_PARTY_LICENSES.txt)"
           mkdir package
           tar -xzf "dist/$ARCHIVE" -C package
           desktop-file-validate package/easl-desktop.desktop

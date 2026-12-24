@@ -38,7 +38,7 @@ fn arrangement(action: Action) -> Option<Arrange> {
     Some(Arrange::Align { vertical, edge })
 }
 
-const MENUS: &[&str] = &["Easl", "File", "Edit", "View", "Board", "Window"];
+const MENUS: &[&str] = &["Easl", "File", "Edit", "View", "Board", "Object", "Code", "Window"];
 
 fn actions(menu: &str) -> impl Iterator<Item = Action> + '_ {
     Action::ALL
@@ -71,7 +71,7 @@ fn checked(action: Action, expanded: bool, hidden: bool, diagonal: bool, lasso: 
     }
 }
 
-fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, diagonal: bool, lasso: bool, cx: &App) {
+fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, diagonal: bool, lasso: bool, follows: bool, cx: &App) {
     cx.set_menus(MENUS.iter().map(|&name| {
         let items = actions(name).map(|action| {
             // Display the chord without AppKit taking it away from a typing tile or recorder.
@@ -82,7 +82,9 @@ fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, diagonal: bool, 
             match arrangement(action) {
                 Some(Arrange::Align { .. }) => MenuItem::action(label, InvokeAlign(action)),
                 Some(Arrange::Distribute { .. }) => MenuItem::action(label, InvokeDistribute(action)),
-                None => MenuItem::action(label, Invoke(action)).checked(checked(action, expanded, hidden, diagonal, lasso)),
+                None => MenuItem::action(label, Invoke(action)).checked(
+                    checked(action, expanded, hidden, diagonal, lasso) || action == Action::FollowFiles && follows,
+                ),
             }
         });
         Menu::new(name).items(
@@ -112,7 +114,8 @@ pub(super) fn tool(action: Action, writable: bool) -> Option<Tool> {
 
 impl Viewer {
     pub(super) fn refresh_shortcut_menu(&self, cx: &App) {
-        install(&self.shortcuts, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(), self.lasso_selection(), cx);
+        install(&self.shortcuts, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(),
+            self.lasso_selection(), self.follow_terminal().is_some_and(|tile| tile.terminal_follows), cx);
     }
 
     pub(super) fn expanded_zoom(&self) -> bool {
@@ -197,6 +200,12 @@ impl Viewer {
                 self.review_changes("HEAD", window, cx);
             }
             Action::ReviewBranch if browse && self.drag.is_none() => self.review_branch(window, cx),
+            Action::FollowFiles if browse && self.drag.is_none() => self.toggle_follow_files(),
+            Action::GoToDefinition | Action::OpenDefinitionInNewTile | Action::FindReferences | Action::ShowOutline
+                if canvas =>
+            {
+                self.code_command(action, window, cx);
+            }
             Action::WritePrompt if self.drag.is_none() && !self.composer.focused() => {
                 if self.hide_board_chrome && self.scene.is_some() {
                     self.hide_board_chrome = false;
@@ -207,6 +216,7 @@ impl Viewer {
             }
             Action::LeaveTile => self.leave_tile(window, cx),
             Action::NewBrowser if browse && self.drag.is_none() => self.new_browser(window, cx),
+            Action::NewHtml if browse && self.drag.is_none() => self.new_html_tile(window, cx),
             Action::NewTerminal if browse && self.drag.is_none() => self.create_terminal(viewport),
             Action::NewNote if browse && self.drag.is_none() => self.new_note(window, cx),
             Action::Address => self.focus_browser_address(window, cx),
@@ -383,6 +393,7 @@ impl Viewer {
     pub(super) fn menu_popup(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
         let index = self.open_menu?;
         let movable = if MENUS[index] == "Edit" { self.arrange_count() } else { 0 };
+        let follow = self.follow_terminal().map(|tile| tile.terminal_follows);
         let size = window.viewport_size();
         let available = size.width;
         let margin = px(12.).min(available / 2.);
@@ -407,6 +418,7 @@ impl Viewer {
             .children(
                 actions(MENUS[index]).map(|action| {
                     let enabled = arrangement(action).is_none_or(|command| movable >= command.minimum());
+                    let enabled = enabled && (action != Action::FollowFiles || follow.is_some());
                     div()
                         .flex_none()
                         .px_2()
@@ -420,7 +432,9 @@ impl Viewer {
                         .rounded(px(3.))
                         .child(div().min_w_0().child(format!(
                             "{}{}",
-                            if checked(action, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(), self.lasso_selection()) {
+                            if (action == Action::FollowFiles && follow == Some(true))
+                                || checked(action, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(), self.lasso_selection())
+                            {
                                 "✓ "
                             } else {
                                 ""

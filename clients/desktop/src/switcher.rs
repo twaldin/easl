@@ -1,3 +1,4 @@
+use super::code_nav::Listing;
 use super::lifecycle::{self, Folder};
 use super::{Availability, LIST_ROW, Viewer, chrome_heading, field, list_row, modal, no_rows, short_line};
 use crate::answering::Pasted;
@@ -12,11 +13,12 @@ use gpui::{
 use std::ops::Range;
 use std::path::Path;
 
-enum List {
+pub(super) enum List {
     Loading,
     Ready(Vec<OpenBoard>),
     Failed(String),
     Folder(Folder),
+    Code(Listing),
 }
 
 pub(super) struct Switcher {
@@ -101,6 +103,10 @@ impl Switcher {
         {
             self.matches.extend(0..roots.len());
         }
+        if let List::Code(listing) = &mut self.list {
+            self.matches = listing.filter(self.filter.text());
+            listing.reveal(self.cursor);
+        }
     }
 
     /// The filter changed, or a paste into it landed: the rows that match it, the cursor on the
@@ -125,11 +131,23 @@ impl Switcher {
         self.matches.get(row).map(|&index| &boards[index])
     }
 
+    pub(super) fn code(&self) -> Option<&Listing> {
+        if let List::Code(listing) = &self.list { Some(listing) } else { None }
+    }
+
+    pub(super) fn cursor(&self) -> usize {
+        self.cursor
+    }
+
     fn step(&mut self, previous: bool) {
         let count = self.matches.len();
         if count != 0 {
             self.cursor = (self.cursor + if previous { count - 1 } else { 1 }) % count;
-            self.scroll.scroll_to_item(self.cursor);
+            if let List::Code(listing) = &self.list {
+                listing.reveal(self.cursor);
+            } else {
+                self.scroll.scroll_to_item(self.cursor);
+            }
         }
     }
 
@@ -239,7 +257,7 @@ impl Switcher {
             "p" | "n" if mods.control && !mods.platform && plain => self.step(key == "p"),
             "up" | "down" if list && plain => self.step(key == "up"),
             "k" | "j"
-                if !matches!(self.list, List::Folder(_))
+                if !matches!(self.list, List::Folder(_) | List::Code(_))
                     && list
                     && plain
                     && self.filter.len() == 0
@@ -320,6 +338,9 @@ impl Switcher {
                     chrome,
                     cx,
                 );
+            }
+            List::Code(listing) => {
+                return listing.render(&self.filter, &self.composition, chrome, cx);
             }
             List::Loading => vec![empty("Listing boards…".into())],
             List::Failed(error) => vec![empty(format!("Could not list boards: {error}"))],
@@ -510,7 +531,7 @@ impl Viewer {
         self.show_switcher(List::Folder(folder), load, cx);
     }
 
-    fn show_switcher(&mut self, list: List, load: Task<()>, cx: &mut Context<Self>) {
+    pub(super) fn show_switcher(&mut self, list: List, load: Task<()>, cx: &mut Context<Self>) {
         self.switcher = Some(Switcher {
             list,
             filter: TextInput::new(String::new(), LINE),
@@ -524,6 +545,9 @@ impl Viewer {
             scroll: ScrollHandle::new(),
             _load: load,
         });
+        if let Some(switcher) = &mut self.switcher {
+            switcher.refilter(None);
+        }
         cx.notify();
     }
 
@@ -658,12 +682,20 @@ impl Viewer {
         self.open_root(root, create, cx);
     }
 
-    fn choose_board(&mut self, row: usize, cx: &mut Context<Self>) {
+    pub(super) fn choose_board(&mut self, row: usize, cx: &mut Context<Self>) {
         if matches!(
             self.switcher.as_ref().map(|s| &s.list),
             Some(List::Folder(_))
         ) {
             self.submit_folder(Some(row), cx);
+            return;
+        }
+        if let Some((switcher, listing)) = self.switcher.as_ref().and_then(|switcher| Some((switcher, switcher.code()?))) {
+            if let Some(&row) = switcher.matches.get(row) {
+                listing.choose(row, cx);
+                self.switcher = None;
+                cx.notify();
+            }
             return;
         }
         let Some(board) = self

@@ -12,13 +12,15 @@ try {
     $exe = Join-Path $stage 'easl-desktop.exe'
     $launcher = Join-Path $stage 'easl-desktop-launcher.exe'
     $readme = Join-Path $stage 'README.md'
+    $licenses = Join-Path $stage 'THIRD_PARTY_LICENSES.txt'
     Copy-Item -LiteralPath $Binary -Destination $exe
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../README.md') -Destination $readme
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../../resources/kit/vendor/THIRD_PARTY_LICENSES.txt') -Destination $licenses
     rustc --edition=2024 -O -C target-feature=+crt-static (Join-Path $PSScriptRoot 'windows-launcher.rs') -o $launcher
     if ($LASTEXITCODE -ne 0) {
         throw "Building the Explorer launcher failed (rustc exit $LASTEXITCODE)"
     }
-    Compress-Archive -LiteralPath $exe, $launcher, $readme -DestinationPath $archive -Force
+    Compress-Archive -LiteralPath $exe, $launcher, $readme, $licenses -DestinationPath $archive -Force
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force
 }

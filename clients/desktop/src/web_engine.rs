@@ -1,0 +1,1711 @@
+//! The user's own Chrome, Chromium or Edge, run headless with a private profile for the pages and
+//! videos this viewer shows itself. It speaks the DevTools protocol over a pipe, so it opens no
+//! port, and it starts only when a tile needs it.
+
+// Windows cannot start one yet: only `Client::launch` is missing there.
+#![cfg_attr(not(unix), allow(dead_code))]
+
+use super::web_message::{PAYLOAD_BYTES, refused};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use easl_desktop::Link;
+use gpui::RenderImage;
+use image::ImageFormat;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json, value::RawValue};
+use smol::{
+    Timer,
+    channel::{self, Receiver, Sender},
+    future,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    lock::Mutex as AsyncMutex,
+};
+use std::{
+    collections::HashMap,
+    env,
+    future::Future,
+    io::{self, Cursor},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+/// The origin that every page here has. No name resolves under `.invalid`: what a page asks of it,
+/// the viewer answers.
+pub(super) const ORIGIN: &str = "https://canvas-kit.easl.invalid";
+/// Whether this platform can run the browser.
+pub(super) const SUPPORTED: bool = cfg!(unix);
+/// Names the program to run instead of looking for an installed one.
+const BROWSER: &str = "EASL_BROWSER";
+/// How long the browser stays after its last page.
+const IDLE: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(60) };
+const LAUNCH: Duration = Duration::from_secs(20);
+const CALL: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const CLOSE: Duration = Duration::from_secs(2);
+/// The largest message that is read from the browser, and how much is kept of the end of a larger one.
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+const TAIL: usize = 256;
+/// The most pixels that a page is drawn with, live or still: a 4K display's.
+const PIXELS: f64 = 3840. * 2160.;
+/// The most a page's events can wait here, and hold. A page that floods them is stopped.
+const EVENTS: usize = 4096;
+const EVENT_BYTES: usize = 2 * MAX_MESSAGE;
+/// The calls that wait for the browser to read them, at most, and those of one page. There are two
+/// pages at once, the one in use and the one being drawn, so neither fills the other's part.
+const OUTGOING: usize = 2048;
+const PAGE_OUTGOING: usize = 960;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Fault {
+    /// No browser that can run pages is installed.
+    NoBrowser,
+    /// This platform cannot run one yet.
+    #[cfg_attr(unix, allow(dead_code))]
+    Unsupported,
+    /// The browser, or the page's process, ended.
+    Gone,
+    Slow,
+    Refused(String),
+}
+
+pub(super) type Result<T, E = Fault> = std::result::Result<T, E>;
+
+/// `work`, or None once `limit` is over.
+pub(super) async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+    future::or(async { Some(work.await) }, async {
+        Timer::after(limit).await;
+        None
+    })
+    .await
+}
+
+/// So much of something that may be in use at once.
+pub(super) struct Budget(Arc<Mutex<usize>>);
+
+/// A part of a [`Budget`], until it is dropped.
+pub(super) struct Share {
+    left: Arc<Mutex<usize>>,
+    amount: usize,
+}
+
+impl Budget {
+    pub(super) fn new(most: usize) -> Self {
+        Self(Arc::new(Mutex::new(most)))
+    }
+
+    /// A part with nothing in it yet.
+    pub(super) fn share(&self) -> Share {
+        Share { left: self.0.clone(), amount: 0 }
+    }
+
+    pub(super) fn take(&self, amount: usize) -> Option<Share> {
+        let mut share = self.share();
+        share.grow(amount).then_some(share)
+    }
+}
+
+impl Share {
+    /// Takes `more`, or nothing if that is not left.
+    pub(super) fn grow(&mut self, more: usize) -> bool {
+        let mut left = self.left.lock().unwrap();
+        let Some(rest) = left.checked_sub(more) else { return false };
+        (*left, self.amount) = (rest, self.amount + more);
+        true
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        *self.left.lock().unwrap() += self.amount;
+    }
+}
+
+/// Runs `work` to its end even if the caller goes away, so that whatever it makes always has an
+/// owner: the caller, or else nobody, and then its own `Drop` ends it.
+async fn owned<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+    let (give, take) = channel::bounded(1);
+    smol::spawn(async move { drop(give.try_send(work.await)) }).detach();
+    take.recv().await.unwrap_or(Err(Fault::Gone))
+}
+
+/// Starts the browser for the first page that needs it and ends it a while after the last.
+#[derive(Clone, Default)]
+pub(super) struct Engine(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    client: AsyncMutex<Option<Arc<Client>>>,
+    running: Mutex<Running>,
+    uses: AtomicUsize,
+    /// Counts the leases taken, so that an idle timer can tell that one came and went.
+    taken: AtomicU64,
+}
+
+/// Every browser that was started: what ends it, and what closes once nothing of it is left.
+#[derive(Default)]
+struct Running {
+    stopped: bool,
+    browsers: Vec<(Sender<()>, Receiver<()>)>,
+}
+
+/// A video copied here from another host. Its file has no name any more, so it is gone once the
+/// browser ends and nothing plays it, even after a crash.
+#[derive(Clone)]
+pub(super) struct Copied {
+    /// The host, the board, its opening there, and the path.
+    pub(super) from: (Link, String, Option<String>, String),
+    /// Which version of the file it is.
+    pub(super) stamp: String,
+    pub(super) file: Arc<std::fs::File>,
+    pub(super) size: u64,
+}
+
+/// Keeps the browser running.
+pub(super) struct Lease {
+    shared: Weak<Shared>,
+    client: Arc<Client>,
+}
+
+impl Engine {
+    pub(super) async fn lease(&self, scale: f32) -> Result<Lease> {
+        self.lease_from(find_browser, scale).await
+    }
+
+    async fn lease_from(&self, find: impl FnOnce() -> Result<PathBuf> + Send + 'static, scale: f32) -> Result<Lease> {
+        let shared = self.0.clone();
+        owned(async move {
+            let mut slot = shared.client.lock().await;
+            let client = match &*slot {
+                Some(client) if !client.dead() => client.clone(),
+                _ => {
+                    *slot = None;
+                    let client = Client::launch(&find()?, scale, &shared).await?;
+                    slot.insert(client).clone()
+                }
+            };
+            shared.uses.fetch_add(1, Ordering::SeqCst);
+            shared.taken.fetch_add(1, Ordering::SeqCst);
+            Ok(Lease { shared: Arc::downgrade(&shared), client })
+        }).await
+    }
+
+    /// Ends the browser for good, and resolves once its processes and files are gone.
+    pub(super) fn stop(&self) -> impl Future<Output = ()> + use<> {
+        let shared = self.0.clone();
+        async move {
+            // A launch holds the list while it starts the process, so none is missed.
+            let browsers = smol::unblock(move || {
+                let mut running = shared.running.lock().unwrap();
+                running.stopped = true;
+                std::mem::take(&mut running.browsers)
+            }).await;
+            for (end, _) in &browsers {
+                end.close();
+            }
+            for (_, gone) in browsers {
+                let _ = gone.recv().await;
+            }
+        }
+    }
+}
+
+impl Lease {
+    /// A private directory that goes away with the browser.
+    pub(super) fn dir(&self) -> &Path {
+        &self.client.dir
+    }
+
+    /// The last copied video.
+    pub(super) fn copied(&self) -> &Mutex<Option<Copied>> {
+        &self.client.copied
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.upgrade() else { return };
+        if shared.uses.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return;
+        }
+        let taken = shared.taken.load(Ordering::SeqCst);
+        smol::spawn(async move {
+            Timer::after(IDLE).await;
+            let mut slot = shared.client.lock().await;
+            if shared.uses.load(Ordering::SeqCst) == 0
+                && shared.taken.load(Ordering::SeqCst) == taken
+                && let Some(client) = slot.take()
+            {
+                client.close().await;
+            }
+        })
+        .detach();
+    }
+}
+
+fn find_browser() -> Result<PathBuf> {
+    if cfg!(not(unix)) {
+        return Err(Fault::Unsupported);
+    }
+    if let Some(path) = env::var_os(BROWSER) {
+        return Some(PathBuf::from(path)).filter(|path| path.is_file()).ok_or(Fault::NoBrowser);
+    }
+    let home = env::home_dir().unwrap_or_default();
+    let installed: Vec<PathBuf> = if cfg!(target_os = "macos") {
+        [Path::new("/"), &home].into_iter()
+            .flat_map(|root| {
+                ["Google Chrome", "Chromium", "Microsoft Edge"]
+                    .map(|name| root.join(format!("Applications/{name}.app/Contents/MacOS/{name}")))
+            })
+            .collect()
+    } else {
+        const NAMES: [&str; 6] = [
+            "google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "microsoft-edge-stable",
+            "microsoft-edge",
+        ];
+        let path = env::var_os("PATH").unwrap_or_default();
+        let dirs: Vec<PathBuf> = env::split_paths(&path).filter(|dir| dir.is_absolute()).collect();
+        NAMES.iter().flat_map(|name| dirs.iter().map(move |dir| dir.join(name))).collect()
+    };
+    installed.into_iter().find(|path| path.is_file()).ok_or(Fault::NoBrowser)
+}
+
+#[derive(Deserialize)]
+struct Wire<'a> {
+    id: Option<u64>,
+    method: Option<String>,
+    #[serde(borrow)]
+    params: Option<&'a RawValue>,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
+    error: Option<WireError>,
+    #[serde(rename = "sessionId")]
+    session: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireError {
+    message: String,
+}
+
+pub(super) struct Event {
+    pub(super) method: String,
+    params: Box<RawValue>,
+    _held: Share,
+}
+
+/// Where a page's events go, and what it may still have waiting: here, and for the browser.
+struct Inbox {
+    events: Sender<Event>,
+    room: Budget,
+    calls: Budget,
+}
+
+impl Inbox {
+    fn new(events: Sender<Event>) -> Self {
+        Self { events, room: Budget::new(EVENT_BYTES), calls: Budget::new(PAGE_OUTGOING) }
+    }
+
+    /// Whether there was room for it.
+    fn put(&self, method: String, params: &RawValue) -> bool {
+        self.room.take(params.get().len())
+            .is_some_and(|held| self.events.try_send(Event { method, params: params.to_owned(), _held: held }).is_ok())
+    }
+}
+
+impl Event {
+    pub(super) fn params<'a, T: Deserialize<'a>>(&'a self) -> Option<T> {
+        serde_json::from_str(self.params.get()).ok()
+    }
+
+    pub(super) fn json(&self) -> &str {
+        self.params.get()
+    }
+}
+
+type Answer = Result<Box<RawValue>>;
+
+/// Splits what the browser writes into its messages, each of which ends with a NUL. Of one past
+/// `most` bytes it keeps only the end.
+struct Framing {
+    message: Vec<u8>,
+    most: usize,
+    cut: bool,
+}
+
+impl Framing {
+    fn new(most: usize) -> Self {
+        Self { message: Vec::new(), most, cut: false }
+    }
+
+    /// Hands `each` the messages that end in `bytes`, and whether they are whole.
+    fn feed(&mut self, mut bytes: &[u8], mut each: impl FnMut(&[u8], bool)) {
+        while let Some(end) = bytes.iter().position(|&byte| byte == 0) {
+            if self.message.is_empty() && end <= self.most {
+                each(&bytes[..end], true);
+            } else {
+                self.extend(&bytes[..end]);
+                each(&self.message, !self.cut);
+                self.message.clear();
+                self.cut = false;
+            }
+            bytes = &bytes[end + 1..];
+        }
+        self.extend(bytes);
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        self.message.extend_from_slice(bytes);
+        if self.cut || self.message.len() > self.most {
+            self.cut = true;
+            self.message.drain(..self.message.len().saturating_sub(TAIL));
+            self.message.shrink_to(TAIL);
+        }
+    }
+}
+
+/// The session that a cut message is of. The browser writes it last, and what a page says is quoted
+/// inside of what comes before.
+fn session_at_end(message: &[u8]) -> Option<&str> {
+    let rest = message.strip_suffix(b"\"}")?;
+    let (key, session) = rest.split_at(rest.iter().rposition(|&byte| byte == b'"')? + 1);
+    std::str::from_utf8(session).ok().filter(|_| key.ends_with(b",\"sessionId\":\""))
+}
+
+/// One running browser.
+struct Client {
+    dir: PathBuf,
+    /// Pixels to a CSS pixel, as it was started.
+    display: f64,
+    copied: Mutex<Option<Copied>>,
+    outgoing: Sender<Queued>,
+    next: AtomicU64,
+    calls: Mutex<HashMap<u64, Sender<Answer>>>,
+    pages: Mutex<HashMap<String, Inbox>>,
+    /// Browser contexts whose page has not attached yet.
+    opening: Mutex<HashMap<String, Sender<Attached>>>,
+    /// Closed to end the browser.
+    end: Sender<()>,
+    /// Closes when its processes and files are gone.
+    gone: Receiver<()>,
+}
+
+#[derive(Deserialize)]
+struct Attached {
+    #[serde(rename = "sessionId")]
+    session: String,
+    #[serde(rename = "targetInfo")]
+    target: TargetInfo,
+}
+
+#[derive(Deserialize)]
+struct TargetInfo {
+    #[serde(rename = "targetId")]
+    id: String,
+    #[serde(rename = "openerId")]
+    opener: Option<String>,
+    #[serde(rename = "browserContextId")]
+    context: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Detached {
+    #[serde(rename = "sessionId")]
+    session: String,
+}
+
+#[derive(Serialize)]
+struct Call<'a> {
+    id: u64,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    session: Option<&'a str>,
+    method: &'a str,
+    params: &'a Value,
+}
+
+/// A call that waits for the browser to read it, as a part of what its page may have waiting.
+pub(super) struct Queued {
+    bytes: Vec<u8>,
+    _held: Option<Share>,
+}
+
+fn request(id: u64, session: Option<&str>, method: &str, params: &Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(&Call { id, session, method, params }).expect("a call is plain data");
+    bytes.push(0);
+    bytes
+}
+
+impl Client {
+    fn new(dir: PathBuf, display: f64, outgoing: Sender<Queued>, end: Sender<()>, gone: Receiver<()>) -> Arc<Self> {
+        Arc::new(Self {
+            dir,
+            display,
+            copied: Mutex::default(),
+            outgoing,
+            next: AtomicU64::new(1),
+            calls: Mutex::default(),
+            pages: Mutex::default(),
+            opening: Mutex::default(),
+            end,
+            gone,
+        })
+    }
+
+    #[cfg(not(unix))]
+    async fn launch(_: &Path, _: f32, _: &Arc<Shared>) -> Result<Arc<Self>> {
+        Err(Fault::Unsupported)
+    }
+
+    #[cfg(unix)]
+    async fn launch(browser: &Path, scale: f32, shared: &Arc<Shared>) -> Result<Arc<Self>> {
+        let (browser, shared) = (browser.to_owned(), shared.clone());
+        let started = smol::unblock(move || Self::start(&browser, scale, &shared.running)).await.map_err(|error| {
+            eprintln!("start browser: {error}");
+            Fault::Gone
+        })?;
+        // Only pages, each held until it is set up: nothing a page opens runs unseen.
+        let attach = json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true, "filter": [{"type": "page"}]});
+        match within(LAUNCH, started.client().send(None, "Target.setAutoAttach", attach).recv()).await {
+            Some(Ok(Ok(_))) => Ok(started.ready()),
+            Some(_) => Err(Fault::Gone),
+            None => Err(Fault::Slow),
+        }
+    }
+
+    #[cfg(unix)]
+    fn start(browser: &Path, scale: f32, running: &Mutex<Running>) -> io::Result<Started> {
+        let mut running = running.lock().unwrap();
+        if running.stopped {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let (mut process, dir) = process::spawn(browser, scale)?;
+        let (stdin, stdout) = (process.stdin(), process.stdout());
+        let (send, outgoing) = channel::bounded(OUTGOING);
+        let (end, ending) = channel::bounded(1);
+        let (alive, gone) = channel::bounded::<()>(1);
+        running.browsers.retain(|(_, gone)| !gone.is_closed());
+        running.browsers.push((end.clone(), gone.clone()));
+        let client = Self::new(dir.clone(), f64::from(scale), send, end, gone);
+        smol::spawn({
+            let client = client.clone();
+            async move {
+                if let (Ok(mut stdin), Ok(stdout)) = (stdin, stdout) {
+                    client.serve(&mut stdin, stdout, outgoing, ending).await;
+                    let close = request(0, None, "Browser.close", &json!({}));
+                    let _ = within(Duration::from_millis(200), stdin.write_all(&close)).await;
+                }
+                client.fail();
+                process.finish().await;
+                let _ = smol::unblock(move || std::fs::remove_dir_all(dir)).await;
+                drop(alive);
+            }
+        })
+        .detach();
+        Ok(Started(Some(client)))
+    }
+
+    /// Carries messages both ways until either side ends.
+    async fn serve(
+        &self,
+        stdin: &mut (impl AsyncWrite + Unpin),
+        mut stdout: impl AsyncRead + Unpin,
+        outgoing: Receiver<Queued>,
+        ending: Receiver<()>,
+    ) {
+        let read = async {
+            let (mut framing, mut buffer) = (Framing::new(MAX_MESSAGE), vec![0; 256 * 1024]);
+            while let Ok(count @ 1..) = stdout.read(&mut buffer).await {
+                framing.feed(&buffer[..count], |message, whole| if whole {
+                    self.receive(message);
+                } else if let Some(session) = session_at_end(message) {
+                    self.pages.lock().unwrap().remove(session);
+                });
+            }
+        };
+        let write = async {
+            while let Ok(call) = outgoing.recv().await {
+                if stdin.write_all(&call.bytes).await.is_err() {
+                    break;
+                }
+            }
+        };
+        future::or(future::or(read, write), async {
+            let _ = ending.recv().await;
+        })
+        .await;
+    }
+
+    fn receive(&self, bytes: &[u8]) {
+        let Ok(message) = serde_json::from_slice::<Wire<'_>>(bytes) else { return };
+        if let Some(id) = message.id {
+            if let Some(reply) = self.calls.lock().unwrap().remove(&id) {
+                let _ = reply.try_send(match (message.result, message.error) {
+                    (Some(result), _) => Ok(result.to_owned()),
+                    (None, Some(error)) => Err(Fault::Refused(error.message)),
+                    (None, None) => Err(Fault::Refused("empty reply".into())),
+                });
+            }
+            return;
+        }
+        let (Some(method), Some(params)) = (message.method, message.params) else { return };
+        if let Some(session) = message.session {
+            let mut pages = self.pages.lock().unwrap();
+            if pages.get(&session).is_some_and(|page| !page.put(method, params)) {
+                pages.remove(&session);
+            }
+        } else if method == "Target.attachedToTarget" {
+            let Ok(attached) = serde_json::from_str::<Attached>(params.get()) else { return };
+            let context = attached.target.context.as_deref().filter(|_| attached.target.opener.is_none());
+            match context.and_then(|context| self.opening.lock().unwrap().remove(context)) {
+                Some(opening) => {
+                    let _ = opening.try_send(attached);
+                }
+                // A window that a page opened goes at once. It must not wait to be set up: the page
+                // would wait with it.
+                None => {
+                    drop(self.queue(Some(&attached.session), "Runtime.runIfWaitingForDebugger", json!({}), None));
+                    self.post(None, "Target.closeTarget", json!({"targetId": attached.target.id}));
+                }
+            }
+        } else if method == "Target.detachedFromTarget"
+            && let Ok(detached) = serde_json::from_str::<Detached>(params.get())
+        {
+            self.pages.lock().unwrap().remove(&detached.session);
+        }
+    }
+
+    fn fail(&self) {
+        self.end.close();
+        self.outgoing.close();
+        self.calls.lock().unwrap().clear();
+        self.pages.lock().unwrap().clear();
+        self.opening.lock().unwrap().clear();
+    }
+
+    fn dead(&self) -> bool {
+        self.end.is_closed()
+    }
+
+    async fn close(&self) {
+        self.end.close();
+        let _ = self.gone.recv().await;
+    }
+
+    /// Queues a call. The reply never comes, with an error, if the browser or the page ends, and a
+    /// page ends that has too many calls waiting.
+    fn send(&self, session: Option<&str>, method: &str, params: Value) -> Receiver<Answer> {
+        let mut held = None;
+        if let Some(session) = session {
+            let mut pages = self.pages.lock().unwrap();
+            held = pages.get(session).and_then(|page| page.calls.take(1));
+            if held.is_none() {
+                pages.remove(session);
+                return channel::bounded(1).1;
+            }
+        }
+        self.queue(session, method, params, held)
+    }
+
+    fn queue(&self, session: Option<&str>, method: &str, params: Value, held: Option<Share>) -> Receiver<Answer> {
+        let (reply, answer) = channel::bounded(1);
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.calls.lock().unwrap().insert(id, reply);
+        // A browser that stopped reading ends, rather than letting requests pile up here.
+        let call = Queued { bytes: request(id, session, method, &params), _held: held };
+        if self.outgoing.try_send(call).is_err() {
+            self.end.close();
+            self.calls.lock().unwrap().remove(&id);
+        }
+        answer
+    }
+
+    fn post(&self, session: Option<&str>, method: &str, params: Value) {
+        drop(self.send(session, method, params));
+    }
+
+    async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Answer {
+        settle(self.send(session, method, params)).await
+    }
+}
+
+async fn settle(answer: Receiver<Answer>) -> Answer {
+    within(CALL, answer.recv()).await.ok_or(Fault::Slow)?.map_err(|_| Fault::Gone)?
+}
+
+/// A browser that does not answer yet. It ends unless it becomes [`Started::ready`].
+#[cfg(unix)]
+struct Started(Option<Arc<Client>>);
+
+#[cfg(unix)]
+impl Started {
+    fn client(&self) -> &Client {
+        self.0.as_ref().expect("only `ready` takes it")
+    }
+
+    fn ready(mut self) -> Arc<Client> {
+        self.0.take().expect("only `ready` takes it")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Started {
+    fn drop(&mut self) {
+        if let Some(client) = &self.0 {
+            client.end.close();
+        }
+    }
+}
+
+/// The size a page lays out at, in CSS pixels, and how many pixels each of those has. None: as
+/// many as the display the browser started for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct View {
+    pub(super) size: [f64; 2],
+    pub(super) scale: Option<f64>,
+}
+
+impl View {
+    fn sides(self) -> [f64; 2] {
+        self.size.map(|side| side.round().clamp(1., 8192.))
+    }
+
+    /// Pixels to a CSS pixel, within [`PIXELS`]. None: as many as the `display` has.
+    fn density(self, display: f64) -> Option<f64> {
+        let [w, h] = self.sides();
+        let most = (PIXELS / (w * h)).sqrt();
+        match self.scale {
+            None if display <= most => None,
+            scale => Some(scale.unwrap_or(display).min(most)),
+        }
+    }
+
+    fn metrics(self, display: f64) -> Value {
+        let [w, h] = self.sides();
+        json!({"width": w as u32, "height": h as u32, "deviceScaleFactor": self.density(display).unwrap_or(0.), "mobile": false})
+    }
+
+    /// The largest frame that the browser may make of the live page: it does not follow the
+    /// density that a page is told. None where the page fits as it is.
+    fn frame(self, display: f64) -> Option<[u32; 2]> {
+        let density = self.density(display)?;
+        Some(self.sides().map(|side| (side * density).floor().max(1.) as u32))
+    }
+}
+
+/// One page, in a browser context of its own that nothing outlives: its cookies and storage go
+/// with it, and it reaches no host but those it was opened with.
+pub(super) struct Page {
+    lease: Lease,
+    session: String,
+    /// None once it is closed.
+    context: Mutex<Option<String>>,
+    /// The page's main frame.
+    pub(super) frame: String,
+    events: Receiver<Event>,
+}
+
+/// Runs before any script of the page, in the page's own world: the channel that Swift's web view
+/// gives it. `easlPost` is the only way out, and what comes over it is parsed.
+const CHANNEL: &str = r#"(() => {
+  const post = globalThis.easlPost;
+  delete globalThis.easlPost;
+  if (window !== top) return;
+  const waiting = new Map();
+  let next = 0;
+  const postMessage = (message) => new Promise((resolve, reject) => {
+    if (waiting.size >= 68) { reject(new Error('too many outstanding requests')); return; }
+    const id = ++next;
+    const payload = JSON.stringify([id, message]);
+    if (payload.length > /*most*/) { reject(new Error(`/*refused*/`)); return; }
+    waiting.set(id, [resolve, reject]);
+    post(payload);
+  });
+  Object.defineProperty(globalThis, 'webkit', { value: { messageHandlers: { canvas: { postMessage } } } });
+  Object.defineProperty(globalThis, '__easlReply', { value: (id, value, error) => {
+    const call = waiting.get(id);
+    waiting.delete(id);
+    if (call) error === null ? call[0](value) : call[1](new Error(error));
+  } });
+})()"#;
+
+/// Runs in a world the page cannot reach: whether the page itself used a wheel or an Esc, and
+/// which web link the user activated. A script's own clicks are not trusted, and do not count.
+const WATCH: &str = r#"(() => {
+  if (window !== top) return;
+  const say = (kind, used) => easlWatch(JSON.stringify([kind, used]));
+  const scrolls = (path, dx, dy) => path.some((el) => {
+    if (!(el instanceof Element)) return false;
+    const root = el === document.scrollingElement;
+    const style = getComputedStyle(el);
+    const can = (overflow, at, room, by) => by !== 0
+      && (root ? overflow !== 'hidden' && overflow !== 'clip' : overflow === 'auto' || overflow === 'scroll')
+      && (by > 0 ? at < room - 1 : at > 0);
+    return can(style.overflowY, el.scrollTop, el.scrollHeight - el.clientHeight, dy)
+      || can(style.overflowX, el.scrollLeft, el.scrollWidth - el.clientWidth, dx);
+  });
+  addEventListener('wheel', (event) => {
+    const used = scrolls(event.composedPath(), event.deltaX, event.deltaY);
+    setTimeout(() => say('wheel', used || event.defaultPrevented));
+  }, { capture: true, passive: true });
+  addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !event.isTrusted) return;
+    const open = document.querySelector('dialog:modal, :popover-open') !== null;
+    setTimeout(() => say('escape', open || event.defaultPrevented));
+  }, true);
+  addEventListener('click', (event) => {
+    if (!event.isTrusted || event.detail > 1) return;
+    const link = event.composedPath().find((el) => el instanceof Element
+      && el.matches('a[href], area[href], button, input, select, textarea, label, summary'));
+    const href = link?.href;
+    if (typeof href !== 'string' || href.length > 8192) return;
+    setTimeout(() => { if (!event.defaultPrevented) say('link', href); });
+  }, true);
+})()"#;
+
+impl Page {
+    /// Opens a blank page, set up and ready for [`Page::load`]. It may reach the hosts in `allow`.
+    pub(super) async fn open(lease: Lease, view: View, allow: Vec<String>) -> Result<Self> {
+        owned(Self::opened(lease, view, allow)).await
+    }
+
+    async fn opened(lease: Lease, view: View, allow: Vec<String>) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Context {
+            #[serde(rename = "browserContextId")]
+            id: String,
+        }
+        let client = &lease.client;
+        // Every address goes to a proxy that is not there, but for the hosts that bypass it: the
+        // page's own requests, its workers', its sockets' and its redirects' alike.
+        let mut bypass = "<-loopback>".to_owned();
+        for host in &allow {
+            let bare = host.strip_prefix("*.");
+            for host in bare.into_iter().chain([host.as_str()]) {
+                bypass.push(';');
+                bypass.push_str(host);
+            }
+        }
+        let context = client.call(None, "Target.createBrowserContext", json!({
+            "disposeOnDetach": true, "proxyServer": "http://0.0.0.0:1", "proxyBypassList": bypass,
+        })).await.inspect_err(|fault| {
+            // It may still make the context, which nobody would hear of.
+            if *fault == Fault::Slow {
+                client.end.close();
+            }
+        })?;
+        let Context { id: context } = serde_json::from_str(context.get()).map_err(|_| Fault::Gone)?;
+        let (attach, attached) = channel::bounded(1);
+        client.opening.lock().unwrap().insert(context.clone(), attach);
+        // A page saves no files, whatever this browser does by default.
+        client.post(None, "Browser.setDownloadBehavior", json!({"behavior": "deny", "browserContextId": context}));
+        let mut target = view.metrics(client.display);
+        target["url"] = "about:blank".into();
+        target["browserContextId"] = context.clone().into();
+        target["newWindow"] = true.into();
+        for key in ["deviceScaleFactor", "mobile"] {
+            target.as_object_mut().unwrap().remove(key);
+        }
+        client.post(None, "Target.createTarget", target);
+        let attached = within(CALL, attached.recv()).await;
+        client.opening.lock().unwrap().remove(&context);
+        let (send, events) = channel::bounded(EVENTS);
+        let page = Self { session: String::new(), frame: String::new(), context: Mutex::new(Some(context)), events, lease };
+        let Attached { session, target } = attached.ok_or(Fault::Slow)?.map_err(|_| Fault::Gone)?;
+        let page = Self::attach(page, session, target.id, send);
+        page.set_up(view).await?;
+        Ok(page)
+    }
+
+    fn attach(mut page: Self, session: String, frame: String, events: Sender<Event>) -> Self {
+        page.lease.client.pages.lock().unwrap().insert(session.clone(), Inbox::new(events));
+        page.session = session;
+        page.frame = frame;
+        page
+    }
+
+    async fn set_up(&self, view: View) -> Result<()> {
+        let channel = CHANNEL.replace("/*most*/", &PAYLOAD_BYTES.to_string())
+            .replace("/*refused*/", &refused(0).replace("(0 ", "(${payload.length} "));
+        let color = crate::palette::TILE;
+        let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift) & 0xff);
+        let calls = [
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            ("Inspector.enable", json!({})),
+            // The viewer answers for the page's own origin, and any document it could go to.
+            ("Fetch.enable", json!({"patterns": [
+                {"urlPattern": format!("{ORIGIN}/*")}, {"urlPattern": "*", "resourceType": "Document"},
+            ]})),
+            ("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display)),
+            ("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": "dark"}]})),
+            ("Emulation.setDefaultBackgroundColorOverride", json!({"color": {"r": r, "g": g, "b": b, "a": 1}})),
+            ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
+            ("Runtime.addBinding", json!({"name": "easlPost"})),
+            ("Runtime.addBinding", json!({"name": "easlWatch", "executionContextName": "easl"})),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({"source": channel})),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({"source": WATCH, "worldName": "easl"})),
+            ("Runtime.runIfWaitingForDebugger", json!({})),
+        ];
+        let answers = calls.map(|(method, params)| self.lease.client.send(Some(&self.session), method, params));
+        for answer in answers {
+            settle(answer).await?;
+        }
+        Ok(())
+    }
+
+    /// Loads `path` of the page's origin.
+    pub(super) fn load(&self, path: &str) {
+        self.post("Page.navigate", json!({"url": format!("{ORIGIN}{path}")}));
+    }
+
+    /// The page's next event, or None once the page is gone.
+    pub(super) async fn event(&self) -> Option<Event> {
+        self.events.recv().await.ok()
+    }
+
+    pub(super) async fn call(&self, method: &str, params: Value) -> Answer {
+        self.lease.client.call(Some(&self.session), method, params).await
+    }
+
+    pub(super) fn post(&self, method: &str, params: Value) {
+        self.lease.client.post(Some(&self.session), method, params);
+    }
+
+    pub(super) fn resize(&self, view: View) {
+        self.post("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display));
+    }
+
+    /// Sends the page's frames from now on, as `format` has them. The page lays out as `view`.
+    pub(super) fn screencast(&self, view: View, mut format: Value) {
+        if let Some([w, h]) = view.frame(self.lease.client.display) {
+            (format["maxWidth"], format["maxHeight"]) = (w.into(), h.into());
+        }
+        self.post("Page.stopScreencast", json!({}));
+        self.post("Page.startScreencast", format);
+    }
+
+    /// Ends the page at once, with all it could reach.
+    pub(super) fn close(&self) {
+        let client = &self.lease.client;
+        if let Some(context) = self.context.lock().unwrap().take() {
+            client.pages.lock().unwrap().remove(&self.session);
+            client.post(None, "Target.disposeBrowserContext", json!({"browserContextId": context}));
+        }
+    }
+
+    /// The value of `expression`, as if the user had just clicked.
+    pub(super) async fn evaluate(&self, expression: &str) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Evaluated {
+            result: Remote,
+        }
+        #[derive(Deserialize)]
+        struct Remote {
+            #[serde(default)]
+            value: Value,
+        }
+        let answer = self.call("Runtime.evaluate", json!({
+            "expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true,
+        })).await?;
+        serde_json::from_str::<Evaluated>(answer.get()).map(|answer| answer.result.value).map_err(|_| Fault::Gone)
+    }
+
+    /// What the page shows now, exactly.
+    pub(super) async fn capture(&self) -> Result<Arc<RenderImage>> {
+        let answer = self.call("Page.captureScreenshot", json!({"format": "png"})).await?;
+        smol::unblock(move || picture(answer.get(), ImageFormat::Png)).await.ok_or(Fault::Gone)
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// The image in the `data` of a frame or a capture.
+pub(super) fn picture(json: &str, format: ImageFormat) -> Option<Arc<RenderImage>> {
+    #[derive(Deserialize)]
+    struct Shot<'a> {
+        data: &'a str,
+    }
+    let shot: Shot<'_> = serde_json::from_str(json).ok()?;
+    let bytes = STANDARD.decode(shot.data).ok()?;
+    let (w, h) = image::ImageReader::with_format(Cursor::new(&bytes), format).into_dimensions().ok()?;
+    // The browser rounds a page's sides up.
+    if w == 0 || h == 0 || f64::from(w) * f64::from(h) > PIXELS * 1.02 {
+        return None;
+    }
+    let mut pixels = image::load_from_memory_with_format(&bytes, format).ok()?.into_rgba8();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+}
+
+fn modifiers(event: &Value) -> u8 {
+    let mods = event["mods"].as_u64().unwrap_or(0);
+    let on = |bit: u32, flag: u8| if mods >> bit & 1 == 1 { flag } else { 0 };
+    let (shift, control, alt, platform) = (on(17, 8), on(18, 2), on(19, 1), on(20, 4));
+    // Undo and Redo come as the Mac's Command chords whatever the viewer runs on.
+    if platform != 0 && !cfg!(target_os = "macos") && event["plain"] == "z" {
+        return shift | alt | 2;
+    }
+    shift | control | alt | platform
+}
+
+/// The call that carries a browser tile's input event, as `browser_tiles` makes them, to a page.
+pub(super) fn input(event: &Value) -> Option<(&'static str, Value)> {
+    let number = |key: &str| event[key].as_f64().unwrap_or(0.);
+    match event["kind"].as_str()? {
+        "mouse" => {
+            let (kind, button, held) = match event["action"].as_str()? {
+                "down" => ("mousePressed", "left", 1),
+                "up" => ("mouseReleased", "left", 0),
+                "drag" => ("mouseMoved", "left", 1),
+                _ => ("mouseMoved", "none", 0),
+            };
+            Some(("Input.dispatchMouseEvent", json!({
+                "type": kind, "x": number("x"), "y": number("y"), "button": button, "buttons": held,
+                "clickCount": if kind == "mouseMoved" { 0 } else { event["clicks"].as_u64().unwrap_or(1) },
+                "modifiers": modifiers(event),
+            })))
+        }
+        "scroll" => {
+            // A wheel reports lines, three a notch.
+            let unit = if event["precise"] == true { 1. } else { 100. / 3. };
+            let (x, y) = (number("dx") * unit, number("dy") * unit);
+            (x != 0. || y != 0.).then(|| ("Input.dispatchMouseEvent", json!({
+                "type": "mouseWheel", "x": number("x"), "y": number("y"), "deltaX": -x, "deltaY": -y,
+                "modifiers": modifiers(event),
+            })))
+        }
+        "text" => Some(("Input.insertText", json!({"text": event["text"]}))),
+        "focus" => Some(("Emulation.setFocusEmulationEnabled", json!({"enabled": event["on"]}))),
+        "key" => Some(("Input.dispatchKeyEvent", key(event)?)),
+        _ => None,
+    }
+}
+
+fn key(event: &Value) -> Option<Value> {
+    let (plain, chars) = (event["plain"].as_str()?, event["chars"].as_str()?);
+    let (code, number, name) = match plain {
+        " " => ("Space".to_owned(), 32, " "),
+        "\r" => ("Enter".into(), 13, "Enter"),
+        "\t" => ("Tab".into(), 9, "Tab"),
+        "\u{1b}" => ("Escape".into(), 27, "Escape"),
+        "\u{7f}" => ("Backspace".into(), 8, "Backspace"),
+        "\u{f728}" => ("Delete".into(), 46, "Delete"),
+        "\u{f702}" => ("ArrowLeft".into(), 37, "ArrowLeft"),
+        "\u{f700}" => ("ArrowUp".into(), 38, "ArrowUp"),
+        "\u{f703}" => ("ArrowRight".into(), 39, "ArrowRight"),
+        "\u{f701}" => ("ArrowDown".into(), 40, "ArrowDown"),
+        "\u{f72c}" => ("PageUp".into(), 33, "PageUp"),
+        "\u{f72d}" => ("PageDown".into(), 34, "PageDown"),
+        "\u{f72b}" => ("End".into(), 35, "End"),
+        "\u{f729}" => ("Home".into(), 36, "Home"),
+        _ => {
+            let byte = plain.bytes().next().filter(|_| plain.len() == 1)?.to_ascii_uppercase();
+            let (code, number) = match byte {
+                b'A'..=b'Z' => (format!("Key{}", byte as char), i32::from(byte)),
+                b'0'..=b'9' => (format!("Digit{}", byte as char), i32::from(byte)),
+                b';' => ("Semicolon".into(), 186),
+                b'=' => ("Equal".into(), 187),
+                b',' => ("Comma".into(), 188),
+                b'-' => ("Minus".into(), 189),
+                b'.' => ("Period".into(), 190),
+                b'/' => ("Slash".into(), 191),
+                b'`' => ("Backquote".into(), 192),
+                b'[' => ("BracketLeft".into(), 219),
+                b'\\' => ("Backslash".into(), 220),
+                b']' => ("BracketRight".into(), 221),
+                b'\'' => ("Quote".into(), 222),
+                _ => return None,
+            };
+            (code, number, if chars.is_empty() || chars.chars().any(char::is_control) { plain } else { chars })
+        }
+    };
+    let mods = modifiers(event);
+    let chord = mods & 6 != 0 || (mods & 1 != 0 && !cfg!(target_os = "macos"));
+    let types = matches!(plain, " " | "\r") || name.chars().count() == 1;
+    let text = (types && !chord).then_some(if plain == "\r" { "\r" } else { name });
+    let down = event["action"] == "down";
+    let mut call = json!({
+        "type": match (down, text) { (false, _) => "keyUp", (true, Some(_)) => "keyDown", (true, None) => "rawKeyDown" },
+        "code": code, "key": name, "windowsVirtualKeyCode": number, "nativeVirtualKeyCode": number,
+        "modifiers": mods, "autoRepeat": event["repeat"] == true,
+    });
+    if down && let Some(text) = text {
+        call["text"] = text.into();
+    }
+    // Chrome leaves these chords to the window system on a Mac.
+    if down && cfg!(target_os = "macos") && mods & 4 != 0 {
+        let command = match (plain, mods & 8 != 0) {
+            ("a", false) => Some("selectAll"),
+            ("z", false) => Some("undo"),
+            ("z", true) => Some("redo"),
+            _ => None,
+        };
+        call["commands"] = command.into_iter().collect::<Vec<_>>().into();
+    }
+    Some(call)
+}
+
+#[cfg(unix)]
+mod process {
+    use super::CLOSE;
+    use smol::Async;
+    use std::{
+        env, fs, io,
+        os::unix::fs::DirBuilderExt,
+        path::{Path, PathBuf},
+        process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    };
+
+    /// Runs the browser with the pipe on its descriptors 3 and 4, and outlives it to remove its
+    /// directory. The browser ends when the pipe closes, so both go even if the viewer crashes.
+    const GUARD: &str = r#"exec 3<&0 4>&1 </dev/null >/dev/null 2>&1
+dir=$1; shift
+trap '' HUP INT TERM
+"$@" & browser=$!
+exec 3<&- 4>&-
+wait "$browser"
+for try in 1 2 3 4 5; do
+  rm -rf -- "$dir"
+  [ -e "$dir" ] || break
+  sleep 0.1
+done"#;
+
+    const FLAGS: &[&str] = &[
+        "--headless=new",
+        "--remote-debugging-pipe",
+        "--no-startup-window",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--password-store=basic",
+        "--use-mock-keychain",
+        "--disable-background-networking",
+        "--disable-breakpad",
+        "--disable-component-extensions-with-background-pages",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-extensions",
+        "--disable-sync",
+        // Pages reach `http:` and local hosts only where the tile allows them, which the proxy
+        // decides; the browser's own rules would refuse the ones that it does.
+        "--allow-running-insecure-content",
+        "--disable-features=AutoupgradeMixedContent,LocalNetworkAccessChecks,MediaRouter,OptimizationHints,Translate",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    ];
+
+    pub(super) struct Process {
+        child: Child,
+        #[cfg(target_os = "linux")]
+        group: easl_desktop::LinuxProcessGroup,
+    }
+
+    pub(super) fn spawn(browser: &Path, scale: f32) -> io::Result<(Process, PathBuf)> {
+        let dir = env::temp_dir().join(crate::viewer::composer::submission_id().replace("sub_", "easl-web-"));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        match start(browser, scale, &dir) {
+            Ok(process) => Ok((process, dir)),
+            Err(error) => {
+                let _ = fs::remove_dir_all(&dir);
+                Err(error)
+            }
+        }
+    }
+
+    fn start(browser: &Path, scale: f32, dir: &Path) -> io::Result<Process> {
+        // The user's own fonts are in the directory that `XDG_DATA_HOME` moves.
+        let data = env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| Some(env::home_dir()?.join(".local/share")));
+        if let Some(fonts) = data.map(|data| data.join("fonts")).filter(|fonts| fonts.is_dir()) {
+            fs::create_dir(dir.join("data"))?;
+            std::os::unix::fs::symlink(fonts, dir.join("data/fonts"))?;
+        }
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", GUARD, "easl-web"]).arg(dir).arg(browser).args(FLAGS)
+            .arg(format!("--force-device-scale-factor={scale}"))
+            .arg({
+                let mut profile = std::ffi::OsString::from("--user-data-dir=");
+                profile.push(dir.join("profile"));
+                profile
+            })
+            // Its crash reports and certificates would go beside the user's own.
+            .env("BREAKPAD_DUMP_LOCATION", dir.join("crashes"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        Process::start(&mut command)
+    }
+
+    impl Process {
+        #[cfg(target_os = "linux")]
+        fn start(command: &mut Command) -> io::Result<Self> {
+            let (child, group) = easl_desktop::spawn_group_leader(command)?;
+            Ok(Self { child, group })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn start(command: &mut Command) -> io::Result<Self> {
+            use std::os::unix::process::CommandExt;
+            Ok(Self { child: command.process_group(0).spawn()? })
+        }
+
+        pub(super) fn stdin(&mut self) -> io::Result<Async<ChildStdin>> {
+            Async::new(self.child.stdin.take().expect("its stdin is piped"))
+        }
+
+        pub(super) fn stdout(&mut self) -> io::Result<Async<ChildStdout>> {
+            Async::new(self.child.stdout.take().expect("its stdout is piped"))
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn exited(&mut self) {
+            let _ = self.group.wait_for_exit().await;
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        async fn exited(&mut self) {
+            while let Ok(None) = self.child.try_wait() {
+                smol::Timer::after(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn kill(&self) {
+            let _ = self.group.kill();
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn kill(&self) {
+            // SAFETY: the unreaped leader still reserves this process group's ID.
+            unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+        }
+
+        /// Waits for the browser, which was asked to end, and kills it if it does not.
+        pub(super) async fn finish(mut self) {
+            if super::within(CLOSE, self.exited()).await.is_none() {
+                self.kill();
+                self.exited().await;
+            }
+            let _ = self.child.wait();
+            #[cfg(target_os = "linux")]
+            self.group.reap_later();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Lease {
+    /// The lease of a browser that is not there, and what it is sent.
+    pub(super) fn fake(dir: &Path) -> (Self, Receiver<Queued>) {
+        let (send, outgoing) = channel::bounded(OUTGOING);
+        let (end, _) = channel::bounded(1);
+        let (_, gone) = channel::bounded(1);
+        (Self { shared: Weak::new(), client: Client::new(dir.to_owned(), 2., send, end, gone) }, outgoing)
+    }
+}
+
+#[cfg(test)]
+impl Page {
+    pub(super) fn fake() -> (Self, Receiver<Queued>) {
+        let (lease, outgoing) = Lease::fake(Path::new(""));
+        let (send, events) = channel::bounded(EVENTS);
+        let page = Self { session: String::new(), frame: String::new(), context: Mutex::new(Some("C".into())), events, lease };
+        (Self::attach(page, "S".into(), "T".into(), send), outgoing)
+    }
+
+    /// Has the browser tell of something in the page.
+    pub(super) fn feed(&self, method: &str, params: Value) {
+        self.lease.client.receive(json!({"sessionId": self.session, "method": method, "params": params}).to_string().as_bytes());
+    }
+
+    /// Has the browser answer the call `sent`.
+    pub(super) fn reply(&self, sent: &Value, result: Value) {
+        self.lease.client.receive(json!({"id": sent["id"], "result": result}).to_string().as_bytes());
+    }
+}
+
+/// A call that a browser was sent.
+#[cfg(test)]
+pub(super) fn sent(call: &Queued) -> Value {
+    serde_json::from_slice(call.bytes.strip_suffix(b"\0").unwrap()).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_split_on_nul_however_the_pipe_cuts_them() {
+        let wire = b"{\"id\":1}\0{}\0\0{\"id\":2}\0{\"id\"";
+        for size in 1..=wire.len() {
+            let (mut framing, mut seen) = (Framing::new(8), Vec::new());
+            for chunk in wire.chunks(size) {
+                framing.feed(chunk, |message, whole| seen.push((message.to_owned(), whole)));
+            }
+            let whole = [&b"{\"id\":1}"[..], b"{}", b"", b"{\"id\":2}"].map(|message| (message.to_owned(), true));
+            assert_eq!(seen, whole, "chunks of {size}");
+            assert_eq!(framing.message, b"{\"id\"", "an unfinished message was taken as whole");
+        }
+    }
+
+    #[test]
+    fn a_message_past_the_limit_is_cut_and_names_only_the_page_that_the_browser_says() {
+        let said = r#"","sessionId":"OTHER"}"#.repeat(200);
+        let long = |session: &str| json!({"method": "M", "params": {"text": said}}).to_string().strip_suffix('}').unwrap().to_owned() + session;
+        let wire = [&*long(r#","sessionId":"PAGE"}"#), "{}", &long("}"), "{}", ""].join("\0");
+        for size in [1, 7, 255, 256, 257, 5000, wire.len()] {
+            let (mut framing, mut seen) = (Framing::new(1000), Vec::new());
+            for chunk in wire.as_bytes().chunks(size) {
+                framing.feed(chunk, |message, whole| {
+                    assert!(message.len() <= TAIL);
+                    seen.push((whole, session_at_end(message).map(str::to_owned)));
+                });
+            }
+            assert_eq!(seen, [(false, Some("PAGE".into())), (true, None), (false, None), (true, None)], "chunks of {size}");
+        }
+    }
+
+    fn client() -> (Arc<Client>, Receiver<Queued>) {
+        let (lease, outgoing) = Lease::fake(Path::new(""));
+        (lease.client.clone(), outgoing)
+    }
+
+    #[test]
+    fn replies_reach_their_call_and_a_window_that_a_page_opens_is_closed() {
+        let (client, outgoing) = client();
+        client.pages.lock().unwrap().insert("S".into(), Inbox::new(channel::bounded(1).0));
+        let first = client.send(None, "A", json!({}));
+        let second = client.send(Some("S"), "B", json!({}));
+        let _ = (outgoing.try_recv(), outgoing.try_recv());
+        client.receive(br#"{"id":2,"error":{"code":-32000,"message":"no"}}"#);
+        client.receive(br#"{"id":1,"result":{"a":1}}"#);
+        assert_eq!(first.try_recv().unwrap().unwrap().get(), r#"{"a":1}"#);
+        assert_eq!(second.try_recv().unwrap().unwrap_err(), Fault::Refused("no".into()));
+
+        let (attach, attached) = channel::bounded(1);
+        client.opening.lock().unwrap().insert("C".into(), attach);
+        client.receive(br#"{"method":"Target.attachedToTarget","params":{"sessionId":"P","targetInfo":{"targetId":"T2","openerId":"T1","browserContextId":"C"}}}"#);
+        assert!(attached.try_recv().is_err(), "a popup took the place of the page");
+        assert_eq!(sent(&outgoing.try_recv().unwrap())["method"], "Runtime.runIfWaitingForDebugger");
+        let closed = sent(&outgoing.try_recv().unwrap());
+        assert_eq!((&closed["method"], &closed["params"]["targetId"]), (&json!("Target.closeTarget"), &json!("T2")));
+    }
+
+    #[test]
+    fn a_page_that_floods_its_events_is_dropped() {
+        let (client, _outgoing) = client();
+        let page = |events: usize, bytes: usize| {
+            let (page, events) = channel::bounded(events);
+            client.pages.lock().unwrap().insert("S".into(), Inbox { room: Budget::new(bytes), ..Inbox::new(page) });
+            events
+        };
+        let event = br#"{"method":"Runtime.bindingCalled","params":{"payload":"0123456789"},"sessionId":"S"}"#;
+        for (count, bytes) in [(2, 1000), (1000, 60)] {
+            let events = page(count, bytes);
+            for _ in 0..3 {
+                client.receive(event);
+            }
+            assert!(client.pages.lock().unwrap().is_empty(), "{count} events of {bytes} bytes");
+            assert!(events.recv_blocking().is_ok() && events.recv_blocking().is_ok() && events.recv_blocking().is_err());
+        }
+        // Events that were handled take no room.
+        let events = page(1000, 60);
+        for _ in 0..10 {
+            client.receive(event);
+            assert!(events.try_recv().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_page_that_fills_the_pipe_ends_alone_and_a_browser_that_reads_nothing_ends() {
+        let ((send, outgoing), (end, ending), (_alive, gone)) = (channel::bounded(OUTGOING), channel::bounded(1), channel::bounded(1));
+        let client = Client::new(PathBuf::new(), 1., send, end, gone);
+        let events = ["flood", "form"].map(|page| {
+            let (events, told) = channel::bounded(1);
+            client.pages.lock().unwrap().insert(page.into(), Inbox::new(events));
+            told
+        });
+        for _ in 0..2 * OUTGOING {
+            client.post(Some("flood"), "Runtime.evaluate", json!({}));
+        }
+        let answer = client.send(Some("form"), "Page.captureScreenshot", json!({}));
+        assert_eq!(client.pages.lock().unwrap().keys().collect::<Vec<_>>(), ["form"]);
+        assert!(events[0].is_closed() && !events[1].is_closed());
+        assert_eq!(outgoing.len(), PAGE_OUTGOING + 1);
+        // Its call comes in its turn, and what the browser has read counts no more.
+        let calls: Vec<Value> = std::iter::from_fn(|| outgoing.try_recv().ok()).map(|call| sent(&call)).collect();
+        let last = calls.last().unwrap();
+        assert_eq!(last["sessionId"], "form");
+        client.receive(json!({"id": last["id"], "result": {}}).to_string().as_bytes());
+        assert!(answer.try_recv().unwrap().is_ok());
+        for _ in 0..3 * PAGE_OUTGOING {
+            client.post(Some("form"), "Runtime.evaluate", json!({}));
+            drop(outgoing.try_recv().unwrap());
+        }
+        assert!(!client.dead());
+        for _ in 0..=OUTGOING {
+            client.post(None, "Target.getTargets", json!({}));
+        }
+        assert!(client.dead() && ending.is_closed(), "calls pile up for a browser that reads none");
+    }
+
+    #[test]
+    fn a_page_is_drawn_within_the_pixels_that_the_viewer_takes_and_keeps_its_layout() {
+        let small = View { size: [640., 400.], scale: None };
+        assert_eq!((small.density(2.), small.frame(2.)), (None, None));
+        let large = View { size: [3000., 2200.], scale: None };
+        let metrics = large.metrics(2.);
+        assert_eq!((&metrics["width"], &metrics["height"]), (&json!(3000), &json!(2200)));
+        let [w, h] = large.frame(2.).unwrap().map(f64::from);
+        assert!(w * h <= PIXELS && w * h > PIXELS * 0.99, "{w}x{h}");
+        assert!((w / h - 3000. / 2200.).abs() < 0.001);
+        // A still at a high zoom, and a side that is out of all proportion.
+        for view in [View { size: [100., 100.], scale: Some(1000.) }, View { size: [1e9, 1e9], scale: Some(2.) }] {
+            let ([w, h], density) = (view.sides(), view.density(1.).unwrap());
+            assert!(w * h * density * density <= PIXELS * 1.0001, "{view:?}");
+        }
+        let png = |w: u32, h: u32| {
+            let mut bytes = Vec::new();
+            image::RgbaImage::new(w, h).write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png).unwrap();
+            json!({"data": STANDARD.encode(bytes)}).to_string()
+        };
+        assert!(picture(&png(64, 32), ImageFormat::Png).is_some());
+        assert!(picture(&png(8192, 1100), ImageFormat::Png).is_none(), "a picture past the budget was decoded");
+    }
+
+    /// Whoever asked for a page may be gone before the browser has made it.
+    #[test]
+    fn a_page_that_nobody_waits_for_any_more_is_closed_when_it_comes() {
+        let (lease, outgoing) = Lease::fake(Path::new(""));
+        let client = lease.client.clone();
+        smol::block_on(async {
+            let view = View { size: [100., 100.], scale: None };
+            let open = smol::spawn(Page::open(lease, view, Vec::new()));
+            let first = sent(&outgoing.recv().await.unwrap());
+            assert_eq!(first["method"], "Target.createBrowserContext");
+            open.cancel().await;
+            client.receive(json!({"id": first["id"], "result": {"browserContextId": "C"}}).to_string().as_bytes());
+            let closed = within(Duration::from_secs(5), async {
+                loop {
+                    let call = sent(&outgoing.recv().await.unwrap());
+                    if call["method"] == "Target.createTarget" {
+                        client.receive(br#"{"method":"Target.attachedToTarget","params":{"sessionId":"P","targetInfo":{"targetId":"T","browserContextId":"C"}}}"#);
+                    }
+                    if call["method"] == "Target.disposeBrowserContext" {
+                        return call["params"]["browserContextId"].clone();
+                    }
+                    client.receive(json!({"id": call["id"], "result": {}}).to_string().as_bytes());
+                }
+            }).await;
+            assert_eq!(closed, Some(json!("C")));
+            assert!(client.pages.lock().unwrap().is_empty());
+        });
+    }
+
+    /// A fake browser that tells its process and its profile, waits, answers the first call, and
+    /// then runs `then`.
+    #[cfg(unix)]
+    fn fake_browser(dir: &Path, wait: &str, then: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let (browser, told) = (dir.join("browser"), dir.join("told"));
+        let script = format!(
+            "#!/bin/sh\nfor arg; do case $arg in --user-data-dir=*) profile=${{arg#*=}} ;; esac; done\n\
+             echo \"$$ $profile\" > '{told}.new'; mv '{told}.new' '{told}'\n\
+             {wait}\nprintf '{{\"id\":1,\"result\":{{}}}}\\0' >&4\n{then}\n",
+            told = told.display(),
+        );
+        std::fs::write(&browser, script).unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        browser
+    }
+
+    /// The process and the private directory of the fake browser in `dir`, once it runs.
+    #[cfg(unix)]
+    async fn started(dir: &Path) -> (libc::pid_t, PathBuf) {
+        let told = within(Duration::from_secs(5), async {
+            loop {
+                if let Ok(told) = std::fs::read_to_string(dir.join("told")) {
+                    return told;
+                }
+                Timer::after(Duration::from_millis(5)).await;
+            }
+        }).await.expect("the browser never started");
+        let (process, profile) = told.trim().split_once(' ').unwrap();
+        (process.parse().unwrap(), Path::new(profile).parent().unwrap().to_owned())
+    }
+
+    #[cfg(unix)]
+    fn runs(process: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only asks whether the process is there.
+        unsafe { libc::kill(process, 0) == 0 }
+    }
+
+    /// Only the caller of `lease` knows of it, and the caller is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_that_nobody_waits_for_any_more_ends_when_it_has_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = fake_browser(dir.path(), "sleep 0.2", "cat <&3 >/dev/null");
+        smol::block_on(async {
+            let engine = Engine::default();
+            let lease = smol::spawn({
+                let engine = engine.clone();
+                async move { engine.lease_from(move || Ok(browser), 1.).await }
+            });
+            let (process, private) = started(dir.path()).await;
+            lease.cancel().await;
+            within(Duration::from_secs(5), async {
+                while runs(process) || private.exists() {
+                    Timer::after(Duration::from_millis(5)).await;
+                }
+            }).await.expect("the browser goes on with no page");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_ends_a_browser_that_is_still_starting_and_starts_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = fake_browser(dir.path(), "cat <&3 >/dev/null", "");
+        smol::block_on(async {
+            let engine = Engine::default();
+            let lease = smol::spawn({
+                let (engine, browser) = (engine.clone(), browser.clone());
+                async move { engine.lease_from(move || Ok(browser), 1.).await.err() }
+            });
+            let (process, private) = started(dir.path()).await;
+            within(Duration::from_secs(5), engine.stop()).await.expect("stopping waits for the browser to answer");
+            assert!(!runs(process) && !private.exists(), "it resolved with the browser still there");
+            assert_eq!(lease.await, Some(Fault::Gone));
+            std::fs::remove_file(dir.path().join("told")).unwrap();
+            assert!(engine.lease_from(move || Ok(browser), 1.).await.is_err());
+            assert!(!dir.path().join("told").exists(), "a browser started after the stop");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_browser_ends_a_while_after_its_last_page_but_not_under_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = fake_browser(dir.path(), "", "cat <&3 >/dev/null");
+        smol::block_on(async {
+            let engine = Engine::default();
+            let first = engine.lease_from(move || Ok(browser), 1.).await.unwrap();
+            let client = first.client.clone();
+            drop(first);
+            let second = engine.lease(1.).await.unwrap();
+            Timer::after(4 * IDLE).await;
+            assert!(!client.dead(), "the browser ended under a page");
+            drop(second);
+            within(Duration::from_secs(5), client.gone.recv()).await.expect("the idle browser never ended").unwrap_err();
+            assert!(!client.dir.exists());
+            assert!(engine.0.client.lock().await.is_none());
+        });
+    }
+
+    /// A browser that answers the first call and then dies fails what waits on it at once, and
+    /// leaves neither a process nor its directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_that_dies_mid_session_fails_its_calls_and_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let browser = fake_browser(dir.path(), "", "head -c 1 <&3 >/dev/null\nsleep 0.2\nexit 1");
+        smol::block_on(async {
+            let client = Client::launch(&browser, 1., &Arc::default()).await.unwrap();
+            let private = client.dir.clone();
+            assert_eq!(std::fs::metadata(&private).unwrap().permissions().mode() & 0o777, 0o700);
+            assert!(!client.dead());
+            let answer = within(Duration::from_secs(5), client.call(None, "Page.enable", json!({}))).await;
+            assert_eq!(answer.expect("the call outlived the browser").unwrap_err(), Fault::Gone);
+            assert!(client.dead(), "the next page would use a dead browser");
+            within(Duration::from_secs(5), client.close()).await.expect("the browser never ended");
+            assert!(!private.exists(), "its directory is left behind");
+        });
+    }
+
+    /// Only a host that the tile allows hears from its page, by a request, a socket, or a redirect.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs Chrome"]
+    fn a_page_reaches_only_the_hosts_it_may() {
+        use std::{io::{Read, Write}, net::TcpListener};
+        let host = |answer: String| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let heard = Arc::new(AtomicUsize::new(0));
+            std::thread::spawn({
+                let heard = heard.clone();
+                move || for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    heard.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.read(&mut [0; 4096]);
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+            });
+            (port, heard)
+        };
+        let ok = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned();
+        let (secret, secret_heard) = host(ok.clone());
+        let (open, open_heard) = host(ok);
+        let (hop, _) = host(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret}/\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        let engine = Engine::default();
+        smol::block_on(async {
+            let view = View { size: [200., 100.], scale: Some(1.) };
+            let allow = vec![format!("127.0.0.1:{open}"), format!("127.0.0.1:{hop}")];
+            let page = Page::open(engine.lease(1.).await.unwrap(), view, allow).await.unwrap();
+            serve(&page, "<p>page").await;
+            for (port, reached) in [(open, true), (secret, false), (hop, false)] {
+                let fetched = page.evaluate(&format!("fetch('http://127.0.0.1:{port}/').then((r) => r.text(), () => 'refused')")).await.unwrap();
+                assert_eq!(fetched, if reached { "ok" } else { "refused" }, "port {port}");
+            }
+            let socket = "new Promise((done) => { const s = new WebSocket('ws://127.0.0.1:PORT/'); s.onopen = s.onclose = () => done(1); })";
+            page.evaluate(&socket.replace("PORT", &secret.to_string())).await.unwrap();
+            assert_eq!(secret_heard.load(Ordering::SeqCst), 0, "a host the tile does not allow heard from its page");
+            assert_eq!(open_heard.load(Ordering::SeqCst), 1);
+            let dir = page.lease.dir().to_owned();
+            drop(page);
+            engine.stop().await;
+            assert!(!dir.exists());
+        });
+    }
+
+    /// Loads a page of `html` and waits until it has.
+    async fn serve(page: &Page, html: &str) {
+        page.load("/tile");
+        loop {
+            let event = within(CALL, page.event()).await.unwrap().unwrap();
+            if event.method == "Fetch.requestPaused" {
+                let id = event.params::<Value>().unwrap()["requestId"].clone();
+                page.call("Fetch.fulfillRequest", json!({
+                    "requestId": id, "responseCode": 200, "body": STANDARD.encode(html),
+                    "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+                })).await.unwrap();
+            } else if event.method == "Page.loadEventFired" {
+                return;
+            }
+        }
+    }
+
+    /// Each way that a page has to make a message which is too large to read.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs Chrome"]
+    fn a_page_that_says_too_much_at_once_leaves_the_others_alone() {
+        let engine = Engine::default();
+        smol::block_on(async {
+            let open = async || {
+                let view = View { size: [200., 100.], scale: Some(1.) };
+                let page = Page::open(engine.lease(1.).await.unwrap(), view, Vec::new()).await.unwrap();
+                serve(&page, "<p>page").await;
+                page
+            };
+            let (loud, other) = (open().await, open().await);
+            let post = "webkit.messageHandlers.canvas.postMessage({type: 'state.set', key: 'a', value: 'x'.repeat(80 << 20)})\
+                .then(() => 'sent', (e) => e.message)";
+            assert_eq!(loud.evaluate(post).await.unwrap(), refused((80 << 20) + r#"[1,{"type":"state.set","key":"a","value":""}]"#.len()));
+            assert_eq!(loud.evaluate("1 + 1").await.unwrap(), 2, "a refused message ended its page");
+            loud.post("Runtime.evaluate", json!({"expression": "console.log('x'.repeat(80 << 20))"}));
+            within(Duration::from_secs(20), async { while loud.event().await.is_some() {} }).await.expect("its page goes on");
+            assert_eq!(other.evaluate("1 + 1").await.unwrap(), 2, "one page ended the other");
+            let next = open().await;
+            assert_eq!(next.evaluate("1 + 1").await.unwrap(), 2);
+            drop((loud, other, next));
+            engine.stop().await;
+        });
+    }
+
+    async fn frame(page: &Page) -> [usize; 2] {
+        loop {
+            let event = within(CALL, page.event()).await.unwrap().unwrap();
+            if event.method == "Page.screencastFrame" {
+                let size = picture(event.json(), ImageFormat::Png).expect("a picture that the viewer takes").size(0);
+                return [size.width, size.height].map(|side| side.0 as usize);
+            }
+        }
+    }
+
+    /// What the browser makes of the sizes and answers that the viewer gives it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs Chrome"]
+    fn a_large_page_is_drawn_small_enough_and_a_refused_link_leaves_it() {
+        let engine = Engine::default();
+        smol::block_on(async {
+            let mut view = View { size: [3000., 2200.], scale: None };
+            let page = Page::open(engine.lease(2.).await.unwrap(), view, Vec::new()).await.unwrap();
+            let html = "<body style='margin:0'><a id=out href='https://example.invalid/x' style='display:block;height:100px'>\
+                <button style='position:absolute;top:50px;width:90px;height:40px' onclick='pressed = 1'>x</button></a>";
+            serve(&page, html).await;
+            let png = json!({"format": "png"});
+            page.screencast(view, png.clone());
+            let [w, h] = frame(&page).await;
+            assert!(w * h > PIXELS as usize * 9 / 10, "{w}x{h} wastes its budget");
+            let size = page.capture().await.expect("a capture within the budget").size(0);
+            assert!((i64::from(size.width.0) - w as i64).abs() < 8, "the last picture is {size:?}, the ones before {w}x{h}");
+            assert_eq!(page.evaluate("innerWidth + 'x' + innerHeight").await.unwrap(), "3000x2200");
+            view.size = [320., 200.];
+            page.resize(view);
+            page.screencast(view, png);
+            within(CALL, async { while frame(&page).await != [640, 400] {} }).await.expect("a small page at the display's scale");
+
+            // On a button in the link, and then on the link itself.
+            for (action, y) in [("mousePressed", 70), ("mouseReleased", 70), ("mousePressed", 9), ("mouseReleased", 9)] {
+                page.post("Input.dispatchMouseEvent", json!({"type": action, "x": 9, "y": y, "button": "left", "clickCount": 1}));
+            }
+            // What the page does about it is answered as a tile's is.
+            let mut told = Vec::new();
+            let mut answer = async |work: &str| {
+                let events = async {
+                    while let Some(event) = page.event().await {
+                        let params: Value = event.params().unwrap();
+                        if event.method == "Runtime.bindingCalled" {
+                            told.push(params["payload"].as_str().unwrap().to_owned());
+                        } else if event.method == "Fetch.requestPaused" {
+                            assert_eq!(params["request"]["url"], "https://example.invalid/x");
+                            page.post("Fetch.failRequest", json!({"requestId": params["requestId"], "errorReason": "Aborted"}));
+                        }
+                    }
+                    Err(Fault::Gone)
+                };
+                future::or(page.evaluate(work), events).await
+            };
+            let settled = "new Promise((done) => setTimeout(() => done(document.links[0].id + location.pathname), 300))";
+            assert_eq!(answer(settled).await.unwrap(), "out/tile", "the link took the page away");
+            assert_eq!(answer("window.pressed").await.unwrap(), 1, "the button was not clicked");
+            // It may click its own link and open windows, and goes on after that.
+            answer("open('https://example.invalid/w'); open(); out.click()").await.expect("its window stopped the page");
+            assert_eq!(answer(settled).await.unwrap(), "out/tile");
+            assert_eq!(told, [r#"["link","https://example.invalid/x"]"#], "only the user's own click counts");
+            drop(page);
+            engine.stop().await;
+        });
+    }
+
+    #[test]
+    fn keys_type_text_and_chords_do_not() {
+        let press = |plain: &str, chars: &str, mods: u32| {
+            input(&json!({"kind":"key", "action":"down", "code":0, "plain":plain, "chars":chars, "repeat":false, "mods":mods})).unwrap().1
+        };
+        let typed = press("a", "A", 1 << 17);
+        assert_eq!((&typed["type"], &typed["text"], &typed["code"]), (&json!("keyDown"), &json!("A"), &json!("KeyA")));
+        let chord = press("a", "a", 1 << 18);
+        assert_eq!((&chord["type"], &chord["text"], &chord["modifiers"]), (&json!("rawKeyDown"), &Value::Null, &json!(2)));
+        assert_eq!(press("\r", "\r", 0)["text"], "\r");
+        assert_eq!(press("\t", "\t", 0)["type"], "rawKeyDown");
+        assert_eq!(press("\u{7f}", "\u{7f}", 0)["windowsVirtualKeyCode"], 8);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(press("z", "Z", 1 << 20 | 1 << 17)["modifiers"], 2 | 8, "Redo is not the page's own chord");
+        assert!(input(&json!({"kind":"scroll", "dx":0., "dy":0.})).is_none());
+        let (_, wheel) = input(&json!({"kind":"scroll", "dx":0., "dy":-3., "precise":false, "mods":0})).unwrap();
+        assert_eq!(wheel["deltaY"], 100.);
+    }
+}

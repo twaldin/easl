@@ -1,10 +1,13 @@
 use super::{CodeTiles, Entry, FONT, Layout, ROW, Viewer, gutter};
 use crate::answering::{Keys, typed_key};
 use crate::palette::{HAIRLINE, INK, MUTED, RAISED};
+use crate::viewer::code_nav::Aim;
+use crate::viewer::code_search::{first_name, word_at};
+use crate::viewer::nav_history::CodeView;
 use crate::viewer::{CanvasHit, MONO, TILE_HEADER, pixels, xy};
 use easl_desktop::{BoardObject, CODE_WINDOW, CodeRequest, Kind, Link, PreviewError, code_preview};
 use gpui::{
-    Context, Div, KeyDownEvent, MouseDownEvent, Pixels, Point, Task, TextRun, Window, div,
+    Context, Div, KeyDownEvent, MouseDownEvent, Pixels, Point, ShapedLine, Task, TextRun, Window, div,
     prelude::*, px, rgb,
 };
 use std::{future::pending, ops::Range, time::Duration};
@@ -168,7 +171,8 @@ impl Entry {
             .find_map(|w| w.lines.get(line.checked_sub(w.start)?))
     }
 
-    fn point(&self, layout: Layout, at: [f64; 2], window: &mut Window) -> Option<Spot> {
+    /// The line at `at`, and how far into its text that is.
+    fn shaped(&self, layout: Layout, at: [f64; 2], window: &mut Window) -> Option<(usize, ShapedLine, Pixels)> {
         let (_, shown, _) = self.position(layout.count)?;
         let total = self.windows[0].as_ref()?.total;
         let y = (at[1] - layout.rows.y).clamp(0., layout.rows.h - 0.01);
@@ -187,11 +191,58 @@ impl Entry {
         let shaped = window
             .text_system()
             .shape_line(text.clone(), px(FONT), &[run], None);
+        Some((line, shaped, x))
+    }
+
+    fn point(&self, layout: Layout, at: [f64; 2], window: &mut Window) -> Option<Spot> {
+        let (line, shaped, x) = self.shaped(layout, at, window)?;
         Some((line, shaped.closest_index_for_x(x)))
+    }
+
+    /// The character under `at`.
+    fn aim(&self, layout: Layout, at: [f64; 2], window: &mut Window) -> Option<Aim> {
+        let (line, shaped, x) = self.shaped(layout, at, window)?;
+        let at = shaped.index_for_x(x).filter(|_| x >= px(0.))?;
+        Some(Aim { line, at, text: self.line(line)?.clone() })
+    }
+}
+
+impl CodeTiles {
+    pub(in crate::viewer) fn view(&self, id: &str) -> Option<CodeView> {
+        self.entries.get(id).map(|entry| (entry.target.unwrap_or(entry.shown), entry.revealed))
+    }
+
+    pub(in crate::viewer) fn restore(&mut self, id: &str, (row, marked): CodeView) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.target = Some(row);
+            entry.revealed = marked;
+        } else {
+            self.jump(id, marked.unwrap_or(row as usize + 1));
+        }
     }
 }
 
 impl Viewer {
+    /// What a command means that no pointer aims: the start of the selected text, or else the
+    /// first name from the tile's marked line, or its top row, down through the rows in view.
+    pub(in crate::viewer) fn code_aim(&self, tile: &BoardObject) -> Option<Aim> {
+        let entry = self.code.entries.get(&tile.id)?;
+        let aim = |line: usize, from: usize| {
+            let text = entry.line(line)?;
+            let at = if word_at(text, from).is_some() { from } else { from + first_name(text.get(from..)?)? };
+            Some(Aim { line, at, text: text.clone() })
+        };
+        if let Some(selection) = self.code_input.selection.as_ref().filter(|s| s.id == tile.id && s.start != s.end) {
+            let ((line, from), _) = selection.bounds();
+            return aim(line, from);
+        }
+        let rows = Layout::new(tile, self.camera.screen_frame(tile.frame), self.camera.zoom()).map_or(1, |layout| layout.count);
+        let top = entry.shown.floor() as usize + 1;
+        let marked = entry.revealed.or(entry.windows[0].as_ref()?.highlight.map(|(first, _)| first));
+        let first = marked.filter(|line| (top..top + rows).contains(line)).unwrap_or(top);
+        (first..top + rows).find_map(|line| aim(line, first_name(entry.line(line)?)?))
+    }
+
     pub(in crate::viewer) fn code_press(
         &mut self,
         event: &MouseDownEvent,
@@ -238,10 +289,21 @@ impl Viewer {
             }
             let entry = self.code.entries.get(&object.id)?;
             let point = entry.point(layout, at, window)?;
-            Some(Some((object.id.clone(), object.rev, point)))
+            let aim = (entry.version.0 == object.rev && event.modifiers.secondary(cx)).then(|| entry.aim(layout, at, window));
+            Some(Some((object.id.clone(), object.rev, point, aim)))
         })();
         match hit {
-            Some(Some((id, rev, point))) => {
+            Some(Some((id, _, _, Some(aim)))) => {
+                self.leave_tile(window, cx);
+                self.selection.select(&id);
+                if let Some(aim) = aim.filter(|_| event.click_count == 1) {
+                    self.code_click(id, aim, event.modifiers.alt, window, cx);
+                }
+                cx.notify();
+                true
+            }
+            Some(Some((id, rev, point, None))) => {
+                let rev = self.code.follow_interaction(&id, rev);
                 self.leave_tile(window, cx);
                 self.selection.select(&id);
                 self.code_input.selection = Some(Selection {
@@ -275,7 +337,7 @@ impl Viewer {
         s.dragging = down;
         let point = (|| {
             let object = self.scene.as_ref()?.object(&s.id)?;
-            if object.rev != s.rev {
+            if self.code.follow_interaction(&s.id, object.rev) != s.rev {
                 return None;
             }
             let layout = Layout::new(

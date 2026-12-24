@@ -136,6 +136,7 @@ pub(super) fn snapshot_items(snapshot: BoardSnapshot) -> Vec<Item> {
 
 pub(super) enum Landing {
     Visit(String),
+    Notification(String),
     History(nav_history::Step),
 }
 

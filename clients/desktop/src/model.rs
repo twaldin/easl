@@ -97,6 +97,18 @@ fn terminal_home<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<St
     Ok(raw.map(|raw| serde_json::from_str(raw.get()).unwrap_or_default()))
 }
 
+/// What a changes tile compares, as its props name it.
+#[cfg(feature = "viewer")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Comparison {
+    pub root: String,
+    pub base: String,
+    pub git_ref: String,
+    pub paths: Vec<String>,
+    /// Two commits, so none of it is in the working tree.
+    pub commits: bool,
+}
+
 #[derive(Debug)]
 pub struct BoardObject {
     pub id: String,
@@ -138,13 +150,21 @@ pub struct BoardObject {
     #[cfg(feature = "viewer")]
     pub review_base: Option<Box<str>>,
     #[cfg(feature = "viewer")]
+    pub comparison: Option<Box<Comparison>>,
+    #[cfg(feature = "viewer")]
     pub note_ref: Option<crate::CodeRef>,
     #[cfg(feature = "viewer")]
     pub live_code_source: bool,
     #[cfg(feature = "viewer")]
     terminal_cwd: Option<String>,
     #[cfg(feature = "viewer")]
+    pub terminal_follows: bool,
+    #[cfg(feature = "viewer")]
     terminal_lifecycle: Option<String>,
+    #[cfg(feature = "viewer")]
+    terminal_lifecycle_message: Option<Box<str>>,
+    #[cfg(feature = "viewer")]
+    terminal_notice_name: Option<Box<str>>,
     terminal_needs_seen: bool,
     /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
     /// `full_text` has all of it.
@@ -206,6 +226,16 @@ impl BoardObject {
     #[cfg(feature = "viewer")]
     pub fn terminal_lifecycle(&self) -> Option<&str> {
         self.terminal_lifecycle.as_deref()
+    }
+
+    #[cfg(feature = "viewer")]
+    pub fn terminal_lifecycle_message(&self) -> Option<&str> {
+        self.terminal_lifecycle_message.as_deref()
+    }
+
+    #[cfg(feature = "viewer")]
+    pub fn terminal_notice_name(&self) -> &str {
+        self.terminal_notice_name.as_deref().or(self.title.as_deref()).unwrap_or("Terminal")
     }
 
     #[cfg(feature = "viewer")]
@@ -347,6 +377,16 @@ impl BoardObject {
         self.rows.as_ref()?.follow_of.as_deref()
     }
 
+    #[cfg(feature = "viewer")]
+    pub fn follow_history_present(&self) -> bool {
+        self.rows.as_ref().is_some_and(|rows| rows.history)
+    }
+
+    #[cfg(feature = "viewer")]
+    pub fn follow_edits(&self) -> Option<&[[usize; 2]]> {
+        self.rows.as_ref()?.edits.as_deref()
+    }
+
     /// A shape's kind, fill, and text.
     pub fn shape(&self) -> Option<&Shape> {
         self.shape.as_deref()
@@ -475,6 +515,8 @@ impl<'de> Deserialize<'de> for BoardObject {
         #[cfg(feature = "viewer")]
         let review_base = (kind == Kind::Changes).then(|| props.review_base()).flatten();
         #[cfg(feature = "viewer")]
+        let comparison = (kind == Kind::Changes).then(|| Box::new(props.comparison()));
+        #[cfg(feature = "viewer")]
         let note_ref = (kind == Kind::Note).then(|| {
             text(props.git_ref).filter(|name| !name.is_empty()).map(|name| crate::CodeRef {
                 name,
@@ -491,14 +533,27 @@ impl<'de> Deserialize<'de> for BoardObject {
             state: std::borrow::Cow<'a, str>,
             #[serde(borrow)]
             seen: Option<&'a RawValue>,
+            #[cfg(feature = "viewer")]
+            #[serde(borrow)]
+            message: Option<&'a RawValue>,
         }
         let lifecycle = props
             .lifecycle
             .filter(|_| kind == Kind::Terminal)
             .and_then(|raw| serde_json::from_str::<Lifecycle<'_>>(raw.get()).ok());
-        let terminal_needs_seen = lifecycle.as_ref().is_some_and(|lifecycle| {
-            lifecycle.state == "done" && parse::<bool>(lifecycle.seen) != Some(true)
+        let terminal_needs_seen = lifecycle.as_ref().is_some_and(|report| {
+            report.state == "done" && parse::<bool>(report.seen) != Some(true)
         });
+        #[cfg(feature = "viewer")]
+        let terminal_notice_name = lifecycle.as_ref()
+            .filter(|report| report.state == "blocked" || terminal_needs_seen)
+            .and_then(|_| text(props.name).or_else(|| {
+                if title.is_some() { return None }
+                text(props.title).or_else(|| {
+                    let agent: Map<String, Value> = parse(props.agent)?;
+                    agent.get("kind")?.as_str().map(str::to_owned)
+                })
+            })).filter(|name| Some(name.as_str()) != title.as_deref()).map(String::into_boxed_str);
         #[cfg(feature = "viewer")]
         let terminal_cwd = (kind == Kind::Terminal).then(|| text(props.cwd)).flatten();
         #[cfg(feature = "viewer")]
@@ -567,11 +622,19 @@ impl<'de> Deserialize<'de> for BoardObject {
             #[cfg(feature = "viewer")]
             review_base,
             #[cfg(feature = "viewer")]
+            comparison,
+            #[cfg(feature = "viewer")]
             note_ref,
             #[cfg(feature = "viewer")]
             live_code_source,
             #[cfg(feature = "viewer")]
             terminal_cwd,
+            #[cfg(feature = "viewer")]
+            terminal_follows: parse::<bool>(props.follow) != Some(false),
+            #[cfg(feature = "viewer")]
+            terminal_lifecycle_message: lifecycle.as_ref().and_then(|lifecycle| parse(lifecycle.message)),
+            #[cfg(feature = "viewer")]
+            terminal_notice_name,
             #[cfg(feature = "viewer")]
             terminal_lifecycle: lifecycle.map(|lifecycle| lifecycle.state.into_owned()),
             terminal_needs_seen,
@@ -655,6 +718,9 @@ struct Props<'a> {
     expires_at: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow)]
+    follow: Option<&'a RawValue>,
     #[serde(borrow)]
     lifecycle: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "terminal_host_present")]
@@ -701,11 +767,18 @@ struct Props<'a> {
     follow_of: Option<&'a RawValue>,
     #[serde(borrow)]
     history: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow, rename = "lastAction")]
+    last_action: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow, rename = "lastChanges")]
+    last_changes: Option<&'a RawValue>,
     #[serde(borrow)]
     members: Option<&'a RawValue>,
     #[serde(borrow)]
     flow: Option<&'a RawValue>,
 }
+
 
 fn terminal_host_present<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -730,6 +803,20 @@ impl Props<'_> {
             .or_else(|| terminal_program(parse::<Vec<String>>(self.command)?))
             .or_else(|| text(self.title).and_then(nonblank))
             .or_else(|| nonblank(parse::<Agent>(self.agent)?.kind))
+    }
+
+    #[cfg(feature = "viewer")]
+    fn comparison(&self) -> Comparison {
+        let git_ref = text(self.git_ref).unwrap_or_default();
+        let paths = parse::<Vec<serde_json::Value>>(self.paths).unwrap_or_default();
+        Comparison {
+            root: text(self.root).unwrap_or_default(),
+            base: text(self.base).filter(|base| !base.is_empty())
+                .unwrap_or_else(|| if git_ref.is_empty() { "HEAD" } else { "merge-base" }.into()),
+            git_ref,
+            paths: paths.iter().filter_map(|path| path.as_str()).map(str::to_owned).collect(),
+            commits: text(self.head).is_some_and(|head| !head.is_empty()),
+        }
     }
 
     #[cfg(feature = "viewer")]
@@ -1874,6 +1961,22 @@ impl Props<'_> {
             range,
             #[cfg(feature = "viewer")]
             follow_of,
+            #[cfg(feature = "viewer")]
+            history,
+            #[cfg(feature = "viewer")]
+            edits: if history && matches!(text(self.last_action).as_deref(), Some("edit" | "write")) {
+                let spans = self.last_changes.and_then(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok());
+                let mut spans: Vec<_> = spans.unwrap_or_default().into_iter().filter_map(|span| follow_span(Some(span))).collect();
+                spans.sort_unstable();
+                spans.dedup_by(|next, before| {
+                    let joins = next[0] <= before[1] + 1;
+                    if joins { before[1] = before[1].max(next[1]); }
+                    joins
+                });
+                Some(spans.into_boxed_slice())
+            } else {
+                None
+            },
         }
     }
 }
@@ -1884,6 +1987,17 @@ impl Props<'_> {
 struct Span {
     start: Option<Value>,
     end: Option<Value>,
+}
+
+#[cfg(feature = "viewer")]
+pub(crate) fn follow_span(raw: Option<&RawValue>) -> Option<[usize; 2]> {
+    let span: Span = parse(raw)?;
+    let line = |value: Option<&Value>| integer(value)
+        .filter(|&line| line >= 1. && line <= (4 * 1024 * 1024) as f64)
+        .map(|line| line as usize);
+    let start = line(span.start.as_ref())?;
+    let end = line(span.end.as_ref()).unwrap_or(start).max(start);
+    Some([start, end])
 }
 
 /// A JSON number with no fraction, as the host reads an integer.
@@ -1903,6 +2017,10 @@ struct CodeRows {
     range: Option<[f64; 2]>,
     #[cfg(feature = "viewer")]
     follow_of: Option<String>,
+    #[cfg(feature = "viewer")]
+    history: bool,
+    #[cfg(feature = "viewer")]
+    edits: Option<Box<[[usize; 2]]>>,
 }
 
 impl CodeRows {
@@ -3742,6 +3860,39 @@ mod tests {
     fn object(id: &str, kind: &str, frame: [f64; 4], props: Value) -> Value {
         let [x, y, w, h] = frame;
         json!({"id": id, "type": kind, "frame": {"x": x, "y": y, "w": w, "h": h}, "props": props})
+    }
+
+    #[cfg(feature = "viewer")]
+    #[test]
+    fn follow_files_defaults_on_and_only_json_false_disables() {
+        let frame = [0., 0., 300., 200.];
+        let board = scene(vec![
+            object("on", "terminal", frame, json!({})),
+            object("off", "terminal", frame, json!({"follow": false})),
+            object("malformed", "terminal", frame, json!({"follow": "false"})),
+        ]);
+        assert!(board.terminal("on").unwrap().terminal_follows);
+        assert!(!board.terminal("off").unwrap().terminal_follows);
+        assert!(board.terminal("malformed").unwrap().terminal_follows);
+    }
+
+    #[cfg(feature = "viewer")]
+    #[test]
+    fn follow_files_keeps_reported_hunks_only_on_an_edit() {
+        let frame = [0., 0., 300., 200.];
+        let props = json!({
+            "followOf":"term", "path":"main.rs", "history":"(3 locations, use object.get)",
+            "lastAction":"edit",
+            "lastChanges":[{"start":9,"end":11},{"start":1,"end":4},{"start":2,"end":3},{"start":0,"end":4},null],
+        });
+        let mut read = props.clone();
+        read["lastAction"] = json!("read");
+        let board = scene(vec![
+            object("edit", "code", frame, props),
+            object("read", "code", frame, read),
+        ]);
+        assert_eq!(board.object("edit").unwrap().follow_edits(), Some(&[[1, 4], [9, 11]][..]));
+        assert_eq!(board.object("read").unwrap().follow_edits(), None);
     }
 
     #[cfg(feature = "viewer")]
