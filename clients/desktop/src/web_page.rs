@@ -5,8 +5,8 @@ use super::composer::{rfc3339, submission_id};
 use super::web_engine::{Budget, Engine, Event, Fault, Lease, ORIGIN, Page, Share, View, input, picture, within};
 use super::web_files::{File, Missing, PLAY_BYTES, STILL_BYTES, board_file, video_file};
 use super::web_message::{
-    EXCERPT_BYTES, Gesture, MESSAGE_BYTES, Message, Permit, Place, Reply, Target, allowed_host, excerpt, set_state,
-    submit, too_large,
+    EXCERPT_BYTES, Gesture, Message, PAYLOAD_BYTES, Permit, Place, Reply, Target, allowed_host, excerpt, refused,
+    set_state, submit,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::browser_surface::{Input, Output, Picture};
@@ -807,8 +807,8 @@ impl Session {
             self.changed.0.close();
             return;
         }
-        // What the page wrote since is newer.
-        if self.writing.load(Ordering::SeqCst) > 0 {
+        // A still is drawn as it began, and then again. What a page wrote since is newer.
+        if !self.is_live() || self.writing.load(Ordering::SeqCst) > 0 {
             return;
         }
         next.behind = object.behind || next.body != object.body;
@@ -886,8 +886,8 @@ impl Session {
                     let (_, message) = serde_json::from_str::<(u64, Value)>(&payload).ok()?;
                     return (message["type"] == "video.ready").then(|| Told::Ready { failed: message["failed"] == true });
                 }
-                let slot = if payload.len() > MESSAGE_BYTES + 32 {
-                    Err(too_large(payload.len(), MESSAGE_BYTES))
+                let slot = if payload.len() > PAYLOAD_BYTES {
+                    Err(refused(payload.len()))
                 } else {
                     self.messages.take(1).ok_or_else(|| "too many outstanding requests".into())
                 };
@@ -961,22 +961,35 @@ async fn open(
     Ok(Opened { session, queues, label: problem })
 }
 
-/// Draws the tile's page once, without anyone using it. With `known`, the key of what the viewer
-/// has already, it draws nothing if the page still looks like that.
+/// Draws the tile's page once, without anyone using it: at `scale` pixels to a point, for a display
+/// that has the second. With `known`, the key of what the viewer has already, it draws nothing if the
+/// page still looks like that. `looks` asks whether the tile shows that page still: None if not.
 pub(super) async fn still(
-    engine: &Engine, source: Source, scale: f64, display: f32, memory: Memory, known: Option<u64>,
-    label: impl Fn(SharedString),
-) -> Result<Drawn, Fault> {
+    engine: &Engine, source: Source, (scale, display): (f64, f32), memory: Memory, known: Option<u64>,
+    looks: Receiver<()>, label: impl Fn(SharedString),
+) -> Result<Option<Drawn>, Fault> {
     let object = Object::load(&source).await?;
     let (rev, key) = (object.rev, object.key(source.size));
     let size = object.view(source.size, None).size;
     if known == Some(key) {
-        return Ok(Drawn { rev, key, image: None, size, label: None, memory });
+        return Ok(Some(Drawn { rev, key, image: None, size, label: None, memory }));
     }
     let opened = open(engine.lease(display).await?, source, object, Some(scale), memory, None, label).await?;
     let Opened { session, label, .. } = opened;
+    let Some((image, failed)) = shot(&session, looks).await? else { return Ok(None) };
+    let label = label.or(failed.then(|| "Can't play video".into()));
+    Ok(Some(Drawn { rev, key, image: Some(image), size, label, memory }))
+}
+
+/// The page's picture once it has drawn, and whether it says that it could not.
+async fn shot(session: &Arc<Session>, looks: Receiver<()>) -> Result<Option<(Arc<RenderImage>, bool)>, Fault> {
     let tasks = Executor::new();
-    let drawn = tasks.run(async {
+    tasks.spawn(session.clone().follow_tile(looks)).detach();
+    let changed = async {
+        let _ = session.changed.1.recv().await;
+        Ok(None)
+    };
+    let drawn = async {
         let settled = within(SETTLE, async {
             loop {
                 match session.page.event().await {
@@ -992,12 +1005,9 @@ pub(super) async fn still(
         let failed = settled.transpose()?.unwrap_or(false);
         // The page's requests are answered while it draws, so that a picture is never waited for.
         let image = future::or(session.page.capture(), session.serve(&tasks)).await?;
-        Ok((image, failed))
-    }).await;
-    drop(tasks);
-    let (image, failed) = drawn?;
-    let label = label.or(failed.then(|| "Can't play video".into()));
-    Ok(Drawn { rev, key, image: Some(image), size, label, memory })
+        Ok(Some((image, failed)))
+    };
+    tasks.run(future::or(changed, drawn)).await
 }
 
 /// The viewer's side of a page that someone uses.
@@ -1306,7 +1316,7 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
 /// Pages of a browser that is not there. Links to this machine, and browsers, are only on Unix.
 #[cfg(all(test, unix))]
 mod session_tests {
-    use super::super::web_engine::sent;
+    use super::super::web_engine::{Queued, sent};
     use super::*;
     use std::fs;
 
@@ -1315,7 +1325,7 @@ mod session_tests {
         session: Arc<Session>,
         queues: Queues,
         /// What the browser is sent.
-        calls: Receiver<Vec<u8>>,
+        calls: Receiver<Queued>,
         acts: Receiver<Act>,
         input: Sender<Input>,
         inputs: Receiver<Input>,
@@ -1437,6 +1447,45 @@ mod session_tests {
         assert!(object.behind && object.body == html(5, props).body, "the page says it shows a commit that it does not");
     }
 
+    /// The host's answers to `object.get`, one after the other.
+    fn host(path: &std::path::Path, answers: Vec<Value>) {
+        use std::io::{BufRead, BufReader, Write};
+        let host = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || for answer in answers {
+            let (mut stream, _) = host.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let id = serde_json::from_str::<Value>(&line).unwrap()["id"].clone();
+            stream.write_all(format!("{}\n", json!({"id": id, "ok": true, "result": answer})).as_bytes()).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_still_of_a_page_that_its_tile_shows_no_more_ends_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let answer = |rev: u64, props: Value| json!({"object": {"type": "html", "rev": rev, "props": props}});
+        host(&socket, vec![
+            answer(6, json!({"html": "<p>", "zoom": 2, "state": {"a": 1}})),
+            answer(7, json!({"html": "<p>", "allowNetwork": ["x.com"]})),
+        ]);
+        let Rig { session, calls, .. } = rig(Link::Socket(socket));
+        let session = Arc::new(Session { acts: None, ..Arc::into_inner(session).unwrap() });
+        let (look, looks) = channel::bounded(1);
+        smol::block_on(async {
+            let page = session.clone();
+            let mut still = smol::spawn(async move { shot(&page, looks).await.map(|shot| shot.is_some()) });
+            look.send(()).await.unwrap();
+            // The second look begins once the first is over.
+            look.send(()).await.unwrap();
+            look.send(()).await.unwrap_or_default();
+            let ended = within(Duration::from_secs(5), &mut still).await.expect("it goes on until it has settled");
+            assert_eq!(ended, Ok(false));
+        });
+        assert!(calls.is_empty(), "a page that is only drawn was told of its tile");
+        assert_eq!(session.object.lock().unwrap().rev, 5);
+    }
+
     /// The replacement of a page comes while the user types into it.
     #[test]
     fn typing_never_goes_on_in_a_page_that_replaced_the_one_the_user_saw() {
@@ -1506,7 +1555,7 @@ mod session_tests {
         let post = |id: usize, message: Value| rig.session.page.feed("Runtime.bindingCalled", json!({
             "name": "easlPost", "executionContextId": 1, "payload": json!([id, message]).to_string(),
         }));
-        post(1, json!({"type": "state.get", "key": "x".repeat(MESSAGE_BYTES)}));
+        post(1, json!({"type": "state.get", "key": "x".repeat(PAYLOAD_BYTES)}));
         rig.turn(&tasks);
         assert!(rig.called("Runtime.evaluate")[0]["expression"].as_str().unwrap().starts_with("__easlReply(1,null,\"message too large"));
         for id in 0..=WAITING {

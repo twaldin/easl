@@ -54,6 +54,9 @@ struct Entry {
 
 struct Job {
     id: String,
+    /// The tile's revision when the job last had to look whether it still shows that page.
+    rev: u64,
+    look: Sender<()>,
     /// Dropped to stop it.
     cancel: Option<Sender<()>>,
     done: Receiver<()>,
@@ -248,6 +251,10 @@ impl WebTiles {
             if self.entries.get(&job.id).is_none_or(|entry| entry.seen != self.frame) {
                 job.cancel = None;
             }
+            if let Some(object) = scene.object(&job.id).filter(|object| object.rev != job.rev) {
+                job.rev = object.rev;
+                let _ = job.look.try_send(());
+            }
             return;
         }
         let Some((link, place)) = self.link.clone().zip(self.place.clone()) else { return };
@@ -263,12 +270,16 @@ impl WebTiles {
         let engine = self.engine.clone();
         let (cancel, canceled) = channel::bounded::<()>(1);
         let (finish, done) = channel::bounded::<()>(1);
+        let (look, looks) = channel::bounded(1);
         let (say, said) = channel::unbounded::<SharedString>();
-        self.job = Some(Job { id: id.clone(), cancel: Some(cancel), done });
+        self.job = Some(Job { id: id.clone(), rev, look, cancel: Some(cancel), done });
         let work = cx.background_executor().spawn(async move {
             let _finish = finish;
             future::or(
-                async { Some(web_page::still(&engine, source, scale, display, memory, known, |label| drop(say.try_send(label))).await) },
+                async {
+                    let label = |label| drop(say.try_send(label));
+                    web_page::still(&engine, source, (scale, display), memory, known, looks, label).await.transpose()
+                },
                 async {
                     let _ = canceled.recv().await;
                     None
@@ -705,6 +716,27 @@ mod tests {
         let next = tiles.choose().unwrap();
         assert!(next.id != "new" && next.id != "last" && next.scale == 0.25, "{next:?}");
         assert_eq!(tiles.entries[&next.id].key, None, "it would be kept as it is");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_still_looks_at_its_tile_again_once_for_each_change() {
+        use super::super::browser_tiles::tests::with_page;
+        with_page(|cx, handle, _events| {
+            handle.update(cx, |viewer, window, cx| {
+                let ((cancel, _canceled), (_finish, done), (look, looks)) = (channel::bounded(1), channel::bounded(1), channel::bounded(1));
+                viewer.web.begin();
+                viewer.web.entries.insert("obj_page".into(), Entry { seen: viewer.web.frame, ..Entry::default() });
+                viewer.web.job = Some(Job { id: "obj_page".into(), rev: 1, look, cancel: Some(cancel), done });
+                let scene = viewer.scene.as_mut().unwrap();
+                for (rev, asks) in [(1, false), (2, true), (2, false), (3, true)] {
+                    scene.objects.iter_mut().find(|object| object.id == "obj_page").unwrap().rev = rev;
+                    viewer.web.draw(scene, window, cx);
+                    assert_eq!(looks.try_recv().is_ok(), asks, "at revision {rev}");
+                }
+                assert!(viewer.web.job.as_ref().unwrap().cancel.is_some(), "a tile that only moved is never drawn");
+            }).unwrap();
+        });
     }
 
     /// What a page asked for reaches the viewer only while its user is still in it.

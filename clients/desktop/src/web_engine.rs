@@ -5,6 +5,7 @@
 // Windows cannot start one yet: only `Client::launch` is missing there.
 #![cfg_attr(not(unix), allow(dead_code))]
 
+use super::web_message::{PAYLOAD_BYTES, refused};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::Link;
 use gpui::RenderImage;
@@ -44,16 +45,18 @@ const LAUNCH: Duration = Duration::from_secs(20);
 const CALL: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const CLOSE: Duration = Duration::from_secs(2);
+/// The largest message that is read from the browser, and how much is kept of the end of a larger one.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+const TAIL: usize = 256;
 /// The most pixels that a page is drawn with, live or still: a 4K display's.
 const PIXELS: f64 = 3840. * 2160.;
 /// The most a page's events can wait here, and hold. A page that floods them is stopped.
 const EVENTS: usize = 4096;
 const EVENT_BYTES: usize = 2 * MAX_MESSAGE;
-/// The most that waits for the browser to read it, and the most of it that pages ask for: a page
-/// past that ends, and the browser still hears of it.
-const OUTGOING: usize = 1024;
-const PAGE_OUTGOING: usize = OUTGOING - 64;
+/// The calls that wait for the browser to read them, at most, and those of one page. There are two
+/// pages at once, the one in use and the one being drawn, so neither fills the other's part.
+const OUTGOING: usize = 2048;
+const PAGE_OUTGOING: usize = 960;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Fault {
@@ -293,15 +296,16 @@ pub(super) struct Event {
     _held: Share,
 }
 
-/// Where a page's events go.
+/// Where a page's events go, and what it may still have waiting: here, and for the browser.
 struct Inbox {
     events: Sender<Event>,
     room: Budget,
+    calls: Budget,
 }
 
 impl Inbox {
     fn new(events: Sender<Event>) -> Self {
-        Self { events, room: Budget::new(EVENT_BYTES) }
+        Self { events, room: Budget::new(EVENT_BYTES), calls: Budget::new(PAGE_OUTGOING) }
     }
 
     /// Whether there was room for it.
@@ -323,28 +327,51 @@ impl Event {
 
 type Answer = Result<Box<RawValue>>;
 
-/// Splits what the browser writes into its messages, each of which ends with a NUL.
-#[derive(Default)]
-struct Framing(Vec<u8>);
+/// Splits what the browser writes into its messages, each of which ends with a NUL. Of one past
+/// `most` bytes it keeps only the end.
+struct Framing {
+    message: Vec<u8>,
+    most: usize,
+    cut: bool,
+}
 
 impl Framing {
-    fn feed(&mut self, mut bytes: &[u8], mut each: impl FnMut(&[u8])) -> io::Result<()> {
+    fn new(most: usize) -> Self {
+        Self { message: Vec::new(), most, cut: false }
+    }
+
+    /// Hands `each` the messages that end in `bytes`, and whether they are whole.
+    fn feed(&mut self, mut bytes: &[u8], mut each: impl FnMut(&[u8], bool)) {
         while let Some(end) = bytes.iter().position(|&byte| byte == 0) {
-            if self.0.is_empty() {
-                each(&bytes[..end]);
+            if self.message.is_empty() && end <= self.most {
+                each(&bytes[..end], true);
             } else {
-                self.0.extend_from_slice(&bytes[..end]);
-                each(&self.0);
-                self.0.clear();
+                self.extend(&bytes[..end]);
+                each(&self.message, !self.cut);
+                self.message.clear();
+                self.cut = false;
             }
             bytes = &bytes[end + 1..];
         }
-        if self.0.len() + bytes.len() > MAX_MESSAGE {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(())
+        self.extend(bytes);
     }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        self.message.extend_from_slice(bytes);
+        if self.cut || self.message.len() > self.most {
+            self.cut = true;
+            self.message.drain(..self.message.len().saturating_sub(TAIL));
+            self.message.shrink_to(TAIL);
+        }
+    }
+}
+
+/// The session that a cut message is of. The browser writes it last, and what a page says is quoted
+/// inside of what comes before.
+fn session_at_end(message: &[u8]) -> Option<&str> {
+    let rest = message.strip_suffix(b"\"}")?;
+    let (key, session) = rest.split_at(rest.iter().rposition(|&byte| byte == b'"')? + 1);
+    std::str::from_utf8(session).ok().filter(|_| key.ends_with(b",\"sessionId\":\""))
 }
 
 /// One running browser.
@@ -353,7 +380,7 @@ struct Client {
     /// Pixels to a CSS pixel, as it was started.
     display: f64,
     copied: Mutex<Option<Copied>>,
-    outgoing: Sender<Vec<u8>>,
+    outgoing: Sender<Queued>,
     next: AtomicU64,
     calls: Mutex<HashMap<u64, Sender<Answer>>>,
     pages: Mutex<HashMap<String, Inbox>>,
@@ -398,6 +425,12 @@ struct Call<'a> {
     params: &'a Value,
 }
 
+/// A call that waits for the browser to read it, as a part of what its page may have waiting.
+pub(super) struct Queued {
+    bytes: Vec<u8>,
+    _held: Option<Share>,
+}
+
 fn request(id: u64, session: Option<&str>, method: &str, params: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(&Call { id, session, method, params }).expect("a call is plain data");
     bytes.push(0);
@@ -405,7 +438,7 @@ fn request(id: u64, session: Option<&str>, method: &str, params: &Value) -> Vec<
 }
 
 impl Client {
-    fn new(dir: PathBuf, display: f64, outgoing: Sender<Vec<u8>>, end: Sender<()>, gone: Receiver<()>) -> Arc<Self> {
+    fn new(dir: PathBuf, display: f64, outgoing: Sender<Queued>, end: Sender<()>, gone: Receiver<()>) -> Arc<Self> {
         Arc::new(Self {
             dir,
             display,
@@ -478,20 +511,22 @@ impl Client {
         &self,
         stdin: &mut (impl AsyncWrite + Unpin),
         mut stdout: impl AsyncRead + Unpin,
-        outgoing: Receiver<Vec<u8>>,
+        outgoing: Receiver<Queued>,
         ending: Receiver<()>,
     ) {
         let read = async {
-            let (mut framing, mut buffer) = (Framing::default(), vec![0; 256 * 1024]);
+            let (mut framing, mut buffer) = (Framing::new(MAX_MESSAGE), vec![0; 256 * 1024]);
             while let Ok(count @ 1..) = stdout.read(&mut buffer).await {
-                if framing.feed(&buffer[..count], |message| self.receive(message)).is_err() {
-                    break;
-                }
+                framing.feed(&buffer[..count], |message, whole| if whole {
+                    self.receive(message);
+                } else if let Some(session) = session_at_end(message) {
+                    self.pages.lock().unwrap().remove(session);
+                });
             }
         };
         let write = async {
-            while let Ok(bytes) = outgoing.recv().await {
-                if stdin.write_all(&bytes).await.is_err() {
+            while let Ok(call) = outgoing.recv().await {
+                if stdin.write_all(&call.bytes).await.is_err() {
                     break;
                 }
             }
@@ -530,7 +565,7 @@ impl Client {
                 // A window that a page opened goes at once. It must not wait to be set up: the page
                 // would wait with it.
                 None => {
-                    self.post(Some(&attached.session), "Runtime.runIfWaitingForDebugger", json!({}));
+                    drop(self.queue(Some(&attached.session), "Runtime.runIfWaitingForDebugger", json!({}), None));
                     self.post(None, "Target.closeTarget", json!({"targetId": attached.target.id}));
                 }
             }
@@ -558,19 +593,28 @@ impl Client {
         let _ = self.gone.recv().await;
     }
 
-    /// Queues a call. The reply never comes, with an error, if the browser ends.
+    /// Queues a call. The reply never comes, with an error, if the browser or the page ends, and a
+    /// page ends that has too many calls waiting.
     fn send(&self, session: Option<&str>, method: &str, params: Value) -> Receiver<Answer> {
-        let (reply, answer) = channel::bounded(1);
-        if let Some(session) = session
-            && self.outgoing.len() >= PAGE_OUTGOING
-        {
-            self.pages.lock().unwrap().remove(session);
-            return answer;
+        let mut held = None;
+        if let Some(session) = session {
+            let mut pages = self.pages.lock().unwrap();
+            held = pages.get(session).and_then(|page| page.calls.take(1));
+            if held.is_none() {
+                pages.remove(session);
+                return channel::bounded(1).1;
+            }
         }
+        self.queue(session, method, params, held)
+    }
+
+    fn queue(&self, session: Option<&str>, method: &str, params: Value, held: Option<Share>) -> Receiver<Answer> {
+        let (reply, answer) = channel::bounded(1);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.calls.lock().unwrap().insert(id, reply);
         // A browser that stopped reading ends, rather than letting requests pile up here.
-        if self.outgoing.try_send(request(id, session, method, &params)).is_err() {
+        let call = Queued { bytes: request(id, session, method, &params), _held: held };
+        if self.outgoing.try_send(call).is_err() {
             self.end.close();
             self.calls.lock().unwrap().remove(&id);
         }
@@ -673,8 +717,10 @@ const CHANNEL: &str = r#"(() => {
   const postMessage = (message) => new Promise((resolve, reject) => {
     if (waiting.size >= 68) { reject(new Error('too many outstanding requests')); return; }
     const id = ++next;
+    const payload = JSON.stringify([id, message]);
+    if (payload.length > /*most*/) { reject(new Error(`/*refused*/`)); return; }
     waiting.set(id, [resolve, reject]);
-    post(JSON.stringify([id, message]));
+    post(payload);
   });
   Object.defineProperty(globalThis, 'webkit', { value: { messageHandlers: { canvas: { postMessage } } } });
   Object.defineProperty(globalThis, '__easlReply', { value: (id, value, error) => {
@@ -710,9 +756,10 @@ const WATCH: &str = r#"(() => {
   }, true);
   addEventListener('click', (event) => {
     if (!event.isTrusted || event.detail > 1) return;
-    const link = event.composedPath().find((el) => el instanceof Element && el.matches('a[href], area[href]'));
+    const link = event.composedPath().find((el) => el instanceof Element
+      && el.matches('a[href], area[href], button, input, select, textarea, label, summary'));
     const href = link?.href;
-    if (typeof href !== 'string') return;
+    if (typeof href !== 'string' || href.length > 8192) return;
     setTimeout(() => { if (!event.defaultPrevented) say('link', href); });
   }, true);
 })()"#;
@@ -777,6 +824,8 @@ impl Page {
     }
 
     async fn set_up(&self, view: View) -> Result<()> {
+        let channel = CHANNEL.replace("/*most*/", &PAYLOAD_BYTES.to_string())
+            .replace("/*refused*/", &refused(0).replace("(0 ", "(${payload.length} "));
         let color = crate::palette::TILE;
         let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift) & 0xff);
         let calls = [
@@ -793,7 +842,7 @@ impl Page {
             ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
             ("Runtime.addBinding", json!({"name": "easlPost"})),
             ("Runtime.addBinding", json!({"name": "easlWatch", "executionContextName": "easl"})),
-            ("Page.addScriptToEvaluateOnNewDocument", json!({"source": CHANNEL})),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({"source": channel})),
             ("Page.addScriptToEvaluateOnNewDocument", json!({"source": WATCH, "worldName": "easl"})),
             ("Runtime.runIfWaitingForDebugger", json!({})),
         ];
@@ -1151,7 +1200,7 @@ done"#;
 #[cfg(test)]
 impl Lease {
     /// The lease of a browser that is not there, and what it is sent.
-    pub(super) fn fake(dir: &Path) -> (Self, Receiver<Vec<u8>>) {
+    pub(super) fn fake(dir: &Path) -> (Self, Receiver<Queued>) {
         let (send, outgoing) = channel::bounded(OUTGOING);
         let (end, _) = channel::bounded(1);
         let (_, gone) = channel::bounded(1);
@@ -1161,7 +1210,7 @@ impl Lease {
 
 #[cfg(test)]
 impl Page {
-    pub(super) fn fake() -> (Self, Receiver<Vec<u8>>) {
+    pub(super) fn fake() -> (Self, Receiver<Queued>) {
         let (lease, outgoing) = Lease::fake(Path::new(""));
         let (send, events) = channel::bounded(EVENTS);
         let page = Self { session: String::new(), frame: String::new(), context: Mutex::new(Some("C".into())), events, lease };
@@ -1181,8 +1230,8 @@ impl Page {
 
 /// A call that a browser was sent.
 #[cfg(test)]
-pub(super) fn sent(bytes: &[u8]) -> Value {
-    serde_json::from_slice(bytes.strip_suffix(b"\0").unwrap()).unwrap()
+pub(super) fn sent(call: &Queued) -> Value {
+    serde_json::from_slice(call.bytes.strip_suffix(b"\0").unwrap()).unwrap()
 }
 
 #[cfg(test)]
@@ -1193,18 +1242,34 @@ mod tests {
     fn messages_split_on_nul_however_the_pipe_cuts_them() {
         let wire = b"{\"id\":1}\0{}\0\0{\"id\":2}\0{\"id\"";
         for size in 1..=wire.len() {
-            let (mut framing, mut seen) = (Framing::default(), Vec::new());
+            let (mut framing, mut seen) = (Framing::new(8), Vec::new());
             for chunk in wire.chunks(size) {
-                framing.feed(chunk, |message| seen.push(message.to_owned())).unwrap();
+                framing.feed(chunk, |message, whole| seen.push((message.to_owned(), whole)));
             }
-            assert_eq!(seen, [&b"{\"id\":1}"[..], b"{}", b"", b"{\"id\":2}"], "chunks of {size}");
-            assert_eq!(framing.0, b"{\"id\"", "an unfinished message was taken as whole");
+            let whole = [&b"{\"id\":1}"[..], b"{}", b"", b"{\"id\":2}"].map(|message| (message.to_owned(), true));
+            assert_eq!(seen, whole, "chunks of {size}");
+            assert_eq!(framing.message, b"{\"id\"", "an unfinished message was taken as whole");
         }
-        let mut framing = Framing::default();
-        assert!(framing.feed(&vec![b'x'; MAX_MESSAGE + 1], |_| panic!("no message ended")).is_err());
     }
 
-    fn client() -> (Arc<Client>, Receiver<Vec<u8>>) {
+    #[test]
+    fn a_message_past_the_limit_is_cut_and_names_only_the_page_that_the_browser_says() {
+        let said = r#"","sessionId":"OTHER"}"#.repeat(200);
+        let long = |session: &str| json!({"method": "M", "params": {"text": said}}).to_string().strip_suffix('}').unwrap().to_owned() + session;
+        let wire = [&*long(r#","sessionId":"PAGE"}"#), "{}", &long("}"), "{}", ""].join("\0");
+        for size in [1, 7, 255, 256, 257, 5000, wire.len()] {
+            let (mut framing, mut seen) = (Framing::new(1000), Vec::new());
+            for chunk in wire.as_bytes().chunks(size) {
+                framing.feed(chunk, |message, whole| {
+                    assert!(message.len() <= TAIL);
+                    seen.push((whole, session_at_end(message).map(str::to_owned)));
+                });
+            }
+            assert_eq!(seen, [(false, Some("PAGE".into())), (true, None), (false, None), (true, None)], "chunks of {size}");
+        }
+    }
+
+    fn client() -> (Arc<Client>, Receiver<Queued>) {
         let (lease, outgoing) = Lease::fake(Path::new(""));
         (lease.client.clone(), outgoing)
     }
@@ -1212,6 +1277,7 @@ mod tests {
     #[test]
     fn replies_reach_their_call_and_a_window_that_a_page_opens_is_closed() {
         let (client, outgoing) = client();
+        client.pages.lock().unwrap().insert("S".into(), Inbox::new(channel::bounded(1).0));
         let first = client.send(None, "A", json!({}));
         let second = client.send(Some("S"), "B", json!({}));
         let _ = (outgoing.try_recv(), outgoing.try_recv());
@@ -1230,11 +1296,11 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_floods_the_viewer_or_the_browser_is_dropped_alone() {
+    fn a_page_that_floods_its_events_is_dropped() {
         let (client, _outgoing) = client();
         let page = |events: usize, bytes: usize| {
             let (page, events) = channel::bounded(events);
-            client.pages.lock().unwrap().insert("S".into(), Inbox { events: page, room: Budget::new(bytes) });
+            client.pages.lock().unwrap().insert("S".into(), Inbox { room: Budget::new(bytes), ..Inbox::new(page) });
             events
         };
         let event = br#"{"method":"Runtime.bindingCalled","params":{"payload":"0123456789"},"sessionId":"S"}"#;
@@ -1252,11 +1318,39 @@ mod tests {
             client.receive(event);
             assert!(events.try_recv().is_ok());
         }
-        for _ in 0..=OUTGOING {
-            client.post(Some("S"), "Runtime.evaluate", json!({}));
+    }
+
+    #[test]
+    fn a_page_that_fills_the_pipe_ends_alone_and_a_browser_that_reads_nothing_ends() {
+        let ((send, outgoing), (end, ending), (_alive, gone)) = (channel::bounded(OUTGOING), channel::bounded(1), channel::bounded(1));
+        let client = Client::new(PathBuf::new(), 1., send, end, gone);
+        let events = ["flood", "form"].map(|page| {
+            let (events, told) = channel::bounded(1);
+            client.pages.lock().unwrap().insert(page.into(), Inbox::new(events));
+            told
+        });
+        for _ in 0..2 * OUTGOING {
+            client.post(Some("flood"), "Runtime.evaluate", json!({}));
         }
-        assert!(client.pages.lock().unwrap().is_empty(), "a page filled the pipe");
-        assert!(client.outgoing.len() < OUTGOING, "a page left the browser no room to hear of its end");
+        let answer = client.send(Some("form"), "Page.captureScreenshot", json!({}));
+        assert_eq!(client.pages.lock().unwrap().keys().collect::<Vec<_>>(), ["form"]);
+        assert!(events[0].is_closed() && !events[1].is_closed());
+        assert_eq!(outgoing.len(), PAGE_OUTGOING + 1);
+        // Its call comes in its turn, and what the browser has read counts no more.
+        let calls: Vec<Value> = std::iter::from_fn(|| outgoing.try_recv().ok()).map(|call| sent(&call)).collect();
+        let last = calls.last().unwrap();
+        assert_eq!(last["sessionId"], "form");
+        client.receive(json!({"id": last["id"], "result": {}}).to_string().as_bytes());
+        assert!(answer.try_recv().unwrap().is_ok());
+        for _ in 0..3 * PAGE_OUTGOING {
+            client.post(Some("form"), "Runtime.evaluate", json!({}));
+            drop(outgoing.try_recv().unwrap());
+        }
+        assert!(!client.dead());
+        for _ in 0..=OUTGOING {
+            client.post(None, "Target.getTargets", json!({}));
+        }
+        assert!(client.dead() && ending.is_closed(), "calls pile up for a browser that reads none");
     }
 
     #[test]
@@ -1499,6 +1593,34 @@ mod tests {
         }
     }
 
+    /// Each way that a page has to make a message which is too large to read.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs Chrome"]
+    fn a_page_that_says_too_much_at_once_leaves_the_others_alone() {
+        let engine = Engine::default();
+        smol::block_on(async {
+            let open = async || {
+                let view = View { size: [200., 100.], scale: Some(1.) };
+                let page = Page::open(engine.lease(1.).await.unwrap(), view, Vec::new()).await.unwrap();
+                serve(&page, "<p>page").await;
+                page
+            };
+            let (loud, other) = (open().await, open().await);
+            let post = "webkit.messageHandlers.canvas.postMessage({type: 'state.set', key: 'a', value: 'x'.repeat(80 << 20)})\
+                .then(() => 'sent', (e) => e.message)";
+            assert_eq!(loud.evaluate(post).await.unwrap(), refused((80 << 20) + r#"[1,{"type":"state.set","key":"a","value":""}]"#.len()));
+            assert_eq!(loud.evaluate("1 + 1").await.unwrap(), 2, "a refused message ended its page");
+            loud.post("Runtime.evaluate", json!({"expression": "console.log('x'.repeat(80 << 20))"}));
+            within(Duration::from_secs(20), async { while loud.event().await.is_some() {} }).await.expect("its page goes on");
+            assert_eq!(other.evaluate("1 + 1").await.unwrap(), 2, "one page ended the other");
+            let next = open().await;
+            assert_eq!(next.evaluate("1 + 1").await.unwrap(), 2);
+            drop((loud, other, next));
+            engine.stop().await;
+        });
+    }
+
     async fn frame(page: &Page) -> [usize; 2] {
         loop {
             let event = within(CALL, page.event()).await.unwrap().unwrap();
@@ -1518,7 +1640,8 @@ mod tests {
         smol::block_on(async {
             let mut view = View { size: [3000., 2200.], scale: None };
             let page = Page::open(engine.lease(2.).await.unwrap(), view, Vec::new()).await.unwrap();
-            let html = "<body style='margin:0'><a id=out href='https://example.invalid/x' style='display:block;height:100px'>x</a>";
+            let html = "<body style='margin:0'><a id=out href='https://example.invalid/x' style='display:block;height:100px'>\
+                <button style='position:absolute;top:50px;width:90px;height:40px' onclick='pressed = 1'>x</button></a>";
             serve(&page, html).await;
             let png = json!({"format": "png"});
             page.screencast(view, png.clone());
@@ -1532,8 +1655,9 @@ mod tests {
             page.screencast(view, png);
             within(CALL, async { while frame(&page).await != [640, 400] {} }).await.expect("a small page at the display's scale");
 
-            for action in ["mousePressed", "mouseReleased"] {
-                page.post("Input.dispatchMouseEvent", json!({"type": action, "x": 9, "y": 9, "button": "left", "clickCount": 1}));
+            // On a button in the link, and then on the link itself.
+            for (action, y) in [("mousePressed", 70), ("mouseReleased", 70), ("mousePressed", 9), ("mouseReleased", 9)] {
+                page.post("Input.dispatchMouseEvent", json!({"type": action, "x": 9, "y": y, "button": "left", "clickCount": 1}));
             }
             // What the page does about it is answered as a tile's is.
             let mut told = Vec::new();
@@ -1554,6 +1678,7 @@ mod tests {
             };
             let settled = "new Promise((done) => setTimeout(() => done(document.links[0].id + location.pathname), 300))";
             assert_eq!(answer(settled).await.unwrap(), "out/tile", "the link took the page away");
+            assert_eq!(answer("window.pressed").await.unwrap(), 1, "the button was not clicked");
             // It may click its own link and open windows, and goes on after that.
             answer("open('https://example.invalid/w'); open(); out.click()").await.expect("its window stopped the page");
             assert_eq!(answer(settled).await.unwrap(), "out/tile");

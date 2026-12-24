@@ -5,7 +5,9 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
 
-pub(super) const MESSAGE_BYTES: usize = 64 * 1024;
+const MESSAGE_BYTES: usize = 64 * 1024;
+/// The most that comes over the channel at once: a message, and the number of its promise.
+pub(super) const PAYLOAD_BYTES: usize = MESSAGE_BYTES + 32;
 const VALUE_BYTES: usize = 16 * 1024;
 pub(super) const STATE_BYTES: usize = 256 * 1024;
 const MAX_LINE: usize = 10_000_000;
@@ -45,8 +47,13 @@ fn size_of(value: &Value) -> usize {
     serde_json::to_string(value).map_or(usize::MAX, |text| text.len())
 }
 
-pub(super) fn too_large(size: usize, limit: usize) -> String {
+fn too_large(size: usize, limit: usize) -> String {
     format!("message too large ({size} bytes, limit {limit})")
+}
+
+/// The refusal of a payload past [`PAYLOAD_BYTES`], as the bridge in the page words it too.
+pub(super) fn refused(payload: usize) -> String {
+    too_large(payload, MESSAGE_BYTES)
 }
 
 fn invalid(field: &str, why: &str) -> String {

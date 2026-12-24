@@ -400,10 +400,17 @@ mod tests {
         fs::rename(root.join("new"), root.join("a.mp4")).unwrap();
         assert_eq!(read(&one, "o1").unwrap(), b"newer", "a replaced video plays as it was");
         assert_eq!(copies.get(), 2);
+        // The same file again, by its size and its time of modification, as `cp -p` leaves it.
+        let video = fs::OpenOptions::new().write(true).open(root.join("a.mp4")).unwrap();
+        let time = video.metadata().unwrap().modified().unwrap();
+        fs::write(root.join("a.mp4"), "third").unwrap();
+        video.set_modified(time).unwrap();
+        assert_eq!(read(&one, "o1").unwrap(), b"third", "a video that was written over plays as it was");
+        assert_eq!(copies.get(), 3);
         for (host, opening) in [(&other, "o1"), (&one, "o1"), (&one, "o2")] {
             read(host, opening).unwrap();
         }
-        assert_eq!(copies.get(), 5, "a copy from another host or opening was used");
+        assert_eq!(copies.get(), 6, "a copy from another host or opening was used");
         fs::write(root.join("a.mp4"), [0; 101]).unwrap();
         assert_eq!(read(&one, "o2").unwrap_err(), "1 MB", "it is too large only to draw");
     }

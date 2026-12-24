@@ -96,7 +96,14 @@ impl Repo {
     }
 
     /// The script's verdict where `program` is another one, given as a shell script.
-    fn verdict(&self, request: &Request, record: &str, (program, text): (&str, &str), limit: &str) -> String {
+    fn verdict(&self, request: &Request, record: &str, shim: (&str, &str), limit: &str) -> String {
+        self.verdict_on(&request.input, request, record, shim, limit)
+    }
+
+    /// `input` is what arrives of the request's.
+    fn verdict_on(
+        &self, input: &[u8], request: &Request, record: &str, (program, text): (&str, &str), limit: &str,
+    ) -> String {
         let bin = tempfile::tempdir().unwrap();
         fs::write(bin.path().join(program), format!("#!/bin/sh\n{text}\n")).unwrap();
         fs::set_permissions(bin.path().join(program), fs::Permissions::from_mode(0o755)).unwrap();
@@ -105,7 +112,7 @@ impl Repo {
             .args(request.args(&self.scope, record, limit, &size))
             .env("PATH", format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap()))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        child.stdin.as_mut().unwrap().write_all(&request.input).unwrap();
+        child.stdin.as_mut().unwrap().write_all(input).unwrap();
         let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
         out.lines().next().unwrap_or_default().to_owned()
     }
@@ -456,6 +463,7 @@ fn a_save_during_a_discard_is_never_lost() {
         }
     }
     assert_eq!(repo.names(), [".gitattributes", "a.txt", "slow.txt"], "nothing is left beside them");
+    assert_eq!(repo.records(), 2);
     for record in ["whole", "hunk"] {
         assert_eq!(repo.read(&format!(".git/easl/{record}/work")), "two\n", "the file that the last save took the name of");
     }
@@ -467,6 +475,69 @@ fn a_save_during_a_discard_is_never_lost() {
     open.write_all(b"three\n").unwrap();
     repo.undo(&discarded).unwrap();
     assert_eq!(repo.read("a.txt"), "two\nthree\n");
+}
+
+#[test]
+fn an_action_cut_short_on_its_way_does_nothing() {
+    let repo = Repo::new(&[("a.txt", "one\ntwo\nthree\n")]);
+    repo.write("a.txt", "one\nTWO\nthree\n");
+    let model = repo.model();
+    for action in [Action::Discard, Action::Stage] {
+        let (index, request) = (repo.index(), repo.request(&model, "a.txt", Some(0), action).unwrap());
+        for arrived in 0..request.input.len() {
+            let sent = &request.input[..arrived];
+            assert_eq!(repo.verdict_on(sent, &request, "cut", ("unused", ""), "9"), "failed", "{action:?} {arrived}");
+        }
+        assert_eq!((repo.read("a.txt"), repo.index(), repo.records()), ("one\nTWO\nthree\n".into(), index, 0));
+    }
+}
+
+#[test]
+fn a_discard_killed_halfway_leaves_the_bytes_in_its_record() {
+    for (at, program, text) in [
+        ("before the file moves", "mv", "kill -9 $PPID"),
+        ("once it is aside", "mv", "/bin/mv \"$@\"; kill -9 $PPID"),
+        ("once the new one is in place", "ln", "/bin/ln \"$@\"; kill -9 $PPID"),
+        ("told to end once it is aside", "mv", "/bin/mv \"$@\"; kill $PPID"),
+        ("told to end once the new one is in place", "ln", "/bin/ln \"$@\"; kill $PPID"),
+    ] {
+        let repo = Repo::new(&[("a.txt", "one\n")]);
+        repo.write("a.txt", "two\n");
+        let request = repo.request(&repo.model(), "a.txt", None, Action::Discard).unwrap();
+        assert_eq!(repo.verdict(&request, "killed", (program, text), "9"), "", "{at}");
+        let there = |path: &str| fs::read_to_string(repo.path(path)).ok().as_deref() == Some("two\n");
+        assert!(there(".git/easl/killed/work") || at.starts_with("told") && there("a.txt"), "{at}");
+        assert!(!at.starts_with("told") || repo.names() == ["a.txt"], "{at}: {:?}", repo.names());
+        if at == "told to end once it is aside" {
+            assert!(there("a.txt") && repo.records() == 0, "it goes back");
+        }
+    }
+}
+
+#[test]
+fn a_record_that_an_undo_asks_for_is_not_cleaned_up() {
+    let repo = Repo::new(&[("a.txt", "one\n"), ("b.txt", "one\n")]);
+    repo.write("new.txt", "mine\n");
+    let removed = repo.done("new.txt", None, Action::Discard);
+    repo.write("b.txt", "two\n");
+    let forgotten = repo.done("b.txt", None, Action::Discard);
+    let record = |swap: &Swap| repo.path(".git/easl").join(&swap.record);
+    let age = |swap: &Swap| {
+        let then = std::time::SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
+        fs::File::open(record(swap)).unwrap().set_modified(then).unwrap();
+    };
+    age(&removed);
+    age(&forgotten);
+    // Refused, it is still there after an older step that the same press goes on to.
+    repo.write("new.txt", "somebody's\n");
+    assert_eq!(repo.undo(&removed).unwrap_err(), Refused::Stale);
+    repo.write("a.txt", "two\n");
+    repo.done("a.txt", None, Action::Stage);
+    assert_eq!([&removed, &forgotten].map(|swap| record(swap).exists()), [true, false]);
+    fs::remove_file(repo.path("new.txt")).unwrap();
+    age(&removed);
+    repo.undo(&removed).unwrap();
+    assert_eq!(repo.read("new.txt"), "mine\n");
 }
 
 #[test]
@@ -513,6 +584,20 @@ fn permissions_change_only_as_the_diff_shows() {
     assert_eq!((repo.read("tool.sh"), repo.mode("tool.sh")), ("one\n".into(), 0o644));
     repo.undo(&discarded).unwrap();
     assert_eq!((repo.read("tool.sh"), repo.mode("tool.sh")), ("two\n".into(), 0o755));
+
+    // Only those who may read it may run it again.
+    let private = Repo::new(&[("tool.sh", "one\n")]);
+    let set_private = |mode| fs::set_permissions(private.path("tool.sh"), fs::Permissions::from_mode(mode)).unwrap();
+    set_private(0o700);
+    private.commit("executable");
+    for (mode, back) in [(0o600, 0o700), (0o640, 0o750), (0o644, 0o755), (0o604, 0o705)] {
+        private.write("tool.sh", "two\n");
+        set_private(mode);
+        let discarded = private.done("tool.sh", None, Action::Discard);
+        assert_eq!(private.mode("tool.sh"), back);
+        private.undo(&discarded).unwrap();
+        assert_eq!(private.mode("tool.sh"), mode);
+    }
 
     repo.git(&["config", "core.fileMode", "false"]);
     let discarded = repo.done("tool.sh", None, Action::Discard);

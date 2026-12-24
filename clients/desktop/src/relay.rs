@@ -86,15 +86,22 @@ case $root/ in
 esac
 set -- "$root" "$3"
 "#;
-/// Opens `$file` once, and goes on only if what is open is in `$root`, where the host can tell.
+/// Opens `$file` once, and goes on only if what is open is in the root `$1`: by its path where
+/// there is a `/proc`, else because a directory in there has that very file. The script enters that
+/// directory, as a path could turn into another between two looks, and asks where it is with
+/// `/bin/pwd`, as a shell's own may repeat what it was told.
 /// Then a line with its size and a stamp of that very version, and its bytes.
 #[cfg(feature = "viewer")]
-const OPENED_FILE: &str = r#"exec 5< "$file" || exit 3
+const OPENED_FILE: &str = r#"[ "$root" = "$1" ] || exit 3
+exec 5< "$file" || exit 3
 if [ -e /proc/self/fd ]; then
-  file=$(readlink /proc/self/fd/0 <&5) || exit 3
-  case $file in "${root%/}"/*) ;; *) exit 3 ;; esac
+  place=$(readlink /proc/self/fd/0 <&5) || exit 3
+else
+  cd -P -- "${file%/*}/" && place=$(/bin/pwd -P)/ || exit 3
+  open=$(stat -f '%d:%i' <&5) && [ "$(stat -f '%d:%i' "./${file##*/}")" = "$open" ] || exit 3
 fi
-{ stat -L -c '%s %y %i' /proc/self/fd/0 || stat -f '%z %Fm %i'; } <&5 2>/dev/null || exit 3
+case $place in "${root%/}"/*) ;; *) exit 3 ;; esac
+{ stat -L -c '%s %y %z %i' /proc/self/fd/0 || stat -f '%z %Fm %Fc %i'; } <&5 2>/dev/null || exit 3
 "#;
 /// How long a relay that ended the link has to exit by itself, and then for its stderr to end.
 const GRACE: Duration = Duration::from_millis(500);
@@ -627,6 +634,34 @@ fn split(line: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folder of a file turns into a link to another one right after it was found to be inside.
+    #[cfg(all(unix, feature = "viewer"))]
+    #[test]
+    fn a_file_that_leaves_the_root_before_it_is_opened_is_not_read() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| fs::canonicalize(dir.path()).unwrap().join(path).to_str().unwrap().to_owned();
+        for (folder, text) in [("board/sub", "inside"), ("secret", "secret"), ("bin", "")] {
+            fs::create_dir_all(at(folder)).unwrap();
+            fs::write(at(folder) + "/a.txt", text).unwrap();
+        }
+        let read = |path: &str| {
+            let command = HostFile { board: &at("board"), root: &at("board"), path: "sub/a.txt" }.command(64);
+            let output = std::process::Command::new("/bin/sh").args(["-c", &command]).env("PATH", path).output().unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            text.split_once('\n').map(|(_, text)| text.to_owned())
+        };
+        assert_eq!(read("/usr/bin:/bin").as_deref(), Some("inside"));
+        // `basename` is the last program that runs before the file is opened.
+        let swap = format!("#!/bin/sh\nPATH=/usr/bin:/bin\nbasename \"$@\"\nmv '{}' '{}'\nln -s '{}' '{}'\n",
+            at("board/sub"), at("board/was"), at("secret"), at("board/sub"));
+        fs::write(at("bin/basename"), swap).unwrap();
+        fs::set_permissions(at("bin/basename"), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = at("bin") + ":/usr/bin:/bin";
+        assert_eq!(read(&path), None);
+        assert_eq!(fs::read_link(dir.path().join("board/sub")).unwrap().to_str(), Some(&*at("secret")), "nothing was swapped");
+    }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]

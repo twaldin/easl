@@ -218,9 +218,19 @@ settle() {
 }
 
 keep=$dir/easl/$cut lock= fresh= aside= kept=
+# Moved and not copied: what a program still writes to the file it has open is there too.
+stow() {
+  if mv -f -- "$aside" "$keep/moved" 2>/dev/null; then
+    mv -f -- "$keep/moved" "$keep/work"
+  else
+    rm -f -- "$keep/moved"
+    [ "$(held "$aside")" != "$was" ] || rm -f -- "$aside"
+  fi
+}
 clean() {
-  if [ -n "$aside" ] && ! settle "$aside"; then
-    mv -f -- "$aside" "$keep/work" && kept=1
+  trap '' HUP INT TERM
+  if [ -n "$aside" ] && { [ -e "$aside" ] || [ -L "$aside" ]; }; then
+    if settle "$aside"; then kept=; else stow; fi
   fi
   [ -z "$fresh" ] || rm -f -- "$fresh"
   [ -z "$lock" ] || rm -f -- "$lock"
@@ -228,7 +238,10 @@ clean() {
 }
 
 [ "$dir" = "$place" ] || quit stale
-[ "$op" != undo ] || [ -d "$dir/easl/$token" ] || quit stale
+if [ "$op" = undo ]; then
+  # A receipt still asked for is not an old one.
+  { [ -d "$dir/easl/$token" ] && touch -- "$dir/easl/$token"; } 2>/dev/null || quit stale
+fi
 # To undo a Stage or an Unstage changes only the index. The file may have gone on since.
 index_only=
 [ "$op" != undo ] || [ "$to_work" != "$at_work" ] || index_only=1
@@ -256,29 +269,33 @@ unmoved || quit stale
 trap clean EXIT
 trap 'exit 1' HUP INT TERM
 (umask 077 && mkdir -p -- "$dir/easl" && mkdir -- "$keep") || quit failed
-find "$dir/easl" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf -- {} + 2>/dev/null
 
 # The lines of $keep/from, from line $1 on, $2 of them.
 lines() { [ "$2" -eq 0 ] || tail -n "+$1" "$keep/from" | head -n "$2"; }
 # The bytes of stdin, which stays open after them, from byte $1 on, $2 of them.
 bytes() { [ "$2" -eq 0 ] || tail -c "+$1" "$keep/edits" | head -c "$2"; }
+count() { echo $(($(wc -c <"$1"))); }
 # Makes $keep/new out of $keep/from. An edit names a line, how many lines go, and how many bytes of stdin
 # those lines must have and how many take their place.
 splice() {
   [ -z "$converted" ] || [ "$op" != discard ] || quit converted
   ! filtered || quit converted
+  # The link may end before all of it is here.
   head -c "$size" >"$keep/edits"
-  from=1 at=1
+  [ "$(count "$keep/edits")" -eq "$size" ] || quit failed
+  from=1 at=1 length=$(count "$keep/from")
   set -- $edits
   while [ $# -gt 0 ]; do
     lines "$from" $(($1 - from)) >>"$keep/new"
     lines "$1" "$2" >"$keep/there"
     bytes "$at" "$3" | cmp -s - "$keep/there" || quit stale
     bytes $((at + $3)) "$4" >>"$keep/new"
-    from=$(($1 + $2)) at=$((at + $3 + $4))
+    from=$(($1 + $2)) at=$((at + $3 + $4)) length=$((length - $3 + $4))
     shift 4
   done
   tail -n "+$from" "$keep/from" >>"$keep/new"
+  # Nor may a full disk cut it short.
+  [ "$(count "$keep/new")" -eq "$length" ] || quit failed
 }
 
 # Git on the new index. The variable leads the command itself: before a function, old shells keep it set.
@@ -362,7 +379,11 @@ publish_index() {
     export GIT_INDEX_FILE
     [ "$(indexed "$path")" = "$want" ] && { [ -z "$old" ] || [ "$(indexed "$old")" = "$want_old" ]; }
   ) || quit failed
-  mv -f -- "$keep/next" "$lock" && mv -f -- "$lock" "$dir/index" || quit failed
+  kept=1
+  if ! mv -f -- "$keep/next" "$lock" || ! mv -f -- "$lock" "$dir/index"; then
+    kept=
+    quit failed
+  fi
   lock= now=$was
 }
 
@@ -416,13 +437,20 @@ build() {
     chmod u+w -- "$fresh" && cat -- "$keep/new" >"$fresh" && chmod u-w -- "$fresh"
   fi || return
   case $op$exec in
-  discard+) chmod +x -- "$fresh" ;;
+  discard+)
+    # Those who may read it may run it, and nobody else.
+    x=$(ls -ld -- "$fresh") who=u
+    case $x in ????r*) who=${who}g ;; esac
+    case $x in ???????r*) who=${who}o ;; esac
+    chmod "$who+x" -- "$fresh"
+    ;;
   discard-) chmod a-x -- "$fresh" ;;
   esac
 }
 
 # Moves the old file aside, looks at it there, and only then puts the new one in its place. So a save that
-# came in between is either the file aside, which goes back, or a file that is in the new one's way.
+# came in between is either the file aside, which goes back, or a file that is in the new one's way. A copy
+# is in $keep before the file moves, should all of this end halfway.
 publish_file() {
   name=./${path##*/}
   case $path in
@@ -441,13 +469,16 @@ publish_file() {
   in_time
   (cd -P -- "$top" && unmoved) && [ "$(held "$name")" = "$was" ] || quit stale
   if [ "$was" != - ]; then
-    mv -f -- "$name" "$fresh.was" || quit failed
-    aside=$fresh.was
+    cp -pRP -- "$name" "$keep/work" || quit failed
+    x=$(held "$keep/work")
+    [ "${x% -*}" = "$seen" ] || quit stale
+    aside=$fresh.was kept=1
+    mv -f -- "$name" "$aside" || quit failed
     [ "$(held "$aside")" = "$was" ] || quit stale
   fi
   [ "$now" = - ] || settle "$fresh" || quit stale
-  # Moved and not copied: what a program still writes to the file it has open is there too.
-  [ -z "$aside" ] || mv -f -- "$aside" "$keep/work"
+  kept=1
+  [ -z "$aside" ] || stow
   aside= fresh=
 }
 
@@ -462,3 +493,4 @@ fi
 kept=1
 rm -f -- "$keep/from" "$keep/new" "$keep/there" "$keep/edits"
 say ok "$want$tab$want_old$tab$now" "$at_index$tab$old_index$tab$was" end
+find "$dir/easl" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf -- {} + >/dev/null 2>&1

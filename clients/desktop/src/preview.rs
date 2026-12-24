@@ -234,7 +234,7 @@ pub async fn copy_host_file(
         let mut stream = BufReader::with_capacity(256 * 1024, stream);
         let mut line = Vec::new();
         before_deadline(deadline(), "read host file", async {
-            (&mut stream).take(128).read_until(b'\n', &mut line).await.map_err(io_error("read host file"))
+            (&mut stream).take(256).read_until(b'\n', &mut line).await.map_err(io_error("read host file"))
         }).await?;
         let header = std::str::from_utf8(&line).ok().and_then(|line| line.strip_suffix('\n')?.split_once(' '));
         let Some((size, stamp)) = header.and_then(|(size, stamp)| Some((size.parse::<u64>().ok()?, stamp))) else {
