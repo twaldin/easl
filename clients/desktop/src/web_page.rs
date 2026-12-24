@@ -1231,7 +1231,8 @@ impl Wheels {
 
 async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
     let focus = matches!(&event, Input::Event(event) if event["kind"] == "focus");
-    if !focus && !session.seen.load(Ordering::SeqCst) {
+    // A page that its tile shows no more gets nothing either.
+    if session.changed.0.is_closed() || !focus && !session.seen.load(Ordering::SeqCst) {
         return;
     }
     let page = &session.page;
@@ -1264,7 +1265,8 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
         }
         // Keys after a paste wait for it.
         Input::Paste(read) => {
-            if let Some(text) = within(Duration::from_secs(2), read).await.flatten().filter(|text| !text.is_empty()) {
+            let text = within(Duration::from_secs(2), read).await.flatten();
+            if let Some(text) = text.filter(|text| !text.is_empty() && !session.changed.0.is_closed()) {
                 page.post("Input.insertText", json!({"text": text}));
             }
         }
@@ -1447,17 +1449,23 @@ mod session_tests {
         assert!(object.behind && object.body == html(5, props).body, "the page says it shows a commit that it does not");
     }
 
-    /// The host's answers to `object.get`, one after the other.
-    fn host(path: &std::path::Path, answers: Vec<Value>) {
+    /// The host's answers to `object.get`, one after the other. Tells of each that it was asked for.
+    fn host(path: &std::path::Path, answers: Vec<Value>) -> Receiver<()> {
         use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
         let host = std::os::unix::net::UnixListener::bind(path).unwrap();
+        // The viewer refuses a socket that others may use.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (tell, asked) = channel::unbounded();
         std::thread::spawn(move || for answer in answers {
             let (mut stream, _) = host.accept().unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
+            tell.try_send(()).unwrap();
             let id = serde_json::from_str::<Value>(&line).unwrap()["id"].clone();
             stream.write_all(format!("{}\n", json!({"id": id, "ok": true, "result": answer})).as_bytes()).unwrap();
         });
+        asked
     }
 
     #[test]
@@ -1465,7 +1473,7 @@ mod session_tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("s");
         let answer = |rev: u64, props: Value| json!({"object": {"type": "html", "rev": rev, "props": props}});
-        host(&socket, vec![
+        let asked = host(&socket, vec![
             answer(6, json!({"html": "<p>", "zoom": 2, "state": {"a": 1}})),
             answer(7, json!({"html": "<p>", "allowNetwork": ["x.com"]})),
         ]);
@@ -1476,12 +1484,11 @@ mod session_tests {
             let page = session.clone();
             let mut still = smol::spawn(async move { shot(&page, looks).await.map(|shot| shot.is_some()) });
             look.send(()).await.unwrap();
-            // The second look begins once the first is over.
             look.send(()).await.unwrap();
-            look.send(()).await.unwrap_or_default();
             let ended = within(Duration::from_secs(5), &mut still).await.expect("it goes on until it has settled");
             assert_eq!(ended, Ok(false));
         });
+        assert_eq!(asked.len(), 2, "the first look, which found the same page, ended it");
         assert!(calls.is_empty(), "a page that is only drawn was told of its tile");
         assert_eq!(session.object.lock().unwrap().rev, 5);
     }
@@ -1492,7 +1499,7 @@ mod session_tests {
         let Rig { session, queues, calls, input, inputs, .. } = rig(local());
         let key = |plain: &str| {
             let key = json!({"kind": "key", "action": "down", "code": 0, "plain": plain, "chars": plain, "repeat": false, "mods": 0});
-            input.try_send(Input::Event(key)).unwrap();
+            input.try_send(Input::Event(key))
         };
         let (output, shown) = channel::bounded(4);
         let (_control, controls) = channel::bounded(1);
@@ -1508,11 +1515,11 @@ mod session_tests {
             let used = smol::spawn(used(session, queues, inputs, output, controls, None));
             page.page.feed("Runtime.executionContextCreated", json!({"context": {"id": 1, "auxData": {"isDefault": true, "frameId": "T"}}}));
             // Nobody has seen this page: the still may be of an older one.
-            key("a");
+            key("a").unwrap();
             let ready = json!([1, {"type": "view.rendered"}]).to_string();
             page.page.feed("Runtime.bindingCalled", json!({"name": "easlPost", "executionContextId": 1, "payload": ready}));
             call("Page.startScreencast").await;
-            key("b");
+            key("b").unwrap();
             let mut png = Vec::new();
             image::RgbaImage::new(4, 2).write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png).unwrap();
             page.page.feed("Page.screencastFrame", json!({
@@ -1521,7 +1528,7 @@ mod session_tests {
             let Ok(Output::Picture(picture)) = shown.recv().await else { panic!("no picture") };
             picture.painted.send(true).await.unwrap();
             call("Page.screencastFrameAck").await;
-            key("c");
+            key("c").unwrap();
             assert_eq!(call("Input.dispatchKeyEvent").await["text"], "c");
             // A paste that is still being read when the page goes.
             let (text, read) = channel::bounded::<String>(1);
@@ -1531,7 +1538,8 @@ mod session_tests {
             }
             page.adopt(html(6, json!({"html": "<input autofocus>"})));
             let _ = text.try_send("secret".into());
-            key("d");
+            // The page may have ended by now, and takes no more input then.
+            let _ = key("d");
             assert!(matches!(used.await, Ok(Left::Changed(_))));
             let rest: Vec<Value> = std::iter::from_fn(|| calls.try_recv().ok()).map(|call| sent(&call)["method"].clone()).collect();
             assert_eq!(rest, ["Target.disposeBrowserContext"], "the page went on");
