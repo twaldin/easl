@@ -53,6 +53,8 @@ pub use live::{AttentionLifecycle, follow_board_attention};
 #[cfg(feature = "viewer")]
 pub use live::{BrowserCommand, browser_call};
 pub use relay::Relay;
+#[cfg(feature = "viewer")]
+pub use relay::HostFile;
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use relay::{LinuxProcessGroup, RunningRelay as LinuxSshProbe, spawn_group_leader};
 

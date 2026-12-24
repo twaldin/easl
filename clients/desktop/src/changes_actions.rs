@@ -3,7 +3,7 @@
 
 #[path = "changes_git.rs"]
 mod git;
-pub(super) use git::{Action, unquoted};
+pub(super) use git::{Action, header_name, unquoted};
 
 use super::canvas_edit::{Replay, ReviewReplay};
 use super::changes_tiles::ChangesTiles;
@@ -11,7 +11,7 @@ use super::code_tiles::Layout;
 use super::{Keys, Tool, Viewer};
 use crate::answering::typed_key;
 use easl_desktop::{BoardObject, CodeHost, Kind, Scene};
-use git::{Model, Refused, Reply, Scope, Status, Swap};
+use git::{Model, Refused, Scope, Status, Swap};
 use gpui::{Context, KeyDownEvent, Window};
 use smol::channel::{self, Receiver};
 use std::{collections::HashMap, future::Future, sync::Arc};
@@ -28,6 +28,7 @@ pub(super) struct ReviewStep {
     tile: String,
     rev: u64,
     scope: Scope,
+    top: String,
     swap: Swap,
 }
 
@@ -92,6 +93,8 @@ pub(super) struct Mark {
     pub model: u64,
     pub file: usize,
     pub hunk: Option<usize>,
+    /// The name of the file that the buttons act on, in its own header.
+    pub name: Option<String>,
     /// Stage, or Unstage once all of it is staged.
     pub index: Option<Action>,
     pub discard: bool,
@@ -108,6 +111,9 @@ pub(super) struct Review {
     keys: Option<String>,
     question: Option<Question>,
     running: Option<Receiver<()>>,
+    /// Buttons came back, maybe under the pointer. GPUI draws them hovered then without noting it, so it
+    /// does not draw them again when the pointer leaves: its next move does.
+    pub(super) redrawn: bool,
 }
 
 impl Review {
@@ -144,6 +150,7 @@ impl Review {
             model: number,
             file,
             hunk,
+            name: hunk.is_none().then(|| model.files[file].name()),
             index: [Action::Stage, Action::Unstage].into_iter().find(|&action| offers(action)),
             discard: offers(Action::Discard),
             state: hunk.and_then(|hunk| match model.files[file].status[hunk] {
@@ -178,6 +185,7 @@ impl Review {
             tile.total = windows[0].total;
             tile.checked = Some((edition, same));
             if same {
+                self.redrawn = true;
                 tile.retried = false;
             } else if !changes.reloading(id) && !std::mem::replace(&mut tile.retried, true) {
                 // The files changed between the two reads: once more, both.
@@ -220,17 +228,17 @@ impl Review {
         tile.reading = Some(read);
         tile.scope = Some(scope.clone());
         let id = id.clone();
-        let work = cx.background_executor().spawn(async move { git::run(&host, &scope, None).await });
+        let work = cx.background_executor().spawn(async move { git::read(&host, &scope).await });
         cx.spawn_in(window, async move |this, cx| {
-            let reply = work.await;
+            let model = work.await;
             let _ = this.update(cx, |viewer, cx| {
                 // Tiles whose turn waits for this one read next.
                 cx.notify();
                 if let Some(tile) = viewer.review.tiles.get_mut(&id).filter(|tile| tile.reading == Some(read)) {
                     tile.reading = None;
-                    tile.failed = reply.model.is_none();
+                    tile.failed = model.is_none();
                     tile.checked = None;
-                    tile.model = reply.model.map(|model| (read, Arc::new(model)));
+                    tile.model = model.map(|model| (read, Arc::new(model)));
                 }
             });
         })
@@ -307,16 +315,16 @@ impl Viewer {
             }.into());
             return;
         }
-        if action == Action::Discard && !(asked && input == Input::Click) {
-            self.review.question = Some(target);
-            return;
-        }
         let Some(request) = model.request(file, hunk, action) else {
             self.edits.notice = Some("Use the whole file.".into());
             return;
         };
-        let (scope, rev) = (tile.scope.clone().unwrap(), tile.rev);
-        let origin = Origin { board, tile: id.to_owned(), rev, scope, done: match action {
+        if action == Action::Discard && !(asked && input == Input::Click) {
+            self.review.question = Some(target);
+            return;
+        }
+        let (scope, rev, top) = (tile.scope.clone().unwrap(), tile.rev, model.top.clone());
+        let origin = Origin { board, tile: id.to_owned(), rev, scope, top, done: match action {
             Action::Stage => "Staged.",
             Action::Unstage => "Unstaged.",
             Action::Discard => "Discarded.",
@@ -330,7 +338,7 @@ impl Viewer {
         let Some(replay) = self.edits.take_review_replay() else { return };
         let review = &replay.review;
         if self.scene.as_ref().is_none_or(|scene| scene.board != review.board) {
-            self.edits.finish_review(Some(replay), None, true);
+            self.edits.cancel_review();
             return;
         }
         let origin = Origin {
@@ -338,6 +346,7 @@ impl Viewer {
             tile: review.tile.clone(),
             rev: review.rev,
             scope: review.scope.clone(),
+            top: review.top.clone(),
             done: if replay.direction == Replay::Undo { "Undone." } else { "Redone." },
         };
         let request = review.swap.request();
@@ -349,7 +358,7 @@ impl Viewer {
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         let Some(host) = self.changes.link.as_ref().and_then(CodeHost::of) else {
-            self.edits.finish_review(replay, None, true);
+            self.edits.cancel_review();
             return;
         };
         let (send, receive) = channel::bounded(1);
@@ -358,53 +367,43 @@ impl Viewer {
         let scope = origin.scope.clone();
         // On its own, so that closing the board does not stop git halfway.
         cx.background_executor().spawn(async move {
-            let _ = send.try_send(git::run(&host, &scope, Some(request)).await);
+            let _ = send.try_send(git::act(&host, &scope, request).await);
             drop::<channel::Sender<()>>(ended);
         }).detach();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(reply) = receive.recv().await else { return };
-            let _ = this.update(cx, |viewer, cx| viewer.finish_change(origin, replay, reply, cx));
+            let Ok(done) = receive.recv().await else { return };
+            let _ = this.update(cx, |viewer, cx| viewer.finish_change(origin, replay, done, cx));
         })
         .detach();
     }
 
-    fn finish_change(&mut self, origin: Origin, replay: Option<ReviewReplay>, reply: Reply, cx: &mut Context<Self>) {
-        let Origin { board, tile: id, rev, scope, done } = origin;
+    /// What git did is in the history before anything is read again.
+    fn finish_change(
+        &mut self, origin: Origin, replay: Option<ReviewReplay>, done: Result<Swap, Refused>, cx: &mut Context<Self>,
+    ) {
+        let Origin { board, tile: id, rev, scope, top, done: said } = origin;
         self.review.running = None;
-        let (step, refused) = match reply.done {
-            Ok(Some(swap)) => {
-                (Some(ReviewStep { board: board.clone(), tile: id.clone(), rev, scope, swap }), None)
-            }
-            Ok(None) => (None, Some(Refused::Failed)),
-            Err(refused) => (None, Some(refused)),
-        };
-        self.edits.finish_review(replay, step, refused.is_some_and(Refused::again));
-        self.edits.notice = Some(refused.map_or(done, Refused::notice).into());
+        self.edits.notice = Some(done.as_ref().err().map_or(said, |refused| refused.notice(replay.is_some())).into());
+        let step = done.ok().map(|swap| {
+            ReviewStep { board: board.clone(), tile: id.clone(), rev, scope, top: top.clone(), swap }
+        });
+        self.edits.finish_review(replay, step);
         if self.scene.as_ref().is_some_and(|scene| scene.board == board) {
             self.review.question = None;
-            self.review.reads += 1;
-            let read = self.review.reads;
-            let top = reply.model.as_ref().map(|model| model.top.clone());
             for (other, tile) in &mut self.review.tiles {
                 if *other == id && tile.rev == rev {
                     tile.reveal = true;
-                } else if top.is_some() && tile.model.as_ref().is_some_and(|(_, model)| Some(&model.top) != top.as_ref()) {
+                } else if tile.model.as_ref().is_some_and(|(_, model)| model.top != top) {
                     continue;
                 }
                 *tile = Tile {
                     rev: tile.rev,
-                    scope: tile.scope.take(),
                     total: tile.total,
                     current: tile.current.take(),
                     reveal: tile.reveal,
                     ..Tile::default()
                 };
                 self.changes.reload(other);
-            }
-            if let Some(model) = reply.model
-                && let Some(tile) = self.review.tiles.get_mut(&id).filter(|tile| tile.rev == rev)
-            {
-                tile.model = Some((read, Arc::new(model)));
             }
         }
         self.drain_edits();
@@ -530,6 +529,7 @@ struct Origin {
     tile: String,
     rev: u64,
     scope: Scope,
+    top: String,
     done: &'static str,
 }
 
@@ -583,7 +583,7 @@ mod tests {
     }
 
     fn step(board: &str, tile: &str) -> ReviewStep {
-        ReviewStep { board: board.into(), tile: tile.into(), rev: 1, scope: Scope::default(), swap: Swap::default() }
+        ReviewStep { board: board.into(), tile: tile.into(), rev: 1, scope: Scope::default(), top: String::new(), swap: Swap::default() }
     }
 
     /// The tile whose action the undo or redo takes, left as if git did it.
@@ -592,7 +592,7 @@ mod tests {
         assert!(edits.next_queued_edit(scene).is_none(), "the host has no part in it");
         let replay = edits.take_review_replay()?;
         let tile = replay.review.tile.clone();
-        edits.finish_review(Some(replay), Some(step(&scene.board, &tile)), false);
+        edits.finish_review(Some(replay), Some(step(&scene.board, &tile)));
         Some(tile)
     }
 
@@ -602,7 +602,7 @@ mod tests {
         let mut edits = Edits::default();
         for tile in ["first", "second"] {
             edits.begin_review();
-            edits.finish_review(None, Some(step("brd_one", tile)), false);
+            edits.finish_review(None, Some(step("brd_one", tile)));
         }
         edits.reset("Disconnected");
         assert_eq!(replay(&mut edits, &two, Replay::Undo), None);
@@ -615,21 +615,76 @@ mod tests {
     }
 
     #[test]
-    fn an_undo_waits_for_the_action_before_it_and_outlives_a_locked_index() {
+    fn an_undo_waits_for_the_action_before_it_and_a_refused_one_can_be_tried_again() {
         let one = board("brd_one");
         let mut edits = Edits::default();
         edits.begin_review();
         edits.queue_replay(Replay::Undo);
         assert!(edits.next_queued_edit(&one).is_none() && edits.take_review_replay().is_none());
-        edits.finish_review(None, Some(step("brd_one", "tile")), false);
+        edits.finish_review(None, Some(step("brd_one", "older")));
         assert!(edits.next_queued_edit(&one).is_none());
-        let locked = edits.take_review_replay().expect("the undo of the action that just ended");
-        edits.finish_review(Some(locked), None, true);
-        edits.queue_replay(Replay::Undo);
-        edits.next_queued_edit(&one);
-        let refused = edits.take_review_replay().expect("the undo is still there to try again");
-        edits.finish_review(Some(refused), None, false);
-        assert_eq!(replay(&mut edits, &one, Replay::Undo), None, "one refused for good is not in the way");
+        let undo = edits.take_review_replay().expect("the undo of the action that just ended");
+        edits.finish_review(Some(undo), Some(step("brd_one", "older")));
+        edits.finish_review(None, Some(step("brd_one", "newer")));
+        for direction in [Replay::Undo, Replay::Redo] {
+            edits.queue_replay(direction);
+            edits.next_queued_edit(&one);
+            let refused = edits.take_review_replay().expect("something to take back");
+            assert_eq!(refused.review.tile, "newer");
+            edits.finish_review(Some(refused), None);
+            assert_eq!(replay(&mut edits, &one, direction).as_deref(), Some("newer"), "it is still next in line");
+        }
+    }
+
+    #[test]
+    fn a_step_refused_twice_lets_the_same_press_go_on_and_stays_for_later() {
+        let one = board("brd_one");
+        let mut edits = Edits::default();
+        for tile in ["oldest", "older", "newer"] {
+            edits.finish_review(None, Some(step("brd_one", tile)));
+        }
+        // Redo takes what was undone last.
+        for (direction, [first, second, third]) in
+            [(Replay::Undo, ["newer", "older", "oldest"]), (Replay::Redo, ["older", "newer", "oldest"])]
+        {
+            let next = |edits: &mut Edits| {
+                edits.next_queued_edit(&one);
+                edits.take_review_replay()
+            };
+            // The first refusal is all that this press does.
+            edits.queue_replay(direction);
+            let refused = next(&mut edits).unwrap();
+            assert_eq!(refused.review.tile, first);
+            edits.finish_review(Some(refused), None);
+            assert!(next(&mut edits).is_none());
+            // The next press tries it again, and then the one after it, which is refused for the first time.
+            edits.queue_replay(direction);
+            for tile in [first, second] {
+                let refused = next(&mut edits).unwrap();
+                assert_eq!(refused.review.tile, tile);
+                edits.finish_review(Some(refused), None);
+            }
+            assert!(next(&mut edits).is_none());
+            // Past both of them, and then nothing is left to go on to.
+            for last in [Some(third), None] {
+                edits.queue_replay(direction);
+                for tile in [first, second] {
+                    let refused = next(&mut edits).unwrap();
+                    assert_eq!(refused.review.tile, tile);
+                    edits.notice = Some("File changed.".into());
+                    edits.finish_review(Some(refused), None);
+                }
+                let done = next(&mut edits);
+                assert_eq!(done.as_ref().map(|replay| replay.review.tile.as_str()), last);
+                match done {
+                    Some(done) => edits.finish_review(Some(done), Some(step("brd_one", third))),
+                    None => assert_eq!(edits.notice.as_deref(), Some("File changed.")),
+                }
+            }
+            // Both are still there, in their order.
+            assert_eq!(replay(&mut edits, &one, direction).as_deref(), Some(first));
+            assert_eq!(replay(&mut edits, &one, direction).as_deref(), Some(second));
+        }
     }
 
     #[test]

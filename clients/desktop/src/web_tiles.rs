@@ -5,7 +5,7 @@ use super::browser_tiles::{LOCAL, Opening};
 use super::file_open::{clear_spot, taken};
 use super::web_engine::{Engine, Fault, SUPPORTED};
 use super::web_message::Target;
-use super::web_page::{self, Act, Control, Drawn, Memory, Source, Wires};
+use super::web_page::{self, Act, Control, Drawn, Left, Memory, Source, Wires};
 use super::{
     Availability, CanvasHit, Handle, PREVIEW_HEIGHT, Tool, Viewer, center, graph_body, image_tiles::{Art, rendered}, titled, xy,
 };
@@ -17,6 +17,7 @@ use smol::channel::{self, Receiver, Sender};
 use smol::future;
 use std::{collections::HashMap, sync::Arc};
 
+/// The most that all stills take together.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const SIDE: f64 = 2048.;
 /// The heading of Swift's `HtmlKit.emptyTemplate`.
@@ -42,6 +43,8 @@ struct Entry {
     /// The revision that `still` and `label` are of. 0: none yet.
     rev: u64,
     size: [f64; 2],
+    /// Pixels to a point that would be sharp where it shows now.
+    scale: f64,
     key: Option<u64>,
     still: Option<Still>,
     label: Option<SharedString>,
@@ -56,28 +59,47 @@ struct Job {
     done: Receiver<()>,
 }
 
+/// The opening of a board on a host that a page or a picture is of.
+#[derive(Clone, PartialEq)]
+struct Place {
+    link: Link,
+    board: String,
+    opening: Option<String>,
+    epoch: u64,
+}
+
+impl Place {
+    fn is(&self, link: &Link, scene: &Scene) -> bool {
+        self.epoch == scene.epoch && self.board == scene.board && self.opening == scene.opening && self.link == *link
+    }
+}
+
 struct Live {
     id: String,
     ticket: u64,
+    place: Place,
     rev: u64,
     size: [f64; 2],
     control: Sender<Control>,
     label: Option<SharedString>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct Wanted {
     id: String,
+    size: [f64; 2],
     scale: f64,
+    /// Its still is right as it is, but for its scale.
+    sharper: bool,
 }
 
 #[derive(Default)]
 pub(super) struct WebTiles {
     pub(super) link: Option<Link>,
     engine: Engine,
-    /// The board and the opening that `entries` are of.
-    scope: Option<(String, u64)>,
+    /// What `entries` are of.
+    place: Option<Place>,
     entries: HashMap<String, Entry>,
-    bytes: usize,
     frame: u64,
     wanted: Vec<Wanted>,
     job: Option<Job>,
@@ -92,6 +114,11 @@ pub(super) struct WebTiles {
 fn body_size(object: &BoardObject) -> [f64; 2] {
     let body = graph_body(object.frame);
     [body.w.max(1.), body.h.max(1.)]
+}
+
+/// The most that a still of a page takes. Its sides are rounded in the page's own pixels.
+fn cost([w, h]: [f64; 2], scale: f64) -> usize {
+    ((w * scale + 24.) * (h * scale + 24.) * 4.) as usize
 }
 
 /// The scale to draw a page at so that it is sharp where it shows `wanted` pixels to a point,
@@ -114,15 +141,17 @@ fn trouble(fault: &Fault) -> SharedString {
 impl WebTiles {
     /// Keeps only what belongs to the board and its tiles. `live` is whether the host still answers.
     fn sync(&mut self, scene: Option<&Scene>, live: bool, window: &mut Window) {
-        let same = scene.zip(self.scope.as_ref()).is_some_and(|(scene, (board, epoch))| scene.board == *board && scene.epoch == *epoch);
+        let now = self.link.as_ref().zip(scene);
+        let same = now.zip(self.place.as_ref()).is_some_and(|((link, scene), place)| place.is(link, scene));
         if !same {
-            self.scope = scene.map(|scene| (scene.board.clone(), scene.epoch));
+            self.place = now.map(|(link, scene)| Place {
+                link: link.clone(), board: scene.board.clone(), opening: scene.opening.clone(), epoch: scene.epoch,
+            });
             for (_, entry) in self.entries.drain() {
                 if let Some(still) = entry.still {
                     let _ = window.drop_image(still.image);
                 }
             }
-            self.bytes = 0;
             self.next = None;
         }
         if !same || !live {
@@ -149,19 +178,25 @@ impl WebTiles {
         }
         if let Some(live) = self.live.as_ref().filter(|live| live.id == object.id) {
             let label = live.label.clone();
-            let still = self.entries.get(&object.id).and_then(|entry| entry.still.as_ref());
+            let entry = self.entries.get_mut(&object.id);
+            let still = entry.and_then(|entry| {
+                entry.seen = self.frame;
+                entry.still.as_ref()
+            });
             return Some(Art::Local(still.map(|still| still.image.clone()), label));
         }
         if !undrawn && self.entries.get(&object.id).is_none_or(|entry| entry.rev < object.rev) {
             return None;
         }
         let entry = self.entries.entry(object.id.clone()).or_default();
-        entry.seen = self.frame;
-        let scale = tier(body_size(object), scale);
-        let stale = entry.rev < object.rev || entry.size != body_size(object)
+        let size = body_size(object);
+        let scale = tier(size, scale);
+        (entry.seen, entry.scale) = (self.frame, scale);
+        let changed = entry.rev < object.rev || entry.size != size;
+        let stale = changed
             || entry.still.as_ref().is_some_and(|still| still.scale.is_some_and(|drawn| drawn < scale - 0.01));
         if undrawn && stale && self.absent.is_none() {
-            self.wanted.push(Wanted { id: object.id.clone(), scale });
+            self.wanted.push(Wanted { id: object.id.clone(), size, scale, sharper: !changed });
         }
         let image = entry.still.as_ref().map(|still| still.image.clone());
         let label = if image.is_none() {
@@ -172,22 +207,42 @@ impl WebTiles {
         Some(Art::Local(image, label))
     }
 
-    /// Makes room for `bytes` more, but never by dropping what is in view.
-    fn room(&mut self, bytes: usize, window: &mut Window) -> bool {
-        while self.bytes + bytes > CACHE_BYTES {
-            let oldest = self.entries.values_mut()
-                .filter(|entry| entry.seen != self.frame && entry.still.is_some())
-                .min_by_key(|entry| entry.seen);
-            let Some(entry) = oldest else { return false };
-            let still = entry.still.take().unwrap();
-            (entry.rev, entry.key) = (0, None);
-            self.bytes -= still.bytes();
-            let _ = window.drop_image(still.image);
-        }
-        true
+    /// What the still of `id` may take: all but what the others in view have.
+    fn room(&self, id: &str) -> usize {
+        let others = self.entries.iter().filter(|(other, entry)| *other != id && entry.seen == self.frame)
+            .filter_map(|(_, entry)| entry.still.as_ref()).map(Still::bytes).sum();
+        CACHE_BYTES.saturating_sub(others)
     }
 
-    /// Draws one of the tiles that need it: the topmost without a picture, else the topmost.
+    /// The next tile to draw: the topmost without a picture, else the topmost, as sharp as there is
+    /// room for. If one that needs a picture has no room, it is the one in view whose still takes the
+    /// most for nothing.
+    fn choose(&mut self) -> Option<Wanted> {
+        let fitting = |wanted: &Wanted| {
+            let room = self.room(&wanted.id);
+            let scale = [1., 0.5, 0.25].map(|part| wanted.scale * part).into_iter()
+                .find(|scale| cost(wanted.size, *scale) <= room)?;
+            let drawn = self.entries.get(&wanted.id)?.still.as_ref().and_then(|still| still.scale);
+            if wanted.sharper && drawn.is_some_and(|drawn| drawn >= scale - 0.01) {
+                return None;
+            }
+            Some(Wanted { scale, ..wanted.clone() })
+        };
+        let blank = |wanted: &&Wanted| self.entries.get(&wanted.id).is_none_or(|entry| entry.still.is_none());
+        let topmost = self.wanted.iter().rev();
+        let next = topmost.clone().filter(blank).chain(topmost.filter(|wanted| !blank(wanted))).find_map(fitting);
+        if next.is_some() || self.wanted.iter().all(|wanted| wanted.sharper) {
+            return next;
+        }
+        let (id, entry) = self.entries.iter_mut()
+            .filter(|(_, entry)| entry.seen == self.frame)
+            .filter(|(_, entry)| entry.still.as_ref().is_some_and(|still| still.bytes() > 2 * cost(entry.size, entry.scale)))
+            .max_by_key(|(_, entry)| entry.still.as_ref().map(Still::bytes))?;
+        entry.key = None;
+        Some(Wanted { id: id.clone(), size: entry.size, scale: entry.scale, sharper: false })
+    }
+
+    /// Draws one of the tiles that need it.
     pub(super) fn draw(&mut self, scene: &Scene, window: &mut Window, cx: &mut Context<Viewer>) {
         if let Some(job) = &mut self.job {
             if self.entries.get(&job.id).is_none_or(|entry| entry.seen != self.frame) {
@@ -195,15 +250,9 @@ impl WebTiles {
             }
             return;
         }
-        let Some(link) = self.link.clone() else { return };
-        let blank = |wanted: &Wanted| self.entries.get(&wanted.id).is_none_or(|entry| entry.still.is_none());
-        let Some(at) = self.wanted.iter().rposition(blank).or(self.wanted.len().checked_sub(1)) else { return };
-        let Wanted { id, scale } = self.wanted.swap_remove(at);
-        let Some(object) = scene.object(&id) else { return };
-        let (size, rev) = (body_size(object), object.rev);
-        if !self.room((size[0] * size[1] * scale * scale * 4.) as usize, window) {
-            return;
-        }
+        let Some((link, place)) = self.link.clone().zip(self.place.clone()) else { return };
+        let Some(Wanted { id, size, scale, .. }) = self.choose() else { return };
+        let Some(rev) = scene.object(&id).map(|object| object.rev) else { return };
         let entry = &self.entries[&id];
         let known = entry.key.filter(|_| {
             entry.still.as_ref().is_some_and(|still| still.scale.is_none_or(|drawn| drawn >= scale - 0.01))
@@ -238,8 +287,9 @@ impl WebTiles {
             let drawn = work.await;
             let _ = viewer.update_in(cx, |viewer, window, cx| {
                 viewer.web.job = None;
-                match drawn {
-                    Some(Ok(drawn)) => viewer.web.keep(&id, size, Some(scale), drawn, window),
+                // Another host may have a tile of that name by now.
+                match drawn.filter(|_| viewer.web.place == Some(place)) {
+                    Some(Ok(drawn)) => viewer.web.keep(&id, size, Some(scale), drawn, |image| drop(window.drop_image(image))),
                     Some(Err(fault)) => viewer.web.fail(&id, rev, size, &fault),
                     // Its entry may still say how far it got.
                     None => if let Some(entry) = viewer.web.entries.get_mut(&id) {
@@ -252,17 +302,33 @@ impl WebTiles {
         .detach();
     }
 
-    fn keep(&mut self, id: &str, size: [f64; 2], scale: Option<f64>, drawn: Drawn, window: &mut Window) {
+    /// Keeps what was drawn, and gives up what is out of view for it. Where even that is not room
+    /// enough the tile keeps what it had, and is drawn again as small as it has to be.
+    fn keep(&mut self, id: &str, size: [f64; 2], scale: Option<f64>, drawn: Drawn, mut gone: impl FnMut(Arc<RenderImage>)) {
+        let room = self.room(id);
         let Some(entry) = self.entries.get_mut(id) else { return };
-        (entry.rev, entry.size, entry.key, entry.memory) = (drawn.rev, size, Some(drawn.key), drawn.memory);
-        entry.label = drawn.label;
-        if let Some(image) = drawn.image {
-            let still = Still { image, scale, size: drawn.size };
-            self.bytes += still.bytes();
-            if let Some(old) = entry.still.replace(still) {
-                self.bytes -= old.bytes();
-                let _ = window.drop_image(old.image);
-            }
+        (entry.size, entry.memory, entry.label) = (size, drawn.memory, drawn.label);
+        (entry.rev, entry.key) = (drawn.rev, Some(drawn.key));
+        let Some(image) = drawn.image else { return };
+        let still = Still { image, scale, size: drawn.size };
+        if still.bytes() > room {
+            (entry.rev, entry.key) = (0, None);
+            return;
+        }
+        entry.seen = self.frame;
+        if let Some(old) = entry.still.replace(still) {
+            gone(old.image);
+        }
+        let mut bytes: usize = self.entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum();
+        while bytes > CACHE_BYTES {
+            let oldest = self.entries.values_mut()
+                .filter(|entry| entry.seen != self.frame && entry.still.is_some())
+                .min_by_key(|entry| entry.seen);
+            let Some(entry) = oldest else { break };
+            let still = entry.still.take().expect("only entries with one");
+            (entry.rev, entry.key) = (0, None);
+            bytes -= still.bytes();
+            gone(still.image);
         }
     }
 
@@ -424,35 +490,43 @@ impl Viewer {
         let (id, rev, size) = (object.id.clone(), object.rev, body_size(object));
         let entry = self.web.entries.entry(id.clone()).or_default();
         let memory = entry.memory;
+        // A page that was left is not what opens again.
+        let known = entry.key.filter(|_| entry.still.as_ref().is_some_and(|still| still.scale.is_some()));
         let (image, laid) = match &entry.still {
             Some(still) => (still.image.clone(), still.size),
             None => (self.images.snapshot(&id).cloned().unwrap_or_else(|| blank(size)), size),
         };
+        let Some(place) = self.web.place.clone().filter(|place| place.is(&link, scene)) else { return false };
         let source = source(scene, &id, link, size);
         let Opening { ticket, input, sender, output, shown, finish } = self.browsers.occupy(LOCAL, object);
         self.browsers.show_local(Picture { image, size: laid, painted: channel::bounded(1).0 });
         let (control, controls) = channel::bounded(16);
         let (acts, asked) = channel::unbounded();
         self.web.absent = None;
-        self.web.live = Some(Live { id: id.clone(), ticket, rev, size, control, label: Some("Loading…".into()) });
+        self.web.live = Some(Live { id: id.clone(), ticket, place: place.clone(), rev, size, control, label: Some("Loading…".into()) });
         let (engine, display) = (self.web.engine.clone(), window.scale_factor());
         let (leave, left) = channel::bounded(1);
         cx.background_executor().spawn(async move {
             // The viewer reads what became of the page once `output` closes.
             let wires = Wires { input, sender, output: output.clone(), acts, control: controls };
-            let _ = leave.try_send(web_page::live(&engine, source, display, memory, wires).await);
+            let _ = leave.try_send(web_page::live(&engine, source, display, memory, known, wires).await);
             drop(output);
             drop(finish);
         }).detach();
-        let scope = self.web.scope.clone();
         self.browsers.watch(LOCAL, shown, move |viewer, window| {
-            let Some(live) = viewer.web.live.take().filter(|_| viewer.web.scope == scope) else { return };
+            let Some(live) = viewer.web.live.take().filter(|_| viewer.web.place == Some(place)) else { return };
             let entry = viewer.web.entries.entry(id.clone()).or_default();
             entry.seen = viewer.web.frame;
             match left.try_recv() {
-                Ok(Ok(Some(drawn))) => viewer.web.keep(&id, live.size, None, drawn, window),
+                Ok(Ok(Left::Page(drawn))) => {
+                    viewer.web.keep(&id, live.size, None, drawn, |image| drop(window.drop_image(image)));
+                }
+                Ok(Ok(Left::Changed(memory))) => {
+                    entry.memory = memory;
+                    viewer.edits.notice = Some("Page changed.".into());
+                }
                 Ok(Err(fault)) => viewer.web.fail(&id, live.rev, live.size, &fault),
-                Ok(Ok(None)) | Err(_) => {}
+                Ok(Ok(Left::Unseen)) | Err(_) => {}
             }
         }, window, cx);
         cx.spawn_in(window, async move |viewer, cx| {
@@ -468,11 +542,15 @@ impl Viewer {
     }
 
     fn web_act(&mut self, ticket: u64, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(live) = self.web.live.as_mut().filter(|live| live.ticket == ticket) else { return };
+        // What the page asked for before the user left it is dropped, and answered as cancelled.
+        let here = |live: &&mut Live| {
+            live.ticket == ticket && self.browsers.uses_local(ticket) && self.selection.single() == Some(&live.id)
+                && self.web.link.as_ref().zip(self.scene.as_ref()).is_some_and(|(link, scene)| live.place.is(link, scene))
+        };
+        let Some(live) = self.web.live.as_mut().filter(here) else { return };
         match act {
             Act::Leave => {
                 if self.browsers.typing_ticket(self.selection.single()) == Some(ticket) {
-                    self.browsers.blur();
                     self.browsers.end_local();
                     cx.notify();
                 }
@@ -565,5 +643,108 @@ mod tests {
         assert_eq!(tier([640., 480.], 1.), 1.);
         assert_eq!(tier([640., 480.], 5.), 2.);
         assert_eq!(tier([4096., 480.], 1.), 0.5);
+    }
+
+    fn drawn(side: u32, key: u64) -> Drawn {
+        let image = Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(side, side))]));
+        Drawn { rev: 1, key, image: Some(image), size: [1., 1.], label: None, memory: Memory::default() }
+    }
+
+    fn held(tiles: &WebTiles) -> usize {
+        tiles.entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum()
+    }
+
+    /// Five large pages, each entered and left, whose last pictures take 16 MB each.
+    #[test]
+    fn pictures_of_pages_that_were_left_stay_within_the_cache() {
+        let (mut tiles, mut gone) = (WebTiles::default(), 0);
+        for (at, id) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+            tiles.begin();
+            tiles.entries.entry(id.into()).or_default().seen = tiles.frame;
+            tiles.keep(id, [2048.; 2], None, drawn(2048, at as u64), |_| gone += 1);
+            assert!(held(&tiles) <= CACHE_BYTES);
+        }
+        assert_eq!(gone, 2);
+        assert!(tiles.entries["a"].still.is_none() && tiles.entries["f"].still.is_some(), "not the oldest went");
+        assert_eq!((tiles.entries["a"].rev, tiles.entries["a"].key), (0, None), "it would never be drawn again");
+        // One picture in place of another is not counted twice.
+        tiles.keep("f", [2048.; 2], None, drawn(2048, 9), |_| gone += 1);
+        assert_eq!((gone, held(&tiles)), (3, CACHE_BYTES));
+    }
+
+    #[test]
+    fn a_tile_without_room_is_drawn_smaller_and_makes_what_is_too_sharp_smaller() {
+        let mut tiles = WebTiles::default();
+        tiles.begin();
+        let entry = |scale: f64| Entry { size: [1024.; 2], scale, seen: 1, ..Entry::default() };
+        for id in ["a", "b", "c"] {
+            tiles.entries.insert(id.into(), entry(2.));
+            tiles.keep(id, [1024.; 2], Some(2.), drawn(2048, 1), |_| panic!("a picture in view went"));
+        }
+        let blank = Wanted { id: "new".into(), size: [1024.; 2], scale: 2., sharper: false };
+        tiles.entries.insert("new".into(), entry(2.));
+        tiles.wanted.push(blank.clone());
+        let next = tiles.choose().unwrap();
+        assert_eq!((&*next.id, next.scale), ("new", 1.));
+        tiles.keep("new", next.size, Some(next.scale), drawn(1024, 1), |_| panic!("a picture in view went"));
+        // It stays wanted at its full scale, for which there is still no room.
+        tiles.wanted = vec![Wanted { sharper: true, ..blank.clone() }];
+        assert_eq!(tiles.choose(), None, "it is drawn over and over");
+
+        // The user zooms out: four pictures are sharper than they show, and there is no room for a fifth.
+        tiles.keep("new", [1024.; 2], None, drawn(2300, 2), |_| ());
+        assert!(tiles.entries["new"].still.as_ref().unwrap().scale == Some(1.) && tiles.entries["new"].rev == 0, "an image that does not fit");
+        for id in ["a", "b", "c"] {
+            tiles.entries.get_mut(id).unwrap().still.as_mut().unwrap().image = drawn(2300, 1).image.unwrap();
+        }
+        for entry in tiles.entries.values_mut() {
+            entry.scale = 0.25;
+        }
+        tiles.entries.insert("last".into(), entry(2.));
+        tiles.wanted = vec![Wanted { id: "last".into(), ..blank }];
+        let next = tiles.choose().unwrap();
+        assert!(next.id != "new" && next.id != "last" && next.scale == 0.25, "{next:?}");
+        assert_eq!(tiles.entries[&next.id].key, None, "it would be kept as it is");
+    }
+
+    /// What a page asked for reaches the viewer only while its user is still in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_acts_only_on_the_opening_of_the_board_that_it_is_in() {
+        use super::super::browser_tiles::tests::with_page;
+        with_page(|cx, handle, _events| {
+            handle.update(cx, |viewer, window, cx| {
+                let link = Link::Socket("/nonexistent/easl.sock".into());
+                viewer.web.link = Some(link.clone());
+                let enter = |viewer: &mut Viewer, window: &mut Window| {
+                    viewer.browsers.end_local();
+                    viewer.scene.as_mut().unwrap().opening = Some("o1".into());
+                    viewer.selection.select("obj_page");
+                    viewer.sync_web(window);
+                    let opening = viewer.browsers.occupy(LOCAL, viewer.scene.as_ref().unwrap().object("obj_page").unwrap());
+                    viewer.web.live = Some(Live {
+                        id: "obj_page".into(), ticket: opening.ticket, place: viewer.web.place.clone().unwrap(), rev: 1,
+                        size: [1.; 2], control: channel::bounded(1).0, label: Some("Loading…".into()),
+                    });
+                    opening
+                };
+                type Change = (&'static str, fn(&mut Viewer));
+                let changes: [Change; 5] = [
+                    ("nothing", |_| {}),
+                    ("the user left it", |viewer| viewer.browsers.end_local()),
+                    ("another tile is selected", |viewer| viewer.selection.clear()),
+                    ("the board was opened again", |viewer| viewer.scene.as_mut().unwrap().opening = Some("o2".into())),
+                    ("another host has a board like it", |viewer| viewer.web.link = Some(Link::Socket("/other.sock".into()))),
+                ];
+                for (change, apply) in changes {
+                    let opening = enter(viewer, window);
+                    apply(viewer);
+                    viewer.web_act(opening.ticket, Act::Label(None), window, cx);
+                    let done = viewer.web.live.as_ref().unwrap().label.is_none();
+                    assert_eq!(done, change == "nothing", "{change}");
+                    viewer.web.link = Some(link.clone());
+                }
+            }).unwrap();
+        });
     }
 }

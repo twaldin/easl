@@ -1237,9 +1237,11 @@ pub(super) struct Edits {
     // API v2 accepts prop updates only in ordinary batches, not viewer-scoped history.
     styles: HashMap<u64, Vec<StyleTarget>>,
     // Git's, not the host's, so they outlive the connection and the board's opening.
-    reviews: HashMap<u64, Arc<ReviewStep>>,
+    reviews: HashMap<u64, Reviewed>,
     reviewing: bool,
     review_replay: Option<ReviewReplay>,
+    /// The reviews that the undo or redo first in the queue goes past, refused in the same press.
+    passed: Vec<u64>,
     pub(super) stroke_failure: u64,
     pub stroke_notice: Option<SharedString>,
     pub notice: Option<SharedString>,
@@ -1247,9 +1249,16 @@ pub(super) struct Edits {
 
 const UNKNOWN_EDIT: &str = "Pending edit outcome unknown.";
 
+struct Reviewed {
+    step: Arc<ReviewStep>,
+    /// Its undo or redo was refused, which the user has been told once.
+    refused: bool,
+}
+
 /// A Stage, Unstage or Discard to take back or repeat.
 pub(super) struct ReviewReplay {
     step: u64,
+    passed: Vec<u64>,
     pub direction: Replay,
     pub review: Arc<ReviewStep>,
 }
@@ -1391,6 +1400,7 @@ impl Edits {
             self.notice = Some(format!("{reason}. {UNKNOWN_EDIT}").into());
         }
         self.queued.clear();
+        self.passed.clear();
         if self.resume_restack.is_some() {
             return;
         }
@@ -1417,29 +1427,37 @@ impl Edits {
         self.review_replay.take()
     }
 
-    /// What git did, unless it refused. A replay refused for good leaves the history.
-    pub fn finish_review(&mut self, replay: Option<ReviewReplay>, done: Option<ReviewStep>, again: bool) {
+    /// Nothing was asked of git after all.
+    pub fn cancel_review(&mut self) {
         self.reviewing = false;
-        let Some(replay) = replay else {
+    }
+
+    /// What git did, unless it refused. A refused undo or redo stays. Refused the second time, it lets the
+    /// same press go on to the next step.
+    pub fn finish_review(&mut self, replay: Option<ReviewReplay>, done: Option<ReviewStep>) {
+        self.reviewing = false;
+        let done = done.map(|step| Reviewed { step: Arc::new(step), refused: false });
+        let Some(ReviewReplay { step, mut passed, direction, .. }) = replay else {
             if let Some(review) = done {
                 self.next += 1;
                 self.landed(self.next);
-                self.reviews.insert(self.next, Arc::new(review));
+                self.reviews.insert(self.next, review);
             }
             return;
         };
-        let step = replay.step;
-        if done.is_none() && again || !self.reviews.contains_key(&step) {
-            return;
-        }
-        self.undo.retain(|&local| local != step);
-        self.redo.retain(|&local| local != step);
+        let Some(old) = self.reviews.get_mut(&step) else { return };
         let Some(review) = done else {
-            self.reviews.remove(&step);
+            if std::mem::replace(&mut old.refused, true) {
+                passed.push(step);
+                self.passed = passed;
+                self.queued.push_front((QueuedEdit::Replay(direction), self.stroke_failure));
+            }
             return;
         };
-        self.reviews.insert(step, Arc::new(review));
-        match replay.direction {
+        *old = review;
+        self.undo.retain(|&local| local != step);
+        self.redo.retain(|&local| local != step);
+        match direction {
             Replay::Undo => self.redo.push(step),
             Replay::Redo => self.push_undo(step),
         }
@@ -1695,19 +1713,23 @@ impl Edits {
             self.queue_replay(direction);
             return None;
         }
+        let passed = std::mem::take(&mut self.passed);
         // Another board's reviews wait for that board.
-        let here = |step: &&u64| self.reviews.get(step)
-            .is_none_or(|review| scene.is_some_and(|scene| scene.board == review.board));
+        let here = |step: &&u64| !passed.contains(step) && self.reviews.get(step)
+            .is_none_or(|review| scene.is_some_and(|scene| scene.board == review.step.board));
         let (step, action, empty) = match direction {
             Replay::Undo => (self.undo.iter().rev().find(here), EditAction::Undo, "Nothing to undo."),
             Replay::Redo => (self.redo.iter().rev().find(here), EditAction::Redo, "Nothing to redo."),
         };
         let Some(&step) = step else {
-            self.notice = Some(empty.into());
+            // With nothing older to go on to, the notice says why it was refused.
+            if passed.is_empty() {
+                self.notice = Some(empty.into());
+            }
             return None;
         };
         if let Some(review) = self.reviews.get(&step) {
-            self.review_replay = Some(ReviewReplay { step, direction, review: review.clone() });
+            self.review_replay = Some(ReviewReplay { step, passed, direction, review: review.step.clone() });
             self.begin_review();
             return None;
         }
@@ -1752,6 +1774,7 @@ impl Edits {
         };
         if result.is_err() {
             self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Replay(_)));
+            self.passed.clear();
         } else if pending.stroke_failure == self.stroke_failure
             && !matches!(pending.action, PendingAction::Ink(_))
         {

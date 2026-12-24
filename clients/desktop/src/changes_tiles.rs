@@ -1,5 +1,5 @@
 use super::code_tiles::{Layout, PreviewTiles, ROW, Read, ResultCode, Source, preview_rows};
-use super::changes_actions::{Action, BUTTONS_WIDTH, Mark, Review, unquoted};
+use super::changes_actions::{Action, BUTTONS_WIDTH, Mark, Review, header_name, unquoted};
 use super::{MONO, Viewer, center, pixels};
 use crate::palette::{ACCENT, BOARD, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, RAISED, TILE};
 use easl_desktop::{
@@ -135,21 +135,21 @@ fn kind(text: &str, in_hunk: bool) -> Line {
     }
 }
 
-/// The file a `diff --git a/x b/y` header names: `y`, or `x → y` for a rename.
-fn file_name(text: &str) -> String {
+/// The file a `diff --git a/x b/y` header names: `y`, or `x → y` for a rename, which the rows `after` it
+/// tell. The header alone does not: a name can have ` b/` in it.
+fn file_name(text: &str, after: &[SharedString]) -> String {
     let rest = text.split_once(' ').map_or(text, |(_, rest)| rest);
     let rest = rest.strip_prefix("--git ").or_else(|| rest.strip_prefix("--cc ")).unwrap_or(rest);
-    let name = |name: &str, side| unquoted(name.as_bytes())?.strip_prefix(side).map(str::to_owned);
-    // Git quotes each name on its own if it has a quote, a backslash or a control character.
-    let split = rest.rfind(if rest.ends_with('"') { " \"b/" } else { " b/" });
-    match split.and_then(|split| name(&rest[..split], "a/").zip(name(&rest[split + 1..], "b/"))) {
-        Some((old, new)) if old == new => new,
+    let about = after.iter().take(5).take_while(|line| !["diff ", "--- ", "@@ "].iter().any(|end| line.starts_with(end)));
+    let named = |start: &str| about.clone().find_map(|line| unquoted(line.strip_prefix(start)?.as_bytes()));
+    match named("rename from ").zip(named("rename to ")) {
         Some((old, new)) => format!("{old} → {new}"),
-        None => rest.to_owned(),
+        None => header_name(rest.as_bytes()).unwrap_or_else(|| rest.to_owned()),
     }
 }
 
-fn row(text: &SharedString, in_hunk: bool) -> Div {
+/// `name` is the file's, in its header.
+fn row(text: &SharedString, in_hunk: bool, name: impl FnOnce() -> String) -> Div {
     let row = div().relative().h(pixels(ROW)).flex();
     let line = |text: SharedString| div().flex_1().min_w_0().pr_2().truncate().child(text);
     let marked = |marker: &'static str, color| {
@@ -161,7 +161,7 @@ fn row(text: &SharedString, in_hunk: bool) -> Div {
             .px_2()
             .text_color(rgb(INK))
             .font_weight(gpui::FontWeight::MEDIUM)
-            .child(div().flex_1().min_w_0().truncate().child(file_name(text))),
+            .child(div().flex_1().min_w_0().truncate().child(name().replace(char::is_control, "\u{fffd}"))),
         Line::Hunk => row
             .text_color(rgb(MUTED))
             .child(div().absolute().top_0().left_0().w_full().h(px(1.)).bg(rgb(HAIRLINE)))
@@ -355,10 +355,15 @@ pub(super) fn paint(
                     }
                     let index = line.checked_sub(window.start)?;
                     let target = window.changes.as_ref().and_then(|nav| nav.target(index));
-                    let item = row(window.lines.get(index)?, target.is_some());
-                    if target.is_none()
-                        && let Some((actions, cx)) = actions
-                        && let Some(mark) = actions.review.mark(&object.id, line - 1, actions.keys)
+                    let text = window.lines.get(index)?;
+                    let mut mark = actions.filter(|_| target.is_none())
+                        .and_then(|(actions, _)| actions.review.mark(&object.id, line - 1, actions.keys));
+                    let name = mark.as_mut().and_then(|mark| mark.name.take());
+                    let item = row(text, target.is_some(), || {
+                        name.unwrap_or_else(|| file_name(text, &window.lines[index + 1..]))
+                    });
+                    if let Some((actions, cx)) = actions
+                        && let Some(mark) = mark
                     {
                         return Some(header(item, &source, line, mark, actions.busy, cx).into_any_element());
                     }
@@ -612,12 +617,17 @@ mod tests {
 
     #[test]
     fn file_headers_name_the_file_or_its_rename() {
-        assert_eq!(file_name("diff --git a/src/app.rs b/src/app.rs"), "src/app.rs");
-        assert_eq!(file_name("diff --git a/old name.rs b/new name.rs"), "old name.rs → new name.rs");
-        assert_eq!(file_name("diff --cc src/merge.rs"), "src/merge.rs");
+        let rows = |rows: &[&str]| rows.iter().map(|row| SharedString::from(row.to_string())).collect::<Vec<_>>();
+        let edited = rows(&["index 1..2 100644", "--- a/x", "+++ b/x"]);
+        assert_eq!(file_name("diff --git a/src/app.rs b/src/app.rs", &edited), "src/app.rs");
+        let renamed = rows(&["similarity index 90%", "rename from old name.rs", "rename to new name.rs", "index 1..2 100644"]);
+        assert_eq!(file_name("diff --git a/old name.rs b/new name.rs", &renamed), "old name.rs → new name.rs");
+        assert_eq!(file_name("diff --cc src/merge.rs", &edited), "src/merge.rs");
         let quoted = r#"diff --git "a/say \"hi\".txt" "b/say \"hi\".txt""#;
-        assert_eq!(file_name(quoted), r#"say "hi".txt"#);
-        assert_eq!(file_name(r#"diff --git a/plain.txt "b/tab\there.txt""#), "plain.txt → tab\there.txt");
+        assert_eq!(file_name(quoted, &[]), r#"say "hi".txt"#);
+        // No rename to `report`, and the next file's is not this one's.
+        let next = rows(&["old mode 100644", "new mode 100755", "diff --git a/x b/y", "rename from x", "rename to y"]);
+        assert_eq!(file_name("diff --git a/dir b/report b/dir b/report", &next), "dir b/report");
     }
 
     #[test]

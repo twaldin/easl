@@ -2,7 +2,7 @@ use super::live::{RELAY_SUBSCRIBE_TIMEOUT, before_deadline, preview_note};
 #[cfg(unix)]
 use super::live::{RPC_TIMEOUT, open_socket};
 use super::{
-    Link, MAX_REPLY_BYTES, NoteText, Reply, TransportError, WireString, check_line, io_error,
+    HostFile, Link, MAX_REPLY_BYTES, NoteText, Reply, TransportError, WireString, check_line, io_error,
 };
 use crate::model::{Frame, parse_object};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -209,35 +209,42 @@ pub async fn image_original(
     decode_original(bytes, max_pixels, svg).map(Some)
 }
 
-/// Copies the file `path` under the board's `root` from the SSH host into `to`, up to `limit`
-/// bytes, and tells `progress` how many of how many it has. None if the link has no SSH host.
+/// Copies `file` from the board's SSH host into `to`, up to `limit` bytes, once `accept` has agreed
+/// to its size and its stamp, which another version of it does not have. Returns those, or None if
+/// `accept` declined. `progress` is told how many bytes of how many are there.
 pub async fn copy_host_file(
     link: &Link,
-    root: &str,
-    path: &str,
+    file: HostFile<'_>,
     limit: u64,
     to: &mut (impl AsyncWrite + Unpin),
+    mut accept: impl FnMut(u64, &str) -> bool,
     mut progress: impl FnMut(u64, u64),
-) -> Result<Option<u64>, PreviewError> {
-    let path = media_file(path).ok_or_else(|| file_error("refused"))?;
+) -> Result<Option<(u64, String)>, PreviewError> {
+    let path = media_file(file.path).ok_or_else(|| file_error("refused"))?;
+    let command = HostFile { path: &path, ..file }.command(limit);
     let relay = match link {
-        Link::Relay(relay) => relay.sized_file(root, &path, limit),
+        Link::Relay(relay) => relay.running(command),
         #[cfg(unix)]
         Link::Socket(_) => None,
     };
-    let Some(relay) = relay else { return Ok(None) };
-    let (mut copied, mut total) = (0, None);
+    let relay = relay.ok_or_else(|| file_error("no_host"))?;
+    let (mut copied, mut found, mut declined) = (0, None, false);
     relay.run(|stream| async {
         let deadline = || Instant::now() + RELAY_SUBSCRIBE_TIMEOUT;
         let mut stream = BufReader::with_capacity(256 * 1024, stream);
         let mut line = Vec::new();
         before_deadline(deadline(), "read host file", async {
-            (&mut stream).take(32).read_until(b'\n', &mut line).await.map_err(io_error("read host file"))
+            (&mut stream).take(128).read_until(b'\n', &mut line).await.map_err(io_error("read host file"))
         }).await?;
-        let Some(size) = std::str::from_utf8(&line).ok().and_then(|line| line.trim().parse::<u64>().ok()) else {
+        let header = std::str::from_utf8(&line).ok().and_then(|line| line.strip_suffix('\n')?.split_once(' '));
+        let Some((size, stamp)) = header.and_then(|(size, stamp)| Some((size.parse::<u64>().ok()?, stamp))) else {
             return Ok(());
         };
-        total = Some(size);
+        found = Some((size, stamp.to_owned()));
+        if size <= limit && !accept(size, stamp) {
+            declined = true;
+            return Ok(());
+        }
         progress(0, size);
         if size > limit {
             return Ok(());
@@ -256,11 +263,12 @@ pub async fn copy_host_file(
             progress(copied, size);
         }
     }).await?;
-    match total {
+    match found {
         None => Err(file_error("not_found")),
-        Some(size) if size > limit => Err(file_error("too_large")),
-        Some(size) if size != copied => Err(file_error("unreadable")),
-        Some(size) => Ok(Some(size)),
+        Some((size, _)) if size > limit => Err(file_error("too_large")),
+        Some(_) if declined => Ok(None),
+        Some((size, _)) if size != copied => Err(file_error("unreadable")),
+        Some(found) => Ok(Some(found)),
     }
 }
 

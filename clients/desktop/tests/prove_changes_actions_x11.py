@@ -312,9 +312,42 @@ def prove_stale(proof, repo, tile, label):
     proof.press("ctrl+z")
     repo.check(proof, f"{label}_undo_after_reload", index={"alpha.txt": numbered()})
 
+    # Staging is undone after the file has gone on.
+    tile.click(first)
+    proof.press("s")
+    repo.check(proof, f"{label}_stage_before_edit", index={"alpha.txt": both})
+    edited = changed + "edited on\n"
+    repo.write(repo.root, "alpha.txt", edited)
+    proof.shot(f"{label}-staged-before-edit", notice(proof, "Staged."))
+    proof.press("ctrl+z")
+    repo.check(proof, f"{label}_undo_stage_after_edit", index={"alpha.txt": numbered()}, tree={"alpha.txt": edited})
+
+    # The undo of a discard over newer work is refused, then gone past, and still there for later, after the
+    # undo of an older stage in the same file.
+    tile.click(tile.header("alpha.txt", 2), 1)
+    repo.check(proof, f"{label}_stage_older", index={"alpha.txt": numbered(30)})
+    tile.click(first)
+    proof.press("r")
+    proof.shot(f"{label}-asked-before-newer", tile.offers(first, asked=True))
+    proof.press("ctrl+BackSpace")
+    left = numbered(30, 55) + "edited on\n"
+    repo.check(proof, f"{label}_discard_before_newer", tree={"alpha.txt": left})
+    newer = left + "newer\n"
+    repo.write(repo.root, "alpha.txt", newer)
+    proof.shot(f"{label}-discarded-before-newer", notice(proof, "Discarded."))
+    proof.press("ctrl+z")
+    proof.shot(f"{label}-undo-refused", notice(proof, "File changed."))
+    repo.check(proof, f"{label}_undo_refused", tree={"alpha.txt": newer})
+    proof.press("ctrl+z")
+    repo.check(proof, f"{label}_undo_goes_past", index={"alpha.txt": numbered()})
+    proof.shot(f"{label}-undo-went-past", notice(proof, "Undone."))
+    repo.write(repo.root, "alpha.txt", left)
+    proof.press("ctrl+z")
+    repo.check(proof, f"{label}_undo_tried_later", tree={"alpha.txt": edited})
+
 
 def prove_ssh(proof, repo, tile, others, calls):
-    runs = lambda: len(re.findall(r" easl [0-9a-f]{32} (?:stage|unstage|discard|index|tree) ", calls.read_text()))
+    runs = lambda: len(re.findall(r" easl [0-9a-f]{32} (?:stage|unstage|discard|undo) ", calls.read_text()))
     first, new = tile.header("alpha.txt", 1), others.header("zed new.txt")
     before = runs()
     tile.hover(first, "ssh-hover")

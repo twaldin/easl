@@ -1,6 +1,12 @@
 use super::*;
 use easl_desktop::Link;
-use std::{fs, os::unix::fs::{PermissionsExt, symlink}, path::PathBuf, process::Command};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::PathBuf,
+    process::{Command, Stdio},
+};
 
 struct Repo {
     dir: tempfile::TempDir,
@@ -57,20 +63,28 @@ impl Repo {
         self.git(&["status", "--porcelain", "-uall"])
     }
 
-    fn run(&self, request: Option<Request>) -> Reply {
-        let host = CodeHost::of(&Link::Socket("/unused".into())).unwrap();
-        smol::block_on(run(&host, &self.scope, request))
+    fn read_model(&self) -> Option<Model> {
+        smol::block_on(read(&CodeHost::of(&Link::Socket("/unused".into())).unwrap(), &self.scope))
     }
 
     fn model(&self) -> Model {
-        self.run(None).model.expect("git reads the diff")
+        self.read_model().expect("git reads the diff")
+    }
+
+    fn run(&self, request: Request) -> Result<Swap, Refused> {
+        let done = smol::block_on(act(&CodeHost::of(&Link::Socket("/unused".into())).unwrap(), &self.scope, request));
+        assert!(!self.path(".git/index.lock").exists() || matches!(done, Err(Refused::Locked)), "the lock is let go");
+        done
+    }
+
+    fn request(&self, model: &Model, path: &str, hunk: Option<usize>, action: Action) -> Option<Request> {
+        let file = model.files.iter().position(|file| file.path() == path).unwrap_or_else(|| panic!("no {path}"));
+        assert!(model.offers(file, hunk, action, usize::MAX), "{action:?} is not offered on {path} {hunk:?}");
+        model.request(file, hunk, action)
     }
 
     fn act(&self, model: &Model, path: &str, hunk: Option<usize>, action: Action) -> Result<Swap, Refused> {
-        let file = model.files.iter().position(|file| file.path() == path).unwrap_or_else(|| panic!("no {path}"));
-        assert!(model.offers(file, hunk, action, usize::MAX), "{action:?} is not offered on {path} {hunk:?}");
-        self.run(Some(model.request(file, hunk, action).expect("the hunk is one patch"))).done
-            .map(|swap| swap.expect("what it replaced"))
+        self.run(self.request(model, path, hunk, action).expect("the hunk is all it changes"))
     }
 
     fn done(&self, path: &str, hunk: Option<usize>, action: Action) -> Swap {
@@ -78,7 +92,43 @@ impl Repo {
     }
 
     fn undo(&self, swap: &Swap) -> Result<Swap, Refused> {
-        self.run(Some(swap.request())).done.map(|swap| swap.expect("what it replaced"))
+        self.run(swap.request())
+    }
+
+    /// The script's verdict where `program` is another one, given as a shell script.
+    fn verdict(&self, request: &Request, record: &str, (program, text): (&str, &str), limit: &str) -> String {
+        let bin = tempfile::tempdir().unwrap();
+        fs::write(bin.path().join(program), format!("#!/bin/sh\n{text}\n")).unwrap();
+        fs::set_permissions(bin.path().join(program), fs::Permissions::from_mode(0o755)).unwrap();
+        let size = request.input.len().to_string();
+        let mut child = Command::new("/bin/sh").args(["-c", SCRIPT, "easl"])
+            .args(request.args(&self.scope, record, limit, &size))
+            .env("PATH", format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap()))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.as_mut().unwrap().write_all(&request.input).unwrap();
+        let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        out.lines().next().unwrap_or_default().to_owned()
+    }
+
+    fn index(&self) -> String {
+        self.git(&["ls-files", "-sv"])
+    }
+
+    fn mode(&self, path: &str) -> u32 {
+        fs::metadata(self.path(path)).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The names in the top folder, but for Git's own.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(self.dir.path()).unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap()).filter(|name| name != ".git").collect();
+        names.sort();
+        names
+    }
+
+    /// How many actions the Git directory has the replaced bytes of.
+    fn records(&self) -> usize {
+        fs::read_dir(self.path(".git/easl")).map_or(0, |records| records.count())
     }
 
     fn statuses(&self, path: &str) -> Vec<Status> {
@@ -165,8 +215,10 @@ fn whole_files_come_go_and_are_put_back() {
     repo.done("run.sh", None, Action::Discard);
     assert_eq!(fs::metadata(repo.path("run.sh")).unwrap().permissions().mode() & 0o111, 0o111);
 
+    fs::set_permissions(repo.path("new/folder"), fs::Permissions::from_mode(0o700)).unwrap();
     let untracked = repo.done("new/folder/file.txt", Some(0), Action::Discard);
-    assert!(!repo.path("new").exists(), "the folders it leaves empty go too");
+    assert!(!repo.path("new/folder/file.txt").exists());
+    assert_eq!(repo.mode("new/folder"), 0o700, "only the file goes");
     repo.undo(&untracked).unwrap();
     assert_eq!(repo.read("new/folder/file.txt"), "new\n");
 }
@@ -195,14 +247,35 @@ fn bytes_come_back_exactly_from_a_discard() {
 }
 
 #[test]
-fn line_endings_that_git_converts_still_match_what_the_tile_shows() {
-    let repo = Repo::new(&[(".gitattributes", "*.txt text eol=crlf\n"), ("a.txt", "one\r\ntwo\r\nthree\r\n")]);
-    repo.write("a.txt", "one\r\nTWO\r\nthree\r\n");
+fn converted_line_endings_are_changed_only_by_the_whole_file() {
+    let repo = Repo::new(&[(".gitattributes", "*.txt text eol=crlf\n")]);
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    repo.write("a.txt", &crlf(&numbered(&[])));
+    repo.commit("text");
+    // One distant line has kept a bare line feed, which the diff does not show.
+    let mixed = crlf(&numbered(&[(5, "five")])).replace("line 50\r\n", "line 50\n");
+    repo.write("a.txt", &mixed);
     repo.write("new.txt", "new\r\n");
-    let discarded = repo.done("a.txt", Some(0), Action::Discard);
-    assert_eq!(repo.read("a.txt"), "one\r\ntwo\r\nthree\r\n");
+    let model = repo.model();
+    assert_eq!(repo.act(&model, "a.txt", Some(0), Action::Discard).unwrap_err(), Refused::Converted);
+    assert_eq!(repo.read("a.txt"), mixed);
+    let discarded = repo.act(&model, "a.txt", None, Action::Discard).unwrap();
+    assert_eq!(repo.read("a.txt"), crlf(&numbered(&[])));
+
+    // The bytes come back as they were, whatever Git would now make of them.
+    repo.write(".gitattributes", "*.txt filter=upper\n");
+    repo.git(&["config", "filter.upper.smudge", "touch ran; tr a-z A-Z"]);
+    let edited = repo.read("a.txt") + "an agent's\r\n";
+    let left = repo.read("a.txt");
+    repo.write("a.txt", &edited);
+    assert_eq!(repo.undo(&discarded).unwrap_err(), Refused::Stale);
+    assert_eq!(repo.read("a.txt"), edited);
+    repo.write("a.txt", &left);
     repo.undo(&discarded).unwrap();
-    assert_eq!(repo.read("a.txt"), "one\r\nTWO\r\nthree\r\n");
+    assert_eq!(repo.read("a.txt"), mixed);
+    assert!(!repo.path("ran").exists());
+
+    repo.git(&["checkout", "-q", ".gitattributes"]);
     repo.done("a.txt", Some(0), Action::Stage);
     repo.done("new.txt", None, Action::Stage);
     assert_eq!(repo.status(), "M  a.txt\nA  new.txt\n");
@@ -231,7 +304,10 @@ fn a_rename_is_staged_whole_and_keeps_its_name_when_discarded() {
 
 #[test]
 fn odd_names_reach_git_as_they_are() {
-    let names = ["it's $(touch pwned) \"x\" & y.txt", "-rf", "tab\there.txt", "naïve ü.txt", "*.txt", "back\\slash"];
+    let names = [
+        "it's $(touch pwned) \"x\" & y.txt", "-rf", "tab\there.txt", "naïve ü.txt", "*.txt", "back\\slash", "line\nbreak",
+        "ends in one\n",
+    ];
     let repo = Repo::new(&names.map(|name| (name, "one\n")));
     for name in names {
         repo.write(name, "two\n");
@@ -273,25 +349,418 @@ fn a_file_that_changed_since_is_refused_untouched() {
 }
 
 #[test]
-fn an_undo_takes_back_its_own_lines_after_another_edit_and_never_forces() {
+fn an_undo_never_finds_another_place_for_its_lines() {
+    let paragraph = |line: &str| format!("start\none\ntwo\nthree\n{line}\nfour\nfive\nsix\nend\n");
+    let text = |first: &str| paragraph(first) + &paragraph("same");
+    let repo = Repo::new(&[("a.txt", &text("same"))]);
+    repo.write("a.txt", &text("mine"));
+    let discarded = repo.done("a.txt", Some(0), Action::Discard);
+    repo.write("a.txt", &text("another"));
+    assert_eq!(repo.undo(&discarded).unwrap_err(), Refused::Stale);
+    assert_eq!(repo.read("a.txt"), text("another"));
+}
+
+#[test]
+fn staging_is_undone_and_redone_whatever_the_file_has_become() {
     let repo = Repo::new(&[("a.txt", &numbered(&[]))]);
     repo.write("a.txt", &numbered(&THREE));
-    let discarded = repo.done("a.txt", Some(0), Action::Discard);
-    repo.write("a.txt", &numbered(&[THREE[1], THREE[2], (45, "an agent's")]));
-    repo.undo(&discarded).unwrap();
-    assert_eq!(repo.read("a.txt"), numbered(&[THREE[0], THREE[1], THREE[2], (45, "an agent's")]));
+    let staged = repo.done("a.txt", Some(1), Action::Stage);
+    let later = numbered(&[(5, "another five"), (30, "thirty again")]);
+    repo.write("a.txt", &later);
+    let redo = repo.undo(&staged).unwrap();
+    assert_eq!((repo.git(&["diff", "--cached"]), repo.read("a.txt")), (String::new(), later));
+    fs::remove_file(repo.path("a.txt")).unwrap();
+    let undo = repo.undo(&redo).unwrap();
+    assert_eq!(repo.git(&["show", ":a.txt"]), numbered(&THREE[1..2]));
+    assert!(!repo.path("a.txt").exists());
+    // The index still has to be as it was left.
+    repo.write("a.txt", "one\n");
+    repo.git(&["add", "a.txt"]);
+    let index = repo.index();
+    assert_eq!(repo.undo(&undo).unwrap_err(), Refused::Stale);
+    assert_eq!(repo.index(), index);
+}
 
+#[test]
+fn a_discard_is_undone_after_an_older_stage_in_the_same_file() {
+    let repo = Repo::new(&[("a.txt", &numbered(&[]))]);
+    repo.write("a.txt", &numbered(&THREE));
+    let staged = repo.done("a.txt", Some(1), Action::Stage);
     let discarded = repo.done("a.txt", Some(0), Action::Discard);
-    let conflict = numbered(&[(5, "another five")]);
-    repo.write("a.txt", &conflict);
+    let left = repo.read("a.txt");
+    repo.write("a.txt", &(left.clone() + "edited on\n"));
     assert_eq!(repo.undo(&discarded).unwrap_err(), Refused::Stale);
-    assert_eq!(repo.read("a.txt"), conflict);
+    assert_eq!(repo.undo(&discarded).unwrap_err(), Refused::Stale);
+    repo.undo(&staged).unwrap();
+    repo.write("a.txt", &left);
+    // The index is not as the Discard left it, which never touched it.
+    let index = repo.index();
+    let redo = repo.undo(&discarded).unwrap();
+    assert_eq!((repo.read("a.txt"), repo.index()), (numbered(&THREE), index));
+    repo.git(&["add", "a.txt"]);
+    let undo = repo.undo(&redo).unwrap();
+    assert_eq!((repo.read("a.txt"), repo.git(&["show", ":a.txt"])), (left, numbered(&THREE)));
 
+    // The file's permissions are part of how the action left it.
+    fs::set_permissions(repo.path("a.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(repo.undo(&undo).unwrap_err(), Refused::Stale);
+    assert_eq!((repo.mode("a.txt"), repo.read("a.txt")), (0o600, numbered(&THREE[1..])));
+}
+
+#[test]
+fn a_discard_that_would_change_nothing_says_so() {
+    let repo = Repo::new(&[("a.txt", "one\r\ntwo\r\n")]);
+    // Git now calls every line of it changed, and yet writes it out just as it is.
+    repo.write(".gitattributes", "*.txt text\n");
+    let model = repo.model();
+    assert_eq!(repo.act(&model, "a.txt", None, Action::Discard).unwrap_err(), Refused::Unchanged);
+    assert_eq!((repo.read("a.txt"), repo.records()), ("one\r\ntwo\r\n".into(), 0));
+}
+
+#[test]
+fn a_refused_undo_works_once_the_file_is_as_it_was_left() {
+    let repo = Repo::new(&[("a.txt", "one\n")]);
     repo.write("new.txt", "mine\n");
     let removed = repo.done("new.txt", None, Action::Discard);
     repo.write("new.txt", "somebody's\n");
     assert_eq!(repo.undo(&removed).unwrap_err(), Refused::Stale);
     assert_eq!(repo.read("new.txt"), "somebody's\n");
+    fs::rename(repo.path("new.txt"), repo.path("theirs.txt")).unwrap();
+    repo.undo(&removed).unwrap();
+    assert_eq!((repo.read("new.txt"), repo.read("theirs.txt")), ("mine\n".into(), "somebody's\n".into()));
+}
+
+#[test]
+fn a_save_during_a_discard_is_never_lost() {
+    let repo = Repo::new(&[(".gitattributes", "slow.txt filter=slow\n"), ("slow.txt", "one\n"), ("a.txt", "one\n")]);
+    // While a filter makes the file that is to take its place.
+    repo.git(&["config", "filter.slow.smudge", "printf 'saved\\n' >slow.txt; cat"]);
+    repo.write("slow.txt", "two\n");
+    let model = repo.model();
+    assert_eq!(repo.act(&model, "slow.txt", None, Action::Discard).unwrap_err(), Refused::Stale);
+    assert_eq!(repo.read("slow.txt"), "saved\n");
+
+    let save = "printf 'saved\\n' >a.txt";
+    let first = "case \"$*\" in '-f -- ./a.txt '*)";
+    for (when, mv) in [
+        ("right before the file is moved aside", format!("{first} {save} ;; esac; exec /bin/mv \"$@\"")),
+        ("right after it", format!("/bin/mv \"$@\" || exit; {first} {save} ;; esac")),
+    ] {
+        repo.write("a.txt", "two\n");
+        let model = repo.model();
+        for (record, hunk) in [("whole", None), ("hunk", Some(0))] {
+            repo.write("a.txt", "two\n");
+            let request = repo.request(&model, "a.txt", hunk, Action::Discard).unwrap();
+            assert_eq!(repo.verdict(&request, record, ("mv", &mv), "9"), "stale", "{when}");
+            assert_eq!(repo.read("a.txt"), "saved\n", "{when}");
+        }
+    }
+    assert_eq!(repo.names(), [".gitattributes", "a.txt", "slow.txt"], "nothing is left beside them");
+    for record in ["whole", "hunk"] {
+        assert_eq!(repo.read(&format!(".git/easl/{record}/work")), "two\n", "the file that the last save took the name of");
+    }
+
+    // An editor that writes to the file it still has open: that too comes back.
+    repo.write("a.txt", "two\n");
+    let mut open = fs::File::options().append(true).open(repo.path("a.txt")).unwrap();
+    let discarded = repo.done("a.txt", None, Action::Discard);
+    open.write_all(b"three\n").unwrap();
+    repo.undo(&discarded).unwrap();
+    assert_eq!(repo.read("a.txt"), "two\nthree\n");
+}
+
+#[test]
+fn an_action_that_nobody_waits_for_any_more_does_nothing() {
+    let repo = Repo::new(&[("a.txt", "one\n")]);
+    repo.write("a.txt", "two\n");
+    let (model, status) = (repo.model(), repo.status());
+    for action in [Action::Discard, Action::Stage] {
+        let request = repo.request(&model, "a.txt", Some(0), action).unwrap();
+        assert_eq!(repo.verdict(&request, "late", ("unused", ""), "0"), "slow");
+    }
+    assert_eq!((repo.status(), repo.read("a.txt"), repo.records()), (status, "two\n".into(), 0));
+}
+
+#[test]
+fn permissions_change_only_as_the_diff_shows() {
+    let repo = Repo::new(&[("secret.txt", &numbered(&[])), ("tool.sh", "one\n")]);
+    let set = |path: &str, mode| fs::set_permissions(repo.path(path), fs::Permissions::from_mode(mode)).unwrap();
+    for mode in [0o600, 0o400] {
+        for hunk in [None, Some(0)] {
+            set("secret.txt", 0o600);
+            repo.write("secret.txt", &numbered(&THREE[..1]));
+            set("secret.txt", mode);
+            let discarded = repo.done("secret.txt", hunk, Action::Discard);
+            assert_eq!((repo.read("secret.txt"), repo.mode("secret.txt")), (numbered(&[]), mode));
+            repo.undo(&discarded).unwrap();
+            assert_eq!((repo.read("secret.txt"), repo.mode("secret.txt")), (numbered(&THREE[..1]), mode));
+        }
+    }
+    set("secret.txt", 0o600);
+    repo.write("private.txt", "new\n");
+    set("private.txt", 0o600);
+    let removed = repo.done("private.txt", None, Action::Discard);
+    repo.undo(&removed).unwrap();
+    assert_eq!(repo.mode("private.txt"), 0o600);
+
+    // Shown, the executable bit goes with the whole file and not with a hunk.
+    repo.write("tool.sh", "two\n");
+    set("tool.sh", 0o755);
+    let discarded = repo.done("tool.sh", Some(0), Action::Discard);
+    assert_eq!((repo.read("tool.sh"), repo.mode("tool.sh")), ("one\n".into(), 0o755));
+    repo.undo(&discarded).unwrap();
+    let discarded = repo.done("tool.sh", None, Action::Discard);
+    assert_eq!((repo.read("tool.sh"), repo.mode("tool.sh")), ("one\n".into(), 0o644));
+    repo.undo(&discarded).unwrap();
+    assert_eq!((repo.read("tool.sh"), repo.mode("tool.sh")), ("two\n".into(), 0o755));
+
+    repo.git(&["config", "core.fileMode", "false"]);
+    let discarded = repo.done("tool.sh", None, Action::Discard);
+    assert_eq!((repo.read("tool.sh"), repo.mode("tool.sh")), ("one\n".into(), 0o755), "Git did not show the bit");
+    repo.undo(&discarded).unwrap();
+    assert_eq!((repo.read("tool.sh"), repo.mode("tool.sh")), ("two\n".into(), 0o755));
+}
+
+#[test]
+fn a_line_shown_as_unchanged_is_not_discarded_with_the_one_beside_it() {
+    let mut repo = Repo::new(&[("a.txt", &numbered(&[]))]);
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    repo.write("a.txt", &numbered(&[(15, "committed")]));
+    repo.commit("topic");
+    repo.scope.base = "merge-base".into();
+    // Line 15 is as in the merge base again, so only line 16 shows.
+    repo.write("a.txt", &numbered(&[(16, "sixteen")]));
+    let model = repo.model();
+    assert_eq!(model.files[0].hunks(), 1);
+    assert!(repo.request(&model, "a.txt", Some(0), Action::Discard).is_none());
+    // Nor does a committed line come back that the hunk does not show as gone.
+    repo.write("a.txt", &numbered(&[(15, "line 15\ncommitted")]));
+    repo.commit("a line more");
+    repo.write("a.txt", &numbered(&[(16, "sixteen")]));
+    let model = repo.model();
+    assert_eq!(model.files[0].hunks(), 1);
+    assert!(repo.request(&model, "a.txt", Some(0), Action::Discard).is_none());
+    repo.act(&model, "a.txt", None, Action::Discard).unwrap();
+    assert_eq!(repo.read("a.txt"), numbered(&[(15, "line 15\ncommitted")]));
+}
+
+#[test]
+fn unstaging_a_hunk_leaves_the_others_staged() {
+    let repo = Repo::new(&[("a.txt", &numbered(&[]))]);
+    let edits: Vec<_> = (5..=35).map(|line| (line, "staged")).collect();
+    repo.write("a.txt", &numbered(&edits));
+    repo.git(&["add", "a.txt"]);
+    let shown: Vec<_> = edits.iter().copied().filter(|(line, _)| !(10..=30).contains(line)).collect();
+    repo.write("a.txt", &numbered(&shown));
+    let model = repo.model();
+    assert_eq!(model.files[0].hunks(), 2);
+    for hunk in 0..2 {
+        assert!(repo.request(&model, "a.txt", Some(hunk), Action::Unstage).is_none(), "the index has both as one change");
+    }
+    repo.act(&model, "a.txt", None, Action::Unstage).unwrap();
+    assert_eq!(repo.git(&["diff", "--cached"]), "");
+}
+
+#[test]
+fn a_rename_is_not_unstaged_over_newer_work_under_its_old_name() {
+    let repo = Repo::new(&[("old.txt", &numbered(&[]))]);
+    repo.git(&["mv", "old.txt", "new.txt"]);
+    let model = repo.model();
+    repo.write("old.txt", "newer\n");
+    repo.git(&["add", "old.txt"]);
+    fs::remove_file(repo.path("old.txt")).unwrap();
+    let index = repo.index();
+    assert_eq!(repo.act(&model, "new.txt", None, Action::Unstage).unwrap_err(), Refused::Stale);
+    assert_eq!((repo.index(), repo.git(&["show", ":old.txt"])), (index, "newer\n".into()));
+}
+
+#[test]
+fn a_filter_that_leaves_nothing_to_stage_says_so() {
+    let repo = Repo::new(&[(".gitattributes", "*.txt filter=local\n"), ("a.txt", "one\n")]);
+    repo.git(&["config", "filter.local.clean", "sed /LOCAL/d"]);
+    repo.write("a.txt", "one\nLOCAL\n");
+    let index = repo.index();
+    let model = repo.model();
+    assert_eq!(repo.act(&model, "a.txt", None, Action::Stage).unwrap_err(), Refused::Same);
+    assert_eq!((repo.index(), repo.records()), (index, 0));
+    repo.write("a.txt", "one\ntwo\nLOCAL\n");
+    let staged = repo.done("a.txt", None, Action::Stage);
+    assert_eq!(repo.git(&["show", ":a.txt"]), "one\ntwo\n");
+    repo.undo(&staged).unwrap();
+    assert_eq!(repo.git(&["show", ":a.txt"]), "one\n");
+}
+
+#[test]
+fn an_action_counts_even_if_the_diff_cannot_be_read_after_it() {
+    let mut repo = Repo::new(&[("a.txt", "one\n")]);
+    repo.git(&["branch", "side"]);
+    repo.scope.base = "side".into();
+    repo.write("a.txt", "two\n");
+    let model = repo.model();
+    repo.git(&["branch", "-D", "side"]);
+    let discarded = repo.act(&model, "a.txt", None, Action::Discard).unwrap();
+    assert!(repo.read_model().is_none());
+    assert_eq!(repo.read("a.txt"), "one\n");
+    repo.undo(&discarded).unwrap();
+    assert_eq!(repo.read("a.txt"), "two\n");
+
+    let receipt = |text: &str| receipt(Ok(text.into()), discarded.request(), "record".into()).map(|_| ());
+    assert_eq!(receipt("ok\n-\t-\t-\n100644 1\t-\t100644 1\nend\n"), Ok(()));
+    assert_eq!(receipt("ok\n-\t-\t-\n100644 1\t-\t1006"), Err(Refused::Unconfirmed), "cut short");
+}
+
+#[test]
+fn a_file_and_a_folder_of_one_name_do_not_push_each_other_out() {
+    let repo = Repo::new(&[("dir/file", "one\n")]);
+    repo.write("x", "text\n");
+    repo.git(&["add", "x"]);
+    let model = repo.model();
+    fs::remove_file(repo.path("x")).unwrap();
+    repo.write("x/first", "text\n");
+    repo.write("x/second", "unique\n");
+    repo.git(&["add", "-A", "x"]);
+    fs::remove_dir_all(repo.path("x")).unwrap();
+    repo.write("x", "text\n");
+    let index = repo.index();
+    assert_eq!(repo.act(&model, "x", None, Action::Unstage).unwrap_err(), Refused::Stale);
+    assert_eq!(repo.index(), index);
+
+    // HEAD has a folder where the file is now.
+    let repo = Repo::new(&[("dir/file", "one\n")]);
+    fs::remove_dir_all(repo.path("dir")).unwrap();
+    let staged = repo.done("dir/file", None, Action::Stage);
+    repo.write("dir", "a file now\n");
+    let folder = repo.done("dir", None, Action::Stage);
+    repo.undo(&folder).unwrap();
+    fs::remove_file(repo.path("dir")).unwrap();
+    repo.write("dir", "a file now\n");
+    repo.git(&["add", "dir"]);
+    fs::remove_file(repo.path("dir")).unwrap();
+    let index = repo.index();
+    assert_eq!(repo.undo(&staged).unwrap_err(), Refused::Stale);
+    assert_eq!(repo.index(), index);
+}
+
+#[test]
+fn an_undo_that_fails_in_part_changes_no_part_of_the_index() {
+    let repo = Repo::new(&[("old.txt", &numbered(&[]))]);
+    repo.write("later.txt", "later\n");
+    repo.git(&["add", "-N", "later.txt"]);
+    let staged = repo.done("later.txt", None, Action::Stage);
+    fs::remove_file(repo.path("later.txt")).unwrap();
+    let index = repo.index();
+    assert_eq!(repo.undo(&staged).unwrap_err(), Refused::Failed, "Git needs the file to intend to add it");
+    assert_eq!((repo.index(), repo.git(&["show", ":later.txt"])), (index, "later\n".into()));
+
+    // Both names of a rename, of which the text of one is gone.
+    repo.git(&["mv", "old.txt", "new.txt"]);
+    let unstaged = repo.done("new.txt", None, Action::Unstage);
+    let index = repo.index();
+    let record = repo.path(".git/easl").join(&unstaged.record);
+    fs::write(record.join("index"), "damaged").unwrap();
+    assert_eq!(repo.undo(&unstaged).unwrap_err(), Refused::Stale);
+    assert_eq!(repo.index(), index);
+}
+
+#[test]
+fn an_undo_has_its_bytes_after_git_cleans_up() {
+    let repo = Repo::new(&[("a.txt", "one\n")]);
+    repo.write("new.txt", "mine\n");
+    let removed = repo.done("new.txt", None, Action::Discard);
+    repo.write("a.txt", "only ever staged\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "two\n");
+    let unstaged = repo.done("a.txt", None, Action::Unstage);
+    repo.git(&["gc", "-q", "--prune=now"]);
+    repo.undo(&unstaged).unwrap();
+    assert_eq!(repo.git(&["show", ":a.txt"]), "only ever staged\n");
+    repo.undo(&removed).unwrap();
+    assert_eq!(repo.read("new.txt"), "mine\n");
+}
+
+#[test]
+fn a_file_is_named_as_its_buttons_act() {
+    let repo = Repo::new(&[("dir b/report", "one\n"), ("before.txt", &numbered(&[]))]);
+    repo.write("dir b/report", "two\n");
+    repo.git(&["mv", "before.txt", "after.txt"]);
+    let model = repo.model();
+    assert_eq!(model.files.iter().map(File::name).collect::<Vec<_>>(), ["before.txt → after.txt", "dir b/report"]);
+    repo.act(&model, "dir b/report", None, Action::Discard).unwrap();
+    assert_eq!(repo.read("dir b/report"), "one\n");
+}
+
+#[test]
+fn an_undo_does_not_follow_another_worktree_to_the_same_place() {
+    let main = Repo::new(&[("a.txt", "base\n")]);
+    let trees = tempfile::tempdir().unwrap();
+    let at = |name: &str| trees.path().join(name);
+    for name in ["one", "two"] {
+        main.git(&["worktree", "add", "-q", "-b", name, at(name).to_str().unwrap()]);
+    }
+    let scope = Scope { root: at("one").to_str().unwrap().into(), ..main.scope.clone() };
+    let one = Repo { dir: main.dir, scope };
+    fs::write(at("one").join("a.txt"), "private\n").unwrap();
+    let discarded = one.done("a.txt", None, Action::Discard);
+    fs::rename(at("one"), at("parked")).unwrap();
+    fs::rename(at("two"), at("one")).unwrap();
+    assert_eq!(one.undo(&discarded).unwrap_err(), Refused::Stale);
+    assert_eq!(fs::read_to_string(at("one").join("a.txt")).unwrap(), "base\n");
+    fs::rename(at("one"), at("two")).unwrap();
+    fs::rename(at("parked"), at("one")).unwrap();
+    one.undo(&discarded).unwrap();
+    assert_eq!(fs::read_to_string(at("one").join("a.txt")).unwrap(), "private\n");
+}
+
+#[test]
+fn names_that_end_in_a_line_break_are_not_cut() {
+    let repo = Repo::new(&[("a.txt", "one\n")]);
+    symlink("name", repo.path("link")).unwrap();
+    let model = repo.model();
+    fs::remove_file(repo.path("link")).unwrap();
+    symlink("name\n", repo.path("link")).unwrap();
+    assert_eq!(repo.act(&model, "link", None, Action::Discard).unwrap_err(), Refused::Stale);
+    let discarded = repo.done("link", None, Action::Discard);
+    repo.undo(&discarded).unwrap();
+    assert_eq!(fs::read_link(repo.path("link")).unwrap(), PathBuf::from("name\n"));
+
+    let both = tempfile::tempdir().unwrap();
+    for name in ["r", "r\n"] {
+        let copied = Command::new("cp").arg("-R").arg(repo.dir.path()).arg(both.path().join(name)).status().unwrap();
+        assert!(copied.success());
+        fs::write(both.path().join(name).join("a.txt"), "two\n").unwrap();
+    }
+    let scope = |name: &str| Scope { root: both.path().join(name).to_str().unwrap().into(), ..repo.scope.clone() };
+    let request = Repo { dir: tempfile::tempdir().unwrap(), scope: scope("r") }.model().request(0, None, Action::Discard);
+    let odd = Repo { dir: tempfile::tempdir().unwrap(), scope: scope("r\n") };
+    assert!(odd.read_model().is_none(), "no actions there");
+    assert_eq!(odd.run(request.unwrap()).unwrap_err(), Refused::Failed);
+    assert_eq!(fs::read_to_string(both.path().join("r/a.txt")).unwrap(), "two\n");
+}
+
+#[test]
+fn an_undo_leaves_an_entry_that_the_checkout_now_skips() {
+    let repo = Repo::new(&[("a.txt", "one\n")]);
+    repo.write("a.txt", "two\n");
+    let staged = repo.done("a.txt", None, Action::Stage);
+    repo.git(&["update-index", "--skip-worktree", "a.txt"]);
+    let index = repo.index();
+    assert!(index.starts_with("S "));
+    assert_eq!(repo.undo(&staged).unwrap_err(), Refused::Stale);
+    assert_eq!(repo.index(), index);
+}
+
+#[test]
+fn an_edit_as_old_as_the_index_still_shows_after_another_file_is_staged() {
+    let repo = Repo::new(&[("a.txt", "one\n"), ("b.txt", "one\n")]);
+    repo.git(&["config", "core.trustctime", "false"]);
+    let time = fs::metadata(repo.path("b.txt")).unwrap().modified().unwrap();
+    repo.write("a.txt", "a longer line\n");
+    repo.write("b.txt", "two\n");
+    for path in ["b.txt", ".git/index"] {
+        fs::File::options().append(true).open(repo.path(path)).unwrap().set_modified(time).unwrap();
+    }
+    repo.done("a.txt", None, Action::Stage);
+    assert_eq!(repo.status(), "M  a.txt\n M b.txt\n");
 }
 
 #[test]
@@ -306,23 +775,16 @@ fn links_are_changed_themselves_and_never_followed() {
     repo.undo(&gone).unwrap();
     assert_eq!(fs::read_link(repo.path("link.txt")).unwrap(), target);
 
-    // An undo over a link to a folder replaces the link: nothing lands in the folder.
-    let blob = repo.git(&["rev-parse", "HEAD:kept.txt"]);
+    // A link to a folder where a file was: git shows it as two files, and an undo does not go through it.
+    repo.write("kept.txt", "edited\n");
+    let edited = repo.done("kept.txt", None, Action::Discard);
     fs::remove_file(repo.path("kept.txt")).unwrap();
     symlink(outside.path(), repo.path("kept.txt")).unwrap();
     let model = repo.model();
-    for (at, file) in model.files.iter().enumerate().filter(|(_, file)| file.path() == "kept.txt") {
-        assert!(file.sides.is_none() && !model.offers(at, None, Action::Discard, usize::MAX), "git shows it as two files");
+    for (at, _) in model.files.iter().enumerate().filter(|(_, file)| file.path() == "kept.txt") {
+        assert!(!model.offers(at, None, Action::Discard, usize::MAX));
     }
-    repo.git(&["add", "kept.txt"]);
-    let there = repo.git(&["rev-parse", ":kept.txt"]);
-    let there = there.trim();
-    let undo = Request {
-        op: "tree", how: "file", path: "kept.txt".into(), old: String::new(),
-        states: [format!("120000 {there}"), format!("100644 {}", blob.trim()), "-".into(), "-".into()], patch: Vec::new(),
-    };
-    repo.run(Some(undo)).done.unwrap();
-    assert_eq!(repo.read("kept.txt"), "kept\n");
+    assert_eq!(repo.undo(&edited).unwrap_err(), Refused::Stale);
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
 
     // A tracked file's folder became a link out of the repository since the tile read it.
@@ -337,11 +799,8 @@ fn links_are_changed_themselves_and_never_followed() {
     assert_eq!(fs::read_to_string(outside.path().join("a.txt")).unwrap(), "two\n");
     assert_eq!(fs::read_to_string(&target).unwrap(), "outside\n");
 
-    let request = Request {
-        op: "tree", how: "file", path: "../escape".into(), old: String::new(),
-        states: ["-", "-", "-", "-"].map(str::to_owned), patch: Vec::new(),
-    };
-    assert_eq!(repo.run(Some(request)).done.unwrap_err(), Refused::Outside);
+    let escape = Swap { path: "../escape".into(), ..repo.done("link.txt", None, Action::Discard) };
+    assert_eq!(repo.undo(&escape).unwrap_err(), Refused::Outside);
 }
 
 #[test]
@@ -371,7 +830,7 @@ fn a_conflict_a_filter_and_a_locked_index_are_refused() {
     repo.write("b.filtered", "y\n");
     let model = repo.model();
     assert!(!repo.path("ran").exists(), "reading a diff runs no filter");
-    assert_eq!(repo.act(&model, "b.filtered", Some(0), Action::Stage).unwrap_err(), Refused::Filtered);
+    assert_eq!(repo.act(&model, "b.filtered", Some(0), Action::Stage).unwrap_err(), Refused::Converted);
 
     repo.write("a.txt", "edited\n");
     let model = repo.model();
@@ -383,8 +842,9 @@ fn a_conflict_a_filter_and_a_locked_index_are_refused() {
     repo.git(&["checkout", "-q", "-b", "other", "HEAD~1"]);
     repo.write("a.txt", "theirs\n");
     repo.commit("theirs");
-    let merged = Command::new("git").current_dir(repo.dir.path()).args(["merge", "-q", "main"]).output().unwrap();
-    assert!(!merged.status.success(), "the merge conflicts");
+    let merge = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "merge", "-q", "main"];
+    Command::new("git").current_dir(repo.dir.path()).args(merge).output().unwrap();
+    assert!(repo.status().contains("UU a.txt"), "the merge conflicts");
     let model = repo.model();
     let conflict = model.files.iter().position(|file| file.path() == "a.txt").unwrap();
     for action in [Action::Stage, Action::Unstage, Action::Discard] {
@@ -402,7 +862,7 @@ fn a_file_taken_out_of_the_index_but_kept_can_go_back_in() {
     for (file, action) in [(0, Action::Unstage), (1, Action::Stage)] {
         assert!(!model.offers(file, None, Action::Discard, usize::MAX));
         assert!(model.offers(file, None, action, usize::MAX));
-        let swap = repo.run(model.request(file, None, action)).done.unwrap().unwrap();
+        let swap = repo.run(model.request(file, None, action).unwrap()).unwrap();
         assert_eq!(repo.status(), if file == 0 { " M a.txt\n" } else { "M  a.txt\n" });
         repo.undo(&swap).unwrap();
         assert_eq!(repo.status(), "D  a.txt\n?? a.txt\n");

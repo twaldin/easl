@@ -1,10 +1,10 @@
 //! What git has of the diff in a changes tile, and the Stage, Unstage or Discard of a file or a
-//! hunk of it, all by one script on the board's host. A patch is made of git's own bytes.
+//! hunk of it, all by one script on the board's host. An action names the exact state it starts from
+//! and is refused in any other. It replaces lines by their number and their very bytes.
 
-use easl_desktop::{CodeHost, CodePreview, Comparison, expand_tabs};
+use easl_desktop::{CodeHost, CodePreview, Comparison, TransportError, expand_tabs};
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Write as _,
     hash::{BuildHasher, RandomState},
     ops::Range,
     time::Duration,
@@ -15,6 +15,9 @@ const SCRIPT: &str = include_str!("changes_git.sh");
 const MAX_REPLY: usize = 8 << 20;
 const READ: Duration = Duration::from_secs(15);
 const ACT: Duration = Duration::from_secs(60);
+/// An action still not ready to publish by then gives up, well before the viewer gives up on it.
+const PREPARE: Duration = Duration::from_secs(40);
+const MAX_RECEIPT: usize = 4096;
 /// The characters of a diff's row that the host sends.
 const COLUMNS: usize = 512;
 
@@ -48,30 +51,33 @@ impl Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Refused {
     Stale,
+    /// What a filter leaves of the file is what the index has.
+    Same,
+    /// HEAD's version is written out as the file already is.
+    Unchanged,
     Locked,
-    Unmerged,
-    Filtered,
+    /// Line endings or a filter keep a hunk from being the same bytes in the file and in Git.
+    Converted,
     Outside,
+    Slow,
     Failed,
     Unconfirmed,
 }
 
 impl Refused {
-    pub(super) fn notice(self) -> &'static str {
+    pub(super) fn notice(self, undo: bool) -> &'static str {
         match self {
+            Self::Stale if undo => "File changed.",
             Self::Stale => "File changed. Reloaded.",
+            Self::Same => "Nothing to stage.",
+            Self::Unchanged => "Nothing to discard.",
             Self::Locked => "The Git index is locked.",
-            Self::Unmerged => "Resolve the conflict first.",
-            Self::Filtered => "A Git filter needs the whole file.",
+            Self::Converted => "Git converts this file. Use the whole file.",
             Self::Outside => "Outside the repository.",
+            Self::Slow => "Git took too long.",
             Self::Failed => "Git refused.",
             Self::Unconfirmed => "No answer from Git.",
         }
-    }
-
-    /// Whether the same request may do better later.
-    pub(super) fn again(self) -> bool {
-        matches!(self, Self::Locked | Self::Unconfirmed)
     }
 }
 
@@ -100,110 +106,126 @@ impl Scope {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Request {
-    op: &'static str,
-    /// `file` for all of it, else how the patch applies: `forward` or `reverse`.
-    how: &'static str,
-    path: String,
+/// What the index has at a path and at the old name of a rename, and the working tree at the path.
+/// Each is a mode and a blob, `-` for no file, or in the index `ita` after `git add -N`. A file that an
+/// action left or replaced has its permissions too.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct State {
+    index: String,
     old: String,
-    states: [String; 4],
-    patch: Vec<u8>,
+    work: String,
 }
 
-/// What an action replaced, to put back while it is still what the action left. Once it is not,
-/// the hunk's patch applied the other way takes back the same lines.
+#[derive(Debug)]
+pub(super) struct Request {
+    op: &'static str,
+    /// The worktree's own Git directory.
+    place: String,
+    path: String,
+    old: String,
+    /// HEAD's version of both names, for an action.
+    head: [String; 2],
+    /// Nothing happens in any other state.
+    from: State,
+    rest: Vec<String>,
+    input: Vec<u8>,
+}
+
+/// What an action replaced, to put back while that is as the action left it.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Default))]
 pub(super) struct Swap {
-    op: &'static str,
+    place: String,
     path: String,
     old: String,
-    /// The path before and after, then the old name of a rename before and after.
-    states: [String; 4],
-    patch: Vec<u8>,
-    back: &'static str,
+    /// The folder with the replaced bytes in the Git directory.
+    record: String,
+    was: State,
+    left: State,
 }
 
 impl Swap {
     pub(super) fn request(&self) -> Request {
-        let [was, now, old_was, old_now] = self.states.clone();
+        let State { index, old, work } = self.was.clone();
         Request {
-            op: self.op,
-            how: self.back,
+            op: "undo",
+            place: self.place.clone(),
             path: self.path.clone(),
             old: self.old.clone(),
-            states: [now, was, old_now, old_was],
-            patch: self.patch.clone(),
+            head: Default::default(),
+            from: self.left.clone(),
+            rest: vec![self.record.clone(), index, old, work],
+            input: Vec::new(),
         }
     }
 }
 
-pub(super) struct Reply {
-    pub done: Result<Option<Swap>, Refused>,
-    pub model: Option<Model>,
+fn token() -> String {
+    format!("{:016x}{:016x}", RandomState::new().hash_one(0), RandomState::new().hash_one(1))
 }
 
-/// Reads what git has, after it did what `request` asks for.
-pub(super) async fn run(host: &CodeHost, scope: &Scope, request: Option<Request>) -> Reply {
-    let cut = format!("{:016x}{:016x}", RandomState::new().hash_one(0), RandomState::new().hash_one(1));
-    let within = if request.is_some() { ACT } else { READ };
-    let request = request.unwrap_or_else(|| Request {
-        op: "list",
-        how: "file",
-        path: String::new(),
-        old: String::new(),
-        states: Default::default(),
-        patch: Vec::new(),
-    });
-    let size = request.patch.len().to_string();
-    let mut args = vec![
-        cut.as_str(), request.op, request.how, &size, &scope.root, &scope.git_ref, &scope.tree, &scope.base,
-        &request.path, &request.old,
-    ];
-    args.extend(request.states.iter().map(String::as_str));
-    args.extend(scope.paths.iter().map(String::as_str));
-    match host.run("run git", SCRIPT, &args, &request.patch, MAX_REPLY, within).await {
-        Ok(raw) => reply(raw, &cut, request),
-        Err(_) => Reply { done: Err(Refused::Unconfirmed), model: None },
+impl Scope {
+    fn args<'a>(&'a self, cut: &'a str, op: &'a str) -> Vec<&'a str> {
+        vec![cut, op, &self.root, &self.git_ref, &self.tree, &self.base]
     }
 }
 
-fn reply(raw: Vec<u8>, cut: &str, request: Request) -> Reply {
-    let mut lines = raw.split(|&byte| byte == b'\n');
-    let done = match lines.next().unwrap_or_default() {
-        b"ok" => Ok(lines.next().and_then(|line| swap(std::str::from_utf8(line).ok()?, request))),
-        b"" => Err(Refused::Unconfirmed),
-        b"stale" => Err(Refused::Stale),
-        b"locked" => Err(Refused::Locked),
-        b"unmerged" => Err(Refused::Unmerged),
-        b"filtered" => Err(Refused::Filtered),
-        b"outside" => Err(Refused::Outside),
-        _ => Err(Refused::Failed),
-    };
-    Reply { done, model: Model::new(raw, cut) }
+/// Reads what git has of the diff.
+pub(super) async fn read(host: &CodeHost, scope: &Scope) -> Option<Model> {
+    let cut = token();
+    let mut args = scope.args(&cut, "list");
+    args.extend(scope.paths.iter().map(String::as_str));
+    let raw = host.run("read git", SCRIPT, &args, &[], MAX_REPLY, READ).await.ok()?;
+    Model::new(raw, &cut)
 }
 
-fn swap(line: &str, request: Request) -> Option<Swap> {
-    let mut fields = line.split('\t');
-    let op = match fields.next()? {
-        "index" => "index",
-        "tree" => "tree",
-        _ => return None,
+/// Does what `request` asks for. The reply is all there is to wait for: a read of the new diff that
+/// is slow or fails takes nothing from it.
+pub(super) async fn act(host: &CodeHost, scope: &Scope, request: Request) -> Result<Swap, Refused> {
+    let record = token();
+    let limit = PREPARE.as_secs().to_string();
+    let done = {
+        let size = request.input.len().to_string();
+        let args = request.args(scope, &record, &limit, &size);
+        host.run("run git", SCRIPT, &args, &request.input, MAX_RECEIPT, ACT).await
     };
-    let mut field = || fields.next().map(str::to_owned);
-    Some(Swap {
-        op,
-        states: [field()?, field()?, field()?, field()?],
-        back: match request.how {
-            "forward" => "reverse",
-            "reverse" => "forward",
-            _ => "file",
-        },
-        path: request.path,
-        old: request.old,
-        patch: request.patch,
-    })
+    receipt(done, request, record)
+}
+
+impl Request {
+    fn args<'a>(&'a self, scope: &'a Scope, record: &'a str, limit: &'a str, size: &'a str) -> Vec<&'a str> {
+        let Self { op, place, path, old, head: [head, old_head], from, rest, .. } = self;
+        let mut args = scope.args(record, op);
+        args.extend([limit, size, place, path, old, head, &from.index, &from.work, old_head, &from.old]);
+        args.extend(rest.iter().map(String::as_str));
+        args
+    }
+}
+
+fn receipt(raw: Result<Vec<u8>, TransportError>, request: Request, record: String) -> Result<Swap, Refused> {
+    let raw = raw.map_err(|_| Refused::Unconfirmed)?;
+    let text = std::str::from_utf8(&raw).map_err(|_| Refused::Unconfirmed)?;
+    let (verdict, states) = text.split_once('\n').ok_or(Refused::Unconfirmed)?;
+    match verdict {
+        "ok" => {}
+        "stale" => return Err(Refused::Stale),
+        "same" => return Err(Refused::Same),
+        "unchanged" => return Err(Refused::Unchanged),
+        "locked" => return Err(Refused::Locked),
+        "converted" => return Err(Refused::Converted),
+        "outside" => return Err(Refused::Outside),
+        "slow" => return Err(Refused::Slow),
+        _ => return Err(Refused::Failed),
+    }
+    let state = |line: &str| {
+        let [index, old, work] = line.split('\t').map(str::to_owned).collect::<Vec<_>>().try_into().ok()?;
+        Some(State { index, old, work })
+    };
+    let [left, was] = states.strip_suffix("\nend\n").and_then(|states| states.split_once('\n'))
+        .and_then(|(left, was)| Some([state(left)?, state(was)?]))
+        .ok_or(Refused::Unconfirmed)?;
+    let Request { place, path, old, .. } = request;
+    Ok(Swap { place, path, old, record, was, left })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -344,28 +366,13 @@ pub fn unquoted(raw: &[u8]) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn quoted(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for byte in path.bytes() {
-        match byte {
-            b'"' | b'\\' => {
-                out.push('\\');
-                out.push(byte.into());
-            }
-            b' '..=b'~' => out.push(byte.into()),
-            _ => write!(out, "\\{byte:03o}").unwrap(),
-        }
-    }
-    out
-}
-
 /// The name after `--- ` or `+++ `, which ends in a tab if it has a space.
 fn side_name(raw: &[u8], prefix: &str) -> Option<String> {
     unquoted(raw.strip_suffix(b"\t").unwrap_or(raw))?.strip_prefix(prefix).map(str::to_owned)
 }
 
-/// The name that both halves of `diff --git a/x b/x` have.
-fn header_name(raw: &[u8]) -> Option<String> {
+/// The name that both halves of `a/x b/x` have.
+pub fn header_name(raw: &[u8]) -> Option<String> {
     let half = raw.len().checked_sub(1)? / 2;
     side_name(raw.get(half + 1..)?, "b/").filter(|name| side_name(&raw[..half], "a/").as_ref() == Some(name))
 }
@@ -475,47 +482,77 @@ impl Section {
     }
 }
 
-/// HEAD's, the index's and the working tree's version of a file, as the script finds them again.
-/// `untracked` is what HEAD has of a file that is not in the index. None where git's diffs do not
-/// say: a conflict, a submodule, only a mode, or a file that changed between them.
-fn sides(
-    shown: &Section, untracked: Option<String>, staged: Option<&Section>, unstaged: Option<&Section>,
-) -> Option<[String; 3]> {
-    let none = || "-".to_owned();
-    let mut sections = [Some(shown), staged, unstaged].into_iter().flatten();
-    if shown.path.is_empty()
-        || sections.any(|file| file.change == Change::Unclear || file.modes.iter().any(|mode| mode == "160000"))
-    {
-        return None;
+/// A file as `git diff --raw` has it, which says what each side has even where the diff does not.
+struct Raw {
+    status: u8,
+    sides: [String; 2],
+    path: String,
+    from: Option<String>,
+}
+
+fn raws(raw: &[u8]) -> Vec<Raw> {
+    let entry = |line: &[u8]| {
+        let mut fields = line.strip_prefix(b":")?.split(|&byte| byte == b'\t');
+        let about = std::str::from_utf8(fields.next()?).ok()?;
+        let [old_mode, new_mode, old_blob, new_blob, status] =
+            about.split(' ').collect::<Vec<_>>().try_into().ok()?;
+        let (first, second) = (unquoted(fields.next()?)?, fields.next().map(unquoted));
+        let (path, from) = match second {
+            Some(path) => (path?, Some(first)),
+            None => (first, None),
+        };
+        let side = |mode: &str, blob: &str| if mode == "000000" { "-".into() } else { format!("{mode} {blob}") };
+        Some(Raw { status: *status.as_bytes().first()?, sides: [side(old_mode, old_blob), side(new_mode, new_blob)], path, from })
+    };
+    raw.split(|&byte| byte == b'\n').take_while(|line| line.starts_with(b":")).filter_map(entry).collect()
+}
+
+/// What HEAD and the index have at the names in two diffs, HEAD to the index and from there to the
+/// working tree.
+struct Tracked<'a> {
+    staged: HashMap<&'a str, &'a Raw>,
+    /// By the old name of a rename.
+    moved: HashMap<&'a str, &'a Raw>,
+    unstaged: HashMap<&'a str, &'a Raw>,
+}
+
+impl<'a> Tracked<'a> {
+    fn new(staged: &'a [Raw], unstaged: &'a [Raw]) -> Self {
+        let by_path = |files: &'a [Raw]| files.iter().map(|file| (file.path.as_str(), file)).collect();
+        Self {
+            staged: by_path(staged),
+            moved: staged.iter().filter_map(|file| Some((file.from.as_deref()?, file))).collect(),
+            unstaged: by_path(unstaged),
+        }
     }
-    let tree = |side: String| {
-        if side.starts_with("100") { side.split_once(' ').unwrap().1.to_owned() } else { side }
-    };
-    if let Some(head) = untracked {
-        return Some([head, none(), tree(shown.side(1)?)]);
+
+    fn index(&self, path: &str) -> Option<String> {
+        if let Some(file) = self.unstaged.get(path) {
+            return match file.status {
+                b'A' => Some("ita".into()),
+                b'M' | b'D' => Some(file.sides[0].clone()),
+                _ => None,
+            };
+        }
+        if let Some(file) = self.staged.get(path) {
+            return matches!(file.status, b'A' | b'M' | b'D' | b'R').then(|| file.sides[1].clone());
+        }
+        self.moved.contains_key(path).then(|| "-".into())
     }
-    let known = |file: Option<&Section>, side: usize| file.and_then(|file| file.side(side));
-    let index = if unstaged.is_some_and(|file| file.change == Change::Added) {
-        "ita".to_owned()
-    } else if let Some(side) = known(unstaged, 0).or_else(|| known(staged, 1)) {
-        side
-    } else if staged.is_some_and(|file| file.from.is_some()) && unstaged.is_none() {
-        return Some([none(), "=".into(), "=".into()]);
-    } else {
-        return None;
-    };
-    let head = match staged {
-        Some(file) if file.change == Change::Added || file.from.is_some() => none(),
-        Some(file) => match file.side(0) {
-            Some(side) => side,
-            None => format!("{} {}", file.modes[0], index.split_once(' ')?.1),
-        },
-        None if index == "ita" => none(),
-        None => index.clone(),
-    };
-    let work = tree(known(unstaged, 1).unwrap_or_else(|| index.clone()));
-    let agrees = shown.side(1).is_none_or(|side| tree(side) == work);
-    agrees.then_some([head, index, work])
+
+    fn head(&self, path: &str) -> Option<String> {
+        if let Some(file) = self.staged.get(path) {
+            return match file.status {
+                b'A' | b'R' => Some("-".into()),
+                b'M' | b'D' => Some(file.sides[0].clone()),
+                _ => None,
+            };
+        }
+        if let Some(file) = self.moved.get(path) {
+            return Some(file.sides[0].clone());
+        }
+        self.index(path).map(|index| if index == "ita" { "-".into() } else { index })
+    }
 }
 
 pub(super) struct File {
@@ -529,13 +566,25 @@ pub(super) struct File {
     unmoved: bool,
     /// Taken out of the index but not off the disk, so that git shows it as deleted and untracked.
     kept: bool,
-    sides: Option<[String; 3]>,
+    /// The old name of a rename since HEAD.
+    old: String,
+    /// What HEAD has at both names, and where the action starts. None where git's diffs do not say: a
+    /// conflict, a submodule, only a mode, or a file that changed between them.
+    start: Option<([String; 2], State)>,
     pub status: Vec<Status>,
 }
 
 impl File {
     pub(super) fn path(&self) -> &str {
         &self.section.path
+    }
+
+    /// The file that the actions act on, and the name that the diff has it renamed from.
+    pub(super) fn name(&self) -> String {
+        match &self.section.from {
+            Some(from) => format!("{from} → {}", self.section.path),
+            None => self.section.path.clone(),
+        }
     }
 
     pub(super) fn hunks(&self) -> usize {
@@ -548,6 +597,7 @@ pub(super) struct Model {
     raw: Vec<u8>,
     rows: Vec<Range<usize>>,
     pub top: String,
+    place: String,
     pub files: Vec<File>,
     staged: Vec<Section>,
     unstaged: Vec<Section>,
@@ -572,18 +622,21 @@ impl Model {
         }
         let part = |from: &Range<usize>, to: &Range<usize>| from.end..to.start;
         let meta = std::str::from_utf8(&raw[part(&meta, &shown)]).ok()?;
-        let [top, head, base] = meta.lines().collect::<Vec<_>>().try_into().ok()?;
-        let (top, at_head) = (top.to_owned(), head == base);
+        let [top, place, head, base] = meta.lines().collect::<Vec<_>>().try_into().ok()?;
+        let (top, place, at_head) = (top.to_owned(), place.to_owned(), head == base);
         let mut rows = Vec::new();
-        let tracked = sections(&raw, part(&shown, &others), &mut rows);
-        let untracked_from = tracked.len();
-        let mut listed = tracked;
+        let mut listed = sections(&raw, part(&shown, &others), &mut rows);
+        let untracked_from = listed.len();
         listed.extend(sections(&raw, part(&others, &staged), &mut rows));
-        let removed: HashMap<String, String> = listed[..untracked_from].iter()
+        let removed: HashSet<String> = listed[..untracked_from].iter()
             .filter(|file| file.change == Change::Deleted)
-            .filter_map(|file| Some((file.path.clone(), file.side(0)?)))
+            .map(|file| file.path.clone())
             .collect();
-        let loose: HashSet<String> = listed[untracked_from..].iter().map(|file| file.path.clone()).collect();
+        let loose: HashMap<String, Option<String>> = listed[untracked_from..].iter()
+            .map(|file| (file.path.clone(), file.side(1)))
+            .collect();
+        let (staged_raw, unstaged_raw) = (raws(&raw[part(&staged, &unstaged)]), raws(&raw[part(&unstaged, &uncommitted)]));
+        let tracked = Tracked::new(&staged_raw, &unstaged_raw);
         let read = |part| sections(&raw, part, &mut Vec::new());
         let uncommitted_sections = (!at_head).then(|| read(part(&uncommitted, &end)));
         let unstaged_sections = read(part(&unstaged, &uncommitted));
@@ -623,20 +676,52 @@ impl Model {
                     Status::Committed
                 }
             }).collect();
+            let old = match (&uncommitted_sections, uncommitted) {
+                _ if untracked => None,
+                (Some(sections), at) => at.and_then(|at| sections[at].from.as_ref()),
+                (None, _) => section.from.as_ref(),
+            };
+            let old = old.cloned().unwrap_or_default();
+            let start = || {
+                let path = section.path.as_str();
+                let mut sections = [Some(&section), staged_file, unstaged_file].into_iter().flatten();
+                if path.is_empty()
+                    || sections.any(|file| file.change == Change::Unclear || file.modes.iter().any(|mode| mode == "160000"))
+                {
+                    return None;
+                }
+                let index = if untracked { "-".into() } else { tracked.index(path)? };
+                let head = if untracked && !tracked.staged.contains_key(path) { "-".into() } else { tracked.head(path)? };
+                let work = match loose.get(path) {
+                    Some(side) => side.clone()?,
+                    None => match section.side(1) {
+                        Some(side) => side,
+                        // Git prints no blob for a pure rename.
+                        None if section.from.is_some() && section.hunks.is_empty() => index.clone(),
+                        None => return None,
+                    },
+                };
+                let agrees = match unstaged_file {
+                    Some(file) => file.side(1).is_some_and(|side| side == work),
+                    None => loose.contains_key(path) || index == work,
+                };
+                let [old_head, old_index] = if old.is_empty() {
+                    ["-".into(), "-".into()]
+                } else {
+                    [tracked.head(&old)?, tracked.index(&old)?]
+                };
+                agrees.then_some(([head, old_head], State { index, old: old_index, work }))
+            };
             File {
+                start: start(),
                 end,
                 untracked,
                 staged,
                 unstaged,
                 uncommitted,
                 unmoved: section.from.as_deref().is_some_and(|from| in_unstaged.contains_key(from)),
-                kept: loose.contains(&section.path) && removed.contains_key(&section.path),
-                sides: sides(
-                    &section,
-                    untracked.then(|| removed.get(&section.path).cloned().unwrap_or_else(|| "-".into())),
-                    staged_file,
-                    unstaged_file,
-                ),
+                kept: loose.contains_key(&section.path) && removed.contains(&section.path),
+                old,
                 status,
                 section,
             }
@@ -644,6 +729,7 @@ impl Model {
         Some(Self {
             rows,
             top,
+            place,
             files,
             staged: staged_sections,
             unstaged: unstaged_sections,
@@ -709,7 +795,7 @@ impl Model {
     /// diff's rows the tile has: what it cuts short, nobody saw whole.
     pub(super) fn offers(&self, file: usize, hunk: Option<usize>, action: Action, total: usize) -> bool {
         let found = &self.files[file];
-        found.sides.is_some() && self.rows(file, hunk).end <= total && match (hunk, action) {
+        found.start.is_some() && self.rows(file, hunk).end <= total && match (hunk, action) {
             (_, Action::Discard) if found.kept => false,
             (Some(hunk), _) => found.status[hunk].offers(action),
             (None, Action::Stage) => found.untracked || found.unstaged.is_some() || found.unmoved,
@@ -722,66 +808,113 @@ impl Model {
     /// None where the action would reach past the hunk that shows.
     pub(super) fn request(&self, file: usize, hunk: Option<usize>, action: Action) -> Option<Request> {
         let found = &self.files[file];
-        let [head, index, work] = found.sides.clone()?;
+        let (head, from) = found.start.clone()?;
         let section = match action {
             Action::Stage => found.unstaged.map(|at| &self.unstaged[at]),
             Action::Unstage => found.staged.map(|at| &self.staged[at]),
             Action::Discard => self.uncommitted(found),
         };
-        let op = match action {
-            Action::Stage => "stage",
-            Action::Unstage => "unstage",
-            Action::Discard => "discard",
+        let link = found.section.modes.iter().any(|mode| mode == "120000");
+        let (edits, input) = match hunk {
+            Some(at) if !found.untracked && !link && section.is_some_and(|section| section.change == Change::Modified) => {
+                self.edits(found, &found.section.hunks[at], section?, action)?
+            }
+            // The one hunk of a file that comes or goes, and that of a link, is the file.
+            Some(_) if found.hunks() != 1 || found.section.change == Change::Modified && !link => return None,
+            _ => Default::default(),
         };
-        // A file that comes or goes is all one change.
-        let edited = section.filter(|section| !found.untracked && section.change == Change::Modified);
-        let patch = match (hunk, edited) {
-            (Some(at), Some(section)) => {
-                let shown = &found.section.hunks[at];
-                let changes = shown.blocks();
-                let lines = first(shown.new)..first(shown.new) + shown.new.1;
-                let mut whole = true;
-                let patch = if action == Action::Unstage {
-                    let unstaged = found.unstaged.map_or(&[][..], |at| &self.unstaged[at].hunks);
-                    let index = index_span(&reach(&changes), &unstaged.iter().flat_map(Hunk::blocks).collect::<Vec<_>>());
-                    patch(&self.raw, found.path(), &section.hunks, true, |block| touches(&index, &block.new))
-                } else {
-                    patch(&self.raw, found.path(), &section.hunks, action == Action::Discard, |block| {
-                        let picked = changes.iter().any(|change| touches(&change.new, &block.new));
-                        whole &= !picked || lines.start <= block.new.start && block.new.end <= lines.end;
-                        picked
-                    })
-                };
-                if !whole || patch.is_empty() {
-                    return None;
+        // Git shows a change of the executable bit, or that of a file that is gone.
+        let executable = match section {
+            Some(section) if action == Action::Discard && hunk.is_none_or(|_| edits.is_empty()) => {
+                match (section.change, section.modes.each_ref().map(String::as_str)) {
+                    (Change::Modified, ["100755", "100644"]) | (Change::Deleted, ["100755", _]) => "+",
+                    (Change::Modified, ["100644", "100755"]) => "-",
+                    _ => "",
                 }
-                patch
             }
-            (Some(_), None) if found.hunks() != 1 => return None,
-            // A renamed file keeps its new name.
-            (None, Some(section)) if action == Action::Discard && section.from.is_some() => {
-                patch(&self.raw, found.path(), &section.hunks, true, |_| true)
-            }
-            _ => Vec::new(),
-        };
-        let old = if patch.is_empty() && action != Action::Discard {
-            let staged = found.staged.and_then(|at| self.staged[at].from.as_ref());
-            found.section.from.as_ref().or(staged).cloned().unwrap_or_default()
-        } else {
-            String::new()
+            _ => "",
         };
         Some(Request {
-            op,
-            how: match action {
-                _ if patch.is_empty() => "file",
-                Action::Stage => "forward",
-                _ => "reverse",
+            op: match action {
+                Action::Stage => "stage",
+                Action::Unstage => "unstage",
+                Action::Discard => "discard",
             },
+            place: self.place.clone(),
             path: found.path().to_owned(),
-            old,
-            states: [head, index, work, String::new()],
-            patch,
+            old: found.old.clone(),
+            head,
+            from,
+            rest: vec![executable.into(), edits],
+            input,
         })
+    }
+
+    /// The lines that `action` replaces for the hunk `shown`, in the file or index that it changes: where
+    /// they start, how many there are, and how many bytes they have and get, which follow in turn.
+    /// None if a change there reaches past what the hunk shows as changed.
+    fn edits(&self, found: &File, shown: &Hunk, section: &Section, action: Action) -> Option<(String, Vec<u8>)> {
+        if action == Action::Unstage && section.from.as_deref().unwrap_or_default() != found.old {
+            return None;
+        }
+        let back = action != Action::Stage;
+        let since_index: Vec<_> = found.unstaged.filter(|_| action == Action::Unstage).into_iter()
+            .flat_map(|at| self.unstaged[at].hunks.iter().flat_map(Hunk::blocks))
+            .collect();
+        let changes: Vec<_> = shown.blocks().into_iter().map(|block| {
+            let lines = if action == Action::Unstage { index_span(&block.new, &since_index) } else { block.new };
+            (lines, block.old)
+        }).collect();
+        let (mut table, mut input) = (Vec::new(), Vec::new());
+        for hunk in &section.hunks {
+            let mut picked = Vec::new();
+            for block in hunk.blocks() {
+                let mut met = changes.iter().filter(|(lines, _)| touches(lines, &block.new)).peekable();
+                if met.peek().is_none() {
+                    continue;
+                }
+                // Neither a line that the hunk shows as unchanged may go, nor one come back whose
+                // absence it does not show. The base's lines are not HEAD's if it is another commit.
+                let holds = |a: &Range<usize>, b: &Range<usize>| a.start <= b.start && b.end <= a.end;
+                let within = |(lines, old): &(Range<usize>, Range<usize>)| {
+                    holds(lines, &block.new) && (!back || match &self.uncommitted {
+                        None => holds(old, &block.old),
+                        Some(_) => block.old.len() <= block.new.len().max(old.len()),
+                    })
+                };
+                if !met.any(within) {
+                    return None;
+                }
+                picked.push(block);
+            }
+            let (Some(first), Some(last)) = (picked.first(), picked.last()) else { continue };
+            let (mut there, mut then, mut count) = (Vec::new(), Vec::new(), 0);
+            for (at, (mark, text)) in hunk.lines.iter().enumerate().take(last.lines.end).skip(first.lines.start) {
+                let text = line_bytes(&self.raw[text.clone()]);
+                let changed = picked.iter().any(|block| block.lines.contains(&at));
+                let has = *mark == b' ' || (*mark == b'+') == back;
+                if has {
+                    there.extend_from_slice(text);
+                    count += 1;
+                }
+                if *mark == b' ' || has != changed {
+                    then.extend_from_slice(text);
+                }
+            }
+            let start = if back { first.new.start } else { first.old.start };
+            table.extend([start, count, there.len(), then.len()].map(|number| number.to_string()));
+            input.append(&mut there);
+            input.append(&mut then);
+        }
+        (!table.is_empty()).then(|| (table.join(" "), input))
+    }
+}
+
+/// A line of a diff without git's note, on the next one, that it has no line break.
+fn line_bytes(text: &[u8]) -> &[u8] {
+    match text.iter().position(|&byte| byte == b'\n') {
+        Some(end) if end + 1 < text.len() => &text[..end],
+        _ => text,
     }
 }
 
@@ -813,53 +946,6 @@ fn same_row(raw: &[u8], shown: &str) -> bool {
         }
         _ => shown == expand_tabs(text),
     }
-}
-
-/// The changes of `hunks` that `pick` takes, for git to apply to the side that has none of them,
-/// or with `reverse`, to take back from the side that has them all. The other changes stay as that
-/// side has them. Empty if there is nothing to pick.
-fn patch(raw: &[u8], path: &str, hunks: &[Hunk], reverse: bool, mut pick: impl FnMut(&Block) -> bool) -> Vec<u8> {
-    let name = quoted(path);
-    let mut out = format!("diff --git \"a/{name}\" \"b/{name}\"\n--- \"a/{name}\"\n+++ \"b/{name}\"\n").into_bytes();
-    let head = out.len();
-    let mut shift = 0isize;
-    for hunk in hunks {
-        let picked: Vec<_> = hunk.blocks().into_iter().filter(|block| pick(block)).map(|block| block.lines).collect();
-        if picked.is_empty() {
-            continue;
-        }
-        let mut body = Vec::new();
-        let (mut old, mut new) = (0, 0);
-        for (at, (mark, text)) in hunk.lines.iter().enumerate() {
-            let mark = match *mark {
-                b' ' => b' ',
-                mark if picked.iter().any(|lines| lines.contains(&at)) => mark,
-                b'-' if !reverse => b' ',
-                b'+' if reverse => b' ',
-                _ => continue,
-            };
-            old += usize::from(mark != b'+');
-            new += usize::from(mark != b'-');
-            body.push(mark);
-            body.extend_from_slice(&raw[text.clone()]);
-        }
-        // Git finds the place of a hunk from the side that the earlier hunks have already changed.
-        let start = |fixed, count, shift| {
-            (first(fixed) - usize::from(count == 0)).saturating_add_signed(shift)
-        };
-        let (old_start, new_start) = if reverse {
-            (start(hunk.new, old, -shift), hunk.new.0)
-        } else {
-            (hunk.old.0, start(hunk.old, new, shift))
-        };
-        shift += new as isize - old as isize;
-        out.extend_from_slice(format!("@@ -{old_start},{old} +{new_start},{new} @@\n").as_bytes());
-        out.append(&mut body);
-    }
-    if out.len() == head {
-        out.clear();
-    }
-    out
 }
 
 #[cfg(all(test, unix))]

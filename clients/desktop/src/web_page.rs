@@ -2,14 +2,15 @@
 //! may ask for, and how its pictures and the user's input travel.
 
 use super::composer::{rfc3339, submission_id};
-use super::file_open;
-use super::web_engine::{Copied, Engine, Event, Fault, Lease, ORIGIN, Page, View, input, picture, within};
+use super::web_engine::{Budget, Engine, Event, Fault, Lease, ORIGIN, Page, Share, View, input, picture, within};
+use super::web_files::{File, Missing, PLAY_BYTES, STILL_BYTES, board_file, video_file};
 use super::web_message::{
-    EXCERPT_BYTES, Gesture, Message, Permit, Place, Reply, Target, allowed_host, excerpt, set_state, submit,
+    EXCERPT_BYTES, Gesture, MESSAGE_BYTES, Message, Permit, Place, Reply, Target, allowed_host, excerpt, set_state,
+    submit, too_large,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::browser_surface::{Input, Output, Picture};
-use easl_desktop::{CodeRef, Link, TransportError, api_call, copy_host_file, media_file};
+use easl_desktop::{CodeRef, Link, TransportError, api_call, media_file};
 use gpui::{RenderImage, SharedString};
 use image::ImageFormat;
 use serde::Deserialize;
@@ -18,16 +19,15 @@ use smol::{
     Executor, Timer,
     channel::{self, Receiver, Sender},
     future,
+    io::AsyncReadExt,
     lock::Semaphore,
 };
 use std::{
-    env, fs,
+    borrow::Cow,
     hash::{DefaultHasher, Hash, Hasher},
-    io,
-    path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -36,17 +36,17 @@ use std::{
 const CHUNK: u64 = 1024 * 1024;
 /// The largest file a page loads whole, and the largest that it loads from an SSH host at all.
 const WHOLE: u64 = 32 * 1024 * 1024;
-/// The largest video copied from an SSH host: to play it, and only to show its first picture.
-const PLAY_BYTES: u64 = 512 * 1024 * 1024;
-const STILL_BYTES: u64 = 32 * 1024 * 1024;
 /// How long a page gets to say that it has drawn, before it is shown as it is.
 const SETTLE: Duration = Duration::from_secs(10);
 const LIVE_SETTLE: Duration = Duration::from_secs(3);
 /// How long a page that the user left may take over its last picture.
 const LEAVE: Duration = Duration::from_secs(3);
-/// Requests that a page has waiting at once, and those that run: Swift's `HtmlWorkQueue`.
+/// Messages that a page has waiting at once, and the work for it that runs: Swift's `HtmlWorkQueue`.
 const WAITING: usize = 68;
 const RUNNING: usize = 4;
+/// Files that a page has asked for at once, and the bytes on their way to it. More are refused.
+const REQUESTS: usize = 512;
+const IN_FLIGHT: usize = 64 * 1024 * 1024;
 /// Input that waits for a page to load.
 const EARLY: usize = 256;
 
@@ -152,6 +152,17 @@ video.src = '/media';
 </script>
 "#;
 
+/// The kit's file at a request path. The page's origin is not the Mac app's scheme.
+fn kit(path: &str) -> Option<Cow<'static, [u8]>> {
+    let name = path.strip_prefix("/kit/")?;
+    let (_, bytes) = KIT.iter().find(|(kit, _)| *kit == name)?;
+    Some(if name == "canvas-kit.js" {
+        String::from_utf8_lossy(bytes).replace("'canvas-kit:'", "location.protocol").into_bytes().into()
+    } else {
+        Cow::Borrowed(bytes)
+    })
+}
+
 /// The user's selection in the page, but never a password.
 const SELECTED: &str = "(() => { const field = document.activeElement; \
     if (field && typeof field.selectionStart === 'number' && field.type !== 'password') \
@@ -239,6 +250,19 @@ enum Body {
     Video(Video),
 }
 
+impl Body {
+    /// Whether both are one page. A branch that moved does not make it another, as in Swift.
+    fn same(&self, other: &Self) -> bool {
+        fn page(html: &Html) -> (&str, &[String], &str, Option<&str>) {
+            (&html.html, &html.allow, &html.root, html.reference.as_ref().map(|reference| &*reference.name))
+        }
+        match (self, other) {
+            (Self::Html(one), Self::Html(other)) => page(one) == page(other),
+            _ => self == other,
+        }
+    }
+}
+
 /// A tile as the host has it now.
 #[derive(Clone, Debug)]
 struct Object {
@@ -246,6 +270,8 @@ struct Object {
     zoom: f64,
     body: Body,
     state: Map<String, Value>,
+    /// The page still shows the commit it opened at, and the tile's branch has moved.
+    behind: bool,
 }
 
 impl Object {
@@ -283,6 +309,7 @@ impl Object {
             zoom: props["zoom"].as_f64().filter(|zoom| (0.1..=10.).contains(zoom)).unwrap_or(1.),
             body,
             state: props["state"].as_object().cloned().unwrap_or_default(),
+            behind: false,
         })
     }
 
@@ -309,183 +336,6 @@ impl Object {
             Body::Html(html) => &html.allow,
             Body::Video(_) => &[],
         }
-    }
-}
-
-/// A file's bytes, wherever they are read from.
-#[derive(Clone)]
-enum File {
-    Disk(Arc<fs::File>, u64),
-    Memory(Arc<Vec<u8>>),
-}
-
-impl File {
-    fn size(&self) -> u64 {
-        match self {
-            Self::Disk(_, size) => *size,
-            Self::Memory(bytes) => bytes.len() as u64,
-        }
-    }
-
-    fn read(&self, at: u64, length: u64) -> io::Result<Vec<u8>> {
-        match self {
-            Self::Disk(file, _) => {
-                let mut bytes = vec![0; length as usize];
-                let mut done = 0;
-                while done < bytes.len() {
-                    match read_at(file, &mut bytes[done..], at + done as u64) {
-                        Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                        Ok(count) => done += count,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                Ok(bytes)
-            }
-            Self::Memory(all) => Ok(all[at as usize..(at + length) as usize].to_vec()),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn read_at(file: &fs::File, buffer: &mut [u8], at: u64) -> io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, buffer, at)
-}
-
-#[cfg(windows)]
-fn read_at(file: &fs::File, buffer: &mut [u8], at: u64) -> io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, buffer, at)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Missing {
-    /// Outside the root it must be in.
-    Refused,
-    NotFound,
-    TooLarge,
-}
-
-/// The regular file `path`, resolved against `root` and really inside it, or inside one of `others`.
-fn confined(root: &Path, path: &Path, others: &[&Path]) -> Result<File, Missing> {
-    let not_found = |_| Missing::NotFound;
-    let root = fs::canonicalize(root).map_err(not_found)?;
-    let file = fs::canonicalize(root.join(path)).map_err(not_found)?;
-    let allowed = file.starts_with(&root)
-        || others.iter().any(|dir| fs::canonicalize(dir).is_ok_and(|dir| file.starts_with(dir)));
-    if !allowed {
-        return Err(Missing::Refused);
-    }
-    let file = fs::File::open(file).map_err(not_found)?;
-    let meta = file.metadata().map_err(not_found)?;
-    if !meta.is_file() {
-        return Err(Missing::NotFound);
-    }
-    Ok(File::Disk(Arc::new(file), meta.len()))
-}
-
-/// The file that a page's request path names: one under its root, else, as Swift allows for a
-/// chart an agent just drew, an image at that absolute path in a temporary directory.
-fn page_file(root: &str, path: &str) -> Result<File, Missing> {
-    let relative = path.trim_start_matches('/');
-    if relative.is_empty() || path.contains('\0') || relative.starts_with('~') {
-        return Err(Missing::Refused);
-    }
-    let found = confined(Path::new(root), Path::new(relative), &[]);
-    if !matches!(found, Err(Missing::NotFound | Missing::Refused)) {
-        return found;
-    }
-    let absolute = Path::new(path);
-    if file_open::media(path) != Some(file_open::Media::Image) {
-        return confined(Path::new(root), absolute, &[]).or(found);
-    }
-    let temporary = env::temp_dir();
-    confined(Path::new(root), absolute, &[&temporary, Path::new("/tmp"), Path::new("/var/tmp")]).or(found)
-}
-
-fn missing(error: easl_desktop::PreviewError) -> Missing {
-    match error {
-        easl_desktop::PreviewError::Transport(TransportError::Server { code, .. }) => match code.as_str() {
-            "refused" => Missing::Refused,
-            "too_large" => Missing::TooLarge,
-            _ => Missing::NotFound,
-        },
-        _ => Missing::NotFound,
-    }
-}
-
-/// The file `path` under `root` on the board's host, up to [`WHOLE`] from an SSH one.
-async fn host_file(link: &Link, root: &str, path: &str) -> Result<File, Missing> {
-    if matches!(link, Link::Relay(_)) {
-        let mut bytes = Vec::new();
-        let path = path.trim_start_matches('/');
-        return match copy_host_file(link, root, path, WHOLE, &mut bytes, |_, _| {}).await {
-            Ok(Some(_)) => Ok(File::Memory(Arc::new(bytes))),
-            Ok(None) => Err(Missing::NotFound),
-            Err(error) => Err(missing(error)),
-        };
-    }
-    let (root, path) = (root.to_owned(), path.to_owned());
-    smol::unblock(move || page_file(&root, &path)).await
-}
-
-fn copying(done: u64, total: u64) -> SharedString {
-    format!("Copying {}%", (done * 100).checked_div(total).unwrap_or(100)).into()
-}
-
-fn megabytes(bytes: u64) -> SharedString {
-    format!("{} MB", bytes.div_ceil(1024 * 1024)).into()
-}
-
-/// The video tile's file. From an SSH host it is copied first, which `label` follows.
-async fn video_file(
-    source: &Source, path: &str, lease: &Lease, limit: u64, label: impl Fn(SharedString),
-) -> Result<File, SharedString> {
-    let say = |error| match error {
-        Missing::Refused => "Video path refused",
-        Missing::NotFound => "Video not found",
-        Missing::TooLarge => "Video too large",
-    };
-    if !matches!(source.link, Link::Relay(_)) {
-        let path = media_file(path).ok_or("Video path refused")?.into_owned();
-        let root = source.root.clone();
-        return smol::unblock(move || confined(Path::new(&root), Path::new(&path), &[])).await
-            .map_err(|error| say(error).into());
-    }
-    let from = (source.board.clone(), path.to_owned());
-    if let Some(copied) = &*lease.copied().lock().unwrap()
-        && copied.from == from
-    {
-        return Ok(File::Disk(copied.file.clone(), copied.size));
-    }
-    let name = lease.dir().join("video");
-    let opened = smol::unblock(move || {
-        let _ = fs::remove_file(&name);
-        let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&name)?;
-        fs::remove_file(&name)?;
-        Ok::<_, io::Error>((file.try_clone()?, file))
-    }).await;
-    let (file, to) = opened.map_err(|_| "No room for video")?;
-    let mut to = smol::Unblock::new(to);
-    let (mut shown, mut size) = (None, 0);
-    let copied = copy_host_file(&source.link, &source.root, path, limit, &mut to, |done, total| {
-        size = total;
-        let percent = (done * 100).checked_div(total);
-        if total <= limit && percent != shown {
-            shown = percent;
-            label(copying(done, total));
-        }
-    }).await;
-    match copied {
-        Ok(Some(size)) => {
-            let file = Arc::new(file);
-            *lease.copied().lock().unwrap() = Some(Copied { from, file: file.clone(), size });
-            Ok(File::Disk(file, size))
-        }
-        Ok(None) => Err("Video needs --ssh".into()),
-        Err(error) => Err(match missing(error) {
-            Missing::TooLarge if limit < PLAY_BYTES && size <= PLAY_BYTES => megabytes(size),
-            error => say(error).into(),
-        }),
     }
 }
 
@@ -530,6 +380,27 @@ fn range(header: Option<&str>, size: u64) -> Option<(u64, u64)> {
     (start <= end).then(|| (start, (end - start + 1).min(CHUNK)))
 }
 
+/// The file `path` of `root` as it was at `commit`, up to [`EXCERPT_BYTES`].
+async fn blob(root: &str, commit: &str, path: &str) -> Result<Vec<u8>, Missing> {
+    use smol::process::{Command, Stdio};
+    let mut git = Command::new("git");
+    git.args(["-C", root, "cat-file", "blob", &format!("{commit}:./{path}")])
+        .envs([("GIT_OPTIONAL_LOCKS", "0"), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "none")])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let read = async {
+        let mut git = git.spawn().ok()?;
+        let mut bytes = Vec::new();
+        git.stdout.take()?.take(EXCERPT_BYTES + 1).read_to_end(&mut bytes).await.ok()?;
+        if bytes.len() as u64 > EXCERPT_BYTES {
+            let _ = git.kill();
+            let _ = git.status().await;
+            return Some(Err(Missing::TooLarge));
+        }
+        git.status().await.ok()?.success().then_some(Ok(bytes))
+    };
+    within(Duration::from_secs(5), read).await.flatten().unwrap_or(Err(Missing::NotFound))
+}
+
 /// `%`-escapes in a request path, decoded.
 fn decoded(path: &str) -> Option<String> {
     media_file(&format!("file://{path}")).map(|path| path.into_owned())
@@ -553,6 +424,12 @@ struct Request {
     headers: Map<String, Value>,
 }
 
+/// What a page that someone uses may do for them, until they leave it.
+struct Acts {
+    acts: Sender<Act>,
+    input: Sender<Input>,
+}
+
 /// A page with its tile, while it loads, draws or is used.
 struct Session {
     page: Page,
@@ -561,27 +438,72 @@ struct Session {
     size: Mutex<[f64; 2]>,
     object: Mutex<Object>,
     video: Option<File>,
-    /// Told what the page needs of the viewer. None for a page that is only drawn, which may
-    /// read but never act for the user.
-    acts: Option<Sender<Act>>,
+    /// None for a page that is only drawn, which may read but never act for the user.
+    acts: Option<Acts>,
     permit: Mutex<Permit>,
     memory: Mutex<Memory>,
     /// The script world of the page's main frame, which alone may call.
     world: Mutex<Option<u64>>,
-    waiting: Mutex<usize>,
+    /// Whether the user sees this page. Until then their input is for what they do see.
+    seen: AtomicBool,
+    /// Whether the browser sends the page's pictures.
+    casting: AtomicBool,
+    messages: Budget,
+    requests: Budget,
+    bytes: Budget,
     running: Semaphore,
     /// State writes, in the order the page made them, and how many the host has not answered.
     writes: Sender<(Value, Sender<Reply>)>,
     writing: AtomicUsize,
+    /// Asks for another look at the tile on the host.
+    look: Sender<()>,
+    /// Closed once the tile shows another page than this one.
+    changed: (Sender<()>, Receiver<()>),
+}
+
+/// What a session's own tasks read.
+struct Queues {
+    writes: Receiver<(Value, Sender<Reply>)>,
+    looks: Receiver<()>,
 }
 
 impl Session {
+    fn new(
+        page: Page, source: Source, object: Object, video: Option<File>, memory: Memory, acts: Option<Acts>,
+    ) -> (Arc<Self>, Queues) {
+        let (send, writes) = channel::unbounded();
+        let (look, looks) = channel::bounded(1);
+        let session = Self {
+            page,
+            size: Mutex::new(source.size),
+            source,
+            object: Mutex::new(object),
+            video,
+            acts,
+            permit: Mutex::default(),
+            memory: Mutex::new(memory),
+            world: Mutex::new(None),
+            seen: AtomicBool::new(false),
+            casting: AtomicBool::new(false),
+            messages: Budget::new(WAITING),
+            requests: Budget::new(REQUESTS),
+            bytes: Budget::new(IN_FLIGHT),
+            running: Semaphore::new(RUNNING),
+            writes: send,
+            writing: AtomicUsize::new(0),
+            look,
+            changed: channel::bounded(1),
+        };
+        (Arc::new(session), Queues { writes, looks })
+    }
+
     fn is_live(&self) -> bool {
         self.acts.is_some()
     }
 
+    /// Nothing once the user has left.
     fn act(&self, act: Act) {
-        if let Some(acts) = &self.acts {
+        if let Some(Acts { acts, .. }) = self.acts.as_ref().filter(|acts| !acts.input.is_closed()) {
             let _ = acts.try_send(act);
         }
     }
@@ -590,75 +512,73 @@ impl Session {
         format!("/{}", self.source.id)
     }
 
-    fn player(&self, video: &Video) -> String {
-        let at = self.memory.lock().unwrap().time.unwrap_or(video.start);
-        let tile = json!({
-            "live": self.is_live(), "loop": video.looped, "muted": video.muted, "at": at, "poster": video.poster.is_some(),
-        });
-        PLAYER.replace("/*tile*/", &tile.to_string())
+    fn document(&self) -> String {
+        match &self.object.lock().unwrap().body {
+            Body::Html(html) => document(&html.html),
+            Body::Video(video) => {
+                let at = self.memory.lock().unwrap().time.unwrap_or(video.start);
+                let tile = json!({
+                    "live": self.is_live(), "loop": video.looped, "muted": video.muted, "at": at,
+                    "poster": video.poster.is_some(),
+                });
+                PLAYER.replace("/*tile*/", &tile.to_string())
+            }
+        }
     }
 
     /// Answers one request of the page: with its document, the kit, or a file, or not at all.
-    async fn answer(self: Arc<Self>, paused: Paused) {
+    /// `_slot` is its place among those that wait, until the browser has the answer.
+    async fn answer(self: Arc<Self>, paused: Paused, _slot: Share) {
         let Paused { id, request, frame, resource } = paused;
-        let fail = |id: &str| self.page.post("Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"}));
         let path = request.url.strip_prefix(ORIGIN).filter(|path| path.starts_with('/'))
             .and_then(|path| decoded(path.split(['?', '#']).next().unwrap_or_default()));
         let main = resource == "Document" && frame == self.page.frame;
-        let Some(path) = path.filter(|path| !main || *path == self.path()) else {
-            if main {
-                self.follow(&request.url);
-            }
-            return fail(&id);
-        };
+        let Some(path) = path.filter(|path| !main || *path == self.path()) else { return self.refuse(&id) };
         if !matches!(request.method.as_str(), "GET" | "HEAD") {
-            return self.fulfill(&id, 405, "text/plain", Vec::new(), &[]).await;
-        }
-        if path == self.path() {
-            let body = self.object.lock().unwrap().body.clone();
-            let page = match &body {
-                Body::Html(html) => document(&html.html),
-                Body::Video(video) => self.player(video),
-            };
-            return self.fulfill(&id, 200, "text/html", page.into_bytes(), &[]).await;
-        }
-        if let Some((_, bytes)) = path.strip_prefix("/kit/").and_then(|name| KIT.iter().find(|(kit, _)| *kit == name)) {
-            let bytes = if path == "/kit/canvas-kit.js" {
-                // The page's origin is not the Mac app's scheme.
-                String::from_utf8_lossy(bytes).replace("'canvas-kit:'", "location.protocol").into_bytes()
-            } else {
-                bytes.to_vec()
-            };
-            return self.fulfill(&id, 200, mime(&path), bytes, &[]).await;
+            return self.fulfill(&id, 405, "text/plain", b"", &[]).await;
         }
         let _turn = self.running.acquire().await;
+        let mut held = self.bytes.share();
+        let own = if path == self.path() {
+            // A click in the page before this one is not one in it.
+            self.permit.lock().unwrap().reset();
+            Some(("text/html", self.document().into_bytes().into()))
+        } else {
+            kit(&path).map(|bytes| (mime(&path), bytes))
+        };
+        if let Some((kind, body)) = own {
+            if !held.grow(body.len()) {
+                return self.refuse(&id);
+            }
+            return self.fulfill(&id, 200, kind, body, &[]).await;
+        }
         let body = self.object.lock().unwrap().body.clone();
         let file = match body {
             Body::Video(video) => match path.as_str() {
                 "/media" => self.video.clone().ok_or(Missing::NotFound),
                 "/poster" => match video.poster.as_deref().and_then(media_file) {
-                    Some(poster) => self.read(&self.source.root, &poster).await,
+                    Some(poster) => self.read(&self.source.root, &poster, WHOLE, &mut held).await,
                     None => Err(Missing::NotFound),
                 },
                 _ => Err(Missing::NotFound),
             },
-            Body::Html(html) => self.read(&html.root, &path).await,
+            Body::Html(html) => self.read(&html.root, &path, WHOLE, &mut held).await,
         };
         let Ok(file) = file else {
-            return self.fulfill(&id, 404, "text/plain", b"not found".to_vec(), &[]).await;
+            return self.fulfill(&id, 404, "text/plain", b"not found", &[]).await;
         };
         let size = file.size();
         let header = request.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("range")).and_then(|(_, value)| value.as_str());
         let part = range(header, size);
         if header.is_some() && part.is_none() {
-            return self.fulfill(&id, 416, "text/plain", Vec::new(), &[("Content-Range", format!("bytes */{size}"))]).await;
+            return self.fulfill(&id, 416, "text/plain", b"", &[("Content-Range", format!("bytes */{size}"))]).await;
         }
         let (start, length) = part.unwrap_or((0, size));
-        if length > WHOLE {
-            return fail(&id);
+        if length > WHOLE || !held.grow(length as usize) {
+            return self.refuse(&id);
         }
         let Ok(bytes) = smol::unblock(move || file.read(start, length)).await else {
-            return fail(&id);
+            return self.refuse(&id);
         };
         let kind = if path == "/media" { "video/mp4" } else { mime(&path) };
         let ranges = ("Accept-Ranges", "bytes".to_owned());
@@ -670,11 +590,19 @@ impl Session {
         }
     }
 
-    async fn read(&self, root: &str, path: &str) -> Result<File, Missing> {
-        host_file(&self.source.link, root, path).await
+    /// The file `path` under `root`. One of another host is read whole, and counts as `held`.
+    async fn read(&self, root: &str, path: &str, limit: u64, held: &mut Share) -> Result<File, Missing> {
+        board_file(&self.source.link, &self.source.root, root, path, limit, |size| held.grow(size as usize)).await
     }
 
-    async fn fulfill(&self, id: &str, status: u16, kind: &str, body: Vec<u8>, headers: &[(&str, String)]) {
+    /// Aborted, a request to leave the page leaves it as it is; blocked, it would show an error.
+    fn refuse(&self, id: &str) {
+        self.page.post("Fetch.failRequest", json!({"requestId": id, "errorReason": "Aborted"}));
+    }
+
+    async fn fulfill(
+        &self, id: &str, status: u16, kind: &str, body: impl AsRef<[u8]> + Send + 'static, headers: &[(&str, String)],
+    ) {
         let mut list = vec![json!({"name": "Content-Type", "value": kind}), json!({"name": "Cache-Control", "value": "no-store"})];
         list.extend(headers.iter().map(|(name, value)| json!({"name": name, "value": value})));
         let body = smol::unblock(move || STANDARD.encode(body)).await;
@@ -684,33 +612,26 @@ impl Session {
         })).await;
     }
 
-    /// A web link that the user just clicked opens where the notes' links do.
+    /// Opens the web link that the user just activated where the notes' links open. As in Swift, a
+    /// page of another host opens none.
     fn follow(&self, url: &str) {
         let web = ["http://", "https://"].iter().any(|scheme| url.starts_with(scheme)) && !url.starts_with(ORIGIN);
-        if web && self.permit.lock().unwrap().clicked(Instant::now()) {
+        if web && !matches!(self.source.link, Link::Relay(_)) && self.permitted(true) {
             self.act(Act::Link(url.to_owned()));
         }
     }
 
     /// Runs one message of the page and settles its promise there.
-    async fn message(self: Arc<Self>, world: u64, payload: String) {
+    async fn message(self: Arc<Self>, world: u64, payload: String, _slot: Share) {
         let Ok((id, message)) = serde_json::from_str::<(u64, Value)>(&payload) else { return };
-        let admitted = {
-            let mut waiting = self.waiting.lock().unwrap();
-            let room = *waiting < WAITING;
-            *waiting += usize::from(room);
-            room
+        let reply = match Message::parse(&message) {
+            Ok(message) => self.handle(message).await,
+            Err(error) => Err(error),
         };
-        let reply = if admitted {
-            let reply = match Message::parse(&message) {
-                Ok(message) => self.handle(message).await,
-                Err(error) => Err(error),
-            };
-            *self.waiting.lock().unwrap() -= 1;
-            reply
-        } else {
-            Err("too many outstanding requests".into())
-        };
+        self.settle(world, id, reply);
+    }
+
+    fn settle(&self, world: u64, id: u64, reply: Reply) {
         let (value, error) = match reply {
             Ok(value) => (value, Value::Null),
             Err(error) => (Value::Null, error.into()),
@@ -800,35 +721,34 @@ impl Session {
         let path = place.relative()?;
         let Body::Html(html) = self.object.lock().unwrap().body.clone() else { return Err("not allowed".into()) };
         let _turn = self.running.acquire().await;
-        let file = if let Some(reference) = &html.reference {
+        let mut held = self.bytes.share();
+        let (file, at) = if let Some(reference) = &html.reference {
             let commit = reference.sha.as_ref().unwrap_or(&reference.name);
-            self.committed(&html.root, commit, &path).await.ok_or_else(|| format!("{path} not found at {}", commit.chars().take(7).collect::<String>()))
+            let at = format!(" at {}", commit.chars().take(7).collect::<String>());
+            (self.committed(&html.root, commit, &path).await.map(|bytes| File::Memory(Arc::new(bytes))), at)
         } else {
-            match self.read(&html.root, &path).await {
-                Ok(file) if file.size() > EXCERPT_BYTES => Err(format!("{path} is larger than 4 MB")),
-                Ok(file) => smol::unblock(move || file.read(0, file.size())).await.map_err(|_| format!("{path} is unreadable")),
-                Err(Missing::Refused) => return Err(format!("{path} is outside the board root")),
-                Err(_) => Err(format!("{path} not found")),
-            }
+            (self.read(&html.root, &path, EXCERPT_BYTES, &mut held).await, String::new())
+        };
+        let file = match file {
+            Ok(file) if file.size() <= EXCERPT_BYTES => Ok(file),
+            Ok(_) | Err(Missing::TooLarge) => Err(format!("{path} is larger than 4 MB")),
+            Err(Missing::Refused) => return Err(format!("{path} is outside the board root")),
+            Err(_) => Err(format!("{path} not found{at}")),
         };
         let place = place.clone();
         Ok(smol::unblock(move || {
+            let file = file.and_then(|file| file.read(0, file.size()).map_err(|_| format!("{path} is unreadable")));
             let shown = excerpt(&place, &path, file);
             (path, shown)
         }).await)
     }
 
     /// `path` as it was at `commit`, on a board whose files are on this machine.
-    async fn committed(&self, root: &str, commit: &str, path: &str) -> Option<Vec<u8>> {
+    async fn committed(&self, root: &str, commit: &str, path: &str) -> Result<Vec<u8>, Missing> {
         if matches!(self.source.link, Link::Relay(_)) || commit.starts_with('-') {
-            return None;
+            return Err(Missing::NotFound);
         }
-        let mut git = smol::process::Command::new("git");
-        git.args(["-C", root, "cat-file", "blob", &format!("{commit}:./{path}")])
-            .env("GIT_OPTIONAL_LOCKS", "0").stdin(smol::process::Stdio::null()).stderr(smol::process::Stdio::null())
-            .kill_on_drop(true);
-        let output = within(Duration::from_secs(5), git.output()).await?.ok()?;
-        (output.status.success() && output.stdout.len() as u64 <= EXCERPT_BYTES).then_some(output.stdout)
+        blob(root, commit, path).await
     }
 
     /// Queues a merge into the tile's state on the host.
@@ -846,49 +766,80 @@ impl Session {
                 params["opening"] = opening.as_str().into();
             }
             let written = api_call(&self.source.link, "object.update", params).await;
-            let last = self.writing.fetch_sub(1, Ordering::SeqCst) == 1;
+            self.writing.fetch_sub(1, Ordering::SeqCst);
             let _ = reply.try_send(match written {
                 Ok(answer) => {
-                    if last && let Some(next) = self.source.read(&answer) {
+                    if let Some(next) = self.source.read(&answer) {
                         self.adopt(next);
                     }
                     Ok(answer)
                 }
-                Err(TransportError::Server { message, .. }) => Err(message),
-                Err(error) => Err(error.to_string()),
+                Err(error) => {
+                    // The page may show what the host does not have.
+                    let _ = self.look.try_send(());
+                    Err(match error {
+                        TransportError::Server { message, .. } => message,
+                        error => error.to_string(),
+                    })
+                }
             });
         }
     }
 
-    async fn refresh(&self) {
-        if let Ok(next) = Object::load(&self.source).await
-            && self.writing.load(Ordering::SeqCst) == 0
-        {
-            self.adopt(next);
+    /// Follows the tile on the host, one look at a time. A tile that it cannot see may be another
+    /// page by now, or allow less.
+    async fn follow_tile(self: Arc<Self>, looks: Receiver<()>) {
+        while looks.recv().await.is_ok() {
+            match Object::load(&self.source).await {
+                Ok(next) => self.adopt(next),
+                Err(_) => drop(self.changed.0.close()),
+            }
         }
     }
 
-    /// Follows the tile to a newer revision: a new page loads, and new state is told to the old one.
-    fn adopt(&self, next: Object) {
-        let (reload, state) = {
-            let mut object = self.object.lock().unwrap();
-            if next.rev <= object.rev {
-                return;
-            }
-            let reload = next.body != object.body;
-            if next.zoom != object.zoom {
-                self.page.resize(next.view(*self.size.lock().unwrap(), None));
-            }
-            let state = (next.state != object.state).then(|| Value::Object(next.state.clone()));
-            *object = next;
-            (reload, state)
-        };
-        if reload {
-            self.permit.lock().unwrap().reset();
-            self.page.load(&self.path());
-        } else if let Some(state) = state {
+    /// Tells the page what is new of its tile, or ends it if the tile shows another page now.
+    fn adopt(&self, mut next: Object) {
+        let mut object = self.object.lock().unwrap();
+        if next.rev < object.rev {
+            return;
+        }
+        if !next.body.same(&object.body) {
+            self.changed.0.close();
+            return;
+        }
+        // What the page wrote since is newer.
+        if self.writing.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        next.behind = object.behind || next.body != object.body;
+        next.body = object.body.clone();
+        if next.zoom != object.zoom {
+            self.reshape(&next);
+        }
+        if next.state != object.state {
+            let state = Value::Object(next.state.clone());
             self.page.post("Runtime.evaluate", json!({"expression": format!("window.canvasKit?.receiveState({state})")}));
         }
+        *object = next;
+    }
+
+    /// Lays the page out for its tile's size and zoom, and has its pictures follow.
+    fn reshape(&self, object: &Object) {
+        let view = object.view(*self.size.lock().unwrap(), None);
+        self.page.resize(view);
+        if self.casting.load(Ordering::SeqCst) {
+            // A film's frames are cheaper as JPEG; text keeps its edges only as PNG.
+            let format = if self.video.is_some() { json!({"format": "jpeg", "quality": 90}) } else { json!({"format": "png"}) };
+            self.page.screencast(view, format);
+        }
+    }
+
+    /// Goes on answering the page until it is gone.
+    async fn serve<T>(self: &Arc<Self>, tasks: &Executor<'static>) -> Result<T, Fault> {
+        while let Some(event) = self.page.event().await {
+            self.event(event, tasks);
+        }
+        Err(Fault::Gone)
     }
 
     /// What every page does, drawn or live, with its events. The rest go back to the caller.
@@ -902,7 +853,11 @@ impl Session {
         }
         match event.method.as_str() {
             "Fetch.requestPaused" => {
-                tasks.spawn(self.clone().answer(event.params()?)).detach();
+                let paused: Paused = event.params()?;
+                match self.requests.take(1) {
+                    Some(slot) => tasks.spawn(self.clone().answer(paused, slot)).detach(),
+                    None => self.refuse(&paused.id),
+                }
             }
             "Runtime.executionContextCreated" => {
                 let params: Value = event.params()?;
@@ -914,8 +869,14 @@ impl Session {
             "Runtime.bindingCalled" => {
                 let Called { name, payload, world } = event.params()?;
                 if name == "easlWatch" {
-                    let (kind, used): (String, bool) = serde_json::from_str(&payload).ok()?;
-                    return Some(if kind == "wheel" { Told::Wheel { used } } else { Told::Escape { used } });
+                    let (kind, value): (String, Value) = serde_json::from_str(&payload).ok()?;
+                    let used = value == true;
+                    match kind.as_str() {
+                        "wheel" => return Some(Told::Wheel { used }),
+                        "escape" => return Some(Told::Escape { used }),
+                        _ => self.follow(value.as_str()?),
+                    }
+                    return None;
                 }
                 if *self.world.lock().unwrap() != Some(world) {
                     return None;
@@ -925,13 +886,22 @@ impl Session {
                     let (_, message) = serde_json::from_str::<(u64, Value)>(&payload).ok()?;
                     return (message["type"] == "video.ready").then(|| Told::Ready { failed: message["failed"] == true });
                 }
-                let ready = payload.contains("\"view.rendered\"");
-                tasks.spawn(self.clone().message(world, payload)).detach();
-                return ready.then_some(Told::Ready { failed: false });
-            }
-            "Page.windowOpen" => {
-                let params: Value = event.params()?;
-                self.follow(params["url"].as_str()?);
+                let slot = if payload.len() > MESSAGE_BYTES + 32 {
+                    Err(too_large(payload.len(), MESSAGE_BYTES))
+                } else {
+                    self.messages.take(1).ok_or_else(|| "too many outstanding requests".into())
+                };
+                match slot {
+                    Ok(slot) => {
+                        let ready = payload.contains("\"view.rendered\"");
+                        tasks.spawn(self.clone().message(world, payload, slot)).detach();
+                        return ready.then_some(Told::Ready { failed: false });
+                    }
+                    Err(error) => {
+                        let id = payload.strip_prefix('[')?.split_once(',')?.0.parse().ok()?;
+                        self.settle(world, id, Err(error));
+                    }
+                }
             }
             "Page.javascriptDialogOpening" => {
                 // As in Swift's web view, a page's alerts do nothing and its questions say no.
@@ -963,19 +933,20 @@ enum Told {
 
 struct Opened {
     session: Arc<Session>,
+    queues: Queues,
     label: Option<SharedString>,
-    writes: Receiver<(Value, Sender<Reply>)>,
 }
 
 /// Opens the tile's page and starts loading it.
 async fn open(
-    lease: Lease, source: Source, object: Object, scale: Option<f64>, memory: Memory, acts: Option<Sender<Act>>,
+    lease: Lease, source: Source, object: Object, scale: Option<f64>, memory: Memory, acts: Option<Acts>,
     label: impl Fn(SharedString),
 ) -> Result<Opened, Fault> {
     let (mut video, mut problem) = (None, None);
     if let Body::Video(tile) = &object.body {
         let limit = if acts.is_some() { PLAY_BYTES } else { STILL_BYTES };
-        match video_file(&source, &tile.path, &lease, limit, label).await {
+        let board = (&*source.board, source.opening.as_deref());
+        match video_file(&source.link, board, &source.root, &tile.path, &lease, limit, label).await {
             Ok(file) => video = Some(file),
             Err(reason) if tile.poster.is_some() && acts.is_none() => {
                 video = Some(File::Memory(Arc::default()));
@@ -984,25 +955,10 @@ async fn open(
             Err(reason) => return Err(Fault::Refused(reason.to_string())),
         }
     }
-    let page = Page::open(lease, object.view(source.size, scale), object.allow()).await?;
-    let (send, writes) = channel::unbounded();
-    let session = Arc::new(Session {
-        page,
-        size: Mutex::new(source.size),
-        source,
-        object: Mutex::new(object),
-        video,
-        acts,
-        permit: Mutex::default(),
-        memory: Mutex::new(memory),
-        world: Mutex::new(None),
-        waiting: Mutex::new(0),
-        running: Semaphore::new(RUNNING),
-        writes: send,
-        writing: AtomicUsize::new(0),
-    });
+    let page = Page::open(lease, object.view(source.size, scale), object.allow().to_vec()).await?;
+    let (session, queues) = Session::new(page, source, object, video, memory, acts);
     session.page.load(&session.path());
-    Ok(Opened { session, label: problem, writes })
+    Ok(Opened { session, queues, label: problem })
 }
 
 /// Draws the tile's page once, without anyone using it. With `known`, the key of what the viewer
@@ -1018,7 +974,7 @@ pub(super) async fn still(
         return Ok(Drawn { rev, key, image: None, size, label: None, memory });
     }
     let opened = open(engine.lease(display).await?, source, object, Some(scale), memory, None, label).await?;
-    let Opened { session, label, writes: _writes } = opened;
+    let Opened { session, label, .. } = opened;
     let tasks = Executor::new();
     let drawn = tasks.run(async {
         let settled = within(SETTLE, async {
@@ -1035,12 +991,7 @@ pub(super) async fn still(
         }).await;
         let failed = settled.transpose()?.unwrap_or(false);
         // The page's requests are answered while it draws, so that a picture is never waited for.
-        let image = future::or(async { Some(session.page.capture().await) }, async {
-            while let Some(event) = session.page.event().await {
-                session.event(event, &tasks);
-            }
-            None
-        }).await.ok_or(Fault::Gone)??;
+        let image = future::or(session.page.capture(), session.serve(&tasks)).await?;
         Ok((image, failed))
     }).await;
     drop(tasks);
@@ -1059,11 +1010,28 @@ pub(super) struct Wires {
     pub(super) control: Receiver<Control>,
 }
 
-/// Runs the tile's page until the viewer closes `input`, and then draws it as the user left it.
-/// None if it had not drawn yet.
+/// What became of a page that someone used.
+pub(super) enum Left {
+    /// They left it like this.
+    Page(Drawn),
+    /// Its tile shows another page now, which starts from there.
+    Changed(Memory),
+    /// They left before it had drawn.
+    Unseen,
+}
+
+/// Why a page that someone uses ends.
+enum End {
+    Left,
+    Unseen,
+    Changed,
+}
+
+/// Runs the tile's page until the viewer closes `input`, and then draws it as the user left it, or
+/// until the tile shows another page. `known` is the key of the still that the user sees already.
 pub(super) async fn live(
-    engine: &Engine, source: Source, display: f32, memory: Memory, wires: Wires,
-) -> Result<Option<Drawn>, Fault> {
+    engine: &Engine, source: Source, display: f32, memory: Memory, known: Option<u64>, wires: Wires,
+) -> Result<Left, Fault> {
     let Wires { input: inputs, sender, output, acts, control } = wires;
     let label = {
         let acts = acts.clone();
@@ -1071,43 +1039,60 @@ pub(super) async fn live(
     };
     let opening = async {
         let object = Object::load(&source).await?;
+        let seen = known == Some(object.key(source.size));
         let video = match &object.body {
             Body::Video(video) => Some(video.autoplay),
             Body::Html(_) => None,
         };
-        let opened = open(engine.lease(display).await?, source, object, None, memory, Some(acts.clone()), label).await?;
+        let may = Acts { acts: acts.clone(), input: sender.clone() };
+        let opened = open(engine.lease(display).await?, source, object, None, memory, Some(may), label).await?;
+        opened.session.seen.store(seen, Ordering::SeqCst);
         Ok(Some((opened, video)))
     };
     let left = async {
         sender.closed().await;
         Ok(None)
     };
-    let Some((Opened { session, writes, .. }, video)) = future::or(opening, left).await? else { return Ok(None) };
+    let Some((Opened { session, queues, .. }, video)) = future::or(opening, left).await? else { return Ok(Left::Unseen) };
     let _ = acts.try_send(Act::Label(None));
+    used(session, queues, inputs, output, control, video).await
+}
+
+/// Has the user use the page until it ends, and says what became of it.
+async fn used(
+    session: Arc<Session>, queues: Queues, inputs: Receiver<Input>, output: Sender<Output>, control: Receiver<Control>,
+    video: Option<bool>,
+) -> Result<Left, Fault> {
     let tasks: Executor<'static> = Executor::new();
-    tasks.spawn(session.clone().write_all(writes)).detach();
+    let writer = tasks.spawn(session.clone().write_all(queues.writes));
+    tasks.spawn(session.clone().follow_tile(queues.looks)).detach();
     let (frames, shown) = channel::unbounded();
-    tasks.spawn(present(session.clone(), shown, output.clone())).detach();
-    let ended = tasks.run(run(&session, &tasks, inputs, output, control, frames, video)).await;
-    let drawn = match ended {
-        Ok(true) => tasks.run(future::or(async {
-            within(LEAVE, leave(&session, video.is_some())).await.unwrap_or(Err(Fault::Slow))
-        }, async {
-            while let Some(event) = session.page.event().await {
-                session.event(event, &tasks);
-            }
-            Err(Fault::Gone)
-        })).await.map(Some),
-        ended => ended.map(|_| None),
+    let run = run(&session, &tasks, inputs, output.clone(), control, frames, video);
+    let shown = async { Err(present(&session, shown, output).await) };
+    let changed = async {
+        let _ = session.changed.1.recv().await;
+        Ok(End::Changed)
     };
-    drop(tasks);
-    drawn
+    let left = match tasks.run(future::or(changed, future::or(run, shown))).await {
+        Ok(End::Left) => tasks.run(future::or(async {
+            within(LEAVE, leave(&session)).await.unwrap_or(Err(Fault::Slow))
+        }, session.serve(&tasks))).await.map(Left::Page),
+        Ok(End::Unseen) => Ok(Left::Unseen),
+        // Where a video was says nothing about another one.
+        Ok(End::Changed) => Ok(Left::Changed(Memory { time: None, ..*session.memory.lock().unwrap() })),
+        Err(fault) => Err(fault),
+    };
+    session.page.close();
+    // What the page saved still reaches the host.
+    session.writes.close();
+    tasks.run(within(LEAVE, writer)).await;
+    left
 }
 
 /// The page as the user left it, with a video paused where it was.
-async fn leave(session: &Session, video: bool) -> Result<Drawn, Fault> {
+async fn leave(session: &Session) -> Result<Drawn, Fault> {
     session.page.post("Page.stopScreencast", json!({}));
-    if video {
+    if session.video.is_some() {
         let time = session.page.evaluate("leave()").await?.as_f64();
         session.memory.lock().unwrap().time = time;
     }
@@ -1116,7 +1101,7 @@ async fn leave(session: &Session, video: bool) -> Result<Drawn, Fault> {
     let memory = *session.memory.lock().unwrap();
     let size = *session.size.lock().unwrap();
     Ok(Drawn {
-        rev: object.rev,
+        rev: if object.behind { 0 } else { object.rev },
         key: object.key(size),
         image: Some(image),
         size: object.view(size, None).size,
@@ -1125,11 +1110,11 @@ async fn leave(session: &Session, video: bool) -> Result<Drawn, Fault> {
     })
 }
 
-/// Serves the page until the user leaves it: then whether it had drawn.
+/// Serves the page until the user leaves it.
 async fn run(
     session: &Arc<Session>, tasks: &Executor<'static>, inputs: Receiver<Input>, output: Sender<Output>,
     control: Receiver<Control>, frames: Sender<Event>, video: Option<bool>,
-) -> Result<bool, Fault> {
+) -> Result<End, Fault> {
     enum Step {
         Input(Option<Input>),
         Control(Option<Control>),
@@ -1140,7 +1125,6 @@ async fn run(
     // Until the page has drawn, the tile's still stays up and the user's input waits.
     let (mut ready, mut early) = (false, Vec::new());
     let mut wheel = Wheels::default();
-    let mut crashes = 0;
     let settle = Instant::now() + LIVE_SETTLE;
     loop {
         let step = future::or(
@@ -1154,7 +1138,7 @@ async fn run(
             }),
         ).await;
         let told = match step {
-            Step::Input(None) => return Ok(ready),
+            Step::Input(None) | Step::Control(None) => return Ok(if ready { End::Left } else { End::Unseen }),
             Step::Input(Some(input)) if !ready => {
                 if early.len() < EARLY {
                     early.push(input);
@@ -1167,13 +1151,11 @@ async fn run(
             }
             Step::Control(Some(Control::Size(size))) => {
                 *session.size.lock().unwrap() = size;
-                let view = session.object.lock().unwrap().view(size, None);
-                page.resize(view);
+                session.reshape(&session.object.lock().unwrap());
                 None
             }
-            Step::Control(_) => {
-                let session = session.clone();
-                tasks.spawn(async move { session.refresh().await }).detach();
+            Step::Control(Some(Control::Changed)) => {
+                let _ = session.look.try_send(());
                 None
             }
             Step::Event(None) => return Err(Fault::Gone),
@@ -1184,9 +1166,8 @@ async fn run(
             Some(Told::Ready { failed: true }) => return Err(Fault::Refused("Can't play video".into())),
             Some(Told::Ready { .. }) if !ready => {
                 ready = true;
-                // A film's frames are cheaper as JPEG; text keeps its edges only as PNG.
-                let format = if video.is_some() { json!({"format": "jpeg", "quality": 90}) } else { json!({"format": "png"}) };
-                page.post("Page.startScreencast", format);
+                session.casting.store(true, Ordering::SeqCst);
+                session.reshape(&session.object.lock().unwrap());
                 if let Some(autoplay) = video {
                     // The click that opened a video plays it, and is not one on its controls.
                     let mouse = |input: &Input| matches!(input, Input::Event(event) if event["kind"] == "mouse");
@@ -1208,14 +1189,7 @@ async fn run(
             Some(Told::Frame(frame)) => {
                 let _ = frames.try_send(frame);
             }
-            Some(Told::Crashed) => {
-                crashes += 1;
-                if crashes > 2 {
-                    return Err(Fault::Gone);
-                }
-                session.permit.lock().unwrap().reset();
-                page.load(&session.path());
-            }
+            Some(Told::Crashed) => return Err(Fault::Gone),
             _ => {}
         }
     }
@@ -1246,6 +1220,10 @@ impl Wheels {
 }
 
 async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
+    let focus = matches!(&event, Input::Event(event) if event["kind"] == "focus");
+    if !focus && !session.seen.load(Ordering::SeqCst) {
+        return;
+    }
     let page = &session.page;
     let mut post = |event: &Value| {
         let Some((method, params)) = input(event) else { return };
@@ -1285,8 +1263,9 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
 }
 
 /// Shows the page's frames. Each is acknowledged once the viewer has painted it, so a page that
-/// nobody sees draws nothing more, and one that is at rest sends nothing.
-async fn present(session: Arc<Session>, frames: Receiver<Event>, output: Sender<Output>) {
+/// nobody sees draws nothing more, and one that is at rest sends nothing. Ends only with the page,
+/// or if one of its pictures is not one that can be shown: neither would the next ones be.
+async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Output>) -> Fault {
     #[derive(Deserialize)]
     struct Sent {
         #[serde(rename = "sessionId")]
@@ -1309,49 +1288,286 @@ async fn present(session: Arc<Session>, frames: Receiver<Event>, output: Sender<
             }
             frame = newer;
         }
-        let Some(Sent { id, metadata }) = frame.params() else { continue };
-        let image = smol::unblock(move || picture(frame.json(), format)).await;
-        if let Some(image) = image {
-            let (painted, done) = channel::bounded(1);
-            let picture = Picture { image, size: [metadata.width, metadata.height], painted };
-            if output.send(Output::Picture(picture)).await.is_err() {
-                return;
-            }
-            let _ = done.recv().await;
+        let Some(Sent { id, metadata }) = frame.params() else { break };
+        let Some(image) = smol::unblock(move || picture(frame.json(), format)).await else { break };
+        let (painted, done) = channel::bounded(1);
+        let picture = Picture { image, size: [metadata.width, metadata.height], painted };
+        if output.send(Output::Picture(picture)).await.is_err() {
+            break;
+        }
+        if done.recv().await == Ok(true) {
+            session.seen.store(true, Ordering::SeqCst);
         }
         acknowledge(id);
+    }
+    Fault::Gone
+}
+
+/// Pages of a browser that is not there. Links to this machine, and browsers, are only on Unix.
+#[cfg(all(test, unix))]
+mod session_tests {
+    use super::super::web_engine::sent;
+    use super::*;
+    use std::fs;
+
+    /// A page that someone uses, of a browser that is not there.
+    struct Rig {
+        session: Arc<Session>,
+        queues: Queues,
+        /// What the browser is sent.
+        calls: Receiver<Vec<u8>>,
+        acts: Receiver<Act>,
+        input: Sender<Input>,
+        inputs: Receiver<Input>,
+    }
+
+    fn html(rev: u64, props: Value) -> Object {
+        let mut object = json!({"object": {"type": "html", "rev": rev, "props": {"html": "<p>"}}});
+        object["object"]["props"].as_object_mut().unwrap().extend(props.as_object().unwrap().clone());
+        Object::parse(&object, "/r", false).unwrap()
+    }
+
+    fn rig(link: Link) -> Rig {
+        let (page, calls) = Page::fake();
+        let source = Source {
+            link, board: "brd".into(), opening: Some("o1".into()), root: "/r".into(), id: "obj".into(), size: [100., 50.],
+        };
+        let ((acts, asked), (input, inputs)) = (channel::unbounded(), channel::bounded(8));
+        let may = Acts { acts, input: input.clone() };
+        let (session, queues) = Session::new(page, source, html(5, json!({})), None, Memory::default(), Some(may));
+        Rig { session, queues, calls, acts: asked, input, inputs }
+    }
+
+    fn local() -> Link {
+        Link::Socket("/nonexistent/easl.sock".into())
+    }
+
+    impl Rig {
+        fn click(&self) {
+            self.session.permit.lock().unwrap().arm(Instant::now(), Gesture::Click);
+        }
+
+        /// Handles what the page has told, and runs what that starts for as long as it can go on.
+        fn turn(&self, tasks: &Executor<'static>) {
+            smol::block_on(async {
+                while let Some(event) = future::poll_once(self.session.page.event()).await.flatten() {
+                    self.session.event(event, tasks);
+                }
+            });
+            while tasks.try_tick() {}
+        }
+
+        fn called(&self, method: &str) -> Vec<Value> {
+            std::iter::from_fn(|| self.calls.try_recv().ok()).map(|call| sent(&call))
+                .filter(|call| call["method"] == method).map(|call| call["params"].clone()).collect()
+        }
+    }
+
+    fn asks(id: usize, url: &str, resource: &str) -> Value {
+        json!({"requestId": id.to_string(), "frameId": "T", "resourceType": resource,
+            "request": {"url": url, "method": "GET", "headers": {}}})
+    }
+
+    #[test]
+    fn a_web_link_opens_once_and_only_for_the_users_own_click_on_it() {
+        let link = |url: &str| json!({"name": "easlWatch", "executionContextId": 2, "payload": json!(["link", url]).to_string()});
+        let remote = Link::Relay(easl_desktop::Relay::ssh("ssh", "host", None).unwrap());
+        for (host, clicked, url, opens) in [
+            (local(), true, "https://example.com/a", true),
+            (local(), false, "https://example.com/a", false),
+            (local(), true, "file:///etc/passwd", false),
+            (local(), true, "https://canvas-kit.easl.invalid/other", false),
+            (remote, true, "https://example.com/a", false),
+        ] {
+            let (rig, tasks) = (rig(host), Executor::new());
+            if clicked {
+                rig.click();
+            }
+            rig.session.page.feed("Runtime.bindingCalled", link(url));
+            rig.session.page.feed("Runtime.bindingCalled", link(url));
+            rig.turn(&tasks);
+            let opened: Vec<_> = std::iter::from_fn(|| rig.acts.try_recv().ok())
+                .map(|act| if let Act::Link(url) = act { url } else { panic!("another act") }).collect();
+            assert_eq!(opened, if opens { vec![url] } else { vec![] }, "{url}, clicked: {clicked}");
+        }
+        // Wherever a script sends the page or its windows right after a click, nothing opens.
+        let (rig, tasks) = (rig(local()), Executor::new());
+        rig.click();
+        rig.session.page.feed("Fetch.requestPaused", asks(1, "https://example.com/a", "Document"));
+        rig.session.page.feed("Page.windowOpen", json!({"url": "https://example.com/a", "userGesture": true}));
+        rig.turn(&tasks);
+        assert!(rig.acts.is_empty());
+        assert_eq!(rig.called("Fetch.failRequest")[0]["errorReason"], "Aborted");
+    }
+
+    #[test]
+    fn a_page_does_nothing_for_a_user_who_left_it() {
+        let rig = rig(local());
+        rig.input.close();
+        rig.click();
+        rig.session.follow("https://example.com/a");
+        rig.session.act(Act::Leave);
+        assert!(rig.acts.is_empty());
+    }
+
+    #[test]
+    fn only_another_page_ends_the_one_that_is_used() {
+        let props = json!({"html": "<p>", "ref": "main", "refSha": "a", "allowNetwork": ["x.com", "y.com"]});
+        let with = |key: &str, value: Value| {
+            let mut props = props.clone();
+            props[key] = value;
+            html(6, props)
+        };
+        for (key, value, ends) in [
+            ("state", json!({"a": 1}), false), ("zoom", json!(2), false), ("title", json!("T"), false), ("refSha", json!("b"), false),
+            ("html", json!("<b>"), true), ("allowNetwork", json!(["x.com"]), true),
+            ("allowNetwork", json!(["x.com", "y.com", "z.com"]), true), ("ref", json!("other"), true),
+        ] {
+            let rig = rig(local());
+            *rig.session.object.lock().unwrap() = html(5, props.clone());
+            // What the page still has to save hides nothing of that.
+            rig.session.writing.store(usize::from(ends), Ordering::SeqCst);
+            rig.session.adopt(with(key, value.clone()));
+            assert_eq!(rig.session.changed.0.is_closed(), ends, "{key}: {value}");
+        }
+        let rig = rig(local());
+        *rig.session.object.lock().unwrap() = html(5, props.clone());
+        rig.session.adopt(with("refSha", json!("b")));
+        let object = rig.session.object.lock().unwrap();
+        assert!(object.behind && object.body == html(5, props).body, "the page says it shows a commit that it does not");
+    }
+
+    /// The replacement of a page comes while the user types into it.
+    #[test]
+    fn typing_never_goes_on_in_a_page_that_replaced_the_one_the_user_saw() {
+        let Rig { session, queues, calls, input, inputs, .. } = rig(local());
+        let key = |plain: &str| {
+            let key = json!({"kind": "key", "action": "down", "code": 0, "plain": plain, "chars": plain, "repeat": false, "mods": 0});
+            input.try_send(Input::Event(key)).unwrap();
+        };
+        let (output, shown) = channel::bounded(4);
+        let (_control, controls) = channel::bounded(1);
+        let page = session.clone();
+        smol::block_on(async {
+            let call = async |method: &str| loop {
+                let call = sent(&within(Duration::from_secs(5), calls.recv()).await.expect("no such call").unwrap());
+                if call["method"] == method {
+                    return call["params"].clone();
+                }
+                assert_ne!(call["method"], "Input.dispatchKeyEvent", "{call}");
+            };
+            let used = smol::spawn(used(session, queues, inputs, output, controls, None));
+            page.page.feed("Runtime.executionContextCreated", json!({"context": {"id": 1, "auxData": {"isDefault": true, "frameId": "T"}}}));
+            // Nobody has seen this page: the still may be of an older one.
+            key("a");
+            let ready = json!([1, {"type": "view.rendered"}]).to_string();
+            page.page.feed("Runtime.bindingCalled", json!({"name": "easlPost", "executionContextId": 1, "payload": ready}));
+            call("Page.startScreencast").await;
+            key("b");
+            let mut png = Vec::new();
+            image::RgbaImage::new(4, 2).write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png).unwrap();
+            page.page.feed("Page.screencastFrame", json!({
+                "sessionId": 1, "data": STANDARD.encode(png), "metadata": {"deviceWidth": 100., "deviceHeight": 50.},
+            }));
+            let Ok(Output::Picture(picture)) = shown.recv().await else { panic!("no picture") };
+            picture.painted.send(true).await.unwrap();
+            call("Page.screencastFrameAck").await;
+            key("c");
+            assert_eq!(call("Input.dispatchKeyEvent").await["text"], "c");
+            // A paste that is still being read when the page goes.
+            let (text, read) = channel::bounded::<String>(1);
+            input.try_send(Input::Paste(Box::pin(async move { read.recv().await.ok() }))).unwrap();
+            while !input.is_empty() {
+                Timer::after(Duration::from_millis(1)).await;
+            }
+            page.adopt(html(6, json!({"html": "<input autofocus>"})));
+            let _ = text.try_send("secret".into());
+            key("d");
+            assert!(matches!(used.await, Ok(Left::Changed(_))));
+            let rest: Vec<Value> = std::iter::from_fn(|| calls.try_recv().ok()).map(|call| sent(&call)["method"].clone()).collect();
+            assert_eq!(rest, ["Target.disposeBrowserContext"], "the page went on");
+            assert!(input.is_closed(), "the viewer still believes that the page takes keys");
+        });
+    }
+
+    #[test]
+    fn a_page_that_asks_for_too_much_at_once_is_refused_the_rest() {
+        let (rig, tasks) = (rig(local()), Executor::new());
+        rig.session.page.feed("Runtime.executionContextCreated", json!({"context": {"id": 1, "auxData": {"isDefault": true, "frameId": "T"}}}));
+        // The browser accepts none of the answers yet.
+        for id in 0..REQUESTS + 3 {
+            rig.session.page.feed("Fetch.requestPaused", asks(id, &format!("{ORIGIN}/kit/vendor/mermaid.min.js"), "Script"));
+        }
+        rig.turn(&tasks);
+        let refused = rig.called("Fetch.failRequest");
+        assert_eq!(refused.len(), 3);
+        assert_eq!(refused[0]["requestId"], REQUESTS.to_string());
+
+        let post = |id: usize, message: Value| rig.session.page.feed("Runtime.bindingCalled", json!({
+            "name": "easlPost", "executionContextId": 1, "payload": json!([id, message]).to_string(),
+        }));
+        post(1, json!({"type": "state.get", "key": "x".repeat(MESSAGE_BYTES)}));
+        rig.turn(&tasks);
+        assert!(rig.called("Runtime.evaluate")[0]["expression"].as_str().unwrap().starts_with("__easlReply(1,null,\"message too large"));
+        for id in 0..=WAITING {
+            post(id, json!({"type": "state.set", "key": "a", "value": 1}));
+        }
+        rig.turn(&tasks);
+        let answers = rig.called("Runtime.evaluate");
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0]["expression"], format!("__easlReply({WAITING},null,\"too many outstanding requests\")"));
+    }
+
+    #[test]
+    fn an_answer_that_does_not_fit_with_those_on_their_way_is_refused() {
+        let (rig, tasks) = (rig(local()), Executor::new());
+        let held = rig.session.bytes.take(IN_FLIGHT - 100).unwrap();
+        rig.session.page.feed("Fetch.requestPaused", asks(1, &format!("{ORIGIN}/kit/canvas-kit.js"), "Script"));
+        rig.turn(&tasks);
+        assert_eq!(rig.called("Fetch.failRequest").len(), 1);
+        drop(held);
+        rig.session.page.feed("Fetch.requestPaused", asks(2, &format!("{ORIGIN}/kit/canvas-kit.js"), "Script"));
+        rig.turn(&tasks);
+        smol::block_on(tasks.run(async {
+            let answer = sent(&within(Duration::from_secs(5), rig.calls.recv()).await.unwrap().unwrap());
+            assert_eq!(answer["method"], "Fetch.fulfillRequest");
+            assert!(rig.session.bytes.take(IN_FLIGHT).is_none(), "an answer on its way takes no room");
+            rig.session.page.reply(&answer, json!({}));
+            within(Duration::from_secs(5), async {
+                while rig.session.bytes.take(IN_FLIGHT).is_none() {
+                    future::yield_now().await;
+                }
+            }).await.expect("a delivered answer still takes room");
+        }));
+    }
+
+    #[test]
+    fn a_file_in_git_is_read_only_as_far_as_an_excerpt_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ran = std::process::Command::new("git").current_dir(dir.path()).args(args)
+                .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+                .envs(["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"].map(|name| (name, "t")))
+                .output().unwrap();
+            assert!(ran.status.success(), "{args:?}: {}", String::from_utf8_lossy(&ran.stderr));
+        };
+        git(&["init", "-q"]);
+        for (name, size) in [("fits", EXCERPT_BYTES), ("over", EXCERPT_BYTES + 1), ("far", 3 * EXCERPT_BYTES)] {
+            fs::write(dir.path().join(name), vec![b'x'; size as usize]).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "x"]);
+        let read = |name: &str| smol::block_on(blob(dir.path().to_str().unwrap(), "HEAD", name)).map(|bytes| bytes.len() as u64);
+        assert_eq!(read("fits"), Ok(EXCERPT_BYTES));
+        assert_eq!((read("over"), read("far")), (Err(Missing::TooLarge), Err(Missing::TooLarge)));
+        assert_eq!(read("none"), Err(Missing::NotFound));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn files_outside_the_root_are_refused_however_they_are_reached() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("board");
-        fs::create_dir_all(root.join("sub")).unwrap();
-        fs::write(root.join("sub/clip.mp4"), "inside").unwrap();
-        fs::write(dir.path().join("secret.mp4"), "outside").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(dir.path().join("secret.mp4"), root.join("link.mp4")).unwrap();
-        let open = |path: &str| confined(&root, Path::new(path), &[]);
-        let file = open("sub/../sub/clip.mp4").unwrap_or_else(|_| panic!("a file inside the root"));
-        assert_eq!((file.size(), file.read(2, 3).unwrap()), (6, b"sid".to_vec()));
-        assert!(open(root.join("sub/clip.mp4").to_str().unwrap()).is_ok());
-        for path in ["../secret.mp4", dir.path().join("secret.mp4").to_str().unwrap(), "link.mp4"] {
-            assert!(matches!(open(path), Err(Missing::Refused)), "{path}");
-        }
-        assert!(matches!(open("sub"), Err(Missing::NotFound)), "a directory");
-        // A page may also show an image that an agent drew in a temporary directory, but no other file there.
-        fs::write(dir.path().join("chart.png"), "chart").unwrap();
-        let root = root.to_str().unwrap();
-        assert!(page_file(root, dir.path().join("chart.png").to_str().unwrap()).is_ok());
-        assert!(page_file(root, dir.path().join("secret.mp4").to_str().unwrap()).is_err());
-        assert!(page_file(root, "/etc/passwd").is_err());
-        assert!(page_file(root, "/../secret.mp4").is_err());
-    }
+    use std::{fs, path::Path};
 
     #[test]
     fn ranges_stay_inside_the_file_and_one_answer() {

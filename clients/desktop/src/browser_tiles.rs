@@ -14,12 +14,15 @@ use gpui::{
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 const STREAMS: usize = 4;
 /// The slot after the host's streams is for the one page this viewer runs itself.
 pub(super) const LOCAL: usize = STREAMS;
 const INPUTS: usize = 256;
 const DISPLAY_EDGE: f64 = 1280.;
+/// How long someone who types into a page that ended has to pause before their keys are the board's.
+const PAUSE: Duration = Duration::from_secs(1);
 const DIALOGS: usize = 16;
 pub(super) const PROMPT_BYTES: usize = 16 * 1024;
 
@@ -33,6 +36,8 @@ pub(super) struct Browsers {
     failed: HashMap<String, Option<String>>,
     drawers: Vec<(String, String)>,
     typing: Option<u64>,
+    /// When a key last came for the viewer's own page after it had ended under the user's typing.
+    stray: Option<Instant>,
     drag: Option<Drag>,
     #[cfg(target_os = "linux")]
     releases: HashMap<u8, (u64, Value)>,
@@ -370,6 +375,7 @@ impl Browsers {
                 let shown = job.clear_picture(window);
                 if browsers.typing == Some(ticket) {
                     browsers.blur();
+                    browsers.stray = (slot == LOCAL).then(Instant::now);
                 }
                 let dialog = browsers.close_dialogs(ticket, None);
                 if dialog {
@@ -419,9 +425,29 @@ impl Browsers {
 
     /// Ends the viewer's own page. Its last picture stays until its still is there.
     pub(super) fn end_local(&mut self) {
+        if self.typing.is_some_and(|ticket| self.is_local(ticket)) {
+            self.blur();
+        }
         if let Some(input) = self.jobs[LOCAL].as_ref().and_then(|job| job.input.as_ref()) {
             input.close();
         }
+    }
+
+    /// Whether the user can still use the viewer's own page of `ticket`.
+    pub(super) fn uses_local(&self, ticket: u64) -> bool {
+        self.is_local(ticket) && self.active(ticket).is_some()
+    }
+
+    /// Whether a key that comes `now` was for the viewer's own page, which ended under the user's
+    /// typing. They may not have seen that, so it is nobody's until they pause or press Esc.
+    fn stray(&mut self, key: &str, now: Instant) -> bool {
+        if self.typing.is_some_and(|ticket| self.is_local(ticket) && self.active(ticket).is_none()) {
+            self.blur();
+            self.stray = Some(now);
+        }
+        let stray = self.stray.is_some_and(|last| now.duration_since(last) < PAUSE);
+        self.stray = (stray && key != "escape").then_some(now);
+        stray
     }
 
     pub(super) fn local_image(&self) -> Option<&std::sync::Arc<gpui::RenderImage>> {
@@ -628,6 +654,7 @@ impl Browsers {
     }
 
     pub(super) fn blur(&mut self) -> bool {
+        self.stray = None;
         self.fallback_releases.clear();
         #[cfg(target_os = "linux")]
         self.releases.clear();
@@ -994,7 +1021,11 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(ticket) = self.browser_typing(window) else {
-            return false;
+            let stray = self.keyboard.is_focused(window) && self.browsers.stray(&event.keystroke.key, Instant::now());
+            if stray {
+                cx.stop_propagation();
+            }
+            return stray;
         };
         cx.stop_propagation();
         self.browser_page_key(ticket, event, held, cx);
@@ -1021,9 +1052,10 @@ impl Viewer {
     ) {
         let stroke = typed_key(event);
         if crate::terminal::release_focus(&stroke) || stroke.key == "escape" && self.web.loading(ticket) {
-            self.browsers.blur();
             if self.browsers.is_local(ticket) {
                 self.browsers.end_local();
+            } else {
+                self.browsers.blur();
             }
             self.latch_key();
             cx.notify();
@@ -1718,6 +1750,41 @@ pub(crate) mod tests {
                 let page = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
                 assert!(viewer.browsers.notice(page).is_none());
                 assert!(events.is_empty(), "dismissing the notice interacted with the page");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keys_for_the_viewers_own_page_that_ended_never_reach_the_board() {
+        with_page(|cx, handle, _events| {
+            handle.update(cx, |viewer, window, cx| {
+                let mut key = |viewer: &mut Viewer, key: &'static str| {
+                    let keystroke = Keystroke::parse(key).unwrap();
+                    let event = KeyDownEvent { native_key_code: None, keystroke, is_held: false, prefer_character_input: false };
+                    viewer.browser_key(&event, false, window, cx)
+                };
+                let enter = |viewer: &mut Viewer| {
+                    let (job, events) = job(7, "obj_page", 8);
+                    viewer.browsers.jobs[LOCAL] = Some(job);
+                    viewer.browsers.type_in(7);
+                    events
+                };
+                viewer.browsers.jobs[0] = None;
+                // The page ends by itself while the user types.
+                drop(enter(viewer));
+                assert!(key(viewer, "q") && key(viewer, "backspace"), "a key for the page is the board's");
+                assert!(key(viewer, "escape"));
+                assert!(!key(viewer, "q"), "Esc did not leave");
+                drop(enter(viewer));
+                assert!(key(viewer, "q"));
+                viewer.browsers.stray = Instant::now().checked_sub(2 * PAUSE);
+                viewer.browsers.jobs[LOCAL] = None;
+                assert!(!key(viewer, "q"), "the pause did not end it");
+                // The user ends it, and goes on with the board.
+                let _events = enter(viewer);
+                viewer.browsers.end_local();
+                assert!(!key(viewer, "q"));
             }).unwrap();
         });
     }

@@ -92,6 +92,8 @@ mod code_search;
 mod terminal_view;
 #[path = "web_engine.rs"]
 mod web_engine;
+#[path = "web_files.rs"]
+mod web_files;
 #[path = "web_message.rs"]
 mod web_message;
 #[path = "web_page.rs"]
@@ -4835,6 +4837,9 @@ impl Viewer {
     }
 
     fn move_drag(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.review.redrawn) {
+            cx.notify();
+        }
         if self.terminal_move(event, cx) || self.code_drag(event.position, event.dragging(), window, cx)
             || self.browser_move(event, window, cx)
         {

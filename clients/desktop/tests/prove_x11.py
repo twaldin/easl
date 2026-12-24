@@ -6455,6 +6455,8 @@ def prove_perf(box, viewer, easld, manifest, save):
     save()
     with ExitStack() as stack:
         display, viewer_env = software_display(box, stack)
+        # Its HTML tiles stay bare: a browser's still would come at a moment of its own.
+        viewer_env = dict(viewer_env, EASL_BROWSER="/nonexistent/browser")
         manifest["lavapipe_threads"] = int(display["LP_NUM_THREADS"])
         stack.enter_context(box.daemon("easld", easld, endpoint))
         require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")

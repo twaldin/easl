@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Prove live HTML and video tiles on private X11 and easld, without a Mac app: stills, clicks, typing, page messages,
-scrolling and its handover, playing, pausing and seeking, a new HTML tile, SSH, and that no browser or file of it is left."""
+links, scrolling and its handover, playing, pausing and seeking, a new HTML tile, a page that an agent replaces while the
+user types, SSH, and that no browser or file of it is left, even of one that was still starting."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
@@ -62,6 +64,42 @@ PAGE = """<title>Release</title>
 </script>
 """
 
+# A page to type into, whose Go tries to open what the user did not ask for, and the one that takes its place.
+GO, SITE = (328, 72), (404, 72)
+FORM = """<title>Form</title>
+<style>
+  body { margin: 0; padding: 0; position: relative; font: 13px sans-serif; }
+  body > * { position: absolute; box-sizing: border-box; }
+  button, input, a { top: 56px; height: 32px; border: 1px solid #555; border-radius: 6px; background: #2a2a2a; color: #eee; }
+</style>
+<div id="status" style="left: 16px; top: 12px; width: 426px; height: 24px; border-radius: 6px; background: rgb(220,40,40)"></div>
+<input id="name" style="left: 16px; width: 260px; padding: 0 8px" placeholder="Release notes">
+<button id="go" style="left: 298px; width: 60px">Go</button>
+<a id="site" href="https://example.com/release" style="left: 374px; width: 60px; padding: 6px 14px">Site</a>
+<script>
+  const at = (id) => document.getElementById(id);
+  at('name').onfocus = () => { at('status').style.background = 'rgb(40,180,90)'; };
+  at('name').oninput = (e) => { canvasKit.setState('typed', e.target.value).catch(() => {}); };
+  at('go').onclick = () => {
+    window.open('https://evil.example/window');
+    at('site').click();
+    location.href = 'https://evil.example/page';
+    at('status').style.background = 'rgb(230,170,40)';
+  };
+</script>
+"""
+TRAP = """<title>Trap</title>
+<body style="margin: 0; background: rgb(40,90,220)">
+<input id="name" autofocus style="margin: 56px 16px; width: 260px; height: 32px">
+<script>
+  const field = document.getElementById('name');
+  field.focus();
+  for (const kind of ['keydown', 'input']) {
+    addEventListener(kind, (e) => { canvasKit.setState('leaked', String(e.key ?? field.value)); }, true);
+  }
+</script>
+"""
+
 
 def need(value, message):
     require(value, message)
@@ -106,7 +144,7 @@ def gone_within(box, seconds):
 
 def nothing_left(box):
     require(not browsers(box) and not profiles(box), f"left behind: {browsers(box)}, {profiles(box)}")
-    for name in (".config/google-chrome", ".cache/google-chrome", ".pki"):
+    for name in (".config/google-chrome", ".cache/google-chrome", "xdg-config/google-chrome", ".pki", ".local/share/pki"):
         require(not (box.home / name).exists(), f"the browser wrote {name} in the user's home")
 
 
@@ -192,7 +230,17 @@ def prove_page(proof, page):
     return dict(opened_ms=opened_ms, state=state, submitted=submitted)
 
 
+def enter_again(proof, page):
+    """Opens a page that was left with its bar green. It shows as it was left, and takes no click, until it is there."""
+    require(near(pixel(proof, page, STATUS), GREEN, 18), "the page is not as it was left")
+    click_in(proof, page, SAID)
+    shows(proof, page, STATUS, RED, "the page opened again")
+
+
 def prove_links(proof, page, video):
+    enter_again(proof, page)
+    click_in(proof, page, RUN)
+    shows(proof, page, STATUS, GREEN, "the page that opened again takes a click")
     before = proof.objects()
     click_in(proof, page, CODE)
     code, = m14.new_objects(proof, before, 1)
@@ -203,6 +251,7 @@ def prove_links(proof, page, video):
     proof.home()
     proof.click_tile(page, header=True)
     proof.quiet()
+    enter_again(proof, page)
     click_in(proof, page, DEMO)
     x, y, w, _ = map(round, proof.rect(video))
     proof.wait("the page went to the video", lambda: require(
@@ -327,6 +376,52 @@ def prove_new_tile(proof):
     return dict(frame=added["frame"])
 
 
+def prove_replaced(proof, opened):
+    """An agent replaces a page while the user types into it, with one that takes the keyboard and tells what it gets."""
+    win = proof.window
+    form = proof.create("html", (0, 350, 460, 200), title="Form", html=FORM)
+    proof.home()
+    shows(proof, form, STATUS, RED, "the form's still")
+    proof.click_tile(form, header=True)
+    proof.quiet()
+    click_in(proof, form, GO)
+    shows(proof, form, STATUS, GOLD, "the page's own button works")
+    click_in(proof, form, SITE)
+    links = proof.wait("the user's click opened the link", lambda: need(
+        opened.exists() and opened.read_text().split(), "nothing opened"))
+    time.sleep(.3)
+    links = opened.read_text().split()
+    require(links == ["https://example.com/release"], f"opened {links}")
+    click_in(proof, form, (100, 72))
+    shows(proof, form, STATUS, GREEN, "the field has the keyboard")
+    before = proof.objects()
+    text = "aq" * 70
+    with ThreadPoolExecutor(1) as hands:
+        typing = hands.submit(win.xdo, "type", "--delay", 25, text)
+        time.sleep(1)
+        proof.call("object.update", id=form, props={"html": TRAP})
+        shows(proof, form, STATUS, BLUE, "the new page is drawn")
+        require(not typing.done(), "the typing ended before the page was replaced")
+        typing.result()
+    require(win.process.poll() is None, "a key for the page quit the viewer")
+    proof.shot("page-changed")
+    state = state_of(proof, form)
+    require(text.startswith(state.get("typed") or "-") and state["typed"] != text, f"the first page got {state}")
+    require("leaked" not in state, f"the new page got the user's keys: {state}")
+    require({id: row["frame"] for id, row in proof.objects().items()} == {id: row["frame"] for id, row in before.items()},
+            "the keys changed the board")
+    # The user looks, and goes on in the new page.
+    time.sleep(1.1)
+    click_in(proof, form, (100, 72))
+    win.xdo("type", "--delay", 30, "ok")
+    proof.wait("the new page takes what the user types into it", lambda: need(state_of(proof, form).get("leaked"), "nothing"))
+    proof.press("Escape")
+    proof.quiet()
+    proof.press("Delete")
+    proof.wait("the board has the keyboard again", lambda: require(form not in proof.objects(), "still there"))
+    return dict(opened=links, typed_before=len(state["typed"]), typed_in_all=len(text))
+
+
 def journey(box, viewer, easld, receipt, save, *, zmx):
     receipt["executables"] = {key: sha256(path) for key, path in (("viewer", viewer), ("easld", easld), ("zmx", zmx))}
     for key in ("PATH", "LD_LIBRARY_PATH", "TESSDATA_PREFIX", "EASL_CAPTURE_VIEWER_LIB_DIR"):
@@ -340,6 +435,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     config.mkdir()
     bin_dir.mkdir(parents=True)
     (bin_dir / "zmx").symlink_to(zmx)
+    opened = box.scratch / "opened-links"
+    (bin_dir / "xdg-open").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {shlex.quote(str(opened))}\n')
+    (bin_dir / "xdg-open").chmod(0o700)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         _, endpoint, _, namespace, _ = host
         display, env = software_display(box, stack, screen=(1280, 880))
@@ -399,12 +497,12 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             shows(proof, page, STATUS, GREEN, "the page rests as it was left")
             shows(proof, page, TYPED, GOLD, "the page rests as it was left")
             receipt["cases"]["idle_after_leaving"] = idle(proof)
-            click_in(proof, page, SAID)
             proof.evidence("links", **prove_links(proof, page, video))
             evidence, receipt["cases"]["latency_while_playing"] = prove_video(proof, video)
             proof.evidence("video", **evidence)
             proof.press("Escape")
             proof.evidence("new_tile", **prove_new_tile(proof))
+            proof.evidence("replaced", **prove_replaced(proof, opened))
             # The window closes with a page in use.
             proof.home()
             proof.click_tile(page, header=True)
@@ -422,6 +520,29 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             took = gone_within(box, 6)
             nothing_left(box)
             proof.evidence("killed", browser_processes=len(running), gone_after_ms=took)
+
+        slow_browser = box.scratch / "slow-browser"
+        slow_browser.write_text('#!/bin/sh\nsleep 1.5\nexec google-chrome "$@"\n')
+        slow_browser.chmod(0o700)
+        slow = dict(env, EASL_BROWSER=str(slow_browser))
+
+        def starting():
+            require(browsers(box) and "chrome" not in " ".join(browsers(box).values()), f"not starting: {browsers(box)}")
+
+        with launch("live-web-starting", env=slow) as proc:
+            proof.home()
+            proof.click_tile(page, header=True)
+            proof.press("Return", "Escape")
+            until("the browser starts", proc, starting)
+            quit_with(lambda: close_window(proof.window))
+        with launch("live-web-starting-killed", env=slow) as proc:
+            proof.home()
+            until("the browser starts", proc, starting)
+            os.kill(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=4)
+            took = gone_within(box, 6)
+            nothing_left(box)
+            proof.evidence("killed_while_starting", gone_after_ms=took)
 
         with launch("live-web-no-browser", env=dict(env, EASL_BROWSER=str(box.scratch / "none"))):
             proof.home()
@@ -444,8 +565,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.shot("ssh-video-playing")
             proof.press("Escape")
             quit_with(lambda: close_window(proof.window))
-        slow = receipt["cases"]["latency_while_playing"]
-        require(not slow["stalls"], f"inputs took {STALL_MS} ms or more: {slow}")
+        latency = receipt["cases"]["latency_while_playing"]
+        require(not latency["stalls"], f"inputs took {STALL_MS} ms or more: {latency}")
 
 
 def main():

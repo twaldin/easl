@@ -5,7 +5,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
 
-const MESSAGE_BYTES: usize = 64 * 1024;
+pub(super) const MESSAGE_BYTES: usize = 64 * 1024;
 const VALUE_BYTES: usize = 16 * 1024;
 pub(super) const STATE_BYTES: usize = 256 * 1024;
 const MAX_LINE: usize = 10_000_000;
@@ -45,7 +45,7 @@ fn size_of(value: &Value) -> usize {
     serde_json::to_string(value).map_or(usize::MAX, |text| text.len())
 }
 
-fn too_large(size: usize, limit: usize) -> String {
+pub(super) fn too_large(size: usize, limit: usize) -> String {
     format!("message too large ({size} bytes, limit {limit})")
 }
 
@@ -204,11 +204,6 @@ impl Permit {
 
     pub(super) fn reset(&mut self) {
         self.0 = None;
-    }
-
-    /// Whether a click armed it a moment ago, which following a link takes; this spends nothing.
-    pub(super) fn clicked(&self, now: Instant) -> bool {
-        self.0.is_some_and(|(at, gesture)| gesture != Gesture::Key && now.duration_since(at) <= PERMIT)
     }
 
     pub(super) fn spend(&mut self, now: Instant, navigation: bool) -> bool {

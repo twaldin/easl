@@ -18,7 +18,7 @@ pub use transport::{AttentionLifecycle, BrowserCommand, browser_call, browser_su
 pub use transport::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, PreviewError,
     changes_preview, code_preview, expand_tabs, image_original, image_preview, media_file, note_preview, tile_render_preview,
-    api_call, copy_host_file,
+    HostFile, api_call, copy_host_file,
     FollowPlace, follow_history, reaim_follow_file,
 };
 #[cfg(all(target_os = "linux", feature = "viewer"))]

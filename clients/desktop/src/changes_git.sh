@@ -1,14 +1,13 @@
-# Reads what a changes tile compares, after a Stage, Unstage, Discard or one's undo.
-# The first line printed is the verdict. An action that changed something then says what it replaced.
-# The sections after it are each led by the line $cut, which the caller makes up so that no file has it.
+# Reads what a changes tile compares (`list`), or does a Stage, Unstage or Discard, or takes one back (`undo`).
+# The first line printed is the verdict. An action first prepares everything it writes. Then it looks once
+# more that nothing changed, and publishes it in one step. What it replaced stays in $keep for its undo.
 set -f
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_COMMON_DIR
 export LC_ALL=C GIT_OPTIONAL_LOCKS=0
-cut=$1 op=$2 how=$3 size=$4 root=$5 ref=$6 tree=$7 base=$8 path=$9
-shift 9
-old=$1 a=$2 b=$3 c=$4 d=$5
-shift 5
-tab=$(printf '\t')
+cut=$1 op=$2 root=$3 ref=$4 tree=$5 base=$6
+shift 6
+tab=$(printf '\t') nl='
+'
 
 say() { printf '%s\n' "$@"; }
 quit() {
@@ -17,40 +16,18 @@ quit() {
 }
 g() { git --literal-pathspecs -c core.fsmonitor=false "$@"; }
 
+# The dot keeps a line break that a name ends in, which `$(...)` drops. Such a repository is refused.
 cd -P -- "$root" 2>/dev/null || quit missing
-prefix=$(g rev-parse --show-prefix 2>/dev/null) && top=$(g rev-parse --show-toplevel) || quit missing
+prefix=$(g rev-parse --show-prefix 2>/dev/null) && top=$(g rev-parse --show-toplevel && echo .) || quit missing
 if [ -n "$ref" ]; then
-  cd -P -- "$tree" 2>/dev/null && top=$(g rev-parse --show-toplevel) || quit missing
+  cd -P -- "$tree" 2>/dev/null && top=$(g rev-parse --show-toplevel && echo .) || quit missing
   [ "$(g symbolic-ref -q HEAD)" = "refs/heads/${ref#refs/heads/}" ] || quit commits
 fi
-cd -P -- "$top" || quit missing
+top=${top%"$nl".}
+cd -P -- "$top" && dir=$(g rev-parse --absolute-git-dir && echo .) || quit missing
+dir=${dir%"$nl".}
+case $top$dir in *"$nl"*) quit missing ;; esac
 head=$(g rev-parse -q --verify 'HEAD^{commit}') || quit missing
-case $base in
-HEAD | head) base=$head ;;
-merge-base)
-  if at=$(g symbolic-ref -q refs/remotes/origin/HEAD); then
-    at=${at#refs/remotes/}
-  else
-    for at in main master ''; do
-      g show-ref -q --verify "refs/heads/$at" && break
-    done
-  fi
-  base=$(g merge-base "$at" HEAD) || quit missing
-  ;;
-*) base=$(g rev-parse -q --verify --end-of-options "$base^{commit}") || quit missing ;;
-esac
-
-n=$#
-for spec; do
-  case $spec in
-  '') continue ;;
-  /*) ;;
-  *) spec=$prefix$spec ;;
-  esac
-  set -- "$@" "$spec"
-done
-shift "$n"
-[ $# -gt 0 ] || set -- "${prefix:-.}"
 
 # As easld reads the diff that the tile shows: a configured filter never runs for it.
 off=
@@ -61,15 +38,41 @@ for key in $(g config --name-only --get-regexp '^filter\..*\.(clean|process|requ
   *) off="$off -c $key=" ;;
   esac
 done
-args="$off -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false -c diff.suppressBlankEmpty=false
-  diff --no-ext-diff --no-textconv --color=never --no-relative -M -U3 --src-prefix=a/ --dst-prefix=b/
-  --submodule=short --ignore-submodules=dirty --full-index"
-export args
-diffs() { g $args "$@"; }
 
 list() {
-  say "$cut" "$top" "$head" "$base" "$cut"
-  diffs "$base" -- "$@" || return
+  case $base in
+  HEAD | head) base=$head ;;
+  merge-base)
+    if at=$(g symbolic-ref -q refs/remotes/origin/HEAD); then
+      at=${at#refs/remotes/}
+    else
+      for at in main master ''; do
+        g show-ref -q --verify "refs/heads/$at" && break
+      done
+    fi
+    base=$(g merge-base "$at" HEAD) || quit missing
+    ;;
+  *) base=$(g rev-parse -q --verify --end-of-options "$base^{commit}") || quit missing ;;
+  esac
+  n=$#
+  for spec; do
+    case $spec in
+    '') continue ;;
+    /*) ;;
+    *) spec=$prefix$spec ;;
+    esac
+    set -- "$@" "$spec"
+  done
+  shift "$n"
+  [ $# -gt 0 ] || set -- "${prefix:-.}"
+
+  args="$off -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false -c diff.suppressBlankEmpty=false
+    diff --no-ext-diff --no-textconv --color=never --no-relative -M -U3 --src-prefix=a/ --dst-prefix=b/
+    --submodule=short --ignore-submodules=dirty --full-index"
+  export args
+  # Each section is led by the line $cut, which the caller makes up so that no file has it.
+  say ok "$cut" "$top" "$dir" "$head" "$base" "$cut"
+  g $args "$base" -- "$@" || return
   say "$cut"
   g ls-files -z --others --exclude-standard -- "$@" | xargs -0 -n 256 sh -c '
     n=0
@@ -82,230 +85,380 @@ list() {
     done
     exit 255' sh 2>/dev/null
   say "$cut"
-  diffs --cached "$head" -- "$@" || return
+  g $args --raw --no-abbrev --cached "$head" -- "$@" || return
   say "$cut"
-  diffs -- "$@" || return
+  g $args --raw --no-abbrev --no-renames -- "$@" || return
   say "$cut"
-  [ "$base" = "$head" ] || diffs "$head" -- "$@" || return
+  [ "$base" = "$head" ] || g $args "$head" -- "$@" || return
   say "$cut" end
 }
+
+if [ "$op" = list ]; then
+  list "$@"
+  exit
+fi
+
+began=$(date +%s)
+limit=$1 size=$2 place=$3 path=$4 old=$5
+shift 5
+# What HEAD, the index and the working tree must have at the path, then HEAD and the index at its old name.
+at_head=$1 at_index=$2 at_work=$3 old_head=$4 old_index=$5
+shift 5
+case $op in
+undo) token=$1 to_index=$2 to_old=$3 to_work=$4 how=file ;;
+*)
+  exec=$1 edits=$2 how=file
+  [ -z "$edits" ] || how=hunk
+  ;;
+esac
 
 # A path has no `..` and no `.git`, and none of its folders is a link, which could lead out.
 inside() {
   case $1 in
   '' | /* | .. | ../* | */.. | */../* | .git | .git/* | */.git | */.git/*) return 1 ;;
   esac
-  dir=$1
-  while [ "$dir" != "${dir%/*}" ]; do
-    dir=${dir%/*}
-    [ ! -L "$dir" ] || return 1
+  x=$1
+  while [ "$x" != "${x%/*}" ]; do
+    x=${x%/*}
+    [ ! -L "$x" ] || return 1
   done
 }
 
 committed() {
   x=$(g ls-tree "$head" -- "$1")
   x=${x%%"$tab"*}
-  if [ -n "$x" ]; then printf %s "${x%% *} ${x##* }"; else printf %s -; fi
+  # A folder there is no file.
+  case $x in '' | 040000*) printf %s - ;; *) printf %s "${x%% *} ${x##* }" ;; esac
 }
 
-# What the index has at a path; `ita` for `git add -N`, which has no text there yet.
+# The index's mode and blob of exactly this path, `-` for none, or `ita` for `git add -N`, which has no
+# text there yet. Anything else is `other`: a conflict, a flag such as sparse checkout's, or a folder
+# where the path has a file or the other way round.
 indexed() {
-  [ -n "$1" ] || {
+  x=$(g ls-files -sv -- "$1")
+  case $x in
+  '')
+    x=$1
+    while [ "$x" != "${x%/*}" ]; do
+      x=${x%/*}
+      if g rev-parse -q --verify ":0:$x" >/dev/null 2>&1; then
+        printf other
+        return
+      fi
+    done
     printf %s -
     return
-  }
-  x=$(g ls-files -s -- "$1")
+    ;;
+  'H '*) ;;
+  *)
+    printf other
+    return
+    ;;
+  esac
   x=${x%%"$tab"*}
+  x=${x#H }
   x=${x% 0}
-  if [ "${x#* }" = "$(git hash-object --stdin </dev/null)" ] && [ "$(committed "$1")" = - ] &&
+  if [ "$(g rev-parse -q --verify ":0:$1" 2>/dev/null)" != "${x#* }" ]; then
+    x=other
+  elif [ "${x#* }" = "$(git hash-object --stdin </dev/null)" ] && [ "$(committed "$1")" = - ] &&
     [ -z "$(g diff --cached --name-only "$head" -- "$1")" ]; then
     x=ita
   fi
-  printf %s "${x:--}"
+  printf %s "$x"
 }
 
-# What the working tree has at a path, hashed as the options say.
+# A file's kind, the hash of its very bytes and its permissions as `ls` has them, `-` for no file, or
+# `other` for a folder and the like.
 held() {
-  file=$1
-  shift
-  if [ -L "$file" ]; then
-    printf '120000 %s' "$(printf %s "$(readlink -- "$file")" | git hash-object "$@" --stdin)"
-  elif [ -f "$file" ]; then
+  if [ -L "$1" ]; then
+    x="120000 $(readlink -n -- "$1" | git hash-object --stdin)"
+  elif [ -f "$1" ]; then
     x=100644
-    [ ! -x "$file" ] || x=100755
-    printf '%s %s' "$x" "$(g $off hash-object "$@" -- "$file")"
-  elif [ -e "$file" ]; then
-    printf other
+    [ ! -x "$1" ] || x=100755
+    x="$x $(git hash-object --stdin <"$1")"
+    case $x in *' ') ;; *) x="$x $(printf %.10s "$(ls -ld -- "$1")")" ;; esac
+  elif [ -e "$1" ]; then
+    x=other
   else
-    printf %s -
+    x=-
   fi
+  case $x in *' ') x=other ;; esac
+  printf %s "$x"
 }
 
-# Whether the working tree still has what the tile showed, by Git's hash of it or its bytes' own.
-shown() {
-  x=$(held "$path")
-  [ "${x#100??? }" = "$c" ] && return
-  x=$(held "$path" --no-filters)
-  [ "${x#100??? }" = "$c" ]
+# Whether HEAD and the index still have what the tile showed, or for an undo of a Stage or Unstage, the index
+# what that left. A Discard changes only the file, and so does its undo.
+unmoved() {
+  [ "$op" != undo ] || [ -n "$index_only" ] || return 0
+  [ "$(indexed "$path")" = "$at_index" ] || return
+  [ -z "$old" ] || [ "$(indexed "$old")" = "$old_index" ] || return
+  [ "$op" != undo ] || return 0
+  [ "$(g rev-parse -q --verify 'HEAD^{commit}')" = "$head" ] &&
+    [ "$(committed "$path")" = "$at_head" ] && { [ -z "$old" ] || [ "$(committed "$old")" = "$old_head" ]; }
 }
 
-# Applies the patch on stdin, which stays open after it.
-patch() {
-  [ "$how" != reverse ] || set -- -R "$@"
-  head -c "$size" | g -c apply.ignoreWhitespace=no apply --whitespace=nowarn "$@" -
+filtered() {
+  case $(g check-attr filter -- "$path") in
+  *': filter: unspecified' | *': filter: unset') return 1 ;;
+  esac
+}
+
+# Nobody would hear of an action that ends once the viewer has given up on it.
+in_time() { [ $(($(date +%s) - began)) -lt "$limit" ] || quit slow; }
+
+# Gives the file $1 the name $name, unless something has taken it.
+settle() {
+  [ ! -e "$name" ] && [ ! -L "$name" ] || return
+  if [ ! -L "$1" ] && ln -- "$1" "$name" 2>/dev/null; then
+    rm -f -- "$1"
+    return
+  fi
+  mv -n -- "$1" "$name" 2>/dev/null
+  [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+
+keep=$dir/easl/$cut lock= fresh= aside= kept=
+clean() {
+  if [ -n "$aside" ] && ! settle "$aside"; then
+    mv -f -- "$aside" "$keep/work" && kept=1
+  fi
+  [ -z "$fresh" ] || rm -f -- "$fresh"
+  [ -z "$lock" ] || rm -f -- "$lock"
+  [ -n "$kept" ] || rm -rf -- "$keep"
+}
+
+[ "$dir" = "$place" ] || quit stale
+[ "$op" != undo ] || [ -d "$dir/easl/$token" ] || quit stale
+# To undo a Stage or an Unstage changes only the index. The file may have gone on since.
+index_only=
+[ "$op" != undo ] || [ "$to_work" != "$at_work" ] || index_only=1
+was=$at_work converted=
+if [ -z "$index_only" ]; then
+  inside "$path" && { [ -z "$old" ] || inside "$old"; } || quit outside
+  was=$(held "$path")
+fi
+# Without the permissions, which Git does not show.
+seen=${was% -*}
+if [ "$op" = undo ]; then
+  [ "$was" = "$at_work" ] || quit stale
+else
+  [ -z "$old" ] || { [ ! -e "$old" ] && [ ! -L "$old" ]; } || quit stale
+  if [ "${seen#100??? }" != "${at_work#100??? }" ]; then
+    # Git shows a file with converted line endings as it would store it, by the hash of that.
+    case $seen in 100*) ;; *) quit stale ;; esac
+    converted=1
+    [ "$(g $off hash-object "--path=$path" --stdin <"$path")" = "${at_work#100??? }" ] || quit stale
+  fi
+  [ "${seen%% *}" = "${at_work%% *}" ] || [ "$(g config --type=bool core.fileMode)" = false ] || quit stale
+fi
+unmoved || quit stale
+
+trap clean EXIT
+trap 'exit 1' HUP INT TERM
+(umask 077 && mkdir -p -- "$dir/easl" && mkdir -- "$keep") || quit failed
+find "$dir/easl" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf -- {} + 2>/dev/null
+
+# The lines of $keep/from, from line $1 on, $2 of them.
+lines() { [ "$2" -eq 0 ] || tail -n "+$1" "$keep/from" | head -n "$2"; }
+# The bytes of stdin, which stays open after them, from byte $1 on, $2 of them.
+bytes() { [ "$2" -eq 0 ] || tail -c "+$1" "$keep/edits" | head -c "$2"; }
+# Makes $keep/new out of $keep/from. An edit names a line, how many lines go, and how many bytes of stdin
+# those lines must have and how many take their place.
+splice() {
+  [ -z "$converted" ] || [ "$op" != discard ] || quit converted
+  ! filtered || quit converted
+  head -c "$size" >"$keep/edits"
+  from=1 at=1
+  set -- $edits
+  while [ $# -gt 0 ]; do
+    lines "$from" $(($1 - from)) >>"$keep/new"
+    lines "$1" "$2" >"$keep/there"
+    bytes "$at" "$3" | cmp -s - "$keep/there" || quit stale
+    bytes $((at + $3)) "$4" >>"$keep/new"
+    from=$(($1 + $2)) at=$((at + $3 + $4))
+    shift 4
+  done
+  tail -n "+$from" "$keep/from" >>"$keep/new"
+}
+
+# Git on the new index. The variable leads the command itself: before a function, old shells keep it set.
+n() { GIT_INDEX_FILE=$keep/next git --literal-pathspecs -c core.fsmonitor=false "$@"; }
+
+# What the index is to have, whose text is in Git before the index is touched.
+prepare_index() {
+  want_old=$old_index
+  case $op-$how in
+  stage-file)
+    [ -z "$old" ] || want_old=-
+    if [ "$at_work" = - ]; then
+      want=-
+      return
+    fi
+    [ ! -e "$dir/index" ] || cp -p -- "$dir/index" "$keep/next" || quit failed
+    n update-index --add -- "$path" 2>/dev/null || quit failed
+    want=$(GIT_INDEX_FILE=$keep/next && export GIT_INDEX_FILE && indexed "$path")
+    rm -f -- "$keep/next"
+    # Unless a filter has its say, Git stores just what the tile showed.
+    [ "${want#* }" = "${at_work#* }" ] || filtered || quit stale
+    ;;
+  unstage-file)
+    want=$at_head
+    [ -z "$old" ] || want_old=$old_head
+    ;;
+  undo-*)
+    want=$to_index want_old=$to_old
+    stored "$want" index && stored "$want_old" old || quit stale
+    ;;
+  *)
+    git cat-file blob "${at_index#* }" >"$keep/from" || quit failed
+    splice
+    want="${at_index%% *} $(git hash-object -w --stdin <"$keep/new")"
+    ;;
+  esac
+}
+
+# Git may have let go of the text of an entry since the action took it out of the index.
+stored() {
+  case $1 in
+  - | ita | '') return 0 ;;
+  esac
+  [ "$(git hash-object -w --stdin <"$dir/easl/$token/$2")" = "${1#* }" ]
 }
 
 point() {
   case $2 in
-  -) g update-index --force-remove -- "$1" ;;
-  ita) g update-index --force-remove -- "$1" && g add -N -- "$1" ;;
-  *) g update-index --add --replace --cacheinfo "${2%% *},${2#* },$1" ;;
+  -) n update-index --force-remove -- "$1" ;;
+  ita)
+    n update-index --force-remove -- "$1" &&
+      n add -N -f -- "$1"
+    ;;
+  *) n update-index --add --cacheinfo "${2%% *},${2#* },$1" ;;
   esac
 }
 
-points() { point "$path" "$b" && { [ -z "$old" ] || point "$old" "$d"; }; }
-
-stage() {
-  if [ -n "$old" ] && [ "$(indexed "$old")" != - ]; then
-    g add -A -- "$path" "$old"
+# Under Git's own lock, a copy of the index takes the place of the index. The copy keeps its time, by which
+# Git knows the files that may have changed just after it was written.
+publish_index() {
+  if [ "$want" = "$at_index" ] && [ "$want_old" = "$old_index" ]; then quit same; fi
+  case $at_index in - | ita) ;; *) git cat-file blob "${at_index#* }" >"$keep/index" || quit failed ;; esac
+  case $old_index in - | '') ;; *) git cat-file blob "${old_index#* }" >"$keep/old" || quit failed ;; esac
+  in_time
+  [ ! -L "$dir/index" ] || quit failed
+  if ! (set -C && : >"$dir/index.lock") 2>/dev/null; then
+    [ -e "$dir/index.lock" ] && quit locked
+    quit failed
+  fi
+  lock=$dir/index.lock
+  unmoved && { [ -n "$index_only" ] || [ "$(held "$path")" = "$was" ]; } || quit stale
+  [ ! -e "$dir/index" ] || cp -p -- "$dir/index" "$keep/next" || quit failed
+  # A name goes first: the other one may be a folder where it was a file.
+  if [ -n "$old" ] && [ "$want_old" = - ]; then
+    point "$old" - && point "$path" "$want"
   else
-    g add -A -- "$path"
-  fi
+    point "$path" "$want" && { [ -z "$old" ] || point "$old" "$want_old"; }
+  fi 2>/dev/null || quit failed
+  (
+    GIT_INDEX_FILE=$keep/next
+    export GIT_INDEX_FILE
+    [ "$(indexed "$path")" = "$want" ] && { [ -z "$old" ] || [ "$(indexed "$old")" = "$want_old" ]; }
+  ) || quit failed
+  mv -f -- "$keep/next" "$lock" && mv -f -- "$lock" "$dir/index" || quit failed
+  lock= now=$was
 }
 
-unstage() { g reset -q "$head" -- "$path" ${old:+"$old"}; }
-
-# Writes a blob to a path by way of a new file beside it, so that no reader sees half of it.
-put() {
-  if [ "$1" = - ]; then
-    rm -f -- "$path" || return
-    dir=$path
-    while [ "$dir" != "${dir%/*}" ]; do
-      dir=${dir%/*}
-      rmdir -- "$dir" 2>/dev/null || break
-    done
-    return 0
-  fi
-  new=.easl-$cut
-  case $path in
-  */*) mkdir -p -- "${path%/*}" && new=${path%/*}/$new || return ;;
-  esac
-  case $1 in
-  120000*) ln -s -- "$(git cat-file blob "${1#* }")" "$new" ;;
-  *)
-    if [ "$2" = smudge ]; then
-      g cat-file --filters "--path=$path" "${1#* }"
-    else
-      git cat-file blob "${1#* }"
-    fi >"$new" && case $1 in 100755*) chmod +x "$new" ;; esac
-    ;;
-  esac && { [ ! -L "$path" ] || rm -f -- "$path"; } && mv -f -- "$new" "$path" && return
-  rm -f -- "$new"
-  return 1
-}
-
-broken() {
-  case $why in
-  *index.lock*) say locked ;;
-  *'does not apply'* | *'does not match'* | *'does not exist'* | *'already exists'*) say stale ;;
-  *) say failed ;;
-  esac
-}
-
-to_index() {
-  was=$(indexed "$path") old_was=$(indexed "$old")
-  why=$("$@" 2>&1) || {
-    broken
-    return
-  }
-  say ok "index$tab$was$tab$(indexed "$path")$tab$old_was$tab$(indexed "$old")"
-}
-
-# The bytes it replaces are kept as a Git object first, for its undo.
-to_tree() {
-  was=$(held "$path" -w --no-filters)
-  case $was in other | *' ')
-    say failed
-    return
-    ;;
-  esac
-  if [ "$op" = discard ] && ! shown; then
-    say stale
-    return
-  fi
-  why=$("$@" 2>&1) || {
-    broken
-    return
-  }
-  say ok "tree$tab$was$tab$(held "$path" -w --no-filters)$tab-$tab-"
-}
-
-act() {
-  if [ "$b" = = ]; then
-    # Git prints no hash for a pure rename: the index still has what HEAD has at the old name.
-    x=$(committed "$old")
-    b=$(indexed "$path")
-    [ "${b#* }" = "${x#* }" ] || b==
-    c=${b#* }
-  fi
-  if ! inside "$path" || { [ -n "$old" ] && ! inside "$old"; }; then
-    say outside
-    return
-  fi
-  if [ -n "$(g ls-files -u -- "$path")" ]; then
-    say unmerged
-    return
-  fi
-  case $op in
-  stage | unstage | discard)
-    # Unstage only puts back HEAD's version, whatever the working tree has.
-    if [ "$(committed "$path")" != "$a" ] || [ "$(indexed "$path")" != "$b" ] ||
-      { [ "$op-$how" != unstage-file ] && ! shown; } ||
-      { [ -n "$old" ] && { [ -e "$old" ] || [ -L "$old" ]; }; }; then
-      say stale
-      return
-    fi
-    if [ "$how" != file ]; then
-      case $(g check-attr filter -- "$path") in
-      *': filter: unspecified' | *': filter: unset') ;;
-      *)
-        say filtered
-        return
-        ;;
-      esac
-    fi
-    ;;
-  esac
+# What the file is to have, in $keep/new, and as what kind of file. Nothing of it is in the working tree yet.
+prepare_file() {
+  want=$at_head
+  [ -z "$old" ] || want=$old_head
   case $op-$how in
-  stage-file) to_index stage ;;
-  unstage-file) to_index unstage ;;
-  stage-* | unstage-*) to_index patch --cached ;;
-  discard-file) to_tree put "$a" smudge ;;
-  discard-*) to_tree patch ;;
-  index-*)
-    if [ "$(indexed "$path")" = "$a" ] && { [ -z "$old" ] || [ "$(indexed "$old")" = "$c" ]; }; then
-      to_index points
-    elif [ "$how" != file ]; then
-      to_index patch --cached
-    else
-      say stale
-    fi
+  undo-*)
+    want=$to_work
+    case $want in
+    -) ;;
+    120000*) readlink -n -- "$dir/easl/$token/work" >"$keep/new" || quit stale ;;
+    *) cat -- "$dir/easl/$token/work" >"$keep/new" || quit stale ;;
+    esac
     ;;
-  tree-*)
-    if [ "$(held "$path" --no-filters)" = "$a" ]; then
-      to_tree put "$b"
-    elif [ "$how" != file ]; then
-      to_tree patch
-    else
-      say stale
-    fi
+  discard-hunk)
+    want=$was
+    cat -- "$path" >"$keep/from" && [ "$(git hash-object --stdin <"$keep/from")" = "${seen#* }" ] || quit stale
+    splice
+    ;;
+  *)
+    case $want in
+    -) ;;
+    120000*) git cat-file blob "${want#* }" >"$keep/new" || quit failed ;;
+    *) g cat-file --filters "--path=$path" "${want#* }" >"$keep/new" 2>/dev/null || quit failed ;;
+    esac
     ;;
   esac
 }
 
-if [ "$op" = list ]; then
-  say ok
+# The new file, whole, beside the one it replaces, whose permissions it takes. Only a change of the
+# executable bit that is part of the action changes them.
+build() {
+  case $want in
+  -) return ;;
+  120000*)
+    x=$(cat -- "$keep/new" && echo .)
+    ln -s -- "${x%.}" "$fresh"
+    return
+    ;;
+  esac
+  case $op-${was%% *} in
+  undo-"${want%% *}" | discard-100*) cp -p -- "$name" "$fresh" ;;
+  undo-*) cp -p -- "$dir/easl/$token/work" "$fresh" ;;
+  *) true >"$fresh" ;;
+  esac || return
+  if [ -w "$fresh" ]; then
+    cat -- "$keep/new" >"$fresh"
+  else
+    chmod u+w -- "$fresh" && cat -- "$keep/new" >"$fresh" && chmod u-w -- "$fresh"
+  fi || return
+  case $op$exec in
+  discard+) chmod +x -- "$fresh" ;;
+  discard-) chmod a-x -- "$fresh" ;;
+  esac
+}
+
+# Moves the old file aside, looks at it there, and only then puts the new one in its place. So a save that
+# came in between is either the file aside, which goes back, or a file that is in the new one's way.
+publish_file() {
+  name=./${path##*/}
+  case $path in
+  */*)
+    [ "$want" = - ] || mkdir -p -- "${path%/*}" || quit failed
+    here=$(pwd -P)
+    cd -P -- "./${path%/*}" 2>/dev/null && [ "$(pwd -P && echo .)" = "$here/${path%/*}$nl." ] || quit outside
+    ;;
+  esac
+  [ "$(held "$name")" = "$was" ] || quit stale
+  fresh=./.easl-$cut
+  build || quit failed
+  now=$(held "$fresh")
+  # HEAD's text, as Git writes it out here, may be the text that it calls changed.
+  [ "$op" = undo ] || [ "$now" != "$was" ] || quit unchanged
+  in_time
+  (cd -P -- "$top" && unmoved) && [ "$(held "$name")" = "$was" ] || quit stale
+  if [ "$was" != - ]; then
+    mv -f -- "$name" "$fresh.was" || quit failed
+    aside=$fresh.was
+    [ "$(held "$aside")" = "$was" ] || quit stale
+  fi
+  [ "$now" = - ] || settle "$fresh" || quit stale
+  # Moved and not copied: what a program still writes to the file it has open is there too.
+  [ -z "$aside" ] || mv -f -- "$aside" "$keep/work"
+  aside= fresh=
+}
+
+if [ "$op" = discard ] || { [ "$op" = undo ] && [ -z "$index_only" ]; }; then
+  prepare_file
+  publish_file
+  want=$at_index want_old=$old_index
 else
-  act
+  prepare_index
+  publish_index
 fi
-list "$@"
+kept=1
+rm -f -- "$keep/from" "$keep/new" "$keep/there" "$keep/edits"
+say ok "$want$tab$want_old$tab$now" "$at_index$tab$old_index$tab$was" end

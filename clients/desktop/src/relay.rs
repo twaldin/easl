@@ -58,6 +58,44 @@ file=${folder%/}/$(basename -- "$file")
 case $file in "${root%/}"/*) ;; *) exit 3 ;; esac
 [ -f "$file" ] && [ ! -L "$file" ] || exit 3
 "#;
+/// Puts the real directory `$2` in `$1` in place of `$1`, and `$3` in place of `$2`. It must be in
+/// the board's own directory `$1` or in a worktree of its repository. A linked worktree counts only
+/// where the repository lists it, as `web_files::repository` has it.
+#[cfg(feature = "viewer")]
+const BOARD_ROOT: &str = r#"board=$(cd -P -- "$1" && pwd -P) || exit 3
+root=$(cd -P -- "$2" && pwd -P) || exit 3
+repository() {
+  dir=${1%/}
+  while [ ! -e "$dir/.git" ] && [ ! -L "$dir/.git" ]; do
+    [ -n "$dir" ] || return 1
+    dir=${dir%/*}
+  done
+  [ ! -L "$dir/.git" ] || return 1
+  if [ -d "$dir/.git" ]; then printf '%s\n' "$dir/.git"; return; fi
+  [ -f "$dir/.git" ] || return 1
+  git=$(head -c 4096 < "$dir/.git" | sed -n 's/^gitdir: *//p')
+  git=$(cd -P -- "$dir/" && cd -P -- "$git" && pwd -P) && [ -f "$git/gitdir" ] || return 1
+  listed=$(head -c 4096 < "$git/gitdir")
+  listed=$(cd -P -- "$git" && cd -P -- "${listed%/*}" && pwd -P)/${listed##*/}
+  worktrees=${git%/*}
+  [ "$listed" = "$dir/.git" ] && [ "${worktrees##*/}" = worktrees ] && printf '%s\n' "${worktrees%/*}"
+}
+case $root/ in
+  "${board%/}/"*) ;;
+  *) shared=$(repository "$root") && [ "$shared" = "$(repository "$board")" ] || exit 3 ;;
+esac
+set -- "$root" "$3"
+"#;
+/// Opens `$file` once, and goes on only if what is open is in `$root`, where the host can tell.
+/// Then a line with its size and a stamp of that very version, and its bytes.
+#[cfg(feature = "viewer")]
+const OPENED_FILE: &str = r#"exec 5< "$file" || exit 3
+if [ -e /proc/self/fd ]; then
+  file=$(readlink /proc/self/fd/0 <&5) || exit 3
+  case $file in "${root%/}"/*) ;; *) exit 3 ;; esac
+fi
+{ stat -L -c '%s %y %i' /proc/self/fd/0 || stat -f '%z %Fm %i'; } <&5 2>/dev/null || exit 3
+"#;
 /// How long a relay that ended the link has to exit by itself, and then for its stderr to end.
 const GRACE: Duration = Duration::from_millis(500);
 #[cfg(not(target_os = "macos"))]
@@ -105,14 +143,6 @@ impl Relay {
     #[cfg(feature = "viewer")]
     pub(super) fn image_file(&self, root: &str, path: &str) -> Option<Self> {
         self.running(read_image_command(root, path))
-    }
-
-    /// The same SSH link running a script that writes out how many bytes the file `path` under
-    /// `root` has, on a line, and then up to `limit` of them and one more.
-    #[cfg(feature = "viewer")]
-    pub(super) fn sized_file(&self, root: &str, path: &str, limit: u64) -> Option<Self> {
-        let script = format!("{CONFINED_FILE}wc -c < \"$file\" && exec head -c {} < \"$file\"", limit + 1);
-        self.running(Self::remote_command(&script, &[root, path]))
     }
 
     /// The same SSH link running `command` on the host. None over a custom relay.
@@ -517,6 +547,25 @@ fn remote_path(path: &str) -> Result<String, String> {
         Some(rest) => format!("\"$HOME\"/{}", quote(rest)),
         None => quote(path),
     })
+}
+
+/// A file on the board's host: `path` under `root`, a directory of the board in `board`.
+#[cfg(feature = "viewer")]
+#[derive(Clone, Copy)]
+pub struct HostFile<'a> {
+    pub board: &'a str,
+    pub root: &'a str,
+    pub path: &'a str,
+}
+
+#[cfg(feature = "viewer")]
+impl HostFile<'_> {
+    /// Writes out a line with the file's size and a stamp of its version, and then up to `limit`
+    /// of its bytes and one more. Nothing if it may not be read.
+    pub fn command(&self, limit: u64) -> String {
+        let script = format!("{BOARD_ROOT}{CONFINED_FILE}{OPENED_FILE}exec head -c {} <&5", limit + 1);
+        Relay::remote_command(&script, &[self.board, self.root, self.path])
+    }
 }
 
 #[cfg(feature = "viewer")]
