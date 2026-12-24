@@ -69,20 +69,31 @@ pub(crate) fn image(cx: &App) -> Task<Option<Vec<u8>>> {
     {
         let x11 = cx.compositor_name() == "X11";
         executor.spawn(async move {
+            use smol::io::AsyncReadExt as _;
             if x11 {
                 return smol::unblock(|| x11::image(Instant::now() + WAIT)).await;
             }
             for kind in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
                 let mut command = smol::process::Command::new("wl-paste");
                 command.args(["--no-newline", "--type", kind])
-                    .stdin(smol::process::Stdio::null()).stderr(smol::process::Stdio::null())
-                    .kill_on_drop(true);
-                let output = smol::future::or(async { command.output().await.ok() }, async {
+                    .stdin(smol::process::Stdio::null()).stdout(smol::process::Stdio::piped())
+                    .stderr(smol::process::Stdio::null()).kill_on_drop(true);
+                let read = async {
+                    let mut child = command.spawn().ok()?;
+                    let mut bytes = Vec::new();
+                    child.stdout.take()?.take(IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes).await.ok()?;
+                    // Too large, and ended here rather than waited for.
+                    if bytes.len() > IMAGE_BYTES {
+                        return Some(bytes);
+                    }
+                    Some(if child.status().await.ok()?.success() { bytes } else { Vec::new() })
+                };
+                let bytes = smol::future::or(read, async {
                     smol::Timer::after(WAIT).await;
                     None
                 }).await?;
-                if output.status.success() && !output.stdout.is_empty() {
-                    return (output.stdout.len() <= IMAGE_BYTES).then_some(output.stdout);
+                if !bytes.is_empty() {
+                    return (bytes.len() <= IMAGE_BYTES).then_some(bytes);
                 }
             }
             None

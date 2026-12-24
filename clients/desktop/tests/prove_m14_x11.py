@@ -37,7 +37,7 @@ FAKE_SSH = """#!/bin/sh
 for word; do [ "$word" != -G ] || exec /usr/bin/ssh "$@"; done
 while [ "$1" != -- ]; do shift; done
 shift 2
-printf '%s\\n' "$*" | head -c 60 >> {calls}
+printf '%s\\n' "$(printf %s "$*" | tr '\\n' ' ')" >> {calls}
 HOME={home} exec /bin/sh -c "$*"
 """
 # A program that drags the files `argv[2:]` onto the window `argv[1]` at `X`,`Y` of the root, by XDND version 5.
@@ -445,12 +445,14 @@ def journey(box, viewer, easld, receipt, save, *, zmx, baseline):
             proof.home()
             evidence = prove_terminal(proof, terminal, box.home, cwd, cwd_shots / "screenshot.png")
             proof.evidence("ssh_terminal_images", **evidence)
+            require("easl-paste-" in calls.read_text(), "the pasted images were not copied over ssh")
             proof.shot("ssh-terminal-images-pasted")
             proof.press("ctrl+shift+Escape")
         proof.board = rpc(endpoint, "board.open", root=str(root))["board"]
         with launch("m14-ssh-originals", "--ssh", TARGET, env=ssh_env):
             proof.home()
             proof.shot("ssh-originals", originals(proof, tiles))
+            require("head -c 4194305" in calls.read_text(), "the original images were not read over ssh")
             before = proof.objects()
             drag(proof, (60, 420), root / "other.png")
             proof.shot("ssh-drop-refused",

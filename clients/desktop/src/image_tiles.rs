@@ -137,7 +137,7 @@ impl Entry {
 
     fn matches(&self, object: &BoardObject) -> bool {
         self.rev == object.rev
-            && self.path == object.image_path
+            && self.path == object.media_path
             && match &self.snapshot {
                 Some(snapshot) => rendered(&object.kind) && snapshot.frame == object.frame,
                 None => object.kind == Kind::Image,
@@ -201,7 +201,7 @@ impl Cache {
 
     fn observe(&mut self, object: &BoardObject, tier: u32) -> (Art, bool) {
         let Some(entry) = self.entries.get_mut(&object.id) else {
-            return (Art::Static, object.image_path.is_some() || rendered(&object.kind));
+            return (Art::Static, object.media_path.is_some() || rendered(&object.kind));
         };
         entry.seen = self.frame;
         let art = match &entry.image {
@@ -270,7 +270,7 @@ impl Cache {
             self.entries.insert(
                 object.id.clone(),
                 Entry {
-                    path: object.image_path.clone(),
+                    path: object.media_path.clone(),
                     rev: object.rev,
                     snapshot: rendered(&object.kind).then(|| Snapshot {
                         frame: object.frame,
@@ -502,7 +502,7 @@ impl Images {
         }
         let link = self.link.as_ref().unwrap().clone();
         let root = scene.root.clone();
-        let path = object.image_path.clone();
+        let path = object.media_path.clone();
         let svg = cx.svg_renderer();
         let board = scene.board.clone();
         let opening = scene.opening.clone();

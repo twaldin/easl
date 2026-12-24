@@ -89,15 +89,22 @@ impl ImageInput {
     /// Its name on the terminal's host, and its bytes in an encoding that agents read.
     fn encoded(self, ticket: u64, n: usize) -> Result<(String, Vec<u8>), String> {
         use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+        use std::io::Read as _;
         const UNREADABLE: &str = "The image couldn't be read.";
         let bytes = match self {
             Self::Bytes(bytes) => bytes,
             Self::File(path) => {
-                let size = std::fs::metadata(&path).ok().filter(|meta| meta.is_file()).ok_or(UNREADABLE)?.len();
-                if size > clipboard::IMAGE_BYTES as u64 {
+                if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                    return Err(UNREADABLE.into());
+                }
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .and_then(|file| file.take(clipboard::IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes))
+                    .map_err(|_| UNREADABLE)?;
+                if bytes.len() > clipboard::IMAGE_BYTES {
                     return Err("The image is too large.".into());
                 }
-                std::fs::read(path).map_err(|_| UNREADABLE)?
+                bytes
             }
         };
         let (extension, bytes) = match image::guess_format(&bytes) {
@@ -797,7 +804,8 @@ impl Viewer {
                 clipboard::abandon(stamp);
             }
             if board.terminal(id).is_some() {
-                let keep = if paste_id == Some(id.as_str()) {
+                // Until its image's copy ends, a terminal holds what the user typed since.
+                let keep = if paste_id == Some(id.as_str()) || entry.held.is_some() {
                     true
                 } else {
                     match entry.session.paste_hold(now) {

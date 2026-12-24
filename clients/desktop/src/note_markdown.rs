@@ -461,11 +461,6 @@ fn inline_links(line: &mut Block, raw: SourceLine<'_>, following: &[SourceLine<'
             continue;
         }
         match text.as_bytes()[at - 1] {
-            b'\\' if text.as_bytes().get(at) == Some(&b'[') => {
-                brackets.push((at, true));
-                images += 1;
-                at += 1;
-            }
             b'\\' if text.as_bytes().get(at).is_some_and(u8::is_ascii_punctuation) => at += 1,
             b'`' => {
                 let extra = text[at..].bytes().take_while(|&byte| byte == b'`').count();
@@ -1739,6 +1734,14 @@ mod tests {
         assert_eq!(linked_text(&rows), [
             ("out/a.png", "out/a.png"), ("shots/b.webp", "shots/b.webp"), ("the run", "clips/c.mov"),
             ("Weekly revenue", "e.png"), ("![CI](badge.svg)", "https://ci.test/"),
+        ]);
+    }
+
+    #[test]
+    fn an_escaped_bracket_opens_neither_a_link_nor_an_image() {
+        let rows = Document::new(r"\[](https://example.org) \[é](a.png) ![\[](b.png) [a \[b](c.png)").wrap(1200);
+        assert_eq!(linked_text(&rows), [
+            ("https://example.org", "https://example.org"), ("a.png", "a.png"), (r"\[", "b.png"), (r"a \[b", "c.png"),
         ]);
     }
 

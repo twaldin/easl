@@ -133,8 +133,8 @@ fn file_error(code: &'static str) -> PreviewError {
     PreviewError::Transport(TransportError::Server { code: code.into(), message: code.into() })
 }
 
-/// The path an image tile's `path` names on its host. A `file://` URL is percent-encoded.
-fn image_file(path: &str) -> Option<Cow<'_, str>> {
+/// The path an image or video tile's `path` names on its host. A `file://` URL is percent-encoded.
+pub fn media_file(path: &str) -> Option<Cow<'_, str>> {
     let Some(rest) = path.strip_prefix("file://") else {
         return Some(path.into());
     };
@@ -165,7 +165,7 @@ pub async fn image_original(
     svg: &SvgRenderer,
     cancel: impl Future<Output = ()> + Send,
 ) -> Result<Option<ImagePreview>, PreviewError> {
-    let path = image_file(path).ok_or_else(|| file_error("refused"))?;
+    let path = media_file(path).ok_or_else(|| file_error("refused"))?;
     let bytes = match link {
         #[cfg(unix)]
         Link::Socket(_) => read_image(root, &path)?,
@@ -210,6 +210,7 @@ pub async fn image_original(
 
 #[cfg(unix)]
 fn read_image(root: &str, path: &str) -> Result<Vec<u8>, PreviewError> {
+    use std::io::Read as _;
     let error = |err: io::Error| {
         file_error(if err.kind() == io::ErrorKind::NotFound { "not_found" } else { "unreadable" })
     };
@@ -225,7 +226,10 @@ fn read_image(root: &str, path: &str) -> Result<Vec<u8>, PreviewError> {
     if meta.len() > MAX_PNG as u64 {
         return Err(file_error("too_large"));
     }
-    std::fs::read(file).map_err(error)
+    // It may have grown since: one byte past the limit tells that it is too large.
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+    std::fs::File::open(file).map_err(error)?.take(MAX_PNG as u64 + 1).read_to_end(&mut bytes).map_err(error)?;
+    Ok(bytes)
 }
 
 fn decode_original(
@@ -1051,11 +1055,11 @@ mod tests {
     }
 
     #[test]
-    fn image_paths_decode_only_file_urls() {
-        assert_eq!(image_file("a%20b.png").as_deref(), Some("a%20b.png"));
-        assert_eq!(image_file("file:///r/a%20b.png").as_deref(), Some("/r/a b.png"));
-        assert_eq!(image_file("file://localhost/r/a.png").as_deref(), Some("/r/a.png"));
-        assert_eq!(image_file("file:///r/%zz.png"), None);
+    fn media_paths_decode_only_file_urls() {
+        assert_eq!(media_file("a%20b.png").as_deref(), Some("a%20b.png"));
+        assert_eq!(media_file("file:///r/a%20b.png").as_deref(), Some("/r/a b.png"));
+        assert_eq!(media_file("file://localhost/r/a.png").as_deref(), Some("/r/a.png"));
+        assert_eq!(media_file("file:///r/%zz.png"), None);
     }
 
     #[cfg(unix)]

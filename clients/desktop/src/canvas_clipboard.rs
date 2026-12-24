@@ -1216,16 +1216,19 @@ impl Viewer {
     }
 
     pub(super) fn reveal_canvas_paste(&mut self, finished: &super::canvas_edit::Finished, window: &Window) {
-        if let super::canvas_edit::Finished::Pasted { group, bounds, ids } = finished
+        if let super::canvas_edit::Finished::Pasted { group, bounds, first, ids } = finished
             && self.entered_group == *group
         {
             let viewport = self.navigation_viewport(window);
             let mut after = super::nav_history::reveal(self.camera, *bounds, viewport);
             let zoom = self.camera.zoom();
             if after.zoom() < 0.5 && zoom >= 0.5 {
-                // All of them would be bare outlines: show the first ones at the user's zoom.
+                // All of them would be bare outlines: show the first ones at the user's zoom, from
+                // one of them, as the corner of their bounds may be empty.
                 let first = Frame {
-                    w: bounds.w.min(viewport.w * 0.75 / zoom), h: bounds.h.min(viewport.h * 0.75 / zoom), ..*bounds
+                    w: (bounds.x + bounds.w - first.x).min(viewport.w * 0.75 / zoom),
+                    h: (bounds.y + bounds.h - first.y).min(viewport.h * 0.75 / zoom),
+                    ..*first
                 };
                 after = super::nav_history::reveal(self.camera, first, viewport);
             }

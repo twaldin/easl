@@ -8300,8 +8300,8 @@ mod tests {
         }
         // An image without a path reads nothing, and keeps its caption under the diagnostic.
         let broken = find("obj_src");
-        assert_eq!((broken.image_path.as_deref(), &broken.body().unwrap().lines[..]), (None, &[Box::<str>::from("Chart")][..]));
-        assert_eq!(find("obj_blank_path").image_path, None);
+        assert_eq!((broken.media_path.as_deref(), &broken.body().unwrap().lines[..]), (None, &[Box::<str>::from("Chart")][..]));
+        assert_eq!(find("obj_blank_path").media_path, None);
         // What the props lack comes first; else the image's own failure is a diagnostic, and a
         // preview the host chose not to send only a hint.
         assert_eq!(notice(broken, &ImageArt::Fallback("No image preview")), Some(Notice::Broken("Missing image path")));

@@ -176,20 +176,18 @@ impl Viewer {
         let local = self.connection.local();
         let Some(file) = inside(path, &scene.root) else {
             if local {
-                cx.open_with_system(Path::new(path));
+                cx.open_with_system(Path::new(&*super::content_links::resolved(path, &scene.root)));
             } else {
                 self.say("Not in the board folder.", cx);
             }
             return;
         };
         let shown = scene.on_board().find_map(|object| {
-            let path = match object.kind {
-                Kind::Image => object.image_path.as_deref()?,
-                Kind::Video => object.own_title()?,
-                _ => return None,
-            };
-            (!object.archived() && inside(path, &scene.root).as_ref() == Some(&file))
-                .then_some((object.id.clone(), object.drawable_frame()?))
+            if !matches!(object.kind, Kind::Image | Kind::Video) || object.archived() {
+                return None;
+            }
+            let path = easl_desktop::media_file(object.media_path.as_deref()?)?;
+            (inside(&path, &scene.root).as_ref() == Some(&file)).then_some((object.id.clone(), object.drawable_frame()?))
         });
         if let Some((id, frame)) = shown {
             self.release_composer();

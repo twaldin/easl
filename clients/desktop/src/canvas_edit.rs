@@ -1312,7 +1312,7 @@ pub(super) enum Finished {
     /// Not the editor's: a frame, a deletion, or a replay, which only the notice reports.
     Edit,
     Grouped(String),
-    Pasted { ids: Vec<String>, group: Option<String>, bounds: Frame },
+    Pasted { ids: Vec<String>, group: Option<String>, bounds: Frame, first: Frame },
     Terminal(String),
     Drawn(String),
     Browser(String),
@@ -1782,10 +1782,10 @@ impl Edits {
                 self.notice = Some("Grouped.".into());
                 return Finished::Grouped(id);
             }
-            (PendingAction::Paste { notice, group }, Ok(EditOutcome::Pasted { ids, bounds })) => {
+            (PendingAction::Paste { notice, group }, Ok(EditOutcome::Pasted { ids, bounds, first })) => {
                 self.landed(pending.step);
                 self.notice = Some(notice.into());
-                return Finished::Pasted { ids, group, bounds };
+                return Finished::Pasted { ids, group, bounds, first };
             }
             (PendingAction::Paste { .. }, Err(TransportError::Server { message, .. })) => {
                 self.notice = Some(super::short_line(&message).into());
