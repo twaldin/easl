@@ -410,8 +410,11 @@ def prove_replaced(proof, opened):
     require("leaked" not in state, f"the new page got the user's keys: {state}")
     require({id: row["frame"] for id, row in proof.objects().items()} == {id: row["frame"] for id, row in before.items()},
             "the keys changed the board")
-    # The user looks, and goes on in the new page.
+    # However long the user pauses, their keys are not the board's until they click or press Esc.
     time.sleep(1.1)
+    proof.press("q")
+    time.sleep(.3)
+    require(win.process.poll() is None, "a key after a pause quit the viewer")
     click_in(proof, form, (100, 72))
     win.xdo("type", "--delay", 30, "ok")
     proof.wait("the new page takes what the user types into it", lambda: need(state_of(proof, form).get("leaked"), "nothing"))
