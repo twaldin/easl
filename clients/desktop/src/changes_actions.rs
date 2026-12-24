@@ -620,15 +620,23 @@ mod tests {
     #[test]
     fn a_redo_by_git_can_be_undone_even_if_an_edit_landed_meanwhile() {
         let one = board("brd_one");
-        let mut edits = Edits::default();
-        edits.finish_review(None, Some(step("brd_one", "tile")));
-        assert_eq!(replay(&mut edits, &one, Replay::Undo).as_deref(), Some("tile"));
-        edits.queue_replay(Replay::Redo);
-        edits.next_queued_edit(&one);
-        let redo = edits.take_review_replay().unwrap();
-        color(&mut edits);
-        edits.finish_review(Some(redo), Some(step("brd_one", "tile")));
-        assert_eq!(replay(&mut edits, &one, Replay::Undo).as_deref(), Some("tile"));
+        for dropped in [false, true] {
+            let mut edits = Edits::default();
+            edits.finish_review(None, Some(step("brd_one", "tile")));
+            assert_eq!(replay(&mut edits, &one, Replay::Undo).as_deref(), Some("tile"));
+            edits.queue_replay(Replay::Redo);
+            edits.next_queued_edit(&one);
+            let redo = edits.take_review_replay().unwrap();
+            color(&mut edits);
+            if dropped {
+                edits.reset("Disconnected");
+                color(&mut edits);
+            }
+            edits.finish_review(Some(redo), Some(step("brd_one", "tile")));
+            assert_eq!(replay(&mut edits, &one, Replay::Undo).as_deref(), Some("tile"));
+            edits.queue_replay(Replay::Undo);
+            assert!(edits.next_queued_edit(&shapes("blue", "blue")).is_some(), "it took the edit's own step, dropped: {dropped}");
+        }
     }
 
     #[test]

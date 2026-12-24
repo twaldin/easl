@@ -415,6 +415,7 @@ def prove_replaced(proof, opened):
     proof.press("q")
     time.sleep(.3)
     require(win.process.poll() is None, "a key after a pause quit the viewer")
+    require("leaked" not in state_of(proof, form), "the new page got a key before the user clicked it")
     click_in(proof, form, (100, 72))
     win.xdo("type", "--delay", 30, "ok")
     proof.wait("the new page takes what the user types into it", lambda: need(state_of(proof, form).get("leaked"), "nothing"))

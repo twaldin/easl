@@ -1408,7 +1408,8 @@ impl Edits {
         self.undo.retain(|step| self.reviews.contains_key(step));
         self.redo.retain(|step| self.reviews.contains_key(step));
         self.styles.clear();
-        if self.reviews.is_empty() {
+        // A redo that git still runs keeps its number.
+        if self.reviews.is_empty() && !self.reviewing {
             self.next = 0;
         }
     }

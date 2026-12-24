@@ -421,13 +421,18 @@ impl Browsers {
         self.is_local(ticket) && self.active(ticket).is_some()
     }
 
-    /// Lets go of the page that the user types into, if it has ended. They may not have seen the
-    /// viewer's own end, so the keys they type for it are nobody's until they click or press Esc.
+    /// Takes the page from the user without their doing. They may not have seen it, so the keys that
+    /// they type for the viewer's own are nobody's until they click or press Esc.
+    pub(super) fn suspend(&mut self) {
+        let stray = self.stray || self.typing.is_some_and(|ticket| self.is_local(ticket));
+        self.blur();
+        self.stray = stray;
+    }
+
+    /// Lets go of the page that the user types into, if it has ended.
     fn let_go(&mut self) {
-        if let Some(ticket) = self.typing.filter(|&ticket| self.active(ticket).is_none()) {
-            let local = self.is_local(ticket);
-            self.blur();
-            self.stray = local;
+        if self.typing.is_some_and(|ticket| self.active(ticket).is_none()) {
+            self.suspend();
         }
     }
 
@@ -1778,6 +1783,11 @@ pub(crate) mod tests {
                 let _events = enter(viewer);
                 viewer.browsers.sync(Some((1, 2)), window);
                 assert!(key(viewer, "q", window, cx), "a reconnect gave the board the page's keys");
+                viewer.browsers.blur();
+                // The connection drops, which the viewer hears of before the page has ended.
+                let _events = enter(viewer);
+                viewer.reset_input("Disconnected", true);
+                assert!(key(viewer, "q", window, cx), "a lost connection gave the board the page's keys");
                 viewer.browsers.blur();
                 // The user ends it, and goes on with the board.
                 let _events = enter(viewer);

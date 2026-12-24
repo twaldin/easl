@@ -4443,10 +4443,11 @@ impl Viewer {
         }
         if reconnecting {
             self.terminals.suspend(&self.browsers);
+            self.browsers.suspend();
         } else {
             self.terminals.reset(&self.browsers);
+            self.browsers.blur();
         }
-        self.browsers.blur();
         self.browser_chrome.reset();
         self.open_menu = None;
         self.tool = Tool::Select;
