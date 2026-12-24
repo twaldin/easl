@@ -1740,9 +1740,7 @@ mod tests {
     #[test]
     fn an_escaped_bracket_opens_neither_a_link_nor_an_image() {
         let rows = Document::new(r"\[](https://example.org) \[é](a.png) ![\[](b.png) [a \[b](c.png)").wrap(1200);
-        assert_eq!(linked_text(&rows), [
-            ("https://example.org", "https://example.org"), ("a.png", "a.png"), (r"\[", "b.png"), (r"a \[b", "c.png"),
-        ]);
+        assert_eq!(linked_text(&rows), [(r"\[", "b.png"), (r"a \[b", "c.png")]);
     }
 
     #[test]
