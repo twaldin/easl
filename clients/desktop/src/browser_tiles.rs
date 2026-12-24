@@ -1749,7 +1749,7 @@ pub(crate) mod tests {
         with_page(|cx, handle, _events| {
             handle.update(cx, |viewer, window, cx| {
                 type Page<'a> = Context<'a, Viewer>;
-                let key = |viewer: &mut Viewer, key: &str, window: &mut Window, cx: &mut Page| {
+                let key = |viewer: &mut Viewer, key: &'static str, window: &mut Window, cx: &mut Page| {
                     let keystroke = Keystroke::parse(key).unwrap();
                     let event = KeyDownEvent { native_key_code: None, keystroke, is_held: false, prefer_character_input: false };
                     viewer.browser_key(&event, false, window, cx)
