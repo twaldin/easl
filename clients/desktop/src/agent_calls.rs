@@ -640,6 +640,11 @@ impl Viewer {
             self.agent_calls.hidden.remove(&slot);
             return Err(Failure::unavailable(format!("terminal {id}: {why}")));
         }
+        if self.agent_calls.hidden.get(&slot).is_some_and(|hidden| {
+            hidden.session.misdrawn() && matches!(hidden.session.paste_hold(now), PasteHold::None)
+        }) {
+            self.agent_calls.hidden.remove(&slot);
+        }
         if !self.agent_calls.hidden.contains_key(&slot) {
             let unavailable = |why: String| Failure::unavailable(format!("terminal {id}: {why}"));
             self.agent_calls.retire_hidden(now);
@@ -731,10 +736,11 @@ impl Viewer {
     }
 
     /// Asks the session of terminal `id` what that shows.
-    fn look_at_screen(&mut self, key: &BoardKey, id: &str) -> Result<Look<(Receiver<Snapshot>, f64)>, Failure> {
-        let zoom = self.terminal_place(key, id).map_or(1., |place| place.content_zoom);
+    fn look_at_screen(&mut self, key: &BoardKey, id: &str) -> Result<Look<(Receiver<Snapshot>, Place)>, Failure> {
+        let place = self.terminal_place(key, id)
+            .ok_or_else(|| Failure::new("not_found", format!("terminal {id} is not on this app's board {}", key.board())))?;
         Ok(match self.terminal_for_call(key, id)? {
-            Ok(session) => Look::Done((session.screen(), zoom)),
+            Ok(session) => Look::Done((session.screen(), place)),
             Err(fresh) => Look::Attaching(fresh),
         })
     }
@@ -796,12 +802,12 @@ async fn terminal_screen(
         terminal_text(this, cx, key, id, READ_LINES, deadline).await?;
         let look = this.update(cx, |viewer, _| viewer.look_at_screen(key, id)).map_err(|_| window_closed())??;
         // Its session may end between the two: the next look says why.
-        if let Look::Done((screen, zoom)) = look && let Ok(snapshot) = screen.recv().await {
+        if let Look::Done((screen, place)) = look && let Ok(snapshot) = screen.recv().await {
             return this.update(cx, |viewer, _| {
                 if let Some(hidden) = viewer.agent_calls.hidden.get_mut(&(key.clone(), id.to_owned())) {
                     hidden.spare = matches!(hidden.session.paste_hold(Instant::now()), PasteHold::None);
                 }
-                viewer.terminals.lend(snapshot, zoom)
+                viewer.terminals.lend(snapshot, place.frame, place.content_zoom)
             }).map_err(|_| window_closed());
         }
     }

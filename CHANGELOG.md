@@ -15,6 +15,7 @@ Each version's section is its GitHub release's notes.
 - A typing terminal in Easl Desktop on Linux and Windows gets every Ctrl+letter. Press Shift with it for the board's shortcut, such as Ctrl+Shift+P for Go to.
 - Easl Desktop zooms what one tile holds with Ctrl+Alt+wheel over it (Cmd+Option on macOS), with `− 100% +` in its title bar, and with Ctrl+Alt+= and Ctrl+Alt+−, also while you type in it. On Linux and Windows, Chrome Text Size has no keys of its own any more.
 - Text in an Easl Desktop terminal wraps anew when its tile or its zoom changes. The end of a line was cut off before, and stayed lost.
+- A terminal that you also use in another app or window shows its whole screen in Easl Desktop, scaled to fill the tile. Before, old lines stayed in the middle of an agent's text. It takes the tile's own size once you type in it.
 - The keys of tiles in Easl Desktop are now those of the Mac app: Ctrl+W (Cmd+W) closes the selected tiles, Ctrl+N writes a note, and Ctrl+O opens a file. On Linux and Windows, add Shift for the first two from a terminal. New Board is Ctrl+Alt+N there and Ctrl+Option+Cmd+T on macOS. Close Board has no keys any more and asks first. Shortcuts that you changed stay.
 - Closing a terminal in Easl Desktop asks first, and on Linux names the programs that end with it. A title bar has a cross to close its tile.
 - A new terminal, note, page or file in Easl Desktop goes into the free space beside the selected tile, never on top of another one. A new terminal has the keys at once.

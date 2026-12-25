@@ -111,7 +111,8 @@ pub(super) struct Cells {
     size: f32,
     scale: f32,
     /// How many times larger they are drawn: with cells of its own size, a terminal would not be as
-    /// wide in a picture of another scale as on its tile.
+    /// wide in a picture of another scale as on its tile, nor would one with the grid of another
+    /// viewer fill its tile.
     drawn: f32,
     w: f32,
     h: f32,
@@ -135,8 +136,8 @@ impl Cells {
 
     /// The same cells, for a picture with `scale` pixels to a point.
     pub(super) fn at(self, scale: f32) -> Self {
-        let drawn = scale / self.scale;
-        Self { size: self.size / drawn, scale, drawn, ..self }
+        let times = scale / self.scale;
+        Self { size: self.size / times, scale, drawn: self.drawn * times, ..self }
     }
 
     pub(super) fn height(&self) -> f32 {
@@ -146,6 +147,18 @@ impl Cells {
     /// The whole pixel of the display nearest to `at`, where GPUI puts what is there.
     pub(super) fn whole(&self, at: f32) -> f32 {
         crate::viewer::device_pixel(at, self.scale) / self.scale
+    }
+
+    /// The same cells at the size at which `rows` and `cols` of them fill `width` and `height` as far
+    /// as they can.
+    pub(super) fn filling(self, [width, height]: [f64; 2], (rows, cols): CellPoint) -> Self {
+        let fit = |room: f64, side: f32, count: u16| room as f32 / (side * f32::from(count));
+        Self { drawn: fit(width, self.width(), cols).min(fit(height, self.height(), rows)), ..self }
+    }
+
+    /// Whether text is shaped the same for both.
+    fn alike(self, other: Self) -> bool {
+        self == Self { drawn: self.drawn, ..other }
     }
 }
 
@@ -174,6 +187,11 @@ impl Grid {
     fn place(&self, x: f32, y: f32) -> Point<Pixels> {
         let at = |origin: f32, length: f32| self.px(origin + (length * self.zoom).round());
         point(at(self.origin.x, x), at(self.origin.y, y))
+    }
+
+    /// The height of a row in the window.
+    pub(super) fn row_height(&self) -> f32 {
+        self.cells.height() * self.zoom
     }
 
     /// How wide a line is that is `width` at 100%.
@@ -367,7 +385,7 @@ impl Picture {
         let colors = &blank.colors;
         let (rows, cols) = screen.size();
         let before = before.filter(|(old, picture)| {
-            old.size() == (rows, cols) && picture.cells == cells && picture.rows.len() == usize::from(rows)
+            old.size() == (rows, cols) && picture.cells.alike(cells) && picture.rows.len() == usize::from(rows)
         });
         let mut shaper = Shaper { text, face, cells, colors, run: Run::default() };
         let mut moved = 0;
@@ -412,7 +430,8 @@ impl Picture {
     pub(super) fn draw_small(&self, paper: &mut Paper<'_>, body: [f32; 4], start: [f32; 2]) {
         let cells = self.cells;
         // Where `paint` has it. The cells are in pixels of the display.
-        let (origin, scale) = (paper.start(start), paper.scale() / cells.scale);
+        let text = paper.scale() * cells.drawn;
+        let (origin, scale) = (paper.start(start), text / cells.scale);
         let place = |x: f32, y: f32| [origin[0] + (x * scale).round(), origin[1] + (y * scale).round()];
         let edge = paper.edge();
         let line = |width: f32| (width * scale).round().max(edge);
@@ -453,8 +472,8 @@ impl Picture {
                 let ink = u32::from(ink) >> 8;
                 let strengths = strengths(ink);
                 for glyph in &row.glyphs[start..span.end] {
-                    let at = [left + f32::from(glyph.at.x) * paper.scale(), baseline + f32::from(glyph.at.y) * paper.scale()];
-                    paper.glyph((span.font, glyph.id), span.size.into(), at, &strengths, ink, span.emoji);
+                    let at = [left + f32::from(glyph.at.x) * text, baseline + f32::from(glyph.at.y) * text];
+                    paper.glyph((span.font, glyph.id), f32::from(span.size) * cells.drawn, at, &strengths, ink, span.emoji);
                 }
                 start = span.end;
             }

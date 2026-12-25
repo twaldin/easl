@@ -256,6 +256,8 @@ pub(super) struct Emulator {
     region: Option<Vec<u8>>,
     /// The screen as the synchronized update under way found it.
     complete: Option<Snapshot>,
+    /// Its size is that of another viewer's terminal.
+    pub(super) guest: bool,
 }
 
 impl Emulator {
@@ -274,6 +276,7 @@ impl Emulator {
             last: None,
             region: None,
             complete: None,
+            guest: false,
         }
     }
 
@@ -335,6 +338,7 @@ impl Emulator {
             bell: host.bell,
             scrollback,
             max_scrollback,
+            guest: self.guest,
         }
     }
 
