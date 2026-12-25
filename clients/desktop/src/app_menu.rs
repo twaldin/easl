@@ -469,7 +469,8 @@ impl Viewer {
         let row = |row: Div| {
             row.flex_none().h(row_height).px_2().flex().items_center().justify_between().gap_4().rounded(control())
         };
-        let width = chrome.px(340.);
+        // Paste Mentions into Terminal shows whole, beside its keys, also in a wide font as DejaVu Sans.
+        let width = chrome.px(384.);
         // The slim footer has one button for all menus, so their names show beside the open one's items.
         let (names, left, bottom) = if self.slim_footer() {
             let wide = chrome.px(132.);
