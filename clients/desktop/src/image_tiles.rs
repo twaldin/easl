@@ -564,7 +564,6 @@ impl Images {
         });
         let visible = scene.objects.iter().rev().filter_map(|object| Some((object, tier_for(object)?)));
         if let Some((object, tier)) = self.next_snapshot(visible) {
-            self.ask_again = false;
             self.start_at(RENDER_SLOT, scene, object, tier, window, cx);
         }
     }
@@ -587,15 +586,11 @@ impl Images {
         true
     }
 
-    fn start_at(
-        &mut self,
-        slot: usize,
-        scene: &Scene,
-        object: &BoardObject,
-        tier: u32,
-        window: &mut Window,
-        cx: &mut Context<Viewer>,
-    ) {
+    /// Makes room for a job of `slot`: how much, and the picture that a tile drawn by an app has now.
+    /// None if there is none.
+    fn reserve(
+        &mut self, slot: usize, object: &BoardObject, tier: u32, drop_image: impl FnMut(Arc<RenderImage>),
+    ) -> Option<(usize, Option<Arc<RenderImage>>)> {
         let render = slot == RENDER_SLOT;
         let previous = render
             .then(|| {
@@ -613,11 +608,28 @@ impl Images {
                 .flatten()
                 .map(|job| job.reserved)
                 .sum::<usize>();
-        if !self.cache.admit(object, slot, total_reserved, |image| {
-            let _ = window.drop_image(image);
-        }) {
-            return;
+        if !self.cache.admit(object, slot, total_reserved, drop_image) {
+            return None;
         }
+        // Only now an app is asked.
+        self.ask_again &= !render;
+        Some((reserved, previous))
+    }
+
+    fn start_at(
+        &mut self,
+        slot: usize,
+        scene: &Scene,
+        object: &BoardObject,
+        tier: u32,
+        window: &mut Window,
+        cx: &mut Context<Viewer>,
+    ) {
+        let render = slot == RENDER_SLOT;
+        let room = self.reserve(slot, object, tier, |image| {
+            let _ = window.drop_image(image);
+        });
+        let Some((reserved, previous)) = room else { return };
         let link = self.link.as_ref().unwrap().clone();
         let root = scene.root.clone();
         let path = object.media_path.clone();

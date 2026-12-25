@@ -365,8 +365,7 @@ fn snapshots_skip_tiles_without_what_the_app_renders() {
 }
 
 fn start_snapshot(images: &mut Images, object: &BoardObject) -> channel::Sender<()> {
-    let reserved = (SNAPSHOT_SIDE * SNAPSHOT_SIDE * 4) as usize;
-    assert!(images.cache.admit(object, RENDER_SLOT, reserved, drop));
+    let (reserved, _) = images.reserve(RENDER_SLOT, object, SNAPSHOT_SIDE, drop).unwrap();
     let (worker, cancel) = channel::bounded(1);
     images.jobs[RENDER_SLOT] = Some(Job {
         cancel: Some(cancel),
@@ -477,6 +476,26 @@ fn snapshot_failures_keep_last_good_pixels_or_static_fallback_without_redrawing(
     }
     assert_eq!(images.cache.bytes, retained.as_bytes(0).unwrap().len());
     assert!(images.next_snapshot(visible()).is_some());
+}
+
+#[test]
+fn an_app_that_comes_while_there_is_no_room_is_still_asked() {
+    let board = scene(vec![render_tile("html", "html"), tile("photo", "a.png", 1)]);
+    let [html, photo] = ["html", "photo"].map(|id| board.object(id).unwrap());
+    let mut images = Images::default();
+    images.sync(Some((1, 1)), 1, Some(&board), |_, _| true, drop);
+    let _worker = start_snapshot(&mut images, html);
+    images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(Err(PreviewError::NoRenderer)), drop);
+    images.renderer_changed();
+    // An image in view takes all of it.
+    assert!(images.cache.admit(photo, 0, CACHE_BYTES, drop));
+    images.cache.bytes = CACHE_BYTES;
+    assert!(images.reserve(RENDER_SLOT, html, SNAPSHOT_SIDE, drop).is_none());
+    images.cache.bytes = 0;
+    let visible = || [(html, SNAPSHOT_SIDE)].into_iter();
+    assert!(images.next_snapshot(visible()).is_some(), "the app is never asked");
+    assert!(images.reserve(RENDER_SLOT, html, SNAPSHOT_SIDE, drop).is_some());
+    assert!(images.next_snapshot(visible()).is_none(), "it is asked again and again");
 }
 
 #[test]
