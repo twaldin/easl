@@ -23,9 +23,10 @@ prefix=$(g rev-parse --show-prefix 2>/dev/null) && top=$(g rev-parse --show-topl
 if [ -n "$ref" ]; then
   # The worktree that has the branch checked out. Without one, only its commits are left to compare.
   tree=$(g worktree list --porcelain | while IFS=' ' read -r word rest; do
+    # In `$(...)`, the shell of macOS needs the pattern's first parenthesis.
     case $word in
-    worktree) at=$rest ;;
-    branch) [ "$rest" != "refs/heads/${ref#refs/heads/}" ] || say "$at" ;;
+    (worktree) at=$rest ;;
+    (branch) [ "$rest" != "refs/heads/${ref#refs/heads/}" ] || say "$at" ;;
     esac
   done)
   if [ -n "$tree" ]; then
