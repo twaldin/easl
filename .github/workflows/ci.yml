@@ -31,7 +31,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           git fetch --depth=1 origin "$BASE"
-          files=$(git diff --name-only "$BASE" HEAD)
+          files=$(git diff --name-only --no-renames "$BASE" HEAD)
           printf '%s\n' "$files"
           mac=false
           if grep -qvE '^(easld/|clients/desktop/|docs/|CHANGELOG\.md$|\.github/workflows/desktop)' <<< "$files"; then mac=true; fi
