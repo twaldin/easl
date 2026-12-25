@@ -48,7 +48,8 @@ pub(super) fn meaning(key: &Keystroke, shift: bool) -> &str {
     {
         return text;
     }
-    let control = m.control && !m.alt && !m.platform;
+    // A program that tells Ctrl+Shift+M from Enter does not take it for one.
+    let control = m.control && !m.alt && !m.platform && !m.shift && !shift;
     match &*key.key {
         "enter" if chord || shift || m.shift => "\n",
         "enter" => "\r",
@@ -211,7 +212,7 @@ mod tests {
         // bash, zsh and agents keep the line, or the part after the cursor.
         for keeps in [&["a", "ctrl-d"][..], &["a", "delete"], &["a", "left", "ctrl-u"], &["a", "left", "backspace"],
             &["a", "tab", "backspace"], &["a", "shift-enter", "ctrl-u"], &["a", "alt-enter"], &["a", "escape"],
-            &["a", "\\", "enter"], &["a", " ", "@", "b", "enter"], &["a", "b", "backspace"]]
+            &["a", "\\", "enter"], &["a", " ", "@", "b", "enter"], &["a", "b", "backspace"], &["a", "ctrl-shift-m"]]
         {
             assert!(stands(keeps), "{keeps:?}");
         }

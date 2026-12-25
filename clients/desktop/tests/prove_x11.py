@@ -2846,7 +2846,7 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
 
             def chips(image):
                 """The device row through the middle of each context chip in the open drawer, top to bottom."""
-                x, rows, start = round((960 - 300 + 25) * scale), [], None
+                x, rows, start = round((960 - WORK_WIDTH + 25) * scale), [], None
                 for y in range(window.canvas_height + 1):
                     inside = y < window.canvas_height and match(image.getpixel((x, y)), "header")
                     if inside and start is None:
@@ -2865,7 +2865,7 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                 ("obj_arrow", "arrow", BARE_SIDES)
             for row, (id, label, inside) in zip(rows, targets):
                 frame = at(id)
-                window.xdo("mousemove", "--window", window.id, round((960 - 300 + 36) * scale), row, "click", 1)
+                window.xdo("mousemove", "--window", window.id, round((960 - WORK_WIDTH + 36) * scale), row, "click", 1)
                 image = shows(f"its chip selects the {label}", lambda image, frame=frame: accent(image, frame))
                 if image is None:
                     continue
@@ -3559,14 +3559,13 @@ def prove_connect(box, viewer, easld, receipt, save):
         def write_late():
             """The settings come well after the board does. Its first view still has to fit above their footer."""
             with settings.open("wb") as pipe:
-                known = len(rows(calls))
                 until("the board's relay", proc, lambda: require(any(
                     row["pid"] == call["pid"] and row["request"]["method"] == "board.get"
                     for call in rows(calls)[known:] for row in rows(traffic)), "the board was not asked for"))
                 time.sleep(0.5)
                 pipe.write(fields)
 
-        started = time.monotonic()
+        known, started = len(rows(calls)), time.monotonic()
         with box.child("connect-restart", viewer, env=env) as (proc, _):
             late = threading.Thread(target=write_late, daemon=True)
             late.start()
