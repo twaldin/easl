@@ -1,5 +1,5 @@
-//! The HTML and video tiles that this viewer runs itself: a still of each that no Mac app draws,
-//! and the one page or video that the user is in.
+//! The HTML and video tiles that this viewer runs itself: a still of each, and the one page or
+//! video that the user is in.
 
 use super::browser_tiles::{LOCAL, Opening};
 use super::file_open::{clear_spot, taken};
@@ -225,6 +225,12 @@ impl WebTiles {
     pub(super) fn begin(&mut self) {
         self.frame += 1;
         self.wanted.clear();
+    }
+
+    /// Whether this viewer draws pages and videos itself, sharp at every zoom. It asks a Mac app
+    /// for snapshots only once it knows that there is no browser here.
+    pub(super) fn draws(&self) -> bool {
+        SUPPORTED && self.absent.is_none()
     }
 
     /// What this viewer shows of the tile, or None for the Mac app's snapshot. `scale` is how many
