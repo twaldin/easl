@@ -292,10 +292,11 @@ def staged(home):
 
 def prove_terminal(proof, terminal, home, cwd, image):
     """Copy the pasted image in the shell: what was typed right after the paste must land after its path."""
-    win = proof.window
+    win, zoom = proof.window, proof.camera[0]
     x, y, w, h = proof.rect(terminal)
-    body = (x + 4, y + TILE_HEADER + 2, x + w - 4, y + h - 6)
-    proof.shot("terminal-ready", lambda im: dict(glyphs=terminal_glyphs(im, body, TERMINAL_PROMPT).histogram()[255]))
+    body = (x + 4, y + TILE_HEADER * zoom + 2, x + w - 4, y + h - 6)
+    proof.shot("terminal-ready",
+               lambda im: dict(glyphs=terminal_glyphs(im, body, TERMINAL_PROMPT, zoom).histogram()[255]))
     proof.click(x + w / 2, y + h * .7)
     subprocess.run(("xclip", "-selection", "clipboard", "-t", "image/png", "-i", str(image)), env=win.env, check=True,
                    timeout=5)

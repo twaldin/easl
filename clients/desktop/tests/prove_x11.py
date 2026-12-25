@@ -756,7 +756,7 @@ def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
              for index, (role, bounds) in enumerate(frames.items())]
     # Under its header a tile shows whole rows of body text: one 34 + 16 × k px tall shows k rows of a six-line note, and
     # one 1 px shorter shows k - 1.
-    rows = {"tall": (480, 0, 200, 240), "three": (480, 260, 200, 82), "under": (480, 359, 200, 81)}
+    rows = {"tall": (480, 0, 200, 140), "three": (480, 160, 200, 82), "under": (480, 263, 200, 81)}
     cards += [card(f"obj_rows_{role}", "note", bounds, 10 + index, 1, title=role.title(),
                    markdown="\n".join(["gypqjy Alphabet", "Bravo quebec", "jumpy pigs", "yoyo gypsy", "ghi jkl",
                                        "mno pqr"])) for index, (role, bounds) in enumerate(rows.items())]
@@ -2900,7 +2900,9 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                                          "bottom right": (x + w, y + h)}.items():
                     pixel = min(header, key=lambda p: math.dist(((p[0] + .5) / scale, (p[1] + .5) / scale), (cx, cy)))
                     hit = furthest_in(*pixel)
-                    miss = (left if cx == x else right - 1, top if cy == y else bottom - 1)
+                    # The outermost pixel whose own corner is within the tile's bounds.
+                    miss = tuple(math.ceil(at * scale) if at == least else math.ceil(at * scale) - 1
+                                 for at, least in ((cx, x), (cy, y)))
                     require(not hits(miss), f"{scale:g}x: {miss} is not outside the short tile's {corner} corner")
                     window.xdo("mousemove", "--window", window.id, *hit, "click", 1)
                     selected = shows(f"a click at {hit}, in the short tile's header pixel {pixel} nearest its {corner} "
@@ -13519,7 +13521,7 @@ def prove_images(box, viewer, easld, receipt, save):
                 fallback = dict(original="No image preview" if mode == "relay" else "Image file unreadable",
                                 missing="Image file not found")
                 fitted = dict(fallback, main="pixels", short="pixels", outside="pixels")
-                expected = {name: [256] for name in tiles}
+                expected = {name: [128 if name in ("short", "outside") else 256] for name in tiles}
                 look("fit-50", .5, fitted)
                 checkpoint("fit-50", expected)
 
@@ -13555,12 +13557,13 @@ def prove_images(box, viewer, easld, receipt, save):
                     daemon.send_signal(signal.SIGCONT)
                 zoomed = dict(fallback, main="pixels", short="pixels")
                 look("zoom-100", 1, zoomed)
-                expected = dict(expected, main=[256, 512], original=[256, 512])
+                expected = dict(expected, main=[256, 512], short=[128, 256], original=[256, 512])
                 checkpoint("zoom-100", expected)
 
                 started = time.monotonic()
                 window.drag((940, 470), (716, 482))
                 look("pan-reveals-offscreen-tile", 1, dict(zoomed, outside="pixels"), pan=(-224, 12))
+                expected = dict(expected, outside=[128, 256])
                 checkpoint("pan", expected)
                 window.drag((716, 482), (940, 470))
                 act("key", "3")

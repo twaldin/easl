@@ -370,7 +370,8 @@ def prove_new_tile(proof):
     require(added["type"] == "html" and "Untitled" in proof.call("object.get", id=added["id"])["object"]["props"]["html"], f"made {added}")
     proof.home()
     x, y, w, h = proof.rect(added["id"])
-    proof.shot("new-html-tile", lambda im: m11.reading(im, tuple(map(round, (x + 4, y + TILE_HEADER, x + w - 4, y + h - 4))), "Untitled"))
+    top = y + TILE_HEADER * proof.camera[0]
+    proof.shot("new-html-tile", lambda im: m11.reading(im, tuple(map(round, (x + 4, top, x + w - 4, y + h - 4))), "Untitled"))
     proof.press("Delete")
     proof.wait("the new tile was the one selected", lambda: require(proof.objects().keys() == before.keys(), "still there"))
     return dict(frame=added["frame"])
