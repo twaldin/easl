@@ -6,6 +6,8 @@
   <string>Easl Desktop</string>
   <key>CFBundleExecutable</key>
   <string>easl-desktop</string>
+  <key>CFBundleIconFile</key>
+  <string>easl-desktop</string>
   <key>CFBundleIdentifier</key>
   <string>sh.easl.desktop</string>
   <key>CFBundleInfoDictionaryVersion</key>

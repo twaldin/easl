@@ -1,15 +1,15 @@
-use super::{CodeTiles, Entry, FONT, Layout, ROW, Viewer, gutter};
+use super::{CodeTiles, Entry, FONT, Layout, PreviewTiles, ROW, Source, Viewer, gutter};
 use crate::answering::{Keys, typed_key};
-use crate::palette::{HAIRLINE, INK, MUTED, RAISED};
+use crate::settings;
+use crate::palette::{HAIRLINE, INK, MUTED, RAISED, rgb};
 use crate::viewer::code_nav::Aim;
 use crate::viewer::code_search::{first_name, word_at};
 use crate::viewer::nav_history::CodeView;
-use crate::viewer::{CanvasHit, MONO, TILE_HEADER, pixels, xy};
-use easl_desktop::{BoardObject, CODE_WINDOW, CodeRequest, Kind, Link, PreviewError, code_preview};
+use crate::viewer::{CanvasHit, TILE_HEADER, pixels, xy};
+use easl_desktop::{BoardObject, CODE_WINDOW, CodePreview, CodeRequest, Kind, Link, PreviewError, code_preview};
 use gpui::{
     Context, Div, KeyDownEvent, MouseDownEvent, Pixels, Point, ShapedLine, Task, TextRun, Window, div,
-    prelude::*, px, rgb,
-};
+    prelude::*, px, };
 use std::{future::pending, ops::Range, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -143,6 +143,8 @@ impl CodeInput {
                 .items_center()
                 .gap_2()
                 .px_2()
+                .text_size(px(FONT))
+                .line_height(pixels(ROW))
                 .bg(rgb(RAISED))
                 .border_t_1()
                 .border_color(rgb(HAIRLINE))
@@ -163,6 +165,17 @@ impl CodeInput {
     }
 }
 
+impl<K: Source> PreviewTiles<K> {
+    /// The row under `at`, counted from 1, and the window that holds it.
+    pub(in crate::viewer) fn row_at(&self, id: &str, layout: Layout, at: [f64; 2]) -> Option<(usize, &CodePreview)> {
+        let entry = self.entries.get(id)?;
+        let (_, shown, _) = entry.position(layout.count)?;
+        let row = (shown + (at[1] - layout.rows.y) / layout.row()).floor() as usize + 1;
+        let window = entry.windows.iter().flatten().find(|w| (w.start..w.start + w.lines.len()).contains(&row))?;
+        layout.rows.contains(at).then_some((row, window))
+    }
+}
+
 impl Entry {
     fn line(&self, line: usize) -> Option<&gpui::SharedString> {
         self.windows
@@ -176,13 +189,13 @@ impl Entry {
         let (_, shown, _) = self.position(layout.count)?;
         let total = self.windows[0].as_ref()?.total;
         let y = (at[1] - layout.rows.y).clamp(0., layout.rows.h - 0.01);
-        let line = ((shown + y / ROW).floor() as usize + 1).min(total);
+        let line = ((shown + y / layout.row()).floor() as usize + 1).min(total);
         let text = self.line(line)?;
-        let origin = layout.rows.x + f64::from(gutter(total)) + 8.;
+        let origin = layout.rows.x + f64::from(gutter(total)) * layout.scale + 8.;
         let x = pixels(at[0] - origin);
         let run = TextRun {
             len: text.len(),
-            font: gpui::font(MONO),
+            font: gpui::font(settings::mono()),
             color: rgb(INK).into(),
             background_color: None,
             underline: None,
@@ -190,7 +203,7 @@ impl Entry {
         };
         let shaped = window
             .text_system()
-            .shape_line(text.clone(), px(FONT), &[run], None);
+            .shape_line(text.clone(), px(FONT * layout.scale as f32), &[run], None);
         Some((line, shaped, x))
     }
 
@@ -223,6 +236,11 @@ impl CodeTiles {
 }
 
 impl Viewer {
+    pub(in crate::viewer) fn code_selected_text(&self, id: &str) -> Option<String> {
+        let selection = self.code_input.selection.as_ref().filter(|s| s.id == id)?;
+        selection.copy(&self.code).filter(|text| !text.is_empty())
+    }
+
     /// What a command means that no pointer aims: the start of the selected text, or else the
     /// first name from the tile's marked line, or its top row, down through the rows in view.
     pub(in crate::viewer) fn code_aim(&self, tile: &BoardObject) -> Option<Aim> {

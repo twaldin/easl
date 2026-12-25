@@ -1,7 +1,7 @@
-use crate::palette::INK;
+use crate::palette::{INK, rgb};
 use gpui::{
     Bounds, Div, FontStyle, SharedString, TextAlign, TextRun, canvas, div, fill, font, point,
-    prelude::*, px, rgb, size,
+    prelude::*, px, size,
 };
 use std::{borrow::Cow, collections::HashMap, ops::Range, sync::Arc};
 

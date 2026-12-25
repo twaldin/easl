@@ -20,6 +20,9 @@ use std::{
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const POLL: Duration = Duration::from_millis(25);
+/// Where easl's programs are, below the home directory. A desktop session need not have it on its
+/// PATH.
+const LOCAL_BIN: &str = ".local/bin";
 
 #[derive(Default, Clone)]
 pub(crate) struct Daemon(Arc<Owner>);
@@ -35,6 +38,7 @@ fn executable(
     override_bin: Option<PathBuf>,
     viewer: Option<PathBuf>,
     path: &OsStr,
+    home: Option<PathBuf>,
 ) -> Result<PathBuf, String> {
     if let Some(bin) = override_bin {
         if !bin.is_absolute() {
@@ -43,19 +47,44 @@ fn executable(
         return Ok(bin);
     }
     viewer
-        .filter(|exe| exe.is_absolute())
         .map(|exe| exe.with_file_name("easld"))
         .into_iter()
         .chain(
             env::split_paths(path)
+                .chain(home.map(|home| home.join(LOCAL_BIN)))
                 .filter(|dir| dir.is_absolute())
                 .map(|dir| dir.join("easld")),
         )
         .find(|bin| fs::metadata(bin).is_ok_and(|f| f.is_file() && f.mode() & 0o111 != 0))
-        .ok_or_else(|| {
-            "Can't find easld. Install it next to easl-desktop or set EASL_DAEMON_BIN to its absolute path."
-                .into()
-        })
+        .ok_or_else(|| "easld is not installed.".into())
+}
+
+/// What this machine has for local boards. Boards on another host need neither.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Installed {
+    pub(crate) easld: bool,
+    /// Runs the terminals. easld looks for it in the same places.
+    zmx: bool,
+}
+
+impl Installed {
+    pub(crate) fn here() -> Self {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let home = env::home_dir().map(|home| home.join(LOCAL_BIN));
+        Self {
+            easld: command().is_ok(),
+            zmx: env::split_paths(&path).chain(home).any(|dir| dir.join("zmx").is_file()),
+        }
+    }
+
+    pub(crate) fn needs(self) -> Option<&'static str> {
+        match (self.easld, self.zmx) {
+            (true, true) => None,
+            (true, false) => Some("Needs zmx"),
+            (false, true) => Some("Needs easld"),
+            (false, false) => Some("Needs easld, zmx"),
+        }
+    }
 }
 
 fn command() -> Result<Command, String> {
@@ -64,6 +93,7 @@ fn command() -> Result<Command, String> {
         env::var_os("EASL_DAEMON_BIN").map(PathBuf::from),
         env::current_exe().ok(),
         &path,
+        env::home_dir(),
     )?;
     let mut command = Command::new(bin);
     let path = env::join_paths(env::split_paths(&path).filter(|dir| dir.is_absolute()))
@@ -247,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_binary_then_executable_sibling_then_absolute_path() {
+    fn explicit_binary_then_executable_sibling_then_absolute_path_then_home() {
         let dir = Home::new();
         let bin = dir.0.join("bin");
         fs::create_dir(&bin).unwrap();
@@ -258,13 +288,22 @@ mod tests {
         fs::write(&fallback, "").unwrap();
         fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700)).unwrap();
         let path = env::join_paths([Path::new("."), Path::new(""), &bin]).unwrap();
-        let locate = |bin| executable(bin, Some(viewer.clone()), &path);
+        let locate = |bin| executable(bin, Some(viewer.clone()), &path, None);
         assert_eq!(locate(None).unwrap(), fallback);
         fs::set_permissions(&sibling, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(locate(None).unwrap(), sibling);
         assert_eq!(locate(Some(fallback.clone())).unwrap(), fallback);
         assert!(locate(Some("./easld".into())).is_err());
-        assert!(executable(None, None, OsStr::new(":.:bin")).is_err());
+        assert!(executable(None, None, OsStr::new(":.:bin"), None).is_err());
+
+        // An installed app runs from a directory of its own, also after an update restarts it.
+        let installed = Some(dir.0.join(".local/share/easl-desktop/current/easl-desktop"));
+        let home = dir.0.join(".local/bin/easld");
+        fs::create_dir_all(home.parent().unwrap()).unwrap();
+        fs::copy(&sibling, &home).unwrap();
+        let find = |path: &OsStr| executable(None, installed.clone(), path, Some(dir.0.clone())).unwrap();
+        assert_eq!(find(OsStr::new("/nowhere")), home);
+        assert_eq!(find(&path), fallback);
     }
 
     fn shell(script: &str) -> Command {

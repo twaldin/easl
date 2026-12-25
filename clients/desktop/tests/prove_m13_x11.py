@@ -22,7 +22,7 @@ from prove_attention_x11 import AttentionWire
 import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 import prove_m12_x11 as m12
-from prove_x11 import (
+from prove_x11 import (config_dir, 
     SIGNALS, TERMINAL_PROMPT, TILE_HEADER, LiveWire, PerfBoard, Window, cpu_ms, identical, interrupts,
     isolate, match, owned_terminal_board, owned_terminal_pid, record, require, rpc, sha256,
     software_display, terminal_damage, terminal_glyphs, until,
@@ -756,7 +756,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     xinput = shutil.which("xinput")
     require(xinput, "M13 needs xinput in PATH to record raw moves, as in the M10 replay")
     config = box.home / "desktop-config"
-    config.mkdir()
+    config_dir(config)
     bin_dir = box.home / ".local/bin"
     bin_dir.mkdir(parents=True)
     (bin_dir / "zmx").symlink_to(zmx)

@@ -1,13 +1,12 @@
 use super::{Availability, ChromeTextSize, LIST_ROW, Viewer, chrome_heading, connect::button, field, list_row, modal, short_line};
 use super::shortcuts_config;
 use crate::clipboard;
-use crate::palette::{ERROR, MUTED};
+use crate::palette::{ERROR, MUTED, rgb};
 use crate::text_input::{Composition, TextInput};
 use easl_desktop::TransportError;
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, PathPromptOptions, ScrollHandle, Window,
-    div, prelude::*, px, rgb,
-};
+    div, prelude::*, px, };
 use std::{collections::VecDeque, env, fs, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

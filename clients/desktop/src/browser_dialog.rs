@@ -1,10 +1,10 @@
 use super::{ChromeTextSize, LIST_ROW, Viewer, browser_tiles::PROMPT_BYTES, browser_upload, connect::button, field_frame, input_handler, list_row, modal, short_line, shortcut};
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::MUTED;
+use crate::palette::{MUTED, rgb};
 use crate::text_input::{self, Composition, Edit, Key, LINE, TextInput, Waiting, clipboard_request_id};
-use easl_desktop::browser_surface::{Answer, AnswerOutcome, AnswerValue, Dialog, DialogKind, Input, Secret, SurfaceFile};
-use gpui::{AnyElement, Context, CursorStyle, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, rgb, uniform_list};
+use easl_desktop::browser_surface::{Answer, AnswerOutcome, AnswerValue, Dialog, DialogKind, Input, Secret, Take};
+use gpui::{AnyElement, Context, CursorStyle, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, uniform_list};
 use std::ops::Range;
 
 const SELECT_PAGE: usize = 5;
@@ -25,7 +25,7 @@ enum PageKind {
     Prompt(Box<Prompt>),
     Login(Box<Login>),
     Select(Select),
-    File { multiple: bool, started: bool },
+    File { multiple: bool, take: Take, started: bool },
 }
 
 struct Login {
@@ -218,7 +218,7 @@ impl PageDialog {
                     }
                     PageKind::Select(Select { choices, chosen, scroll })
                 }
-                DialogKind::File { multiple, .. } => PageKind::File { multiple, started: false },
+                DialogKind::File { multiple, take, .. } => PageKind::File { multiple, take, started: false },
             },
         }
     }
@@ -347,7 +347,7 @@ impl PageDialog {
                     .min_h_0()
                     .track_scroll(&select.scroll),
             ),
-            PageKind::File { .. } if !self.submitting => panel.child(feedback("Choose files to upload to this page. Up to 8 MiB total.")),
+            PageKind::File { take: Take::Contents, .. } if !self.submitting => panel.child(feedback("Choose files to upload to this page. Up to 8 MiB total.")),
             _ => panel,
         };
         modal(panel.children(self.limit_feedback().map(feedback)).child(actions), 48., cx, |_| {})
@@ -355,13 +355,13 @@ impl PageDialog {
 }
 
 impl PageDialog {
-    pub(super) fn begin_file(&mut self) -> Option<(u64, String, bool)> {
-        let PageKind::File { multiple, started } = &mut self.kind else { return None };
+    pub(super) fn begin_file(&mut self) -> Option<(u64, String, bool, Take)> {
+        let PageKind::File { multiple, take, started } = &mut self.kind else { return None };
         if self.submitting || *started {
             return None;
         }
         *started = true;
-        Some((self.ticket, self.id.clone(), *multiple))
+        Some((self.ticket, self.id.clone(), *multiple, *take))
     }
 }
 
@@ -407,8 +407,8 @@ impl Viewer {
     pub(super) fn sync_browser_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.notify_text_input_changed(&self.keyboard);
         cx.notify();
-        if let Some((ticket, id, multiple)) = self.browsers.dialog_mut().and_then(PageDialog::begin_file) {
-            browser_upload::pick(self, ticket, id, multiple, window, cx);
+        if let Some((ticket, id, multiple, take)) = self.browsers.dialog_mut().and_then(PageDialog::begin_file) {
+            browser_upload::pick(self, ticket, id, multiple, take, window, cx);
         }
     }
 
@@ -420,14 +420,14 @@ impl Viewer {
     }
 
     pub(super) fn browser_files_chosen(
-        &mut self, ticket: u64, id: &str, result: Result<Option<Vec<SurfaceFile>>, &'static str>,
+        &mut self, ticket: u64, id: &str, result: Result<Option<AnswerValue>, &'static str>,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         if !self.browser_file_active(ticket, id) {
             return;
         }
         let value = match result {
-            Ok(Some(files)) => AnswerValue::Files(files),
+            Ok(Some(files)) => files,
             Ok(None) => AnswerValue::Cancel,
             Err(reason) => {
                 self.browsers.set_notice(ticket, format!("Upload cancelled. {reason}"));

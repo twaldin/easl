@@ -1,38 +1,76 @@
-use std::ops::Range;
+use super::vt::{Look, Modes, mark};
+use std::{ops::Range, sync::Arc};
 use vt100::{Cell, MouseProtocolEncoding, MouseProtocolMode, Screen};
 
 pub(crate) type CellPoint = (u16, u16);
+
+pub(super) fn row_text<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> String {
+    let mut text = String::new();
+    for cell in cells.into_iter().filter(|cell| !cell.is_wide_continuation()) {
+        text.push_str(if cell.has_contents() { cell.contents() } else { " " });
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
 
 /// A published viewport copies only visible cells, not the parser's scrollback buffer.
 pub(crate) struct VisibleScreen {
     rows: Vec<Row>,
     cols: u16,
+    /// The looks of the cells that have one, by their numbers.
+    looks: Vec<(u16, Look)>,
     pub(crate) cursor: Option<CellPoint>,
-    pub(crate) application_cursor: bool,
+    /// Where text goes, also while the cursor is hidden. None in the history.
+    pub(crate) place: Option<CellPoint>,
+    pub(crate) modes: Modes,
     pub(crate) bracketed_paste: bool,
     pub(crate) mouse_mode: MouseProtocolMode,
     pub(crate) mouse_encoding: MouseProtocolEncoding,
 }
 
+#[derive(PartialEq)]
 struct Row {
     cells: Vec<Cell>,
     wrapped: bool,
 }
 
 impl VisibleScreen {
+    /// The screen of a `vt100` parser of its own.
+    #[cfg(test)]
     pub(crate) fn new(screen: &Screen) -> Self {
+        Self::read(screen, Modes::default(), &[])
+    }
+
+    pub(crate) fn blank(rows: u16, cols: u16) -> Self {
+        Self::read(vt100::Parser::new(rows, cols, 0).screen(), Modes::default(), &[])
+    }
+
+    /// `screen` as it shows now. `looks` are all that its terminal has numbered.
+    pub(super) fn read(screen: &Screen, modes: Modes, looks: &[Look]) -> Self {
         let (rows, cols) = screen.size();
+        let mut marks = Vec::new();
+        let rows = (0..rows).map(|row| Row {
+            cells: (0..cols).map_while(|col| screen.cell(row, col).inspect(|cell| {
+                if let Some(mark) = mark(cell) && marks.last() != Some(&mark) {
+                    marks.push(mark);
+                }
+            }).cloned()).collect(),
+            wrapped: screen.row_wrapped(row),
+        }).collect();
+        let place = (screen.scrollback() == 0).then(|| {
+            let (row, col) = screen.cursor_position();
+            (row, col.min(cols - 1))
+        });
+        marks.sort_unstable();
+        marks.dedup();
         Self {
-            rows: (0..rows).map(|row| Row {
-                cells: (0..cols).map_while(|col| screen.cell(row, col).cloned()).collect(),
-                wrapped: screen.row_wrapped(row),
-            }).collect(),
+            rows,
             cols,
-            cursor: (screen.scrollback() == 0 && !screen.hide_cursor()).then(|| {
-                let (row, col) = screen.cursor_position();
-                (row, col.min(cols - 1))
-            }),
-            application_cursor: screen.application_cursor(),
+            looks: marks.into_iter()
+                .filter_map(|mark| Some((mark, looks.get(usize::from(mark))?.clone()))).collect(),
+            cursor: place.filter(|_| !screen.hide_cursor()),
+            place,
+            modes,
             bracketed_paste: screen.bracketed_paste(),
             mouse_mode: screen.mouse_protocol_mode(),
             mouse_encoding: screen.mouse_protocol_encoding(),
@@ -43,8 +81,31 @@ impl VisibleScreen {
         (self.rows.len() as u16, self.cols)
     }
 
+    /// The text of the row where text goes. None in the history.
+    pub(crate) fn typing_row(&self) -> Option<String> {
+        self.place.map(|(row, _)| row_text(&self.rows[usize::from(row)].cells))
+    }
+
     pub(crate) fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
         self.rows.get(usize::from(row))?.cells.get(usize::from(col))
+    }
+
+    /// What `cell` looks like beyond what it can say, if anything.
+    pub(crate) fn look(&self, cell: &Cell) -> Option<&Look> {
+        let mark = mark(cell)?;
+        let at = self.looks.binary_search_by_key(&mark, |(mark, _)| *mark).ok()?;
+        Some(&self.looks[at].1)
+    }
+
+    /// The address that a program gave the text at `at`.
+    pub(crate) fn link(&self, (row, col): CellPoint) -> Option<&Arc<str>> {
+        let cell = self.cell(row, self.glyph((row, col)).start.1).filter(|cell| cell.has_contents())?;
+        self.look(cell)?.link.as_ref()
+    }
+
+    /// Whether row `row` shows the same as row `then` of `before`, an earlier screen of the same terminal.
+    pub(crate) fn same_row(&self, row: u16, before: &Self, then: u16) -> bool {
+        self.rows[usize::from(row)].cells == before.rows[usize::from(then)].cells
     }
 
     fn glyph(&self, (row, col): CellPoint) -> Range<CellPoint> {

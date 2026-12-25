@@ -13,7 +13,11 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/easl-desktop.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 
 install -m 0755 -- "$1" "$stage/easl-desktop"
+install -m 0755 -- "$packaging/install-linux.sh" "$stage"
 install -m 0644 -- "$packaging/easl-desktop.desktop" "$packaging/../README.md" \
   "$packaging/../../../resources/kit/vendor/THIRD_PARTY_LICENSES.txt" "$stage"
-tar -czf "$archive" -C "$stage" easl-desktop easl-desktop.desktop README.md THIRD_PARTY_LICENSES.txt
+mkdir -- "$stage/icons"
+install -m 0644 -- "$packaging"/icons/easl-desktop{.svg,-16.png,-32.png,-48.png,-128.png,-256.png} "$stage/icons"
+tar -czf "$archive" --owner=0 --group=0 -C "$stage" easl-desktop easl-desktop.desktop install-linux.sh \
+  icons/easl-desktop{.svg,-16.png,-32.png,-48.png,-128.png,-256.png} README.md THIRD_PARTY_LICENSES.txt
 printf '%s\n' "$archive"

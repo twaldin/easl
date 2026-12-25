@@ -20,7 +20,7 @@ sys.dont_write_bytecode = True
 
 import prove_m8_x11 as m8
 import prove_m9_x11 as m9
-from prove_x11 import (
+from prove_x11 import (config_dir, 
     LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, match,
     owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, scrimmed, sha256, software_display,
     terminal_glyphs, until,
@@ -533,7 +533,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     bin_dir.mkdir(parents=True)
     (bin_dir / "zmx").symlink_to(zmx)
     config = box.home / "m10-config"
-    config.mkdir()
+    config_dir(config)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         _, endpoint, board, namespace, sessions = host
         received = private_terminals(box)

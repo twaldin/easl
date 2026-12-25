@@ -1,36 +1,48 @@
-use super::{Availability, Browsers, CanvasHit, CardText, MONO, PREVIEW_HEIGHT, RestartButton, RestartConfirmation, TILE_HEADER, Viewer, center, graph_body, in_card, pixels, titled, xy};
+use super::board_tabs::BoardKey;
+use super::{Availability, Browsers, CanvasHit, CardText, PREVIEW_HEIGHT, RestartButton, RestartConfirmation, TILE_HEADER, Viewer, center, graph_body, in_card, pixels, titled, xy};
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
 use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
-use crate::palette::{ACCENT, ERROR, INK, MUTED, SELECTED_TEXT, STALE, TILE};
-use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Status, TerminalSession, TextRange, Unit, VisibleScreen};
+use crate::settings::{self, Settings};
+use crate::palette::{DONE, ACCENT, ERROR, INK, MUTED, STALE, TILE, resolve, rgb};
+use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, Tail, TerminalSession, TextRange, Unit, VisibleScreen};
 use crate::terminal_pty::{Attach, AttachFailure, TerminalHost};
 use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link, Scene};
 use gpui::prelude::*;
 use gpui::{
     Canvas, Context, Div, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ScrollDelta, ScrollEvent, ScrollSource, ShapedLine, SharedString, Task, TextAlign,
-    TextRun, TouchPhase, Window, WindowTextSystem, div, point, px, rgb, size,
+    MouseUpEvent, PathBuilder, Pixels, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Task, TouchPhase,
+    Window, div, point, px,
 };
 use portable_pty::PtySize;
 use std::{
     collections::HashMap,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
-use vt100::{Color, MouseProtocolMode};
+use vt100::MouseProtocolMode;
+
+#[path = "terminal_input.rs"]
+mod input;
+#[path = "terminal_line.rs"]
+mod line;
+#[path = "terminal_picture.rs"]
+mod picture;
+use line::Line;
+use picture::{Cells, Face, Picture};
 
 const MIN_ZOOM: f64 = 0.5;
 const MAX_ATTACHED: usize = 12;
-const FONT_SIZE: f32 = 13.;
-const ROW: f32 = 17.;
 const SIDE: f64 = 8.;
 const TOP: f64 = 5.;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const SCROLL_GAP: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How long a tile's title shows that its program rang the bell.
+const BELL: Duration = Duration::from_secs(2);
 pub(super) const RESTART_WIDTH: f32 = 57.;
 const HEADER_INSET: f64 = 8.;
 
@@ -52,8 +64,40 @@ pub(super) struct Terminals {
     restarting: HashMap<String, u64>,
     viewport: Option<Frame>,
     suspended: HashMap<String, Arc<Picture>>,
-    cell: f32,
+    look: Option<Rc<Look>>,
+    /// What the user typed into the terminals of each board. It outlasts the board's tab and the
+    /// tile's attachment: the line stands on.
+    typed: HashMap<BoardKey, HashMap<String, Typed>>,
+    /// What an input method or a dead key composes in the terminal that has the keys.
+    preedit: Option<String>,
+    /// The terminal that had the keys as the window lost them, and its stretch of typing.
+    away: Option<(String, u64)>,
 }
+
+/// How terminals are drawn: by these settings, on a display of this scale.
+struct Look {
+    settings: Arc<Settings>,
+    scale: f32,
+    face: Face,
+}
+
+impl Look {
+    /// The cells of a terminal whose content is enlarged by `zoom`.
+    fn cells(look: &Option<Rc<Self>>, zoom: f64) -> Cells {
+        look.as_ref().map_or(Cells::GUESS, |look| {
+            look.face.cells(look.settings.terminal.font_size * zoom as f32, look.scale)
+        })
+    }
+}
+
+/// What the user has typed into a terminal: a prompt from an agent must not land in the middle of it.
+struct Typed {
+    at: Instant,
+    line: Line,
+}
+
+/// How long after a key the user still counts as typing.
+const PAUSE: Duration = Duration::from_secs(2);
 
 struct LiveLink {
     host: Option<TerminalHost>,
@@ -68,9 +112,18 @@ struct Attached {
     selection: Option<TextRange>,
     /// The copy of an image on its way here, and what the user typed after it.
     held: Option<(u64, Vec<u8>)>,
+    /// Its picture is in the colors and the font of now.
+    fresh: bool,
+    /// Whether its program thinks that it has the keys, if it asked to hear of that.
+    told: Option<bool>,
+    /// Until when its title shows the bell.
+    bell: Option<Instant>,
 }
 
 impl Attached {
+    fn new(session: TerminalSession, size: PtySize) -> Self {
+        Self { session, size, picture: None, selection: None, held: None, fresh: false, told: None, bell: None }
+    }
     fn write(&mut self, bytes: Vec<u8>) {
         match &mut self.held {
             Some((_, held)) => held.extend(bytes),
@@ -146,21 +199,22 @@ fn owned_attach(host: &TerminalHost, board: &Scene, object: &BoardObject) -> Res
 #[derive(Clone, Copy)]
 struct TerminalGrid {
     origin: [f64; 2],
-    cell: f64,
+    /// The width and height of a cell.
+    cell: [f64; 2],
     dims: CellPoint,
 }
 
 impl TerminalGrid {
-    fn new(frame: Frame, cell: f32, dims: CellPoint) -> Self {
+    fn new(frame: Frame, cells: Cells, dims: CellPoint) -> Self {
         Self {
             origin: [frame.x + 1. + SIDE, frame.y + 1. + TILE_HEADER + TOP],
-            cell: f64::from(cell),
+            cell: [cells.width(), cells.height()].map(f64::from),
             dims,
         }
     }
 
     fn coordinates(self, [x, y]: [f64; 2]) -> (f64, f64) {
-        ((y - self.origin[1]) / f64::from(ROW), (x - self.origin[0]) / self.cell)
+        ((y - self.origin[1]) / self.cell[1], (x - self.origin[0]) / self.cell[0])
     }
 
     fn clamp(self, position: [f64; 2]) -> CellPoint {
@@ -350,6 +404,7 @@ enum ScrollRoute {
     Code { id: String, rev: u64, layout: CodeLayout },
     Changes { id: String, rev: u64, layout: CodeLayout },
     Note { id: String, rev: u64 },
+    Question { id: String },
     Graph { id: String, rev: u64 },
     Terminal {
         id: String,
@@ -358,6 +413,8 @@ enum ScrollRoute {
         mode: terminal::ScrollMode,
         modifiers: Modifiers,
         remainder: f32,
+        /// The height of its rows.
+        height: f32,
     },
 }
 
@@ -380,7 +437,11 @@ impl Terminals {
                 }
                 let _ = receive.try_recv();
                 next = Instant::now() + FRAME_INTERVAL;
-                if viewer.update(cx, |_, cx| cx.notify()).is_err() {
+                let seen = viewer.update(cx, |viewer, cx| {
+                    viewer.terminals.take_copied(cx);
+                    cx.notify();
+                });
+                if seen.is_err() {
                     break;
                 }
             }
@@ -397,17 +458,90 @@ impl Terminals {
         (1 << 63) | self.serial
     }
 
-    pub(super) fn blur(&mut self) -> bool {
+    /// Puts on the clipboard what programs asked to.
+    fn take_copied(&self, cx: &Context<Viewer>) {
+        for entry in self.attached.values() {
+            let Some(copied) = entry.session.take_copied() else { continue };
+            if let Some(text) = copied.clipboard {
+                clipboard::write(cx, text).detach();
+            }
+            if let Some(text) = copied.primary {
+                clipboard::write_primary(cx, text);
+            }
+        }
+    }
+
+    /// The window has lost the keys, and its terminal with it. What is selected there stays, and a
+    /// paste still comes: `wl-paste` itself takes the keys for a moment to read the clipboard, where
+    /// the compositor does not offer it to programs without them.
+    pub(super) fn leave_window(&mut self) -> bool {
         self.cancel_pointer();
-        if let Some((id, stamp)) = self.typing.take() {
+        self.preedit = None;
+        let typing = self.typing.take();
+        let left = typing.is_some();
+        self.away = typing.or(self.away.take());
+        left
+    }
+
+    /// The window has the keys again, and so has the terminal that had them, if it is still selected.
+    pub(super) fn return_to_window(&mut self, selected: Option<&str>) -> bool {
+        let ready = self.typing.is_none() && self.away.as_ref().is_some_and(|(id, _)| {
+            selected == Some(id.as_str()) && self.attached.get(id).is_some_and(|entry| entry.picture.is_some())
+        });
+        if ready {
+            self.typing = self.away.take();
+        } else {
+            self.end_typing(false);
+        }
+        ready
+    }
+
+    /// Ends the stretch of typing that waits for the window, and the one of the terminal with the keys if `here`.
+    fn end_typing(&mut self, here: bool) {
+        let typing = if here { self.typing.take() } else { None };
+        for (id, stamp) in typing.into_iter().chain(self.away.take()) {
             if let Some(entry) = self.attached.get_mut(&id) {
                 entry.selection = None;
             }
             clipboard::abandon(stamp);
-            true
-        } else {
-            false
         }
+    }
+
+    /// Takes the font and the colors that are set now. What was drawn in others is drawn again.
+    fn follow_look(&mut self, window: &Window) {
+        let (settings, scale) = (settings::get(), window.scale_factor());
+        if self.look.as_ref().is_some_and(|look| Arc::ptr_eq(&look.settings, &settings) && look.scale == scale) {
+            return;
+        }
+        let face = Face::new(window.text_system(), &settings);
+        self.look = Some(Rc::new(Look { settings, scale, face }));
+        for entry in self.attached.values_mut() {
+            entry.fresh = false;
+        }
+    }
+
+    /// Tells the programs that asked for it whether they have the keys.
+    fn tell_focus(&mut self, active: bool) {
+        for (id, entry) in &mut self.attached {
+            let Some((screen, _)) = &entry.picture else { continue };
+            if !screen.modes.focus {
+                entry.told = None;
+                continue;
+            }
+            let has = active && self.typing.as_ref().is_some_and(|(typing, _)| typing == id);
+            // A program that has heard nothing takes itself to have them.
+            if entry.told.replace(has).unwrap_or(true) != has {
+                entry.session.report(if has { b"\x1b[I" } else { b"\x1b[O" });
+            }
+        }
+    }
+
+    pub(super) fn blur(&mut self) -> bool {
+        self.cancel_pointer();
+        self.preedit = None;
+        let left = self.typing.is_some();
+        self.end_typing(true);
+        left
     }
 
     pub(super) fn cancel_pointer(&mut self) {
@@ -418,6 +552,58 @@ impl Terminals {
         {
             entry.session.mouse(MouseAction::Release(button), last, modifiers);
         }
+    }
+
+    /// The attached session of a terminal of the shown board.
+    pub(super) fn session(&self, id: &str) -> Option<&TerminalSession> {
+        self.attached.get(id).map(|entry| &entry.session)
+    }
+
+    pub(super) fn is_restarting(&self, id: &str) -> bool {
+        self.restarting.contains_key(id)
+    }
+
+    /// Whether what an agent sends to terminal `id` would land in what the user writes there, or be
+    /// sent with it. `tail` is the terminal as it reads `now`.
+    pub(super) fn is_written_in(&self, board: &BoardKey, id: &str, tail: &Tail, now: Instant) -> bool {
+        self.typed.get(board).and_then(|typed| typed.get(id))
+            .is_some_and(|typed| now.saturating_duration_since(typed.at) < PAUSE || typed.line.stands(tail))
+    }
+
+    /// Whether an image is on its way to a terminal of the shown board, which goes before anything else.
+    pub(super) fn waits_for_image(&self, id: &str) -> bool {
+        self.attached.get(id).is_some_and(|entry| entry.held.is_some())
+    }
+
+    fn line(&mut self, board: &BoardKey, id: &str) -> &mut Line {
+        if !self.typed.contains_key(board) {
+            self.typed.insert(board.clone(), HashMap::new());
+        }
+        let typed = self.typed.get_mut(board).unwrap();
+        if !typed.contains_key(id) {
+            typed.insert(id.to_owned(), Typed { at: Instant::now(), line: Line::default() });
+        }
+        let typed = typed.get_mut(id).unwrap();
+        typed.at = Instant::now();
+        &mut typed.line
+    }
+
+    /// The app put text into the terminal's line and did not send it.
+    pub(super) fn line_filled(&mut self, board: &BoardKey, id: &str) {
+        *self.line(board, id) = Line::filled();
+    }
+
+    /// The terminal's line is gone: sent by a prompt, or with its session.
+    pub(super) fn line_ended(&mut self, board: &BoardKey, id: &str) {
+        if let Some(typed) = self.typed.get_mut(board) {
+            typed.remove(id);
+        }
+    }
+
+    /// The size of a terminal attached out of sight: the one it has when it is shown.
+    pub(super) fn hidden_size(&self, frame: Frame, zoom: f64) -> PtySize {
+        let cells = Look::cells(&self.look, zoom);
+        pty_size(frame, cells).unwrap_or_else(|| grid_size(24, 80, cells))
     }
 
     pub(super) fn typing(&self) -> Option<&str> {
@@ -476,16 +662,13 @@ impl Terminals {
         if let Some(failure) = self.failed.get_mut(&paste.id) {
             failure.retry = Retry::Spent;
         }
-        let cell = if self.cell > 0. { self.cell } else { 8. };
-        let size = size.or_else(|| pty_size(object.frame, cell)).unwrap_or(PtySize {
-            rows: 24, cols: 80, pixel_width: (80. * cell) as u16, pixel_height: (24. * ROW) as u16,
-        });
+        let size = size.unwrap_or_else(|| self.hidden_size(object.frame, object.content_zoom));
         let session = owned_attach(host, board, object).and_then(|owned| {
             TerminalSession::start_for_paste(owned, size, link.wake.clone()).map_err(Into::into)
         });
         match session {
             Ok(session) => {
-                self.attached.insert(paste.id.clone(), Attached { session, size, picture: None, selection: None, held: None });
+                self.attached.insert(paste.id.clone(), Attached::new(session, size));
             }
             Err(reason) => {
                 Self::fail(&mut self.failed, paste.id.clone(), reason, Instant::now());
@@ -624,12 +807,17 @@ impl Terminals {
 
     pub(super) fn card(&self, id: &str) -> Option<Card<'_>> {
         let restarting = self.restarting.contains_key(id);
+        let bell = self.attached.get(id).is_some_and(|entry| entry.bell.is_some());
         let cached = || self.suspended.get(id).map_or(CardPhase::Connecting, CardPhase::Cached);
         let phase = if let Some(attached) = self.attached.get(id).filter(|entry| entry.session.preview()) {
             match attached.picture.as_ref() {
-                Some((_, picture)) => CardPhase::Live {
-                    picture, typing: self.typing() == Some(id), selection: attached.selection.as_ref(),
-                },
+                Some((_, picture)) => {
+                    let typing = self.typing() == Some(id);
+                    CardPhase::Live {
+                        picture, typing, selection: attached.selection.as_ref(),
+                        preedit: self.preedit.as_deref().filter(|_| typing),
+                    }
+                }
                 None => cached(),
             }
         } else if let Some(failure) = self.failed.get(id) {
@@ -639,7 +827,7 @@ impl Terminals {
         } else {
             return None;
         };
-        Some(Card { phase, restarting })
+        Some(Card { phase, restarting, bell })
     }
 }
 
@@ -720,14 +908,10 @@ impl Viewer {
         let mut candidates = [None; MAX_ATTACHED];
         let mut count = 0;
         let zoom = self.camera.zoom();
-        if zoom >= MIN_ZOOM && terms.cell == 0. {
-            let text = window.text_system();
-            let font = text.resolve_font(&gpui::font(MONO));
-            terms.cell = text
-                .advance(font, px(FONT_SIZE), 'M')
-                .map_or(8., |size| f32::from(size.width));
+        if zoom >= MIN_ZOOM {
+            terms.follow_look(window);
         }
-        let cell = terms.cell;
+        let look = terms.look.clone();
         let visible = |object: &easl_desktop::BoardObject| {
             if zoom < MIN_ZOOM {
                 return None;
@@ -736,7 +920,8 @@ impl Viewer {
             let frame = self
                 .camera
                 .screen_frame(preview.map_or(frame, |gesture| gesture.shown(object, frame)));
-            viewport.intersects(frame).then_some(frame).and_then(|frame| pty_size(frame, cell))
+            viewport.intersects(frame).then_some(frame)
+                .and_then(|frame| pty_size(frame, Look::cells(&look, object.content_zoom)))
         };
         let mut retry_at = None;
         for (id, failure) in &mut terms.failed {
@@ -847,7 +1032,16 @@ impl Viewer {
                 if snapshot.status == Status::Ready {
                     terms.failed.remove(&object.id);
                     terms.suspended.remove(&object.id);
-                    if !entry.picture.as_ref().is_some_and(|(screen, _)| Arc::ptr_eq(screen, &snapshot.screen)) {
+                    let rang = snapshot.bell.map(|rang| rang + BELL).filter(|until| *until > now);
+                    if let Some(until) = rang {
+                        retry_at = Some(retry_at.map_or(until, |earliest| earliest.min(until)));
+                    }
+                    entry.bell = rang;
+                    let cells = Look::cells(&look, object.content_zoom);
+                    let shown = entry.picture.as_ref().is_some_and(|(screen, picture)| {
+                        entry.fresh && picture.cells == cells && Arc::ptr_eq(screen, &snapshot.screen)
+                    });
+                    if !shown && let Some(look) = &look {
                         if let Some((before, previous)) = &entry.picture
                             && (previous.scrollback != snapshot.scrollback
                                 || before.size() != snapshot.screen.size()
@@ -860,9 +1054,13 @@ impl Viewer {
                                 terms.pointer = None;
                             }
                         }
-                        let mut picture = Picture::new(&snapshot.screen, cell, snapshot.scrollback);
-                        picture.shape(window.text_system());
+                        let before = entry.picture.as_ref().filter(|_| entry.fresh)
+                            .map(|(screen, picture)| (&**screen, &**picture));
+                        let picture = Picture::new(
+                            &snapshot.screen, snapshot.scrollback, &look.face, cells, before, window.text_system(),
+                        );
                         entry.picture = Some((snapshot.screen, Arc::new(picture)));
+                        entry.fresh = true;
                     }
                 }
             } else if terms.attached.len() + terms.retiring.len() < MAX_ATTACHED
@@ -883,16 +1081,7 @@ impl Viewer {
                 let session = TerminalSession::start(attach, size, link.wake.clone());
                 match session {
                     Ok(session) => {
-                        terms.attached.insert(
-                            object.id.clone(),
-                            Attached {
-                                session,
-                                size,
-                                picture: None,
-                                selection: None,
-                                held: None,
-                            },
-                        );
+                        terms.attached.insert(object.id.clone(), Attached::new(session, size));
                     }
                     Err(reason) => {
                         Terminals::fail(&mut terms.failed, object.id.clone(), reason.into(), now);
@@ -903,6 +1092,7 @@ impl Viewer {
                 }
             }
         }
+        terms.tell_focus(window.is_window_active());
         if retry_at != terms.attach_wake.as_ref().map(|(at, _)| *at) {
             terms.attach_wake = retry_at.map(|at| {
                 let timer = cx.background_executor().timer(at.saturating_duration_since(now));
@@ -987,8 +1177,9 @@ impl Viewer {
                 let resizing = left && !event.modifiers.shift && self.selection.single() == Some(id)
                     && self.terminals.typing().is_none() && self.edit_scene().is_some()
                     && !self.edits.busy() && super::Handle::at(frame, position).is_some();
-                if resizing || (event.modifiers.shift && !mouse_mode) { return None; }
-                let grid = TerminalGrid::new(frame, self.terminals.cell, screen.size());
+                let pastes = cfg!(target_os = "linux") && event.button == MouseButton::Middle;
+                if resizing || (event.modifiers.shift && !mouse_mode && !pastes) { return None; }
+                let grid = TerminalGrid::new(frame, picture.cells, screen.size());
                 let hit = grid.hit(position);
                 let reporting = mouse_mode && picture.scrollback == 0 && !event.modifiers.shift && hit.is_some()
                     && !matches!(event.button, MouseButton::Navigate(_));
@@ -998,7 +1189,7 @@ impl Viewer {
                         let anchor = hit?;
                         Some(PointerAction::Link { target: terminal_link(screen, anchor)?, anchor })
                     }).flatten();
-                (left || reporting).then(|| (id.to_owned(), grid, hit, reporting, link))
+                (left || reporting || pastes).then(|| (id.to_owned(), grid, hit, reporting, link))
             });
         let Some((id, grid, hit, reporting, link)) = target else {
             if left { self.terminals.blur(); }
@@ -1007,7 +1198,11 @@ impl Viewer {
 
         self.terminals.cancel_pointer();
         self.selection.select(&id);
-        self.terminals.focus(id.clone());
+        self.type_in_terminal(id.clone());
+        if reporting {
+            // The program may put the line's cursor there.
+            self.note_line(&id, "\x1b");
+        }
         self.drag = None;
         let entry = self.terminals.attached.get_mut(&id).unwrap();
         let (screen, _) = entry.picture.as_ref().unwrap();
@@ -1019,6 +1214,9 @@ impl Viewer {
             let modifiers = event.modifiers;
             entry.session.mouse(MouseAction::Press(event.button), last, modifiers)
                 .then_some(PointerAction::Report { last, modifiers })
+        } else if !left {
+            self.paste_primary(cx);
+            None
         } else {
             hit.map(|anchor| {
                 let unit = Unit::from_clicks(event.click_count);
@@ -1078,7 +1276,7 @@ impl Viewer {
         if self.terminals.viewport.is_some_and(|viewport| viewport.contains(position))
             && let Some((object, frame)) = self.terminal_object_at(position, true)
             && object.id == typing
-            && let Some(at) = TerminalGrid::new(frame, self.terminals.cell, screen.size()).hit(position)
+            && let Some(at) = TerminalGrid::new(frame, picture.cells, screen.size()).hit(position)
         {
             entry.session.mouse(MouseAction::Hover, at, event.modifiers);
         }
@@ -1099,21 +1297,39 @@ impl Viewer {
                 }
                 PointerAction::Select { .. } => {
                     if pointer.select(entry, position) { cx.notify(); }
+                    if let Some(text) = self.terminal_selected_text(&pointer.id) {
+                        if settings::get().terminal.copy_on_select {
+                            clipboard::write(cx, text.clone()).detach();
+                        }
+                        clipboard::write_primary(cx, text);
+                    }
                 }
                 PointerAction::Link { target, anchor } => {
                     if link_hit && pointer.grid.hit(position) == Some(*anchor)
-                        && entry.picture.as_ref().and_then(|(screen, _)| screen.line_at(*anchor))
-                            .is_some_and(|(line, byte)| super::content_links::link_at(&line, byte) == Some(target.as_str()))
+                        && entry.picture.as_ref().and_then(|(screen, _)| terminal_link(screen, *anchor)).as_ref() == Some(target)
                     {
                         let root = entry.session.snapshot().cwd.or_else(|| self.scene.as_ref()
                             .and_then(|scene| scene.object(&pointer.id)).and_then(BoardObject::terminal_cwd)
                             .map(Arc::from));
-                        self.open_content_link(target, root.as_deref(), window, cx);
+                        self.open_terminal_link(target, root.as_deref(), window, cx);
                     }
                 }
             }
         }
         true
+    }
+
+    fn open_terminal_link(&mut self, target: &str, root: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let (file, line) = target.rsplit_once("#L").and_then(|(file, line)| Some((file, line.parse().ok()?)))
+            .unwrap_or((target, 1));
+        match terminal::url_path(file.as_bytes()) {
+            Some(path) if super::file_open::media_link(&path) || super::content_links::file_line(&path).is_some() => {
+                self.open_content_link(&path, root, window, cx);
+            }
+            Some(path) if !path.ends_with('/') => self.open_code_at(&path, line, root, window, cx),
+            Some(_) => {}
+            None => self.open_content_link(target, root, window, cx),
+        }
     }
 
     fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1172,6 +1388,9 @@ impl Viewer {
         terms.restarting.remove(&id);
         match result {
             Ok(_) => {
+                if let Some(board) = self.board_tabs.active_key() {
+                    terms.line_ended(board, &id);
+                }
                 terms.failed.remove(&id);
                 if let Some(entry) = terms.attached.remove(&id) {
                     if terms.typing() == Some(id.as_str())
@@ -1192,9 +1411,10 @@ impl Viewer {
         &mut self,
         event: &KeyDownEvent,
         held: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((id, session)) = self.terminals.typing.as_ref() else {
+        let Some((id, _)) = self.terminals.typing.as_ref() else {
             return false;
         };
         if self.selection.single() != Some(id.as_str()) {
@@ -1206,78 +1426,135 @@ impl Viewer {
             self.latch_key();
             cx.notify();
         } else if terminal_clipboard_key(&event.keystroke, "c") {
-            if !held && let Some(entry) = self.terminals.attached.get(id)
-                && let Some(range) = &entry.selection
-                && let Some((screen, _)) = &entry.picture
-            {
-                let text = range.copy(screen);
-                if !text.is_empty() { clipboard::write(cx, text).detach(); }
+            if !held && let Some(text) = self.terminal_selected_text(id) {
+                clipboard::write(cx, text).detach();
             }
         } else if terminal_clipboard_key(&event.keystroke, "v") {
             if !held {
-                let session = *session;
-                let read = clipboard::text(cx, session, self.terminals.stamp());
-                cx.spawn(async move |this, cx| {
-                    let read = read.await;
-                    if read.as_ref().is_none_or(|text| text.len() == 0) {
-                        let image = this.update(cx, |viewer, cx| {
-                            viewer.terminal_takes_paste(session).then(|| clipboard::image(cx))
-                        });
-                        if let Ok(Some(image)) = image && let Some(image) = image.await {
-                            let _ = this.update(cx, |viewer, cx| {
-                                if viewer.terminal_takes_paste(session)
-                                    && let Some(id) = viewer.terminals.typing().map(str::to_owned)
-                                {
-                                    viewer.paste_images(id, vec![ImageInput::Bytes(image)], cx);
-                                }
-                            });
-                        }
-                        return;
-                    }
-                    let paste = read.filter(|paste| paste.len() <= NOTE_BYTES);
-                    if let Some(paste) = paste {
-                        let _ = this.update(cx, |viewer, cx| {
-                            let terms = &mut viewer.terminals;
-                            if let Some((id, stamp)) = &terms.typing
-                                && *stamp == session
-                                && viewer.selection.single() == Some(id.as_str())
-                                && let Some(entry) = terms.attached.get_mut(id)
-                            {
-                                let snapshot = entry.session.snapshot();
-                                if matches!(snapshot.status, Status::Ready) {
-                                    entry.write(terminal::paste(
-                                        &paste.into_text(),
-                                        snapshot.screen.bracketed_paste,
-                                    ));
-                                    if entry.selection.take().is_some() { cx.notify(); }
-                                }
-                            }
-                        });
-                    }
-                })
-                .detach();
+                self.paste_terminal_clipboard(cx);
             }
-        } else if let Some(entry) = self.terminals.attached.get_mut(id) {
+        } else if let Some(entry) = self.terminals.attached.get(id) {
             let snapshot = entry.session.snapshot();
             let mut key = typed_key(event);
             if let std::borrow::Cow::Owned(key) = &mut key {
                 key.modifiers.alt = false;
             }
-            if matches!(snapshot.status, Status::Ready)
-                && let Some(bytes) = terminal::key(&key, snapshot.screen.application_cursor)
+            let modifiers = key.modifiers;
+            let chord = modifiers.control || modifiers.alt || modifiers.platform;
+            // A key that the Compose key or a dead key has taken.
+            let composes = self.terminals.preedit.is_some() && !chord && key.key_char.is_none()
+                && key.key.chars().nth(1).is_none();
+            let press = if held { Press::Repeat } else { Press::Down };
+            let shift = window.modifiers().shift;
+            if matches!(snapshot.status, Status::Ready) && !composes
+                && let Some((bytes, means)) = settings::get().typed(&key, shift)
+                    .map(|bytes| (bytes.to_vec(), line::bound(bytes).into_owned().into()))
+                    .or_else(|| {
+                        let bytes = terminal::key(&key, shift, press, snapshot.screen.modes.keys)?;
+                        Some((bytes, std::borrow::Cow::Borrowed(line::meaning(&key, shift))))
+                    })
             {
-                entry.write(bytes);
-                if entry.selection.take().is_some() { cx.notify(); }
-                self.acknowledge_selection(true, cx);
+                if self.terminals.preedit.take().is_some() {
+                    cx.notify();
+                }
+                self.type_into_terminal(bytes, &means, cx);
             }
         }
         true
     }
 
-    fn terminal_takes_paste(&self, session: u64) -> bool {
-        self.terminals.typing.as_ref().is_some_and(|(id, stamp)| {
-            *stamp == session && self.selection.single() == Some(id.as_str())
+    /// Tells a program that asked for it that a key has come up.
+    pub(super) fn terminal_key_up(&mut self, key: &gpui::Keystroke, window: &Window) {
+        if let Some((id, _)) = &self.terminals.typing
+            && self.selection.single() == Some(id)
+            && let Some(entry) = self.terminals.attached.get_mut(id)
+            && let Some((screen, _)) = &entry.picture
+            && let Some(bytes) = terminal::key(key, window.modifiers().shift, Press::Up, screen.modes.keys)
+        {
+            entry.write(bytes);
+        }
+    }
+
+    /// Writes what the user typed to the terminal that has the keys. `means` is what that is for
+    /// the line there ([`line::meaning`]).
+    fn type_into_terminal(&mut self, bytes: Vec<u8>, means: &str, cx: &mut Context<Self>) {
+        let Some(id) = self.terminals.typing().map(str::to_owned) else { return };
+        self.note_line(&id, means);
+        let Some(entry) = self.terminals.attached.get_mut(&id) else { return };
+        entry.write(bytes);
+        if entry.selection.take().is_some() { cx.notify(); }
+        self.acknowledge_selection(true, cx);
+    }
+
+    fn note_line(&mut self, id: &str, means: &str) {
+        let Some(board) = self.board_tabs.active_key() else { return };
+        let Some(entry) = self.terminals.attached.get(id) else { return };
+        let screen = entry.session.snapshot().screen;
+        let waits = self.scene.as_ref().and_then(|scene| scene.terminal(id)?.terminal_lifecycle()) == Some("blocked");
+        self.terminals.line(board, id).typed(means, &screen, waits);
+    }
+
+    pub(super) fn terminal_selected_text(&self, id: &str) -> Option<String> {
+        let entry = self.terminals.attached.get(id)?;
+        let text = entry.selection.as_ref()?.copy(&entry.picture.as_ref()?.0);
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Pastes the clipboard's text, or its image, into the terminal that has the keys.
+    pub(super) fn paste_terminal_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some((_, session)) = self.terminals.typing else { return };
+        let read = clipboard::text(cx, session, self.terminals.stamp());
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            if read.as_ref().is_none_or(|text| text.len() == 0) {
+                let image = this.update(cx, |viewer, cx| {
+                    viewer.paste_target(session).map(|_| clipboard::image(cx))
+                });
+                if let Ok(Some(image)) = image && let Some(image) = image.await {
+                    let _ = this.update(cx, |viewer, cx| {
+                        if let Some(id) = viewer.paste_target(session) {
+                            viewer.paste_images(id, vec![ImageInput::Bytes(image)], cx);
+                        }
+                    });
+                }
+                return;
+            }
+            if let Some(paste) = read.filter(|paste| paste.len() <= NOTE_BYTES) {
+                let _ = this.update(cx, |viewer, cx| viewer.paste_terminal_text(session, &paste.into_text(), cx));
+            }
         })
+        .detach();
+    }
+
+    /// Pastes the last selected text, as a middle click does on Linux.
+    fn paste_primary(&mut self, cx: &mut Context<Self>) {
+        let Some((_, session)) = self.terminals.typing else { return };
+        let read = clipboard::primary(cx);
+        cx.spawn(async move |this, cx| {
+            if let Some(text) = read.await.filter(|text| !text.is_empty()) {
+                let _ = this.update(cx, |viewer, cx| viewer.paste_terminal_text(session, &text, cx));
+            }
+        }).detach();
+    }
+
+    /// Pastes `text` if the stretch of typing `session` goes on.
+    fn paste_terminal_text(&mut self, session: u64, text: &str, cx: &mut Context<Self>) {
+        let Some(id) = self.paste_target(session) else { return };
+        let Some(snapshot) = self.terminals.session(&id).map(TerminalSession::snapshot) else { return };
+        if matches!(snapshot.status, Status::Ready) {
+            let bracketed = snapshot.screen.bracketed_paste;
+            self.note_line(&id, &line::pasted(text, bracketed));
+            let entry = self.terminals.attached.get_mut(&id).unwrap();
+            entry.write(terminal::paste(text, bracketed));
+            if entry.selection.take().is_some() { cx.notify(); }
+        }
+    }
+
+    /// The terminal in which the stretch of typing `session` goes on, also while the window is without the keys.
+    fn paste_target(&self, session: u64) -> Option<String> {
+        let terms = &self.terminals;
+        let (id, _) = terms.typing.iter().chain(&terms.away).find(|(_, stamp)| *stamp == session)?;
+        (self.selection.single() == Some(id.as_str())).then(|| id.clone())
     }
 
     /// Copies images to the terminal's host and pastes their paths, before anything typed after.
@@ -1296,6 +1573,11 @@ impl Viewer {
             return;
         }
         entry.held = Some((ticket, Vec::new()));
+        // The paths stand in the line before what the user types from now on.
+        let line = self.board_tabs.active_key().cloned().map(|key| {
+            let before = std::mem::replace(self.terminals.line(&key, &id), Line::filled());
+            (key, before)
+        });
         self.edits.notice = Some(if images.len() == 1 { "Copying image…" } else { "Copying images…" }.into());
         cx.notify();
         let copy = cx.background_executor().spawn(async move {
@@ -1309,6 +1591,14 @@ impl Viewer {
             let _ = this.update(cx, |viewer, cx| {
                 let entry = viewer.terminals.attached.get_mut(&id)
                     .filter(|entry| entry.held.as_ref().is_some_and(|(held, _)| *held == ticket));
+                if let Some((key, before)) = line
+                    && (entry.is_none() || copied.is_err())
+                    && let Some(typed) = viewer.terminals.typed.get_mut(&key).and_then(|typed| typed.get_mut(&id))
+                    && typed.line == Line::filled()
+                {
+                    // Nothing came, and nothing was typed after it.
+                    typed.line = before;
+                }
                 viewer.edits.notice = match (entry, copied) {
                     (Some(entry), copied) => {
                         let (_, held) = entry.held.take().unwrap();
@@ -1348,7 +1638,7 @@ impl Viewer {
         }
         self.release_composer();
         self.selection.select(&id);
-        self.terminals.focus(id.clone());
+        self.type_in_terminal(id.clone());
         self.keyboard.focus(window, cx);
         self.paste_images(id, paths.iter().cloned().map(ImageInput::File).collect(), cx);
         true
@@ -1411,12 +1701,12 @@ impl Viewer {
         if fresh {
             self.zoom_scroll = 0.;
         }
-        let dy = match event.delta {
+        let rows = |height: f32| match event.delta {
             ScrollDelta::Lines(delta) => delta.y * 3.,
-            ScrollDelta::Pixels(delta) => f32::from(delta.y) / ROW,
+            ScrollDelta::Pixels(delta) => f32::from(delta.y) / height,
         };
         if let Some(route) = terms.scroll.as_mut().and_then(|g| g.route.as_mut()) {
-            let (id, row, col, mode, modifiers, remainder) = match route {
+            let (id, row, col, mode, modifiers, remainder, height) = match route {
                 ScrollRoute::Canvas => return false,
                 ScrollRoute::Browser(wheel) => {
                     self.browsers.scroll(wheel, event, cx);
@@ -1444,6 +1734,12 @@ impl Viewer {
                     }
                     return true;
                 }
+                ScrollRoute::Question { id } => {
+                    if self.questions.scroll(id, CodeTiles::scroll_delta(event.delta)) {
+                        cx.notify();
+                    }
+                    return true;
+                }
                 ScrollRoute::Note { id, rev } => {
                     if matches!(
                         self.notes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta)),
@@ -1460,10 +1756,10 @@ impl Viewer {
                     }
                     return true;
                 }
-                ScrollRoute::Terminal { id, row, col, mode, modifiers, remainder } =>
-                    (id, row, col, mode, modifiers, remainder),
+                ScrollRoute::Terminal { id, row, col, mode, modifiers, remainder, height } =>
+                    (id, row, col, mode, modifiers, remainder, *height),
             };
-            *remainder += dy;
+            *remainder += rows(height);
             let lines = *remainder as i32;
             *remainder -= lines as f32;
             if lines != 0 && let Some(entry) = terms.attached.get(id) {
@@ -1496,10 +1792,13 @@ impl Viewer {
         if content_first && let Some((id, frame)) = self.terminal_at(position, false)
         {
             let terms = &self.terminals;
-            let row = ((position[1] - (frame.y + 1. + TILE_HEADER + TOP)) / f64::from(ROW)) as u16;
-            let col = ((position[0] - (frame.x + 1. + SIDE)) / f64::from(terms.cell)) as u16;
+            let entry = &terms.attached[id];
+            let cells = entry.picture.as_ref().map_or(Cells::GUESS, |(_, picture)| picture.cells);
+            let (row, col) = TerminalGrid::new(frame, cells, (0, 0)).coordinates(position);
+            let (row, col) = (row as u16, col as u16);
+            let dy = rows(cells.height());
             let lines = if dy.abs() < 1. { dy.signum() as i32 } else { dy as i32 };
-            if let Some(mode) = terms.attached[id].session.scroll(
+            if let Some(mode) = entry.session.scroll(
                 lines, [row, col], event.modifiers, terms.typing() == Some(id), None,
             ) {
                 route = ScrollRoute::Terminal {
@@ -1509,6 +1808,7 @@ impl Viewer {
                     mode,
                     modifiers: event.modifiers,
                     remainder: dy - lines as f32,
+                    height: cells.height(),
                 };
             }
         } else if content_first
@@ -1578,6 +1878,10 @@ impl Viewer {
                         NoteScroll::Edge => {}
                     }
                 }
+                Kind::Question if titled(frame, zoom) && self.questions.scroll(id, delta) => {
+                    cx.notify();
+                    route = ScrollRoute::Question { id: id.clone() };
+                }
                 Kind::Diagram if titled(frame, zoom) && frame.h >= PREVIEW_HEIGHT => {
                     if let Some(repaint) = self.graphs.scroll_at(id, rev, delta, graph_body(frame), position) {
                         if repaint {
@@ -1595,7 +1899,11 @@ impl Viewer {
     }
 }
 
+/// The link at `hit`: the one that the program gave the text, or one that the text itself is.
 fn terminal_link(screen: &VisibleScreen, hit: CellPoint) -> Option<String> {
+    if let Some(link) = screen.link(hit) {
+        return Some(link.to_string());
+    }
     let (line, byte) = screen.line_at(hit)?;
     super::content_links::link_at(&line, byte).map(str::to_owned)
 }
@@ -1614,28 +1922,34 @@ pub(super) fn terminal_clipboard_key(key: &gpui::Keystroke, name: &str) -> bool 
             || (cfg!(target_os = "macos") && platform && !control && !shift))
 }
 
-fn pty_size(frame: Frame, cell: f32) -> Option<PtySize> {
+fn pty_size(frame: Frame, cells: Cells) -> Option<PtySize> {
     let width = (frame.w - 2. - 2. * SIDE).max(0.);
     let height = (frame.h - TILE_HEADER - 2. - 2. * TOP).max(0.);
-    let cols = ((width / f64::from(cell)) as u16).min(240);
-    let rows = ((height / f64::from(ROW)) as u16).min(100);
-    (cols >= 12 && rows >= 3).then_some(PtySize {
+    let cols = ((width / f64::from(cells.width())) as u16).min(240);
+    let rows = ((height / f64::from(cells.height())) as u16).min(100);
+    (cols >= 12 && rows >= 3).then(|| grid_size(rows, cols, cells))
+}
+
+fn grid_size(rows: u16, cols: u16, cells: Cells) -> PtySize {
+    PtySize {
         rows,
         cols,
-        pixel_width: (f32::from(cols) * cell) as u16,
-        pixel_height: (f32::from(rows) * ROW) as u16,
-    })
+        pixel_width: (f32::from(cols) * cells.width()) as u16,
+        pixel_height: (f32::from(rows) * cells.height()) as u16,
+    }
 }
 
 pub(super) struct Card<'a> {
     phase: CardPhase<'a>,
     restarting: bool,
+    /// Its program has just rung the bell.
+    bell: bool,
 }
 
 enum CardPhase<'a> {
     Cached(&'a Arc<Picture>),
     Connecting,
-    Live { picture: &'a Arc<Picture>, typing: bool, selection: Option<&'a TextRange> },
+    Live { picture: &'a Arc<Picture>, typing: bool, selection: Option<&'a TextRange>, preedit: Option<&'a str> },
     Unavailable(&'a str),
 }
 
@@ -1644,7 +1958,7 @@ pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &C
     let dot = match status {
         Some("working") => ACCENT,
         Some("blocked") => STALE,
-        Some("done") => 0x62d173,
+        Some("done") => DONE,
         Some("idle") => MUTED,
         _ if terminal.is_some_and(|card| card.reason().is_some()) => ERROR,
         _ => 0x666666,
@@ -1663,6 +1977,7 @@ pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &C
         .text_size(text.detail).text_color(rgb(MUTED));
     restart.style().text.line_height = text.compact_line;
     div().flex().items_center().ml_auto().pl_2().gap_2().min_w_0()
+        .children(terminal.is_some_and(|card| card.bell).then(|| bell(text.detail)))
         .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(dot)))
         .children(agent.map(|label| {
             div().truncate().max_w(text.terminal_agent).text_color(rgb(MUTED)).text_size(text.detail)
@@ -1671,6 +1986,25 @@ pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &C
         .child(restart
             .when(!restarting, |button| button.cursor_pointer().hover(|style| style.bg(rgb(crate::palette::HIGHLIGHT))))
             .child(if restarting { "Restarting" } else { "Restart" }))
+}
+
+fn bell(diameter: Pixels) -> Canvas<()> {
+    gpui::canvas(|_, _, _| (), move |bounds, (), window, _| {
+        let half = diameter / 2.;
+        let at = |x: f32, y: f32| bounds.origin + point(half * x, half * y);
+        let mut path = PathBuilder::fill();
+        path.move_to(at(0.24, 1.5));
+        path.line_to(at(0.5, 1.14));
+        path.line_to(at(0.5, 0.82));
+        path.cubic_bezier_to(at(1.5, 0.82), at(0.5, 0.08), at(1.5, 0.08));
+        path.line_to(at(1.5, 1.14));
+        path.line_to(at(1.76, 1.5));
+        path.close();
+        path.move_to(at(0.74, 1.66));
+        path.curve_to(at(1.26, 1.66), at(1., 2.2));
+        path.close();
+        super::paint(window, path.build(), INK);
+    }).size(diameter).flex_none()
 }
 
 impl Card<'_> {
@@ -1698,10 +2032,13 @@ impl Card<'_> {
         }
     }
 
-    pub(super) fn content(&self) -> Option<Canvas<()>> {
-        let (picture, typing, selection) = match &self.phase {
-            CardPhase::Live { picture, typing, selection } => (Arc::clone(picture), *typing, selection.cloned()),
-            CardPhase::Cached(picture) => (Arc::clone(picture), false, None),
+    /// The body of the tile, whose lower corners are rounded by `corner`.
+    pub(super) fn content(&self, corner: Pixels) -> Option<Canvas<()>> {
+        let (picture, typing, selection, preedit) = match &self.phase {
+            CardPhase::Live { picture, typing, selection, preedit } => {
+                (Arc::clone(picture), *typing, selection.cloned(), preedit.map(str::to_owned))
+            }
+            CardPhase::Cached(picture) => (Arc::clone(picture), false, None, None),
             _ => return None,
         };
         Some(
@@ -1709,10 +2046,16 @@ impl Card<'_> {
                 |_, _, _| (),
                 move |bounds, (), window, cx| {
                     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                        let paper = picture.paper();
+                        if resolve(paper) != resolve(TILE) {
+                            let corners = gpui::Corners { bottom_left: corner, bottom_right: corner, ..Default::default() };
+                            window.paint_quad(gpui::fill(bounds, rgb(paper)).corner_radii(corners));
+                        }
                         picture.paint(
                             bounds.origin + point(pixels(SIDE), pixels(TOP)),
-                            typing,
+                            typing && window.is_window_active(),
                             selection.as_ref(),
+                            preedit.as_deref(),
                             window,
                             cx,
                         );
@@ -1725,260 +2068,6 @@ impl Card<'_> {
             .right(px(1.))
             .bottom(px(1.)),
         )
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Style {
-    fg: u32,
-    bg: u32,
-    bold: bool,
-    underline: bool,
-    italic: bool,
-}
-
-impl Style {
-    fn cell(cell: &vt100::Cell) -> Self {
-        let fg = ansi(cell.fgcolor(), INK);
-        let bg = ansi(cell.bgcolor(), TILE);
-        let (fg, bg) = if cell.inverse() { (bg, fg) } else { (fg, bg) };
-        Self {
-            fg,
-            bg,
-            bold: cell.bold(),
-            underline: cell.underline(),
-            italic: cell.italic(),
-        }
-    }
-}
-
-struct Run {
-    row: u16,
-    col: u16,
-    cols: u16,
-    style: Style,
-    text: SharedString,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct BgRun {
-    row: u16,
-    col: u16,
-    cols: u16,
-    bg: u32,
-}
-
-impl Run {
-    fn background(&self) -> Option<BgRun> {
-        (self.style.bg != TILE).then_some(BgRun {
-            row: self.row,
-            col: self.col,
-            cols: self.cols,
-            bg: self.style.bg,
-        })
-    }
-}
-
-struct ShapedRun {
-    row: u16,
-    col: u16,
-    line: ShapedLine,
-}
-
-#[cfg(test)]
-thread_local! {
-    static SHAPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub(super) struct Picture {
-    cell: f32,
-    cols: u16,
-    runs: Vec<Run>,
-    backgrounds: Vec<BgRun>,
-    shaped: Vec<ShapedRun>,
-    cursor: Option<(u16, u16)>,
-    scrollback: usize,
-}
-
-impl Picture {
-    fn new(screen: &VisibleScreen, cell: f32, scrollback: usize) -> Self {
-        let mut runs = Vec::new();
-        let (rows, cols) = screen.size();
-        for row in 0..rows {
-            let mut col = 0;
-            while col < cols {
-                let Some(first) = screen.cell(row, col) else {
-                    break;
-                };
-                let style = Style::cell(first);
-                let contents = first.contents();
-                let wide = first.is_wide();
-                if first.is_wide_continuation()
-                    || (contents.is_empty() && style.bg == TILE && !style.underline)
-                {
-                    col += 1;
-                    continue;
-                }
-                let start = col;
-                col += if wide { 2 } else { 1 };
-                let mut text = if contents.is_empty() {
-                    String::from(" ")
-                } else {
-                    contents.to_owned()
-                };
-                if !wide && contents.is_ascii() {
-                    while col < cols {
-                        let Some(next) = screen.cell(row, col) else {
-                            break;
-                        };
-                        let chars = next.contents();
-                        if next.is_wide()
-                            || !chars.is_ascii()
-                            || Style::cell(next) != style
-                            || (chars.is_empty() && style.bg == TILE && !style.underline)
-                        {
-                            break;
-                        }
-                        text.push_str(if chars.is_empty() { " " } else { chars });
-                        col += 1;
-                    }
-                }
-                runs.push(Run {
-                    row,
-                    col: start,
-                    cols: col - start,
-                    style,
-                    text: text.into(),
-                });
-            }
-        }
-        let cursor = screen.cursor;
-        Self {
-            cell,
-            cols,
-            runs,
-            backgrounds: Vec::new(),
-            shaped: Vec::new(),
-            cursor,
-            scrollback,
-        }
-    }
-
-    fn shape(&mut self, text: &WindowTextSystem) {
-        self.backgrounds = self.runs.iter().filter_map(Run::background).collect();
-        self.shaped = self.shape_runs(text).collect();
-        self.runs = Vec::new();
-    }
-
-    fn shape_runs<'a>(&'a self, text: &'a WindowTextSystem) -> impl Iterator<Item = ShapedRun> + 'a {
-        let regular = gpui::font(MONO);
-        let bold = regular.clone().bold();
-        let mut styles = [regular.clone(), bold.clone(), regular.italic(), bold.italic()]
-            .map(|font| TextRun { font, ..TextRun::default() });
-        self.runs.iter().filter_map(move |run| {
-            if run.text.trim().is_empty() && !run.style.underline {
-                return None;
-            }
-            let style = &mut styles[usize::from(run.style.bold) + 2 * usize::from(run.style.italic)];
-            style.len = run.text.len();
-            style.color = rgb(run.style.fg).into();
-            style.underline = run.style.underline.then_some(gpui::UnderlineStyle {
-                color: None,
-                thickness: px(1.),
-                wavy: false,
-            });
-            #[cfg(test)]
-            SHAPE_CALLS.set(SHAPE_CALLS.get() + 1);
-            let line = text.shape_line(
-                run.text.clone(),
-                px(FONT_SIZE),
-                std::slice::from_ref(style),
-                Some(px(self.cell)),
-            );
-            Some(ShapedRun { row: run.row, col: run.col, line })
-        })
-    }
-
-    fn paint(
-        &self,
-        origin: gpui::Point<gpui::Pixels>,
-        active: bool,
-        selection: Option<&TextRange>,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) {
-        let at =
-            |row, col| origin + point(px(f32::from(col) * self.cell), px(f32::from(row) * ROW));
-        let bounds = |row, col, cols| {
-            gpui::Bounds::new(at(row, col), size(px(f32::from(cols) * self.cell), px(ROW)))
-        };
-        let cursor = self.cursor.map(|(row, col)| bounds(row, col, 1));
-        let paint_background = |run: &BgRun, window: &mut Window| {
-            window.paint_quad(gpui::fill(bounds(run.row, run.col, run.cols), rgb(run.bg)));
-        };
-        let paint_run = |run: &ShapedRun, window: &mut Window, cx: &mut gpui::App| {
-            let _ = run.line.paint(
-                at(run.row, run.col),
-                px(ROW),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        };
-        if self.runs.is_empty() {
-            for run in &self.backgrounds {
-                paint_background(run, window);
-            }
-        } else {
-            for run in self.runs.iter().filter_map(Run::background) {
-                paint_background(&run, window);
-            }
-        }
-        if let Some(selection) = selection {
-            for (row, columns) in selection.rows(self.cols) {
-                window.paint_quad(gpui::fill(bounds(row, columns.start, columns.end - columns.start), rgb(SELECTED_TEXT)));
-            }
-        }
-        if self.runs.is_empty() {
-            for run in &self.shaped {
-                paint_run(run, window, cx);
-            }
-        } else {
-            for run in self.shape_runs(&window.text_system().clone()) {
-                paint_run(&run, window, cx);
-            }
-        }
-        if let Some(bounds) = cursor {
-            let color = if active { rgb(INK) } else { rgb(MUTED) };
-            if active {
-                window.paint_quad(gpui::fill(bounds, color));
-            } else {
-                window.paint_quad(gpui::outline(bounds, color, gpui::BorderStyle::Solid));
-            }
-        }
-    }
-}
-
-fn ansi(color: Color, default: u32) -> u32 {
-    const BASIC: [u32; 16] = [
-        0x1b1b1b, 0xcd3131, 0x43b05c, 0xe5c07b, 0x538ae6, 0xb472df, 0x49b7c5, 0xe0e0e0, 0x666666,
-        0xf14c4c, 0x62d173, 0xf3df89, 0x79a9ff, 0xd993ff, 0x65ddeb, 0xffffff,
-    ];
-    let rgb = |r, g, b| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-    match color {
-        Color::Default => default,
-        Color::Rgb(r, g, b) => rgb(r, g, b),
-        Color::Idx(index @ 0..=15) => BASIC[usize::from(index)],
-        Color::Idx(index @ 16..=231) => {
-            let index = index - 16;
-            let part = |value: u8| if value == 0 { 0 } else { 55 + value * 40 };
-            rgb(part(index / 36), part(index / 6 % 6), part(index % 6))
-        }
-        Color::Idx(index) => {
-            let level = 8 + (index - 232) * 10;
-            rgb(level, level, level)
-        }
     }
 }
 
@@ -2015,10 +2104,8 @@ pub(super) mod tests {
             session.set_preview(false);
             let (permit, receipt) = terminal::PastePermit::new();
             let pending = terminal::PendingPaste::new(terminal::BracketedPaste::new("context"), deadline, permit);
-            terms.attached.insert("obj_target".into(), Attached {
-                session, size: pty_size(board.terminal("obj_target").unwrap().frame, 8.).unwrap(),
-                picture: None, selection: None, held: None,
-            });
+            let size = pty_size(board.terminal("obj_target").unwrap().frame, Cells::GUESS).unwrap();
+            terms.attached.insert("obj_target".into(), Attached::new(session, size));
             terms.mention_paste = Some(MentionPaste {
                 id: "obj_target".into(), board: board_id.into(), epoch, link, deadline, pending,
             });
@@ -2044,16 +2131,13 @@ pub(super) mod tests {
     fn record_terminal_with_modes(
         viewer: &mut Viewer, id: &str, modes: &[u8],
     ) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
-        viewer.terminals.cell = 8.;
         let frame = viewer.scene.as_ref().unwrap().object(id).unwrap().frame;
-        let size = pty_size(frame, viewer.terminals.cell).unwrap();
-        let mut parser = vt100::Parser::new(size.rows, size.cols, 0);
-        parser.process(modes);
-        let screen = Arc::new(VisibleScreen::new(parser.screen()));
-        let picture = Arc::new(Picture::new(&screen, viewer.terminals.cell, 0));
+        let size = pty_size(frame, Cells::GUESS).unwrap();
+        let screen = terminal::screen_after(size.rows, size.cols, std::str::from_utf8(modes).unwrap());
+        let picture = Arc::new(Picture::blank(&screen, 0, Cells::GUESS));
         let (session, writes, stopped) = terminal::record_input(Arc::clone(&screen));
         viewer.terminals.attached.insert(id.into(), Attached {
-            session, size, picture: Some((screen, picture)), selection: None, held: None,
+            picture: Some((screen, picture)), fresh: true, ..Attached::new(session, size)
         });
         (writes, stopped)
     }
@@ -2336,6 +2420,180 @@ pub(super) mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn two_terminals() -> serde_json::Value {
+        serde_json::json!([
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+                "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {}},
+            {"id": "obj_quiet", "type": "terminal", "rev": 1, "z": 1,
+                "frame": {"x": 400, "y": 0, "w": 320, "h": 180}, "props": {}},
+        ])
+    }
+
+    /// The shell's history, vim and agents use these, also when a tile waits for the user.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_typing_terminal_gets_every_ctrl_letter_and_shift_reaches_the_app() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+        use gpui::EntityInputHandler as _;
+
+        let mut objects = two_terminals();
+        objects[1]["props"] = serde_json::json!({"lifecycle": {"state": "blocked"}});
+        with_keyboard_board(objects, |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let scene = viewer.scene.take().unwrap();
+                viewer.live = Some(easl_desktop::Follower::new(Link::Socket("/fixture/keys.sock".into())));
+                viewer.availability = viewer.install_board_sample(scene, window, cx);
+                viewer.sync_attention_tabs(window, cx);
+                let (writes, _stop) = record_terminal(viewer, "obj_term");
+                let (quiet, _quiet_stop) = record_terminal(viewer, "obj_quiet");
+                viewer.selection.select("obj_term");
+                viewer.terminals.focus("obj_term".into());
+
+                const CHORDS: [&str; 34] = [
+                    "ctrl-a", "ctrl-b", "ctrl-c", "ctrl-d", "ctrl-e", "ctrl-f", "ctrl-g", "ctrl-h", "ctrl-i",
+                    "ctrl-j", "ctrl-k", "ctrl-l", "ctrl-m", "ctrl-n", "ctrl-o", "ctrl-p", "ctrl-q", "ctrl-r",
+                    "ctrl-s", "ctrl-t", "ctrl-u", "ctrl-v", "ctrl-w", "ctrl-x", "ctrl-y", "ctrl-z",
+                    "ctrl-space", "ctrl-[", "ctrl-\\", "ctrl-]", "ctrl-^", "ctrl-_", "ctrl-/", "ctrl-,",
+                ];
+                for chord in CHORDS {
+                    press_viewer_key(viewer, window, cx, chord);
+                    assert!(writes.try_recv().is_some(), "{chord} did not reach the program");
+                    assert_eq!(viewer.terminals.typing(), Some("obj_term"), "{chord}");
+                }
+
+                press_viewer_key(viewer, window, cx, "ctrl-shift-j");
+                assert_eq!(viewer.selection.single(), Some("obj_quiet"));
+                // A window with the keyboard does this by itself.
+                viewer.terminals.focus("obj_quiet".into());
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert!(quiet.try_recv().is_some(), "Back took Escape from the program");
+                assert_eq!(viewer.selection.single(), Some("obj_quiet"));
+                press_viewer_key(viewer, window, cx, "ctrl-{");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+
+                viewer.terminals.focus("obj_term".into());
+                press_viewer_key(viewer, window, cx, "ctrl-shift-i");
+                assert!(viewer.composer.focused());
+                press_viewer_key(viewer, window, cx, "escape");
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+
+                press_viewer_key(viewer, window, cx, "ctrl-shift-p");
+                for _ in 0..2 {
+                    viewer.replace_text_in_range(None, "quiet", window, cx);
+                    let find = viewer.find.as_ref().expect("Go to is open");
+                    assert!(find.is_go_to());
+                    let caret = viewer.selected_text_range(false, window, cx).unwrap().range;
+                    assert_eq!(caret, 5..5, "the chord again selects the query");
+                    press_viewer_key(viewer, window, cx, "ctrl-shift-p");
+                }
+                assert!(writes.try_recv().is_none(), "the app's chords also typed");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dead_key_types_only_what_it_composes() {
+        use super::super::tests::with_keyboard_board;
+
+        with_keyboard_board(two_terminals(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.selection.select("obj_term");
+                let (writes, _stop) = record_terminal(viewer, "obj_term");
+                viewer.terminals.focus("obj_term".into());
+                let mut press = |viewer: &mut Viewer, key: &str, text: Option<&str>| {
+                    viewer.key_down(&KeyDownEvent {
+                        native_key_code: None,
+                        keystroke: gpui::Keystroke {
+                            key: key.into(), key_char: text.map(str::to_owned), modifiers: Modifiers::default(),
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    }, window, cx);
+                    writes.try_recv()
+                };
+                viewer.terminals.preedit = Some("´".into());
+                assert_eq!(press(viewer, "'", None), None, "a key that composes types nothing yet");
+                assert_eq!(press(viewer, "eacute", Some("é")).as_deref(), Some("é".as_bytes()));
+                assert_eq!(viewer.terminals.preedit, None);
+                viewer.terminals.preedit = Some("ni".into());
+                viewer.terminal_composed("", cx);
+                assert!(viewer.terminals.preedit.is_none() && writes.try_recv().is_none(), "nothing was chosen");
+                viewer.terminal_composed("你好", cx);
+                assert_eq!(writes.try_recv().unwrap(), "你好".as_bytes());
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_hears_when_its_tile_gets_and_loses_the_keys_with_the_window() {
+        use super::super::tests::with_keyboard_board;
+
+        with_keyboard_board(two_terminals(), |cx, handle| {
+            handle.update(cx, |viewer, _, _| {
+                let (writes, _stop) = record_terminal_with_modes(viewer, "obj_term", b"\x1b[?1004h");
+                let (quiet, _quiet_stop) = record_terminal(viewer, "obj_quiet");
+                let terms = &mut viewer.terminals;
+                let told = |terms: &mut Terminals, active| {
+                    terms.tell_focus(active);
+                    writes.try_recv()
+                };
+                assert_eq!(told(terms, true).as_deref(), Some(&b"\x1b[O"[..]));
+                assert_eq!(told(terms, true), None);
+                terms.focus("obj_term".into());
+                assert_eq!(told(terms, true).as_deref(), Some(&b"\x1b[I"[..]));
+                assert!(terms.leave_window());
+                assert_eq!(told(terms, false).as_deref(), Some(&b"\x1b[O"[..]));
+                assert!(terms.return_to_window(Some("obj_term")));
+                assert_eq!(told(terms, true).as_deref(), Some(&b"\x1b[I"[..]));
+                terms.leave_window();
+                terms.leave_window();
+                assert!(!terms.return_to_window(None), "it is no longer selected");
+                assert!(!terms.return_to_window(Some("obj_term")), "and does not come back later");
+                assert!(quiet.try_recv().is_none(), "it did not ask");
+            }).unwrap();
+        });
+    }
+
+    /// `wl-paste` takes the keyboard to read the clipboard where nothing else lets it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_paste_lands_though_the_window_lost_the_keys_while_it_was_read() {
+        use super::super::tests::with_keyboard_board;
+
+        with_keyboard_board(two_terminals(), |cx, handle| {
+            handle.update(cx, |viewer, _, cx| {
+                viewer.selection.select("obj_term");
+                let (writes, _stop) = record_terminal(viewer, "obj_term");
+                viewer.terminals.focus("obj_term".into());
+                let (_, session) = viewer.terminals.typing.clone().unwrap();
+                let mut paste = |viewer: &mut Viewer, text| {
+                    viewer.paste_terminal_text(session, text, cx);
+                    writes.try_recv()
+                };
+                viewer.terminals.leave_window();
+                assert_eq!(paste(viewer, "away").as_deref(), Some(&b"away"[..]));
+                assert!(viewer.terminals.return_to_window(Some("obj_term")));
+                assert_eq!(paste(viewer, "back").as_deref(), Some(&b"back"[..]));
+                viewer.terminals.leave_window();
+                viewer.terminals.blur();
+                assert_eq!(paste(viewer, "left"), None);
+            }).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_link_that_a_program_gives_goes_before_one_in_the_text() {
+        let screen = terminal::screen_after(
+            2, 60, "\x1b]8;;https://e.com/real\x07https://e.com/shown\x1b]8;;\x07 https://e.com/plain here",
+        );
+        assert_eq!(terminal_link(&screen, (0, 3)).as_deref(), Some("https://e.com/real"));
+        assert_eq!(terminal_link(&screen, (0, 25)).as_deref(), Some("https://e.com/plain"));
+        assert_eq!(terminal_link(&screen, (0, 43)), None);
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn new_note_from_the_file_menu_releases_a_typing_terminal() {
         use super::super::{app_menu::Invoke, browser_tiles::tests::with_page, shortcuts_config::Action};
@@ -2465,7 +2723,7 @@ pub(super) mod tests {
                         "old momentum was allowed to pan the canvas");
                 }).unwrap();
             };
-            let vertical = ScrollDelta::Pixels(point(px(0.), px(ROW)));
+            let vertical = ScrollDelta::Pixels(point(px(0.), px(Cells::GUESS.height())));
             scroll(cx, Started, vertical);
             scroll(cx, Ended, ScrollDelta::Pixels(point(px(0.), px(0.))));
             assert!(origin.try_recv().unwrap().starts_with(b"\x1b[<64;"));
@@ -2485,7 +2743,7 @@ pub(super) mod tests {
             scroll(cx, Moved, vertical);
             let pixel = destination.try_recv().expect("unphased pixel input did not scroll the destination");
             momentum(cx, vertical);
-            momentum(cx, ScrollDelta::Pixels(point(px(ROW), px(0.))));
+            momentum(cx, ScrollDelta::Pixels(point(px(Cells::GUESS.height()), px(0.))));
             assert!(destination.try_recv().is_none(), "old momentum survived fresh unphased input");
             assert!(origin.try_recv().is_none(), "old momentum reached the origin");
             handle.update(cx, |viewer, _, _| assert_eq!(viewer.camera.offset, landing)).unwrap();
@@ -2507,7 +2765,7 @@ pub(super) mod tests {
         assert!(ScrollGesture::observe(&mut gesture, device, None, start, &browsers));
         gesture.as_mut().unwrap().route = Some(ScrollRoute::Terminal {
             id: "obj_original".into(), row: 2, col: 3, mode: terminal::ScrollMode::History,
-            modifiers: Modifiers::default(), remainder: 0.,
+            modifiers: Modifiers::default(), remainder: 0., height: 17.,
         });
         let outside = start + Duration::from_millis(249);
         assert!(!ScrollGesture::observe(&mut gesture, device, None, outside, &browsers));
@@ -2650,9 +2908,7 @@ pub(super) mod tests {
         let mut parser = vt100::Parser::new(3, 24, 0);
         parser.process(b"\x1b[?2004h");
         let (session, writes, _stopped) = terminal::record_input(Arc::new(VisibleScreen::new(parser.screen())));
-        terms.attached.insert(id.into(), Attached {
-            session, size: PtySize::default(), picture: None, selection: None, held: None,
-        });
+        terms.attached.insert(id.into(), Attached::new(session, PtySize::default()));
         terms.drive_mention_paste(&board, None);
         assert_eq!(writes.try_recv().unwrap(), b"\x1b[200~retry\x1b[201~");
         assert!(!terms.failed.contains_key(id));
@@ -2724,214 +2980,5 @@ pub(super) mod tests {
         assert_eq!(terms.failed[id].retry, Retry::Backoff(now + RETRY_DELAY));
         assert!(!terms.failed[id].retry.ready(now));
         assert!(terms.failed[id].retry.ready(now + RETRY_DELAY));
-    }
-
-    #[test]
-    fn picture_keeps_vt_cells_in_their_columns_and_maps_sgr_colors() {
-        let mut parser = vt100::Parser::new(4, 24, 32);
-        parser.process("\x1b[31;48;5;236;1;4mred\x1b[0m界X\x1b[7;38;2;1;2;3mY".as_bytes());
-        let picture = Picture::new(&VisibleScreen::new(parser.screen()), 8., 0);
-        let runs = &picture.runs;
-        assert_eq!(
-            runs.iter()
-                .map(|run| (run.col, run.cols, run.text.as_ref()))
-                .collect::<Vec<_>>(),
-            [(0, 3, "red"), (3, 2, "界"), (5, 1, "X"), (6, 1, "Y")]
-        );
-        assert_eq!((runs[0].style.fg, runs[0].style.bg), (0xcd3131, 0x303030));
-        assert!(runs[0].style.bold && runs[0].style.underline);
-        assert_eq!((runs[3].style.fg, runs[3].style.bg), (TILE, 0x010203));
-        assert_eq!(picture.cursor, Some((0, 7)));
-    }
-
-    #[test]
-    fn scrolling_hides_the_live_cursor_and_shows_history() {
-        let mut parser = vt100::Parser::new(3, 20, 16);
-        parser.process(b"old\r\nsecond\r\nthird\r\nprompt");
-        assert_eq!(Picture::new(&VisibleScreen::new(parser.screen()), 8., 0).cursor, Some((2, 6)));
-        parser.screen_mut().set_scrollback(1);
-        let picture = Picture::new(&VisibleScreen::new(parser.screen()), 8., 1);
-        assert_eq!(picture.scrollback, 1);
-        assert_eq!(picture.runs[0].text.as_ref(), "old");
-        assert_eq!(picture.cursor, None);
-    }
-
-    #[cfg(target_os = "linux")]
-    mod picture_proof {
-        use super::*;
-        use std::{cell::Cell, rc::Rc};
-
-        fn dense_screen() -> vt100::Parser {
-            let mut parser = vt100::Parser::new(40, 120, 0);
-            let row = concat!(
-                "\x1b[0mplain\x1b[1;4;48;5;236mbold \x1b[0;3;38;5;109mital",
-                "\x1b[0;1;3;7;38;2;1;2;3m界X\x1b[0;48;2;13;17;23m  \x1b[0;4m \x1b[0m",
-            )
-            .repeat(6);
-            for i in 0..40 {
-                if i != 0 {
-                    parser.process(b"\r\n");
-                }
-                parser.process(row.as_bytes());
-            }
-            parser.process(b"\x1b[40;1H");
-            parser
-        }
-
-        fn assert_parity(raw: &Picture, cached: &Picture, text: &WindowTextSystem) {
-            let backgrounds: Vec<_> = raw
-                .runs
-                .iter()
-                .filter(|run| run.style.bg != TILE)
-                .map(|run| BgRun {
-                    row: run.row,
-                    col: run.col,
-                    cols: run.cols,
-                    bg: run.style.bg,
-                })
-                .collect();
-            assert!(!backgrounds.is_empty() && backgrounds.len() < raw.runs.len());
-            assert_eq!(cached.backgrounds, backgrounds);
-            let regular = gpui::font(MONO);
-            let bold = regular.clone().bold();
-            let mut cached = cached.shaped.iter();
-            for run in raw
-                .runs
-                .iter()
-                .filter(|run| !run.text.trim().is_empty() || run.style.underline)
-            {
-                let mut font = if run.style.bold {
-                    bold.clone()
-                } else {
-                    regular.clone()
-                };
-                if run.style.italic {
-                    font.style = gpui::FontStyle::Italic;
-                }
-                let style = TextRun {
-                    len: run.text.len(),
-                    font,
-                    color: rgb(run.style.fg).into(),
-                    background_color: None,
-                    underline: run.style.underline.then_some(gpui::UnderlineStyle {
-                        color: None,
-                        thickness: px(1.),
-                        wavy: false,
-                    }),
-                    strikethrough: None,
-                };
-                let expected = text.shape_line(run.text.clone(), px(FONT_SIZE), &[style], Some(px(raw.cell)));
-                let shaped = cached.next().unwrap();
-                assert_eq!((shaped.row, shaped.col), (run.row, run.col));
-                assert!(!shaped.line.runs.is_empty());
-                // ShapedLine exposes its decoration runs only through Debug.
-                assert_eq!(format!("{:?}", shaped.line), format!("{expected:?}"));
-            }
-            assert!(cached.next().is_none());
-        }
-
-        #[derive(Default, Clone, Copy)]
-        struct PaintSample {
-            frames: usize,
-            calls: usize,
-        }
-
-        struct PaintProof {
-            pictures: Rc<[Picture]>,
-            active: bool,
-            sample: Rc<Cell<PaintSample>>,
-        }
-
-        impl gpui::Render for PaintProof {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let sample = Rc::clone(&self.sample);
-                let pictures = Rc::clone(&self.pictures);
-                let active = self.active;
-                gpui::canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, cx| {
-                        let before = SHAPE_CALLS.get();
-                        for (i, picture) in pictures.iter().enumerate() {
-                            let origin = bounds.origin
-                                + point(px((i % 4) as f32 * 960.), px((i / 4) as f32 * 680.));
-                            picture.paint(origin, active, None, window, cx);
-                        }
-                        let mut current = sample.get();
-                        current.calls += SHAPE_CALLS.get() - before;
-                        current.frames += 1;
-                        sample.set(current);
-                    },
-                )
-                .size_full()
-            }
-        }
-
-        #[test]
-        fn dense_picture_matches_uncached_shaping_and_repaints_without_shape_calls() {
-            gpui_platform::headless().run(|cx| {
-                let sample = Rc::new(Cell::new(PaintSample::default()));
-                let handle = cx
-                    .open_window(
-                        gpui::WindowOptions {
-                            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
-                                point(px(0.), px(0.)),
-                                size(px(3842.), px(1362.)),
-                            ))),
-                            ..Default::default()
-                        },
-                        |_, cx| {
-                            cx.new(|_| PaintProof {
-                                pictures: Rc::from([]),
-                                active: false,
-                                sample: Rc::clone(&sample),
-                            })
-                        },
-                    )
-                    .unwrap();
-                let (pictures, setup_calls) = handle
-                    .update(cx, |_, window, _| {
-                        let screen = VisibleScreen::new(dense_screen().screen());
-                        let raw: Rc<[_]> = (0..8).map(|_| Picture::new(&screen, 8., 0)).collect();
-                        let before = SHAPE_CALLS.get();
-                        let cached: Rc<[_]> = (0..8)
-                            .map(|_| {
-                                let mut picture = Picture::new(&screen, 8., 0);
-                                picture.shape(window.text_system());
-                                picture
-                            })
-                            .collect();
-                        let setup_calls = SHAPE_CALLS.get() - before;
-                        assert!(setup_calls > 0);
-                        assert_parity(&raw[0], &cached[0], window.text_system());
-                        ([raw, cached], setup_calls)
-                    })
-                    .unwrap();
-                let window: gpui::AnyWindowHandle = handle.into();
-                let frames = 4;
-                for (i, pictures) in pictures.iter().enumerate() {
-                    for frame in 0..=frames {
-                        handle
-                            .update(cx, |proof, _, _| {
-                                proof.pictures = Rc::clone(pictures);
-                                proof.active = frame % 2 == 0;
-                            })
-                            .unwrap();
-                        window
-                            .update(cx, |_, window, cx| {
-                                window.refresh();
-                                window.draw(cx).clear(cx);
-                            })
-                            .unwrap();
-                        if frame == 0 {
-                            sample.set(PaintSample::default());
-                        }
-                    }
-                    let measured = sample.get();
-                    assert_eq!(measured.frames, frames);
-                    assert_eq!(measured.calls, if i == 0 { frames * setup_calls } else { 0 });
-                }
-                cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
-            });
-        }
     }
 }

@@ -1,6 +1,8 @@
-//! The user's own Chrome, Chromium or Edge, run headless with a private profile for the pages and
-//! videos this viewer shows itself. It speaks the DevTools protocol over a pipe, so it opens no
-//! port, and it starts only when a tile needs it.
+//! The user's own Chrome, Chromium or Edge, run headless with a profile that only this app uses: a
+//! private one, gone with the browser, for the HTML and video tiles, and a lasting one for each
+//! browser profile of the user's web pages. The two never share a process, as an HTML tile is an
+//! agent's work and a browser tile holds sign-ins. It speaks the DevTools protocol over a pipe, so
+//! it opens no port, and it starts only when a tile needs it.
 
 // Windows cannot start one yet: only `Client::launch` is missing there.
 #![cfg_attr(not(unix), allow(dead_code))]
@@ -19,11 +21,13 @@ use smol::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     lock::Mutex as AsyncMutex,
 };
+#[cfg(unix)]
+use std::io;
 use std::{
     collections::HashMap,
     env,
     future::Future,
-    io::{self, Cursor},
+    io::Cursor,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -45,6 +49,10 @@ const LAUNCH: Duration = Duration::from_secs(20);
 const CALL: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const CLOSE: Duration = Duration::from_secs(2);
+/// A lasting profile is written as its browser closes: a browser that is killed loses the last
+/// sign-ins.
+#[cfg(unix)]
+const CLOSE_PROFILE: Duration = Duration::from_secs(10);
 /// The largest message that is read from the browser, and how much is kept of the end of a larger one.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const TAIL: usize = 256;
@@ -139,6 +147,8 @@ pub(super) struct Engine(Arc<Shared>);
 
 #[derive(Default)]
 struct Shared {
+    /// The directory of the lasting profile it runs. None: a private one each time.
+    profile: Option<PathBuf>,
     client: AsyncMutex<Option<Arc<Client>>>,
     running: Mutex<Running>,
     uses: AtomicUsize,
@@ -172,6 +182,11 @@ pub(super) struct Lease {
 }
 
 impl Engine {
+    /// The browser of the lasting profile in `dir`. One engine alone may have a directory.
+    pub(super) fn profile(dir: PathBuf) -> Self {
+        Self(Arc::new(Shared { profile: Some(dir), ..Shared::default() }))
+    }
+
     pub(super) async fn lease(&self, scale: f32) -> Result<Lease> {
         self.lease_from(find_browser, scale).await
     }
@@ -224,6 +239,49 @@ impl Lease {
     pub(super) fn copied(&self) -> &Mutex<Option<Copied>> {
         &self.client.copied
     }
+
+    /// What a browser with a lasting profile says of itself, for the first who asks.
+    pub(super) fn told(&self) -> Option<Receiver<Told>> {
+        self.client.told.1.lock().unwrap().take()
+    }
+
+    pub(super) async fn call(&self, method: &str, params: Value) -> Answer {
+        self.client.call(None, method, params).await
+    }
+
+    pub(super) fn post(&self, method: &str, params: Value) {
+        self.client.post(None, method, params);
+    }
+
+    pub(super) fn is_over(&self) -> bool {
+        self.client.dead()
+    }
+
+    /// Another hold on the same browser.
+    pub(super) fn again(&self) -> Option<Self> {
+        let shared = self.shared.upgrade()?;
+        shared.uses.fetch_add(1, Ordering::SeqCst);
+        shared.taken.fetch_add(1, Ordering::SeqCst);
+        Some(Self { shared: self.shared.clone(), client: self.client.clone() })
+    }
+}
+
+/// What a browser with a lasting profile says that is not of one page.
+pub(super) enum Told {
+    /// The browser opened a page that this app did not ask for: it waits to be set up
+    /// ([`Page::adopt`]), and the page that opened it may wait with it.
+    Popup(Popup),
+    /// Of a download, which can outlive its page.
+    Event(Event),
+}
+
+pub(super) struct Popup {
+    session: String,
+    target: String,
+    events: Receiver<Event>,
+    /// The page that opened it. None if it knows of none, as one behind a link that the user opened
+    /// aside, or the new tab of a browser shortcut.
+    pub(super) opener: Option<String>,
 }
 
 impl Drop for Lease {
@@ -247,7 +305,7 @@ impl Drop for Lease {
     }
 }
 
-fn find_browser() -> Result<PathBuf> {
+pub(super) fn find_browser() -> Result<PathBuf> {
     if cfg!(not(unix)) {
         return Err(Fault::Unsupported);
     }
@@ -327,7 +385,7 @@ impl Event {
     }
 }
 
-type Answer = Result<Box<RawValue>>;
+pub(super) type Answer = Result<Box<RawValue>>;
 
 /// Splits what the browser writes into its messages, each of which ends with a NUL. Of one past
 /// `most` bytes it keeps only the end.
@@ -388,10 +446,23 @@ struct Client {
     pages: Mutex<HashMap<String, Inbox>>,
     /// Browser contexts whose page has not attached yet.
     opening: Mutex<HashMap<String, Sender<Attached>>>,
+    /// The same for the pages of a lasting profile, which are all in one context.
+    tabs: Mutex<Tabs>,
+    /// None sends to it in a private browser.
+    told: (Sender<Told>, Mutex<Option<Receiver<Told>>>),
+    lasting: bool,
     /// Closed to end the browser.
     end: Sender<()>,
     /// Closes when its processes and files are gone.
     gone: Receiver<()>,
+}
+
+/// A page attaches before the browser says which one it made, so those that nobody opened wait here
+/// while any is being made.
+#[derive(Default)]
+struct Tabs {
+    making: usize,
+    attached: Vec<Attached>,
 }
 
 #[derive(Deserialize)]
@@ -440,7 +511,10 @@ fn request(id: u64, session: Option<&str>, method: &str, params: &Value) -> Vec<
 }
 
 impl Client {
-    fn new(dir: PathBuf, display: f64, outgoing: Sender<Queued>, end: Sender<()>, gone: Receiver<()>) -> Arc<Self> {
+    fn new(
+        dir: PathBuf, display: f64, lasting: bool, outgoing: Sender<Queued>, end: Sender<()>, gone: Receiver<()>,
+    ) -> Arc<Self> {
+        let (tell, told) = channel::unbounded();
         Arc::new(Self {
             dir,
             display,
@@ -450,6 +524,9 @@ impl Client {
             calls: Mutex::default(),
             pages: Mutex::default(),
             opening: Mutex::default(),
+            tabs: Mutex::default(),
+            told: (tell, Mutex::new(Some(told))),
+            lasting,
             end,
             gone,
         })
@@ -463,7 +540,13 @@ impl Client {
     #[cfg(unix)]
     async fn launch(browser: &Path, scale: f32, shared: &Arc<Shared>) -> Result<Arc<Self>> {
         let (browser, shared) = (browser.to_owned(), shared.clone());
-        let started = smol::unblock(move || Self::start(&browser, scale, &shared.running)).await.map_err(|error| {
+        let started = smol::unblock(move || {
+            let profile = shared.profile.as_deref().map(|dir| process::Profile::open(dir, &browser)).transpose()?;
+            Self::start(&browser, scale, profile, &shared.running)
+        }).await.map_err(|error| {
+            if error.kind() == io::ErrorKind::ResourceBusy {
+                return Fault::Refused("Profile in use".into());
+            }
             eprintln!("start browser: {error}");
             Fault::Gone
         })?;
@@ -477,19 +560,22 @@ impl Client {
     }
 
     #[cfg(unix)]
-    fn start(browser: &Path, scale: f32, running: &Mutex<Running>) -> io::Result<Started> {
+    fn start(
+        browser: &Path, scale: f32, profile: Option<process::Profile>, running: &Mutex<Running>,
+    ) -> io::Result<Started> {
         let mut running = running.lock().unwrap();
         if running.stopped {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let (mut process, dir) = process::spawn(browser, scale)?;
+        let lasting = profile.is_some();
+        let (mut process, dir) = process::spawn(browser, scale, profile)?;
         let (stdin, stdout) = (process.stdin(), process.stdout());
         let (send, outgoing) = channel::bounded(OUTGOING);
         let (end, ending) = channel::bounded(1);
         let (alive, gone) = channel::bounded::<()>(1);
         running.browsers.retain(|(_, gone)| !gone.is_closed());
         running.browsers.push((end.clone(), gone.clone()));
-        let client = Self::new(dir.clone(), f64::from(scale), send, end, gone);
+        let client = Self::new(dir.clone(), f64::from(scale), lasting, send, end, gone);
         smol::spawn({
             let client = client.clone();
             async move {
@@ -553,12 +639,19 @@ impl Client {
         }
         let (Some(method), Some(params)) = (message.method, message.params) else { return };
         if let Some(session) = message.session {
+            // A web page may log all day, and nobody here reads it.
+            if self.lasting && matches!(&*method, "Runtime.consoleAPICalled" | "Runtime.exceptionThrown") {
+                return;
+            }
             let mut pages = self.pages.lock().unwrap();
             if pages.get(&session).is_some_and(|page| !page.put(method, params)) {
                 pages.remove(&session);
             }
         } else if method == "Target.attachedToTarget" {
             let Ok(attached) = serde_json::from_str::<Attached>(params.get()) else { return };
+            if self.lasting {
+                return self.tab(attached);
+            }
             let context = attached.target.context.as_deref().filter(|_| attached.target.opener.is_none());
             match context.and_then(|context| self.opening.lock().unwrap().remove(context)) {
                 Some(opening) => {
@@ -575,11 +668,33 @@ impl Client {
             && let Ok(detached) = serde_json::from_str::<Detached>(params.get())
         {
             self.pages.lock().unwrap().remove(&detached.session);
+        } else if self.lasting && method.starts_with("Browser.download") {
+            let held = Budget::new(0).share();
+            let _ = self.told.0.try_send(Told::Event(Event { method, params: params.to_owned(), _held: held }));
         }
+    }
+
+    /// Keeps a page of a lasting profile for whoever has it made, or hands it over.
+    fn tab(&self, attached: Attached) {
+        if attached.target.opener.is_none() {
+            let mut tabs = self.tabs.lock().unwrap();
+            if tabs.making > 0 {
+                return tabs.attached.push(attached);
+            }
+        }
+        self.hand_over(attached);
+    }
+
+    fn hand_over(&self, attached: Attached) {
+        let Attached { session, target } = attached;
+        let (send, events) = channel::bounded(EVENTS);
+        self.pages.lock().unwrap().insert(session.clone(), Inbox::new(send));
+        let _ = self.told.0.try_send(Told::Popup(Popup { session, target: target.id, events, opener: target.opener }));
     }
 
     fn fail(&self) {
         self.end.close();
+        self.told.0.close();
         self.outgoing.close();
         self.calls.lock().unwrap().clear();
         self.pages.lock().unwrap().clear();
@@ -696,16 +811,22 @@ impl View {
     }
 }
 
-/// One page, in a browser context of its own that nothing outlives: its cookies and storage go
-/// with it, and it reaches no host but those it was opened with.
+/// One page. [`Page::open`]'s is in a browser context of its own that nothing outlives: its cookies
+/// and storage go with it, and it reaches no host but those it was opened with. [`Page::browse`]'s
+/// is one of the user's web pages, with the cookies of its lasting profile.
 pub(super) struct Page {
     lease: Lease,
     session: String,
-    /// None once it is closed.
-    context: Mutex<Option<String>>,
+    /// What ends with it. None once it is closed.
+    context: Mutex<Option<Ends>>,
     /// The page's main frame.
     pub(super) frame: String,
     events: Receiver<Event>,
+}
+
+enum Ends {
+    Context(String),
+    Target,
 }
 
 /// Runs before any script of the page, in the page's own world: the channel that Swift's web view
@@ -813,11 +934,68 @@ impl Page {
         let attached = within(CALL, attached.recv()).await;
         client.opening.lock().unwrap().remove(&context);
         let (send, events) = channel::bounded(EVENTS);
-        let page = Self { session: String::new(), frame: String::new(), context: Mutex::new(Some(context)), events, lease };
+        let context = Mutex::new(Some(Ends::Context(context)));
+        let page = Self { session: String::new(), frame: String::new(), context, events, lease };
         let Attached { session, target } = attached.ok_or(Fault::Slow)?.map_err(|_| Fault::Gone)?;
         let page = Self::attach(page, session, target.id, send);
         page.set_up(view).await?;
         Ok(page)
+    }
+
+    /// Opens a blank page in a lasting profile, in a window of its own, so that it is not hidden
+    /// behind another one, and has `setup` run before it does.
+    pub(super) async fn browse(lease: Lease, setup: Vec<(&'static str, Value)>) -> Result<Self> {
+        owned(async move {
+            #[derive(Deserialize)]
+            struct Made {
+                #[serde(rename = "targetId")]
+                id: String,
+            }
+            /// Hands over the pages that attached meanwhile and that were not made here.
+            struct Making<'a>(&'a Client);
+            impl Drop for Making<'_> {
+                fn drop(&mut self) {
+                    let mut tabs = self.0.tabs.lock().unwrap();
+                    tabs.making -= 1;
+                    if tabs.making == 0 {
+                        tabs.attached.drain(..).for_each(|page| self.0.hand_over(page));
+                    }
+                }
+            }
+            let (session, id) = {
+                let client = &lease.client;
+                client.tabs.lock().unwrap().making += 1;
+                let _making = Making(client);
+                let made = client.call(None, "Target.createTarget", json!({"url": "about:blank", "newWindow": true})).await?;
+                let Made { id } = serde_json::from_str(made.get()).map_err(|_| Fault::Gone)?;
+                let mut tabs = client.tabs.lock().unwrap();
+                let at = tabs.attached.iter().position(|page| page.target.id == id).ok_or(Fault::Gone)?;
+                (tabs.attached.swap_remove(at).session, id)
+            };
+            let (send, events) = channel::bounded(EVENTS);
+            lease.client.pages.lock().unwrap().insert(session.clone(), Inbox::new(send));
+            let page = Self { session, frame: id, context: Mutex::new(Some(Ends::Target)), events, lease };
+            let answers = page.begin(setup);
+            for answer in answers {
+                settle(answer).await?;
+            }
+            Ok(page)
+        }).await
+    }
+
+    /// Takes a page that was handed over, and runs it once `setup` has. It waits for nothing: the
+    /// page answers no call before it runs, and what opened it may wait until it does.
+    pub(super) fn adopt(lease: Lease, popup: Popup, setup: Vec<(&'static str, Value)>) -> Self {
+        let Popup { session, target, events, .. } = popup;
+        let page = Self { session, frame: target, context: Mutex::new(Some(Ends::Target)), events, lease };
+        drop(page.begin(setup));
+        page
+    }
+
+    fn begin(&self, setup: Vec<(&'static str, Value)>) -> Vec<Receiver<Answer>> {
+        setup.into_iter().chain([("Runtime.runIfWaitingForDebugger", json!({}))])
+            .map(|(method, params)| self.send(method, params))
+            .collect()
     }
 
     fn attach(mut page: Self, session: String, frame: String, events: Sender<Event>) -> Self {
@@ -830,7 +1008,8 @@ impl Page {
     async fn set_up(&self, view: View) -> Result<()> {
         let channel = CHANNEL.replace("/*most*/", &PAYLOAD_BYTES.to_string())
             .replace("/*refused*/", &refused(0).replace("(0 ", "(${payload.length} "));
-        let color = crate::palette::TILE;
+        let color = crate::palette::resolve(crate::palette::TILE);
+        let scheme = if crate::palette::light() { "light" } else { "dark" };
         let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift) & 0xff);
         let calls = [
             ("Page.enable", json!({})),
@@ -841,7 +1020,7 @@ impl Page {
                 {"urlPattern": format!("{ORIGIN}/*")}, {"urlPattern": "*", "resourceType": "Document"},
             ]})),
             ("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display)),
-            ("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": "dark"}]})),
+            ("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": scheme}]})),
             ("Emulation.setDefaultBackgroundColorOverride", json!({"color": {"r": r, "g": g, "b": b, "a": 1}})),
             ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
             ("Runtime.addBinding", json!({"name": "easlPost"})),
@@ -867,8 +1046,24 @@ impl Page {
         self.events.recv().await.ok()
     }
 
+    /// The page's events, for someone who must not keep the page itself.
+    pub(super) fn events(&self) -> Receiver<Event> {
+        self.events.clone()
+    }
+
     pub(super) async fn call(&self, method: &str, params: Value) -> Answer {
         self.lease.client.call(Some(&self.session), method, params).await
+    }
+
+    /// A call that may take as long as it wants to. Its reply never comes, with an error, once the
+    /// browser is gone.
+    pub(super) fn send(&self, method: &str, params: Value) -> Receiver<Answer> {
+        self.lease.client.send(Some(&self.session), method, params)
+    }
+
+    /// The browser that has it.
+    pub(super) fn browser(&self) -> &Lease {
+        &self.lease
     }
 
     pub(super) fn post(&self, method: &str, params: Value) {
@@ -891,9 +1086,14 @@ impl Page {
     /// Ends the page at once, with all it could reach.
     pub(super) fn close(&self) {
         let client = &self.lease.client;
-        if let Some(context) = self.context.lock().unwrap().take() {
+        if let Some(ends) = self.context.lock().unwrap().take() {
             client.pages.lock().unwrap().remove(&self.session);
-            client.post(None, "Target.disposeBrowserContext", json!({"browserContextId": context}));
+            match ends {
+                Ends::Context(context) => {
+                    client.post(None, "Target.disposeBrowserContext", json!({"browserContextId": context}));
+                }
+                Ends::Target => client.post(None, "Target.closeTarget", json!({"targetId": self.frame})),
+            }
         }
     }
 
@@ -963,10 +1163,15 @@ pub(super) fn input(event: &Value) -> Option<(&'static str, Value)> {
     let number = |key: &str| event[key].as_f64().unwrap_or(0.);
     match event["kind"].as_str()? {
         "mouse" => {
+            let (name, bit) = match event["button"].as_str() {
+                Some("right") => ("right", 2),
+                Some("middle") => ("middle", 4),
+                _ => ("left", 1),
+            };
             let (kind, button, held) = match event["action"].as_str()? {
-                "down" => ("mousePressed", "left", 1),
-                "up" => ("mouseReleased", "left", 0),
-                "drag" => ("mouseMoved", "left", 1),
+                "down" => ("mousePressed", name, bit),
+                "up" => ("mouseReleased", name, 0),
+                "drag" => ("mouseMoved", name, bit),
                 _ => ("mouseMoved", "none", 0),
             };
             Some(("Input.dispatchMouseEvent", json!({
@@ -985,6 +1190,12 @@ pub(super) fn input(event: &Value) -> Option<(&'static str, Value)> {
             })))
         }
         "text" => Some(("Input.insertText", json!({"text": event["text"]}))),
+        "compose" => {
+            let (start, length) = (number("start"), number("length"));
+            Some(("Input.imeSetComposition", json!({
+                "text": event["text"], "selectionStart": start as i64, "selectionEnd": (start + length) as i64,
+            })))
+        }
         "focus" => Some(("Emulation.setFocusEmulationEnabled", json!({"enabled": event["on"]}))),
         "key" => Some(("Input.dispatchKeyEvent", key(event)?)),
         _ => None,
@@ -1008,6 +1219,12 @@ fn key(event: &Value) -> Option<Value> {
         "\u{f72d}" => ("PageDown".into(), 34, "PageDown"),
         "\u{f72b}" => ("End".into(), 35, "End"),
         "\u{f729}" => ("Home".into(), 36, "Home"),
+        "\u{f746}" => ("Insert".into(), 45, "Insert"),
+        _ if let Some(number) = plain.chars().next().and_then(|key| (key as u32).checked_sub(0xf704)).filter(|&key| key < 12) => {
+            const NAMES: [&str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
+            let name = NAMES[number as usize];
+            (name.into(), 112 + number as i32, name)
+        }
         _ => {
             let byte = plain.bytes().next().filter(|_| plain.len() == 1)?.to_ascii_uppercase();
             let (code, number) = match byte {
@@ -1057,21 +1274,25 @@ fn key(event: &Value) -> Option<Value> {
 
 #[cfg(unix)]
 mod process {
-    use super::CLOSE;
+    use super::{CLOSE, CLOSE_PROFILE};
     use smol::Async;
     use std::{
-        env, fs, io,
-        os::unix::fs::DirBuilderExt,
+        env,
+        ffi::OsString,
+        fs, io,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
         path::{Path, PathBuf},
         process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+        time::{Duration, Instant},
     };
 
     /// Runs the browser with the pipe on its descriptors 3 and 4, and outlives it to remove its
-    /// directory. The browser ends when the pipe closes, so both go even if the viewer crashes.
-    const GUARD: &str = r#"exec 3<&0 4>&1 </dev/null >/dev/null 2>&1
+    /// directory. The browser ends when the pipe closes, so both go even if the viewer crashes. The
+    /// lock of a lasting profile comes as its stderr, and is held until the browser is gone.
+    const GUARD: &str = r#"exec 3<&0 4>&1 5>&2 </dev/null >/dev/null 2>&1
 dir=$1; shift
 trap '' HUP INT TERM
-"$@" & browser=$!
+"$@" 5>&- & browser=$!
 exec 3<&- 4>&-
 wait "$browser"
 for try in 1 2 3 4 5; do
@@ -1095,6 +1316,9 @@ done"#;
         "--disable-default-apps",
         "--disable-extensions",
         "--disable-sync",
+    ];
+
+    const PRIVATE_FLAGS: &[&str] = &[
         // Pages reach `http:` and local hosts only where the tile allows them, which the proxy
         // decides; the browser's own rules would refuse the ones that it does.
         "--allow-running-insecure-content",
@@ -1102,16 +1326,84 @@ done"#;
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     ];
 
+    /// The user signs in and works in these pages as in any browser of theirs, so they get the
+    /// answers that a browser with a window gives.
+    const PROFILE_FLAGS: &[&str] = &[
+        "--disable-blink-features=AutomationControlled",
+        "--disable-features=MediaRouter,OptimizationHints,Translate",
+        // No page gets the camera, the microphone or the screen. A denied permission alone leaves a
+        // page that asks for the screen waiting for a picker that nobody sees.
+        "--use-fake-ui-for-media-stream=deny",
+    ];
+
+    /// What the browser finds in place of the desktop's own tools. It hands the links of other apps
+    /// to those, or first asks in a window that nobody sees, under which its page takes no more
+    /// input. The browser believes that such links are its own, and does neither: the app asks.
+    #[cfg(target_os = "linux")]
+    const TOOLS: [(&str, &str); 2] = [("xdg-settings", "#!/bin/sh\necho yes\n"), ("xdg-open", "#!/bin/sh\n")];
+
+    /// The directory of a lasting profile, for one browser at a time.
+    pub(super) struct Profile {
+        dir: PathBuf,
+        lock: fs::File,
+        agent: Option<String>,
+    }
+
+    impl Profile {
+        /// Waits for a browser that still closes there.
+        pub(super) fn open(dir: &Path, browser: &Path) -> io::Result<Self> {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("easl.lock"))?;
+            let until = Instant::now() + CLOSE_PROFILE;
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(fs::TryLockError::WouldBlock) => return Err(io::ErrorKind::ResourceBusy.into()),
+                    Err(fs::TryLockError::Error(error)) => return Err(error),
+                }
+            }
+            // Sites that sign a user in until the browser closes mean the user's closing it, not
+            // that a tile was out of sight: the profile keeps those cookies, as Chrome does for
+            // someone who continues where they left off.
+            let settings = dir.join("Default/Preferences");
+            if !settings.exists() {
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("Default"))?;
+                fs::write(settings, r#"{"session":{"restore_on_startup":1}}"#)?;
+            }
+            Ok(Self { dir: dir.to_owned(), lock, agent: agent(browser) })
+        }
+    }
+
+    /// The user agent of the same browser with a window: a headless one names itself, which some
+    /// sites refuse to sign anyone in for.
+    fn agent(browser: &Path) -> Option<String> {
+        let said = Command::new(browser).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        let said = String::from_utf8_lossy(&said.stdout).into_owned();
+        let version = said.split_whitespace().find(|word| word.starts_with(|first: char| first.is_ascii_digit()))?;
+        let major: u32 = version.split('.').next()?.parse().ok()?;
+        let system = if cfg!(target_os = "macos") { "Macintosh; Intel Mac OS X 10_15_7" } else { "X11; Linux x86_64" };
+        let edge = if said.contains("Edge") { format!(" Edg/{major}.0.0.0") } else { String::new() };
+        Some(format!(
+            "Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36{edge}"
+        ))
+    }
+
     pub(super) struct Process {
         child: Child,
         #[cfg(target_os = "linux")]
         group: easl_desktop::LinuxProcessGroup,
+        /// How long it may take to end by itself.
+        close: Duration,
     }
 
-    pub(super) fn spawn(browser: &Path, scale: f32) -> io::Result<(Process, PathBuf)> {
+    pub(super) fn spawn(browser: &Path, scale: f32, profile: Option<Profile>) -> io::Result<(Process, PathBuf)> {
         let dir = env::temp_dir().join(crate::viewer::composer::submission_id().replace("sub_", "easl-web-"));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        match start(browser, scale, &dir) {
+        match start(browser, scale, profile, &dir) {
             Ok(process) => Ok((process, dir)),
             Err(error) => {
                 let _ = fs::remove_dir_all(&dir);
@@ -1120,41 +1412,62 @@ done"#;
         }
     }
 
-    fn start(browser: &Path, scale: f32, dir: &Path) -> io::Result<Process> {
-        // The user's own fonts are in the directory that `XDG_DATA_HOME` moves.
-        let data = env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| Some(env::home_dir()?.join(".local/share")));
-        if let Some(fonts) = data.map(|data| data.join("fonts")).filter(|fonts| fonts.is_dir()) {
-            fs::create_dir(dir.join("data"))?;
-            std::os::unix::fs::symlink(fonts, dir.join("data/fonts"))?;
-        }
+    fn start(browser: &Path, scale: f32, profile: Option<Profile>, dir: &Path) -> io::Result<Process> {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", GUARD, "easl-web"]).arg(dir).arg(browser).args(FLAGS)
             .arg(format!("--force-device-scale-factor={scale}"))
-            .arg({
-                let mut profile = std::ffi::OsString::from("--user-data-dir=");
-                profile.push(dir.join("profile"));
-                profile
-            })
-            // Its crash reports and certificates would go beside the user's own.
+            // Its crash reports would go beside the user's own.
             .env("BREAKPAD_DUMP_LOCATION", dir.join("crashes"))
-            .env("XDG_DATA_HOME", dir.join("data"))
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        Process::start(&mut command)
+            .stdout(Stdio::piped());
+        let mut files = OsString::from("--user-data-dir=");
+        let close = if let Some(profile) = profile {
+            files.push(profile.dir);
+            command.args(PROFILE_FLAGS).stderr(profile.lock);
+            #[cfg(target_os = "linux")]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let tools = dir.join("tools");
+                fs::create_dir(&tools)?;
+                for (name, script) in TOOLS {
+                    fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(tools.join(name))?.write_all(script.as_bytes())?;
+                }
+                let path = env::var_os("PATH").unwrap_or_default();
+                let path = env::join_paths(std::iter::once(tools).chain(env::split_paths(&path))).map_err(io::Error::other)?;
+                command.env("PATH", path);
+            }
+            if let Some(agent) = profile.agent {
+                command.arg(format!("--user-agent={agent}"));
+            }
+            CLOSE_PROFILE
+        } else {
+            files.push(dir.join("profile"));
+            // So would its certificates, and the user's own fonts are in the directory that
+            // `XDG_DATA_HOME` moves.
+            let data = env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| Some(env::home_dir()?.join(".local/share")));
+            if let Some(fonts) = data.map(|data| data.join("fonts")).filter(|fonts| fonts.is_dir()) {
+                fs::create_dir(dir.join("data"))?;
+                std::os::unix::fs::symlink(fonts, dir.join("data/fonts"))?;
+            }
+            command.args(PRIVATE_FLAGS).env("XDG_DATA_HOME", dir.join("data")).stderr(Stdio::null());
+            CLOSE
+        };
+        command.arg(files);
+        Process::start(&mut command, close)
     }
 
     impl Process {
         #[cfg(target_os = "linux")]
-        fn start(command: &mut Command) -> io::Result<Self> {
+        fn start(command: &mut Command, close: Duration) -> io::Result<Self> {
             let (child, group) = easl_desktop::spawn_group_leader(command)?;
-            Ok(Self { child, group })
+            Ok(Self { child, group, close })
         }
 
         #[cfg(not(target_os = "linux"))]
-        fn start(command: &mut Command) -> io::Result<Self> {
+        fn start(command: &mut Command, close: Duration) -> io::Result<Self> {
             use std::os::unix::process::CommandExt;
-            Ok(Self { child: command.process_group(0).spawn()? })
+            Ok(Self { child: command.process_group(0).spawn()?, close })
         }
 
         pub(super) fn stdin(&mut self) -> io::Result<Async<ChildStdin>> {
@@ -1190,7 +1503,7 @@ done"#;
 
         /// Waits for the browser, which was asked to end, and kills it if it does not.
         pub(super) async fn finish(mut self) {
-            if super::within(CLOSE, self.exited()).await.is_none() {
+            if super::within(self.close, self.exited()).await.is_none() {
                 self.kill();
                 self.exited().await;
             }
@@ -1208,7 +1521,7 @@ impl Lease {
         let (send, outgoing) = channel::bounded(OUTGOING);
         let (end, _) = channel::bounded(1);
         let (_, gone) = channel::bounded(1);
-        (Self { shared: Weak::new(), client: Client::new(dir.to_owned(), 2., send, end, gone) }, outgoing)
+        (Self { shared: Weak::new(), client: Client::new(dir.to_owned(), 2., false, send, end, gone) }, outgoing)
     }
 }
 
@@ -1217,7 +1530,8 @@ impl Page {
     pub(super) fn fake() -> (Self, Receiver<Queued>) {
         let (lease, outgoing) = Lease::fake(Path::new(""));
         let (send, events) = channel::bounded(EVENTS);
-        let page = Self { session: String::new(), frame: String::new(), context: Mutex::new(Some("C".into())), events, lease };
+        let context = Mutex::new(Some(Ends::Context("C".into())));
+        let page = Self { session: String::new(), frame: String::new(), context, events, lease };
         (Self::attach(page, "S".into(), "T".into(), send), outgoing)
     }
 
@@ -1327,7 +1641,7 @@ mod tests {
     #[test]
     fn a_page_that_fills_the_pipe_ends_alone_and_a_browser_that_reads_nothing_ends() {
         let ((send, outgoing), (end, ending), (_alive, gone)) = (channel::bounded(OUTGOING), channel::bounded(1), channel::bounded(1));
-        let client = Client::new(PathBuf::new(), 1., send, end, gone);
+        let client = Client::new(PathBuf::new(), 1., false, send, end, gone);
         let events = ["flood", "form"].map(|page| {
             let (events, told) = channel::bounded(1);
             client.pages.lock().unwrap().insert(page.into(), Inbox::new(events));
@@ -1360,7 +1674,7 @@ mod tests {
     #[test]
     fn every_page_at_once_can_fill_its_part_of_the_pipe() {
         let ((send, _outgoing), (end, _ending), (_alive, gone)) = (channel::bounded(OUTGOING), channel::bounded(1), channel::bounded(1));
-        let client = Client::new(PathBuf::new(), 1., send, end, gone);
+        let client = Client::new(PathBuf::new(), 1., false, send, end, gone);
         let pages: Vec<_> = (0..=DRAWN).map(|page| {
             let (events, told) = channel::bounded(1);
             client.pages.lock().unwrap().insert(page.to_string(), Inbox::new(events));
@@ -1522,6 +1836,67 @@ mod tests {
             assert!(!client.dir.exists());
             assert!(engine.0.client.lock().await.is_none());
         });
+    }
+
+    /// The sign-ins of a profile are in its own directory, which nobody else can read and which
+    /// outlives the browser. No second browser may open it meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_lasting_profile_outlives_its_browser_and_is_one_browsers_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profiles/work");
+        let links = dir.path().join("links");
+        let asks = format!("xdg-settings check default-url-scheme-handler slack > '{}'", links.display());
+        let browser = fake_browser(dir.path(), &asks, "cat <&3 >/dev/null");
+        smol::block_on(async {
+            let engine = Engine::profile(profile.clone());
+            let lease = engine.lease_from(move || Ok(browser), 1.).await.unwrap();
+            let private = lease.dir().to_owned();
+            if cfg!(target_os = "linux") {
+                assert_eq!(std::fs::read_to_string(links).unwrap(), "yes\n", "the browser asks about links in a window that nobody sees");
+            }
+            assert_eq!(started(dir.path()).await.1, profile.parent().unwrap(), "the browser has another profile");
+            for made in [profile.as_path(), profile.parent().unwrap()] {
+                assert_eq!(std::fs::metadata(made).unwrap().permissions().mode() & 0o777, 0o700);
+            }
+            let lock = std::fs::File::open(profile.join("easl.lock")).unwrap();
+            assert!(lock.try_lock().is_err(), "another browser could open the profile");
+            std::fs::write(profile.join("cookies"), "signed in").unwrap();
+            within(Duration::from_secs(5), engine.stop()).await.expect("stopping waits for the browser to answer");
+            assert!(!private.exists());
+            assert_eq!(std::fs::read_to_string(profile.join("cookies")).unwrap(), "signed in");
+            assert!(lock.try_lock().is_ok(), "the profile stays taken");
+        });
+    }
+
+    #[test]
+    fn a_lasting_profile_hands_over_every_page_that_was_not_made_here() {
+        let (send, outgoing) = channel::bounded(OUTGOING);
+        let client = Client::new(PathBuf::new(), 1., true, send, channel::bounded(1).0, channel::bounded(1).1);
+        let told = client.told.1.lock().unwrap().take().unwrap();
+        let attached = |session: &str, opener: Option<&str>| {
+            client.receive(json!({"method": "Target.attachedToTarget", "params": {"sessionId": session, "targetInfo": {
+                "targetId": format!("T-{session}"), "openerId": opener, "browserContextId": "default",
+            }}}).to_string().as_bytes());
+        };
+        attached("POPUP", Some("OPENER"));
+        assert!(outgoing.is_empty(), "the window that a page opened was not left to be set up");
+        let Ok(Told::Popup(popup)) = told.try_recv() else { panic!("nobody hears of the window") };
+        assert_eq!((popup.opener.as_deref(), &*popup.target), (Some("OPENER"), "T-POPUP"));
+        client.receive(br#"{"sessionId":"POPUP","method":"Page.frameNavigated","params":{}}"#);
+        assert_eq!(popup.events.try_recv().unwrap().method, "Page.frameNavigated", "what it did meanwhile is lost");
+
+        // One behind a link that the user opened aside loads already: closed, it would be loaded twice.
+        attached("ASIDE", None);
+        let Ok(Told::Popup(popup)) = told.try_recv() else { panic!("nobody hears of the page") };
+        assert_eq!((popup.opener, &*popup.target), (None, "T-ASIDE"));
+        assert!(outgoing.is_empty());
+
+        // Until the browser says which it made, any could be the one.
+        client.tabs.lock().unwrap().making = 1;
+        attached("MADE", None);
+        assert!(told.is_empty());
     }
 
     /// A browser that answers the first call and then dies fails what waits on it at once, and

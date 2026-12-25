@@ -1,8 +1,8 @@
 use super::{CodeTiles, Entry, Viewer, pixels};
 use crate::viewer::short_line;
-use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED};
+use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED, rgb};
 use easl_desktop::{BatchEdit, BoardObject, EditAction, FollowPlace, Scene, follow_history, reaim_follow_file};
-use gpui::{Context, Div, MouseButton, Task, div, prelude::*, px, rgb};
+use gpui::{Context, Div, MouseButton, Task, div, prelude::*, px};
 use std::time::{Duration, Instant};
 
 pub(super) const STRIP: f64 = 22.;

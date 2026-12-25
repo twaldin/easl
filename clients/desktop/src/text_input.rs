@@ -8,12 +8,12 @@
 //! whatever order the clipboard answers them in.
 
 use crate::answering::byte_size;
-use crate::palette::{FOCUS_RING, INK, MUTED, SELECTED_TEXT};
+use crate::palette::{FOCUS_RING, INK, MUTED, SELECTED_TEXT, rgb};
 use easl_desktop::browser_surface::Secret;
 use gpui::{
     App, Bounds, ContentMask, Div, ElementId, GlobalElementId, HighlightStyle, Hsla,
     InspectorElementId, Keystroke, LayoutId, Pixels, SharedString, Style, StyledText, TextAlign,
-    UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, relative, rgb, size,
+    UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
 use std::{
     borrow::Cow,

@@ -22,7 +22,7 @@ import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 import prove_m12_x11 as m12
 import prove_m13_x11 as m13
-from prove_x11 import (
+from prove_x11 import (config_dir, 
     SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, record, require, rpc,
     sha256, software_display, terminal_damage, terminal_glyphs, until,
 )
@@ -355,7 +355,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, baseline):
     os.environ.clear()
     os.environ.update(box.env)
     config, bin_dir = box.home / "desktop-config", box.home / ".local/bin"
-    config.mkdir()
+    config_dir(config)
     bin_dir.mkdir(parents=True)
     (bin_dir / "zmx").symlink_to(zmx)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:

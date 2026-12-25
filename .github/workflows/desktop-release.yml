@@ -104,4 +104,4 @@ jobs:
           if [[ "$DRAFT" == true ]]; then flags+=(--draft); fi
           gh release create "$TAG" "${archives[@]}" SHA256SUMS.txt "${flags[@]}" \
             --latest=false --title "Easl desktop ${TAG#desktop-v}" \
-            --notes "Native Easl desktop viewer packages. Compare your archive's SHA-256 with SHA256SUMS.txt before installing."
+            --notes "Native Easl desktop viewer packages. Compare your archive's SHA-256 with SHA256SUMS.txt before installing. On Linux, run install-linux.sh from the archive."

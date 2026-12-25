@@ -1,6 +1,7 @@
 //! Files that the user drops on the board or opens by a link or by name, each in a tile of its kind.
 
-use super::{Viewer, center, xy};
+use super::{Viewer, xy};
+pub(super) use easl_desktop::{Media, media};
 use easl_desktop::{BatchEdit, EditAction, Frame, Kind, PasteObject, Scene};
 use gpui::{Context, ExternalPaths, Window};
 use serde_json::{Map, Value};
@@ -9,28 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const GAP: f64 = 24.;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Media {
-    Image,
-    Video,
-}
-
-/// What the file `path` names shows as, by its extension. None for text, a page or a PDF.
-pub(super) fn media(path: &str) -> Option<Media> {
-    let (stem, extension) = path.rsplit_once('.')?;
-    let is = |kinds: &[&str]| kinds.iter().any(|kind| extension.eq_ignore_ascii_case(kind));
-    if stem.is_empty() || stem.ends_with('/') {
-        None
-    } else if is(&["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tif", "tiff", "heic", "heif"]) {
-        Some(Media::Image)
-    } else if is(&["mp4", "m4v", "mov"]) {
-        Some(Media::Video)
-    } else {
-        None
-    }
-}
+pub(super) const GAP: f64 = 24.;
 
 /// Whether text names an image or a video as a path, rather than a pattern or a URL.
 pub(super) fn media_link(target: &str) -> bool {
@@ -137,7 +117,7 @@ impl Viewer {
     pub(super) fn drop_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         let position = xy(window.mouse_position());
         let paths = paths.paths();
-        if paths.is_empty() || self.drag.is_some() || self.drawer || !self.viewport(window).contains(position)
+        if paths.is_empty() || self.drag.is_some() || !self.viewport(window).contains(position)
             || self.dialogs().into_iter().any(|open| open)
             || self.drop_on_terminal(position, paths, window, cx)
         {
@@ -201,7 +181,7 @@ impl Viewer {
         let scope = (self.link, scene.epoch);
         let mut taken = taken(scene);
         let on_disk = local.then(|| Path::new(&scene.root).join(&file));
-        let [x, y] = self.camera.world(center(self.navigation_viewport(window)));
+        let [x, y] = self.new_tile_middle(self.navigation_viewport(window), [640., 440.]);
         let group = self.entered_group.clone();
         let into = group.clone();
         self.leave_tile(window, cx);

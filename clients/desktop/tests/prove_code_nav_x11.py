@@ -21,7 +21,7 @@ import prove_m11_x11 as m11
 import prove_m12_x11 as m12
 import prove_m13_x11 as m13
 import prove_m14_x11 as m14
-from prove_x11 import (
+from prove_x11 import (config_dir, 
     SIGNALS, TILE_HEADER, Window, interrupts, isolate, record, require, rpc, scrimmed, sha256, software_display, until,
 )
 
@@ -337,7 +337,7 @@ def journey(box, viewer, easld, receipt, save, *, toolchain):
     os.environ.clear()
     os.environ.update(box.env)
     config, tools, root = box.home / "desktop-config", box.scratch / "tools", box.scratch / "crate"
-    config.mkdir()
+    config_dir(config)
     tools.mkdir()
     (tools / "gopls").write_text("#!/bin/sh\nexec sleep 600\n")
     (tools / "gopls").chmod(0o755)

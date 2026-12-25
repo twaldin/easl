@@ -19,7 +19,7 @@ sys.dont_write_bytecode = True
 
 import prove_m7_x11 as m7
 from prove_attention_x11 import AttentionWire
-from prove_x11 import (
+from prove_x11 import (config_dir, 
     PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, canvas_outline, identical, interrupts,
     isolate, match, owned_terminal_board, owned_terminal_pid, quiet, record, reply_to, require,
     scrimmed, sha256, software_display, switcher_state, terminal_damage, terminal_glyphs, view_menu_rows,
@@ -801,7 +801,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     bin_dir.mkdir(parents=True)
     (bin_dir / "zmx").symlink_to(zmx)
     config = box.home / "m8-config"
-    config.mkdir()
+    config_dir(config)
     modifiers = dict(control=True, shift=True, alt=False, platform=False, function=False)
     (config / "shortcuts.json").write_text(json.dumps(dict(overrides={ZOOM_ID: dict(key="f8", modifiers=modifiers)})),
                                            encoding="utf-8")

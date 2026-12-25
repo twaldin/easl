@@ -132,6 +132,9 @@ pub struct BoardObject {
     pub terminal_host: Option<String>,
     #[cfg(feature = "viewer")]
     pub drawing_machine: Option<String>,
+    /// What a browser tile shows, and where.
+    #[cfg(feature = "viewer")]
+    pub page: Option<Box<WebPage>>,
     #[cfg(feature = "viewer")]
     pub key: Option<String>,
     #[cfg(feature = "viewer")]
@@ -155,6 +158,12 @@ pub struct BoardObject {
     pub note_ref: Option<crate::CodeRef>,
     #[cfg(feature = "viewer")]
     pub live_code_source: bool,
+    /// The agent that reports in this terminal.
+    #[cfg(feature = "viewer")]
+    pub agent_report: Option<Box<AgentReport>>,
+    /// When a terminal or a question last changed: seconds since 1970.
+    #[cfg(feature = "viewer")]
+    pub updated: Option<i64>,
     #[cfg(feature = "viewer")]
     terminal_cwd: Option<String>,
     #[cfg(feature = "viewer")]
@@ -166,6 +175,9 @@ pub struct BoardObject {
     #[cfg(feature = "viewer")]
     terminal_notice_name: Option<Box<str>>,
     terminal_needs_seen: bool,
+    /// How large a tile draws its content under a title bar that keeps its size.
+    #[cfg(feature = "viewer")]
+    pub content_zoom: f64,
     /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
     /// `full_text` has all of it.
     body: Option<Box<Body>>,
@@ -180,6 +192,41 @@ pub struct BoardObject {
     /// A group's members and flow, for the routes of `avoid` arrows.
     group: Option<Box<Group>>,
     knowledge: Option<Result<Arc<KnowledgeGraph>, String>>,
+}
+
+/// A browser tile's page, as its props have it.
+#[cfg(feature = "viewer")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WebPage {
+    pub url: String,
+    /// The cookies and sign-ins that it has. None: the default ones.
+    pub profile: Option<String>,
+    pub intent: Option<PageIntent>,
+    /// The name of the machine that draws it.
+    pub drawer: Option<String>,
+}
+
+/// Where the board wants a page to go, apart from where the page says that it is.
+#[cfg(feature = "viewer")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageIntent {
+    pub url: String,
+    pub rev: u64,
+    /// The agent's terminal. None: the user.
+    pub tile: Option<String>,
+}
+
+/// What a terminal's agent says of itself.
+#[cfg(feature = "viewer")]
+#[derive(Clone, Debug)]
+pub struct AgentReport {
+    pub kind: Box<str>,
+    /// The name that other agents address it by.
+    pub name: Option<Box<str>>,
+    /// Why its last turn failed.
+    pub error: Option<Box<str>>,
+    /// Only its terminal's notifications tell what it does: nothing of easl runs in it.
+    pub notifies: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -208,7 +255,10 @@ struct Waiting {
     options: Vec<AskOption>,
     /// Only an open question's, which Needs you shows.
     context: Vec<AskContext>,
+    ask_confidence: bool,
     expires_at: Option<String>,
+    /// How it closed, unless it is open or archived.
+    outcome: Option<Box<Outcome>>,
 }
 
 impl BoardObject {
@@ -243,6 +293,18 @@ impl BoardObject {
         self.terminal_lifecycle_message.as_deref()
     }
 
+    /// An agent reports from this terminal, until it exits.
+    #[cfg(feature = "viewer")]
+    pub fn runs_agent(&self) -> bool {
+        self.terminal_lifecycle.is_some() && self.agent_report.is_some()
+    }
+
+    /// Its agent takes mentions beside a prompt, through what easl runs in it.
+    #[cfg(feature = "viewer")]
+    pub fn takes_mentions(&self) -> bool {
+        self.runs_agent() && self.agent_report.as_ref().is_some_and(|report| !report.notifies)
+    }
+
     #[cfg(feature = "viewer")]
     pub fn terminal_notice_name(&self) -> &str {
         self.terminal_notice_name.as_deref().or(self.title.as_deref()).unwrap_or("Terminal")
@@ -251,6 +313,12 @@ impl BoardObject {
     #[cfg(feature = "viewer")]
     pub fn open_ask(&self) -> bool {
         self.ask.as_ref().is_some_and(|ask| ask.open)
+    }
+
+    /// Who asks this question, as a snapshot has it: a `Scene` keeps that in its ask.
+    #[cfg(feature = "viewer")]
+    pub fn asker(&self) -> Option<&str> {
+        self.ask.as_ref()?.name.as_deref()
     }
 
     pub fn terminal_needs_seen(&self) -> bool {
@@ -462,6 +530,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             #[cfg(feature = "viewer")]
             #[serde(borrow, rename = "createdBy")]
             created_by: Option<&'a RawValue>,
+            #[serde(borrow, rename = "updatedAt")]
+            updated_at: Option<&'a RawValue>,
             #[serde(borrow)]
             props: &'a RawValue,
         }
@@ -476,6 +546,7 @@ impl<'de> Deserialize<'de> for BoardObject {
             z,
             rev,
             parent,
+            updated_at,
             props,
             ..
         } = object;
@@ -496,7 +567,7 @@ impl<'de> Deserialize<'de> for BoardObject {
         let problem = props.problem(&kind, preview.as_deref(), || {
             matches!(parse(created_by), Some(Creator::Agent { .. }))
         });
-        let (ask, agent) = props.needs_you(&kind, archived);
+        let (ask, agent) = props.needs_you(&kind, archived, updated_at);
         let knowledge = (kind == Kind::Diagram
             && parse::<String>(props.kind).as_deref() == Some("graph"))
             .then(|| KnowledgeGraph::decode(props.knowledge).map(Arc::new));
@@ -546,6 +617,12 @@ impl<'de> Deserialize<'de> for BoardObject {
             #[cfg(feature = "viewer")]
             #[serde(borrow)]
             message: Option<&'a RawValue>,
+            #[cfg(feature = "viewer")]
+            #[serde(borrow)]
+            error: Option<&'a RawValue>,
+            #[cfg(feature = "viewer")]
+            #[serde(borrow)]
+            via: Option<&'a RawValue>,
         }
         let lifecycle = props
             .lifecycle
@@ -565,6 +642,19 @@ impl<'de> Deserialize<'de> for BoardObject {
                 })
             })).filter(|name| Some(name.as_str()) != title.as_deref()).map(String::into_boxed_str);
         #[cfg(feature = "viewer")]
+        let agent_report = props.agent.filter(|_| kind == Kind::Terminal)
+            .and_then(|raw| parse::<Map<String, Value>>(Some(raw))?.get("kind")?.as_str().map(Box::from))
+            .map(|kind| Box::new(AgentReport {
+                kind,
+                name: text(props.name).filter(|name| !name.trim().is_empty()).map(String::into_boxed_str),
+                error: lifecycle.as_ref().and_then(|report| parse::<Box<str>>(report.error)),
+                notifies: lifecycle.as_ref()
+                    .is_some_and(|report| parse::<Box<str>>(report.via).as_deref() == Some("notifications")),
+            }));
+        #[cfg(feature = "viewer")]
+        let updated = updated_at.filter(|_| matches!(kind, Kind::Terminal | Kind::Question))
+            .and_then(|raw| rfc3339(&parse::<String>(Some(raw))?));
+        #[cfg(feature = "viewer")]
         let terminal_cwd = (kind == Kind::Terminal).then(|| text(props.cwd)).flatten();
         #[cfg(feature = "viewer")]
         let media_path = (matches!(kind, Kind::Image | Kind::Video) && problem.is_none())
@@ -573,9 +663,21 @@ impl<'de> Deserialize<'de> for BoardObject {
         let image_caption = media_path.as_ref().filter(|_| kind == Kind::Image).and_then(|_| text(props.caption))
             .filter(|caption| !caption.trim().is_empty());
         #[cfg(feature = "viewer")]
-        let drawing_machine = (kind == Kind::Browser)
-            .then(|| parse::<DrawingMachine>(props.drawing_machine).map(|machine| machine.id))
-            .flatten();
+        let (drawing_machine, drawer) = (kind == Kind::Browser)
+            .then(|| parse::<DrawingMachine>(props.drawing_machine))
+            .flatten()
+            .map_or((None, None), |machine| (Some(machine.id), machine.host));
+        #[cfg(feature = "viewer")]
+        let page = (kind == Kind::Browser).then(|| Box::new(WebPage {
+            url: text(props.url).unwrap_or_default(),
+            profile: text(props.profile).filter(|name| !name.trim().is_empty()),
+            intent: parse::<Intent>(props.url_intent).map(|intent| PageIntent {
+                url: intent.url,
+                rev: intent.rev,
+                tile: intent.actor.and_then(|actor| actor.tile),
+            }),
+            drawer,
+        }));
         let (body, mut whole) = if knowledge.is_some() {
             (None, None)
         } else {
@@ -616,6 +718,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             #[cfg(feature = "viewer")]
             drawing_machine,
             #[cfg(feature = "viewer")]
+            page,
+            #[cfg(feature = "viewer")]
             key: text(props.key).filter(|key| !key.is_empty()),
             #[cfg(feature = "viewer")]
             media_path,
@@ -638,6 +742,10 @@ impl<'de> Deserialize<'de> for BoardObject {
             #[cfg(feature = "viewer")]
             live_code_source,
             #[cfg(feature = "viewer")]
+            agent_report,
+            #[cfg(feature = "viewer")]
+            updated,
+            #[cfg(feature = "viewer")]
             terminal_cwd,
             #[cfg(feature = "viewer")]
             terminal_follows: parse::<bool>(props.follow) != Some(false),
@@ -648,6 +756,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             #[cfg(feature = "viewer")]
             terminal_lifecycle: lifecycle.map(|lifecycle| lifecycle.state.into_owned()),
             terminal_needs_seen,
+            #[cfg(feature = "viewer")]
+            content_zoom: props.content_zoom(),
             arrow,
             shape,
             rows,
@@ -657,7 +767,6 @@ impl<'de> Deserialize<'de> for BoardObject {
     }
 }
 
-#[cfg(feature = "viewer")]
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Creator {
@@ -669,12 +778,31 @@ enum Creator {
 #[derive(Deserialize)]
 struct DrawingMachine {
     id: String,
+    #[serde(default)]
+    host: Option<String>,
+}
+
+#[cfg(feature = "viewer")]
+#[derive(Deserialize)]
+struct Intent {
+    url: String,
+    rev: u64,
+    #[serde(default)]
+    actor: Option<IntentActor>,
+}
+
+#[cfg(feature = "viewer")]
+#[derive(Deserialize)]
+struct IntentActor {
+    tile: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Props<'a> {
     #[serde(borrow)]
     title: Option<&'a RawValue>,
+    #[serde(borrow, rename = "pageTitle")]
+    page_title: Option<&'a RawValue>,
     #[cfg(feature = "viewer")]
     #[serde(borrow)]
     key: Option<&'a RawValue>,
@@ -724,8 +852,20 @@ struct Props<'a> {
     #[cfg(feature = "viewer")]
     #[serde(borrow, rename = "drawingMachine")]
     drawing_machine: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow)]
+    profile: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow, rename = "urlIntent")]
+    url_intent: Option<&'a RawValue>,
     #[serde(borrow, rename = "expiresAt")]
     expires_at: Option<&'a RawValue>,
+    #[serde(borrow, rename = "askConfidence")]
+    ask_confidence: Option<&'a RawValue>,
+    #[serde(borrow)]
+    answer: Option<&'a RawValue>,
+    #[serde(borrow)]
+    correct: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
     #[cfg(feature = "viewer")]
@@ -896,8 +1036,11 @@ impl Props<'_> {
             Kind::Terminal => read(self.title.or(self.name))?,
             Kind::Image | Kind::Video => read(self.title.or(self.path))?,
             Kind::Code => read(self.path)?,
-            Kind::Browser
-            | Kind::Note
+            Kind::Browser => match read::<String>(self.title)?.filter(|title| !title.is_empty()) {
+                Some(title) => Some(title),
+                None => read(self.page_title)?,
+            },
+            Kind::Note
             | Kind::Html
             | Kind::Changes
             | Kind::Diagram
@@ -922,7 +1065,9 @@ impl Props<'_> {
 
     /// A question's asker, options and expiry, open or not, or a terminal's agent identity.
     /// A malformed value is left out and never fails the snapshot.
-    fn needs_you(&self, kind: &Kind, archived: bool) -> (Option<Waiting>, Option<Box<TerminalAgent>>) {
+    fn needs_you(
+        &self, kind: &Kind, archived: bool, updated_at: Option<&RawValue>,
+    ) -> (Option<Waiting>, Option<Box<TerminalAgent>>) {
         fn text(object: &Map<String, Value>, key: &str) -> Option<String> {
             object.get(key)?.as_str().map(str::to_owned)
         }
@@ -971,8 +1116,11 @@ impl Props<'_> {
                     } else {
                         Vec::new()
                     },
+                    ask_confidence: parse(self.ask_confidence).unwrap_or(false),
                     expires_at: parse::<String>(self.expires_at)
-                        .filter(|text| validate_rfc3339(text).is_some()),
+                        .filter(|text| rfc3339(text).is_some()),
+                    outcome: (!open && !archived)
+                        .then(|| Box::new(self.outcome(status.as_deref(), updated_at))),
                 };
                 (Some(waiting), None)
             }
@@ -986,6 +1134,57 @@ impl Props<'_> {
                 (None, agent)
             }
             _ => (None, None),
+        }
+    }
+
+    /// How a question that `status` closed did. What is malformed is left out.
+    fn outcome(&self, status: Option<&str>, updated_at: Option<&RawValue>) -> Outcome {
+        #[derive(Default, Deserialize)]
+        struct Answer<'a> {
+            #[serde(borrow)]
+            option: Option<&'a RawValue>,
+            #[serde(borrow)]
+            note: Option<&'a RawValue>,
+            #[serde(borrow)]
+            confidence: Option<&'a RawValue>,
+            #[serde(borrow)]
+            correct: Option<&'a RawValue>,
+            #[serde(borrow)]
+            at: Option<&'a RawValue>,
+            #[serde(borrow)]
+            by: Option<&'a RawValue>,
+        }
+
+        let ending = match status {
+            Some("answered") => Ending::Answered,
+            Some("cancelled") => Ending::Cancelled,
+            _ => Ending::Expired,
+        };
+        let answer: Answer<'_> = self.answer.filter(|_| ending == Ending::Answered)
+            .and_then(|raw| serde_json::from_str(raw.get()).ok())
+            .unwrap_or_default();
+        let time = |raw| parse::<String>(raw).as_deref().and_then(rfc3339);
+        let at = match ending {
+            Ending::Answered => time(answer.at),
+            Ending::Expired => time(self.expires_at),
+            Ending::Cancelled => None,
+        };
+        Outcome {
+            ending,
+            option: text(answer.option),
+            note: text(answer.note).filter(|note| !note.trim().is_empty()),
+            confidence: parse::<f64>(answer.confidence)
+                .filter(|sure| (0. ..=1.).contains(sure))
+                .map(|sure| (sure * 100.).round() as u8),
+            correct: parse(answer.correct),
+            right: text(self.correct),
+            by: match parse(answer.by) {
+                Some(Creator::Agent { tile }) => Some(tile.into()),
+                _ => None,
+            },
+            // A Mac's or easld's own timestamps count seconds from 2001.
+            at: at.or_else(|| time(updated_at))
+                .or_else(|| parse::<f64>(updated_at).map(|at| at as i64 + 978_307_200)),
         }
     }
 }
@@ -1945,10 +2144,14 @@ impl Props<'_> {
         Some(Group { members, flow })
     }
 
-    fn code_rows(&self) -> CodeRows {
-        let zoom = parse::<f64>(self.zoom)
+    fn content_zoom(&self) -> f64 {
+        parse::<f64>(self.zoom)
             .filter(|zoom| zoom.is_finite() && *zoom > 0.)
-            .map_or(1., |zoom| zoom.clamp(0.25, 8.));
+            .map_or(1., |zoom| zoom.clamp(0.25, 8.))
+    }
+
+    fn code_rows(&self) -> CodeRows {
+        let zoom = self.content_zoom();
         let caption = text(self.caption).is_some_and(|caption| !caption.is_empty());
         // A tile that follows another shows its history in a bar when it has any. `board.get` has
         // the host's count of it, such as `(3 locations, use object.get)`, in place of the list.
@@ -3138,8 +3341,8 @@ fn route_arrows(objects: &mut [BoardObject]) {
     }
 }
 
-// Keep the host's original spelling for display.
-fn validate_rfc3339(text: &str) -> Option<()> {
+/// The Unix time of an RFC 3339 timestamp, in whole seconds.
+pub fn rfc3339(text: &str) -> Option<i64> {
     fn decimal(bytes: &[u8]) -> Option<u32> {
         bytes.iter().try_fold(0, |n, &digit| {
             digit
@@ -3155,18 +3358,18 @@ fn validate_rfc3339(text: &str) -> Option<()> {
     let year = decimal(&stamp[..4])?;
     let leap_year =
         year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let days = match decimal(&stamp[5..7])? {
+    let month = decimal(&stamp[5..7])?;
+    let days = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 if leap_year => 29,
         2 => 28,
         _ => return None,
     };
-    if !(1..=days).contains(&decimal(&stamp[8..10])?)
-        || decimal(&stamp[11..13])? >= 24
-        || decimal(&stamp[14..16])? >= 60
-        || decimal(&stamp[17..19])? >= 60
-    {
+    let day = decimal(&stamp[8..10])?;
+    let (hour, minute, second) =
+        (decimal(&stamp[11..13])?, decimal(&stamp[14..16])?, decimal(&stamp[17..19])?);
+    if !(1..=days).contains(&day) || hour >= 24 || minute >= 60 || second >= 60 {
         return None;
     }
     let zone = if let Some(fraction) = zone.strip_prefix(b".") {
@@ -3181,13 +3384,25 @@ fn validate_rfc3339(text: &str) -> Option<()> {
     } else {
         zone
     };
-    match zone {
-        b"Z" => Some(()),
-        [b'+' | b'-', _, _, b':', _, _] => {
-            (decimal(&zone[1..3])? < 24 && decimal(&zone[4..])? < 60).then_some(())
+    let offset = match zone {
+        b"Z" => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let (hours, minutes) = (decimal(&zone[1..3])?, decimal(&zone[4..])?);
+            if hours >= 24 || minutes >= 60 {
+                return None;
+            }
+            let ahead = i64::from(hours * 3600 + minutes * 60);
+            if *sign == b'+' { ahead } else { -ahead }
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    // Days since 1970-01-01, counting years from March so that a leap day ends one.
+    let year = i64::from(year) - i64::from(month <= 2);
+    let (era, month) = (year.div_euclid(400), (i64::from(month) + 9) % 12);
+    let year = year.rem_euclid(400);
+    let days = era * 146_097 + year * 365 + year / 4 - year / 100
+        + (153 * month + 2) / 5 + i64::from(day) - 1 - 719_468;
+    Some(days * 86_400 + i64::from(hour * 3600 + minute * 60 + second) - offset)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -3352,8 +3567,25 @@ pub struct Ask {
     pub options: Vec<AskOption>,
     /// In the asker's order.
     pub context: Vec<AskContext>,
+    /// Whether the asker wants to know how sure the user is.
+    pub ask_confidence: bool,
     /// When the ask stops waiting, as the host wrote it (RFC 3339).
     pub expires_at: Option<String>,
+}
+
+impl Ask {
+    /// Whether `other` asks the same: it can still have moved on the board, or have another
+    /// revision for it.
+    pub fn asks_same(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.board == other.board
+            && self.question == other.question
+            && self.asker == other.asker
+            && self.options == other.options
+            && self.context == other.context
+            && self.ask_confidence == other.ask_confidence
+            && self.expires_at == other.expires_at
+    }
 }
 
 /// One answer an ask offers.
@@ -3377,6 +3609,34 @@ pub struct Asked<'a> {
     pub expires_at: Option<&'a str>,
     /// Whether it still waits on the user, who can answer it.
     pub open: bool,
+    /// How it closed, unless it is open or archived.
+    pub outcome: Option<&'a Outcome>,
+}
+
+/// How a question closed, as its props have it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outcome {
+    pub ending: Ending,
+    /// The answer's option, by ID.
+    pub option: Option<String>,
+    pub note: Option<String>,
+    /// How sure the user was, in percent, if the asker wanted to know and the user said.
+    pub confidence: Option<u8>,
+    /// Whether the answer picked the right option, if there is one and it picked any.
+    pub correct: Option<bool>,
+    /// The right option, by ID.
+    pub right: Option<String>,
+    /// The terminal whose agent answered, by ID; the user did without one.
+    pub by: Option<String>,
+    /// When, as a Unix time.
+    pub at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    Answered,
+    Cancelled,
+    Expired,
 }
 
 impl<'a> From<&'a Ask> for Asked<'a> {
@@ -3387,15 +3647,18 @@ impl<'a> From<&'a Ask> for Asked<'a> {
             options: &ask.options,
             expires_at: ask.expires_at.as_deref(),
             open: true,
+            outcome: None,
         }
     }
 }
 
-/// A reference in the highlighted ask. Only an object ID can jump within the viewer.
+/// What a question is about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AskContext {
     Object(String),
-    Text(String),
+    Url(String),
+    /// A file on the board's host, and which lines of it, first to last.
+    Path(String, Option<(usize, usize)>),
 }
 
 impl AskContext {
@@ -3407,7 +3670,7 @@ impl AskContext {
         if fields.len() != 1 {
             return None;
         }
-        let (kind, Value::String(mut text)) = fields.into_iter().next()? else {
+        let (kind, Value::String(text)) = fields.into_iter().next()? else {
             return None;
         };
         if text.is_empty() {
@@ -3431,7 +3694,8 @@ impl AskContext {
                     && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()))
                 .then_some(Self::Object(text))
             }
-            ("url" | "path", None) => Some(Self::Text(text)),
+            ("url", None) => Some(Self::Url(text)),
+            ("path", None) => Some(Self::Path(text, None)),
             ("path", Some(Value::Object(lines))) if lines.len() == 2 => {
                 let start = lines.get("start")?.as_f64()?;
                 let end = lines.get("end")?.as_f64()?;
@@ -3443,12 +3707,7 @@ impl AskContext {
                 {
                     return None;
                 }
-                use fmt::Write as _;
-                let _ = write!(text, ":{}", start as i64);
-                if start != end {
-                    let _ = write!(text, "-{}", end as i64);
-                }
-                Some(Self::Text(text))
+                Some(Self::Path(text, Some((start as usize, end as usize))))
             }
             _ => None,
         }
@@ -3523,6 +3782,7 @@ impl Scene {
             options: &kept.options,
             expires_at: kept.expires_at.as_deref(),
             open: kept.open,
+            outcome: kept.outcome.as_deref(),
         })
     }
 
@@ -3581,6 +3841,7 @@ impl Scene {
                     frame: object.drawable_frame(),
                     options: waiting.options,
                     context: waiting.context,
+                    ask_confidence: waiting.ask_confidence,
                     expires_at: waiting.expires_at,
                 }
             })
@@ -3591,7 +3852,7 @@ impl Scene {
             .flat_map(|ask| &ask.context)
             .filter_map(|item| match item {
                 AskContext::Object(id) => Some(id.as_str()),
-                AskContext::Text(_) => None,
+                AskContext::Url(_) | AskContext::Path(..) => None,
             })
             .collect();
         let context_targets = if context_ids.is_empty() {
@@ -3834,7 +4095,7 @@ mod tests {
             "2000-02-29T23:59:59.12345678901+05:30",
             "2026-11-30T12:34:56-03:30",
         ] {
-            assert!(validate_rfc3339(valid).is_some(), "{valid}");
+            assert!(rfc3339(valid).is_some(), "{valid}");
         }
         for invalid in [
             "",
@@ -3856,7 +4117,17 @@ mod tests {
             "2026-01-01T00:00:00Z\n",
             "2026-01-01T00:00:éZ",
         ] {
-            assert!(validate_rfc3339(invalid).is_none(), "{invalid:?}");
+            assert!(rfc3339(invalid).is_none(), "{invalid:?}");
+        }
+        for (text, seconds) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("2000-02-29T23:59:59Z", 951_868_799),
+            ("2000-03-01T00:00:00.9Z", 951_868_800),
+            ("2026-01-01T05:30:00+05:30", 1_767_225_600),
+            ("2025-12-31T20:00:00-04:00", 1_767_225_600),
+            ("1900-03-01T00:00:00Z", -2_203_891_200),
+        ] {
+            assert_eq!(rfc3339(text), Some(seconds), "{text}");
         }
     }
 

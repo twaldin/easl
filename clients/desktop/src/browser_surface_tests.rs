@@ -397,7 +397,7 @@ fn clipboard_commands_use_local_text_and_return_the_page_selection() {
         picture(&pictures).await.painted.send(true).await.unwrap();
         let ack = peer.ack(1).await;
         peer.reply(ack, json!({})).await;
-        read.try_send("viewer clipboard\nsecond line".to_owned()).unwrap();
+        read.try_send(Clip::Text("viewer clipboard\nsecond line".into())).unwrap();
         let paste = peer.call("surface.input").await;
         assert_eq!(paste["params"]["events"], json!([
             {"seq":1, "kind":"command", "name":"paste", "text":"viewer clipboard\nsecond line"}
@@ -711,7 +711,7 @@ fn login_select_and_file_answers_use_exclusive_fields_and_retry_invalid_params()
         file["accept"] = json!([".pdf", "image/*"]);
         peer.event("surface.dialog", BOARD, file).await;
         shown_dialog(&output, "dlg_file", DialogKind::File {
-            multiple: true, accept: vec![".pdf".into(), "image/*".into()],
+            multiple: true, accept: vec![".pdf".into(), "image/*".into()], take: Take::Contents,
         }).await;
         let files = || AnswerValue::Files(vec![SurfaceFile {
             name: "file.pdf".into(), mime: "application/pdf", modified: Some(2000), data: "YWJj".into(),
@@ -724,7 +724,7 @@ fn login_select_and_file_answers_use_exclusive_fields_and_retry_invalid_params()
         assert!(matches!(output.recv().await, Ok(Output::DialogAnswered { id, outcome: AnswerOutcome::Failed }) if id == "dlg_file"));
 
         peer.dialog("dlg_stale", "file", None).await;
-        shown_dialog(&output, "dlg_stale", DialogKind::File { multiple: false, accept: vec![] }).await;
+        shown_dialog(&output, "dlg_stale", DialogKind::File { multiple: false, accept: vec![], take: Take::Contents }).await;
         peer.event("surface.notice", BOARD, json!({"stream":STREAM, "kind":"dialogClosed", "dialog":"dlg_stale"})).await;
         assert!(matches!(output.recv().await, Ok(Output::DialogClosed(id)) if id == "dlg_stale"));
         send_answer(&send, "dlg_stale", files());
@@ -748,7 +748,7 @@ fn download_and_refusal_notices_are_scoped_and_formatted() {
         for (state, action) in [("running", "Downloading"), ("finished", "Saved"), ("failed", "Download failed"), ("other", "Download")] {
             peer.event("surface.notice", BOARD, json!({"stream":STREAM,"kind":"download","name":name,"reason":"can't\nsave","state":state})).await;
             let Ok(Output::Notice(notice)) = output.recv().await else { panic!("missing download notice") };
-            assert_eq!(notice.line("drawing.test"), format!("{action} on drawing.test: {}... (can't save)", "é".repeat(180)));
+            assert_eq!(notice.line(Some("drawing.test")), format!("{action} on drawing.test: {}... (can't save)", "é".repeat(180)));
         }
         for (reason, line) in [
             ("menu", "Host blocked a context menu"),
@@ -764,11 +764,11 @@ fn download_and_refusal_notices_are_scoped_and_formatted() {
         ] {
             peer.event("surface.notice", BOARD, json!({"stream":STREAM,"kind":"refused","reason":reason})).await;
             let Ok(Output::Notice(notice)) = output.recv().await else { panic!("missing refusal notice") };
-            assert_eq!(notice.line("drawing.test"), line);
+            assert_eq!(notice.line(Some("drawing.test")), line);
         }
         peer.event("surface.notice", BOARD, json!({"stream":STREAM,"kind":"newKind","dialog":"not_a_close"})).await;
         let Ok(Output::Notice(notice)) = output.recv().await else { panic!("missing fallback notice") };
-        assert_eq!(notice.line("drawing.test"), "Host notice (newKind)");
+        assert_eq!(notice.line(Some("drawing.test")), "Host notice (newKind)");
         send.close();
         peer.stop().await;
     }).unwrap();

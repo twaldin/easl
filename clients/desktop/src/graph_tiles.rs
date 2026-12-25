@@ -3,12 +3,11 @@ use super::{
     note_markdown::{self, Document, Row},
     pixels, xy,
 };
-use crate::palette::{ACCENT, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED, STALE, TILE};
+use crate::palette::{ACCENT, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED, STALE, TILE, rgb};
 use easl_desktop::{BoardObject, Frame, GraphEdge, GraphNode, GraphSource, GraphStatus, KnowledgeGraph, Scene};
 use gpui::{
     Context, Div, FillOptions, FillRule, MouseButton, MouseDownEvent, PathBuilder, PathStyle,
-    Window, canvas, div, point, prelude::*, px, rgb,
-};
+    Window, canvas, div, point, prelude::*, px, };
 use std::{collections::HashMap, sync::Arc};
 
 const DETAIL_HEADER: f64 = 24.;
@@ -140,7 +139,7 @@ impl GraphTiles {
                 || div().px_2().text_size(px(11.)).text_color(rgb(MUTED)).child("Preparing detail…"),
                 |wrapped| {
                     detail.offset = detail.offset.min(wrapped.count.saturating_sub(detail.visible) as f64);
-                    note_markdown::paint(&wrapped.rows, detail.offset as usize, detail.visible, detail.visible as f64 * PREVIEW_LINE, None)
+                    note_markdown::paint(&wrapped.rows, detail.offset as usize, detail.visible, detail.visible as f64 * PREVIEW_LINE, 1., None)
                 },
             );
             placed(panel, frame)
@@ -458,7 +457,8 @@ impl Viewer {
                     focus(&mut self.camera, frame, viewport);
                     self.selection.select(&target.id);
                     self.browsers.blur();
-                    self.terminals.focus(target.id.clone());
+                    let id = target.id.clone();
+                    self.type_in_terminal(id);
                     self.keyboard.focus(window, cx);
                     self.reconcile_group_selection();
                 } else {

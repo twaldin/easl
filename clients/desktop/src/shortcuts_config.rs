@@ -1,9 +1,8 @@
 use super::{RETRY_KEY, Viewer, chrome_heading, connect::button, list_row, modal};
-use crate::palette::{ERROR, HAIRLINE, MUTED};
+use crate::palette::{ERROR, HAIRLINE, MUTED, rgb};
 use gpui::{
     Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, ScrollHandle, div, prelude::*,
-    px, rgb,
-};
+    px, };
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -164,6 +163,7 @@ macro_rules! actions {
 
 actions! {
     Settings => ("showSettings", "Settings…", "Easl", Some(binding(",", PRIMARY)));
+    CheckForUpdates => ("checkForUpdates", "Check for Updates…", "Easl", None);
     Quit => ("terminate", "Quit easl", "Easl", Some(binding("q", PRIMARY)));
     NewBoard => ("newBoard", "New Board…", "File", Some(binding("n", PRIMARY)));
     OpenBoardFolder => ("openBoardFolder", "Open Board Folder…", "File", Some(binding("o", PRIMARY)));
@@ -175,11 +175,14 @@ actions! {
     OpenFileAsCode => ("openCodeTile", "Open File…", "File", Some(binding("o", PRIMARY_ALT)));
     ReviewChanges => ("reviewChanges", "Review Changes", "File", Some(binding("r", PRIMARY_SHIFT)));
     ReviewBranch => ("reviewBranch", "Review Branch", "File", Some(binding("r", THREE)));
+    SaveAsPng => ("saveAsPNG", "Save as PNG…", "File", Some(binding("e", PRIMARY_SHIFT)));
+    SaveNoteMarkdown => ("saveNoteAsMarkdown", "Save Note as Markdown…", "File", None);
     Close => ("performClose", "Close Window", "File", Some(binding("w", PRIMARY_SHIFT)));
     WritePrompt => ("focusComposer", "Write Prompt", "Edit", Some(binding("i", PRIMARY)));
     Undo => ("undoCanvas", "Undo", "Edit", Some(binding("z", PRIMARY)));
     Redo => ("redoCanvas", "Redo", "Edit", Some(binding("z", PRIMARY_SHIFT)));
     Copy => ("copy", "Copy", "Edit", Some(binding("c", PRIMARY)));
+    CopyAsImage => ("copyAsImage", "Copy as Image", "Edit", Some(binding("c", PRIMARY_SHIFT)));
     CopyNoteMarkdown => ("copyNoteAsMarkdown", "Copy Note as Markdown", "Edit", None);
     Paste => ("paste", "Paste", "Edit", Some(binding("v", PRIMARY)));
     SelectAll => ("selectAll", "Select All", "Edit", Some(binding("a", PRIMARY)));
@@ -238,10 +241,14 @@ actions! {
     Text => ("textTool", "Text", "Board", Some(binding("t", PLAIN)));
     Draw => ("drawTool", "Draw", "Board", Some(binding("p", PLAIN)));
     FollowFiles => ("toggleFollowFiles", "Follow Files", "Object", None);
+    ZoomContentIn => ("zoomContentIn", "Zoom Content In", "Object", Some(binding("=", CONTROL_COMMAND)));
+    ZoomContentOut => ("zoomContentOut", "Zoom Content Out", "Object", Some(binding("-", CONTROL_COMMAND)));
+    ResetContentZoom => ("zoomContent", "Reset Content Zoom", "Object", Some(binding("0", CONTROL_COMMAND)));
     GoToDefinition => ("goToDefinition", "Go to Definition", "Code", Some(binding("j", CONTROL_COMMAND)));
     OpenDefinitionInNewTile => ("openDefinitionInNewTile", "Open Definition in New Tile", "Code", Some(binding("j", THREE)));
     FindReferences => ("findReferences", "Find References", "Code", Some(binding("r", CONTROL_COMMAND)));
     ShowOutline => ("showOutline", "Outline", "Code", Some(binding("o", CONTROL_COMMAND)));
+    EditHere => ("editHere", "Edit Here", "Code", None);
     Minimize => ("performMiniaturize", "Minimize", "Window", Some(binding("m", PRIMARY)));
 }
 
@@ -261,6 +268,18 @@ impl Action {
         matches!(
             self,
             Self::Select | Self::Move | Self::Rectangle | Self::Ellipse | Self::Arrow | Self::Text | Self::Draw
+        )
+    }
+
+    /// Whether its keys act while a terminal has the keyboard. Those of every other action type there.
+    fn acts_from_terminal(self) -> bool {
+        self.walk_heading().is_some() || matches!(
+            self,
+            Self::GoTo | Self::WritePrompt | Self::LeaveTile
+                | Self::GoToNextNeedsYou | Self::ClearAttention | Self::NavigateBack | Self::NavigateForward
+                | Self::ZoomContentIn | Self::ZoomContentOut | Self::ResetContentZoom
+                | Self::HideBoardChrome | Self::AllowDiagonalBoardScrolling | Self::LassoSelection
+                | Self::IncreaseChromeTextSize | Self::DecreaseChromeTextSize | Self::ResetChromeTextSize
         )
     }
 
@@ -496,6 +515,11 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::DecreaseChromeTextSize,
         Action::ResetChromeTextSize,
         Action::Draw,
+        Action::CopyAsImage,
+        Action::SaveAsPng,
+        Action::ZoomContentIn,
+        Action::ZoomContentOut,
+        Action::ResetContentZoom,
     ] {
         if !overrides.contains_key(&action)
             && overrides.values().any(|custom| {
@@ -730,6 +754,35 @@ impl Shortcuts {
             .find(|&action| assigned(self.overrides(), action) == Some(chord))
     }
 
+    /// What `stroke` asks of the app while a terminal has the keyboard. On macOS the app's chords
+    /// use Command, which no program in a terminal reads. Elsewhere they use Ctrl, and the shell's
+    /// history, vim and agents need those: Ctrl with a letter always goes to the program, and with
+    /// a symbol unless the user gave the app that chord. The same chord with Shift reaches the app.
+    pub(super) fn lookup_from_terminal(&self, stroke: &Keystroke) -> Option<Action> {
+        let bound = self.lookup(stroke).filter(|action| action.acts_from_terminal());
+        let m = stroke.modifiers;
+        if MAC || !m.control || m.alt || m.platform || m.function {
+            return bound;
+        }
+        let name = key_name(&stroke.key);
+        // X11 and Wayland report a shifted bracket as its symbol, without Shift.
+        let (key, shift) = match name.as_ref() {
+            "{" => ("[", true),
+            "}" => ("]", true),
+            key => (key, m.shift),
+        };
+        if key != "space" && !printable(key) {
+            return bound;
+        }
+        if shift {
+            let plain = Keystroke { key: key.into(), modifiers: Modifiers { shift: false, ..m }, key_char: None };
+            return bound.or_else(|| self.lookup(&plain).filter(|action| action.acts_from_terminal()));
+        }
+        let letter = key != "space" && key.chars().all(char::is_alphabetic);
+        // A chord to leave the terminal has no use anywhere else, so it stays with the app.
+        bound.filter(|&action| action == Action::LeaveTile || !letter && !self.is_default(action))
+    }
+
     pub(super) fn display(&self, action: Action) -> Option<String> {
         assigned(self.overrides(), action).map(Binding::display)
     }
@@ -743,6 +796,10 @@ impl Shortcuts {
             self.page = Page::Browse;
             self.scroll = ScrollHandle::new();
         }
+    }
+
+    pub(super) fn close(&mut self) {
+        self.command(Command::Done);
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -1009,22 +1066,14 @@ impl Shortcuts {
             hint("Using default shortcuts.", chrome)
         } else {
             hint(
-                "Choose Record, then press a shortcut. Plain and Shift-only keys are for drawing tools.",
+                "",
                 chrome,
             )
         };
         let panel = div()
             .max_w(chrome.px(560.))
             .text_size(chrome.px(16.))
-            .child(chrome_heading(
-                "Keyboard Shortcuts",
-                if recording.is_some() || conflict.is_some() {
-                    "Esc to cancel"
-                } else {
-                    "Esc to dismiss"
-                },
-                chrome,
-            ))
+            .child(chrome_heading(super::settings_window::tabs(super::settings_window::Tab::Shortcuts, chrome, cx), "Esc", chrome))
             .child(status)
             .children(
                 self.load_error

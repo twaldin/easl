@@ -8,8 +8,9 @@ use super::web_message::{
     EXCERPT_BYTES, Gesture, Message, PAYLOAD_BYTES, Permit, Place, Reply, Target, allowed_host, excerpt, refused,
     set_state, submit,
 };
+use crate::settings::FONTS;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use easl_desktop::browser_surface::{Input, Output, Picture};
+use easl_desktop::browser_surface::{Clip, Input, Output, Picture};
 use easl_desktop::{CodeRef, Link, TransportError, api_call, media_file};
 use gpui::{RenderImage, SharedString};
 use image::ImageFormat;
@@ -26,7 +27,7 @@ use std::{
     borrow::Cow,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -78,15 +79,24 @@ const KIT: &[(&str, &[u8])] = kit! {
 /// This browser's scroll bars take room and are light on some systems. A page's own rules win.
 const SCROLLBARS: &str = "<style>:where(html) { scrollbar-color: #8888 transparent } :where(*) { scrollbar-width: thin }</style>\n";
 
-/// Swift's `HtmlKit.document`.
+/// The app's own fonts, which the browser finds nowhere else.
+static FACES: LazyLock<String> = LazyLock::new(|| {
+    FONTS.iter().map(|(file, family, weight, style, _)| format!(
+        "@font-face{{font-family:\"{family}\";font-weight:{weight};font-style:{style};src:url(/kit/fonts/{file})}}"
+    )).collect()
+});
+
+/// Swift's `HtmlKit.document`, in the app's own colors and fonts where a page has none.
 fn document(html: &str) -> String {
+    let faces = &*FACES;
+    let theme = crate::palette::kit(&crate::settings::ui_font(), &crate::settings::mono());
     format!(
         "<!doctype html>\n<meta charset=\"utf-8\">\n\n\
          <meta name=\"viewport\" content=\"width=device-width\">\n\
          <meta name=\"color-scheme\" content=\"light dark\">\n\
          <link rel=\"stylesheet\" href=\"/kit/canvas-kit.css\">\n\
          <script src=\"/kit/canvas-kit.js\"></script>\n\
-         <script src=\"/kit/vendor/tailwindcss-browser.js\"></script>\n{SCROLLBARS}{html}"
+         <script src=\"/kit/vendor/tailwindcss-browser.js\"></script>\n<style>{faces}{theme}</style>\n{SCROLLBARS}{html}"
     )
 }
 
@@ -158,6 +168,9 @@ video.src = '/media';
 /// The kit's file at a request path. The page's origin is not the Mac app's scheme.
 fn kit(path: &str) -> Option<Cow<'static, [u8]>> {
     let name = path.strip_prefix("/kit/")?;
+    if let Some(font) = name.strip_prefix("fonts/") {
+        return FONTS.iter().find(|(file, ..)| *file == font).map(|(.., bytes)| Cow::Borrowed(*bytes));
+    }
     let (_, bytes) = KIT.iter().find(|(kit, _)| *kit == name)?;
     Some(if name == "canvas-kit.js" {
         String::from_utf8_lossy(bytes).replace("'canvas-kit:'", "location.protocol").into_bytes().into()
@@ -994,13 +1007,32 @@ pub(super) async fn still(
     }
     let opened = open(engine.lease(display).await?, source, object, Some(scale), memory, None, label).await?;
     let Opened { session, label, .. } = opened;
-    let Some((image, failed)) = shot(&session, looks).await? else { return Ok(None) };
+    let Some((image, failed)) = shot(&session, looks, Page::capture).await? else { return Ok(None) };
     let label = label.or(failed.then(|| "Can't play video".into()));
     Ok(Some(Drawn { rev, key, image: Some(image), size, label, memory }))
 }
 
-/// The page's picture once it has drawn, and whether it says that it could not.
-async fn shot(session: &Arc<Session>, looks: Receiver<()>) -> Result<Option<(Arc<RenderImage>, bool)>, Fault> {
+/// How large the page that `props` make for an HTML tile is with everything on it in view, on the
+/// board at 100%: laid out as wide as the body in `source`, wider only if it does not fit in that.
+pub(super) async fn extent(engine: &Engine, source: Source, props: &Value) -> Result<[f64; 2], Fault> {
+    const EXTENT: &str = "(() => { const root = document.documentElement, body = document.body; \
+        return [Math.max(root.scrollWidth, body ? body.scrollWidth : 0), Math.max(root.scrollHeight, body ? body.scrollHeight : 0)]; })()";
+    let object = source.read(&json!({"object": {"type": "html", "rev": 0, "props": props}}))
+        .ok_or_else(|| Fault::Refused("The page has no html".into()))?;
+    let zoom = object.zoom;
+    let opened = open(engine.lease(1.).await?, source, object, Some(1.), Memory::default(), None, |_| {}).await?;
+    // Nothing changes a page that is on no board.
+    let (_look, looks) = channel::bounded(1);
+    let read = async |page: &Page| page.evaluate(EXTENT).await;
+    let Some((size, _)) = shot(&opened.session, looks, read).await? else { return Err(Fault::Gone) };
+    let side = |index: usize| size[index].as_f64().map(|side| side * zoom).ok_or(Fault::Gone);
+    Ok([side(0)?, side(1)?])
+}
+
+/// What `take` reads off the page once it has drawn, and whether it says that it could not.
+async fn shot<T>(
+    session: &Arc<Session>, looks: Receiver<()>, take: impl AsyncFn(&Page) -> Result<T, Fault>,
+) -> Result<Option<(T, bool)>, Fault> {
     let tasks = Executor::new();
     tasks.spawn(session.clone().follow_tile(looks)).detach();
     let changed = async {
@@ -1022,8 +1054,8 @@ async fn shot(session: &Arc<Session>, looks: Receiver<()>) -> Result<Option<(Arc
         }).await;
         let failed = settled.transpose()?.unwrap_or(false);
         // The page's requests are answered while it draws, so that a picture is never waited for.
-        let image = future::or(session.page.capture(), session.serve(&tasks)).await?;
-        Ok(Some((image, failed)))
+        let taken = future::or(take(&session.page), session.serve(&tasks)).await?;
+        Ok(Some((taken, failed)))
     };
     tasks.run(future::or(changed, drawn)).await
 }
@@ -1230,13 +1262,13 @@ async fn run(
 /// Which wheel gesture still waits for the page to say whether it scrolls: only its first event
 /// decides who owns it.
 #[derive(Default)]
-struct Wheels {
+pub(super) struct Wheels {
     asked: Option<u64>,
     last: u64,
 }
 
 impl Wheels {
-    fn sent(&mut self, event: &Value) {
+    pub(super) fn sent(&mut self, event: &Value) {
         if let Some(gesture) = event["gesture"].as_u64()
             && gesture != self.last
         {
@@ -1246,7 +1278,7 @@ impl Wheels {
     }
 
     /// The gesture that the board takes over, once the page has `used` its first event or not.
-    fn told(&mut self, used: bool) -> Option<u64> {
+    pub(super) fn told(&mut self, used: bool) -> Option<u64> {
         self.asked.take().filter(|_| !used)
     }
 }
@@ -1287,12 +1319,13 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
         }
         // Keys after a paste wait for it.
         Input::Paste(read) => {
-            let text = within(Duration::from_secs(2), read).await.flatten();
-            if let Some(text) = text.filter(|text| !text.is_empty() && !session.changed.0.is_closed()) {
+            if let Some(Some(Clip::Text(text))) = within(Duration::from_secs(2), read).await
+                && !text.is_empty() && !session.changed.0.is_closed()
+            {
                 page.post("Input.insertText", json!({"text": text}));
             }
         }
-        Input::Answer(_) => {}
+        Input::Answer(_) | Input::Cut => {}
     }
 }
 
@@ -1504,7 +1537,7 @@ mod session_tests {
         let (look, looks) = channel::bounded(1);
         smol::block_on(async {
             let page = session.clone();
-            let mut still = smol::spawn(async move { shot(&page, looks).await.map(|shot| shot.is_some()) });
+            let mut still = smol::spawn(async move { shot(&page, looks, Page::capture).await.map(|shot| shot.is_some()) });
             look.send(()).await.unwrap();
             look.send(()).await.unwrap();
             let ended = within(Duration::from_secs(5), &mut still).await.expect("it goes on until it has settled");
@@ -1554,7 +1587,7 @@ mod session_tests {
             assert_eq!(call("Input.dispatchKeyEvent").await["text"], "c");
             // A paste that is still being read when the page goes.
             let (text, read) = channel::bounded::<String>(1);
-            input.try_send(Input::Paste(Box::pin(async move { read.recv().await.ok() }))).unwrap();
+            input.try_send(Input::Paste(Box::pin(async move { read.recv().await.ok().map(Clip::Text) }))).unwrap();
             while !input.is_empty() {
                 Timer::after(Duration::from_millis(1)).await;
             }

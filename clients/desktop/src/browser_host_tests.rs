@@ -1,0 +1,533 @@
+use super::*;
+use crate::viewer::web_engine::sent;
+
+#[test]
+fn every_profile_name_has_its_own_directory_inside_the_apps() {
+    let dirs: Vec<_> = [
+        None, Some("work"), Some("Work"), Some("work "), Some("../work"), Some("a/b"), Some("a_b"), Some("."), Some(".."),
+        Some("~"), Some("прoфиль"), Some(&"x".repeat(65)), Some(&"x".repeat(66)),
+    ].into_iter().map(profile_dir).collect();
+    assert_eq!(dirs[0], "default");
+    assert_eq!((&*dirs[1], &*dirs[3]), ("work", "work"), "spaces around a name are not part of it");
+    for (index, dir) in dirs.iter().enumerate() {
+        assert!(!dir.contains(['/', '.', '\\']) && dir.len() < 80, "{dir}");
+        let same = dirs.iter().filter(|other| other.eq_ignore_ascii_case(dir)).count();
+        assert_eq!(same, if index == 1 || index == 3 { 2 } else { 1 }, "{dir} is two profiles'");
+    }
+    assert_eq!(profile_dir(Some("")), "default");
+}
+
+#[test]
+fn a_download_never_replaces_a_file_or_leaves_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Downloads");
+    let put = |name: &str| {
+        let staged = dir.path().join("guid");
+        fs::write(&staged, name).unwrap();
+        save(&staged, &folder, &file_name(name)).unwrap()
+    };
+    assert_eq!(put("a.tar.gz"), "a.tar.gz");
+    assert_eq!(put("a.tar.gz"), "a 2.tar.gz");
+    assert_eq!(put("a.tar.gz"), "a 3.tar.gz");
+    assert_eq!(put("../../.profile"), "-..-.profile");
+    assert_eq!(put(".bashrc"), "bashrc");
+    assert_eq!(put("  \n "), "download");
+    assert_eq!(fs::read_to_string(folder.join("a 2.tar.gz")).unwrap(), "a.tar.gz");
+    let long = put(&format!("{}.pdf", "é".repeat(300)));
+    assert!(long.len() <= 255 && long.ends_with("é.pdf"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "a file is left outside of the folder");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_desktop_says_where_downloads_go() {
+    let home = Path::new("/home/ada");
+    let dir = |text: &str| user_dir(text, home);
+    assert_eq!(dir("# a\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\n"), Some("/home/ada/Téléchargements".into()));
+    assert_eq!(dir("XDG_DOWNLOAD_DIR=\"/data/in\""), Some("/data/in".into()));
+    assert_eq!(dir("XDG_DOWNLOAD_DIR=\"$HOME\""), Some("/home/ada".into()));
+    assert_eq!(dir("XDG_DOWNLOAD_DIR=\"in\""), None);
+    assert_eq!(dir(""), None);
+}
+
+fn tile() -> Tile {
+    Tile { url: "https://example.com/".into(), intent: None, profile: None, frame: Frame { x: 0., y: 0., w: 720., h: 460. }, size: [718., 404.] }
+}
+
+/// A tile with a page that no browser has, and the calls that the page gets.
+pub(in crate::viewer) fn open() -> (BrowserHost, Arc<Tab>, Arc<Live>, Receiver<web_engine::Queued>) {
+    let (host, _) = BrowserHost::new(Arc::default(), Some("/dev/null".into()));
+    let board = BoardKey::new(easl_desktop::Link::Relay(easl_desktop::Relay::command("a").unwrap()), "brd_a".into());
+    let tab = host.0.put(&board, "obj_a", tile());
+    let (live, queued) = page(&host, None);
+    *lock(&live.tab) = Arc::downgrade(&tab);
+    *lock(&tab.live) = Some(live.clone());
+    (host, tab, live, queued)
+}
+
+/// A new page of `profile`, in which no browser can start.
+fn page(host: &BrowserHost, profile: Option<&str>) -> (Arc<Live>, Receiver<web_engine::Queued>) {
+    let (page, calls) = Page::fake();
+    let live = Live {
+        page,
+        shared: Arc::downgrade(&host.0),
+        profile: host.0.profile(profile).unwrap_or_else(|_| panic!("it has a place")),
+        tab: Mutex::default(),
+        opener: None,
+        state: Mutex::new(State { visible: true, told_shown: true, ..State::default() }),
+        changed: Signal::default(),
+        cast: Mutex::default(),
+        fresh: Signal::default(),
+        questions: Mutex::default(),
+        left: OnceLock::new(),
+        over: channel::bounded(1),
+    };
+    (Arc::new(live), calls)
+}
+
+/// Where the page was sent.
+fn went(queued: &Receiver<web_engine::Queued>) -> Vec<Value> {
+    calls(queued).into_iter().filter(|(method, _)| method == "Page.navigate").map(|(_, mut params)| params["url"].take()).collect()
+}
+
+fn local(tab: &Tab) -> Receiver<Output> {
+    let (output, outputs) = channel::unbounded();
+    lock(&tab.show).local = Some(Local {
+        ticket: 1, output, shape: Shape { size: [718., 404.], density: 2., light: false }, page: None, wheel: Wheels::default(), acted: None, clipboard: None,
+    });
+    outputs
+}
+
+fn hear(live: &Arc<Live>, method: &str, params: Value) {
+    live.page.feed(method, params);
+    let event = smol::block_on(live.page.event()).unwrap();
+    live.hear(event);
+}
+
+fn calls(queued: &Receiver<web_engine::Queued>) -> Vec<(String, Value)> {
+    std::iter::from_fn(|| queued.try_recv().ok()).map(|call| {
+        let mut call = sent(&call);
+        (call["method"].as_str().unwrap().to_owned(), call["params"].take())
+    }).collect()
+}
+
+pub(in crate::viewer) fn go_to(live: &Arc<Live>, url: &str) {
+    hear(live, "Page.frameNavigated", json!({"type": "Navigation", "frame": {"id": "T", "url": url}}));
+}
+
+/// The page's own script world is there, in the document that came last.
+fn context(live: &Arc<Live>, id: &str) {
+    hear(live, "Runtime.executionContextCreated", json!({"context": {"uniqueId": id, "name": WORLD, "auxData": {"frameId": "T"}}}));
+}
+
+/// The next script that the page is to run, once it is there.
+async fn script(queued: &Receiver<web_engine::Queued>) -> Value {
+    loop {
+        let call = sent(&queued.recv().await.unwrap());
+        if call["method"] == "Runtime.evaluate" {
+            return call;
+        }
+    }
+}
+
+fn command(method: &str, params: Value) -> Command {
+    Command::parse(method, &params).unwrap_or_else(|_| panic!("{method} is a command"))
+}
+
+/// It may be a password.
+#[test]
+fn what_waits_behind_a_paste_does_not_reach_another_page() {
+    let (_host, tab, live, queued) = open();
+    let _outputs = local(&tab);
+    go_to(&live, "https://example.com/");
+    let given = |leaves: bool| {
+        calls(&queued);
+        let page = live.clone();
+        let (send, input) = channel::unbounded();
+        for event in [
+            Input::Paste(Box::pin(async move {
+                if leaves {
+                    go_to(&page, "https://other.example/");
+                }
+                Some(Clip::Text("pasted".into()))
+            })),
+            Input::Event(json!({"kind": "text", "text": "typed"})),
+            Input::Event(json!({"kind": "mouse", "action": "up", "x": 1, "y": 1})),
+        ] {
+            assert!(send.try_send(event).is_ok());
+        }
+        send.close();
+        smol::block_on(tab.drive(&live, &input, &channel::unbounded().0, &mut Held::default()));
+        calls(&queued).into_iter().filter(|(method, _)| method.starts_with("Input."))
+            .map(|(_, params)| params["text"].as_str().or(params["type"].as_str()).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(given(false), ["pasted", "typed", "mouseReleased"]);
+    assert_eq!(given(true), ["mouseReleased"], "a button stays down, or the new page was typed into");
+}
+
+/// A tile that is another person's from now on must not go on with the sign-ins of the last one.
+#[test]
+fn a_tile_that_names_another_profile_gets_another_page() {
+    let (host, tab, live, queued) = open();
+    go_to(&live, "https://example.com/");
+    let shape = Shape { size: [718., 404.], density: 1., light: false };
+    let (sender, input) = channel::unbounded();
+    let (output, outputs) = channel::unbounded();
+    let ready = async || while !matches!(outputs.recv().await, Ok(Output::ScrollGestures(_))) {};
+    let typed = async |queued: &Receiver<web_engine::Queued>| loop {
+        let call = sent(&queued.recv().await.unwrap());
+        if call["method"] == "Input.insertText" {
+            return call["params"]["text"].clone();
+        }
+    };
+    let text = |text: &str| assert!(sender.try_send(Input::Event(json!({"kind": "text", "text": text}))).is_ok());
+    let click = tab.run(command("browser.click", json!({"selector": "a"})), None);
+    let shows = tab.show(shape, input, sender.clone(), output);
+    let ((shown, clicked), ()) = smol::block_on(future::zip(future::zip(shows, click), async {
+        ready().await;
+        text("before");
+        assert_eq!(typed(&queued).await, "before");
+        let kept = host.0.adopting.lock().await;
+        tab.update(Tile { profile: Some("work".into()), ..tile() });
+        assert!(live.is_over() && tab.live().is_none(), "the old sign-ins are still used");
+        // The tile waits for its next page by then.
+        future::yield_now().await;
+        text("for the old page");
+        // One that was on its way when the profile changed.
+        let (late, _) = page(&host, None);
+        assert!(!tab.hold(&late, true));
+        let (next, queued) = page(&host, Some("work"));
+        assert!(tab.hold(&next, true));
+        go_to(&next, "https://example.com/");
+        context(&next, "U");
+        hear(&next, "Page.domContentEventFired", json!({}));
+        drop(kept);
+        ready().await;
+        text("after");
+        assert_eq!(typed(&queued).await, "after");
+        assert!(tab.live().is_some_and(|live| Arc::ptr_eq(&live, &next)));
+        sender.close();
+    }));
+    assert!(shown.is_ok());
+    assert_eq!(clicked.unwrap_err().code, "js_error", "the click went on in the other profile");
+}
+
+/// An address that someone gave the tile meanwhile, rather than the one that the page was at.
+#[test]
+fn a_page_that_comes_back_goes_where_the_board_sent_it_once() {
+    let (host, tab, live, _calls) = open();
+    let sent = |rev: u64, url: &str| Tile { url: url.into(), intent: Some((rev, url.into(), Actor::User)), ..tile() };
+    go_to(&live, "https://example.com/");
+    live.leave();
+    tab.update(sent(4, "https://example.com/asked"));
+    // The board hears late of where the page was.
+    tab.ended(&live);
+    tab.update(Tile { url: "https://example.com/".into(), ..sent(4, "https://example.com/asked") });
+    let (next, queued) = page(&host, None);
+    assert!(tab.hold(&next, true));
+    assert_eq!(went(&queued), ["https://example.com/asked"]);
+
+    go_to(&next, "https://example.com/on");
+    next.leave();
+    tab.ended(&next);
+    let (last, queued) = page(&host, None);
+    assert!(tab.hold(&last, true));
+    assert_eq!(went(&queued), ["https://example.com/on"], "it was sent there again");
+}
+
+/// A wait can be longer than a page stays without anyone.
+#[test]
+fn a_page_stays_while_a_call_runs_on_it() {
+    let (_host, tab, live, queued) = open();
+    go_to(&live, "https://example.com/");
+    context(&live, "U");
+    let wait = tab.run(command("browser.wait", json!({"selector": "#later", "timeout_ms": 600_000})), None);
+    let (waited, ()) = smol::block_on(future::zip(wait, async {
+        let call = script(&queued).await;
+        // The time after its last use is up.
+        lock(&tab.show).driven = Some(Instant::now());
+        tab.settle();
+        assert!(lock(&live.state).visible, "the page is hidden, and may stand still");
+        assert_eq!(lock(&tab.show).due(), None, "the page goes though it is waited for");
+        live.page.reply(&call, json!({"result": {"type": "object", "value": {"value": true}}}));
+    }));
+    assert!(waited.is_ok());
+    assert!(lock(&tab.show).due().is_some(), "nothing ends the page any more");
+}
+
+/// The page may leave while the browser is waited for, or before its scripts can run.
+#[test]
+fn an_agent_fills_only_the_page_that_was_there_when_it_asked() {
+    for early in [true, false] {
+        let (host, tab, live, queued) = open();
+        go_to(&live, "https://example.com/");
+        hear(&live, "Page.domContentEventFired", json!({}));
+        calls(&queued);
+        let kept = early.then(|| smol::block_on(host.0.adopting.lock()));
+        let fill = tab.run(command("browser.fill", json!({"selector": "#q", "text": "secret"})), None);
+        let (filled, ()) = smol::block_on(future::zip(fill, async {
+            go_to(&live, "https://other.example/");
+            context(&live, "U");
+            hear(&live, "Page.domContentEventFired", json!({}));
+            drop(kept);
+        }));
+        assert_eq!(filled.unwrap_err().code, "js_error", "early: {early}");
+        assert!(calls(&queued).iter().all(|(method, _)| method != "Runtime.evaluate"), "the new page was filled");
+    }
+}
+
+/// A page may open windows, play sound and more once it believes that its user pressed something.
+#[test]
+fn a_page_that_is_only_looked_at_does_not_take_it_for_the_user() {
+    let (_host, tab, live, queued) = open();
+    go_to(&live, "https://example.com/");
+    context(&live, "U");
+    hear(&live, "Page.domContentEventFired", json!({}));
+    for (method, params, acts) in [
+        ("browser.snapshot", json!({}), false),
+        ("browser.url.get", json!({}), false),
+        ("browser.wait", json!({"selector": "a"}), false),
+        ("browser.click", json!({"selector": "a"}), true),
+    ] {
+        let (_, gesture) = smol::block_on(future::zip(tab.run(command(method, params), None), async {
+            let call = script(&queued).await;
+            live.page.reply(&call, json!({"result": {"type": "object", "value": {"value": true}}}));
+            call["params"]["userGesture"].clone()
+        }));
+        assert_eq!(gesture, acts, "{method}");
+    }
+}
+
+/// The browser would open these itself, without a question.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_of_another_app_waits_for_the_user_who_followed_it() {
+    let (_host, tab, live, _calls) = open();
+    go_to(&live, "https://example.com/");
+    hear(&live, "Page.domContentEventFired", json!({}));
+    let output = local(&tab);
+    let asked = |url: &str| {
+        hear(&live, "Page.frameRequestedNavigation", json!({"frameId": "T", "url": url, "disposition": "currentTab"}));
+        std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|output| if let Output::Dialog(dialog) = output { Some(dialog.message) } else { None })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asked("mailto:ada@example.com"), [""; 0], "a page asked by itself");
+    tab.acted();
+    for url in ["mailto:ada@example.com", "slack:channel"] {
+        assert_eq!(asked(url), [format!("Open {url} in its app?")]);
+    }
+    assert_eq!(asked("https://example.com/b"), [""; 0]);
+    lock(&live.state).navigating = 0;
+    asked("mailto:ada@example.com");
+    assert!(lock(&live.state).is(&Until::Interactive), "the page was waited for as if it left");
+}
+
+/// The browser loads a link that the user opens aside before the app can listen to it.
+#[test]
+fn a_page_that_loaded_before_it_was_listened_to_is_taken_as_it_is() {
+    let (_host, tab, live, queued) = open();
+    live.catch_up(&json!({"frameTree": {"frame": {"id": "T", "url": "https://example.com/aside", "urlFragment": "#b"}}}));
+    assert_eq!(live.url(), "https://example.com/aside#b");
+    let soon = Instant::now() + Duration::from_secs(10);
+    let (loaded, ()) = smol::block_on(future::zip(tab.until(&Until::Complete, soon), async {
+        loop {
+            let call = sent(&queued.recv().await.unwrap());
+            match call["method"].as_str() {
+                Some("Page.createIsolatedWorld") => {
+                    context(&live, "U");
+                    live.page.reply(&call, json!({"executionContextId": 2}));
+                }
+                Some("Runtime.evaluate") => {
+                    return live.page.reply(&call, json!({"result": {"type": "string", "value": "complete"}}));
+                }
+                _ => {}
+            }
+        }
+    }));
+    assert!(loaded.is_ok(), "it was waited for, though it was there");
+}
+
+/// Its agent must not go on in a page that nobody has any more.
+#[test]
+fn a_tile_that_leaves_a_board_in_a_tab_behind_ends_what_waits_in_it() {
+    let (host, tab, live, queued) = open();
+    let board = tab.key.0.clone();
+    host.0.identity.set(easl_desktop::client_link::Identity::claim(None).into()).unwrap();
+    let listed = |drawer: &str| -> Vec<BoardObject> {
+        serde_json::from_str(&json!([{
+            "id": "obj_a", "type": "browser", "frame": {"x": 0, "y": 0, "w": 720, "h": 460}, "z": 0, "rev": 1,
+            "props": {"url": "https://example.com/", "drawingMachine": {"id": drawer}},
+        }]).to_string()).unwrap()
+    };
+    let mine = host.0.identity.get().unwrap().id().to_owned();
+    host.sync(&board, &listed(&mine), true);
+    // The tab behind was read before the board came to the front.
+    host.sync(&board, &[], false);
+    assert!(!tab.is_closed(), "an old listing closed a page in view");
+    host.leave(&board);
+    host.sync(&board, &listed(&mine), false);
+    assert!(!tab.is_closed());
+
+    go_to(&live, "https://example.com/");
+    context(&live, "U");
+    let wait = tab.run(command("browser.wait", json!({"selector": "#later"})), None);
+    let (waited, ()) = smol::block_on(future::zip(wait, async {
+        script(&queued).await;
+        host.sync(&board, &listed("another machine's"), false);
+    }));
+    assert_eq!(waited.unwrap_err().code, "not_found");
+}
+
+/// A wait must not be done with the page that is being left.
+#[test]
+fn a_wait_after_a_navigation_is_for_the_page_that_comes() {
+    let (_host, _, live, _calls) = open();
+    let is = |until: &Until| lock(&live.state).is(until);
+    assert!(!is(&Until::Interactive), "nothing is loaded yet");
+    go_to(&live, "https://example.com/");
+    hear(&live, "Page.frameStartedLoading", json!({"frameId": "T"}));
+    hear(&live, "Page.domContentEventFired", json!({}));
+    assert!(is(&Until::Interactive) && !is(&Until::Complete));
+    hear(&live, "Page.loadEventFired", json!({}));
+    assert!(!is(&Until::Complete), "a frame still loads");
+    hear(&live, "Page.frameStoppedLoading", json!({"frameId": "T"}));
+    assert!(is(&Until::Complete));
+
+    let went = live.going();
+    assert!(!is(&Until::Interactive) && !is(&Until::Complete), "the old page answered for the new one");
+    // A frame of the page is not the page.
+    hear(&live, "Page.frameNavigated", json!({"frame": {"id": "F", "parentId": "T", "url": "https://ads.example/"}}));
+    assert!(!is(&Until::Interactive) && live.url() == "https://example.com/");
+    go_to(&live, "https://example.com/b");
+    assert!(!is(&Until::Interactive));
+    hear(&live, "Page.domContentEventFired", json!({}));
+    assert!(is(&Until::Interactive));
+    live.arrived(went);
+    assert_eq!(live.url(), "https://example.com/b");
+}
+
+#[test]
+fn the_board_navigates_a_page_but_the_pages_own_report_does_not() {
+    let (_host, tab, live, queued) = open();
+    go_to(&live, "https://example.com/");
+    let navigated = || calls(&queued).into_iter().filter(|(method, _)| method == "Page.navigate").map(|(_, params)| params["url"].clone()).collect::<Vec<_>>();
+    navigated();
+    let intent = |rev: u64, url: &str| Some((rev, url.to_owned(), Actor::Agent("obj_t".into())));
+    tab.update(Tile { url: "https://example.com/reported".into(), ..tile() });
+    assert_eq!(navigated(), [] as [Value; 0]);
+    let asked = Tile { url: "https://example.com/asked".into(), intent: intent(4, "https://example.com/asked"), ..tile() };
+    tab.update(asked.clone());
+    assert_eq!(navigated(), ["https://example.com/asked"]);
+    assert_eq!(tab.actor(), Actor::Agent("obj_t".into()), "the agent who asked has the credit");
+    // The page goes on by itself; the board keeps what it once asked for.
+    tab.update(Tile { url: "https://example.com/next".into(), ..asked });
+    assert_eq!(navigated(), [] as [Value; 0]);
+}
+
+#[test]
+fn a_page_is_hidden_after_its_agent_and_gone_a_while_later_but_not_under_a_viewer() {
+    let now = Instant::now();
+    let mut show = Show { driven: Some(now + DRIVEN), ..Show::default() };
+    assert_eq!(show.due(), Some(now + DRIVEN));
+    show.idle = Some(now + DRIVEN);
+    assert_eq!(show.due(), Some(now + DRIVEN + RELEASE));
+    let (_host, tab, live, queued) = open();
+    lock(&live.state).window = Some(7);
+    lock(&tab.shared.upgrade().unwrap().pages).insert("T".into(), Arc::downgrade(&live));
+    let turned = || calls(&queued).into_iter().filter(|(method, _)| method == "Browser.setWindowBounds")
+        .map(|(_, params)| params["bounds"]["windowState"].clone()).collect::<Vec<_>>();
+    tab.settle();
+    assert_eq!(turned(), ["minimized"], "nobody uses the page");
+    let _output = local(&tab);
+    tab.settle();
+    assert_eq!(turned(), ["normal"]);
+    assert_eq!(lock(&tab.show).due(), None, "a page in view has a timer");
+    lock(&tab.show).driven = Some(Instant::now() + DRIVEN);
+    lock(&tab.show).local = None;
+    tab.settle();
+    assert_eq!(turned(), [] as [Value; 0], "an agent still uses it");
+}
+
+/// Two tabs of one window: the one behind would stop, though both tiles are in view.
+#[test]
+fn pages_that_share_a_window_both_run() {
+    let (host, tab, live, queued) = open();
+    let _output = local(&tab);
+    let (_other, _, popup, others) = open();
+    for (name, live) in [("T", &live), ("P", &popup)] {
+        lock(&live.state).window = Some(7);
+        lock(&host.0.pages).insert(name.into(), Arc::downgrade(live));
+    }
+    host.0.dress(7);
+    let focus = [("Emulation.setFocusEmulationEnabled".to_owned(), json!({"enabled": true}))];
+    assert_eq!((calls(&queued), calls(&others)), (focus.to_vec(), focus.to_vec()));
+    lock(&popup.state).visible = false;
+    host.0.dress(7);
+    assert_eq!(calls(&others), [("Emulation.setFocusEmulationEnabled".to_owned(), json!({"enabled": false}))]);
+    assert_eq!(calls(&queued), [], "hiding one hid the other");
+}
+
+#[test]
+fn a_page_asks_whoever_used_it_and_goes_on_when_nobody_is_there() {
+    let (_host, tab, live, queued) = open();
+    let asks = |kind: &str| hear(&live, "Page.javascriptDialogOpening", json!({"type": kind, "url": "https://example.com/a?b", "message": "Sure?", "defaultPrompt": ""}));
+    let answers = || calls(&queued).into_iter().filter(|(method, _)| method == "Page.handleJavaScriptDialog").map(|(_, params)| params).collect::<Vec<_>>();
+    asks("confirm");
+    assert_eq!(answers(), [json!({"accept": false})]);
+    asks("beforeunload");
+    assert_eq!(answers(), [json!({"accept": true})], "an agent's page could not be left");
+
+    let output = local(&tab);
+    asks("confirm");
+    assert_eq!(answers(), [] as [Value; 0]);
+    let Ok(Output::Dialog(dialog)) = output.try_recv() else { panic!("the user was not asked") };
+    assert_eq!((&*dialog.origin, &*dialog.message), ("https://example.com", "Sure?"));
+    let other = Asked::Stream("str_1".into());
+    let given = || Given::Answer(AnswerValue::Accept);
+    assert_eq!(smol::block_on(live.answer(&other, &dialog.id, given())).unwrap_err().code, "not_found", "another viewer answered");
+    smol::block_on(live.answer(&Asked::Local(1), &dialog.id, given())).unwrap();
+    assert_eq!(answers(), [json!({"accept": true})]);
+    assert_eq!(smol::block_on(live.answer(&Asked::Local(1), &dialog.id, given())).unwrap_err().code, "not_found");
+
+    asks("alert");
+    live.dismiss(&Asked::Local(1));
+    assert_eq!(answers(), [json!({"accept": false})], "the page still waits for a tile that is gone");
+}
+
+#[test]
+fn input_reaches_the_page_at_its_own_scale_and_is_let_go_of() {
+    let (_host, _, live, queued) = open();
+    live.lay([700., 400.], 1.5);
+    calls(&queued);
+    let mut held = Held::default();
+    for event in [
+        json!({"kind": "mouse", "action": "down", "x": 100, "y": 20, "button": "middle"}),
+        json!({"kind": "scroll", "x": 10, "y": 10, "dx": 0, "dy": -4, "precise": true}),
+        json!({"kind": "key", "action": "down", "code": 122, "chars": "\u{f704}", "plain": "\u{f704}"}),
+    ] {
+        held.note(&event);
+        live.act(&event);
+    }
+    let sent = calls(&queued);
+    assert_eq!((&sent[0].1["x"], &sent[0].1["y"], &sent[0].1["button"], &sent[0].1["buttons"]), (&json!(150.), &json!(30.), &json!("middle"), &json!(4)));
+    assert_eq!((&sent[1].1["x"], &sent[1].1["deltaY"]), (&json!(15.), &json!(6.)));
+    assert_eq!((&sent[2].1["key"], &sent[2].1["windowsVirtualKeyCode"]), (&json!("F1"), &json!(112)));
+    for event in held.release() {
+        live.act(&event);
+    }
+    let up: Vec<_> = calls(&queued).into_iter().map(|(_, params)| params["type"].clone()).collect();
+    assert_eq!(up, ["mouseReleased", "keyUp"], "the page keeps a button or a key down");
+    assert_eq!(held.release().count(), 0);
+}
+
+#[test]
+fn only_the_words_of_a_failure_are_said() {
+    for (code, words) in [
+        ("net::ERR_CONNECTION_REFUSED", "connection refused"), ("ERR_NAME_NOT_RESOLVED", "server not found"),
+        ("ERR_CERT_DATE_INVALID", "secure connection failed"), ("ERR_TOO_MANY_REDIRECTS", "too many redirects"), ("", "failed to load"),
+    ] {
+        assert_eq!(failure_words(code), words);
+    }
+}

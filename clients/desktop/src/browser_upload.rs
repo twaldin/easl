@@ -1,6 +1,6 @@
 use super::Viewer;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use easl_desktop::browser_surface::SurfaceFile;
+use easl_desktop::browser_surface::{AnswerValue, SurfaceFile, Take};
 use gpui::{Context, PathPromptOptions, Window};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -22,6 +22,7 @@ pub(super) fn pick(
     ticket: u64,
     id: String,
     multiple: bool,
+    take: Take,
     window: &mut Window,
     cx: &mut Context<Viewer>,
 ) {
@@ -29,13 +30,14 @@ pub(super) fn pick(
         return;
     }
     let picker = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple,
+        files: take != Take::Folder,
+        directories: take == Take::Folder,
+        multiple: multiple && take != Take::Folder,
         prompt: Some("Upload".into()),
     });
     cx.spawn_in(window, async move |viewer, cx| {
         let result = match picker.await {
+            Ok(Ok(Some(paths))) if !paths.is_empty() && take != Take::Contents => Ok(Some(AnswerValue::Paths(paths))),
             Ok(Ok(Some(paths))) if !paths.is_empty() => {
                 let Ok(Some(read)) = viewer.update_in(cx, |viewer, _, cx| {
                     viewer.browser_file_active(ticket, &id).then(|| {
@@ -45,7 +47,7 @@ pub(super) fn pick(
                 }) else {
                     return;
                 };
-                read.await.map(Some)
+                read.await.map(|files| Some(AnswerValue::Files(files)))
             }
             Ok(Ok(_)) => Ok(None),
             _ => Err("Could not open the file picker."),

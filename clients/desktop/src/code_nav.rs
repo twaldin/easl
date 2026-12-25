@@ -9,13 +9,14 @@ use super::nav_history::{CodeJump, reveal};
 use super::shortcuts_config::Action;
 use super::switcher::List;
 use super::walkthrough::union;
-use super::{ChromeTextSize, MONO, Viewer, chrome_heading, field, list_row, modal, no_rows, short_line};
-use crate::palette::MUTED;
+use super::{ChromeTextSize, Viewer, chrome_heading, field, list_row, modal, no_rows, short_line};
+use crate::settings;
+use crate::palette::{MUTED, rgb};
 use crate::text_input::{Composition, TextInput};
 use easl_desktop::{CodeAnswer, CodeHost, EditAction, Frame, Kind, LanguageServer, Place, Position, Question, ServerConfig};
 use gpui::{
     AnyElement, AnyWindowHandle, Context, Div, MouseButton, MouseDownEvent, ScrollStrategy, SharedString, Task,
-    UniformListScrollHandle, Window, div, prelude::*, rgb, uniform_list,
+    UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
 use smol::channel::{self, Receiver, Sender};
 use std::{
@@ -449,13 +450,13 @@ impl Listing {
             let item = list_row(position == cursor).h(chrome.px(ROW));
             let item = if self.goal == Goal::Outline {
                 item.child(div().flex_none().w(chrome.px(14. * row.depth.min(12) as f32)).when(row.depth == 0, |indent| indent.hidden()))
-                    .child(div().min_w_0().truncate().font_family(MONO).text_size(chrome.px(12.)).child(row.text.clone()))
+                    .child(div().min_w_0().truncate().font_family(settings::mono()).text_size(chrome.px(12.)).child(row.text.clone()))
                     .when(row.text.split(' ').next() != Some(row.kind), |item| item.child(muted().child(row.kind)))
                     .child(div().flex_1())
                     .child(muted().child(row.line.to_string()))
             } else {
                 item.child(muted().w(chrome.px(38.)).text_right().child(row.line.to_string()))
-                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(chrome.px(12.)).child(row.text.clone()))
+                    .child(div().flex_1().min_w_0().truncate().font_family(settings::mono()).text_size(chrome.px(12.)).child(row.text.clone()))
             };
             slot.child(item.on_mouse_down(
                 MouseButton::Left,

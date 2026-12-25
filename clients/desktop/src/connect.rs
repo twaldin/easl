@@ -1,13 +1,15 @@
 use super::{ChromeTextSize, LIST_ROW, Viewer, chrome_heading, input_handler, list_row, modal, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::{BOARD, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED, TILE};
+use crate::palette::{BOARD, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED, TILE, rgb};
+use super::board_tabs::Last;
 use crate::text_input::{self, Commit, Composition, Key, LINE, LINE_BYTES, TextInput, Waiting};
+#[cfg(unix)]
+use crate::{Launch, Source};
 use easl_desktop::{BoardTarget, Link, Relay};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Window, div, prelude::*,
-    px, rgb,
-};
+    px, };
 use serde::{Deserialize, Serialize};
 use smol::channel::{Receiver, Sender};
 use std::{
@@ -37,6 +39,14 @@ pub(super) enum HostKey {
 }
 
 impl HostKey {
+    fn of(link: &Link) -> Option<Self> {
+        match link {
+            #[cfg(unix)]
+            Link::Socket(socket) => Some(Self::Local { socket: socket.clone() }),
+            Link::Relay(relay) => relay.ssh_endpoint().map(|(target, socket)| Self::ssh(target, socket)),
+        }
+    }
+
     fn ssh(target: &str, socket: &str) -> Self {
         Self::Ssh {
             target: target.into(),
@@ -52,7 +62,8 @@ impl HostKey {
         }
     }
 
-    fn build(&self, command: &str) -> Result<Link, String> {
+    /// The way to this host. A custom relay takes its `command`, which nothing keeps.
+    pub(super) fn build(&self, command: &str) -> Result<Link, String> {
         match self {
             #[cfg(unix)]
             Self::Local { socket } => Ok(Link::Socket(socket.clone())),
@@ -82,7 +93,7 @@ fn absolute(var: &str) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-pub(super) fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("EASL_DESKTOP_CONFIG_DIR") {
         let dir = PathBuf::from(dir);
         return dir.is_absolute().then_some(dir);
@@ -217,7 +228,7 @@ fn store_recents(path: &Path, dir: &Path, entries: &[Recent]) -> io::Result<()> 
     atomic_private_write(path, dir, &bytes)
 }
 
-pub(super) fn atomic_private_write(path: &Path, dir: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_private_write(path: &Path, dir: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = path.file_name().expect("config file has a name").to_string_lossy();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -288,6 +299,9 @@ impl Recents {
 struct Local {
     path: Option<PathBuf>,
     ready: bool,
+    /// What a local host that does not run yet would need.
+    #[cfg(unix)]
+    installed: crate::daemon_spawn::Installed,
 }
 
 impl Local {
@@ -323,14 +337,34 @@ impl Local {
                 return Self {
                     path: Some(path.clone()),
                     ready: true,
+                    ..Self::default()
                 };
             }
         }
         Self {
             path: default,
             ready: false,
+            installed: crate::daemon_spawn::Installed::here(),
         }
     }
+}
+
+/// What the user can act on in a link's `error`: ssh's own words, if it said any.
+fn reason(error: &str) -> &str {
+    error.split_once("relay said: ").map_or(error, |(_, said)| said)
+}
+
+/// Finds the easld at `socket`, and starts the default one if that is the one it is.
+#[cfg(unix)]
+fn reach_local(socket: &Path, daemon: &crate::daemon_spawn::Daemon) -> Result<(), String> {
+    let probe = easl_desktop::probe_local_socket(socket, std::time::Duration::from_millis(150));
+    if smol::block_on(probe) {
+        return Ok(());
+    }
+    if Local::detect().path.as_deref() == Some(socket) {
+        return daemon.start(socket);
+    }
+    Err(format!("No easld answers at {}.", socket.display()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -378,7 +412,7 @@ impl FieldName {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Target => "tim@deckbox",
+            Self::Target => "user@host",
             Self::Socket => DEFAULT_SSH_SOCKET,
             Self::Command => "wsl.exe -e nc -U -N /path/to/easl.sock",
         }
@@ -441,6 +475,9 @@ pub(super) struct Connect {
     fields: [Field; 3],
     session: u64,
     pending: bool,
+    /// It stands in for the last host, which did not answer, and nobody has touched it: it goes
+    /// once that host does.
+    waiting: bool,
     error: Option<String>,
     relay_board: Option<String>,
 }
@@ -473,9 +510,27 @@ impl Connect {
             focus: Focus::Method(Method::Local),
             fields: Default::default(),
             pending: false,
+            waiting: false,
             error: None,
             relay_board: None,
         }
+    }
+
+    /// Fills in `host`, so that Enter tries it again.
+    fn fill(&mut self, host: &HostKey) {
+        match host {
+            HostKey::Local { .. } => self.select(Method::Local),
+            HostKey::Ssh { target, socket } => {
+                self.select(Method::Ssh);
+                for (name, text) in [(FieldName::Target, Some(target)), (FieldName::Socket, socket.as_ref())] {
+                    self.fields[name as usize].input =
+                        TextInput::limited(text.cloned().unwrap_or_default(), LINE, LINE_BYTES);
+                }
+            }
+            // Its command is the one thing to enter.
+            HostKey::Relay => return self.select(Method::Relay),
+        }
+        self.focus(Focus::Submit);
     }
 
     fn focused(&self) -> Option<FieldName> {
@@ -494,6 +549,7 @@ impl Connect {
         let Some(name) = self.focused() else {
             return false;
         };
+        self.waiting = false;
         let field = &mut self.fields[name as usize];
         let result = field.composition.commit(&field.input, range, text);
         field.commit(result)
@@ -508,6 +564,7 @@ impl Connect {
         let Some(name) = self.focused() else {
             return false;
         };
+        self.waiting = false;
         let field = &mut self.fields[name as usize];
         field.composition.mark(
             &field.input,
@@ -531,6 +588,7 @@ impl Connect {
     }
 
     fn focus(&mut self, focus: Focus) {
+        self.waiting = false;
         self.uncompose(false);
         self.focus = focus;
         if let Focus::Recent(row) = focus {
@@ -701,13 +759,14 @@ impl Connect {
             )
         });
         let local = (self.method == Method::Local).then(|| {
+            #[cfg(unix)]
             let status = if self.local.ready {
                 "Ready"
-            } else if cfg!(unix) {
-                "Connect to start easld"
             } else {
-                "Unavailable on Windows"
+                self.local.installed.needs().unwrap_or("Connect to start easld")
             };
+            #[cfg(not(unix))]
+            let status = "Unavailable on Windows";
             div()
                 .flex()
                 .gap_2()
@@ -816,12 +875,6 @@ impl Connect {
                 hint,
                 chrome,
             ))
-            .child(
-                div()
-                    .text_size(chrome.px(13.))
-                    .text_color(rgb(MUTED))
-                    .child("Choose where your Easl boards are running."),
-            )
             .child(div().flex().gap_2().children(buttons))
             .children(local)
             .children(
@@ -905,15 +958,7 @@ impl Connection {
     }
 
     pub(super) fn explicit(&mut self, link: &Link) {
-        self.host = match link {
-            #[cfg(unix)]
-            Link::Socket(socket) => Some(HostKey::Local {
-                socket: socket.clone(),
-            }),
-            Link::Relay(relay) => relay
-                .ssh_endpoint()
-                .map(|(target, socket)| HostKey::ssh(target, socket)),
-        };
+        self.host = HostKey::of(link);
     }
 
     pub(super) fn local(&self) -> bool {
@@ -940,7 +985,7 @@ impl Connection {
 
     pub(super) fn ready(&mut self, board: Option<&str>, root: Option<&str>) {
         self.requested_board = None;
-        if self.sheet.as_ref().is_some_and(|sheet| sheet.pending) {
+        if self.sheet.as_ref().is_some_and(|sheet| sheet.pending || sheet.waiting) {
             self.sheet = None;
         }
         if let (Some(recents), Some(host)) = (&self.recents, &self.host) {
@@ -998,6 +1043,99 @@ impl Viewer {
         self.find_local(false, window, cx);
     }
 
+    /// Goes back to the host and the board tabs that were open last. Without any, or with
+    /// `$EASL_SOCKET` naming a host, it opens the local one.
+    pub(super) fn reopen_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.config_dir.clone().filter(|_| {
+            self.connection.recents.is_some() && absolute("EASL_SOCKET").is_none()
+        });
+        let Some(dir) = dir else {
+            return self.open_default_host(false, None, window, cx);
+        };
+        #[cfg(unix)]
+        let daemon = self.connection.daemon.clone();
+        let read = smol::unblock(move || {
+            let last = Last::read(&dir)?;
+            let reached = match last.host() {
+                #[cfg(unix)]
+                HostKey::Local { socket } => reach_local(socket, &daemon),
+                _ => Ok(()),
+            };
+            Some((last, reached))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                // The user, or another launch, already chose a host.
+                if viewer.live.is_some() || viewer.connection.sheet.is_some() {
+                    return;
+                }
+                match read {
+                    Some((last, reached)) => viewer.reopen(last, reached, window, cx),
+                    None => viewer.open_default_host(false, None, window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn reopen(
+        &mut self,
+        last: Last,
+        reached: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = last.host().clone();
+        self.target = self.board_tabs.reopen(last);
+        self.connection.host = Some(host.clone());
+        match reached.and_then(|()| host.build("")) {
+            Ok(link) => self.connect_link(link, window, cx),
+            Err(error) => self.show_unreached(error, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Offers the launcher in place of a last host that did not answer, filled in with it.
+    pub(super) fn show_unreached(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_connect(Local::default(), window, cx);
+        #[cfg(unix)]
+        self.find_local(false, window, cx);
+        if let (Some(sheet), Some(host)) = (&mut self.connection.sheet, &self.connection.host) {
+            sheet.fill(host);
+            sheet.error = (*host != HostKey::Relay).then(|| reason(&error).into());
+            sheet.waiting = true;
+        }
+    }
+
+    /// Does what a second launch asked for, in this window.
+    #[cfg(unix)]
+    pub(crate) fn open_launch(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
+        match launch.source {
+            Source::Live(link) => self.open_asked(link, launch.board, window, cx),
+            Source::Connect => {
+                self.connection.requested_board = launch.board;
+                self.open_connect(window, cx);
+            }
+            Source::Auto if launch.board.is_some() => {
+                self.connection.sheet = None;
+                self.open_default_host(false, launch.board, window, cx);
+            }
+            Source::Auto | Source::Reply(_) => {}
+        }
+        cx.notify();
+    }
+
+    #[cfg(unix)]
+    fn open_asked(&mut self, link: Link, board: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.activate_board(&link, board.as_deref(), window, cx) {
+            return;
+        }
+        self.connection.sheet = None;
+        self.connection.requested_board = None;
+        self.start_host(HostKey::of(&link), link, board, window, cx);
+    }
+
     #[cfg(unix)]
     fn find_local(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.connection.sheet.as_mut().map(|sheet| {
@@ -1007,6 +1145,7 @@ impl Viewer {
             }
             sheet.session
         });
+        let link = self.link;
         let daemon = self.connection.daemon.clone();
         let probe = smol::unblock(move || {
             let mut local = Local::detect();
@@ -1025,27 +1164,33 @@ impl Viewer {
         cx.spawn_in(window, async move |this, cx| {
             let (local, error) = probe.await;
             let _ = this.update_in(cx, |viewer, window, cx| {
-                if viewer.connection.sheet.as_ref().map(|sheet| sheet.session) != session {
+                // Another launch may have named a host meanwhile.
+                if viewer.connection.sheet.as_ref().map(|sheet| sheet.session) != session || viewer.link != link {
                     return;
                 }
                 if connect && local.ready {
                     let socket = local.path.expect("a ready socket has a path");
                     viewer.start_host(
-                        HostKey::Local {
+                        Some(HostKey::Local {
                             socket: socket.clone(),
-                        },
+                        }),
                         Link::Socket(socket),
                         None,
                         window,
                         cx,
                     );
                 } else {
+                    let (easld, asked) = (local.installed.easld, viewer.connection.sheet.is_some());
                     if let Some(sheet) = &mut viewer.connection.sheet {
                         sheet.local = local;
                     } else {
                         viewer.show_connect(local, window, cx);
                     }
-                    if let Some(error) = error {
+                    // Nobody asked for a local host, and there is none to start: the boards are
+                    // elsewhere.
+                    if !asked && !easld {
+                        viewer.connection.sheet.as_mut().unwrap().select(Method::Ssh);
+                    } else if let Some(error) = error {
                         let sheet = viewer.connection.sheet.as_mut().unwrap();
                         sheet.pending = false;
                         sheet.error = Some(error);
@@ -1076,7 +1221,7 @@ impl Viewer {
             && sheet.pending
         {
             sheet.pending = false;
-            sheet.error = Some(error.into());
+            sheet.error = Some(reason(error).into());
             self.refresh_recents(cx);
         }
     }
@@ -1158,7 +1303,7 @@ impl Viewer {
                 sheet.uncompose(false);
                 sheet.error = None;
                 sheet.pending = true;
-                self.start_host(recent.host, link, recent.board, window, cx);
+                self.start_host(Some(recent.host), link, recent.board, window, cx);
             }
             Ok(None) => {}
             Err(error) => sheet.error = Some(error),
@@ -1168,25 +1313,29 @@ impl Viewer {
 
     fn start_host(
         &mut self,
-        host: HostKey,
+        host: Option<HostKey>,
         link: Link,
         board: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let reopened = self.board_tabs.reopened_on(&link);
         if !self.park_stroke_queue() {
             self.park_board();
         }
         self.clear_active_tab();
         self.board_tabs.retry_succeeded();
-        self.connection.host = Some(host);
+        self.connection.host = host;
+        self.board_tabs.reopening = reopened.is_some();
         self.lifecycle = Default::default();
         self.target = self
             .connection
             .requested_board
             .clone()
             .or(board)
-            .map_or(BoardTarget::Discover, BoardTarget::Explicit);
+            .map(BoardTarget::Explicit)
+            .or(reopened)
+            .unwrap_or(BoardTarget::Discover);
         self.connect_link(link, window, cx);
     }
 
@@ -1200,6 +1349,7 @@ impl Viewer {
         let Some(sheet) = &mut self.connection.sheet else {
             return;
         };
+        sheet.waiting = false;
         let m = key.modifiers;
         let plain = !m.control && !m.platform && !m.alt && !m.function;
         if plain && !m.shift && key.key == "escape" {
@@ -1505,6 +1655,21 @@ mod tests {
         connection.sheet = Some(Connect::new(Local::default(), 2, true));
         assert!(!connection.install_recents(1, vec![ssh(1)]));
         assert!(connection.sheet.unwrap().recents.is_empty());
+    }
+
+    #[test]
+    fn a_host_that_did_not_answer_is_filled_in_to_try_again() {
+        for host in [HostKey::ssh("tim@deckbox", "~/other.sock"), HostKey::ssh("deckbox", "")] {
+            let mut sheet = Connect::new(Local::default(), 0, true);
+            sheet.fill(&host);
+            assert!(sheet.focus == Focus::Submit);
+            let (recent, link) = sheet.link(None).unwrap().unwrap();
+            assert_eq!((recent.host.clone(), link), (host.clone(), host.build("").unwrap()));
+        }
+        // Nothing keeps a relay's command, so it is what the user has to enter.
+        let mut sheet = Connect::new(Local::default(), 0, true);
+        sheet.fill(&HostKey::Relay);
+        assert!(sheet.focused() == Some(FieldName::Command));
     }
 
     #[test]

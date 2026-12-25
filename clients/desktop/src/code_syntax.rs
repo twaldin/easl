@@ -1,4 +1,5 @@
-use gpui::{HighlightStyle, SharedString, StyledText, rgb};
+use crate::palette::{COMMENT, FOUND, FOUND_CURRENT, KEYWORD, NAME, NUMBER, STRING, rgb};
+use gpui::{HighlightStyle, SharedString, StyledText};
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,7 +43,7 @@ impl Language {
         while let Some((start, ch)) = chars.next() {
             let rest = &text[start..];
             let color = if rest.starts_with(comment) {
-                token(start..text.len(), 0x9098a7);
+                token(start..text.len(), COMMENT);
                 break;
             } else if rest.starts_with("/*") && matches!(self, Self::Rust | Self::CLike | Self::Sql)
             {
@@ -50,7 +51,7 @@ impl Language {
                     .find("*/")
                     .map_or(text.len(), |end| start + end + 4);
                 while chars.next_if(|(at, _)| *at < end).is_some() {}
-                0x9098a7
+                COMMENT
             } else if matches!(ch, '"' | '\'' | '`') {
                 if self == Self::Rust && ch == '\'' && !is_rust_char(rest) {
                     continue;
@@ -62,13 +63,13 @@ impl Language {
                     }
                     escaped = !escaped && c == '\\';
                 }
-                0xa9d997
+                STRING
             } else if ch.is_ascii_digit() {
                 while chars
                     .next_if(|(_, c)| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
                     .is_some()
                 {}
-                0xe7bc83
+                NUMBER
             } else if ch.is_alphabetic() || ch == '_' {
                 while chars
                     .next_if(|(_, c)| c.is_alphanumeric() || *c == '_')
@@ -84,17 +85,17 @@ impl Language {
                     | "None" | "null" | "package" | "pass" | "pub" | "raise" | "return"
                     | "select" | "self" | "static" | "struct" | "super" | "switch" | "throw"
                     | "trait" | "true" | "try" | "type" | "unsafe" | "use" | "val" | "var"
-                    | "where" | "while" | "with" | "yield" => 0xcfb5f9,
+                    | "where" | "while" | "with" | "yield" => KEYWORD,
                     "SELECT" | "FROM" | "WHERE" | "INSERT" | "UPDATE" | "VALUES" | "JOIN"
                     | "CREATE" | "UNION" | "ORDER" | "GROUP" | "BY" | "AS" | "ON"
                         if self == Self::Sql =>
                     {
-                        0xcfb5f9
+                        KEYWORD
                     }
                     "bool" | "char" | "f32" | "f64" | "i32" | "i64" | "int" | "number" | "str"
                     | "string" | "u8" | "u32" | "usize" | "void" | "String" | "Option"
-                    | "Result" => 0x90cdee,
-                    _ if chars.peek().is_some_and(|(_, ch)| *ch == '(') => 0x90cdee,
+                    | "Result" => NAME,
+                    _ if chars.peek().is_some_and(|(_, ch)| *ch == '(') => NAME,
                     _ => continue,
                 }
             } else {
@@ -129,7 +130,7 @@ pub(super) fn styled(
             while at < span.end {
                 let mut next = span.end;
                 let mut bg = None;
-                for (range, paint) in [(&found, 0x5c4324), (&selected, 0x294d75)] {
+                for (range, paint) in [(&found, FOUND), (&selected, FOUND_CURRENT)] {
                     if let Some(range) = range {
                         if at < range.start {
                             next = next.min(range.start);

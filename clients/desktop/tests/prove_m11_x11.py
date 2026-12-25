@@ -20,7 +20,7 @@ sys.dont_write_bytecode = True
 import prove_m10_x11 as m10
 from prove_attention_x11 import AttentionWire, BADGE_COLORS, OPTIONS, dots
 from prove_m9_x11 import read_ink
-from prove_x11 import (
+from prove_x11 import (config_dir, 
     BROWSER_DRAWER, BROWSER_SWATCHES, COLORS, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, PerfBoard, Window, browser_drawer,
     identical, interrupts, isolate, match, owned_terminal_board, owned_terminal_pid, quiet, record, require,
     rpc, scrimmed, sha256, software_display, terminal_glyphs,
@@ -619,7 +619,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     bin_dir.mkdir(parents=True)
     (bin_dir / "zmx").symlink_to(zmx)
     config = box.home / "m11-config"
-    config.mkdir()
+    config_dir(config)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         daemon, endpoint, primary, namespace, sessions = host
         received = m10.private_terminals(box)

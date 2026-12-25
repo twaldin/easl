@@ -7,19 +7,22 @@ use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
 use super::web_message::Target;
 use super::web_page::{self, Act, Control, Drawn, Left, Memory, Source, Wires};
 use super::{
-    Availability, CanvasHit, Handle, PREVIEW_HEIGHT, Tool, Viewer, center, graph_body, image_tiles::{Art, rendered}, titled, xy,
+    Availability, CanvasHit, Handle, PREVIEW_HEIGHT, TILE_HEADER, Tool, Viewer, center, graph_body, image_tiles::{Art, rendered}, titled, xy,
 };
 use easl_desktop::browser_surface::Picture;
 use easl_desktop::{BatchEdit, BoardObject, EditAction, Frame, Kind, Link, PasteObject, Scene};
-use gpui::{Context, Div, MouseButton, MouseDownEvent, RenderImage, SharedString, Window, div, prelude::*, px, rgb};
-use serde_json::{Map, json};
+use crate::palette::{look, rgb};
+use gpui::{Context, Div, MouseButton, MouseDownEvent, RenderImage, SharedString, Window, div, prelude::*, px};
+use serde_json::{Map, Value, json};
 use smol::channel::{self, Receiver, Sender};
 use smol::future;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, future::Future, sync::Arc};
 
 /// The most that all stills take together, those of the boards that the user left included.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const SIDE: f64 = 2048.;
+/// The tallest tile that a page's size asks for: Swift's `ObjectMeasure.maxHtmlFitHeight`.
+const MAX_FIT: f64 = 4000.;
 /// The heading of Swift's `HtmlKit.emptyTemplate`.
 const EMPTY: &str = "<h1 class=\"text-xl font-semibold\">Untitled</h1>";
 
@@ -78,6 +81,8 @@ struct Place {
     board: String,
     opening: Option<String>,
     epoch: u64,
+    /// The colors and fonts that the pages are drawn in.
+    look: u64,
     /// Which one of the user's visits it is: an epoch counts on one connection only.
     visit: u64,
 }
@@ -85,6 +90,7 @@ struct Place {
 impl Place {
     fn is(&self, link: &Link, scene: &Scene) -> bool {
         self.epoch == scene.epoch && self.board == scene.board && self.opening == scene.opening && self.link == *link
+            && self.look == look()
     }
 
     /// Whether the board has not been opened again since `before`, so that its revisions still count.
@@ -151,7 +157,7 @@ fn tier([w, h]: [f64; 2], wanted: f64) -> f64 {
     tier.min(SIDE / w.max(h))
 }
 
-fn trouble(fault: &Fault) -> SharedString {
+pub(super) fn trouble(fault: &Fault) -> SharedString {
     match fault {
         Fault::NoBrowser => "Needs Chrome".into(),
         Fault::Unsupported => "Snapshot unavailable".into(),
@@ -170,7 +176,8 @@ impl WebTiles {
         if !same {
             self.visits += 1;
             self.travel(now.map(|(link, scene)| Place {
-                link: link.clone(), board: scene.board.clone(), opening: scene.opening.clone(), epoch: scene.epoch, visit: self.visits,
+                link: link.clone(), board: scene.board.clone(), opening: scene.opening.clone(), epoch: scene.epoch,
+                look: look(), visit: self.visits,
             }));
             self.next = None;
         }
@@ -292,6 +299,22 @@ impl WebTiles {
             .max_by_key(|(_, entry)| entry.still.as_ref().map(Still::bytes))?;
         entry.key = None;
         Some(Wanted { id: id.clone(), size: entry.size, scale: entry.scale, sharper: false })
+    }
+
+    /// How large an HTML tile `width` wide is with all of its page in view: `object.measure`, as
+    /// this app draws the page.
+    pub(super) fn measure(
+        &self, link: Link, board: &str, props: Value, width: f64,
+    ) -> impl Future<Output = Result<[f64; 2], Fault>> + Send + use<> {
+        let engine = self.engine.clone();
+        let source = Source {
+            link, board: board.to_owned(), opening: None, root: props["root"].as_str().unwrap_or_default().to_owned(),
+            id: "obj_measured".into(), size: [width - 2., 1.],
+        };
+        async move {
+            let [_, height] = web_page::extent(&engine, source, &props).await?;
+            Ok([width, (height.ceil() + TILE_HEADER + 2.).min(MAX_FIT)])
+        }
     }
 
     /// Draws the tiles that need it, a few at a time.
@@ -499,7 +522,7 @@ fn source(scene: &Scene, id: &str, link: Link, size: [f64; 2]) -> Source {
 
 /// A picture of nothing with the shape of a tile's body, to click on until its page draws.
 fn blank([w, h]: [f64; 2]) -> Arc<RenderImage> {
-    let color = crate::palette::TILE;
+    let color = crate::palette::resolve(crate::palette::TILE);
     let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift) as u8);
     let side = |length: f64| ((length / 8.).round() as u32).clamp(1, 512);
     let pixels = image::RgbaImage::from_pixel(side(w), side(h), image::Rgba([b, g, r, 255]));
@@ -725,7 +748,7 @@ impl Viewer {
             self.edits.notice = Some("Another edit is still saving.".into());
             return cx.notify();
         }
-        let [x, y] = self.camera.world(center(self.navigation_viewport(window)));
+        let [x, y] = self.new_tile_middle(self.navigation_viewport(window), [640., 506.]);
         let frame = clear_spot(Frame { x: x - 320., y: y - 253., w: 640., h: 506. }, &taken(scene));
         let (epoch, rev) = (scene.epoch, scene.revision);
         let group = self.entered_group.clone();

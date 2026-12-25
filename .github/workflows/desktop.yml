@@ -106,11 +106,21 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           packaging/package-linux.sh target/release/easl-desktop dist
-          test "$(tar -tzf "dist/$ARCHIVE")" = "$(printf '%s\n' easl-desktop easl-desktop.desktop README.md THIRD_PARTY_LICENSES.txt)"
+          test "$(tar -tzf "dist/$ARCHIVE")" = "$(printf '%s\n' easl-desktop easl-desktop.desktop install-linux.sh \
+            icons/easl-desktop{.svg,-16.png,-32.png,-48.png,-128.png,-256.png} README.md THIRD_PARTY_LICENSES.txt)"
           mkdir package
           tar -xzf "dist/$ARCHIVE" -C package
           desktop-file-validate package/easl-desktop.desktop
           cmp README.md package/README.md
+          # Wayland alone needs no libxkbcommon-x11, and Arch's glibc is newer than this runner's.
+          if readelf -d package/easl-desktop | grep -F libxkbcommon-x11; then exit 1; fi
+          export HOME="$RUNNER_TEMP/home"
+          mkdir "$HOME"
+          package/install-linux.sh
+          test "$("$HOME/.local/bin/easl-desktop" --version)" = "$(package/easl-desktop --version)"
+          desktop-file-validate "$HOME/.local/share/applications/easl-desktop.desktop"
+          package/install-linux.sh --uninstall
+          test -z "$(find "$HOME" ! -type d)"
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh

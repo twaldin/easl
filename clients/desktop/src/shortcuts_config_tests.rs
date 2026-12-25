@@ -121,6 +121,45 @@ fn go_to_keeps_the_platform_chord_and_existing_navigator_binding() {
     assert_eq!(loaded.lookup(&stroke("f8", PRIMARY)), Some(Action::GoTo));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_leaves_the_app_the_chords_the_user_gave_it_except_ctrl_letters() {
+    let ctrl_alt = Modifiers { alt: true, ..PRIMARY };
+    let mut shortcuts = Shortcuts::default();
+    // A chord of the user's own that types nothing in a terminal wins as it is.
+    for (action, key, modifiers) in [
+        (Action::GoTo, "k", PRIMARY),
+        (Action::WritePrompt, "k", ctrl_alt),
+        (Action::ZoomContentIn, ".", PRIMARY),
+        (Action::LeaveTile, "g", PRIMARY),
+        (Action::NewNote, "k", PRIMARY_SHIFT),
+        (Action::ClearAttention, "j", PRIMARY_SHIFT),
+    ] {
+        shortcuts.rebind_for_test(action, &stroke(key, modifiers));
+    }
+    for (key, modifiers, action) in [
+        ("k", PRIMARY, None),
+        // New Note does nothing from a terminal, so its chord there is free for Go to.
+        ("k", PRIMARY_SHIFT, Some(Action::GoTo)),
+        ("k", ctrl_alt, Some(Action::WritePrompt)),
+        ("p", PRIMARY_SHIFT, None),
+        ("i", PRIMARY_SHIFT, None),
+        (".", PRIMARY, Some(Action::ZoomContentIn)),
+        ("g", PRIMARY, Some(Action::LeaveTile)),
+        ("escape", PRIMARY, None),
+        ("j", PRIMARY, None),
+        ("j", PRIMARY_SHIFT, Some(Action::ClearAttention)),
+        ("[", PRIMARY, None),
+        ("[", PRIMARY_SHIFT, Some(Action::NavigateBack)),
+        ("}", PRIMARY, Some(Action::NavigateForward)),
+        ("y", ctrl_alt, Some(Action::HideBoardChrome)),
+        ("left", ctrl_alt, Some(Action::StepLeft)),
+        ("t", PRIMARY_SHIFT, None),
+    ] {
+        assert_eq!(shortcuts.lookup_from_terminal(&stroke(key, modifiers)), action, "{key} {modifiers:?}");
+    }
+}
+
 #[test]
 fn board_lifecycle_defaults_do_not_shadow_note_window_or_switcher_commands() {
     let shortcuts = Shortcuts::default();

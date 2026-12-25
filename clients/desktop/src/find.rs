@@ -1,19 +1,19 @@
 //! Find: a palette over the board that lists the objects whose title, kind, ID, group, agent, or
 //! text holds what is typed, best first, and jumps to the one chosen.
 
-use super::{ChromeTextSize, LIST_ROW, SavedInput, Selection, Viewer, center, chrome_heading, editable, field, focus, list_row, modal, nav_history, no_rows, short_line};
+use super::{ChromeTextSize, LIST_ROW, SavedInput, Selection, Viewer, chrome_heading, editable, field, focus, list_row, modal, nav_history, no_rows, short_line};
 use super::canvas_edit::CodeCreation;
 use super::content_links::{explicit_file_line, resolved};
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::MUTED;
+use crate::palette::{MUTED, rgb};
 use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
 use easl_desktop::{
     Ask, Asked, BoardObject, Camera, CodeLocation, EditAction, Frame, Kind, Scene, TransportError,
 };
 use gpui::{
     AnyElement, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy,
-    UniformListScrollHandle, Window, div, prelude::*, rgb, uniform_list,
+    UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
 use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
@@ -979,7 +979,6 @@ impl Viewer {
             find.waiting.edit(&mut find.query, Edit::All);
         } else {
             if self.navigation_takes_text()
-                || self.drawer
                 || self.space_down
                 || self.drag.is_some()
                 || self.terminals.pointer_active()
@@ -988,6 +987,10 @@ impl Viewer {
                 || !self.availability.records_navigation()
             {
                 return false;
+            }
+            // Go To leads to the board, so the work panel beside it gives the keys back.
+            if self.drawer {
+                self.set_drawer(false);
             }
             let Some(scene) = self.scene.as_ref().filter(|scene| {
                 !scene.closed || matches!(self.availability, super::Availability::Captured)
@@ -1326,7 +1329,7 @@ impl Viewer {
             return;
         }
         let viewport = self.navigation_viewport(window);
-        let [x, y] = self.camera.world(center(viewport));
+        let [x, y] = self.new_tile_middle(viewport, [600., 380.]);
         let frame = Frame { x: x - 300., y: y - 190., w: 600., h: 380. };
         self.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Creating {
             epoch,

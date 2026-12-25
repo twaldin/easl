@@ -51,7 +51,8 @@ async fn session(
                 let slot = delivery.slot;
                 let replaces = posted.get(&slot).map_or(0, |(id, _)| *id);
                 let body = format!("{}\n{}", delivery.folder, delivery.body);
-                let hints = HashMap::<&str, Value<'_>>::new();
+                // The desktop shows the entry's icon.
+                let hints = HashMap::from([("desktop-entry", Value::from("easl-desktop"))]);
                 let args = ("easl", replaces, "", delivery.title.as_str(), body.as_str(), &["default", "Open"][..], hints, -1_i32);
                 if delivery.can_post()
                     && let Some(id) = dbus(proxy.call::<_, _, u32>("Notify", &args)).await

@@ -1,23 +1,19 @@
 use super::code_tiles::{Layout, PreviewTiles, ROW, Read, ResultCode, Source, preview_rows};
 use super::changes_actions::{Action, BUTTONS_WIDTH, Mark, Review, header_name, unquoted};
-use super::{MONO, Viewer, center, pixels};
-use crate::palette::{ACCENT, BOARD, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, RAISED, TILE};
+use super::{Viewer, center, pixels};
+use crate::settings;
+use crate::palette::{ADDED_MARK, ADDED_SURFACE, REMOVED_MARK, REMOVED_SURFACE, ACCENT, BOARD, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, RAISED, TILE, rgb};
 use easl_desktop::{
     BoardObject, ChangesRequest, CodePreview, EditAction, Frame, Kind, Link, PreviewError, Scene,
     TransportError, changes_preview,
 };
 use gpui::{
     ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, div,
-    prelude::*, px, rgb,
-};
+    prelude::*, px, };
 use smol::channel::Sender;
 
 /// The diff's one-column marker, set apart from its text.
 const MARKER: f32 = 16.;
-const ADDED_SURFACE: u32 = 0x183427;
-const ADDED_MARK: u32 = 0x7bd89c;
-const REMOVED_SURFACE: u32 = 0x382326;
-const REMOVED_MARK: u32 = 0xe88e91;
 
 pub(super) struct ChangesSource;
 
@@ -149,11 +145,13 @@ fn file_name(text: &str, after: &[SharedString]) -> String {
 }
 
 /// `name` is the file's, in its header.
-fn row(text: &SharedString, in_hunk: bool, name: impl FnOnce() -> String) -> Div {
-    let row = div().relative().h(pixels(ROW)).flex();
+fn row(text: &SharedString, in_hunk: bool, scale: f64, name: impl FnOnce() -> String) -> Div {
+    let height = pixels(ROW * scale);
+    let gutter = px(MARKER * scale as f32);
+    let row = div().relative().h(height).flex();
     let line = |text: SharedString| div().flex_1().min_w_0().pr_2().truncate().child(text);
     let marked = |marker: &'static str, color| {
-        div().w(px(MARKER)).flex_none().flex().justify_center().text_color(rgb(color)).child(marker)
+        div().w(gutter).flex_none().flex().justify_center().text_color(rgb(color)).child(marker)
     };
     match kind(text, in_hunk) {
         Line::File => row
@@ -165,17 +163,17 @@ fn row(text: &SharedString, in_hunk: bool, name: impl FnOnce() -> String) -> Div
         Line::Hunk => row
             .text_color(rgb(MUTED))
             .child(div().absolute().top_0().left_0().w_full().h(px(1.)).bg(rgb(HAIRLINE)))
-            .child(div().w(px(MARKER)).flex_none())
+            .child(div().w(gutter).flex_none())
             .child(line(text.clone())),
-        Line::Meta => row.text_color(rgb(MUTED)).child(div().w(px(MARKER)).flex_none()).child(line(text.clone())),
+        Line::Meta => row.text_color(rgb(MUTED)).child(div().w(gutter).flex_none()).child(line(text.clone())),
         Line::Context => row
             .text_color(rgb(INK))
-            .child(div().w(px(MARKER)).flex_none())
+            .child(div().w(gutter).flex_none())
             .child(line(text[1..].to_owned().into())),
         Line::Added => row
             .bg(rgb(ADDED_SURFACE))
             .text_color(rgb(INK))
-            .child(div().absolute().left_0().w(px(2.)).h(pixels(ROW)).bg(rgb(ADDED_MARK)))
+            .child(div().absolute().left_0().w(px(2.)).h(height).bg(rgb(ADDED_MARK)))
             .child(marked("+", ADDED_MARK))
             .child(line(text[1..].to_owned().into())),
         Line::Removed => row
@@ -188,16 +186,13 @@ fn row(text: &SharedString, in_hunk: bool, name: impl FnOnce() -> String) -> Div
 
 /// One of a header's buttons.
 fn button(
-    source: &SharedString, line: usize, label: &'static str, action: Action, mark: &Mark, busy: bool,
-    cx: &Context<Viewer>,
+    source: &SharedString, line: usize, label: &'static str, action: Action, mark: &Mark, busy: bool, cx: &Context<Viewer>,
 ) -> Stateful<Div> {
     let asked = mark.asked && action == Action::Discard;
     let (model, file, hunk) = (mark.model, mark.file, mark.hunk);
     let surface = rgb(if asked { ERROR } else { HIGHLIGHT });
     div()
         .id(SharedString::from(format!("{source} {line} {}", if action == Action::Discard { "discard" } else { "index" })))
-        .w(px(58.))
-        .h(px(14.))
         .flex_none()
         .flex()
         .items_center()
@@ -243,7 +238,7 @@ fn button(
 /// A file's or a hunk's header with what git has of it, and what it can do about it while the
 /// pointer is over it or it is the current hunk.
 fn header(
-    item: Div, source: &SharedString, line: usize, mark: Mark, busy: bool, cx: &Context<Viewer>,
+    item: Div, source: &SharedString, line: usize, mark: Mark, busy: bool, scale: f64, cx: &Context<Viewer>,
 ) -> Stateful<Div> {
     let group = SharedString::from(format!("{source} {line}"));
     let surface = if mark.hunk.is_none() || mark.current { RAISED } else { TILE };
@@ -251,17 +246,18 @@ fn header(
     let shown = mark.current || mark.asked;
     let index = mark.index.map(|action| {
         let label = if action == Action::Stage { "Stage" } else { "Unstage" };
-        button(source, line, label, action, &mark, busy, cx)
+        button(source, line, label, action, &mark, busy, cx).w(px(58. * scale as f32)).h(px(14. * scale as f32))
     });
     let discard = mark.discard.then(|| {
         button(source, line, if mark.asked { "Discard?" } else { "Discard" }, Action::Discard, &mark, busy, cx)
+            .w(px(58. * scale as f32)).h(px(14. * scale as f32))
     });
     let (model, file, hunk) = (mark.model, mark.file, mark.hunk);
     let source = source.clone();
     let mut item = item
         .bg(rgb(surface))
         .when(mark.current, |item| {
-            item.child(div().absolute().left_0().top_0().w(px(2.)).h(pixels(ROW)).bg(rgb(ACCENT)))
+            item.child(div().absolute().left_0().top_0().w(px(2.)).h(pixels(ROW * scale)).bg(rgb(ACCENT)))
         })
         .children(mark.state.map(|text| state(text).pr_2()))
         .id(group.clone())
@@ -278,7 +274,7 @@ fn header(
             .absolute()
             .right_0()
             .top(px(1.))
-            .h(pixels(ROW - 1.))
+            .h(pixels(ROW * scale - 1.))
             .pr_2()
             .flex()
             .items_center()
@@ -312,15 +308,16 @@ pub(super) fn paint(
     offset: f64,
     actions: Option<(Actions<'_>, &Context<Viewer>)>,
 ) -> Div {
+    let height = layout.row();
     let mut diff = div()
         .pt(px(4.))
-        .font_family(MONO)
-        .text_size(px(11.))
-        .line_height(pixels(ROW));
+        .font_family(settings::mono())
+        .text_size(px(11. * layout.scale as f32))
+        .line_height(pixels(height));
     if layout.header {
         diff = diff.child(
             div()
-                .h(pixels(ROW))
+                .h(pixels(height))
                 .px_2()
                 .truncate()
                 .text_color(rgb(MUTED))
@@ -334,18 +331,18 @@ pub(super) fn paint(
     let total = preview_rows(window);
     let source = SharedString::from(object.id.clone());
     let interaction = actions.zip(window.changes.as_ref()).map(|((_, cx), nav)| (cx, nav, source.clone()));
-    let actions = actions.filter(|_| layout.rows.w >= BUTTONS_WIDTH);
+    let actions = actions.filter(|_| layout.rows.w >= BUTTONS_WIDTH * layout.scale);
     let mut rows = div().relative().h(pixels(layout.rows.h)).overflow_hidden().child(
         div()
             .absolute()
             .w_full()
-            .top(pixels(-offset.fract() * ROW))
+            .top(pixels(-offset.fract() * height))
             .children(
                 (first..first + layout.count + usize::from(offset.fract() > 0.)).filter_map(|line| {
                     if line == window.total + 1 && line <= total {
                         return Some(
                             div()
-                                .h(pixels(ROW))
+                                .h(pixels(height))
                                 .px_2()
                                 .truncate()
                                 .text_color(rgb(MUTED))
@@ -359,13 +356,13 @@ pub(super) fn paint(
                     let mut mark = actions.filter(|_| target.is_none())
                         .and_then(|(actions, _)| actions.review.mark(&object.id, line - 1, actions.keys));
                     let name = mark.as_mut().and_then(|mark| mark.name.take());
-                    let item = row(text, target.is_some(), || {
+                    let item = row(text, target.is_some(), layout.scale, || {
                         name.unwrap_or_else(|| file_name(text, &window.lines[index + 1..]))
                     });
                     if let Some((actions, cx)) = actions
                         && let Some(mark) = mark
                     {
-                        return Some(header(item, &source, line, mark, actions.busy, cx).into_any_element());
+                        return Some(header(item, &source, line, mark, actions.busy, layout.scale, cx).into_any_element());
                     }
                     let Some((cx, nav, source)) = interaction.as_ref().filter(|_| target.is_some()) else {
                         return Some(item.into_any_element());
