@@ -6,6 +6,7 @@ use super::{
     drawing_toolbar::Tip,
     graph_body, note_tiles::Layout as NoteLayout,
     shortcuts_config::Action,
+    terminal_view::NOTCH_LINES,
     titled, xy,
 };
 use crate::palette::{HIGHLIGHT, INK, MUTED, rgb};
@@ -36,16 +37,6 @@ fn whole(level: f64) -> f64 {
 fn turned(level: f64, delta: f64) -> f64 {
     let next = (level * f64::exp2(delta / DOUBLED)).clamp(0.25, 8.);
     if (level - 1.) * (next - 1.) < 0. { 1. } else { next }
-}
-
-#[cfg(test)]
-#[test]
-fn the_wheel_stops_at_100_percent_and_at_the_ends() {
-    assert_eq!(whole(turned(1., 48.)), 1.15);
-    assert_eq!(whole((0..5).fold(1., |level, _| turned(level, 48.))), 2.);
-    assert_eq!(turned(1.1, -48.), 1.);
-    assert_eq!(turned(0.95, 48.), 1.);
-    assert_eq!((turned(7.9, 480.), turned(0.26, -480.)), (8., 0.25));
 }
 
 /// The control for a tile's zoom in its title bar, and its width at 100%.
@@ -155,7 +146,7 @@ impl Viewer {
         }
         self.terminals.discard_scroll(event, &self.browsers);
         let at = xy(event.position);
-        let delta = xy(event.delta.pixel_delta(px(16.)))[1];
+        let delta = xy(event.delta.pixel_delta(px(16. * NOTCH_LINES)))[1];
         if delta == 0. {
             return true;
         }
@@ -258,5 +249,48 @@ impl Viewer {
         {
             object.show_level(Some(whole(zoom.level)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wheel_stops_at_100_percent_and_at_the_ends() {
+        assert_eq!(whole(turned(1., 48.)), 1.15);
+        assert_eq!(whole((0..5).fold(1., |level, _| turned(level, 48.))), 2.);
+        assert_eq!(turned(1.1, -48.), 1.);
+        assert_eq!(turned(0.95, 48.), 1.);
+        assert_eq!((turned(7.9, 480.), turned(0.26, -480.)), (8., 0.25));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notch_over_a_tile_zooms_that_tile_alone() {
+        use super::super::tests::with_keyboard_board;
+        use gpui::{Modifiers, PlatformInput, ScrollDelta, ScrollEvent, point};
+
+        let note = |id: &str, x| serde_json::json!({
+            "id": id, "type": "note", "rev": 1, "z": 0,
+            "frame": {"x": x, "y": 80, "w": 240, "h": 200}, "props": {"markdown": "a"},
+        });
+        with_keyboard_board(serde_json::json!([note("obj_left", 20), note("obj_right", 300)]), |cx, handle| {
+            let window: gpui::AnyWindowHandle = handle.into();
+            let camera = handle.update(cx, |viewer, _, _| viewer.camera.offset).unwrap();
+            window.update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                // As X11 has a notch: three lines.
+                window.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(120.), px(200.)), delta: ScrollDelta::Lines(point(0., 3.)),
+                    modifiers: Modifiers { control: true, alt: true, ..Default::default() }, ..Default::default()
+                }), cx);
+            }).unwrap();
+            handle.update(cx, |viewer, _, _| {
+                let level = |id: &str| viewer.scene.as_ref().unwrap().object(id).unwrap().level();
+                assert_eq!((level("obj_left"), level("obj_right")), (Some(1.15), Some(1.)));
+                assert_eq!(viewer.camera.offset, camera);
+            }).unwrap();
+        });
     }
 }
