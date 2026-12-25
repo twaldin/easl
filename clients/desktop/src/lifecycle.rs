@@ -296,7 +296,25 @@ impl Viewer {
         match action {
             Action::New => self.folder_switcher(Folder::New, cx),
             Action::Open => self.folder_switcher(Folder::Open(Vec::new()), cx),
-            Action::Close => self.close_board(window, cx),
+            Action::Close => {
+                let Some(scene) = &self.scene else { return };
+                let scope = (self.link, scene.epoch);
+                let answer = self.ask_first(
+                    "Close this board on the host?",
+                    "It closes in every window and app that shows it. Its terminals keep running, and it can be opened again.",
+                    "Close", window, cx,
+                );
+                cx.spawn_in(window, async move |this, cx| {
+                    if answer.recv().await.is_ok() {
+                        let _ = this.update_in(cx, |viewer, window, cx| {
+                            let shown = viewer.scene.as_ref().map(|scene| (viewer.link, scene.epoch));
+                            if viewer.can_close() && shown == Some(scope) {
+                                viewer.close_board(window, cx);
+                            }
+                        });
+                    }
+                }).detach();
+            }
         }
     }
 

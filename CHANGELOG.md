@@ -15,6 +15,11 @@ Each version's section is its GitHub release's notes.
 - A typing terminal in Easl Desktop on Linux and Windows gets every Ctrl+letter. Press Shift with it for the board's shortcut, such as Ctrl+Shift+P for Go to.
 - Easl Desktop zooms what one tile holds with Ctrl+Alt+wheel over it (Cmd+Option on macOS), with `− 100% +` in its title bar, and with Ctrl+Alt+= and Ctrl+Alt+−, also while you type in it. On Linux and Windows, Chrome Text Size has no keys of its own any more.
 - Text in an Easl Desktop terminal wraps anew when its tile or its zoom changes. The end of a line was cut off before, and stayed lost.
+- The keys of tiles in Easl Desktop are now those of the Mac app: Ctrl+W (Cmd+W) closes the selected tiles, Ctrl+N writes a note, and Ctrl+O opens a file. On Linux and Windows, add Shift for the first two from a terminal. New Board is Ctrl+Alt+N there and Ctrl+Option+Cmd+T on macOS. Close Board has no keys any more and asks first. Shortcuts that you changed stay.
+- Closing a terminal in Easl Desktop asks first, and on Linux names the programs that end with it. A title bar has a cross to close its tile.
+- A new terminal, note, page or file in Easl Desktop goes into the free space beside the selected tile, never on top of another one. A new terminal has the keys at once.
+- Double-click a title bar in Easl Desktop to see the tile at 100%, and again to go back. The middle button drags the board from anywhere.
+- Undo in Easl Desktop also takes back an answer to a question.
 - `easl render` of HTML and video tiles works with only Easl Desktop open. The board's `easld` must be this version too.
 - Easl Desktop installs on Linux without root, updates itself after it checks the checksum, opens one window per desktop, and starts with your last boards.
 - Easl Desktop's Linux archive brings what boards on your machine need: `easld`, zmx, and the `easl` command. An `easld` or zmx of your own stays as it is.

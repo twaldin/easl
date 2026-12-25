@@ -283,7 +283,7 @@ class Replay:
         self.camera = home
         self.click_tile(self.outer, header=True)
         self.menu("Board", "Enter Group")
-        self.press("ctrl+a", HIDE, "ctrl+alt+o")
+        self.press("ctrl+a", HIDE, "ctrl+o")
 
         def chrome(image, *, hidden, modal):
             if modal:
@@ -517,7 +517,7 @@ class Replay:
             ("23-code-not-found", "missing.txt:1", "not_found", "code source not found", 94),
             ("24-code-unreadable", "oversize.txt:1", "unreadable", "code source exceeds the 1 MiB range limit", 180),
         ):
-            self.press("ctrl+alt+o")
+            self.press("ctrl+o")
             self.type(query)
             start = len(self.wire.records())
             self.press("Return")

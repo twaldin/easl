@@ -132,14 +132,14 @@ fn a_terminal_leaves_the_app_the_chords_the_user_gave_it_except_ctrl_letters() {
         (Action::WritePrompt, "k", ctrl_alt),
         (Action::ZoomContentIn, ".", PRIMARY),
         (Action::LeaveTile, "g", PRIMARY),
-        (Action::NewNote, "k", PRIMARY_SHIFT),
+        (Action::ReviewChanges, "k", PRIMARY_SHIFT),
         (Action::ClearAttention, "j", PRIMARY_SHIFT),
     ] {
         shortcuts.rebind_for_test(action, &stroke(key, modifiers));
     }
     for (key, modifiers, action) in [
         ("k", PRIMARY, None),
-        // New Note does nothing from a terminal, so its chord there is free for Go to.
+        // Review Changes does nothing from a terminal, so its chord there is free for Go to.
         ("k", PRIMARY_SHIFT, Some(Action::GoTo)),
         ("k", ctrl_alt, Some(Action::WritePrompt)),
         ("p", PRIMARY_SHIFT, None),
@@ -154,27 +154,39 @@ fn a_terminal_leaves_the_app_the_chords_the_user_gave_it_except_ctrl_letters() {
         ("}", PRIMARY, Some(Action::NavigateForward)),
         ("y", ctrl_alt, Some(Action::HideBoardChrome)),
         ("left", ctrl_alt, Some(Action::StepLeft)),
-        ("t", PRIMARY_SHIFT, None),
+        // The shell needs these, and the app has them with Shift.
+        ("t", PRIMARY, None),
+        ("n", PRIMARY, None),
+        ("w", PRIMARY, None),
+        ("o", PRIMARY, None),
+        ("t", PRIMARY_SHIFT, Some(Action::NewTerminal)),
+        ("n", PRIMARY_SHIFT, Some(Action::NewNote)),
+        ("w", PRIMARY_SHIFT, Some(Action::CloseTile)),
+        ("o", PRIMARY_SHIFT, Some(Action::OpenBoard)),
     ] {
         assert_eq!(shortcuts.lookup_from_terminal(&stroke(key, modifiers)), action, "{key} {modifiers:?}");
     }
 }
 
 #[test]
-fn board_lifecycle_defaults_do_not_shadow_note_window_or_switcher_commands() {
+fn the_chords_of_a_tile_are_the_mac_apps_and_a_board_never_closes_by_one() {
     let shortcuts = Shortcuts::default();
     for (key, modifiers, action) in [
-        ("n", PRIMARY, Action::NewBoard),
-        ("o", PRIMARY, Action::OpenBoardFolder),
-        ("w", PRIMARY, Action::CloseBoard),
-        ("n", PRIMARY_SHIFT, Action::NewNote),
-        ("w", PRIMARY_SHIFT, Action::Close),
+        ("n", PRIMARY, Action::NewNote),
+        ("o", PRIMARY, Action::OpenFileAsCode),
+        ("w", PRIMARY, Action::CloseTile),
+        ("t", PRIMARY, Action::NewTerminal),
         ("o", PRIMARY_SHIFT, Action::OpenBoard),
+        ("o", PRIMARY_ALT, Action::OpenBoardFolder),
         ("o", THREE, Action::OpenRemote),
         ("o", PLAIN, Action::Ellipse),
+        if MAC { ("t", THREE, Action::NewBoard) } else { ("n", PRIMARY_ALT, Action::NewBoard) },
+        // What closes a terminal from inside it never closes the window once it is gone.
+        ("w", PRIMARY_SHIFT, if MAC { Action::Close } else { Action::CloseTile }),
     ] {
         assert_eq!(shortcuts.lookup(&stroke(key, modifiers)), Some(action));
     }
+    assert_eq!(shortcuts.display(Action::CloseBoard), None);
 }
 
 #[test]
@@ -238,8 +250,6 @@ fn milestone_shortcuts_keep_open_folder_and_round_trip_a_stacking_swap() {
     let config = Config::new();
     let mut shortcuts = config.open();
     for (key, modifiers, action) in [
-        ("o", PRIMARY, Action::OpenBoardFolder),
-        ("o", PRIMARY_ALT, Action::OpenFileAsCode),
         ("r", PRIMARY_SHIFT, Action::ReviewChanges),
         ("r", THREE, Action::ReviewBranch),
         (if cfg!(target_os = "linux") { "y" } else { "t" }, PRIMARY_ALT, Action::HideBoardChrome),
@@ -306,16 +316,17 @@ fn lifecycle_defaults_do_not_invalidate_existing_custom_chords() {
     let original = serde_json::to_vec(&serde_json::json!({
         "overrides": {
             "newTerminal": binding("o", PRIMARY),
-            "findInPage": binding("n", PRIMARY_SHIFT)
+            "findInPage": binding("w", PRIMARY)
         }
     }))
     .unwrap();
     fs::write(config.path(), &original).unwrap();
     let shortcuts = config.open();
     assert_eq!(shortcuts.lookup(&stroke("o", PRIMARY)), Some(Action::NewTerminal));
-    assert_eq!(shortcuts.lookup(&stroke("n", PRIMARY_SHIFT)), Some(Action::Find));
-    assert_eq!(shortcuts.display(Action::OpenBoardFolder), None);
-    assert_eq!(shortcuts.display(Action::NewNote), None);
+    assert_eq!(shortcuts.lookup(&stroke("w", PRIMARY)), Some(Action::Find));
+    assert_eq!(shortcuts.display(Action::OpenFileAsCode), None);
+    // Closing a tile keeps the chord that it has in a terminal.
+    assert_eq!(shortcuts.display(Action::CloseTile).as_deref(), (!MAC).then_some("Ctrl+Shift+W"));
     assert_eq!(fs::read(config.path()).unwrap(), original);
 }
 
@@ -521,7 +532,7 @@ fn rebinding_write_prompt_persists_and_leaves_typing_tile_keys_alone() {
 
     let config = Config::new();
     let mut shortcuts = config.open();
-    assert!(!record(&mut shortcuts, Action::WritePrompt, &stroke("n", PRIMARY_SHIFT)));
+    assert!(!record(&mut shortcuts, Action::WritePrompt, &stroke("n", PRIMARY)));
     assert!(matches!(shortcuts.page,
         Page::Conflict(Conflict { action: Action::WritePrompt, other: Action::NewNote, .. })));
     assert!(!config.path().exists());
@@ -690,7 +701,7 @@ fn a_saved_move_override_runs_on_canvas_and_find_and_inspect_still_open() {
 fn conflict_and_reset_are_transactional_until_swap_is_confirmed() {
     let config = Config::new();
     let mut shortcuts = config.open();
-    let note = stroke("n", PRIMARY_SHIFT);
+    let note = stroke("n", PRIMARY);
     let terminal = stroke("t", PRIMARY);
 
     assert!(!record(&mut shortcuts, Action::NewTerminal, &note));
@@ -798,7 +809,7 @@ fn failed_atomic_replace_keeps_live_bindings_and_removes_its_temp_file() {
 fn edits_wait_for_load_and_only_one_disk_replace_can_be_pending() {
     let config = Config::new();
     let t = stroke("t", PRIMARY);
-    let n = stroke("n", PRIMARY_SHIFT);
+    let n = stroke("n", PRIMARY);
     let mut shortcuts = Shortcuts {
         pending: Some(Pending::Load),
         path: Some(config.path()),
@@ -835,7 +846,7 @@ fn a_second_viewer_cannot_restore_a_binding_cleared_after_it_loaded() {
     let mut first = config.open();
     let mut second = config.open();
     let t = stroke("t", PRIMARY);
-    let n = stroke("n", PRIMARY_SHIFT);
+    let n = stroke("n", PRIMARY);
     let stale = second.command(Command::Clear(Action::NewNote)).unwrap();
 
     assert!(command(&mut first, Command::Clear(Action::NewTerminal)));
@@ -959,7 +970,7 @@ fn concurrent_saves_hold_the_sibling_lock_from_validation_through_rename() {
     assert!(second_result.unwrap_err().to_string().contains("Another viewer"));
     let loaded = config.open();
     assert_eq!(loaded.lookup(&stroke("t", PRIMARY)), None);
-    assert_eq!(loaded.lookup(&stroke("n", PRIMARY_SHIFT)), Some(Action::NewNote));
+    assert_eq!(loaded.lookup(&stroke("n", PRIMARY)), Some(Action::NewNote));
 }
 
 #[cfg(unix)]
@@ -1019,7 +1030,7 @@ fn invalid_files_are_preserved_until_explicit_restore() {
         fs::write(config.path(), bytes).unwrap();
         let mut shortcuts = config.open();
         assert!(shortcuts.load_error.is_some());
-        assert_eq!(shortcuts.lookup(&stroke("n", PRIMARY_SHIFT)), Some(Action::NewNote));
+        assert_eq!(shortcuts.lookup(&stroke("n", PRIMARY)), Some(Action::NewNote));
 
         assert!(!record(&mut shortcuts, Action::NewTerminal, &stroke("1", PRIMARY)));
         assert!(!command(&mut shortcuts, Command::Clear(Action::NewNote)));
@@ -1035,6 +1046,6 @@ fn invalid_files_are_preserved_until_explicit_restore() {
         assert!(shortcuts.load_error.is_none());
         assert_eq!(read_config(&config.path()).unwrap(), Some(Overrides::new()));
         assert!(command(&mut shortcuts, Command::Clear(Action::NewNote)));
-        assert_eq!(config.open().lookup(&stroke("n", PRIMARY_SHIFT)), None);
+        assert_eq!(config.open().lookup(&stroke("n", PRIMARY)), None);
     }
 }

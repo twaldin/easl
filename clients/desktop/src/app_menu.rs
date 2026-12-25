@@ -202,6 +202,15 @@ impl Viewer {
             Action::OpenBoardFolder if browse => {
                 self.board_action(lifecycle::Action::Open, window, cx)
             }
+            Action::CloseTile if browse && self.drag.is_none() => {
+                if self.drawer {
+                    self.toggle_work(cx);
+                } else if self.selection.len() == 0 {
+                    self.close_shown_tab(window, cx);
+                } else {
+                    self.close_tiles(true, window, cx);
+                }
+            }
             Action::CloseBoard if browse => self.board_action(lifecycle::Action::Close, window, cx),
             Action::OpenBoard if browse => self.open_switcher(window, cx),
             Action::OpenRemote if browse => self.open_connect(window, cx),
@@ -250,11 +259,7 @@ impl Viewer {
             Action::LeaveTile => self.leave_tile(window, cx),
             Action::NewBrowser if browse && self.drag.is_none() => self.new_browser(window, cx),
             Action::NewHtml if browse && self.drag.is_none() => self.new_html_tile(window, cx),
-            Action::NewTerminal if browse && self.drag.is_none() => {
-                let [x, y] = self.new_tile_middle(viewport, [660., 400.]);
-                let middle = self.camera.screen_frame(super::Frame { x, y, w: 0., h: 0. });
-                self.create_terminal(middle);
-            }
+            Action::NewTerminal if browse && self.drag.is_none() => self.create_terminal(window, cx),
             Action::NewNote if browse && self.drag.is_none() => self.new_note(window, cx),
             Action::Address => self.focus_browser_address(window, cx),
             Action::ReloadPage => self.reload_browser(window, cx),
@@ -276,6 +281,7 @@ impl Viewer {
             Action::Duplicate if canvas => self.duplicate_canvas_objects(window, cx),
             Action::CopyNoteMarkdown => self.copy_note_markdown(cx),
             Action::CopyObjectIDs => self.copy_object_ids(cx),
+            Action::Inspect if canvas => self.inspect_selection(),
             Action::MentionCurrent => self.stage_selection_mentions(cx),
             Action::RemoveLastMention => self.remove_last_staged_mention(cx),
             Action::ClearMentions => self.clear_staged_mentions(cx),
@@ -283,7 +289,7 @@ impl Viewer {
             Action::EnterGroup if canvas => self.enter_selected_group(window),
             Action::ExitGroup => self.entered_group = None,
             Action::Delete if browse && !typing && self.drag.is_none() && !self.drawer => {
-                self.delete_selection()
+                self.close_tiles(false, window, cx);
             }
             Action::Group | Action::Ungroup
                 if browse && !typing && self.drag.is_none() && !self.drawer =>

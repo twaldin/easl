@@ -1154,13 +1154,17 @@ impl Viewer {
     ) -> Task<()> {
         let answers = self.answers.clone();
         let view = self.answering.view();
+        let step = self.edits.question_step();
         cx.spawn_in(window, async move |this, cx| {
             let id = closing.ask.clone();
             let result = match answers {
-                Some(answers) => answers.close(closing).await,
+                Some(answers) => answers.close(closing, step.clone()).await,
                 None => Err(easl_desktop::TransportError::Unsent),
             };
             let _ = this.update_in(cx, |viewer, _, cx| {
+                if result.is_ok() {
+                    viewer.edits.question_landed(&step);
+                }
                 let outcome = result.map(drop).map_err(|error| {
                     eprintln!("closing {id} failed: {error}");
                     viewer.failure(&error, view)

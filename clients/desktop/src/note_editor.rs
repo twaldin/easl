@@ -5,6 +5,7 @@
 //! once the host changes it, before Save goes over it.
 
 use super::canvas_edit::{Finished, saved};
+use super::nav_history::pan_to;
 use super::{Availability, ChromeTextSize, Viewer, chrome_heading, editable, modal};
 use crate::answering::{NOTE_BYTES, Pasted, View, byte_size};
 use crate::clipboard;
@@ -1424,8 +1425,9 @@ impl Viewer {
         if self.edit_scene().is_none() {
             self.edits.notice = Some("Board editing is unavailable.".into());
         } else if !self.edits.busy() {
-            let middle = self.new_tile_middle(self.viewport(window), NEW_NOTE);
-            self.open_editor(NoteEditor::create(middle), window, cx);
+            let frame = self.new_tile_frame(NEW_NOTE, window);
+            self.camera = pan_to(self.camera, frame, self.clear_of_chrome(self.viewport(window)));
+            self.open_editor(NoteEditor::create([frame.x + frame.w / 2., frame.y + frame.h / 2.]), window, cx);
         }
     }
 
@@ -1665,7 +1667,7 @@ impl Viewer {
     pub(super) fn finish_edit(&mut self, finished: Finished) {
         match finished {
             Finished::Grouped(id) | Finished::Browser(id) | Finished::Code(id) | Finished::Changes(id)
-            | Finished::Editor(id) => self.selection.select(&id),
+            | Finished::Editor(id) | Finished::Terminal(id) => self.selection.select(&id),
             Finished::Drawn(id) if self.tool == super::Tool::Select => self.selection.select(&id),
             Finished::Drawn(_) => {}
             Finished::GoToCode(outcome) => self.finish_go_to_code(outcome),
@@ -1674,17 +1676,13 @@ impl Viewer {
                     self.selection.replace(ids.iter().map(String::as_str));
                 }
             }
-            Finished::Terminal(id) => {
-                self.selection.select(&id);
-                self.terminals.reveal(id);
-            }
             Finished::Ungrouped(members) => {
                 self.selection = members;
                 if let Some(scene) = &self.scene {
                     self.selection.install(scene);
                 }
             }
-            Finished::Edit => {}
+            Finished::Edit | Finished::Closed(_) => {}
             Finished::Saved(created) => {
                 if self
                     .editor

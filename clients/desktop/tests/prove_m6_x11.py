@@ -432,7 +432,7 @@ class Replay:
                        lambda: self.tile("changes", lambda p: p.get("base") == "merge-base"))
         self.shot("29-review-host-default-branch", lambda im: dict(self.changed_source(branch, [517, 522], [5, 10]),
                                                                   **self.diff_pixels(im, branch)))
-        self.shot("30-open-code-prompt", self.dialog, lambda: self.press("ctrl+alt+o"))
+        self.shot("30-open-code-prompt", self.dialog, lambda: self.press("ctrl+o"))
         self.type("source.txt:7-9")
         self.press("Return")
         source = until("Open Code created a host file tile", proc,
@@ -442,7 +442,7 @@ class Replay:
         self.shot("31-open-code-range", lambda im: self.code_pixels(im, source, (7, 9), expected))
         before = self.snapshot()
         self.press("Escape")
-        self.shot("32-repeat-code-prompt", self.dialog, lambda: self.press("ctrl+alt+o"))
+        self.shot("32-repeat-code-prompt", self.dialog, lambda: self.press("ctrl+o"))
         self.type("source.txt:7-9")
         self.shot("33-reuse-code-range", lambda im: self.code_pixels(im, source, (7, 9), expected),
                   lambda: self.press("Return"))

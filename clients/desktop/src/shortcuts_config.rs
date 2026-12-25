@@ -169,19 +169,21 @@ actions! {
     Settings => ("showSettings", "Settings…", "Easl", Some(binding(",", PRIMARY)));
     CheckForUpdates => ("checkForUpdates", "Check for Updates…", "Easl", None);
     Quit => ("terminate", "Quit easl", "Easl", Some(binding("q", PRIMARY)));
-    NewBoard => ("newBoard", "New Board…", "File", Some(binding("n", PRIMARY)));
-    OpenBoardFolder => ("openBoardFolder", "Open Board Folder…", "File", Some(binding("o", PRIMARY)));
-    CloseBoard => ("closeBoard", "Close Board", "File", Some(binding("w", PRIMARY)));
+    NewBoard => ("newBoard", "New Board…", "File", Some(if MAC { binding("t", THREE) } else { binding("n", PRIMARY_ALT) }));
+    OpenBoardFolder => ("openBoardFolder", "Open Board Folder…", "File", Some(binding("o", PRIMARY_ALT)));
     NewTerminal => ("newTerminal", "New Terminal", "File", Some(binding("t", PRIMARY)));
-    NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY_SHIFT)));
+    NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY)));
     NewBrowser => ("newBrowserTile", "New Browser Tile…", "File", Some(binding("b", PRIMARY_SHIFT)));
     NewHtml => ("newHtmlTile", "New HTML Tile", "File", Some(binding("h", PRIMARY_SHIFT)));
-    OpenFileAsCode => ("openCodeTile", "Open File…", "File", Some(binding("o", PRIMARY_ALT)));
+    OpenFileAsCode => ("openCodeTile", "Open File…", "File", Some(binding("o", PRIMARY)));
     ReviewChanges => ("reviewChanges", "Review Changes", "File", Some(binding("r", PRIMARY_SHIFT)));
     ReviewBranch => ("reviewBranch", "Review Branch", "File", Some(binding("r", THREE)));
     SaveAsPng => ("saveAsPNG", "Save as PNG…", "File", Some(binding("e", PRIMARY_SHIFT)));
     SaveNoteMarkdown => ("saveNoteAsMarkdown", "Save Note as Markdown…", "File", None);
-    Close => ("performClose", "Close Window", "File", Some(binding("w", PRIMARY_SHIFT)));
+    CloseTile => ("closeSelection", "Close Tile", "File", Some(binding("w", PRIMARY)));
+    CloseBoard => ("closeBoard", "Close Board", "File", None);
+    // Elsewhere that chord closes a tile, as in a terminal, and Quit closes the window.
+    Close => ("performClose", "Close Window", "File", if MAC { Some(binding("w", PRIMARY_SHIFT)) } else { None });
     WritePrompt => ("focusComposer", "Write Prompt", "Edit", Some(binding("i", PRIMARY)));
     Undo => ("undoCanvas", "Undo", "Edit", Some(binding("z", PRIMARY)));
     Redo => ("redoCanvas", "Redo", "Edit", Some(binding("z", PRIMARY_SHIFT)));
@@ -244,6 +246,7 @@ actions! {
     Arrow => ("arrowTool", "Arrow", "Board", Some(binding("a", PLAIN)));
     Text => ("textTool", "Text", "Board", Some(binding("t", PLAIN)));
     Draw => ("drawTool", "Draw", "Board", Some(binding("p", PLAIN)));
+    Inspect => ("inspect", "Inspect", "Object", None);
     FollowFiles => ("toggleFollowFiles", "Follow Files", "Object", None);
     ZoomContentIn => ("zoomContentIn", "Zoom Content In", "Object", Some(binding("=", TILE_ZOOM)));
     ZoomContentOut => ("zoomContentOut", "Zoom Content Out", "Object", Some(binding("-", TILE_ZOOM)));
@@ -284,18 +287,27 @@ impl Action {
                 | Self::ZoomContentIn | Self::ZoomContentOut | Self::ResetContentZoom
                 | Self::HideBoardChrome | Self::AllowDiagonalBoardScrolling | Self::LassoSelection
                 | Self::IncreaseChromeTextSize | Self::DecreaseChromeTextSize | Self::ResetChromeTextSize
-        )
+        ) || self.acts_from_tile() || matches!(self, Self::OpenFileAsCode | Self::OpenBoard)
     }
 
-    /// A chord that works beside the default one: the keys of a tile's zoom on a Mac.
+    /// Whether its keys also act while a page has the keyboard, which no browser hands to a page.
+    pub(super) fn acts_from_tile(self) -> bool {
+        matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile)
+    }
+
+    /// A chord that works beside the default one: the keys of a tile's zoom on a Mac, and those that
+    /// a terminal leaves to the app, so that they mean the same on the board.
     fn second_binding(self) -> Option<Binding<&'static str>> {
-        let key = match self {
-            Self::ZoomContentIn => "=",
-            Self::ZoomContentOut => "-",
-            Self::ResetContentZoom => "0",
+        let (key, modifiers) = match self {
+            Self::ZoomContentIn => ("=", CONTROL_COMMAND),
+            Self::ZoomContentOut => ("-", CONTROL_COMMAND),
+            Self::ResetContentZoom => ("0", CONTROL_COMMAND),
+            Self::NewTerminal => ("t", PRIMARY_SHIFT),
+            Self::NewNote => ("n", PRIMARY_SHIFT),
+            Self::CloseTile => ("w", PRIMARY_SHIFT),
             _ => return None,
         };
-        (!MAC).then_some(binding(key, CONTROL_COMMAND))
+        (!MAC).then_some(binding(key, modifiers))
     }
 
     fn validate(self, chord: Option<Binding<&str>>) -> Result<(), &'static str> {
@@ -504,7 +516,7 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
     for action in [
         Action::NewBoard,
         Action::OpenBoardFolder,
-        Action::CloseBoard,
+        Action::CloseTile,
         Action::NewNote,
         Action::NewHtml,
         Action::Close,

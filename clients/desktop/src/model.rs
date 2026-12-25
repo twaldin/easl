@@ -526,6 +526,14 @@ impl BoardObject {
                 .is_none_or(|arrow| !arrow.path.is_empty())
     }
 
+    /// Whether a new tile keeps clear of it, as on the host: a tile, text, a filled shape, or a
+    /// group's area, but not an arrow, ink, or an outline around other things.
+    #[cfg(feature = "viewer")]
+    pub fn takes_room(&self) -> bool {
+        self.blocks_routes()
+            || self.kind == Kind::Group && !self.archived && self.frame.w > 0. && self.frame.h > 0.
+    }
+
     /// Whether `avoid` routes go around this object, as on the host: a tile, text, or a filled
     /// shape, unless it is hidden.
     fn blocks_routes(&self) -> bool {
@@ -3569,6 +3577,14 @@ impl Frame {
 
     pub fn contains(self, [x, y]: [f64; 2]) -> bool {
         self.x <= x && x < self.x + self.w && self.y <= y && y < self.y + self.h
+    }
+
+    pub fn right(self) -> f64 {
+        self.x + self.w
+    }
+
+    pub fn bottom(self) -> f64 {
+        self.y + self.h
     }
 
     fn middle(self) -> [f64; 2] {

@@ -5,8 +5,8 @@
 
 use easl_desktop::{
     Answer, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate, Drawing, DrawingColor,
-    DrawingStyle, Edit, EditAction, EditOutcome, Fill, Follower, Frame, Host, Link, OpenBoard, Relay,
-    Scene, TransportError, answer_channel, follow_board,
+    DrawingStyle, Edit, EditAction, EditOutcome, Fill, Follower, Frame, Host, Link, OpenBoard, QuestionStep,
+    Relay, Scene, TransportError, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -809,6 +809,10 @@ fn ship() -> Answer {
     }
 }
 
+fn step() -> QuestionStep {
+    QuestionStep { viewer: "vw_answers".into(), step: 3 }
+}
+
 impl Peer {
     async fn load_ask(&mut self, updates: &Receiver<BoardUpdate>) {
         self.subscribe().await;
@@ -827,7 +831,7 @@ fn answers_use_the_relays_one_connection_and_leave_no_second_process(listener: &
         let mut peer = Peer::accept(listener).await;
         peer.load_ask(&updates).await;
 
-        let submitted = smol::spawn(async move { answers.submit(ship()).await });
+        let submitted = smol::spawn(async move { answers.submit(ship(), step()).await });
         let request = read(&mut peer.wire).await;
         assert_eq!(
             request,
@@ -873,7 +877,7 @@ fn an_answer_in_flight_when_the_relay_dies_is_unconfirmed_and_the_relay_reaped(
         let (updates, answers, worker) = follow_answering(&helper(&[]));
         let mut peer = Peer::accept(listener).await;
         peer.load_ask(&updates).await;
-        let submitted = smol::spawn(async move { answers.submit(ship()).await });
+        let submitted = smol::spawn(async move { answers.submit(ship(), step()).await });
         read(&mut peer.wire).await;
         let pid = peer.pid;
         drop(peer);
@@ -893,7 +897,7 @@ fn an_answer_through_a_relay_that_cannot_start_is_unsent(_: &TcpListener) {
             follow_answering(&Relay::command("easl-desktop-test-no-such-relay").unwrap());
         worker.await.unwrap_err();
         assert!(matches!(
-            answers.submit(ship()).await,
+            answers.submit(ship(), step()).await,
             Err(TransportError::Unsent)
         ));
     });
@@ -947,7 +951,7 @@ fn a_follower_lists_switches_and_answers_over_one_relay_reaped_before_a_retry(
         .await;
         let epoch = next_scene(&updates).await.epoch;
         let submitted =
-            smol::spawn(async move { answers.submit(Answer { epoch, ..ship() }).await });
+            smol::spawn(async move { answers.submit(Answer { epoch, ..ship() }, step()).await });
         let request = read(&mut peer.wire).await;
         assert_eq!(
             (&request["params"]["board"], &request["params"]["opening"]),

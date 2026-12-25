@@ -1185,6 +1185,13 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Closes the shown board's tab in this window alone.
+    pub(super) fn close_shown_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.board_tabs.active {
+            self.close_tab(index, window, cx);
+        }
+    }
+
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_change_tab() || index >= self.board_tabs.tabs.len() {
             return;

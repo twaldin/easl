@@ -61,6 +61,8 @@ mod canvas_edit;
 mod changes_actions;
 #[path = "changes_tiles.rs"]
 mod changes_tiles;
+#[path = "close_tiles.rs"]
+mod close_tiles;
 #[path = "code_tiles.rs"]
 mod code_tiles;
 #[path = "code_syntax.rs"]
@@ -77,6 +79,8 @@ mod export;
 mod drawing_toolbar;
 #[path = "composer.rs"]
 mod composer;
+#[path = "confirm.rs"]
+mod confirm;
 #[path = "connect.rs"]
 mod connect;
 pub(crate) use connect::atomic_private_write;
@@ -88,6 +92,8 @@ mod file_open;
 mod fit;
 #[path = "find.rs"]
 mod find;
+#[path = "get_around.rs"]
+mod get_around;
 #[path = "graph_tiles.rs"]
 mod graph_tiles;
 #[path = "image_tiles.rs"]
@@ -104,6 +110,8 @@ pub(crate) mod miniature;
 mod nav_history;
 #[path = "overview.rs"]
 mod overview;
+#[path = "placement.rs"]
+mod placement;
 #[path = "question.rs"]
 mod question;
 #[path = "view_render.rs"]
@@ -327,7 +335,12 @@ pub(crate) struct Viewer {
     #[cfg(target_os = "linux")]
     space_key: Option<u8>,
     prior_input: Option<SavedInput>,
-    restart_confirmation: Option<RestartConfirmation>,
+    confirmation: Option<confirm::Confirmation>,
+    /// A press of the middle button that may yet move the board.
+    middle: Option<get_around::MiddlePress>,
+    close_up: Option<get_around::CloseUp>,
+    /// The notice that shows, and what ends it.
+    notice_end: Option<(SharedString, Task<()>)>,
 }
 
 const ZOOM_PREFERENCE: &str = "allow-zoom-past-100";
@@ -633,7 +646,10 @@ fn open_with_config(
             #[cfg(target_os = "linux")]
             space_key: None,
             prior_input: None,
-            restart_confirmation: None,
+            confirmation: None,
+            middle: None,
+            close_up: None,
+            notice_end: None,
         };
         viewer.refresh_shortcut_menu(cx);
         if let Some(dir) = viewer.config_dir.clone() {
@@ -976,44 +992,6 @@ fn focus(camera: &mut Camera, frame: Frame, viewport: Frame) {
     } else {
         camera.fit(frame, viewport);
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RestartButton {
-    Cancel,
-    Restart,
-}
-
-struct RestartConfirmation {
-    response: smol::channel::Sender<()>,
-    focused: RestartButton,
-}
-
-fn restart_sheet(chrome: ChromeTextSize, focused: RestartButton, cx: &Context<Viewer>) -> Div {
-    div().absolute().inset_0().occlude()
-        .flex().items_center().justify_center().px_3().bg(tint(0, SCRIM))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(div().w_full().max_w(chrome.px(420.)).flex().flex_col().gap_2().p_3()
-            .map(style::floating)
-            .text_size(chrome.px(13.))
-            .child(div().font_weight(gpui::FontWeight::MEDIUM).child("Restart terminal?"))
-            .child(div().min_w_0().text_color(rgb(MUTED))
-                .child("Stops the current session and starts a fresh one."))
-            .child(div().flex().justify_end().gap_2().children(
-                [("Cancel", RestartButton::Cancel), ("Restart", RestartButton::Restart)]
-                    .into_iter().map(|(label, button)| {
-                        connect::button(label, focused == button, button == RestartButton::Restart)
-                            .text_size(chrome.px(13.))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                if event.click_count == 1 {
-                                    viewer.finish_restart_confirmation(button);
-                                    viewer.overlay_click = true;
-                                    cx.notify();
-                                }
-                            }))
-                    }),
-            )))
 }
 
 /// How much a dialog darkens what is behind it, of 255: the board still shows.
@@ -1425,6 +1403,8 @@ struct CardContent<'a> {
     preview: Option<Div>,
     title: Option<&'a str>,
     zoom_control: Option<tile_zoom::ZoomControl>,
+    /// A terminal's cross, right of Restart.
+    cross: Option<AnyElement>,
     /// What the tile showed last, for as long as it has nothing else to show.
     stand_in: Option<(Arc<RenderImage>, usize)>,
 }
@@ -1435,7 +1415,7 @@ fn card(
     zoom: f64,
     selected: bool,
     text: &CardText,
-    CardContent { terminal, image, preview, author, browser_typing, title, zoom_control, stand_in }: CardContent<'_>,
+    CardContent { terminal, image, preview, author, browser_typing, title, zoom_control, cross, stand_in }: CardContent<'_>,
     window: &Window,
 ) -> Div {
     let group = object.kind == Kind::Group;
@@ -1510,6 +1490,9 @@ fn card(
             if let Some(control) = &zoom_control {
                 space -= px(8.) + control.width;
             }
+            if cross.is_some() {
+                space -= px(4. + close_tiles::CROSS);
+            }
             if let Some(snapshot) = &snapshot {
                 space -= px(8.) + measure(snapshot.clone(), detail, &style);
             }
@@ -1578,6 +1561,7 @@ fn card(
                 }))
                 .children(author)
                 .children(control.map(|control| div().flex_none().pl(gap).when(alone, |control| control.ml_auto()).child(control)))
+                .children(cross.map(|cross| div().flex_none().pl(pixels(4. * zoom)).child(cross)))
         });
         if shows_body {
             card = if let Some(content) = terminal.as_ref().and_then(|card| card.content(body_corner(zoom), frame, zoom)) {
@@ -2580,21 +2564,27 @@ impl Viewer {
                                         cx.notify();
                                         return;
                                     }
+                                    if matches!(result, Ok(easl_desktop::EditOutcome::Deleted))
+                                        && let Some(edit) = viewer.scene.as_ref().and_then(|scene| viewer.edits.close_next(scene))
+                                    {
+                                        viewer.send_edit(edit);
+                                        cx.notify();
+                                        return;
+                                    }
                                     let disconnected = matches!(result, Err(TransportError::Unconfirmed | TransportError::Unsent));
                                     let finished = viewer.edits.finish(result);
                                     viewer.reveal_canvas_paste(&finished, window);
-                                    if let Finished::Changes(id) = &finished
-                                        && let Some(frame) = viewer.scene.as_ref()
-                                            .and_then(|scene| scene.object(id))
-                                            .and_then(BoardObject::drawable_frame)
-                                    {
-                                        viewer.show_link_target_in(id, frame, viewer.navigation_viewport(window));
-                                    } else if let Finished::Code(id) = &finished {
-                                        viewer.code_opened(id, window);
-                                    } else if let Finished::Editor(id) = &finished {
-                                        viewer.editor_opened(id, window);
-                                    } else {
-                                        viewer.finish_edit(finished);
+                                    match &finished {
+                                        Finished::Changes(id) => viewer.show_new(id, window),
+                                        Finished::Browser(id) => {
+                                            viewer.show_new(id, window);
+                                            viewer.attention.focus_tile = Some(id.clone());
+                                        }
+                                        Finished::Terminal(id) => viewer.terminal_opened(id, window),
+                                        Finished::Code(id) => viewer.code_opened(id, window),
+                                        Finished::Editor(id) => viewer.editor_opened(id, window),
+                                        Finished::Closed(after) => viewer.tiles_closed(after, window),
+                                        _ => viewer.finish_edit(finished),
                                     }
                                     if disconnected {
                                         viewer.edits.reset("Disconnected");
@@ -3409,11 +3399,15 @@ impl Viewer {
             return;
         };
         let board = self.board_tabs.active_key().cloned();
+        let step = self.edits.question_step();
         let task = cx.spawn_in(window, {
             let id = id.to_owned();
             async move |this, cx| {
-                let result = answers.submit(answer).await;
+                let result = answers.submit(answer, step.clone()).await;
                 let _ = this.update_in(cx, |viewer, _, cx| {
+                    if result.is_ok() {
+                        viewer.edits.question_landed(&step);
+                    }
                     let outcome = result.map(drop).map_err(|error| {
                         eprintln!("answer to {id} failed: {error}");
                         viewer.failure(&error, view)
@@ -3466,14 +3460,6 @@ impl Viewer {
         .detach();
     }
 
-    fn finish_restart_confirmation(&mut self, button: RestartButton) {
-        if let Some(sheet) = self.restart_confirmation.take()
-            && button == RestartButton::Restart
-        {
-            let _ = sheet.response.try_send(());
-        }
-    }
-
     /// A key that opened or closed a dialog does nothing more until it comes up, though X11
     /// reports its repeats as presses of their own: a held `i`, `/`, `b`, or Enter opens once,
     /// and neither closes what it opened nor types into it.
@@ -3496,29 +3482,11 @@ impl Viewer {
             }
             return;
         };
-        if let Some(sheet) = &mut self.restart_confirmation {
+        if self.confirmation.is_some() {
             cx.stop_propagation();
-            let key = &event.keystroke;
-            let mods = key.modifiers;
-            if !held && !mods.control && !mods.alt && !mods.platform {
-                let pressed = match (key.key.as_str(), mods.shift) {
-                    ("tab", _) | ("left" | "right", false) => {
-                        sheet.focused = match sheet.focused {
-                            RestartButton::Cancel => RestartButton::Restart,
-                            RestartButton::Restart => RestartButton::Cancel,
-                        };
-                        cx.notify();
-                        None
-                    }
-                    ("escape", false) => Some(RestartButton::Cancel),
-                    ("enter" | "space", false) => Some(sheet.focused),
-                    _ => None,
-                };
-                if let Some(button) = pressed {
-                    self.finish_restart_confirmation(button);
-                    self.latch_key();
-                    cx.notify();
-                }
+            if !held && self.confirmation_key(&event.keystroke, cx) {
+                self.latch_key();
+                cx.notify();
             }
             return;
         }
@@ -3695,6 +3663,8 @@ impl Viewer {
         } else if !held && self.context_menu_key(key, window) {
             cx.stop_propagation();
             self.context_menu_from_key(window, cx);
+        } else if (action.is_none() || !key.modifiers.modified()) && self.keep_early_key(event, held, window) {
+            cx.stop_propagation();
         } else {
             let heading = action.and_then(Action::walk_heading);
             if let Some(heading) = heading
@@ -3714,7 +3684,10 @@ impl Viewer {
                 }
             }
             let zoom = matches!(action, Some(Action::ZoomContentIn | Action::ZoomContentOut | Action::ResetContentZoom));
+            // From a terminal only what acts there got this far.
             let tile_command = zoom || action == Some(Action::LeaveTile)
+                || in_terminal && heading.is_none() && action.is_some()
+                || action.is_some_and(Action::acts_from_tile)
                 || matches!(action, Some(Action::Address | Action::ReloadPage))
                     && self.browser_typing(window).is_some();
             // The physical editing chords still belong to the tile after a canvas rebind.
@@ -3937,7 +3910,7 @@ impl Viewer {
             self.shortcuts.is_open(),
             self.browser_chrome.active(),
             self.open_menu.is_some() || self.context_menu.is_some(),
-            self.restart_confirmation.is_some(),
+            self.confirmation.is_some(),
         ]
     }
 
@@ -4098,7 +4071,9 @@ impl Viewer {
         }
         if let Some(open) = opens(&event.keystroke, repeats, self.drawer) {
             cx.stop_propagation();
-            if event.keystroke.key == "enter" && matches!(self.answering.keys(), Keys::Browse) && self.web_enter(window, cx) {
+            if event.keystroke.key == "enter" && matches!(self.answering.keys(), Keys::Browse)
+                && (self.web_enter(window, cx) || self.enter_tile(window))
+            {
                 return cx.notify();
             }
             // Neither takes the keys from an answer being composed.
@@ -4221,7 +4196,7 @@ impl Viewer {
             }
             "e" if !self.drawer && !repeats => self.edit_selected(window, cx),
             "delete" | "backspace" if !blocked && self.drag.is_none() => {
-                self.delete_selection();
+                self.close_tiles(false, window, cx);
             }
             "escape" if self.entered_group.is_some() && !repeats => self.entered_group = None,
             "escape" if !repeats && self.selection.len() > 0 => {
@@ -4457,7 +4432,33 @@ impl Viewer {
         }
     }
 
+    /// What just happened is said long enough to read. What still goes on, and an outcome that
+    /// nobody knows, stay.
+    fn end_notice(&mut self, cx: &mut Context<Self>) {
+        let passing = |notice: &&SharedString| !notice.ends_with('…') && self.edits.unknown_outcome().is_none();
+        let notice = self.edits.notice.as_ref().filter(passing);
+        if notice == self.notice_end.as_ref().map(|(ending, _)| ending) {
+            return;
+        }
+        self.notice_end = notice.cloned().map(|notice| {
+            let read = std::time::Duration::from_millis(4000 + 50 * notice.chars().count() as u64);
+            let (timer, ending) = (cx.background_executor().timer(read), notice.clone());
+            let end = cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |viewer, cx| {
+                    if viewer.edits.notice.as_ref() == Some(&ending) {
+                        viewer.edits.notice = None;
+                        cx.notify();
+                    }
+                });
+            });
+            (notice, end)
+        });
+    }
+
     fn send_edit(&mut self, edit: Edit) {
+        // The same words after this edit are news again.
+        self.notice_end = None;
         let result = self
             .host
             .as_ref()
@@ -4467,25 +4468,6 @@ impl Viewer {
             let finished = self.edits.finish(Err(error));
             self.edits.reset("Disconnected");
             self.finish_edit(finished);
-        }
-    }
-
-    fn delete_selection(&mut self) {
-        if self.selection.len() == 0 || self.edits.busy() {
-            return;
-        }
-        let Some(scene) = self.edit_scene() else {
-            self.edits.notice = Some("Board editing is unavailable.".into());
-            return;
-        };
-        let epoch = scene.epoch;
-        match self.selection.delete(scene) {
-            Ok(Some(action)) => {
-                let edit = self.edits.author(epoch, action);
-                self.send_edit(edit);
-            }
-            Ok(None) => {}
-            Err(notice) => self.edits.notice = Some(notice.into()),
         }
     }
 
@@ -4585,10 +4567,6 @@ impl Viewer {
             self.selection.clear();
             return None;
         };
-        if self.selection.single() == Some(object.id.as_str()) && clicks == 2 {
-            self.inspect(&object.id.clone());
-            return None;
-        }
         let writable = scene.filter(|_| movable(object));
         if browse && self.selection.len() > 1 && self.selection.contains(&object.id) {
             return Some(match writable {
@@ -4659,6 +4637,10 @@ impl Viewer {
                 return;
             }
         }
+        if self.double_clicks(event) && self.double_click(position, window, cx) {
+            self.drag = None;
+            return;
+        }
         let pan = self.space_down;
         self.drag = Drag::press(pan, position, || {
             self.pick_drag(position, event.click_count, event.modifiers.shift)
@@ -4685,6 +4667,12 @@ impl Viewer {
         if self.dialogs().into_iter().any(|open| open) || !self.viewport(window).contains(xy(event.position)) {
             return;
         }
+        if !self.middle_press(event) {
+            self.press_button(event, window, cx);
+        }
+    }
+
+    fn press_button(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.drawer && event.button == MouseButton::Right {
             self.set_drawer(false);
         }
@@ -4703,7 +4691,7 @@ impl Viewer {
     }
 
     fn release_terminal_button(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.terminal_release(event, window, cx) {
+        if !self.middle_release(event, window, cx) && !self.terminal_release(event, window, cx) {
             self.browser_release(event, cx);
         }
     }
@@ -4833,6 +4821,9 @@ impl Viewer {
 
     fn move_drag(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.size_work(event.position.x.into(), event.dragging(), cx) {
+            return;
+        }
+        if self.middle_move(event, cx) {
             return;
         }
         if std::mem::take(&mut self.review.redrawn) || self.title_under_pointer(window) != self.hovered_title.as_deref() {
@@ -5313,6 +5304,12 @@ impl Viewer {
                 }
             }
             let mut zoom_control = titled(frame, zoom).then(|| self.zoom_control(object, frame, zoom, cx)).flatten();
+            let controls = zoom_control.is_some() || object.kind == Kind::Terminal;
+            let mut cross = (titled(frame, zoom) && !matches!(object.kind, Kind::Group | Kind::Shape))
+                .then(|| self.cross(object, frame, zoom, controls, cx)).flatten();
+            if object.kind != Kind::Terminal && let Some(cross) = cross.take() {
+                zoom_control = Some(close_tiles::beside_cross(zoom_control, cross, zoom as f32));
+            }
             if object.kind == Kind::Question {
                 content = self.question_tile(board, object, frame, zoom, &mut zoom_control, cx);
             }
@@ -5362,7 +5359,7 @@ impl Viewer {
                 Some(card(object, frame, zoom, is_selected, &card_text, CardContent {
                     terminal, image: art, preview: content, author, browser_typing: browser_typing && is_selected,
                     title: if question { Some("") } else { self.code.follow_title(object) },
-                    zoom_control,
+                    zoom_control, cross,
                     stand_in: if is_tile { self.miniatures.stand_in(&object.id) } else { None },
                 }, window)
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
@@ -5587,6 +5584,7 @@ impl Render for Viewer {
         if std::mem::take(&mut self.board_tabs.connect_switch) {
             self.connect(window, cx);
         }
+        self.end_notice(cx);
         // Whatever ended a stretch of typing, whose pastes went at once, asked for this frame: a
         // read of the clipboard for those pastes, which can never land now, stops.
         for session in self.answering.abandoned() {
@@ -5618,6 +5616,7 @@ impl Render for Viewer {
         self.settle_wheel_zoom();
         let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
+        self.type_early(cx);
         self.reveal_browser(window, cx);
         self.finish_attention_focus(window);
         self.refresh_attention_dwell(viewport, window, cx);
@@ -5963,7 +5962,7 @@ impl Render for Viewer {
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
             .children(self.settings_window.as_ref().map(|settings| settings.render(self, cx)))
             .children(self.browsers.dialog().map(|dialog| dialog.render(chrome, cx)))
-            .children(self.restart_confirmation.as_ref().map(|sheet| restart_sheet(chrome, sheet.focused, cx)))
+            .children(self.confirmation.as_ref().map(|asked| asked.sheet(chrome, cx)))
             .children(self.picture.as_ref().and_then(export::Picture::markers));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
@@ -6116,7 +6115,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn restart_confirmation_keys_cancel_safely_or_send_one_confirmation() {
+    fn confirmation_keys_cancel_safely_or_send_one_yes() {
         with_composer_keyboard(|viewer, window, cx| {
             for (keys, confirmed) in [
                 (&["escape"][..], false),
@@ -6125,11 +6124,10 @@ mod tests {
                 (&["shift-tab", "space"][..], true),
                 (&["left", "right", "enter"][..], false),
                 (&["right", "escape"][..], false),
+                (&["backspace", "enter"][..], false),
+                (&["ctrl-backspace"][..], true),
             ] {
-                let (response, answer) = smol::channel::bounded(1);
-                viewer.restart_confirmation = Some(RestartConfirmation {
-                    response, focused: RestartButton::Cancel,
-                });
+                let answer = viewer.ask_first("Close?", "It ends.", "Close", window, cx);
                 let before = viewer.camera.offset;
                 press_viewer_key(viewer, window, cx, "home");
                 press_viewer_key(viewer, window, cx, "ctrl-alt-=");
@@ -6141,7 +6139,7 @@ mod tests {
                 }
                 assert_eq!(answer.try_recv().is_ok(), confirmed, "{keys:?}");
                 assert!(answer.is_closed());
-                assert!(viewer.restart_confirmation.is_none());
+                assert!(viewer.confirmation.is_none());
             }
         });
     }

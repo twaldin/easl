@@ -35,7 +35,7 @@ pub(crate) use tail::Tail;
 mod keys;
 #[path = "terminal_vt.rs"]
 mod vt;
-pub(crate) use keys::{Press, encode as key, unshifted};
+pub(crate) use keys::{KeyModes, Press, encode as key, unshifted};
 pub(crate) use vt::{Copied, Line, url_path};
 use vt::{DA1_REPLY, Emulator};
 

@@ -4,7 +4,7 @@
 use super::board_tabs::BoardKey;
 use super::code_search::{self, Match};
 use super::content_links::{existing_code, link_at, live_code_path, resolved, web};
-use super::file_open::{clear_spot, taken};
+use super::file_open::CODE;
 use super::nav_history::{CodeJump, reveal};
 use super::shortcuts_config::Action;
 use super::switcher::List;
@@ -34,7 +34,6 @@ const COMMAND: Duration = Duration::from_secs(10);
 /// How long a language server has before the text search answers.
 const SERVER: Duration = Duration::from_secs(10);
 const MAX_SERVERS: usize = 4;
-const GAP: f64 = 24.;
 const BY_TEXT: &str = "Found by text search.";
 const ROW: f32 = 30.;
 const ROW_GAP: f32 = 4.;
@@ -627,9 +626,8 @@ impl Viewer {
             self.edits.notice = Some("Another edit is still saving.".into());
         } else {
             let from = scene.object(tile).map_or(Frame { x: 0., y: 0., w: 0., h: 0. }, |tile| tile.frame);
-            let beside = Frame { x: from.x + from.w + GAP, y: from.y, w: 600., h: 380. };
             let action = EditAction::CreateCode {
-                frame: clear_spot(beside, &taken(scene)),
+                frame: self.frame_beside(from, CODE, window),
                 path: path.to_owned(),
                 range: Some(line..=line),
                 reference: None,
@@ -647,12 +645,7 @@ impl Viewer {
         if std::mem::take(&mut self.code_nav.by_text) {
             self.edits.notice = Some(BY_TEXT.into());
         }
-        let frame = self.scene.as_ref().and_then(|scene| scene.object(id)).and_then(|tile| tile.drawable_frame());
-        if let Some(frame) = frame {
-            self.show_code(id, frame, window);
-        } else {
-            self.selection.select(id);
-        }
+        self.show_new(id, window);
     }
 
     /// Moves to the tile `id`, no further than needed to show the tile it came from as well.

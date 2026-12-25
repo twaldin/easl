@@ -654,8 +654,17 @@ pub struct Closing {
     pub archive: bool,
 }
 
+/// The step of a viewer's own history that a write to a question is, so that the viewer can undo it:
+/// the question is open again, and its asker does not get the answer that it has not read yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionStep {
+    pub viewer: String,
+    pub step: u64,
+}
+
 struct Submission {
     write: QuestionWrite,
+    step: QuestionStep,
     reply: WriteReply<Answered>,
 }
 
@@ -755,30 +764,32 @@ impl Answers {
     /// [`TransportError::Unscoped`] means nothing went either. [`TransportError::Unconfirmed`]
     /// means the link failed once some of the request was written. The future does no blocking
     /// work, so a caller may await it on its UI thread.
-    pub async fn submit(&self, answer: Answer) -> Result<Answered, TransportError> {
+    pub async fn submit(&self, answer: Answer, step: QuestionStep) -> Result<Answered, TransportError> {
         if answer.option.is_none() && answer.note.is_none() {
             return Err(TransportError::EmptyAnswer);
         }
-        self.write(QuestionWrite::Answer(answer)).await
+        self.write(QuestionWrite::Answer(answer), step).await
     }
 
     /// Dismisses or archives a question, with the outcomes that [`Self::submit`] has.
-    pub async fn close(&self, closing: Closing) -> Result<Answered, TransportError> {
-        self.write(QuestionWrite::Close(closing)).await
+    pub async fn close(&self, closing: Closing, step: QuestionStep) -> Result<Answered, TransportError> {
+        self.write(QuestionWrite::Close(closing), step).await
     }
 
-    async fn write(&self, write: QuestionWrite) -> Result<Answered, TransportError> {
+    async fn write(&self, write: QuestionWrite, step: QuestionStep) -> Result<Answered, TransportError> {
         let (reply, outcome) = WriteReply::channel();
-        let submission = Submission { write, reply };
+        let submission = Submission { write, step, reply };
         // Queued at once. A refused submission is dropped, and so resolves as unsent.
         let _ = self.0.send(submission).await;
         outcome.recv().await.unwrap_or(Err(TransportError::Unsent))
     }
 }
 
-/// The `object.update` line for `write`; to the board and its opening `scope`, if the host named the
-/// opening.
-fn answer_request(write: &QuestionWrite, scope: Option<(&str, &str)>) -> Result<Vec<u8>, TransportError> {
+/// The `object.update` line for `write`; to the board and its opening `scope` and as the viewer's
+/// `step`, if the host named the opening.
+fn answer_request(
+    write: &QuestionWrite, step: &QuestionStep, scope: Option<(&str, &str)>,
+) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
     struct Request<'a> {
         id: &'a str,
@@ -793,6 +804,10 @@ fn answer_request(write: &QuestionWrite, scope: Option<(&str, &str)>) -> Result<
         board: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         opening: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        viewer: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        step: Option<u64>,
         rev: u64,
         props: Props<'a>,
     }
@@ -841,6 +856,8 @@ fn answer_request(write: &QuestionWrite, scope: Option<(&str, &str)>) -> Result<
             id: write.ask(),
             board: scope.map(|(board, _)| board),
             opening: scope.map(|(_, opening)| opening),
+            viewer: scope.map(|_| step.viewer.as_str()),
+            step: scope.map(|_| step.step),
             rev,
             props,
         },

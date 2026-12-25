@@ -11,6 +11,7 @@ mod keyboard;
 mod palette;
 #[cfg(target_os = "linux")]
 mod raise;
+mod sessions;
 mod settings;
 mod themes;
 mod terminal;

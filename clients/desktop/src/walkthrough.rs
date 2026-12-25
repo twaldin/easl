@@ -93,13 +93,7 @@ impl Walk {
             .iter()
             .filter(|object| is_tile(object) && !selection.contains(&object.id))
             .filter_map(|tile| Some((tile, neighbor_rank(from, tile.frame, heading)?)))
-            .min_by(|(a, (off_a, gap_a, distance_a)), (b, (off_b, gap_b, distance_b))| {
-                off_a
-                    .cmp(off_b)
-                    .then(gap_a.total_cmp(gap_b))
-                    .then(distance_a.total_cmp(distance_b))
-                    .then_with(|| a.id.cmp(&b.id))
-            })?
+            .min_by(|(a, rank_a), (b, rank_b)| compare(rank_a, rank_b).then_with(|| a.id.cmp(&b.id)))?
             .0;
         if let Some(source) = source {
             const LIMIT: usize = 64;
@@ -311,7 +305,36 @@ pub(super) fn union(a: Frame, b: Frame) -> Frame {
     }
 }
 
-fn neighbor_rank(from: Frame, to: Frame, heading: Heading) -> Option<(bool, f64, f64)> {
+type Rank = (bool, f64, f64);
+
+fn compare((off_a, gap_a, distance_a): &Rank, (off_b, gap_b, distance_b): &Rank) -> Ordering {
+    off_a.cmp(off_b).then(gap_a.total_cmp(gap_b)).then(distance_a.total_cmp(distance_b))
+}
+
+/// The tile that the selection goes to when those in `from` close: the best neighbor in any
+/// direction, or else the closest of those that no direction reaches. Only among `members`, if any.
+pub(super) fn nearest<'a>(scene: &'a Scene, members: Option<&[String]>, from: Frame) -> Option<&'a BoardObject> {
+    let tiles = || scene.objects.iter().filter(|object| {
+        is_tile(object) && !object.archived() && members.is_none_or(|members| members.contains(&object.id))
+    });
+    tiles()
+        .filter_map(|tile| {
+            let ranks = [Heading::Left, Heading::Right, Heading::Up, Heading::Down].into_iter()
+                .filter_map(|heading| neighbor_rank(from, tile.frame, heading));
+            Some((tile, ranks.min_by(compare)?))
+        })
+        .min_by(|(a, rank_a), (b, rank_b)| compare(rank_a, rank_b).then_with(|| a.id.cmp(&b.id)))
+        .map(|(tile, _)| tile)
+        .or_else(|| {
+            let far = |tile: &BoardObject| {
+                let ([x, y], [at_x, at_y]) = (super::center(tile.frame), super::center(from));
+                (x - at_x).hypot(y - at_y)
+            };
+            tiles().min_by(|a, b| far(a).total_cmp(&far(b)))
+        })
+}
+
+fn neighbor_rank(from: Frame, to: Frame, heading: Heading) -> Option<Rank> {
     let spans = |frame: Frame| match heading {
         Heading::Left | Heading::Right => (frame.x, frame.w, frame.y, frame.h),
         Heading::Up | Heading::Down => (frame.y, frame.h, frame.x, frame.w),
@@ -486,6 +509,22 @@ mod tests {
         walk.clear();
         selection.select("c");
         assert_eq!(picked(walk.step(&scene, &selection, Up, [0.; 2])), Some(("tile", "b")));
+    }
+
+    #[test]
+    fn the_nearest_tile_takes_the_place_of_closed_ones() {
+        let scene = scene([
+            tile("far", 900., 0.), tile("right", 150., 0.), tile("below", 0., 400.), tile("askew", 160., 160.),
+            object("group", "group", [-20., -20., 400., 600.], json!({"members": ["below", "askew"]})),
+        ]);
+        let from = Frame { x: 0., y: 0., w: 100., h: 100. };
+        let near = |members: Option<&[String]>, from| nearest(&scene, members, from).map(|tile| &*tile.id);
+        assert_eq!(near(None, from), Some("right"));
+        let members = scene.object("group").unwrap().members();
+        assert_eq!(near(Some(members), from), Some("below"), "it stays in the entered group");
+        assert_eq!(near(Some(&[]), from), None);
+        // It was on top of the only one left, which no direction reaches.
+        assert_eq!(near(Some(&members[1..]), Frame { x: 170., y: 170., w: 60., h: 60. }), Some("askew"));
     }
 
     #[test]

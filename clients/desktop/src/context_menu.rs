@@ -223,13 +223,11 @@ fn menu(facts: &Facts<'_>) -> Rows {
         rows.run(SaveAsPng);
         rows.rule();
     }
+    rows.run(Inspect);
     rows.add(if facts.selected.len() == 1 { "Copy Object ID" } else { "Copy Object IDs" }, Does::Run(CopyObjectIDs));
     if editable {
-        // Several terminals are never deleted at once.
-        match facts.selected.iter().filter(|object| object.kind != Kind::Terminal).count() {
-            _ if facts.selected.len() == 1 => drop(rows.add("Delete", Does::Run(Delete))),
-            0 => {}
-            1 => drop(rows.add("Delete 1 Object", Does::Run(Delete))),
+        match facts.selected.len() {
+            1 => drop(rows.add("Delete", Does::Run(Delete))),
             count => drop(rows.add(format!("Delete {count} Objects"), Does::Run(Delete))),
         }
     }
@@ -406,12 +404,6 @@ fn place(rows: &Rows, at: Point<Pixels>, open: Option<usize>, space: Size<Pixels
 }
 
 impl Viewer {
-    /// The middle of a new tile of `[w, h]`: with its corner where a menu was opened, or else in
-    /// the middle of `viewport`.
-    pub(super) fn new_tile_middle(&self, viewport: super::Frame, [w, h]: [f64; 2]) -> [f64; 2] {
-        self.here.take().map_or_else(|| self.camera.world(center(viewport)), |[x, y]| [x + w / 2., y + h / 2.])
-    }
-
     /// A right press that no program or page took: it selects what is under it and opens its menu.
     pub(super) fn context_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let at = xy(event.position);
@@ -550,6 +542,7 @@ impl Viewer {
 
     fn item_key(&self, does: &Does, terminal: bool) -> Option<SharedString> {
         let action = match does {
+            Does::Run(Action::Inspect) if self.shortcuts.is_default(Action::Inspect) => return Some("I".into()),
             Does::Run(action) | Does::Here(action) => *action,
             Does::Zoom(1000) => Action::ResetContentZoom,
             Does::EditFile => Action::EditHere,
@@ -904,18 +897,15 @@ mod tests {
     }
 
     #[test]
-    fn several_objects_align_group_and_are_deleted_without_their_terminals() {
+    fn several_objects_align_group_and_are_deleted_with_their_terminals() {
         let tiles = [object("note", json!({"markdown": "a"})), object("terminal", json!({})), object("code", json!({"path": "b"}))];
         let rows = shown(&tiles, |facts| (facts.movable, facts.groups) = (3, true));
-        assert!(has(&rows, "Group") && has(&rows, "Delete 2 Objects") && has(&rows, "Copy Object IDs"));
+        assert!(has(&rows, "Group") && has(&rows, "Delete 3 Objects") && has(&rows, "Copy Object IDs"));
         assert!(!has(&rows, "Edit") && !has(&rows, "Follow Files"));
         let align = rows.items.iter().position(|item| item.as_ref().is_some_and(|item| item.label == "Align")).unwrap();
         assert_eq!(rows.submenu(align).unwrap().items.iter().flatten().count(), 8);
-        let terminals = [object("terminal", json!({})), object("terminal", json!({}))];
-        let rows = shown(&terminals, |facts| facts.movable = 2);
-        assert!(!labels(&rows).iter().any(|label| label.starts_with("Delete")));
         let locked = shown(&tiles, |facts| facts.editable = false);
-        for label in ["Bring to Front", "Align", "Content Zoom", "Group", "Delete 2 Objects", "Duplicate"] {
+        for label in ["Bring to Front", "Align", "Content Zoom", "Group", "Delete 3 Objects", "Duplicate"] {
             assert!(!has(&locked, label), "{label}");
         }
     }

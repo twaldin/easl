@@ -1607,7 +1607,7 @@ impl Follow<'_> {
             submission.reply.resolve(Err(TransportError::Unscoped));
             return Ok(());
         }
-        let request = match answer_request(&submission.write, scope) {
+        let request = match answer_request(&submission.write, &submission.step, scope) {
             Ok(request) => request,
             Err(error) => {
                 submission.reply.resolve(Err(error));
@@ -2722,7 +2722,7 @@ mod tests {
                         note: None,
                         confidence: None,
                         epoch: scene.epoch,
-                    })
+                    }, crate::QuestionStep { viewer: "vw_a".into(), step: 1 })
                     .await;
                 assert!(
                     matches!(attempt, Err(TransportError::Unsent)),

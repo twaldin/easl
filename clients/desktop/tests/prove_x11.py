@@ -8149,16 +8149,14 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         press("Escape")
         board_view("find-19-escape-with-nothing-selected")
 
-        # Find the ask, then double click its header, as its options take a click: the inspector offers its answer, and A
-        # takes it to the drawer, where the recommended option is picked and nothing is sent.
+        # Find the ask, then inspect it: the inspector offers its answer, and A takes it to the drawer, where the recommended option is picked and nothing is sent.
         press("slash")
         typed("ship")
         finding("find-20-ship", rows=1)
         press("Return")
         board_view("find-21-enter-jumps-to-the-ask", selected=(300, 176))
-        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2 - 176 // 2 + TILE_HEADER // 2,
-            "click", "--repeat", 2, "--delay", DOUBLE_CLICK_MS, 1)
-        inspecting("find-22-double-click-inspects-the-ask")
+        press("i")
+        inspecting("find-22-i-inspects-the-ask")
         press("a")
 
         def drawer_answering(image):

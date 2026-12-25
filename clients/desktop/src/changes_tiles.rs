@@ -1,7 +1,7 @@
 use super::code_tiles::{Layout, PreviewTiles, Read, ResultCode, Source, preview_rows};
 use super::miniature::{Pen, Type};
 use super::changes_actions::{Action, BUTTONS_WIDTH, Mark, Review, header_name, unquoted};
-use super::{Viewer, ZoomText, center, pixels};
+use super::{Viewer, ZoomText, pixels};
 use crate::palette::{ADDED_MARK, ADDED_SURFACE, REMOVED_MARK, REMOVED_SURFACE, ACCENT, BOARD, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, RAISED, TILE, rgb};
 use easl_desktop::{
     BoardObject, ChangesRequest, CodePreview, EditAction, Frame, Kind, Link, PreviewError, Scene,
@@ -92,8 +92,7 @@ impl Viewer {
             self.review.forget(&id);
             return;
         }
-        let [x, y] = self.camera.world(center(self.navigation_viewport(window)));
-        let frame = Frame { x: x - 300., y: y - 190., w: 600., h: 380. };
+        let frame = self.new_tile_frame([600., 380.], window);
         let edit = self.edits.author(epoch, EditAction::CreateChanges { frame, base: base.to_owned() });
         self.send_edit(edit);
     }

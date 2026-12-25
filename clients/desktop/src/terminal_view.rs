@@ -1,5 +1,5 @@
 use super::board_tabs::BoardKey;
-use super::{Availability, BODY_ZOOM, Browsers, CanvasHit, CardText, RestartButton, RestartConfirmation, TILE_HEADER, Viewer, bodied, center, graph_body, in_card, pixels, titled, xy};
+use super::{Availability, BODY_ZOOM, Browsers, CanvasHit, CardText, TILE_HEADER, Viewer, bodied, graph_body, in_card, pixels, titled, xy};
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
 use super::icons;
 use super::miniature::Paper;
@@ -48,6 +48,8 @@ const FAR_INTERVAL: Duration = Duration::from_millis(400);
 const SETTLE: Duration = Duration::from_millis(800);
 const SCROLL_GAP: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// A new terminal's size, as Swift has it.
+const NEW_TERMINAL: [f64; 2] = [1000., 620.];
 /// How long a tile's title shows that its program rang the bell.
 const BELL: Duration = Duration::from_secs(2);
 pub(super) const RESTART_WIDTH: f32 = 20.;
@@ -64,7 +66,8 @@ pub(super) struct Terminals {
     typing: Option<(String, u64)>,
     // The high bit keeps terminal clipboard reads apart from the existing field sessions.
     serial: u64,
-    reveal: Option<String>,
+    /// The terminal that is being made, once the host has said which, and what the user typed for it.
+    early: Option<(Option<String>, Vec<Early>)>,
     scroll: Option<ScrollGesture>,
     discarded_scroll: Option<ScrollDevice>,
     pointer: Option<TerminalPointer>,
@@ -83,6 +86,21 @@ pub(super) struct Terminals {
     preedit: Option<String>,
     /// The terminal that had the keys as the window lost them, and its stretch of typing.
     away: Option<(String, u64)>,
+}
+
+/// What a key typed into a terminal before its program could take it sends, and is for the line there.
+struct Early {
+    bytes: Vec<u8>,
+    means: String,
+}
+
+/// What a key sends to a program that asked for `modes`, and what that is for its line
+/// ([`line::meaning`]).
+fn sends(key: &gpui::Keystroke, shift: bool, press: Press, modes: terminal::KeyModes) -> Option<(Vec<u8>, String)> {
+    if let Some(bytes) = settings::get().typed(key, shift) {
+        return Some((bytes.to_vec(), line::bound(bytes).into_owned()));
+    }
+    Some((terminal::key(key, shift, press, modes)?, line::meaning(key, shift).to_owned()))
 }
 
 /// How terminals are drawn: by these settings, on a display of this scale.
@@ -693,6 +711,27 @@ impl Terminals {
         self.pointer.is_some()
     }
 
+    fn keep_early(&mut self, event: &KeyDownEvent, held: bool, window: &Window) {
+        let Some((_, keys)) = &mut self.early else { return };
+        let mut key = typed_key(event);
+        if let std::borrow::Cow::Owned(key) = &mut key {
+            key.modifiers.alt = false;
+        }
+        let shift = window.modifiers().shift;
+        let press = if held { Press::Repeat } else { Press::Down };
+        // No program is there yet that asked anything of its keys.
+        if let Some((bytes, means)) = sends(&key, shift, press, terminal::KeyModes::default()) {
+            keys.push(Early { bytes, means });
+        }
+    }
+
+    /// Whether `id` has the keys and its program hears of the mouse.
+    pub(super) fn reports_mouse(&self, id: &str) -> bool {
+        self.typing() == Some(id)
+            && self.attached.get(id).and_then(|entry| entry.picture.as_ref())
+                .is_some_and(|(screen, _)| screen.mouse_mode != MouseProtocolMode::None)
+    }
+
     pub(super) fn focus_ready(&mut self, id: &str, zoom: f64) {
         if zoom >= BODY_ZOOM
             && !self.restarting.contains_key(id)
@@ -743,7 +782,7 @@ impl Terminals {
         self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
         self.failed.clear();
         self.attach_wake = None;
-        self.reveal = None;
+        self.early = None;
         self.restarting.clear();
         self.cancel_scroll(browsers);
         for (id, attached) in self.attached.drain() {
@@ -769,10 +808,6 @@ impl Terminals {
                 .await;
             }
         }
-    }
-
-    pub(super) fn reveal(&mut self, id: String) {
-        self.reveal = Some(id);
     }
 
     pub(super) fn install(&mut self, board: &easl_desktop::Scene) {
@@ -908,16 +943,6 @@ impl Viewer {
             return;
         };
         if terms.link.as_ref().and_then(|link| link.host.as_ref()).is_none() { return; }
-        if let Some(object) = terms.reveal.as_deref().and_then(|id| board.terminal(id)) {
-            terms.reveal = None;
-            let on_screen = self.camera.screen_frame(object.frame);
-            if self.camera.zoom() < BODY_ZOOM {
-                self.camera.zoom_to(1., center(viewport));
-                self.camera.center_on(object.frame, viewport);
-            } else if !viewport.contains(center(on_screen)) {
-                self.camera.center_on(object.frame, viewport);
-            }
-        }
         let preview = self
             .drag
             .as_ref()
@@ -1165,27 +1190,59 @@ impl Viewer {
         }
     }
 
-    pub(super) fn create_terminal(&mut self, viewport: Frame) {
+    /// Makes a terminal, which has the keys from here on.
+    pub(super) fn create_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edits.busy() {
             return;
         }
         let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else {
             return;
         };
-        let [x, y] = self.camera.world(center(viewport));
-        let w = 660.;
-        let h = 400.;
-        let frame = Frame {
-            x: x - w / 2.,
-            y: y - h / 2.,
-            w,
-            h,
-        };
+        let frame = self.new_tile_frame(NEW_TERMINAL, window);
         self.tool = super::Tool::Select;
+        self.leave_tile(window, cx);
+        self.terminals.early = Some((None, Vec::new()));
         let edit = self
             .edits
             .author(epoch, EditAction::CreateTerminal { frame });
         self.send_edit(edit);
+    }
+
+    /// The host made the terminal: it shows, with the keys unless the user went on to something
+    /// else that takes them.
+    pub(super) fn terminal_opened(&mut self, id: &str, window: &Window) {
+        self.show_new(id, window);
+        if self.navigation_takes_text() || self.browser_typing(window).is_some() {
+            self.terminals.early = None;
+            return;
+        }
+        if let Some((early, _)) = &mut self.terminals.early {
+            *early = Some(id.to_owned());
+        }
+        self.terminals.focus(id.to_owned());
+    }
+
+    /// Keeps a key for the terminal that the host still makes.
+    pub(super) fn keep_early_key(&mut self, event: &KeyDownEvent, held: bool, window: &Window) -> bool {
+        let waits = self.edits.making_terminal() && matches!(self.terminals.early, Some((None, _)));
+        if waits {
+            self.terminals.keep_early(event, held, window);
+        }
+        waits
+    }
+
+    /// Types what the user typed before the terminal's program could take it.
+    pub(super) fn type_early(&mut self, cx: &mut Context<Self>) {
+        let Some((Some(id), _)) = &self.terminals.early else { return };
+        if self.terminals.typing() != Some(id) {
+            self.terminals.early = None;
+        } else if self.terminals.attached.get(id).is_some_and(|entry| entry.session.snapshot().status == Status::Ready)
+            && let Some((_, keys)) = self.terminals.early.take()
+        {
+            for Early { bytes, means } in keys {
+                self.type_into_terminal(bytes, &means, cx);
+            }
+        }
     }
 
     fn terminal_object_at(&self, position: [f64; 2], scoped: bool) -> Option<(&BoardObject, Frame)> {
@@ -1217,12 +1274,14 @@ impl Viewer {
         let position = xy(event.position);
         let zoom = self.camera.zoom();
         let selectable = self.tool == super::Tool::Select && !self.space_down && !self.drawer;
+        // Restart is left of the cross.
+        let inset = HEADER_INSET + 4. + f64::from(super::close_tiles::CROSS);
         if selectable && left && !event.modifiers.modified()
             && let Some((object, frame)) = self.terminal_object_at(position, true)
             && titled(frame, zoom)
             && position[0] >= frame.x + frame.w - 1.
-                - (HEADER_INSET + f64::from(f32::from(self.chrome_text().px(RESTART_WIDTH)))) * zoom
-            && position[0] <= frame.x + frame.w - 1. - HEADER_INSET * zoom
+                - (inset + f64::from(f32::from(self.chrome_text().px(RESTART_WIDTH)))) * zoom
+            && position[0] <= frame.x + frame.w - 1. - inset * zoom
             && position[1] >= frame.y + 1. + 3. * zoom
             && position[1] <= frame.y + 1. + (TILE_HEADER - 3.) * zoom
         {
@@ -1407,20 +1466,16 @@ impl Viewer {
     }
 
     fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminals.restarting.contains_key(&id) || self.restart_confirmation.is_some() {
+        if self.terminals.restarting.contains_key(&id) || self.confirmation.is_some() {
             return;
         }
         let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else { return };
         let Some(link) = self.live.as_ref().map(|live| live.link().clone()) else { return };
         let link_id = self.link;
         self.composer.refuse_mention_paste_to(&id);
-        self.terminals.blur();
-        let (respond, answer) = smol::channel::bounded(1);
-        self.restart_confirmation = Some(RestartConfirmation {
-            response: respond, focused: RestartButton::Cancel,
-        });
-        self.keyboard.focus(window, cx);
-        cx.notify();
+        let answer = self.ask_first(
+            "Restart terminal?", "Stops the current session and starts a fresh one.", "Restart", window, cx,
+        );
         cx.spawn(async move |this, cx| {
             if answer.recv().await.is_err() {
                 return;
@@ -1507,6 +1562,8 @@ impl Viewer {
             if !held {
                 self.paste_terminal_clipboard(cx);
             }
+        } else if matches!(&self.terminals.early, Some((Some(early), _)) if early == id) {
+            self.terminals.keep_early(event, held, window);
         } else if let Some(entry) = self.terminals.attached.get(id) {
             let snapshot = entry.session.snapshot();
             let mut key = typed_key(event);
@@ -1521,12 +1578,7 @@ impl Viewer {
             let press = if held { Press::Repeat } else { Press::Down };
             let shift = window.modifiers().shift;
             if matches!(snapshot.status, Status::Ready) && !composes
-                && let Some((bytes, means)) = settings::get().typed(&key, shift)
-                    .map(|bytes| (bytes.to_vec(), line::bound(bytes).into_owned().into()))
-                    .or_else(|| {
-                        let bytes = terminal::key(&key, shift, press, snapshot.screen.modes.keys)?;
-                        Some((bytes, std::borrow::Cow::Borrowed(line::meaning(&key, shift))))
-                    })
+                && let Some((bytes, means)) = sends(&key, shift, press, snapshot.screen.modes.keys)
             {
                 if self.terminals.preedit.take().is_some() {
                     cx.notify();
@@ -2287,12 +2339,12 @@ pub(super) mod tests {
                 assert!(viewer.can_land_attention());
 
                 viewer.restart_terminal("obj_term".into(), window, cx);
-                assert!(viewer.restart_confirmation.is_some());
+                assert!(viewer.confirmation.is_some());
                 assert!(!viewer.can_land_attention());
                 assert!(!viewer.terminals.card("obj_term").unwrap().restarting);
                 assert_eq!(smol::block_on(smol::future::poll_once(receipt.received())), Some(Err(MENTION_PASTE_NOT_READY)));
 
-                viewer.finish_restart_confirmation(RestartButton::Cancel);
+                viewer.answer_confirmation(false);
                 assert!(viewer.can_land_attention());
                 assert!(!stopped.is_closed());
             }).unwrap();
@@ -2748,6 +2800,71 @@ pub(super) mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_shell_gets_the_keys_of_tiles_and_the_board_the_same_with_shift() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+        use serde_json::json;
+
+        with_keyboard_board(json!([
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let (writes, _stop) = record_terminal(viewer, "obj_term");
+                viewer.selection.select("obj_term");
+                viewer.terminals.focus("obj_term".into());
+                for (key, code) in [("ctrl-w", 0x17), ("ctrl-t", 0x14), ("ctrl-n", 0x0e), ("ctrl-o", 0x0f)] {
+                    press_viewer_key(viewer, window, cx, key);
+                    assert_eq!(writes.try_recv().as_deref(), Some(&[code][..]), "{key}");
+                }
+                assert!(viewer.confirmation.is_none() && viewer.editor.is_none() && !viewer.edits.busy());
+
+                press_viewer_key(viewer, window, cx, "ctrl-shift-w");
+                assert!(viewer.confirmation.is_some());
+                press_viewer_key(viewer, window, cx, "escape");
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                press_viewer_key(viewer, window, cx, "ctrl-shift-n");
+                assert!(viewer.editor.is_some());
+                assert_eq!(writes.try_recv(), None);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_typed_before_a_new_terminal_is_up_reaches_it() {
+        use super::super::tests::{keyboard_scene, press_viewer_key, with_keyboard_board};
+        use easl_desktop::{EditOutcome, Follower, Link};
+        use serde_json::json;
+
+        with_keyboard_board(json!([]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let mut follower = Follower::new(Link::Socket("/fixture/host.sock".into()));
+                let (_updates, host, _answers, _worker) = follower.connect(viewer.target.clone());
+                viewer.host = Some(host);
+                press_viewer_key(viewer, window, cx, "ctrl-t");
+                for key in ["l", "s", "enter"] {
+                    press_viewer_key(viewer, window, cx, key);
+                }
+                viewer.edits.finish(Ok(EditOutcome::Created("obj_new".into())));
+                let scene = keyboard_scene("brd_keyboard", Some("open_keyboard"), json!([
+                    {"id": "obj_new", "type": "terminal", "rev": 1, "z": 0,
+                     "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {}},
+                ]));
+                viewer.install(scene, viewer.viewport(window));
+                viewer.terminal_opened("obj_new", window);
+                assert_eq!(viewer.terminals.typing(), Some("obj_new"));
+                press_viewer_key(viewer, window, cx, "x");
+                let (writes, _stop) = record_terminal(viewer, "obj_new");
+                viewer.type_early(cx);
+                press_viewer_key(viewer, window, cx, "y");
+                let typed: Vec<u8> = std::iter::from_fn(|| writes.try_recv()).flatten().collect();
+                assert_eq!(typed, b"ls\rxy");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn new_note_from_the_file_menu_releases_a_typing_terminal() {
         use super::super::{app_menu::Invoke, browser_tiles::tests::with_page, shortcuts_config::Action};
         use easl_desktop::Scene;
@@ -2852,7 +2969,7 @@ pub(super) mod tests {
                 viewer.camera.center_on(frame, viewport);
                 viewer.selection.select("obj_origin");
                 viewer.terminals.focus("obj_origin".into());
-                let at = center(viewport);
+                let at = super::super::center(viewport);
                 assert_eq!(viewer.terminal_at(at, false).map(|(id, _)| id), Some("obj_origin"));
                 (at, origin, destination)
             }).unwrap();

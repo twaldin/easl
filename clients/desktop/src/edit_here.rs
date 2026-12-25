@@ -2,9 +2,8 @@
 //! tile. It runs where the board is, so a board of another host opens that host's file.
 
 use super::content_links::{live_code_path, resolved};
-use super::file_open::{GAP, clear_spot, taken};
 use super::{Viewer, code_tiles::Layout};
-use easl_desktop::{BoardObject, EditAction, Frame, Kind};
+use easl_desktop::{BoardObject, EditAction, Kind};
 use gpui::{Context, Window};
 
 /// Run by `sh` with the line and the path. The host's login shell reads no interactive settings,
@@ -85,9 +84,8 @@ impl Viewer {
         }
         let Some(tile) = scene.object(&target.tile) else { return };
         let from = tile.frame;
-        let beside = Frame { x: from.x + from.w + GAP, y: from.y, w: 720., h: from.h.clamp(400., 800.) };
         let edit = EditAction::RunTerminal {
-            frame: clear_spot(beside, &taken(scene)),
+            frame: self.frame_beside(from, [720., from.h.clamp(400., 800.)], window),
             title: target.path.rsplit('/').next().unwrap_or_default().to_owned(),
             command: command(&target.path, target.line),
             cwd: tile.file_root.as_deref().filter(|root| !root.is_empty())
@@ -102,9 +100,8 @@ impl Viewer {
     /// The host made the terminal: it comes whole into view with the keys, unless the user went on
     /// to something else that takes them.
     pub(super) fn editor_opened(&mut self, id: &str, window: &Window) {
-        let Some(frame) = self.scene.as_ref().and_then(|scene| scene.object(id)?.drawable_frame()) else { return };
         let free = !self.navigation_takes_text() && self.terminals.typing().is_none() && self.browser_typing(window).is_none();
-        self.show_link_target_in(id, frame, self.navigation_viewport(window));
+        self.show_new(id, window);
         if free {
             self.terminals.focus(id.to_owned());
         }

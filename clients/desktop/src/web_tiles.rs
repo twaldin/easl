@@ -2,13 +2,13 @@
 //! video that the user is in.
 
 use super::browser_tiles::{LOCAL, Opening};
-use super::file_open::{clear_spot, taken};
+use super::file_open::CODE;
 use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
 use super::view_render::{self, Ask};
 use super::web_message::Target;
 use super::web_page::{self, Act, Control, Drawn, Left, Memory, Source, Wires};
 use super::{
-    Availability, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, center, graph_body, image_tiles::{Art, rendered}, xy,
+    Availability, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, graph_body, image_tiles::{Art, rendered}, xy,
 };
 use easl_desktop::{browser_surface::Picture, client_link::Failure};
 use easl_desktop::{BatchEdit, BoardObject, EditAction, Frame, Kind, Link, PasteObject, Scene};
@@ -749,8 +749,7 @@ impl Viewer {
                     Some(scene) => {
                         let epoch = scene.epoch;
                         if reference.is_some() {
-                            let [x, y] = self.camera.world(center(self.viewport(window)));
-                            let frame = clear_spot(Frame { x: x - 300., y: y - 190., w: 600., h: 380. }, &taken(scene));
+                            let frame = self.new_tile_frame(CODE, window);
                             let edit = self.edits.author(epoch, EditAction::CreateCode {
                                 frame, path, range: Some(line..=line), reference, require_location: false,
                             });
@@ -783,8 +782,7 @@ impl Viewer {
             self.edits.notice = Some("Another edit is still saving.".into());
             return cx.notify();
         }
-        let [x, y] = self.new_tile_middle(self.navigation_viewport(window), [640., 506.]);
-        let frame = clear_spot(Frame { x: x - 320., y: y - 253., w: 640., h: 506. }, &taken(scene));
+        let frame = self.new_tile_frame([640., 506.], window);
         let (epoch, rev) = (scene.epoch, scene.revision);
         let group = self.entered_group.clone();
         let tile = PasteObject {

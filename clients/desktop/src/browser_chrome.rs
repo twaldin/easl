@@ -18,6 +18,8 @@ use smol::channel::{self, Sender};
 use std::{collections::HashMap, ops::Range};
 
 pub(super) const HEIGHT: f64 = 28.;
+/// A new page's size, as Swift has it.
+const NEW_BROWSER: [f64; 2] = [1000., 726.];
 const URL_BYTES: usize = 16 * 1024;
 const INVALID_URL: &str = "Not an address";
 
@@ -355,22 +357,8 @@ impl Viewer {
         if self.edits.busy() {
             return;
         }
-        let (w, h) = (720., 460.);
-        let [x, y] = self.new_tile_middle(self.viewport(window), [w, h]);
-        self.open_browser_field(
-            Destination::New(
-                Frame {
-                    x: x - w / 2.,
-                    y: y - h / 2.,
-                    w,
-                    h,
-                },
-                epoch,
-            ),
-            String::new(),
-            window,
-            cx,
-        );
+        let frame = self.new_tile_frame(NEW_BROWSER, window);
+        self.open_browser_field(Destination::New(frame, epoch), String::new(), window, cx);
     }
 
     pub(super) fn review_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -10,7 +10,7 @@ use crate::text_input::{self, Commit, Composition, Key, LINE, LINE_BYTES, TextIn
 use crate::{Launch, Source};
 use easl_desktop::{BoardTarget, Link, Relay};
 use gpui::{
-    Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Window, div, prelude::*,
+    Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Window, div, prelude::*,
     px, };
 use serde::{Deserialize, Serialize};
 use smol::channel::{Receiver, Sender};
@@ -918,7 +918,7 @@ impl Connect {
 }
 
 /// A dialog's button, `lit` if it is the one to press or the choice that is on.
-pub(super) fn button(label: &'static str, focused: bool, lit: bool) -> Div {
+pub(super) fn button(label: impl Into<SharedString>, focused: bool, lit: bool) -> Div {
     div()
         .flex_none()
         .h(px(32.))
@@ -934,7 +934,7 @@ pub(super) fn button(label: &'static str, focused: bool, lit: bool) -> Div {
         .text_color(rgb(INK))
         .text_size(px(13.))
         .cursor_pointer()
-        .child(label)
+        .child(label.into())
 }
 
 pub(super) struct Connection {
