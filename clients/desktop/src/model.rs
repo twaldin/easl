@@ -105,8 +105,10 @@ pub struct Comparison {
     pub base: String,
     pub git_ref: String,
     pub paths: Vec<String>,
-    /// Two commits, so none of it is in the working tree.
-    pub commits: bool,
+    /// The commit to compare in place of the working tree.
+    pub head: String,
+    /// Files marked as viewed, each with what its diff was then.
+    pub viewed: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -984,6 +986,9 @@ struct Props<'a> {
     #[cfg(feature = "viewer")]
     #[serde(borrow, rename = "lastChanges")]
     last_changes: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow)]
+    viewed: Option<&'a RawValue>,
     #[serde(borrow)]
     members: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -1018,15 +1023,20 @@ impl Props<'_> {
 
     #[cfg(feature = "viewer")]
     fn comparison(&self) -> Comparison {
+        use std::collections::BTreeMap;
+
         let git_ref = text(self.git_ref).unwrap_or_default();
+        let head = text(self.head).unwrap_or_default();
         let paths = parse::<Vec<serde_json::Value>>(self.paths).unwrap_or_default();
+        let viewed = parse::<BTreeMap<String, serde_json::Value>>(self.viewed).unwrap_or_default();
         Comparison {
             root: text(self.root).unwrap_or_default(),
             base: text(self.base).filter(|base| !base.is_empty())
-                .unwrap_or_else(|| if git_ref.is_empty() { "HEAD" } else { "merge-base" }.into()),
+                .unwrap_or_else(|| if git_ref.is_empty() && head.is_empty() { "HEAD" } else { "merge-base" }.into()),
             git_ref,
+            head,
             paths: paths.iter().filter_map(|path| path.as_str()).map(str::to_owned).collect(),
-            commits: text(self.head).is_some_and(|head| !head.is_empty()),
+            viewed: viewed.into_iter().filter_map(|(path, print)| Some((path, print.as_str()?.to_owned()))).collect(),
         }
     }
 

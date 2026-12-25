@@ -1,5 +1,6 @@
 use super::board_tabs::BoardKey;
 use super::{Availability, BODY_ZOOM, Browsers, CanvasHit, CardText, TILE_HEADER, Viewer, bodied, graph_body, in_card, pixels, titled, xy};
+use super::changes_tiles::Layout as ChangesLayout;
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
 use super::icons;
 use super::miniature::Paper;
@@ -441,7 +442,7 @@ enum ScrollRoute {
     Browser(super::browser_tiles::Wheel),
     BrowserHandoff { shift: bool },
     Code { id: String, rev: u64, layout: CodeLayout },
-    Changes { id: String, rev: u64, layout: CodeLayout },
+    Changes { id: String },
     Note { id: String, rev: u64 },
     Question { id: String },
     Graph { id: String, rev: u64, zoom: f64 },
@@ -1866,10 +1867,8 @@ impl Viewer {
                     }
                     return true;
                 }
-                ScrollRoute::Changes { id, rev, layout } => {
-                    if self.changes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), *layout)
-                        || self.changes.retry_due(id, *rev)
-                    {
+                ScrollRoute::Changes { id } => {
+                    if self.changes.scroll(id, CodeTiles::scroll_delta(event.delta, zoom)) {
                         cx.notify();
                     }
                     return true;
@@ -1988,20 +1987,12 @@ impl Viewer {
                     }
                 }
                 Kind::Changes
-                    if let Some(layout) = CodeLayout::new(object, frame, zoom)
-                        && layout.rows.contains(position)
-                        && self.changes.can_scroll(id, rev, delta, layout) =>
+                    if ChangesLayout::new(object, frame, zoom).is_some_and(|layout| layout.body.contains(position))
+                        && self.changes.can_scroll(id, delta) =>
                 {
-                    let moved = self.changes.scroll(id, rev, delta, layout);
-                    if moved || self.changes.retry_due(id, rev) {
-                        cx.notify();
-                    }
-                    if moved {
-                        route = ScrollRoute::Changes { id: id.clone(), rev, layout };
-                    } else {
-                        // The preview limit's footer consumes this tick without starting a gesture.
-                        return true;
-                    }
+                    self.changes.scroll(id, delta);
+                    cx.notify();
+                    route = ScrollRoute::Changes { id: id.clone() };
                 }
                 Kind::Note
                     if let Some(layout) = NoteLayout::new(frame, zoom, object.content_zoom)

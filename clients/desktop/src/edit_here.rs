@@ -39,7 +39,7 @@ pub(super) struct EditTarget {
 impl Viewer {
     /// What Edit Here opens for `object`: the row under `at`, or the one a command means when no
     /// pointer aims it.
-    pub(super) fn edit_target(&self, object: &BoardObject, at: Option<[f64; 2]>) -> Option<EditTarget> {
+    pub(super) fn edit_target(&self, object: &BoardObject, at: Option<[f64; 2]>, window: &Window) -> Option<EditTarget> {
         let scene = self.scene.as_ref()?;
         let layout = Layout::new(object, self.camera.screen_frame(object.frame), self.camera.zoom());
         let (path, line) = match object.kind {
@@ -49,10 +49,7 @@ impl Viewer {
                 (path, row.or_else(|| Some(self.code_aim(object)?.line)).unwrap_or(1))
             }
             Kind::Changes => {
-                let (row, window) = self.changes.row_at(&object.id, layout?, at?)?;
-                let nav = window.changes.as_ref()?;
-                let (path, line) = nav.target(row - window.start)?;
-                (resolved(path, nav.worktree()).into_owned(), line?)
+                self.changed_line(object, at?, window)?
             }
             _ => return None,
         };
@@ -62,7 +59,7 @@ impl Viewer {
     /// The Edit Here command, on the selected code tile.
     pub(super) fn edit_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.scene.as_ref().zip(self.selection.single())
-            .and_then(|(scene, id)| self.edit_target(scene.object(id)?, None));
+            .and_then(|(scene, id)| self.edit_target(scene.object(id)?, None, window));
         match target {
             Some(target) => self.edit_here(target, window, cx),
             None => {

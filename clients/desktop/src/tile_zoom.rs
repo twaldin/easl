@@ -204,14 +204,11 @@ impl Viewer {
         let before = code(object);
         object.show_level(Some(level));
         match object.kind {
-            Kind::Code | Kind::Changes => {
+            Kind::Code => {
                 let Some(layouts) = before.zip(code(object)) else { return };
-                if object.kind == Kind::Code {
-                    self.code.rescale(id, layouts, at[1]);
-                } else {
-                    self.changes.rescale(id, layouts, at[1]);
-                }
+                self.code.rescale(id, layouts, at[1]);
             }
+            Kind::Changes => self.changes.hold(id, at[1] - graph_body(frame(object), zoom).y),
             Kind::Note => {
                 if let Some(layout) = NoteLayout::new(frame(object), zoom, level) {
                     self.notes.hold(id, at[1] - layout.rows.y);

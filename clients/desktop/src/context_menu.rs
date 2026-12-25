@@ -470,7 +470,7 @@ impl Viewer {
         let Some(scene) = self.scene.as_ref() else { return };
         let selected: Vec<_> = if board { Vec::new() } else { self.selection.objects(scene).collect() };
         let one = if let [object] = selected[..] { Some(object) } else { None };
-        let file = one.and_then(|object| self.edit_target(object, aim));
+        let file = one.and_then(|object| self.edit_target(object, aim, window));
         let facts = Facts {
             objects: scene.objects.iter().any(|object| object.drawable_frame().is_some()),
             live: matches!(self.availability, super::Availability::Live),
@@ -509,6 +509,7 @@ impl Viewer {
         match object.kind {
             Kind::Terminal => self.terminal_selected_text(&object.id),
             Kind::Code => self.code_selected_text(&object.id),
+            Kind::Changes => self.changes_selected_text(&object.id),
             _ => None,
         }
     }

@@ -14611,11 +14611,13 @@ def prove_note_tiles(box, viewer, easld, receipt, save):
 
 CHANGES_FRAME = (32, 64, 602, 270)
 CHANGES_OFFSCREEN = (32, 760, 602, 270)
-CHANGES_BODY_TOP = TILE_HEADER + 1 + 4 + 16
+# The rows begin under the title and a strip that says what is compared.
+CHANGES_BODY_TOP = TILE_HEADER + 1 + 28
+CHANGES_ROW = {"file": 28, "hunk": 24}
 CHANGES_LINES = 400
 # Each tenth line is replaced by the line 512 later, so a row's number says whether it was removed or added.
 CHANGES_EDITED = 512
-CHANGES_BG = {"file": "header", "added": "diff_added", "removed": "diff_removed"}
+CHANGES_BG = {"file": "header", "hunk": "header", "added": "diff_added", "removed": "diff_removed", "context": "body"}
 
 
 def changes_source(edited=(), first=False):
@@ -14632,24 +14634,27 @@ def changes_git(box, root, *args):
     return done.stdout.decode()
 
 
-def changes_kind(line):
-    if line.startswith(("diff --git ", "diff --cc ")):
-        return "file"
-    if line.startswith(("--- a/", "+++ b/", "--- /dev/null", "+++ /dev/null")) or line.startswith("@@"):
-        return "plain"
-    return {"+": "added", "-": "removed", " ": "context"}.get(line[:1], "plain")
-
-
 def changes_expected(box, root):
-    """The diff the tile must show, as git prints it for the tile's props, with each row's background and number."""
+    """The rows the tile must show of the diff that git prints for its props: the file's name, then each hunk's place
+    and lines, with the number in each line and how far down the row begins."""
     text = changes_git(box, root, "diff", "--no-ext-diff", "--no-textconv", "--color=never", "--no-relative", "-M",
                        "-U3", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--", "diffed.txt")
-    rows = []
-    for line in text.splitlines():
-        kind = changes_kind(line)
-        number = int(line[2:5]) if kind in ("added", "removed", "context") else None
-        rows.append(dict(bg=CHANGES_BG.get(kind, "body"), number=number, kind=kind))
+    rows, top = [], 0
+
+    def add(kind, number=None):
+        nonlocal top
+        rows.append(dict(kind=kind, number=number, top=top))
+        top += CHANGES_ROW.get(kind, 16)
+
+    add("file")
+    for line in text[text.index("\n@@ ") + 1:].splitlines():
+        kind = "hunk" if line.startswith("@@ ") else {"+": "added", "-": "removed", " ": "context"}[line[0]]
+        add(kind, None if kind == "hunk" else int(line[2:5]))
     return rows
+
+
+def changes_length(rows):
+    return rows[-1]["top"] + CHANGES_ROW.get(rows[-1]["kind"], 16)
 
 
 def changes_tile_pixels(image, rect, expected):
@@ -14659,33 +14664,39 @@ def changes_tile_pixels(image, rect, expected):
             and match(image.getpixel((x - 1, y + h // 2)), "background")
             and match(image.getpixel((x, y + h // 2)), "edge"),
             f"changes tile frame moved from {rect}")
-    top = y + CHANGES_BODY_TOP
-    count = (h - CHANGES_BODY_TOP - 1) // 16
-    observed = []
-    for index in range(count):
-        row_top = top + index * 16
-        rgb = image.getpixel((x + w - 12, row_top + 8))
-        bg = next((name for name in ("body", *CHANGES_BG.values()) if match(rgb, name)), None)
-        require(bg is not None, f"changes row {index} has an unexpected background {rgb}")
-        mask = image.crop((x + 18, row_top, x + w - 14, row_top + 16)).getchannel("R").point(CODE_INK)
-        groups = ink_bands(mask.getprojection()[0], gap=12)
-        number = None
-        if len(groups) == 11:
-            number = 0
-            for left, right in groups[1:]:
-                number = (number << 1) | (right - left >= 15)
-        observed.append((bg, number, bool(groups)))
-    require(all(ink for _, _, ink in observed), f"changes body has a blank row: {observed}")
-    matches = [start for start in range(len(expected) - count + 1)
-               if all(expected[start + i]["bg"] == bg and expected[start + i]["number"] == number
-                      for i, (bg, number, _) in enumerate(observed))]
-    require(len(matches) == 1, f"changes rows {observed} match the diff at {matches}")
-    first = matches[0]
-    shown = expected[first:first + count]
-    require(not bright_pixels(image, (x + 6, top + count * 16, x + w - 16, y + h - 1)),
-            "changes tile drew part of a row below its last whole one")
-    kinds = {kind: sum(row["kind"] == kind for row in shown) for kind in ("file", "added", "removed", "context")}
-    return dict(first_row=first, last_row=first + count - 1, rows=count, **kinds)
+    top, page = y + CHANGES_BODY_TOP, h - 1 - CHANGES_BODY_TOP
+    column = [next((name for name in set(CHANGES_BG.values()) if match(image.getpixel((x + w - 12, top + at)), name)), None)
+              for at in range(page)]
+    # The file's name stays over the rows that scroll under it.
+    require(set(column[2:26]) == {"header"}, f"the file's name is not at the top: {column[:28]}")
+    numbers = {}
+
+    def number(at):
+        if at not in numbers:
+            # The text begins after two numbers of three digits and the sign.
+            mask = image.crop((x + 74, top + at, x + w - 14, top + at + 16)).getchannel("R").point(CODE_INK)
+            groups = ink_bands(mask.getprojection()[0], gap=12)
+            numbers[at] = sum((right - left >= 15) << bit for bit, (left, right) in zip(range(9, -1, -1), groups[1:])) \
+                if len(groups) == 11 else None
+        return numbers[at]
+
+    def shows(offset):
+        for row in expected[1:]:
+            at, height = row["top"] - offset, CHANGES_ROW.get(row["kind"], 16)
+            if at < 28 or at + height > page:
+                continue
+            if {column[at + 1], column[at + height - 2]} != {CHANGES_BG[row["kind"]]} or number(at) != row["number"]:
+                return False
+        return True
+
+    limit = changes_length(expected) - page
+    offsets = [offset for offset in sorted({*range(0, limit, 4), limit}) if shows(offset)]
+    require(len(offsets) == 1, f"the changes rows match the diff at {offsets}: {column}, {numbers}")
+    offset = offsets[0]
+    shown = [n for n, row in enumerate(expected) if row["top"] < offset + page and
+             row["top"] + CHANGES_ROW.get(row["kind"], 16) > offset]
+    kinds = {kind: sum(expected[n]["kind"] == kind for n in shown) for kind in ("file", "hunk", "added", "removed", "context")}
+    return dict(offset=offset, at_end=offset == limit, **kinds)
 
 
 def changes_fallback_pixels(image, rect):
@@ -14820,8 +14831,8 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
             edited = set(range(10, CHANGES_LINES + 1, 10))
             (root / "diffed.txt").write_text(changes_source(edited), encoding="utf-8")
             expected = changes_expected(box, root)
-            # Four file rows, then a hunk of three context rows each side of each edit, none after the last line.
-            require(len(expected) == 4 + 40 * 9 - 3, f"unexpected fixture diff of {len(expected)} rows")
+            # The file, then a hunk of three context rows each side of each edit, none after the last line.
+            require(len(expected) == 1 + 40 * 9 - 3, f"unexpected fixture diff of {len(expected)} rows")
             board = rpc(endpoint, "board.open", root=str(root))["board"]
             box.identities[board] = f"<changes-{mode}-board>"
 
@@ -14844,17 +14855,22 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
             with changes_proxy(proxy, endpoint) as (reads, total_rpcs), box.child(
                     f"changes-{mode}", viewer, *access, "--board", board, "--no-recent", env=env) as (proc, _):
                 window = Window(box, display, proc)
-                dx, dy = window.width // 2 - 440, window.canvas_height // 2 - 240
+                zoom, *delta = PerfBoard(rpc(endpoint, "board.get", board=board)["objects"]).fit(window)
+                require(zoom == 1, f"the board opens at {zoom}")
+                dx, dy = map(round, delta)
                 x, y, w, h = rect = translated(CHANGES_FRAME, (dx, dy))
                 inside, outside = (x + w // 2, y + h // 2), (x - 18, y + h // 2)
                 move = ("mousemove", "--window", window.id)
-                wanted = dict(main=1)
+                # Over a socket the viewer asks git itself. A relay leads only to the host, which gives the
+                # diff out in parts of 200 rows.
+                parts = 0 if mode == "socket" else 2
+                wanted = dict(main=parts)
 
-                def look(label, *, first=None, last=None, rows=expected, shift=0):
+                def look(label, *, offset=None, at_end=False, rows=expected, shift=0):
                     def pixels(image):
                         result = changes_tile_pixels(image, translated(rect, (0, shift)), rows)
-                        require(first is None or result["first_row"] == first, f"wanted first row {first}: {result}")
-                        require(last is None or result["last_row"] == last, f"wanted last row {last}: {result}")
+                        require(offset is None or result["offset"] == offset, f"wanted {offset} px scrolled: {result}")
+                        require(result["at_end"] or not at_end, f"wanted the end: {result}")
                         return dict(canvas_pan_y=shift, **result)
 
                     name = f"changes-{mode}-{label}"
@@ -14866,7 +14882,7 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
                     require(actual == wanted, f"{mode}: {label} changes reads {actual}, expected {wanted}")
                     detail[label] = actual
 
-                initial = look("initial", first=0)
+                initial = look("initial", offset=0)
                 require(initial["file"] == 1 and initial["added"] and initial["removed"] and initial["context"],
                         f"the first rows lack a file header, additions, removals or context: {initial}")
                 checkpoint("initial_reads")
@@ -14880,7 +14896,7 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
                 quiet(proc)
                 started = time.monotonic()
                 changes_wheel_frame(window, rect, 5, detail)
-                step = look("down")["first_row"]
+                step = look("down")["offset"]
                 require(step > 0, f"wheel down did not scroll the diff: {step}")
                 for _ in range(4):
                     for button in (5, 4):
@@ -14889,23 +14905,21 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
                 time.sleep(SETTLE_S)
                 started = time.monotonic()
                 changes_wheel_frame(window, rect, 4, detail)
-                look("up", first=0)
+                look("up", offset=0)
 
                 time.sleep(SETTLE_S)
                 started = time.monotonic()
                 window.xdo(*move, *inside, "click", "--delay", 12, 5, *move, *outside, "click", "--delay", 12, 5)
-                look("same-burst-outside", first=2 * step)
-                detail.update(wheel_rows_per_tick=step, crossing_first_row=2 * step)
+                look("same-burst-outside", offset=2 * step)
+                detail.update(wheel_px_per_tick=step)
 
                 time.sleep(SETTLE_S)
                 started = time.monotonic()
-                window.xdo(*move, *inside, "click", "--repeat", len(expected) // step + 2, "--delay", 2, 5)
-                bottom = look("bottom", last=len(expected) - 1)
-                # The first window holds 200 rows; the rest come in one later window, never one per tick.
-                wanted["main"] = reads(board, ids)["main"]
-                require(2 <= wanted["main"] <= 3, f"{mode}: reading to the end took {wanted['main']} windows")
+                ticks = changes_length(expected) // step + 2
+                window.xdo(*move, *inside, "click", "--repeat", ticks, "--delay", 2, 5)
+                bottom = look("bottom", at_end=True)
                 checkpoint("scrolled_reads")
-                detail["bottom_first_row"] = bottom["first_row"]
+                detail["bottom_offset"] = bottom["offset"]
 
                 time.sleep(SETTLE_S)
                 started = time.monotonic()
@@ -14917,7 +14931,7 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
                     require(top is not None, "fresh wheel at the diff's end did not pan the canvas")
                     shift = top - (y + 1)
                     current = changes_tile_pixels(image, translated(rect, (0, shift)), expected)
-                    require(current["last_row"] == len(expected) - 1, "edge handoff scrolled the diff")
+                    require(current["at_end"], "edge handoff scrolled the diff")
                     return dict(canvas_pan_y=shift, **current)
 
                 name = f"changes-{mode}-fresh-bottom-pan"
@@ -14938,32 +14952,35 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
 
                 (root / "diffed.txt").write_text(changes_source(edited, first=True), encoding="utf-8")
                 revised = changes_expected(box, root)
-                require(revised[4]["kind"] == "plain" and revised[5]["number"] == 1
-                        and revised[6]["number"] == 1 + CHANGES_EDITED, "the edit must open a new first hunk")
+                require(revised[1]["kind"] == "hunk" and revised[2]["number"] == 1
+                        and revised[3]["number"] == 1 + CHANGES_EDITED, "the edit must open a new first hunk")
                 started = time.monotonic()
                 update = rpc(endpoint, "object.update", board=board, id=ids["main"], rev=main["rev"],
                              props=dict(title="Diff v2"))
                 detail["edit_rev"] = update["object"]["rev"]
-                look("revised", first=0, rows=revised, shift=pan)
-                wanted["main"] += 1
+                # The line at the top stays there, and so the end does.
+                look("revised", at_end=True, rows=revised, shift=pan)
+                wanted["main"] += parts
                 checkpoint("revised_reads")
 
                 started = time.monotonic()
-                travel = 520
-                window.drag((window.width - 20, 560), (window.width - 20, 560 - travel))
+                # To 100 px down the board, clear of the Prompt.
+                travel = CHANGES_OFFSCREEN[1] + dy + pan - 100
+                for part in (travel // 2, travel - travel // 2):
+                    window.drag((window.width - 20, 560), (window.width - 20, 560 - part))
                 shown = translated(CHANGES_OFFSCREEN, (dx, dy + pan - travel))
                 frame(window, receipt, f"changes-{mode}-now-in-viewport",
                       lambda image: changes_tile_pixels(image, shown, revised), started)
-                wanted["offscreen"] = 1
+                wanted["offscreen"] = parts
                 checkpoint("visible_reads")
 
-                # Open from a later window whose file header is no longer in the reply.
-                sx, sy, sw, sh = shown
-                target = sx + sw // 2, sy + CHANGES_BODY_TOP + ((sh - CHANGES_BODY_TOP - 1) // 16 - 1) * 16 + 8
-                window.xdo(*move, *target, "click", "--repeat", len(revised) // step + 2, "--delay", 2, 5)
+                # The number of the last line, whose file and hunk begin far above.
+                sx, sy, _, sh = shown
+                target = sx + 24, sy + sh - 1 - 8
+                window.xdo(*move, *target, "click", "--repeat", changes_length(revised) // step + 2, "--delay", 2, 5)
                 def scrolled_to_click():
                     result = changes_tile_pixels(window.capture(), shown, revised)
-                    require(result["last_row"] == len(revised) - 1, f"not at the last addition: {result}")
+                    require(result["at_end"], f"not at the last addition: {result}")
                 until("last addition is visible", proc, scrolled_to_click)
                 window.xdo(*move, *target, "click", 1)
 
@@ -14986,10 +15003,12 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
             # The next viewer fits the board as the first one did.
             rpc(endpoint, "object.delete", board=board, id=ids["offscreen"])
 
+            if mode == "socket":
+                rpc(endpoint, "board.close", board=board)
+                continue
             # A host from before changes.preview: one refused read, then the static against and paths lines for good.
             legacy = box.scratch / f"changes-{mode}-legacy.sock"
-            access = (("--socket", legacy) if mode == "socket" else
-                      ("--relay", shlex.join(("nc", "-U", "-N", str(legacy)))))
+            access = "--relay", shlex.join(("nc", "-U", "-N", str(legacy)))
             fallback = detail["older_host"] = {}
             started = time.monotonic()
             with changes_proxy(legacy, endpoint, refuse=True) as (reads, total_rpcs), box.child(

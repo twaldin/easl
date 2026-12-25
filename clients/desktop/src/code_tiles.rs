@@ -26,7 +26,7 @@ use std::{
 };
 
 pub(super) const ROW: f64 = 16.;
-const FONT: f32 = 11.;
+pub(super) const FONT: f32 = 11.;
 /// As many rows as leave a window room to scroll in.
 const MAX_ROWS: usize = 120;
 const PREFETCH: f64 = 24.;
@@ -108,14 +108,11 @@ impl Layout {
 
 pub(super) type ResultCode = Result<CodePreview, PreviewError>;
 
-/// What a windowed preview tile reads and paints: a code tile's source or a changes tile's diff.
+/// What a windowed preview tile reads and paints.
 pub(super) trait Source: Sized + 'static {
     const METHOD: &'static str;
     /// Server error codes that no later read of the same revision can fix.
     const PERMANENT: &'static [&'static str];
-    fn notice(_: &PreviewError) -> Option<&str> {
-        None
-    }
     /// What else than its revision a cached window depends on; none for objects without one.
     fn key(object: &BoardObject) -> Option<u64>;
     fn tiles(viewer: &mut Viewer) -> &mut PreviewTiles<Self>;
@@ -192,9 +189,6 @@ struct Entry {
     shown: f64,
     revealed: Option<usize>,
     direction: f64,
-    notice: Option<gpui::SharedString>,
-    /// Which of the tiles' reads its newest window came from.
-    edition: u64,
     /// The windows show what was there before; the next read replaces them.
     reload: bool,
     follow: Option<Box<Reading>>,
@@ -213,8 +207,6 @@ impl Entry {
             shown: 0.,
             revealed: None,
             direction: 1.,
-            notice: None,
-            edition: 0,
             reload: false,
             follow: None,
         }
@@ -378,7 +370,6 @@ pub(super) struct PreviewTiles<K> {
     completion_frame: u64,
     waiting_for_slot: bool,
     unsupported: bool,
-    editions: u64,
     entries: HashMap<String, Entry>,
     jobs: [Option<Job>; PARALLEL],
     pending_jump: Option<(String, usize)>,
@@ -395,7 +386,6 @@ impl<K> Default for PreviewTiles<K> {
             completion_frame: 0,
             waiting_for_slot: false,
             unsupported: false,
-            editions: 0,
             entries: HashMap::new(),
             jobs: [None, None],
             pending_jump: None,
@@ -479,20 +469,6 @@ impl<K: Source> PreviewTiles<K> {
                 self.jobs[slot].as_mut().unwrap().cancel = None;
             }
         }
-    }
-
-    pub(super) fn observe_with(
-        &mut self, object: &BoardObject, layout: Layout, paint: impl FnOnce(&CodePreview, f64) -> Div,
-    ) -> (Option<Div>, Option<Request>) {
-        let (shown, request) = self.visible_window(object, layout);
-        let body = shown.map(|(entry, window)| paint(window, entry.shown));
-        let body = body.or_else(|| {
-            let notice = self.entries.get(&object.id)?.notice.clone()?;
-            let px = |length: f32| px(length * layout.zoom as f32);
-            Some(div().px(px(8.)).pt(px(4.)).text_size(px(12.)).text_color(rgb(MUTED)).truncate()
-                .child(ZoomText::new(notice, layout.zoom as f32)))
-        });
-        (body, request)
     }
 
     fn visible_window(&mut self, object: &BoardObject, layout: Layout) -> (Option<(&Entry, &CodePreview)>, Option<Request>) {
@@ -614,16 +590,9 @@ impl<K: Source> PreviewTiles<K> {
             } else {
                 let entry = self.entries.get_mut(id).unwrap();
                 entry.slot = None;
-                let notice = result.as_ref().err().and_then(K::notice);
-                repaint |= notice.is_some() && entry.windows[0].is_none();
-                entry.notice = notice.map(|notice| super::short_line(notice).into());
                 repaint |= result.is_ok();
-                if result.is_ok() {
-                    self.editions += 1;
-                    entry.edition = self.editions;
-                    if std::mem::take(&mut entry.reload) {
-                        entry.windows = [None, None];
-                    }
+                if result.is_ok() && std::mem::take(&mut entry.reload) {
+                    entry.windows = [None, None];
                 }
                 entry.receive(result, now, K::PERMANENT);
             }
@@ -699,34 +668,6 @@ impl<K: Source> PreviewTiles<K> {
             if let Some(slot) = entry.slot.take() {
                 self.jobs[slot].as_mut().unwrap().cancel = None;
             }
-        }
-    }
-
-    pub(super) fn reloading(&self, id: &str) -> bool {
-        self.entries.get(id).is_some_and(|entry| entry.reload)
-    }
-
-    /// What the tile holds of its preview, and which read last changed that.
-    pub(super) fn held_windows(&self, id: &str) -> Option<(u64, impl Iterator<Item = &CodePreview>)> {
-        let entry = self.entries.get(id)?;
-        entry.windows[0].as_ref()?;
-        Some((entry.edition, entry.windows.iter().flatten()))
-    }
-
-    /// The first row that shows.
-    pub(super) fn offset(&self, id: &str) -> Option<f64> {
-        self.entries.get(id)?.target
-    }
-
-    /// Scrolls just enough to show `rows`, or as many as fit from the first.
-    pub(super) fn show_rows(&mut self, id: &str, rows: std::ops::Range<usize>, count: usize) {
-        if let Some(entry) = self.entries.get_mut(id)
-            && let Some(at) = entry.target
-        {
-            let (top, bottom) = (rows.start as f64, rows.end as f64 - count as f64);
-            let to = if top < at || bottom > top { top } else { at.max(bottom) };
-            entry.direction = if to < at { -1. } else { 1. };
-            entry.target = Some(to);
         }
     }
 
@@ -811,9 +752,8 @@ impl<K: Source> PreviewTiles<K> {
         if blocked || self.scope.is_none() || self.unsupported || K::key(object).is_none() {
             let style = pen.style(false, FontWeight::NORMAL, [12., ROW], MUTED);
             let lines = object.body().map_or(&[][..], |body| &body.lines);
-            let notice = entry.and_then(|entry| entry.notice.as_deref());
-            for (n, line) in notice.into_iter().chain(lines.iter().map(|line| &**line)).enumerate() {
-                pen.words(line.to_owned(), style, [9., layout.top + n as f64 * ROW], layout.rows.w - 16., 1);
+            for (n, line) in lines.iter().enumerate() {
+                pen.words(line.to_string(), style, [9., layout.top + n as f64 * ROW], layout.rows.w - 16., 1);
             }
             return Small::Drawn;
         }
@@ -1061,12 +1001,12 @@ mod tests {
         code.complete(slot, "obj_code", Ok(Ok(window(1))), Instant::now());
         code.visible_window(&first.objects[0], small);
         assert!(code.scroll("obj_code", 1, 4.5, small));
-        let before = code.offset("obj_code").unwrap();
+        let before = code.entries.get("obj_code").and_then(|entry| entry.target).unwrap();
 
         // The row under the pointer stays there, and then the board has the zoom.
         let y = small.rows.y + 100.;
         code.rescale("obj_code", (small, large), y);
-        let after = code.offset("obj_code").unwrap();
+        let after = code.entries.get("obj_code").and_then(|entry| entry.target).unwrap();
         let under = |offset: f64, layout: Layout| offset + (y - layout.rows.y) / layout.row();
         assert!((under(before, small) - under(after, large)).abs() < 1e-9);
         let zoomed = board(2, serde_json::json!({"path": "source.rs", "zoom": 1.5}));
@@ -1076,7 +1016,7 @@ mod tests {
 
         let other = board(3, serde_json::json!({"path": "other.rs", "zoom": 1.5}));
         assert!(code.sync(Some((1, 1)), 3, Some(&other)).is_empty());
-        assert_eq!(code.offset("obj_code"), None);
+        assert_eq!(code.entries.get("obj_code").and_then(|entry| entry.target), None);
     }
 
     #[test]

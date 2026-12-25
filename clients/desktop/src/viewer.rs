@@ -61,6 +61,8 @@ mod canvas_edit;
 mod captions;
 #[path = "changes_actions.rs"]
 mod changes_actions;
+#[path = "changes_rows.rs"]
+mod changes_rows;
 #[path = "changes_tiles.rs"]
 mod changes_tiles;
 #[path = "close_tiles.rs"]
@@ -170,7 +172,7 @@ use canvas_edit::{
     Draft as DrawingDraft, Drag, DrawGesture, Edits, Finished, Freehand, Gesture, GroupCommand,
     Handle, Lasso, Pointer, Polygon, Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
-use changes_tiles::ChangesTiles;
+use changes_tiles::{ChangesTiles, Layout as ChangesLayout};
 use code_tiles::{CodeInput, CodeTiles, Layout as CodeLayout};
 use connect::Connection;
 use easl_desktop::{
@@ -2783,7 +2785,7 @@ impl Viewer {
             for (id, from, to) in self.code.sync(scope, self.generation, scene) {
                 self.code_input.revise(&id, from, to);
             }
-            self.changes.sync(scope, self.generation, scene);
+            self.changes.sync(scope, scene);
             self.sync_note_previews();
         }
         self.code_nav.keep(|board| self.board_tabs.has_history_board(board));
@@ -3089,6 +3091,7 @@ impl Viewer {
         self.dialogs().into_iter().any(|open| open)
             || self.composer.focused()
             || self.code_input.finding()
+            || self.filters_changes()
             || self.code_input.dragging()
             || !matches!(self.answering.keys(), Keys::Browse)
     }
@@ -3481,6 +3484,7 @@ impl Viewer {
                 || self.composer.focused()
                 || self.answering.typing_note().is_some()
                 || self.code_input.finding()
+                || self.filters_changes()
                 || self.terminals.typing().is_some()
                 || self.browsers.typing(self.selection.single())
             {
@@ -3554,6 +3558,7 @@ impl Viewer {
             && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
             && !self.tile_editing_shortcut(key, window)
             && !self.code_input.finding()
+            && !self.filters_changes()
             && self.answering.typing_note().is_none()
         {
             cx.stop_propagation();
@@ -4615,7 +4620,7 @@ impl Viewer {
             self.clear_walk();
         }
         self.review.leave();
-        if self.code_press(event, window, cx) {
+        if self.code_press(event, window, cx) || self.changes_press(event, window, cx) {
             self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
             return;
@@ -4707,6 +4712,7 @@ impl Viewer {
             return;
         }
         if self.terminal_release(event, window, cx) || self.code_drag(event.position, false, window, cx)
+            || self.changes_drag(event.position, false, window, cx)
             || self.browser_release(event, cx)
         {
             return;
@@ -4836,6 +4842,7 @@ impl Viewer {
             cx.notify();
         }
         if self.terminal_move(event, cx) || self.code_drag(event.position, event.dragging(), window, cx)
+            || self.changes_drag(event.position, event.dragging(), window, cx)
             || self.browser_move(event, window, cx)
         {
             return;
@@ -5086,7 +5093,8 @@ impl Viewer {
         let mut notes = Vec::new();
         let mut diagrams = Vec::new();
         let can_read_notes = matches!(self.availability, Availability::Live) && !board.closed;
-        let changes_keys = self.changes_keys().is_some();
+        let changes_keys = self.changes_keys().map(str::to_owned);
+        let mut changes_in_view = false;
         let mut in_view = 0;
         let mut images_in_view = false;
         let mut handles = None;
@@ -5205,7 +5213,7 @@ impl Viewer {
                             self.miniatures.wait(object);
                             match needs.filter(|_| far && board.opening.is_some()) {
                                 Some(Needs::Code(request)) => sources.push((object, request)),
-                                Some(Needs::Changes(request)) => diffs.push((object, request)),
+                                Some(Needs::Changes) => diffs.push(object),
                                 Some(Needs::Note) => notes.push(object),
                                 Some(Needs::Image(tier)) if can_fetch => previews.push((object, tier)),
                                 _ => {}
@@ -5286,19 +5294,19 @@ impl Viewer {
                 }
             }
             if object.kind == Kind::Changes
-                && let Some(layout) = CodeLayout::new(object, frame, zoom)
-                && viewport.intersects(layout.rows)
+                && let Some(layout) = ChangesLayout::new(object, frame, zoom)
+                && viewport.intersects(layout.body)
             {
-                if can_read_notes {
-                    self.review.follow(&mut self.changes, board, object, layout, window, cx);
-                }
-                let actions = changes_tiles::Actions { review: &self.review, keys: changes_keys, busy: self.edits.reviewing() };
-                let (body, wanted) = self.changes.observe_with(object, layout, |window, offset| {
-                    changes_tiles::paint(object, layout, window, offset, Some((actions, cx)))
-                });
-                content = body;
-                if can_read_notes && let Some(wanted) = wanted {
-                    diffs.push((object, wanted));
+                let look = changes_tiles::Look {
+                    review: &self.review,
+                    keys: changes_keys.as_deref() == Some(object.id.as_str()),
+                    busy: self.edits.reviewing(),
+                    viewed: self.edits.viewed(&object.id),
+                };
+                content = self.changes.paint(object, layout, look, window, cx);
+                changes_in_view = true;
+                if can_read_notes && self.changes.wants(object) {
+                    diffs.push(object);
                 }
             }
             if object.kind == Kind::Note
@@ -5421,11 +5429,13 @@ impl Viewer {
                 break;
             }
         }
-        self.changes.cancel_hidden();
-        for (object, request) in diffs.into_iter().rev() {
-            if !self.changes.start(board, object, request, window, cx) {
+        for object in diffs.into_iter().rev() {
+            if !self.changes.start(board, object, window, cx) {
                 break;
             }
+        }
+        if changes_in_view {
+            self.changes.watch(window, cx);
         }
         self.notes.cancel_hidden();
         for object in notes.into_iter().rev() {

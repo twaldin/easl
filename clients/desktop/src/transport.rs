@@ -4,7 +4,7 @@ use serde_json::{Map, Value, value::RawValue};
 use smol::channel::{Receiver, Sender};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     error::Error,
     fmt, fs,
     io::{self, BufRead, BufReader},
@@ -232,6 +232,12 @@ pub enum EditAction {
         id: String,
         rev: u64,
         enabled: bool,
+    },
+    /// The files of a changes tile that are marked as viewed.
+    Viewed {
+        id: String,
+        rev: u64,
+        viewed: BTreeMap<String, String>,
     },
     Delete {
         id: String,
@@ -1265,7 +1271,7 @@ fn edit_request(
     };
     let method = match edit.action {
         EditAction::Frame { .. } | EditAction::Note { .. } | EditAction::Label { .. }
-        | EditAction::FollowFiles { .. } => "object.update",
+        | EditAction::FollowFiles { .. } | EditAction::Viewed { .. } => "object.update",
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
         | EditAction::CreateBrowser { .. }
@@ -1297,7 +1303,7 @@ fn edit_request(
                 replay: params,
                 opening,
                 kind: "terminal",
-                props: std::collections::BTreeMap::<&str, &str>::new(),
+                props: BTreeMap::<&str, &str>::new(),
                 frame,
                 require_location: None,
             },
@@ -1465,6 +1471,17 @@ fn edit_request(
                 opening,
                 rev: *rev,
                 props: serde_json::json!({"follow": enabled}),
+            },
+        ),
+        EditAction::Viewed { id, rev, viewed } => encode(
+            method,
+            Write {
+                replay: params,
+                id,
+                opening,
+                rev: *rev,
+                // Null takes the prop away.
+                props: serde_json::json!({"viewed": (!viewed.is_empty()).then_some(viewed)}),
             },
         ),
         EditAction::Delete { id } => encode(
@@ -1657,7 +1674,8 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         EditAction::Frame { id, rev, .. }
         | EditAction::Note { id, rev, .. }
         | EditAction::Label { id, rev, .. }
-        | EditAction::FollowFiles { id, rev, .. } => {
+        | EditAction::FollowFiles { id, rev, .. }
+        | EditAction::Viewed { id, rev, .. } => {
             let object = written(result)?;
             if object.id.0 != id.as_str() || object.rev.get() < *rev {
                 return Err(TransportError::InvalidReply(

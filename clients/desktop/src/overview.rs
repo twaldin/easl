@@ -3,7 +3,7 @@
 
 use super::attention::Reason;
 use super::browser_tiles::{self, Browsers};
-use super::changes_tiles::{self, ChangesTiles};
+use super::changes_tiles::ChangesTiles;
 use super::code_tiles::{CodeTiles, Request};
 use super::graph_tiles::GraphTiles;
 use super::image_tiles::{self, Art, Images};
@@ -217,7 +217,7 @@ pub(super) struct Contents<'a> {
 /// What a tile still needs for its picture.
 pub(super) enum Needs {
     Code(Request),
-    Changes(Request),
+    Changes,
     Note,
     Image(u32),
 }
@@ -228,6 +228,7 @@ impl Contents<'_> {
         match object.kind {
             Kind::Terminal => self.terminals.screen_version(&object.id),
             Kind::Browser => self.browsers.still(object).map(|image| image.id.0 as u64),
+            Kind::Changes => self.changes.version(&object.id),
             Kind::Image => self.images.snapshot(&object.id).map(|image| image.id.0 as u64),
             Kind::Html | Kind::Video => self.web.still(&object.id).or_else(|| self.images.snapshot(&object.id))
                 .map(|image| image.id.0 as u64),
@@ -267,7 +268,10 @@ impl Contents<'_> {
                 Small::Waits(read) => Some(read.map(|()| Needs::Note)),
             },
             Kind::Code => waits(self.code.draw_code(object, &mut pen), Needs::Code),
-            Kind::Changes => waits(self.changes.draw_small(object, &mut pen, changes_tiles::draw_small), Needs::Changes),
+            Kind::Changes => match self.changes.draw_small(object, &mut pen, window) {
+                Small::Drawn => None,
+                Small::Waits(read) => Some(read.map(|()| Needs::Changes)),
+            },
             Kind::Question => {
                 question::draw_small(self.board, object, self.chrome, &mut pen);
                 None

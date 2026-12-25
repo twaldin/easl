@@ -1,5 +1,6 @@
 use super::Viewer;
 use super::changes_actions::ReviewStep;
+use super::changes_tiles::Viewed;
 use super::close_tiles::Closed;
 use easl_desktop::{
     Arrow, ArrowEndpoint, BatchEdit, BoardObject, Camera, Drawing, DrawingChange, DrawingStyle,
@@ -1257,6 +1258,7 @@ enum QueuedEdit {
     Ink(SavedStroke),
     Style(Selection, DrawingChange),
     Zoom(Selection, ContentZoom),
+    Viewed { tile: String, viewed: Viewed },
     Replay(Replay),
 }
 
@@ -1337,6 +1339,7 @@ enum PendingAction {
     Close { rest: Vec<String>, begun: bool, after: Closed },
     FollowFiles { enabled: bool, terminal: String },
     FollowCleanup,
+    Viewed { tile: String, viewed: Viewed },
     Group,
     Paste { notice: String, group: Option<String> },
     Ungroup(Selection),
@@ -1728,6 +1731,24 @@ impl Edits {
         }
     }
 
+    /// Has the board keep which files of a changes tile are viewed.
+    pub fn queue_viewed(&mut self, tile: &str, viewed: Viewed) {
+        self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Viewed { tile: other, .. } if other == tile));
+        self.queued.push_back((QueuedEdit::Viewed { tile: tile.to_owned(), viewed }, self.stroke_failure));
+    }
+
+    /// The viewed files of a changes tile that the board does not have yet.
+    pub fn viewed(&self, tile: &str) -> Option<&Viewed> {
+        let queued = self.queued.iter().rev().find_map(|(edit, _)| match edit {
+            QueuedEdit::Viewed { tile: other, viewed } if other == tile => Some(viewed),
+            _ => None,
+        });
+        queued.or_else(|| match self.pending.as_ref()?.action {
+            PendingAction::Viewed { tile: ref other, ref viewed } if other == tile => Some(viewed),
+            _ => None,
+        })
+    }
+
     /// Whether the board does not have every zoom yet that was asked for.
     pub fn zooming(&self) -> bool {
         self.queued.iter().any(|(edit, _)| matches!(edit, QueuedEdit::Zoom(..)))
@@ -1769,6 +1790,11 @@ impl Edits {
                     }).collect();
                     self.restyle(scene, targets)
                 }
+                QueuedEdit::Viewed { tile, viewed } => scene.object(&tile).map(|object| {
+                    self.next += 1;
+                    let action = EditAction::Viewed { id: tile.clone(), rev: object.rev, viewed: viewed.clone() };
+                    self.request(scene.epoch, self.next, action, PendingAction::Viewed { tile, viewed })
+                }),
             };
             if let Some(pending) = &mut self.pending {
                 pending.stroke_failure = stroke_failure;
@@ -2024,6 +2050,10 @@ impl Edits {
                 if enabled { "Following files." } else { "Stopped following files." }
             }
             (PendingAction::FollowCleanup, Ok(EditOutcome::Deleted)) => "Stopped following files.",
+            (PendingAction::Viewed { .. }, Ok(EditOutcome::Updated)) => {
+                self.landed(pending.step);
+                return Finished::Edit;
+            }
             (PendingAction::Arrange, Ok(EditOutcome::Updated)) => {
                 self.landed(pending.step);
                 "Arranged."

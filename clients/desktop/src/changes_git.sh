@@ -1,10 +1,11 @@
-# Reads what a changes tile compares (`list`), or does a Stage, Unstage or Discard, or takes one back (`undo`).
+# Reads what a changes tile compares (`list`), looks whether that may have changed (`look`), or does a Stage,
+# Unstage or Discard, or takes one back (`undo`).
 # The first line printed is the verdict. An action first prepares everything it writes. Then it looks once
 # more that nothing changed, and publishes it in one step. What it replaced stays in $keep for its undo.
 set -f
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_COMMON_DIR
 export LC_ALL=C GIT_OPTIONAL_LOCKS=0
-cut=$1 op=$2 root=$3 ref=$4 tree=$5 base=$6
+cut=$1 op=$2 root=$3 ref=$4 base=$5 tip=$6
 shift 6
 tab=$(printf '\t') nl='
 '
@@ -20,8 +21,18 @@ g() { git --literal-pathspecs -c core.fsmonitor=false "$@"; }
 cd -P -- "$root" 2>/dev/null || quit missing
 prefix=$(g rev-parse --show-prefix 2>/dev/null) && top=$(g rev-parse --show-toplevel && echo .) || quit missing
 if [ -n "$ref" ]; then
-  cd -P -- "$tree" 2>/dev/null && top=$(g rev-parse --show-toplevel && echo .) || quit missing
-  [ "$(g symbolic-ref -q HEAD)" = "refs/heads/${ref#refs/heads/}" ] || quit commits
+  # The worktree that has the branch checked out. Without one, only its commits are left to compare.
+  tree=$(g worktree list --porcelain | while IFS=' ' read -r word rest; do
+    case $word in
+    worktree) at=$rest ;;
+    branch) [ "$rest" != "refs/heads/${ref#refs/heads/}" ] || say "$at" ;;
+    esac
+  done)
+  if [ -n "$tree" ]; then
+    cd -P -- "$tree" 2>/dev/null && top=$(g rev-parse --show-toplevel && echo .) || quit missing
+  else
+    case $op in list | look) tip=$ref ;; *) quit missing ;; esac
+  fi
 fi
 top=${top%"$nl".}
 cd -P -- "$top" && dir=$(g rev-parse --absolute-git-dir && echo .) || quit missing
@@ -39,9 +50,25 @@ for key in $(g config --name-only --get-regexp '^filter\..*\.(clean|process|requ
   esac
 done
 
+# Prints the same for as long as `list` would. The times of files can move without a change.
+look() {
+  how='-c %n:%y:%s'
+  stat $how / >/dev/null 2>&1 || how='-f %N:%Fm:%z'
+  {
+    g for-each-ref
+    g symbolic-ref -q HEAD
+    say "$head"
+    if [ -z "$tip" ]; then
+      stat $how -- "$dir/index"
+      g $off -c diff.relative=false diff --no-ext-diff --ignore-submodules=dirty --name-only -z -- "$@" | xargs -0 stat $how --
+      g ls-files -z --others --exclude-standard -- "$@" | xargs -0 -n 256 sh -c 'stat "$@"; exit 255' sh $how --
+    fi
+  } 2>&1 | cksum
+}
+
 list() {
   case $base in
-  HEAD | head) base=$head ;;
+  HEAD | head) at=HEAD ;;
   merge-base)
     if at=$(g symbolic-ref -q refs/remotes/origin/HEAD); then
       at=${at#refs/remotes/}
@@ -50,10 +77,60 @@ list() {
         g show-ref -q --verify "refs/heads/$at" && break
       done
     fi
-    base=$(g merge-base "$at" HEAD) || quit missing
     ;;
-  *) base=$(g rev-parse -q --verify --end-of-options "$base^{commit}") || quit missing ;;
+  *) at=$base ;;
   esac
+  from=$(g rev-parse -q --verify --end-of-options "$at^{commit}") || quit missing
+  to=$head named=$tip
+  if [ -n "$tip" ]; then
+    to=$(g rev-parse -q --verify --end-of-options "$tip^{commit}") || quit missing
+  else
+    named=$(g symbolic-ref -q --short HEAD)
+  fi
+  if [ -n "$tip" ] || [ "$base" = merge-base ]; then
+    from=$(g merge-base "$from" "$to") || quit missing
+  fi
+
+  # A file over 1 MiB shows as a binary one does, by its name alone.
+  args="$off -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false -c diff.suppressBlankEmpty=false
+    -c core.bigFileThreshold=1m
+    diff --no-ext-diff --no-textconv --color=never --no-relative -M -U3 --src-prefix=a/ --dst-prefix=b/
+    --submodule=short --ignore-submodules=dirty --full-index"
+  export args
+  seen=$(look "$@") loose=0
+  [ -n "$tip" ] || loose=$(g ls-files -z --others --exclude-standard -- "$@" | tr '\000' '\n' | grep -vc '/$')
+  # Each section is led by the line $cut, which the caller makes up so that no file has it.
+  verdict=ok
+  [ -z "$tip" ] || verdict=commits
+  say $verdict "$cut" "$top" "$prefix" "$dir" "$to" "$from" "$named" "$at" "$seen" "$loose" "$cut"
+  if [ -n "$tip" ]; then
+    g $args "$from" "$to" -- "$@" || return
+    say "$cut" "$cut" "$cut" "$cut" "$cut" end
+    return
+  fi
+  g $args "$from" -- "$@" || return
+  say "$cut"
+  g ls-files -z --others --exclude-standard -- "$@" | xargs -0 -n 256 sh -c '
+    n=0
+    for file; do
+      case $file in */) continue ;; -) file=./- ;; esac
+      [ -f "$file" ] || [ -L "$file" ] || continue
+      [ $n -lt 200 ] || break
+      n=$((n + 1))
+      git --literal-pathspecs -c core.fsmonitor=false $args --no-index -- /dev/null "$file"
+    done
+    exit 255' sh 2>/dev/null
+  say "$cut"
+  g $args --raw --no-abbrev --cached "$head" -- "$@" || return
+  say "$cut"
+  g $args --raw --no-abbrev --no-renames -- "$@" || return
+  say "$cut"
+  [ "$from" = "$head" ] || g $args "$head" -- "$@" || return
+  say "$cut" end
+}
+
+case $op in
+list | look)
   n=$#
   for spec; do
     case $spec in
@@ -65,38 +142,10 @@ list() {
   done
   shift "$n"
   [ $# -gt 0 ] || set -- "${prefix:-.}"
-
-  args="$off -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false -c diff.suppressBlankEmpty=false
-    diff --no-ext-diff --no-textconv --color=never --no-relative -M -U3 --src-prefix=a/ --dst-prefix=b/
-    --submodule=short --ignore-submodules=dirty --full-index"
-  export args
-  # Each section is led by the line $cut, which the caller makes up so that no file has it.
-  say ok "$cut" "$top" "$dir" "$head" "$base" "$cut"
-  g $args "$base" -- "$@" || return
-  say "$cut"
-  g ls-files -z --others --exclude-standard -- "$@" | xargs -0 -n 256 sh -c '
-    n=0
-    for file; do
-      case $file in */) continue ;; -) file=./- ;; esac
-      [ -f "$file" ] || [ -L "$file" ] || continue
-      [ $n -lt 64 ] || break
-      n=$((n + 1))
-      git --literal-pathspecs -c core.fsmonitor=false $args --no-index -- /dev/null "$file"
-    done
-    exit 255' sh 2>/dev/null
-  say "$cut"
-  g $args --raw --no-abbrev --cached "$head" -- "$@" || return
-  say "$cut"
-  g $args --raw --no-abbrev --no-renames -- "$@" || return
-  say "$cut"
-  [ "$base" = "$head" ] || g $args "$head" -- "$@" || return
-  say "$cut" end
-}
-
-if [ "$op" = list ]; then
-  list "$@"
+  "$op" "$@"
   exit
-fi
+  ;;
+esac
 
 began=$(date +%s)
 limit=$1 size=$2 place=$3 path=$4 old=$5

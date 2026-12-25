@@ -32,7 +32,7 @@ impl Language {
 
     // A window can start anywhere in a file. Highlight lexical tokens on each displayed row
     // rather than guessing the nesting or parser state of source the host did not send.
-    fn tokens(self, text: &str, mut token: impl FnMut(Range<usize>, u32)) {
+    pub(super) fn tokens(self, text: &str, mut token: impl FnMut(Range<usize>, u32)) {
         if self == Self::Plain {
             return;
         }

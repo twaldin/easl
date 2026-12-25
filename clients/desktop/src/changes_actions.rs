@@ -1,75 +1,32 @@
-//! Stage, Unstage and Discard on changes tiles: the buttons in a diff's headers, the keys of the
-//! tile that has the keyboard, and their undo.
+//! What the user does in a changes tile: Stage, Unstage and Discard and their undo, the keys of the
+//! tile that has the keyboard, and the text that is selected in it.
 
 #[path = "changes_git.rs"]
 mod git;
-pub(super) use git::{Action, header_name, unquoted};
+pub(super) use git::{Action, Diff, Line, Model, Scope, look, read as read_git, wrap};
 
 use super::canvas_edit::{Replay, ReviewReplay};
-use super::changes_tiles::ChangesTiles;
-use super::code_tiles::Layout;
-use super::{Keys, Tool, Viewer};
+use super::changes_tiles::{Layout, Reveal, Shown};
+use super::content_links::resolved;
+use super::{CanvasHit, Keys, Tool, Viewer, xy};
 use crate::answering::typed_key;
-use easl_desktop::{BoardObject, CodeHost, Kind, Scene};
-use git::{Model, Refused, Scope, Status, Swap};
-use gpui::{Context, KeyDownEvent, Window};
+use easl_desktop::{BoardObject, CodeHost, Kind};
+use git::{Refused, Swap};
+use gpui::{Context, KeyDownEvent, MouseDownEvent, Pixels, Point, Window};
 use smol::channel::{self, Receiver};
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{future::Future, ops::Range};
+use unicode_segmentation::UnicodeSegmentation;
 
-/// How many tiles' diffs git reads at once.
-const PARALLEL: usize = 2;
-/// A tile narrower than this has no room for its headers' buttons, nor then for the question of a
-/// Discard, so it does not take the keyboard either.
-pub(super) const BUTTONS_WIDTH: f64 = 240.;
+/// The longest filter.
+const FILTER: usize = 256;
 
 /// An action that git did, which the viewer undoes.
 pub(super) struct ReviewStep {
     pub board: String,
     tile: String,
-    rev: u64,
     scope: Scope,
     top: String,
     swap: Swap,
-}
-
-#[derive(Default)]
-struct Tile {
-    rev: u64,
-    scope: Option<Scope>,
-    /// What git has of the diff, and its number among those read.
-    model: Option<(u64, Arc<Model>)>,
-    reading: Option<u64>,
-    failed: bool,
-    /// The preview last compared with the model, and whether both have the same diff.
-    checked: Option<(u64, bool)>,
-    retried: bool,
-    /// The rows of the diff that the preview has.
-    total: usize,
-    /// The hunk that the keys act on: its file, and its place there.
-    current: Option<(String, usize)>,
-    /// Bring the current hunk into view once the tile has read its diff again.
-    reveal: bool,
-}
-
-impl Tile {
-    /// What git has of the diff that shows.
-    fn model(&self) -> Option<(u64, &Arc<Model>)> {
-        let (number, model) = self.model.as_ref()?;
-        self.checked.is_some_and(|(_, same)| same).then_some((*number, model))
-    }
-
-    /// The hunk now at the current one's place, or the next one if its file went.
-    fn current(&self, model: &Model) -> Option<(usize, usize)> {
-        let (path, hunk) = self.current.as_ref()?;
-        if let Some(file) = model.files.iter().position(|file| file.path() == path && file.hunks() != 0) {
-            return Some((file, (*hunk).min(model.files[file].hunks() - 1)));
-        }
-        model.hunks().find(|&(file, _)| model.files[file].path() > path.as_str()).or_else(|| model.hunks().last())
-    }
-
-    fn pick(&mut self, model: &Model, (file, hunk): (usize, usize)) {
-        self.current = Some((model.files[file].path().to_owned(), hunk));
-    }
 }
 
 /// The Discard button that reads `Discard?`.
@@ -88,28 +45,44 @@ enum Input {
     Key,
 }
 
-/// What a header row of a diff shows and offers.
-pub(super) struct Mark {
-    pub model: u64,
-    pub file: usize,
-    pub hunk: Option<usize>,
-    /// The name of the file that the buttons act on, in its own header.
-    pub name: Option<String>,
-    /// Stage, or Unstage once all of it is staged.
-    pub index: Option<Action>,
-    pub discard: bool,
-    pub state: Option<&'static str>,
-    pub current: bool,
-    pub asked: bool,
+/// Text selected in a hunk, from a line and a place in it to where the pointer is or was let go.
+struct Picked {
+    tile: String,
+    model: u64,
+    hunk: (usize, usize),
+    from: (usize, usize),
+    to: (usize, usize),
+    /// The press was on the line numbers, which takes whole lines.
+    lines: bool,
+    held: bool,
+    moved: bool,
+}
+
+impl Picked {
+    fn bounds(&self) -> [(usize, usize); 2] {
+        [self.from.min(self.to), self.from.max(self.to)]
+    }
+
+    fn text(&self, shown: &Shown) -> String {
+        let lines = &shown.diff.files[self.hunk.0].hunks[self.hunk.1].lines;
+        let [(first, start), (last, end)] = self.bounds();
+        (first..=last).map(|at| {
+            let text = &lines[at].text;
+            let start = if at == first && !self.lines { start } else { 0 };
+            let end = if at == last && !self.lines { end } else { text.len() };
+            &text[start..end]
+        }).collect::<Vec<_>>().join("\n")
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Review {
-    tiles: HashMap<String, Tile>,
-    reads: u64,
     /// The tile that has the keyboard, while it stays the one selected.
     keys: Option<String>,
+    /// That tile's filter takes what is typed.
+    filtering: bool,
     question: Option<Question>,
+    picked: Option<Picked>,
     running: Option<Receiver<()>>,
     /// Buttons came back, maybe under the pointer. GPUI draws them hovered then without noting it, so it
     /// does not draw them again when the pointer leaves: its next move does.
@@ -119,15 +92,13 @@ pub(super) struct Review {
 impl Review {
     pub(super) fn leave(&mut self) {
         self.keys = None;
+        self.filtering = false;
         self.question = None;
+        self.picked = None;
     }
 
     pub(super) fn drop_question(&mut self) -> bool {
         self.question.take().is_some()
-    }
-
-    pub(super) fn forget(&mut self, id: &str) {
-        self.tiles.remove(id);
     }
 
     /// The action under way ends before the viewer does.
@@ -140,111 +111,41 @@ impl Review {
         }
     }
 
-    pub(super) fn mark(&self, id: &str, row: usize, keys: bool) -> Option<Mark> {
-        let tile = self.tiles.get(id)?;
-        let (number, model) = tile.model()?;
-        let (file, hunk) = model.header(row)?;
-        let offers = |action| model.offers(file, hunk, action, tile.total);
-        let target = Question { tile: id.to_owned(), model: number, file, hunk };
-        Some(Mark {
-            model: number,
-            file,
-            hunk,
-            name: hunk.is_none().then(|| model.files[file].name()),
-            index: [Action::Stage, Action::Unstage].into_iter().find(|&action| offers(action)),
-            discard: offers(Action::Discard),
-            state: hunk.and_then(|hunk| match model.files[file].status[hunk] {
-                Status::Unstaged => None,
-                Status::Partial => Some("partly staged"),
-                Status::Staged => Some("staged"),
-                Status::Committed => Some("committed"),
-            }),
-            current: keys && self.keys.as_deref() == Some(id)
-                && hunk.is_some_and(|hunk| tile.current(model) == Some((file, hunk))),
-            asked: self.question.as_ref() == Some(&target),
+    pub(super) fn filtering(&self) -> bool {
+        self.filtering
+    }
+
+    /// Whether the Discard of a file or its hunk waits for a yes.
+    pub(super) fn asks(&self, tile: &str, model: u64, file: usize, hunk: Option<usize>) -> bool {
+        self.question.as_ref().is_some_and(|question| {
+            question.tile == tile && (question.model, question.file, question.hunk) == (model, file, hunk)
         })
     }
 
-    /// Keeps what git has of `object`'s diff in step with the preview that its tile shows.
-    pub(super) fn follow(
-        &mut self, changes: &mut ChangesTiles, scene: &Scene, object: &BoardObject, layout: Layout,
-        window: &mut Window, cx: &mut Context<Viewer>,
-    ) {
-        let Some(comparison) = object.comparison.as_deref().filter(|comparison| !comparison.commits) else { return };
-        let id = &object.id;
-        let Some((edition, windows)) = changes.held_windows(id) else { return };
-        let tile = self.tiles.entry(id.clone()).or_default();
-        if tile.rev != object.rev {
-            *tile = Tile { rev: object.rev, current: tile.current.take(), ..Tile::default() };
+    /// The part of a line that is selected, of a text of `length`, and whether all of the line is.
+    pub(super) fn selected(
+        &self, tile: &str, model: u64, (file, hunk, line): (usize, usize, usize), length: usize,
+    ) -> Option<(Range<usize>, bool)> {
+        let picked = self.picked.as_ref()
+            .filter(|picked| picked.moved && picked.tile == tile && picked.model == model && picked.hunk == (file, hunk))?;
+        let [(first, start), (last, end)] = picked.bounds();
+        if !(first..=last).contains(&line) {
+            return None;
         }
-        let windows: Vec<_> = windows.collect();
-        if let Some((_, model)) = &tile.model
-            && tile.checked.is_none_or(|(checked, _)| checked != edition)
-        {
-            let same = windows.iter().all(|window| model.shows(window));
-            tile.total = windows[0].total;
-            tile.checked = Some((edition, same));
-            if same {
-                self.redrawn = true;
-                tile.retried = false;
-            } else if !changes.reloading(id) && !std::mem::replace(&mut tile.retried, true) {
-                // The files changed between the two reads: once more, both.
-                tile.model = None;
-                changes.reload(id);
-            }
+        if picked.lines {
+            return Some((0..length, true));
         }
-        if let Some((_, model)) = tile.model.as_ref().filter(|_| tile.checked == Some((edition, true)))
-            && !changes.reloading(id)
-        {
-            let model = model.clone();
-            if tile.current.is_none() && self.keys.as_ref() == Some(id) {
-                let top = changes.offset(id).unwrap_or(0.);
-                let seen = |&(file, hunk): &(usize, usize)| {
-                    let row = model.header_row(file, hunk) as f64;
-                    (top..top + layout.count as f64).contains(&row)
-                };
-                let Some(first) = model.hunks().find(seen).or_else(|| model.hunks().next()) else { return };
-                tile.pick(&model, first);
-                tile.reveal = true;
-            }
-            if std::mem::take(&mut tile.reveal)
-                && let Some((file, hunk)) = tile.current(&model)
-            {
-                changes.show_rows(id, model.rows(file, Some(hunk)), layout.count);
-            }
-            return;
-        }
-        let reading = self.tiles.values().filter(|tile| tile.reading.is_some()).count();
-        let tile = self.tiles.get_mut(id).unwrap();
-        if tile.model.is_some() || tile.reading.is_some() || tile.failed || reading >= PARALLEL {
-            return;
-        }
-        let Some(host) = changes.link.as_ref().and_then(CodeHost::of) else { return };
-        let tree = changes.held_windows(id).into_iter().flat_map(|(_, windows)| windows)
-            .find_map(|window| window.changes.as_ref()).map_or("", |changes| changes.worktree());
-        let scope = Scope::new(&scene.root, comparison, tree);
-        self.reads += 1;
-        let read = self.reads;
-        tile.reading = Some(read);
-        tile.scope = Some(scope.clone());
-        let id = id.clone();
-        let work = cx.background_executor().spawn(async move { git::read(&host, &scope).await });
-        cx.spawn_in(window, async move |this, cx| {
-            let model = work.await;
-            let _ = this.update(cx, |viewer, cx| {
-                // Tiles whose turn waits for this one read next.
-                cx.notify();
-                if let Some(tile) = viewer.review.tiles.get_mut(&id).filter(|tile| tile.reading == Some(read)) {
-                    tile.reading = None;
-                    tile.failed = model.is_none();
-                    tile.checked = None;
-                    tile.model = model.map(|model| (read, Arc::new(model)));
-                }
-            });
-        })
-        .detach();
-        self.tiles.retain(|id, _| changes.held_windows(id).is_some());
+        Some((if line == first { start } else { 0 }..if line == last { end } else { length }, false))
     }
+}
+
+/// Which tile asked git for something, and what the notice says once it is done.
+struct Origin {
+    board: String,
+    tile: String,
+    scope: Scope,
+    top: String,
+    done: &'static str,
 }
 
 impl Viewer {
@@ -256,39 +157,76 @@ impl Viewer {
         })
     }
 
+    /// The filter of a changes tile takes what is typed.
+    pub(super) fn filters_changes(&self) -> bool {
+        self.review.filtering && self.changes_keys().is_some()
+    }
+
     fn changes_layout(&self, id: &str) -> Option<Layout> {
         let object = self.scene.as_ref()?.object(id).filter(|object| object.kind == Kind::Changes)?;
         Layout::new(object, self.camera.screen_frame(object.frame), self.camera.zoom())
-            .filter(|layout| layout.rows.w >= BUTTONS_WIDTH * layout.scale)
     }
 
-    /// A press in a diff's header gives its tile the keyboard, at that hunk.
+    /// Gives a tile the keyboard, at `at` or else at the first hunk in view.
     pub(super) fn enter_changes(
-        &mut self, id: &str, model: u64, at: Option<(usize, usize)>, window: &mut Window, cx: &mut Context<Self>,
+        &mut self, id: &str, at: Option<(usize, Option<usize>)>, window: &mut Window, cx: &mut Context<Self>,
     ) {
         if self.changes_keys() != Some(id) {
             self.leave_tile(window, cx);
             self.selection.select(id);
             self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
-            self.review.keys = Some(id.to_owned());
+            if self.changes_layout(id).is_some_and(|layout| layout.has_buttons()) {
+                self.review.keys = Some(id.to_owned());
+            }
         }
-        if let Some(tile) = self.review.tiles.get_mut(id)
-            && let Some((_, shown)) = tile.model.clone().filter(|(number, _)| *number == model)
-            && let Some(at) = at
-        {
-            tile.pick(&shown, at);
+        (self.review.filtering, self.review.picked) = (false, None);
+        match at {
+            Some(at) => self.changes.pick(id, at, Reveal::No),
+            None => self.changes.pick_first(id),
         }
         cx.notify();
     }
 
-    /// A press of a header's button. `model` is the reading of git that drew it.
+    /// A press of a header's button. `model` is the number of the diff that drew it.
     pub(super) fn press_change(
         &mut self, id: &str, action: Action, (model, file, hunk): (u64, usize, Option<usize>),
         window: &mut Window, cx: &mut Context<Self>,
     ) {
-        self.enter_changes(id, model, hunk.map(|hunk| (file, hunk)), window, cx);
+        let question = self.review.question.take();
+        self.enter_changes(id, Some((file, hunk)), window, cx);
+        self.review.question = question;
         self.change(id, action, (model, file, hunk), Input::Click, window, cx);
+    }
+
+    pub(super) fn go_to_changed_file(&mut self, id: &str, file: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.changes.fold(id, file, false);
+        self.enter_changes(id, None, window, cx);
+        self.changes.pick(id, (file, None), Reveal::Top);
+    }
+
+    pub(super) fn toggle_changed_file(&mut self, id: &str, file: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let fold = !self.changes.is_folded(id, file);
+        self.changes.fold(id, file, fold);
+        self.enter_changes(id, Some((file, None)), window, cx);
+    }
+
+    /// Marks a file as viewed, which folds it, or no longer. Whether it is now.
+    pub(super) fn toggle_viewed(&mut self, id: &str, file: usize, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        if self.edit_scene().is_none() {
+            self.edits.notice = Some("Board editing is unavailable.".into());
+            return false;
+        }
+        let Some((viewed, now)) = self.changes.toggle_viewed(id, file) else { return false };
+        self.edits.queue_viewed(id, viewed);
+        self.drain_edits();
+        now
+    }
+
+    pub(super) fn filter_changes(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_changes(id, None, window, cx);
+        self.review.filtering = self.review.keys.is_some();
     }
 
     fn change(
@@ -301,18 +239,16 @@ impl Viewer {
         if self.edits.reviewing() {
             return;
         }
-        let Some(board) = self.edit_scene().map(|scene| scene.board.clone()) else {
+        let Some(scene) = self.edit_scene() else {
             self.edits.notice = Some("Board editing is unavailable.".into());
             return;
         };
-        let Some(tile) = self.review.tiles.get(id) else { return };
-        let Some((_, model)) = tile.model().filter(|(shown, _)| *shown == number) else { return };
-        if !model.offers(file, hunk, action, tile.total) {
-            self.edits.notice = Some(match action {
-                Action::Stage => "Already staged.",
-                Action::Unstage => "Not staged.",
-                Action::Discard => "Nothing uncommitted here.",
-            }.into());
+        let Some(comparison) = scene.object(id).and_then(|object| object.comparison.as_deref()) else { return };
+        let (board, scope) = (scene.board.clone(), Scope::new(&scene.root, comparison));
+        let Some(shown) = self.changes.shown(id).filter(|shown| shown.number == number) else { return };
+        let model = &shown.model;
+        if !model.offers(file, hunk, action) {
+            self.edits.notice = Some(model.refusal(file, action).into());
             return;
         }
         let Some(request) = model.request(file, hunk, action) else {
@@ -323,8 +259,7 @@ impl Viewer {
             self.review.question = Some(target);
             return;
         }
-        let (scope, rev, top) = (tile.scope.clone().unwrap(), tile.rev, model.top.clone());
-        let origin = Origin { board, tile: id.to_owned(), rev, scope, top, done: match action {
+        let origin = Origin { board, tile: id.to_owned(), scope, top: model.top.clone(), done: match action {
             Action::Stage => "Staged.",
             Action::Unstage => "Unstaged.",
             Action::Discard => "Discarded.",
@@ -344,7 +279,6 @@ impl Viewer {
         let origin = Origin {
             board: review.board.clone(),
             tile: review.tile.clone(),
-            rev: review.rev,
             scope: review.scope.clone(),
             top: review.top.clone(),
             done: if replay.direction == Replay::Undo { "Undone." } else { "Redone." },
@@ -381,31 +315,16 @@ impl Viewer {
     fn finish_change(
         &mut self, origin: Origin, replay: Option<ReviewReplay>, done: Result<Swap, Refused>, cx: &mut Context<Self>,
     ) {
-        let Origin { board, tile: id, rev, scope, top, done: said } = origin;
+        let Origin { board, tile, scope, top, done: said } = origin;
         self.review.running = None;
         self.edits.notice = Some(done.as_ref().err().map_or(said, |refused| refused.notice(replay.is_some())).into());
-        let step = done.ok().map(|swap| {
-            ReviewStep { board: board.clone(), tile: id.clone(), rev, scope, top: top.clone(), swap }
-        });
-        self.edits.finish_review(replay, step);
         if self.scene.as_ref().is_some_and(|scene| scene.board == board) {
             self.review.question = None;
-            for (other, tile) in &mut self.review.tiles {
-                if *other == id && tile.rev == rev {
-                    tile.reveal = true;
-                } else if tile.model.as_ref().is_some_and(|(_, model)| model.top != top) {
-                    continue;
-                }
-                *tile = Tile {
-                    rev: tile.rev,
-                    total: tile.total,
-                    current: tile.current.take(),
-                    reveal: tile.reveal,
-                    ..Tile::default()
-                };
-                self.changes.reload(other);
-            }
+            self.review.redrawn = true;
+            self.changes.refresh_worktree(&top, &tile);
         }
+        let step = done.ok().map(|swap| ReviewStep { board, tile, scope, top, swap });
+        self.edits.finish_review(replay, step);
         self.drain_edits();
         cx.notify();
     }
@@ -414,7 +333,7 @@ impl Viewer {
     /// chord answers. Any other drops it.
     pub(super) fn answers_discard(&self, event: &KeyDownEvent) -> bool {
         self.changes_keys().is_some()
-            && matches!(ChangesKey::of(event), Some(ChangesKey::Confirm | ChangesKey::Act(Action::Discard)))
+            && matches!(ChangesKey::of(event), Some(ChangesKey::Confirm | ChangesKey::Act(Action::Discard, _)))
     }
 
     /// Takes a key for the changes tile that has the keyboard, or Enter to give it to the one selected.
@@ -424,6 +343,20 @@ impl Viewer {
         if !self.keyboard.is_focused(window) || self.drag.is_some() || self.space_down {
             return false;
         }
+        if let Some(id) = self.selection.single()
+            && copies(event)
+            && let Some(text) = self.changes_selected_text(id)
+        {
+            cx.stop_propagation();
+            if !held {
+                crate::clipboard::write(cx, text).detach();
+            }
+            return true;
+        }
+        if self.filters_changes() {
+            self.changes_filter_key(event, held, cx);
+            return true;
+        }
         let Some(key) = ChangesKey::of(event) else { return false };
         let Some(id) = self.changes_keys().map(str::to_owned) else {
             if key != ChangesKey::Open || held || self.drawer || self.tool != Tool::Select
@@ -432,12 +365,13 @@ impl Viewer {
                 return false;
             }
             let Some(id) = self.selection.single().map(str::to_owned) else { return false };
-            if self.changes_layout(&id).is_none() || self.changes.held_windows(&id).is_none() {
+            if self.changes_layout(&id).is_none_or(|layout| !layout.has_buttons()) || self.changes.shown(&id).is_none() {
                 return false;
             }
             cx.stop_propagation();
             self.latch_key();
-            self.review.keys = Some(id);
+            self.review.keys = Some(id.clone());
+            self.changes.pick_first(&id);
             cx.notify();
             return true;
         };
@@ -445,102 +379,193 @@ impl Viewer {
         if held && !matches!(key, ChangesKey::Hunk(_) | ChangesKey::File(_)) {
             return true;
         }
+        cx.notify();
         if key == ChangesKey::Leave {
-            self.review.leave();
-            cx.notify();
+            if self.review.picked.take().is_some() {
+                return true;
+            }
+            if self.changes.filter(&id).is_empty() {
+                self.review.leave();
+            } else {
+                self.changes.set_filter(&id, String::new());
+            }
             return true;
         }
-        let tile = self.review.tiles.get_mut(&id);
-        let refused = match &tile {
-            None => Some("Both sides are commits."),
-            Some(tile) => tile.failed.then_some("Git can't act on this diff."),
-        };
-        let Some((tile, (number, model))) = tile.and_then(|tile| {
-            let shown = tile.model().map(|(number, model)| (number, model.clone()))?;
-            Some((tile, shown))
-        }) else {
-            if let Some(refused) = refused.filter(|_| matches!(key, ChangesKey::Act(_))) {
-                self.edits.notice = Some(refused.into());
-                cx.notify();
-            }
+        let Some(shown) = self.changes.shown(&id).cloned() else { return true };
+        if key == ChangesKey::Filter {
+            self.review.filtering = shown.diff.files.len() > 1;
             return true;
-        };
-        let current = tile.current(&model);
+        }
+        let Some((file, hunk)) = self.changes.current(&id) else { return true };
         match key {
-            ChangesKey::Hunk(forward) => {
-                let mut hunks = model.hunks();
-                let next = match current {
-                    None => hunks.next(),
-                    Some(at) if forward => hunks.find(|&hunk| hunk > at).or(current),
-                    Some(at) => hunks.rfind(|&hunk| hunk < at).or(current),
-                };
-                if let Some(next) = next {
-                    tile.pick(&model, next);
-                    tile.reveal = true;
-                }
+            ChangesKey::Hunk(forward) => self.changes.step(&id, forward, false),
+            ChangesKey::File(forward) => self.changes.step(&id, forward, true),
+            ChangesKey::Fold(fold) => {
+                self.changes.fold(&id, file, fold);
+                self.changes.pick(&id, (file, hunk.filter(|_| !fold)), Reveal::Whole);
             }
-            ChangesKey::File(forward) => {
-                let mut hunks = model.hunks().filter(|&(_, hunk)| hunk == 0);
-                let next = match current {
-                    None => hunks.next(),
-                    Some((at, _)) if forward => hunks.find(|&(file, _)| file > at).or(current),
-                    Some((at, _)) => hunks.rfind(|&(file, _)| file < at).or(current),
-                };
-                if let Some(next) = next {
-                    tile.pick(&model, next);
-                    tile.reveal = true;
+            ChangesKey::Viewed => {
+                if self.toggle_viewed(&id, file, cx) {
+                    self.changes.step(&id, true, true);
                 }
             }
             ChangesKey::Open => {
-                if let Some((file, hunk)) = current
-                    && let Some(line) = model.line(file, hunk)
-                {
-                    self.open_code_at(model.files[file].path(), line, Some(&model.top), window, cx);
+                if shown.diff.files[file].hunks.is_empty() {
+                    return true;
+                }
+                match shown.target(file, hunk.unwrap_or(0), None) {
+                    Some((path, line)) => self.open_code_at(&path, line, Some(&shown.model.top), window, cx),
+                    None => self.edits.notice = Some("The file is deleted.".into()),
                 }
             }
-            ChangesKey::Act(action) => {
-                let Some((file, hunk)) = current else { return true };
-                tile.reveal = true;
-                self.change(&id, action, (number, file, Some(hunk)), Input::Key, window, cx);
+            ChangesKey::Act(action, whole) => {
+                self.changes.pick(&id, (file, hunk), Reveal::Whole);
+                self.change(&id, action, (shown.number, file, hunk.filter(|_| !whole)), Input::Key, window, cx);
             }
             ChangesKey::Confirm => {
                 // Discard only what the user can see asked about.
-                if let Some(question) = self.review.question.clone().filter(|question| question.tile == id && question.model == number)
-                    && let (Some(top), Some(layout)) = (self.changes.offset(&id), self.changes_layout(&id))
-                {
-                    let row = question.hunk.map_or(model.rows(question.file, None).start, |hunk| model.header_row(question.file, hunk)) as f64;
-                    if (top - 0.5..top + layout.count as f64).contains(&row) {
-                        self.change(&id, Action::Discard, (number, question.file, question.hunk), Input::Click, window, cx);
-                    } else if let Some(tile) = self.review.tiles.get_mut(&id) {
-                        tile.reveal = true;
-                    }
+                let Some(Question { file, hunk, .. }) = self.review.question.clone()
+                    .filter(|question| question.tile == id && question.model == shown.number) else { return true };
+                if self.changes.sees(&id, file, hunk) {
+                    self.change(&id, Action::Discard, (shown.number, file, hunk), Input::Click, window, cx);
+                } else {
+                    self.changes.pick(&id, (file, hunk), Reveal::Whole);
                 }
             }
-            ChangesKey::Leave => unreachable!("handled above"),
+            ChangesKey::Leave | ChangesKey::Filter => unreachable!("handled above"),
+        }
+        true
+    }
+
+    /// A key while the filter is typed.
+    fn changes_filter_key(&mut self, event: &KeyDownEvent, held: bool, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        cx.notify();
+        let Some(id) = self.changes_keys().map(str::to_owned) else { return };
+        let typed = typed_key(event);
+        let mods = typed.modifiers;
+        let mut filter = self.changes.filter(&id).to_owned();
+        match typed.key.as_str() {
+            "escape" => {
+                self.review.filtering = false;
+                filter.clear();
+            }
+            "enter" | "down" | "tab" if !held => {
+                self.review.filtering = false;
+                self.changes.pick_first(&id);
+                return;
+            }
+            "backspace" if mods.control || mods.platform || mods.alt => filter.clear(),
+            "backspace" => filter.truncate(filter.grapheme_indices(true).next_back().map_or(0, |(at, _)| at)),
+            _ if !mods.control && !mods.platform
+                && let Some(text) = typed.key_char.as_deref()
+                && !text.chars().any(char::is_control) && filter.len() + text.len() <= FILTER => filter.push_str(text),
+            _ => return,
+        }
+        self.changes.set_filter(&id, filter);
+    }
+
+    /// The text selected in the changes tile `id`.
+    pub(super) fn changes_selected_text(&self, id: &str) -> Option<String> {
+        let picked = self.review.picked.as_ref().filter(|picked| picked.tile == id && picked.moved)?;
+        let shown = self.changes.shown(id).filter(|shown| shown.number == picked.model)?;
+        Some(picked.text(shown)).filter(|text| !text.is_empty())
+    }
+
+    /// A press on the lines of a changes tile: on their numbers to open one or select whole lines, and
+    /// on their text to select that.
+    pub(super) fn changes_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let at = xy(event.position);
+        let Some((id, aim)) = self.scene.as_ref().filter(|_| !event.modifiers.shift).and_then(|scene| {
+            let members = self.active_group(scene).map(BoardObject::members);
+            let object = Self::object_at(scene, self.camera, CanvasHit::Select { shapes: false }, self.edits.preview(), at, members)
+                .filter(|object| object.kind == Kind::Changes && self.content_hit(&object.id, event.position, window))?;
+            let frame = self.camera.screen_frame(object.frame);
+            if self.selection.single() == Some(object.id.as_str()) && self.edit_scene().is_some() && !self.edits.busy()
+                && super::Handle::at(frame, at).is_some()
+            {
+                return None;
+            }
+            let layout = Layout::new(object, frame, self.camera.zoom())?;
+            Some((object.id.clone(), self.changes.aim(&object.id, layout, at, None, window)?))
+        }) else { return false };
+        let Some(model) = self.changes.shown(&id).map(|shown| shown.number) else { return false };
+        self.enter_changes(&id, Some((aim.file, Some(aim.hunk))), window, cx);
+        if aim.byte.is_some() && event.modifiers.secondary(cx) {
+            self.open_changed_line(&id, aim.file, aim.hunk, aim.line, window, cx);
+            return true;
+        }
+        let from = (aim.line, aim.byte.unwrap_or(0));
+        self.review.picked = Some(Picked {
+            tile: id, model, hunk: (aim.file, aim.hunk), from, to: from, lines: aim.byte.is_none(), held: true, moved: false,
+        });
+        true
+    }
+
+    /// Follows a press on the lines of a changes tile, until the button is let go.
+    pub(super) fn changes_drag(&mut self, at: Point<Pixels>, down: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(picked) = self.review.picked.as_ref().filter(|picked| picked.held) else { return false };
+        let aim = self.changes_layout(&picked.tile)
+            .filter(|_| self.changes.shown(&picked.tile).is_some_and(|shown| shown.number == picked.model))
+            .and_then(|layout| self.changes.aim(&picked.tile, layout, xy(at), Some(picked.hunk), window));
+        let picked = self.review.picked.as_mut().unwrap();
+        picked.held = down;
+        if let Some(aim) = aim {
+            let to = (aim.line, if picked.lines { 0 } else { aim.byte.unwrap_or(0) });
+            if to != picked.to {
+                (picked.to, picked.moved) = (to, true);
+                cx.notify();
+            }
+        }
+        if !down && !picked.moved {
+            let Picked { tile, hunk: (file, hunk), from, lines, .. } = self.review.picked.take().unwrap();
+            if lines {
+                self.open_changed_line(&tile, file, hunk, from.0, window, cx);
+            }
+        }
+        true
+    }
+
+    fn open_changed_line(
+        &mut self, id: &str, file: usize, hunk: usize, line: usize, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(shown) = self.changes.shown(id).cloned() else { return };
+        match shown.target(file, hunk, Some(line)) {
+            Some((path, line)) => self.open_code_at(&path, line, Some(&shown.model.top), window, cx),
+            None => self.edits.notice = Some("The file is deleted.".into()),
         }
         cx.notify();
-        true
+    }
+
+    /// Where the line at `at` is in the working tree: its file, whole, and its number.
+    pub(super) fn changed_line(&self, object: &BoardObject, at: [f64; 2], window: &Window) -> Option<(String, usize)> {
+        let aim = self.changes.aim(&object.id, self.changes_layout(&object.id)?, at, None, window)?;
+        let shown = self.changes.shown(&object.id)?;
+        let (path, line) = shown.target(aim.file, aim.hunk, Some(aim.line))?;
+        Some((resolved(&path, &shown.model.top).into_owned(), line))
     }
 }
 
-/// Which tile asked git for something, and what the notice says once it is done.
-struct Origin {
-    board: String,
-    tile: String,
-    rev: u64,
-    scope: Scope,
-    top: String,
-    done: &'static str,
+/// The chord that copies text everywhere.
+fn copies(event: &KeyDownEvent) -> bool {
+    let typed = typed_key(event);
+    let mods = typed.modifiers;
+    typed.key == "c" && mods.control != mods.platform && !mods.alt && !mods.shift && !mods.function
 }
 
-/// The keys of a changes tile, as Swift's `ChangesKey` has them.
+/// The keys of a changes tile, as Swift's `ChangesKey` has them, and those that it lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChangesKey {
     /// The next hunk, or with false the one before.
     Hunk(bool),
     File(bool),
+    /// Folds the file, or with false unfolds it.
+    Fold(bool),
+    Viewed,
+    Filter,
     Open,
-    Act(Action),
+    /// On the hunk, or with true on the whole file.
+    Act(Action, bool),
     Confirm,
     Leave,
 }
@@ -560,10 +585,14 @@ impl ChangesKey {
             ("k" | "up", false) => Self::Hunk(false),
             ("j", true) | ("]", false) => Self::File(true),
             ("k", true) | ("[", false) => Self::File(false),
+            ("left", false) => Self::Fold(true),
+            ("right", false) => Self::Fold(false),
+            ("v", false) => Self::Viewed,
+            ("/", _) => Self::Filter,
             ("enter", false) => Self::Open,
-            ("s", false) => Self::Act(Action::Stage),
-            ("u", false) => Self::Act(Action::Unstage),
-            ("r", false) => Self::Act(Action::Discard),
+            ("s", whole) => Self::Act(Action::Stage, whole),
+            ("u", whole) => Self::Act(Action::Unstage, whole),
+            ("r", whole) => Self::Act(Action::Discard, whole),
             ("escape", false) => Self::Leave,
             _ => return None,
         })
@@ -571,12 +600,20 @@ impl ChangesKey {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use super::super::canvas_edit::{Edits, Selection};
-    use easl_desktop::{DrawingChange, DrawingColor, EditOutcome};
+    use super::super::changes_tiles::Viewed;
+    use easl_desktop::{Comparison, DrawingChange, DrawingColor, EditAction, EditOutcome, Scene};
     use gpui::Keystroke;
     use serde_json::json;
+
+    /// What a tile shows of `patch`, as easld would give it out.
+    pub(in crate::viewer) fn diff(patch: &str) -> Diff {
+        let comparison = Comparison { base: "HEAD".into(), ..Comparison::default() };
+        let model = Model::of_host(patch.into(), "/r".into(), false, &comparison);
+        Diff::new(&model, &comparison, "/r")
+    }
 
     fn board(id: &str) -> Scene {
         let snapshot = json!({"board": id, "root": "/r", "opening": "one", "revision": 1, "objects": []});
@@ -584,7 +621,7 @@ mod tests {
     }
 
     fn step(board: &str, tile: &str) -> ReviewStep {
-        ReviewStep { board: board.into(), tile: tile.into(), rev: 1, scope: Scope::default(), top: String::new(), swap: Swap::default() }
+        ReviewStep { board: board.into(), tile: tile.into(), scope: Scope::default(), top: String::new(), swap: Swap::default() }
     }
 
     /// The tile whose action the undo or redo takes, left as if git did it.
@@ -752,6 +789,46 @@ mod tests {
     }
 
     #[test]
+    fn viewed_files_show_at_once_and_reach_the_board_one_edit_at_a_time() {
+        let viewed = |files: &[&str]| files.iter().map(|file| ((*file).to_owned(), "00".to_owned())).collect::<Viewed>();
+        let snapshot = json!({"board": "brd_one", "root": "/r", "opening": "one", "revision": 1, "objects": [{
+            "id": "obj_c", "type": "changes", "z": 1, "rev": 7, "frame": {"x": 0, "y": 0, "w": 80, "h": 60},
+            "props": {"viewed": {"a": "00", "odd": 3}},
+        }]});
+        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        assert_eq!(scene.object("obj_c").unwrap().comparison.as_deref().unwrap().viewed, viewed(&["a"]));
+        let mut edits = Edits::default();
+        let sent = |edits: &mut Edits| match edits.next_queued_edit(&scene).unwrap().action {
+            EditAction::Viewed { rev: 7, viewed, .. } => viewed,
+            other => panic!("{other:?}"),
+        };
+        edits.queue_viewed("obj_c", viewed(&["a", "b"]));
+        assert_eq!(sent(&mut edits), viewed(&["a", "b"]));
+        assert_eq!(edits.viewed("obj_c"), Some(&viewed(&["a", "b"])));
+        // Two more presses before the board has the first: it gets what the last one left.
+        edits.queue_viewed("obj_c", viewed(&["b"]));
+        edits.queue_viewed("obj_c", viewed(&[]));
+        assert_eq!(edits.viewed("obj_c"), Some(&viewed(&[])));
+        edits.finish(Ok(EditOutcome::Updated));
+        assert_eq!(sent(&mut edits), viewed(&[]));
+        edits.finish(Ok(EditOutcome::Updated));
+        assert_eq!(edits.viewed("obj_c"), None);
+    }
+
+    #[test]
+    fn selected_text_is_that_of_the_lines_without_their_numbers_and_signs() {
+        let patch = "diff --git a/a b/a\nindex 1111111..2222222 100644\n--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n one\n-two\n+\tthree\n";
+        let model = Model::of_host(patch.into(), "/r".into(), false, &Comparison::default());
+        let shown = Shown { number: 1, model, diff: diff(patch) };
+        let text = |from, to, lines| {
+            Picked { tile: String::new(), model: 1, hunk: (0, 0), from, to, lines, held: false, moved: true }.text(&shown)
+        };
+        assert_eq!(text((0, 1), (1, 2), false), "ne\ntw");
+        assert_eq!(text((1, 2), (0, 1), false), "ne\ntw", "dragged upwards");
+        assert_eq!(text((1, 0), (2, 0), true), "two\n    three");
+    }
+
+    #[test]
     fn only_the_chord_confirms_a_discard() {
         let key = |chord: &'static str| ChangesKey::of(&KeyDownEvent {
             native_key_code: None,
@@ -759,9 +836,10 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         });
-        assert_eq!(key("r"), Some(ChangesKey::Act(Action::Discard)));
+        assert_eq!(key("r"), Some(ChangesKey::Act(Action::Discard, false)));
+        assert_eq!(key("shift-r"), Some(ChangesKey::Act(Action::Discard, true)));
         assert_eq!((key("ctrl-backspace"), key("cmd-backspace")), (Some(ChangesKey::Confirm), Some(ChangesKey::Confirm)));
-        for other in ["backspace", "ctrl-shift-backspace", "alt-backspace", "ctrl-r", "shift-r", "ctrl-s", "alt-u"] {
+        for other in ["backspace", "ctrl-shift-backspace", "alt-backspace", "ctrl-r", "ctrl-s", "alt-u"] {
             assert_eq!(key(other), None, "{other}");
         }
     }
