@@ -25,13 +25,16 @@ jobs:
     outputs:
       mac: ${{ steps.files.outputs.mac }}
     steps:
+      # A pull request is checked out merged into its base: the first parent. Its `base.sha` can be older.
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
       - id: files
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PUSHED_ONTO: ${{ github.event_name == 'push' && github.event.before || '' }}
         run: |
-          git fetch --depth=1 origin "$BASE"
-          files=$(git diff --name-only --no-renames "$BASE" HEAD)
+          if [ -n "$PUSHED_ONTO" ]; then git fetch --depth=1 origin "$PUSHED_ONTO"; fi
+          files=$(git diff --name-only --no-renames "${PUSHED_ONTO:-HEAD^1}" HEAD)
           printf '%s\n' "$files"
           mac=false
           if grep -qvE '^(easld/|clients/desktop/|docs/|CHANGELOG\.md$|\.github/workflows/desktop)' <<< "$files"; then mac=true; fi

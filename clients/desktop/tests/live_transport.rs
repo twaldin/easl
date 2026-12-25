@@ -387,6 +387,45 @@ fn a_host_that_takes_cursors_sends_only_what_changed() {
     });
 }
 
+/// A host that answers `boardRoutes` lists the lines of `avoid` arrows, which the scene draws as they
+/// are, and keeps while the host does not list the arrow again. One listed without a line is routed here.
+#[test]
+fn a_host_that_lists_lines_has_them_drawn_as_they_are() {
+    async fn drawn(peer: &mut Peer, updates: &Receiver<BoardUpdate>, revision: u64, changes: Value) -> Vec<[f64; 2]> {
+        assert_eq!(peer.read().await["params"]["routes"], true);
+        let mut result = json!({"board": BOARD, "root": "/fixture", "revision": revision, "cursor": "next"});
+        result.as_object_mut().unwrap().append(&mut changes.as_object().unwrap().clone());
+        peer.send(json!({"id": GET_ID, "ok": true, "result": result})).await;
+        let scene = next_scene(updates).await;
+        scene.object("obj_v").unwrap().arrow().unwrap().path().to_vec()
+    }
+    let tile = |id: &str, x: u64| json!({"id": id, "type": "note", "z": 1, "rev": 1, "props": {"markdown": id},
+        "frame": {"x": x, "y": 0, "w": 100, "h": 100}});
+    let arrow = |rev: u64| json!({"id": "obj_v", "type": "arrow", "z": 2, "rev": rev, "frame": {"x": 106, "y": 50, "w": 188, "h": 90},
+        "props": {"from": {"object": "obj_a"}, "to": {"object": "obj_b"}, "route": "avoid"}});
+    // Not a line that the search here would find.
+    let line = [[106., 50.], [130.1, 50.], [130.1, 140.], [270., 140.], [270., 50.], [294., 50.]];
+
+    with_peer(|mut peer, updates, worker| async move {
+        let id = peer.expect_subscribe().await;
+        peer.send(json!({"id": id, "ok": true, "result": {"boardCursor": true, "boardRoutes": true}})).await;
+        let objects = [tile("obj_a", 0), tile("obj_b", 300), arrow(1)];
+        let listed = json!({"objects": objects, "routes": {"obj_v": line}});
+        assert_eq!(drawn(&mut peer, &updates, 1, listed).await, line);
+
+        peer.event("object.updated", BOARD).await;
+        let other = json!({"objects": [tile("obj_c", 900)], "removed": [], "routes": {}});
+        assert_eq!(drawn(&mut peer, &updates, 2, other).await, line);
+
+        peer.event("object.updated", BOARD).await;
+        let lost = json!({"objects": [arrow(2)], "removed": []});
+        let path = drawn(&mut peer, &updates, 3, lost).await;
+        assert!(path.len() > 1 && path != line, "{path:?}");
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
 const FIRST_RAISE: &str = "2026-10-17T00:00:00.000000001Z";
 const SECOND_RAISE: &str = "2026-10-17T00:00:00.000000002Z";
 

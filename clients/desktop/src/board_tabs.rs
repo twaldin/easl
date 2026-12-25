@@ -695,8 +695,15 @@ impl BoardTabs {
         }
     }
 
+    /// Whether the board has a tab, and the host did not close it.
+    pub(super) fn holds(&self, link: &Link, board: &str) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.key.link == *link && tab.key.board == board && tab.scope.lock().unwrap().opening != Opening::Closed
+        })
+    }
+
     pub(super) fn has_history_board(&self, key: &BoardKey) -> bool {
-        self.tabs.iter().any(|tab| &tab.key == key && tab.scope.lock().unwrap().opening != Opening::Closed)
+        self.holds(&key.link, &key.board)
     }
 
     pub(super) fn visited(&mut self, item: Item) {
