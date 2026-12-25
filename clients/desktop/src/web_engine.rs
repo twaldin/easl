@@ -58,15 +58,22 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const TAIL: usize = 256;
 /// The most pixels that a page is drawn with, live or still: a 4K display's.
 const PIXELS: f64 = 3840. * 2160.;
+/// The same of a picture that `view.render` gives, and the longest side that the browser draws whole.
+pub(super) const RENDERED: f64 = 32_000_000.;
+pub(super) const LONGEST: f64 = 16_384.;
 /// The most a page's events can wait here, and hold. A page that floods them is stopped.
 const EVENTS: usize = 4096;
 const EVENT_BYTES: usize = 2 * MAX_MESSAGE;
 /// Pages that are drawn at once. Most of the time that one takes, it waits for its page to settle.
 pub(super) const DRAWN: usize = 4;
+/// Pages beside those that are laid out or drawn at once for the hosts' calls.
+pub(super) const ASKED: usize = 2;
 /// The calls that wait for the browser to read them, at most, and those of one page. The pages
 /// being drawn and the one in use all fit, so none fills another's part.
-const OUTGOING: usize = (DRAWN + 1) * PAGE_OUTGOING + 128;
+const OUTGOING: usize = (DRAWN + ASKED + 1) * PAGE_OUTGOING + 128;
 const PAGE_OUTGOING: usize = 960;
+/// How far down a page is drawn: Swift's `RenderMath.maxContentExtent`.
+pub(super) const TALLEST: f64 = 20_000.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Fault {
@@ -784,17 +791,24 @@ impl Drop for Started {
 pub(super) struct View {
     pub(super) size: [f64; 2],
     pub(super) scale: Option<f64>,
+    /// The most pixels in all.
+    pub(super) pixels: f64,
 }
 
 impl View {
-    fn sides(self) -> [f64; 2] {
-        self.size.map(|side| side.round().clamp(1., 8192.))
+    /// For the window, which takes no more than [`PIXELS`].
+    pub(super) fn new(size: [f64; 2], scale: Option<f64>) -> Self {
+        Self { size, scale, pixels: PIXELS }
     }
 
-    /// Pixels to a CSS pixel, within [`PIXELS`]. None: as many as the `display` has.
+    fn sides(self) -> [f64; 2] {
+        self.size.map(|side| side.round().clamp(1., TALLEST))
+    }
+
+    /// Pixels to a CSS pixel, within [`View::pixels`]. None: as many as the `display` has.
     fn density(self, display: f64) -> Option<f64> {
         let [w, h] = self.sides();
-        let most = (PIXELS / (w * h)).sqrt();
+        let most = (self.pixels / (w * h)).sqrt().min(LONGEST / w.max(h));
         match self.scale {
             None if display <= most => None,
             scale => Some(scale.unwrap_or(display).min(most)),
@@ -1115,6 +1129,16 @@ impl Page {
             "expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true,
         })).await?;
         serde_json::from_str::<Evaluated>(answer.get()).map(|answer| answer.result.value).map_err(|_| Fault::Gone)
+    }
+
+    /// What the page shows now, as a file in base64. It takes as long as it needs.
+    pub(super) async fn file(&self, format: Value) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Shot {
+            data: String,
+        }
+        let answer = self.send("Page.captureScreenshot", format).recv().await.map_err(|_| Fault::Gone)??;
+        serde_json::from_str::<Shot>(answer.get()).map(|shot| shot.data).map_err(|_| Fault::Gone)
     }
 
     /// What the page shows now, exactly.
@@ -1686,7 +1710,7 @@ mod tests {
     fn every_page_at_once_can_fill_its_part_of_the_pipe() {
         let ((send, _outgoing), (end, _ending), (_alive, gone)) = (channel::bounded(OUTGOING), channel::bounded(1), channel::bounded(1));
         let client = Client::new(PathBuf::new(), 1., false, send, end, gone);
-        let pages: Vec<_> = (0..=DRAWN).map(|page| {
+        let pages: Vec<_> = (0..=DRAWN + ASKED).map(|page| {
             let (events, told) = channel::bounded(1);
             client.pages.lock().unwrap().insert(page.to_string(), Inbox::new(events));
             for _ in 0..PAGE_OUTGOING {
@@ -1699,18 +1723,18 @@ mod tests {
 
     #[test]
     fn a_page_is_drawn_within_the_pixels_that_the_viewer_takes_and_keeps_its_layout() {
-        let small = View { size: [640., 400.], scale: None };
+        let small = View::new([640., 400.], None);
         assert_eq!((small.density(2.), small.frame(2.)), (None, None));
-        let large = View { size: [3000., 2200.], scale: None };
+        let large = View::new([3000., 2200.], None);
         let metrics = large.metrics(2.);
         assert_eq!((&metrics["width"], &metrics["height"]), (&json!(3000), &json!(2200)));
         let [w, h] = large.frame(2.).unwrap().map(f64::from);
         assert!(w * h <= PIXELS && w * h > PIXELS * 0.99, "{w}x{h}");
         assert!((w / h - 3000. / 2200.).abs() < 0.001);
         // A still at a high zoom, and a side that is out of all proportion.
-        for view in [View { size: [100., 100.], scale: Some(1000.) }, View { size: [1e9, 1e9], scale: Some(2.) }] {
+        for view in [View::new([100., 100.], Some(1000.)), View::new([1e9, 1e9], Some(2.)), View::new([1., 1e9], Some(1.))] {
             let ([w, h], density) = (view.sides(), view.density(1.).unwrap());
-            assert!(w * h * density * density <= PIXELS * 1.0001, "{view:?}");
+            assert!(w * h * density * density <= PIXELS * 1.0001 && h * density <= LONGEST, "{view:?}");
         }
         let png = |w: u32, h: u32| {
             let mut bytes = Vec::new();
@@ -1727,7 +1751,7 @@ mod tests {
         let (lease, outgoing) = Lease::fake(Path::new(""));
         let client = lease.client.clone();
         smol::block_on(async {
-            let view = View { size: [100., 100.], scale: None };
+            let view = View::new([100., 100.], None);
             let open = smol::spawn(Page::open(lease, view, Vec::new()));
             let first = sent(&outgoing.recv().await.unwrap());
             assert_eq!(first["method"], "Target.createBrowserContext");
@@ -1960,7 +1984,7 @@ mod tests {
         ));
         let engine = Engine::default();
         smol::block_on(async {
-            let view = View { size: [200., 100.], scale: Some(1.) };
+            let view = View::new([200., 100.], Some(1.));
             let allow = vec![format!("127.0.0.1:{open}"), format!("127.0.0.1:{hop}")];
             let page = Page::open(engine.lease(1.).await.unwrap(), view, allow).await.unwrap();
             serve(&page, "<p>page").await;
@@ -2004,7 +2028,7 @@ mod tests {
         let engine = Engine::default();
         smol::block_on(async {
             let open = async || {
-                let view = View { size: [200., 100.], scale: Some(1.) };
+                let view = View::new([200., 100.], Some(1.));
                 let page = Page::open(engine.lease(1.).await.unwrap(), view, Vec::new()).await.unwrap();
                 serve(&page, "<p>page").await;
                 page
@@ -2041,7 +2065,7 @@ mod tests {
     fn a_large_page_is_drawn_small_enough_and_a_refused_link_leaves_it() {
         let engine = Engine::default();
         smol::block_on(async {
-            let mut view = View { size: [3000., 2200.], scale: None };
+            let mut view = View::new([3000., 2200.], None);
             let page = Page::open(engine.lease(2.).await.unwrap(), view, Vec::new()).await.unwrap();
             let html = "<body style='margin:0'><a id=out href='https://example.invalid/x' style='display:block;height:100px'>\
                 <button style='position:absolute;top:50px;width:90px;height:40px' onclick='pressed = 1'>x</button></a>";

@@ -16,6 +16,8 @@ import time
 
 sys.dont_write_bytecode = True
 
+from PIL import Image
+
 from prove_m14_x11 import FAKE_SSH, TARGET
 from prove_x11 import (
     SIGNALS, Window, interrupts, isolate, owned_terminal_board, quiet, record, require, rpc, sha256,
@@ -273,6 +275,66 @@ def sizes(proof, serves):
     proof.passed("sizes", text=measured, page=page)
 
 
+def pictures(proof, serves, terminal, note, *, far=6000):
+    """`easl render` of a page that no window shows. The user sees nothing of it: their view, selection and keys stay."""
+    if "view.render.partial" not in serves:
+        return
+    card = proof.call("object.create", board=proof.board, type="html", frame=dict(x=far, y=0, w=402, h=228), props=dict(
+        title="Card <1>", html="<style>body{padding:0}div{height:100px}</style><div style='background:#f00'></div>"
+        "<div style='background:#00f'></div><div style='background:#0f0'></div>"))["object"]["id"]
+    proof.click(note)
+    before = proof.view(selection=[note])
+
+    def render(name, target, *args, **expected):
+        out = proof.box.out / f"render-{name}.png"
+        reply = proof.easl("render", target, "--board", proof.board, "--out", out, "--timeoutMs", 45000, *args)
+        with Image.open(out) as file:
+            image = file.convert("RGB")
+        require(reply["path"] == str(out) and image.size == (reply["width"], reply["height"]), f"render {name}: {reply}")
+        states = {drawn["id"]: drawn["state"] for drawn in reply["objects"]}
+        require(states == expected["states"], f"render {name} says {reply['objects']}")
+        for (x, y), color in expected["pixels"].items():
+            require(all(abs(a - b) <= 2 for a, b in zip(image.getpixel((x, y)), color)),
+                    f"render {name} at {x}, {y}: {image.getpixel((x, y))}, not {color}")
+        return reply
+
+    red, green, blue, header = (255, 0, 0), (0, 255, 0), (0, 0, 255), (0x24, 0x24, 0x24)
+    # The page starts under the edge and the header, and its tile holds the first two of the three bands.
+    one = render("card", card, states={card: "rendered"},
+                 pixels={(200, 4): header, (4, 30): red, (380, 125): red, (200, 129): blue, (200, 225): blue})
+    drawn, = one["objects"]
+    require((one["width"], one["height"], drawn["overflow"]) == (402, 228, {"x": 0, "y": 100}), f"{one}")
+    whole = render("whole", card, "--full", "--scale", 2, states={card: "rendered"},
+                   pixels={(8, 60): red, (400, 452): blue, (400, 652): green})
+    require((whole["width"], whole["height"], whole["scale"]) == (804, 656, 2), f"{whole}")
+    beside = proof.call("object.create", board=proof.board, type="terminal", frame=dict(x=far + 420, y=0, w=300, h=228),
+                        overlap="allow", props=dict(title="Beside", command=["/bin/sh"]))["object"]["id"]
+    both = render("both", f"{far},0,720,228", states={card: "rendered", beside: "placeholder"},
+                  pixels={(200, 60): red, (500, 4): header})
+    reason, = (drawn["reason"] for drawn in both["objects"] if drawn["id"] == beside)
+    refused = proof.easl("render", terminal, "--board", proof.board, fails="unsupported")
+    after = proof.view(selection=[note])
+    require(before == after, f"a render changed what the user sees: {before}, then {after}")
+    for id in (card, beside):
+        proof.call("object.delete", board=proof.board, id=id)
+    proof.passed("pictures", card=one, whole=whole, both=both, not_drawn=reason, refused=refused)
+
+
+def picture(proof, name, serves, board):
+    """The same of a page on `board`, whose tab may be in the background."""
+    if "view.render.partial" not in serves:
+        return
+    card = proof.call("object.create", board=board, type="html", frame=dict(x=3000, y=0, w=202, h=128),
+                      props=dict(title="Behind", html="<style>body{padding:0}</style><div style='height:100px;background:#0f0'></div>"))["object"]["id"]
+    before, out = proof.view(visible=True), proof.box.out / f"render-{name}.png"
+    reply = proof.easl("render", card, "--board", board, "--out", out, "--timeoutMs", 45000)
+    with Image.open(out) as file:
+        pixel = file.convert("RGB").getpixel((100, 100))
+    require(reply["objects"][0]["state"] == "rendered" and pixel == (0, 255, 0), f"{pixel}: {reply}")
+    require(proof.view(visible=True) == before, f"the render {name} changed what the user sees")
+    proof.passed(f"picture_{name}", reply=reply)
+
+
 def dock(proof, note, claude, toy):
     """The user's own prompt, with a tile mentioned: to the agent they typed to last, and to one picked in the dock."""
     for name, id, journal in (("claude", *claude), ("toy", *toy)):
@@ -344,13 +406,14 @@ def over_ssh(proof, display, viewer, env, toy):
     before = len(journal())
     with box.child("ssh-viewer", viewer, "--ssh", TARGET, "--board", proof.board, "--no-recent", env=env) as (proc, _):
         proof.window = Window(box, display, proc)
-        proof.attached("attached over ssh", [proof.board])
+        client, = proof.attached("attached over ssh", [proof.board])
         proof.easl("agent.prompt", "--target", id, "--text", "Over\nSSH.")
         got = proof.asked(journal, before + 1)
         require((got["text"], got["pasted"]) == ("Over\nSSH.", True), f"over ssh the agent got {got}")
         read = proof.wait("answer over ssh", lambda: answered(proof, id, before + 1))
         proof.view(visible=True)
         proof.shot("over-ssh")
+        picture(proof, "over_ssh", client["serves"], proof.board)
         proof.window.quit()
     proof.passed("over_ssh", prompt=got, read=read["text"], ssh_calls=len(calls.read_text().splitlines()))
 
@@ -404,6 +467,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
             proof.shot("prompted")
             typing(proof, *toy, 1)
             sizes(proof, first["serves"])
+            pictures(proof, first["serves"], toy[0], note)
             dock(proof, note, claude, toy)
 
             far = proof.agent("toy", (9000, 0, 460, 250), title="far")
@@ -422,6 +486,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
             proof.key("ctrl+1")
             proof.view(visible=True)
             elsewhere(proof, "background_tab", *away, other)
+            picture(proof, "background_tab", first["serves"], other)
             idle(proof)
 
             # A second window of the same user is another client: calls for the first must not reach it by its name.

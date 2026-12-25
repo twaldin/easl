@@ -498,6 +498,26 @@ func jpegBytes(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
+func TestRenderGoesToAPartialRendererOnlyWhileNoClientDrawsEverything(t *testing.T) {
+	f := newFixture(t)
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "draw"})))
+	partial := &scriptedClient{router: f.router, replies: []map[string]any{pixelAnswer(), pixelAnswer()}}
+	full := &scriptedClient{router: f.router, replies: []map[string]any{pixelAnswer()}}
+	attachApp(f, full, map[string]any{"serves": []any{"view.render"}})
+	focused := map[string]any{"serves": []any{"view.render.partial"}, "focused": f.board.ID()}
+	attachApp(f, partial, focused)
+	render := func() { f.result("view.render", map[string]any{"target": id, "inline": true}) }
+	render()
+	if len(full.asked) != 1 || len(partial.asked) != 0 {
+		t.Fatalf("the focused partial renderer took a request: full %d, partial %d", len(full.asked), len(partial.asked))
+	}
+	attachApp(f, full, map[string]any{"serves": []any{"view.get"}})
+	render()
+	if len(full.asked) != 1 || len(partial.asked) != 1 || partial.asked[0]["method"] != "view.render" {
+		t.Fatalf("full %d, partial %v", len(full.asked), partial.asked)
+	}
+}
+
 func TestClientListReportsAttachedClients(t *testing.T) {
 	f := newFixture(t)
 	if got := f.result("client.list", map[string]any{}); len(got["clients"].([]any)) != 0 {

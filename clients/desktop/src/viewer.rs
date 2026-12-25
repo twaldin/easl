@@ -94,6 +94,8 @@ mod lifecycle;
 mod nav_history;
 #[path = "question.rs"]
 mod question;
+#[path = "view_render.rs"]
+mod view_render;
 #[path = "walkthrough.rs"]
 mod walkthrough;
 #[path = "note_editor.rs"]
