@@ -126,7 +126,9 @@ func (r *Router) render(id any, p map[string]any) (any, error) {
 			return nil, r.drawingUnavailable(machine, host, b.ID(), "view.render")
 		}
 	} else {
-		c, err = r.client("view.render", b.ID(), "view.render is drawn by the app, as the user sees the board")
+		if c = r.clients.Choose("view.render", b.ID()); c == nil {
+			c, err = r.client(clients.PartialRender, b.ID(), "view.render is drawn by the app, as the user sees the board")
+		}
 	}
 	if err != nil {
 		return nil, err

@@ -34,7 +34,7 @@ mod preview;
 #[cfg(feature = "viewer")]
 pub use preview::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, Media, PreviewError,
-    changes_preview, code_preview, expand_tabs, image_original, image_preview, media, media_file, note_preview, tile_render_preview,
+    board_scene, changes_preview, code_preview, expand_tabs, is_tile_preview, image_original, image_preview, media, media_file, note_preview, tile_render_preview,
     api_call, copy_host_file,
     FollowPlace, follow_history, reaim_follow_file,
 };

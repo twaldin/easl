@@ -5,7 +5,7 @@ use gpui::{Bounds, Canvas, Context, Hsla, Pixels, Task, Window, canvas, dot_latt
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-fn grid_level(zoom: f64) -> (f64, f64) {
+pub(super) fn grid_level(zoom: f64) -> (f64, f64) {
     let base = 40. * zoom;
     let mut period = base;
     while period < 16. {

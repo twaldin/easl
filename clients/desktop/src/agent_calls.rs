@@ -4,7 +4,8 @@
 //! background, whose agents work on.
 
 use super::text_measure::TextMeasure;
-use super::web_engine::{Fault, find_browser, within};
+use super::view_render::Ask;
+use super::web_engine::{ASKED, Fault, find_browser, within};
 use super::web_tiles::trouble;
 use super::{Availability, Viewer, board_tabs::BoardKey, composer::rfc3339};
 use crate::palette::Theme;
@@ -51,14 +52,15 @@ const MAX_READ_LINES: usize = 2000;
 
 /// How long a page gets to be laid out: under the 25 s in which the host gives up.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(23);
-/// Pages laid out at once.
-const PAGES: usize = 2;
 /// A new HTML tile's width.
 const PAGE_WIDTH: f64 = 640.;
 
-/// The calls the window answers. Not `view.render` or `view.snapshot`: on Linux, GPUI draws a scene
-/// only into its own window.
+/// The calls the window answers. Not `view.snapshot`: on Linux, GPUI draws a scene only into its own
+/// window.
 const SERVED: &[&str] = &["agent.prompt", "agent.read", "view.get"];
+/// The calls that it answers with a browser. The second is `view.render` of only what a browser
+/// draws: the host asks an app that draws everything first.
+const WITH_PAGES: &[&str] = &["object.measure", "view.render.partial"];
 
 /// Where a board's terminals run, and how large they are.
 #[derive(Clone, Default, PartialEq)]
@@ -143,7 +145,8 @@ pub(super) struct AgentCalls {
     sweep: Option<Task<()>>,
     calls: Option<Task<()>>,
     window_active: bool,
-    measuring: Option<Arc<Semaphore>>,
+    /// The turns of the pages that the calls have laid out or drawn.
+    pages: Option<Arc<Semaphore>>,
 }
 
 /// Hands the calls that need the window to the UI thread, with when they came.
@@ -156,14 +159,16 @@ struct AppService {
 impl Service for AppService {
     fn serves(&self) -> Vec<&'static str> {
         let mut serves = SERVED.to_vec();
-        serves.extend(self.pages.get().is_some_and(|pages| *pages).then_some("object.measure"));
+        if self.pages.get() == Some(&true) {
+            serves.extend(WITH_PAGES);
+        }
         serves
     }
 
     /// Also the reload of a diagram, which it only refuses: a service that reloads pages lists
     /// `object.reload`, and the host then asks this app for its call graphs too.
     fn takes(&self, call: &Call) -> bool {
-        self.serves().contains(&call.method.as_str()) || is_diagram(call)
+        self.serves().contains(&call.method.as_str()) || call.method == "view.render" || is_diagram(call)
     }
 
     fn call(&self, call: Call, reply: Reply) {
@@ -195,6 +200,10 @@ impl AgentCalls {
     /// Who this app is to the hosts, once it is read.
     pub(super) fn identity(&self) -> Arc<OnceLock<Arc<Identity>>> {
         self.identity.clone()
+    }
+
+    fn page_turns(&mut self) -> Arc<Semaphore> {
+        self.pages.get_or_insert_with(|| Arc::new(Semaphore::new(ASKED))).clone()
     }
 
     pub(super) fn window_active(&mut self, active: bool) {
@@ -383,6 +392,12 @@ impl Viewer {
                 Ok(params) => self.measure_page(&key, params, reply, cx),
                 Err(failure) => reply.error(failure.code, failure.message),
             },
+            "view.render" => match call.parse::<Ask>() {
+                // It could be this app's own, which would then show a small picture of the page.
+                Ok(ask) if ask.is_tile_preview() => reply.error("unsupported", "each Easl Desktop draws its pages itself"),
+                Ok(ask) => self.render_board(&key, ask, reply, window, cx),
+                Err(failure) => reply.error(failure.code, failure.message),
+            },
             method => reply.error("unsupported", format!("this app does not serve {method}")),
         }
     }
@@ -415,7 +430,7 @@ impl Viewer {
         if !(width.is_finite() && width > 0.) {
             return reply.error("invalid_params", "width must be a positive number");
         }
-        let turns = self.agent_calls.measuring.get_or_insert_with(|| Arc::new(Semaphore::new(PAGES))).clone();
+        let turns = self.agent_calls.page_turns();
         let measure = self.web.measure(key.link().clone(), key.board(), params.props, width);
         cx.background_executor().spawn(async move {
             let measured = within(PAGE_TIMEOUT, async {
@@ -426,6 +441,25 @@ impl Viewer {
             .unwrap_or(Err(Fault::Slow));
             reply.finish(measured.map(|[w, h]| json!({"w": w, "h": h}))
                 .map_err(|fault| Failure::unavailable(format!("cannot measure the page: {}", trouble(&fault)))));
+        })
+        .detach();
+    }
+
+    /// `view.render` of what a browser can draw. The window only tells where the user left the pages:
+    /// the board comes from its host, as its tab may be in the background.
+    fn render_board(&mut self, key: &BoardKey, ask: Ask, reply: Reply, window: &Window, cx: &Context<Self>) {
+        let turns = self.agent_calls.page_turns();
+        let limit = ask.limit();
+        let drawing = self.web.render(key.link().clone(), key.board(), ask, turns, window.scale_factor());
+        cx.background_executor().spawn(async move {
+            let gone = async {
+                reply.closed().await;
+                None
+            };
+            let done = smol::future::or(gone, async { Some(within(limit, drawing).await) }).await;
+            if let Some(drawn) = done {
+                reply.finish(drawn.unwrap_or_else(|| Err(Failure::unavailable("the browser did not draw the board in time"))));
+            }
         })
         .detach();
     }
@@ -606,11 +640,17 @@ async fn terminal_text(
 ) -> Result<(Arc<Tail>, usize), Failure> {
     const SETTLE: Duration = Duration::from_millis(150);
     const SETTLED: Duration = Duration::from_millis(1500);
+    // The host has it, or it would not have asked: one just made may not be on the board here yet.
+    let arrives = Instant::now() + Duration::from_secs(2);
     let mut fresh = false;
     // What it last said, and when it first said something.
     let mut last: Option<(Arc<Tail>, Instant)> = None;
     loop {
-        let look = this.update(cx, |viewer, cx| viewer.look_at_terminal(key, id, lines, cx)).map_err(|_| window_closed())??;
+        let look = this.update(cx, |viewer, cx| viewer.look_at_terminal(key, id, lines, cx)).map_err(|_| window_closed())?;
+        let look = match look {
+            Err(failure) if failure.code == "not_found" && Instant::now() < arrives => Look::Attaching(false),
+            look => look?,
+        };
         match look {
             Look::Done((tail, session)) => {
                 // Its session may end between the question and the answer: the next look says why.
@@ -886,44 +926,77 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_prompt_whose_caller_was_told_that_it_failed_is_not_typed_after_all() {
+    /// Runs `test` on a window's own thread, to its end.
+    fn run(test: impl AsyncFnOnce(WindowHandle<Viewer>, &mut AsyncApp) + 'static) {
         gpui_platform::headless().run(|cx| {
             let viewer = cx.open_window(WindowOptions::default(), |window, cx| {
                 open(Launch { source: Source::Reply(Default::default()), board: Some("brd_a".into()), no_recent: true }, window, cx)
             }).unwrap();
             cx.spawn(async move |cx| {
-                let dir = tempfile::tempdir().unwrap();
-                let socket = dir.path().join("s");
-                let links = host(&socket, cx);
-                let (key, (writes, _stop)) = viewer.update(cx, |viewer, window, cx| {
-                    let key = show(viewer, Link::Socket(socket), keyboard_scene("brd_a", Some("o1"), terminal()), window, cx);
-                    viewer.start_agent_calls(None, window, cx);
-                    (key, record_terminal(viewer, "obj_term"))
-                }).unwrap();
-                let call = json!({"id": "easld-1", "method": "agent.prompt", "params": {"target": "obj_term", "text": "make"}});
-                let mut tail = None;
-                for queued in [false, true] {
-                    let mut link = until(viewer, cx, "the app did not attach", |_| links.try_recv().ok()).await;
-                    link.write_all(format!("{call}\n").as_bytes()).await.unwrap();
-                    let asked = until(viewer, cx, "the prompt never came", |viewer| {
-                        viewer.terminals.session("obj_term")?.asked_tail()
-                    }).await;
-                    if queued {
-                        asked.try_send(Arc::new(Tail::default())).unwrap();
-                        until(viewer, cx, "the prompt was not queued", |_| writes.paste_wanted()?.then_some(())).await;
-                    } else {
-                        tail = Some(asked);
-                    }
-                    link.shutdown(std::net::Shutdown::Both).unwrap();
-                    until(viewer, cx, "the prompt is still to be typed", |viewer| {
-                        viewer.agent_calls.boards[&key].link.reopened();
-                        let dropped = if queued { writes.paste_wanted() == Some(false) } else { tail.as_ref()?.is_closed() };
-                        dropped.then_some(())
-                    }).await;
-                }
+                test(viewer, cx).await;
                 cx.update(|cx| cx.quit());
             }).detach();
+        });
+    }
+
+    #[test]
+    fn a_call_waits_for_a_terminal_that_the_host_has_just_made() {
+        run(async |viewer, cx| {
+            let board = |objects: Value| keyboard_scene("brd_a", Some("o1"), objects);
+            let host = || Link::Socket("/fixture/new.sock".into());
+            let (key, this) = viewer.update(cx, |viewer, window, cx| {
+                (show(viewer, host(), board(json!([])), window, cx), cx.weak_entity())
+            }).unwrap();
+            let (mut calls, deadline) = (cx.clone(), Instant::now() + TERMINAL_TIMEOUT);
+            let mut read = std::pin::pin!(terminal_text(&this, &mut calls, &key, "obj_term", 10, deadline));
+            assert!(smol::future::poll_once(&mut read).await.is_none(), "it gave up on the terminal at once");
+            let _recorded = viewer.update(cx, |viewer, window, cx| {
+                show(viewer, host(), board(terminal()), window, cx);
+                record_terminal(viewer, "obj_term")
+            }).unwrap();
+            let answer = async {
+                let asked = until(viewer, cx, "the terminal was never read", |viewer| {
+                    viewer.terminals.session("obj_term")?.asked_tail()
+                }).await;
+                asked.try_send(Arc::new(Tail::default())).unwrap();
+                smol::future::pending().await
+            };
+            assert!(smol::future::or(read, answer).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn a_prompt_whose_caller_was_told_that_it_failed_is_not_typed_after_all() {
+        run(async |viewer, cx| {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s");
+            let links = host(&socket, cx);
+            let (key, (writes, _stop)) = viewer.update(cx, |viewer, window, cx| {
+                let key = show(viewer, Link::Socket(socket), keyboard_scene("brd_a", Some("o1"), terminal()), window, cx);
+                viewer.start_agent_calls(None, window, cx);
+                (key, record_terminal(viewer, "obj_term"))
+            }).unwrap();
+            let call = json!({"id": "easld-1", "method": "agent.prompt", "params": {"target": "obj_term", "text": "make"}});
+            let mut tail = None;
+            for queued in [false, true] {
+                let mut link = until(viewer, cx, "the app did not attach", |_| links.try_recv().ok()).await;
+                link.write_all(format!("{call}\n").as_bytes()).await.unwrap();
+                let asked = until(viewer, cx, "the prompt never came", |viewer| {
+                    viewer.terminals.session("obj_term")?.asked_tail()
+                }).await;
+                if queued {
+                    asked.try_send(Arc::new(Tail::default())).unwrap();
+                    until(viewer, cx, "the prompt was not queued", |_| writes.paste_wanted()?.then_some(())).await;
+                } else {
+                    tail = Some(asked);
+                }
+                link.shutdown(std::net::Shutdown::Both).unwrap();
+                until(viewer, cx, "the prompt is still to be typed", |viewer| {
+                    viewer.agent_calls.boards[&key].link.reopened();
+                    let dropped = if queued { writes.paste_wanted() == Some(false) } else { tail.as_ref()?.is_closed() };
+                    dropped.then_some(())
+                }).await;
+            }
         });
     }
 }

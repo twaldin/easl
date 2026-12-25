@@ -2335,16 +2335,18 @@ pub struct Arrow {
 }
 
 impl Arrow {
+    /// The two objects that it joins.
     #[cfg(feature = "viewer")]
-    pub fn step_ends(&self) -> Option<(&str, &str)> {
+    pub fn ends(&self) -> Option<(&str, &str)> {
         match (&self.from, &self.to) {
-            (Some(End::Object { id: from, .. }), Some(End::Object { id: to, .. }))
-                if self.next_step && from != to =>
-            {
-                Some((from, to))
-            }
+            (Some(End::Object { id: from, .. }), Some(End::Object { id: to, .. })) => Some((from, to)),
             _ => None,
         }
+    }
+
+    #[cfg(feature = "viewer")]
+    pub fn step_ends(&self) -> Option<(&str, &str)> {
+        self.ends().filter(|(from, to)| self.next_step && from != to)
     }
 
     /// A straight draft's endpoints, with the same outline attachment as a new host arrow.

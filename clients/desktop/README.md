@@ -332,10 +332,11 @@ Agents reach the app that shows their board through `easl`. This works for every
 - `easl agent.read` reads a terminal's text; `--since prompt` reads what came after the last prompt.
 - `easl view.get` tells what you see: the part of the board, its zoom, your selection, and the tile you type in.
 - `easl text.measure` and `easl object.measure` give sizes as this app draws them. HTML needs Chrome, Chromium, or Edge.
+- `easl render` makes a picture of HTML and video tiles, also off screen or on a background tab. It needs the same browser. The reply says which other objects are not drawn. If a Mac app shows the board too, it makes the picture.
 
 The Prompt dock (Primary+I) sends to the agent you typed to last, or to the terminals you pick in it. An agent without easl's hooks gets the mentioned tiles as text before the prompt.
 
-Three things need the Mac app: `easl render` with `view.snapshot`, `agent.read` with `block`, and call graphs in diagrams.
+Four things need the Mac app: `easl render` of the other tiles, `view.snapshot`, `agent.read` with `block`, and call graphs in diagrams.
 
 Each installation has an ID in `client-id`, beside `settings.json`. A second copy of the app that runs at the same time gets an ID of its own until it quits. Set `serveAgents` to `false` in `settings.json` to serve no agents.
 

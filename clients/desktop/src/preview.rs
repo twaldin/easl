@@ -4,7 +4,7 @@ use super::live::{RPC_TIMEOUT, open_socket};
 use super::{
     HostFile, Link, MAX_REPLY_BYTES, NoteText, Reply, TransportError, WireString, check_line, io_error,
 };
-use crate::model::{Frame, parse_object};
+use crate::model::{Frame, Scene, parse_object};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui::{DevicePixels, RenderImage, SvgRenderer, SvgSize, size};
 use image::{
@@ -301,6 +301,15 @@ pub async fn api_call(link: &Link, method: &'static str, params: serde_json::Val
     serde_json::from_str(reply.rpc_result(CALL_ID)?.get()).map_err(TransportError::Json)
 }
 
+/// The board as its host has it now, on a connection of its own.
+pub async fn board_scene(link: &Link, board: &str) -> Result<Scene, TransportError> {
+    let request = serde_json::json!({"id": CALL_ID, "method": "board.get", "params": {"board": board}});
+    let line = fetch(link, "board.get", MAX_REPLY_BYTES, request, future::pending()).await?;
+    let reply: Reply<'_> = parse_object(&line).map_err(TransportError::Json)?;
+    let snapshot = serde_json::from_str(reply.rpc_result(CALL_ID)?.get()).map_err(TransportError::Json)?;
+    Ok(Scene::from_snapshot(snapshot))
+}
+
 #[cfg(unix)]
 fn read_image(root: &str, path: &str) -> Result<Vec<u8>, PreviewError> {
     use std::io::Read as _;
@@ -420,16 +429,24 @@ pub async fn tile_render_preview(
     decode_tile_render(&line, id, frame, canvas, scale, png_limit)
 }
 
+const TYPES: [&str; 13] = [
+    "terminal", "browser", "code", "note", "html", "changes", "image", "video", "diagram", "question", "shape",
+    "arrow", "group",
+];
+
+/// Whether the `view.render` that leaves out `exclude` is [`tile_render_preview`]'s: a viewer that
+/// asks for the page as an app on a Mac has it, and else draws it itself.
+pub fn is_tile_preview(exclude: &[String]) -> bool {
+    TYPES.iter().all(|kind| exclude.iter().any(|excluded| excluded == kind))
+}
+
 fn tile_render_request(board: &str, id: &str, scale: f64) -> serde_json::Value {
     serde_json::json!({
         "id": RENDER_ID, "method": "view.render", "params": {
             "board": board, "target": id, "inline": true, "format": "png", "scale": scale,
             "full": false, "padding": 0, "timeoutMs": RENDER_TIMEOUT_MS,
             // The host draws the named target even if its type is excluded.
-            "exclude": [
-                "terminal", "browser", "code", "note", "html", "changes", "image", "video",
-                "diagram", "question", "shape", "arrow", "group",
-            ],
+            "exclude": TYPES,
         }
     })
 }
@@ -1560,6 +1577,16 @@ mod tests {
             ),
             Err(PreviewError::NoRenderer)
         ));
+    }
+
+    /// An app that took it for an agent's would answer its own window's request with a small picture.
+    #[test]
+    fn a_viewers_request_for_a_tiles_page_is_told_from_an_agents() {
+        let request = tile_render_request("brd_test", "obj_tile", 0.5);
+        let mut exclude: Vec<String> = serde_json::from_value(request["params"]["exclude"].clone()).unwrap();
+        assert!(is_tile_preview(&exclude));
+        exclude.pop();
+        assert!(!is_tile_preview(&exclude) && !is_tile_preview(&[]));
     }
 
     #[test]

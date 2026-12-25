@@ -4,18 +4,19 @@
 use super::browser_tiles::{LOCAL, Opening};
 use super::file_open::{clear_spot, taken};
 use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
+use super::view_render::{self, Ask};
 use super::web_message::Target;
 use super::web_page::{self, Act, Control, Drawn, Left, Memory, Source, Wires};
 use super::{
     Availability, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, center, graph_body, image_tiles::{Art, rendered}, xy,
 };
-use easl_desktop::browser_surface::Picture;
+use easl_desktop::{browser_surface::Picture, client_link::Failure};
 use easl_desktop::{BatchEdit, BoardObject, EditAction, Frame, Kind, Link, PasteObject, Scene};
 use crate::palette::{look, rgb};
 use gpui::{Context, Div, MouseButton, MouseDownEvent, RenderImage, SharedString, Window, div, prelude::*, px};
 use serde_json::{Map, Value, json};
 use smol::channel::{self, Receiver, Sender};
-use smol::future;
+use smol::{future, lock::Semaphore};
 use std::{collections::HashMap, future::Future, sync::Arc};
 
 /// The most that all stills take together, those of the boards that the user left included.
@@ -140,7 +141,7 @@ pub(super) struct WebTiles {
 }
 
 /// The size of a tile's body at 100%.
-fn body_size(object: &BoardObject) -> [f64; 2] {
+pub(super) fn body_size(object: &BoardObject) -> [f64; 2] {
     let body = graph_body(object.frame, 1.);
     [body.w.max(1.), body.h.max(1.)]
 }
@@ -315,6 +316,17 @@ impl WebTiles {
             let [_, height] = web_page::extent(&engine, source, &props).await?;
             Ok([width, (height.ceil() + TILE_HEADER + 2.).min(MAX_FIT)])
         }
+    }
+
+    /// `view.render` of `board`, with each page where the user last left it.
+    pub(super) fn render(
+        &self, link: Link, board: &str, ask: Ask, turns: Arc<Semaphore>, display: f32,
+    ) -> impl Future<Output = Result<Value, Failure>> + Send + use<> {
+        let entries = self.left.iter().map(|(place, entries)| (place, entries)).chain(self.place.iter().map(|place| (place, &self.entries)));
+        let left = entries.filter(|(place, _)| place.link == link && place.board == board)
+            .flat_map(|(_, entries)| entries.iter().map(|(id, entry)| (id.clone(), entry.memory)))
+            .collect();
+        view_render::render(self.engine.clone(), link, board.to_owned(), ask, left, turns, display)
     }
 
     /// Draws the tiles that need it, a few at a time.
@@ -516,7 +528,7 @@ pub(super) fn backdrop(kind: &Kind, image: &RenderImage, body: Frame) -> Div {
         .rounded_b(px(7.)).bg(rgb(color))
 }
 
-fn source(scene: &Scene, id: &str, link: Link, size: [f64; 2]) -> Source {
+pub(super) fn source(scene: &Scene, id: &str, link: Link, size: [f64; 2]) -> Source {
     Source { link, board: scene.board.clone(), opening: scene.opening.clone(), root: scene.root.clone(), id: id.to_owned(), size }
 }
 

@@ -2,7 +2,9 @@
 //! may ask for, and how its pictures and the user's input travel.
 
 use super::composer::{rfc3339, submission_id};
-use super::web_engine::{Budget, Engine, Event, Fault, Lease, ORIGIN, Page, Share, View, input, picture, within};
+use super::web_engine::{
+    Budget, Engine, Event, Fault, Lease, ORIGIN, Page, RENDERED, Share, TALLEST, View, input, picture, within,
+};
 use super::web_files::{File, Missing, PLAY_BYTES, STILL_BYTES, board_file, video_file};
 use super::web_message::{
     EXCERPT_BYTES, Gesture, Message, PAYLOAD_BYTES, Permit, Place, Reply, Target, allowed_host, excerpt, refused,
@@ -43,6 +45,7 @@ const WHOLE: u64 = 32 * 1024 * 1024;
 /// How long a page gets to say that it has drawn, before it is shown as it is.
 const SETTLE: Duration = Duration::from_secs(10);
 const LIVE_SETTLE: Duration = Duration::from_secs(3);
+const NO_VIDEO: &str = "Can't play video";
 /// How long a page that the user left may take over its last picture.
 const LEAVE: Duration = Duration::from_secs(3);
 /// Messages that a page has waiting at once, and the work for it that runs: Swift's `HtmlWorkQueue`.
@@ -359,7 +362,7 @@ impl Object {
     }
 
     fn view(&self, size: [f64; 2], scale: Option<f64>) -> View {
-        View { size: size.map(|side| side / self.zoom), scale: scale.map(|scale| scale * self.zoom) }
+        View::new(size.map(|side| side / self.zoom), scale.map(|scale| scale * self.zoom))
     }
 
     fn allow(&self) -> &[String] {
@@ -970,7 +973,7 @@ struct Opened {
 
 /// Opens the tile's page and starts loading it.
 async fn open(
-    lease: Lease, source: Source, object: Object, scale: Option<f64>, memory: Memory, acts: Option<Acts>,
+    lease: Lease, source: Source, object: Object, view: View, memory: Memory, acts: Option<Acts>,
     label: impl Fn(SharedString),
 ) -> Result<Opened, Fault> {
     let (mut video, mut problem) = (None, None);
@@ -986,7 +989,7 @@ async fn open(
             Err(reason) => return Err(Fault::Refused(reason.to_string())),
         }
     }
-    let page = Page::open(lease, object.view(source.size, scale), object.allow().to_vec()).await?;
+    let page = Page::open(lease, view, object.allow().to_vec()).await?;
     let (session, queues) = Session::new(page, source, object, video, memory, acts);
     session.page.load(&session.path());
     Ok(Opened { session, queues, label: problem })
@@ -1001,38 +1004,128 @@ pub(super) async fn still(
 ) -> Result<Option<Drawn>, Fault> {
     let object = Object::load(&source).await?;
     let (rev, key) = (object.rev, object.key(source.size));
-    let size = object.view(source.size, None).size;
+    let view = object.view(source.size, Some(scale));
+    let size = view.size;
     if known == Some(key) {
         return Ok(Some(Drawn { rev, key, image: None, size, label: None, memory }));
     }
-    let opened = open(engine.lease(display).await?, source, object, Some(scale), memory, None, label).await?;
+    let opened = open(engine.lease(display).await?, source, object, view, memory, None, label).await?;
     let Opened { session, label, .. } = opened;
-    let Some((image, failed)) = shot(&session, looks, Page::capture).await? else { return Ok(None) };
-    let label = label.or(failed.then(|| "Can't play video".into()));
+    let Some((image, ready)) = shot(&session, SETTLE, looks, Page::capture).await? else { return Ok(None) };
+    let label = label.or(ready.is_some_and(|ready| ready.failed).then(|| NO_VIDEO.into()));
     Ok(Some(Drawn { rev, key, image: Some(image), size, label, memory }))
+}
+
+/// A tile's page, for a picture of its board.
+pub(super) struct Rendered {
+    /// A PNG in base64.
+    pub(super) png: String,
+    /// How much of the board it covers at 100%, and how much all of its content would.
+    pub(super) size: [f64; 2],
+    pub(super) content: [f64; 2],
+    /// It is not all there yet.
+    pub(super) unsettled: bool,
+    /// Why there is less than the tile has.
+    pub(super) problem: Option<SharedString>,
+}
+
+/// Draws the tile's page once, as [`still`] does, but as large as all of its content if `full`, and
+/// waits for it only `until` then.
+pub(super) async fn render(
+    lease: Lease, source: Source, scale: f64, full: bool, memory: Memory, until: Instant,
+) -> Result<Rendered, Fault> {
+    // The kit lays out again, and pictures further down that load as they come in view, do.
+    const GROWN: &str = "(async () => { \
+        const wait = (ms) => new Promise((done) => setTimeout(done, ms)); \
+        const frame = () => Promise.race([new Promise(requestAnimationFrame), wait(100)]); \
+        await frame(); \
+        const images = [...document.images].map((image) => image.decode().catch(() => {})); \
+        await Promise.race([Promise.all([wait(250), ...images]), wait(2000)]); \
+        await frame(); })()";
+    let object = Object::load(&source).await?;
+    let (zoom, html) = (object.zoom, matches!(object.body, Body::Html(_)));
+    let view = View { pixels: RENDERED, ..object.view(source.size, Some(scale)) };
+    let Opened { session, label, .. } = open(lease, source, object, view, memory, None, |_| {}).await?;
+    let take = async move |page: &Page| {
+        let mut view = view;
+        let mut content = if html { extent_of(page).await? } else { view.size };
+        // A scroll bar takes some of the width, which is no less content for it.
+        content[0] = content[0].max(view.size[0]);
+        if full && content[1] > view.size[1] {
+            view.size[1] = content[1].min(TALLEST);
+            page.resize(view);
+            page.evaluate(GROWN).await?;
+        }
+        Ok((page.file(json!({"format": "png"})).await?, view.size, content))
+    };
+    // It is drawn as it is now, whatever becomes of its tile meanwhile.
+    let (_look, looks) = channel::bounded(1);
+    let settle = until.saturating_duration_since(Instant::now());
+    let Some(((png, size, content), ready)) = shot(&session, settle, looks, take).await? else { return Err(Fault::Gone) };
+    Ok(Rendered {
+        png,
+        size: size.map(|side| side * zoom),
+        content: content.map(|side| side * zoom),
+        unsettled: ready.is_none(),
+        problem: label.or(ready.is_some_and(|ready| ready.failed).then(|| NO_VIDEO.into())),
+    })
+}
+
+/// A page of this app's own, `pixels` large, as a file in base64. Nothing if it does not finish:
+/// a part of it would pass for the whole.
+pub(super) async fn sheet(
+    lease: Lease, link: Link, html: String, pixels: [f64; 2], format: Value,
+) -> Result<String, Fault> {
+    let source = Source {
+        link, board: String::new(), opening: None, root: String::new(), id: "obj_sheet".into(), size: pixels,
+    };
+    let body = Body::Html(Html { html, allow: Vec::new(), root: String::new(), reference: None });
+    let object = Object { rev: 0, zoom: 1., body, state: Map::new(), behind: false };
+    let view = View { pixels: pixels[0] * pixels[1], ..object.view(pixels, Some(1.)) };
+    let Opened { session, .. } = open(lease, source, object, view, Memory::default(), None, |_| {}).await?;
+    let (_look, looks) = channel::bounded(1);
+    let take = async move |page: &Page| page.file(format).await;
+    match shot(&session, SETTLE, looks, take).await? {
+        Some((file, Some(_))) => Ok(file),
+        _ => Err(Fault::Slow),
+    }
+}
+
+/// How large all of the page is, in its own pixels.
+async fn extent_of(page: &Page) -> Result<[f64; 2], Fault> {
+    const EXTENT: &str = "(() => { const root = document.documentElement, body = document.body; \
+        return [Math.max(root.scrollWidth, body ? body.scrollWidth : 0), Math.max(root.scrollHeight, body ? body.scrollHeight : 0)]; })()";
+    let size = page.evaluate(EXTENT).await?;
+    let side = |index: usize| size[index].as_f64().ok_or(Fault::Gone);
+    Ok([side(0)?, side(1)?])
 }
 
 /// How large the page that `props` make for an HTML tile is with everything on it in view, on the
 /// board at 100%: laid out as wide as the body in `source`, wider only if it does not fit in that.
 pub(super) async fn extent(engine: &Engine, source: Source, props: &Value) -> Result<[f64; 2], Fault> {
-    const EXTENT: &str = "(() => { const root = document.documentElement, body = document.body; \
-        return [Math.max(root.scrollWidth, body ? body.scrollWidth : 0), Math.max(root.scrollHeight, body ? body.scrollHeight : 0)]; })()";
     let object = source.read(&json!({"object": {"type": "html", "rev": 0, "props": props}}))
         .ok_or_else(|| Fault::Refused("The page has no html".into()))?;
     let zoom = object.zoom;
-    let opened = open(engine.lease(1.).await?, source, object, Some(1.), Memory::default(), None, |_| {}).await?;
+    let view = object.view(source.size, Some(1.));
+    let opened = open(engine.lease(1.).await?, source, object, view, Memory::default(), None, |_| {}).await?;
     // Nothing changes a page that is on no board.
     let (_look, looks) = channel::bounded(1);
-    let read = async |page: &Page| page.evaluate(EXTENT).await;
-    let Some((size, _)) = shot(&opened.session, looks, read).await? else { return Err(Fault::Gone) };
-    let side = |index: usize| size[index].as_f64().map(|side| side * zoom).ok_or(Fault::Gone);
-    Ok([side(0)?, side(1)?])
+    let Some((size, _)) = shot(&opened.session, SETTLE, looks, extent_of).await? else { return Err(Fault::Gone) };
+    Ok(size.map(|side| side * zoom))
 }
 
-/// What `take` reads off the page once it has drawn, and whether it says that it could not.
+/// What a page says once it has drawn.
+#[derive(Clone, Copy)]
+struct Ready {
+    /// It could not.
+    failed: bool,
+}
+
+/// What `take` reads off the page once it has drawn, and what it said then, or nothing if it did not
+/// within `limit`.
 async fn shot<T>(
-    session: &Arc<Session>, looks: Receiver<()>, take: impl AsyncFn(&Page) -> Result<T, Fault>,
-) -> Result<Option<(T, bool)>, Fault> {
+    session: &Arc<Session>, limit: Duration, looks: Receiver<()>, take: impl AsyncFnOnce(&Page) -> Result<T, Fault>,
+) -> Result<Option<(T, Option<Ready>)>, Fault> {
     let tasks = Executor::new();
     tasks.spawn(session.clone().follow_tile(looks)).detach();
     let changed = async {
@@ -1040,22 +1133,22 @@ async fn shot<T>(
         Ok(None)
     };
     let drawn = async {
-        let settled = within(SETTLE, async {
+        let settled = within(limit, async {
             loop {
                 match session.page.event().await {
                     None => return Err(Fault::Gone),
                     Some(event) => match session.event(event, &tasks) {
-                        Some(Told::Ready { failed }) => return Ok(failed),
+                        Some(Told::Ready { failed }) => return Ok(Ready { failed }),
                         Some(Told::Crashed) => return Err(Fault::Gone),
                         _ => {}
                     },
                 }
             }
         }).await;
-        let failed = settled.transpose()?.unwrap_or(false);
+        let ready = settled.transpose()?;
         // The page's requests are answered while it draws, so that a picture is never waited for.
         let taken = future::or(take(&session.page), session.serve(&tasks)).await?;
-        Ok(Some((taken, failed)))
+        Ok(Some((taken, ready)))
     };
     tasks.run(future::or(changed, drawn)).await
 }
@@ -1105,7 +1198,8 @@ pub(super) async fn live(
             Body::Html(_) => None,
         };
         let may = Acts { acts: acts.clone(), input: sender.clone() };
-        let opened = open(engine.lease(display).await?, source, object, None, memory, Some(may), label).await?;
+        let view = object.view(source.size, None);
+        let opened = open(engine.lease(display).await?, source, object, view, memory, Some(may), label).await?;
         opened.session.seen.store(seen, Ordering::SeqCst);
         Ok(Some((opened, video)))
     };
@@ -1227,7 +1321,7 @@ async fn run(
             Step::Settled => Some(Told::Ready { failed: false }),
         };
         match told {
-            Some(Told::Ready { failed: true }) => return Err(Fault::Refused("Can't play video".into())),
+            Some(Told::Ready { failed: true }) => return Err(Fault::Refused(NO_VIDEO.into())),
             Some(Told::Ready { .. }) if !ready => {
                 ready = true;
                 session.casting.store(true, Ordering::SeqCst);
@@ -1537,7 +1631,7 @@ mod session_tests {
         let (look, looks) = channel::bounded(1);
         smol::block_on(async {
             let page = session.clone();
-            let mut still = smol::spawn(async move { shot(&page, looks, Page::capture).await.map(|shot| shot.is_some()) });
+            let mut still = smol::spawn(async move { shot(&page, SETTLE, looks, Page::capture).await.map(|shot| shot.is_some()) });
             look.send(()).await.unwrap();
             look.send(()).await.unwrap();
             let ended = within(Duration::from_secs(5), &mut still).await.expect("it goes on until it has settled");

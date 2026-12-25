@@ -24,11 +24,15 @@ import (
 	"github.com/twaldin/easl/easld/internal/textmeasure"
 )
 
+// PartialRender in `serves` is view.render by a client that draws only some object types. It is
+// asked only while no client that serves view.render shows the board, whatever its user focused.
+const PartialRender = "view.render.partial"
+
 // Delegated are the methods a client can serve (client.attach `serves`).
 // browser.call is the drawing Mac's page commands; without it, and without a
 // persistent identity, a client cannot own a browser tile. surface.stream is a browser tile's
 // stream for another viewer; the other surface methods name a stream it opened.
-var Delegated = []string{"view.get", "view.render", "view.snapshot", "agent.prompt", "agent.read", "agent.restart", "object.reload", "object.measure", "text.measure", "browser.call",
+var Delegated = []string{"view.get", "view.render", PartialRender, "view.snapshot", "agent.prompt", "agent.read", "agent.restart", "object.reload", "object.measure", "text.measure", "browser.call",
 	"surface.stream", "surface.ack", "surface.progress", "surface.input", "surface.answer", "surface.stop"}
 
 const (
