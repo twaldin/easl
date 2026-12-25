@@ -196,6 +196,9 @@ type Board struct {
 	// Texts measures arrow captions for routing (DrawingStyle.arrowLabel); nil: arrows route
 	// without their labels.
 	Texts measure.Texts
+	// routing is the board's first routing while it is made (FirstRouting), and first the same once
+	// it is, until a read takes it.
+	routing, first *FirstRouting
 	// settled is the drawing layer's last routing (Board.settledRouting).
 	settled *route.Result
 	// steady is what settled was routed from when routing that again gives settled back
@@ -1716,6 +1719,15 @@ func (b *Board) Settled(labels map[string]route.Size) *route.Result {
 func (b *Board) drawnRouting(labels map[string]route.Size, settle bool) *route.Result {
 	if b.steady != nil && b.steady.edits == b.edits && sameSizes(b.steady.labels, labels) {
 		return b.settled
+	}
+	if first := b.first; first != nil && settle {
+		keepValue(b, &b.first)
+		b.first = nil
+		if drawn, ok := first.taken(labels); ok {
+			keepValue(b, &b.settled)
+			b.settled = drawn
+			return drawn
+		}
 	}
 	drawn := route.Geometry{Objects: b.objects, LabelSizes: labels, Settled: b.settled}.DrawnRouting(nil)
 	if settle {

@@ -363,10 +363,16 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 		count = len(scope)
 		regions = b.RegionsOfBranch(branch)
 	}
-	ordered := make([]model.Object, 0, count)
+	ordered, arrows := make([]model.Object, 0, count), false
 	for id, o := range boardObjects {
 		if scope == nil || scope[id] {
 			ordered = append(ordered, o)
+			arrows = arrows || o.Type == model.Arrow
+		}
+	}
+	if arrows {
+		if first := b.FirstRouting(); first != nil {
+			return first, nil
 		}
 	}
 	store.SortObjects(ordered)
