@@ -55,6 +55,10 @@ impl Handle {
             })
     }
 
+    pub fn corner(self) -> bool {
+        self.0 != 0 && self.1 != 0
+    }
+
     pub fn at(frame: Frame, [x, y]: [f64; 2]) -> Option<Self> {
         Self::points(frame).find_map(|(handle, [hx, hy])| {
             ((x - hx).abs() <= HANDLE_HIT && (y - hy).abs() <= HANDLE_HIT).then_some(handle)

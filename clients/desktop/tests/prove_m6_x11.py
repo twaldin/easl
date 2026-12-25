@@ -164,9 +164,9 @@ class Replay:
         a, b = (rects[key] for key in (BACK, FRONT))
         ax, ay, aw, _ = a
         bx, by, bw, _ = b
-        overlap = (bx + round(144 * self.camera[0]), by + 5)
-        for point, color in (((ax + aw - 28, ay + 5), "header"),
-                             ((bx + bw - 24, by + 5), "header"),
+        overlap = (bx + round(144 * self.camera[0]), by + 2)
+        for point, color in (((ax + aw - 28, ay + 2), "header"),
+                             ((bx + bw - 24, by + 2), "header"),
                              (overlap, "header" if top == FRONT else "body")):
             require(match(image.getpixel(point), color), f"expected {color} at {point}, got {image.getpixel(point)}")
         for key, (x, y, w, h) in rects.items():

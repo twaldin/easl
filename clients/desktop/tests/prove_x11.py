@@ -2841,8 +2841,9 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                 reach = math.ceil(4 * scale) + 1
                 for center in centers:
                     rgb = picked.getpixel(center)
-                    if max(rgb) - min(rgb) > 2 or min(rgb) < 0x58:
-                        problems.append(f"{scale:g}x: expected a neutral resize handle at {center}, got {rgb}")
+                    corner_handle = center[0] in (centers[0][0], centers[-1][0]) and center[1] in (centers[0][1], centers[-1][1])
+                    if corner_handle and min(rgb) < 250:
+                        problems.append(f"{scale:g}x: expected a white resize handle at {center}, got {rgb}")
                 for crop in ((left + corner, top, right - corner, bottom), (left, top + corner, right, bottom - corner)):
                     difference = ImageChops.difference(picked.crop(crop), plain.crop(crop))
                     mask = ImageDraw.Draw(difference)
@@ -6099,7 +6100,7 @@ PERF_CORNER_INSET = 1.5
 PERF_ARROW_REACH = 8
 # The Prompt's inset and widest from src/composer.rs, its corner from src/style.rs, and how far the shadow of what floats
 # reaches at each side, in the proof's 1× captures.
-DOCK_INSET, DOCK_WIDEST, FLOAT_RADIUS = 12, 760, 10
+DOCK_INSET, DOCK_WIDEST, FLOAT_RADIUS = 12, 640, 10
 SHADOW_SIDE, SHADOW_ABOVE, SHADOW_BELOW = 60, 48, 72
 
 
@@ -9035,13 +9036,13 @@ class CanvasEdits:
                         cx, cy = x + ix, y + iy
                         dx = -1 if ix == 0 else 1 if ix == w else 0
                         dy = -1 if iy == 0 else 1 if iy == h else 0
-                        if knobs:
+                        if knobs and dx and dy:
                             rgb = image.getpixel((cx, cy))
-                            require(match(rgb, "background"), f"not a hollow handle at {(cx, cy)}: {rgb}")
+                            require(min(rgb) >= 250, f"not a white handle at {(cx, cy)}: {rgb}")
                             face = image.crop((cx - 1, cy - 1, cx + 2, cy + 2))
                             require(all(max(abs(a - b) for a, b in zip(pixel, rgb)) <= 4 for pixel in face.getdata()),
                                     f"handle at {(cx, cy)} has no square face")
-                            for px, py in ((cx - 3, cy), (cx + 3, cy), (cx, cy - 3), (cx, cy + 3)):
+                            for px, py in ((cx - 4, cy), (cx + 3, cy), (cx, cy - 4), (cx, cy + 3)):
                                 require(match(image.getpixel((px, py)), "selected"),
                                         f"handle has no border at {(px, py)}")
                             if not dx or not dy:

@@ -261,7 +261,7 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
 }
 ```
 
-`theme` is `graphite`, `black`, `paper`, `hardcore`, `ink`, `ember`, `custom`, or the name of a theme file, as under [Themes](#themes). `accent` is `blue`, `teal`, `green`, `orange`, `red`, `violet`, or `gray`; without it, the theme has its own. `colors` replaces single colors of any theme; the names are in `src/palette.rs`. `terminal.colors` replaces the 16 ANSI colors in order; `foreground`, `background`, `cursorColor`, and `selectionBackground` replace the others. What `terminal` leaves out comes from your Ghostty config, with its theme and included files: fonts, colors, cursor style, copy on select, clipboard access, and keys bound to `text:`. The font size does not, because it sets how much a tile shows. Set `"ghostty": false` in `terminal` to turn this off. `promptBar` is `auto`, which shows the bar while a prompt has a target, text, or the keys, or `always`. `footer` is `slim`, or `full`, which shows the menus and every control. `updates` is the daily look for a new version. On Linux the app brings Inter and JetBrains Mono, its default fonts. HTML tiles get the theme and the fonts too, as the HTML kit's `--canvas-*` variables.
+`theme` is `graphite`, `black`, `paper`, `hardcore`, `ink`, `ember`, `custom`, or the name of a theme file, as under [Themes](#themes). `accent` is `blue`, `teal`, `green`, `orange`, `red`, `violet`, or `gray`; without it, the theme has its own. `colors` replaces single colors of any theme; the names are in `src/palette.rs`. `terminal.colors` replaces the 16 ANSI colors in order; `foreground`, `background`, `cursorColor`, and `selectionBackground` replace the others. What `terminal` leaves out comes from your Ghostty config, with its theme and included files: fonts, colors, cursor style, copy on select, clipboard access, and keys bound to `text:`. The font size does not, because it sets how much a tile shows. Set `"ghostty": false` in `terminal` to turn this off. `promptBar` is `auto`, which shows the Prompt while it has text or the keys, or `always`. `footer` is `slim`, or `full`, which shows the menus and every control. `updates` is the daily look for a new version. On Linux the app brings Inter and JetBrains Mono, its default fonts. HTML tiles get the theme and the fonts too, as the HTML kit's `--canvas-*` variables.
 
 ### Navigate
 
@@ -382,7 +382,7 @@ Agents reach the app that shows their board through `easl`. This works for every
 - `easl text.measure` and `easl object.measure` give sizes as this app draws them. HTML needs Chrome, Chromium, or Edge.
 - `easl render` makes a picture of HTML and video tiles, also off screen or on a background tab. It needs the same browser. The reply says which other objects are not drawn. If a Mac app shows the board too, it makes the picture.
 
-The Prompt dock (Primary+I) sends to the agent you typed to last, or to the terminals you pick in it. An agent without easl's hooks gets the mentioned tiles as text before the prompt. While an agent on the board waits for you, the dock shows what it asks, and **Go to** takes you to its terminal. What you send to that agent is its answer, and carries no mentions.
+The Prompt (Primary+I) is one line at the bottom of the board, and grows with what you type. It names where a prompt goes: to the agent you typed to or selected last, or to the terminals you pick there. Until you use one, that is the first agent on the board. An agent without easl's hooks gets the mentioned tiles as text before the prompt. While an agent on the board waits for you, the dock shows what it asks, and **Go to** takes you to its terminal. What you send to that agent is its answer, and carries no mentions.
 
 Four things need the Mac app: `easl render` of the other tiles, `view.snapshot`, `agent.read` with `block`, and call graphs in diagrams.
 
@@ -418,7 +418,7 @@ Drag a tile, a group by its header, or an exposed rectangle, ellipse, or text sh
 
 Click **Move** in the drawing toolbar or press `m` with canvas focus. Drag a tile, an exposed shape, or a group's body or header without changing selection or sending input to a typing tile. Dragging a selected tile moves the selection together. Scrolling in Move pans the board. Press Esc or `v` before release to cancel the drag without saving it.
 
-With one object selected, drag its corner or edge handle to resize it. Handles appear when the object has enough room on screen. Groups fit their members and move those members together. They do not have resize handles. A resize stops at 32×24 board units or the object's starting size on an axis that was already smaller.
+With one object selected, drag one of its corners or edges to resize it. Its corners have handles when the object has enough room on screen. Groups fit their members and move those members together. They do not have resize handles. A resize stops at 32×24 board units or the object's starting size on an axis that was already smaller.
 
 The viewer previews geometry after 4 pixels of motion. Release to send one edit, or press Esc before release to discard the preview without writing. A move previews its tiles, shapes, and free arrows, a group's included; the host snapshot updates ink and bound arrow routes. The viewer keeps intentional overlaps.
 
@@ -437,6 +437,8 @@ Drag with the middle button to move the board from anywhere, also from over a ti
 A new terminal, note, page, or file goes into the free space beside the selected tile, or else nearest the middle of the view, and never on top of another tile. The board moves only as far as it takes to show it. A file that you drop, and what you create from the menu of the empty canvas, goes to the free space nearest the pointer.
 
 ### Close tiles
+
+A title bar starts with a mark for the kind of tile. On an agent's terminal, the mark says that the agent works, needs you, or is done. Point at the title bar for the controls: the zoom, **Restart** on a terminal, and the cross.
 
 Press Ctrl+W (Cmd+W on macOS) to close the selected tiles, or click the cross at the right end of a title bar. The key then selects the nearest tile left, so you can press it again. Undo brings them back in one step.
 

@@ -1,8 +1,8 @@
 //! What the parts of the shell share: corners, floating surfaces, and controls.
 //!
-//! Text is 11 px for what only qualifies something, 12 px in a control, 13 px to read, and 15 px for
-//! a question or a dialog's title; medium or semibold is for a title alone. Spaces are 4, 8, 12, 16
-//! and 24 px.
+//! Text is 11 px for what only qualifies something, 12 px in a control, 13 px to read and along the
+//! bottom of the window, and 15 px for a question or a dialog's title; medium or semibold is for a
+//! title alone. Spaces are 4, 8, 12, 16 and 24 px.
 use super::{ChromeTextSize, icons::Icon};
 use crate::palette::{self, FLOATING, HAIRLINE, HIGHLIGHT, INK, MUTED, rgb};
 use gpui::{BoxShadow, Div, ElementId, Pixels, Stateful, div, hsla, prelude::*, px};

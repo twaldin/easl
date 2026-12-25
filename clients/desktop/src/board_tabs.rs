@@ -842,7 +842,7 @@ impl Viewer {
                     div().id(("board-tab", index)).group("board-tab").relative()
                         .flex_none().max_w(chrome.px(180.)).h(chrome.px(24.)).px_2().gap(px(6.)).rounded(control())
                         .when(compact, |tab| tab.flex_1().min_w(chrome.px(54.)))
-                        .flex().items_center().cursor_pointer().text_size(chrome.px(12.))
+                        .flex().items_center().cursor_pointer().text_size(chrome.px(13.))
                         .text_color(rgb(if active { INK } else { MUTED }))
                         .when(active, |tab| tab.bg(rgb(RAISED)).font_weight(gpui::FontWeight::MEDIUM))
                         .hover(|tab| tab.bg(rgb(HIGHLIGHT)).text_color(rgb(INK)))

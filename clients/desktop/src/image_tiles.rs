@@ -111,9 +111,10 @@ pub(super) fn paint_presented(
                 image_size,
             );
             let fit = crisp(fit, (w, h), window.scale_factor());
-            // Only an image that reaches the tile's rounded corners follows them.
-            let reaches = fit.left() - bounds.left() < corner && bounds.bottom() - fit.bottom() < corner;
-            let corner = if reaches { corner } else { px(0.) };
+            // An image that reaches the tile's rounded corners follows them, and less so the further it
+            // is from them.
+            let gap = (fit.left() - bounds.left()).max(bounds.bottom() - fit.bottom());
+            let corner = (corner - gap).max(px(0.));
             let corners = Corners { bottom_left: corner, bottom_right: corner, ..Corners::default() };
             presented(window.paint_image(bounds, fit, corners, image, 0, false).is_ok());
         },

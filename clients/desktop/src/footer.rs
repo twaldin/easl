@@ -19,7 +19,7 @@ impl Viewer {
         let chrome = self.chrome_text();
         let narrow = width < chrome.px(560.);
         let button = || div().flex_none().h(chrome.px(24.)).px_2().flex().items_center().gap(px(6.)).rounded(control())
-            .cursor_pointer().hover(|one| one.bg(rgb(HIGHLIGHT))).text_size(chrome.px(12.));
+            .cursor_pointer().hover(|one| one.bg(rgb(HIGHLIGHT))).text_size(chrome.px(13.));
         let menu = (!cfg!(target_os = "macos")).then(|| {
             icon_button("menu", icons::MENU, self.open_menu.is_some(), 24., chrome)
                 .on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, window, cx| {
@@ -60,7 +60,7 @@ impl Viewer {
             .bg(rgb(PANEL)).border_t_1().border_color(rgb(HAIRLINE))
             .children(menu)
             .children(self.live.is_some().then(|| self.tab_strip(false, width, cx)))
-            .child(div().flex_1().min_w_0().px_2().truncate().text_size(chrome.px(12.))
+            .child(div().flex_1().min_w_0().px_2().truncate().text_size(chrome.px(13.))
                 .children(notice.map(|(notice, color)| div().truncate().text_color(rgb(color)).child(notice))))
             .children(self.update_item(cx))
             .children((!narrow && self.live.is_some() && self.connection.enabled).then(|| self.host_pill(cx)))

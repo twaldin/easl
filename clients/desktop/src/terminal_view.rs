@@ -8,12 +8,12 @@ use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::settings::{self, Settings};
-use crate::palette::{DONE, ACCENT, ERROR, INK, MUTED, STALE, TILE, resolve, rgb};
+use crate::palette::{FOCUS_RING, DONE, ACCENT, ERROR, INK, MUTED, STALE, TILE, resolve, rgb};
 use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, Tail, TerminalSession, TextRange, Unit, VisibleScreen};
 use crate::terminal_pty::{Attach, AttachFailure, TerminalHost};
 use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link, Scene};
 use gpui::prelude::*;
-use gpui::{
+use gpui::{Stateful, 
     AnyElement, Canvas, Context, Div, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Task, TouchPhase,
     Window, div, point, px,
@@ -53,8 +53,6 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
 const NEW_TERMINAL: [f64; 2] = [1000., 620.];
 /// How long a tile's title shows that its program rang the bell.
 const BELL: Duration = Duration::from_secs(2);
-pub(super) const RESTART_WIDTH: f32 = 20.;
-const HEADER_INSET: f64 = 8.;
 
 #[derive(Default)]
 pub(super) struct Terminals {
@@ -1287,26 +1285,11 @@ impl Viewer {
         .then_some((&object.id, frame))
     }
 
-    pub(super) fn terminal_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn terminal_press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
         let left = event.button == MouseButton::Left;
         let position = xy(event.position);
         let zoom = self.camera.zoom();
         let selectable = self.tool == super::Tool::Select && !self.space_down && !self.drawer;
-        // Restart is left of the cross.
-        let inset = HEADER_INSET + 4. + f64::from(super::close_tiles::CROSS);
-        if selectable && left && !event.modifiers.modified()
-            && let Some((object, frame)) = self.terminal_object_at(position, true)
-            && titled(frame, zoom)
-            && position[0] >= frame.x + frame.w - 1.
-                - (inset + f64::from(f32::from(self.chrome_text().px(RESTART_WIDTH)))) * zoom
-            && position[0] <= frame.x + frame.w - 1. - inset * zoom
-            && position[1] >= frame.y + 1. + 3. * zoom
-            && position[1] <= frame.y + 1. + (TILE_HEADER - 3.) * zoom
-        {
-            self.restart_terminal(object.id.clone(), window, cx);
-            return true;
-        }
-
         let target = selectable.then(|| self.terminal_at(position, true)).flatten()
             .and_then(|(id, frame)| {
                 if self.terminals.restarting.contains_key(id) { return None; }
@@ -1481,6 +1464,18 @@ impl Viewer {
             Some(_) => {}
             None => self.open_content_link(target, root, window, cx),
         }
+    }
+
+    /// The control in a terminal's title bar that starts it afresh.
+    pub(super) fn restart(&self, id: &str, scale: f32, cx: &Context<Self>) -> Stateful<Div> {
+        let id = id.to_owned();
+        super::tile_frame::control(format!("restart:{id}").into(), icons::RESTART, "Restart".into(), scale, self.chrome_text().px(11.))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                if viewer.chrome_press(&id, event) {
+                    cx.stop_propagation();
+                    viewer.restart_terminal(id.clone(), window, cx);
+                }
+            }))
     }
 
     fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2089,7 +2084,7 @@ impl Screen {
 
 pub(super) struct Card<'a> {
     phase: CardPhase<'a>,
-    restarting: bool,
+    pub(super) restarting: bool,
     /// Its program has just rung the bell.
     bell: bool,
 }
@@ -2101,39 +2096,44 @@ enum CardPhase<'a> {
     Unavailable(&'a str),
 }
 
-/// How a terminal's program is doing, at the right of its title. Restart shows under the pointer, and while there is no
-/// program.
-pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText, zoom: Option<AnyElement>) -> Div {
+/// How the program of a terminal does, in the marks and colors of the work panel.
+pub(super) fn mark(object: &BoardObject, terminal: Option<&Card<'_>>) -> (icons::Icon, u32) {
+    match object.terminal_lifecycle() {
+        Some("working") => (icons::WORKING, ACCENT),
+        Some("blocked") => (icons::NEEDS_YOU, STALE),
+        Some("done") if object.terminal_needs_seen() => (icons::CHECK, DONE),
+        None if terminal.is_some_and(|card| card.reason().is_some()) => (icons::FAILED, ERROR),
+        _ => (icons::TERMINAL, MUTED),
+    }
+}
+
+/// The same in words, at the right of its title.
+pub(super) fn words(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText) -> Option<AnyElement> {
     let status = object.terminal_lifecycle();
-    let failed = terminal.is_some_and(|card| card.reason().is_some());
-    // In the marks, colors and words of the work panel.
-    let (mark, agent) = match status {
-        Some("working") => (Some((icons::WORKING, ACCENT)), Some("Working")),
-        Some("blocked") => (Some((icons::NEEDS_YOU, STALE)), Some("Needs you")),
-        Some("done") if object.terminal_needs_seen() => (Some((icons::CHECK, DONE)), Some("Done")),
-        Some("done" | "idle") => (Some((icons::IDLE, MUTED)), Some("Idle")),
-        Some(_) => (Some((icons::IDLE, MUTED)), Some("Unknown")),
-        None => (failed.then_some((icons::FAILED, ERROR)), None),
+    let agent = status.map(|status| match status {
+        "working" => "Working",
+        "blocked" => "Needs you",
+        "done" if object.terminal_needs_seen() => "Done",
+        "done" | "idle" => "Idle",
+        _ => "Unknown",
+    });
+    let typing = terminal.is_some_and(Card::typing);
+    let (says, color) = if terminal.is_some_and(|card| card.restarting) {
+        ("Restarting".into(), MUTED)
+    } else if let Some(label) = terminal.and_then(Card::label) {
+        (label, if typing { FOCUS_RING } else { MUTED })
+    } else {
+        let says = match (agent, object.model()) {
+            (Some(agent), Some(model)) => format!("{agent} · {model}").into(),
+            (agent, _) => SharedString::new_static(agent.unwrap_or_default()),
+        };
+        (says, if status == Some("blocked") { STALE } else { MUTED })
     };
-    let restarting = terminal.is_some_and(|card| card.restarting);
-    let px = |length: f32| px(length * text.zoom);
-    div().flex().items_center().ml_auto().pl(px(8.)).gap(px(8.)).min_w_0()
-        .children(terminal.is_some_and(|card| card.bell).then(|| bell(text.detail)))
-        .children(mark.map(|(icon, color)| icon.draw(text.px(14.), color).mr(px(-3.))))
-        .children(agent.filter(|_| !restarting).map(|label| {
-            let color = if status == Some("blocked") { STALE } else { MUTED };
-            div().truncate().max_w(text.px(120.)).text_color(rgb(color)).text_size(text.detail)
-                .child(text.text(object.model().map_or_else(|| label.to_owned(), |model| format!("{label} · {model}"))))
-        }))
-        .children(zoom)
-        .children(restarting.then(|| div().flex_none().text_color(rgb(MUTED)).text_size(text.detail).child(text.text("Restarting"))))
-        .children((!restarting).then(|| {
-            let side = text.px(RESTART_WIDTH);
-            div().size(side).flex_none().flex().items_center().justify_center().rounded(px(4.)).cursor_pointer()
-                .when(!failed, |restart| restart.invisible().group_hover("title-bar", |restart| restart.visible()))
-                .hover(|restart| restart.bg(rgb(crate::palette::HIGHLIGHT)))
-                .child(icons::RESTART.draw(side * 0.7, MUTED))
-        }))
+    let bell = terminal.is_some_and(|card| card.bell).then(|| bell(text.detail.0));
+    (bell.is_some() || !says.is_empty()).then(|| {
+        div().flex().items_center().gap(px(super::tile_frame::GAP * text.zoom)).children(bell)
+            .child(text.words(says).text_color(rgb(color))).into_any_element()
+    })
 }
 
 fn bell(diameter: Pixels) -> Canvas<()> {
@@ -2168,7 +2168,7 @@ impl Card<'_> {
             CardPhase::Live { picture, typing, .. } if picture.scrollback != 0 => Some(
                 format!("↑ {}{}", picture.scrollback, if *typing { " · Typing" } else { "" }).into(),
             ),
-            CardPhase::Live { typing: true, .. } => Some("Typing · ×".into()),
+            CardPhase::Live { typing: true, .. } => Some("Typing".into()),
             CardPhase::Live { .. } => None,
         }
     }
@@ -2616,7 +2616,7 @@ pub(super) mod tests {
         use super::super::tests::with_keyboard_board;
 
         with_keyboard_board(two_terminals(), |cx, handle| {
-            handle.update(cx, |viewer, window, cx| {
+            handle.update(cx, |viewer, _, cx| {
                 let _host = record_terminal_with_modes(viewer, "obj_term", b"alpha beta gamma");
                 let cell = |viewer: &Viewer, col: f64| {
                     let (shown, zoom) = (viewer.camera.screen_frame(Frame { x: 0., y: 0., w: 320., h: 180. }), viewer.camera.zoom());
@@ -2629,7 +2629,7 @@ pub(super) mod tests {
                     button: MouseButton::Left, position: cell(viewer, 0.), modifiers: Modifiers::default(),
                     click_count: 1, first_mouse: false,
                 };
-                assert!(viewer.terminal_press(&press, window, cx));
+                assert!(viewer.terminal_press(&press, cx));
                 viewer.camera.zoom_to(0.5, [200., 90.]);
                 viewer.terminal_move(&MouseMoveEvent {
                     position: cell(viewer, 9.), modifiers: Modifiers::default(), pressed_button: Some(MouseButton::Left),

@@ -1,14 +1,10 @@
 //! Closing tiles, as Ctrl+W, Delete and a title's cross do: at once, and undone at once, except
 //! that a terminal ends what runs in it, so it asks first and names that.
 
-use super::{Viewer, drawing_toolbar::Tip, icons, nav_history, shortcuts_config::Action, tile_zoom::ZoomControl, walkthrough};
-use crate::palette::{HIGHLIGHT, MUTED, rgb};
+use super::{Viewer, icons, nav_history, shortcuts_config::Action, tile_frame, walkthrough};
 use crate::sessions::{self, Session};
-use easl_desktop::{BoardObject, Frame, Kind};
-use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px};
-
-/// How wide the cross in a title bar is, at 100%.
-pub(super) const CROSS: f32 = 20.;
+use easl_desktop::{Frame, Kind};
+use gpui::{Context, Div, MouseButton, MouseDownEvent, Stateful, Window, prelude::*};
 
 /// What a close leaves behind, for what comes next.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,40 +15,15 @@ pub(super) struct Closed {
     pub(super) typing: bool,
 }
 
-/// A tile's zoom control with the cross right of it.
-pub(super) fn beside_cross(control: Option<ZoomControl>, cross: AnyElement, scale: f32) -> ZoomControl {
-    ZoomControl {
-        width: control.as_ref().map_or(px(0.), |control| control.width + px(4.)) + px(CROSS),
-        element: div().flex_none().flex().items_center().gap(px(4. * scale))
-            .children(control.map(|control| control.element)).child(cross).into_any_element(),
-    }
-}
-
 impl Viewer {
-    /// The cross at the right end of a title bar while the pointer is in that. Beside other
-    /// `controls` its place stays free, so that none of them moves under the pointer.
-    pub(super) fn cross(
-        &self, object: &BoardObject, frame: Frame, zoom: f64, controls: bool, cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        let terminal = object.kind == Kind::Terminal;
-        let (id, scale, size) = (object.id.clone(), zoom as f32, self.chrome_text().px(11.));
-        let side = px(CROSS * scale);
-        let hovered = self.hovered_title.as_deref() == Some(&object.id);
-        if self.edit_scene().is_none() || !terminal && !hovered {
-            return controls.then(|| div().size(side).into_any_element());
-        }
-        if !controls && frame.w / zoom < 110. {
-            return None;
-        }
-        let tip = SharedString::from(match self.shortcuts.display(Action::CloseTile) {
+    /// The cross at the right end of the title bar of `id`.
+    pub(super) fn cross(&self, id: &str, scale: f32, cx: &Context<Self>) -> Stateful<Div> {
+        let tip = match self.shortcuts.display(Action::CloseTile) {
             Some(keys) => format!("Close   {keys}"),
             None => "Close".to_owned(),
-        });
-        Some(div().id(SharedString::from(format!("close:{id}")))
-            .size(side).flex_none().flex().items_center().justify_center().rounded(px(4. * scale)).cursor_pointer()
-            .when(terminal, |cross| cross.invisible().group_hover("title-bar", |cross| cross.visible()))
-            .hover(|cross| cross.bg(rgb(HIGHLIGHT)))
-            .child(icons::CLOSE.draw(side * 0.7, MUTED))
+        };
+        let id = id.to_owned();
+        tile_frame::control(format!("close:{id}").into(), icons::CLOSE, tip.into(), scale, self.chrome_text().px(11.))
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                 if viewer.chrome_press(&id, event) {
                     cx.stop_propagation();
@@ -64,8 +35,6 @@ impl Viewer {
                     cx.notify();
                 }
             }))
-            .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone(), size)).into())
-            .into_any_element())
     }
 
     /// Closes the selected tiles. With `next`, the nearest tile left is selected, so that the same

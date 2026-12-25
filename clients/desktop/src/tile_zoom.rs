@@ -4,7 +4,7 @@ use super::{
     canvas_edit::{ContentZoom, Selection},
     code_tiles::Layout as CodeLayout,
     drawing_toolbar::Tip,
-    graph_body, note_tiles::Layout as NoteLayout,
+    graph_body, icons::{self, Icon}, note_tiles::Layout as NoteLayout,
     shortcuts_config::Action,
     terminal_view::NOTCH_LINES,
     titled, xy,
@@ -39,9 +39,10 @@ fn turned(level: f64, delta: f64) -> f64 {
     if (level - 1.) * (next - 1.) < 0. { 1. } else { next }
 }
 
-/// The control for a tile's zoom in its title bar, and its width at 100%.
+/// The control for a tile's zoom in its title bar, and how wide it is at 100% while the pointer is
+/// elsewhere.
 pub(super) struct ZoomControl {
-    pub(super) width: Pixels,
+    pub(super) kept: Pixels,
     pub(super) element: AnyElement,
 }
 
@@ -84,14 +85,16 @@ impl Viewer {
         let fits = |width: Pixels| f64::from(f32::from(width + taken)) <= frame.w / zoom;
         let hovered = self.hovered_title.as_deref() == Some(&object.id) && self.edit_scene().is_some()
             && fits(value + step * 2.);
-        if !hovered && (percent == 100 || self.hide_board_chrome || !fits(value + step)) {
+        let stays = percent != 100 && !self.hide_board_chrome && fits(value + step);
+        if !hovered && !stays {
             return None;
         }
         let scale = zoom as f32;
-        let part = |name: &'static str, label: SharedString, width: Pixels, tip: Action, to: ContentZoom| {
+        let sign = |icon: Icon| icon.draw(step * scale * 0.7, MUTED).into_any_element();
+        let part = |name: &'static str, label: AnyElement, width: Pixels, tip: Action, to: ContentZoom| {
             let part = div().id(SharedString::from(format!("{name}:{}", object.id)))
                 .w(width * scale).h(px(20. * scale)).flex_none().flex().items_center().justify_center()
-                .rounded(px(4. * scale)).child(ZoomText::new(label, scale));
+                .rounded(px(4. * scale)).child(label);
             let id = object.id.clone();
             // A quick click comes before the frame that shows the pointer there.
             let part = part.on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
@@ -114,11 +117,11 @@ impl Viewer {
             })
             .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone(), size)).into())
         };
-        let out = hovered.then(|| part("zoom-out", "−".into(), step, Action::ZoomContentOut, ContentZoom::Out));
-        let now = part("zoom", format!("{percent}%").into(), value, Action::ResetContentZoom, ContentZoom::To(1000));
-        let more = part("zoom-in", "+".into(), step, Action::ZoomContentIn, ContentZoom::In);
+        let out = hovered.then(|| part("zoom-out", sign(icons::MINUS), step, Action::ZoomContentOut, ContentZoom::Out));
+        let now = part("zoom", ZoomText::new(format!("{percent}%"), scale).into_any_element(), value, Action::ResetContentZoom, ContentZoom::To(1000));
+        let more = part("zoom-in", sign(icons::PLUS), step, Action::ZoomContentIn, ContentZoom::In);
         Some(ZoomControl {
-            width: if hovered { value + step * 2. } else { value + step },
+            kept: if stays { value + step } else { px(0.) },
             element: div().flex_none().flex().items_center().text_size(chrome.px(11.) * scale).text_color(rgb(MUTED))
                 .children(out).child(now).child(more.when(!hovered, |more| more.invisible())).into_any_element(),
         })

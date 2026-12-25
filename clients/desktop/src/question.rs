@@ -5,7 +5,6 @@ use super::content_links::{links, web};
 use super::file_open::media_link;
 use super::miniature::{Pen, Type, whole};
 use super::note_editor::input_handler;
-use super::tile_zoom::ZoomControl;
 use super::{
     BODY_ZOOM, ChromeTextSize, PREVIEW_LINE, TILE_HEADER, Viewer, ZoomText, bodied, drawing_toolbar::Tip, ellipse, paint,
     pixels, short_line, stroke, title_size,
@@ -633,6 +632,16 @@ impl Card<'_, '_> {
             ))
     }
 
+    /// Who asks, and what the title bar of the question's tile says at the right.
+    fn asker(sizes: Sizes, asked: &Asked<'_>, right: Option<AnyElement>) -> (SharedString, Option<AnyElement>) {
+        let model = asked.model.map(|model| div().min_w_0().truncate().child(sizes.words(short_line(model))));
+        let words = (model.is_some() || right.is_some()).then(|| {
+            sizes.text(div(), 11., 16., MUTED).flex().items_center().gap(px(8. * sizes.zoom))
+                .children(model).children(right.map(|right| div().flex_none().child(right))).into_any_element()
+        });
+        (asked.asker.map_or_else(|| "Question".into(), short_line).into(), words)
+    }
+
     /// Who asks, and at the right how the question stands.
     fn heading(sizes: Sizes, asked: &Asked<'_>, right: Option<AnyElement>) -> Div {
         let natural = sizes.chrome.px(12.);
@@ -839,12 +848,11 @@ impl Viewer {
         })
     }
 
-    /// What the tile of the question `object` shows, drawn at `frame` on screen: over the whole
-    /// tile, its title bar included. None where the tile is too small.
+    /// What the tile of the question `object` shows under its title bar, drawn at `frame` on screen,
+    /// and what the bar says: who asks, and how the question stands. None where the tile is too small.
     pub(super) fn question_tile(
-        &self, scene: &Scene, object: &BoardObject, frame: Frame, zoom: f64, control: &mut Option<ZoomControl>,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
+        &self, scene: &Scene, object: &BoardObject, frame: Frame, zoom: f64, cx: &mut Context<Self>,
+    ) -> Option<(Div, (SharedString, Option<AnyElement>))> {
         if !bodied(frame, zoom) {
             return None;
         }
@@ -857,12 +865,13 @@ impl Viewer {
         let (heading, items, first, footer) = if let Some(ask) = ask {
             let (items, first) = self.question_items(&card, scene, ask);
             let footer = self.can_answer().then(|| card.footer(self, ask, self.answering.draft(&ask.id)));
-            (Card::heading(title, &Asked::from(ask), self.time_left(ask, title)), items, first, footer)
+            let asked = Asked::from(ask);
+            (Card::asker(title, &asked, self.time_left(ask, title)), items, first, footer)
         } else {
             let asked = scene.asked(object)?;
             let outcome = asked.outcome?;
             let (items, footer) = self.closed_items(&card, scene, object, &asked, outcome);
-            (Card::heading(title, &asked, Some(self.closed_mark(outcome, title))), items, 0, footer)
+            (Card::asker(title, &asked, Some(self.closed_mark(outcome, title))), items, 0, footer)
         };
         let scroll = {
             let mut scrolls = self.questions.scrolls.borrow_mut();
@@ -886,10 +895,10 @@ impl Viewer {
         let pad = sizes.px(natural_pad);
         // The buttons stay in view while there is room for some of the question above them.
         let (pinned, last) = if pixels(frame.h) >= sizes.px(144.) { (footer, None) } else { (None, footer) };
-        Some(
+        Some((
             div()
                 .absolute()
-                .top(px(1.))
+                .top(pixels(1. + TILE_HEADER * zoom))
                 .left(px(1.))
                 .right(px(1.))
                 .bottom(px(1.))
@@ -899,8 +908,6 @@ impl Viewer {
                         .size_full()
                         .flex()
                         .flex_col()
-                        .child(heading.flex_none().h(pixels(TILE_HEADER * zoom)).px(title.px(natural_pad))
-                            .children(control.take().map(|control| control.element)))
                         .child(
                             div()
                                 .id("body")
@@ -918,7 +925,8 @@ impl Viewer {
                         .children(pinned.map(|footer| footer.flex_none().px(pad).pt(sizes.px(8.)).pb(sizes.px(12.))))
                         .child(overflow(scroll, zoom as f32)),
                 ),
-        )
+            heading,
+        ))
     }
 
     /// How a question closed, and when.

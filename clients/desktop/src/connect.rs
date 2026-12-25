@@ -1292,7 +1292,7 @@ impl Viewer {
             .items_center()
             .hover(|pill| pill.bg(rgb(HIGHLIGHT)))
             .cursor_pointer()
-            .text_size(chrome.px(12.))
+            .text_size(chrome.px(13.))
             .text_color(rgb(MUTED))
             .child(icons::HOST.draw(chrome.px(16.), MUTED))
             .child(div().min_w_0().truncate().child(short_line(label)))

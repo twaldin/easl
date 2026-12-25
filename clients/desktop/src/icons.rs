@@ -51,6 +51,18 @@ icons! {
     FILL_SEMI = r##"<rect x="3.5" y="3.5" width="9" height="9" rx="2"/><path d="M8 3.5v9H5.5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z" fill="#000"/>"##;
     FILL_SOLID = r##"<rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="#000"/>"##;
 
+    // What kind of tile it is.
+    TERMINAL = r#"<path d="M3.5 4.5L7 8l-3.5 3.5M8.5 11.5h4"/>"#;
+    NOTE = r#"<path d="M9.5 2.5H5a1.5 1.5 0 0 0-1.5 1.5v8A1.5 1.5 0 0 0 5 13.5h6a1.5 1.5 0 0 0 1.5-1.5V5.5zM6 8.5h4M6 11h2.5"/>"#;
+    CODE = r#"<path d="M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5"/>"#;
+    CHANGES = r#"<path d="M8 2.5v7M4.5 6h7M4.5 13h7"/>"#;
+    GLOBE = r#"<circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c3 3.2 3 7.8 0 11M8 2.5c-3 3.2-3 7.8 0 11"/>"#;
+    PAGE = r#"<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M2.5 6.5h11"/>"#;
+    IMAGE = r#"<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M3 11.5l3.2-3.2 4.2 4.2M9.2 10.8l1.6-1.6 2.6 2.6"/>"#;
+    VIDEO = r##"<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M6.75 6v4L10 8z" fill="#000"/>"##;
+    DIAGRAM = r#"<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/><path d="M4.75 7v2.75a1.5 1.5 0 0 0 1.5 1.5H9"/>"#;
+    QUESTION = r#"<circle cx="8" cy="8" r="5.5"/><path d="M6.4 6.4a1.65 1.65 0 1 1 2.4 1.5c-.6.3-.8.6-.8 1.1M8 11.1v.05"/>"#;
+
     // How a row of the work panel is doing, each told apart by its shape as well.
     NEEDS_YOU = r##"<circle cx="8" cy="8" r="3.5" fill="#000"/>"##;
     WORKING = r#"<path d="M8 3.5a4.5 4.5 0 1 1-4.28 3.1"/>"#;
