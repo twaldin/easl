@@ -1416,7 +1416,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nfor arg; do case $arg in --user-data-dir=*) profile=${{arg#*=}} ;; esac; done\n\
              echo \"$$ $profile\" > '{told}.new'; mv '{told}.new' '{told}'\n\
-             {wait}\nprintf '{{\"id\":1,\"result\":{{}}}}\\0' >&4\n{then}\n",
+             {wait}\nhead -c 1 <&3 >/dev/null\nprintf '{{\"id\":1,\"result\":{{}}}}\\0' >&4\n{then}\n",
             told = told.display(),
         );
         crate::terminal_pty::tests::script(&browser, &script);
