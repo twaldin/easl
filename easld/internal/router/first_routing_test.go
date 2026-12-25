@@ -2,6 +2,9 @@ package router
 
 import (
 	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
 	"sync"
 	"testing"
 
@@ -45,6 +48,109 @@ func TestABoardsFirstRoutingIsMadeWithTheLockLetGo(t *testing.T) {
 	}
 	if reply, _, _ := r.locked(get, &conn{}, false); reply == nil || fmt.Sprintf("%T", reply) != "map[string]interface {}" {
 		t.Fatalf("a routed board's board.get answered %T", reply)
+	}
+}
+
+// Whatever is written while a board is first routed (tiles moved and resized, groups and arrows
+// changed, deletes, undos and redos, batches and refused ones), the board then reads, then and after
+// more writes, as one routed with the lock held before any of it.
+func TestWritesDuringTheFirstRouting(t *testing.T) {
+	const viewer = "vw_firstrouting"
+	accepted := map[string]int{}
+	for seed := range uint64(8) {
+		objects := arrowBoardObjects(seed, 60, 16)
+		held, a := openArrowBoard(t, objects)
+		apart, b := openArrowBoard(t, objects)
+		get := func(id string) map[string]any {
+			return map[string]any{"id": "r", "method": "board.get", "params": map[string]any{"board": id}}
+		}
+		// held is routed as any board after its first routing, with the lock held.
+		held.reg.Mu.Lock()
+		labels, _ := a.LabelSizes(a.Texts)
+		a.Settled(labels)
+		held.reg.Mu.Unlock()
+		reply, _, _ := apart.locked(get(b.ID()), &conn{}, false)
+		first, ok := reply.(*board.FirstRouting)
+		if !ok {
+			t.Fatalf("the first board.get answered %T with the lock held", reply)
+		}
+
+		rng := rand.New(rand.NewPCG(seed, 4))
+		lastDelete, last := 0.0, ""
+		write := func(step int) {
+			ids := slices.Sorted(maps.Keys(a.Objects()))
+			onlyMoves := step < 100 && seed%2 == 0 // which route nothing themselves: the board gets the routing being made
+			o := a.Objects()[ids[rng.IntN(len(ids))]]
+			for onlyMoves && o.Type == model.Arrow {
+				o = a.Objects()[ids[rng.IntN(len(ids))]]
+			}
+			frame := map[string]any{"x": o.Frame.X + float64(rng.IntN(800)-400), "y": o.Frame.Y + float64(rng.IntN(800)-400), "w": o.Frame.W + 30, "h": o.Frame.H}
+			move := map[string]any{"method": "object.update", "params": map[string]any{"id": o.ID, "frame": frame}}
+			remove := map[string]any{"method": "object.delete", "params": map[string]any{"id": o.ID}}
+			did := []string{"move", "move", "delete", "undo", "redo", "batch", "refused batch", "restyle"}[rng.IntN(8)]
+			if onlyMoves {
+				did = "move"
+			}
+			if last == "undo" && rng.IntN(2) == 0 {
+				did = "redo"
+			}
+			last = did
+			for _, side := range []struct {
+				r *Router
+				b *board.Board
+			}{{held, a}, {apart, b}} {
+				var method string
+				params := map[string]any{"board": side.b.ID()}
+				switch did {
+				case "move":
+					method, params = "object.update", move["params"].(map[string]any)
+				case "delete":
+					lastDelete = float64(step + 1)
+					method, params["opening"], params["rev"] = "object.batch", side.b.Opening(), float64(side.b.Revision())
+					params["viewer"], params["step"], params["ops"] = viewer, lastDelete, []any{remove}
+				case "undo", "redo":
+					method, params["viewer"], params["step"] = "board."+did, viewer, lastDelete
+				case "batch":
+					method, params["ops"] = "object.batch", []any{move, remove}
+				case "refused batch":
+					method, params["ops"] = "object.batch", []any{move, map[string]any{"method": "object.delete", "params": map[string]any{"id": "obj_absent"}}}
+				case "restyle":
+					arrows := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return a.Objects()[id].Type != model.Arrow })
+					method, params = "object.update", map[string]any{"id": arrows[step%len(arrows)], "props": map[string]any{"route": []string{"straight", "avoid"}[step%2], "label": fmt.Sprint(step)}}
+				}
+				reply := decoded(side.r.HandleConn(map[string]any{"id": "w", "method": method, "params": params}, &conn{}).(map[string]any))
+				if result, ok := reply["result"].(map[string]any); ok && (did != "undo" && did != "redo" || len(result["changed"].([]any))+len(result["deleted"].([]any)) > 0) {
+					accepted[did]++
+				}
+			}
+		}
+		same := func(when string) {
+			t.Helper()
+			got, want := callOK(t, apart, "board.get", get(b.ID())["params"].(map[string]any)), callOK(t, held, "board.get", get(a.ID())["params"].(map[string]any))
+			if !model.Equal(withoutStamps(got["objects"]), withoutStamps(want["objects"])) {
+				t.Fatalf("seed %d, %s: read %v, want %v", seed, when, got["objects"], want["objects"])
+			}
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); first.Make() }()
+		for step := range 1 + rng.IntN(11) {
+			write(step)
+		}
+		<-done
+		apart.reg.Mu.Lock()
+		first.Keep()
+		apart.reg.Mu.Unlock()
+		same("once routed")
+		same("read again")
+		for step := range 10 {
+			write(100 + step)
+			same(fmt.Sprintf("%d writes later", step+1))
+		}
+	}
+	for _, did := range []string{"move", "delete", "undo", "redo", "batch", "restyle"} {
+		if accepted[did] == 0 {
+			t.Fatalf("no %s was accepted: %v", did, accepted)
+		}
 	}
 }
 
