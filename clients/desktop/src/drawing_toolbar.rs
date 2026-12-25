@@ -1,130 +1,87 @@
-use super::{Action, ChromeTextSize, Frame, Viewer, app_menu, ellipse, message_body, paint, pixels, stroke};
-use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, drawing_color, rgb};
-use easl_desktop::{DrawingChange, DrawingColor, Fill};
-use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, PathBuilder, Pixels, Render, SharedString, Window, canvas, div, fill, point, prelude::*, px, quad, size, transparent_black};
+use super::{Action, ChromeTextSize, Frame, Tool, Viewer, app_menu, message_body, pixels};
+use super::icons::{self, Icon};
+use super::style::{CONTROL, INSET, floating, icon_button};
+use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, drawing_color, rgb};
+use easl_desktop::{DrawingChange, DrawingColor, Fill, Kind};
+use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, prelude::*, px, quad, size, transparent_black};
 
 const TOOLS: [(Action, Icon); 7] = [
-    (Action::Select, Icon::Select), (Action::Move, Icon::Move), (Action::Rectangle, Icon::Rect),
-    (Action::Ellipse, Icon::Ellipse), (Action::Arrow, Icon::Arrow), (Action::Text, Icon::Text),
-    (Action::Draw, Icon::Draw),
+    (Action::Select, icons::SELECT), (Action::Move, icons::MOVE), (Action::Rectangle, icons::RECTANGLE),
+    (Action::Ellipse, icons::ELLIPSE), (Action::Arrow, icons::ARROW), (Action::Text, icons::TEXT),
+    (Action::Draw, icons::DRAW),
 ];
 pub(super) const SWATCHES: [(DrawingColor, &str); 7] = [
     (DrawingColor::Default, "Default"), (DrawingColor::Grey, "Grey"), (DrawingColor::Blue, "Blue"),
     (DrawingColor::Green, "Green"), (DrawingColor::Orange, "Orange"), (DrawingColor::Red, "Red"),
     (DrawingColor::Violet, "Violet"),
 ];
+/// A tool's side, and a color's, at 100% chrome text.
+const TOOL: f32 = 28.;
+const STYLE: f32 = 24.;
 const GAP: f32 = 6.;
+/// Around the buttons of a bar: its edge, and the space to them.
+const AROUND: f32 = 2. * (1. + INSET);
 pub(super) const NOTICE_TOP: f64 = 24.;
 
-#[derive(Clone, Copy)]
-pub(super) enum Icon {
-    Select, Move, Rect, Ellipse, Arrow, Text, Draw, Color(DrawingColor, bool), Fill(Fill),
+pub(super) const fn fill_icon(fill: Fill) -> Icon {
+    match fill {
+        Fill::None => icons::FILL_NONE,
+        Fill::Semi => icons::FILL_SEMI,
+        Fill::Solid => icons::FILL_SOLID,
+    }
 }
 
-const ICON_STROKE: f32 = 1.35;
-
-pub(super) fn glyph(icon: Icon, active: bool, diameter: Pixels) -> Canvas<()> {
+/// A drawing's color as a dot of `diameter`, ringed while it is the one in use.
+pub(super) fn swatch(color: DrawingColor, active: bool, diameter: Pixels) -> Canvas<()> {
     canvas(|_, _, _| {}, move |bounds, (), window, _| {
         let center = bounds.center();
-        if let Icon::Color(swatch, active) = icon {
-            let circle = |radius: Pixels| Bounds::centered_at(center, size(radius * 2., radius * 2.));
-            if active {
-                let radius = diameter * 0.48 + px(0.5);
-                window.paint_quad(quad(circle(radius), radius, transparent_black(), px(1.), rgb(INK), Default::default()));
-            }
-            let radius = diameter * 0.34;
-            let fill = if swatch == DrawingColor::Default { INK } else { drawing_color(swatch) };
-            window.paint_quad(quad(circle(radius), radius, rgb(fill), px(0.), transparent_black(), Default::default()));
-            return;
+        let circle = |radius: Pixels| Bounds::centered_at(center, size(radius * 2., radius * 2.));
+        if active {
+            let radius = diameter * 0.5;
+            window.paint_quad(quad(circle(radius), radius, transparent_black(), px(1.5), rgb(INK), Default::default()));
         }
-        let color = if active { INK } else { MUTED };
-        if matches!(icon, Icon::Rect | Icon::Fill(_)) {
-            let side = diameter * 0.68 + px(ICON_STROKE);
-            let bounds = Bounds::centered_at(center, size(side, side));
-            if matches!(icon, Icon::Fill(Fill::Semi)) {
-                window.paint_quad(fill(Bounds::new(bounds.origin, size(side / 2., side)), rgb(color)));
-            }
-            let background = if matches!(icon, Icon::Fill(Fill::Solid)) { rgb(color).into() } else { transparent_black() };
-            window.paint_quad(quad(bounds, px(0.), background, px(ICON_STROKE), rgb(color), Default::default()));
-            return;
-        }
-        let half = diameter / 2.;
-        let origin = center - point(half, half);
-        let at = |[x, y]: [f32; 2]| origin + point(half * x, half * y);
-        let lines: &[&[[f32; 2]]] = match icon {
-            Icon::Select => {
-                let points = [[0.4, 0.13], [1.64, 1.08], [1.02, 1.14], [0.86, 1.8], [0.4, 1.38]];
-                let mut path = PathBuilder::fill();
-                path.add_polygon(&points.map(at), true);
-                return paint(window, path.build(), color);
-            }
-            Icon::Ellipse => {
-                let path = ellipse(stroke(ICON_STROKE), at([0.26, 0.26]), [f32::from(diameter) * 0.74; 2], 0.);
-                return paint(window, path.build(), color);
-            }
-            Icon::Move => &[
-                &[[0.18, 1.], [1.82, 1.]], &[[1., 0.18], [1., 1.82]],
-                &[[0.52, 0.68], [0.18, 1.], [0.52, 1.32]], &[[1.48, 0.68], [1.82, 1.], [1.48, 1.32]],
-                &[[0.68, 0.52], [1., 0.18], [1.32, 0.52]], &[[0.68, 1.48], [1., 1.82], [1.32, 1.48]],
-            ],
-            Icon::Arrow => &[&[[0.29, 1.7], [1.7, 0.29]], &[[0.91, 0.29], [1.7, 0.29], [1.7, 1.08]]],
-            Icon::Text => &[&[[0.27, 0.34], [1.73, 0.34]], &[[1., 0.34], [1., 1.72]]],
-            Icon::Draw => &[
-                &[[0.37, 1.63], [0.55, 0.99], [1.44, 0.12], [1.88, 0.56], [1., 1.45], [0.37, 1.63]],
-                &[[1.21, 0.35], [1.65, 0.79]],
-            ],
-            Icon::Color(..) | Icon::Rect | Icon::Fill(_) => unreachable!(),
-        };
-        let mut path = stroke(ICON_STROKE);
-        for line in lines {
-            path.move_to(at(line[0]));
-            for &p in &line[1..] {
-                path.line_to(at(p));
-            }
-        }
-        paint(window, path.build(), color);
-    }).size_full()
+        let radius = diameter * 0.32;
+        let fill = if color == DrawingColor::Default { INK } else { drawing_color(color) };
+        window.paint_quad(quad(circle(radius), radius, rgb(fill), px(0.), transparent_black(), Default::default()));
+    }).size(diameter)
 }
 
 pub(super) struct Tip(pub(super) SharedString, pub(super) Pixels);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px_2().py_1().rounded(px(5.)).border_1().border_color(rgb(HAIRLINE))
-            .bg(rgb(PANEL)).text_color(rgb(INK)).text_size(self.1).max_w(px(480.)).child(self.0.clone())
+        floating(div()).rounded(px(CONTROL)).px_2().py_1().text_size(self.1).max_w(px(480.)).child(self.0.clone())
     }
 }
 
 #[derive(Clone, Copy)]
 struct Layout {
+    /// The bar of the tools, and below it the one of what they draw with.
     bounds: Frame,
+    styles: Option<Frame>,
     writable: bool,
-    wrap: bool,
 }
 
 impl Layout {
-    fn new(viewport: Frame, chrome: ChromeTextSize, writable: bool) -> Self {
-        let unit = f64::from(chrome.px(24.));
-        let style_count = (SWATCHES.len() + 1) as f64;
-        let wide = unit * (TOOLS.len() as f64 + style_count) + f64::from(2. * GAP + 10.);
-        let wrap = writable && wide + 24. > viewport.w;
-        let (w, h) = if !writable {
-            (unit + 10., unit + 10.)
-        } else if wrap {
-            (unit * style_count + f64::from(GAP + 10.), 2. * unit + 12.)
-        } else {
-            (wide, unit + 10.)
+    fn new(viewport: Frame, chrome: ChromeTextSize, writable: bool, styled: bool) -> Self {
+        let bar = |y: f64, count: usize, side: f32, more: f32| {
+            let side = chrome.px(side);
+            let w = f64::from(side * count as f32 + px(more + AROUND));
+            Frame { x: viewport.x + (viewport.w - w) / 2., y, w, h: f64::from(side + px(AROUND)) }
         };
-        let bounds = Frame { x: viewport.x + (viewport.w - w) / 2., y: 12., w, h };
-        Self { bounds, writable, wrap }
+        let bounds = bar(12., if writable { TOOLS.len() } else { 1 }, TOOL, 0.);
+        let below = bounds.y + bounds.h + f64::from(GAP);
+        let styles = (writable && styled).then(|| bar(below, SWATCHES.len() + 1, STYLE, 1. + 2. * INSET));
+        Self { bounds, styles, writable }
     }
 
     fn bottom(self) -> f64 {
-        self.bounds.y + self.bounds.h
+        let last = self.styles.unwrap_or(self.bounds);
+        last.y + last.h
     }
 
     fn fits(self, space: Frame) -> bool {
-        self.bounds.w <= space.w && self.bottom() + f64::from(GAP) <= space.h
+        self.bounds.w.max(self.styles.map_or(0., |styles| styles.w)) <= space.w && self.bottom() + f64::from(GAP) <= space.h
     }
 
     fn notice_top(shown: Option<Self>) -> f64 {
@@ -142,7 +99,15 @@ impl Viewer {
         }
         let writable = self.writable_scene().is_some()
             || self.context_menu.is_some() && super::editable(&self.availability, &self.scene).is_some();
-        Some(Layout::new(viewport, self.chrome_text(), writable))
+        Some(Layout::new(viewport, self.chrome_text(), writable, self.styles_apply()))
+    }
+
+    /// Whether a color or a fill would change something: what is drawn next, or a drawing that is selected.
+    fn styles_apply(&self) -> bool {
+        matches!(self.tool, Tool::Shape(_) | Tool::Arrow | Tool::Draw)
+            || self.scene.as_ref().is_some_and(|scene| {
+                scene.objects.iter().any(|object| matches!(object.kind, Kind::Shape | Kind::Arrow) && self.selection.contains(&object.id))
+            })
     }
 
     pub(super) fn view_below_toolbar(&self, viewport: Frame, shown: Frame) -> Option<Frame> {
@@ -154,7 +119,7 @@ impl Viewer {
         Some(Frame { y: top, h: viewport.h - top, ..viewport })
     }
 
-    pub(super) fn drawing_overlay(&self, viewport: Frame, cx: &Context<Self>) -> Option<Canvas<[Option<AnyElement>; 2]>> {
+    pub(super) fn drawing_overlay(&self, viewport: Frame, cx: &Context<Self>) -> Option<Canvas<[Option<AnyElement>; 3]>> {
         let empty = self.scene.as_ref()?.objects.is_empty();
         let chrome = self.chrome_text();
         let layout = self.drawing_toolbar_layout(viewport).filter(|bar| bar.fits(viewport));
@@ -162,18 +127,21 @@ impl Viewer {
             return None;
         }
         let viewer = cx.entity().downgrade();
-        let toolbar = layout.map(|layout| self.toolbar(layout, chrome, cx).into_any_element());
+        let toolbar = layout.map(|layout| (self.tools(layout.writable, chrome, cx), layout.styles.map(|_| self.styles(chrome, cx))));
         Some(canvas(move |_, window, cx| {
             // The Prompt measures itself in prepaint, before this sibling.
             let dock = viewer.upgrade().map_or(0., |viewer| viewer.read(cx).composer_dock_height());
             let space = Frame { h: (viewport.h - dock).max(0.), ..viewport };
             let shown = layout.filter(|bar| bar.fits(space));
-            let toolbar = toolbar.zip(shown).map(|(mut bar, layout)| {
-                let bounds = layout.bounds;
-                bar.prepaint_as_root(point(pixels(bounds.x), pixels(bounds.y)), size(
-                    AvailableSpace::Definite(pixels(bounds.w)), AvailableSpace::Definite(pixels(bounds.h)),
-                ), window, cx);
-                bar
+            let (tools, styles) = toolbar.zip(shown).map_or((None, None), |((tools, styles), layout)| {
+                let mut place = |bar: Div, bounds: Frame| {
+                    let mut bar = bar.into_any_element();
+                    bar.prepaint_as_root(point(pixels(bounds.x), pixels(bounds.y)), size(
+                        AvailableSpace::Definite(pixels(bounds.w)), AvailableSpace::Definite(pixels(bounds.h)),
+                    ), window, cx);
+                    bar
+                };
+                (Some(place(tools, layout.bounds)), styles.zip(layout.styles).map(|(styles, bounds)| place(styles, bounds)))
             });
             let notice = empty.then(|| {
                 let width = chrome.px(560.).min((pixels(space.w) - px(48.)).max(px(0.)));
@@ -188,7 +156,7 @@ impl Viewer {
                 notice.prepaint_at(point(px(24.), pixels(top)), window, cx);
                 Some(notice)
             }).flatten();
-            [notice, toolbar]
+            [notice, tools, styles]
         }, |_, elements, window, cx| {
             for mut element in elements.into_iter().flatten() {
                 element.paint(window, cx);
@@ -197,62 +165,58 @@ impl Viewer {
     }
 }
 
+/// A bar of buttons that takes every press on it.
+fn bar() -> Div {
+    floating(div()).size_full().flex().items_center().p(px(INSET))
+        .block_mouse_except_scroll()
+        .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
+}
+
 impl Viewer {
-    fn toolbar(&self, layout: Layout, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
-        let Layout { writable, wrap, .. } = layout;
-        let viewer = cx.entity().downgrade();
-        let unit = chrome.px(24.);
+    fn tools(&self, writable: bool, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
         let count = if writable { TOOLS.len() } else { 1 };
-        let button = |id: usize, label: &'static str, action: Option<Action>, icon, active| {
-            let viewer = viewer.clone();
-            div().id(("drawing-tool", id)).size(unit).flex_none().rounded(px(5.))
-                .cursor_pointer().when(active, |button| button.bg(rgb(HIGHLIGHT)))
-                .hover(|button| button.bg(rgb(HIGHLIGHT)))
-                .tooltip(move |_, cx| {
-                    let key = action.and_then(|action| viewer.upgrade()?.read(cx).shortcuts.display(action));
-                    let label = key.map_or_else(|| label.into(), |key| format!("{label} ({key})").into());
-                    cx.new(|_| Tip(label, chrome.px(11.))).into()
-                })
-                .child(glyph(icon, active, chrome.px(14.)))
-        };
-        let row = div().flex().children(TOOLS.into_iter().take(count).enumerate().map(|(i, (action, icon))| {
+        bar().children(TOOLS.into_iter().take(count).enumerate().map(|(i, (action, icon))| {
             let tool = app_menu::tool(action, writable).unwrap();
-            button(i, action.label(), Some(action), icon, self.tool == tool)
+            let viewer = cx.entity().downgrade();
+            icon_button(("drawing-tool", i), icon, self.tool == tool, TOOL, chrome)
+                .tooltip(move |_, cx| {
+                    let key = viewer.upgrade().and_then(|viewer| viewer.read(cx).shortcuts.display(action));
+                    let label = action.label();
+                    let label = key.map_or_else(|| label.into(), |key| format!("{label} ({key})").into());
+                    cx.new(|_| Tip(label, chrome.px(12.))).into()
+                })
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     viewer.leave_tile(window, cx);
                     viewer.set_tool(tool);
                     cx.notify();
                 }))
-        }));
-        let mut bar = div().size_full().flex().items_center()
-            .p_1().rounded(px(8.)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL))
-            .block_mouse_except_scroll()
-            .on_mouse_down(MouseButton::Left, |_: &gpui::MouseDownEvent, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_: &gpui::MouseDownEvent, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_: &gpui::MouseDownEvent, _, cx| cx.stop_propagation());
-        if !writable {
-            return bar.child(row);
-        }
-        let divider = || div().w(px(GAP)).h(chrome.px(13.)).flex().justify_center()
-            .child(div().w(px(1.)).h_full().bg(rgb(HAIRLINE)));
-        let fill = self.drawing_style.fill;
-        let fill_label = match fill { Fill::None => "Fill: None", Fill::Semi => "Fill: Tint", Fill::Solid => "Fill: Solid" };
-        let styles = div().flex().items_center().children(SWATCHES.into_iter().enumerate().map(|(i, (color, label))| {
-            button(TOOLS.len() + i, label, None, Icon::Color(color, self.drawing_style.color == color), false)
+        }))
+    }
+
+    fn styles(&self, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
+        let button = |id: usize, label: &'static str, change: fn(&Self, usize) -> DrawingChange| {
+            div().id(("drawing-style", id)).size(chrome.px(STYLE)).flex_none().flex().items_center().justify_center()
+                .rounded(px(CONTROL)).cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT)))
+                .tooltip(move |_, cx| cx.new(|_| Tip(label.into(), chrome.px(12.))).into())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    viewer.choose_drawing_style(DrawingChange::Color(color), window, cx);
+                    let change = change(viewer, id);
+                    viewer.choose_drawing_style(change, window, cx);
                 }))
-        })).child(divider()).child(button(TOOLS.len() + SWATCHES.len(), fill_label, None, Icon::Fill(fill), false)
-            .on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                viewer.choose_drawing_style(DrawingChange::Fill(viewer.drawing_style.fill.next()), window, cx);
-            })));
-        if wrap {
-            bar = bar.flex_col().gap(px(2.));
-        }
-        bar.child(row).when(!wrap, |bar| bar.child(divider())).child(styles)
+        };
+        let fill = self.drawing_style.fill;
+        let fill_label = match fill { Fill::None => "Fill: None", Fill::Semi => "Fill: Tint", Fill::Solid => "Fill: Solid" };
+        bar()
+            .children(SWATCHES.into_iter().enumerate().map(|(i, (color, label))| {
+                button(i, label, |_, i| DrawingChange::Color(SWATCHES[i].0))
+                    .child(swatch(color, self.drawing_style.color == color, chrome.px(16.)))
+            }))
+            .child(div().w(px(1.)).h(chrome.px(14.)).mx(px(INSET)).bg(rgb(HAIRLINE)))
+            .child(button(SWATCHES.len(), fill_label, |viewer, _| DrawingChange::Fill(viewer.drawing_style.fill.next()))
+                .child(fill_icon(fill).draw(chrome.px(16.), MUTED)))
     }
 
     pub(super) fn choose_drawing_style(&mut self, change: DrawingChange, window: &mut Window, cx: &mut Context<Self>) {
@@ -277,19 +241,14 @@ mod tests {
 
     #[test]
     fn notices_clear_each_toolbar_row_and_the_toolbar_clears_the_dock() {
-        for (scale, heights) in [
-            (100, [60., 34., 34., 34.]),
-            (115, [67.2, 37.6, 37.6, 37.6]),
-            (130, [74.4, 74.4, 41.2, 41.2]),
-            (150, [84., 84., 46., 46.]),
-        ] {
+        for scale in [100, 115, 130, 150] {
             let chrome = ChromeTextSize::from_percent(scale).unwrap();
-            for (w, height) in [360., 480., 660., 960.].into_iter().zip(heights) {
+            for (w, styled) in [360., 480., 660., 960.].into_iter().flat_map(|w| [(w, false), (w, true)]) {
                 let viewport = Frame { x: 0., y: 0., w, h: 600. };
-                let toolbar = Layout::new(viewport, chrome, true);
+                let toolbar = Layout::new(viewport, chrome, true, styled);
                 assert!(toolbar.fits(viewport));
-                let bottom = 12. + height;
-                assert!((toolbar.bottom() - bottom).abs() < 0.1);
+                let bottom = toolbar.bottom();
+                assert!(bottom > toolbar.bounds.y + toolbar.bounds.h || !styled);
                 assert!(Layout::notice_top(Some(toolbar)) >= bottom + 5.9);
                 assert!(!toolbar.fits(Frame { h: bottom + 5., ..viewport }));
                 assert!(toolbar.fits(Frame { h: bottom + 7., ..viewport }));
@@ -304,14 +263,15 @@ mod tests {
         use gpui::{AnyWindowHandle, Modifiers, MouseUpEvent, PlatformInput};
 
         super::super::tests::with_keyboard_board(serde_json::json!([]), |cx, handle| {
+            handle.update(cx, |viewer, _, _| viewer.tool = Tool::Shape(super::super::ShapeTool::Rect)).unwrap();
             let handle: AnyWindowHandle = handle.into();
             for (click_count, expected) in [(1, Fill::Semi), (2, Fill::Solid), (3, Fill::None)] {
                 handle.update(cx, |view, window, cx| {
                     window.draw(cx).clear(cx);
                     let viewer = view.clone().downcast::<Viewer>().unwrap();
                     let viewport = viewer.read(cx).viewport(window);
-                    let layout = Layout::new(viewport, ChromeTextSize::default(), true);
-                    let position = point(pixels(layout.bounds.x + layout.bounds.w - 17.), px(29.));
+                    let styles = Layout::new(viewport, ChromeTextSize::default(), true, true).styles.unwrap();
+                    let position = point(pixels(styles.x + styles.w - 17.), pixels(styles.y + 17.));
                     let modifiers = Modifiers::default();
                     window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
                         button: MouseButton::Left, position, click_count, modifiers, first_mouse: false,

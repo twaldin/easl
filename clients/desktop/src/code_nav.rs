@@ -500,7 +500,7 @@ impl Listing {
             .children(self.note.map(|note| div().flex_none().text_size(chrome.px(11.)).text_color(rgb(MUTED)).child(note)));
         let panel = div()
             .max_w(chrome.px(640.))
-            .text_size(chrome.px(16.))
+            .text_size(chrome.px(15.))
             .child(chrome_heading(title, "Esc to dismiss", chrome))
             .child(field(filter, composition.composing(), "Filter", chrome, cx))
             .child(rows);

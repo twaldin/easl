@@ -27,24 +27,28 @@ macro_rules! slots {
 slots! {
     // Surfaces. In a dark theme each one sits a step above the one it is drawn on.
     /// The canvas behind everything on the board.
-    BOARD = "board", 0x080808, 0x000000, 0xe9e9e9;
-    GRID_DOT = "gridDot", 0x303030, 0x262626, 0xc4c4c4;
-    /// Groups, the drawer, the footer, the wells that hold an ask's options, and the interior of a
-    /// semi-filled shape.
-    PANEL = "panel", 0x101010, 0x0a0a0a, 0xf3f3f3;
-    /// Tile bodies, drawer rows, notices on the canvas, a solid shape's interior, and an arrow's
-    /// caption chip.
-    TILE = "tile", 0x191919, 0x121212, 0xffffff;
-    /// Raised chrome: tile headers, context chips, and model badges.
-    RAISED = "raised", 0x242424, 0x1c1c1c, 0xeaeaea;
-    /// The drawer row that the keyboard highlights.
-    HIGHLIGHT = "highlight", 0x2e2e2e, 0x282828, 0xdedede;
+    BOARD = "board", 0x080808, 0x000000, 0xececec;
+    GRID_DOT = "gridDot", 0x272727, 0x202020, 0xc8c8c8;
+    /// Groups, the work panel, the footer, the wells that hold text, and the interior of a semi-filled
+    /// shape.
+    PANEL = "panel", 0x0f0f0f, 0x0a0a0a, 0xf5f5f5;
+    /// Tiles, rows that wait for the user, notices on the canvas, a solid shape's interior, and an
+    /// arrow's caption chip.
+    TILE = "tile", 0x171717, 0x111111, 0xffffff;
+    /// The title bar of a tile, one quiet step from its body.
+    HEADER = "header", 0x1d1d1d, 0x181818, 0xf7f7f7;
+    /// What floats over the board: menus, dialogs, the toolbar, the Prompt.
+    FLOATING = "floating", 0x1e1e1e, 0x191919, 0xffffff;
+    /// Controls at rest on a tile or a floating surface: buttons, an ask's options, and chips.
+    RAISED = "raised", 0x262626, 0x212121, 0xefefef;
+    /// What is under the pointer or the keyboard's cursor, and the choice that is on.
+    HIGHLIGHT = "highlight", 0x303030, 0x2b2b2b, 0xe3e3e3;
 
     // Lines.
-    /// The 1 px edge of a titled tile, drawer row, notice, drawer, or footer. It only sharpens an
+    /// The 1 px edge of a group, a titled tile, a notice, the work panel, the footer, or what floats. It only sharpens an
     /// edge that a surface step or text already marks, so it stays as quiet as a macOS separator.
-    HAIRLINE = "hairline", 0x303030, 0x2a2a2a, 0xd0d0d0;
-    /// Group frames, default drawing outlines, and the edge of an untitled tile.
+    HAIRLINE = "hairline", 0x323232, 0x2d2d2d, 0xd4d4d4;
+    /// Default drawing outlines, and the edge of an untitled tile.
     OUTLINE = "outline", 0x737373, 0x737373, 0x767676;
     /// The ring around the highlighted drawer row and the field that has the keys, and its caret.
     FOCUS_RING = "focusRing", 0x8a8a8a, 0x8a8a8a, 0x6a6a6a;
@@ -53,41 +57,41 @@ slots! {
     /// Titles, questions, labels, and the footer's status.
     INK = "ink", 0xededed, 0xf2f2f2, 0x171717;
     /// Previews, askers, reasons, expiry, inert context, and key hints.
-    MUTED = "muted", 0xa3a3a3, 0xa3a3a3, 0x505050;
+    MUTED = "muted", 0x9d9d9d, 0x9d9d9d, 0x595959;
 
     // Accents.
     /// Selection, the recommended option, context that leads to a tile, and the Needs-you count.
-    ACCENT = "accent", 0xa4c9ff, 0xa4c9ff, 0x0b57c2;
+    ACCENT = "accent", 0x5c9dff, 0x5c9dff, 0x0b57c2;
     REVEAL = "reveal", 0xbf5af2, 0xbf5af2, 0x9a2fd0;
     /// Behind selected text in a field: the selection's accent, dimmed for its ink to read on it.
-    SELECTED_TEXT = "selectedText", 0x434e5e, 0x3c4757, 0xb9d3fb;
+    SELECTED_TEXT = "selectedText", 0x26436e, 0x203a62, 0xb9d3fb;
     /// What no longer matches the host: a view that no longer follows it, and an answer or a note
     /// composed for what it has since changed. Also an agent that waits for its person.
-    STALE = "warning", 0xffb340, 0xffb340, 0x8a5000;
+    STALE = "warning", 0xffb02e, 0xffb02e, 0x8a5000;
     /// A board that could not be read, on its notice's title and edge, and an answer or a note save
     /// that failed.
-    ERROR = "error", 0xff6961, 0xff6961, 0xb3261e;
+    ERROR = "error", 0xff665c, 0xff665c, 0xb3261e;
     /// Behind the notice for a board that could not be read.
-    ERROR_SURFACE = "errorSurface", 0x2b1414, 0x260f0f, 0xfbe4e2;
+    ERROR_SURFACE = "errorSurface", 0x2a1212, 0x250e0e, 0xfbe4e2;
     /// Finished work.
-    DONE = "done", 0x62d173, 0x62d173, 0x1c6e2e;
+    DONE = "done", 0x3ecf6b, 0x3ecf6b, 0x1c6e2e;
     /// An open question.
-    ASK = "ask", 0x72d4f4, 0x72d4f4, 0x0a5f7d;
+    ASK = "ask", 0x3cbcf5, 0x3cbcf5, 0x0a5f7d;
     /// A tile that someone marked for attention.
-    MARKED = "marked", 0xf080b4, 0xf080b4, 0xa12463;
+    MARKED = "marked", 0xff5fa2, 0xff5fa2, 0xa12463;
 
     // Diffs.
-    ADDED_SURFACE = "addedSurface", 0x183427, 0x10291d, 0xd9f2e2;
-    ADDED_MARK = "added", 0x7bd89c, 0x7bd89c, 0x1a6b3a;
-    REMOVED_SURFACE = "removedSurface", 0x382326, 0x2e181b, 0xfadfe0;
-    REMOVED_MARK = "removed", 0xe88e91, 0xe88e91, 0xa3262c;
+    ADDED_SURFACE = "addedSurface", 0x15301f, 0x0f2618, 0xd9f2e2;
+    ADDED_MARK = "added", 0x4fce80, 0x4fce80, 0x1a6b3a;
+    REMOVED_SURFACE = "removedSurface", 0x361c1e, 0x2c1416, 0xfadfe0;
+    REMOVED_MARK = "removed", 0xff7f7a, 0xff7f7a, 0xa3262c;
 
     // Code.
-    COMMENT = "comment", 0x9098a7, 0x9098a7, 0x5c6470;
-    STRING = "string", 0xa9d997, 0xa9d997, 0x2f6b1d;
-    NUMBER = "number", 0xe7bc83, 0xe7bc83, 0x8a4b00;
-    KEYWORD = "keyword", 0xcfb5f9, 0xcfb5f9, 0x6a35b8;
-    NAME = "name", 0x90cdee, 0x90cdee, 0x12608a;
+    COMMENT = "comment", 0x8f8f8f, 0x8f8f8f, 0x636363;
+    STRING = "string", 0x8ecb6b, 0x8ecb6b, 0x2f6b1d;
+    NUMBER = "number", 0xf2a44c, 0xf2a44c, 0x8a4b00;
+    KEYWORD = "keyword", 0xb48eff, 0xb48eff, 0x6a35b8;
+    NAME = "name", 0x5cb8f0, 0x5cb8f0, 0x12608a;
     FOUND = "found", 0x5c4324, 0x5c4324, 0xffe08a;
     FOUND_CURRENT = "foundCurrent", 0x294d75, 0x294d75, 0xa9cdfb;
 
@@ -295,7 +299,7 @@ mod tests {
 
     #[test]
     fn neutral_surfaces_lines_and_ink_have_no_tint() {
-        for color in [BOARD, GRID_DOT, PANEL, TILE, RAISED, HIGHLIGHT, HAIRLINE, OUTLINE, FOCUS_RING, INK, MUTED] {
+        for color in [BOARD, GRID_DOT, PANEL, TILE, HEADER, FLOATING, RAISED, HIGHLIGHT, HAIRLINE, OUTLINE, FOCUS_RING, INK, MUTED] {
             for theme in Theme::ALL {
                 let [r, g, b] = channels(of(theme, color));
                 assert!(r == g && g == b, "{theme:?}: {} is tinted", name(color));
@@ -306,17 +310,17 @@ mod tests {
     #[test]
     fn dark_surfaces_step_up_from_the_board() {
         for theme in [Theme::Graphite, Theme::Black] {
-            let stack = [BOARD, PANEL, TILE, RAISED, HIGHLIGHT, HAIRLINE].map(|slot| luminance(of(theme, slot)));
+            let stack = [BOARD, PANEL, TILE, HEADER, FLOATING, RAISED, HIGHLIGHT, HAIRLINE].map(|slot| luminance(of(theme, slot)));
             assert!(stack.windows(2).all(|pair| pair[0] < pair[1]), "{theme:?}");
         }
     }
 
     #[test]
     fn text_meets_wcag_aa_on_every_surface_it_sits_on() {
-        let surfaces = [BOARD, PANEL, TILE, RAISED, HIGHLIGHT, ERROR_SURFACE];
+        let surfaces = [BOARD, PANEL, TILE, HEADER, FLOATING, RAISED, HIGHLIGHT, ERROR_SURFACE];
         check(4.5, surfaces.into_iter().flat_map(|surface| [INK, MUTED, ACCENT].map(|ink| (ink, surface))));
         // A row's notice, failure and state sit on the panel, the row, and the highlighted row.
-        check(4.5, [PANEL, TILE, HIGHLIGHT].into_iter().flat_map(|surface| [STALE, ERROR].map(|ink| (ink, surface))));
+        check(4.5, [PANEL, TILE, FLOATING, HIGHLIGHT].into_iter().flat_map(|surface| [STALE, ERROR].map(|ink| (ink, surface))));
         check(4.5, [(ERROR, ERROR_SURFACE), (INK, SELECTED_TEXT)]);
         check(4.5, [TILE].into_iter().flat_map(|surface| [COMMENT, STRING, NUMBER, KEYWORD, NAME].map(|ink| (ink, surface))));
         // A program's own text on its tile, but for black, which is for backgrounds.
@@ -329,7 +333,7 @@ mod tests {
         // Selection rings and outlines on the canvas, where shapes and arrows cross every surface.
         check(3., [BOARD, PANEL, TILE, RAISED].into_iter().flat_map(|surface| [(ACCENT, surface), (OUTLINE, surface)]));
         // The dots that say how a tile is doing, on its header and on the canvas.
-        check(3., [BOARD, PANEL, RAISED].into_iter().flat_map(|surface| [DONE, ASK, MARKED, STALE].map(|dot| (dot, surface))));
+        check(3., [BOARD, PANEL, HEADER, RAISED].into_iter().flat_map(|surface| [DONE, ASK, MARKED, STALE].map(|dot| (dot, surface))));
         // Rings in the drawer, and a field's caret.
         check(3., [(ACCENT, HIGHLIGHT), (FOCUS_RING, HIGHLIGHT), (FOCUS_RING, TILE), (FOCUS_RING, PANEL), (ERROR, BOARD)]);
     }

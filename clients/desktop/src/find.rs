@@ -925,7 +925,7 @@ impl Find {
             .child(if self.is_go_to() { self.found.to_string() } else { format!("{} of {}", self.found, objects.len()) });
         let panel = div()
             .max_w(chrome.px(480.))
-            .text_size(chrome.px(16.))
+            .text_size(chrome.px(15.))
             .child(if picker {
                 div().font_weight(gpui::FontWeight::SEMIBOLD).child("Open File")
             } else if self.is_go_to() {

@@ -3,10 +3,12 @@ use super::attention::{self, Item, Landing};
 use super::canvas_edit::Edits;
 use super::agent_calls::Places;
 use super::browser_host::BrowserHost;
+use super::icons;
+use super::style::{CONTROL, icon_button};
 use super::notifications;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
-use crate::palette::{ACCENT, HIGHLIGHT, INK, MUTED, RAISED, rgb};
+use crate::palette::{HIGHLIGHT, INK, MUTED, RAISED, rgb};
 use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Scene, TransportError, WorkItem, follow_board_attention};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Task, Window, div,
@@ -822,25 +824,31 @@ impl Viewer {
         {
             self.board_tabs.scroll.scroll_to_item(index);
         }
-        div().flex().min_w_0().max_w(gpui::relative(0.64)).items_center().gap_1()
+        div().flex().min_w_0().max_w(gpui::relative(0.64)).items_center().gap(px(2.))
             .when(compact, |strip| strip.flex_1().max_w_full())
-            .child(div().id("board-tabs").flex().min_w_0().items_center().gap_1().overflow_x_scroll()
+            .child(div().id("board-tabs").flex().min_w_0().items_center().gap(px(2.)).overflow_x_scroll()
                 .when(compact && !self.board_tabs.tabs.is_empty(), |strip| strip.flex_1())
                 .track_scroll(&self.board_tabs.scroll)
                 .children(self.board_tabs.tabs.iter().enumerate().map(|(index, tab)| {
                     let active = self.board_tabs.active == Some(index);
-                    div().flex_none().max_w(chrome.px(150.)).h(chrome.px(20.)).px_1().gap_1().rounded(px(4.))
+                    let needs = tab.attention.needs().filter(|items| !items.is_empty());
+                    div().id(("board-tab", index)).group("board-tab").relative()
+                        .flex_none().max_w(chrome.px(180.)).h(chrome.px(24.)).px_2().gap(px(6.)).rounded(px(CONTROL))
                         .when(compact, |tab| tab.flex_1().min_w(chrome.px(54.)))
-                        .flex().items_center().bg(rgb(if active { HIGHLIGHT } else { RAISED }))
-                        .hover(|tab| tab.bg(rgb(HIGHLIGHT))).cursor_pointer().text_size(chrome.px(11.))
-                        .text_color(rgb(if active { ACCENT } else { INK }))
-                        .children(tab.attention.needs().and_then(|items| items.first()).map(|item| attention::dot(item.reason)))
-                        .child(div().min_w_0().truncate().when(compact, |title| title.flex_1()).child(match tab.attention.needs().map(<[Item]>::len) {
-                            Some(count) if count > 0 => format!("{} ({count})", short_line(&tab.title)),
-                            _ => short_line(&tab.title),
+                        .flex().items_center().cursor_pointer().text_size(chrome.px(12.))
+                        .text_color(rgb(if active { INK } else { MUTED }))
+                        .when(active, |tab| tab.bg(rgb(RAISED)).font_weight(gpui::FontWeight::MEDIUM))
+                        .hover(|tab| tab.bg(rgb(HIGHLIGHT)).text_color(rgb(INK)))
+                        .child(div().min_w_0().truncate().when(compact, |title| title.flex_1()).child(short_line(&tab.title)))
+                        .children(needs.map(|items| {
+                            div().flex_none().flex().items_center().gap_1().text_size(chrome.px(11.)).font_weight(gpui::FontWeight::NORMAL)
+                                .child(attention::dot(items[0].reason))
+                                .when(items.len() > 1, |mark| mark.child(items.len().to_string()))
                         }))
-                        .child(div().flex_none().px_1().text_color(rgb(MUTED)).child("×")
-                            .hover(|x| x.text_color(rgb(INK)))
+                        // Over the end of the title, so that no tab changes its width under the pointer.
+                        .child(div().absolute().right_0().h_full().w(chrome.px(24.)).flex().items_center().justify_center()
+                            .rounded(px(CONTROL)).bg(rgb(HIGHLIGHT)).invisible().group_hover("board-tab", |close| close.visible())
+                            .child(icons::CLOSE.draw(chrome.px(14.), INK))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 if event.click_count == 1 && !viewer.dialogs().into_iter().any(|open| open) {
@@ -854,8 +862,7 @@ impl Viewer {
                             }
                         }))
                 })))
-            .child(div().flex_none().px_2().rounded(px(4.)).text_size(chrome.px(14.)).cursor_pointer()
-                .hover(|plus| plus.bg(rgb(HIGHLIGHT))).child("+")
+            .child(icon_button("open-board", icons::PLUS, false, 24., chrome)
                 .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if event.click_count == 1 && !viewer.dialogs().into_iter().any(|open| open) {

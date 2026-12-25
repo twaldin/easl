@@ -398,7 +398,7 @@ impl Switcher {
         };
         let panel = div()
             .max_w(chrome.px(480.))
-            .text_size(chrome.px(16.))
+            .text_size(chrome.px(15.))
             .child(chrome_heading(title, "Esc to dismiss", chrome))
             .child(field(
                 &self.filter,

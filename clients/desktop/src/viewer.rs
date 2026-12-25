@@ -6,8 +6,8 @@ use crate::ink::{self, InkTiles, ink_mark, tiny};
 #[cfg(target_os = "linux")]
 use crate::keyboard::X11Keys;
 use crate::palette::{
-    ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE,
-    PANEL, RAISED, STALE, TILE, drawing_color, rgb, tint,
+    ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HEADER, HIGHLIGHT, INK, MUTED, OUTLINE,
+    PANEL, STALE, TILE, drawing_color, rgb, tint,
 };
 use crate::settings::{self, Side};
 use crate::text_input::{self, Composing, TextInput};
@@ -28,6 +28,10 @@ mod browser_chrome;
 mod settings_window;
 #[path = "footer.rs"]
 mod footer;
+#[path = "icons.rs"]
+mod icons;
+#[path = "style.rs"]
+mod style;
 use app_menu::MENUS;
 #[path = "shortcuts_config.rs"]
 mod shortcuts_config;
@@ -277,6 +281,8 @@ pub(crate) struct Viewer {
     #[cfg(target_os = "macos")]
     menu_follow: bool,
     menu_scroll: ScrollHandle,
+    /// The item of the open menu that the keys are on.
+    menu_cursor: Option<usize>,
     hide_board_chrome: bool,
     space_down: bool,
     tool: Tool,
@@ -589,6 +595,7 @@ fn open_with_config(
             drag: None,
             edits: Edits::default(),
             zoom_scroll: 0.,
+            menu_cursor: None,
             zoom_clamp: None,
             chrome_text: None,
             diagonal_scroll: None,
@@ -965,11 +972,11 @@ struct RestartConfirmation {
 
 fn restart_sheet(chrome: ChromeTextSize, focused: RestartButton, cx: &Context<Viewer>) -> Div {
     div().absolute().inset_0().occlude()
-        .flex().items_center().justify_center().px_3().bg(tint(0, 0x88))
+        .flex().items_center().justify_center().px_3().bg(tint(0, SCRIM))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(div().w_full().max_w(chrome.px(420.)).flex().flex_col().gap_2().p_3()
-            .rounded(px(10.)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL))
-            .text_size(chrome.px(14.))
+            .map(style::floating)
+            .text_size(chrome.px(13.))
             .child(div().font_weight(gpui::FontWeight::MEDIUM).child("Restart terminal?"))
             .child(div().min_w_0().text_color(rgb(MUTED))
                 .child("Stops the current session and starts a fresh one."))
@@ -990,8 +997,11 @@ fn restart_sheet(chrome: ChromeTextSize, focused: RestartButton, cx: &Context<Vi
             )))
 }
 
-/// A dialog over the dimmed window, as the board switcher is: `panel`, from `top` px down, on
-/// near-black. A press outside it calls `dismiss`.
+/// How much a dialog darkens what is behind it, of 255: the board still shows.
+const SCRIM: u8 = 0x66;
+
+/// A dialog over the dimmed window, as the board switcher is: `panel`, from `top` px down. A press
+/// outside it calls `dismiss`.
 fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -> Div {
     div()
         .absolute()
@@ -1003,7 +1013,7 @@ fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -
         .px_3()
         .pt(px(top))
         .pb_3()
-        .bg(tint(0, 0x88))
+        .bg(tint(0, SCRIM))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
@@ -1023,10 +1033,7 @@ fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(HAIRLINE))
-                .bg(rgb(PANEL))
+                .map(style::floating)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
         )
 }
@@ -1058,6 +1065,8 @@ fn field(
     cx: &Context<Viewer>,
 ) -> Div {
     field_frame(true)
+        // The only field, and so not ringed to tell it from another.
+        .border_color(rgb(HAIRLINE))
         .h(chrome.px(32.))
         .text_size(chrome.px(13.))
         .child(text_input::render(input, composing, true, placeholder))
@@ -1071,10 +1080,10 @@ fn field_frame(focused: bool) -> Div {
         .px_2()
         .flex()
         .items_center()
-        .rounded(px(6.))
+        .rounded(px(style::CONTROL))
         .border_1()
         .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
-        .bg(rgb(TILE))
+        .bg(rgb(PANEL))
         .text_size(px(13.))
         .relative()
 }
@@ -1091,10 +1100,8 @@ fn list_row(cursor: bool) -> Div {
         .gap_2()
         .px_2()
         .h(px(LIST_ROW))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(if cursor { FOCUS_RING } else { HAIRLINE }))
-        .bg(rgb(if cursor { HIGHLIGHT } else { TILE }))
+        .rounded(px(style::CONTROL))
+        .when(cursor, |row| row.bg(rgb(HIGHLIGHT)))
         .hover(|row| row.bg(rgb(HIGHLIGHT)))
         .cursor_pointer()
 }
@@ -1209,12 +1216,12 @@ pub(crate) fn opaque(object: &BoardObject, frame: Frame, zoom: f64) -> Option<Op
 
 /// The color of a group's or tile's 1 px edge.
 ///
-/// A group always shows its frame, as on macOS. A titled tile has a separator as quiet as the
-/// macOS one, since its title already marks it. A tile without its title has only its edge to
-/// show that it is there to select, so that edge clears 3:1 against all it can sit on: the board,
-/// a group, or a tile it overlaps, which shares its gray.
+/// A group and a titled tile have a separator as quiet as the macOS one, since their title and their
+/// surface already mark them. A tile without its title has only its edge to show that it is there to
+/// select, so that edge clears 3:1 against all it can sit on: the board, a group, or a tile it
+/// overlaps, which shares its gray.
 fn edge(group: bool, titled: bool) -> u32 {
-    if group || !titled { OUTLINE } else { HAIRLINE }
+    if group || titled { HAIRLINE } else { OUTLINE }
 }
 
 /// The device pixel boundary that GPUI rounds a logical coordinate to at `scale`: the nearest,
@@ -1305,7 +1312,7 @@ fn tile_surface(radius: f64, header: f64, edge: Option<u32>) -> Canvas<()> {
                 )
             };
             let (zero, one, r) = (px(0.), px(1.), pixels(radius));
-            let (edge, header, body) = (edge.map(rgb), rgb(RAISED), rgb(TILE));
+            let (edge, header, body) = (edge.map(rgb), rgb(HEADER), rgb(TILE));
             // Each corner shades its arc, and the edge along it if any, over the color inside.
             let sides = [(true, true), (true, false), (false, true), (false, false)];
             for (corner, (top, left)) in corners.into_iter().zip(sides) {
@@ -1510,7 +1517,7 @@ fn card(
         let card = card.rounded(pixels(corners)).bg(rgb(if group {
             PANEL
         } else if titled {
-            RAISED
+            HEADER
         } else {
             TILE
         }));
@@ -1594,6 +1601,7 @@ fn card(
             let mut title = title.text_size(text.title.0).font_weight(gpui::FontWeight::MEDIUM);
             title.style().text.line_height = text.compact_line;
             div()
+                .group("title-bar")
                 .h(pixels(header))
                 .px(gap)
                 .flex()
@@ -5431,9 +5439,10 @@ impl Viewer {
                     .left(pixels(x.round() - 3.))
                     .top(pixels(y.round() - 3.))
                     .size(px(7.))
-                    .bg(rgb(INK))
+                    .rounded(px(2.))
+                    .bg(rgb(BOARD))
                     .border_1()
-                    .border_color(rgb(BOARD))
+                    .border_color(rgb(ACCENT))
             }));
         }
         if let Some(area) = marquee {
@@ -5509,7 +5518,7 @@ fn message_body(title: &'static str, detail: &str, failed: bool, width: Pixels, 
         .gap_1()
         .child(
             div()
-                .text_size(chrome.px(16.))
+                .text_size(chrome.px(15.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(heading))
                 .child(title),

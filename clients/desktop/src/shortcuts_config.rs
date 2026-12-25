@@ -1,3 +1,4 @@
+use super::settings_window::{Tab, dialog};
 use super::{RETRY_KEY, Viewer, chrome_heading, connect::button, list_row, modal};
 use crate::palette::{ERROR, HAIRLINE, MUTED, rgb};
 use gpui::{
@@ -959,7 +960,7 @@ impl Shortcuts {
         };
         if let Some(pending) = self.pending {
             let panel = div()
-                .text_size(chrome.px(16.))
+                .text_size(chrome.px(15.))
                 .child(chrome_heading("Keyboard Shortcuts", "Esc to dismiss", chrome))
                 .child(hint(match pending {
                     Pending::Load => "Loading shortcuts…",
@@ -991,47 +992,41 @@ impl Shortcuts {
                     div()
                         .flex_none()
                         .px_2()
-                        .pt_2()
+                        .pt_3()
                         .text_size(chrome.px(12.))
                         .text_color(rgb(MUTED))
                         .child(group)
                 });
                 let selected = recording == Some(action);
+                let changes = action != Action::Address && conflict.is_none() && self.load_error.is_none();
                 let row = list_row(selected)
+                    .group("shortcut")
+                    .h(chrome.px(36.))
                     .when(chrome != super::ChromeTextSize::default(), |row| {
-                        row.h_auto().min_h(chrome.px(super::LIST_ROW)).py_1().flex_wrap()
+                        row.h_auto().min_h(chrome.px(36.)).py_1().flex_wrap()
                     })
-                    .flex_none()
-                    .child(
+                    .child(div().min_w_0().flex_1().text_size(chrome.px(13.)).child(action.label()))
+                    .children(changes.then(|| {
                         div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_size(chrome.px(13.))
-                            .child(action.label()),
-                    )
+                            .flex()
+                            .gap_1()
+                            .when(!selected, |changes| changes.invisible().group_hover("shortcut", |changes| changes.visible()))
+                            .children([
+                                (if selected { "Cancel" } else { "Record" }, Command::Record(action)),
+                                ("Clear", Command::Clear(action)),
+                                ("Reset", Command::Reset(action)),
+                            ].map(|(label, command)| control(label, false, command, cx).h(chrome.px(24.)).px_2().text_size(chrome.px(12.))))
+                    }))
                     .child(hint(
                         assigned(self.overrides(), action)
                             .map_or_else(|| "None".into(), Binding::display),
                         chrome,
                     ))
-                    .when(action == Action::Address, |row| row.child(hint("Fixed", chrome)))
-                    .when(
-                        action != Action::Address && conflict.is_none() && self.load_error.is_none(),
-                        |row| {
-                            row.child(control(
-                                if selected { "Cancel" } else { "Record" },
-                                selected,
-                                Command::Record(action),
-                                cx,
-                            ))
-                            .child(control("Clear", false, Command::Clear(action), cx))
-                            .child(control("Reset", false, Command::Reset(action), cx))
-                        },
-                    );
+                    .when(action == Action::Address, |row| row.child(hint("Fixed", chrome)));
                 title.into_iter().chain(std::iter::once(row))
             }));
         let status = if let Some(conflict) = conflict {
-            div()
+            Some(div()
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -1056,53 +1051,28 @@ impl Shortcuts {
                         .gap_2()
                         .child(control("Swap", true, Command::Swap, cx))
                         .child(control("Cancel", false, Command::Cancel, cx)),
-                )
+                ))
         } else if let Some(action) = recording {
-            hint(format!(
+            Some(hint(format!(
                 "Press a shortcut for {}. Escape cancels recording.",
                 action.label()
-            ), chrome)
+            ), chrome))
         } else if self.load_error.is_some() {
-            hint("Using default shortcuts.", chrome)
+            Some(hint("Using default shortcuts.", chrome))
         } else {
-            hint(
-                "",
-                chrome,
-            )
+            None
         };
-        let panel = div()
-            .max_w(chrome.px(560.))
-            .text_size(chrome.px(16.))
-            .child(chrome_heading(super::settings_window::tabs(super::settings_window::Tab::Shortcuts, chrome, cx), "Esc", chrome))
-            .child(status)
-            .children(
-                self.load_error
-                    .as_ref()
-                    .map(|error| hint(error.clone(), chrome).text_color(rgb(ERROR))),
-            )
-            .children(
-                self.error
-                    .as_ref()
-                    .map(|error| hint(error.clone(), chrome).text_color(rgb(ERROR))),
-            )
-            .child(list)
-            .when(conflict.is_none(), |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .justify_between()
-                        .gap_2()
-                        .child(control(
-                            "Restore Defaults",
-                            false,
-                            Command::RestoreDefaults,
-                            cx,
-                        ))
-                        .child(control("Done", true, Command::Done, cx)),
-                )
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(status.map(|status| status.px_2()))
+            .children([&self.load_error, &self.error].into_iter().flatten().map(|error| hint(error.clone(), chrome).px_2().text_color(rgb(ERROR))))
+            .child(list.flex_1())
+            .when(conflict.is_none(), |body| {
+                body.child(div().flex().flex_none().child(control("Restore Defaults", false, Command::RestoreDefaults, cx)))
             });
-        modal(panel, 48., cx, |_| {})
+        dialog(Tab::Shortcuts, body, chrome, cx, |_| {}, |viewer| viewer.shortcuts.close())
     }
 }
 

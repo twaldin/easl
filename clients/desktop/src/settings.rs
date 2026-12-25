@@ -230,11 +230,11 @@ impl Accent {
     pub(crate) const fn color(self, theme: Theme) -> u32 {
         let (dark, light) = match self {
             Self::Blue => (Theme::Graphite.color(palette::ACCENT), Theme::Paper.color(palette::ACCENT)),
-            Self::Teal => (0x7fd6d0, 0x0a6660),
-            Self::Green => (0x8fd6a0, 0x1c6e2e),
-            Self::Orange => (0xffb86b, 0x8f4700),
-            Self::Red => (0xff9a92, 0xb3261e),
-            Self::Violet => (0xcdb4ff, 0x6a35b8),
+            Self::Teal => (0x22c3b4, 0x0a6660),
+            Self::Green => (0x3ecf6b, 0x1c6e2e),
+            Self::Orange => (0xff9838, 0x8f4700),
+            Self::Red => (0xff6b60, 0xb3261e),
+            Self::Violet => (0xa98bff, 0x6a35b8),
             Self::Gray => (0xd6d6d6, 0x404040),
         };
         if matches!(theme, Theme::Paper) { light } else { dark }
@@ -513,7 +513,7 @@ mod tests {
     fn every_accent_reads_as_text_and_as_a_ring_on_every_theme() {
         for theme in Theme::ALL {
             for accent in Accent::ALL {
-                for surface in [palette::BOARD, palette::PANEL, palette::TILE, palette::RAISED, palette::HIGHLIGHT] {
+                for surface in [palette::BOARD, palette::PANEL, palette::TILE, palette::FLOATING, palette::RAISED, palette::HIGHLIGHT] {
                     let ratio = palette::contrast(accent.color(theme), theme.color(surface));
                     assert!(ratio >= 4.5, "{theme:?} {accent:?}: {ratio:.2}:1");
                 }

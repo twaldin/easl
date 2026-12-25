@@ -243,10 +243,10 @@ impl Card<'_, '_> {
         act: impl Fn(&mut Viewer, &str, &mut Window, &mut Context<Viewer>) + 'static,
     ) -> Stateful<Div> {
         let (label, sizes) = (label.into(), self.sizes);
-        let (surface, ink) = match (primary, enabled) {
-            (true, true) => (INK, BOARD),
-            (_, true) => (RAISED, INK),
-            (_, false) => (RAISED, MUTED),
+        let ink = match (primary, enabled) {
+            (true, true) => BOARD,
+            (false, true) => INK,
+            (_, false) => MUTED,
         };
         let button = sizes
             .text(div().id(if primary { "primary" } else { "secondary" }), 13., 20., ink)
@@ -260,7 +260,8 @@ impl Card<'_, '_> {
             .px(sizes.px(12.))
             .py(sizes.px(4.))
             .rounded(sizes.px(6.))
-            .bg(rgb(surface))
+            // Only the one that sends has a surface of its own.
+            .when(primary, |button| button.bg(rgb(if enabled { INK } else { RAISED })))
             .font_weight(FontWeight::MEDIUM)
             .child(sizes.words(label));
         if enabled {

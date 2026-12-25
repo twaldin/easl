@@ -1,0 +1,88 @@
+//! The app's own icons: one 16-unit grid, one stroke, round ends. GPUI draws each once per size into
+//! its atlas, and colors that copy as it draws.
+use super::Pixels;
+use crate::palette::rgb;
+use gpui::{Canvas, SharedString, TransformationMatrix, canvas, prelude::*};
+
+#[derive(Clone, Copy)]
+pub(super) struct Icon {
+    name: &'static str,
+    svg: &'static str,
+}
+
+macro_rules! icons {
+    ($($name:ident = $shape:literal;)+) => {
+        $(pub(super) const $name: Icon = Icon {
+            name: concat!("icon/", stringify!($name)),
+            svg: concat!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" "##,
+                r##"fill="none" stroke="#000" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">"##,
+                $shape, "</svg>",
+            ),
+        };)+
+        #[cfg(test)]
+        const ALL: &[Icon] = &[$($name),+];
+    };
+}
+
+icons! {
+    MENU = r#"<path d="M3 3.5h10M3 7.5h10M3 11.5h10"/>"#;
+    PLUS = r#"<path d="M7.5 3v9M3 7.5h9"/>"#;
+    MINUS = r#"<path d="M3 7.5h9"/>"#;
+    CLOSE = r#"<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>"#;
+    CHECK = r#"<path d="M3.5 8.5l3 3 6-7"/>"#;
+    UP = r#"<path d="M4.5 9.75L8 6.25l3.5 3.5"/>"#;
+    DOWN = r#"<path d="M4.5 6.25L8 9.75l3.5-3.5"/>"#;
+    RIGHT = r#"<path d="M6.25 4.5L9.75 8l-3.5 3.5"/>"#;
+    PANEL_RIGHT = r#"<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M9.5 3.5v9"/>"#;
+    PANEL_LEFT = r#"<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M6.5 3.5v9"/>"#;
+    HOST = r#"<rect x="2.5" y="3.5" width="11" height="7" rx="1.5"/><path d="M5.5 13.5h5"/>"#;
+    RESTART = r#"<path d="M13 8a5 5 0 1 1-1.6-3.65L13 5.8M13 2.8v3h-3"/>"#;
+    PLAY = r##"<path d="M5.5 3.75v8.5L12 8z" fill="#000"/>"##;
+
+    SELECT = r##"<path d="M3.75 3.25l8.75 3.6-3.65 1.5-1.5 3.65z" fill="#000"/>"##;
+    MOVE = r#"<path d="M7.5 2v11M2 7.5h11M5.75 3.75L7.5 2l1.75 1.75M5.75 11.25L7.5 13l1.75-1.75M3.75 5.75L2 7.5l1.75 1.75M11.25 5.75L13 7.5l-1.75 1.75"/>"#;
+    RECTANGLE = r#"<rect x="2.5" y="3.5" width="11" height="9" rx="1.5"/>"#;
+    ELLIPSE = r#"<circle cx="8" cy="8" r="5.25"/>"#;
+    ARROW = r#"<path d="M3.5 12.5l9-9M6.25 3.5h6.25v6.25"/>"#;
+    TEXT = r#"<path d="M3.5 5V3.5h8V5M7.5 3.5v9M5.75 12.5h3.5"/>"#;
+    DRAW = r#"<path d="M10.9 2.9a1.55 1.55 0 0 1 2.2 2.2l-7.6 7.6-2.9.7.7-2.9zM9.4 4.4l2.2 2.2"/>"#;
+    FILL_NONE = r#"<rect x="3.5" y="3.5" width="9" height="9" rx="2"/>"#;
+    FILL_SEMI = r##"<rect x="3.5" y="3.5" width="9" height="9" rx="2"/><path d="M8 3.5v9H5.5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z" fill="#000"/>"##;
+    FILL_SOLID = r##"<rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="#000"/>"##;
+
+    // How a row of the work panel is doing, each told apart by its shape as well.
+    NEEDS_YOU = r##"<circle cx="8" cy="8" r="3.5" fill="#000"/>"##;
+    WORKING = r#"<path d="M8 3.5a4.5 4.5 0 1 1-4.28 3.1"/>"#;
+    WAITING = r#"<circle cx="8" cy="8" r="4.5"/>"#;
+    READY = r##"<path d="M8 4l4 4-4 4-4-4z" fill="#000"/>"##;
+    FAILED = r#"<path d="M4.75 4.75l6.5 6.5M11.25 4.75l-6.5 6.5"/>"#;
+    IDLE = r##"<circle cx="8" cy="8" r="1.25" fill="#000"/>"##;
+}
+
+impl Icon {
+    /// The icon in a square of `side`, in a color of the palette.
+    pub(super) fn draw(self, side: Pixels, color: u32) -> Canvas<()> {
+        canvas(|_, _, _| {}, move |bounds, (), window, cx| {
+            let name = SharedString::new_static(self.name);
+            // An icon that cannot be drawn leaves its place empty, as the tests of its shape would have said.
+            let _ = window.paint_svg(bounds, name, Some(self.svg.as_bytes()), TransformationMatrix::unit(), rgb(color).into(), cx);
+        })
+        .flex_none()
+        .size(side)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_draws_something() {
+        let svg = gpui::SvgRenderer::new(std::sync::Arc::new(()));
+        for icon in ALL {
+            let image = svg.render_single_frame(icon.svg.as_bytes(), 1.).unwrap_or_else(|error| panic!("{}: {error}", icon.name));
+            assert!(image.as_bytes(0).unwrap().as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0xc0), "{} is empty", icon.name);
+        }
+    }
+}

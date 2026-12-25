@@ -9,7 +9,9 @@ use super::canvas_edit::Selection;
 use super::find::rank_query;
 use super::{ChromeTextSize, field_frame, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
-use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE, rgb};
+use super::icons;
+use super::style::{CONTROL, INSET, floating};
+use crate::palette::{ACCENT, ERROR, HIGHLIGHT, INK, MUTED, RAISED, rgb};
 use crate::terminal::{
     BracketedPaste, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, PastePermit, PasteReceipt,
     PendingPaste,
@@ -1947,24 +1949,30 @@ impl Composer {
         &self, footer: f64, [left, right]: [f32; 2], canvas_height: Pixels, chrome: ChromeTextSize, cx: &Context<super::Viewer>,
     ) -> Div {
         let title = self.target_label();
-        let mut panel = div()
+        let mut panel = floating(div())
             .w_full()
-            .when(self.focused, |panel| panel.max_h((canvas_height - px(20.)).max(px(0.))))
+            .max_w(chrome.px(760.))
+            .when(self.focused, |panel| panel.max_h((canvas_height - px(24.)).max(px(0.))))
             .flex()
             .flex_col()
-            .text_size(chrome.px(16.))
             .gap_2()
-            .p_3()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(HAIRLINE))
-            .bg(rgb(PANEL));
+            .p_2()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 1 && !viewer.composer.focused {
+                        viewer.focus_composer(window, cx);
+                    }
+                }),
+            );
         if let Some(banner) = self.banner() {
             panel = panel.child(self.banner_row(banner, chrome, cx));
         }
         panel = panel.child(
             div().flex().flex_none().items_center().justify_between().gap_2()
                 .child(div()
+                    .pl(px(INSET))
                     .text_size(chrome.px(13.))
                     .flex_none()
                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -1975,15 +1983,19 @@ impl Composer {
                     .min_w_0()
                     .flex_none()
                     .max_w(gpui::relative(0.5))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(if self.targets.is_empty() { ERROR } else { HAIRLINE }))
+                    .h(chrome.px(24.))
+                    .pl_2()
+                    .pr_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(CONTROL))
+                    .hover(|target| target.bg(rgb(HIGHLIGHT)))
                     .text_size(chrome.px(12.))
-                    .text_color(rgb(INK))
+                    .text_color(rgb(if self.targets.is_empty() { ERROR } else { INK }))
                     .cursor_pointer()
-                    .child(div().truncate().child(title))
+                    .child(div().min_w_0().truncate().child(title))
+                    .child(icons::DOWN.draw(chrome.px(16.), MUTED))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
@@ -2012,7 +2024,7 @@ impl Composer {
         if !self.tokens.is_empty() {
             panel = panel.child(self.chips(chrome, cx));
         }
-        let field = field_frame(self.focused)
+        let field = field_frame(false)
             .h(chrome.px(if self.focused { 120. } else { 32. }))
             .when(self.focused, |field| field.flex_shrink(1.).min_h(chrome.px(32.)))
             .text_size(chrome.px(13.))
@@ -2039,20 +2051,13 @@ impl Composer {
             .left(px(left))
             .right(px(right))
             .px_3()
-            .pb_2()
+            .pb_3()
+            .flex()
+            .justify_center()
             .child(panel)
             .child(gpui::canvas(move |bounds, window, cx| measure(&bounds, window, cx), |_, (), _, _| {})
                 .absolute()
                 .inset_0())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if event.click_count == 1 && !viewer.composer.focused {
-                        viewer.focus_composer(window, cx);
-                    }
-                }),
-            )
     }
 
     fn banner(&self) -> Option<String> {
@@ -2141,10 +2146,8 @@ impl Composer {
             .gap_1()
             .h(chrome.px(20.))
             .px_2()
-            .rounded(px(6.))
-            .bg(rgb(TILE))
-            .border_1()
-            .border_color(rgb(HAIRLINE))
+            .rounded(px(4.))
+            .bg(rgb(RAISED))
             .text_size(chrome.px(11.))
             .child(div().min_w_0().truncate().child(token.label.clone()))
             .child(
@@ -3564,9 +3567,9 @@ fn action_button(
         .flex_none()
         .px_2()
         .py(px(2.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(HAIRLINE))
+        .rounded(px(4.))
+        .bg(rgb(RAISED))
+        .hover(|button| button.bg(rgb(HIGHLIGHT)))
         .text_size(chrome.px(11.))
         .text_color(rgb(INK))
         .cursor_pointer()

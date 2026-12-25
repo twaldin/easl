@@ -897,7 +897,7 @@ impl Viewer {
         Some(modal(
             div()
                 .max_w(chrome.px(460.))
-                .text_size(chrome.px(16.))
+                .text_size(chrome.px(15.))
                 .child(chrome_heading(title, "Esc to cancel", chrome))
                 .child(super::field_frame(true).h(chrome.px(32.)).text_size(chrome.px(13.))
                     .child(render_address(field, &self.keyboard, cx)))

@@ -1786,7 +1786,7 @@ impl Viewer {
         let panel = div()
             .max_w(chrome.px(560.))
             .child(chrome_heading(
-                div().text_size(chrome.px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title),
+                div().text_size(chrome.px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title),
                 "Esc to cancel",
                 chrome,
             ))

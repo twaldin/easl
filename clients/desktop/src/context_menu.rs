@@ -4,16 +4,18 @@
 
 use super::app_menu::Asked;
 use super::canvas_edit::{ContentZoom, GroupCommand};
-use super::drawing_toolbar::{Icon, SWATCHES, glyph};
+use super::drawing_toolbar::{SWATCHES, fill_icon, swatch};
+use super::icons;
+use super::style::{CONTROL, floating};
 use super::edit_here::EditTarget;
 use super::shortcuts_config::Action;
-use super::{CanvasHit, ChromeTextSize, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, TILE_HEADER, Tool, Viewer, center, pixels, xy};
+use super::{CanvasHit, ChromeTextSize, HAIRLINE, HIGHLIGHT, INK, MUTED, TILE_HEADER, Tool, Viewer, center, pixels, xy};
 use crate::palette::rgb;
 use crate::settings;
 use easl_desktop::{Arrow, BoardObject, DrawingChange, DrawingColor, Fill, Kind, Shape, ShapeKind};
 use gpui::{
     AnyElement, Bounds, Context, Div, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, ScrollHandle, SharedString, Size, Task, TextRun, Window, canvas, div, fill, point,
+    Pixels, Point, ScrollHandle, SharedString, Size, Task, TextRun, Window, canvas, div, fill, point,
     prelude::*, px, size,
 };
 use std::time::{Duration, Instant};
@@ -122,7 +124,7 @@ impl Rows {
 }
 
 fn row_height(chrome: ChromeTextSize) -> Pixels {
-    chrome.px(24.)
+    chrome.px(28.)
 }
 
 /// What the items depend on.
@@ -527,23 +529,23 @@ impl Viewer {
                 len: label.len(), font: gpui::font(settings::ui_font()), color: gpui::black(),
                 background_color: None, underline: None, strikethrough: None,
             };
-            window.text_system().layout_line(label, chrome.px(12.), &[run], None).width.ceil()
+            window.text_system().layout_line(label, chrome.px(13.), &[run], None).width.ceil()
         };
         let marks = rows.items.iter().flatten().any(|item| item.mark.is_some());
-        let mut widest = chrome.px(150.);
+        let mut widest = chrome.px(176.);
         for item in rows.items.iter_mut().flatten() {
             match &mut item.does {
                 Ok(does) => item.key = self.item_key(does, terminal),
                 Err(rows) => self.measure(rows, terminal, window),
             }
             let after = match (&item.key, &item.does) {
-                (Some(key), _) => chrome.px(28.) + width(key),
+                (Some(key), _) => chrome.px(32.) + width(key),
                 (None, Err(_)) => chrome.px(28.),
                 _ => px(0.),
             };
-            widest = widest.max(width(&item.label) + after + if marks { chrome.px(20.) } else { px(0.) });
+            widest = widest.max(width(&item.label) + after + if marks { chrome.px(24.) } else { px(0.) });
         }
-        rows.width = widest + PAD * 2. + px(18.);
+        rows.width = widest + PAD * 2. + px(16.);
     }
 
     fn item_key(&self, does: &Does, terminal: bool) -> Option<SharedString> {
@@ -739,21 +741,19 @@ impl Viewer {
 fn panel(rows: &Rows, cursor: Option<usize>, bounds: Bounds<Pixels>, inner: bool, chrome: ChromeTextSize, cx: &Context<Viewer>) -> AnyElement {
     let marks = rows.items.iter().flatten().any(|item| item.mark.is_some());
     let list = div().id(("context-menu", usize::from(inner))).size_full().overflow_y_scroll().track_scroll(&rows.scroll)
-        .p(PAD - px(1.)).text_size(chrome.px(12.))
+        .p(PAD - px(1.)).text_size(chrome.px(13.))
         .children(rows.items.iter().enumerate().map(|(row, item)| {
             let Some(item) = item else {
                 return div().flex_none().h(RULE).px_1().flex().items_center()
                     .child(div().w_full().h(px(1.)).bg(rgb(HAIRLINE)));
             };
-            div().flex_none().h(row_height(chrome)).px(px(9.)).flex().items_center().rounded(px(4.))
+            div().flex_none().h(row_height(chrome)).px(px(8.)).flex().items_center().rounded(px(CONTROL))
                 .when(cursor == Some(row), |line| line.bg(rgb(HIGHLIGHT)))
-                .when(marks, |line| line.child(div().flex_none().w(chrome.px(20.)).h(chrome.px(14.))
-                    .children(item.mark.map(|mark| div().size(chrome.px(14.)).child(marked(mark, chrome.px(14.)))))))
+                .when(marks, |line| line.child(div().flex_none().w(chrome.px(24.)).h(chrome.px(16.))
+                    .children(item.mark.map(|mark| marked(mark, chrome.px(16.))))))
                 .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
-                .children(item.key.clone().map(|key| div().flex_none().text_color(rgb(MUTED)).child(key)))
-                .when(item.does.is_err(), |line| line.child(div().flex_none().size(chrome.px(12.)).child(line_glyph(
-                    &[[0.35, 0.2], [0.68, 0.5], [0.35, 0.8]], MUTED,
-                ))))
+                .children(item.key.clone().map(|key| div().flex_none().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(key)))
+                .when(item.does.is_err(), |line| line.child(icons::RIGHT.draw(chrome.px(16.), MUTED)))
                 .on_mouse_move(cx.listener(move |viewer, event: &MouseMoveEvent, window, cx| {
                     viewer.hover_item(inner, row, event.position, window, cx);
                 }))
@@ -766,8 +766,8 @@ fn panel(rows: &Rows, cursor: Option<usize>, bounds: Bounds<Pixels>, inner: bool
                     }
                 }))
         }));
-    div().absolute().left(bounds.left()).top(bounds.top()).w(bounds.size.width).h(bounds.size.height)
-        .occlude().rounded(px(8.)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL)).text_color(rgb(INK)).shadow_lg()
+    floating(div()).absolute().left(bounds.left()).top(bounds.top()).w(bounds.size.width).h(bounds.size.height)
+        .occlude()
         .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Middle, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
@@ -775,27 +775,13 @@ fn panel(rows: &Rows, cursor: Option<usize>, bounds: Bounds<Pixels>, inner: bool
         .into_any_element()
 }
 
-fn marked(mark: Mark, diameter: Pixels) -> AnyElement {
+fn marked(mark: Mark, side: Pixels) -> AnyElement {
     match mark {
-        Mark::Check => line_glyph(&[[0.14, 0.52], [0.4, 0.78], [0.86, 0.24]], INK).into_any_element(),
-        Mark::Color(color, now) => glyph(Icon::Color(color, now), false, diameter).into_any_element(),
-        Mark::Fill(fill, now) => glyph(Icon::Fill(fill), now, diameter).into_any_element(),
-        Mark::Line(action) => arrange_glyph(action).into_any_element(),
+        Mark::Check => icons::CHECK.draw(side, INK).into_any_element(),
+        Mark::Color(color, now) => swatch(color, now, side).into_any_element(),
+        Mark::Fill(fill, now) => fill_icon(fill).draw(side, if now { INK } else { MUTED }).into_any_element(),
+        Mark::Line(action) => div().size(side).p(px(1.)).child(arrange_glyph(action)).into_any_element(),
     }
-}
-
-fn line_glyph(points: &'static [[f32; 2]], color: u32) -> impl IntoElement {
-    canvas(|_, _, _| {}, move |bounds, (), window, _| {
-        let at = |[x, y]: [f32; 2]| bounds.origin + point(bounds.size.width * x, bounds.size.height * y);
-        let mut path = PathBuilder::stroke(px(1.35));
-        path.move_to(at(points[0]));
-        for &next in &points[1..] {
-            path.line_to(at(next));
-        }
-        if let Ok(path) = path.build() {
-            window.paint_path(path, rgb(color));
-        }
-    }).size_full()
 }
 
 /// Two bars against the line they align to, or one bar between two lines.

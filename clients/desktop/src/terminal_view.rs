@@ -43,7 +43,7 @@ const SCROLL_GAP: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// How long a tile's title shows that its program rang the bell.
 const BELL: Duration = Duration::from_secs(2);
-pub(super) const RESTART_WIDTH: f32 = 57.;
+pub(super) const RESTART_WIDTH: f32 = 20.;
 const HEADER_INSET: f64 = 8.;
 
 #[derive(Default)]
@@ -1967,15 +1967,17 @@ enum CardPhase<'a> {
     Unavailable(&'a str),
 }
 
+/// How a terminal's program is doing, at the right of its title. Restart shows under the pointer, and while there is no
+/// program.
 pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText) -> Div {
     let status = object.terminal_lifecycle();
+    let failed = terminal.is_some_and(|card| card.reason().is_some());
     let dot = match status {
-        Some("working") => ACCENT,
-        Some("blocked") => STALE,
-        Some("done") => DONE,
-        Some("idle") => MUTED,
-        _ if terminal.is_some_and(|card| card.reason().is_some()) => ERROR,
-        _ => 0x666666,
+        Some("working") => Some(ACCENT),
+        Some("blocked") => Some(STALE),
+        Some("done") => Some(DONE),
+        Some(_) => Some(MUTED),
+        None => failed.then_some(ERROR),
     };
     let agent = match status {
         Some("working") => Some("Working"),
@@ -1987,20 +1989,21 @@ pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &C
     };
     let restarting = terminal.is_some_and(|card| card.restarting);
     let px = |length: f32| px(length * text.zoom);
-    let mut restart = div().w(text.px(RESTART_WIDTH)).h(px(TILE_HEADER as f32 - 6.)).flex_none()
-        .flex().justify_center().items_center().rounded(px(2.))
-        .text_size(text.detail).text_color(rgb(MUTED));
-    restart.style().text.line_height = text.compact_line;
     div().flex().items_center().ml_auto().pl(px(8.)).gap(px(8.)).min_w_0()
         .children(terminal.is_some_and(|card| card.bell).then(|| bell(text.detail)))
-        .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(dot)))
-        .children(agent.map(|label| {
+        .children(dot.map(|dot| div().size(px(6.)).flex_none().rounded_full().bg(rgb(dot))))
+        .children(agent.filter(|_| !restarting).map(|label| {
             div().truncate().max_w(text.px(120.)).text_color(rgb(MUTED)).text_size(text.detail)
                 .child(text.text(object.model().map_or_else(|| label.to_owned(), |model| format!("{label} · {model}"))))
         }))
-        .child(restart
-            .when(!restarting, |button| button.cursor_pointer().hover(|style| style.bg(rgb(crate::palette::HIGHLIGHT))))
-            .child(text.text(if restarting { "Restarting" } else { "Restart" })))
+        .children(restarting.then(|| div().flex_none().text_color(rgb(MUTED)).text_size(text.detail).child(text.text("Restarting"))))
+        .children((!restarting).then(|| {
+            let side = text.px(RESTART_WIDTH);
+            div().size(side).flex_none().flex().items_center().justify_center().rounded(px(4.)).cursor_pointer()
+                .when(!failed, |restart| restart.invisible().group_hover("title-bar", |restart| restart.visible()))
+                .hover(|restart| restart.bg(rgb(crate::palette::HIGHLIGHT)))
+                .child(super::icons::RESTART.draw(side * 0.7, MUTED))
+        }))
 }
 
 fn bell(diameter: Pixels) -> Canvas<()> {

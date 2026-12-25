@@ -1,6 +1,7 @@
 //! The Settings window: what `settings.json` holds, a row for each setting, over the board.
-use super::{ChromeTextSize, Viewer, app_menu::scroll_cue, connect::button, modal};
-use crate::palette::{ACCENT, BOARD, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, TILE, Theme, rgb};
+use super::style::{CONTROL, icon_button};
+use super::{ChromeTextSize, Viewer, app_menu::scroll_cue, icons, modal};
+use crate::palette::{ACCENT, BOARD, FLOATING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, TILE, Theme, rgb};
 use crate::settings::{self, Accent, Cursor, Footer, PromptBar, Side};
 use gpui::{
     Context, Div, FontWeight, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy, SharedString,
@@ -112,6 +113,8 @@ struct Fonts {
 pub(super) struct SettingsWindow {
     tab: Tab,
     cursor: usize,
+    /// The keys chose last, so that the row they are on shows.
+    keys: bool,
     fonts: Option<Fonts>,
     error: Option<SharedString>,
 }
@@ -125,21 +128,45 @@ const SIDES: [(Side, &str); 2] = [(Side::Left, "Left"), (Side::Right, "Right")];
 const FOOTERS: [(Footer, &str); 2] = [(Footer::Slim, "Slim"), (Footer::Full, "Full")];
 const BARS: [(PromptBar, &str); 2] = [(PromptBar::Auto, "When used"), (PromptBar::Always, "Always")];
 
-/// The tabs that Settings and Keyboard Shortcuts share as their first line.
-pub(super) fn tabs(current: Tab, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
-    div().flex().flex_none().items_center().gap_1().children(Tab::ALL.map(|tab| {
-        let on = tab == current;
-        div().px_2().h(chrome.px(28.)).flex().items_center().rounded(px(6.)).cursor_pointer()
-            .text_size(chrome.px(13.)).text_color(rgb(if on { INK } else { MUTED }))
-            .when(on, |tab| tab.bg(rgb(HIGHLIGHT)).font_weight(FontWeight::MEDIUM))
-            .hover(|tab| tab.text_color(rgb(INK)))
-            .child(tab.label())
-            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
+/// The dialog of every page of Settings, Keyboard Shortcuts among them: the pages by name at the left,
+/// and `body`, that of `current`. A press outside it calls `dismiss`, and its button `close`.
+pub(super) fn dialog(
+    current: Tab, body: Div, chrome: ChromeTextSize, cx: &Context<Viewer>, dismiss: fn(&mut Viewer), close: fn(&mut Viewer),
+) -> Div {
+    let entry = |id: usize| {
+        div().id(("settings-page", id)).px_2().h(chrome.px(28.)).flex().flex_none().items_center().rounded(px(CONTROL)).cursor_pointer()
+            .text_size(chrome.px(13.)).text_color(rgb(MUTED)).hover(|entry| entry.bg(rgb(HIGHLIGHT)).text_color(rgb(INK)))
+    };
+    let pages = div().flex().flex_col().flex_none().w(chrome.px(136.)).gap(px(2.))
+        .children(Tab::ALL.into_iter().enumerate().map(|(at, tab)| {
+            entry(at).when(tab == current, |entry| entry.bg(rgb(RAISED)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM))
+                .child(tab.label())
+                .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    viewer.show_settings_tab(tab);
+                    cx.notify();
+                }))
+        }))
+        .child(div().flex_1())
+        .child(entry(Tab::ALL.len()).child("Open File").on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            viewer.open_settings_file(cx);
+        })));
+    let heading = div().flex().flex_none().items_center().justify_between()
+        .child(div().px_2().text_size(chrome.px(15.)).font_weight(FontWeight::SEMIBOLD).child(current.label()))
+        .child(icon_button("settings-close", icons::CLOSE, false, 28., chrome).on_mouse_down(MouseButton::Left, cx.listener(
+            move |viewer, _: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                viewer.show_settings_tab(tab);
+                close(viewer);
+                viewer.overlay_click = true;
                 cx.notify();
-            }))
-    }))
+            },
+        )));
+    let panel = div().max_w(chrome.px(720.)).child(
+        div().flex().gap_4().h(chrome.px(480.)).min_h_0().flex_shrink(1.).child(pages)
+            .child(div().flex_1().min_w_0().flex().flex_col().gap_2().child(heading).child(body.flex_1().min_h_0())),
+    );
+    modal(panel, 72., cx, dismiss)
 }
 
 /// A theme as a small board: its canvas, a tile with a header and two lines, and the accent.
@@ -158,22 +185,26 @@ fn swatch(theme: Theme, on: bool, chrome: ChromeTextSize) -> Div {
 }
 
 fn segments(labels: impl IntoIterator<Item = (SharedString, bool)>, chrome: ChromeTextSize, pick: impl Fn(usize) -> Pick, cx: &Context<Viewer>) -> Div {
-    div().flex().items_center().p(px(2.)).gap(px(2.)).rounded(px(7.)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(TILE))
-        .children(labels.into_iter().enumerate().map(|(at, (label, on))| {
-            let choice = pick(at);
-            div().px_2().h(chrome.px(24.)).flex().items_center().rounded(px(5.)).cursor_pointer()
-                .text_size(chrome.px(12.)).text_color(rgb(if on { INK } else { MUTED }))
-                .when(on, |one| one.bg(rgb(HIGHLIGHT)))
-                .hover(|one| one.text_color(rgb(INK)))
-                .child(label)
-                .on_mouse_down(MouseButton::Left, choose(choice, cx))
-        }))
+    well().children(labels.into_iter().enumerate().map(|(at, (label, on))| {
+        let choice = pick(at);
+        div().id(("segment", at)).px_2().h(chrome.px(24.)).flex().items_center().rounded(px(4.)).cursor_pointer()
+            .text_size(chrome.px(12.)).text_color(rgb(if on { INK } else { MUTED }))
+            .when(on, |one| one.bg(rgb(HIGHLIGHT)))
+            .hover(|one| one.text_color(rgb(INK)))
+            .child(label)
+            .on_mouse_down(MouseButton::Left, choose(choice, cx))
+    }))
+}
+
+/// What holds the choices of a setting.
+fn well() -> Div {
+    div().flex().items_center().p(px(1.)).gap(px(2.)).rounded(px(CONTROL)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL))
 }
 
 fn switch(on: bool) -> Div {
-    div().w(px(34.)).h(px(20.)).p(px(3.)).rounded(px(10.)).flex().cursor_pointer()
+    div().w(px(32.)).h(px(18.)).p(px(2.)).rounded_full().flex().cursor_pointer()
         .bg(rgb(if on { ACCENT } else { HIGHLIGHT })).when(on, |track| track.justify_end())
-        .child(div().size(px(14.)).rounded(px(7.)).bg(rgb(if on { BOARD } else { MUTED })))
+        .child(div().size(px(14.)).rounded_full().bg(rgb(if on { BOARD } else { MUTED })))
 }
 
 /// What a click or a key chooses: for `row`, its choice `at`.
@@ -203,32 +234,20 @@ impl SettingsWindow {
         let chrome = viewer.chrome_text();
         let body = match &self.fonts {
             Some(fonts) => self.font_list(fonts, chrome, cx),
-            None => div().flex().flex_col().gap_1().py_1().children(self.tab.rows().iter().enumerate().map(|(at, &row)| {
-                div().flex().items_center().justify_between().gap_4().px_2().py(px(6.)).rounded(px(7.))
-                    .when(at == self.cursor, |row| row.bg(rgb(TILE)))
+            None => div().flex().flex_col().gap(px(2.)).children(self.tab.rows().iter().enumerate().map(|(at, &row)| {
+                div().flex().items_center().justify_between().gap_4().px_2().py(px(6.)).min_h(chrome.px(40.)).rounded(px(CONTROL))
+                    .when(self.keys && at == self.cursor, |row| row.bg(rgb(RAISED)))
                     .child(div().flex_none().text_size(chrome.px(13.)).child(row.label()))
                     .child(viewer.setting(row, chrome, cx))
             })),
         };
-        let panel = div().max_w(chrome.px(600.)).text_color(rgb(INK))
-            .child(div().flex().flex_none().items_center().justify_between().child(tabs(self.tab, chrome, cx))
-                .child(div().text_size(chrome.px(11.)).text_color(rgb(MUTED)).child("Esc")))
-            .child(div().flex_1().min_h(chrome.px(300.)).child(body))
+        let body = div().flex().flex_col().gap_2()
+            .child(div().id("settings-body").flex_1().min_h_0().overflow_y_scroll().child(body))
             .children(self.error.clone().map(|error| {
-                div().flex_none().text_size(chrome.px(12.)).text_color(rgb(crate::palette::ERROR)).child(error)
-            }))
-            .child(div().flex().flex_none().justify_between()
-                .child(button("Open File", false, false).on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    viewer.open_settings_file(cx);
-                })))
-                .child(button("Done", true, true).on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    viewer.settings_window = None;
-                    viewer.overlay_click = true;
-                    cx.notify();
-                }))));
-        modal(panel, 48., cx, |viewer| viewer.settings_window = None)
+                div().flex_none().px_2().text_size(chrome.px(12.)).text_color(rgb(crate::palette::ERROR)).child(error)
+            }));
+        let close = |viewer: &mut Viewer| viewer.settings_window = None;
+        dialog(self.tab, body, chrome, cx, close, close)
     }
 
     fn font_list(&self, fonts: &Fonts, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
@@ -237,7 +256,7 @@ impl SettingsWindow {
         let list = uniform_list("fonts", names.len() + 1, cx.processor(move |_, range: Range<usize>, _, cx| {
             range.map(|at| {
                 let name = at.checked_sub(1).map(|at| names[at].clone());
-                div().w_full().h(height).px_2().flex().items_center().rounded(px(6.)).cursor_pointer()
+                div().w_full().h(height).px_2().flex().items_center().rounded(px(CONTROL)).cursor_pointer()
                     .when(at == cursor, |one| one.bg(rgb(HIGHLIGHT)))
                     .hover(|one| one.bg(rgb(RAISED)))
                     .text_size(chrome.px(14.))
@@ -247,7 +266,7 @@ impl SettingsWindow {
                     })
                     .on_mouse_down(MouseButton::Left, choose(Pick { row, at }, cx))
             }).collect::<Vec<_>>()
-        })).track_scroll(&fonts.scroll).h(chrome.px(300.));
+        })).track_scroll(&fonts.scroll).h(chrome.px(420.));
         div().relative().child(list).child(scroll_cue(fonts.scroll.0.borrow().base_handle.clone()))
     }
 }
@@ -302,9 +321,11 @@ impl Viewer {
                 _ => settings::mono(),
             };
             let shown = if name.starts_with('.') { SharedString::new_static("Default") } else { name.clone() };
-            return div().max_w(chrome.px(320.)).px_2().h(chrome.px(28.)).flex().items_center().rounded(px(6.))
-                .border_1().border_color(rgb(HAIRLINE)).bg(rgb(TILE)).hover(|one| one.bg(rgb(HIGHLIGHT))).cursor_pointer()
-                .text_size(chrome.px(13.)).font_family(name).child(div().truncate().child(shown))
+            return div().max_w(chrome.px(320.)).px_2().h(chrome.px(28.)).flex().items_center().rounded(px(CONTROL))
+                .bg(rgb(RAISED)).hover(|one| one.bg(rgb(HIGHLIGHT))).cursor_pointer()
+                .gap_1()
+                .child(div().min_w_0().truncate().text_size(chrome.px(13.)).font_family(name).child(shown))
+                .child(icons::DOWN.draw(chrome.px(16.), MUTED))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     viewer.open_fonts(row, cx);
@@ -312,15 +333,14 @@ impl Viewer {
         }
         if row == Row::TerminalSize {
             let size = settings::get().terminal.font_size;
-            let step = |label: &'static str, at| {
-                div().w(chrome.px(28.)).h(chrome.px(24.)).flex().items_center().justify_center().rounded(px(5.)).cursor_pointer()
-                    .hover(|one| one.bg(rgb(HIGHLIGHT))).text_size(chrome.px(14.)).child(label)
+            let step = |icon, at| {
+                icon_button(("terminal-size", at), icon, false, 24., chrome)
                     .on_mouse_down(MouseButton::Left, choose(Pick { row, at }, cx))
             };
-            return div().flex().items_center().p(px(2.)).rounded(px(7.)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(TILE))
-                .child(step("−", 0))
+            return well()
+                .child(step(icons::MINUS, 0))
                 .child(div().w(chrome.px(36.)).flex().justify_center().text_size(chrome.px(12.)).child(format!("{size}")))
-                .child(step("+", 1));
+                .child(step(icons::PLUS, 1));
         }
         let (labels, current) = self.choices(row);
         match row {
@@ -329,7 +349,7 @@ impl Viewer {
             })),
             Row::Accent => div().flex().gap_1().children(Accent::ALL.into_iter().enumerate().map(|(at, accent)| {
                 div().size(px(26.)).flex().items_center().justify_center().rounded(px(13.)).border_2().cursor_pointer()
-                    .border_color(rgb(if at == current { INK } else { PANEL }))
+                    .border_color(rgb(if at == current { INK } else { FLOATING }))
                     .child(div().size(px(16.)).rounded(px(8.)).bg(rgb(accent.color(settings::get().theme))))
                     .on_mouse_down(MouseButton::Left, choose(Pick { row, at }, cx))
             })),
@@ -361,6 +381,7 @@ impl Viewer {
         let anchor = window;
         if let Some(window) = &mut self.settings_window {
             window.error = None;
+            window.keys = false;
             if let Some(at) = window.tab.rows().iter().position(|&one| one == row) {
                 window.cursor = at;
             }
@@ -463,6 +484,7 @@ impl Viewer {
             fonts.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
             return;
         }
+        window.keys = true;
         let rows = window.tab.rows();
         let row = rows[window.cursor.min(rows.len() - 1)];
         match stroke.key.as_str() {
