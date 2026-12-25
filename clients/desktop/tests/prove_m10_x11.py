@@ -259,7 +259,7 @@ class Replay(m9.Replay):
                 top -= 1
             crop = (left + 4, top, left + width - 5, bottom)
             visible = list(text_lines(image, crop))
-            hits = [(text, box) for text, box in visible if label in text]
+            hits = [(text, box) for text, box in visible if label.lower() in text.lower()]
             require(len(hits) == 1, f"View menu did not show {label!r}: {visible}")
             text, box = hits[0]
             return self.chrome(image, scale, menu=True) | dict(label=label, ocr=text, click=center(box))
@@ -318,7 +318,7 @@ class Replay(m9.Replay):
                                   crop[2], round(detail[3] + 52)))
             # Keep the Cancel focus outline from being recognized as part of its label.
             labels = m9.read_ink(buttons.convert("L").point(lambda value: 255 if value >= 180 else 0))
-            require(re.fullmatch(r"Cancel Restart Ctrl.{1,2}Backspace", labels), f"wrong restart controls: {labels!r}")
+            require(re.fullmatch(r"Cancel Restart Ctr.{1,3}Backspace", labels), f"wrong restart controls: {labels!r}")
             return dict(chrome_percent=scale, detail=RESTART, title_height=title[3] - title[1])
 
         label = f"restart-sheet-{scale}"

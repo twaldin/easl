@@ -17,7 +17,7 @@ import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 from prove_work_panel_x11 import SCREEN, Proof
 from prove_x11 import (SIGNALS, LiveWire, ask, card, interrupts, isolate, match, object_on, record, require, rpc,
-                       save_json, seed, software_display)
+                       save_json, seed, software_display, until)
 
 # The title bar of a tile, with the edge above it.
 HEADER = 27
@@ -242,8 +242,14 @@ def journey(box, viewer, easld, receipt, save):
                 dismissed(proof)
                 proof.press("Escape", "2")
                 middle = [n // 2 for n in SCREEN]
-                proof.look("the board at 25%", lambda: (middle[0] - 200, middle[1] - 120, middle[0], middle[1]),
-                           "Wrong Which")
+
+                def small():
+                    image = proof.window.capture().crop((middle[0] - 200, middle[1] - 120, middle[0], middle[1]))
+                    red, green = (sum(rgb[a] - max(rgb[b], rgb[c]) >= 30 for rgb in image.getdata())
+                                  for a, b, c in ((0, 1, 2), (1, 0, 2)))
+                    require(red and green, "a question at 25% does not show that its answer is wrong, and the right one")
+
+                until("the board at 25%", proof.window.process, small)
                 proof.shot("overview")
             except AssertionError:
                 proof.shot("failed")

@@ -91,9 +91,9 @@ def marker_identity(marker):
 
 
 def tinged(rgb, color):
-    """Whether `rgb` is `color`, or a little darker under the shadow of the Prompt."""
+    """Whether `rgb` is `color`, or a little darker under the shadow of the toolbar or the Prompt."""
     light = sum(rgb) / sum(color)
-    return .85 <= light <= 1.02 and max(abs(a - b * light) for a, b in zip(rgb, color)) <= 3
+    return .8 <= light <= 1.02 and max(abs(a - b * light) for a, b in zip(rgb, color)) <= 3
 
 
 def dots(image, crop, color):
@@ -365,9 +365,12 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         def overview(image):
             bounds = (0, 0, window.width, prompt_dock_top(image, window.canvas_height))
-            found = {name: dots(image, bounds, color) for name, color in BADGE_COLORS.items()}
+            # The ring of a tile that is only done is quiet: at 0xa8 of its color.
+            done = tuple(round(a + (b - a) * 0xa8 / 255) for a, b in zip(COLORS["background"], BADGE_COLORS["done"]))
+            found = {name: dots(image, bounds, color) for name, color in dict(BADGE_COLORS, done=done).items()}
             asks = callouts(found["blocked"])
-            rings = {name: [box for box in boxes if box[2] - box[0] >= 30 and box not in asks] for name, boxes in found.items()}
+            rings = {name: [box for box in boxes if box[2] - box[0] >= 30 and box not in callouts(boxes)]
+                     for name, boxes in found.items()}
             if {name: len(boxes) for name, boxes in rings.items()} != dict(blocked=2, question=1, marked=3, done=1):
                 press("ctrl+9")
                 raise AssertionError(f"expected a ring round each tile that needs the user: {rings}")

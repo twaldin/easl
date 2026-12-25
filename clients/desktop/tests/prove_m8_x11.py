@@ -92,9 +92,10 @@ class Replay(m7.Replay):
             any(revision in line for line in reversed(self.log.read_text().splitlines())
                 if line.startswith("board.get loaded ")), f"no board.get with {revision.rstrip()}"))
         self.initial = {o["id"]: o for o in snapshot["objects"]}
-        self.camera = PerfBoard(self.initial.values()).fit(self.window)
         self.press("Home")
         quiet(self.window.process)
+        dock_top = self.wait("the Prompt", lambda: self.view(self.window.capture()))
+        self.camera = PerfBoard(self.initial.values()).fit(self.window, dock_top)
 
     def set_clip(self, text):
         subprocess.run(("xclip", "-selection", "clipboard", "-in"), input=text.encode(), env=self.window.env,

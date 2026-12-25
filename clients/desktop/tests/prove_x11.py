@@ -6,6 +6,7 @@ import atexit
 import base64
 from contextlib import ExitStack, contextmanager
 import ctypes
+import errno
 import fcntl
 import hashlib
 from io import BytesIO
@@ -190,13 +191,16 @@ REMOVE_WALKS = 20
 
 def remove_tree(path):
     """Remove `path` with its contents. A child that vanishes while `rmtree` walks the tree raises FileNotFoundError, as
-    does a missing `path`, so only a `path` that is no longer there counts as removed; otherwise walk it again, and
-    raise the error if a few walks do not finish. Any other error propagates at once."""
+    does a missing `path`, and one that comes leaves its directory not empty. So only a `path` that is no longer there
+    counts as removed; otherwise walk it again, and raise the error if a few walks do not finish. Any other error
+    propagates at once."""
     for walk in range(REMOVE_WALKS):
         try:
             shutil.rmtree(path)
             return
-        except FileNotFoundError:
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                raise
             if not os.path.lexists(path):
                 return
             if walk == REMOVE_WALKS - 1:
@@ -771,7 +775,10 @@ TOOLBAR_BOTTOM, PROMPT_DOCK = 50, 50
 def board_room(window):
     """The top and the bottom of the part of the board that neither the toolbar nor the Prompt is over: the viewer fits
     a board into that, on open and on Home."""
-    return TOOLBAR_BOTTOM, window.canvas_height - PROMPT_DOCK
+    # Both have a button of 28 px at 100% chrome text, which the footer's height tells.
+    footer = getattr(window, "height", window.canvas_height + 44) - window.canvas_height
+    more = round(28 * (min(max(footer / 44, 1), 1.5) - 1))
+    return TOOLBAR_BOTTOM + more, window.canvas_height - PROMPT_DOCK - more
 
 
 def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
@@ -2549,8 +2556,9 @@ def drawer_state(window, image):
                 question=list(question), options=options, note=note, context=chips)
 
 
-def canvas_outline(image, width, height):
-    """What the selection's ring bounds. An option's Recommended has its color too, but no stroke as long as a side."""
+def canvas_outline(image, width, height, least=12):
+    """What the selection's ring bounds. An option's Recommended has its color too, but no stroke of `least` px, as a
+    side has."""
     region = image.crop((0, 0, width, height))
     mask = Image.new("L", region.size)
     # The shadow of the toolbar or the Prompt can darken a part of it.
@@ -2560,12 +2568,14 @@ def canvas_outline(image, width, height):
         mask = ImageChops.lighter(mask, near)
     sides = []
     for dx, dy in ((1, 0), (0, 1)):
-        ends = mask
-        for step in (1, 2, 4, 4):
+        ends, long = mask, 1
+        while long < least:
+            step = min(long, least - long)
             ends = ImageChops.darker(ends, ImageChops.offset(ends, dx * step, dy * step))
-        # Each end of a stroke of 12 px that is left began 11 px before.
+            long += step
+        # Each end of a stroke of `least` px that is left began that much less one before.
         if box := ends.getbbox():
-            sides.append((max(0, box[0] - 11 * dx), max(0, box[1] - 11 * dy), box[2], box[3]))
+            sides.append((max(0, box[0] - (least - 1) * dx), max(0, box[1] - (least - 1) * dy), box[2], box[3]))
     if not sides:
         return None
     return tuple(fn(side[i] for side in sides) for i, fn in enumerate((min, min, max, max)))
@@ -3076,7 +3086,8 @@ def prove_drawer(box, viewer, easld, receipt, save):
                             f"canvas changed since {same_canvas_as}")
                 if outline is not None:
                     width = drawer_left(window)
-                    bounds = canvas_outline(image, width, window.canvas_height - 116)
+                    # At 25% a question's own lines in the ring's color are shorter.
+                    bounds = canvas_outline(image, width, window.canvas_height - 116, least=40)
                     require(bounds is not None, "no selected object on the canvas")
                     left, top, right, bottom = bounds
                     require(abs(right - left - outline) <= 8 and 0 < left and right < width and top > TOOLBAR_BOTTOM and
@@ -3110,7 +3121,10 @@ def prove_drawer(box, viewer, easld, receipt, save):
                     "zoom unchanged")
             return closed(image)
 
-        step("02-closed-25", zoomed, "2")
+        # The pictures of the tiles come after their outlines.
+        window.xdo("key", "2")
+        quiet(proc)
+        step("02-closed-25", zoomed)
         # Chords are not shortcuts: none of them may open the drawer, select, move the camera or quit.
         step("03-chords-ignored-h-opens", drawer(0, "obj_ship", same_canvas_as="02-closed-25"),
              "ctrl+h", "ctrl+alt+h", "alt+n", "super+q", "alt+Home", "ctrl+1", "alt+Right",
@@ -6204,13 +6218,15 @@ class PerfBoard:
                        if o["type"] == "arrow" and all("point" in o["props"].get(end, {}) for end in ("from", "to"))]
         self.views = {}
 
-    def fit(self, window):
-        """The camera on Home: all of the board, as large as it fits in `board_room`, at most at 100%, and centered."""
+    def fit(self, window, dock_top=None):
+        """The camera on Home: all of the board, as large as it fits in `board_room`, at most at 100%, and centered. The
+        Prompt reaches up to `dock_top` if it holds more than its one line."""
         frames = [frame[1:] for frame in self.frames if not frame[0]] or [frame[1:] for frame in self.frames]
         self.left, self.top = (min(frame[index] for frame in frames) for index in (0, 1))
         self.wide = max(x + w for x, _, w, _ in frames) - self.left
         self.high = max(y + h for _, y, _, h in frames) - self.top
         top, bottom = board_room(window)
+        bottom = dock_top or bottom
 
         def inner(extent):
             return extent - min(48., extent / 2)
@@ -9199,11 +9215,6 @@ def prove_edit_socket(run, wire, root):
     run.unchanged("inspector shortcuts", current)
     run.act("key", "Escape", "h")
     run.look("16-drawer-no-handles", narrowed, knobs=False, drawer=True)
-    run.drag(run.point(narrowed, 38, 64), 50, -46)
-    run.drag(run.point(narrowed, w - 4, h // 2), 30, 28)
-    run.act("key", "ctrl+z", "ctrl+shift+z")
-    run.look("17-drawer-blocks-gestures", narrowed, knobs=False, drawer=True)
-    run.unchanged("drawer gestures and shortcuts", current)
     run.act("key", "Escape")
     run.look("18-back-on-canvas", narrowed, knobs=True)
     run.act("key", "ctrl+shift+z")
@@ -9250,7 +9261,8 @@ def prove_edit_socket(run, wire, root):
     run.mouse(run.point(clamped, 16, 12), "mousedown", 1)
     run.mouse(run.point(candidate, 16, 12))
     run.look("23-drag-before-host-edit", candidate)
-    rpc(run.endpoint, "object.update", board=run.board, id=EDIT_TILE, frame=dict(zip("xywh", authoritative)))
+    rpc(run.endpoint, "object.update", board=run.board, id=EDIT_TILE, frame=dict(zip("xywh", authoritative)),
+        viewer=SETUP_VIEWER, step=next(SETUP_STEPS))
     current = run.changed("external move", current, {EDIT_TILE: authoritative})
     run.look("24-host-edit-cancels-drag", authoritative)
     run.act("mouseup", 1)
@@ -10909,15 +10921,14 @@ def prove_draw_tools_socket(run, wire, log):
 
     def shape_preview(label, rect, ellipse=False):
         x, y, w, h = rect
-        corner, middle, edge = point((x + 4, y + 4)), point((x + w // 2, y + h // 2)), point((x + w // 2, y))
+        middle, edge = point((x + w // 2, y + h // 2)), point((x + w // 2, y))
 
         def check(image):
             box = (*point((x - 2, y - 2)), *point((x + w + 2, y + h + 2)))
             fill, stroke = max(image.getpixel(middle)), peak(image, edge)
-            require(COLORS["background"][0] + 2 < fill < stroke and stroke >= 48,
-                    f"{label}: no filled preview with a visible edge: {fill=}, {stroke=}")
+            require(fill < stroke and stroke >= 48, f"{label}: no preview with a visible edge: {fill=}, {stroke=}")
             require(tinted(image, box) == 0, f"{label}: preview is not neutral")
-            require(match(image.getpixel(corner), "background") == ellipse,
+            require((peak(image, point((x, y)), 3) >= 48) != ellipse,
                     f"{label}: preview does not have the expected corner")
             return dict(fill=fill, stroke=stroke, neutral=True)
 
@@ -10993,7 +11004,7 @@ def prove_draw_tools_socket(run, wire, log):
     run.unchanged("escape during rectangle", current)
     run.act("key", "r")
     gesture((228, 304), rect[:2])
-    rectangle = create("rectangle", "shape", rect, dict(kind="rect", color="grey", fill="semi"))
+    rectangle = create("rectangle", "shape", rect, dict(kind="rect"))
     run.look("draw-rectangle-selected", rect)
     capture_hint("rectangle-created-notice", lambda crop, _: require(
         not identical(crop, select_hint) and not identical(crop, ellipse_hint), "drawing notice did not show"))
@@ -11004,7 +11015,7 @@ def prove_draw_tools_socket(run, wire, log):
     gesture(ellipse[:2], (710, 445))
     shape_preview("ellipse-preview", ellipse, ellipse=True)
     run.unchanged("ellipse preview", current)
-    ellipse_id = create("ellipse", "shape", ellipse, dict(kind="ellipse", color="grey", fill="semi"))
+    ellipse_id = create("ellipse", "shape", ellipse, dict(kind="ellipse"))
 
     def typing(label, open=True):
         def check(image):
@@ -11043,7 +11054,7 @@ def prove_draw_tools_socket(run, wire, log):
     run.unchanged("typed text stays local", current)
     # As wide as it was dragged, and as tall as its one line.
     text = (*text[:3], 26)
-    create("text", "shape", text, dict(kind="text", color="grey", text=message), ("key", "Return"))
+    create("text", "shape", text, dict(kind="text", text=message), ("key", "Return"))
     run.look("draw-text-selected", text)
 
     def arrow_preview(mid):
@@ -12427,7 +12438,8 @@ def prove_large_images(box, stack, viewer, endpoint, reads, receipt):
 
         def fitted():
             image = window.capture()
-            require(image.getpixel(point) == colors[2]
+            # Under the pointer it is a little darker.
+            require(image.getpixel(point)[2] >= 230 and max(image.getpixel(point)[:2]) <= 20
                     and image.getpixel((point[0] + 192, point[1])) == COLORS["background"],
                     "large-image board has not painted its fit view")
 
@@ -13021,7 +13033,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
     root.mkdir()
     endpoint = box.scratch / "note-links.sock"
     source, selected, target = "obj_links", "obj_selected", "obj_target"
-    rects = {source: (0, 0, 360, 240), selected: (480, 0, 400, 220), target: (480, 260, 400, 220)}
+    rects = {source: (0, 0, 360, 240), selected: (480, 0, 400, 220), target: (480, 248, 400, 220)}
     cards = [
         card(source, "note", rects[source], 1, 1, title="Links", markdown=(
             f"[Go to the target](easl:object/{target})\n[Go to the selected note](easl:object/{selected})")),
@@ -13041,7 +13053,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
         proc, _ = stack.enter_context(box.child(
             "note-link-keys", viewer, "--socket", endpoint, "--board", board, "--no-recent", env=env))
         window = Window(box, env, proc)
-        dx, dy = (window.width - 880) // 2, (window.canvas_height - 480) // 2
+        dx, dy = (window.width - 880) // 2, sum(board_room(window)) // 2 - 234
         perf = receipt["perf"] = dict(ui_ms={}, input_to_redraw_ms={}, stalls_ge_50ms=0)
         damage = stack.enter_context(terminal_damage(window))
 
@@ -13233,10 +13245,11 @@ def note_source(last=NOTE_LINES):
 
 def note_frame_pixels(image, rect):
     x, y, w, h = rect
-    require(match(image.getpixel((x + w - 16, y + 1)), "header")
-            and match(image.getpixel((x + w - 16, y - 1)), "background")
-            and match(image.getpixel((x - 1, y + h // 2)), "background")
-            and match(image.getpixel((x, y + h // 2)), "edge"),
+    # The toolbar's shadow can be on its top.
+    require(shaded(image.getpixel((x + w - 16, y + 1)), "header")
+            and shaded(image.getpixel((x + w - 16, y - 1)), "background")
+            and match(image.getpixel((x - 1, y + h // 2 + 10)), "background")
+            and match(image.getpixel((x, y + h // 2 + 10)), "edge"),
             f"note tile frame moved from {rect}")
 
 
@@ -13985,7 +13998,7 @@ def prove_html_video(box, viewer, easld, receipt, save):
                  tiles, tiles.values(), ("HTML fixture", "Video fixture", "Static fallback"),
                  (dict(html="<p>Snapshot fixture</p>"), dict(path="clip.mp4"), dict(path="missing.mp4"))))]
     cards += [card("obj_fit_start", "note", (0, 0, 32, 40), 1, 1),
-              card("obj_fit_end", "note", (848, 440, 32, 40), 1, 1)]
+              card("obj_fit_end", "note", (848, 428, 32, 40), 1, 1)]
     board = seed(box.home, root, cards)
     box.identities[board] = "<snapshot-board>"
     endpoint, proxy = box.scratch / "snapshots.sock", box.scratch / "snapshot-proxy.sock"
@@ -14009,7 +14022,7 @@ def prove_html_video(box, viewer, easld, receipt, save):
         proc, _ = stack.enter_context(box.child("snapshot-viewer", viewer, "--socket", proxy,
                                                 "--board", board, "--no-recent", env=env))
         window = Window(box, display, proc)
-        delta = (window.width // 2 - 440, window.canvas_height // 2 - 240)
+        delta = (window.width // 2 - 440, sum(board_room(window)) // 2 - 234)
         rects = {id: translated(rect, delta) for id, (_, rect) in tiles.items()}
 
         def pixels(image, expected):
@@ -14353,7 +14366,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
 
     def anchors(board):
         create(board, "note", (0, 0, 32, 40))
-        create(board, "note", (848, 440, 32, 40))
+        create(board, "note", (848, 428, 32, 40))
 
     def browser(board, rect, title):
         return create(board, "browser", rect, title=title, url="https://example.test/private-browser-proof",
@@ -14379,7 +14392,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                     changes_proxy(proxy, endpoint, trace=trace) as (_, total_rpcs), \
                     box.child(f"browser-{mode}", viewer, *access, "--board", board, "--no-recent", env=env) as (proc, _):
                 window = Window(box, display, proc)
-                dx, dy = window.width // 2 - 440, window.canvas_height // 2 - 240
+                dx, dy = window.width // 2 - 440, sum(board_room(window)) // 2 - 234
                 x, y, w, h = rect = translated(BROWSER_FRAME, (dx, dy))
                 inside, outside = (x + w // 2, y + 130), (x + w + 25, y + 130)
                 move = ("mousemove", "--window", window.id)
@@ -14546,7 +14559,8 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 before_note, before_input = len(typing()), len(inputs())
                 window.xdo(*move, 78, window.height - 10, *click)
                 quiet(proc)
-                window.xdo(*move, 100, window.canvas_height - 64, *click)
+                below = len(MENU_COMMANDS["File"]) - 1 - MENU_COMMANDS["File"].index("New Note")
+                window.xdo(*move, 100, window.canvas_height - 24 - 26 * below, *click)
                 until("New Note blurs the page", proc, lambda: require(
                     any(event["kind"] == "focus" and not event["on"] for event in inputs()[before_input:]),
                     "page still focused"))

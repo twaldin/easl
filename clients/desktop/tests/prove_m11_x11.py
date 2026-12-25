@@ -102,6 +102,7 @@ class Replay(m10.Replay):
         left = min(round(8 + cell * index), win.width - width - 8)
         right, bottom = left + width, win.canvas_height - 4
         if win.width <= 660 and scale == 150:
+            quiet(win.process)
             strip = (10, win.height - 23, win.width - 8, win.height - 3)
             button = self.wait(f"{menu} button in compact footer", lambda: menu_buttons(win.capture(), strip, menu)[menu])
         else:
