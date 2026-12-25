@@ -2703,12 +2703,18 @@ impl Viewer {
 
     /// The same over `scene`, a board that is about to be shown.
     fn composer_dock_height_on(&self, scene: Option<&Scene>) -> f64 {
-        if self.composer_visible() { self.composer.height(scene, self.chrome_text()) } else { 0. }
+        let board = scene.is_some() || self.scene.is_some();
+        if board && self.composer_wanted() { self.composer.height(scene, self.chrome_text()) } else { 0. }
     }
 
     fn composer_visible(&self) -> bool {
-        self.scene.is_some() && (self.composer.focused() || !self.hide_board_chrome
-            && (settings::get().prompt_bar == settings::PromptBar::Always || self.composer.in_use()))
+        self.scene.is_some() && self.composer_wanted()
+    }
+
+    /// Whether a board has the bar over it.
+    fn composer_wanted(&self) -> bool {
+        self.composer.focused() || !self.hide_board_chrome
+            && (settings::get().prompt_bar == settings::PromptBar::Always || self.composer.in_use())
     }
 
     /// Whether no tile waits for content of its own.
@@ -2724,8 +2730,13 @@ impl Viewer {
 
     /// The part of `viewport` that no toolbar and no prompt bar is over.
     fn clear_of_chrome(&self, viewport: Frame) -> Frame {
+        self.clear_of_chrome_on(None, viewport)
+    }
+
+    /// The same over `scene`, a board that is about to be shown.
+    fn clear_of_chrome_on(&self, scene: Option<&Scene>, viewport: Frame) -> Frame {
         let top = self.toolbar_bottom(viewport);
-        Frame { y: viewport.y + top, h: (viewport.h - top - self.composer_dock_height()).max(0.), ..viewport }
+        Frame { y: viewport.y + top, h: (viewport.h - top - self.composer_dock_height_on(scene)).max(0.), ..viewport }
     }
 
     fn sync_previews(&mut self, window: &mut Window) {

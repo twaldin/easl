@@ -988,7 +988,7 @@ impl Viewer {
             let mut camera = self.board_tabs.parked.get(&key).and_then(|p| p.camera)
                 .unwrap_or_else(|| {
                     let mut camera = Camera::default();
-                    Shows::Work.aim(&mut camera, &scene, self.clear_of_chrome(self.viewport(window)));
+                    Shows::Work.aim(&mut camera, &scene, self.clear_of_chrome_on(Some(&scene), self.viewport(window)));
                     camera
                 });
             camera.set_expanded_zoom(self.camera.expanded_zoom(), center(self.viewport(window)));
@@ -1407,7 +1407,7 @@ impl Viewer {
                 camera.set_expanded_zoom(enabled, center(viewport));
                 view.restore(&mut camera, center(viewport));
             } else {
-                Shows::Work.aim(&mut camera, scene, self.clear_of_chrome(viewport));
+                Shows::Work.aim(&mut camera, scene, self.clear_of_chrome_on(Some(scene), viewport));
             }
             camera
         });

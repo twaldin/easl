@@ -1667,7 +1667,6 @@ impl Edits {
     pub fn author(&mut self, epoch: u64, action: EditAction) -> Edit {
         self.next += 1;
         let pending = match action {
-            EditAction::FollowFiles { enabled, ref id, .. } => PendingAction::FollowFiles { enabled, terminal: id.clone() },
             EditAction::CreateTerminal { .. } => PendingAction::Terminal,
             EditAction::RunTerminal { .. } => PendingAction::Editor,
             EditAction::CreateDrawing {
@@ -1685,6 +1684,12 @@ impl Edits {
             _ => PendingAction::Text,
         };
         self.request(epoch, self.next, action, pending)
+    }
+
+    /// Starts to follow the files of `terminal`, or stops, which takes the tile with it if there is one.
+    pub(super) fn follow_files(&mut self, epoch: u64, terminal: String, enabled: bool, action: EditAction) -> Edit {
+        self.next += 1;
+        self.request(epoch, self.next, action, PendingAction::FollowFiles { enabled, terminal })
     }
 
     pub(super) fn follow_cleanup(&mut self, scene: &Scene) -> Option<Edit> {
@@ -2093,7 +2098,7 @@ impl Edits {
                 self.notice = Some("Deleted.".into());
                 return Finished::Closed(after);
             }
-            (PendingAction::FollowFiles { enabled, .. }, Ok(EditOutcome::Updated)) => {
+            (PendingAction::FollowFiles { enabled, .. }, Ok(EditOutcome::Updated | EditOutcome::Deleted)) => {
                 self.landed(pending.step);
                 if enabled { "Following files." } else { "Stopped following files." }
             }
@@ -2216,20 +2221,36 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn follow_files_removes_a_tile_reported_during_disable_in_the_same_undo_step() {
-        let snapshot = json!({"board":"brd_edit", "root":"/edit", "revision":2, "objects":[
-            {"id":"obj_term","type":"terminal","z":1,"rev":2,"frame":{"x":0,"y":0,"w":220,"h":140},"props":{"follow":false}},
-            {"id":"obj_follow","type":"code","z":2,"rev":1,"frame":{"x":240,"y":0,"w":220,"h":140},
-                "props":{"followOf":"obj_term","path":"src/main.rs"}},
-        ]});
-        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+    fn follow_files_removes_its_tile_in_one_undo_step() {
+        let scene = |rev: u64, follow: bool, tile: bool| {
+            let mut objects = vec![
+                json!({"id":"obj_term","type":"terminal","z":1,"rev":rev,"frame":{"x":0,"y":0,"w":220,"h":140},"props":{"follow":follow}}),
+            ];
+            objects.extend(tile.then(|| json!({"id":"obj_follow","type":"code","z":2,"rev":1,
+                "frame":{"x":240,"y":0,"w":220,"h":140},"props":{"followOf":"obj_term","path":"src/main.rs"}})));
+            let snapshot = json!({"board":"brd_edit","root":"/edit","revision":rev,"objects":objects});
+            Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+        };
+        let delete = EditAction::Delete { id: "obj_follow".into() };
+        let disable = EditAction::FollowFiles { id: "obj_term".into(), rev: 1, enabled: false };
+
+        // The host switches the terminal off with its tile.
         let mut edits = Edits::default();
-        let disable = edits.author(scene.epoch, EditAction::FollowFiles { id: "obj_term".into(), rev: 1, enabled: false });
-        let removal = edits.follow_cleanup(&scene).unwrap();
-        assert_eq!((removal.step, &removal.viewer), (disable.step, &disable.viewer));
-        assert_eq!(removal.action, EditAction::Delete { id: "obj_follow".into() });
+        let tile = super::super::code_tiles::follow_deletion(&scene(1, true, true), "obj_term").unwrap();
+        assert_eq!(tile, delete);
+        let stop = edits.follow_files(1, "obj_term".into(), false, tile);
         edits.finish(Ok(EditOutcome::Deleted));
-        assert_eq!(edits.undo.into_iter().collect::<Vec<_>>(), [disable.step]);
+        assert_eq!(edits.notice.as_deref(), Some("Stopped following files."));
+        assert_eq!(edits.undo.into_iter().collect::<Vec<_>>(), [stop.step]);
+
+        // A report makes the tile while the host switches the terminal off.
+        let mut edits = Edits::default();
+        let stop = edits.follow_files(1, "obj_term".into(), false, disable);
+        let removal = edits.follow_cleanup(&scene(2, false, true)).unwrap();
+        assert_eq!((removal.step, &removal.viewer), (stop.step, &stop.viewer));
+        assert_eq!(removal.action, delete);
+        edits.finish(Ok(EditOutcome::Deleted));
+        assert_eq!(edits.undo.into_iter().collect::<Vec<_>>(), [stop.step]);
     }
 
     #[test]
