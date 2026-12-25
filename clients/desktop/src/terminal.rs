@@ -574,7 +574,7 @@ impl InputReceiver {
     }
 
     /// Whether the next input is a paste, and one whose sender still waits for it.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn paste_wanted(&self) -> Option<bool> {
         Some(!self.queue.lock().unwrap().fifo.front()?.paste.as_ref()?.permit.is_closed())
     }
@@ -881,7 +881,7 @@ impl TerminalSession {
     }
 
     /// Where a reader waits for the text of a terminal that has no worker to give it.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn asked_tail(&self) -> Option<Sender<Arc<Tail>>> {
         self.shared.pending.lock().unwrap().tails.pop().map(|(_, reply)| reply)
     }
