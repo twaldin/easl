@@ -2488,9 +2488,9 @@ def drawer_state(window, image):
         return None
     for x in range(width - 6, width):
         require(all(match(rgb, "panel") for rgb in column(x)), f"panel content past its right margin at x={x}")
-    # Every other question has a round mark, beside its first line of two.
+    # Every other question has a round mark, beside its first line of two. The Prompt's shadow can be on it.
     rows = [((y0 + y1) // 2 - 14, (y0 + y1) // 2 + 29, False)
-            for y0, y1 in runs(column(left + 19), lambda rgb: max(map(abs, map(int.__sub__, rgb, QUESTION_MARK))) <= 4, 5)]
+            for y0, y1 in runs(column(left + 19), lambda rgb: max(map(abs, map(int.__sub__, rgb, QUESTION_MARK))) <= 12, 5)]
     cards = runs(column(left + 12), lambda rgb: match(rgb, "body"), 60)
     require(len(cards) == 1, f"expected one highlighted question, got {cards} beside {rows}")
     [(top, end)] = cards
@@ -6746,12 +6746,15 @@ def tab_chips(window, image):
                   for x in range(window.width * 2 // 3)], bool)
     spans = []
     for left, right in inked:
-        if spans and left - spans[-1][1] < 8:
+        # A dot can be 8 px behind its title, and so is the +, which is wider, behind the last tab.
+        if spans and left - spans[-1][1] < (9 if right - left <= 8 else 8):
             spans[-1][1] = right
         else:
             spans.append([left, right])
     for left, right in spans:
-        if match(image.getpixel((left + 6, top + 1)), "raised"):
+        # The Prompt's shadow can be on it.
+        fill = image.getpixel((left + 6, top + 1))
+        if shaded(fill, "raised") and not match(fill, "panel"):
             yield COLORS["raised"], left, right
         elif right - left < 14:
             return
@@ -15387,7 +15390,8 @@ def browser_drawer(endpoint, board, ids, *, handoff_tile=None):
         seen("surface.stop")
 
 
-def browser_tile_pixels(image, rect, seq):
+def browser_tile_pixels(image, rect, seq, around=4):
+    """The board is `around` px from the tile: a mark's ring is nearer."""
     x, y, w, h = rect
     center_x, center_y = x + w // 2, y + (TILE_HEADER + BROWSER_TOOLBAR + h) // 2
     samples = [image.getpixel((center_x + dx, center_y + dy)) for dy in (-23, 23) for dx in (-72, 72)]
@@ -15398,9 +15402,9 @@ def browser_tile_pixels(image, rect, seq):
         rgb = image.getpixel((center_x + 72, row))
         require(max(rgb) - min(rgb) <= 4, f"frame {seq} fills its letterbox at row {row}: {rgb}")
     require(match(image.getpixel((x + w - 20, y + 8)), "header") and
-            match(image.getpixel((x + w - 20, y - 4)), "background") and
-            match(image.getpixel((x - 4, y + 8)), "background") and
-            match(image.getpixel((x + w + 3, y + 8)), "background"),
+            match(image.getpixel((x + w - 20, y - around)), "background") and
+            match(image.getpixel((x - around, y + 8)), "background") and
+            match(image.getpixel((x + w + around - 1, y + 8)), "background"),
             f"frame {seq} moved the browser tile away from {rect}")
     return dict(seq=seq, rect=rect, png_pixels=samples)
 

@@ -13,9 +13,9 @@ from pathlib import Path
 
 from prove_x11 import (
     BROWSER_DRAWER, COLORS, LiveWire, SIGNALS, THEME, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab,
-    bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline,
+    bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline, cpu_ms,
     drawer_left, drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
-    require, rpc, scrimmed, setup_scope, software_display, switcher_state, tab_chips, terminal_glyphs, until,
+    require, rpc, runs, scrimmed, setup_scope, software_display, switcher_state, tab_chips, terminal_glyphs, until,
     view_menu_rows, prompt_dock_top, walkthrough_stop_pixels,
 )
 
@@ -114,6 +114,16 @@ def dots(image, crop, color):
             xs, ys = zip(*group)
             found.append([min(xs), min(ys), max(xs) + 1, max(ys) + 1])
     return sorted(found)
+
+
+def one(boxes, what):
+    require(len(boxes) == 1, f"expected one {what}: {boxes}")
+    return boxes
+
+
+def callouts(boxes):
+    """The bubbles and pills among `boxes` of one color, which are one line of text high."""
+    return [box for box in boxes if 24 <= box[3] - box[1] <= 28 and box[2] - box[0] >= 60]
 
 
 def journey(box, viewer, easld, receipt, save, *, zmx):
@@ -259,8 +269,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             def reflected():
                 image = window.capture()
                 x = drawer_left(window) + 12
-                require(all(not match(image.getpixel((x, y)), "body") for y in range(40, window.canvas_height)),
-                        "the answered row is still in the drawer")
+                column = [image.getpixel((x, y)) for y in range(window.canvas_height)]
+                # Only an open question is that high.
+                require(not runs(column, lambda rgb: match(rgb, "body"), 60), "the answered question is still in the drawer")
             until("viewer reflected the host answer", proc, reflected)
 
         def ack(target, field, guard, start):
@@ -304,8 +315,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             require(len(objects) == 1 and objects[0]["type"] == "terminal", "New Terminal did not create the origin")
             return objects[0]
         origin = until("origin terminal created", proc, created_origin)
-        host_call("object.update", id=origin["id"], props=dict(title="Origin shell"))
-        origin["props"]["title"] = "Origin shell"
+        # A new terminal is higher than the space above the Prompt in this small window.
+        origin = host_call("object.update", id=origin["id"], frame=dict(w=600, h=360), props=dict(title="Origin shell"))["object"]
 
         review_root = box.scratch / "Review"
         review_root.mkdir()
@@ -354,12 +365,73 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         def overview(image):
             bounds = (0, 0, window.width, prompt_dock_top(image, window.canvas_height))
-            badges = {name: dots(image, bounds, color) for name, color in BADGE_COLORS.items()}
-            if {name: len(found) for name, found in badges.items()} != dict(blocked=2, question=1, marked=3, done=1):
+            found = {name: dots(image, bounds, color) for name, color in BADGE_COLORS.items()}
+            asks = callouts(found["blocked"])
+            rings = {name: [box for box in boxes if box[2] - box[0] >= 30 and box not in asks] for name, boxes in found.items()}
+            if {name: len(boxes) for name, boxes in rings.items()} != dict(blocked=2, question=1, marked=3, done=1):
                 press("ctrl+9")
-                raise AssertionError(f"expected the four severity badges on the overview: {badges}")
-            return dict(**tab(image, 0), badges=badges, tab_dot=tab_badge(image, 0, "blocked"))
-        shot("06-board-overview-all-attention-badges", overview)
+                raise AssertionError(f"expected a ring round each tile that needs the user: {rings}")
+            require(len(asks) == 2, f"expected a bubble for each blocked terminal: {asks}")
+            for bubble, ring in zip(asks, rings["blocked"]):
+                away = max(ring[0] - bubble[2], bubble[0] - ring[2], ring[1] - bubble[3], bubble[1] - ring[3])
+                require(away <= 6, f"the bubble {bubble} is not at its terminal {ring}")
+            return dict(**tab(image, 0), rings=rings, bubbles=asks, tab_dot=tab_badge(image, 0, "blocked"))
+        shot("06-board-overview-rings-and-bubbles", overview)
+
+        def bubble_of(image, target):
+            """The bubble of the one blocked terminal in view; none while it has the keys. A pill is at the edge."""
+            found = dots(image, (0, 0, window.width, prompt_dock_top(image, window.canvas_height)), BADGE_COLORS["blocked"])
+            w = target["frame"]["w"]
+            require(any(abs(box[2] - box[0] - w) <= 14 for box in found), f"no ring round {target['id']}: {found}")
+            return [box for box in callouts(found) if box[0] > 14 and box[2] < window.width - 14]
+
+        def press_callout(box):
+            click((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+
+        press_callout(receipt["frames"]["06-board-overview-rings-and-bubbles"]["bubbles"][0])
+        landed("06b-bubble-gives-its-terminal-the-keys", left)
+        pty_took(left, "answered-from-the-bubble")
+        require(not bubble_of(window.capture(), left), "the bubble covers a terminal that has the keys")
+        press("ctrl+Escape")
+        shot("06c-bubble-at-100", lambda image: dict(bubbles=one(bubble_of(image, left), "bubble at the terminal")))
+
+        def pills(image):
+            require(all(box[1] >= 50 for box in dots(image, (0, 0, window.width, 50), BADGE_COLORS["blocked"])),
+                    "a blocked terminal is still in view")
+            asks = callouts(dots(image, (0, 50, window.width, 120), BADGE_COLORS["blocked"]))
+            require(len(asks) == 2, f"expected a pill for each blocked terminal at the upper edge: {asks}")
+            return dict(pills=asks)
+        window.xdo("mousemove", "--window", window.id, window.width // 2, 300, "click", "--repeat", 12, 5)
+        shot("06d-pills-point-to-blocked-terminals", pills)
+        press_callout(receipt["frames"]["06d-pills-point-to-blocked-terminals"]["pills"][0])
+        landed("06e-pill-gives-its-terminal-the-keys", left)
+        pty_took(left, "answered-from-the-edge")
+
+        press("ctrl+Escape")
+        click(window.width // 2, 300)
+        image = window.capture()
+        top = prompt_dock_top(image, window.canvas_height)
+        row = one([box for box in dots(image, (100, top, window.width // 2, top + 34), BADGE_COLORS["blocked"])
+                   if box[2] - box[0] >= 6 and box[3] - box[1] >= 6][:1], "mark of the agent that waits in the Prompt")
+        window.xdo("mousemove", "--window", window.id, window.width // 2, 300, "click", "--repeat", 12, 5)
+        quiet(proc)
+        middle = (row[0][1] + row[0][3]) // 2
+        [(start, end)] = runs([image.getpixel((x, middle - 7)) for x in range(row[0][2], window.width // 2 + 318)],
+                              lambda rgb: match(rgb, "raised"), 24)
+        click(row[0][2] + (start + end) / 2, middle)
+        landed("06f-prompt-goes-to-the-agent-that-waits", left)
+        pty_took(left, "answered-from-the-prompt")
+
+        report(left, "working")
+        press("ctrl+Escape", "Escape", "ctrl+9")
+        quiet(proc)
+        time.sleep(1)
+        spent = cpu_ms(proc.pid)
+        time.sleep(10)
+        detail["idle_cpu_ms_in_10_s"] = spent = cpu_ms(proc.pid) - spent
+        require(spent <= 100, f"a board with a working, a blocked and a finished agent used {spent} ms in 10 s at rest")
+        report(left, "blocked", message="Approve the left task")
+        shot("06g-board-overview-again", overview)
 
         press("ctrl+p")
         type_text("Origin shell")
@@ -510,14 +582,14 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         browser_rect = landed("29-browser-stream-ready", browser, typing=None, count=3)
         click(40, 100)
 
-        def unselected_browser(image):
+        def unselected_browser(image, around=4):
             require(canvas_outline(image, window.width, window.canvas_height) is None, "the browser is still selected")
-            return dict(**tab(image, 0, count=3), **browser_tile_pixels(image, tuple(map(round, browser_rect)), 1))
+            return dict(**tab(image, 0, count=3), **browser_tile_pixels(image, tuple(map(round, browser_rect)), 1, around))
 
         shot("30-live-browser-before-marker", unselected_browser)
         host_call("view.attention", id=browser["id"], message="Review the live browser")
         shot("31-marked-ready-browser", lambda image: dict(
-             **unselected_browser(image), dot=tab_badge(image, 0, "marked", count=3)))
+             **unselected_browser(image, 8), dot=tab_badge(image, 0, "marked", count=3)))
         press("ctrl+j")
         landed("32-tour-focuses-ready-browser", browser, count=3)
         stream = page_takes("tour to streaming browser", "y")
@@ -583,7 +655,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+j")
         ask_landed("42-visit-last-of-three-tabs", 2, count=3, others=1)
         _, _, right = list(tab_chips(window, window.capture()))[1]
-        click(right - 9, window.canvas_height + 16)
+        # The x is there once the pointer is.
+        window.xdo("mousemove", "--window", window.id, right - 12, window.canvas_height + 16)
+        quiet(proc)
+        click(right - 12, window.canvas_height + 16)
         window.xdo("mousemove", "--window", window.id, 40, 100)
         ask_landed("43-close-middle-tab-without-leaving-last", 1)
         require(tile(middle["id"], review)["props"]["status"] == "open", "closing the tab changed its host ask")
