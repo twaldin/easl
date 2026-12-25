@@ -531,13 +531,23 @@ fn decode_changes(
     struct Changes {
         cursor: Option<String>,
         removed: Option<Vec<String>>,
+        /// The lines of the `avoid` arrows among `objects`, by their ids.
+        #[serde(default)]
+        routes: HashMap<String, Box<[[f64; 2]]>>,
     }
 
-    let Changes { cursor, removed } = match reply.result {
+    let Changes { cursor, removed, mut routes } = match reply.result {
         Some(result) => parse_object(result.get().as_bytes()).map_err(TransportError::Json)?,
-        None => Changes { cursor: None, removed: None },
+        None => Changes { cursor: None, removed: None, routes: HashMap::new() },
     };
     let mut snapshot = decode_snapshot(reply, board)?;
+    if !routes.is_empty() {
+        for object in &mut snapshot.objects {
+            if let Some(path) = routes.remove(&object.id) {
+                object.set_route(path);
+            }
+        }
+    }
     if let Some(removed) = removed {
         let mut objects = listing
             .take()

@@ -218,6 +218,16 @@ impl BoardObject {
         Some(terminal.author_label.as_deref().unwrap_or("Terminal"))
     }
 
+    /// Gives an `avoid` arrow the line the host draws it in.
+    pub(crate) fn set_route(&mut self, path: Box<[[f64; 2]]>) {
+        if let Some(arrow) = &mut self.arrow
+            && arrow.route == RouteStyle::Avoid
+            && path.len() > 1
+        {
+            arrow.path = path;
+        }
+    }
+
     #[cfg(feature = "viewer")]
     pub fn terminal_cwd(&self) -> Option<&str> {
         self.terminal_cwd.as_deref()
@@ -2107,8 +2117,9 @@ impl EndWire {
 }
 
 /// An arrow's route and caption. The wire gives an arrow its ends, its route style, and the bounds
-/// of the route the host drew, not that route's points. The viewer routes between its ends, as
-/// `route` and `avoid` do, once the scene has the objects an arrow binds.
+/// of the route the host drew, and from a host that lists them the points of an `avoid` arrow's.
+/// The viewer routes the rest between their ends, as `route` and `avoid` do, once the scene has the
+/// objects an arrow binds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Arrow {
     from: Option<End>,
@@ -3037,8 +3048,9 @@ fn regions(objects: &[BoardObject]) -> Vec<avoid::Region<'_>> {
 }
 
 /// Gives each arrow the route the host draws between its ends, now that the scene has every
-/// object the arrows bind. As on the host, an arrow with an end that is malformed, or bound to an
-/// object that is gone or hidden, has no route.
+/// object the arrows bind, but for those the host gave (`BoardObject::set_route`). As on the
+/// host, an arrow with an end that is malformed, or bound to an object that is gone or hidden, has
+/// no route.
 fn route_arrows(objects: &mut [BoardObject]) {
     if objects.iter().all(|object| object.arrow.is_none()) {
         return;
@@ -3062,7 +3074,7 @@ fn route_arrows(objects: &mut [BoardObject]) {
         End::Object { id, line } => targets.get(id.as_str())?.target(*line),
     };
     let offsets = parallel_offsets(objects);
-    let mut paths = Vec::new();
+    let (mut paths, mut unrouted) = (Vec::new(), false);
     // The host routes its `avoid` arrows together, after the rest, and every arrow it can place
     // sets the way the board reads.
     let (mut avoids, mut avoiding, mut links) = (Vec::new(), Vec::new(), Vec::new());
@@ -3084,6 +3096,7 @@ fn route_arrows(objects: &mut [BoardObject]) {
             aims: [start.aim(), end.aim()],
         });
         if arrow.route == RouteStyle::Avoid {
+            unrouted |= arrow.path.is_empty();
             avoiding.push(index);
             avoids.push(avoid::Avoid {
                 id: &object.id,
@@ -3096,7 +3109,7 @@ fn route_arrows(objects: &mut [BoardObject]) {
             paths.push((index, route(object.frame, arrow.route, start, end, offset)));
         }
     }
-    if !avoids.is_empty() {
+    if unrouted {
         let obstacles: Vec<avoid::Obstacle> = objects
             .iter()
             .filter(|object| object.blocks_routes())
@@ -3108,6 +3121,9 @@ fn route_arrows(objects: &mut [BoardObject]) {
         static FOUND: avoid::Found = avoid::Found::new(Vec::new());
         let found = avoid::routes(&FOUND, &avoids, &links, &obstacles, || regions(objects));
         for ((index, arrow), found) in avoiding.into_iter().zip(&avoids).zip(found) {
+            if objects[index].arrow().is_some_and(|arrow| !arrow.path.is_empty()) {
+                continue;
+            }
             let [from, to] = arrow.ends;
             // Where the host's search finds no way, it routes the arrow orthogonally.
             let path =
