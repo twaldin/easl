@@ -1,5 +1,7 @@
 name: Desktop release
 
+# With release.yml's signing secrets the macOS app is signed with the Developer ID and notarized
+# (clients/desktop/packaging/notarize-macos.sh). Without them it keeps its ad-hoc signature.
 on:
   push:
     tags: ["desktop-v*"]
@@ -60,8 +62,78 @@ jobs:
     with:
       commit: ${{ needs.validate.outputs.commit }}
 
-  publish:
+  # Apart from the build, so that no crate's build script runs where the certificate is.
+  sign-macos:
     needs: [validate, build]
+    runs-on: macos-15
+    env:
+      SIGNED: ${{ secrets.EASL_CERT_P12 != '' && (secrets.EASL_NOTARY_KEY != '' || secrets.EASL_NOTARY_PASSWORD != '') }}
+      ARCHIVE: easl-desktop-macos-arm64.zip
+    outputs:
+      signed: ${{ env.SIGNED }}
+    steps:
+      - uses: actions/checkout@v5
+        if: env.SIGNED == 'true'
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: env.SIGNED == 'true'
+        with:
+          name: easl-desktop-macos-arm64
+          path: built
+      # As release.yml does.
+      - name: Import the Developer ID certificate
+        if: env.SIGNED == 'true'
+        env:
+          EASL_CERT_P12: ${{ secrets.EASL_CERT_P12 }}
+          EASL_CERT_PASSWORD: ${{ secrets.EASL_CERT_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf %s "$EASL_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$EASL_CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          # shellcheck disable=SC2046 # One argument for each keychain.
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity="$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -n 1)"
+          [ -n "$identity" ] || { echo "no Developer ID Application identity in EASL_CERT_P12" >&2; exit 1; }
+          echo "EASL_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: Sign and notarize
+        if: env.SIGNED == 'true'
+        env:
+          EASL_NOTARY_KEY_BASE64: ${{ secrets.EASL_NOTARY_KEY }}
+          EASL_NOTARY_KEY_ID: ${{ secrets.EASL_NOTARY_KEY_ID }}
+          EASL_NOTARY_ISSUER: ${{ secrets.EASL_NOTARY_ISSUER }}
+          EASL_NOTARY_APPLE_ID: ${{ secrets.EASL_NOTARY_APPLE_ID }}
+          EASL_NOTARY_PASSWORD: ${{ secrets.EASL_NOTARY_PASSWORD }}
+          EASL_NOTARY_TEAM_ID: ${{ secrets.EASL_NOTARY_TEAM_ID }}
+        run: |
+          if [ -n "$EASL_NOTARY_KEY_BASE64" ]; then
+            export EASL_NOTARY_KEY="$RUNNER_TEMP/notary.p8"
+            trap 'rm -f "$EASL_NOTARY_KEY"' EXIT
+            printf %s "$EASL_NOTARY_KEY_BASE64" | base64 --decode > "$EASL_NOTARY_KEY"
+          fi
+          clients/desktop/packaging/notarize-macos.sh "built/$ARCHIVE" "$ARCHIVE"
+      # In place of the one that the build made.
+      - uses: actions/upload-artifact@v6
+        if: env.SIGNED == 'true'
+        with:
+          name: easl-desktop-macos-arm64
+          path: ${{ env.ARCHIVE }}
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+      - name: Remove the signing keychain
+        if: always() && env.SIGNED == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+  publish:
+    needs: [validate, build, sign-macos]
     runs-on: ubuntu-24.04
     concurrency:
       group: desktop-release-${{ needs.validate.outputs.tag }}
@@ -83,6 +155,7 @@ jobs:
           COMMIT: ${{ needs.validate.outputs.commit }}
           DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
           ALLOW_NEW_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag == '' }}
+          MACOS: ${{ needs.sign-macos.outputs.signed == 'true' && 'signed and notarized' || 'not notarized (see Install in its README)' }}
         run: |
           ref=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" \
             --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")
@@ -104,4 +177,4 @@ jobs:
           if [[ "$DRAFT" == true ]]; then flags+=(--draft); fi
           gh release create "$TAG" "${archives[@]}" SHA256SUMS.txt "${flags[@]}" \
             --latest=false --title "Easl desktop ${TAG#desktop-v}" \
-            --notes "Native Easl desktop viewer packages. Compare your archive's SHA-256 with SHA256SUMS.txt before installing. On Linux, run install-linux.sh from the archive."
+            --notes "Easl Desktop for Linux, macOS, and Windows. Compare your archive's SHA-256 with SHA256SUMS.txt before installing. On Linux, run install-linux.sh from the archive. The macOS app is $MACOS."

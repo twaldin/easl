@@ -75,7 +75,7 @@ Download your platform's archive from a [`desktop-v*` release](https://github.co
 
 ### macOS (Apple silicon)
 
-Unzip `easl-desktop-macos-arm64.zip`, move `easl-desktop.app` to Applications, and open it in Finder. The bundle has an ad-hoc signature, not a Developer ID signature or notarization. Gatekeeper may block the download. If you have verified the archive and trust its source, try to open it, then use **Open Anyway** in **System Settings → Privacy & Security** if macOS offers it.
+Unzip `easl-desktop-macos-arm64.zip`, move `easl-desktop.app` to Applications, and open it in Finder. The release's notes say whether its app is notarized. macOS may block one that is not. If you have verified the archive and trust its source, try to open it, then use **Open Anyway** in **System Settings → Privacy & Security** if macOS offers it.
 
 To use the CLI, run `/Applications/easl-desktop.app/Contents/MacOS/easl-desktop --help` in Terminal.
 
@@ -582,6 +582,8 @@ packaging/package-linux.sh "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-deskto
 On Apple silicon, use `packaging/package-macos.sh` with the same arguments. The script needs Python 3.11 or newer to read the version from `Cargo.toml`. On Windows, run `.\packaging\package-windows.ps1 -Binary .\target\release\easl-desktop.exe -OutputDirectory .\target\dist` in PowerShell. The script uses `rustc` to build the Explorer launcher.
 
 The `desktop` workflow builds, tests, and packages the app on all three platforms. The `Desktop release` workflow uses the same builds. It publishes on a `desktop-v*` tag push when the tag matches the version in `clients/desktop/Cargo.toml`. To stage a draft manually, leave the tag input blank. The workflow builds the selected ref and derives `desktop-v<VERSION>` from its Cargo version. To build an existing desktop tag instead, enter that tag. Manual runs leave the release as a draft unless you set `draft` to false.
+
+`Desktop release` signs and notarizes the macOS app with `packaging/notarize-macos.sh` when the repository has the signing secrets of the Mac app ([docs/releasing.md](../../docs/releasing.md#one-time-setup)). Without them the archive keeps its ad-hoc signature. `packaging/notarize-macos.sh --dry-run ARCHIVE OUTPUT` signs ad hoc in the same way and submits nothing; the `desktop` workflow runs it each time.
 
 ## Verify in private
 

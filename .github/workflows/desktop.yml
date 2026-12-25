@@ -102,6 +102,8 @@ jobs:
           test "$(plutil -extract CFBundleExecutable raw "$plist")" = easl-desktop
           test "$(plutil -extract CFBundlePackageType raw "$plist")" = APPL
           test "$(plutil -extract NSHighResolutionCapable raw "$plist")" = true
+          # A release signs this archive. Here the same steps run without the certificate.
+          packaging/notarize-macos.sh --dry-run "dist/$ARCHIVE" "$RUNNER_TEMP/dry-run.zip"
       - name: Package Linux
         if: runner.os == 'Linux'
         run: |
