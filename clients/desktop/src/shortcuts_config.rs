@@ -271,6 +271,18 @@ impl Action {
         )
     }
 
+    /// Whether its keys act while a terminal has the keyboard. Those of every other action type there.
+    fn acts_from_terminal(self) -> bool {
+        self.walk_heading().is_some() || matches!(
+            self,
+            Self::GoTo | Self::WritePrompt | Self::LeaveTile
+                | Self::GoToNextNeedsYou | Self::ClearAttention | Self::NavigateBack | Self::NavigateForward
+                | Self::ZoomContentIn | Self::ZoomContentOut | Self::ResetContentZoom
+                | Self::HideBoardChrome | Self::AllowDiagonalBoardScrolling | Self::LassoSelection
+                | Self::IncreaseChromeTextSize | Self::DecreaseChromeTextSize | Self::ResetChromeTextSize
+        )
+    }
+
     fn validate(self, chord: Option<Binding<&str>>) -> Result<(), &'static str> {
         if self == Self::Address {
             return Err("The browser address shortcut cannot be changed.");
@@ -740,6 +752,35 @@ impl Shortcuts {
             .iter()
             .copied()
             .find(|&action| assigned(self.overrides(), action) == Some(chord))
+    }
+
+    /// What `stroke` asks of the app while a terminal has the keyboard. On macOS the app's chords
+    /// use Command, which no program in a terminal reads. Elsewhere they use Ctrl, and the shell's
+    /// history, vim and agents need those: Ctrl with a letter always goes to the program, and with
+    /// a symbol unless the user gave the app that chord. The same chord with Shift reaches the app.
+    pub(super) fn lookup_from_terminal(&self, stroke: &Keystroke) -> Option<Action> {
+        let bound = self.lookup(stroke).filter(|action| action.acts_from_terminal());
+        let m = stroke.modifiers;
+        if MAC || !m.control || m.alt || m.platform || m.function {
+            return bound;
+        }
+        let name = key_name(&stroke.key);
+        // X11 and Wayland report a shifted bracket as its symbol, without Shift.
+        let (key, shift) = match name.as_ref() {
+            "{" => ("[", true),
+            "}" => ("]", true),
+            key => (key, m.shift),
+        };
+        if key != "space" && !printable(key) {
+            return bound;
+        }
+        if shift {
+            let plain = Keystroke { key: key.into(), modifiers: Modifiers { shift: false, ..m }, key_char: None };
+            return bound.or_else(|| self.lookup(&plain).filter(|action| action.acts_from_terminal()));
+        }
+        let letter = key != "space" && key.chars().all(char::is_alphabetic);
+        // A chord to leave the terminal has no use anywhere else, so it stays with the app.
+        bound.filter(|&action| action == Action::LeaveTile || !letter && !self.is_default(action))
     }
 
     pub(super) fn display(&self, action: Action) -> Option<String> {

@@ -11,7 +11,10 @@ use gpui::{Context, MouseButton, SharedString, Stateful, Div, Task, Window, div,
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use smol::process::{Command, Stdio};
+use smol::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Command, Stdio},
+};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -22,6 +25,10 @@ use std::{
 const RELEASES: &str = "https://api.github.com/repos/twaldin/easl/releases?per_page=100";
 /// Another list of releases, over https or from this machine.
 const RELEASES_VAR: &str = "EASL_DESKTOP_RELEASES_URL";
+/// The one place to read from without TLS.
+const LOCAL: &str = "http://127.0.0.1:";
+const REDIRECTS: usize = 5;
+const AGENT: &str = concat!("easl-desktop/", env!("CARGO_PKG_VERSION"));
 const TAG: &str = "desktop-v";
 const SUMS: &str = "SHA256SUMS.txt";
 /// This platform's archive.
@@ -46,6 +53,8 @@ const START: Duration = Duration::from_secs(10);
 const LIST_BYTES: u64 = 16 << 20;
 const SUMS_BYTES: u64 = 64 << 10;
 const ARCHIVE_BYTES: u64 = 512 << 20;
+/// Of what a program says went wrong.
+const ERROR_BYTES: u64 = 64 << 10;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Release {
@@ -110,49 +119,106 @@ fn verify(path: &Path, name: &str, sums: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs `program` to its end and returns its output, or the last line of its errors.
-async fn run(program: &str, set: impl FnOnce(&mut Command)) -> Result<Vec<u8>, String> {
+/// Runs `program` to its end, or returns the last line of its errors.
+async fn run(program: &str, set: impl FnOnce(&mut Command)) -> Result<(), String> {
     let mut command = Command::new(program);
     set(&mut command);
     let output = command.stdin(Stdio::null()).kill_on_drop(true).output().await
         .map_err(|error| format!("{program}: {error}"))?;
     if output.status.success() {
-        return Ok(output.stdout);
+        return Ok(());
     }
-    let error = String::from_utf8_lossy(&output.stderr);
-    Err(error.lines().rev().find(|line| !line.trim().is_empty()).map_or_else(
-        || format!("{program} failed ({})", output.status), str::to_owned,
-    ))
+    Err(reason(&said(program, output.status, &output.stderr)))
+}
+
+/// What `program` wrote about its failure.
+fn said(program: &str, status: std::process::ExitStatus, stderr: &[u8]) -> String {
+    let said = String::from_utf8_lossy(stderr);
+    if said.trim().is_empty() { format!("{program} failed ({status})") } else { said.into_owned() }
+}
+
+fn reason(said: &str) -> String {
+    said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or_default().to_owned()
+}
+
+/// Runs `program` and saves what it prints as `path`, or returns it. Stops it past `limit` bytes,
+/// as no server has to say how much it sends. An error is all that the program wrote about it.
+async fn download(
+    program: &str, set: impl FnOnce(&mut Command), path: Option<&Path>, limit: u64,
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(program);
+    set(&mut command);
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
+        .spawn().map_err(|error| format!("{program}: {error}"))?;
+    let mut printed = child.stdout.take().expect("piped above").take(limit + 1);
+    let stderr = child.stderr.take().expect("piped above");
+    let save = async move {
+        let mut bytes = Vec::new();
+        let length = match path {
+            None => printed.read_to_end(&mut bytes).await? as u64,
+            Some(path) => {
+                let mut file = smol::fs::File::create(path).await?;
+                let length = smol::io::copy(&mut printed, &mut file).await?;
+                file.flush().await?;
+                length
+            }
+        };
+        if length > limit { Err(io::Error::other("The download is too large")) } else { Ok(bytes) }
+    };
+    let errors = async move {
+        let mut bytes = Vec::new();
+        stderr.take(ERROR_BYTES).read_to_end(&mut bytes).await?;
+        Ok(bytes)
+    };
+    let (bytes, errors) = smol::future::try_zip(save, errors).await.map_err(|error| error.to_string())?;
+    let status = child.status().await.map_err(|error| error.to_string())?;
+    if status.success() { Ok(bytes) } else { Err(said(program, status, &errors)) }
 }
 
 /// Reads `url`, or saves it as `path`, with the system's curl or wget, which know its proxies and
 /// certificates.
 async fn fetch(url: &str, path: Option<&Path>, limit: u64) -> Result<Vec<u8>, String> {
-    const AGENT: &str = concat!("easl-desktop/", env!("CARGO_PKG_VERSION"));
-    // Without TLS only from this machine.
-    let protocol = if url.starts_with("http://127.0.0.1:") { "=http" } else { "=https" };
-    if protocol == "=https" && !url.starts_with("https://") {
-        return Err(format!("{url} is not https"));
-    }
-    let output = path.unwrap_or(Path::new("-"));
-    let bytes = match run("curl", |curl| {
+    // An Ubuntu desktop comes with wget alone.
+    if on_path("curl") { curl(url, path, limit).await } else { wget(url, path, limit).await }
+}
+
+/// Refuses a `url` without TLS, unless what was asked for is on this machine.
+fn permit(url: &str, asked: &str) -> Result<(), String> {
+    let start = if asked.starts_with(LOCAL) { LOCAL } else { "https://" };
+    if url.starts_with(start) { Ok(()) } else { Err(format!("{url} is not https")) }
+}
+
+async fn curl(url: &str, path: Option<&Path>, limit: u64) -> Result<Vec<u8>, String> {
+    permit(url, url)?;
+    let protocol = if url.starts_with(LOCAL) { "=http" } else { "=https" };
+    download("curl", |curl| {
         curl.args(["-q", "--fail", "--silent", "--show-error", "--location", "--proto", protocol])
             .args(["--proto-redir", protocol, "--connect-timeout", "15", "--speed-limit", "1024"])
-            .args(["--speed-time", "30", "--user-agent", AGENT, "--max-filesize", &limit.to_string()])
-            .arg("--output").arg(output).args(["--url", url]);
-    }).await {
-        // An Ubuntu desktop comes with wget alone.
-        Err(error) if !on_path("curl") => run("wget", |wget| {
-            wget.args(["--quiet", "--timeout=30", "--tries=2", "--user-agent", AGENT])
-                .arg("--output-document").arg(output).args(["--", url]);
-        }).await.map_err(|_| error)?,
-        result => result?,
-    };
-    let length = path.map_or(Ok(bytes.len() as u64), |path| fs::metadata(path).map(|meta| meta.len()));
-    if length.map_err(|error| error.to_string())? > limit {
-        return Err("The download is too large".into());
+            .args(["--speed-time", "30", "--user-agent", AGENT, "--url", url]);
+    }, path, limit).await.map_err(|said| reason(&said))
+}
+
+/// wget follows a redirect to any protocol, so it follows none, and each is checked here.
+async fn wget(asked: &str, path: Option<&Path>, limit: u64) -> Result<Vec<u8>, String> {
+    let mut url = asked.to_owned();
+    for _ in 0..=REDIRECTS {
+        permit(&url, asked)?;
+        let result = download("wget", |wget| {
+            wget.args(["--no-config", "--no-verbose", "--server-response", "--max-redirect=0", "--timeout=30"])
+                .args(["--tries=1", "--user-agent", AGENT, "--output-document=-", "--", &url]);
+        }, path, limit).await;
+        match result {
+            Ok(bytes) => return Ok(bytes),
+            Err(said) => url = redirect(&said).ok_or_else(|| reason(&said))?.to_owned(),
+        }
     }
-    Ok(bytes)
+    Err("Too many redirects".into())
+}
+
+/// Where the response headers in `said` lead.
+fn redirect(said: &str) -> Option<&str> {
+    said.lines().filter_map(|line| line.trim().split_once(':'))
+        .find_map(|(name, value)| name.eq_ignore_ascii_case("location").then_some(value.trim()))
 }
 
 fn on_path(program: &str) -> bool {
@@ -529,8 +595,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_archive_with_another_checksum_is_never_unpacked_or_run() {
-        use std::io::{BufRead, BufReader, Write};
-
         let dir = tempfile::tempdir().unwrap();
         let (root, source) = (dir.path().join("easl-desktop"), dir.path().join("source"));
         fs::create_dir(&root).unwrap();
@@ -546,23 +610,159 @@ mod tests {
         for (sum, installs) in [("0".repeat(64), false), (digest, true)] {
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = server.local_addr().unwrap();
-            let replies = [format!("{sum}  {NAME}\n").into_bytes(), archive.clone()];
-            let serve = std::thread::spawn(move || for reply in replies {
-                let (stream, _) = server.accept().unwrap();
-                let mut request = BufReader::new(stream);
-                let mut line = String::new();
-                while request.read_line(&mut line).unwrap() > 2 { line.clear() }
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
-                request.get_mut().write_all(&[head.as_bytes(), &reply].concat()).unwrap();
+            let replies = [format!("{sum}  {NAME}\n").into_bytes(), archive.clone()].map(|body| {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                [head.as_bytes(), &body].concat()
             });
+            let served = serve(server, replies.into());
             let release = Release {
                 version: Version::new(9, 0, 0), page: String::new(),
                 archive: format!("http://{address}/{NAME}"), sums: format!("http://{address}/{SUMS}"),
             };
             let result = smol::block_on(install(root.clone(), release));
-            serve.join().unwrap();
+            served.join().unwrap();
             assert_eq!((result.is_ok(), ran.exists()), (installs, installs), "{result:?}");
             assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "the download was left behind");
         }
+    }
+
+    /// Answers one request per entry of `replies` with it, and returns how many bytes each took.
+    #[cfg(target_os = "linux")]
+    fn serve(server: std::net::TcpListener, replies: Vec<Vec<u8>>) -> std::thread::JoinHandle<Vec<usize>> {
+        use std::io::{BufRead, BufReader, Write};
+
+        std::thread::spawn(move || replies.into_iter().map(|reply| {
+            let (stream, _) = server.accept().unwrap();
+            let mut request = BufReader::new(stream);
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap() > 2 { line.clear() }
+            reply.chunks(64 << 10).take_while(|part| request.get_mut().write_all(part).is_ok()).map(<[u8]>::len).sum()
+        }).collect())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_download_stops_at_its_limit_with_curl_and_with_wget() {
+        const LIMIT: u64 = 100_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive");
+        // No Content-Length: the size shows only while reading.
+        let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        let reply = |body: usize| [&head[..], &vec![b'x'; body]].concat();
+        for wget in [false, true] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("{LOCAL}{}/", server.local_addr().unwrap().port());
+            let endless = reply(64 << 20);
+            let sent = endless.len();
+            let served = serve(server, vec![reply(LIMIT as usize), endless]);
+            let get = || smol::block_on(async {
+                if wget { super::wget(&url, Some(&path), LIMIT).await } else { curl(&url, Some(&path), LIMIT).await }
+            });
+            get().unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().len(), LIMIT);
+            assert_eq!(get().unwrap_err(), "The download is too large");
+            assert!(served.join().unwrap()[1] < sent, "it read all of it");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wget_follows_a_redirect_only_where_curl_would() {
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect = |to: &str| format!("HTTP/1.1 302 Found\r\nlocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes();
+        let (first, last) = (bind(), bind());
+        let url = |server: &std::net::TcpListener| format!("{LOCAL}{}/", server.local_addr().unwrap().port());
+        let (from, to) = (url(&first), url(&last));
+        // The same server by a name that is not the one allowed.
+        let elsewhere = to.replace("127.0.0.1", "localhost");
+        let served = serve(first, vec![redirect(&to), redirect(&elsewhere)]);
+        let ended = serve(last.try_clone().unwrap(), vec![b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhere".to_vec()]);
+        assert_eq!(smol::block_on(wget(&from, None, 100)).unwrap(), b"here");
+        ended.join().unwrap();
+        last.set_nonblocking(true).unwrap();
+        assert_eq!(smol::block_on(wget(&from, None, 100)).unwrap_err(), format!("{elsewhere} is not https"));
+        served.join().unwrap();
+        assert!(last.accept().is_err(), "it asked there");
+        assert!(permit("http://example.com/", "https://example.com/").is_err());
+        assert!(permit(LOCAL, "https://example.com/").is_err());
+    }
+
+    /// Runs `install-linux.sh` in `dir` from an archive with a stand-in for the app.
+    #[cfg(target_os = "linux")]
+    struct Installer {
+        dir: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Installer {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("archive");
+            let tools = dir.path().join("tools");
+            fs::create_dir_all(archive.join("icons")).unwrap();
+            fs::create_dir(&tools).unwrap();
+            let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging");
+            for name in [INSTALLER, "easl-desktop.desktop"] {
+                fs::copy(packaging.join(name), archive.join(name)).unwrap();
+            }
+            for name in ["README.md", "THIRD_PARTY_LICENSES.txt", "icons/easl-desktop-16.png", "icons/easl-desktop.svg"] {
+                fs::write(archive.join(name), name).unwrap();
+            }
+            // An `mv` that kills the installer after as many moves as KILL_AFTER says.
+            let mv = "PATH=${PATH#*:}\nmv \"$@\" || exit\necho >>\"$MOVES\"\n\
+                      [ \"$(wc -l <\"$MOVES\")\" -ne \"$KILL_AFTER\" ] || kill -KILL $PPID\n";
+            for (path, script) in [(archive.join("easl-desktop"), "echo easl-desktop 1.0.0\n"), (tools.join("mv"), mv)] {
+                fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let root = dir.path().join("home/.local/share/easl-desktop");
+            Self { dir, root }
+        }
+
+        fn run(&self, kill_after: usize) -> bool {
+            let dir = self.dir.path();
+            let _ = fs::remove_file(dir.join("moves"));
+            let mut path = dir.join("tools:").into_os_string();
+            path.push(env::var_os("PATH").unwrap());
+            std::process::Command::new("bash").arg(dir.join("archive").join(INSTALLER)).arg("--quiet")
+                .env("HOME", dir.join("home")).env_remove("XDG_DATA_HOME").env("PATH", path)
+                .env("MOVES", dir.join("moves")).env("KILL_AFTER", kill_after.to_string())
+                .status().unwrap().success()
+        }
+
+        fn app_starts(&self) -> bool {
+            std::process::Command::new(self.root.join("current/easl-desktop")).output().is_ok_and(|output| output.status.success())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_installer_killed_after_any_step_leaves_an_app_that_starts() {
+        let installer = Installer::new();
+        assert!(installer.run(0));
+        let mut killed = 0;
+        while !installer.run(killed + 1) {
+            killed += 1;
+            assert!(installer.app_starts(), "nothing to start after {killed} moves");
+        }
+        assert!(killed > 2 && installer.app_starts());
+        let left: Vec<_> = fs::read_dir(&installer.root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 3, "more than the app, the one before and the link: {left:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installing_the_open_version_again_keeps_the_files_it_runs_from() {
+        use std::os::unix::fs::MetadataExt;
+
+        let installer = Installer::new();
+        assert!(installer.run(0));
+        let open = fs::File::open(installer.root.join("current/easl-desktop")).unwrap();
+        assert!(installer.run(0));
+        assert_eq!(open.metadata().unwrap().nlink(), 1, "the app's directory is gone");
+        assert!(installer.app_starts());
     }
 }

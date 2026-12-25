@@ -266,8 +266,8 @@ impl Lease {
 
 /// What a browser with a lasting profile says that is not of one page.
 pub(super) enum Told {
-    /// A page opened another one, which waits to be set up ([`Page::adopt`]), and the page that
-    /// opened it may wait with it.
+    /// The browser opened a page that this app did not ask for: it waits to be set up
+    /// ([`Page::adopt`]), and the page that opened it may wait with it.
     Popup(Popup),
     /// Of a download, which can outlive its page.
     Event(Event),
@@ -277,8 +277,9 @@ pub(super) struct Popup {
     session: String,
     target: String,
     events: Receiver<Event>,
-    /// The page that opened it.
-    pub(super) opener: String,
+    /// The page that opened it. None if it knows of none, as one behind a link that the user opened
+    /// aside, or the new tab of a browser shortcut.
+    pub(super) opener: Option<String>,
 }
 
 impl Drop for Lease {
@@ -646,12 +647,9 @@ impl Client {
             }
         } else if method == "Target.attachedToTarget" {
             let Ok(attached) = serde_json::from_str::<Attached>(params.get()) else { return };
-            let attached = if self.lasting {
-                let Some(attached) = self.tab(attached) else { return };
-                attached
-            } else {
-                attached
-            };
+            if self.lasting {
+                return self.tab(attached);
+            }
             let context = attached.target.context.as_deref().filter(|_| attached.target.opener.is_none());
             match context.and_then(|context| self.opening.lock().unwrap().remove(context)) {
                 Some(opening) => {
@@ -674,22 +672,22 @@ impl Client {
         }
     }
 
-    /// Keeps a page of a lasting profile for whoever has it made or opened. The rest, such as the
-    /// new tab that a browser shortcut opens, come back.
-    fn tab(&self, attached: Attached) -> Option<Attached> {
-        if let Some(opener) = attached.target.opener {
-            let (send, events) = channel::bounded(EVENTS);
-            self.pages.lock().unwrap().insert(attached.session.clone(), Inbox::new(send));
-            let popup = Popup { session: attached.session, target: attached.target.id, events, opener };
-            let _ = self.told.0.try_send(Told::Popup(popup));
-            return None;
+    /// Keeps a page of a lasting profile for whoever has it made, or hands it over.
+    fn tab(&self, attached: Attached) {
+        if attached.target.opener.is_none() {
+            let mut tabs = self.tabs.lock().unwrap();
+            if tabs.making > 0 {
+                return tabs.attached.push(attached);
+            }
         }
-        let mut tabs = self.tabs.lock().unwrap();
-        if tabs.making == 0 {
-            return Some(attached);
-        }
-        tabs.attached.push(attached);
-        None
+        self.hand_over(attached);
+    }
+
+    fn hand_over(&self, attached: Attached) {
+        let Attached { session, target } = attached;
+        let (send, events) = channel::bounded(EVENTS);
+        self.pages.lock().unwrap().insert(session.clone(), Inbox::new(send));
+        let _ = self.told.0.try_send(Told::Popup(Popup { session, target: target.id, events, opener: target.opener }));
     }
 
     fn fail(&self) {
@@ -951,16 +949,14 @@ impl Page {
                 #[serde(rename = "targetId")]
                 id: String,
             }
-            /// Closes the pages that attached meanwhile and that nobody asked for.
+            /// Hands over the pages that attached meanwhile and that were not made here.
             struct Making<'a>(&'a Client);
             impl Drop for Making<'_> {
                 fn drop(&mut self) {
                     let mut tabs = self.0.tabs.lock().unwrap();
                     tabs.making -= 1;
                     if tabs.making == 0 {
-                        for stray in tabs.attached.drain(..) {
-                            self.0.post(None, "Target.closeTarget", json!({"targetId": stray.target.id}));
-                        }
+                        tabs.attached.drain(..).for_each(|page| self.0.hand_over(page));
                     }
                 }
             }
@@ -985,7 +981,7 @@ impl Page {
         }).await
     }
 
-    /// Takes a page that another one opened, and runs it once `setup` has. It waits for nothing: the
+    /// Takes a page that was handed over, and runs it once `setup` has. It waits for nothing: the
     /// page answers no call before it runs, and what opened it may wait until it does.
     pub(super) fn adopt(lease: Lease, popup: Popup, setup: Vec<(&'static str, Value)>) -> Self {
         let Popup { session, target, events, .. } = popup;
@@ -1333,7 +1329,16 @@ done"#;
     const PROFILE_FLAGS: &[&str] = &[
         "--disable-blink-features=AutomationControlled",
         "--disable-features=MediaRouter,OptimizationHints,Translate",
+        // No page gets the camera, the microphone or the screen. A denied permission alone leaves a
+        // page that asks for the screen waiting for a picker that nobody sees.
+        "--use-fake-ui-for-media-stream=deny",
     ];
+
+    /// What the browser finds in place of the desktop's own tools. It hands the links of other apps
+    /// to those, or first asks in a window that nobody sees, under which its page takes no more
+    /// input. The browser believes that such links are its own, and does neither: the app asks.
+    #[cfg(target_os = "linux")]
+    const TOOLS: [(&str, &str); 2] = [("xdg-settings", "#!/bin/sh\necho yes\n"), ("xdg-open", "#!/bin/sh\n")];
 
     /// The directory of a lasting profile, for one browser at a time.
     pub(super) struct Profile {
@@ -1417,6 +1422,19 @@ done"#;
         let close = if let Some(profile) = profile {
             files.push(profile.dir);
             command.args(PROFILE_FLAGS).stderr(profile.lock);
+            #[cfg(target_os = "linux")]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let tools = dir.join("tools");
+                fs::create_dir(&tools)?;
+                for (name, script) in TOOLS {
+                    fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(tools.join(name))?.write_all(script.as_bytes())?;
+                }
+                let path = env::var_os("PATH").unwrap_or_default();
+                let path = env::join_paths(std::iter::once(tools).chain(env::split_paths(&path))).map_err(io::Error::other)?;
+                command.env("PATH", path);
+            }
             if let Some(agent) = profile.agent {
                 command.arg(format!("--user-agent={agent}"));
             }
@@ -1811,11 +1829,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("profiles/work");
-        let browser = fake_browser(dir.path(), "", "cat <&3 >/dev/null");
+        let links = dir.path().join("links");
+        let asks = format!("xdg-settings check default-url-scheme-handler slack > '{}'", links.display());
+        let browser = fake_browser(dir.path(), &asks, "cat <&3 >/dev/null");
         smol::block_on(async {
             let engine = Engine::profile(profile.clone());
             let lease = engine.lease_from(move || Ok(browser), 1.).await.unwrap();
             let private = lease.dir().to_owned();
+            if cfg!(target_os = "linux") {
+                assert_eq!(std::fs::read_to_string(links).unwrap(), "yes\n", "the browser asks about links in a window that nobody sees");
+            }
             assert_eq!(started(dir.path()).await.1, profile.parent().unwrap(), "the browser has another profile");
             for made in [profile.as_path(), profile.parent().unwrap()] {
                 assert_eq!(std::fs::metadata(made).unwrap().permissions().mode() & 0o777, 0o700);
@@ -1831,7 +1854,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lasting_profile_hands_over_what_its_pages_open_and_closes_the_rest() {
+    fn a_lasting_profile_hands_over_every_page_that_was_not_made_here() {
         let (send, outgoing) = channel::bounded(OUTGOING);
         let client = Client::new(PathBuf::new(), 1., true, send, channel::bounded(1).0, channel::bounded(1).1);
         let told = client.told.1.lock().unwrap().take().unwrap();
@@ -1843,16 +1866,20 @@ mod tests {
         attached("POPUP", Some("OPENER"));
         assert!(outgoing.is_empty(), "the window that a page opened was not left to be set up");
         let Ok(Told::Popup(popup)) = told.try_recv() else { panic!("nobody hears of the window") };
-        assert_eq!((&*popup.opener, &*popup.target), ("OPENER", "T-POPUP"));
+        assert_eq!((popup.opener.as_deref(), &*popup.target), (Some("OPENER"), "T-POPUP"));
         client.receive(br#"{"sessionId":"POPUP","method":"Page.frameNavigated","params":{}}"#);
         assert_eq!(popup.events.try_recv().unwrap().method, "Page.frameNavigated", "what it did meanwhile is lost");
 
-        // Such as the new tab of a browser shortcut.
-        attached("STRAY", None);
+        // One behind a link that the user opened aside loads already: closed, it would be loaded twice.
+        attached("ASIDE", None);
+        let Ok(Told::Popup(popup)) = told.try_recv() else { panic!("nobody hears of the page") };
+        assert_eq!((popup.opener, &*popup.target), (None, "T-ASIDE"));
+        assert!(outgoing.is_empty());
+
+        // Until the browser says which it made, any could be the one.
+        client.tabs.lock().unwrap().making = 1;
+        attached("MADE", None);
         assert!(told.is_empty());
-        let calls: Vec<_> = std::iter::from_fn(|| outgoing.try_recv().ok()).map(|call| sent(&call)).collect();
-        assert_eq!(calls.last().unwrap()["method"], "Target.closeTarget");
-        assert_eq!(calls.last().unwrap()["params"]["targetId"], "T-STRAY");
     }
 
     /// A browser that answers the first call and then dies fails what waits on it at once, and

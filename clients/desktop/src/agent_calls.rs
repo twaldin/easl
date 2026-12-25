@@ -15,7 +15,7 @@ use crate::terminal::{
 };
 use crate::terminal_pty::{AttachFailure, TerminalHost};
 use easl_desktop::{
-    BoardObject, BoardSnapshot, Frame, Kind, Scene,
+    BoardObject, Frame, Kind, Scene, TransportError,
     client_link::{Call, ClientLink, Failure, Identity, Pusher, Reply, Service},
 };
 use gpui::{AsyncApp, Context, Task, WeakEntity, Window};
@@ -35,8 +35,11 @@ use std::{
 
 /// Under the 10 s in which the host gives up on a call to a terminal, so that the caller hears why.
 const TERMINAL_TIMEOUT: Duration = Duration::from_millis(8500);
-/// How often a call looks again at a terminal that is attaching, or that the user types in.
+/// How often a call looks again at a terminal that is attaching, and at one that the user writes in.
 const LOOK_AGAIN: Duration = Duration::from_millis(40);
+const UNSENT_AGAIN: Duration = Duration::from_millis(150);
+/// How long the host counts as there after it was last heard.
+const HEARD: Duration = Duration::from_secs(1);
 /// How long a terminal attached for a call stays so for the next one: an agent that prompts
 /// another then reads its answer.
 const KEEP_HIDDEN: Duration = Duration::from_secs(45);
@@ -91,25 +94,23 @@ impl Place {
 }
 
 impl Places {
-    pub(super) fn of(board: &BoardSnapshot) -> Self {
-        Self {
-            merged: board.merged.clone(),
-            home: board.terminal_home.clone(),
-            terminals: terminals(board).map(|object| (object.id.clone(), Place::of(object))).collect(),
+    /// Those of the board with these `objects`: `old` while it still says the same, so that nothing
+    /// is built to compare.
+    pub(super) fn of<'a, I: Iterator<Item = &'a BoardObject>>(
+        old: &Arc<Self>, merged: &[String], home: Option<&str>, objects: impl Fn() -> I,
+    ) -> Arc<Self> {
+        let terminals = || objects().filter(|object| object.kind == Kind::Terminal);
+        if old.merged == merged && old.home.as_deref() == home && old.terminals.len() == terminals().count()
+            && terminals().all(|object| old.terminals.get(&object.id).is_some_and(|place| place.holds(object)))
+        {
+            return old.clone();
         }
+        Arc::new(Self {
+            merged: merged.to_vec(),
+            home: home.map(str::to_owned),
+            terminals: terminals().map(|object| (object.id.clone(), Place::of(object))).collect(),
+        })
     }
-
-    /// Whether this is still what `board` says, without building another one to compare.
-    pub(super) fn current(&self, board: &BoardSnapshot) -> bool {
-        self.merged == board.merged
-            && self.home == board.terminal_home
-            && self.terminals.len() == terminals(board).count()
-            && terminals(board).all(|object| self.terminals.get(&object.id).is_some_and(|place| place.holds(object)))
-    }
-}
-
-fn terminals(board: &BoardSnapshot) -> impl Iterator<Item = &BoardObject> {
-    board.objects.iter().filter(|object| object.kind == Kind::Terminal)
 }
 
 struct Attached {
@@ -145,9 +146,9 @@ pub(super) struct AgentCalls {
     measuring: Option<Arc<Semaphore>>,
 }
 
-/// Hands the calls that need the window to the UI thread.
+/// Hands the calls that need the window to the UI thread, with when they came.
 struct AppService {
-    calls: Sender<(Call, Reply)>,
+    calls: Sender<(Call, Reply, Instant)>,
     /// There is a browser to lay out pages.
     pages: Arc<OnceLock<bool>>,
 }
@@ -170,7 +171,7 @@ impl Service for AppService {
             return reply.error("unavailable", "this app computes no call graphs: only easl on a Mac does");
         }
         // A window that is gone drops the reply, which says so.
-        let _ = self.calls.try_send((call, reply));
+        let _ = self.calls.try_send((call, reply, Instant::now()));
     }
 }
 
@@ -264,7 +265,16 @@ enum Look<T> {
     Done(T),
     /// It is attaching. True: only for this call.
     Attaching(bool),
-    Typing,
+}
+
+/// What became of a prompt.
+enum Queued {
+    Writes(PasteReceipt),
+    /// The user writes there.
+    Written,
+    /// The host has not been heard for a while.
+    Unheard,
+    Attaching,
 }
 
 impl Viewer {
@@ -277,8 +287,8 @@ impl Viewer {
         self.agent_calls.services.push(Arc::new(TextMeasure::new(cx.text_system().clone())));
         self.agent_calls.window_active = window.is_window_active();
         self.agent_calls.calls = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Ok((call, reply)) = calls.recv().await {
-                if this.update_in(cx, |viewer, window, cx| viewer.answer_call(call, reply, window, cx)).is_err() {
+            while let Ok((call, reply, came)) = calls.recv().await {
+                if this.update_in(cx, |viewer, window, cx| viewer.answer_call(call, reply, came, window, cx)).is_err() {
                     break;
                 }
             }
@@ -336,12 +346,15 @@ impl Viewer {
         if kept != calls.boards.len() {
             let open: Vec<_> = self.board_tabs.open_tabs().map(|tab| tab.key).collect();
             calls.boards.retain(|key, _| open.contains(&key));
-            calls.hidden.retain(|(key, _), _| open.contains(&key));
             calls.marks.retain(|(key, _), _| open.contains(&key));
         }
+        // What is still to be typed into a terminal goes with its tile.
+        calls.hidden.retain(|(key, id), _| {
+            self.board_tabs.open_tabs().any(|tab| tab.key == key && tab.places.terminals.contains_key(id))
+        });
     }
 
-    fn answer_call(&mut self, call: Call, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
+    fn answer_call(&mut self, call: Call, reply: Reply, came: Instant, window: &mut Window, cx: &mut Context<Self>) {
         // Several calls may have waited for this turn, and their connection may be gone.
         if reply.is_closed() {
             return;
@@ -353,7 +366,10 @@ impl Viewer {
         match call.method.as_str() {
             "view.get" => reply.finish(self.view_state(&key, window)),
             "agent.prompt" => match call.parse::<PromptParams>() {
-                Ok(params) => self.serve(reply, cx, async move |this, cx| type_prompt(this, cx, key, params).await),
+                Ok(params) => {
+                    let link = call.link.clone();
+                    self.serve(reply, cx, async move |this, cx| type_prompt(this, cx, key, params, link, came).await);
+                }
                 Err(failure) => reply.error(failure.code, failure.message),
             },
             "agent.read" => match call.parse::<ReadParams>() {
@@ -375,7 +391,19 @@ impl Viewer {
         &self, reply: Reply, cx: &Context<Self>,
         work: impl AsyncFnOnce(&WeakEntity<Self>, &mut AsyncApp) -> Result<Value, Failure> + 'static,
     ) {
-        cx.spawn(async move |this, cx| reply.finish(work(&this, cx).await)).detach();
+        cx.spawn(async move |this, cx| {
+            // The caller of a call whose connection is gone hears that it failed, and may send it again.
+            // So the work ends there, which takes back a prompt whose first byte is not written yet.
+            let gone = async {
+                reply.closed().await;
+                None
+            };
+            let done = smol::future::or(gone, async { Some(work(&this, cx).await) }).await;
+            if let Some(result) = done {
+                reply.finish(result);
+            }
+        })
+        .detach();
     }
 
     /// `object.measure` of a page, as this app draws it. The host measures everything else itself.
@@ -532,24 +560,26 @@ impl Viewer {
         Ok(look)
     }
 
+    /// `tail` is the terminal as it reads `now`, and `heard` when the host was last there.
     fn queue_prompt(
-        &mut self, key: &BoardKey, prompt: &PromptParams, deadline: Instant,
-    ) -> Result<Look<PasteReceipt>, Failure> {
+        &mut self, key: &BoardKey, prompt: &PromptParams, tail: &Tail, now: Instant, heard: Instant, deadline: Instant,
+    ) -> Result<Queued, Failure> {
         let id = &prompt.target;
-        // The composer's prompt is the user's own, sent at that moment.
-        if !prompt.composer && self.shown_scene(key).is_some()
-            && self.terminals.typed_until(id).is_some_and(|until| Instant::now() < until)
-        {
-            return Ok(Look::Typing);
+        let waits = self.composer.pastes_mentions_into(id)
+            || self.shown_scene(key).is_some() && self.terminals.waits_for_image(id);
+        // The composer's prompt is the user's own, sent at that moment: it goes in whatever stands
+        // there, as the Mac app's does.
+        if !prompt.composer && (waits || self.terminals.is_written_in(key, id, tail, now)) {
+            return Ok(Queued::Written);
         }
-        let session = match self.terminal_for_call(key, id)? {
-            Ok(session) => session,
-            Err(fresh) => return Ok(Look::Attaching(fresh)),
-        };
+        if now.saturating_duration_since(heard) >= HEARD {
+            return Ok(Queued::Unheard);
+        }
+        let Ok(session) = self.terminal_for_call(key, id)? else { return Ok(Queued::Attaching) };
         let (permit, receipt) = PastePermit::new();
         session.queue_paste(PendingPaste::prompt(&prompt.text, deadline, permit))
             .map_err(|_| Failure::unavailable(format!("terminal {id} is not attached")))?;
-        Ok(Look::Done(receipt))
+        Ok(Queued::Writes(receipt))
     }
 
     fn terminal_focused(&self, key: &BoardKey, id: &str) -> bool {
@@ -600,7 +630,6 @@ async fn terminal_text(
                 fresh |= new;
                 smol::Timer::after(LOOK_AGAIN).await;
             }
-            Look::Typing => {}
         }
         if Instant::now() >= deadline {
             return Err(Failure::unavailable(format!("terminal {id} did not attach in time")));
@@ -609,22 +638,40 @@ async fn terminal_text(
 }
 
 async fn type_prompt(
-    this: &WeakEntity<Viewer>, cx: &mut AsyncApp, key: BoardKey, prompt: PromptParams,
+    this: &WeakEntity<Viewer>, cx: &mut AsyncApp, key: BoardKey, prompt: PromptParams, link: Pusher, came: Instant,
 ) -> Result<Value, Failure> {
-    let deadline = Instant::now() + TERMINAL_TIMEOUT;
+    let deadline = came + TERMINAL_TIMEOUT;
+    let mut heard = came;
     let id = prompt.target.as_str();
     if prompt.text.is_empty() {
         return Err(Failure::new("invalid_params", "the prompt has no text"));
     }
-    let (tail, session) = terminal_text(this, cx, &key, id, MARK_LINES, deadline).await?;
-    let receipt = loop {
-        match this.update(cx, |viewer, _| viewer.queue_prompt(&key, &prompt, deadline)).map_err(|_| window_closed())?? {
-            Look::Done(receipt) => break receipt,
-            Look::Typing if Instant::now() + LOOK_AGAIN >= deadline => {
+    let (receipt, tail, session) = loop {
+        let (tail, session) = terminal_text(this, cx, &key, id, MARK_LINES, deadline).await?;
+        let now = Instant::now();
+        let queued = this.update(cx, |viewer, _| viewer.queue_prompt(&key, &prompt, &tail, now, heard, deadline))
+            .map_err(|_| window_closed())??;
+        match queued {
+            Queued::Writes(receipt) => break (receipt, tail, session),
+            Queued::Written if Instant::now() + UNSENT_AGAIN >= deadline => {
                 return Err(Failure::new(
                     "conflict",
-                    format!("the user is typing in terminal {id}, so nothing was typed: send the prompt again in a minute"),
+                    format!(
+                        "the user is typing in terminal {id}, or left a line there that is not sent, so nothing was \
+                         typed: the terminal takes prompts again once they send or clear it"
+                    ),
                 ));
+            }
+            Queued::Written => { smol::Timer::after(UNSENT_AGAIN).await; }
+            // A link can be gone without a word, and the host then tells the caller that the prompt failed.
+            Queued::Unheard => {
+                smol::future::or(link.request("system.ping", json!({})), async {
+                    smol::Timer::at(deadline).await;
+                    Err(TransportError::Unconfirmed)
+                })
+                .await
+                .map_err(|_| Failure::unavailable("the host is gone, so nothing was typed"))?;
+                heard = Instant::now();
             }
             _ if Instant::now() >= deadline => {
                 return Err(Failure::unavailable(format!("terminal {id} did not attach in time")));
@@ -647,6 +694,8 @@ async fn type_prompt(
     this.update(cx, |viewer, _| {
         let (focused, waitable) = (viewer.terminal_focused(&key, id), viewer.terminal_reports(&key, id));
         viewer.agent_calls.marks.insert((key.clone(), id.to_owned()), Mark { tail, session });
+        // Enter sent what stood there too.
+        viewer.terminals.line_ended(&key, id);
         json!({
             "agent": {"focused": focused},
             "submittedAt": rfc3339(submitted),
@@ -713,4 +762,168 @@ async fn agent_entry(link: &Pusher, id: &str, deadline: Instant) -> Value {
         "tile": id, "board": link.board(), "root": "", "address": id, "kind": "unknown",
         "lifecycle": {"state": "unknown"}, "open": true,
     }))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use super::super::{
+        Availability, Launch, Source, open, terminal_view::tests::record_terminal,
+        tests::{keyboard_scene, press_viewer_key, with_keyboard_board},
+    };
+    use easl_desktop::{Follower, Link};
+    use gpui::{KeyDownEvent, Keystroke, Modifiers, WindowHandle, WindowOptions};
+    use smol::{io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader}, net::unix::{UnixListener, UnixStream}, stream::StreamExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn terminal() -> Value {
+        json!([{"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+            "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {}}])
+    }
+
+    /// Shows the board as its host would open it, so that it has a tab.
+    fn show(viewer: &mut Viewer, link: Link, scene: Scene, window: &mut Window, cx: &mut Context<Viewer>) -> BoardKey {
+        viewer.updates = None;
+        if viewer.live.replace(Follower::new(link)).is_none() {
+            // A board that came without a host has no tab.
+            viewer.scene = None;
+        }
+        viewer.availability = viewer.install_board_sample(scene, window, cx);
+        assert!(matches!(viewer.availability, Availability::Live));
+        viewer.board_tabs.active_key().unwrap().clone()
+    }
+
+    fn write(viewer: &mut Viewer, text: &str, window: &mut Window, cx: &mut Context<Viewer>) {
+        for ch in text.chars() {
+            let keystroke = Keystroke { key: ch.into(), key_char: Some(ch.into()), modifiers: Modifiers::default() };
+            viewer.key_down(&KeyDownEvent {
+                native_key_code: None, keystroke, is_held: false, prefer_character_input: false,
+            }, window, cx);
+        }
+    }
+
+    #[test]
+    fn a_line_that_the_user_left_unsent_holds_an_agents_prompt_on_any_tab_and_however_old() {
+        with_keyboard_board(terminal(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let host = || Link::Socket("/fixture/lines.sock".into());
+                let board = |id: &str| keyboard_scene(id, Some("o1"), terminal());
+                let key = show(viewer, host(), board("brd_keyboard"), window, cx);
+                let type_in = |viewer: &mut Viewer| {
+                    let recorded = record_terminal(viewer, "obj_term");
+                    viewer.selection.select("obj_term");
+                    viewer.terminals.focus("obj_term".into());
+                    recorded
+                };
+                let _typed = type_in(viewer);
+                write(viewer, "git push --force", window, cx);
+
+                let later = Instant::now() + Duration::from_secs(3600);
+                let queue = |viewer: &mut Viewer, composer: bool, heard: Instant| {
+                    let prompt = PromptParams { target: "obj_term".into(), text: "make".into(), composer };
+                    viewer.queue_prompt(&key, &prompt, &Tail::default(), later, heard, later + TERMINAL_TIMEOUT)
+                };
+                assert!(matches!(queue(viewer, false, later), Ok(Queued::Written)), "typed into the line on its tile");
+                show(viewer, host(), board("brd_other"), window, cx);
+                assert!(matches!(queue(viewer, false, later), Ok(Queued::Written)), "typed into the line behind a tab");
+                let behind = viewer.board_tabs.open_tabs().find(|tab| tab.key == &key).unwrap();
+                assert!(behind.places.terminals.contains_key("obj_term"), "an agent hears that the terminal is gone");
+                show(viewer, host(), board("brd_keyboard"), window, cx);
+                let (writes, _stop) = type_in(viewer);
+                assert!(matches!(queue(viewer, false, later), Ok(Queued::Written)), "the way back lost the line");
+
+                press_viewer_key(viewer, window, cx, "ctrl-u");
+                assert!(writes.try_recv().is_some());
+                let silent = later - HEARD;
+                assert!(matches!(queue(viewer, false, silent), Ok(Queued::Unheard)), "the host may be gone");
+                assert!(writes.try_recv().is_none());
+                assert!(matches!(queue(viewer, false, later), Ok(Queued::Writes(_))), "the line is cleared");
+                write(viewer, "x", window, cx);
+                assert!(matches!(queue(viewer, true, later), Ok(Queued::Writes(_))), "the user sends this one");
+            }).unwrap();
+        });
+    }
+
+    /// Accepts every attach at `socket`, and passes on the connection.
+    fn host(socket: &std::path::Path, cx: &AsyncApp) -> Receiver<UnixStream> {
+        let listener = UnixListener::bind(socket).unwrap();
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (attached, links) = smol::channel::unbounded();
+        cx.background_executor().spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let attached = attached.clone();
+                smol::spawn(async move {
+                    let mut lines = BufReader::new(stream.clone()).lines();
+                    while let Some(Ok(line)) = lines.next().await {
+                        let asked: Value = serde_json::from_str(&line).unwrap();
+                        let answer = json!({"id": asked["id"], "ok": true, "result": {"client": "cli_1", "version": 2, "schema": "x"}});
+                        if stream.clone().write_all(format!("{answer}\n").as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if asked["method"] == "client.attach" {
+                            let _ = attached.try_send(stream.clone());
+                        }
+                    }
+                })
+                .detach();
+            }
+        })
+        .detach();
+        links
+    }
+
+    /// Waits until `done` gives something.
+    async fn until<T>(
+        viewer: WindowHandle<Viewer>, cx: &mut AsyncApp, what: &str, mut done: impl FnMut(&mut Viewer) -> Option<T>,
+    ) -> T {
+        let late = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(done) = viewer.update(cx, |viewer, _, _| done(viewer)).unwrap() {
+                return done;
+            }
+            assert!(Instant::now() < late, "{what}");
+            smol::Timer::after(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn a_prompt_whose_caller_was_told_that_it_failed_is_not_typed_after_all() {
+        gpui_platform::headless().run(|cx| {
+            let viewer = cx.open_window(WindowOptions::default(), |window, cx| {
+                open(Launch { source: Source::Reply(Default::default()), board: Some("brd_a".into()), no_recent: true }, window, cx)
+            }).unwrap();
+            cx.spawn(async move |cx| {
+                let dir = tempfile::tempdir().unwrap();
+                let socket = dir.path().join("s");
+                let links = host(&socket, cx);
+                let (key, (writes, _stop)) = viewer.update(cx, |viewer, window, cx| {
+                    let key = show(viewer, Link::Socket(socket), keyboard_scene("brd_a", Some("o1"), terminal()), window, cx);
+                    viewer.start_agent_calls(None, window, cx);
+                    (key, record_terminal(viewer, "obj_term"))
+                }).unwrap();
+                let call = json!({"id": "easld-1", "method": "agent.prompt", "params": {"target": "obj_term", "text": "make"}});
+                let mut tail = None;
+                for queued in [false, true] {
+                    let mut link = until(viewer, cx, "the app did not attach", |_| links.try_recv().ok()).await;
+                    link.write_all(format!("{call}\n").as_bytes()).await.unwrap();
+                    let asked = until(viewer, cx, "the prompt never came", |viewer| {
+                        viewer.terminals.session("obj_term")?.asked_tail()
+                    }).await;
+                    if queued {
+                        asked.try_send(Arc::new(Tail::default())).unwrap();
+                        until(viewer, cx, "the prompt was not queued", |_| writes.paste_wanted()?.then_some(())).await;
+                    } else {
+                        tail = Some(asked);
+                    }
+                    link.shutdown(std::net::Shutdown::Both).unwrap();
+                    until(viewer, cx, "the prompt is still to be typed", |viewer| {
+                        viewer.agent_calls.boards[&key].link.reopened();
+                        let dropped = if queued { writes.paste_wanted() == Some(false) } else { tail.as_ref()?.is_closed() };
+                        dropped.then_some(())
+                    }).await;
+                }
+                cx.update(|cx| cx.quit());
+            }).detach();
+        });
+    }
 }

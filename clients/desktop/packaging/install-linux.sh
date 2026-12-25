@@ -177,7 +177,7 @@ link() {
 }
 
 install_app() {
-  local previous dir name from to exec missing
+  local previous new count=1 dir name from to exec missing
   if ! version=$("$here/easl-desktop" --version); then
     report_missing >&2
     fail "easl-desktop does not run on this system. Nothing was installed."
@@ -185,20 +185,26 @@ install_app() {
   version=${version#easl-desktop }
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || fail "unknown version: $version"
 
-  [[ ! -e $root/$version || -f $root/$version/install-linux.sh ]] || fail "$root/$version is not an easl-desktop"
   [[ ! -e $root/current || -L $root/current ]] || fail "$root/current is not a link"
   mkdir -p -- "$root" "$applications" "$HOME/.local/bin"
   stage=$root/.install-$$
-  trap 'rm -rf -- "$stage" "$stage.old" "$stage.desktop"' EXIT
+  trap 'rm -rf -- "$stage" "$stage.desktop"' EXIT
+  # What an installer that was killed left.
+  rm -rf -- "$root"/.install-*
   mkdir -- "$stage" "$stage/icons"
   install -m 0755 -- "$here/easl-desktop" "$here/install-linux.sh" "$stage"
   install -m 0644 -- "$here/easl-desktop.desktop" "$here/README.md" "$here/THIRD_PARTY_LICENSES.txt" "$stage"
   install -m 0644 -- "$here"/icons/easl-desktop* "$stage/icons"
   previous=$(readlink -- "$root/current" || true)
-  # The app may run from here: its files stay until it ends.
-  [[ ! -e $root/$version ]] || mv -T -- "$root/$version" "$stage.old"
-  mv -T -- "$stage" "$root/$version"
-  link "$version" "$root/current"
+  # The app may run from the directory of this same version, so that one stays as it is, and
+  # the link leads to a whole app at every moment.
+  new=$version
+  while [[ -e $root/$new || -L $root/$new ]]; do
+    count=$((count + 1))
+    new=$version.$count
+  done
+  mv -T -- "$stage" "$root/$new"
+  link "$new" "$root/current"
 
   if [[ -e $bin || -L $bin ]] && [[ $(readlink -- "$bin" || true) != "$target" ]]; then
     move_aside "$bin"
@@ -208,7 +214,7 @@ install_app() {
   while IFS=$'\t' read -r from to; do
     [[ ! -e $to ]] || known_icon "$to" "${from##*/}" || move_aside "$to"
     put "$from" "$to" 0644
-  done < <(icon_places "$root/$version")
+  done < <(icon_places "$root/$new")
   [[ ! -e $entry ]] || grep -qsxF "$mark" "$entry" || move_aside "$entry"
   # The entry's own quoting has no simple form for these characters: then PATH finds the app.
   exec="\"$bin\""
@@ -216,15 +222,15 @@ install_app() {
   while IFS= read -r from; do
     [[ $from != Exec=* ]] || from="Exec=$exec"
     printf '%s\n' "$from"
-  done <"$root/$version/easl-desktop.desktop" >"$stage.desktop"
+  done <"$root/$new/easl-desktop.desktop" >"$stage.desktop"
   printf '%s\n' "$mark" >>"$stage.desktop"
   put "$stage.desktop" "$entry" 0644
   refresh_desktop
 
-  # The version before this one stays, to go back to.
+  # The app that this one replaced stays: it may run, and is there to go back to.
   for dir in "$root"/*/; do
     name=$(basename -- "$dir")
-    [[ $name != current && $name != "$version" && $name != "$previous" && -f $dir/install-linux.sh ]] || continue
+    [[ $name != current && $name != "$new" && $name != "$previous" && -f $dir/install-linux.sh ]] || continue
     rm -rf -- "${dir%/}"
   done
 
@@ -253,6 +259,7 @@ uninstall_app() {
   for dir in "$root"/*/; do
     [[ ! -f $dir/install-linux.sh ]] || rm -rf -- "${dir%/}"
   done
+  rm -rf -- "$root"/.install-*
   rmdir -- "$root" 2>/dev/null || true
   refresh_desktop
   say "Removed easl-desktop. Its settings stay in ${XDG_CONFIG_HOME:-$HOME/.config}/easl-desktop."

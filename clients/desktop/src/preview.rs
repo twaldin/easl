@@ -134,6 +134,27 @@ fn file_error(code: &'static str) -> PreviewError {
     PreviewError::Transport(TransportError::Server { code: code.into(), message: code.into() })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Media {
+    Image,
+    Video,
+}
+
+/// What the file `path` names shows as, by its extension. None for text, a page or a PDF.
+pub fn media(path: &str) -> Option<Media> {
+    let (stem, extension) = path.rsplit_once('.')?;
+    let is = |kinds: &[&str]| kinds.iter().any(|kind| extension.eq_ignore_ascii_case(kind));
+    if stem.is_empty() || stem.ends_with('/') {
+        None
+    } else if is(&["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tif", "tiff", "heic", "heif"]) {
+        Some(Media::Image)
+    } else if is(&["mp4", "m4v", "mov"]) {
+        Some(Media::Video)
+    } else {
+        None
+    }
+}
+
 /// The path an image or video tile's `path` names on its host. A `file://` URL is percent-encoded.
 pub fn media_file(path: &str) -> Option<Cow<'_, str>> {
     let Some(rest) = path.strip_prefix("file://") else {

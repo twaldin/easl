@@ -154,6 +154,11 @@ impl Reply {
         self.out.is_closed()
     }
 
+    /// Resolves once nobody waits for it any more.
+    pub async fn closed(&self) {
+        self.out.closed().await;
+    }
+
     fn fail(&self, id: &str, code: &str, message: &str) {
         #[derive(Serialize)]
         struct Line<'a> {

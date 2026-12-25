@@ -3,6 +3,7 @@
 //! on that host, only while the panel is open, and end with it.
 
 use super::live::before_deadline;
+use super::preview::{Media, media};
 use super::{CodeHost, Link, Relay, TransportError, io_error};
 use crate::model::rfc3339;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -153,7 +154,7 @@ pub struct WorkItem {
     /// An object on a board.
     #[serde(default)]
     pub object: Option<SharedString>,
-    /// Paths under the board's root.
+    /// Whole paths on the board's host.
     #[serde(default)]
     pub image: Option<SharedString>,
     #[serde(default)]
@@ -259,6 +260,10 @@ fn tidy(items: &mut Vec<Arc<WorkItem>>, left: &mut usize, depth: usize) -> usize
         item.steps.truncate(ROWS);
         item.steps.iter_mut().for_each(one_line);
         item.actions.iter_mut().for_each(|action| one_line(&mut action.label));
+        // The panel reads these, and the desktop's own viewer may open them, which would run some other files.
+        for (path, kind) in [(&mut item.image, Media::Image), (&mut item.video, Media::Video)] {
+            path.take_if(|path| !path.starts_with('/') || path.contains(char::is_control) || media(path) != Some(kind));
+        }
         item.url.take_if(|url| !(url.starts_with("https://") || url.starts_with("http://")));
         if item.items.is_empty() {
             leaves += 1;
@@ -614,7 +619,10 @@ impl Commands {
         let mut words = String::new();
         for word in ["/bin/sh", "-c", RUN, "easl"].iter().chain(args) {
             // The helper reads its input by lines.
-            words += &Relay::quoted(word).replace('\n', r#"'"$nl"'"#);
+            for (at, line) in word.split('\n').enumerate() {
+                words += if at == 0 { "" } else { r#""$nl""# };
+                words += &Relay::quoted(line);
+            }
             words.push(' ');
         }
         let (reply, answer) = channel::bounded(1);
@@ -887,6 +895,27 @@ mod tests {
         assert_eq!((b.state, b.at, b.items[0].state), (WorkState::Idle, None, WorkState::Failed));
     }
 
+    /// The panel reads these files, and hands them to the desktop's own viewer.
+    #[test]
+    fn a_feed_can_only_open_pictures_and_videos_by_their_whole_path() {
+        let refused = [
+            "file:///home/a/page.png", "https://example.com/a.png", "chart.png", "~/chart.png", "/home/a/run.desktop",
+            "/home/a/page.html", "/home/a/png", "/home/a/.png", "/home/a/a.png\n.desktop", "-x.png", "",
+        ];
+        let items: Vec<_> = refused.iter().map(|path| serde_json::json!({"id": "a", "title": "a", "image": path, "video": path}))
+            .chain([
+                serde_json::json!({"id": "a", "title": "a", "image": "/srv/shots/a b.PNG", "video": "/srv/clip.mp4"}),
+                serde_json::json!({"id": "a", "title": "a", "image": "/srv/clip.mp4", "video": "/srv/a.png"}),
+            ])
+            .collect();
+        let output = serde_json::json!({"version": 1, "sections": [{"id": "s", "items": items}]});
+        let sections = read_sections(output.to_string().as_bytes()).unwrap();
+        let files: Vec<_> = sections[0].items.iter().map(|item| (item.image.as_deref(), item.video.as_deref())).collect();
+        let (kept, dropped) = (files[refused.len()], [&files[..refused.len()], &files[refused.len() + 1..]].concat());
+        assert_eq!(kept, (Some("/srv/shots/a b.PNG"), Some("/srv/clip.mp4")));
+        assert_eq!(dropped, vec![(None, None); refused.len() + 1]);
+    }
+
     #[test]
     fn a_section_holds_at_most_200_rows_and_still_says_how_many_there_are() {
         let items: Vec<_> = (0..90)
@@ -962,6 +991,11 @@ wait
                 smol::block_on(commands.run(&argv, Duration::from_secs(within)))
             };
             assert_eq!(run(&["/bin/sh", "-c", "printf 'a\n%s' \"$1\"", "sh", "it's\n$HOME"], 20).unwrap(), b"a\nit's\n$HOME", "far: {far}");
+            // Each of them ends or begins a line with a quote, or has nothing but one on it.
+            for word in ["don't\n", "x'\ny", "'\n'", "\n", "a\n\n'b'\n", "\\\n'\"\n$x `y`\n#"] {
+                let said = run(&["printf", "%s.", word], 20).unwrap();
+                assert_eq!(String::from_utf8(said).unwrap(), format!("{word}."), "far: {far}");
+            }
             assert_eq!(run(&["/bin/sh", "-c", "echo no; echo ' why not ' >&2; exit 3"], 20).unwrap_err(), "why not");
             assert_eq!(run(&["/bin/sh", "-c", "exit 3"], 20).unwrap_err(), "Exit 3");
             assert_eq!(run(&["no-such-program"], 20).unwrap_err(), "no-such-program: not found");

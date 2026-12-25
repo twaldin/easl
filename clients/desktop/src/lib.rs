@@ -16,8 +16,8 @@ pub use transport::{authenticate_peer, probe_local_socket};
 pub use transport::{AttentionLifecycle, BrowserCommand, browser_call, browser_surface, client_link, follow_board_attention};
 #[cfg(feature = "viewer")]
 pub use transport::{
-    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, PreviewError,
-    changes_preview, code_preview, expand_tabs, image_original, image_preview, media_file, note_preview, tile_render_preview,
+    CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, Media, PreviewError,
+    changes_preview, code_preview, expand_tabs, image_original, image_preview, media, media_file, note_preview, tile_render_preview,
     HostFile, api_call, copy_host_file,
     FollowPlace, follow_history, reaim_follow_file,
 };

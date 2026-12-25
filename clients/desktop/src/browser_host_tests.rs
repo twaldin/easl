@@ -38,6 +38,7 @@ fn a_download_never_replaces_a_file_or_leaves_its_folder() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "a file is left outside of the folder");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_desktop_says_where_downloads_go() {
     let home = Path::new("/home/ada");
@@ -54,15 +55,16 @@ fn tile() -> Tile {
 }
 
 /// A tile with a page that no browser has, and the calls that the page gets.
-fn open() -> (BrowserHost, Arc<Tab>, Arc<Live>, Receiver<web_engine::Queued>) {
-    let (host, _) = BrowserHost::new(Arc::default(), Some("/none".into()));
+pub(in crate::viewer) fn open() -> (BrowserHost, Arc<Tab>, Arc<Live>, Receiver<web_engine::Queued>) {
+    let (host, _) = BrowserHost::new(Arc::default(), Some("/dev/null".into()));
     let board = BoardKey::new(easl_desktop::Link::Relay(easl_desktop::Relay::command("a").unwrap()), "brd_a".into());
     let tab = host.0.put(&board, "obj_a", tile());
     let (page, calls) = Page::fake();
     let live = Live {
         page,
         shared: Arc::downgrade(&host.0),
-        profile: Arc::new(Profile::new("/none/default".into())),
+        // No browser can start in it.
+        profile: Arc::new(Profile::new("/dev/null/default".into())),
         tab: Mutex::new(Arc::downgrade(&tab)),
         opener: None,
         state: Mutex::new(State { visible: true, told_shown: true, ..State::default() }),
@@ -99,8 +101,183 @@ fn calls(queued: &Receiver<web_engine::Queued>) -> Vec<(String, Value)> {
     }).collect()
 }
 
-fn go_to(live: &Arc<Live>, url: &str) {
+pub(in crate::viewer) fn go_to(live: &Arc<Live>, url: &str) {
     hear(live, "Page.frameNavigated", json!({"type": "Navigation", "frame": {"id": "T", "url": url}}));
+}
+
+/// The page's own script world is there, in the document that came last.
+fn context(live: &Arc<Live>, id: &str) {
+    hear(live, "Runtime.executionContextCreated", json!({"context": {"uniqueId": id, "name": WORLD, "auxData": {"frameId": "T"}}}));
+}
+
+/// The next script that the page is to run, once it is there.
+async fn script(queued: &Receiver<web_engine::Queued>) -> Value {
+    loop {
+        let call = sent(&queued.recv().await.unwrap());
+        if call["method"] == "Runtime.evaluate" {
+            return call;
+        }
+    }
+}
+
+fn command(method: &str, params: Value) -> Command {
+    Command::parse(method, &params).unwrap_or_else(|_| panic!("{method} is a command"))
+}
+
+/// It may be a password.
+#[test]
+fn what_waits_behind_a_paste_does_not_reach_another_page() {
+    let (_host, tab, live, queued) = open();
+    let _outputs = local(&tab);
+    go_to(&live, "https://example.com/");
+    let given = |leaves: bool| {
+        calls(&queued);
+        let page = live.clone();
+        let (send, input) = channel::unbounded();
+        for event in [
+            Input::Paste(Box::pin(async move {
+                if leaves {
+                    go_to(&page, "https://other.example/");
+                }
+                Some(Clip::Text("pasted".into()))
+            })),
+            Input::Event(json!({"kind": "text", "text": "typed"})),
+            Input::Event(json!({"kind": "mouse", "action": "up", "x": 1, "y": 1})),
+        ] {
+            assert!(send.try_send(event).is_ok());
+        }
+        send.close();
+        smol::block_on(tab.drive(&live, &input, &channel::unbounded().0, &mut Held::default()));
+        calls(&queued).into_iter().filter(|(method, _)| method.starts_with("Input."))
+            .map(|(_, params)| params["text"].as_str().or(params["type"].as_str()).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(given(false), ["pasted", "typed", "mouseReleased"]);
+    assert_eq!(given(true), ["mouseReleased"], "a button stays down, or the new page was typed into");
+}
+
+/// The page may leave while the browser is waited for, or before its scripts can run.
+#[test]
+fn an_agent_fills_only_the_page_that_was_there_when_it_asked() {
+    for early in [true, false] {
+        let (host, tab, live, queued) = open();
+        go_to(&live, "https://example.com/");
+        hear(&live, "Page.domContentEventFired", json!({}));
+        calls(&queued);
+        let kept = early.then(|| smol::block_on(host.0.adopting.lock()));
+        let fill = tab.run(command("browser.fill", json!({"selector": "#q", "text": "secret"})), None);
+        let (filled, ()) = smol::block_on(future::zip(fill, async {
+            go_to(&live, "https://other.example/");
+            context(&live, "U");
+            hear(&live, "Page.domContentEventFired", json!({}));
+            drop(kept);
+        }));
+        assert_eq!(filled.unwrap_err().code, "js_error", "early: {early}");
+        assert!(calls(&queued).iter().all(|(method, _)| method != "Runtime.evaluate"), "the new page was filled");
+    }
+}
+
+/// A page may open windows, play sound and more once it believes that its user pressed something.
+#[test]
+fn a_page_that_is_only_looked_at_does_not_take_it_for_the_user() {
+    let (_host, tab, live, queued) = open();
+    go_to(&live, "https://example.com/");
+    context(&live, "U");
+    hear(&live, "Page.domContentEventFired", json!({}));
+    for (method, params, acts) in [
+        ("browser.snapshot", json!({}), false),
+        ("browser.url.get", json!({}), false),
+        ("browser.wait", json!({"selector": "a"}), false),
+        ("browser.click", json!({"selector": "a"}), true),
+    ] {
+        let (_, gesture) = smol::block_on(future::zip(tab.run(command(method, params), None), async {
+            let call = script(&queued).await;
+            live.page.reply(&call, json!({"result": {"type": "object", "value": {"value": true}}}));
+            call["params"]["userGesture"].clone()
+        }));
+        assert_eq!(gesture, acts, "{method}");
+    }
+}
+
+/// The browser would open these itself, without a question.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_of_another_app_waits_for_the_user_who_followed_it() {
+    let (_host, tab, live, _calls) = open();
+    go_to(&live, "https://example.com/");
+    hear(&live, "Page.domContentEventFired", json!({}));
+    let output = local(&tab);
+    let asked = |url: &str| {
+        hear(&live, "Page.frameRequestedNavigation", json!({"frameId": "T", "url": url, "disposition": "currentTab"}));
+        std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|output| if let Output::Dialog(dialog) = output { Some(dialog.message) } else { None })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asked("mailto:ada@example.com"), [""; 0], "a page asked by itself");
+    tab.acted();
+    for url in ["mailto:ada@example.com", "slack:channel"] {
+        assert_eq!(asked(url), [format!("Open {url} in its app?")]);
+    }
+    assert_eq!(asked("https://example.com/b"), [""; 0]);
+    lock(&live.state).navigating = 0;
+    asked("mailto:ada@example.com");
+    assert!(lock(&live.state).is(&Until::Interactive), "the page was waited for as if it left");
+}
+
+/// The browser loads a link that the user opens aside before the app can listen to it.
+#[test]
+fn a_page_that_loaded_before_it_was_listened_to_is_taken_as_it_is() {
+    let (_host, tab, live, queued) = open();
+    live.catch_up(&json!({"frameTree": {"frame": {"id": "T", "url": "https://example.com/aside", "urlFragment": "#b"}}}));
+    assert_eq!(live.url(), "https://example.com/aside#b");
+    let soon = Instant::now() + Duration::from_secs(10);
+    let (loaded, ()) = smol::block_on(future::zip(tab.until(&Until::Complete, soon), async {
+        loop {
+            let call = sent(&queued.recv().await.unwrap());
+            match call["method"].as_str() {
+                Some("Page.createIsolatedWorld") => {
+                    context(&live, "U");
+                    live.page.reply(&call, json!({"executionContextId": 2}));
+                }
+                Some("Runtime.evaluate") => {
+                    return live.page.reply(&call, json!({"result": {"type": "string", "value": "complete"}}));
+                }
+                _ => {}
+            }
+        }
+    }));
+    assert!(loaded.is_ok(), "it was waited for, though it was there");
+}
+
+/// Its agent must not go on in a page that nobody has any more.
+#[test]
+fn a_tile_that_leaves_a_board_in_a_tab_behind_ends_what_waits_in_it() {
+    let (host, tab, live, queued) = open();
+    let board = tab.key.0.clone();
+    host.0.identity.set(easl_desktop::client_link::Identity::claim(None).into()).unwrap();
+    let listed = |drawer: &str| -> Vec<BoardObject> {
+        serde_json::from_str(&json!([{
+            "id": "obj_a", "type": "browser", "frame": {"x": 0, "y": 0, "w": 720, "h": 460}, "z": 0, "rev": 1,
+            "props": {"url": "https://example.com/", "drawingMachine": {"id": drawer}},
+        }]).to_string()).unwrap()
+    };
+    let mine = host.0.identity.get().unwrap().id().to_owned();
+    host.sync(&board, &listed(&mine), true);
+    // The tab behind was read before the board came to the front.
+    host.sync(&board, &[], false);
+    assert!(!tab.is_closed(), "an old listing closed a page in view");
+    host.leave(&board);
+    host.sync(&board, &listed(&mine), false);
+    assert!(!tab.is_closed());
+
+    go_to(&live, "https://example.com/");
+    context(&live, "U");
+    let wait = tab.run(command("browser.wait", json!({"selector": "#later"})), None);
+    let (waited, ()) = smol::block_on(future::zip(wait, async {
+        script(&queued).await;
+        host.sync(&board, &listed("another machine's"), false);
+    }));
+    assert_eq!(waited.unwrap_err().code, "not_found");
 }
 
 /// A wait must not be done with the page that is being left.

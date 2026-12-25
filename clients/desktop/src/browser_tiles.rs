@@ -282,14 +282,16 @@ impl Browsers {
         false
     }
 
+    pub(super) fn host(&self) -> Option<&BrowserHost> {
+        self.host.as_ref()
+    }
+
     pub(super) fn prune(&mut self, scene: &Scene) {
         if self.place.as_ref().is_none_or(|place| place.board() != scene.board || Some(place.link()) != self.link.as_ref()) {
             self.place = self.link.clone().map(|link| BoardKey::new(link, scene.board.clone()));
         }
         if let (Some(host), Some(place)) = (&self.host, &self.place) {
-            host.sync(place, scene.objects.iter()
-                .filter(|object| object.kind == Kind::Browser && host.draws(object.drawing_machine.as_deref()))
-                .filter_map(|object| Some((&*object.id, Tile::of(object)?))));
+            host.sync(place, &scene.objects, true);
         }
         self.failed.retain(|id, _| {
             scene

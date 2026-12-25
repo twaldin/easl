@@ -970,7 +970,7 @@ impl Viewer {
             _ => return false,
         };
         self.answering.place = Place::Tile;
-        self.reveal_on_tile(&self.selection.single().unwrap_or_default().to_owned());
+        self.reveal_on_tile(self.selection.single().unwrap_or_default());
         all
     }
 

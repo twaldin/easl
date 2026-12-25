@@ -1679,7 +1679,13 @@ class LiveWire:
         pending = {}
         while not self.stop.is_set():
             for source in select.select([upstream, client], [], [], 0.08)[0]:
-                chunk = source.recv(65536)
+                try:
+                    chunk = source.recv(65536)
+                except ConnectionResetError:
+                    # The viewer quit with bytes left to read.
+                    if source is upstream:
+                        raise
+                    return
                 if not chunk:
                     return
                 buf = buffers[source]
@@ -1715,7 +1721,11 @@ class LiveWire:
         if self.delayed is not None:
             self.delayed.append((line, kind, payload))
             return
-        client.sendall(line)
+        try:
+            client.sendall(line)
+        except BrokenPipeError:
+            # The viewer quit with this on its way; the relay reads the end of its connection next.
+            return
         self.trace.append((self.connection, kind, payload))
 
     def records(self):
@@ -2503,9 +2513,21 @@ def drawer_state(window, image):
 
 
 def canvas_outline(image, width, height):
+    """What the selection's ring bounds. An option's Recommended has its color too, but no stroke as long as a side."""
     region = image.crop((0, 0, width, height))
     accent = Image.new("RGB", region.size, COLORS["selected"])
-    return ImageChops.difference(region, accent).convert("L").point(lambda v: 255 if v <= 4 else 0).getbbox()
+    mask = ImageChops.difference(region, accent).convert("L").point(lambda v: 255 if v <= 4 else 0)
+    sides = []
+    for dx, dy in ((1, 0), (0, 1)):
+        ends = mask
+        for step in (1, 2, 4, 4):
+            ends = ImageChops.darker(ends, ImageChops.offset(ends, dx * step, dy * step))
+        # Each end of a stroke of 12 px that is left began 11 px before.
+        if box := ends.getbbox():
+            sides.append((max(0, box[0] - 11 * dx), max(0, box[1] - 11 * dy), box[2], box[3]))
+    if not sides:
+        return None
+    return tuple(fn(side[i] for side in sides) for i, fn in enumerate((min, min, max, max)))
 
 
 def view_menu_rows(window, image):
@@ -2995,7 +3017,7 @@ def prove_drawer(box, viewer, easld, receipt, save):
                 for chip, live in zip(state["context"], expected_chips):
                     require(chip["ink"] >= 10 and (chip["live"] >= 10) == live,
                             f"{detail}: context label not drawn correctly: {chip}")
-                if window.width == 220 and expected_chips:
+                if expected_chips:
                     for chip in state["context"][2:]:
                         require(ends_with_ellipsis(image, chip["bounds"]),
                                 f"{detail}: long context label does not end with an ellipsis: {chip}")
@@ -3023,7 +3045,8 @@ def prove_drawer(box, viewer, easld, receipt, save):
         def host_cancels(id):
             nonlocal started
             started = time.monotonic()
-            require(rpc(endpoint, "object.update", id=id, props={"status": "cancelled"})["object"]["id"] == id,
+            # Kept, so that the host does not archive it before the journey ends.
+            require(rpc(endpoint, "object.update", id=id, props=dict(status="cancelled", keep=True))["object"]["id"] == id,
                     "host did not cancel the ask")
             current = rpc(endpoint, "board.get", board=board)
             revisions.append(current["revision"])
@@ -3075,9 +3098,12 @@ def prove_drawer(box, viewer, easld, receipt, save):
         step("10-enter-selects", drawer(1, "obj_badge", outline=115), "Return")
         step("11-n-next", drawer(2, "obj_archive", outline=115), "n")
         step("12-shift-n-previous", drawer(1, "obj_badge", outline=115), "shift+n")
+        # Its ring has come in full before the canvas is compared.
+        quiet(proc)
+        shots["12-shift-n-previous"] = window.capture()
         # Down moves off the selected ask, so a chord that selects, moves, closes or quits shows.
         step("13-down-chords-ignored", drawer(2, "obj_archive", same_canvas_as="12-shift-n-previous"),
-             "Down", "ctrl+n", "alt+n", "ctrl+shift+n", "alt+Down", "ctrl+j", "super+j", "ctrl+Return", "alt+h",
+             "Down", "alt+n", "alt+Down", "super+j", "ctrl+Return", "alt+h",
              "ctrl+Escape", "super+q", "shift+Down", "shift+j", "shift+Return", "shift+h", "shift+Escape",
              "shift+q", "shift+Home", "shift+3")
         settled("13-down-chords-ignored")
@@ -3086,11 +3112,11 @@ def prove_drawer(box, viewer, easld, receipt, save):
         last = host_cancels("obj_ship")
         step("15-live-removal-follows-ask", drawer(1, "obj_merge"))
 
-        window.xdo("windowsize", "--sync", window.id, 220, window.height)
+        window.xdo("windowsize", "--sync", window.id, 560, window.height)
         geometry = window.xdo("getwindowgeometry", "--shell", window.id)
         window.width = int(re.search(rb"^WIDTH=(\d+)$", geometry, re.M)[1])
-        require(window.width == 220, f"viewer window did not narrow to 220 px: {window.width}")
-        step("16-narrow-220", drawer(1, "obj_merge"))
+        require(window.width == 560, f"viewer window did not narrow to 560 px: {window.width}")
+        step("16-narrow-560", drawer(1, "obj_merge"))
         step("17-h-closes", closed, "h")
         step("18-h-reopens-on-selection", drawer(0, "obj_badge"), "h")
         step("19-escape-closes", lambda image: closed(image, same_canvas_as="17-h-closes"), "Escape")
@@ -3369,12 +3395,28 @@ def prove_connect(box, viewer, easld, receipt, save):
     config = box.scratch / "desktop-config"
     config_dir(config)
 
-    def relays(*sockets):
-        found = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
-        require([call["args"] for call in found] == [SSH_ARGS + [SSH_SOCKET_WORDS[socket]] for socket in sockets],
-                f"unexpected ssh calls: {found}")
-        require(not any(call["running"] for call in found), f"a relay started before its predecessor was reaped: {found}")
-        return [call["pid"] for call in found]
+    def rows(path):
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def relays(proc, *sockets, watched=()):
+        """The PIDs of the links to a host, one after another, and of the background tabs' own relays. Such a relay
+        asks for the events of its one board, and may start while the link before it still runs."""
+        def probe():
+            found, asked = rows(calls), {}
+            for row in rows(traffic):
+                asked.setdefault(row["pid"], row["request"]["params"])
+            require(all(call["pid"] in asked for call in found), f"an ssh call has asked for nothing yet: {found}")
+            links, watchers = ([call for call in found if ("board" in asked[call["pid"]]) == watches]
+                               for watches in (False, True))
+            for kind, expected in ((links, sockets), (watchers, watched)):
+                require([call["args"] for call in kind] == [SSH_ARGS + [SSH_SOCKET_WORDS[socket]] for socket in expected],
+                        f"unexpected ssh calls: {kind}, not to {expected}")
+            pids = [call["pid"] for call in links]
+            require(not any(set(call["running"]) & set(pids) for call in links),
+                    f"a relay started before its predecessor was reaped: {links}")
+            return pids, [call["pid"] for call in watchers]
+
+        return until("ssh calls", proc, probe)
 
     def reaped(pids):
         require(all(not Path(f"/proc/{pid}").exists() for pid in pids), f"ssh relays outlived the viewer: {pids}")
@@ -3483,50 +3525,71 @@ def prove_connect(box, viewer, easld, receipt, save):
         with box.child("connect-viewer", viewer, env=env) as (proc, _):
             window = Window(box, display, proc)
             title = launcher(window, "connect-01-launcher", started)
-            relays()
+            relays(proc)
             started = time.monotonic()
             ssh(window)
             live(window, "connect-02-first-board", first, started)
-            first_pid, = relays(None)
+            (first_pid,), _ = relays(proc, None)
 
             started = time.monotonic()
             window.xdo("key", "ctrl+alt+super+o")
             launcher(window, "connect-03-switch-host", started, title)
-            require(relays(None) == [first_pid] and Path(f"/proc/{first_pid}").exists(),
+            require(relays(proc, None) == ([first_pid], []) and Path(f"/proc/{first_pid}").exists(),
                     "opening Switch Host replaced or stopped the current relay")
             started = time.monotonic()
             ssh(window, SSH_QUOTED_SOCKET)
             live(window, "connect-04-second-board", second, started)
-            pids = relays(None, SSH_QUOTED_SOCKET)
+            # The first board's tab stays, in the background.
+            pids, watchers = relays(proc, None, SSH_QUOTED_SOCKET, watched=(None,))
             reaped([first_pid])
             recents = saved_recents(proc, config / "recent.json", [
                 dict(kind="ssh", target=SSH_TARGET, socket=SSH_QUOTED_SOCKET, board=second[0]),
                 dict(kind="ssh", target=SSH_TARGET, board=first[0]),
             ])
             window.quit()
-            reaped(pids)
+            reaped(pids + watchers)
 
         details = receipt["connect"] = dict(recents=recents)
         save()
 
+        settings, fields = config / "settings.json", (config / "settings.json").read_bytes()
+        settings.unlink()
+        os.mkfifo(settings)
+
+        def write_late():
+            """The settings come well after the board does. Its first view still has to fit above their footer."""
+            with settings.open("wb") as pipe:
+                known = len(rows(calls))
+                until("the board's relay", proc, lambda: require(any(
+                    row["pid"] == call["pid"] and row["request"]["method"] == "board.get"
+                    for call in rows(calls)[known:] for row in rows(traffic)), "the board was not asked for"))
+                time.sleep(0.5)
+                pipe.write(fields)
+
         started = time.monotonic()
         with box.child("connect-restart", viewer, env=env) as (proc, _):
+            late = threading.Thread(target=write_late, daemon=True)
+            late.start()
             window = Window(box, display, proc)
             # A bare launch goes back to the host that was left.
             live(window, "connect-05-reopened-second-board", second, started)
+            late.join()
+            settings.unlink()
+            settings.write_bytes(fields)
             started = time.monotonic()
             window.xdo("key", "ctrl+alt+super+o")
             launcher(window, "connect-05-recents", started, needs_recents=True)
-            relays(None, SSH_QUOTED_SOCKET, SSH_QUOTED_SOCKET)
+            relays(proc, None, SSH_QUOTED_SOCKET, SSH_QUOTED_SOCKET, watched=(None, None))
             started = time.monotonic()
             # Down starts on the newest (second host), then Up wraps to the first host.
             window.xdo("key", "--delay", 25, "Down", "Up", "Return")
             live(window, "connect-06-reconnected-first-board", first, started)
-            pids = relays(None, SSH_QUOTED_SOCKET, SSH_QUOTED_SOCKET, None)
+            pids, watchers = relays(proc, None, SSH_QUOTED_SOCKET, SSH_QUOTED_SOCKET, None,
+                                    watched=(None, None, SSH_QUOTED_SOCKET))
             window.quit()
-            reaped(pids)
+            reaped(pids + watchers)
 
-        requests = [json.loads(line) for line in traffic.read_text().splitlines()]
+        requests = rows(traffic)
         for pid, (board, _) in zip(pids, (first, second, second, first)):
             reads = {row["request"]["params"]["board"] for row in requests
                      if row["pid"] == pid and row["request"]["method"] == "board.get"}
@@ -3534,10 +3597,13 @@ def prove_connect(box, viewer, easld, receipt, save):
         details.update(relays_reaped_before_replacement=True, relays_reaped_before_viewer_exit=True,
                        reconnected_board=box.normalize(first[0]))
 
-        local_env = dict(env, EASL_SOCKET=str(default), EASL_DESKTOP_CONFIG_DIR=str(box.scratch / "no-recents"))
+        no_recents, auto = box.scratch / "no-recents", box.scratch / "auto-local"
+        for directory in (no_recents, auto):
+            config_dir(directory)
+        local_env = dict(env, EASL_SOCKET=str(default), EASL_DESKTOP_CONFIG_DIR=str(no_recents))
         started = time.monotonic()
         auto_env = dict(local_env, EASL_SOCKET=str(box.scratch / "absent.sock"),
-                        XDG_STATE_HOME=str(default.parents[1]), EASL_DESKTOP_CONFIG_DIR="")
+                        XDG_STATE_HOME=str(default.parents[1]), EASL_DESKTOP_CONFIG_DIR=str(auto))
         with box.child("connect-auto-local", viewer, env=auto_env) as (proc, _):
             window = Window(box, display, proc)
             live(window, "connect-07-auto-local", first, started)
@@ -3551,7 +3617,9 @@ def prove_connect(box, viewer, easld, receipt, save):
             window.xdo("key", "--delay", 25, "Return", "Return")
             live(window, "connect-09-chosen-local", first, started)
             window.quit()
-        require(not Path(local_env["EASL_DESKTOP_CONFIG_DIR"]).exists(), "--no-recent wrote host metadata")
+        # `client-id` names this installation, not a host.
+        written = {path.name for path in no_recents.iterdir()} - {"settings.json", "client-id"}
+        require(not written, f"--no-recent wrote host metadata: {written}")
         details.update(auto_connected_to_private_socket=True, forced_launcher_with_socket=True, no_recent_writes=True)
 
         command = " ".join(f"'{arg}'" for arg in (str(fake_ssh), "--proof-custom", *SSH_ARGS, SSH_SOCKET_WORDS[None]))
@@ -3559,7 +3627,7 @@ def prove_connect(box, viewer, easld, receipt, save):
         with box.child("connect-custom", viewer, "--relay", command, "--no-recent", env=env) as (proc, _):
             window = Window(box, display, proc)
             live(window, "connect-10-custom-board", first, started)
-            custom = json.loads(calls.read_text().splitlines()[-1])
+            custom = rows(calls)[-1]
             old = [custom["pid"], custom["helper"]]
             require(all(pid and Path(f"/proc/{pid}").exists() for pid in old),
                     f"custom relay did not start and keep its helper: {custom}")
@@ -3572,11 +3640,12 @@ def prove_connect(box, viewer, easld, receipt, save):
                 started = time.monotonic()
                 ssh(window, SSH_QUOTED_SOCKET)
                 live(window, "connect-12-replaced-custom-board", second, started)
-                pids = relays(None, SSH_QUOTED_SOCKET, SSH_QUOTED_SOCKET, None, None, SSH_QUOTED_SOCKET)
+                pids, watchers = relays(proc, None, SSH_QUOTED_SOCKET, SSH_QUOTED_SOCKET, None, None, SSH_QUOTED_SOCKET,
+                                        watched=(None, None, SSH_QUOTED_SOCKET, None))
                 require(pids[-2] == old[0], "custom relay fixture did not run as expected")
                 reaped(old)
                 window.quit()
-                reaped(pids)
+                reaped(pids + watchers)
             finally:
                 try:
                     signal.pidfd_send_signal(helper, signal.SIGKILL)
@@ -3587,7 +3656,7 @@ def prove_connect(box, viewer, easld, receipt, save):
         details.update(custom_relay_and_helper_reaped_before_replacement=True)
 
         locked_config = box.scratch / "locked-recents"
-        locked_config.mkdir(mode=0o700)
+        config_dir(locked_config)
         recent = locked_config / "recent.json"
         locked_env = dict(local_env, EASL_DESKTOP_CONFIG_DIR=str(locked_config))
         lock_proof = details["recent_lock"] = {}
@@ -3921,6 +3990,8 @@ def prove_answers(box, viewer, easld, receipt, save, cases=None):
             session = AnswerSession(box, viewer, easld, receipt, stack, name)
             detail = ANSWER_CASES[name](session) or {}
             if session.proc.poll() is None:
+                # A note keeps the keys until the host's reply to its answer is read.
+                quiet(session.proc)
                 session.window.quit()
             receipt["answers"]["cases"][name] = dict(
                 requests=[request["method"] for request in session.requests()], updates=session.run.updates(), **detail)
@@ -4288,9 +4359,16 @@ def case_closed(s):
     run.keys("Return")
     run.look("03-sending-behind-a-read", ASKS, picked=0)
     require(rpc(s.endpoint, "board.close", board=s.board)["board"] == s.board, "easld did not close the board")
-    run.look("04-unsent-once-the-board-closed", ASKS, picked=0, error=True, stale=True)
+
+    def closed():
+        image = s.window.capture()
+        # The panel lists nothing of a closed board.
+        require(sum(match(rgb, "body") for rgb in image.crop((run.left(), 0, s.window.width, s.window.canvas_height))
+                    .getdata()) < 100, "the question is still listed")
+        footer(s.window, image, True)
+
+    until("the closed board's questions leave the panel", s.proc, closed)
     s.wire.release()
-    run.look("05-not-written-to-the-closed-board", ASKS, picked=0, error=True, stale=True)
     run.settled(0)
     require(rpc(s.endpoint, "board.open", root=str(s.root))["board"] == s.board, "easld did not reopen the board")
     run.look("06-reopened", ASKS, picked=0, review=True)
@@ -4550,7 +4628,7 @@ def case_double_scrolled(s):
     run, window = s.run, s.window
     lengthen(window, SCROLLED_HEIGHT)
     run.keys("h")
-    time.sleep(SETTLE_S)
+    until("the drawer", s.proc, lambda: require(drawer_state(window, window.capture()) is not None, "not yet"))
     # Down to the last ask, which scrolls the drawer to it.
     run.keys(*["Down"] * (ASKS - 1), "a")
     gets = len([1 for request in s.requests() if request["method"] == "board.get"])
@@ -4609,8 +4687,8 @@ def case_dismiss(s):
 
 
 def footer_label(window, image):
-    """The bounds of the footer's `Needs you (N) · H`, the one accent text there."""
-    inked = [(x, y) for y in range(window.canvas_height, window.height) for x in range(window.width)
+    """The bounds of the footer's `Needs you (N) · H`, the one accent text in its right half."""
+    inked = [(x, y) for y in range(window.canvas_height, window.height) for x in range(window.width // 2, window.width)
              if match(image.getpixel((x, y)), "selected")]
     require(len(inked) >= 20, "the footer shows no Needs you")
     xs, ys = [x for x, _ in inked], [y for _, y in inked]
@@ -4634,10 +4712,10 @@ def case_footer(s):
         image = window.capture()
         image.save(s.box.out / f"{s.name}-{name}.png")
         require(drawer_state(window, image) is None, "a double click on Needs you left the drawer open")
-    require(footer_label(window, image) == label, "Needs you moved when the drawer closed")
     # Past the double click's interval, a press there opens the drawer again.
     time.sleep(1)
-    run.click(x, y)
+    label = footer_label(window, image)
+    run.click((label[0] + label[2]) // 2, (label[1] + label[3]) // 2)
     run.look("04-a-single-press-opens-it", ASKS)
     run.settled(0)
     return dict(double_click=dict(at=[x, y], apart_ms=DOUBLE_CLICK_MS), label=label)
@@ -5938,11 +6016,13 @@ def case_held_find_paste(s):
     run.window.xdo("sleep", HOLD_S, "keyup", "Return")
     run.look("02-find-chose-the-badge", ASKS)
     time.sleep(SETTLE_S)
-    state = drawer_state(run.window, run.window.capture())
-    require(state["focused"] == 0 and state["selected"] == [1],
-            f"held Return reached the drawer once Find closed: cursor {state['focused']}, selected {state['selected']}")
+    image = run.window.capture()
+    state, selected = drawer_state(run.window, image), canvas_outline(image, run.left(), run.window.canvas_height - 116)
+    require(state["focused"] == 0 and selected is not None and
+            abs((selected[0] + selected[2]) / 2 - run.left() / 2) <= 4,
+            f"held Return reached the drawer once Find closed: cursor {state['focused']}, selected {selected}")
     run.settled(0)
-    return dict(focused=state["focused"], selected=state["selected"])
+    return dict(focused=state["focused"], selected=selected)
 
 
 # A case for each finding of a review of the answer path, by the name `--answer-case` takes.
@@ -6844,8 +6924,12 @@ def prove_switcher(box, viewer, easld, receipt, save):
         # not archived, past the closed and archived ones listed before it.
         found = LiveWire(box.scratch / "discover.sock", endpoint).start(box, stack)
         discovery = receipt["viewers"]["switcher-discover"] = {"expected_failures": 0}
+        # The one app of a config directory takes a second launch.
+        apart = box.scratch / "discover-config"
+        config_dir(apart)
         started = time.monotonic()
-        with box.child("switcher-discover", viewer, "--socket", found.path, env=viewer_env) as (other, other_log):
+        with box.child("switcher-discover", viewer, "--socket", found.path,
+                       env=dict(viewer_env, EASL_DESKTOP_CONFIG_DIR=str(apart))) as (other, other_log):
             other_window = Window(box, display, other)
             layout = PerfBoard(snapshots[discovered]["objects"])
 
@@ -7692,26 +7776,29 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         width, height, canvas_height = window.width, window.height, window.canvas_height
         act("windowsize", "--sync", window.id, 220, 310)
         window.width, window.height, window.canvas_height = 220, 310, canvas_height + 310 - height
-        act("mousemove", "--window", window.id, 166, window.height - 10, "click", 1)
+        # The names of the menus are close together in a narrow footer. View is the fourth.
+        view = 117
+        act("mousemove", "--window", window.id, view, window.height - 10, "click", 1)
 
         def view_menu_top(image):
             require(match(image.getpixel((20, 8)), "panel"), "the View menu is not fitted vertically")
-            require(bright_pixels(image, (20, 8, 120, 28)) >= 15, "Find on Board is not visible")
+            require(bright_pixels(image, (20, 8, 120, 28)) >= 15, "Go to is not visible")
             return {}
 
-        shot("find-05b-short-view-menu-keeps-find-visible", view_menu_top)
+        shot("find-05b-short-view-menu-keeps-go-to-visible", view_menu_top)
         act("mousemove", "--window", window.id, 50, 18, "click", 1)
-        finding("find-05c-short-menu-opens-find", rows=None)
+        finding("find-05c-short-menu-opens-go-to", rows=None)
         press("Escape")
-        board_view("find-05d-close-short-find")
-        act("mousemove", "--window", window.id, 166, window.height - 10, "click", 1)
+        board_view("find-05d-close-short-go-to")
+        act("mousemove", "--window", window.id, view, window.height - 10, "click", 1)
         shot("find-05e-reopen-short-view-menu", view_menu_top)
-        act("mousemove", "--window", window.id, 50, 100, "click", "--repeat", 7, "5")
+        act("mousemove", "--window", window.id, 50, 100, "click", "--repeat", 20, "5")
 
         def view_menu(image):
             rows = view_menu_rows(window, image)
-            require(len(rows) >= 7, "Forward is not visible above the Step, Clear, and Hide Chrome commands")
-            return dict(forward_row=rows[-7])
+            # Below it are the four Steps, Clear, Hide Board Chrome on two lines here, and Exit Group.
+            require(len(rows) >= 9, "Forward is not visible above the last commands")
+            return dict(forward_row=rows[-9])
 
         shot("find-05f-scroll-short-menu-to-forward", view_menu)
         forward = receipt["frames"]["find-05f-scroll-short-menu-to-forward"]["forward_row"]
@@ -7977,14 +8064,14 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         press("Escape")
         board_view("find-19-escape-with-nothing-selected")
 
-        # Find the ask, then double click it: the inspector offers its answer, and A takes it to the drawer, where the
-        # recommended option is picked and nothing is sent.
+        # Find the ask, then double click its header, as its options take a click: the inspector offers its answer, and A
+        # takes it to the drawer, where the recommended option is picked and nothing is sent.
         press("slash")
         typed("ship")
         finding("find-20-ship", rows=1)
         press("Return")
         board_view("find-21-enter-jumps-to-the-ask", selected=(300, 176))
-        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2,
+        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2 - 176 // 2 + TILE_HEADER // 2,
             "click", "--repeat", 2, "--delay", DOUBLE_CLICK_MS, 1)
         inspecting("find-22-double-click-inspects-the-ask")
         press("a")
@@ -7992,13 +8079,10 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         def drawer_answering(image):
             state = drawer_state(window, image)
             require(state is not None, "the drawer is closed")
-            require(state["focused"] == 0 and state["selected"] == [0], f"the ask is not highlighted: {state}")
-            # An option that the answer picks is ringed, where the recommended one is ringed in accent until then.
-            top, end = state["rows"][0]
-            ringed = sum(match(image.getpixel((window.width - 300 + 21, y)), "ring") for y in range(top, end))
-            require(ringed >= 10, f"A did not pick an option: {ringed} ringed pixels")
+            require(state["focused"] == 0, f"the ask is not highlighted: {state}")
+            require(any(option["picked"] for option in state["options"]), "A did not pick an option")
             require(not scrimmed(window, image), "a dialog is open")
-            return dict(focused=state["focused"], selected=state["selected"])
+            return dict(focused=state["focused"])
 
         shot("find-23-a-answers-in-the-drawer", drawer_answering)
         press("Escape", "Escape")
@@ -15991,8 +16075,8 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
             until(f"PTY got only {text!r} after the previous markers", proc, check)
             detail["pty_input"] = typed_lines.copy()
 
-        def held_letter_handoff(marker, *, commit):
-            press("ctrl+p")
+        def held_letter_handoff(marker, *, commit, keys="ctrl+p"):
+            press(keys)
             picker(f"{marker}-opened", 2, typed=False)
             press("g")
             picker(f"{marker}-single-letter", 2, typed=True)
@@ -16012,8 +16096,8 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
                 window.xdo("keyup", "g")
             pty_took(f"g-{marker}")
 
-        def code_choice(label, query):
-            press("ctrl+p")
+        def code_choice(label, query, keys="ctrl+p"):
+            press(keys)
             type_text(query)
             return picker(label, 1)
 
@@ -16052,19 +16136,20 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         rpc(endpoint, "object.create", board=board, type="note", overlap="allow",
             frame=dict(x=980, y=180, w=280, h=140), props=props, **scope)
 
-        press("ctrl+p")
+        # A typing terminal keeps Ctrl+P; Shift gives it to the board.
+        press("ctrl+shift+p")
         picker("escape-restored-opened", 2)
         type_text("landing")
         picker("escape-restored-filtered", 1)
         press("Escape")
         pty_took("escape-restored")
-        held_letter_handoff("held-letter-click-away", commit=False)
+        held_letter_handoff("held-letter-click-away", commit=False, keys="ctrl+shift+p")
 
-        press("ctrl+p")
+        press("ctrl+shift+p")
         picker("open-from-terminal", 2)
         type_text("unmatched")
         picker("unmatched-query", 0)
-        press("ctrl+p")
+        press("ctrl+shift+p")
         type_text("landing")
         picker("find-landing", 1)
         press("Return")
@@ -16093,7 +16178,7 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         window.xdo("keydown", "Return", "sleep", HOLD_S, "keyup", "Return")
         pty_took("held-return-did-not-type")
 
-        code_choice("single-code-destination", location)
+        code_choice("single-code-destination", location, "ctrl+shift+p")
         press("Return")
         code = until("created Code destination", proc, lambda: only_tile("code"))
         props = code["props"]

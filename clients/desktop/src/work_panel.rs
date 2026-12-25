@@ -322,7 +322,8 @@ fn build(boards: &[Board<'_>], work: &HostWork, prefs: &WorkPanel, now: i64, ans
     let place = |id: &str| prefs.order.iter().position(|known| known == id).unwrap_or(usize::MAX);
     sections.sort_by_key(|(head, _)| place(&head.id));
 
-    let mut lines = Vec::new();
+    let mut shown = Shown { lines: Vec::new(), names: HashMap::new(), prefs, now };
+    let lines = &mut shown.lines;
     lines.extend(work.problem.clone().map(Line::Problem));
     lines.extend(work.feeds.iter().filter(|feed| feed.sections.is_empty()).filter_map(|feed| feed.error.clone()).map(Line::Problem));
     let mut hidden = Vec::new();
@@ -333,51 +334,64 @@ fn build(boards: &[Board<'_>], work: &HostWork, prefs: &WorkPanel, now: i64, ans
         }
         head.folded = prefs.folded.iter().any(|id| *id == head.id);
         let (id, folded, total) = (head.id.clone(), head.folded, head.total);
-        lines.push(Line::Head(head));
+        shown.lines.push(Line::Head(head));
         if folded {
             continue;
         }
-        let shown: usize = rows.iter().map(|row| leaves(std::slice::from_ref(&row.item))).sum();
-        arrange(&mut lines, &id, None, rows, 0, prefs, now);
-        if total > shown {
-            lines.push(Line::More(total - shown));
+        let count: usize = rows.iter().map(|row| leaves(std::slice::from_ref(&row.item))).sum();
+        shown.arrange(&id, None, rows, 0);
+        if total > count {
+            shown.lines.push(Line::More(total - count));
         }
     }
     if !hidden.is_empty() {
-        lines.push(Line::Hidden(hidden));
+        shown.lines.push(Line::Hidden(hidden));
     }
-    Built { lines, needs: waiting }
+    Built { lines: shown.lines, needs: waiting }
 }
 
-/// Adds `rows` and those of unfolded groups. What `parent` says already, they do not repeat.
-fn arrange(
-    lines: &mut Vec<Line>, prefix: &str, parent: Option<&str>, rows: Vec<Source>, depth: u8, prefs: &WorkPanel, now: i64,
-) {
-    for Source { item, spot, color: mark, feed, board } in rows {
-        let project = board.as_ref().or(item.project.as_ref())
-            .filter(|project| **project != item.title && Some(project.as_ref()) != parent
-                && ![&item.status, &item.detail].contains(&&Some((*project).clone())));
-        let mut about = String::new();
-        for part in [item.status.as_ref(), item.detail.as_ref(), project].into_iter().flatten() {
-            if !about.is_empty() {
-                about.push_str("  ·  ");
+struct Shown<'a> {
+    lines: Vec<Line>,
+    /// How many rows have each key: a feed may print one ID twice, and an action belongs to one row.
+    names: HashMap<SharedString, usize>,
+    prefs: &'a WorkPanel,
+    now: i64,
+}
+
+impl Shown<'_> {
+    /// Adds `rows` and those of unfolded groups. What `parent` says already, they do not repeat.
+    fn arrange(&mut self, prefix: &str, parent: Option<&str>, rows: Vec<Source>, depth: u8) {
+        for Source { item, spot, color: mark, feed, board } in rows {
+            let project = board.as_ref().or(item.project.as_ref())
+                .filter(|project| **project != item.title && Some(project.as_ref()) != parent
+                    && ![&item.status, &item.detail].contains(&&Some((*project).clone())));
+            let mut about = String::new();
+            for part in [item.status.as_ref(), item.detail.as_ref(), project].into_iter().flatten() {
+                if !about.is_empty() {
+                    about.push_str("  ·  ");
+                }
+                about.push_str(part);
             }
-            about.push_str(part);
+            let mut key = SharedString::from(format!("{prefix}/{}", item.id));
+            let known = self.names.entry(key.clone()).or_insert(0);
+            *known += 1;
+            if *known > 1 {
+                key = format!("{key}\u{1f}{known}").into();
+            }
+            let unfolded = !item.items.is_empty() && self.prefs.unfolded.iter().any(|open| *open == key);
+            let children: Vec<_> = item.items.iter().filter(|_| unfolded).map(|item| Source {
+                item: item.clone(), spot: Spot::Feed, color: color(item.state), feed: feed.clone(), board: None,
+            }).collect();
+            let title = item.title.clone();
+            self.lines.push(Line::Row(Row {
+                key: key.clone(),
+                about: about.into(),
+                time: item.at.map_or_else(SharedString::default, |at| age(at, self.now)),
+                color: mark,
+                item, spot, feed, depth,
+            }));
+            self.arrange(&key, Some(&title), children, depth + 1);
         }
-        let key = SharedString::from(format!("{prefix}/{}", item.id));
-        let unfolded = !item.items.is_empty() && prefs.unfolded.iter().any(|open| *open == key);
-        let children: Vec<_> = item.items.iter().filter(|_| unfolded).map(|item| Source {
-            item: item.clone(), spot: Spot::Feed, color: color(item.state), feed: feed.clone(), board: None,
-        }).collect();
-        let title = item.title.clone();
-        lines.push(Line::Row(Row {
-            key: key.clone(),
-            about: about.into(),
-            time: item.at.map_or_else(SharedString::default, |at| age(at, now)),
-            color: mark,
-            item, spot, feed, depth,
-        }));
-        arrange(lines, &key, Some(&title), children, depth + 1, prefs, now);
     }
 }
 
@@ -397,8 +411,8 @@ pub(super) struct Work {
     cursor: Option<SharedString>,
     /// The line that had the highlight.
     at: usize,
-    /// The button that has the keys on the highlighted row.
-    button: Option<usize>,
+    /// The button that has the keys on the highlighted row, and which of the row's it is.
+    button: Option<(usize, Button)>,
     /// For how many more frames to bring the highlighted row into view: its height is only known once
     /// it was drawn.
     reveal: Cell<u8>,
@@ -444,7 +458,12 @@ impl Default for Work {
 
 impl Work {
     pub(super) fn width(&self, window: f64) -> f64 {
-        if self.open { f64::from(self.prefs.width.clamp(MIN_WIDTH, MAX_WIDTH)).min(window) } else { 0. }
+        if self.open { self.open_width(window) } else { 0. }
+    }
+
+    /// The width it takes, or would if it opened now.
+    pub(super) fn open_width(&self, window: f64) -> f64 {
+        f64::from(self.prefs.width.clamp(MIN_WIDTH, MAX_WIDTH)).min(window)
     }
 
     pub(super) fn side(&self) -> Side {
@@ -496,6 +515,37 @@ impl Work {
             self.list.splice(old, new);
         }
         self.lines = lines;
+        // The keys do not go over to another button that takes the place of the one they were on.
+        let row = self.cursor.as_deref().and_then(|key| self.row(key));
+        if self.button.as_ref().is_some_and(|(at, button)| row.and_then(|row| buttons(row).nth(*at)).as_ref() != Some(button)) {
+            self.button = None;
+        }
+    }
+
+    /// Runs the command of a button on the row `key`, unless one of that row's runs already.
+    fn act(&mut self, key: SharedString, label: SharedString, command: Arc<[String]>, feed: Arc<[String]>) {
+        if self.pending.contains_key(&key) {
+            return;
+        }
+        self.tickets += 1;
+        let ticket = self.tickets;
+        if self.running.as_ref().is_some_and(|running| running.acts.try_send(WorkAct { ticket, feed, command }).is_ok()) {
+            self.refused.remove(&key);
+            self.pending.insert(key, (ticket, label));
+        } else {
+            self.refused.insert(key, "Host disconnected".into());
+        }
+    }
+
+    /// The action `ticket` ended. Returns whether a row waited for it.
+    fn acted(&mut self, ticket: u64, outcome: Result<(), String>) -> bool {
+        let key = self.pending.iter().find(|(_, (known, _))| *known == ticket).map(|(key, _)| key.clone());
+        let Some(key) = key else { return false };
+        self.pending.remove(&key);
+        if let Err(error) = outcome {
+            self.refused.insert(key, error.into());
+        }
+        true
     }
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
@@ -516,18 +566,32 @@ enum Listed {
     Unfolded,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// A button of a row, with all that it does: by the time it is pressed, the row may offer something else.
+#[derive(Clone, Debug, PartialEq)]
 enum Button {
-    Act(usize),
-    Copy,
-    Open,
+    Act { label: SharedString, command: Arc<[String]>, feed: Arc<[String]> },
+    Copy(SharedString),
+    Open(SharedString),
 }
 
-/// What the buttons of a row do, from left to right.
-fn buttons(item: &WorkItem) -> impl Iterator<Item = (Button, SharedString)> {
-    let actions = item.actions.iter().take(ACTIONS).enumerate().map(|(index, action)| (Button::Act(index), action.label.clone()));
-    let copy = item.copy.as_ref().map(|_| (Button::Copy, "Copy".into()));
-    let open = item.url.as_ref().filter(|_| item.object.is_some()).map(|_| (Button::Open, "Open".into()));
+impl Button {
+    fn label(&self) -> SharedString {
+        match self {
+            Self::Act { label, .. } => label.clone(),
+            Self::Copy(_) => "Copy".into(),
+            Self::Open(_) => "Open".into(),
+        }
+    }
+}
+
+/// The buttons of a row, from left to right.
+fn buttons(row: &Row) -> impl Iterator<Item = Button> {
+    let item = &row.item;
+    let actions = row.feed.iter().flat_map(|feed| item.actions.iter().take(ACTIONS).map(|action| Button::Act {
+        label: action.label.clone(), command: action.command.clone(), feed: feed.clone(),
+    }));
+    let copy = item.copy.clone().map(Button::Copy);
+    let open = item.url.clone().filter(|_| item.object.is_some()).map(Button::Open);
     actions.chain(copy).chain(open)
 }
 
@@ -712,15 +776,7 @@ impl Viewer {
                     Err(error) => feed.error.replace(error.clone().into()).is_none_or(|old| old != error),
                 }
             }
-            WorkUpdate::Acted { ticket, outcome } => {
-                let key = self.work.pending.iter().find(|(_, (known, _))| *known == ticket).map(|(key, _)| key.clone());
-                let Some(key) = key else { return };
-                self.work.pending.remove(&key);
-                if let Err(error) = outcome {
-                    self.work.refused.insert(key, error.into());
-                }
-                true
-            }
+            WorkUpdate::Acted { ticket, outcome } => self.work.acted(ticket, outcome),
         };
         if changed {
             self.work.changes += 1;
@@ -793,6 +849,13 @@ impl Viewer {
             work.at = at;
             return;
         }
+        // A closed board lists nothing until it opens again, and then the answer goes on: until then
+        // what the user types for it is no shortcut.
+        if !matches!(self.availability, Availability::Live)
+            && self.drawer_cursor.as_deref().is_some_and(|ask| self.answering.composing(ask))
+        {
+            return;
+        }
         // A row that leaves hands the highlight to the one that takes its place, if any does.
         let next = work.lines.get(work.at).and_then(Line::key).cloned();
         self.highlight_work(next.filter(|_| self.drawer));
@@ -829,14 +892,14 @@ impl Viewer {
     /// Moves the keys to the highlighted row's next button, or back to the row after the last.
     pub(super) fn step_work_button(&mut self, previous: bool) {
         let Some(row) = self.work.cursor.as_deref().and_then(|key| self.work.row(key)) else { return };
-        let count = buttons(&row.item).count();
-        self.work.button = match (self.work.button, previous) {
-            _ if count == 0 => None,
+        let count = buttons(row).count();
+        let next = match (self.work.button.as_ref().map(|(at, _)| *at), previous) {
             (None, false) => Some(0),
-            (None, true) => Some(count - 1),
-            (Some(at), false) => Some(at + 1).filter(|at| *at < count),
+            (None, true) => count.checked_sub(1),
+            (Some(at), false) => Some(at + 1),
             (Some(at), true) => at.checked_sub(1),
         };
+        self.work.button = next.and_then(|at| Some((at, buttons(row).nth(at)?)));
     }
 
     /// Folds the highlighted group, or the section that the highlight is in, or unfolds what it is on.
@@ -862,15 +925,20 @@ impl Viewer {
 
     /// Enter on the highlight, or a press on its row.
     pub(super) fn activate_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on_button = self.work.button.is_some();
         self.refresh_work();
         let Some(key) = self.work.cursor.clone() else { return };
+        if on_button {
+            // One that left its row since it was drawn does nothing any more, and neither does the row.
+            if let Some((_, button)) = self.work.button.clone() {
+                self.press_work(key, button, cx);
+            }
+            return cx.notify();
+        }
         let Some(row) = self.work.row(&key) else {
             return self.toggle_in(Listed::Folded, &key, cx);
         };
         let item = row.item.clone();
-        if let Some((button, _)) = self.work.button.and_then(|at| buttons(&item).nth(at)) {
-            return self.press_work(&key, button, cx);
-        }
         let object = item.object.as_deref();
         match row.spot.clone() {
             Spot::Ask(None) => {
@@ -923,11 +991,9 @@ impl Viewer {
         nav_history::present(camera, scene, object, self.navigation_viewport(window), true)
     }
 
-    fn press_work(&mut self, key: &str, button: Button, cx: &mut Context<Self>) {
-        let Some(row) = self.work.row(key) else { return };
+    fn press_work(&mut self, key: SharedString, button: Button, cx: &mut Context<Self>) {
         match button {
-            Button::Copy => {
-                let Some(text) = row.item.copy.clone() else { return };
+            Button::Copy(text) => {
                 let written = clipboard::write(cx, text.into());
                 cx.spawn(async move |this, cx| {
                     let notice = if written.await { "Copied." } else { "Copy failed." };
@@ -938,26 +1004,13 @@ impl Viewer {
                 })
                 .detach();
             }
-            Button::Open => {
-                if let Some(url) = row.item.url.as_deref().filter(|url| web(url)) {
-                    cx.open_url(url);
+            Button::Open(url) => {
+                if web(&url) {
+                    cx.open_url(&url);
                 }
             }
-            Button::Act(index) => {
-                let (Some(action), Some(feed)) = (row.item.actions.get(index), row.feed.clone()) else { return };
-                if self.work.pending.contains_key(key) {
-                    return;
-                }
-                let (label, command, key) = (action.label.clone(), action.command.clone(), row.key.clone());
-                self.work.tickets += 1;
-                let ticket = self.work.tickets;
-                let act = WorkAct { ticket, feed, command };
-                if self.work.running.as_ref().is_some_and(|running| running.acts.try_send(act).is_ok()) {
-                    self.work.refused.remove(&key);
-                    self.work.pending.insert(key, (ticket, label));
-                } else {
-                    self.work.refused.insert(key, "Host disconnected".into());
-                }
+            Button::Act { label, command, feed } => {
+                self.work.act(key, label, command, feed);
                 cx.notify();
             }
         }
@@ -1236,7 +1289,9 @@ impl Viewer {
         let opened = focused && unfolds(item);
         let quiet = item.state == WorkState::Idle || pending.is_some();
         let count = group.then(|| leaves(&item.items).to_string());
-        let two = !row.about.is_empty() || pending.is_some() || refused.is_some();
+        let two = !row.about.is_empty() || refused.is_some();
+        // A press on a button moves no row: what its row waits for shows in the place of the time.
+        let end = pending.map_or_else(|| row.time.clone(), |(_, label)| format!("{label}…").into());
         let text = div()
             .flex_1()
             .min_w_0()
@@ -1260,9 +1315,7 @@ impl Viewer {
                         small(div(), chrome).flex_none().flex().items_center().gap(px(6.)).child(count)
                             .child(glyph(Icon::Fold(!unfolded), chrome.px(7.), MUTED))
                     }))
-                    .when(!two && !row.time.is_empty(), |line| {
-                        line.child(small(div(), chrome).flex_none().child(row.time.clone()))
-                    }),
+                    .when(!two && !end.is_empty(), |line| line.child(small(div(), chrome).flex_none().child(end.clone()))),
             )
             .when(two, |text| {
                 text.child(
@@ -1273,24 +1326,23 @@ impl Viewer {
                             Some(refused) => div().flex_1().min_w_0().truncate().text_color(rgb(ERROR)).child(refused.clone()),
                             None => div().flex_1().min_w_0().when(!focused, |about| about.truncate()).child(row.about.clone()),
                         })
-                        .child(div().flex_none().child(match pending {
-                            Some((_, label)) => format!("{label}…").into(),
-                            None => row.time.clone(),
-                        })),
+                        .child(div().flex_none().child(end)),
                 )
             })
             .when(opened, |text| text.children(self.work_details(item, cx)));
         // Buttons that wait for one of them keep their place, so that no other row moves under the pointer.
         let buttons = (focused || pending.is_none()).then(|| {
-            buttons(item).enumerate().map(|(index, (press, label))| {
+            buttons(row).enumerate().map(|(index, press)| {
                 let key = row.key.clone();
                 small(button(("work-button", line * 8 + index), chrome), chrome)
                     .when(pending.is_none(), |button| button.text_color(rgb(INK)))
-                    .when(typing && self.work.button == Some(index), |button| button.border_color(rgb(FOCUS_RING)))
-                    .child(label)
+                    .when(typing && self.work.button.as_ref().is_some_and(|(at, _)| *at == index), |button| {
+                        button.border_color(rgb(FOCUS_RING))
+                    })
+                    .child(press.label())
                     .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
                         if viewer.press_panel(event, window, cx) {
-                            viewer.press_work(&key, press, cx);
+                            viewer.press_work(key.clone(), press.clone(), cx);
                         }
                     }))
             }).collect::<Vec<_>>()
@@ -1363,7 +1415,7 @@ impl Viewer {
     /// Reads the picture of the highlighted row, if it has one that is not there yet.
     fn show_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.work.cursor.as_deref().and_then(|key| self.work.row(key)?.item.image.clone()) else { return };
-        let (Some(live), Some(scene)) = (&self.live, &self.scene) else { return };
+        let Some(live) = &self.live else { return };
         let link = live.link().clone();
         if self.work.pictures.iter().any(|picture| picture.path == path && picture.link == link) {
             return;
@@ -1375,12 +1427,14 @@ impl Viewer {
             }
         }
         let side = Frame { x: 0., y: 0., w: f64::from(self.work.prefs.width), h: f64::from(PICTURE_HEIGHT) };
-        let (root, tier, svg) = (scene.root.clone(), image_tiles::tier(side, window.scale_factor()), cx.svg_renderer());
+        // It can be anywhere on the host, not only in the board's folder.
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned() + "/";
+        let (tier, svg) = (image_tiles::tier(side, window.scale_factor()), cx.svg_renderer());
         let (canceled, cancel) = channel::bounded::<()>(1);
         let read = cx.background_executor().spawn({
             let (link, path) = (link.clone(), path.clone());
             async move {
-                image_original(&link, &root, &path, tier, &svg, async { canceled.closed().await }).await.ok().flatten()
+                image_original(&link, &folder, &path, tier, &svg, async { canceled.closed().await }).await.ok().flatten()
             }
         });
         self.work.pictures.push(Picture { link: link.clone(), path: path.clone(), image: None, _cancel: cancel });
@@ -1548,6 +1602,61 @@ mod tests {
         assert_eq!(lines(&prefs), ["! broken: not found", "tickets 1", " u", "prs 9", " repo", " +7", "needs_you 0", "[agents 0]", "hidden 1"]);
         prefs.unfolded = list(&["prs/repo"]);
         assert_eq!(lines(&prefs)[3..8], ["prs 9", " repo", "  one", "  two", " +7"]);
+    }
+
+    fn offers(id: &str, label: &str) -> WorkItem {
+        let action = easl_desktop::WorkAction { label: label.to_owned().into(), command: [label.to_owned()].into() };
+        WorkItem { actions: vec![action], ..item(id, WorkState::Ready) }
+    }
+
+    /// The rows of a feed's section, by key, with the first button of each.
+    fn pressable(work: &Work) -> Vec<(SharedString, Button)> {
+        let rows = work.lines.iter().filter_map(|line| if let Line::Row(row) = line { Some(row) } else { None });
+        rows.map(|row| (row.key.clone(), buttons(row).next().unwrap())).collect()
+    }
+
+    fn lines_of(items: Vec<WorkItem>) -> Vec<Line> {
+        build(&[], &host(vec![section("s", items)]), &WorkPanel::default(), 0, |_| false).lines
+    }
+
+    #[test]
+    fn a_button_runs_what_it_said_and_only_its_own_row_waits_for_it() {
+        let (acts, sent) = channel::unbounded();
+        let link = Link::Relay(easl_desktop::Relay::command("unused").unwrap());
+        let mut work = Work {
+            running: Some(Running { link, acts, ended: channel::bounded(1).1, _updates: Task::ready(()) }),
+            ..Work::default()
+        };
+        let press = |work: &mut Work, (key, button): (SharedString, Button)| {
+            let Button::Act { label, command, feed } = button else { panic!("{button:?}") };
+            work.act(key, label, command, feed);
+            sent.try_recv().map(|act| (act.ticket, act.command.join(" ")))
+        };
+        // The feed has one ID on two rows.
+        work.install(lines_of(vec![offers("x", "Deploy"), offers("x", "Rollback")]));
+        let [deploy, rollback] = <[_; 2]>::try_from(pressable(&work)).unwrap();
+        // It prints something else between the draw and the press.
+        work.install(lines_of(vec![offers("x", "Erase"), offers("x", "Deploy")]));
+        let (first, command) = press(&mut work, rollback.clone()).unwrap();
+        assert_eq!(command, "Rollback");
+        assert!(press(&mut work, rollback.clone()).is_err(), "its row waits for the first press");
+        let (second, command) = press(&mut work, deploy.clone()).unwrap();
+        assert_eq!(command, "Deploy");
+        assert!(work.acted(first, Err("no".into())));
+        assert_eq!((work.pending.get(&deploy.0).map(|(ticket, _)| *ticket), work.pending.len()), (Some(second), 1));
+        assert!(work.refused.contains_key(&rollback.0) && !work.refused.contains_key(&deploy.0));
+    }
+
+    #[test]
+    fn the_keys_do_not_move_to_a_button_that_takes_anothers_place() {
+        let mut work = Work::default();
+        work.install(lines_of(vec![offers("x", "Deploy")]));
+        let [(key, deploy)] = <[_; 1]>::try_from(pressable(&work)).unwrap();
+        (work.cursor, work.button) = (Some(key), Some((0, deploy)));
+        work.install(lines_of(vec![offers("new", "Erase"), offers("x", "Deploy")]));
+        assert!(work.button.is_some());
+        work.install(lines_of(vec![offers("x", "Rollback")]));
+        assert_eq!(work.button, None);
     }
 
     #[test]

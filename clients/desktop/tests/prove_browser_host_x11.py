@@ -5,11 +5,12 @@ private X11, easld and zmx, with a site and a file picker of its own; requires b
 and receipt.json."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import http.server
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import socket
@@ -79,7 +80,8 @@ HOME_PAGE = """<!doctype html><title>Orders</title>
 <form action=/submit method=post><input id=name name=name aria-label=Name> <button id=send>Send</button></form>
 <p><button id=sign onclick="open('/popup','sign','width=420,height=320')">Sign in</button>
 <button id=ask onclick="said.textContent=prompt('Your name?','Ada')">Ask</button>
-<a id=save href=/report.txt>Download</a> <a id=beside href=/other target=_blank>Beside</a></p>
+<a id=save href=/report.txt>Download</a> <a id=beside href=/other target=_blank>Beside</a>
+<a id=mail href="mailto:ada@example.com">Mail</a> <a id=chat href="slack:channel" target=_blank>Chat</a></p>
 <p><input id=file type=file aria-label=File></p>
 <p id=said></p><p id=presses></p>
 <script>
@@ -87,8 +89,24 @@ file.onchange = async () => { said.textContent = file.files[0].name + ': ' + awa
 addEventListener('message', event => { said.textContent = 'signed in as ' + event.data })
 addEventListener('mousedown', event => { presses.textContent += event.button })
 </script>"""
+# What a page of the user's own machine could ask for.
+WANTED = """(async () => {
+  const tried = async asked => { try { const got = await Promise.race([asked(), new Promise(done => setTimeout(done, 3000, 'waits'))])
+    return typeof got === 'string' ? got : 'given' } catch (error) { return error.name || 'denied' } }
+  const media = navigator.mediaDevices
+  return {
+    camera: await tried(() => media.getUserMedia({video: true})), microphone: await tried(() => media.getUserMedia({audio: true})),
+    screen: await tried(() => media.getDisplayMedia({video: true})), clipboard: await tried(() => navigator.clipboard.readText()),
+    place: await tried(() => new Promise((found, failed) => navigator.geolocation.getCurrentPosition(found, () => failed({})))),
+    states: Object.fromEntries(await Promise.all(['camera', 'microphone', 'clipboard-read', 'geolocation', 'notifications'].map(
+      async name => [name, (await navigator.permissions.query({name})).state]))),
+  }
+})()"""
 PAGES = {
     "/": HOME_PAGE,
+    # It tells its site whether the browser believes that its user pressed something.
+    "/user": "<!doctype html><title>User</title><button id=press>Press</button><script>"
+             "setInterval(() => fetch('/pressed-' + navigator.userActivation.hasBeenActive), 50)</script>",
     "/other": "<!doctype html><title>Beside</title><h1>Beside</h1>",
     "/popup": "<!doctype html><title>Sign in</title><h1>Sign in</h1>"
               "<button id=ok onclick=\"opener.postMessage('ada', '*'); window.close()\">OK</button>",
@@ -121,7 +139,9 @@ class Site(http.server.BaseHTTPRequestHandler):
         for name, value in (("Content-Type", kind), ("Content-Length", str(len(body))), *headers):
             self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(body)
+        # The page may be gone.
+        with suppress(ConnectionError):
+            self.wfile.write(body)
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -176,6 +196,11 @@ class Browsing(Proof):
         self.view(focused=None)
 
 
+def asked_of(path):
+    """How often the site was asked for a page."""
+    return sum(asked == path for asked, _ in Site.cookies)
+
+
 def drives(proof, site, identity):
     """An agent opens a page beside its terminal, reads it, fills in the form and sends it."""
     tile = proof.easl("browser", "open", site)["surface_id"]
@@ -204,6 +229,37 @@ def drives(proof, site, identity):
     return tile
 
 
+def denied(proof, tile, site):
+    """A page gets nothing that the user would have to allow, and hears so at once."""
+    # The browser takes it for as safe as one over https.
+    proof.browse("navigate", tile, "--url", site.replace("127.0.0.1", "localhost"))
+    proof.browse("wait", tile, "--load_state", "complete")
+    got = proof.eval(tile, WANTED)
+    states = got.pop("states")
+    require(set(states.values()) == {"denied"}, f"the browser says {states}")
+    require(all(got[name] == "NotAllowedError" for name in ("camera", "microphone", "screen", "clipboard"))
+            and got["place"] == "denied", f"a page got {got}")
+    proof.browse("back", tile)
+    proof.passed("denied", states=states, tried=got)
+
+
+def looked_at(proof, site):
+    """An agent that only looks is not taken for the user; one that presses is."""
+    tile = proof.easl("browser", "open", f"{site}user")["surface_id"]
+    proof.browse("wait", tile, "--selector", "#press")
+    proof.browse("snapshot", tile)
+    proof.browse("screenshot", tile, "--out", proof.box.scratch / "looked-at.png")
+    now = asked_of("/pressed-false")
+    proof.wait("the page tells", lambda: require(asked_of("/pressed-false") > now + 1 or asked_of("/pressed-true"), "nothing"))
+    require(not asked_of("/pressed-true"), "a look counts as the user's press")
+    proof.browse("click", tile, "--selector", "#press")
+    proof.wait("the press counts", lambda: require(asked_of("/pressed-true"), "it does not"))
+    proof.call("object.delete", board=proof.board, id=tile)
+    # The board is laid out again without it.
+    quiet_enough(proof)
+    proof.passed("looked_at")
+
+
 def types(proof, tile):
     """The user fills in the same form with the mouse and the keyboard."""
     proof.press(tile, "#name")
@@ -218,6 +274,8 @@ def types(proof, tile):
     proof.shot("form")
     proof.key("Return")
     proof.wait("the form is sent", lambda: require(Site.posts[-1] == dict(name=["Mary AnnMary Ann"]), f"{Site.posts}"))
+    # The site has the form a moment before the page that thanks for it is there to go back from.
+    proof.browse("wait", tile, "--url_contains", "/submit")
     proof.key("alt+Left")
     proof.browse("wait", tile, "--selector", "#sign")
     proof.passed("user_types", posted=Site.posts[-1])
@@ -241,10 +299,14 @@ def signs_in(proof, tile):
     proof.passed("popup", frame=beside)
 
     for button in (1, 2):
+        loads = asked_of("/other")
         proof.press(tile, "#beside", button)
         other = proof.wait("a new tile", lambda: (
             new := set(proof.browsers()) - known, require(len(new) == 1, f"tiles {new}"))[0].pop())
         proof.wait("its title", lambda: require(proof.eval(other, "document.title") == "Beside", "no title"))
+        quiet_enough(proof)
+        require(set(proof.browsers()) == {*known, other}, f"one press made the tiles {set(proof.browsers()) - known}")
+        require(asked_of("/other") == loads + 1, f"one press loaded the page {asked_of('/other') - loads} times")
         proof.call("object.delete", board=proof.board, id=other)
         proof.wait("it is gone", lambda: require(set(proof.browsers()) == known, "the tile stays"))
         # The board went to the new tile.
@@ -265,16 +327,84 @@ def files(proof, tile):
     proof.passed("files", up="order.txt", down=saved.name)
 
 
+def asked(proof, tile, element):
+    """Press what makes the app ask, and wait for its dialog, which dims the white page. Returns the wait for its end."""
+    blank = proof.spot(tile, "h1")
+
+    def dims(dark):
+        proof.wait("a dialog" if dark else "no dialog", lambda: require(
+            (max(proof.window.capture().getpixel(blank)) < 200) == dark, "the page looks as it did"))
+
+    dims(False)
+    proof.press(tile, element)
+    dims(True)
+    return lambda: dims(False)
+
+
 def answers(proof, tile):
     """A page asks, and the user answers in the app's own dialog."""
-    proof.press(tile, "#ask")
-    quiet_enough(proof)
+    asked(proof, tile, "#ask")
     proof.shot("dialog")
     proof.key("ctrl+a")
     proof.type("Lovelace")
     proof.key("Return")
     proof.says(tile, "Lovelace")
     proof.passed("dialog", answer="Lovelace")
+
+
+def links(proof, tile, opened):
+    """A link of another app asks first, opens once, and leaves the page as it was."""
+    for link, url, key, there in (
+        ("#mail", "mailto:ada@example.com", "Escape", []), ("#chat", "slack:channel", "Escape", []),
+        ("#mail", "mailto:ada@example.com", "Return", ["mailto:ada@example.com"]),
+        ("#chat", "slack:channel", "Return", ["mailto:ada@example.com", "slack:channel"]),
+    ):
+        before = opened.read_text().split()
+        closed = asked(proof, tile, link)
+        quiet_enough(proof)
+        require(opened.read_text().split() == before, f"{url} opened before the user answered")
+        if link == "#mail" and key == "Escape":
+            proof.shot("link")
+        proof.key(key)
+        closed()
+        proof.wait(f"{url} after {key}", lambda: require(opened.read_text().split() == there, opened.read_text()))
+    require(set(proof.browsers()) == {tile}, "a link of another app left a tile")
+    proof.press(tile, "#name")
+    proof.key("ctrl+a")
+    proof.type("still here")
+    proof.wait("the page takes keys", lambda: require(
+        (now := proof.eval(tile, "document.querySelector('#name').value")) == "still here", now))
+    proof.passed("app_links", opened=there)
+
+
+def behind(proof, tile, second):
+    """An agent's wait ends with its tile, also on a board that is in a tab behind."""
+    other = proof.call("board.open", root=str(second))["board"]
+    proof.box.identities[other] = "<second-board>"
+    proof.leave()
+    beside = proof.easl("browser", "open", proof.object(tile)["props"]["url"])["surface_id"]
+    proof.browse("wait", beside, "--load_state", "complete")
+    with proof.start("browser", "wait", beside, "--selector", "#never", "--timeout_ms", 60000) as waits:
+        try:
+            proof.key("ctrl+shift+o")
+            proof.type(second.name)
+            quiet_enough(proof)
+            proof.key("Return")
+            proof.wait("second board is shown", lambda: require(
+                proof.call("view.get", board=other)["visible"] and not proof.call("view.get", board=proof.board)["visible"],
+                "the second tab is not in front"))
+            require(waits.poll() is None, "the wait ended with its board out of view")
+            proof.call("object.delete", board=proof.board, id=beside)
+            started = time.monotonic()
+            _, error = waits.communicate(timeout=20)
+            ended = round(time.monotonic() - started, 2)
+        except BaseException:
+            waits.kill()
+            raise
+    require(waits.returncode == 1 and error.startswith("not_found: "), f"the wait ended with {error!r}")
+    proof.key("ctrl+1")
+    proof.view(visible=True)
+    proof.passed("tab_behind", ended_s=ended, error=error.strip())
 
 
 def moves(proof, tile, site):
@@ -391,13 +521,25 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
     config.mkdir()
     upload = box.home / "order.txt"
     upload.write_text("Two lamps.")
+    second, tools, opened = box.scratch / "second", box.scratch / "tools", box.scratch / "opened"
+    second.mkdir()
+    tools.mkdir()
+    opened.touch()
+    # What the desktop opens a link of another app with, and a browser with a camera and a microphone to refuse.
+    browser = box.env.get("EASL_BROWSER") or next(filter(None, map(shutil.which, (
+        "google-chrome-stable", "google-chrome", "chromium", "chromium-browser"))))
+    for name, script in (("xdg-open", f'echo "$1" >> {shlex.quote(str(opened))}'), ("browser", " ".join(
+            ("exec", shlex.quote(browser), "--use-fake-device-for-media-stream", '"$@"')))):
+        (tools / name).write_text(f"#!/bin/sh\n{script}\n")
+        (tools / name).chmod(0o755)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         daemon, endpoint, board, namespace, _ = host
         stack.callback(server.server_close)
         stack.callback(server.shutdown)
         display, env = software_display(box, stack)
         address, ready = f"unix:path={box.scratch / 'bus'}", box.scratch / "picker-ready"
-        env = dict(env, PATH=f"{zmx.parent}{os.pathsep}{env['PATH']}", ZMX_DIR=str(namespace),
+        env = dict(env, PATH=os.pathsep.join((str(tools), str(zmx.parent), env["PATH"])), ZMX_DIR=str(namespace),
+                   EASL_BROWSER=str(tools / "browser"),
                    EASL_DESKTOP_CONFIG_DIR=str(config), DBUS_SESSION_BUS_ADDRESS=address)
         bus, _ = stack.enter_context(box.child("bus", "dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={address}"))
         until("private bus", bus, lambda: require((box.scratch / "bus").is_socket(), "bus not ready"))
@@ -425,15 +567,19 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
                              EASL_SOCKET=str(endpoint))
 
             tile = drives(proof, site, first["identity"])
+            denied(proof, tile, site)
+            looked_at(proof, site)
             proof.key("ctrl+9")
             types(proof, tile)
             signs_in(proof, tile)
             files(proof, tile)
             answers(proof, tile)
+            links(proof, tile, opened)
             watched(proof, tile, viewer, display, env, link, stack)
             for url in (f"{site}login", site):
                 proof.browse("navigate", tile, "--url", url)
                 proof.wait("the board knows", lambda: require(proof.object(tile)["props"]["url"] == url, "another address"))
+            behind(proof, tile, second)
             left = leaves(proof, profiles)
         for path in (profiles, *profiles.iterdir()):
             require(path.stat().st_mode & 0o777 == 0o700, f"others can read {path}")

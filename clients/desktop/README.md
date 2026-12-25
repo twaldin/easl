@@ -42,7 +42,7 @@ Choose **File ▸ New Browser Tile…** on a writable board, enter an address, a
 
 Each browser profile keeps its cookies and logins in `~/.local/share/easl-desktop/browser/<profile>` (or below `XDG_DATA_HOME`), away from your own browser. Tiles with the same `profile` share one, and it survives a restart. Delete the folder while the app is closed to forget them. A page is a normal Chrome page to a site: it sends Chrome's own user agent, and `navigator.webdriver` is off.
 
-A pop-up or a link to a new tab opens as a tile beside its page, and a pop-up that closes itself takes its tile with it. Files upload through your desktop's file picker. Downloads go to your Downloads folder. Requests for the camera, the microphone, your location, and notifications are refused. Ctrl+= and Ctrl+- (0 for 100%) zoom the page you type in. A page that nobody sees and no agent uses is hidden after a minute, and closed two minutes later; the tile loads it again when you come back.
+A pop-up or a link to a new tab opens as a tile beside its page, and a pop-up that closes itself takes its tile with it. Files upload through your desktop's file picker. Downloads go to your Downloads folder. On Linux, a link for another app, such as `mailto:`, opens after you click OK. Requests for the camera, the microphone, the screen, the clipboard, your location, and notifications are refused. Ctrl+= and Ctrl+- (0 for 100%) zoom the page you type in. A page that nobody sees and no agent uses is hidden after a minute, and closed two minutes later; the tile loads it again when you come back.
 
 A tile belongs to one machine. If that machine is offline, the tile says so, and **Draw Here** moves the page to this one. Without a browser on this machine, the tile says **Install chromium**.
 
@@ -88,7 +88,7 @@ Open **Easl Desktop** from your app menu, or run `easl-desktop`. Run the install
 
 | Path | What |
 | --- | --- |
-| `~/.local/share/easl-desktop/<version>` | The app. The version before stays, and `current` links to the one in use |
+| `~/.local/share/easl-desktop/<version>` | The app. The one it replaced stays until the next install, and `current` links to the one in use |
 | `~/.local/bin/easl-desktop` | A link to the current version |
 | `~/.local/share/applications`, `~/.local/share/icons/hicolor` | The app menu entry and its icon |
 
@@ -258,7 +258,7 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | View | Lasso Selection | Unbound |
 | Edit | Select All, Copy, Paste | Primary+A, Primary+C, Primary+V |
 | Edit | Duplicate Selection | Primary+D |
-| Edit | Write Prompt | Primary+I |
+| Edit | Write Prompt | Primary+I, or Ctrl+Shift+I in a typing terminal on Linux and Windows |
 | Edit | Mention, Remove Last Mention | Shift+Primary+M, Alt+Shift+Primary+M |
 | Object | Follow Files | Unbound |
 | Code | Go to Definition, Open in New Tile | Ctrl+Cmd+J, Ctrl+Alt+Cmd+J on macOS; Super or Win instead of Cmd elsewhere |
@@ -284,7 +284,7 @@ If another viewer saves first, restart this viewer before retrying your edit. If
 
 Live updates and retry keep your pan and zoom. Retry uses the host's current revision, even if the board file was restored from an older copy. When the host deletes or archives an object, the viewer removes it from the selection.
 
-**View ▸ Go to Next Needs-You** (Ctrl+J, or Cmd+J on macOS) visits blocked terminals, open asks, marked tiles, and unseen finished terminals, in that order. It continues through open tabs and wraps. The tab title counts items waiting for you. When the shortcut lands on an ask, press a number to pick an option and Enter to send it.
+**View ▸ Go to Next Needs-You** (Ctrl+J, or Cmd+J on macOS; Ctrl+Shift+J in a typing terminal on Linux and Windows) visits blocked terminals, open asks, marked tiles, and unseen finished terminals, in that order. It continues through open tabs and wraps. The tab title counts items waiting for you. When the shortcut lands on an ask, press a number to pick an option and Enter to send it.
 
 Selecting a marked tile, typing in it, or keeping it in view at a readable zoom acknowledges the marker on the host. **View ▸ Clear Attention Markers** clears markers on the current board. It does not answer asks or change an agent's status. **Back** retraces a jump, including across tabs.
 
@@ -299,6 +299,8 @@ If an older host does not report its state directory, set `EASL_TERMINAL_HOME` t
 The separate SSH connections for terminal attachments and home lookups use strict host-key checking, including on loopback, without forwarding or credential delegation. They still use your SSH aliases and authentication settings. On macOS and Linux, a `ProxyJump` chain uses the same protections on each hop (with stdio forwarding for the jump itself). Jump entries can use `user@host:port`, `ssh://user@host:port` without URL escapes, or bracketed IPv6 with an optional interface scope (for example, `[fe80::1%lo]:2200`). For another address form, configure an SSH `Host` alias for that hop. The terminal refuses `ProxyCommand`, additional proxy directives on a jump host, and `ProxyJump` on Windows. Use a direct SSH alias or, on macOS and Linux, a plain `ProxyJump` chain, then select the terminal and press `r`.
 
 Click the terminal body to type. Only the typing tile receives keys. Drag to select text, double-click a word, or triple-click a line. Copy with Ctrl+Shift+C (Cmd+C on macOS), and paste with Ctrl+Shift+V (Cmd+V). Use Ctrl-click or Cmd-click to open a URL in your browser, a `path:line` link in a Code tile, or the path of an image or video in its tile. This also works for the links that a program gives its text (OSC 8). An image or video outside a local board's folder opens in the system's viewer. When a terminal app has enabled mouse reporting, it receives the mouse; hold Shift to select text instead. Click the header or press Ctrl+Shift+Escape (Cmd+Shift+Escape) to leave the tile. The header shows agent status and a **Restart** control. Drag the header to move the tile or use its handles to resize it.
+
+On Linux and Windows, a typing terminal gets Ctrl with any letter, so Ctrl+P, Ctrl+R, and Ctrl+J work in your shell, editor, and agents. Add Shift to use the board's shortcut from there: Ctrl+Shift+P for **Go to…**, Ctrl+Shift+I for **Write Prompt**, Ctrl+Shift+J for **Go to Next Needs-You**, and Ctrl+Shift+`[` or `]` to retrace it. A shortcut that you set for one of these works in a terminal as it is, unless it is Ctrl with a letter; then add Shift. On macOS, the board's shortcuts use Cmd and the terminal gets every Ctrl key.
 
 On Linux, selected text goes to the primary selection and a middle click pastes it, on X11 and Wayland. Wayland needs `wl-clipboard`. Set `copyOnSelect` to put selected text on the clipboard too.
 
@@ -322,7 +324,7 @@ When no easl window is active, an agent that finishes or needs you sends a syste
 
 Agents reach the app that shows their board through `easl`. This works for every open tab, also in the background, for terminals outside the view, and over `--ssh`.
 
-- `easl agent.prompt` and `easl tell` type a prompt into another agent's terminal and press Enter. While you type there, the prompt waits for two seconds without a key. If your line is still unsent after eight seconds, nothing is typed and the agent gets `conflict`.
+- `easl agent.prompt` and `easl tell` type a prompt into another agent's terminal and press Enter. While you type there, the prompt waits for two seconds without a key. A line that you leave unsent holds prompts back for as long as it stands, also behind another tab: send it, or clear it with Ctrl+C or Ctrl+U. An agent whose prompt waited for eight seconds gets `conflict`, and nothing is typed.
 - `easl agent.read` reads a terminal's text; `--since prompt` reads what came after the last prompt.
 - `easl view.get` tells what you see: the part of the board, its zoom, your selection, and the tile you type in.
 - `easl text.measure` and `easl object.measure` give sizes as this app draws them. HTML needs Chrome, Chromium, or Edge.
@@ -421,9 +423,9 @@ With a visible Code tile selected, Ctrl+F or Cmd+F searches that tile; `/` still
 
 Press `/`, Ctrl+F, or Cmd+F to find an object on the board you're viewing. Type to match titles, kinds, IDs, the title of each group an object is in, a terminal's model, an ask's asker, and the text a tile shows. Every word must match; titles that start with what you typed come first, then titles with a word that does, then other titles, then the rest, each in reading order. Find lists the best 50 and counts the rest. Move with ↑/↓, Tab and Shift+Tab, or Ctrl+P/Ctrl+N, or a page of rows at a time with Page Up/Page Down, which stop at the first and last rows, then press Enter or click a row to select that object and center it, zooming to fit it if it's too small to show its title or too big for the view. Press Esc or click outside to close Find. Like the switcher, Find takes no keys from the ask composer. It closes if the link ends or you switch boards.
 
-Use **View ▸ Go to…** or Ctrl+P (Cmd+P on macOS) to jump to a tile or group without first leaving a typing tile. Press the shortcut again to select the query. Enter or click frames the destination above Prompt and gives typing to a ready terminal. Esc or a click outside returns typing to the previous tile. On a writable board, enter `path:line` to show that location in a Code tile; relative paths start at the board root.
+Use **View ▸ Go to…** or Ctrl+P (Cmd+P on macOS) to jump to a tile or group without first leaving a typing tile. In a typing terminal on Linux and Windows, press Ctrl+Shift+P. Press the shortcut again to select the query. Enter or click frames the destination above Prompt and gives typing to a ready terminal. Esc or a click outside returns typing to the previous tile. On a writable board, enter `path:line` to show that location in a Code tile; relative paths start at the board root.
 
-Use **View ▸ Back** and **View ▸ Forward**, or Ctrl+`[` and Ctrl+`]` (Cmd on macOS), to retrace Go to, Find, link, and walkthrough jumps. A saved shortcut takes priority over the default Forward shortcut. A typing tile keeps the bracket keys. Use the View menu directly, or choose **View ▸ Leave Tile** before using the shortcuts. History restores the view and selection without giving a tile the keyboard. A new jump after Back drops the forward history. Switching boards clears the history.
+Use **View ▸ Back** and **View ▸ Forward**, or Ctrl+`[` and Ctrl+`]` (Cmd on macOS), to retrace Go to, Find, link, and walkthrough jumps. A saved shortcut takes priority over the default Forward shortcut. A typing tile keeps the bracket keys. Use the View menu directly, or choose **View ▸ Leave Tile** before using the shortcuts. In a typing terminal, Ctrl+Shift+`[` and Ctrl+Shift+`]` retrace **Go to Next Needs-You** on Linux and Windows. History restores the view and selection without giving a tile the keyboard. A new jump after Back drops the forward history. Switching boards clears the history.
 
 Press Enter (while the board has the keys) or `i`, or double-click a tile, to inspect the selection: a read-only sheet with its title, kind, ID, revision, every group it is in, position and size, asker or model, and all of its text, which a tile cuts to the rows it has room for and lines of 160 characters, and hides when zoomed out. A note shows as on its tile, without its Markdown marks, but whole, and so do a URL, a command, a path, a caption, and a shape's text: ↑/↓ or `k`/`j`, Page Up/Down, Space, Home, and End scroll it. The heading shows two lines of the title at most, and a title it might cut at the window's width shows whole above the text too, as the window narrows or widens. `easld` lists only a long note's first 400 characters, and the sheet says so. The sheet reads and lays out at most 32 KiB of what it shows in all, counting a title it shows above the text, a group's members, an ask's options and their reasons, an ask's state under them, and the spaces that show a tab in a note's code, and says when it shows only the start, in bytes when the two sizes would round alike. Each line of what the object is shows at most the first line and 256 bytes of a kind, an ID, a group's title, an asker, a model, or an expiry, with an ellipsis if there is more. `C` or Copy puts the text on the clipboard as written, with its indentation, blank lines, and line ends, even text of nothing but those, which the sheet shows as none: a note's Markdown, a shape's text, an arrow's caption, a URL, or an image's caption, and then a group's members or an ask's options. It copies up to 4 MiB in all: GPUI's X11 clipboard hands text over in one request, which an X server takes up to 16 MiB of, and the sheet says when Copy takes only the start. The sheet says Copied only once the clipboard took the text, and says so when it did not. An ask that is answered, cancelled, expired, or archived still shows who asked it, its options and their reasons, and copies them, but only an open ask can be answered: on one, `A` or Answer in Needs you opens the drawer on it and starts an answer there, which sends nothing until you confirm it. The sheet follows live updates, says in amber when the host deletes its object, and closes when you switch boards. An object still on the board with nothing to draw, such as an ask resized to no width, is not deleted: the sheet follows it, and it stays selected, so Enter or `i` inspects it again. Press Esc or `i` to close the sheet. A key held down that opens or closes Find, the sheet, or the switcher acts once: until it comes up, its repeats do nothing, so a held `/` types nothing into Find, a held `i` leaves the sheet open, and a held Enter in Find jumps once. Once another window takes the keyboard, the viewer takes every key as up, since X11 gives a key's release to that window: a key let go there acts at its next press once the viewer has the keyboard back. GPUI tells an X11 repeat from a press only by the release before the next press, so a key held down all along repeats into the viewer as presses once it is back, as in other X11 windows.
 
@@ -437,7 +439,7 @@ Press `h`, or click **Work** in the footer, to open the work panel beside the bo
 
 Click a row, or highlight it with ↑/↓ or `k`/`j` and press Enter, to go to its tile or open its page. ←/→ fold a section or a group. Tab moves through a row's buttons, and Enter presses one. Esc closes the panel. A click on the board gives it the keys back, and a click in the panel takes them again. Point at a section's title to move or hide the section. Drag the panel's edge to resize it, and double-click the edge for the default width.
 
-A highlighted question shows the asker's reasons, its options, its note, when it expires, and its context. Click a context chip to go to that tile. A chip for a tile that is gone says so. Press `n` or Shift+`n` to select the next or previous open question without the panel.
+A highlighted question shows all that its tile does. See [Answer a question](#answer-a-question). A context chip for a tile that is gone says so. Press `n` or Shift+`n` to select the next or previous open question without the panel.
 
 Order, folds, hidden sections, and width are in `settings.json` under `workPanel`. Set `"side": "left"` there to put the panel on the left.
 
@@ -481,9 +483,9 @@ A command prints its sections:
 }
 ```
 
-- An item needs an `id` and a `title`. `state` is `needs_you`, `failed`, `working`, `waiting`, `ready`, `done`, or `idle`.
+- An item needs an `id`, which no other item in its section has, and a `title`. `state` is `needs_you`, `failed`, `working`, `waiting`, `ready`, `done`, or `idle`.
 - `status`, `detail`, `project`, `at`, and `progress` (`{"done": 2, "total": 5}`) add to the row.
-- `object` is a tile to go to, and `url` a page to open. `image` and `video` are paths in the board's folder. `copy` is text for a **Copy** button.
+- `object` is a tile to go to, and `url` a page to open. `image` and `video` are absolute paths on the board's host, in any folder, of a picture (`png`, `jpg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `heic`) or a video (`mp4`, `m4v`, `mov`). The app ignores any other file. `copy` is text for a **Copy** button.
 - `items` makes the item a group that folds.
 - An action runs once per press. The app then reads the command again.
 - The sections `needs_you` and `agents` join the panel's own. An item whose `object` is a question or terminal on an open board shares that tile's row.
@@ -491,13 +493,37 @@ A command prints its sections:
 
 A section shows 200 rows at most, and a command can print 1 MiB.
 
-### Answer an ask
+### Answer a question
 
-Answering is explicit and takes two steps, so that moving around the panel cannot write. `A` on the highlighted ask, or a click on one of its options or its note, starts an answer and sends nothing. The highlighted ask shows its note before an answer starts, as `Add a note (optional)`, or `Type your answer` for an ask without options, so a click there starts one too. `A` picks the option the asker recommended, if any. A click picks an option, and a second click unpicks it. While an answer is being composed, ↑/↓ or `k`/`j` move its pick, `1`–`9` pick that option, and Tab types a note. (So no digit changes the zoom while an answer to an ask with options is being composed: one past its last option picks nothing.) Esc drops the answer, and a second Esc closes the panel as before. Enter, or the Answer button, sends it; Cancel drops it.
+Answer a question on its tile, or in its row of the work panel. Both show the same answer, so you can start in one and finish in the other.
 
-The keys compose only the answer that `A` or a click gave them to. Moving the highlight, or a click on a row away from its options and note, gives them back to the panel and keeps the answer, which `A` takes up again. If the ask leaves the panel while its note is being typed, the ask that takes its row does not get the keys: what you type next goes nowhere, neither into another answer nor to a shortcut, Tab included, until Esc, and the footer says `The ask you were answering has closed`.
+A tile shows the whole question at 50% zoom and more, and scrolls when the question is taller than the tile. Below 50% it shows the question and how it closed. The title bar shows who asks, and the time left once that is under an hour. The options show their reasons, and **Recommended** marks the asker's pick. Click a context chip to go to a tile, open a web page, or open a file at its lines in a Code tile beside the question.
 
-The note takes every key while it types, including the shortcut letters, so that nothing typed there quits the viewer or closes the panel. It edits at its caret as every field does, and Shift+Enter starts a new line. Other Ctrl and Command chords are left alone. Enter sends, and Esc or Tab goes back to the options, even once the note is on its way, which it goes on. An ask with no options is answered with a note alone. An ask with options takes an option, a note, or both. Leading and trailing space in a note is trimmed, and a note that is only space is not an answer. A long note shows only the lines around its caret, and goes whole. The viewer keeps track of where a note's words start and end as it changes, and reads a paste through off the window's thread, so that no key, Enter included, reads a long note on the window's thread, however much space surrounds its words. The confidence slider that the host offers on questions asked with `askConfidence` is not shown: such an answer carries no confidence, which the host accepts.
+Click an option to pick it, and click it again to unpick it. Add a note if you want to, and drag the **Confidence** slider if the question has one. The cross clears the confidence. Then click **Answer**. **Dismiss** takes the question back without an answer.
+
+With the keyboard, select the tile, or highlight the question in the panel:
+
+| Key | On a selected tile | In the panel |
+| --- | --- | --- |
+| Enter | Starts an answer with the recommended option | Goes to the tile |
+| `a` | | Starts an answer with the recommended option |
+| `1`–`9` | Picks an option | |
+| Tab | Types a note | |
+
+Once an answer is started, the keys are the same in both:
+
+| Key | Action |
+| --- | --- |
+| `1`–`9`, or ↑/↓ | Picks an option |
+| ←/→ | Lowers or raises the confidence by 10% |
+| Tab | Goes to the note, and back |
+| Enter | Sends the answer |
+| Shift+Enter | Starts a new line in the note |
+| Esc | Leaves the note, and then drops the answer |
+
+Nothing is sent before Enter or **Answer**. If you select another tile, highlight another row, or lose the connection, the answer stays as you left it. A question without options takes a note alone. One with options takes an option, a note, or both. If a question closes while you type its note, your keys do nothing until you press Esc, so they reach no shortcut and no other question.
+
+A closed question shows the answer, who gave it, and when. If the question has a right answer, it says **Right** or **Wrong** and shows the right option with its reason. Click **Archive** to put it away.
 
 A note holds at most 1 MiB. A paste that would take it past that lands nowhere. The note says `Too long to paste: 40.0 MiB. A note holds at most 1.0 MiB.` On X11 the viewer stops counting at the limit and may report only a minimum size. A key that would take the note past the limit says `The note is full: it holds at most 1.0 MiB.` Either way the note stays as it was, and Enter sends it. An answer is short enough for `easld` to keep and send back.
 
@@ -511,17 +537,24 @@ An answer is one API v2 request, `object.update` on the question, with no `calle
 
 `easld` writes it to the question on that board alone, even when another open board, such as one restored from a copy of this board's file, holds an object with the same ID, and only while the board is in that opening. Once `easld` has closed the board and opened it again, even with another question at the same ID and revision, it refuses the answer with `conflict` and changes nothing, however late the viewer hears of the close. A host that reports no `opening`, as the Mac app does, is sent neither. `easld` also refuses, with `too_large` and with nothing changed, an `object.update` that would make the question's `object.get`, its board's `board.get` (attention markers and all), or the update's own reply, a longer line than it can send over a connection: 33,554,432 bytes, room for a request id of up to 128 bytes of JSON included. Those lines are measured as `easld` may yet write them itself, with no write asked of it: a question expired once its `expiresAt` passes and archived once it has closed, an object deleted once its `expires` passes, the groups refit and the arrows let go around what moves or goes, a working terminal marked restored as its board opens again, the receipts of composer prompts that go back to their viewer. What of those it still can't send, on a board that was already longer, it leaves as it is and tries again a minute later, the questions it would archive as the board opens among them. So the panel's own read of the board stays within that line as its asks expire and are archived, and as the host closes and opens the board again.
 
-`rev` is the question's revision when the answer was started, so an ask that changed since is refused, not answered blind. If a later snapshot shows the question changed, even to another question restored with the same ID and revision, the panel says `Question updated — review before sending`. An answer also goes only to the opening of the board that it was composed in: once the board is read anew, after `r` reconnects or the host closes the board and opens it again, the panel says `Board reloaded — review before sending`. Enter, or the button, now `Keep answer`, then sends nothing: it keeps the pick and note for the question as it is now, in the board as it is now, and the next Enter sends them with the question's revision. Enter acts once a press: held down, it does not act again until it comes up, even on X11, which reports each repeat as a press. The notice sits on a line kept below the buttons, which stays when the notice goes, so that keeping the answer moves nothing, even in a drawer scrolled to its end. The second press of a double click does nothing, on the button or wherever it lands. The viewer waits for the host's reply without blocking the window, and a second Enter or click on an answer that is sending does nothing. The drawer says what happened beside the answer:
+The answer also takes `confidence`, from 0 to 1. **Dismiss** sends `"props": {"status": "cancelled"}` instead, and **Archive** sends `"props": {"archived": true}`.
 
-- Sending, then `Answered. Waiting for the board…` until the next snapshot, which no longer lists the ask. The viewer asks for that snapshot itself once the host has replied.
-- The host's refusals, in words: `Already answered`, `cancelled` or `expired` when the ask closed first, `The ask changed on the host` for a `conflict`, `This ask is gone from the host` for `not_found`, and `Too large for the host to keep` for `too_large`. Anything else shows the host's own message. After a refusal over the ask itself, the viewer reads the board again at once, so an ask that closed leaves the panel and one that changed asks for review.
-- `Not connected: nothing was sent` while the link is down or stale, if it ends while the answer waits its turn behind a read, or if it fails before any of the answer was written. `The host closed this board` if it closed, at once for every answer waiting its turn, however long the read before them takes. An answer composed before the host closed the board never goes to it once it reopens, even to a question restored with the same ID and revision: it says nothing was sent, and once the board reopens it waits for review. Nothing reaches the board: an answer that was already on its way to `easld`, before the viewer heard of the close, names the opening it was composed in, and `easld` refuses it.
-- If the link ends once some of the request was written, before the host replied, `The connection ended before the host replied`: the host may have applied it. Reconnect with `r` and the board shows whether the ask is still open.
-- If the host recorded the answer, but the board on a later connection, or after the host closed and opened it again, still has the ask open, as when it was restored from an older copy, `Not recorded — review before sending again`, and once kept, the answer can be sent again.
+`rev` is the revision of the question that you see, so the host refuses an answer to a question that has changed since. If the question, its options, or its context change while you answer, the tile and the panel say `Question changed`. If the board was read again after a lost connection, or was closed and opened again, they say `Board reloaded`. The button then reads **Keep answer**: it keeps what you composed and sends nothing, and the next press sends it. A tile that only moved or changed size needs no such check. A held key and a double click count as one press.
 
-After any of these, the answer stays as it was, and Enter sends it again, once reviewed if its question changed or the board was read anew. An answer disappears with its ask. A capture opened with `--reply` has no link, so it offers no answers.
+When an answer does not go through, it stays as it was, with the reason beside the buttons:
 
-An ask leaves the panel once the host answers, cancels, expires, or archives it. The highlight stays on the same ask across updates while that ask remains open. If the highlighted ask leaves, the highlight stays on the same row, or moves to the last row when the list gets shorter. The list comes from the same snapshot as the canvas, so it stays while the view is stale and updates with the next live snapshot or retry.
+| Message | What happened |
+| --- | --- |
+| `Already answered`, `Already cancelled`, `Already expired` | The question closed first. |
+| `Changed on the host` | The question changed before the answer arrived. |
+| `Gone from the host` | The question was deleted. |
+| `Not sent: not connected` | There was no connection. |
+| `Not sent: the board is closed`, `Not sent: the board reopened` | The host closed the board before the answer went. |
+| `Not sent: the note is too large` | The host could not send the question back with that note. |
+| `Connection lost: may not have arrived` | The connection ended before the host replied. Once it is back, the board shows whether the question is still open. |
+| `Not recorded` | The host took the answer, but the board came back without it, as from an older copy. |
+
+After a refusal the app reads the board again at once. A board opened with `--reply` has no connection, so its questions show no buttons.
 
 ## Build and package locally
 
@@ -572,7 +605,9 @@ Run `tests/prove_m14_x11.py` with the same arguments. It checks image files that
 
 These take the same arguments and check one feature each: `tests/prove_notifications_x11.py` (needs `dbus-daemon`), `tests/prove_follow_files_x11.py`, `tests/prove_terminal_x11.py` (needs `xclip`), `tests/prove_changes_actions_x11.py`, `tests/prove_code_nav_x11.py` (needs `rust-analyzer`), `tests/prove_client_link_x11.py` (needs `bun`), `tests/prove_browser_host_x11.py` (needs `bun`, Chrome, `dbus-daemon`, and `python3-dbus`), `tests/prove_menus_x11.py` (needs `xclip`), and `tests/prove_live_web_x11.py` (needs Chrome and FFmpeg).
 
-Run `tests/prove_work_panel_x11.py` with `--viewer`, `--easld`, `--out`, and `--scratch-parent`. It needs Tesseract. It answers a question in the work panel, runs an action once, and checks that an open panel redraws once a minute at most. It also checks that every command ends when the panel closes, the connection drops, or the app quits, on this machine and through a stand-in for `ssh`.
+Run `tests/prove_work_panel_x11.py` with `--viewer`, `--easld`, `--out`, and `--scratch-parent`. It needs Tesseract. It answers a question in the work panel, runs an action once, and checks that an open panel redraws once a minute at most. It also checks that every command ends when the panel closes, the connection drops, or the app quits, on this machine, through a stand-in for `ssh`, and, if `sshd` is installed, through one of its own on a private loopback.
+
+Run `tests/prove_ask_tile_x11.py` with the same arguments. It needs Tesseract too. It answers one question on its tile with the mouse and one with the keyboard, then one that changes under its answer, and dismisses and archives another. It checks what the host recorded each time.
 
 `tests/prove_install_x11.py` takes `--viewer`, `--easld`, and `--out`, and needs Tesseract and binutils. It installs the package in a private home, starts it from the desktop entry, reopens tabs over a stand-in for SSH, and updates from a local server.
 
@@ -587,7 +622,7 @@ Add `--changes-only` to check live changes tiles over a local socket and a relay
 
 The replay also runs the viewer with `GPUI_X11_SCALE_FACTOR` set to 1, 1.25, 1.5, and 2. At each scale, every side of a titled tile must have an edge as many device pixels wide as GPUI's own 1 px border. A selected tile, shape, and arrow must each have one ring as wide as GPUI's 2 px border on every side, and selecting the tile must not move anything inside its ring. A tile whose body has 16 lines, more than its 10 rows hold, must show exactly those 10 rows, look the same inside its ring selected or not apart from the resize handles, show no text in its side padding, and paint nothing outside its rounded corners apart from the handles. The arrow's own line, run from corner to corner, must end in a head. A five-point ink stroke must show its line at its vertices and nothing along its bounds, and a one-point stroke must be a dot with backdrop beside it. A second board is checked at 100%, 50%, and 25%. It has arrows with captions, among them one from a free point to a code tile's line and two short ones that point opposite ways, a rectangle, an ellipse, a text shape that must wrap, ink strokes of five points and of one, tiles with multi-line bodies, among them a note whose first line is narrow letters, and an arrow to an archived question. The check places each arrow's ends from its bindings as the host does, offset as the host offsets arrows between the same two objects, and requires `board.get` to bound that route. Each line, head, chip, and row must be where it belongs, no chip may cover a head, the opposite arrows must differ, the text shape must show text on each of its first lines, the one-point stroke must be a dot, the note must show both its lines, the arrow to the archived question must draw nothing, every canvas pixel must be an untinted gray, and the detail that does not fit a zoom must be left out. A third board is checked at 100%. Its `avoid` arrow has a tile in the way of the sides its tiles face each other by, and must draw the route easld draws, over that tile and into the top of its target, which `board.get` must bound. Its two `orthogonal` arrows between the same two tiles are offset so that one's jog runs past its head, and each segment and head of every arrow must be where the host draws it. Nothing may run from the first tile toward the target's facing side, a text shape 5 px tall must show no text in or below its frame while one a line tall shows its line, a one-point stroke in a 2 × 2 frame must be the same dot, pixel for pixel, as one in an 8 × 8 frame, and a note of only an empty fence and blank lines must show no text under its header, where one that says `note` shows the word. A fourth board, at 100%, has two strokes in one 128 px tile of ink, one inside the window and one past its right edge: after the right arrow key pans 64 px, both must show. A fifth has two stacks of strokes and notes in turn, of five strokes and of six, each stroke but the first across the body of the note before it: the last stroke of each must show over its note, with the note's body beside it. Selected, a 35 px tile, the shortest with a whole corner below its header, must have the same top corners, pixel for pixel, as a 34 px tile. A tile too short for a whole corner below its header must paint its header only where a click selects it.
 
-To replay the Needs you drawer instead, add `--drawer`. The replay checks the highlighted ask's options, recommendation, note placeholder, expiry, and context at 960×660 and at 220 px wide. It clicks context chips to check that only a drawable tile can change the selection or camera. It also checks keyboard navigation, ignored modifier chords, and host cancellations while the drawer is open. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`: browsing the drawer never writes. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
+To replay the Needs you drawer instead, add `--drawer`. The replay checks the highlighted ask's options, recommendation, note placeholder, and context at 960×660 and at 560 px wide. It clicks context chips to check that one for a tile that is gone does nothing and one for a tile centers it. It also checks keyboard navigation, ignored modifier chords, and host cancellations while the drawer is open. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`: browsing the drawer never writes. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
 
 Add `--switcher` to replay live board discovery and switching on a private `easld`, including camera restoration and a check that the viewer sends no writes. With beta shown, the filter `beta`, Ctrl+A, Ctrl+V of `alpha` while `xclip` is stopped, and Enter must leave the switcher open, its emptied filter listing every board, until the paste lands, then switch to alpha.
 
@@ -625,7 +660,7 @@ To replay answering instead, add `--answer`. A private `easld` serves a board of
 6. Through `--ssh`, the same answers travel over the one relay that follows the board, which is killed and reaped before its viewer exits.
 7. Then thirty-three cases, each with a private `easld` and viewer of its own. Use `--answer-case NAME` to run only that case; repeat the flag to run several:
    - `cancel`: while a note types, the host cancels its ask. What is typed next, with `q`, `h` and Enter in it, reaches neither the draft that takes the row nor a shortcut, and nor do Tab, `a` and Enter after it. Esc, then `A`, sends that draft as it was.
-   - `cancel_context`: the first ask gets a context link to the Builder terminal. A double click on Cancel, 170 ms apart, drops its answer and leaves the context chip where Cancel was, and the canvas does not change. A single press there then selects the terminal.
+   - `dismiss`: a double click on Dismiss, 170 ms apart, takes back the highlighted ask alone. The ask that takes its place, with its own Dismiss under the pointer, stays open.
    - `footer`: with the drawer open, a double click on the footer's `Needs you`, 170 ms apart, closes the drawer, and it stays closed. A single press there then opens it again.
    - `review`: the host rewords a question after its answer was started. The drawer shows the amber notice, the first Enter sends nothing, and the second sends the answer with the new revision.
    - `held`: as in `review`, but Return is held down for 850 ms, past X11's delay before it repeats. That only keeps the answer, and the next Return sends it.
@@ -635,7 +670,7 @@ To replay answering instead, add `--answer`. A private `easld` serves a board of
    - `double_scrolled`: as in `double`, in a 960 × 500 window, with the drawer scrolled to the end of the last ask and the double click 5 px below the middle of Keep answer, 170 ms apart. Neither button moves when the notice goes, and the next Return sends the answer.
    - `leave`: a note waits behind a held `board.get` on its way. Esc leaves it, Esc closes the drawer, and `q` exits within 50 ms.
    - `queued`: an answer waits behind a held `board.get` when the connection ends. It says it was not sent. Once `r` reconnects, it waits for review, Return keeps it, and the next Return sends it.
-   - `closed`: an answer waits behind a held `board.get` while the host closes the board. It says at once that it was not sent, and no `object.update` reaches the wire once the read comes. Once the board reopens, it waits for review, Return keeps it, and the next Return sends it.
+   - `closed`: an answer waits behind a held `board.get` while the host closes the board. The panel lists the ask no longer, and no `object.update` reaches the wire once the read comes. Once the board reopens, it waits for review, Return keeps it, and the next Return sends it.
    - `closed_six`: six answers wait behind a held `board.get` while the host closes the board. All six say within 300 ms that they were not sent, while the read is still held, and none is written once it comes.
    - `reopened`: an answer waits behind a held `board.get` while the host closes the board, restores another question with the same ID and revision, and opens it again, all on the same connection. Once the read comes, no `object.update` reaches the wire, and the drawer asks for review.
    - `reopened_sent`: the host records an answer while the snapshot after it is held, then closes the board and opens it restored, on the same connection. The ask is open, the drawer says so, and once Return keeps the answer, it goes again.

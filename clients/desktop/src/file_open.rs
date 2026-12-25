@@ -1,6 +1,7 @@
 //! Files that the user drops on the board or opens by a link or by name, each in a tile of its kind.
 
 use super::{Viewer, xy};
+pub(super) use easl_desktop::{Media, media};
 use easl_desktop::{BatchEdit, EditAction, Frame, Kind, PasteObject, Scene};
 use gpui::{Context, ExternalPaths, Window};
 use serde_json::{Map, Value};
@@ -10,27 +11,6 @@ use std::{
 };
 
 pub(super) const GAP: f64 = 24.;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Media {
-    Image,
-    Video,
-}
-
-/// What the file `path` names shows as, by its extension. None for text, a page or a PDF.
-pub(super) fn media(path: &str) -> Option<Media> {
-    let (stem, extension) = path.rsplit_once('.')?;
-    let is = |kinds: &[&str]| kinds.iter().any(|kind| extension.eq_ignore_ascii_case(kind));
-    if stem.is_empty() || stem.ends_with('/') {
-        None
-    } else if is(&["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tif", "tiff", "heic", "heif"]) {
-        Some(Media::Image)
-    } else if is(&["mp4", "m4v", "mov"]) {
-        Some(Media::Video)
-    } else {
-        None
-    }
-}
 
 /// Whether text names an image or a video as a path, rather than a pattern or a URL.
 pub(super) fn media_link(target: &str) -> bool {

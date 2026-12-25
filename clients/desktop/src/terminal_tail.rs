@@ -1,3 +1,4 @@
+use super::screen::row_text;
 use std::sync::Arc;
 use vt100::Screen;
 
@@ -11,6 +12,12 @@ pub(crate) struct Tail {
     pub(crate) lines: Vec<String>,
     /// It starts at the first line the terminal ever printed, so two reads count lines alike.
     whole: bool,
+    /// How many rows the screen has: at most so many of the last lines can still change.
+    height: usize,
+    /// The row that the cursor is in.
+    pub(crate) row: String,
+    /// The program has the whole screen, which shows what was there before once it ends.
+    pub(crate) alternate: bool,
 }
 
 impl Tail {
@@ -18,6 +25,10 @@ impl Tail {
     /// `history` is how many rows of scrollback the terminal keeps at most.
     pub(super) fn read(screen: &mut Screen, limit: usize, history: usize) -> Self {
         let scrolled = screen.scrollback();
+        screen.set_scrollback(0);
+        let row = screen.cursor_position().0;
+        let row = row_text((0..screen.size().1).map_while(|col| screen.cell(row, col)));
+        let alternate = screen.alternate_screen();
         screen.set_scrollback(usize::MAX);
         let above = screen.scrollback();
         let (height, cols) = screen.size();
@@ -64,19 +75,23 @@ impl Tail {
         }
         let extra = out.len().saturating_sub(limit);
         out.drain(..extra);
-        Self { lines: out, whole: whole && above < history }
+        Self { lines: out, whole: whole && above < history, height: height.into(), row, alternate }
     }
 
     /// Where in `self` the output starts that came after `before`, an earlier read of the same
     /// terminal: the first line that reads differently now, such as a prompt that got its command
-    /// or an input box that a reply replaced. None if `before` is no longer in reach, or could be
-    /// in several places. `same`: both came from one attachment, whose lines do not move.
+    /// or an input box that a reply replaced. None if `before` is no longer in reach, or that is
+    /// not sure. `same`: both came from one attachment, whose lines do not move.
     pub(crate) fn since(&self, before: &Self, same: bool) -> Option<usize> {
         let shared = |start: usize| {
             self.lines[start..].iter().zip(&before.lines).take_while(|(now, then)| now == then).count()
         };
-        if before.lines.is_empty() || same && self.whole && before.whole {
+        if self.whole && (before.lines.is_empty() || same && before.whole) {
             return Some(shared(0));
+        }
+        // Its first line is the terminal's, which is out of reach.
+        if before.whole && !self.whole {
+            return None;
         }
         let mut best = (0, None);
         for start in 0..self.lines.len() {
@@ -87,7 +102,12 @@ impl Tail {
                 best.1 = None;
             }
         }
-        best.1
+        // The lines above the screen stay as they are, so a place without all of them is another one.
+        let above = before.lines.len().saturating_sub(before.height);
+        // What was typed has changed the last lines of `before`. So on another attachment, a place
+        // that has all of them, or that nothing follows, is a later copy, such as the next prompt.
+        let copy = |start: usize| best.0 == before.lines.len() || start == self.lines.len();
+        best.1.filter(|&start| best.0 >= above && (same || !copy(start)))
     }
 }
 
@@ -134,12 +154,35 @@ mod tests {
 
     #[test]
     fn another_attachment_finds_the_place_by_what_it_said_or_owns_up() {
-        let read = |text: &[&str]| Tail { lines: text.iter().map(|line| (*line).to_owned()).collect(), whole: false };
         let before = read(&["build ok", "> type here"]);
         let now = read(&["older", "build ok", "> fix it", "done"]);
         assert_eq!(now.since(&before, false), Some(2));
         let twice = read(&["build ok", "> a", "build ok", "> b"]);
         assert_eq!(twice.since(&before, false), None);
         assert_eq!(read(&["all", "gone"]).since(&before, false), None);
+    }
+
+    /// The end of a longer text, on a screen of 24 rows.
+    fn read(text: &[&str]) -> Tail {
+        Tail { lines: text.iter().map(|line| (*line).to_owned()).collect(), height: 24, ..Tail::default() }
+    }
+
+    #[test]
+    fn a_later_copy_of_the_line_that_took_the_prompt_is_not_its_place() {
+        let shell = Tail { whole: true, ..read(&["$ make", "done", "$"]) };
+        assert_eq!(shell.since(&Tail { whole: true, ..read(&["$"]) }, false), None);
+        let before = read(&["~/repo", "$"]);
+        assert_eq!(read(&["~/repo", "$ make", "done", "~/repo", "$"]).since(&before, false), None);
+        assert_eq!(before.since(&before, false), None, "whether the prompt came at all is not known");
+        assert_eq!(before.since(&before, true), Some(2), "nothing came yet");
+    }
+
+    #[test]
+    fn a_reply_that_pushed_its_prompt_out_of_reach_has_no_start() {
+        let now = read(&["done", "~/repo", "$ ls", "file"]);
+        assert_eq!(now.since(&Tail { whole: true, ..read(&["~/repo", "$"]) }, true), None);
+        assert_eq!(now.since(&Tail { whole: true, ..Tail::default() }, true), None);
+        let long = Tail { height: 2, ..read(&["~/repo", "$ make", "done", "~/repo", "$"]) };
+        assert_eq!(now.since(&long, true), None, "only the first of its lines above the screen stand there");
     }
 }

@@ -599,6 +599,7 @@ fn open_with_config(
         if let Some(dir) = viewer.config_dir.clone() {
             let (ready, pending) = smol::channel::bounded(1);
             viewer.preferences_pending = Some(pending);
+            viewer.follow_settings(dir.clone(), ready.clone(), cx);
             cx.spawn_in(window, async move |this, cx| {
                 let (expanded, chrome, diagonal, lasso) = smol::unblock(move || {
                     let read = |name| connect::read_preference(&dir, name);
@@ -608,7 +609,6 @@ fn open_with_config(
                         read(LASSO_PREFERENCE) == Some(1))
                 }).await;
                 let _ = this.update_in(cx, |viewer, _, cx| {
-                    viewer.preferences_pending = None;
                     viewer.chrome_text.get_or_insert(chrome);
                     viewer.diagonal_scroll.get_or_insert(diagonal);
                     viewer.lasso_selection.get_or_insert(lasso);
@@ -624,7 +624,6 @@ fn open_with_config(
                 drop(ready);
             }).detach();
         }
-        viewer.follow_settings(cx);
         if let Some(dir) = viewer.config_dir.clone().filter(|_| !launch.no_recent) {
             viewer.follow_updates(dir, cx);
         }
@@ -2396,7 +2395,7 @@ impl Viewer {
         let preferences = self.preferences_pending.clone();
         let link = self.link;
         self.updates = Some(cx.spawn_in(window, async move |this, cx| {
-            // The connection can open in parallel, but the first fit needs the saved footer height.
+            // The connection can open in parallel, but the first fit needs the saved size of the footer and the panel.
             if let Some(preferences) = preferences {
                 let _ = preferences.recv().await;
             }
@@ -2692,7 +2691,7 @@ impl Viewer {
     fn canvas_for(&self, window: &Window, panel: bool) -> Frame {
         let size = window.viewport_size();
         let width = f64::from(size.width);
-        let panel = if panel { self.work.width(width) } else { 0. };
+        let panel = if panel { self.work.open_width(width) } else { 0. };
         canvas(width, size.height.into(), panel, self.work.side(), self.footer_height(size.width))
     }
 
@@ -2913,8 +2912,14 @@ impl Viewer {
     fn show_link_target_in(&mut self, id: &str, frame: Frame, viewport: Frame) {
         self.clear_walk();
         let mut destination = nav_history::reveal(self.camera, frame, viewport);
-        if let Some(clear) = self.view_below_toolbar(viewport, destination.screen_frame(frame)) {
-            destination = nav_history::reveal(self.camera, frame, clear);
+        let shown = destination.screen_frame(frame);
+        if let Some(clear) = self.view_below_toolbar(viewport, shown) {
+            if shown.w <= clear.w && shown.h <= clear.h {
+                // It keeps its zoom, though it has less room around it: the text of a tile is sharpest at 100%.
+                destination.center_on(frame, clear);
+            } else {
+                destination = nav_history::reveal(self.camera, frame, clear);
+            }
         }
         self.navigation.jump(
             &mut self.camera,
@@ -3468,10 +3473,18 @@ impl Viewer {
         let key = &event.keystroke;
         let dialog_open = dialogs.into_iter().any(|open| open);
         let composing = !dialog_open && self.composer.focused();
+        let in_terminal = !dialog_open && !composing && self.terminals.typing().is_some()
+            && self.terminals.typing() == self.selection.single();
         let action = if dialog_open || (composing && !key.modifiers.modified()) {
             None
+        } else if in_terminal {
+            self.shortcuts.lookup_from_terminal(key)
         } else {
-            self.app_shortcut(key).filter(|action| !action.is_drawing())
+            // What needs the user can be an ask after a terminal: the chord that left the terminal goes on.
+            self.app_shortcut(key).filter(|action| !action.is_drawing()).or_else(|| {
+                self.shortcuts.lookup_from_terminal(key)
+                    .filter(|&action| action == Action::GoToNextNeedsYou && self.browser_typing(window).is_none())
+            })
         };
         if !dialog_open
             && self.tool == Tool::Move
@@ -3485,8 +3498,11 @@ impl Viewer {
             }
             return;
         }
-        // The default Write Prompt chord deliberately opens even from a typing tile or ask.
-        if action == Some(Action::WritePrompt) && self.shortcuts.is_default(Action::WritePrompt) {
+        // The default Write Prompt chord deliberately opens even from a typing tile or ask, and any
+        // chord that a terminal leaves to the app does from there.
+        if action == Some(Action::WritePrompt)
+            && if in_terminal { !self.tile_editing_shortcut(key, window) } else { self.shortcuts.is_default(Action::WritePrompt) }
+        {
             cx.stop_propagation();
             if !held {
                 self.app_action(Action::WritePrompt, window, cx);
@@ -3917,7 +3933,8 @@ impl Viewer {
             let go_to = self.find.as_ref().is_some_and(find::Find::is_go_to);
             if go_to
                 && matches!(typed, std::borrow::Cow::Borrowed(_))
-                && self.app_shortcut(&event.keystroke) == Some(Action::GoTo)
+                && [self.app_shortcut(&event.keystroke), self.shortcuts.lookup_from_terminal(&event.keystroke)]
+                    .contains(&Some(Action::GoTo))
             {
                 cx.stop_propagation();
                 if !held {
@@ -4838,8 +4855,9 @@ impl Viewer {
     }
 
     /// Reads the settings file now and whenever it changes.
-    fn follow_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(dir) = self.config_dir.clone() else { return };
+    /// Shows the settings in `dir` now, which `ready` tells, and after every change.
+    fn follow_settings(&mut self, dir: PathBuf, ready: smol::channel::Sender<()>, cx: &mut Context<Self>) {
+        let mut ready = Some(ready);
         #[cfg(target_os = "linux")]
         let changes = settings::watch(dir.clone());
         cx.spawn(async move |this, cx| loop {
@@ -4855,6 +4873,7 @@ impl Viewer {
             if shown.is_err() {
                 return;
             }
+            ready.take();
             #[cfg(target_os = "linux")]
             if changes.recv().await.is_err() {
                 return;
@@ -6059,6 +6078,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_question_lands_beside_the_panel_that_opens_for_it() {
+        with_keyboard_board(tour_asks(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let whole = viewer.viewport(window);
+                // In full view until the panel covers it.
+                viewer.camera.pan([whole.w - 330. - 100., 60.]);
+                visit_ask(viewer, "obj_first", window, cx);
+                let beside = viewer.viewport(window);
+                assert!(beside.w < whole.w, "the panel opened");
+                let shown = viewer.camera.screen_frame(Frame { x: 100., y: 80., w: 180., h: 100. });
+                assert!(shown.x >= beside.x && shown.x + shown.w <= beside.x + beside.w, "{shown:?} in {beside:?}");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn back_to_a_toured_ask_picks_its_second_option_instead_of_zooming() {
         with_keyboard_board(tour_asks(), |cx, handle| {
             handle.update(cx, |viewer, window, cx| {
@@ -6394,7 +6430,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn keyboard_scene(board: &str, opening: Option<&str>, objects: serde_json::Value) -> Scene {
+    pub(super) fn keyboard_scene(board: &str, opening: Option<&str>, objects: serde_json::Value) -> Scene {
         Scene::from_snapshot(serde_json::from_str(&json!({
             "board": board, "root": "/fixture", "revision": 1,
             "opening": opening, "objects": objects,
@@ -6788,7 +6824,7 @@ mod tests {
                 viewer.scene.as_mut().unwrap().opening = None;
                 viewer.selection.select("obj_same");
                 viewer.terminals.focus("obj_same".into());
-                press_viewer_key(viewer, window, cx, "ctrl-i");
+                press_viewer_key(viewer, window, cx, "ctrl-shift-i");
                 assert!(viewer.composer_owns_input());
                 viewer.open_connect(window, cx);
                 let generation = viewer.link;
@@ -6827,7 +6863,7 @@ mod tests {
                 ] {
                     viewer.selection.select("obj_same");
                     viewer.terminals.focus("obj_same".into());
-                    press_viewer_key(viewer, window, cx, "ctrl-i");
+                    press_viewer_key(viewer, window, cx, "ctrl-shift-i");
                     assert_eq!(viewer.terminals.typing(), None);
                     if multi_select {
                         viewer.selection.toggle("obj_note");
@@ -6899,7 +6935,7 @@ mod tests {
             let position = handle.update(cx, |viewer, window, cx| {
                 viewer.selection.select("obj_previous");
                 viewer.terminals.focus("obj_previous".into());
-                press_viewer_key(viewer, window, cx, "ctrl-i");
+                press_viewer_key(viewer, window, cx, "ctrl-shift-i");
                 assert!(viewer.composer_owns_input());
                 let graph = viewer.scene.as_ref().unwrap().object("obj_graph").unwrap();
                 let [x, y] = center(graph_body(viewer.camera.screen_frame(graph.frame)));

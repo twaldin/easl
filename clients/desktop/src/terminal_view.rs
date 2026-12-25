@@ -1,3 +1,4 @@
+use super::board_tabs::BoardKey;
 use super::{Availability, Browsers, CanvasHit, CardText, PREVIEW_HEIGHT, RestartButton, RestartConfirmation, TILE_HEADER, Viewer, center, graph_body, in_card, pixels, titled, xy};
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
 use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
@@ -5,7 +6,7 @@ use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::settings::{self, Settings};
 use crate::palette::{DONE, ACCENT, ERROR, INK, MUTED, STALE, TILE, resolve, rgb};
-use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, TerminalSession, TextRange, Unit, VisibleScreen};
+use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, Tail, TerminalSession, TextRange, Unit, VisibleScreen};
 use crate::terminal_pty::{Attach, AttachFailure, TerminalHost};
 use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link, Scene};
 use gpui::prelude::*;
@@ -26,8 +27,11 @@ use vt100::MouseProtocolMode;
 
 #[path = "terminal_input.rs"]
 mod input;
+#[path = "terminal_line.rs"]
+mod line;
 #[path = "terminal_picture.rs"]
 mod picture;
+use line::Line;
 use picture::{Cells, Face, Picture};
 
 const MIN_ZOOM: f64 = 0.5;
@@ -61,11 +65,13 @@ pub(super) struct Terminals {
     viewport: Option<Frame>,
     suspended: HashMap<String, Arc<Picture>>,
     look: Option<Rc<Look>>,
-    typed: HashMap<String, Typed>,
+    /// What the user typed into the terminals of each board. It outlasts the board's tab and the
+    /// tile's attachment: the line stands on.
+    typed: HashMap<BoardKey, HashMap<String, Typed>>,
     /// What an input method or a dead key composes in the terminal that has the keys.
     preedit: Option<String>,
-    /// The terminal that had the keys as the window lost them.
-    away: Option<String>,
+    /// The terminal that had the keys as the window lost them, and its stretch of typing.
+    away: Option<(String, u64)>,
 }
 
 /// How terminals are drawn: by these settings, on a display of this scale.
@@ -84,40 +90,14 @@ impl Look {
     }
 }
 
-/// What the user has typed into a terminal, as far as its keys tell: a prompt from an agent must not
-/// land in the middle of it.
+/// What the user has typed into a terminal: a prompt from an agent must not land in the middle of it.
 struct Typed {
     at: Instant,
-    /// Characters since the last Enter, Ctrl+C, Ctrl+D or Ctrl+U: a line not sent yet.
-    draft: usize,
+    line: Line,
 }
 
-impl Typed {
-    /// How long the last key counts, and a line that was left unsent.
-    const PAUSE: Duration = Duration::from_secs(2);
-    const DRAFT: Duration = Duration::from_secs(120);
-
-    fn note(typed: &mut HashMap<String, Self>, id: &str, bytes: &[u8], now: Instant) {
-        let pasted = bytes.strip_prefix(b"\x1b[200~").and_then(|text| text.strip_suffix(b"\x1b[201~"));
-        let draft = |draft: usize| match pasted.unwrap_or(bytes) {
-            [b'\r' | 3 | 4 | 21] => 0,
-            // Enter, for a program that asked for every key in the kitty protocol.
-            b"\x1b[13u" => 0,
-            [8 | 0x7f] => draft.saturating_sub(1),
-            [0x1b, ..] => draft,
-            text => draft + text.iter().filter(|&&byte| byte >= b' ' && byte & 0xc0 != 0x80).count(),
-        };
-        if let Some(entry) = typed.get_mut(id) {
-            *entry = Self { at: now, draft: draft(entry.draft) };
-        } else {
-            typed.insert(id.to_owned(), Self { at: now, draft: draft(0) });
-        }
-    }
-
-    fn until(&self) -> Instant {
-        self.at + if self.draft == 0 { Self::PAUSE } else { Self::DRAFT }
-    }
-}
+/// How long after a key the user still counts as typing.
+const PAUSE: Duration = Duration::from_secs(2);
 
 struct LiveLink {
     host: Option<TerminalHost>,
@@ -491,22 +471,40 @@ impl Terminals {
         }
     }
 
-    /// The window has lost the keys, and its terminal with it.
+    /// The window has lost the keys, and its terminal with it. What is selected there stays, and a
+    /// paste still comes: `wl-paste` itself takes the keys for a moment to read the clipboard, where
+    /// the compositor does not offer it to programs without them.
     pub(super) fn leave_window(&mut self) -> bool {
-        let away = self.typing().map(str::to_owned);
-        let left = self.blur();
-        self.away = away;
+        self.cancel_pointer();
+        self.preedit = None;
+        let typing = self.typing.take();
+        let left = typing.is_some();
+        self.away = typing.or(self.away.take());
         left
     }
 
     /// The window has the keys again, and so has the terminal that had them, if it is still selected.
     pub(super) fn return_to_window(&mut self, selected: Option<&str>) -> bool {
-        let Some(id) = self.away.take().filter(|id| selected == Some(id)) else { return false };
-        let ready = self.typing.is_none() && self.attached.get(&id).is_some_and(|entry| entry.picture.is_some());
+        let ready = self.typing.is_none() && self.away.as_ref().is_some_and(|(id, _)| {
+            selected == Some(id.as_str()) && self.attached.get(id).is_some_and(|entry| entry.picture.is_some())
+        });
         if ready {
-            self.focus(id);
+            self.typing = self.away.take();
+        } else {
+            self.end_typing(false);
         }
         ready
+    }
+
+    /// Ends the stretch of typing that waits for the window, and the one of the terminal with the keys if `here`.
+    fn end_typing(&mut self, here: bool) {
+        let typing = if here { self.typing.take() } else { None };
+        for (id, stamp) in typing.into_iter().chain(self.away.take()) {
+            if let Some(entry) = self.attached.get_mut(&id) {
+                entry.selection = None;
+            }
+            clipboard::abandon(stamp);
+        }
     }
 
     /// Takes the font and the colors that are set now. What was drawn in others is drawn again.
@@ -541,16 +539,9 @@ impl Terminals {
     pub(super) fn blur(&mut self) -> bool {
         self.cancel_pointer();
         self.preedit = None;
-        self.away = None;
-        if let Some((id, stamp)) = self.typing.take() {
-            if let Some(entry) = self.attached.get_mut(&id) {
-                entry.selection = None;
-            }
-            clipboard::abandon(stamp);
-            true
-        } else {
-            false
-        }
+        let left = self.typing.is_some();
+        self.end_typing(true);
+        left
     }
 
     pub(super) fn cancel_pointer(&mut self) {
@@ -572,12 +563,41 @@ impl Terminals {
         self.restarting.contains_key(id)
     }
 
-    /// Until when the user counts as typing into it.
-    pub(super) fn typed_until(&self, id: &str) -> Option<Instant> {
-        // An image on its way there goes before anything else.
-        let held = self.attached.get(id).is_some_and(|entry| entry.held.is_some());
-        let typed = self.typed.get(id).map(Typed::until);
-        if held { typed.max(Some(Instant::now() + Typed::PAUSE)) } else { typed }
+    /// Whether what an agent sends to terminal `id` would land in what the user writes there, or be
+    /// sent with it. `tail` is the terminal as it reads `now`.
+    pub(super) fn is_written_in(&self, board: &BoardKey, id: &str, tail: &Tail, now: Instant) -> bool {
+        self.typed.get(board).and_then(|typed| typed.get(id))
+            .is_some_and(|typed| now.saturating_duration_since(typed.at) < PAUSE || typed.line.stands(tail))
+    }
+
+    /// Whether an image is on its way to a terminal of the shown board, which goes before anything else.
+    pub(super) fn waits_for_image(&self, id: &str) -> bool {
+        self.attached.get(id).is_some_and(|entry| entry.held.is_some())
+    }
+
+    fn line(&mut self, board: &BoardKey, id: &str) -> &mut Line {
+        if !self.typed.contains_key(board) {
+            self.typed.insert(board.clone(), HashMap::new());
+        }
+        let typed = self.typed.get_mut(board).unwrap();
+        if !typed.contains_key(id) {
+            typed.insert(id.to_owned(), Typed { at: Instant::now(), line: Line::default() });
+        }
+        let typed = typed.get_mut(id).unwrap();
+        typed.at = Instant::now();
+        &mut typed.line
+    }
+
+    /// The app put text into the terminal's line and did not send it.
+    pub(super) fn line_filled(&mut self, board: &BoardKey, id: &str) {
+        *self.line(board, id) = Line::filled();
+    }
+
+    /// The terminal's line is gone: sent by a prompt, or with its session.
+    pub(super) fn line_ended(&mut self, board: &BoardKey, id: &str) {
+        if let Some(typed) = self.typed.get_mut(board) {
+            typed.remove(id);
+        }
     }
 
     /// The size of a terminal attached out of sight: the one it has when it is shown.
@@ -739,7 +759,6 @@ impl Terminals {
 
     pub(super) fn install(&mut self, board: &easl_desktop::Scene) {
         self.failed.retain(|id, _| board.terminal(id).is_some());
-        self.typed.retain(|id, _| board.terminal(id).is_some());
         self.suspended.retain(|id, _| board.terminal(id).is_some());
         if self.mention_paste.as_ref().is_some_and(|paste| {
             board.closed || board.epoch != paste.epoch || board.board != paste.board || board.terminal(&paste.id).is_none()
@@ -1180,6 +1199,10 @@ impl Viewer {
         self.terminals.cancel_pointer();
         self.selection.select(&id);
         self.type_in_terminal(id.clone());
+        if reporting {
+            // The program may put the line's cursor there.
+            self.note_line(&id, "\x1b");
+        }
         self.drag = None;
         let entry = self.terminals.attached.get_mut(&id).unwrap();
         let (screen, _) = entry.picture.as_ref().unwrap();
@@ -1365,6 +1388,9 @@ impl Viewer {
         terms.restarting.remove(&id);
         match result {
             Ok(_) => {
+                if let Some(board) = self.board_tabs.active_key() {
+                    terms.line_ended(board, &id);
+                }
                 terms.failed.remove(&id);
                 if let Some(entry) = terms.attached.remove(&id) {
                     if terms.typing() == Some(id.as_str())
@@ -1421,19 +1447,17 @@ impl Viewer {
             let press = if held { Press::Repeat } else { Press::Down };
             let shift = window.modifiers().shift;
             if matches!(snapshot.status, Status::Ready) && !composes
-                && let Some(bytes) = settings::get().typed(&key, shift).map(<[u8]>::to_vec)
-                    .or_else(|| terminal::key(&key, shift, press, snapshot.screen.modes.keys))
+                && let Some((bytes, means)) = settings::get().typed(&key, shift)
+                    .map(|bytes| (bytes.to_vec(), line::bound(bytes).into_owned().into()))
+                    .or_else(|| {
+                        let bytes = terminal::key(&key, shift, press, snapshot.screen.modes.keys)?;
+                        Some((bytes, std::borrow::Cow::Borrowed(line::meaning(&key, shift))))
+                    })
             {
-                // What the key means, however the program asked to be told of it.
-                let typed = match &key.key_char {
-                    _ if modifiers.control && matches!(&*key.key, "c" | "d" | "u") => vec![3],
-                    Some(text) if !chord && !text.contains(char::is_control) => text.clone().into_bytes(),
-                    _ => bytes.clone(),
-                };
                 if self.terminals.preedit.take().is_some() {
                     cx.notify();
                 }
-                self.type_into_terminal(bytes, &typed, cx);
+                self.type_into_terminal(bytes, &means, cx);
             }
         }
         true
@@ -1451,15 +1475,23 @@ impl Viewer {
         }
     }
 
-    /// Writes what the user typed to the terminal that has the keys. `typed` is what it means there.
-    fn type_into_terminal(&mut self, bytes: Vec<u8>, typed: &[u8], cx: &mut Context<Self>) {
-        let terms = &mut self.terminals;
-        let Some((id, _)) = &terms.typing else { return };
-        let Some(entry) = terms.attached.get_mut(id) else { return };
-        Typed::note(&mut terms.typed, id, typed, Instant::now());
+    /// Writes what the user typed to the terminal that has the keys. `means` is what that is for
+    /// the line there ([`line::meaning`]).
+    fn type_into_terminal(&mut self, bytes: Vec<u8>, means: &str, cx: &mut Context<Self>) {
+        let Some(id) = self.terminals.typing().map(str::to_owned) else { return };
+        self.note_line(&id, means);
+        let Some(entry) = self.terminals.attached.get_mut(&id) else { return };
         entry.write(bytes);
         if entry.selection.take().is_some() { cx.notify(); }
         self.acknowledge_selection(true, cx);
+    }
+
+    fn note_line(&mut self, id: &str, means: &str) {
+        let Some(board) = self.board_tabs.active_key() else { return };
+        let Some(entry) = self.terminals.attached.get(id) else { return };
+        let screen = entry.session.snapshot().screen;
+        let waits = self.scene.as_ref().and_then(|scene| scene.terminal(id)?.terminal_lifecycle()) == Some("blocked");
+        self.terminals.line(board, id).typed(means, &screen, waits);
     }
 
     pub(super) fn terminal_selected_text(&self, id: &str) -> Option<String> {
@@ -1476,13 +1508,11 @@ impl Viewer {
             let read = read.await;
             if read.as_ref().is_none_or(|text| text.len() == 0) {
                 let image = this.update(cx, |viewer, cx| {
-                    viewer.terminal_takes_paste(session).then(|| clipboard::image(cx))
+                    viewer.paste_target(session).map(|_| clipboard::image(cx))
                 });
                 if let Ok(Some(image)) = image && let Some(image) = image.await {
                     let _ = this.update(cx, |viewer, cx| {
-                        if viewer.terminal_takes_paste(session)
-                            && let Some(id) = viewer.terminals.typing().map(str::to_owned)
-                        {
+                        if let Some(id) = viewer.paste_target(session) {
                             viewer.paste_images(id, vec![ImageInput::Bytes(image)], cx);
                         }
                     });
@@ -1501,7 +1531,7 @@ impl Viewer {
         let Some((_, session)) = self.terminals.typing else { return };
         let read = clipboard::primary(cx);
         cx.spawn(async move |this, cx| {
-            if let Some(text) = read.await {
+            if let Some(text) = read.await.filter(|text| !text.is_empty()) {
                 let _ = this.update(cx, |viewer, cx| viewer.paste_terminal_text(session, &text, cx));
             }
         }).detach();
@@ -1509,27 +1539,22 @@ impl Viewer {
 
     /// Pastes `text` if the stretch of typing `session` goes on.
     fn paste_terminal_text(&mut self, session: u64, text: &str, cx: &mut Context<Self>) {
-        if !self.terminal_takes_paste(session) {
-            return;
-        }
-        let terms = &mut self.terminals;
-        if let Some((id, _)) = &terms.typing
-            && let Some(entry) = terms.attached.get_mut(id)
-        {
-            let snapshot = entry.session.snapshot();
-            if matches!(snapshot.status, Status::Ready) {
-                let bytes = terminal::paste(text, snapshot.screen.bracketed_paste);
-                Typed::note(&mut terms.typed, id, &bytes, Instant::now());
-                entry.write(bytes);
-                if entry.selection.take().is_some() { cx.notify(); }
-            }
+        let Some(id) = self.paste_target(session) else { return };
+        let Some(snapshot) = self.terminals.session(&id).map(TerminalSession::snapshot) else { return };
+        if matches!(snapshot.status, Status::Ready) {
+            let bracketed = snapshot.screen.bracketed_paste;
+            self.note_line(&id, &line::pasted(text, bracketed));
+            let entry = self.terminals.attached.get_mut(&id).unwrap();
+            entry.write(terminal::paste(text, bracketed));
+            if entry.selection.take().is_some() { cx.notify(); }
         }
     }
 
-    fn terminal_takes_paste(&self, session: u64) -> bool {
-        self.terminals.typing.as_ref().is_some_and(|(id, stamp)| {
-            *stamp == session && self.selection.single() == Some(id.as_str())
-        })
+    /// The terminal in which the stretch of typing `session` goes on, also while the window is without the keys.
+    fn paste_target(&self, session: u64) -> Option<String> {
+        let terms = &self.terminals;
+        let (id, _) = terms.typing.iter().chain(&terms.away).find(|(_, stamp)| *stamp == session)?;
+        (self.selection.single() == Some(id.as_str())).then(|| id.clone())
     }
 
     /// Copies images to the terminal's host and pastes their paths, before anything typed after.
@@ -1548,6 +1573,11 @@ impl Viewer {
             return;
         }
         entry.held = Some((ticket, Vec::new()));
+        // The paths stand in the line before what the user types from now on.
+        let line = self.board_tabs.active_key().cloned().map(|key| {
+            let before = std::mem::replace(self.terminals.line(&key, &id), Line::filled());
+            (key, before)
+        });
         self.edits.notice = Some(if images.len() == 1 { "Copying image…" } else { "Copying images…" }.into());
         cx.notify();
         let copy = cx.background_executor().spawn(async move {
@@ -1561,6 +1591,14 @@ impl Viewer {
             let _ = this.update(cx, |viewer, cx| {
                 let entry = viewer.terminals.attached.get_mut(&id)
                     .filter(|entry| entry.held.as_ref().is_some_and(|(held, _)| *held == ticket));
+                if let Some((key, before)) = line
+                    && (entry.is_none() || copied.is_err())
+                    && let Some(typed) = viewer.terminals.typed.get_mut(&key).and_then(|typed| typed.get_mut(&id))
+                    && typed.line == Line::filled()
+                {
+                    // Nothing came, and nothing was typed after it.
+                    typed.line = before;
+                }
                 viewer.edits.notice = match (entry, copied) {
                     (Some(entry), copied) => {
                         let (_, held) = entry.held.take().unwrap();
@@ -2037,29 +2075,6 @@ impl Card<'_> {
 pub(super) mod tests {
     use super::*;
 
-    #[test]
-    fn an_agents_prompt_waits_for_the_line_the_user_is_writing() {
-        let start = Instant::now();
-        let mut typed = HashMap::new();
-        let mut after = |keys: &[&[u8]]| {
-            typed.clear();
-            for key in keys {
-                Typed::note(&mut typed, "obj_a", key, start);
-            }
-            typed["obj_a"].until() - start
-        };
-        for sent in [b"\r".as_slice(), b"\x03", b"\x1b[13u", b"\x7f"] {
-            assert_eq!(after(&[b"a", sent]), Typed::PAUSE, "{sent:?} leaves no line");
-        }
-        for kept in [b"b".as_slice(), b"\x1b[D", b"\x1b[13;2u"] {
-            assert_eq!(after(&[b"a", kept]), Typed::DRAFT, "{kept:?} keeps the line");
-        }
-        let paste = "\x1b[200~é\x1b[201~".as_bytes();
-        assert_eq!(after(&[paste]), Typed::DRAFT);
-        assert_eq!(after(&[paste, b"\x7f"]), Typed::PAUSE);
-        assert_eq!(after(&[b"\x1b[A"]), Typed::PAUSE);
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn detached_mention_paste_only_queues_for_its_live_scope_and_does_not_take_typing_focus() {
@@ -2414,6 +2429,68 @@ pub(super) mod tests {
         ])
     }
 
+    /// The shell's history, vim and agents use these, also when a tile waits for the user.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_typing_terminal_gets_every_ctrl_letter_and_shift_reaches_the_app() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+        use gpui::EntityInputHandler as _;
+
+        let mut objects = two_terminals();
+        objects[1]["props"] = serde_json::json!({"lifecycle": {"state": "blocked"}});
+        with_keyboard_board(objects, |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let scene = viewer.scene.take().unwrap();
+                viewer.live = Some(easl_desktop::Follower::new(Link::Socket("/fixture/keys.sock".into())));
+                viewer.availability = viewer.install_board_sample(scene, window, cx);
+                viewer.sync_attention_tabs(window, cx);
+                let (writes, _stop) = record_terminal(viewer, "obj_term");
+                let (quiet, _quiet_stop) = record_terminal(viewer, "obj_quiet");
+                viewer.selection.select("obj_term");
+                viewer.terminals.focus("obj_term".into());
+
+                const CHORDS: [&str; 34] = [
+                    "ctrl-a", "ctrl-b", "ctrl-c", "ctrl-d", "ctrl-e", "ctrl-f", "ctrl-g", "ctrl-h", "ctrl-i",
+                    "ctrl-j", "ctrl-k", "ctrl-l", "ctrl-m", "ctrl-n", "ctrl-o", "ctrl-p", "ctrl-q", "ctrl-r",
+                    "ctrl-s", "ctrl-t", "ctrl-u", "ctrl-v", "ctrl-w", "ctrl-x", "ctrl-y", "ctrl-z",
+                    "ctrl-space", "ctrl-[", "ctrl-\\", "ctrl-]", "ctrl-^", "ctrl-_", "ctrl-/", "ctrl-,",
+                ];
+                for chord in CHORDS {
+                    press_viewer_key(viewer, window, cx, chord);
+                    assert!(writes.try_recv().is_some(), "{chord} did not reach the program");
+                    assert_eq!(viewer.terminals.typing(), Some("obj_term"), "{chord}");
+                }
+
+                press_viewer_key(viewer, window, cx, "ctrl-shift-j");
+                assert_eq!(viewer.selection.single(), Some("obj_quiet"));
+                // A window with the keyboard does this by itself.
+                viewer.terminals.focus("obj_quiet".into());
+                press_viewer_key(viewer, window, cx, "ctrl-[");
+                assert!(quiet.try_recv().is_some(), "Back took Escape from the program");
+                assert_eq!(viewer.selection.single(), Some("obj_quiet"));
+                press_viewer_key(viewer, window, cx, "ctrl-{");
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+
+                viewer.terminals.focus("obj_term".into());
+                press_viewer_key(viewer, window, cx, "ctrl-shift-i");
+                assert!(viewer.composer.focused());
+                press_viewer_key(viewer, window, cx, "escape");
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+
+                press_viewer_key(viewer, window, cx, "ctrl-shift-p");
+                for _ in 0..2 {
+                    viewer.replace_text_in_range(None, "quiet", window, cx);
+                    let find = viewer.find.as_ref().expect("Go to is open");
+                    assert!(find.is_go_to());
+                    let caret = viewer.selected_text_range(false, window, cx).unwrap().range;
+                    assert_eq!(caret, 5..5, "the chord again selects the query");
+                    press_viewer_key(viewer, window, cx, "ctrl-shift-p");
+                }
+                assert!(writes.try_recv().is_none(), "the app's chords also typed");
+            }).unwrap();
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_dead_key_types_only_what_it_composes() {
@@ -2471,9 +2548,37 @@ pub(super) mod tests {
                 assert!(terms.return_to_window(Some("obj_term")));
                 assert_eq!(told(terms, true).as_deref(), Some(&b"\x1b[I"[..]));
                 terms.leave_window();
+                terms.leave_window();
                 assert!(!terms.return_to_window(None), "it is no longer selected");
                 assert!(!terms.return_to_window(Some("obj_term")), "and does not come back later");
                 assert!(quiet.try_recv().is_none(), "it did not ask");
+            }).unwrap();
+        });
+    }
+
+    /// `wl-paste` takes the keyboard to read the clipboard where nothing else lets it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_paste_lands_though_the_window_lost_the_keys_while_it_was_read() {
+        use super::super::tests::with_keyboard_board;
+
+        with_keyboard_board(two_terminals(), |cx, handle| {
+            handle.update(cx, |viewer, _, cx| {
+                viewer.selection.select("obj_term");
+                let (writes, _stop) = record_terminal(viewer, "obj_term");
+                viewer.terminals.focus("obj_term".into());
+                let (_, session) = viewer.terminals.typing.clone().unwrap();
+                let mut paste = |viewer: &mut Viewer, text| {
+                    viewer.paste_terminal_text(session, text, cx);
+                    writes.try_recv()
+                };
+                viewer.terminals.leave_window();
+                assert_eq!(paste(viewer, "away").as_deref(), Some(&b"away"[..]));
+                assert!(viewer.terminals.return_to_window(Some("obj_term")));
+                assert_eq!(paste(viewer, "back").as_deref(), Some(&b"back"[..]));
+                viewer.terminals.leave_window();
+                viewer.terminals.blur();
+                assert_eq!(paste(viewer, "left"), None);
             }).unwrap();
         });
     }

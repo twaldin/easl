@@ -1,4 +1,5 @@
-//! A key as the bytes a program in a terminal gets, as Ghostty encodes it.
+//! A key as the bytes a program in a terminal gets, as Ghostty encodes it but for Ctrl with `i`, `m`
+//! and `[`. Ghostty sends those as a chord of their own to every program, and a shell types it out.
 //!
 //! What the program asked for decides: the kitty keyboard protocol, then xterm's modifyOtherKeys,
 //! and with neither the legacy bytes, where a chord that has none is sent as `CSI 27 ; m ; c ~` or
@@ -179,8 +180,8 @@ fn other(mods: u8, code: u32) -> Vec<u8> {
     format!("\x1b[27;{};{code}~", mods + 1).into_bytes()
 }
 
-/// The C0 byte that Ctrl makes of `ch`. Kitty's table, which leaves out `i`, `m` and `[`, as they
-/// are Tab, Enter and Escape: a program could not tell them apart.
+/// The C0 byte that Ctrl makes of `ch`, by kitty's table. Ctrl+I, Ctrl+M and Ctrl+[ are Tab, Enter
+/// and Escape, unless the program asked for a protocol that tells them apart.
 fn control(ch: char, mods: u8) -> Option<u8> {
     // With Shift a letter is a chord of its own, and any other character has its Shift in it.
     if mods & SHIFT != 0 && (ch.is_ascii_uppercase() || ch == '@') {
@@ -188,14 +189,13 @@ fn control(ch: char, mods: u8) -> Option<u8> {
     }
     Some(match ch.to_ascii_lowercase() {
         ' ' | '2' | '@' => 0,
-        '3' => 27,
+        '3' | '[' => 27,
         '4' | '\\' => 28,
         '5' | ']' => 29,
         '6' | '^' | '~' => 30,
         '7' | '/' | '_' => 31,
         '8' | '?' => 127,
         digit @ ('0' | '1' | '9') => digit as u8,
-        'i' | 'm' => return None,
         letter @ 'a'..='z' => letter as u8 & 0x1f,
         _ => return None,
     })
@@ -330,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn a_program_that_asks_for_nothing_gets_what_ghostty_sends() {
+    fn a_program_that_asks_for_nothing_gets_the_legacy_bytes() {
         check(LEGACY, &[
             ("enter", "\r"), ("shift-enter", "^[27;2;13~"), ("ctrl-enter", "^[27;5;13~"),
             ("alt-enter", "^\r"), ("ctrl-shift-enter", "^[27;6;13~"),
@@ -342,8 +342,8 @@ mod tests {
             ("ctrl-a", "\x01"), ("ctrl-c", "\x03"), ("ctrl-z", "\x1a"), ("ctrl-alt-c", "^\x03"),
             ("ctrl-space", "\0"), ("ctrl-2", "\0"), ("ctrl-\\", "\x1c"), ("ctrl-]", "\x1d"),
             ("ctrl-6", "\x1e"), ("ctrl-/", "\x1f"), ("ctrl-shift-_", "\x1f"), ("ctrl-8", "\x7f"),
-            // Ctrl+I, Ctrl+M and Ctrl+[ are not Tab, Enter and Escape.
-            ("ctrl-i", "^[105;5u"), ("ctrl-m", "^[109;5u"), ("ctrl-[", "^[91;5u"),
+            // A shell knows no other form of these.
+            ("ctrl-i", "\t"), ("ctrl-m", "\r"), ("ctrl-[", "^"), ("ctrl-alt-i", "^\t"),
             ("ctrl-shift-a", "^[97;6u"), ("ctrl-;", "^[59;5u"), ("ctrl-shift-+", "^[43;5u"),
         ]);
     }
@@ -366,7 +366,7 @@ mod tests {
             ("enter", "\r"), ("shift-enter", "^[27;2;13~"), ("alt-enter", "^[27;3;13~"),
             ("shift-tab", "^[27;2;9~"), ("alt-backspace", "^[27;3;127~"), ("ctrl-backspace", "\x08"),
             ("a", "a"), ("shift-a", "^[27;2;65~"), ("ctrl-a", "^[27;5;97~"), ("alt-1", "^[27;3;49~"),
-            ("ctrl-shift-a", "^[27;6;65~"), ("!", "!"), ("ctrl-left", "^[1;5D"),
+            ("ctrl-shift-a", "^[27;6;65~"), ("!", "!"), ("ctrl-left", "^[1;5D"), ("ctrl-i", "^[27;5;105~"),
         ]);
     }
 

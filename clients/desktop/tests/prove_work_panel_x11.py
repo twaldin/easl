@@ -5,10 +5,14 @@ its commands end with it, on this machine and behind a stand-in for `ssh`."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import datetime
+import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -22,7 +26,8 @@ from prove_x11 import (SIGNALS, Window, interrupts, isolate, object_on, record, 
 
 SCREEN = (1920, 1200)
 WIDTH = 380
-TARGET = "proof@remote-host"
+TARGET = "remote-host"
+SSHD = shutil.which("sshd", path=os.pathsep.join((os.environ.get("PATH", os.defpath), "/usr/sbin", "/sbin")))
 # A color of the picture's, which nothing else on the screen has.
 BAR = (90, 140, 190)
 # What ends within this long of the panel is prompt.
@@ -59,6 +64,9 @@ echo finished >> "$HOME/finished"
 while [ ! -e "$HOME/gate" ]; do sleep .05; done
 cp "$HOME/after.json" "$HOME/feed.json"
 """
+RELEASE = """#!/bin/sh
+echo "$1" >> "$HOME/released"
+"""
 # Never answers, and leaves a process of its own behind.
 STALL = """#!/bin/sh
 sleep 4321 &
@@ -71,12 +79,16 @@ def ago(minutes):
     return at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def feed(finish, *, todo=True):
+def feed(home, *, todo=True):
     item = lambda id, title, state, **more: dict(id=id, title=title, state=state, **more)
     rotate = item("todo:key", "Rotate the staging signing key", "needs_you", status="to-do", project="platform",
                   at=ago(190), copy="rotate-key --staging",
                   steps=["Create the new key", "Paste it in the settings", "Restart the signer"],
-                  actions=[dict(id="done", label="Done", command=[finish])])
+                  actions=[dict(id="done", label="Done", command=[str(home / "work-bin/finish")])])
+    # Two rows by one name, which a feed should not print, each with an action of its own.
+    release = [item("release", title, "ready", actions=[
+        dict(id="go", label=label, command=[str(home / "work-bin/release"), label.lower()])])
+        for title, label in (("Version 2.1 is built", "Deploy"), ("Version 2.0 still runs", "Rollback"))]
     invoice = item("todo:invoice", "Reply about the invoice", "needs_you", status="to-do", at=ago(1500))
     return dict(version=1, sections=[
         dict(id="needs_you", title="Needs you", total=2 if todo else 1, items=[*[rotate] * todo, invoice]),
@@ -84,8 +96,9 @@ def feed(finish, *, todo=True):
             item("owner:atlas", "atlas", "working", object="obj_atlas", project="search",
                  detail="Copying shard 14 of 32", progress=dict(done=14, total=32), at=ago(42))]),
         dict(id="review", title="To look at", total=1, items=[
-            item("card:latency", "Latency before and after", "ready", project="search", image="chart.png",
-                 at=ago(35))]),
+            item("card:latency", "Latency before and after", "ready", project="search",
+                 image=str(home / "pictures/chart.png"), at=ago(35))]),
+        dict(id="releases", title="Releases", total=2, items=release),
         dict(id="prs", title="Pull requests", total=3, items=[
             item("repo:search", "acme/search", "failed", items=[
                 item("pr:412", "#412 Move shard copies off the hot path", "failed", status="checks failed",
@@ -129,12 +142,15 @@ def lay_out(home, *, stall):
     """The commands and the `work.json` of the host whose home is `home`."""
     commands = home / "work-bin"
     commands.mkdir()
-    for name, text in (("feed", FEED), ("finish", FINISH), ("stall", STALL)):
+    for name, text in (("feed", FEED), ("finish", FINISH), ("release", RELEASE),
+                       ("stall", STALL)):
         (commands / name).write_text(text)
         (commands / name).chmod(0o700)
-    finish = str(commands / "finish")
-    save_json(home / "feed.json", feed(finish))
-    save_json(home / "after.json", feed(finish, todo=False))
+    # Beside the board's folder, not in it.
+    (home / "pictures").mkdir()
+    chart(home / "pictures/chart.png")
+    save_json(home / "feed.json", feed(home))
+    save_json(home / "after.json", feed(home, todo=False))
     (home / ".config/easl").mkdir(parents=True)
     runs = [dict(run=[str(commands / "feed")], every=10)]
     if stall:
@@ -222,6 +238,12 @@ class Proof:
                 time.sleep(.002)
         return time.monotonic()
 
+    def picture(self):
+        [row] = self.reads("Latency before and after")
+        self.click(m10.center(row))
+        self.wait("the picture", lambda: require(
+            BAR in self.window.capture().crop(self.panel).getdata(), "not drawn"))
+
     def shot(self, name):
         self.window.capture().save(self.box.out / f"{name}.png")
 
@@ -247,7 +269,6 @@ class Proof:
 
 def rest(proof):
     """An open panel redraws once a minute, for the times it shows, however often its commands run."""
-    # Nothing turns in the panel, and nothing is left to change in it.
     until("the panel is quiet", proof.window.process, lambda: quiet(proof), timeout=30)
     reads, frames = len(lines(proof.box.home / "reads")), []
     with terminal_damage(proof.window) as damage:
@@ -293,7 +314,6 @@ def journey(box, viewer, easld, receipt, save):
     os.environ.update(box.env)
     root = box.scratch / "board"
     root.mkdir()
-    chart(root / "chart.png")
     board = seed(box.home, root, tiles())
     endpoint = box.home / "s"
     lay_out(box.home, stall=False)
@@ -342,14 +362,20 @@ def journey(box, viewer, easld, receipt, save):
             require(lines(box.home / "finished") == ["finished"], "the action ran more than once")
             proof.case("action", runs=1, read_again_ms=again)
 
+            # Of two rows by one name, each has its own button.
+            [release] = proof.reads("Version 2.0 still runs")
+            proof.window.xdo("mousemove", "--window", proof.window.id, *map(round, m10.center(release)))
+            [button] = proof.reads("Rollback")
+            proof.click(m10.center(button))
+            proof.wait("the release", lambda: require(lines(box.home / "released"), "not started"))
+            require(lines(box.home / "released") == ["rollback"], f"Rollback ran {lines(box.home / 'released')}")
+            proof.case("same_name", ran="rollback")
+
             # A group opens below its row, and a picture in the highlighted one.
             [group] = proof.reads("acme search")
             proof.click(m10.center(group))
             proof.reads("Move shard copies off the hot path")
-            [picture] = proof.reads("Latency before and after")
-            proof.click(m10.center(picture))
-            proof.wait("the picture", lambda: require(
-                BAR in proof.window.capture().crop(proof.panel).getdata(), "not drawn"))
+            proof.picture()
             proof.shot("rows")
 
             # A fold is kept.
@@ -358,11 +384,9 @@ def journey(box, viewer, easld, receipt, save):
             proof.reads("Coming up", without=["Stale results after a delete"])
             proof.wait("the fold", lambda: require(
                 json.loads(settings.read_text())["workPanel"]["folded"] == ["tickets"], "not saved"))
-            # The working terminal's mark turns, so its section is folded for the measure of rest.
-            [agents] = proof.reads("Agents")
-            proof.click(m10.center(agents))
-            proof.reads("Coming up", without=["Copying shard 14 of 32"])
             proof.shot("folded")
+            # An agent that works is in view, and costs nothing either.
+            proof.reads("Copying shard 14 of 32")
             proof.window.xdo("mousemove", "--window", proof.window.id, 300, 1000)
             rest(proof)
             proof.window.quit()
@@ -389,37 +413,112 @@ def journey(box, viewer, easld, receipt, save):
             process.kill()
             process.wait()
             proof.case("killed", end_ms=proof.ends("a killed viewer", [box.home], began, within=3))
-        remote(proof, viewer, root)
+        with stand_in(box) as host:
+            remote(proof, viewer, "ssh", *host)
+        if SSHD:
+            with real_sshd(box) as host:
+                remote(proof, viewer, "sshd", *host)
 
 
-def remote(proof, viewer, root):
-    box, far = proof.box, proof.box.scratch / "remote"
+def remote(proof, viewer, name, far, path, links):
+    """The commands of a board on the host whose home is `far`, with the `ssh` in `path`. `links` finds processes that
+    each hold up a link to it."""
     (far / ".local/state/easl").mkdir(parents=True)
     (far / ".local/state/easl/easl.sock").symlink_to(proof.endpoint)
     lay_out(far, stall=True)
-    bin = box.scratch / "ssh-bin"
-    bin.mkdir()
-    (bin / "ssh").write_text(FAKE_SSH.format(python=sys.executable, home=str(far)))
-    (bin / "ssh").chmod(0o700)
-    env = dict(proof.env, PATH=f"{bin}{os.pathsep}{proof.env['PATH']}")
-    homes = [box.home, far]
-    with proof.launch("work-panel-ssh", viewer, "--ssh", TARGET, env=env):
+    env = dict(proof.env, PATH=f"{path}{os.pathsep}{proof.env['PATH']}")
+    homes, took = [proof.box.home, far], {}
+    with proof.launch(f"work-panel-{name}", viewer, "--ssh", TARGET, env=env):
         proof.running(far)
         proof.reads("Rotate the staging signing key", "acme search")
-        proof.shot("ssh")
-        # The connection of the commands drops: the host is left with nothing of them, and they start again.
-        before = processes(*homes)
-        [link] = [pid for pid, text in before.items() if "ssh-bin/ssh" in text]
-        began = time.monotonic()
-        os.kill(link, signal.SIGKILL)
-        dropped = proof.ends("a lost connection", homes, began, before)
+        proof.picture()
+        proof.shot(name)
+        for kind, find in links.items():
+            # A link drops: the host is left with nothing of the commands, and they start again.
+            before = proof.running(far)
+            began = time.monotonic()
+            for link in find():
+                os.kill(link, signal.SIGKILL)
+            took[f"{kind}_lost_ms"] = proof.ends(f"a lost {kind}", homes, began, before)
         proof.running(far)
-        closed = proof.ends("closing the panel", homes, proof.toggle("h"))
+        took["close_ms"] = proof.ends("closing the panel", homes, proof.toggle("h"))
         proof.toggle("h")
         proof.running(far)
         began = time.monotonic()
         proof.window.quit()
-        proof.case("ssh_processes", drop_ms=dropped, close_ms=closed, quit_ms=proof.ends("quitting", homes, began))
+        took["quit_ms"] = proof.ends("quitting", homes, began)
+    with proof.launch(f"work-panel-{name}-killed", viewer, "--ssh", TARGET, env=env) as process:
+        proof.running(far)
+        began = time.monotonic()
+        process.kill()
+        process.wait()
+        took["killed_ms"] = proof.ends("a killed viewer", homes, began)
+    proof.case(f"{name}_processes", **took)
+
+
+def client(home):
+    """The local end of the commands' link."""
+    return list(processes(home))
+
+
+@contextmanager
+def stand_in(box):
+    """A program for `ssh` that ends as one does, on machines without `sshd`."""
+    far, path = box.scratch / "remote", box.scratch / "ssh-bin"
+    far.mkdir()
+    path.mkdir()
+    (path / "ssh").write_text(FAKE_SSH.format(python=sys.executable, home=str(far)))
+    (path / "ssh").chmod(0o700)
+    yield far, path, dict(client=lambda: client(box.home))
+
+
+@contextmanager
+def real_sshd(box):
+    """An `sshd` of this user's on this proof's own loopback, with keys of its own and `far` as the home of what it
+    runs, and an `ssh` that knows no other host. Neither reads a file of the user's or the system's."""
+    far, path, keys = box.scratch / "sshd-remote", box.scratch / "sshd-bin", box.scratch / "sshd-keys"
+    for directory in (far, path, keys):
+        directory.mkdir(mode=0o700)
+    for name in ("host", "user"):
+        made = box.run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(keys / name))
+        require(made.returncode == 0, f"ssh-keygen: {made.stderr.decode(errors='replace')}")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as any_socket:
+        # The proof's network namespace starts with its loopback down: SIOCSIFFLAGS, IFF_UP | IFF_RUNNING.
+        fcntl.ioctl(any_socket, 0x8914, struct.pack("16sh", b"lo", 0x41))
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    (keys / "known").write_text(f"[127.0.0.1]:{port} {(keys / 'host.pub').read_text()}")
+    options = lambda pairs: "".join(f"{name} {value}\n" for name, value in pairs.items())
+    (keys / "sshd_config").write_text(options({
+        "ListenAddress": f"127.0.0.1:{port}", "HostKey": keys / "host", "AuthorizedKeysFile": keys / "user.pub",
+        "PidFile": "none", "UsePAM": "no", "StrictModes": "no", "PasswordAuthentication": "no",
+        "KbdInteractiveAuthentication": "no", "PermitUserRC": "no", "SetEnv": f"HOME={far}"}))
+    (keys / "ssh_config").write_text(options({
+        "HostName": "127.0.0.1", "Port": port, "IdentityFile": keys / "user", "IdentitiesOnly": "yes",
+        "IdentityAgent": "none", "UserKnownHostsFile": keys / "known", "GlobalKnownHostsFile": "/dev/null",
+        "StrictHostKeyChecking": "yes"}))
+    (path / "ssh").write_text(f'#!/bin/sh\nexec /usr/bin/ssh -F {keys}/ssh_config "$@"\n')
+    (path / "ssh").chmod(0o700)
+    with box.child("sshd", SSHD, "-D", "-e", "-f", str(keys / "sshd_config")) as (sshd, _):
+        def answers():
+            home = box.run(str(path / "ssh"), TARGET, 'printf %s "$HOME"')
+            # Anything else would lead the viewer to the user's own board.
+            require(home.stdout == os.fsencode(far), f"sshd: {home.stdout} {home.stderr.decode(errors='replace')}")
+
+        until("sshd answers", sshd, answers)
+
+        def sessions(parent=sshd.pid):
+            """The processes that `sshd` has for its connections, but not the commands that they run."""
+            found = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
+            own = [int(pid) for pid in found if Path(f"/proc/{pid}/comm").read_text().startswith("sshd")]
+            return [*own, *(pid for session in own for pid in sessions(session))]
+
+        try:
+            yield far, path, dict(client=lambda: client(box.home), server=sessions)
+        finally:
+            for session in sessions():
+                os.kill(session, signal.SIGKILL)
 
 
 def chart(path):

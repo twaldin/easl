@@ -499,7 +499,7 @@ class Replay:
         start = len(self.wire.records())
         ask = rpc(self.host, "object.create", board=self.board, type="question",
                   frame=dict(x=2200, y=800, w=320, h=180),
-                  props=dict(title="M6 question", question="Which M6 route should we take?", status="open",
+                  props=dict(question="Which M6 route should we take?", status="open",
                              asker=dict(name="M6 agent"),
                              options=[dict(id="left", label="Left"), dict(id="right", label="Right")]))["object"]
 
@@ -516,7 +516,7 @@ class Replay:
 
         def visited(image):
             state = drawer_state(win, image)
-            require(state and state["selected"] == [0] and len(state["options"]) == 2,
+            require(state and state["focused"] == 0 and len(state["options"]) == 2,
                     f"hidden Ctrl+J did not land on the open question: {state}")
             return dict(self.chrome_pixels(image, True), drawer=state)
 

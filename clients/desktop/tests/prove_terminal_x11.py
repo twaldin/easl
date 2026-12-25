@@ -181,6 +181,18 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             press("Ctrl+Left", "ctrl+Left", b"\x1b[1;5D")
             press("Shift+2", "at", b"@")
             press("Shift+F9, bound in Ghostty", "shift+F9", b"bound\n")
+            # Every one is the program's, also those that are the board's shortcuts elsewhere.
+            chords = {f"ctrl+{key}": bytes((ord(key) & 31,)) for key in "abcdefghijklmnopqrstuvwxyz"} | {
+                "ctrl+space": b"\0", "ctrl+bracketleft": b"\x1b", "ctrl+backslash": b"\x1c", "ctrl+bracketright": b"\x1d",
+                "ctrl+shift+6": b"\x1e", "ctrl+shift+minus": b"\x1f", "ctrl+slash": b"\x1f"}
+            win.xdo("key", "--window", win.id, "--delay", 40, *chords)
+            hears("Ctrl with each letter and symbol", b"".join(chords.values()))
+            # With Shift the board's shortcuts open, and what is typed there does not reach the program.
+            for name, chord in (("Go to", "ctrl+shift+p"), ("Write Prompt", "ctrl+shift+i")):
+                proof.press(chord)
+                proof.type("beside")
+                proof.press("Escape")
+                press(f"after {name}", "x", b"x")
             tell("k")
             press("Shift+Enter (kitty)", "shift+Return", b"\x1b[13;2u")
             press("Escape (kitty)", "Escape", b"\x1b[27u")
