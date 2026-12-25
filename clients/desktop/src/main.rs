@@ -12,6 +12,7 @@ mod palette;
 #[cfg(target_os = "linux")]
 mod raise;
 mod settings;
+mod themes;
 mod terminal;
 mod terminal_pty;
 mod text_input;

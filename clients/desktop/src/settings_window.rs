@@ -1,11 +1,15 @@
 //! The Settings window: what `settings.json` holds, a row for each setting, over the board.
-use super::style::{CONTROL, icon_button};
+use super::style::{control, icon_button};
 use super::{ChromeTextSize, Viewer, app_menu::scroll_cue, icons, modal};
-use crate::palette::{ACCENT, BOARD, FLOATING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, TILE, Theme, rgb};
-use crate::settings::{self, Accent, Cursor, Footer, PromptBar, Side};
+use crate::palette::{
+    self, ACCENT, ANSI, BOARD, Colors, FLOATING, FOCUS_RING, HAIRLINE, HEADER, HIGHLIGHT, INK, MUTED, PANEL, RAISED, TILE, index, rgb,
+};
+use crate::settings::{self, Accent, Change, Cursor, Footer, PromptBar, Settings, Side};
+use crate::themes::{DARKS, LIGHTS, Oklch, ROUNDEST, Seeds, TINT, VIVID, gray, lightness};
 use gpui::{
-    Context, Div, FontWeight, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy, SharedString,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    Bounds, Canvas, Context, Corners, Div, FontWeight, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    ScrollStrategy, SharedString, UniformListScrollHandle, Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::*,
+    px, quad, size, transparent_black, uniform_list,
 };
 use serde_json::{Value, json};
 use std::{ops::Range, rc::Rc};
@@ -13,27 +17,37 @@ use std::{ops::Range, rc::Rc};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
-    Appearance,
+    Theme,
+    Text,
     Terminal,
     Board,
     Shortcuts,
 }
 
 impl Tab {
-    const ALL: [Self; 4] = [Self::Appearance, Self::Terminal, Self::Board, Self::Shortcuts];
+    const ALL: [Self; 5] = [Self::Theme, Self::Text, Self::Terminal, Self::Board, Self::Shortcuts];
 
     const fn label(self) -> &'static str {
         match self {
-            Self::Appearance => "Appearance",
+            Self::Theme => "Theme",
+            Self::Text => "Text",
             Self::Terminal => "Terminal",
             Self::Board => "Board",
             Self::Shortcuts => "Shortcuts",
         }
     }
 
-    const fn rows(self) -> &'static [Row] {
+    fn rows(self) -> &'static [Row] {
         match self {
-            Self::Appearance => &[Row::Theme, Row::Accent, Row::UiFont, Row::CodeFont, Row::TextSize],
+            Self::Theme if settings::get().theme() == settings::CUSTOM => &[
+                Row::Theme,
+                Row::Color(Seed::Background), Row::Axis(Seed::Background, Axis::Hue), Row::Axis(Seed::Background, Axis::Chroma),
+                Row::Axis(Seed::Background, Axis::Light), Row::Contrast,
+                Row::Color(Seed::Accent), Row::Axis(Seed::Accent, Axis::Hue), Row::Axis(Seed::Accent, Axis::Chroma),
+                Row::Axis(Seed::Accent, Axis::Light), Row::Corners,
+            ],
+            Self::Theme => &[Row::Theme, Row::Accent],
+            Self::Text => &[Row::UiFont, Row::CodeFont, Row::TextSize],
             Self::Terminal => &[Row::TerminalFont, Row::TerminalSize, Row::Cursor, Row::CopyOnSelect, Row::ClipboardWrite],
             Self::Board => &[Row::PanelSide, Row::PromptBar, Row::Footer, Row::ExpandedZoom, Row::Diagonal, Row::Lasso, Row::Updates],
             Self::Shortcuts => &[],
@@ -41,10 +55,29 @@ impl Tab {
     }
 }
 
+/// A color that a custom theme is made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seed {
+    Background,
+    Accent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Axis {
+    Hue,
+    Chroma,
+    Light,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     Theme,
     Accent,
+    /// One of a custom theme's colors as `#rrggbb`, and what slides it.
+    Color(Seed),
+    Axis(Seed, Axis),
+    Contrast,
+    Corners,
     UiFont,
     CodeFont,
     TextSize,
@@ -66,7 +99,13 @@ impl Row {
     const fn label(self) -> &'static str {
         match self {
             Self::Theme => "Theme",
-            Self::Accent => "Accent",
+            Self::Accent | Self::Color(Seed::Accent) => "Accent",
+            Self::Color(Seed::Background) => "Background",
+            Self::Axis(_, Axis::Hue) => "Hue",
+            Self::Axis(_, Axis::Chroma) => "Color",
+            Self::Axis(_, Axis::Light) => "Light",
+            Self::Contrast => "Contrast",
+            Self::Corners => "Corners",
             Self::UiFont => "Interface font",
             Self::CodeFont => "Code font",
             Self::TextSize => "Text size",
@@ -95,6 +134,10 @@ impl Row {
         }
     }
 
+    const fn slides(self) -> bool {
+        matches!(self, Self::Axis(..) | Self::Contrast | Self::Corners)
+    }
+
     const fn toggle(self) -> bool {
         matches!(self, Self::CopyOnSelect | Self::ClipboardWrite | Self::ExpandedZoom | Self::Diagonal | Self::Lasso | Self::Updates)
     }
@@ -116,10 +159,16 @@ pub(super) struct SettingsWindow {
     /// The keys chose last, so that the row they are on shows.
     keys: bool,
     fonts: Option<Fonts>,
+    /// Each [`Seed`] as it was slid to last: gray and black have no hue, and would lose the one they had.
+    held: [Option<Oklch>; 2],
+    /// What is dragged, and what the file gets once it is let go.
+    drag: Option<(Row, Vec<Change>)>,
+    /// The digits typed so far for a color.
+    typed: Option<(Seed, String)>,
     error: Option<SharedString>,
 }
 
-fn index<T: PartialEq>(all: &[T], one: &T) -> usize {
+fn at<T: PartialEq>(all: &[T], one: &T) -> usize {
     all.iter().position(|other| other == one).unwrap_or(0)
 }
 
@@ -134,7 +183,7 @@ pub(super) fn dialog(
     current: Tab, body: Div, chrome: ChromeTextSize, cx: &Context<Viewer>, dismiss: fn(&mut Viewer), close: fn(&mut Viewer),
 ) -> Div {
     let entry = |id: usize| {
-        div().id(("settings-page", id)).px_2().h(chrome.px(28.)).flex().flex_none().items_center().rounded(px(CONTROL)).cursor_pointer()
+        div().id(("settings-page", id)).px_2().h(chrome.px(28.)).flex().flex_none().items_center().rounded(control()).cursor_pointer()
             .text_size(chrome.px(13.)).text_color(rgb(MUTED)).hover(|entry| entry.bg(rgb(HIGHLIGHT)).text_color(rgb(INK)))
     };
     let pages = div().flex().flex_col().flex_none().w(chrome.px(136.)).gap(px(2.))
@@ -169,19 +218,136 @@ pub(super) fn dialog(
     modal(panel, 72., cx, dismiss)
 }
 
-/// A theme as a small board: its canvas, a tile with a header and two lines, and the accent.
-fn swatch(theme: Theme, on: bool, chrome: ChromeTextSize) -> Div {
-    let color = |slot| rgb(theme.color(slot));
-    div().flex().flex_col().gap_1().items_center().cursor_pointer()
-        .child(div().w(px(104.)).h(px(66.)).p(px(3.)).rounded(px(9.)).border_2().border_color(rgb(if on { ACCENT } else { HAIRLINE }))
-            .child(div().size_full().rounded(px(4.)).bg(color(BOARD)).p(px(8.))
-                .child(div().size_full().rounded(px(3.)).border_1().border_color(color(HAIRLINE)).bg(color(TILE)).overflow_hidden()
-                    .child(div().h(px(9.)).bg(color(RAISED)))
-                    .child(div().p(px(4.)).flex().flex_col().gap(px(3.))
-                        .child(div().h(px(2.)).w(px(44.)).bg(color(INK)))
-                        .child(div().h(px(2.)).w(px(28.)).bg(color(MUTED)))
-                        .child(div().h(px(3.)).w(px(14.)).rounded(px(1.)).bg(color(ACCENT)))))))
-        .child(div().text_size(chrome.px(12.)).text_color(rgb(if on { INK } else { MUTED })).child(theme.label()))
+/// A board in `colors`, small: a selected tile, a terminal, and the footer.
+fn miniature(colors: &Colors, corners: f32) -> Div {
+    let color = |slot| rgb(colors[index(slot)]);
+    let line = |width: f32, slot| div().h(px(2.)).w(px(width)).bg(color(slot));
+    let round = corners * 0.4;
+    let tile = |edge| {
+        div().absolute().rounded(px(round)).border_1().border_color(color(edge)).bg(color(TILE)).flex().flex_col()
+            .child(div().h(px(8.)).rounded_t(px((round - 1.).max(0.))).bg(color(HEADER)))
+    };
+    let body = || div().p(px(4.)).flex().flex_col().gap(px(3.));
+    div().relative().w_full().h(px(76.)).rounded(px(corners * 0.5)).bg(color(BOARD))
+        .child(tile(ACCENT).left(px(9.)).top(px(9.)).w(px(56.)).h(px(44.))
+            .child(body().child(line(34., INK)).child(line(42., MUTED)).child(line(26., MUTED)).child(line(14., ACCENT))))
+        .child(tile(HAIRLINE).right(px(9.)).top(px(18.)).w(px(42.)).h(px(40.))
+            .child(body().child(line(22., ANSI[2])).child(line(28., INK)).child(line(18., ANSI[3])).child(line(24., ANSI[4]))))
+        .child(div().absolute().bottom_0().left_0().right_0().h(px(8.)).rounded_b(px(corners * 0.5)).bg(color(PANEL))
+            .border_t_1().border_color(color(HAIRLINE)))
+}
+
+/// The themes there are, by name, and what each looks like. One made from what shows now is last.
+fn themes(now: &Settings) -> Vec<(SharedString, Colors, f32)> {
+    let made = |seeds: &Seeds| (SharedString::new_static(settings::CUSTOM), seeds.derive(), seeds.corners);
+    let custom = match &now.custom {
+        Some(custom) if now.theme() != settings::CUSTOM => made(custom),
+        _ => (SharedString::new_static(settings::CUSTOM), now.look.colors, now.look.corners),
+    };
+    settings::THEMES.iter().map(|(name, colors)| (SharedString::new_static(name), **colors, palette::CORNER))
+        .chain(now.themes.iter().filter_map(|named| {
+            let (seeds, colors) = named.theme.as_ref().ok()?;
+            Some((named.name.clone(), *colors, seeds.corners))
+        }))
+        .chain([custom]).collect()
+}
+
+/// The accents to choose from, the theme's own first, and which one is chosen.
+fn accents(now: &Settings) -> (Vec<(Option<Accent>, u32)>, usize) {
+    let own = themes(now).into_iter().find(|(name, ..)| name == now.theme()).map_or(now.look.colors, |(_, colors, _)| colors);
+    let (light, own) = (palette::is_light(own[index(TILE)]), own[index(ACCENT)]);
+    let others = Accent::ALL.into_iter().map(|accent| (Some(accent), accent.color(light))).filter(|&(_, color)| color != own);
+    let all: Vec<_> = [(None, own)].into_iter().chain(others).collect();
+    let chosen = all.iter().position(|(accent, _)| *accent == now.accent).unwrap_or(0);
+    (all, chosen)
+}
+
+/// The lightnesses that slide an accent: those that read on the theme.
+const fn accent_lightness(light: bool) -> [f32; 2] {
+    if light { [0.2, 0.6] } else { [0.6, 1.] }
+}
+
+impl Seed {
+    /// Where `color` is on `axis`, from 0 to 1, in a theme that is `light` or not.
+    fn slid(self, color: Oklch, axis: Axis, light: bool) -> f32 {
+        let part = |at: f32, [from, to]: [f32; 2]| ((at - from) / (to - from)).clamp(0., 1.);
+        match (axis, self) {
+            (Axis::Hue, _) => color.h,
+            (Axis::Chroma, Self::Background) => part(color.c, [0., TINT]),
+            (Axis::Chroma, Self::Accent) => part(color.c, [0., VIVID]),
+            // Dark ones and light ones have half of the way each, as no text reads well on those between.
+            (Axis::Light, Self::Background) if light => 0.5 + part(gray(color.l), [gray(LIGHTS), 1.]) / 2.,
+            (Axis::Light, Self::Background) => part(gray(color.l), [0., gray(DARKS)]) / 2.,
+            (Axis::Light, Self::Accent) => part(color.l, accent_lightness(light)),
+        }
+    }
+
+    /// `color` with `axis` at `to`, the other way of [`Self::slid`].
+    fn slide(self, color: Oklch, axis: Axis, to: f32, light: bool) -> Oklch {
+        let along = |[from, end]: [f32; 2], to: f32| from + (end - from) * to;
+        match (axis, self) {
+            // A whole turn is no turn.
+            (Axis::Hue, _) => Oklch { h: to.min(0.999), ..color },
+            (Axis::Chroma, Self::Background) => Oklch { c: along([0., TINT], to), ..color },
+            (Axis::Chroma, Self::Accent) => Oklch { c: along([0., VIVID], to), ..color },
+            (Axis::Light, Self::Background) if to >= 0.5 => Oklch { l: lightness(along([gray(LIGHTS), 1.], to * 2. - 1.)), ..color },
+            (Axis::Light, Self::Background) => Oklch { l: lightness(along([0., gray(DARKS)], to * 2.)), ..color },
+            (Axis::Light, Self::Accent) => Oklch { l: along(accent_lightness(light), to), ..color },
+        }
+    }
+}
+
+/// A track that runs through `colors`, with a knob at `at` from 0 to 1. A press or a drag on it slides `row`.
+fn slider(row: Row, colors: Vec<u32>, at: f32, dragged: bool, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Canvas<()> {
+    let viewer = cx.entity().downgrade();
+    canvas(|_, _, _| {}, move |bounds, (), window, _| {
+        let (knob, tall, scale) = (bounds.size.height, px(6.), window.scale_factor());
+        let track = Bounds::new(
+            point(bounds.left() + knob / 2., bounds.center().y - tall / 2.), size((bounds.size.width - knob).max(px(1.)), tall),
+        );
+        let snap = |x: Pixels| px((f32::from(x) * scale).round() / scale);
+        let (count, round) = (colors.len() - 1, tall / 2.);
+        for (part, pair) in colors.windows(2).enumerate() {
+            let [from, to] = [part, part + 1].map(|at| snap(track.left() + track.size.width * (at as f32 / count as f32)));
+            let left = if part == 0 { round } else { px(0.) };
+            let right = if part + 1 == count { round } else { px(0.) };
+            window.paint_quad(quad(
+                Bounds::from_corners(point(from, track.top()), point(to, track.bottom())),
+                Corners { top_left: left, bottom_left: left, top_right: right, bottom_right: right },
+                linear_gradient(90., linear_color_stop(rgb(pair[0]), 0.), linear_color_stop(rgb(pair[1]), 1.)),
+                px(0.), transparent_black(), Default::default(),
+            ));
+        }
+        let center = point(track.left() + track.size.width * at, track.center().y);
+        let circle = |side: Pixels| Bounds::centered_at(center, size(side, side));
+        window.paint_quad(quad(circle(knob), knob / 2., rgb(BOARD), px(0.), transparent_black(), Default::default()));
+        window.paint_quad(quad(circle(knob - px(2.)), knob / 2., rgb(INK), px(0.), transparent_black(), Default::default()));
+
+        let slide = move |viewer: &gpui::WeakEntity<Viewer>, x: Pixels, cx: &mut gpui::App| {
+            let to = ((x - track.left()) / track.size.width).clamp(0., 1.);
+            cx.stop_propagation();
+            let _ = viewer.update(cx, |viewer, cx| viewer.drag_setting(row, to, cx));
+        };
+        if dragged {
+            let moved = viewer.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase.capture() {
+                    slide(&moved, event.position.x, cx);
+                }
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                if phase.capture() {
+                    let _ = viewer.update(cx, |viewer, cx| viewer.drop_setting(cx));
+                }
+            });
+        } else {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                if phase.bubble() && event.button == MouseButton::Left && bounds.contains(&event.position) {
+                    slide(&viewer, event.position.x, cx);
+                }
+            });
+        }
+    }).h(chrome.px(16.)).w_full()
 }
 
 fn segments(labels: impl IntoIterator<Item = (SharedString, bool)>, chrome: ChromeTextSize, pick: impl Fn(usize) -> Pick, cx: &Context<Viewer>) -> Div {
@@ -198,7 +364,7 @@ fn segments(labels: impl IntoIterator<Item = (SharedString, bool)>, chrome: Chro
 
 /// What holds the choices of a setting.
 fn well() -> Div {
-    div().flex().items_center().p(px(1.)).gap(px(2.)).rounded(px(CONTROL)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL))
+    div().flex().items_center().p(px(1.)).gap(px(2.)).rounded(control()).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL))
 }
 
 fn switch(on: bool) -> Div {
@@ -226,6 +392,11 @@ impl SettingsWindow {
         Self { tab, ..Self::default() }
     }
 
+    /// Whether something is held that the file does not have yet.
+    pub(super) fn dragged(&self) -> bool {
+        self.drag.is_some()
+    }
+
     pub(super) fn failed(&mut self, error: String) {
         self.error = Some(error.into());
     }
@@ -234,9 +405,10 @@ impl SettingsWindow {
         let chrome = viewer.chrome_text();
         let body = match &self.fonts {
             Some(fonts) => self.font_list(fonts, chrome, cx),
+            None if self.tab == Tab::Theme => self.theme_page(viewer, chrome, cx),
             None => div().flex().flex_col().gap(px(2.)).children(self.tab.rows().iter().enumerate().map(|(at, &row)| {
-                div().flex().items_center().justify_between().gap_4().px_2().py(px(6.)).min_h(chrome.px(40.)).rounded(px(CONTROL))
-                    .when(self.keys && at == self.cursor, |row| row.bg(rgb(RAISED)))
+                div().flex().items_center().justify_between().gap_4().px_2().py(px(6.)).min_h(chrome.px(40.)).rounded(control())
+                    .when(self.at_keys(at), |row| row.bg(rgb(RAISED)))
                     .child(div().flex_none().text_size(chrome.px(13.)).child(row.label()))
                     .child(viewer.setting(row, chrome, cx))
             })),
@@ -250,13 +422,96 @@ impl SettingsWindow {
         dialog(self.tab, body, chrome, cx, close, close)
     }
 
+    fn at_keys(&self, at: usize) -> bool {
+        self.keys && at == self.cursor
+    }
+
+    fn theme_page(&self, viewer: &Viewer, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
+        let now = settings::get();
+        let cards = themes(&now).into_iter().enumerate().map(|(at, (name, colors, corners))| {
+            let on = name == now.theme();
+            let label = name.chars().next().into_iter().flat_map(char::to_uppercase).chain(name.chars().skip(1)).collect::<String>();
+            div().id(("theme", at)).group("theme").flex().flex_col().gap(px(6.)).cursor_pointer()
+                .child(div().p(px(2.)).rounded(px(corners * 0.5 + 4.)).border_2()
+                    .border_color(rgb(if on { ACCENT } else { FLOATING }))
+                    .group_hover("theme", |card| if on { card } else { card.border_color(rgb(HIGHLIGHT)) })
+                    .child(miniature(&colors, corners)))
+                .child(div().px_1().truncate().text_size(chrome.px(12.)).text_color(rgb(if on { INK } else { MUTED })).child(label))
+                .on_mouse_down(MouseButton::Left, choose(Pick { row: Row::Theme, at }, cx))
+        });
+        let page = div().flex().flex_col().gap_4()
+            .child(div().p(px(2.)).rounded(control()).when(self.at_keys(0), |cards| cards.bg(rgb(RAISED)))
+                .child(div().grid().grid_cols(4).gap_2().children(cards)));
+        let rows = self.tab.rows();
+        let row = |at: usize| {
+            div().flex().items_center().gap_2().px_2().h(chrome.px(28.)).rounded(control()).text_size(chrome.px(12.))
+                .when(self.at_keys(at), |row| row.bg(rgb(RAISED)))
+                .child(div().flex_none().min_w(chrome.px(60.)).child(rows[at].label()))
+        };
+        let Some(seeds) = now.look.seeds.as_ref().filter(|_| now.theme() == settings::CUSTOM) else {
+            return page.child(row(1).child(viewer.setting(Row::Accent, chrome, cx)));
+        };
+        let halves = [1..6, 6..11].map(|half| {
+            div().flex_1().min_w_0().flex().flex_col().children(half.map(|at| {
+                let row = row(at);
+                match rows[at] {
+                    Row::Color(seed) => row.font_weight(FontWeight::MEDIUM).justify_between().child(self.color_field(seed, seeds, chrome, cx)),
+                    slid => row.text_color(rgb(MUTED)).child(self.slider(slid, seeds, chrome, cx)),
+                }
+            }))
+        });
+        page.child(div().flex().gap_4().children(halves))
+    }
+
+    /// `seed` as it is, with the hue that it had if it is gray.
+    fn seed(&self, seed: Seed, seeds: &Seeds) -> Oklch {
+        let rgb = settings::hex(if seed == Seed::Background { &seeds.background } else { &seeds.accent }).unwrap_or(0);
+        self.held[seed as usize].filter(|held| held.rgb() == rgb).unwrap_or_else(|| Oklch::of(rgb))
+    }
+
+    fn slider(&self, row: Row, seeds: &Seeds, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
+        let light = seeds.light();
+        let (at, colors, value) = match row {
+            Row::Axis(seed, axis) => {
+                let color = self.seed(seed, seeds);
+                // A gray accent or background shows which hue it would get.
+                let shown = if axis == Axis::Hue && seed == Seed::Accent { Oklch { l: 0.72, c: 0.17, ..color } }
+                    else if axis == Axis::Hue { Oklch { l: 0.5, c: 0.08, ..color } } else { color };
+                (seed.slid(color, axis, light), (0..=24).map(|step| seed.slide(shown, axis, step as f32 / 24., light).rgb()).collect(), None)
+            }
+            Row::Contrast => (seeds.contrast / 100., vec![HIGHLIGHT, INK], Some(seeds.contrast)),
+            _ => (seeds.corners / ROUNDEST, vec![HIGHLIGHT, HIGHLIGHT], Some(seeds.corners)),
+        };
+        let dragged = self.drag.as_ref().is_some_and(|(dragged, _)| *dragged == row);
+        div().flex_1().min_w_0().flex().items_center().gap_2()
+            .child(div().flex_1().min_w_0().cursor_pointer().child(slider(row, colors, at, dragged, chrome, cx)))
+            .children(value.map(|value| div().flex_none().w(chrome.px(24.)).text_right().text_color(rgb(INK)).child(format!("{value}"))))
+    }
+
+    /// The color of `seed` as `#rrggbb`, to type or paste another.
+    fn color_field(&self, seed: Seed, seeds: &Seeds, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
+        let shown = if seed == Seed::Background { &seeds.background } else { &seeds.accent };
+        let typed = self.typed.as_ref().filter(|(typed, _)| *typed == seed).map(|(_, digits)| digits);
+        div().flex().items_center().gap(px(6.)).h(chrome.px(24.)).px(px(6.)).rounded(control()).cursor_text()
+            .border_1().border_color(rgb(if typed.is_some() { FOCUS_RING } else { HAIRLINE })).bg(rgb(PANEL))
+            .child(div().flex_none().size(chrome.px(12.)).rounded_full().border_1().border_color(rgb(FOCUS_RING))
+                .bg(rgb(settings::hex(shown).unwrap_or(0))))
+            .child(div().w(chrome.px(60.)).font_family(settings::mono()).font_weight(FontWeight::NORMAL)
+                .child(typed.map_or_else(|| shown.clone(), |digits| format!("#{digits}▏"))))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                viewer.type_color(seed);
+                cx.notify();
+            }))
+    }
+
     fn font_list(&self, fonts: &Fonts, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
         let (names, cursor, row) = (fonts.names.clone(), fonts.cursor, fonts.row);
         let height = chrome.px(30.);
         let list = uniform_list("fonts", names.len() + 1, cx.processor(move |_, range: Range<usize>, _, cx| {
             range.map(|at| {
                 let name = at.checked_sub(1).map(|at| names[at].clone());
-                div().w_full().h(height).px_2().flex().items_center().rounded(px(CONTROL)).cursor_pointer()
+                div().w_full().h(height).px_2().flex().items_center().rounded(control()).cursor_pointer()
                     .when(at == cursor, |one| one.bg(rgb(HIGHLIGHT)))
                     .hover(|one| one.bg(rgb(RAISED)))
                     .text_size(chrome.px(14.))
@@ -287,16 +542,23 @@ impl Viewer {
         let now = settings::get();
         let named = |names: Vec<&'static str>, at| (names.into_iter().map(SharedString::new_static).collect(), at);
         match row {
-            Row::Theme => named(Theme::ALL.map(Theme::label).to_vec(), index(&Theme::ALL, &now.theme)),
-            Row::Accent => (vec![SharedString::default(); Accent::ALL.len()], index(&Accent::ALL, &now.accent)),
+            Row::Theme => {
+                let names: Vec<SharedString> = themes(&now).into_iter().map(|(name, ..)| name).collect();
+                let on = names.iter().position(|name| name == now.theme()).unwrap_or(0);
+                (names, on)
+            }
+            Row::Accent => {
+                let (all, chosen) = accents(&now);
+                (vec![SharedString::default(); all.len()], chosen)
+            }
             Row::TextSize => (
                 ChromeTextSize::LEVELS.iter().map(|level| format!("{level}%").into()).collect(),
                 self.chrome_text().0,
             ),
-            Row::Cursor => named(CURSORS.map(|(_, name)| name).to_vec(), index(&CURSORS.map(|(one, _)| one), &now.terminal.cursor)),
-            Row::PanelSide => named(SIDES.map(|(_, name)| name).to_vec(), index(&SIDES.map(|(one, _)| one), &now.work_panel.side)),
-            Row::Footer => named(FOOTERS.map(|(_, name)| name).to_vec(), index(&FOOTERS.map(|(one, _)| one), &now.footer)),
-            Row::PromptBar => named(BARS.map(|(_, name)| name).to_vec(), index(&BARS.map(|(one, _)| one), &now.prompt_bar)),
+            Row::Cursor => named(CURSORS.map(|(_, name)| name).to_vec(), at(&CURSORS.map(|(one, _)| one), &now.terminal.cursor)),
+            Row::PanelSide => named(SIDES.map(|(_, name)| name).to_vec(), at(&SIDES.map(|(one, _)| one), &now.work_panel.side)),
+            Row::Footer => named(FOOTERS.map(|(_, name)| name).to_vec(), at(&FOOTERS.map(|(one, _)| one), &now.footer)),
+            Row::PromptBar => named(BARS.map(|(_, name)| name).to_vec(), at(&BARS.map(|(one, _)| one), &now.prompt_bar)),
             _ => {
                 let on = match row {
                     Row::CopyOnSelect => now.terminal.copy_on_select,
@@ -321,7 +583,7 @@ impl Viewer {
                 _ => settings::mono(),
             };
             let shown = if name.starts_with('.') { SharedString::new_static("Default") } else { name.clone() };
-            return div().max_w(chrome.px(320.)).px_2().h(chrome.px(28.)).flex().items_center().rounded(px(CONTROL))
+            return div().max_w(chrome.px(320.)).px_2().h(chrome.px(28.)).flex().items_center().rounded(control())
                 .bg(rgb(RAISED)).hover(|one| one.bg(rgb(HIGHLIGHT))).cursor_pointer()
                 .gap_1()
                 .child(div().min_w_0().truncate().text_size(chrome.px(13.)).font_family(name).child(shown))
@@ -344,13 +606,10 @@ impl Viewer {
         }
         let (labels, current) = self.choices(row);
         match row {
-            Row::Theme => div().flex().gap_3().children(Theme::ALL.into_iter().enumerate().map(|(at, theme)| {
-                swatch(theme, at == current, chrome).on_mouse_down(MouseButton::Left, choose(Pick { row, at }, cx))
-            })),
-            Row::Accent => div().flex().gap_1().children(Accent::ALL.into_iter().enumerate().map(|(at, accent)| {
+            Row::Accent => div().flex().gap_1().children(accents(&settings::get()).0.into_iter().enumerate().map(|(at, (_, color))| {
                 div().size(px(26.)).flex().items_center().justify_center().rounded(px(13.)).border_2().cursor_pointer()
                     .border_color(rgb(if at == current { INK } else { FLOATING }))
-                    .child(div().size(px(16.)).rounded(px(8.)).bg(rgb(accent.color(settings::get().theme))))
+                    .child(div().size(px(16.)).rounded(px(8.)).bg(rgb(color)))
                     .on_mouse_down(MouseButton::Left, choose(Pick { row, at }, cx))
             })),
             row if row.toggle() => switch(current == 1)
@@ -382,6 +641,7 @@ impl Viewer {
         if let Some(window) = &mut self.settings_window {
             window.error = None;
             window.keys = false;
+            window.typed = None;
             if let Some(at) = window.tab.rows().iter().position(|&one| one == row) {
                 window.cursor = at;
             }
@@ -392,8 +652,19 @@ impl Viewer {
             return self.set(path, name, cx);
         }
         match row {
-            Row::Theme => self.set(&["theme"], Some(json!(Theme::ALL[at])), cx),
-            Row::Accent => self.set(&["accent"], Some(json!(Accent::ALL[at])), cx),
+            Row::Theme => {
+                let now = settings::get();
+                let Some((name, ..)) = themes(&now).into_iter().nth(at) else { return };
+                let mut changes: Vec<Change> = vec![(&["theme"], Some(json!(name.as_ref())))];
+                if name == settings::CUSTOM && now.custom.is_none() {
+                    changes.push((&["custom"], Some(json!(now.look.seeds()))));
+                }
+                self.change_settings(changes, cx);
+            }
+            Row::Accent => {
+                let accent = accents(&settings::get()).0.get(at).and_then(|(accent, _)| *accent);
+                self.set(&["accent"], accent.map(|accent| json!(accent)), cx);
+            }
             Row::Cursor => self.set(&["terminal", "cursor"], Some(json!(CURSORS[at].0)), cx),
             Row::PanelSide => self.set(&["workPanel", "side"], Some(json!(SIDES[at].0)), cx),
             Row::Footer => self.set(&["footer"], Some(json!(FOOTERS[at].0)), cx),
@@ -410,14 +681,94 @@ impl Viewer {
             Row::Diagonal => self.toggle_diagonal_scrolling(cx),
             Row::Lasso => self.toggle_lasso_selection(cx),
             Row::Updates => self.set(&["updates"], Some(json!(at == 1)), cx),
-            Row::UiFont | Row::CodeFont | Row::TerminalFont => {}
+            Row::UiFont | Row::CodeFont | Row::TerminalFont | Row::Color(_) | Row::Axis(..) | Row::Contrast | Row::Corners => {}
         }
         cx.notify();
     }
 
+    /// What makes `seed` of the custom theme `color`.
+    fn color_changes(&mut self, seed: Seed, color: u32) -> Vec<Change> {
+        let mut custom = settings::get().custom.clone().unwrap_or_default();
+        let hex = palette::css(color);
+        match seed {
+            Seed::Background => custom.background = hex,
+            Seed::Accent => custom.accent = hex,
+        }
+        let mut changes: Vec<Change> = vec![(&["custom"], Some(json!(custom)))];
+        if seed == Seed::Accent {
+            // It would go before the custom theme's own.
+            changes.push((&["accent"], None));
+        }
+        changes
+    }
+
+    /// What slides `row` to `to`, from 0 to 1.
+    fn slide_changes(&mut self, row: Row, to: f32) -> Vec<Change> {
+        let now = settings::get();
+        let (Some(window), Some(seeds)) = (&mut self.settings_window, &now.look.seeds) else { return Vec::new() };
+        if let Row::Axis(seed, axis) = row {
+            let color = seed.slide(window.seed(seed, seeds), axis, to, seeds.light());
+            window.held[seed as usize] = Some(color);
+            return self.color_changes(seed, color.rgb());
+        }
+        let mut custom = now.custom.clone().unwrap_or_default();
+        match row {
+            Row::Contrast => custom.contrast = (to * 100.).round(),
+            _ => custom.corners = (to * ROUNDEST).round(),
+        }
+        vec![(&["custom"], Some(json!(custom)))]
+    }
+
+    /// Shows `row` slid to `to` while it is held there.
+    fn drag_setting(&mut self, row: Row, to: f32, cx: &mut Context<Self>) {
+        let changes = self.slide_changes(row, to);
+        let Some(window) = &mut self.settings_window else { return };
+        window.keys = false;
+        window.typed = None;
+        window.cursor = at(window.tab.rows(), &row);
+        if let Ok(settings) = settings::with(changes.clone()) {
+            window.drag = Some((row, changes));
+            settings::install(settings, true);
+            cx.refresh_windows();
+        }
+    }
+
+    fn drop_setting(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, changes)) = self.settings_window.as_mut().and_then(|window| window.drag.take()) {
+            palette::new_look();
+            self.change_settings(changes, cx);
+        }
+    }
+
+    fn type_color(&mut self, seed: Seed) {
+        if let Some(window) = &mut self.settings_window {
+            window.keys = false;
+            window.cursor = at(window.tab.rows(), &Row::Color(seed));
+            window.typed = Some((seed, String::new()));
+        }
+    }
+
+    /// Types `text` into the color that has the keys, which is set once it has all its digits.
+    fn color_typed(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some((seed, digits)) = self.settings_window.as_mut().and_then(|window| window.typed.as_mut()) else { return };
+        let left = 6 - digits.len();
+        digits.extend(text.chars().filter(char::is_ascii_hexdigit).take(left).map(|digit| digit.to_ascii_lowercase()));
+        if let (seed, Some(color)) = (*seed, settings::hex(&format!("#{digits}"))) {
+            let changes = self.color_changes(seed, color);
+            self.change_settings(changes, cx);
+            if let Some(window) = &mut self.settings_window {
+                window.typed = None;
+            }
+        }
+    }
+
     /// Writes one setting to the file, after any write before it, and shows it.
     pub(super) fn set(&mut self, path: &'static [&'static str], value: Option<Value>, cx: &mut Context<Self>) {
-        match settings::with(path, value.clone()) {
+        self.change_settings(vec![(path, value)], cx);
+    }
+
+    fn change_settings(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
+        match settings::with(changes.clone()) {
             Ok(settings) => self.show_settings(settings, cx),
             Err(error) => {
                 if let Some(window) = &mut self.settings_window {
@@ -432,7 +783,7 @@ impl Viewer {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let written = smol::unblock(move || settings::write(&dir, path, value)).await;
+            let written = smol::unblock(move || settings::write(&dir, changes)).await;
             // What the file says now shows through the watch; here only a failure does.
             let _ = this.update(cx, |viewer, cx| {
                 if let (Err(error), Some(window)) = (written, &mut viewer.settings_window) {
@@ -484,19 +835,47 @@ impl Viewer {
             fonts.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
             return;
         }
+        if window.drag.is_some() {
+            return;
+        }
+        if let Some((_, digits)) = &mut window.typed {
+            match stroke.key.as_str() {
+                "escape" | "enter" | "tab" | "up" | "down" => window.typed = None,
+                "backspace" => drop(digits.pop()),
+                "v" if stroke.modifiers.secondary(cx) => {
+                    let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+                    self.color_typed(&text, cx);
+                }
+                _ => self.color_typed(stroke.key_char.as_deref().unwrap_or_default(), cx),
+            }
+            return;
+        }
         window.keys = true;
         let rows = window.tab.rows();
-        let row = rows[window.cursor.min(rows.len() - 1)];
+        window.cursor = window.cursor.min(rows.len() - 1);
+        let row = rows[window.cursor];
         match stroke.key.as_str() {
             "escape" => self.settings_window = None,
             "tab" => {
-                let (at, count) = (index(&Tab::ALL, &window.tab), Tab::ALL.len());
+                let (at, count) = (at(&Tab::ALL, &window.tab), Tab::ALL.len());
                 let step = if stroke.modifiers.shift { count - 1 } else { 1 };
                 self.show_settings_tab(Tab::ALL[(at + step) % count]);
             }
             "up" => window.cursor = window.cursor.saturating_sub(1),
             "down" => window.cursor = (window.cursor + 1).min(rows.len() - 1),
             "enter" | "space" if row.font().is_some() => self.open_fonts(row, cx),
+            "enter" | "space" if let Row::Color(seed) = row => self.type_color(seed),
+            key @ ("left" | "right") if row.slides() => {
+                let Some(seeds) = &settings::get().look.seeds else { return };
+                let now = match row {
+                    Row::Axis(seed, axis) => seed.slid(window.seed(seed, seeds), axis, seeds.light()),
+                    Row::Contrast => seeds.contrast / 100.,
+                    _ => seeds.corners / ROUNDEST,
+                };
+                let step = if row == Row::Corners { 1. / ROUNDEST } else if stroke.modifiers.shift { 0.1 } else { 0.01 };
+                let changes = self.slide_changes(row, (now + if key == "left" { -step } else { step }).clamp(0., 1.));
+                self.change_settings(changes, cx);
+            }
             key @ ("left" | "right" | "enter" | "space") => {
                 let back = key == "left";
                 let at = if row == Row::TerminalSize {
@@ -511,7 +890,7 @@ impl Viewer {
                         (current + 1).min(labels.len() - 1)
                     }
                 };
-                if row.font().is_none() {
+                if row.font().is_none() && !row.slides() && !matches!(row, Row::Color(_)) {
                     self.pick_setting(Pick { row, at }, on, cx);
                 }
             }

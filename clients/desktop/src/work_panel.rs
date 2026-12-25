@@ -5,7 +5,7 @@ use super::attention::{Item, Landing, Reason};
 use super::board_tabs::BoardKey;
 use super::drawing_toolbar::Tip;
 use super::icons::{self, Icon};
-use super::style::{CONTROL, icon_button};
+use super::style::{control, icon_button};
 use super::{
     Availability, ChromeTextSize, Viewer, ask_index, content_links::{resolved, web}, image_tiles, nav_history, pixels,
     short_line, xy,
@@ -1208,7 +1208,7 @@ impl Viewer {
             .mb(px(2.))
             .px(px(6.))
             .h(chrome.px(26.))
-            .rounded(px(CONTROL))
+            .rounded(control())
             .flex()
             .items_center()
             .gap(px(6.))
@@ -1235,7 +1235,7 @@ impl Viewer {
             .child(
                 over(HIGHLIGHT)
                     .right_0()
-                    .rounded_r(px(CONTROL))
+                    .rounded_r(control())
                     .gap_0()
                     .group_hover("work-head", |tools| tools.visible())
                     .when(!first, |tools| tools.child(tool("work-up", icons::UP, |viewer, id, cx| viewer.move_section(id, true, cx))))
@@ -1267,7 +1267,7 @@ impl Viewer {
             .mx(px(6.))
             .pl(px(6. + 16. * f32::from(row.depth)))
             .pr(px(6.))
-            .rounded(px(CONTROL))
+            .rounded(control())
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
                 viewer.press_row(key.clone(), event, window, cx);

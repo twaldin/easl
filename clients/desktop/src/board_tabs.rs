@@ -5,7 +5,7 @@ use super::agent_calls::Places;
 use super::browser_host::BrowserHost;
 use super::fit::Shows;
 use super::icons;
-use super::style::{CONTROL, icon_button};
+use super::style::{control, icon_button};
 use super::notifications;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
@@ -840,7 +840,7 @@ impl Viewer {
                     let active = self.board_tabs.active == Some(index);
                     let needs = tab.attention.needs().filter(|items| !items.is_empty());
                     div().id(("board-tab", index)).group("board-tab").relative()
-                        .flex_none().max_w(chrome.px(180.)).h(chrome.px(24.)).px_2().gap(px(6.)).rounded(px(CONTROL))
+                        .flex_none().max_w(chrome.px(180.)).h(chrome.px(24.)).px_2().gap(px(6.)).rounded(control())
                         .when(compact, |tab| tab.flex_1().min_w(chrome.px(54.)))
                         .flex().items_center().cursor_pointer().text_size(chrome.px(12.))
                         .text_color(rgb(if active { INK } else { MUTED }))
@@ -854,7 +854,7 @@ impl Viewer {
                         }))
                         // Over the end of the title, so that no tab changes its width under the pointer.
                         .child(div().absolute().right_0().h_full().w(chrome.px(24.)).flex().items_center().justify_center()
-                            .rounded(px(CONTROL)).bg(rgb(HIGHLIGHT)).invisible().group_hover("board-tab", |close| close.visible())
+                            .rounded(control()).bg(rgb(HIGHLIGHT)).invisible().group_hover("board-tab", |close| close.visible())
                             .child(icons::CLOSE.draw(chrome.px(14.), INK))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();

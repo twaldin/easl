@@ -1,6 +1,6 @@
 use super::{Action, ChromeTextSize, Frame, Tool, Viewer, app_menu, message_body, pixels};
 use super::icons::{self, Icon};
-use super::style::{CONTROL, INSET, floating, icon_button};
+use super::style::{control, INSET, floating, icon_button};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, drawing_color, rgb};
 use easl_desktop::{DrawingChange, DrawingColor, Fill, Kind};
 use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, prelude::*, px, quad, size, transparent_black};
@@ -50,7 +50,7 @@ pub(super) struct Tip(pub(super) SharedString, pub(super) Pixels);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        floating(div()).rounded(px(CONTROL)).px_2().py_1().text_size(self.1).max_w(px(480.)).child(self.0.clone())
+        floating(div()).rounded(control()).px_2().py_1().text_size(self.1).max_w(px(480.)).child(self.0.clone())
     }
 }
 
@@ -205,7 +205,7 @@ impl Viewer {
     fn styles(&self, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
         let button = |id: usize, label: &'static str, change: fn(&Self, usize) -> DrawingChange| {
             div().id(("drawing-style", id)).size(chrome.px(STYLE)).flex_none().flex().items_center().justify_center()
-                .rounded(px(CONTROL)).cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT)))
+                .rounded(control()).cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT)))
                 .tooltip(move |_, cx| cx.new(|_| Tip(label.into(), chrome.px(12.))).into())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();

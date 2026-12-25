@@ -2,7 +2,7 @@ use super::shortcuts_config::{Action, Shortcuts};
 use super::canvas_edit::{Arrange, ContentZoom, Edge};
 use super::{
     Drag, GroupCommand, HIGHLIGHT, INK, Keys, MUTED, Replay, ShapeTool, Tool, Viewer, center, icons, lifecycle, pixels,
-    shortcut, style::{CONTROL, INSET, floating},
+    shortcut, style::{control, INSET, floating},
 };
 use crate::palette::{OUTLINE, rgb};
 use gpui::{
@@ -189,7 +189,7 @@ impl Viewer {
         match action {
             Action::Settings => {
                 self.release_composer();
-                self.show_settings_tab(super::settings_window::Tab::Appearance);
+                self.show_settings_tab(super::settings_window::Tab::Theme);
                 self.keyboard.focus(window, cx);
                 self.space_down = false;
                 self.drag = None;
@@ -421,7 +421,7 @@ impl Viewer {
                         .when(compact, |button| button.flex_none().px_1().whitespace_nowrap())
                         .when(!compact, |button| button.w(item))
                         .text_center()
-                        .rounded(px(CONTROL))
+                        .rounded(control())
                         .cursor_pointer()
                         .text_color(rgb(if self.open_menu == Some(index) { INK } else { MUTED }))
                         .hover(|button| button.bg(rgb(HIGHLIGHT)))
@@ -453,12 +453,12 @@ impl Viewer {
         let follow = self.follow_terminal().is_some_and(|tile| tile.terminal_follows);
         let space = window.viewport_size();
         let chrome = self.chrome_text();
-        let row_height = chrome.px(28.);
+        let row_height = chrome.px(26.);
         let around = px(2. * (1. + INSET));
         let above = pixels(self.footer_height(space.width)) + px(INSET);
         let most = (space.height - above - px(INSET)).max(px(0.));
         let row = |row: Div| {
-            row.flex_none().h(row_height).px_2().flex().items_center().justify_between().gap_4().rounded(px(CONTROL))
+            row.flex_none().h(row_height).px_2().flex().items_center().justify_between().gap_4().rounded(control())
         };
         let width = chrome.px(340.);
         // The slim footer has one button for all menus, so their names show beside the open one's items.

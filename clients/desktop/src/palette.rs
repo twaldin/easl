@@ -10,16 +10,26 @@ use std::{fmt::Write as _, sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxe
 /// Marks a theme slot, above the 24 bits of a literal color.
 const SLOT: u32 = 1 << 24;
 
+/// A theme's color for each slot, at the slot's [`index`].
+pub(crate) type Colors = [u32; SLOTS.len()];
+
+pub(crate) const fn index(slot: u32) -> usize {
+    (slot & 0xff) as usize
+}
+
 macro_rules! slots {
     ($($(#[$doc:meta])* $name:ident = $key:literal, $graphite:literal, $black:literal, $paper:literal;)+) => {
         #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
         enum Index { $($name),+ }
         $($(#[$doc])* pub(crate) const $name: u32 = SLOT | Index::$name as u32;)+
-        /// Every slot, by the name that the settings file's `colors` give it.
+        /// Every slot, by the name that a settings file's `colors` give it.
         pub(crate) const SLOTS: &[(&str, u32)] = &[$(($key, $name)),+];
-        const GRAPHITE: [u32; SLOTS.len()] = [$($graphite),+];
-        const BLACK: [u32; SLOTS.len()] = [$($black),+];
-        const PAPER: [u32; SLOTS.len()] = [$($paper),+];
+        /// Neutral grays on near-black.
+        pub(crate) const GRAPHITE: Colors = [$($graphite),+];
+        /// The same on true black, for an OLED display.
+        pub(crate) const BLACK: Colors = [$($black),+];
+        /// Dark ink on light grays.
+        pub(crate) const PAPER: Colors = [$($paper),+];
         static CURRENT: [AtomicU32; SLOTS.len()] = [$(AtomicU32::new($graphite)),+];
     };
 }
@@ -67,7 +77,7 @@ slots! {
     SELECTED_TEXT = "selectedText", 0x26436e, 0x203a62, 0xb9d3fb;
     /// What no longer matches the host: a view that no longer follows it, and an answer or a note
     /// composed for what it has since changed. Also an agent that waits for its person.
-    STALE = "warning", 0xffb02e, 0xffb02e, 0x8a5000;
+    STALE = "warning", 0xffb02e, 0xffb02e, 0xa64400;
     /// A board that could not be read, on its notice's title and edge, and an answer or a note save
     /// that failed.
     ERROR = "error", 0xff665c, 0xff665c, 0xb3261e;
@@ -122,42 +132,14 @@ pub(crate) const ANSI: [u32; 16] = [
     ANSI_BRIGHT_MAGENTA, ANSI_BRIGHT_CYAN, ANSI_BRIGHT_WHITE,
 ];
 
-/// A named set of colors.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum Theme {
-    /// Neutral grays on near-black.
-    #[default]
-    Graphite,
-    /// The same on true black, for an OLED display.
-    Black,
-    /// Dark ink on light grays.
-    Paper,
-}
+/// The corner radius of a tile at 100% zoom, unless a theme has its own.
+pub(crate) const CORNER: f32 = 8.;
 
-impl Theme {
-    pub(crate) const ALL: [Self; 3] = [Self::Graphite, Self::Black, Self::Paper];
+static CORNERS: AtomicU32 = AtomicU32::new(CORNER.to_bits());
 
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Graphite => "Graphite",
-            Self::Black => "Black",
-            Self::Paper => "Paper",
-        }
-    }
-
-    const fn colors(self) -> &'static [u32; SLOTS.len()] {
-        match self {
-            Self::Graphite => &GRAPHITE,
-            Self::Black => &BLACK,
-            Self::Paper => &PAPER,
-        }
-    }
-
-    /// The theme's own color for `slot`, whichever theme is current.
-    pub(crate) const fn color(self, slot: u32) -> u32 {
-        self.colors()[(slot & 0xff) as usize]
-    }
+/// The theme's corner radius of a tile at 100% zoom, which every other corner follows.
+pub(crate) fn corners() -> f32 {
+    f32::from_bits(CORNERS.load(Relaxed))
 }
 
 /// Counts the changes of what web pages take from the app: its colors and fonts.
@@ -191,31 +173,34 @@ pub(crate) fn kit(ui: &str, mono: &str) -> String {
     css
 }
 
-/// Shows `theme` with the literal colors in `changed` in place of its own, by slot. Returns whether
-/// any color changed.
-pub(crate) fn show(theme: Theme, changed: impl IntoIterator<Item = (u32, u32)>) -> bool {
-    let mut colors = *theme.colors();
-    for (slot, color) in changed {
-        colors[(slot & 0xff) as usize] = color & 0xffffff;
-    }
+/// Shows a theme's colors and corners. Returns whether any color changed, and with it what web pages
+/// take from [`kit`].
+pub(crate) fn show(colors: &Colors, corners: f32) -> bool {
+    CORNERS.store(corners.to_bits(), Relaxed);
     let mut new = false;
-    for (current, color) in CURRENT.iter().zip(colors) {
+    for (current, &color) in CURRENT.iter().zip(colors) {
         new |= current.swap(color, Relaxed) != color;
-    }
-    if new {
-        new_look();
     }
     new
 }
 
 /// The RGB of a literal color, or of a theme slot now.
 pub(crate) fn resolve(color: u32) -> u32 {
-    if color & SLOT == 0 { color } else { CURRENT[(color & 0xff) as usize].load(Relaxed) }
+    if color & SLOT == 0 { color } else { CURRENT[index(color)].load(Relaxed) }
 }
 
 /// Whether the theme now has dark ink on light tiles.
 pub(crate) fn light() -> bool {
-    resolve(TILE) & 0xff00 > 0x8000
+    is_light(resolve(TILE))
+}
+
+/// Whether dark ink reads better on `rgb`.
+pub(crate) const fn is_light(rgb: u32) -> bool {
+    rgb & 0xff00 > 0x8000
+}
+
+pub(crate) fn css(rgb: u32) -> String {
+    format!("#{rgb:06x}")
 }
 
 pub(crate) fn rgb(color: u32) -> Rgba {
@@ -240,16 +225,13 @@ pub(crate) const fn drawing_color(color: DrawingColor) -> u32 {
     }
 }
 
-#[cfg(test)]
 fn channels(color: u32) -> [u8; 3] {
     [(color >> 16) as u8, (color >> 8) as u8, color as u8]
 }
 
-/// WCAG 2 relative luminance of an sRGB color, or of a theme slot now.
-#[cfg(test)]
-fn luminance(color: u32) -> f64 {
-    let color = resolve(color);
-    let [r, g, b] = channels(color).map(|channel| {
+/// WCAG 2 relative luminance of an sRGB color.
+pub(crate) fn luminance(rgb: u32) -> f64 {
+    let [r, g, b] = channels(rgb).map(|channel| {
         let c = f64::from(channel) / 255.;
         if c <= 0.04045 {
             c / 12.92
@@ -260,15 +242,15 @@ fn luminance(color: u32) -> f64 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// WCAG 2 contrast ratio, from 1 to 21.
+/// WCAG 2 contrast ratio of two sRGB colors, or theme slots now, from 1 to 21.
 #[cfg(test)]
 pub(crate) fn contrast(a: u32, b: u32) -> f64 {
-    let (a, b) = (luminance(a), luminance(b));
+    let (a, b) = (luminance(resolve(a)), luminance(resolve(b)));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -279,69 +261,72 @@ mod tests {
         assert!(css.contains("--canvas-mono:\"Fira Code\","), "{css}");
     }
 
-    /// The colors that `theme` gives a literal color or a slot.
-    fn of(theme: Theme, color: u32) -> u32 {
-        if color & SLOT == 0 { color } else { theme.color(color) }
+    const OWN: [(&str, &Colors); 3] = [("graphite", &GRAPHITE), ("black", &BLACK), ("paper", &PAPER)];
+
+    fn name(slot: u32) -> &'static str {
+        SLOTS[index(slot)].0
     }
 
-    fn name(color: u32) -> &'static str {
-        SLOTS.iter().find(|(_, slot)| *slot == color).unwrap().0
-    }
-
-    fn check(minimum: f64, pairs: impl IntoIterator<Item = (u32, u32)>) {
-        for (ink, surface) in pairs {
-            for theme in Theme::ALL {
-                let ratio = contrast(of(theme, ink), of(theme, surface));
-                assert!(ratio >= minimum, "{theme:?}: {} on {} is {ratio:.2}:1, under {minimum}:1", name(ink), name(surface));
+    /// Everything that is read or looked for in `colors` stands out from what it is drawn on, by
+    /// WCAG AA.
+    pub(crate) fn check(theme: &str, colors: &Colors) {
+        let check = |minimum: f64, pairs: &mut dyn Iterator<Item = (u32, u32)>| {
+            for (ink, surface) in pairs {
+                let ratio = contrast(colors[index(ink)], colors[index(surface)]);
+                assert!(ratio >= minimum, "{theme}: {} on {} is {ratio:.2}:1, under {minimum}:1", name(ink), name(surface));
             }
+        };
+        fn pairs<'a>(inks: &'a [u32], surfaces: &'a [u32]) -> impl Iterator<Item = (u32, u32)> + 'a {
+            surfaces.iter().flat_map(move |&surface| inks.iter().map(move |&ink| (ink, surface)))
+        }
+        let surfaces = [BOARD, PANEL, TILE, HEADER, FLOATING, RAISED, HIGHLIGHT, ERROR_SURFACE];
+        check(4.5, &mut pairs(&[INK, MUTED, ACCENT], &surfaces));
+        // A row's notice, failure and state sit on the panel, the row, and the highlighted row.
+        check(4.5, &mut pairs(&[STALE, ERROR], &[PANEL, TILE, FLOATING, HIGHLIGHT]));
+        // A callout's words, on the color of what it is about.
+        check(4.5, &mut pairs(&[BOARD], &[STALE, ASK, MARKED]));
+        check(4.5, &mut pairs(&[COMMENT, STRING, NUMBER, KEYWORD, NAME], &[TILE]));
+        // A program's own text on its tile, but for black, which is for backgrounds.
+        check(4., &mut pairs(&ANSI[1..], &[TILE]));
+        check(4.5, &mut pairs(&[INK], &[ADDED_SURFACE, REMOVED_SURFACE, FOUND, FOUND_CURRENT, SELECTED_TEXT]));
+        check(4.5, &mut [(ERROR, ERROR_SURFACE), (ADDED_MARK, ADDED_SURFACE), (REMOVED_MARK, REMOVED_SURFACE)].into_iter());
+        // Selection rings and outlines on the canvas, where shapes and arrows cross every surface.
+        check(3., &mut pairs(&[ACCENT, OUTLINE], &[BOARD, PANEL, TILE, RAISED]));
+        // The dots that say how a tile is doing, on its header and on the canvas.
+        check(3., &mut pairs(&[DONE, ASK, MARKED, STALE], &[BOARD, PANEL, HEADER, RAISED]));
+        // Rings in the drawer, and a field's caret.
+        check(3., &mut pairs(&[ACCENT, FOCUS_RING], &[PANEL, TILE, HIGHLIGHT]));
+    }
+
+    #[test]
+    fn every_theme_can_be_read() {
+        for (theme, colors) in OWN {
+            check(theme, colors);
         }
     }
 
     #[test]
     fn neutral_surfaces_lines_and_ink_have_no_tint() {
-        for color in [BOARD, GRID_DOT, PANEL, TILE, HEADER, FLOATING, RAISED, HIGHLIGHT, HAIRLINE, OUTLINE, FOCUS_RING, INK, MUTED] {
-            for theme in Theme::ALL {
-                let [r, g, b] = channels(of(theme, color));
-                assert!(r == g && g == b, "{theme:?}: {} is tinted", name(color));
+        for slot in [BOARD, GRID_DOT, PANEL, TILE, HEADER, FLOATING, RAISED, HIGHLIGHT, HAIRLINE, OUTLINE, FOCUS_RING, INK, MUTED] {
+            for (theme, colors) in OWN {
+                let [r, g, b] = channels(colors[index(slot)]);
+                assert!(r == g && g == b, "{theme}: {} is tinted", name(slot));
             }
         }
     }
 
     #[test]
     fn dark_surfaces_step_up_from_the_board() {
-        for theme in [Theme::Graphite, Theme::Black] {
-            let stack = [BOARD, PANEL, TILE, HEADER, FLOATING, RAISED, HIGHLIGHT, HAIRLINE].map(|slot| luminance(of(theme, slot)));
-            assert!(stack.windows(2).all(|pair| pair[0] < pair[1]), "{theme:?}");
+        for (theme, colors) in &OWN[..2] {
+            let stack = [BOARD, PANEL, TILE, HEADER, FLOATING, RAISED, HIGHLIGHT, HAIRLINE].map(|slot| luminance(colors[index(slot)]));
+            assert!(stack.windows(2).all(|pair| pair[0] < pair[1]), "{theme}");
         }
-    }
-
-    #[test]
-    fn text_meets_wcag_aa_on_every_surface_it_sits_on() {
-        let surfaces = [BOARD, PANEL, TILE, HEADER, FLOATING, RAISED, HIGHLIGHT, ERROR_SURFACE];
-        check(4.5, surfaces.into_iter().flat_map(|surface| [INK, MUTED, ACCENT].map(|ink| (ink, surface))));
-        // A row's notice, failure and state sit on the panel, the row, and the highlighted row.
-        check(4.5, [PANEL, TILE, FLOATING, HIGHLIGHT].into_iter().flat_map(|surface| [STALE, ERROR].map(|ink| (ink, surface))));
-        check(4.5, [(ERROR, ERROR_SURFACE), (INK, SELECTED_TEXT)]);
-        check(4.5, [TILE].into_iter().flat_map(|surface| [COMMENT, STRING, NUMBER, KEYWORD, NAME].map(|ink| (ink, surface))));
-        // A program's own text on its tile, but for black, which is for backgrounds.
-        check(4., ANSI[1..].iter().map(|&ink| (ink, TILE)));
-        check(4.5, [(INK, ADDED_SURFACE), (ADDED_MARK, ADDED_SURFACE), (INK, REMOVED_SURFACE), (REMOVED_MARK, REMOVED_SURFACE), (INK, FOUND), (INK, FOUND_CURRENT)]);
-    }
-
-    #[test]
-    fn rings_outlines_and_frames_meet_wcag_non_text_contrast() {
-        // Selection rings and outlines on the canvas, where shapes and arrows cross every surface.
-        check(3., [BOARD, PANEL, TILE, RAISED].into_iter().flat_map(|surface| [(ACCENT, surface), (OUTLINE, surface)]));
-        // The dots that say how a tile is doing, on its header and on the canvas.
-        check(3., [BOARD, PANEL, HEADER, RAISED].into_iter().flat_map(|surface| [DONE, ASK, MARKED, STALE].map(|dot| (dot, surface))));
-        // Rings in the drawer, and a field's caret.
-        check(3., [(ACCENT, HIGHLIGHT), (FOCUS_RING, HIGHLIGHT), (FOCUS_RING, TILE), (FOCUS_RING, PANEL), (ERROR, BOARD)]);
     }
 
     #[test]
     fn a_literal_color_draws_as_itself_and_a_slot_as_the_themes() {
         assert_eq!(resolve(0x0a84ff), 0x0a84ff);
-        assert_eq!(resolve(drawing_color(DrawingColor::Default)), Theme::Graphite.color(OUTLINE));
+        assert_eq!(resolve(drawing_color(DrawingColor::Default)), GRAPHITE[index(OUTLINE)]);
         assert_eq!(tint(0x0a84ff, 0x24), gpui::rgba(0x0a84ff24));
     }
 }

@@ -1,7 +1,7 @@
 //! The one-row footer: the menu, the board tabs, a notice when there is one, the host, the zoom, and
 //! what waits in the work panel. `"footer": "full"` shows the two-row one with every menu.
 use super::{MENUS, READ_ONLY, Viewer, edit_hint, icons, pixels, short_line};
-use super::style::{CONTROL, icon_button};
+use super::style::{control, icon_button};
 use crate::palette::{ACCENT, BOARD, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, STALE, rgb};
 use crate::settings::{self, Footer, Side};
 use gpui::{Context, Div, FontWeight, MouseButton, MouseDownEvent, Pixels, SharedString, div, prelude::*, px};
@@ -18,7 +18,7 @@ impl Viewer {
     pub(super) fn footer_row(&self, (label, color): (&'static str, u32), width: Pixels, zoom: String, cx: &Context<Self>) -> Div {
         let chrome = self.chrome_text();
         let narrow = width < chrome.px(560.);
-        let button = || div().flex_none().h(chrome.px(24.)).px_2().flex().items_center().gap(px(6.)).rounded(px(CONTROL))
+        let button = || div().flex_none().h(chrome.px(24.)).px_2().flex().items_center().gap(px(6.)).rounded(control())
             .cursor_pointer().hover(|one| one.bg(rgb(HIGHLIGHT))).text_size(chrome.px(12.));
         let menu = (!cfg!(target_os = "macos")).then(|| {
             icon_button("menu", icons::MENU, self.open_menu.is_some(), 24., chrome)

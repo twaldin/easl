@@ -1097,7 +1097,7 @@ fn field_frame(focused: bool) -> Div {
         .px_2()
         .flex()
         .items_center()
-        .rounded(px(style::CONTROL))
+        .rounded(style::control())
         .border_1()
         .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
         .bg(rgb(PANEL))
@@ -1117,7 +1117,7 @@ fn list_row(cursor: bool) -> Div {
         .gap_2()
         .px_2()
         .h(px(LIST_ROW))
-        .rounded(px(style::CONTROL))
+        .rounded(style::control())
         .when(cursor, |row| row.bg(rgb(HIGHLIGHT)))
         .hover(|row| row.bg(rgb(HIGHLIGHT)))
         .cursor_pointer()
@@ -1162,10 +1162,11 @@ fn bodied(frame: Frame, zoom: f64) -> bool {
 /// A card's corner radius on screen. A tile without its title is square: macOS scales a tile's
 /// 8 pt corner with the board, to 2 px at 25%.
 fn radius(frame: Frame, group: bool, zoom: f64) -> f64 {
-    let corner: f64 = if group {
-        10.
+    let own = f64::from(crate::palette::corners());
+    let corner = if group {
+        own * 1.25
     } else if titled(frame, zoom) {
-        8. * zoom
+        own * zoom
     } else {
         0.
     };
@@ -4903,7 +4904,6 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Reads the settings file now and whenever it changes.
     /// Shows the settings in `dir` now, which `ready` tells, and after every change.
     fn follow_settings(&mut self, dir: PathBuf, ready: smol::channel::Sender<()>, cx: &mut Context<Self>) {
         let mut ready = Some(ready);
@@ -4913,6 +4913,8 @@ impl Viewer {
             let from = dir.clone();
             let read = smol::unblock(move || settings::load(&from, &crate::ghostty::Places::here())).await;
             let shown = this.update(cx, |viewer, cx| match read {
+                // What is dragged goes to the file, and comes back from there, when it is let go.
+                Ok(_) if viewer.settings_window.as_ref().is_some_and(|window| window.dragged()) => {}
                 Ok(read) => viewer.show_settings(read, cx),
                 Err(error) => {
                     viewer.edits.notice = Some(error.into());
@@ -4933,7 +4935,7 @@ impl Viewer {
     }
 
     fn show_settings(&mut self, settings: settings::Settings, cx: &mut Context<Self>) {
-        if settings::install(settings) {
+        if settings::install(settings, false) {
             cx.refresh_windows();
             cx.notify();
         }

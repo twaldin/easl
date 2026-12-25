@@ -10,7 +10,7 @@ use super::find::rank_query;
 use super::{ChromeTextSize, field_frame, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use super::icons;
-use super::style::{CONTROL, INSET, floating};
+use super::style::{control, INSET, floating};
 use crate::palette::{ACCENT, ERROR, HIGHLIGHT, INK, MUTED, RAISED, rgb};
 use crate::terminal::{
     BracketedPaste, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, PastePermit, PasteReceipt,
@@ -1990,7 +1990,7 @@ impl Composer {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .rounded(px(CONTROL))
+                    .rounded(control())
                     .hover(|target| target.bg(rgb(HIGHLIGHT)))
                     .text_size(chrome.px(12.))
                     .text_color(rgb(if self.targets.is_empty() { ERROR } else { INK }))

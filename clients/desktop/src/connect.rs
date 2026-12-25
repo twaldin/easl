@@ -1,5 +1,5 @@
 use super::icons;
-use super::style::CONTROL;
+use super::style::control;
 use super::{ChromeTextSize, LIST_ROW, Viewer, chrome_heading, input_handler, list_row, modal, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
@@ -698,7 +698,7 @@ impl Connect {
                     .px_2()
                     .flex()
                     .items_center()
-                    .rounded(px(CONTROL))
+                    .rounded(control())
                     .border_1()
                     .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
                     .bg(rgb(PANEL))
@@ -926,7 +926,7 @@ pub(super) fn button(label: &'static str, focused: bool, lit: bool) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(CONTROL))
+        .rounded(control())
         .border_1()
         .border_color(rgb(if focused { FOCUS_RING } else if lit { HIGHLIGHT } else { RAISED }))
         .bg(rgb(if lit { HIGHLIGHT } else { RAISED }))
@@ -1266,7 +1266,7 @@ impl Viewer {
             .max_w(chrome.px(160.))
             .px_2()
             .h(chrome.px(24.))
-            .rounded(px(CONTROL))
+            .rounded(control())
             .flex()
             .gap(px(6.))
             .items_center()

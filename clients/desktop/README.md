@@ -210,7 +210,7 @@ If a board is unreadable or needs a newer format, `easld` refuses to open it. Th
 
 ### Make it yours
 
-**Easl ▸ Settings…** (Primary+,) sets the theme, accent, fonts, text size, terminal, and prompt bar. Tab moves between its pages, Up and Down between settings, Left and Right between choices. Changes apply at once.
+**Easl ▸ Settings…** (Primary+,) sets the theme, fonts, text size, terminal, and prompt bar. Tab moves between its pages, Up and Down between settings, Left and Right between choices. Changes apply at once.
 
 Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/Application Support/EaslDesktop` on macOS, `%APPDATA%\EaslDesktop` on Windows. **Open File** in the Settings window opens it. On Linux the app follows the file while it runs; elsewhere it reads the file at launch. A file with an error changes nothing, and the footer names the error. Every key is optional:
 
@@ -235,7 +235,7 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
 }
 ```
 
-`theme` is `graphite`, `black`, or `paper`. `accent` is `blue`, `teal`, `green`, `orange`, `red`, `violet`, or `gray`. `colors` replaces single colors of the theme; the names are in `src/palette.rs`. `terminal.colors` replaces the 16 ANSI colors in order; `foreground`, `background`, `cursorColor`, and `selectionBackground` replace the others. What `terminal` leaves out comes from your Ghostty config, with its theme and included files: fonts, colors, cursor style, copy on select, clipboard access, and keys bound to `text:`. The font size does not, because it sets how much a tile shows. Set `"ghostty": false` in `terminal` to turn this off. `promptBar` is `auto`, which shows the bar while a prompt has a target, text, or the keys, or `always`. `footer` is `slim`, or `full`, which shows the menus and every control. `updates` is the daily look for a new version. On Linux the app brings Inter and JetBrains Mono, its default fonts. HTML tiles get the theme and the fonts too, as the HTML kit's `--canvas-*` variables.
+`theme` is `graphite`, `black`, `paper`, `hardcore`, `ink`, `ember`, `custom`, or the name of a theme file, as under [Themes](#themes). `accent` is `blue`, `teal`, `green`, `orange`, `red`, `violet`, or `gray`; without it, the theme has its own. `colors` replaces single colors of any theme; the names are in `src/palette.rs`. `terminal.colors` replaces the 16 ANSI colors in order; `foreground`, `background`, `cursorColor`, and `selectionBackground` replace the others. What `terminal` leaves out comes from your Ghostty config, with its theme and included files: fonts, colors, cursor style, copy on select, clipboard access, and keys bound to `text:`. The font size does not, because it sets how much a tile shows. Set `"ghostty": false` in `terminal` to turn this off. `promptBar` is `auto`, which shows the bar while a prompt has a target, text, or the keys, or `always`. `footer` is `slim`, or `full`, which shows the menus and every control. `updates` is the daily look for a new version. On Linux the app brings Inter and JetBrains Mono, its default fonts. HTML tiles get the theme and the fonts too, as the HTML kit's `--canvas-*` variables.
 
 ### Navigate
 
@@ -572,6 +572,27 @@ When an answer does not go through, it stays as it was, with the reason beside t
 | `Not recorded` | The host took the answer, but the board came back without it, as from an older copy. |
 
 After a refusal the app reads the board again at once. A board opened with `--reply` has no connection, so its questions show no buttons.
+
+### Themes
+
+**Settings… ▸ Theme** shows each theme as a small board. Choose **Custom** to make your own: it starts as the theme you had. **Background** and **Accent** each have a hue, a color strength, and a lightness, or take a `#rrggbb` that you type or paste. **Contrast** says how far tiles, lines, and text stand apart. **Corners** rounds tiles and controls. The board follows while you drag. Every other color comes from these, for the board, terminals, and HTML tiles, and text stays readable on any background. A background of a middle gray moves to the nearest that text can be read on.
+
+A custom theme is under `custom` in `settings.json`:
+
+```json
+{
+  "theme": "custom",
+  "custom": {
+    "background": "#0b0b0b",
+    "accent": "#ff7a33",
+    "contrast": 50,
+    "corners": 8,
+    "colors": { "ansiRed": "#f0604f" }
+  }
+}
+```
+
+`contrast` goes from 0 to 100 and `corners` from 0 to 16. `colors` replaces single colors of this theme. To keep a theme under a name, put what `custom` holds in `themes/NAME.json` beside `settings.json`; it then shows with the others. In a custom or named theme, terminals have the theme's background and text color. Their 16 colors stay those of your Ghostty config, unless the theme sets them.
 
 ## Build and package locally
 

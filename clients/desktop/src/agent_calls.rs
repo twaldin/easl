@@ -8,7 +8,7 @@ use super::view_render::Ask;
 use super::web_engine::{ASKED, Fault, find_browser, within};
 use super::web_tiles::trouble;
 use super::{Availability, Viewer, board_tabs::BoardKey, composer::rfc3339};
-use crate::palette::Theme;
+use crate::palette;
 use crate::settings;
 use crate::terminal::{
     MENTION_PASTE_MODE_OFF, MENTION_PASTE_NOT_READY, PasteHold, PastePermit, PasteReceipt, PendingPaste, Status, Tail,
@@ -481,7 +481,7 @@ impl Viewer {
             "viewport": {"rect": {"x": x, "y": y, "w": viewport.w / zoom, "h": viewport.h / zoom}, "zoom": zoom},
             "selection": [],
             "visible": shown.is_some(),
-            "appearance": if settings::get().theme == Theme::Paper { "light" } else { "dark" },
+            "appearance": if palette::light() { "light" } else { "dark" },
         });
         if let Some(scene) = shown {
             let single = self.selection.single();

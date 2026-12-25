@@ -6,7 +6,7 @@ use super::app_menu::Asked;
 use super::canvas_edit::{ContentZoom, GroupCommand};
 use super::drawing_toolbar::{SWATCHES, fill_icon, swatch};
 use super::icons;
-use super::style::{CONTROL, floating};
+use super::style::{control, floating};
 use super::edit_here::EditTarget;
 use super::shortcuts_config::Action;
 use super::{CanvasHit, ChromeTextSize, HAIRLINE, HIGHLIGHT, INK, MUTED, TILE_HEADER, Tool, Viewer, center, pixels, xy};
@@ -124,7 +124,7 @@ impl Rows {
 }
 
 fn row_height(chrome: ChromeTextSize) -> Pixels {
-    chrome.px(28.)
+    chrome.px(26.)
 }
 
 /// What the items depend on.
@@ -540,7 +540,7 @@ impl Viewer {
             }
             let after = match (&item.key, &item.does) {
                 (Some(key), _) => chrome.px(32.) + width(key),
-                (None, Err(_)) => chrome.px(28.),
+                (None, Err(_)) => chrome.px(26.),
                 _ => px(0.),
             };
             widest = widest.max(width(&item.label) + after + if marks { chrome.px(24.) } else { px(0.) });
@@ -747,7 +747,7 @@ fn panel(rows: &Rows, cursor: Option<usize>, bounds: Bounds<Pixels>, inner: bool
                 return div().flex_none().h(RULE).px_1().flex().items_center()
                     .child(div().w_full().h(px(1.)).bg(rgb(HAIRLINE)));
             };
-            div().flex_none().h(row_height(chrome)).px(px(8.)).flex().items_center().rounded(px(CONTROL))
+            div().flex_none().h(row_height(chrome)).px(px(8.)).flex().items_center().rounded(control())
                 .when(cursor == Some(row), |line| line.bg(rgb(HIGHLIGHT)))
                 .when(marks, |line| line.child(div().flex_none().w(chrome.px(24.)).h(chrome.px(16.))
                     .children(item.mark.map(|mark| marked(mark, chrome.px(16.))))))
