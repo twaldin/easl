@@ -194,8 +194,15 @@ impl Source {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Memory {
     pub(super) scroll: f64,
-    /// Seconds into a video.
-    pub(super) time: Option<f64>,
+    /// Which video, and seconds into it.
+    pub(super) time: Option<(u64, f64)>,
+}
+
+impl Memory {
+    /// Where to start `video`. The tile may have shown another one.
+    fn at(&self, video: &Video) -> f64 {
+        self.time.filter(|(of, _)| *of == video.id()).map_or(video.start, |(_, at)| at)
+    }
 }
 
 /// What a page needs of the viewer.
@@ -245,6 +252,14 @@ struct Video {
     muted: bool,
     autoplay: bool,
     start: f64,
+}
+
+impl Video {
+    fn id(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.path.hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -519,7 +534,7 @@ impl Session {
         match &self.object.lock().unwrap().body {
             Body::Html(html) => document(&html.html),
             Body::Video(video) => {
-                let at = self.memory.lock().unwrap().time.unwrap_or(video.start);
+                let at = self.memory.lock().unwrap().at(video);
                 let tile = json!({
                     "live": self.is_live(), "loop": video.looped, "muted": video.muted, "at": at,
                     "poster": video.poster.is_some(),
@@ -1107,7 +1122,11 @@ async fn leave(session: &Session) -> Result<Drawn, Fault> {
     session.page.post("Page.stopScreencast", json!({}));
     if session.video.is_some() {
         let time = session.page.evaluate("leave()").await?.as_f64();
-        session.memory.lock().unwrap().time = time;
+        let video = match &session.object.lock().unwrap().body {
+            Body::Video(video) => Some(video.id()),
+            Body::Html(_) => None,
+        };
+        session.memory.lock().unwrap().time = video.zip(time);
     }
     let image = session.page.capture().await?;
     let object = session.object.lock().unwrap();
@@ -1652,6 +1671,15 @@ mod tests {
         assert_eq!(wheels.told(true), None);
         wheels.sent(&event(2));
         assert_eq!(wheels.told(false), None, "a page that reached its end lost the gesture it had");
+    }
+
+    #[test]
+    fn a_video_starts_where_the_user_left_it_and_another_one_at_its_start() {
+        let video = |path: &str| Video {
+            path: path.into(), poster: None, looped: false, muted: false, autoplay: false, start: 5.,
+        };
+        let memory = Memory { scroll: 0., time: Some((video("a.mp4").id(), 90.)) };
+        assert_eq!((memory.at(&video("a.mp4")), memory.at(&video("b.mp4"))), (90., 5.));
     }
 
     #[test]
