@@ -1,6 +1,7 @@
 //! Live diffs of changes tiles: read whole off the main thread, read again when the files or git's
 //! index have changed, and drawn row by row where the tile shows them.
 
+use super::board_picture::State;
 use super::changes_actions::{Action, Diff, Line, Model, Review, Scope, look, read_git};
 use super::changes_rows::{self as rows, Place, Row, Rows, View};
 use super::code_tiles::FONT;
@@ -591,6 +592,28 @@ impl ChangesTiles {
         let Some(laid) = &tile.laid else { return false };
         let to = (tile.offset + delta * rows::LINE / laid.scale).clamp(0., tile.limit());
         std::mem::replace(&mut tile.offset, to) != to
+    }
+
+    /// How far it is scrolled, at 100%.
+    pub(super) fn offset(&self, id: &str) -> Option<f64> {
+        Some(self.tiles.get(id)?.offset)
+    }
+
+    pub(super) fn scroll_to(&mut self, id: &str, offset: Option<f64>) {
+        if let Some(tile) = self.tiles.get_mut(id) {
+            tile.offset = offset.unwrap_or_default().min(tile.limit());
+        }
+    }
+
+    /// What a picture shows of the tile, and how high all of it is at 100%.
+    pub(super) fn pictured(&self, id: &str) -> (State, Option<f64>) {
+        let Some(tile) = self.tiles.get(id) else { return (State::LATE, None) };
+        let state = match (&tile.shown, &tile.notice) {
+            (Some(_), _) => State::Rendered,
+            (None, Some(notice)) => State::Failed(notice.clone()),
+            (None, None) => State::LATE,
+        };
+        (state, tile.laid.as_ref().map(|laid| STRIP + laid.page + tile.limit()))
     }
 
     /// Its content gets another size, and what is `under` px below the top of its body stays there.

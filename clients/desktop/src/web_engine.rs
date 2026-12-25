@@ -1149,20 +1149,16 @@ impl Page {
         serde_json::from_str::<Evaluated>(answer.get()).map(|answer| answer.result.value).map_err(|_| Fault::Gone)
     }
 
-    /// What the page shows now, as a file in base64. It takes as long as it needs.
-    pub(super) async fn file(&self, format: Value) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Shot {
-            data: String,
-        }
-        let answer = self.send("Page.captureScreenshot", format).recv().await.map_err(|_| Fault::Gone)??;
-        serde_json::from_str::<Shot>(answer.get()).map(|shot| shot.data).map_err(|_| Fault::Gone)
-    }
-
     /// What the page shows now, exactly.
     pub(super) async fn capture(&self) -> Result<Arc<RenderImage>> {
         let answer = self.call("Page.captureScreenshot", json!({"format": "png"})).await?;
         smol::unblock(move || picture(answer.get(), ImageFormat::Png)).await.ok_or(Fault::Gone)
+    }
+
+    /// The same of a page as large as [`RENDERED`]. It takes as long as it needs.
+    pub(super) async fn capture_large(&self) -> Result<Arc<RenderImage>> {
+        let answer = self.send("Page.captureScreenshot", json!({"format": "png"})).recv().await.map_err(|_| Fault::Gone)??;
+        smol::unblock(move || image(Shot::of(answer.get())?.data, ImageFormat::Png, RENDERED)).await.ok_or(Fault::Gone)
     }
 }
 
@@ -1172,17 +1168,28 @@ impl Drop for Page {
     }
 }
 
-/// The image in the `data` of a frame or a capture.
-pub(super) fn picture(json: &str, format: ImageFormat) -> Option<Arc<RenderImage>> {
-    #[derive(Deserialize)]
-    struct Shot<'a> {
-        data: &'a str,
+/// A frame or a capture, in base64.
+#[derive(Deserialize)]
+struct Shot<'a> {
+    data: &'a str,
+}
+
+impl<'a> Shot<'a> {
+    fn of(json: &'a str) -> Option<Self> {
+        serde_json::from_str(json).ok()
     }
-    let shot: Shot<'_> = serde_json::from_str(json).ok()?;
-    let bytes = STANDARD.decode(shot.data).ok()?;
+}
+
+pub(super) fn picture(json: &str, format: ImageFormat) -> Option<Arc<RenderImage>> {
+    image(Shot::of(json)?.data, format, PIXELS)
+}
+
+/// The image in `data`, a file in base64, if it has no more than `most` pixels.
+pub(super) fn image(data: &str, format: ImageFormat, most: f64) -> Option<Arc<RenderImage>> {
+    let bytes = STANDARD.decode(data).ok()?;
     let (w, h) = image::ImageReader::with_format(Cursor::new(&bytes), format).into_dimensions().ok()?;
     // The browser rounds a page's sides up.
-    if w == 0 || h == 0 || f64::from(w) * f64::from(h) > PIXELS * 1.02 {
+    if w == 0 || h == 0 || f64::from(w) * f64::from(h) > most * 1.02 {
         return None;
     }
     let mut pixels = image::load_from_memory_with_format(&bytes, format).ok()?.into_rgba8();

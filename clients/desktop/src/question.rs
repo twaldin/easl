@@ -76,6 +76,13 @@ impl Questions {
         }
     }
 
+    /// How much more there is of the question of `id` than its tile shows, at 100%.
+    pub(super) fn overflow(&self, id: &str) -> f64 {
+        self.scrolls.borrow().get(id).map_or(0., |scroll| {
+            f64::from(f32::from(scroll.handle.max_offset().y)) / f64::from(scroll.zoom.max(f32::EPSILON))
+        })
+    }
+
     fn slides(&self, id: &str, place: Place) -> bool {
         self.sliding.as_ref().is_some_and(|(held, at)| held == id && *at == place)
     }

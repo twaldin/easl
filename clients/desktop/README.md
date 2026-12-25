@@ -380,11 +380,15 @@ Agents reach the app that shows their board through `easl`. This works for every
 - `easl agent.read` reads a terminal's text; `--since prompt` reads what came after the last prompt.
 - `easl view.get` tells what you see: the part of the board, its zoom, your selection, and the tile you type in.
 - `easl text.measure` and `easl object.measure` give sizes as this app draws them. HTML needs Chrome, Chromium, or Edge.
-- `easl render` makes a picture of HTML and video tiles, also off screen or on a background tab. It needs the same browser. The reply says which other objects are not drawn. If a Mac app shows the board too, it makes the picture.
+- `easl render` makes a picture of tiles, of several at once, or of an area of the board, as this app draws them. `--scale 2` makes it sharper and `--full` shows all of a long tile. The tiles can be off screen or on a background tab, and your window stays as it is. HTML and video tiles need the same browser. For every tile, the reply says whether it was drawn, and why not. This works on Linux only.
+- `easl view.snapshot` makes a picture of the app's window as you see it. The board has to be on the tab that you look at. This works on Linux only.
+- `easl agent.read --block last` reads what the last command in a terminal printed, with its exit status and how long it took; `--block -2` reads the one before. It knows the commands that ended since this app attached to the terminal, in bash and zsh with easl's shell integration.
+
+If a Mac app shows the board too, the app that you used last on that board answers.
 
 The Prompt (Primary+I) is one line at the bottom of the board, and grows with what you type. It names where a prompt goes: to the agent you typed to or selected last, or to the terminals you pick there. Until you use one, that is the first agent on the board. An agent without easl's hooks gets the mentioned tiles as text before the prompt. While an agent on the board waits for you, the dock shows what it asks, and **Go to** takes you to its terminal. What you send to that agent is its answer, and carries no mentions.
 
-Four things need the Mac app: `easl render` of the other tiles, `view.snapshot`, `agent.read` with `block`, and call graphs in diagrams.
+One thing needs the Mac app: call graphs in diagrams.
 
 Each installation has an ID in `client-id`, beside `settings.json`. A second copy of the app that runs at the same time gets an ID of its own until it quits. Set `serveAgents` to `false` in `settings.json` to serve no agents.
 
@@ -398,7 +402,7 @@ A terminal program that uses the mouse, and a web page, get the right button the
 
 **Edit Here** on a line of a code or changes tile opens that file at that line in your editor, in a new terminal tile beside it. It runs on the board's host. The editor is `$VISUAL`, or else `$EDITOR`, as your shell on that host sets them; without either it is `nvim` or `vi`.
 
-**Copy as Image** (Ctrl+Shift+C) and **Save as PNG** (Ctrl+Shift+E) take a picture of the selection at 100%, or at the largest zoom that fits the window. The picture has what the tiles show now, not what you would scroll to, and never more pixels than the window. The app reads its own window for it, so the other tiles go away for a moment. This works on Linux only. On Wayland it goes through the desktop's screenshot portal, which may ask you first. niri 26.04 refuses that with more than one monitor.
+**Copy as Image** (Ctrl+Shift+C) and **Save as PNG** (Ctrl+Shift+E) take a picture of the selection alone, at twice its size at 100%, whatever the zoom of the board. The picture has what the tiles show now, not what you would scroll to. A very large selection gets a smaller scale, so that no side is longer than 8000 pixels. This works on Linux only.
 
 **Save as Markdown** writes a note's text to a file. Without a desktop portal for file dialogs, both kinds of file go to `~/Downloads`.
 
@@ -701,7 +705,7 @@ Run `tests/prove_m13_x11.py` with the same viewer and daemon, plus `--zmx /absol
 
 Run `tests/prove_m14_x11.py` with the same arguments. It checks image files that the host leaves to the viewer, dropped files, Open File, and images pasted and dropped into a live terminal, on a local socket and through a fake `ssh`. It fails if a pan key takes 50 ms or more to redraw, also while twelve 24-megapixel images decode, or if the idle board redraws. The 50 ms leaves out time the viewer's main thread waited for a busy host to run it. Add `--baseline /absolute/path/to/viewer` to capture and time an earlier build on the same board.
 
-These take the same arguments and check one feature each: `tests/prove_notifications_x11.py` (needs `dbus-daemon`), `tests/prove_follow_files_x11.py`, `tests/prove_terminal_x11.py` (needs `xclip`), `tests/prove_changes_actions_x11.py`, `tests/prove_code_nav_x11.py` (needs `rust-analyzer`), `tests/prove_client_link_x11.py` (needs `bun`), `tests/prove_browser_host_x11.py` (needs `bun`, Chrome, `dbus-daemon`, and `python3-dbus`), `tests/prove_menus_x11.py` (needs `xclip`), and `tests/prove_live_web_x11.py` (needs Chrome and FFmpeg).
+These take the same arguments and check one feature each: `tests/prove_notifications_x11.py` (needs `dbus-daemon`), `tests/prove_follow_files_x11.py`, `tests/prove_terminal_x11.py` (needs `xclip`), `tests/prove_changes_actions_x11.py`, `tests/prove_code_nav_x11.py` (needs `rust-analyzer`), `tests/prove_client_link_x11.py` (needs `bun`), `tests/prove_pictures_x11.py` (needs `bun`, Git, and Chrome), `tests/prove_browser_host_x11.py` (needs `bun`, Chrome, `dbus-daemon`, and `python3-dbus`), `tests/prove_menus_x11.py` (needs `xclip`), and `tests/prove_live_web_x11.py` (needs Chrome and FFmpeg).
 
 Run `tests/prove_work_panel_x11.py` with `--viewer`, `--easld`, `--out`, and `--scratch-parent`. It needs Tesseract. It answers a question in the work panel, runs an action once, and checks that an open panel redraws once a minute at most. It also checks that every command ends when the panel closes, the connection drops, or the app quits, on this machine, through a stand-in for `ssh`, and, if `sshd` is installed, through one of its own on a private loopback.
 

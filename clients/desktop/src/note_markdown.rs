@@ -1478,7 +1478,8 @@ pub(super) fn draw_small(rows: &[Row], first: usize, visible: usize, [x, y]: [f6
 /// The `visible` rows from `first` on, `height` px high in all, on a tile drawn at the zoom `tile`,
 /// with text `zoom` times as large as at 100%.
 pub(super) fn paint(
-    rows: &[Row], first: usize, visible: usize, height: f64, [tile, zoom]: [f32; 2], scope: Option<(&str, &Context<Viewer>)>,
+    rows: &[Row], first: usize, visible: usize, height: f64, [tile, zoom]: [f32; 2], bar: bool,
+    scope: Option<(&str, &Context<Viewer>)>,
 ) -> Div {
     let total = row_count(rows);
     let first = first.min(total.saturating_sub(visible));
@@ -1493,7 +1494,7 @@ pub(super) fn paint(
         // The note's content zoom leaves the space beside the text as it is.
         .children(rows[start..].iter().take_while(|row| row.slots.start < first + visible)
             .enumerate().map(|(index, row)| row.paint(first, first + visible, index == 0, 8. * tile / zoom, zoom, scope)));
-    if total <= visible || height < 6. {
+    if !bar || total <= visible || height < 6. {
         return body;
     }
     let px = |length: f32| px(length * tile);

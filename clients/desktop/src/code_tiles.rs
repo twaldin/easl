@@ -5,6 +5,7 @@ pub(super) use interaction::CodeInput;
 mod follow_files;
 pub(super) use follow_files::follow_deletion;
 
+use super::board_picture::State;
 use super::{TILE_HEADER, Viewer, ZoomText, holds, pixels, titled, whole_rows};
 use super::code_syntax::{self, Language};
 use super::miniature::{Pen, Small, whole};
@@ -364,6 +365,8 @@ fn limits(window: &CodePreview, rows: usize) -> [f64; 2] {
 
 pub(super) struct PreviewTiles<K> {
     pub(super) link: Option<Link>,
+    /// How many more tiles than a window it may hold at once.
+    pub(super) extra: usize,
     scope: Option<(u64, u64, String)>,
     sample: u64,
     frame: u64,
@@ -380,6 +383,7 @@ impl<K> Default for PreviewTiles<K> {
     fn default() -> Self {
         Self {
             link: None,
+            extra: 0,
             scope: None,
             sample: 0,
             frame: 0,
@@ -507,7 +511,7 @@ impl<K: Source> PreviewTiles<K> {
             self.waiting_for_slot = true;
             return false;
         };
-        if !self.entries.contains_key(&object.id) && self.entries.len() == CACHE_ENTRIES {
+        if !self.entries.contains_key(&object.id) && self.entries.len() == CACHE_ENTRIES + self.extra {
             let Some(oldest) = self
                 .entries
                 .values()
@@ -671,6 +675,36 @@ impl<K: Source> PreviewTiles<K> {
         }
     }
 
+    /// The first row that shows.
+    pub(super) fn offset(&self, id: &str) -> Option<f64> {
+        self.entries.get(id)?.target
+    }
+
+    /// Shows the rows from `row` on, or where the tile starts by itself.
+    pub(super) fn scroll_to(&mut self, id: &str, row: Option<f64>) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            (entry.target, entry.direction) = (row, 1.);
+        }
+    }
+
+    /// What a picture shows of the tile `object`, all of its rows, and how wide the longest of those
+    /// at hand is, in columns.
+    pub(super) fn pictured(&self, object: &BoardObject) -> (State, usize, usize) {
+        if self.unsupported || K::key(object).is_none() {
+            return (State::Failed("the host reads no file for it".into()), 0, 0);
+        }
+        let Some(entry) = self.entries.get(&object.id) else { return (State::LATE, 0, 0) };
+        let state = match entry.retry {
+            _ if entry.windows[0].is_some() => State::Rendered,
+            Retry::Blocked => State::Failed("the file could not be read".into()),
+            Retry::Backoff { .. } => State::Failed("the host did not answer".into()),
+            Retry::Ready(_) => State::LATE,
+        };
+        let rows = entry.windows[0].as_ref().map_or(0, preview_rows);
+        let columns = entry.windows.iter().flatten().flat_map(|window| &window.lines).map(|line| line.chars().count()).max();
+        (state, rows, columns.unwrap_or(0))
+    }
+
     pub(super) fn refresh(&mut self, id: &str) {
         if let Some(slot) = self.entries.remove(id).and_then(|entry| entry.slot) {
             self.jobs[slot].as_mut().unwrap().cancel = None;
@@ -816,6 +850,13 @@ impl<K: Source> PreviewTiles<K> {
         self.jobs[slot] = Some(Job { cancel: Some(cancel), outcome });
         slot
     }
+}
+
+/// How wide all of a file is at 100% with `total` lines, the longest of `columns`.
+pub(super) fn width(total: usize, columns: usize, window: &Window) -> f64 {
+    let font = window.text_system().resolve_font(&gpui::font(settings::mono()));
+    let column = window.text_system().advance(font, px(FONT), '0').map_or(0., |size| f32::from(size.width));
+    f64::from(gutter(total.max(1)) + 16. + column * columns as f32)
 }
 
 fn gutter(total: usize) -> f32 {

@@ -28,6 +28,9 @@ use vt100::{MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
 #[path = "terminal_screen.rs"]
 mod screen;
 pub(crate) use screen::{CellPoint, TextRange, Unit, VisibleScreen};
+#[path = "terminal_commands.rs"]
+mod commands;
+pub(crate) use commands::{Command, NoBlock, REMEMBERED};
 #[path = "terminal_tail.rs"]
 mod tail;
 pub(crate) use tail::Tail;
@@ -182,6 +185,8 @@ struct Pending {
     to_live: bool,
     scroll: i32,
     tails: Vec<tail::TailRequest>,
+    screens: Vec<Sender<Snapshot>>,
+    blocks: Vec<commands::BlockRequest>,
 }
 
 struct Shared {
@@ -235,7 +240,7 @@ impl Worker<'_> {
     }
 
     fn apply_controls(&self, master: &dyn MasterPty) -> Result<(), String> {
-        let Pending { size, to_live, scroll, tails } =
+        let Pending { size, to_live, scroll, tails, screens, blocks } =
             std::mem::take(&mut *self.shared.pending.lock().unwrap());
         if let Some(size) = size {
             master.resize(size).map_err(|err| format!("Resize terminal PTY: {err}"))?;
@@ -257,6 +262,14 @@ impl Worker<'_> {
         }
         for (lines, reply) in tails {
             let _ = reply.try_send(Arc::new(Tail::read(screen, lines, scrollback_rows())));
+        }
+        for reply in screens {
+            // In the middle of an update, the screen before it, unless that is shown already.
+            let screen = state.parser.whole(Instant::now()).unwrap_or_else(|| self.shared.shown.lock().unwrap().clone());
+            let _ = reply.try_send(screen);
+        }
+        for (back, reply) in blocks {
+            let _ = reply.try_send(state.parser.block(back));
         }
         drop(state);
         if changed {
@@ -878,6 +891,21 @@ impl TerminalSession {
         let (reply, tail) = channel::bounded(1);
         self.shared.control(|pending| pending.tails.push((lines, reply)));
         tail
+    }
+
+    /// The command that its shell finished `back` before the last one, and its output. Nothing comes
+    /// if it ends first.
+    pub(crate) fn block(&self, back: usize) -> Receiver<Result<(Command, Vec<String>), NoBlock>> {
+        let (reply, block) = channel::bounded(1);
+        self.shared.control(|pending| pending.blocks.push((back, reply)));
+        block
+    }
+
+    /// What it shows now, also while no tile draws it. Nothing comes if it ends first.
+    pub(crate) fn screen(&self) -> Receiver<Snapshot> {
+        let (reply, screen) = channel::bounded(1);
+        self.shared.control(|pending| pending.screens.push(reply));
+        screen
     }
 
     /// Where a reader waits for the text of a terminal that has no worker to give it.

@@ -6,7 +6,7 @@
 //! number, and `vt100` draws the text with that number as its color: the cell takes it along as it
 //! wraps, scrolls and is overwritten. The [`Host`] answers what the program asks the terminal.
 
-use super::{InputSender, Snapshot, Status, VisibleScreen, keys::KeyModes};
+use super::{Command, InputSender, NoBlock, Snapshot, Status, Tail, VisibleScreen, commands::Commands, keys::KeyModes};
 use crate::{
     palette,
     settings::{self, Cursor},
@@ -261,7 +261,7 @@ pub(super) struct Emulator {
 impl Emulator {
     pub(super) fn new(rows: u16, cols: u16, scrollback: usize, input: InputSender) -> Self {
         Self {
-            parser: Parser::new_with_callbacks(rows, cols, scrollback, Host::new(input)),
+            parser: Parser::new_with_callbacks(rows, cols, scrollback, Host::new(input, scrollback)),
             scrollback,
             scan: Scan::Text,
             sequence: Vec::new(),
@@ -301,6 +301,19 @@ impl Emulator {
         }
         self.complete = None;
         Some(self.snapshot())
+    }
+
+    /// The same for someone who looks once, and takes no frame from the tile.
+    pub(super) fn whole(&mut self, now: Instant) -> Option<Snapshot> {
+        if self.overdue().is_some_and(|until| now < until) {
+            return self.complete.clone();
+        }
+        Some(self.snapshot())
+    }
+
+    pub(super) fn block(&mut self, back: usize) -> Result<(Command, Vec<String>), NoBlock> {
+        let text = Tail::read(self.parser.screen_mut(), usize::MAX, self.scrollback).lines;
+        self.parser.callbacks().commands.block(back, &text)
     }
 
     /// When the synchronized update under way stops holding the screen back.
@@ -600,7 +613,7 @@ impl Emulator {
         // the top of the screen, the one at the top of the view and the cursor went.
         let mut at = (0, 0);
         let (mut top, mut view, mut here) = (0, 0, at);
-        let mut next = Parser::new_with_callbacks(rows, cols, self.scrollback, Host::new(self.parser.callbacks().input.clone()));
+        let mut next = Parser::new_with_callbacks(rows, cols, self.scrollback, Host::new(self.parser.callbacks().input.clone(), self.scrollback));
         let screen = self.parser.screen_mut();
         let mut text = String::new();
         let mut drawn = (Color::Default, Color::Default, [false; 5]);
@@ -681,7 +694,7 @@ impl Emulator {
         self.screen_mut().set_scrollback(0);
         let screen = self.screen().state_formatted();
         let (row, col) = self.screen().cursor_position();
-        let host = Host::new(self.callbacks().input.clone());
+        let host = Host::new(self.callbacks().input.clone(), self.scrollback);
         let host = std::mem::replace(self.parser.callbacks_mut(), host);
         self.parser = Parser::new_with_callbacks(rows, cols, self.scrollback, host);
         self.parser.process(&screen);
@@ -774,12 +787,17 @@ pub(super) struct Host {
     update: Option<Instant>,
     /// The OSC string at hand ended with `BEL`, and so does its answer.
     bel: bool,
+    commands: Commands,
+    /// How many rows the terminal keeps above its screen.
+    history: usize,
 }
 
 impl Host {
-    fn new(input: InputSender) -> Self {
+    fn new(input: InputSender, history: usize) -> Self {
         Self {
             input,
+            commands: Commands::default(),
+            history,
             cwd: None,
             bell: None,
             copied: Copied::default(),
@@ -799,11 +817,12 @@ impl Host {
 
     /// Back to how a program finds a terminal, with what the terminal knows of it.
     fn reset(&mut self) {
-        let fresh = Self::new(self.input.clone());
+        let fresh = Self::new(self.input.clone(), self.history);
         *self = Self {
             cwd: self.cwd.take(),
             bell: self.bell,
             copied: std::mem::take(&mut self.copied),
+            commands: std::mem::take(&mut self.commands),
             ..fresh
         };
     }
@@ -886,8 +905,9 @@ impl vt100::Callbacks for Host {
         }
     }
 
-    fn unhandled_osc(&mut self, _: &mut Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, screen: &mut Screen, params: &[&[u8]]) {
         match params {
+            [b"133", mark, params @ ..] => self.commands.mark(screen, mark, params, self.history),
             [b"7", url] => {
                 if let Some(path) = url_path(url)
                     && self.cwd.as_deref() != Some(path.as_ref())

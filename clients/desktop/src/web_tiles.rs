@@ -1,22 +1,22 @@
 //! The HTML and video tiles that this viewer runs itself: a still of each, and the one page or
 //! video that the user is in, or is about to be in.
 
+use super::board_picture::Lent;
 use super::browser_tiles::{Browsers, Opening};
 use super::file_open::CODE;
 use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
-use super::view_render::{self, Ask};
 use super::web_message::Target;
 use super::web_page::{self, Act, Control, Drawn, Left, Memory, Scroller, Source, Start, Wires};
 use super::{
     Availability, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, graph_body, image_tiles::{Art, rendered}, xy,
 };
-use easl_desktop::{browser_surface::Picture, client_link::Failure};
+use easl_desktop::browser_surface::Picture;
 use easl_desktop::{BatchEdit, BoardObject, EditAction, Frame, Kind, Link, PasteObject, Scene};
 use crate::palette::{look, rgb};
 use gpui::{Context, Div, MouseButton, MouseDownEvent, Pixels, RenderImage, ScrollEvent, SharedString, Task, Window, div, prelude::*, px};
 use serde_json::{Map, Value, json};
 use smol::channel::{self, Receiver, Sender};
-use smol::{future, lock::Semaphore};
+use smol::future;
 use std::{collections::HashMap, future::Future, sync::Arc, time::{Duration, Instant}};
 
 /// The most that all stills take together, those of the boards that the user left included.
@@ -161,6 +161,8 @@ pub(super) struct WebTiles {
     hover: Option<(String, Task<()>)>,
     /// Why no page can run here.
     absent: Option<SharedString>,
+    /// Pages and videos that this viewer does not draw itself.
+    pub(super) pictured: HashMap<String, Lent>,
 }
 
 /// The size of a tile's body at 100%.
@@ -258,6 +260,9 @@ impl WebTiles {
     /// What this viewer shows of the tile, or None for the Mac app's snapshot. `scale` is how many
     /// pixels a point of the page covers now, and `undrawn` whether no Mac app draws it.
     pub(super) fn observe(&mut self, object: &BoardObject, scale: f64, undrawn: bool) -> Option<Art> {
+        if let Some((image, label)) = self.pictured.get(&object.id) {
+            return Some(Art::Local(image.clone(), label.clone()));
+        }
         if !SUPPORTED || object.problem().is_some() {
             return None;
         }
@@ -362,15 +367,16 @@ impl WebTiles {
         }
     }
 
-    /// `view.render` of `board`, with each page where the user last left it.
-    pub(super) fn render(
-        &self, link: Link, board: &str, ask: Ask, turns: Arc<Semaphore>, display: f32,
-    ) -> impl Future<Output = Result<Value, Failure>> + Send + use<> {
+    pub(super) fn engine(&self) -> Engine {
+        self.engine.clone()
+    }
+
+    /// Where the user last left the pages of `board`.
+    pub(super) fn left(&self, link: &Link, board: &str) -> HashMap<String, Memory> {
         let entries = self.left.iter().map(|(place, entries)| (place, entries)).chain(self.place.iter().map(|place| (place, &self.entries)));
-        let left = entries.filter(|(place, _)| place.link == link && place.board == board)
+        entries.filter(|(place, _)| place.link == *link && place.board == board)
             .flat_map(|(_, entries)| entries.iter().map(|(id, entry)| (id.clone(), entry.memory)))
-            .collect();
-        view_render::render(self.engine.clone(), link, board.to_owned(), ask, left, turns, display)
+            .collect()
     }
 
     /// Draws the tiles that need it, a few at a time.

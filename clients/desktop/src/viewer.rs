@@ -39,6 +39,8 @@ use app_menu::MENUS;
 mod shortcuts_config;
 #[path = "board_tabs.rs"]
 mod board_tabs;
+#[path = "board_picture.rs"]
+mod board_picture;
 #[path = "board_view.rs"]
 mod board_view;
 #[path = "browser_dialog.rs"]
@@ -304,8 +306,8 @@ pub(crate) struct Viewer {
     /// Where on the board an item of a context menu creates its tile.
     here: std::cell::Cell<Option<[f64; 2]>>,
     image_watch: image_watch::ImageWatch,
-    /// The picture being taken of the selection.
-    picture: Option<export::Picture>,
+    /// What this viewer leaves out, if it only draws pictures.
+    picture: Option<board_picture::Picture>,
     /// The folder of the last save.
     saved_in: Option<PathBuf>,
     #[cfg(target_os = "macos")]
@@ -528,8 +530,6 @@ fn open_with_config(
     #[cfg(target_os = "linux")]
     let keys = X11Keys::open(window);
     cx.new(|cx: &mut Context<Viewer>| {
-        let keyboard = cx.focus_handle();
-        keyboard.focus(window, cx);
         let activation = cx.observe_window_activation(window, |viewer, window, cx| {
             let active = window.is_window_active();
             viewer.notifications.activation(active);
@@ -559,9 +559,96 @@ fn open_with_config(
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
         });
-        let recent_dir = (!launch.no_recent && !matches!(launch.source, Source::Reply(_)))
-            .then_some(config_dir.as_deref()).flatten();
-        let mut viewer = Viewer {
+        let served = !matches!(launch.source, Source::Reply(_));
+        let mut viewer = Viewer::blank(served, config_dir, served && !launch.no_recent, window, cx);
+        viewer._activation = activation;
+        #[cfg(target_os = "linux")]
+        {
+            viewer.keys = keys;
+        }
+        viewer.refresh_shortcut_menu(cx);
+        if let Some(dir) = viewer.config_dir.clone() {
+            let (ready, pending) = smol::channel::bounded(1);
+            viewer.preferences_pending = Some(pending);
+            viewer.follow_settings(dir.clone(), ready.clone(), cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let (expanded, chrome, diagonal, lasso) = smol::unblock(move || {
+                    let read = |name| connect::read_preference(&dir, name);
+                    (read(ZOOM_PREFERENCE) == Some(1),
+                        read(CHROME_TEXT_PREFERENCE).and_then(ChromeTextSize::from_percent).unwrap_or_default(),
+                        read(DIAGONAL_PREFERENCE) == Some(1),
+                        read(LASSO_PREFERENCE) == Some(1))
+                }).await;
+                let _ = this.update_in(cx, |viewer, _, cx| {
+                    viewer.chrome_text.get_or_insert(chrome);
+                    viewer.diagonal_scroll.get_or_insert(diagonal);
+                    viewer.lasso_selection.get_or_insert(lasso);
+                    if expanded && !viewer.zoom_preference_changed {
+                        viewer.set_expanded_zoom(true, [0., 0.], cx);
+                    } else if diagonal || lasso {
+                        viewer.refresh_shortcut_menu(cx);
+                    }
+                    if expanded || chrome != ChromeTextSize::default() || diagonal || lasso {
+                        cx.notify();
+                    }
+                });
+                drop(ready);
+            }).detach();
+        }
+        if let Some(dir) = viewer.config_dir.clone().filter(|_| !launch.no_recent) {
+            viewer.follow_updates(dir, cx);
+        }
+        if !cfg!(test) && served {
+            viewer.start_browser_host(window, cx);
+            viewer.start_agent_calls(viewer.config_dir.clone(), window, cx);
+        }
+        #[cfg(unix)]
+        {
+            let daemon = viewer.connection.daemon.clone();
+            cx.on_app_quit(move |_, _| {
+                let daemon = daemon.clone();
+                smol::unblock(move || daemon.stop())
+            })
+            .detach();
+        }
+        match launch.source {
+            Source::Live(link) => {
+                viewer.connection.explicit(&link);
+                if let Some(id) = launch.board {
+                    viewer.target = BoardTarget::Explicit(id);
+                }
+                viewer.connect_link(link, window, cx);
+            }
+            Source::Reply(path) => {
+                let id = launch.board.expect("--reply requires --board");
+                viewer.updates = Some(viewer.load_capture(path, id, window, cx));
+            }
+            Source::Auto if launch.board.is_none() => {
+                viewer.availability = Availability::Unlinked;
+                viewer.reopen_last(window, cx);
+            }
+            source @ (Source::Auto | Source::Connect) => {
+                viewer.availability = Availability::Unlinked;
+                viewer.open_default_host(
+                    matches!(source, Source::Connect),
+                    launch.board,
+                    window,
+                    cx,
+                );
+            }
+        }
+        viewer
+    })
+}
+
+impl Viewer {
+    /// One that shows nothing yet. It keeps what it is told in `config_dir`, and the boards it shows
+    /// too if it `remembers` them.
+    fn blank(connects: bool, config_dir: Option<PathBuf>, remembers: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let recent_dir = config_dir.as_deref().filter(|_| remembers);
+        let keyboard = cx.focus_handle();
+        keyboard.focus(window, cx);
+        Self {
             scene: None,
             board_view: OnceCell::new(),
             miniatures: Miniatures::default(),
@@ -580,10 +667,7 @@ fn open_with_config(
             notes: NoteTiles::default(),
             graphs: GraphTiles::default(),
             target: BoardTarget::Discover,
-            connection: Connection::new(
-                !matches!(launch.source, Source::Reply(_)),
-                recent_dir,
-            ),
+            connection: Connection::new(connects, recent_dir),
             lifecycle: Default::default(),
             host: None,
             switcher: None,
@@ -646,9 +730,9 @@ fn open_with_config(
             config_dir,
             ink: InkTiles::default(),
             generation: 0,
-            _activation: activation,
+            _activation: Subscription::new(|| {}),
             #[cfg(target_os = "linux")]
-            keys,
+            keys: None,
             #[cfg(target_os = "linux")]
             space_key: None,
             prior_input: None,
@@ -656,80 +740,8 @@ fn open_with_config(
             middle: None,
             close_up: None,
             notice_end: None,
-        };
-        viewer.refresh_shortcut_menu(cx);
-        if let Some(dir) = viewer.config_dir.clone() {
-            let (ready, pending) = smol::channel::bounded(1);
-            viewer.preferences_pending = Some(pending);
-            viewer.follow_settings(dir.clone(), ready.clone(), cx);
-            cx.spawn_in(window, async move |this, cx| {
-                let (expanded, chrome, diagonal, lasso) = smol::unblock(move || {
-                    let read = |name| connect::read_preference(&dir, name);
-                    (read(ZOOM_PREFERENCE) == Some(1),
-                        read(CHROME_TEXT_PREFERENCE).and_then(ChromeTextSize::from_percent).unwrap_or_default(),
-                        read(DIAGONAL_PREFERENCE) == Some(1),
-                        read(LASSO_PREFERENCE) == Some(1))
-                }).await;
-                let _ = this.update_in(cx, |viewer, _, cx| {
-                    viewer.chrome_text.get_or_insert(chrome);
-                    viewer.diagonal_scroll.get_or_insert(diagonal);
-                    viewer.lasso_selection.get_or_insert(lasso);
-                    if expanded && !viewer.zoom_preference_changed {
-                        viewer.set_expanded_zoom(true, [0., 0.], cx);
-                    } else if diagonal || lasso {
-                        viewer.refresh_shortcut_menu(cx);
-                    }
-                    if expanded || chrome != ChromeTextSize::default() || diagonal || lasso {
-                        cx.notify();
-                    }
-                });
-                drop(ready);
-            }).detach();
         }
-        if let Some(dir) = viewer.config_dir.clone().filter(|_| !launch.no_recent) {
-            viewer.follow_updates(dir, cx);
-        }
-        if !cfg!(test) && !matches!(launch.source, Source::Reply(_)) {
-            viewer.start_browser_host(window, cx);
-            viewer.start_agent_calls(viewer.config_dir.clone(), window, cx);
-        }
-        #[cfg(unix)]
-        {
-            let daemon = viewer.connection.daemon.clone();
-            cx.on_app_quit(move |_, _| {
-                let daemon = daemon.clone();
-                smol::unblock(move || daemon.stop())
-            })
-            .detach();
-        }
-        match launch.source {
-            Source::Live(link) => {
-                viewer.connection.explicit(&link);
-                if let Some(id) = launch.board {
-                    viewer.target = BoardTarget::Explicit(id);
-                }
-                viewer.connect_link(link, window, cx);
-            }
-            Source::Reply(path) => {
-                let id = launch.board.expect("--reply requires --board");
-                viewer.updates = Some(viewer.load_capture(path, id, window, cx));
-            }
-            Source::Auto if launch.board.is_none() => {
-                viewer.availability = Availability::Unlinked;
-                viewer.reopen_last(window, cx);
-            }
-            source @ (Source::Auto | Source::Connect) => {
-                viewer.availability = Availability::Unlinked;
-                viewer.open_default_host(
-                    matches!(source, Source::Connect),
-                    launch.board,
-                    window,
-                    cx,
-                );
-            }
-        }
-        viewer
-    })
+    }
 }
 
 fn xy(point: Point<Pixels>) -> [f64; 2] {
@@ -3113,7 +3125,8 @@ impl Viewer {
     }
 
     fn can_answer(&self) -> bool {
-        self.answers.is_some()
+        // A picture has the buttons that the window has.
+        self.answers.is_some() || self.picture.is_some()
     }
 
     fn answer_mode(&self) -> AnswerMode {
@@ -4972,6 +4985,36 @@ impl Viewer {
         }
     }
 
+    /// The board's ink in `viewport`, as much as one frame draws.
+    fn show_ink(&mut self, viewport: Frame, window: &mut Window) -> ink::Shown<Arc<RenderImage>> {
+        let Some(scene) = &self.scene else { return ink::Shown { layers: Vec::new(), pending: false } };
+        let preview = match &self.drag {
+            Some(Drag::Object(gesture)) => gesture.preview(),
+            _ => self.edits.preview(),
+        };
+        let hidden = self.picture.iter().flat_map(|picture| picture.hidden.iter().map(String::as_str));
+        self.ink.exclude(preview.into_iter().flat_map(Gesture::moving_ink).chain(hidden));
+        self.ink.show(
+            ink::InkScene {
+                objects: &scene.objects,
+                generation: self.generation,
+            },
+            self.camera,
+            viewport,
+            window.scale_factor(),
+            |pixels| {
+                let side = ink::TILE as u32;
+                let buffer = image::RgbaImage::from_raw(side, side, pixels)
+                    .expect("a tile's pixels fill it");
+                Arc::new(RenderImage::new([image::Frame::new(buffer)]))
+            },
+            |image| {
+                // It only takes the image out of the atlas, and does not fail.
+                let _ = window.drop_image(image);
+            },
+        )
+    }
+
     /// The board, with the layers of `ink` among its objects, and the footer's status.
     fn draw_board(&mut self, viewport: Frame, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
         let chrome = self.chrome_text();
@@ -5014,8 +5057,8 @@ impl Viewer {
             };
             return (scene.bg(rgb(BOARD)).child(notice), String::new());
         };
-        let picturing = self.picture.is_some();
-        let scene = if picturing { scene.bg(rgb(BOARD)) } else { scene.child(scene_chrome::dot_grid(self.camera)) };
+        let plain = self.picture.as_ref().is_some_and(|picture| picture.plain);
+        let scene = if plain { scene.bg(rgb(BOARD)) } else { scene.child(scene_chrome::dot_grid(self.camera)) };
         let zoom = self.camera.zoom();
         let card_text = CardText::new(chrome, zoom);
         let view = PaintBounds::viewport(self.camera, viewport);
@@ -5055,7 +5098,6 @@ impl Viewer {
             && selected_count == 1
             && self.terminals.typing().is_none()
             && !browser_typing
-            && !picturing
             && self.edit_scene().is_some();
         let preview = match &self.drag {
             Some(Drag::Object(gesture)) => gesture.preview(),
@@ -5079,7 +5121,6 @@ impl Viewer {
         let mut group_names = Vec::new();
         for item in paint_order(candidates, ink) {
             let (object, aside) = match item {
-                Paint::Ink(_) if self.picture.as_ref().is_some_and(|picture| !picture.ink) => continue,
                 Paint::Ink(tiles) => {
                     overview.flush(&mut children);
                     children.push(ink_layer(tiles).into_any_element());
@@ -5087,6 +5128,9 @@ impl Viewer {
                 }
                 Paint::Object(at) => (&board.objects[at], captions.get(at)),
             };
+            if self.picture.as_ref().is_some_and(|picture| picture.hides(&object.id)) {
+                continue;
+            }
             let Some(frame) = object.drawable_frame() else { continue };
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
             let live_path = object.arrow().filter(|_| zoom >= BODY_ZOOM).and_then(|arrow| {
@@ -5115,7 +5159,7 @@ impl Viewer {
                 }
                 hit
             } else {
-                !picturing && self.selection.contains(&object.id)
+                self.selection.contains(&object.id)
             };
             if is_selected && resize && resizable(object) {
                 handles = Some(frame);
@@ -5123,7 +5167,7 @@ impl Viewer {
             in_view += usize::from(viewport.intersects(frame));
             let is_tile = !drawing(&object.kind) && object.kind != Kind::Group;
             let mut picture = None;
-            if is_tile && viewport.intersects(frame) && (far || bodied(frame, zoom)) {
+            if is_tile && self.picture.is_none() && viewport.intersects(frame) && (far || bodied(frame, zoom)) {
                 let mut contents = Contents {
                     board, notes: &mut self.notes, code: &mut self.code, changes: &mut self.changes, images: &mut self.images,
                     web: &mut self.web, browsers: &self.browsers, graphs: &self.graphs, terminals: &self.terminals, chrome,
@@ -5280,16 +5324,12 @@ impl Viewer {
                     .px(px(4.)).rounded(px(3.)).bg(rgb(PANEL)).text_size(px(11.))
                     .truncate().child(ZoomText::new(*message, zoom as f32)));
             }
-            // Its content is still kept above, so nothing starts over after the picture.
-            if self.picture.as_ref().is_some_and(|picture| picture.hides(&object.id)) {
-                continue;
-            }
             let mut ring = None;
             let tile = if drawing(&object.kind) {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
                 Some(drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving, aside).into_any_element())
             } else if is_tile && !titled(frame, zoom) && frame.w >= 2. && frame.h >= 2. {
-                let reason = attention::reason(board, object).filter(|_| !picturing);
+                let reason = attention::reason(board, object).filter(|_| self.picture.is_none());
                 let name = overview.names(frame).then(|| {
                     question::overview(board, object)
                         .unwrap_or_else(|| self.code.follow_title(object).map_or_else(|| short_name(object), short_line))
@@ -5358,8 +5398,8 @@ impl Viewer {
                 .truncate().text_size(chrome.px(11.)).line_height(line).font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(MUTED)).child(name).into_any_element()
         }));
-        let watch_images = images_in_view && matches!(self.availability, Availability::Live);
-        let browser_dialog = self.browsers.visible(&board.board, &browsers, window, cx);
+        let watch_images = images_in_view && matches!(self.availability, Availability::Live) && self.picture.is_none();
+        let browser_dialog = self.picture.is_none() && self.browsers.visible(&board.board, &browsers, window, cx);
         if matches!(self.availability, Availability::Live) && !board.closed {
             self.web.draw(board, window, cx);
         }
@@ -5394,7 +5434,7 @@ impl Viewer {
             }
         }
         let mut scene = scene.children(children);
-        if let Some(group) = group.filter(|_| !picturing)
+        if let Some(group) = group
             && let Some(frame) = group.drawable_frame()
         {
             let frame = preview.map_or(frame, |gesture| gesture.shown(group, frame));
@@ -5409,7 +5449,7 @@ impl Viewer {
             let frame = self.camera.screen_frame(frame);
             viewport.intersects(frame).then_some((frame, strength))
         });
-        if let Some((frame, strength)) = flash.filter(|_| !picturing) {
+        if let Some((frame, strength)) = flash {
             scene = scene.child(scene_chrome::flash(frame, zoom, strength));
             self.reveal.as_mut().unwrap().schedule(cx);
         } else {
@@ -5550,6 +5590,9 @@ fn footer_text(label: &'static str, details: String, compact_tabs: bool) -> (Opt
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.picture.is_some() {
+            return self.draw_picture(window, cx);
+        }
         if std::mem::take(&mut self.board_tabs.connect_switch) {
             self.connect(window, cx);
         }
@@ -5586,7 +5629,6 @@ impl Render for Viewer {
         }
         self.save_board_viewport();
         self.settle_wheel_zoom();
-        let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
         self.type_early(cx);
         self.reveal_browser(window, cx);
@@ -5602,44 +5644,15 @@ impl Render for Viewer {
         }
         self.sync_previews(window);
         self.sync_browser_streams(window, cx);
-        let ink = match &self.scene {
-            Some(scene) => {
-                let preview = match &self.drag {
-                    Some(Drag::Object(gesture)) => gesture.preview(),
-                    _ => self.edits.preview(),
-                };
-                self.ink.exclude(preview.into_iter().flat_map(Gesture::moving_ink));
-                let shown = self.ink.show(
-                    ink::InkScene {
-                        objects: &scene.objects,
-                        generation: self.generation,
-                    },
-                    self.camera,
-                    viewport,
-                    scale,
-                    |pixels| {
-                        let side = ink::TILE as u32;
-                        let buffer = image::RgbaImage::from_raw(side, side, pixels)
-                            .expect("a tile's pixels fill it");
-                        Arc::new(RenderImage::new([image::Frame::new(buffer)]))
-                    },
-                    |image| {
-                        // It only takes the image out of the atlas, and does not fail.
-                        let _ = window.drop_image(image);
-                    },
-                );
-                // The ink a frame leaves undrawn, the next draws.
-                if shown.pending {
-                    window.request_animation_frame();
-                }
-                shown.layers
-            }
-            None => Vec::new(),
-        };
+        let shown = self.show_ink(viewport, window);
+        // The ink a frame leaves undrawn, the next draws.
+        if shown.pending {
+            window.request_animation_frame();
+        }
         self.replay_review(window, cx);
         self.follow_page(viewport, window, cx);
         self.hovered_title = self.title_under_pointer(window).map(str::to_owned);
-        let (mut board, details) = self.draw_board(viewport, ink, window, cx);
+        let (mut board, details) = self.draw_board(viewport, shown.layers, window, cx);
         self.refresh_snapshots(window, cx);
         let window_width = window.viewport_size().width;
         let footer_height = self.footer_height(window_width);
@@ -5900,8 +5913,7 @@ impl Render for Viewer {
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
             .children(self.settings_window.as_ref().map(|settings| settings.render(self, cx)))
             .children(self.browsers.dialog().map(|dialog| dialog.render(chrome, cx)))
-            .children(self.confirmation.as_ref().map(|asked| asked.sheet(chrome, cx)))
-            .children(self.picture.as_ref().and_then(export::Picture::markers));
+            .children(self.confirmation.as_ref().map(|asked| asked.sheet(chrome, cx)));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
         root

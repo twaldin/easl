@@ -1,3 +1,4 @@
+use super::board_picture::Lent;
 use super::board_tabs::BoardKey;
 use super::browser_dialog::PageDialog;
 use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile};
@@ -11,11 +12,12 @@ use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
 use crate::palette::rgb;
 use gpui::{
     Canvas, Context, CursorStyle, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent, SharedString, Task, TouchPhase, Window, div,
+    MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollDelta, ScrollEvent, SharedString, Task, TouchPhase, Window, div,
     prelude::*, px, };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 const STREAMS: usize = 4;
@@ -45,6 +47,8 @@ pub(super) struct Browsers {
     place: Option<BoardKey>,
     /// Why a page that this app draws is not there, by its tile.
     troubles: HashMap<String, SharedString>,
+    /// Pages that this viewer only shows a picture of.
+    pictured: HashMap<String, Arc<RenderImage>>,
     reshaping: Option<Task<()>>,
     /// What an input method composes in the page that the user types into: how long it is.
     composing: usize,
@@ -768,7 +772,18 @@ impl Browsers {
         Some(&self.picture(object)?.1.image)
     }
 
+    pub(super) fn show_pictures(&mut self, pictures: HashMap<String, Lent>) {
+        (self.pictured, self.troubles) = Default::default();
+        for (id, (image, trouble)) in pictures {
+            self.troubles.extend(trouble.map(|trouble| (id.clone(), trouble)));
+            self.pictured.extend(image.map(|image| (id, image)));
+        }
+    }
+
     pub(super) fn paint(&self, object: &BoardObject, body: Frame, corner: Pixels) -> Option<Canvas<()>> {
+        if let Some(image) = self.pictured.get(&object.id) {
+            return Some(image_tiles::paint(image.clone(), body, corner, f32::INFINITY));
+        }
         let (_, picture) = self.picture(object)?;
         let painted = picture.painted.clone();
         Some(image_tiles::paint_presented(

@@ -1,6 +1,7 @@
 use super::{
     PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, bodied, pixels, text_room, whole_rows,
 };
+use super::board_picture::State;
 use super::note_markdown::{self, DiagramResult, DiagramState, Document, Row, row_count};
 use super::miniature::{Pen, Small, whole};
 use super::note_mermaid::{Renderer, Theme};
@@ -8,7 +9,7 @@ use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, Transpor
 use gpui::{Context, Div, Window, div, prelude::*};
 use smol::channel::{self, Receiver};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
@@ -264,6 +265,10 @@ impl Entry {
 #[derive(Default)]
 pub(super) struct NoteTiles {
     pub(super) link: Option<Link>,
+    /// How many more notes than a window it may hold at once.
+    pub(super) extra: usize,
+    /// Those that are drawn in parts which show all of it together, so that none needs a scroll bar.
+    pub(super) whole: HashSet<String>,
     scope: Option<(u64, u64, String, Option<String>)>,
     sample: u64,
     frame: u64,
@@ -279,6 +284,32 @@ pub(super) struct NoteTiles {
 impl NoteTiles {
     pub(super) fn idle(&self) -> bool {
         self.jobs.iter().all(Option::is_none)
+    }
+
+    pub(super) fn draws_diagrams(&self) -> bool {
+        self.renders > 0
+    }
+
+    /// What a picture shows of the note `id`, and all of its rows.
+    pub(super) fn pictured(&self, id: &str) -> (State, usize) {
+        let Some(entry) = self.entries.get(id) else { return (State::LATE, 0) };
+        let state = match entry.read {
+            Read::Done => State::Rendered,
+            Read::Backoff { .. } => State::Failed("the note could not be read".into()),
+            Read::Ready(_) | Read::Pending { .. } => State::LATE,
+        };
+        (state, entry.content.as_ref().map_or(0, |content| row_count(&content.rows)))
+    }
+
+    /// The first row that shows.
+    pub(super) fn offset(&self, id: &str) -> Option<f64> {
+        self.entries.get(id).map(|entry| entry.offset)
+    }
+
+    pub(super) fn scroll_to(&mut self, id: &str, row: f64) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.offset = row;
+        }
     }
 
     pub(super) fn sync(&mut self, link: u64, sample: u64, scene: Option<&Scene>) {
@@ -350,7 +381,7 @@ impl NoteTiles {
             return Some(entry);
         }
         let long = object.listed_start();
-        let bound = if long { CACHE_ENTRIES } else { SHORT_ENTRIES };
+        let bound = self.extra + if long { CACHE_ENTRIES } else { SHORT_ENTRIES };
         if self.entries.values().filter(|entry| entry.long == long).count() >= bound {
             let evictable = |entry: &Entry| {
                 entry.long == long && entry.seen != self.frame && !matches!(entry.read, Read::Pending { .. })
@@ -372,12 +403,12 @@ impl NoteTiles {
     pub(super) fn observe(
         &mut self, object: &BoardObject, layout: Layout, cx: &Context<Viewer>,
     ) -> (Option<Div>, bool) {
-        let zoom = layout.scale / object.content_zoom;
+        let (zoom, bar) = (layout.scale / object.content_zoom, !self.whole.contains(&object.id));
         let (preview, wanted) = self.prepare(object, layout);
         let body = preview.map(|preview| {
             div().pt(pixels(PREVIEW_GAP * zoom)).child(note_markdown::paint(
                 preview.rows, preview.first, layout.count, layout.rows.h, [zoom, layout.scale].map(|zoom| zoom as f32),
-                Some((&object.id, cx)),
+                bar, Some((&object.id, cx)),
             ))
         });
         (body, wanted)

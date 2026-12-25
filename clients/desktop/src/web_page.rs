@@ -1080,10 +1080,8 @@ pub(super) async fn still(
 
 /// A tile's page, for a picture of its board.
 pub(super) struct Rendered {
-    /// A PNG in base64.
-    pub(super) png: String,
-    /// How much of the board it covers at 100%, and how much all of its content would.
-    pub(super) size: [f64; 2],
+    pub(super) image: Arc<RenderImage>,
+    /// How much of the board all of its content covers at 100%.
     pub(super) content: [f64; 2],
     /// It is not all there yet.
     pub(super) unsettled: bool,
@@ -1118,39 +1116,18 @@ pub(super) async fn render(
             page.resize(view);
             page.evaluate(GROWN).await?;
         }
-        Ok((page.file(json!({"format": "png"})).await?, view.size, content))
+        Ok((page.capture_large().await?, content))
     };
     // It is drawn as it is now, whatever becomes of its tile meanwhile.
     let (_look, looks) = channel::bounded(1);
     let settle = until.saturating_duration_since(Instant::now());
-    let Some(((png, size, content), ready)) = shot(&session, settle, looks, take).await? else { return Err(Fault::Gone) };
+    let Some(((image, content), ready)) = shot(&session, settle, looks, take).await? else { return Err(Fault::Gone) };
     Ok(Rendered {
-        png,
-        size: size.map(|side| side * zoom),
+        image,
         content: content.map(|side| side * zoom),
         unsettled: ready.is_none(),
         problem: label.or(ready.is_some_and(|ready| ready.failed).then(|| NO_VIDEO.into())),
     })
-}
-
-/// A page of this app's own, `pixels` large, as a file in base64. Nothing if it does not finish:
-/// a part of it would pass for the whole.
-pub(super) async fn sheet(
-    lease: Lease, link: Link, html: String, pixels: [f64; 2], format: Value,
-) -> Result<String, Fault> {
-    let source = Source {
-        link, board: String::new(), opening: None, root: String::new(), id: "obj_sheet".into(), size: pixels,
-    };
-    let body = Body::Html(Html { html, allow: Vec::new(), root: String::new(), reference: None });
-    let object = Object { rev: 0, zoom: 1., body, state: Map::new(), behind: false };
-    let view = View { pixels: pixels[0] * pixels[1], ..object.view(pixels, Some(1.)) };
-    let Opened { session, .. } = open(lease, source, object, view, Memory::default(), None, |_| {}).await?;
-    let (_look, looks) = channel::bounded(1);
-    let take = async move |page: &Page| page.file(format).await;
-    match shot(&session, SETTLE, looks, take).await? {
-        Some((file, Some(_))) => Ok(file),
-        _ => Err(Fault::Slow),
-    }
 }
 
 /// How large all of the page is, in its own pixels.

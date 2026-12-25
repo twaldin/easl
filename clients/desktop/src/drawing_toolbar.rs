@@ -92,7 +92,7 @@ impl Layout {
 impl Viewer {
     fn drawing_toolbar_layout(&self, viewport: Frame) -> Option<Layout> {
         // A context menu is over the board, not instead of it.
-        if self.hide_board_chrome || self.picture.is_some()
+        if self.hide_board_chrome
             || self.context_menu.is_none() && self.dialogs().into_iter().any(|open| open)
         {
             return None;

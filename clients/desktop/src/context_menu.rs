@@ -483,7 +483,7 @@ impl Viewer {
             copies: !board && super::canvas_clipboard::copies(scene, &self.selection),
             groups: !board && GroupCommand::Group.action(&self.selection, scene).is_ok(),
             movable: self.arrange_count(),
-            pictures: Self::takes_pictures(cx),
+            pictures: crate::offscreen::DRAWS,
             entered: self.entered_group.is_some(),
             attention: !scene.attention().is_empty(),
             selected,

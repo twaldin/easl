@@ -268,14 +268,14 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.click(round((violet[0] + violet[2]) / 2), round((violet[1] + violet[3]) / 2))
             proof.wait("the shape is violet", lambda: require(proof.props(shape).get("color") == "violet", proof.props(shape)))
 
-            # Pictures: the whole tile at 100%, without its ring, on the clipboard and in a file.
+            # Pictures: the whole tile at twice its size, without its ring, on the clipboard and in a file.
             proof.click_tile(code, header=True)
             proof.press("ctrl+shift+c")
             shot = proof.picture("11-picture-code")
-            require(shot.size == (380, 300), f"the picture of a 380 by 300 tile is {shot.size}")
-            require(shot.getpixel((0, 0))[3] < 40 and shot.getpixel((190, 150))[3] == 255, "the round corners are not clear")
+            require(shot.size == (760, 600), f"the picture of a 380 by 300 tile is {shot.size}")
+            require(shot.getpixel((0, 0))[3] < 40 and shot.getpixel((380, 300))[3] == 255, "the round corners are not clear")
             unmarked(shot)
-            words = " ".join(text for text, _ in text_lines(shot.convert("RGB"), (0, 24, 380, 300)))
+            words = " ".join(text for text, _ in text_lines(shot.convert("RGB"), (0, 52, 760, 600)))
             require("row" in words, f"no code in the picture: {words}")
             proof.press("ctrl+shift+e")
             saved = home / "Downloads" / "a file's.rs.png"

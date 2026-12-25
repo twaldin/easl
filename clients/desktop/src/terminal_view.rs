@@ -85,6 +85,16 @@ pub(super) struct Terminals {
     preedit: Option<String>,
     /// The terminal that had the keys as the window lost them, and its stretch of typing.
     away: Option<(String, u64)>,
+    /// What this viewer shows of terminals that it does not attach to, or why it shows nothing.
+    pictured: HashMap<String, Result<Arc<Picture>, String>>,
+}
+
+/// What a terminal shows, for a picture of its board, and the cells that it has on its tile.
+#[derive(Clone)]
+pub(super) struct LentScreen {
+    screen: Arc<VisibleScreen>,
+    scrollback: usize,
+    cells: Cells,
 }
 
 /// What a key typed into a terminal before its program could take it sends, and is for the line there.
@@ -643,6 +653,22 @@ impl Terminals {
         pty_size(frame, cells).unwrap_or_else(|| grid_size(24, 80, cells))
     }
 
+    /// What a session shows of a terminal whose content zoom is `zoom`.
+    pub(super) fn lend(&self, snapshot: terminal::Snapshot, zoom: f64) -> LentScreen {
+        LentScreen { screen: snapshot.screen, scrollback: snapshot.scrollback, cells: Look::cells(&self.look, zoom) }
+    }
+
+    pub(super) fn show_screens(&mut self, screens: HashMap<String, Result<LentScreen, String>>, window: &Window) {
+        self.follow_look(window);
+        let look = self.look.clone().unwrap();
+        self.pictured = screens.into_iter().map(|(id, screen)| {
+            let picture = screen.map(|LentScreen { screen, scrollback, cells }| {
+                Arc::new(Picture::new(&screen, scrollback, &look.face, cells.at(look.scale), None, window.text_system()))
+            });
+            (id, picture)
+        }).collect();
+    }
+
     pub(super) fn typing(&self) -> Option<&str> {
         self.typing.as_ref().map(|(id, _)| id.as_str())
     }
@@ -876,6 +902,13 @@ impl Terminals {
     }
 
     pub(super) fn card(&self, id: &str) -> Option<Card<'_>> {
+        if let Some(pictured) = self.pictured.get(id) {
+            let phase = match pictured {
+                Ok(picture) => CardPhase::Live { picture, typing: false, selection: None, preedit: None },
+                Err(reason) => CardPhase::Unavailable(reason),
+            };
+            return Some(Card { phase, restarting: false, bell: false });
+        }
         let restarting = self.restarting.contains_key(id);
         let bell = self.attached.get(id).is_some_and(|entry| entry.bell.is_some());
         let cached = || self.suspended.get(id).map_or(CardPhase::Connecting, CardPhase::Cached);

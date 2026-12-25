@@ -389,6 +389,35 @@ func TestViewRenderWritesTheDaemonFileAndRelaysTargetErrors(t *testing.T) {
 	}
 }
 
+func TestViewSnapshotWritesTheClientsPictureOnThisHost(t *testing.T) {
+	f := newFixture(t)
+	picture := pixelAnswer()
+	viewport := map[string]any{"rect": map[string]any{"x": 0.0, "y": 0.0, "w": 800.0, "h": 600.0}, "zoom": 1.0}
+	picture["result"].(map[string]any)["viewport"] = viewport
+	app := &scriptedClient{router: f.router, replies: []map[string]any{
+		picture, {"ok": true, "result": map[string]any{"path": "/elsewhere/window.png"}},
+	}}
+	attachApp(f, app, map[string]any{"app": "0.3.0", "host": "laptop", "serves": []any{"view.snapshot"}})
+	out := filepath.Join(t.TempDir(), "window.png")
+	want := map[string]any{
+		"path": out, "format": "png", "width": 1.0, "height": 1.0, "viewport": viewport, "scale": 2.0, "objects": []any{},
+	}
+	if got := f.result("view.snapshot", map[string]any{"board": f.board.ID(), "out": out}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("snapshot = %v", got)
+	}
+	if data, err := os.ReadFile(out); err != nil || base64.StdEncoding.EncodeToString(data) != pixelPNG {
+		t.Fatalf("wrote %d bytes, err %v", len(data), err)
+	}
+	asked := []map[string]any{{"board": f.board.ID(), "inline": true, "format": "png"}}
+	if !reflect.DeepEqual(askedParams(app), asked) {
+		t.Fatalf("asked %v", askedParams(app))
+	}
+	code, message := errorOf(f.call("view.snapshot", map[string]any{"board": f.board.ID()}))
+	if code != "internal" || !strings.Contains(message, "answered view.snapshot with no image data") {
+		t.Fatalf("a file on another machine: %s %s", code, message)
+	}
+}
+
 func TestViewRenderRoutesNamedBrowserToItsDrawingClient(t *testing.T) {
 	f := newFixture(t)
 	home := &scriptedClient{router: f.router, replies: []map[string]any{pixelAnswer(), pixelAnswer()}}

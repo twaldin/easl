@@ -1,3 +1,4 @@
+use super::board_picture::State;
 use super::Viewer;
 use easl_desktop::{
     BoardObject, Frame, Kind, Link, ImagePreview, PreviewError, Scene, TransportError,
@@ -56,6 +57,8 @@ pub(super) enum Art {
 }
 
 const UNAVAILABLE: &str = "Image preview unavailable";
+const MISSING: &str = "Image file not found";
+const NO_PREVIEW: &str = "No image preview";
 
 /// What an image tile says of a failed preview: the host's reason where it names one of the file.
 fn failure(error: &PreviewError) -> &'static str {
@@ -182,6 +185,8 @@ impl Entry {
 
 #[derive(Default)]
 struct Cache {
+    /// How many more bytes than a window's its images may take.
+    extra: usize,
     scope: Option<(u64, u64)>,
     sample: u64,
     frame: u64,
@@ -288,9 +293,9 @@ impl Cache {
         let art = match &entry.image {
             Some((_, image)) => Art::Preview(Arc::clone(image), entry.span),
             None if rendered(&object.kind) => Art::Static,
-            None if entry.missing => Art::Failed("Image file not found"),
+            None if entry.missing => Art::Failed(MISSING),
             None if (entry.unavailable_tiers & tier) != 0 => Art::Failed(entry.failure),
-            None if entry.original_tiers != 0 => Art::Fallback("No image preview"),
+            None if entry.original_tiers != 0 => Art::Fallback(NO_PREVIEW),
             None => Art::Static,
         };
         (art, entry.wants(tier))
@@ -309,20 +314,21 @@ impl Cache {
         } else {
             true
         };
-        while self.bytes + reserved > CACHE_BYTES && !self.left.is_empty() {
+        let room = CACHE_BYTES + self.extra;
+        while self.bytes + reserved > room && !self.left.is_empty() {
             for entry in self.left.remove(0).1.into_values() {
                 release(entry.image, &mut self.bytes, &mut drop_image);
             }
         }
         let fits = |cache: &Self| {
-            cache.bytes + reserved <= CACHE_BYTES
+            cache.bytes + reserved <= room
                 && (!new_entry || cache.entries.len() < CACHE_ENTRIES)
         };
         if !fits(self) {
             // Onscreen entries are pinned, so crossing the cap never makes two visible tiles
             // evict and refetch one another. Requests without room wait for a camera change.
             let evictable = |entry: &Entry| entry.seen != self.frame && entry.pending.is_none();
-            let mut needed = (self.bytes + reserved).saturating_sub(CACHE_BYTES);
+            let mut needed = (self.bytes + reserved).saturating_sub(room);
             let can_evict_enough = self
                 .entries
                 .values()
@@ -487,6 +493,21 @@ impl Images {
 
     pub(super) fn idle(&self) -> bool {
         self.jobs[..PARALLEL].iter().all(Option::is_none)
+    }
+
+    pub(super) fn hold_more(&mut self, bytes: usize) {
+        self.cache.extra = bytes;
+    }
+
+    /// What a picture shows of the image tile `id`.
+    pub(super) fn pictured(&self, id: &str) -> State {
+        match self.cache.entries.get(id) {
+            Some(entry) if entry.image.is_some() => State::Rendered,
+            Some(entry) if entry.missing => State::Failed(MISSING.into()),
+            Some(entry) if entry.unavailable_tiers != 0 => State::Failed(entry.failure.into()),
+            Some(entry) if entry.original_tiers != 0 => State::Failed(NO_PREVIEW.into()),
+            _ => State::LATE,
+        }
     }
 
     /// Reads the file again for `id`, which keeps its picture until then. False while a read is on

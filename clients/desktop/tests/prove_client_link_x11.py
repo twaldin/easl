@@ -26,7 +26,8 @@ from prove_x11 import (
 
 REPO = Path(__file__).resolve().parents[3]
 CLI, HOOK = REPO / "cli/easl.ts", REPO / "extensions/agent-hooks/hook.ts"
-SERVES = {"agent.prompt", "agent.read", "view.get", "text.measure"}
+MARKS = REPO / "Vendor/libghostty-spm/Sources/GhosttyTerminal/Resources/Ghostty/shell-integration/bash/ghostty.bash"
+SERVES = {"agent.prompt", "agent.read", "view.get", "view.render", "view.snapshot", "text.measure"}
 # The files of these agents are named after the program that they stand for: easld refuses a prompt to an agent that is
 # behind another program.
 AGENT = r'''
@@ -275,9 +276,9 @@ def sizes(proof, serves):
     proof.passed("sizes", text=measured, page=page)
 
 
-def pictures(proof, serves, terminal, note, *, far=6000):
+def pictures(proof, serves, note, *, far=6000):
     """`easl render` of a page that no window shows. The user sees nothing of it: their view, selection and keys stay."""
-    if "view.render.partial" not in serves:
+    if "object.measure" not in serves:
         return
     card = proof.call("object.create", board=proof.board, type="html", frame=dict(x=far, y=0, w=402, h=228), props=dict(
         title="Card <1>", html="<style>body{padding:0}div{height:100px}</style><div style='background:#f00'></div>"
@@ -309,20 +310,18 @@ def pictures(proof, serves, terminal, note, *, far=6000):
     require((whole["width"], whole["height"], whole["scale"]) == (804, 656, 2), f"{whole}")
     beside = proof.call("object.create", board=proof.board, type="terminal", frame=dict(x=far + 420, y=0, w=300, h=228),
                         overlap="allow", props=dict(title="Beside", command=["/bin/sh"]))["object"]["id"]
-    both = render("both", f"{far},0,720,228", states={card: "rendered", beside: "placeholder"},
+    both = render("both", f"{far},0,720,228", states={card: "rendered", beside: "rendered"},
                   pixels={(200, 60): red, (500, 4): header})
-    reason, = (drawn["reason"] for drawn in both["objects"] if drawn["id"] == beside)
-    refused = proof.easl("render", terminal, "--board", proof.board, fails="unsupported")
     after = proof.view(selection=[note])
     require(before == after, f"a render changed what the user sees: {before}, then {after}")
     for id in (card, beside):
         proof.call("object.delete", board=proof.board, id=id)
-    proof.passed("pictures", card=one, whole=whole, both=both, not_drawn=reason, refused=refused)
+    proof.passed("pictures", card=one, whole=whole, both=both)
 
 
 def picture(proof, name, serves, board):
     """The same of a page on `board`, whose tab may be in the background."""
-    if "view.render.partial" not in serves:
+    if "object.measure" not in serves:
         return
     card = proof.call("object.create", board=board, type="html", frame=dict(x=3000, y=0, w=202, h=128),
                       props=dict(title="Behind", html="<style>body{padding:0}</style><div style='height:100px;background:#0f0'></div>"))["object"]["id"]
@@ -418,6 +417,35 @@ def over_ssh(proof, display, viewer, env, toy):
     proof.passed("over_ssh", prompt=got, read=read["text"], ssh_calls=len(calls.read_text().splitlines()))
 
 
+def blocks(proof, integration):
+    """What each command printed that a shell with Ghostty's marks has finished."""
+    start = proof.box.scratch / "bashrc"
+    start.write_text(f"PS1='shop\\n$ '\n. {shlex.quote(str(integration))}\n")
+    id = proof.call("object.create", board=proof.board, type="terminal", frame=dict(x=0, y=560, w=460, h=250), overlap="allow",
+                    props=dict(title="bash", cwd=str(proof.box.cwd), command=["bash", "--rcfile", str(start), "-i"]))["object"]["id"]
+    proof.wait("a prompt", lambda: require("$" in proof.easl("agent.read", "--target", id)["text"], "no prompt"))
+    proof.easl("agent.read", "--target", id, "--block", "last", fails="unavailable")
+
+    def block(back, command, exit, text):
+        def check():
+            read = proof.easl("agent.read", "--target", id, "--block", back)
+            ran = read["command"]
+            require((ran["command"], ran["exit"], read["text"]) == (command, exit, text), f"block {back} is {read}")
+            return read
+        return proof.wait(f"block {back}", check)
+
+    proof.easl("agent.prompt", "--target", id, "--text", "seq 3; false")
+    failed = block("last", "seq 3; false", 1, "1\n2\n3")
+    proof.easl("agent.prompt", "--target", id, "--text", "seq 60")
+    long = block(-1, "seq 60", 0, "\n".join(map(str, range(1, 61))))
+    block(-2, "seq 3; false", 1, "1\n2\n3")
+    short = proof.easl("agent.read", "--target", id, "--block", "last", "--lines", 2)
+    require((short["text"], short["lines"], short["truncated"]) == ("59\n60", 2, True), f"{short}")
+    proof.easl("agent.read", "--target", id, "--block", -3, fails="not_found")
+    proof.call("object.delete", board=proof.board, id=id)
+    proof.passed("blocks", failed=failed["command"], long=long["command"])
+
+
 def answered(proof, id, turn):
     read = proof.easl("agent.read", "--target", id, "--since", "prompt")
     require(f"Answer {turn}: " in read["text"], f"read {read}")
@@ -465,9 +493,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
             proof.view(board=board, visible=True, appearance="dark", selection=[])
             prompts(proof, toy, claude)
             proof.shot("prompted")
+            blocks(proof, MARKS)
             typing(proof, *toy, 1)
             sizes(proof, first["serves"])
-            pictures(proof, first["serves"], toy[0], note)
+            pictures(proof, first["serves"], note)
             dock(proof, note, claude, toy)
 
             far = proof.agent("toy", (9000, 0, 460, 250), title="far")

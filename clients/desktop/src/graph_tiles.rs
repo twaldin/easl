@@ -150,7 +150,7 @@ impl GraphTiles {
                 |wrapped| {
                     detail.offset = detail.offset.min(wrapped.count.saturating_sub(detail.visible) as f64);
                     let height = detail.visible as f64 * PREVIEW_LINE * zoom;
-                    note_markdown::paint(&wrapped.rows, detail.offset as usize, detail.visible, height, [scale; 2], None)
+                    note_markdown::paint(&wrapped.rows, detail.offset as usize, detail.visible, height, [scale; 2], true, None)
                 },
             );
             placed(panel, frame)

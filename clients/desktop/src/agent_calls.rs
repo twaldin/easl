@@ -1,25 +1,29 @@
 //! What an agent on a board asks of the app that shows it: to type a prompt into a terminal, to
-//! read a terminal's screen, what the user sees, and how large something is as this app draws it.
+//! read a terminal's screen, what the user sees, a picture of the board or of the window, and how
+//! large something is as this app draws it.
 //! The host passes the calls on over a [`ClientLink`], one for each tab, also for the tabs in the
 //! background, whose agents work on.
 
 use super::text_measure::TextMeasure;
-use super::view_render::Ask;
+use super::board_picture::Painter;
+use super::terminal_view::LentScreen;
+use super::view_render::{Ask, Studio, Watched, encoded};
 use super::web_engine::{ASKED, Fault, find_browser, within};
 use super::web_tiles::trouble;
 use super::{Availability, Viewer, board_tabs::BoardKey, composer::rfc3339};
+use crate::offscreen;
 use crate::palette;
 use crate::settings;
 use crate::terminal::{
-    MENTION_PASTE_MODE_OFF, MENTION_PASTE_NOT_READY, PasteHold, PastePermit, PasteReceipt, PendingPaste, Status, Tail,
-    TerminalSession,
+    MENTION_PASTE_MODE_OFF, MENTION_PASTE_NOT_READY, NoBlock, PasteHold, PastePermit, PasteReceipt, PendingPaste, REMEMBERED, Snapshot, Status,
+    Tail, TerminalSession,
 };
 use crate::terminal_pty::{AttachFailure, TerminalHost};
 use easl_desktop::{
     BoardObject, Frame, Kind, Scene, TransportError,
     client_link::{Call, ClientLink, Failure, Identity, Pusher, Reply, Service},
 };
-use gpui::{AsyncApp, Context, Task, WeakEntity, Window};
+use gpui::{AsyncApp, Context, FrameReader, Task, WeakEntity, Window};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use smol::{
@@ -44,7 +48,9 @@ const HEARD: Duration = Duration::from_secs(1);
 /// How long a terminal attached for a call stays so for the next one: an agent that prompts
 /// another then reads its answer.
 const KEEP_HIDDEN: Duration = Duration::from_secs(45);
-const MAX_HIDDEN: usize = 8;
+const MAX_HIDDEN: usize = 12;
+/// How many terminals the pictures of boards read at once, of those.
+const PICTURED: usize = 8;
 /// A terminal's lines remembered from before a prompt, for `agent.read` `since: "prompt"`.
 const MARK_LINES: usize = 400;
 const READ_LINES: usize = 100;
@@ -55,12 +61,11 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(23);
 /// A new HTML tile's width.
 const PAGE_WIDTH: f64 = 640.;
 
-/// The calls the window answers. Not `view.snapshot`: on Linux, GPUI draws a scene only into its own
-/// window.
+/// The calls the window answers, and the two that take a renderer which can draw without a window.
 const SERVED: &[&str] = &["agent.prompt", "agent.read", "view.get"];
-/// The calls that it answers with a browser. The second is `view.render` of only what a browser
-/// draws: the host asks an app that draws everything first.
-const WITH_PAGES: &[&str] = &["object.measure", "view.render.partial"];
+const WITH_PICTURES: &[&str] = &["view.render", "view.snapshot"];
+/// The call that it answers with a browser.
+const WITH_PAGES: &[&str] = &["object.measure"];
 
 /// Where a board's terminals run, and how large they are.
 #[derive(Clone, Default, PartialEq)]
@@ -124,6 +129,8 @@ struct Attached {
 struct Hidden {
     session: TerminalSession,
     used: Instant,
+    /// The picture that it was attached for has it, so it can go before any other.
+    spare: bool,
 }
 
 /// A terminal's text from just before the last prompt this app typed into it.
@@ -147,6 +154,8 @@ pub(super) struct AgentCalls {
     window_active: bool,
     /// The turns of the pages that the calls have laid out or drawn.
     pages: Option<Arc<Semaphore>>,
+    /// The viewer that draws the boards' pictures.
+    painter: Painter,
 }
 
 /// Hands the calls that need the window to the UI thread, with when they came.
@@ -159,6 +168,9 @@ struct AppService {
 impl Service for AppService {
     fn serves(&self) -> Vec<&'static str> {
         let mut serves = SERVED.to_vec();
+        if offscreen::DRAWS {
+            serves.extend(WITH_PICTURES);
+        }
         if self.pages.get() == Some(&true) {
             serves.extend(WITH_PAGES);
         }
@@ -168,7 +180,7 @@ impl Service for AppService {
     /// Also the reload of a diagram, which it only refuses: a service that reloads pages lists
     /// `object.reload`, and the host then asks this app for its call graphs too.
     fn takes(&self, call: &Call) -> bool {
-        self.serves().contains(&call.method.as_str()) || call.method == "view.render" || is_diagram(call)
+        self.serves().contains(&call.method.as_str()) || is_diagram(call)
     }
 
     fn call(&self, call: Call, reply: Reply) {
@@ -216,7 +228,9 @@ impl AgentCalls {
         self.boards.clear();
         let sessions: Vec<_> = self.hidden.drain().map(|(_, hidden)| hidden.session).collect();
         let workers = std::mem::take(&mut self.workers);
+        let painter = self.painter.stop();
         async move {
+            painter.await;
             for worker in workers {
                 let _ = worker.recv().await;
             }
@@ -264,6 +278,14 @@ struct MeasureParams {
     kind: String,
     props: Value,
     width: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotParams {
+    /// The picture goes into the reply, and the host writes the file.
+    #[serde(default)]
+    inline: bool,
+    format: Option<String>,
 }
 
 /// A session's answer with its lines, once it comes, and which session it is.
@@ -393,9 +415,11 @@ impl Viewer {
                 Err(failure) => reply.error(failure.code, failure.message),
             },
             "view.render" => match call.parse::<Ask>() {
-                // It could be this app's own, which would then show a small picture of the page.
-                Ok(ask) if ask.is_tile_preview() => reply.error("unsupported", "each Easl Desktop draws its pages itself"),
                 Ok(ask) => self.render_board(&key, ask, reply, window, cx),
+                Err(failure) => reply.error(failure.code, failure.message),
+            },
+            "view.snapshot" => match call.parse::<SnapshotParams>() {
+                Ok(params) => self.snapshot(key, params, reply, window, cx),
                 Err(failure) => reply.error(failure.code, failure.message),
             },
             method => reply.error("unsupported", format!("this app does not serve {method}")),
@@ -445,23 +469,102 @@ impl Viewer {
         .detach();
     }
 
-    /// `view.render` of what a browser can draw. The window only tells where the user left the pages:
-    /// the board comes from its host, as its tab may be in the background.
+    /// `view.render`. The board comes from its host, as its tab may be in the background.
     fn render_board(&mut self, key: &BoardKey, ask: Ask, reply: Reply, window: &Window, cx: &Context<Self>) {
-        let turns = self.agent_calls.page_turns();
-        let limit = ask.limit();
-        let drawing = self.web.render(key.link().clone(), key.board(), ask, turns, window.scale_factor());
+        let studio = self.studio(key, window.scale_factor(), cx);
+        let board = key.board().to_owned();
         cx.background_executor().spawn(async move {
             let gone = async {
                 reply.closed().await;
                 None
             };
-            let done = smol::future::or(gone, async { Some(within(limit, drawing).await) }).await;
+            let done = smol::future::or(gone, async { Some(within(ask.limit(), studio.render(&board, &ask)).await) }).await;
             if let Some(drawn) = done {
-                reply.finish(drawn.unwrap_or_else(|| Err(Failure::unavailable("the browser did not draw the board in time"))));
+                reply.finish(drawn.unwrap_or_else(|| Err(Failure::unavailable("the board was not drawn in time"))));
             }
         })
         .detach();
+    }
+
+    /// What a picture of the board takes from this window, whose display has `scale`.
+    pub(super) fn studio(&mut self, key: &BoardKey, scale: f32, cx: &Context<Self>) -> Studio {
+        let (terminals, watched) = smol::channel::unbounded::<Watched>();
+        let turns = Arc::new(Semaphore::new(PICTURED));
+        let board = key.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(Watched { id, until, reply }) = watched.recv().await {
+                let (turns, key) = (turns.clone(), board.clone());
+                let _ = this.update(cx, |_, cx| cx.spawn(async move |this, cx| {
+                    let _turn = turns.acquire().await;
+                    let screen = terminal_screen(&this, cx, &key, &id, until).await;
+                    let _ = reply.try_send(screen.map_err(|failure| failure.message));
+                }).detach());
+            }
+        })
+        .detach();
+        Studio {
+            engine: self.web.engine(),
+            painter: self.agent_calls.painter.clone(),
+            turns: self.agent_calls.page_turns(),
+            display: scale,
+            link: key.link().clone(),
+            left: self.web.left(key.link(), key.board()),
+            scrolled: if self.shown_scene(key).is_some() { self.scrolled() } else { HashMap::new() },
+            terminals,
+        }
+    }
+
+    /// `view.snapshot`: this window as the user sees it.
+    fn snapshot(&self, key: BoardKey, params: SnapshotParams, reply: Reply, window: &Window, cx: &Context<Self>) {
+        // An agent looks at what it has just written, which has to come and to be drawn first.
+        const DRAWN: Duration = Duration::from_millis(50);
+        if !params.inline {
+            return reply.error("unsupported", "this easld wants a file on the app's own machine: update easld");
+        }
+        let window = window.window_handle();
+        self.serve(reply, cx, async move |this, cx| {
+            cx.background_executor().timer(DRAWN).await;
+            let taken = window.update(cx, |_, window, cx| this.read_with(cx, |viewer, _| viewer.window_picture(&key, window)));
+            let (mut said, read) = taken.flatten().map_err(|_| window_closed())??;
+            let format = params.format.unwrap_or_else(|| "png".into());
+            cx.background_executor().spawn(async move {
+                let picture = smol::unblock(read).await
+                    .map_err(|err| Failure::unavailable(format!("the window's picture cannot be read: {err:#}")))?;
+                let (width, height) = picture.dimensions();
+                (said["width"], said["height"]) = (width.into(), height.into());
+                said["data"] = encoded(picture, &format)?.into();
+                said["format"] = format.into();
+                Ok(said)
+            }).await
+        });
+    }
+
+    /// The frame that the window shows, and what is where on it. Nothing is drawn for it.
+    fn window_picture(&self, key: &BoardKey, window: &Window) -> Result<(Value, FrameReader), Failure> {
+        let scene = self.shown_scene(key).ok_or_else(|| Failure::unavailable(format!(
+            "board {} is in a tab that is not shown now, so the window has no picture of it: view.render draws it", key.board(),
+        )))?;
+        let read = window.capture()
+            .map_err(|err| Failure::unavailable(format!("the window's picture cannot be read: {err:#}")))?;
+        let (zoom, pixels) = (self.camera.zoom(), f64::from(window.scale_factor()));
+        let ([x, y], size) = (self.camera.world([0., 0.]), window.viewport_size());
+        let board = self.viewport(window);
+        let objects: Vec<_> = scene.on_board().filter_map(|object| {
+            let frame = self.camera.screen_frame(object.drawable_frame()?);
+            let [left, top] = [frame.x.max(board.x), frame.y.max(board.y)];
+            let [right, bottom] = [(frame.x + frame.w).min(board.x + board.w), (frame.y + frame.h).min(board.y + board.h)];
+            (left < right && top < bottom).then(|| {
+                let [x, y] = [left, top].map(|at| (at * pixels).floor());
+                let [w, h] = [(right * pixels).ceil() - x, (bottom * pixels).ceil() - y];
+                json!({"id": object.id, "type": object.kind.as_str(), "state": "rendered", "pixelRect": {"x": x, "y": y, "w": w, "h": h}})
+            })
+        }).collect();
+        Ok((json!({
+            "viewport": {
+                "rect": {"x": x, "y": y, "w": f64::from(size.width) / zoom, "h": f64::from(size.height) / zoom}, "zoom": zoom,
+            },
+            "scale": pixels * zoom, "objects": objects,
+        }), read))
     }
 
     /// `view.get`: what the user sees of the board.
@@ -542,8 +645,8 @@ impl Viewer {
             self.agent_calls.retire_hidden(now);
             if self.agent_calls.hidden.len() >= MAX_HIDDEN {
                 let idle = self.agent_calls.hidden.iter()
-                    .filter(|(_, hidden)| hidden.used + TERMINAL_TIMEOUT < now)
-                    .min_by_key(|(_, hidden)| hidden.used)
+                    .filter(|(_, hidden)| hidden.spare || hidden.used + TERMINAL_TIMEOUT < now)
+                    .min_by_key(|(_, hidden)| (!hidden.spare, hidden.used))
                     .map(|(slot, _)| slot.clone())
                     .ok_or_else(|| unavailable("too many terminals are being read at once".into()))?;
                 self.agent_calls.hidden.remove(&idle);
@@ -556,11 +659,11 @@ impl Viewer {
             let (wake, _) = smol::channel::bounded(1);
             let session = TerminalSession::start_for_paste(attach, self.terminals.hidden_size(place.frame, place.content_zoom), wake)
                 .map_err(unavailable)?;
-            self.agent_calls.hidden.insert(slot, Hidden { session, used: now });
+            self.agent_calls.hidden.insert(slot, Hidden { session, used: now, spare: false });
             return Ok(Err(true));
         }
         let hidden = self.agent_calls.hidden.get_mut(&slot).unwrap();
-        hidden.used = now;
+        (hidden.used, hidden.spare) = (now, false);
         Ok(if hidden.session.ready() { Ok(&hidden.session) } else { Err(false) })
     }
 
@@ -620,12 +723,20 @@ impl Viewer {
         self.agent_calls.window_active && self.shown_scene(key).is_some() && self.terminals.typing() == Some(id)
     }
 
-    fn terminal_reports(&self, key: &BoardKey, id: &str) -> bool {
+    fn terminal_place(&self, key: &BoardKey, id: &str) -> Option<Place> {
         match self.shown_scene(key) {
-            Some(scene) => scene.terminal(id).is_some_and(|object| Place::of(object).reports),
-            None => self.board_tabs.open_tabs().find(|tab| tab.key == key)
-                .and_then(|tab| tab.places.terminals.get(id)).is_some_and(|place| place.reports),
+            Some(scene) => scene.terminal(id).map(Place::of),
+            None => self.board_tabs.open_tabs().find(|tab| tab.key == key)?.places.terminals.get(id).cloned(),
         }
+    }
+
+    /// Asks the session of terminal `id` what that shows.
+    fn look_at_screen(&mut self, key: &BoardKey, id: &str) -> Result<Look<(Receiver<Snapshot>, f64)>, Failure> {
+        let zoom = self.terminal_place(key, id).map_or(1., |place| place.content_zoom);
+        Ok(match self.terminal_for_call(key, id)? {
+            Ok(session) => Look::Done((session.screen(), zoom)),
+            Err(fresh) => Look::Attaching(fresh),
+        })
     }
 }
 
@@ -673,6 +784,25 @@ async fn terminal_text(
         }
         if Instant::now() >= deadline {
             return Err(Failure::unavailable(format!("terminal {id} did not attach in time")));
+        }
+    }
+}
+
+/// What a terminal shows, for a picture of its board.
+async fn terminal_screen(
+    this: &WeakEntity<Viewer>, cx: &mut AsyncApp, key: &BoardKey, id: &str, deadline: Instant,
+) -> Result<LentScreen, Failure> {
+    loop {
+        terminal_text(this, cx, key, id, READ_LINES, deadline).await?;
+        let look = this.update(cx, |viewer, _| viewer.look_at_screen(key, id)).map_err(|_| window_closed())??;
+        // Its session may end between the two: the next look says why.
+        if let Look::Done((screen, zoom)) = look && let Ok(snapshot) = screen.recv().await {
+            return this.update(cx, |viewer, _| {
+                if let Some(hidden) = viewer.agent_calls.hidden.get_mut(&(key.clone(), id.to_owned())) {
+                    hidden.spare = matches!(hidden.session.paste_hold(Instant::now()), PasteHold::None);
+                }
+                viewer.terminals.lend(snapshot, zoom)
+            }).map_err(|_| window_closed());
         }
     }
 }
@@ -732,7 +862,7 @@ async fn type_prompt(
     })?;
     let submitted = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs() as i64);
     this.update(cx, |viewer, _| {
-        let (focused, waitable) = (viewer.terminal_focused(&key, id), viewer.terminal_reports(&key, id));
+        let (focused, waitable) = (viewer.terminal_focused(&key, id), viewer.terminal_place(&key, id).is_some_and(|place| place.reports));
         viewer.agent_calls.marks.insert((key.clone(), id.to_owned()), Mark { tail, session });
         // Enter sent what stood there too.
         viewer.terminals.line_ended(&key, id);
@@ -751,13 +881,17 @@ async fn read_terminal(
 ) -> Result<Value, Failure> {
     let deadline = Instant::now() + TERMINAL_TIMEOUT;
     let id = params.target.as_str();
-    if params.block.is_some_and(|block| !block.is_null()) {
-        return Err(Failure::new("unsupported", "this app does not tell one command's output from another's: read with lines"));
-    }
+    let block = params.block.filter(|block| !block.is_null());
     let since = params.since.is_some();
-    let lines = params.lines.unwrap_or(if since { MAX_READ_LINES } else { READ_LINES }).min(MAX_READ_LINES);
+    let lines = params.lines.unwrap_or(if since || block.is_some() { MAX_READ_LINES } else { READ_LINES }).min(MAX_READ_LINES);
     if lines == 0 {
         return Err(Failure::new("invalid_params", "lines must be at least 1"));
+    }
+    if let Some(block) = block {
+        let mut result = read_block(this, cx, &key, id, &block, lines, deadline).await?;
+        result["agent"] = agent_entry(&link, id, deadline).await;
+        result["agent"]["focused"] = this.read_with(cx, |viewer, _| viewer.terminal_focused(&key, id)).unwrap_or(false).into();
+        return Ok(result);
     }
     let slot = (key.clone(), id.to_owned());
     let mark = |viewer: &Viewer| viewer.agent_calls.marks.get(&slot).map(|mark| (mark.tail.clone(), mark.session));
@@ -782,6 +916,45 @@ async fn read_terminal(
     }
     result["agent"] = agent_entry(&link, id, deadline).await;
     result["agent"]["focused"] = focused.into();
+    Ok(result)
+}
+
+/// `agent.read` with `block`: what a command printed that the terminal's shell has finished.
+async fn read_block(
+    this: &WeakEntity<Viewer>, cx: &mut AsyncApp, key: &BoardKey, id: &str, block: &Value, lines: usize, deadline: Instant,
+) -> Result<Value, Failure> {
+    let back = if block == "last" { Some(1) } else { block.as_i64().and_then(|n| usize::try_from(-n).ok()) };
+    let back = back.filter(|back| (1..=REMEMBERED).contains(back)).ok_or_else(|| Failure::new("invalid_params", format!(
+        "block must be \"last\" or a whole number from -1 (the last command) to -{REMEMBERED}: -2 is the one before the last",
+    )))?;
+    terminal_text(this, cx, key, id, 1, deadline).await?;
+    let unattached = || Failure::unavailable(format!("terminal {id} is not attached"));
+    let asked = this.update(cx, |viewer, _| {
+        viewer.terminal_for_call(key, id).map(|session| session.ok().map(|session| session.block(back - 1)))
+    }).map_err(|_| window_closed())??;
+    let (command, output) = asked.ok_or_else(unattached)?.recv().await.map_err(|_| unattached())?.map_err(|why| match why {
+        NoBlock::Unknown(0) => Failure::unavailable(format!(
+            "no command has finished in terminal {id} since this app attached to it (its shell needs Ghostty's shell \
+             integration): read with lines instead"
+        )),
+        NoBlock::Unknown(count) => Failure::new("not_found", format!(
+            "terminal {id} has {count} finished command{} since this app attached to it: block goes back to -{count}",
+            if count == 1 { "" } else { "s" },
+        )),
+        NoBlock::Gone(line) => Failure::unavailable(format!(
+            "the output of {} is no longer in terminal {id} (cleared, or gone from its scrollback): read with lines instead",
+            line.map_or_else(|| "that command".into(), |line| format!("`{line}`")),
+        )),
+    })?;
+    let shown = &output[output.len().saturating_sub(lines)..];
+    let mut ran = json!({"exit": command.exit, "durationMs": command.took.as_millis() as u64});
+    if let Some(line) = command.line {
+        ran["command"] = line.into();
+    }
+    let mut result = json!({"text": shown.join("\n"), "lines": shown.len(), "command": ran});
+    if shown.len() < output.len() {
+        result["truncated"] = true.into();
+    }
     Ok(result)
 }
 

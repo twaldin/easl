@@ -83,6 +83,7 @@ impl Face {
         Cells {
             size,
             scale,
+            drawn: 1.,
             w: (self.advance * pixels).round().max(1.),
             h,
             baseline: ((h - text) / 2. + self.ascent * pixels).round(),
@@ -109,6 +110,9 @@ fn nerd(names: &[String], narrow: bool) -> Option<String> {
 pub(super) struct Cells {
     size: f32,
     scale: f32,
+    /// How many times larger they are drawn: with cells of its own size, a terminal would not be as
+    /// wide in a picture of another scale as on its tile.
+    drawn: f32,
     w: f32,
     h: f32,
     baseline: f32,
@@ -118,7 +122,7 @@ pub(super) struct Cells {
 
 impl Cells {
     /// Before a window has measured its font.
-    pub(super) const GUESS: Self = Self { size: 13., scale: 1., w: 8., h: 17., baseline: 13., line: 1. };
+    pub(super) const GUESS: Self = Self { size: 13., scale: 1., drawn: 1., w: 8., h: 17., baseline: 13., line: 1. };
 
     #[cfg(test)]
     pub(super) fn of(w: f32, h: f32) -> Self {
@@ -127,6 +131,12 @@ impl Cells {
 
     pub(super) fn width(&self) -> f32 {
         self.w / self.scale
+    }
+
+    /// The same cells, for a picture with `scale` pixels to a point.
+    pub(super) fn at(self, scale: f32) -> Self {
+        let drawn = scale / self.scale;
+        Self { size: self.size / drawn, scale, drawn, ..self }
     }
 
     pub(super) fn height(&self) -> f32 {
@@ -147,7 +157,7 @@ pub(super) struct Grid {
 impl Grid {
     /// The grid that begins at `at`.
     pub(super) fn new(at: Point<Pixels>, cells: Cells, zoom: f32) -> Self {
-        Self { cells, zoom, origin: at.map(|at| (f32::from(at) * cells.scale).round()) }
+        Self { cells, zoom: zoom * cells.drawn, origin: at.map(|at| (f32::from(at) * cells.scale).round()) }
     }
 
     /// `length` pixels of the display, in the window's.
@@ -463,6 +473,7 @@ impl Picture {
     ) {
         let cells = self.cells;
         let grid = Grid::new(at, cells, zoom);
+        let zoom = grid.zoom;
         let shown = window.content_mask().bounds;
         let row = |y: Pixels| (grid.cell(point(px(0.), y)).0.max(0.) as usize).min(self.rows.len());
         let rows = row(shown.top())..(row(shown.bottom()) + 1).min(self.rows.len());
