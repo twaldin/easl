@@ -484,6 +484,10 @@ impl BoardTabs {
         }
     }
 
+    pub(super) fn holds(&self, link: &Link, board: &str) -> bool {
+        self.tabs.iter().any(|tab| tab.key.link == *link && tab.key.board == board)
+    }
+
     pub(super) fn has_history_board(&self, key: &BoardKey) -> bool {
         self.tabs.iter().any(|tab| &tab.key == key && tab.scope.lock().unwrap().opening != Opening::Closed)
     }

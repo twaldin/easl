@@ -17,7 +17,7 @@ use smol::channel::{self, Receiver, Sender};
 use smol::future;
 use std::{collections::HashMap, sync::Arc};
 
-/// The most that all stills take together.
+/// The most that all stills take together, those of the boards that the user left included.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const SIDE: f64 = 2048.;
 /// The heading of Swift's `HtmlKit.emptyTemplate`.
@@ -50,7 +50,12 @@ struct Entry {
     label: Option<SharedString>,
     memory: Memory,
     seen: u64,
+    /// The user left the board since `still` was drawn: it shows until it has been drawn again, as a
+    /// page can show more than its tile holds.
+    again: bool,
 }
+
+type Entries = HashMap<String, Entry>;
 
 struct Job {
     id: String,
@@ -102,7 +107,9 @@ pub(super) struct WebTiles {
     engine: Engine,
     /// What `entries` are of.
     place: Option<Place>,
-    entries: HashMap<String, Entry>,
+    entries: Entries,
+    /// The boards that the user left, the last one last.
+    left: Vec<(Place, Entries)>,
     frame: u64,
     wanted: Vec<Wanted>,
     job: Option<Job>,
@@ -143,22 +150,50 @@ fn trouble(fault: &Fault) -> SharedString {
 
 impl WebTiles {
     /// Keeps only what belongs to the board and its tiles. `live` is whether the host still answers.
-    fn sync(&mut self, scene: Option<&Scene>, live: bool, window: &mut Window) {
+    /// `open` is whether a board has a tab still.
+    fn sync(&mut self, scene: Option<&Scene>, live: bool, open: impl Fn(&Place) -> bool, mut gone: impl FnMut(Arc<RenderImage>)) {
         let now = self.link.as_ref().zip(scene);
         let same = now.zip(self.place.as_ref()).is_some_and(|((link, scene), place)| place.is(link, scene));
         if !same {
-            self.place = now.map(|(link, scene)| Place {
+            self.travel(now.map(|(link, scene)| Place {
                 link: link.clone(), board: scene.board.clone(), opening: scene.opening.clone(), epoch: scene.epoch,
-            });
-            for (_, entry) in self.entries.drain() {
-                if let Some(still) = entry.still {
-                    let _ = window.drop_image(still.image);
-                }
-            }
+            }));
             self.next = None;
         }
+        self.left.retain_mut(|(place, entries)| {
+            let kept = open(place);
+            if !kept {
+                entries.drain().filter_map(|(_, entry)| entry.still).for_each(|still| gone(still.image));
+            }
+            kept
+        });
         if !same || !live {
             self.cancel();
+        }
+    }
+
+    /// Keeps the stills of the board that the user leaves, and shows again those of the one they come to.
+    fn travel(&mut self, to: Option<Place>) {
+        let entries = std::mem::take(&mut self.entries);
+        if let Some(from) = std::mem::replace(&mut self.place, to)
+            && !entries.is_empty()
+        {
+            self.left.push((from, entries));
+        }
+        let Some(place) = &self.place else { return };
+        let Some(at) = self.left.iter().position(|(left, _)| left.link == place.link && left.board == place.board) else { return };
+        let (left, entries) = self.left.remove(at);
+        self.entries = entries;
+        let reopened = left.opening.is_none() || left.opening != place.opening;
+        for entry in self.entries.values_mut() {
+            if reopened {
+                // Its revisions count anew.
+                entry.rev = 0;
+            } else if entry.still.as_ref().is_some_and(|still| still.scale.is_none()) {
+                // The page rests as the user left it.
+                continue;
+            }
+            (entry.key, entry.label, entry.again) = (None, None, true);
         }
     }
 
@@ -195,7 +230,7 @@ impl WebTiles {
         let size = body_size(object);
         let scale = tier(size, scale);
         (entry.seen, entry.scale) = (self.frame, scale);
-        let changed = entry.rev < object.rev || entry.size != size;
+        let changed = entry.rev < object.rev || entry.size != size || entry.again;
         let stale = changed
             || entry.still.as_ref().is_some_and(|still| still.scale.is_some_and(|drawn| drawn < scale - 0.01));
         if undrawn && stale && self.absent.is_none() {
@@ -318,7 +353,7 @@ impl WebTiles {
     fn keep(&mut self, id: &str, size: [f64; 2], scale: Option<f64>, drawn: Drawn, mut gone: impl FnMut(Arc<RenderImage>)) {
         let room = self.room(id);
         let Some(entry) = self.entries.get_mut(id) else { return };
-        (entry.size, entry.memory, entry.label) = (size, drawn.memory, drawn.label);
+        (entry.size, entry.memory, entry.label, entry.again) = (size, drawn.memory, drawn.label, false);
         (entry.rev, entry.key) = (drawn.rev, Some(drawn.key));
         let Some(image) = drawn.image else { return };
         let still = Still { image, scale, size: drawn.size };
@@ -330,7 +365,15 @@ impl WebTiles {
         if let Some(old) = entry.still.replace(still) {
             gone(old.image);
         }
-        let mut bytes: usize = self.entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum();
+        let bytes = |entries: &Entries| -> usize { entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum() };
+        let mut left: usize = self.left.iter().map(|(_, entries)| bytes(entries)).sum();
+        let mut bytes = bytes(&self.entries);
+        while left > 0 && bytes + left > CACHE_BYTES {
+            for still in self.left.remove(0).1.into_values().filter_map(|entry| entry.still) {
+                left -= still.bytes();
+                gone(still.image);
+            }
+        }
         while bytes > CACHE_BYTES {
             let oldest = self.entries.values_mut()
                 .filter(|entry| entry.seen != self.frame && entry.still.is_some())
@@ -348,7 +391,7 @@ impl WebTiles {
         if *fault == Fault::NoBrowser {
             self.absent = Some(trouble(fault));
         } else if let Some(entry) = self.entries.get_mut(id) {
-            (entry.rev, entry.size, entry.key) = (rev, size, None);
+            (entry.rev, entry.size, entry.key, entry.again) = (rev, size, None, false);
             entry.label = Some(trouble(fault));
         }
     }
@@ -407,7 +450,8 @@ fn blank([w, h]: [f64; 2]) -> Arc<RenderImage> {
 impl Viewer {
     pub(super) fn sync_web(&mut self, window: &mut Window) {
         let live = matches!(self.availability, Availability::Live) && self.scene.as_ref().is_some_and(|scene| !scene.closed);
-        self.web.sync(self.scene.as_ref(), live, window);
+        let tabs = &self.board_tabs;
+        self.web.sync(self.scene.as_ref(), live, |place| tabs.holds(&place.link, &place.board), |image| drop(window.drop_image(image)));
     }
 
     /// Where the page of the HTML or video tile `object` shows, if there is room for it.
@@ -681,6 +725,57 @@ mod tests {
         // One picture in place of another is not counted twice.
         tiles.keep("f", [2048.; 2], None, drawn(2048, 9), |_| gone += 1);
         assert_eq!((gone, held(&tiles)), (3, CACHE_BYTES));
+    }
+
+    /// Goes to `board` in `opening`, and whether its page shows a picture there, and is still to be drawn.
+    fn visit(tiles: &mut WebTiles, board: &str, opening: &str) -> (bool, bool) {
+        let scene = json!({"board": board, "root": "/", "revision": 1, "opening": opening, "objects": [{"id": "obj_page",
+            "type": "html", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "props": {"html": "<p>Hi"}}]});
+        let scene = Scene::from_snapshot(serde_json::from_str(&scene.to_string()).unwrap());
+        tiles.link = Some(Link::Socket("/easl.sock".into()));
+        tiles.sync(Some(&scene), true, |_| true, |_| panic!("a picture went"));
+        tiles.begin();
+        let art = tiles.observe(scene.object("obj_page").unwrap(), 1., true);
+        (matches!(art, Some(Art::Local(Some(_), _))), !tiles.wanted.is_empty())
+    }
+
+    #[test]
+    fn a_board_that_the_user_comes_back_to_shows_its_pages_until_they_are_drawn_again() {
+        let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. });
+        let size = [body.w, body.h];
+        let mut tiles = WebTiles::default();
+        let draw = |tiles: &mut WebTiles, scale| tiles.keep("obj_page", size, scale, drawn(64, 1), |_| ());
+        assert_eq!(visit(&mut tiles, "a", "one"), (false, true));
+        draw(&mut tiles, Some(1.));
+        assert_eq!(visit(&mut tiles, "a", "one"), (true, false));
+
+        assert_eq!(visit(&mut tiles, "b", "two"), (false, true), "the page of another board");
+        assert_eq!(visit(&mut tiles, "a", "one"), (true, true));
+        draw(&mut tiles, Some(1.));
+        assert_eq!(visit(&mut tiles, "a", "one"), (true, false), "it is drawn over and over");
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, true), "the board was opened again");
+
+        // A page that the user was in stays as they left it.
+        draw(&mut tiles, None);
+        visit(&mut tiles, "b", "two");
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
+
+        // Without its tab a board's pictures go.
+        visit(&mut tiles, "b", "two");
+        let mut gone = 0;
+        tiles.sync(None, true, |place| place.board != "a", |_| gone += 1);
+        assert_eq!((gone, tiles.left.len()), (1, 1));
+    }
+
+    #[test]
+    fn pictures_of_boards_that_were_left_make_room_first() {
+        let (mut tiles, mut gone) = (WebTiles::default(), 0);
+        for board in ["a", "b", "c", "d", "e", "f"] {
+            visit(&mut tiles, board, "one");
+            tiles.keep("obj_page", [2048.; 2], Some(1.), drawn(2048, 1), |_| gone += 1);
+        }
+        assert_eq!(gone, 2);
+        assert_eq!(tiles.left.iter().map(|(place, _)| &*place.board).collect::<Vec<_>>(), ["c", "d", "e"]);
     }
 
     #[test]
