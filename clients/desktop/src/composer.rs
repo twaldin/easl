@@ -37,6 +37,9 @@ const PICKER_ROWS: usize = 8;
 /// The bar's line at 100% chrome text, and how tall it grows with what is typed.
 const LINE: f32 = 28.;
 const TALLEST: f32 = 120.;
+/// How high the row above it is that says what an agent asks, and the space below that row.
+const ASKING: f32 = 24.;
+const ASKING_GAP: f32 = 4.;
 const VISIBLE_CHIPS: usize = 3;
 const MENTION_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MENTION_READ_TIMED_OUT: &str = "Reading the mentioned notes timed out. Mentions were kept.";
@@ -57,8 +60,6 @@ pub(super) struct Item {
     pub agent: bool,
     /// A terminal whose agent takes mentions beside a prompt. Another one gets them as text.
     pub takes_mentions: bool,
-    /// What its agent waits for the user to say.
-    pub asks: Option<String>,
     pub x: f64,
     pub y: f64,
 }
@@ -83,9 +84,6 @@ impl Item {
             terminal: object.kind == Kind::Terminal,
             agent: object.runs_agent(),
             takes_mentions: object.takes_mentions(),
-            asks: (object.terminal_lifecycle() == Some("blocked")).then(|| {
-                object.terminal_lifecycle_message().map_or_else(|| "a question or approval".into(), |text| super::short_line(text.trim()))
-            }),
             x: object.frame.x,
             y: object.frame.y,
         }
@@ -102,10 +100,6 @@ impl Item {
         } else {
             format!("{} {name}", self.kind)
         }
-    }
-
-    fn name(&self) -> &str {
-        if self.title.is_empty() { &self.kind } else { &self.title }
     }
 
     fn location(&self) -> String {
@@ -132,6 +126,24 @@ pub(super) fn items(scene: &Scene) -> Vec<Item> {
         .filter(|object| !object.archived())
         .map(Item::from)
         .collect()
+}
+
+/// A terminal whose agent waits for the user to say something.
+struct Asking {
+    id: String,
+    name: String,
+    says: String,
+}
+
+/// The terminals of the board whose agents wait, in reading order.
+fn asking(scene: &Scene) -> Vec<Asking> {
+    let mut found: Vec<_> = scene.on_board().filter(|object| object.terminal_lifecycle() == Some("blocked") && !object.archived()).collect();
+    found.sort_by(|a, b| a.frame.y.total_cmp(&b.frame.y).then(a.frame.x.total_cmp(&b.frame.x)));
+    found.into_iter().map(|object| Asking {
+        id: object.id.clone(),
+        name: object.own_title().filter(|title| !title.is_empty()).unwrap_or(object.kind.as_str()).to_owned(),
+        says: object.terminal_lifecycle_message().map_or_else(|| "a question or approval".into(), |text| super::short_line(text.trim())),
+    }).collect()
 }
 
 /// A staged `@` mention. `staged_at` is RFC 3339, which easld accepts beside API seconds.
@@ -1078,6 +1090,8 @@ struct MentionPaste {
 
 pub(super) struct Composer {
     pub(super) dock_height: f64,
+    /// Whether `dock_height` has the row of what an agent asks in it.
+    dock_asks: bool,
     /// The selection that [`Self::follow_selection`] saw last.
     selected: Option<String>,
     input: TextInput,
@@ -1094,6 +1108,8 @@ pub(super) struct Composer {
     root: String,
     viewer: String,
     items: Vec<Item>,
+    /// Kept when the Prompt has no keys too, unlike `items`.
+    asking: Vec<Asking>,
     targets: Vec<String>,
     /// False until the user picks targets, including an explicit empty selection.
     targets_chosen: bool,
@@ -1159,6 +1175,7 @@ impl Composer {
         Self {
             // Of a prompt with nothing in it, until the first one measures itself.
             dock_height: 50.,
+            dock_asks: false,
             selected: None,
             chip_overflow: false,
             chip_scroll: UniformListScrollHandle::new(),
@@ -1174,6 +1191,7 @@ impl Composer {
             root: String::new(),
             viewer: window_id(),
             items: Vec::new(),
+            asking: Vec::new(),
             targets: Vec::new(),
             targets_chosen: false,
             targets_edited_at: 0,
@@ -1309,6 +1327,7 @@ impl Composer {
         host: Option<&Link>,
     ) {
         self.switch_scope(&scene.board, &scene.root, host);
+        self.asking = asking(scene);
         if self.focused {
             self.install_items(items(scene), selected);
         } else {
@@ -1849,8 +1868,7 @@ impl Composer {
             self.notice = Some("Nothing to send.".into());
             return Err(());
         }
-        let answers = |id: &String| self.items.iter().any(|item| item.id == *id && item.asks.is_some());
-        if !self.tokens.is_empty() && self.targets.iter().all(answers) {
+        if !self.tokens.is_empty() && self.targets.iter().all(|id| self.asks(id).is_some()) {
             self.notice = Some("An answer takes no mentions. The draft was kept.".into());
             return Err(());
         }
@@ -1976,6 +1994,17 @@ impl Composer {
         Ok(self.start(submitted, targets))
     }
 
+    /// How high the bar is on the board that is now shown, also before it is drawn: a tile that the user goes to
+    /// must not end up under what its agent asks.
+    pub(super) fn height(&self, chrome: ChromeTextSize) -> f64 {
+        let row = f64::from(f32::from(chrome.px(ASKING)) + ASKING_GAP);
+        match (self.dock_asks, self.asking.is_empty()) {
+            (false, false) => self.dock_height + row,
+            (true, true) => self.dock_height - row,
+            _ => self.dock_height,
+        }
+    }
+
     pub(super) fn clear_status(&mut self) {
         if let Some(status) = self.status.get_mut(&self.board) {
             status.dismissed = true;
@@ -1994,7 +2023,7 @@ impl Composer {
             })
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(ASKING_GAP))
             .p(px(INSET))
             .on_mouse_down(
                 MouseButton::Left,
@@ -2009,7 +2038,7 @@ impl Composer {
         if let Some(banner) = self.banner() {
             panel = panel.child(self.banner_row(banner, chrome, cx));
         }
-        if let Some(asking) = self.asking() {
+        if let Some(asking) = self.first_asking() {
             panel = panel.child(self.asking_row(asking, chrome, cx));
         }
         if self.target_menu {
@@ -2075,6 +2104,7 @@ impl Composer {
         panel = panel.child(div().flex().flex_shrink(1.).min_h(chrome.px(LINE)).items_start().child(target).child(field));
         let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
             viewer.composer.dock_height = bounds.size.height.into();
+            viewer.composer.dock_asks = !viewer.composer.asking.is_empty();
         });
         div()
             .absolute()
@@ -2138,28 +2168,30 @@ impl Composer {
         row
     }
 
-    /// The terminal whose agent waits for the user: one that the prompt goes to, or else the first on the board.
-    fn asking(&self) -> Option<&Item> {
-        self.targets.iter().find_map(|id| self.items.iter().find(|item| item.id == *id && item.asks.is_some())).or_else(|| {
-            self.items.iter().filter(|item| item.asks.is_some())
-                .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))
-        })
+    /// What the agent of terminal `id` waits for, if it does.
+    fn asks(&self, id: &str) -> Option<&Asking> {
+        self.asking.iter().find(|one| one.id == id)
+    }
+
+    /// Who the Prompt says is waiting: one that the prompt goes to, or else the first on the board.
+    fn first_asking(&self) -> Option<&Asking> {
+        self.targets.iter().find_map(|id| self.asks(id)).or(self.asking.first())
     }
 
     /// Whom the prompt answers, if it goes to nobody else.
     fn answers(&self) -> Option<&str> {
         let [target] = self.targets.as_slice() else { return None };
-        self.items.iter().find(|item| item.id == *target && item.asks.is_some()).map(Item::name)
+        self.asks(target).map(|one| one.name.as_str())
     }
 
-    fn asking_row(&self, item: &Item, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
-        let more = self.items.iter().filter(|item| item.asks.is_some()).count() - 1;
-        let id = item.id.clone();
-        div().flex().flex_none().items_center().gap(px(6.)).pl(px(INSET)).text_size(chrome.px(12.))
+    fn asking_row(&self, one: &Asking, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
+        let more = self.asking.len() - 1;
+        let id = one.id.clone();
+        div().flex().flex_none().h(chrome.px(ASKING)).items_center().gap(px(6.)).pl(px(INSET)).text_size(chrome.px(13.))
             .child(icons::NEEDS_YOU.draw(chrome.px(16.), STALE))
             .child(div().flex_none().max_w(gpui::relative(0.3)).truncate().font_weight(gpui::FontWeight::MEDIUM).text_color(rgb(STALE))
-                .child(format!("{} asks:", item.name())))
-            .child(div().min_w_0().truncate().child(item.asks.clone().unwrap_or_default()))
+                .child(format!("{} asks:", one.name)))
+            .child(div().min_w_0().truncate().child(one.says.clone()))
             .children((more > 0).then(|| div().flex_none().text_color(rgb(MUTED)).child(format!("+{more}"))))
             .child(div().flex_1())
             .child(small_button("Go to", chrome).on_mouse_down(
@@ -2742,7 +2774,7 @@ impl Composer {
             let submission = epoch.map(|_| submission_id());
             let item = self.items.iter().find(|item| item.id == *target);
             // An agent that waits takes the text as its answer, alone.
-            let answers = item.is_some_and(|item| item.asks.is_some());
+            let answers = self.asks(target).is_some();
             let writes = item.is_some_and(|item| !item.takes_mentions) && !answers;
             let staged = saved
                 .tokens

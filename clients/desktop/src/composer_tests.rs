@@ -22,7 +22,6 @@ fn item(id: &str, kind: &str, title: &str, y: f64) -> Item {
         terminal: kind == "terminal",
         agent: kind == "terminal" && title.contains("omp"),
         takes_mentions: kind == "terminal",
-        asks: None,
         x: 0.,
         y,
     }
@@ -495,7 +494,6 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
-                asks: None,
                 x: 0.,
                 y: 80.,
             },
@@ -508,7 +506,6 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
-                asks: None,
                 x: 0.,
                 y: 40.,
             },
@@ -521,7 +518,6 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
-                asks: None,
                 x: 10.,
                 y: 5.,
             },
@@ -534,7 +530,6 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
-                asks: None,
                 x: 0.,
                 y: 1.,
             },
@@ -635,14 +630,28 @@ fn a_terminal_that_takes_no_mentions_gets_them_as_text_and_its_receipt_is_asked_
 
 #[test]
 fn a_prompt_to_an_agent_that_waits_is_its_answer_and_goes_alone() {
+    let scene = |docs| {
+        let object = |id, kind, title, y, lifecycle| json!({"id": id, "type": kind, "rev": 1, "z": 1,
+            "frame": {"x": 0, "y": y, "w": 120, "h": 80}, "props": {"title": title, "agent": {"kind": "omp"}, "lifecycle": lifecycle}});
+        let snapshot = json!({"board": "brd_desk", "root": "/repo", "revision": 1, "objects": [
+            object("obj_note", "note", "Audit log", 0, json!(null)),
+            object("obj_omp", "terminal", "omp", 100, json!({"state": "working"})),
+            object("obj_docs", "terminal", "docs", 200, docs),
+        ]});
+        super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    };
+    let waits = scene(json!({"state": "blocked", "message": "May I delete build?"}));
     let mut composer = Composer::at(CLOCK);
-    let waiting = Item { asks: Some("May I delete build?".into()), ..item("obj_docs", "terminal", "docs", 40.) };
-    composer.sync_items("brd_desk", "/repo", vec![
-        item("obj_note", "note", "Audit log", 10.), item("obj_omp", "terminal", "omp", 30.), waiting,
-    ], None);
+    let says = |composer: &Composer| composer.first_asking().map(|one| format!("{} asks: {}", one.name, one.says));
+    composer.sync_scene(&waits, None, None);
+    assert_eq!(says(&composer).as_deref(), Some("docs asks: May I delete build?"), "also before the Prompt has the keys");
+    composer.sync_scene(&scene(json!({"state": "working"})), None, None);
+    assert_eq!(says(&composer), None);
+
     composer.open();
+    composer.sync_scene(&waits, None, None);
     composer.set_targets(&["obj_omp"]);
-    assert_eq!(composer.asking().unwrap().id, "obj_docs", "the bar says who waits, whoever the prompt is for");
+    assert!(says(&composer).is_some(), "the bar says who waits, whoever the prompt is for");
     assert_eq!(composer.answers(), None);
     composer.commit_text(None, "yes @au");
     composer.press(&key("enter"));

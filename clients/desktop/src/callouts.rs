@@ -202,7 +202,7 @@ impl Room {
     }
 
     /// The place of a pill at `edge`, as near to `at` as the others there let it be, and moved along the
-    /// edge where that hides less. Where the edge has no free place, the pill is in the next row.
+    /// edge where that hides less, or into the next row where that is nearer than past another pill.
     fn pill(&self, edge: Edge, [x, y]: [f64; 2], [w, h]: [f64; 2]) -> Frame {
         let ideal = self.within(Frame { x: x - w / 2., y: y - h / 2., w, h });
         let ideal = match edge {
@@ -233,13 +233,10 @@ impl Room {
             });
             for at in [line].into_iter().chain(beside) {
                 let at = self.within(at);
-                let cost = self.hides(at, None) + (at.x - ideal.x).hypot(at.y - ideal.y) / 2.;
+                let cost = self.hides(at, None) + (at.x - ideal.x).hypot(at.y - ideal.y) / 2. + row as f64 * w / 4.;
                 if cost < best.0 {
                     best = (cost, at);
                 }
-            }
-            if best.0 < READ {
-                break;
             }
         }
         best.1

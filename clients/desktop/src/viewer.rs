@@ -2679,7 +2679,7 @@ impl Viewer {
     }
 
     fn composer_dock_height(&self) -> f64 {
-        if self.composer_visible() { self.composer.dock_height } else { 0. }
+        if self.composer_visible() { self.composer.height(self.chrome_text()) } else { 0. }
     }
 
     fn composer_visible(&self) -> bool {
