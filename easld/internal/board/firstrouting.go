@@ -20,21 +20,14 @@ type FirstRouting struct {
 	result *route.Result
 }
 
-// FirstRouting is the first routing for the caller to make before it reads the board's arrows, the
-// same one for every caller until it is kept; nil once the board is routed, or has no arrows.
+// FirstRouting is the first routing for the caller to make before it reads any of the board's
+// arrows, the same one for every caller until it is kept; nil once the board is routed.
 func (b *Board) FirstRouting() *FirstRouting {
 	if b.settled != nil {
 		return nil
 	}
 	if b.routing != nil {
 		return b.routing
-	}
-	arrows := false
-	for _, o := range b.objects {
-		arrows = arrows || o.Type == model.Arrow
-	}
-	if !arrows {
-		return nil
 	}
 	objects := make(map[string]model.Object, len(b.objects))
 	for id, o := range b.objects {

@@ -48,6 +48,26 @@ func TestABoardsFirstRoutingIsMadeWithTheLockLetGo(t *testing.T) {
 	}
 }
 
+// A read of objects with no arrow among them, a branch's or the whole board's, routes nothing.
+func TestAReadWithoutArrowsRoutesNothing(t *testing.T) {
+	objects := arrowBoardObjects(6, 20, 8)
+	objects[0].Props["ref"] = "topic"
+	r, b := openArrowBoard(t, objects)
+	reply, _, _ := r.locked(map[string]any{"id": "r", "method": "board.get", "params": map[string]any{"board": b.ID(), "branch": "topic"}}, &conn{}, false)
+	if _, routes := reply.(*board.FirstRouting); routes {
+		t.Fatal("reading a branch of one tile routes the board's arrows")
+	}
+	if got := decoded(reply.(map[string]any))["result"].(map[string]any)["objects"].([]any); len(got) != 1 {
+		t.Fatalf("the branch lists %d objects, want its one tile", len(got))
+	}
+
+	r, b = openArrowBoard(t, arrowBoardObjects(6, 20, 0))
+	reply, _, _ = r.locked(map[string]any{"id": "r", "method": "board.get", "params": map[string]any{"board": b.ID()}}, &conn{}, false)
+	if _, routes := reply.(*board.FirstRouting); routes {
+		t.Fatal("reading a board without arrows routes it")
+	}
+}
+
 // A write that lets the registry's lock go (SendingAfter) puts back the routing it began with, none,
 // whatever was routed meanwhile: the board still reads as it would have.
 func TestAFirstRoutingMadeDuringAWriteThatLetTheLockGo(t *testing.T) {
