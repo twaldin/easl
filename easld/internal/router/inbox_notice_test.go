@@ -1501,8 +1501,10 @@ func pollWithin(f *fixture, id string, params map[string]any) map[string]any {
 	done := make(chan map[string]any, 1)
 	go func() {
 		c := &conn{}
-		defer c.close()
-		done <- f.router.HandleConn(map[string]any{"id": id, "method": "agent.inbox", "params": params}, c).(map[string]any)
+		reply := f.router.HandleConn(map[string]any{"id": id, "method": "agent.inbox", "params": params}, c).(map[string]any)
+		// First, or the caller's next poll may find the message still held.
+		c.close()
+		done <- reply
 	}()
 	select {
 	case reply := <-done:
