@@ -1,10 +1,9 @@
 //! Text that an input method, a dead key or the Compose key makes for the terminal that has the keys.
 
-use super::{SIDE, TOP, Viewer};
-use crate::{terminal::Status, text_input::chorded, viewer::TILE_HEADER};
+use super::{Viewer, grid_start};
+use crate::{terminal::Status, text_input::chorded};
 use gpui::{
-    App, Bounds, Canvas, Context, Entity, InputHandler, Pixels, Point, UTF16Selection, Window, canvas, point,
-    prelude::*, px,
+    App, Bounds, Canvas, Context, Entity, InputHandler, Pixels, Point, UTF16Selection, Window, canvas, prelude::*,
 };
 use std::ops::Range;
 
@@ -84,9 +83,8 @@ impl Viewer {
         let object = self.scene.as_ref()?.object(id)?;
         let (_, picture) = self.terminals.attached.get(id)?.picture.as_ref()?;
         let frame = self.edits.preview().map_or(object.frame, |moved| moved.shown(object, object.frame));
-        let frame = self.camera.screen_frame(frame);
-        let body = [frame.x + 1. + SIDE, frame.y + 1. + TILE_HEADER + TOP].map(|at| px(at as f32));
-        let bounds = picture.place(point(body[0], body[1]))?;
+        let zoom = self.camera.zoom();
+        let bounds = picture.place(grid_start(self.camera.screen_frame(frame), zoom), zoom as f32)?;
         let viewer = cx.entity();
         Some(canvas(|_, _, _| (), move |_, (), window, cx| {
             let keyboard = viewer.read(cx).keyboard.clone();

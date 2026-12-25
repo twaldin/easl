@@ -463,7 +463,7 @@ impl Viewer {
             .map(|object| self.camera.screen_frame(object.frame));
         let [x, y] = frame.map_or_else(|| center(viewport), |frame| [
             (frame.x + 24.).clamp(viewport.x, viewport.x + viewport.w),
-            (frame.y + TILE_HEADER).clamp(viewport.y, viewport.y + viewport.h),
+            (frame.y + TILE_HEADER * self.camera.zoom()).clamp(viewport.y, viewport.y + viewport.h),
         ]);
         self.open_context_menu(point(pixels(x), pixels(y)), frame.is_none(), None, window, cx);
         if let Some(menu) = &mut self.context_menu {

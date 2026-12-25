@@ -7,7 +7,7 @@ use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
 use super::web_message::Target;
 use super::web_page::{self, Act, Control, Drawn, Left, Memory, Source, Wires};
 use super::{
-    Availability, CanvasHit, Handle, PREVIEW_HEIGHT, TILE_HEADER, Tool, Viewer, center, graph_body, image_tiles::{Art, rendered}, titled, xy,
+    Availability, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, center, graph_body, image_tiles::{Art, rendered}, xy,
 };
 use easl_desktop::browser_surface::Picture;
 use easl_desktop::{BatchEdit, BoardObject, EditAction, Frame, Kind, Link, PasteObject, Scene};
@@ -141,7 +141,7 @@ pub(super) struct WebTiles {
 
 /// The size of a tile's body at 100%.
 fn body_size(object: &BoardObject) -> [f64; 2] {
-    let body = graph_body(object.frame);
+    let body = graph_body(object.frame, 1.);
     [body.w.max(1.), body.h.max(1.)]
 }
 
@@ -541,8 +541,8 @@ impl Viewer {
         let frame = object.drawable_frame()?;
         let frame = self.edits.preview().map_or(frame, |moved| moved.shown(object, frame));
         let frame = self.camera.screen_frame(frame);
-        (rendered(&object.kind) && object.problem().is_none() && titled(frame, self.camera.zoom()) && frame.h >= PREVIEW_HEIGHT)
-            .then(|| graph_body(frame))
+        (rendered(&object.kind) && object.problem().is_none() && bodied(frame, self.camera.zoom()))
+            .then(|| graph_body(frame, self.camera.zoom()))
     }
 
     /// The selected tile, if it is a page or a video that shows in `viewport`.
@@ -834,7 +834,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_board_that_the_user_comes_back_to_shows_its_pages_until_they_are_drawn_again() {
-        let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. });
+        let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. }, 1.);
         let size = [body.w, body.h];
         let mut tiles = WebTiles::default();
         let draw = |tiles: &mut WebTiles, scale| tiles.keep("obj_page", size, scale, drawn(64, 1), |_| ());

@@ -9,10 +9,11 @@
 
 use crate::answering::byte_size;
 use crate::palette::{FOCUS_RING, INK, MUTED, SELECTED_TEXT, rgb};
+use crate::viewer::zoom_text::ZoomText;
 use easl_desktop::browser_surface::Secret;
 use gpui::{
     App, Bounds, ContentMask, Div, ElementId, GlobalElementId, HighlightStyle, Hsla,
-    InspectorElementId, Keystroke, LayoutId, Pixels, SharedString, Style, StyledText, TextAlign,
+    InspectorElementId, Keystroke, LayoutId, Pixels, SharedString, Style, TextAlign,
     UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
 use std::{
@@ -2572,11 +2573,19 @@ pub(crate) fn render_colored(
     placeholder: &str,
     ink: u32,
 ) -> Div {
-    render_field(input, composing, focused, placeholder, false, ink)
+    render_field(input, composing, focused, placeholder, false, ink, (1., None))
+}
+
+/// A field of several lines on a tile, whose text is `zoom` times as large as at 100%, and there in
+/// lines as wide as `room` says.
+pub(crate) fn render_zoomed(
+    input: &TextInput, composing: Option<Composing>, focused: bool, placeholder: &str, zoom: (f32, Option<f32>),
+) -> Div {
+    render_field(input, composing, focused, placeholder, false, INK, zoom)
 }
 
 pub(crate) fn render_masked(input: &TextInput, composing: Option<Composing>, focused: bool, placeholder: &str) -> Div {
-    render_field(input, composing, focused, placeholder, true, INK)
+    render_field(input, composing, focused, placeholder, true, INK, (1., None))
 }
 
 pub(crate) fn bullets(count: usize) -> String {
@@ -2590,6 +2599,7 @@ fn render_field(
     placeholder: &str,
     masked: bool,
     ink: u32,
+    (zoom, room): (f32, Option<f32>),
 ) -> Div {
     let display_len = |text: &str| if masked { text.chars().count() * '•'.len_utf8() } else { text.len() };
     let shown = input.shown();
@@ -2667,12 +2677,13 @@ fn render_field(
             cut: (!placeholding).then_some([before, after]),
         });
     }
-    let cut = |text: String| div().flex_none().text_color(rgb(MUTED)).child(text);
-    let text = caret(
-        StyledText::new(display).with_highlights(highlights),
-        focused.then_some(caret_at),
-    )
-    .text_color(color);
+    let cut = |text: String| div().flex_none().text_color(rgb(MUTED)).child(ZoomText::new(text, zoom));
+    let text = ZoomText::new(display, zoom).highlights(highlights);
+    let text = match room {
+        Some(room) => text.room(room),
+        None => text,
+    };
+    let text = caret(text, focused.then_some(caret_at)).text_color(color);
     div()
         .flex()
         .flex_col()
@@ -2819,8 +2830,8 @@ impl Element for Line {
 }
 
 /// `text`, with the caret before its byte `at`, if any.
-fn caret(text: StyledText, at: Option<usize>) -> Div {
-    let layout = text.layout().clone();
+fn caret(text: ZoomText, at: Option<usize>) -> Div {
+    let shown = text.shown();
     div()
         .relative()
         .min_w_0()
@@ -2829,8 +2840,8 @@ fn caret(text: StyledText, at: Option<usize>) -> Div {
             canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
-                    if let Some(origin) = layout.position_for_index(at) {
-                        let caret = size(px(CARET), layout.line_height());
+                    if let Some(origin) = shown.position(at) {
+                        let caret = size(px(CARET), shown.line_height());
                         window.paint_quad(fill(Bounds::new(origin, caret), rgb(FOCUS_RING)));
                     }
                 },

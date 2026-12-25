@@ -1,6 +1,7 @@
+use super::zoom_text::scaled;
 use crate::palette::{INK, rgb};
 use gpui::{
-    Bounds, Div, FontStyle, SharedString, TextAlign, TextRun, canvas, div, fill, font, point,
+    Bounds, DecorationRun, Div, FontStyle, SharedString, TextAlign, TextRun, canvas, div, fill, font, point,
     prelude::*, px, size,
 };
 use std::{borrow::Cow, collections::HashMap, ops::Range, sync::Arc};
@@ -202,7 +203,6 @@ impl Formula {
                     let origin = bounds.origin + point(px(mark.x * scale), px((above + mark.y) * scale));
                     match &mark.ink {
                         Ink::Glyph { text, size, variable } => {
-                            let size = *size * scale;
                             let run = TextRun {
                                 len: text.len(),
                                 font: if *variable { italic.clone() } else { regular.clone() },
@@ -211,11 +211,17 @@ impl Formula {
                                 underline: None,
                                 strikethrough: None,
                             };
-                            let line = window.text_system().shape_line(text.clone(), px(size), &[run], None);
-                            let _ = line.paint(origin, px(glyph_height(size)), TextAlign::Left, None, window, cx);
+                            let line = window.text_system().layout_line(text, px(*size), &[run], None);
+                            let ink = DecorationRun {
+                                len: text.len() as u32, color: ink.into(), background_color: None, underline: None, strikethrough: None,
+                            };
+                            let height = px(glyph_height(*size) * scale);
+                            let _ = scaled(&line, scale).paint(origin, height, TextAlign::Left, None, &[ink], window, cx);
                         }
                         Ink::Rule { width, height } => {
-                            window.paint_quad(fill(Bounds::new(origin, size(px(width * scale), px(height * scale))), ink));
+                            // No zoom hides it.
+                            let height = px((height * scale).max(1.));
+                            window.paint_quad(fill(Bounds::new(origin, size(px(width * scale), height)), ink));
                         }
                     }
                 }

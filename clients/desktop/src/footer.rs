@@ -1,6 +1,6 @@
 //! The one-row footer: the menu, the board tabs, a notice when there is one, the host, what waits
 //! in the work panel, and the zoom. `"footer": "full"` shows the two-row one with every menu.
-use super::{MENUS, Viewer, app_menu, edit_hint, pixels, short_line};
+use super::{MENUS, READ_ONLY, Viewer, app_menu, edit_hint, pixels, short_line};
 use crate::palette::{ACCENT, BOARD, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, rgb};
 use crate::settings::{self, Footer};
 use gpui::{Context, Div, FontWeight, MouseButton, MouseDownEvent, Pixels, SharedString, canvas, div, fill, point, prelude::*, px, size};
@@ -37,8 +37,11 @@ impl Viewer {
                     viewer.toggle_menu(0, window, cx);
                 }))
         });
+        let said = || self.edits.footer_notice().or_else(|| edit_hint(self.edits.notice.as_ref(), self.tool)).map(|notice| (notice, MUTED));
         let notice = if label == "Live" {
-            self.edits.footer_notice().or_else(|| edit_hint(self.edits.notice.as_ref(), self.tool)).map(|notice| (notice, MUTED))
+            said()
+        } else if label == READ_ONLY && let Some(said) = said() {
+            Some(said)
         } else {
             let label = match self.live {
                 Some(_) => SharedString::new_static(label),

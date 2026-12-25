@@ -184,7 +184,7 @@ class Browsing(Proof):
         view, at = self.call("view.get", board=self.board)["viewport"], self.object(tile)["frame"]
         zoom = view["zoom"]
         return (round((at["x"] - view["rect"]["x"]) * zoom + 1 + x * zoom),
-                round((at["y"] - view["rect"]["y"]) * zoom + 1 + TILE_HEADER + ADDRESS_ROW + y * zoom))
+                round((at["y"] - view["rect"]["y"]) * zoom + 1 + (TILE_HEADER + ADDRESS_ROW + y) * zoom))
 
     def press(self, tile, selector, button=1):
         x, y = self.spot(tile, selector)

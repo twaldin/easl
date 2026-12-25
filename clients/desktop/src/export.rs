@@ -199,12 +199,7 @@ impl Viewer {
         if space.w < 64. || space.h < 64. {
             return self.picture_said("The window is too small for a picture.", cx);
         }
-        // A terminal's text has one size on screen, so at another zoom its program would lay it out
-        // anew for this picture.
-        let laid_out = self.camera.zoom() >= 0.5
-            && scene.objects.iter().any(|object| object.kind == Kind::Terminal && shown.contains(&object.id));
-        let zoom = if laid_out { self.camera.zoom() } else { 1. };
-        let camera = aim(self.camera, area, zoom, space, scale);
+        let camera = aim(self.camera, area, 1., space, scale);
         let moved = camera.zoom() != self.camera.zoom();
         let from = self.camera;
         let area = camera.screen_frame(area);
@@ -436,7 +431,7 @@ mod grab {
     }
 
     /// The area between the two markers of `shot`, a picture of the screens at whatever scale: the
-    /// pair with the proportions of `size`.
+    /// pair with the proportions of `size`. None if two are: the other may be another window's.
     pub(super) fn cut(shot: &RgbaImage, size: [f32; 2], marker: u32) -> Option<RgbaImage> {
         let (width, height) = shot.dimensions();
         // Smaller where a screen has a smaller scale than the window's.
@@ -465,15 +460,20 @@ mod grab {
         };
         let [first, last] = corners;
         let pairs = first.into_iter().map(end).flat_map(|from| last.iter().map(move |to| (from, *to)));
-        let areas = pairs.filter_map(|([x, y], to)| {
+        let areas: Vec<_> = pairs.filter_map(|([x, y], to)| {
             let [w, h] = [to[0].checked_sub(x)?, to[1].checked_sub(y)?];
             let [across, down] = [w as f32 / size[0], h as f32 / size[1]];
             // Off by a pixel or two where the scales do not divide. No screen shows a third of a
             // window's pixels.
             let off = (across - down).abs();
             (off <= 2. / size[0].min(size[1]) * across.max(1.) && across > 0.3).then_some((off, [x, y, w, h]))
-        });
-        let (_, [x, y, w, h]) = areas.min_by(|a, b| a.0.total_cmp(&b.0))?;
+        }).collect();
+        let (_, area) = areas.iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
+        // A blurred edge can start twice.
+        if areas.iter().any(|(_, other)| other.iter().zip(area).any(|(a, b)| a.abs_diff(*b) > side)) {
+            return None;
+        }
+        let [x, y, w, h] = *area;
         Some(image::imageops::crop_imm(shot, x, y, w, h).to_image())
     }
 
@@ -589,5 +589,12 @@ mod tests {
         assert_eq!(cut.get_pixel(0, 0).0, [200, 120, 40, 255]);
         assert_eq!(cut.get_pixel(149, 89).0, [200, 120, 40, 255]);
         assert!(grab::cut(&shot, [100., 200.], 4).is_none());
+
+        // Another window saves its own picture.
+        let mut both = RgbaImage::from_pixel(800, 300, Rgba([20, 20, 20, 255]));
+        image::imageops::replace(&mut both, &shot, 0, 0);
+        assert!(grab::cut(&both, [100., 60.], 4).is_some());
+        image::imageops::replace(&mut both, &shot, 400, 0);
+        assert!(grab::cut(&both, [100., 60.], 4).is_none(), "one of two windows was picked");
     }
 }

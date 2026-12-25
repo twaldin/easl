@@ -5,7 +5,7 @@ use crate::palette::{HAIRLINE, INK, MUTED, RAISED, rgb};
 use crate::viewer::code_nav::Aim;
 use crate::viewer::code_search::{first_name, word_at};
 use crate::viewer::nav_history::CodeView;
-use crate::viewer::{CanvasHit, TILE_HEADER, pixels, xy};
+use crate::viewer::{CanvasHit, TILE_HEADER, ZoomText, pixels, xy};
 use easl_desktop::{BoardObject, CODE_WINDOW, CodePreview, CodeRequest, Kind, Link, PreviewError, code_preview};
 use gpui::{
     Context, Div, KeyDownEvent, MouseDownEvent, Pixels, Point, ShapedLine, Task, TextRun, Window, div,
@@ -13,7 +13,7 @@ use gpui::{
 use std::{future::pending, ops::Range, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
-const FIND_HEIGHT: f64 = 23.;
+const FIND_HEIGHT: f32 = 23.;
 type Spot = (usize, usize);
 
 struct Selection {
@@ -123,7 +123,7 @@ impl CodeInput {
         (selected, matched)
     }
 
-    pub(super) fn bar(&self, id: &str, rev: u64) -> Option<Div> {
+    pub(super) fn bar(&self, id: &str, rev: u64, layout: Layout) -> Option<Div> {
         let find = self.find.as_ref().filter(|f| f.id == id && f.rev == rev)?;
         let status = match &find.result {
             Search::Empty => "Enter: next · Esc: close".into(),
@@ -132,19 +132,22 @@ impl CodeInput {
             Search::Missing => "No matches in preview".into(),
             Search::Failed => "Could not search source".into(),
         };
+        let zoom = layout.zoom as f32;
+        let px = |length: f32| px(length * zoom);
         Some(
             div()
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(pixels(-TILE_HEADER + 1.))
-                .h(pixels(FIND_HEIGHT))
+                // Over the tile's title.
+                .top(pixels(2. - layout.top))
+                .h(px(FIND_HEIGHT))
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_2()
+                .gap(px(8.))
+                .px(px(8.))
                 .text_size(px(FONT))
-                .line_height(pixels(ROW))
+                .line_height(px(ROW as f32))
                 .bg(rgb(RAISED))
                 .border_t_1()
                 .border_color(rgb(HAIRLINE))
@@ -154,13 +157,13 @@ impl CodeInput {
                         .min_w_0()
                         .truncate()
                         .text_color(rgb(INK))
-                        .child(if find.query.is_empty() {
+                        .child(ZoomText::new(if find.query.is_empty() {
                             "Find: ▏".into()
                         } else {
                             format!("Find: {}▏", find.query)
-                        }),
+                        }, zoom)),
                 )
-                .child(div().flex_none().text_color(rgb(MUTED)).child(status)),
+                .child(div().flex_none().text_color(rgb(MUTED)).child(ZoomText::new(status, zoom))),
         )
     }
 }
@@ -184,15 +187,15 @@ impl Entry {
             .find_map(|w| w.lines.get(line.checked_sub(w.start)?))
     }
 
-    /// The line at `at`, and how far into its text that is.
+    /// The line at `at`, and how far into its text that is, both at the size that text has at 100%.
     fn shaped(&self, layout: Layout, at: [f64; 2], window: &mut Window) -> Option<(usize, ShapedLine, Pixels)> {
         let (_, shown, _) = self.position(layout.count)?;
         let total = self.windows[0].as_ref()?.total;
         let y = (at[1] - layout.rows.y).clamp(0., layout.rows.h - 0.01);
         let line = ((shown + y / layout.row()).floor() as usize + 1).min(total);
         let text = self.line(line)?;
-        let origin = layout.rows.x + f64::from(gutter(total)) * layout.scale + 8.;
-        let x = pixels(at[0] - origin);
+        let origin = layout.rows.x + f64::from(gutter(total)) * layout.scale + 8. * layout.zoom;
+        let x = pixels((at[0] - origin) / layout.scale);
         let run = TextRun {
             len: text.len(),
             font: gpui::font(settings::mono()),
@@ -203,7 +206,7 @@ impl Entry {
         };
         let shaped = window
             .text_system()
-            .shape_line(text.clone(), px(FONT * layout.scale as f32), &[run], None);
+            .shape_line(text.clone(), px(FONT), &[run], None);
         Some((line, shaped, x))
     }
 
@@ -297,7 +300,7 @@ impl Viewer {
                 .find
                 .as_ref()
                 .is_some_and(|find| find.id == object.id && find.rev == object.rev)
-                && at[1] < frame.y + 1. + TILE_HEADER
+                && at[1] < frame.y + 1. + TILE_HEADER * self.camera.zoom()
             {
                 return Some(None);
             }

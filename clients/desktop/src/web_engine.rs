@@ -667,7 +667,10 @@ impl Client {
         } else if method == "Target.detachedFromTarget"
             && let Ok(detached) = serde_json::from_str::<Detached>(params.get())
         {
-            self.pages.lock().unwrap().remove(&detached.session);
+            // Its last event says that the page itself is gone: one that says too much ends without.
+            if let Some(page) = self.pages.lock().unwrap().remove(&detached.session) {
+                page.put(method, params);
+            }
         } else if self.lasting && method.starts_with("Browser.download") {
             let held = Budget::new(0).share();
             let _ = self.told.0.try_send(Told::Event(Event { method, params: params.to_owned(), _held: held }));
@@ -1519,8 +1522,10 @@ impl Lease {
     /// The lease of a browser that is not there, and what it is sent.
     pub(super) fn fake(dir: &Path) -> (Self, Receiver<Queued>) {
         let (send, outgoing) = channel::bounded(OUTGOING);
-        let (end, _) = channel::bounded(1);
+        let (end, ending) = channel::bounded(1);
         let (_, gone) = channel::bounded(1);
+        // It runs while a test holds it.
+        std::mem::forget(ending);
         (Self { shared: Weak::new(), client: Client::new(dir.to_owned(), 2., false, send, end, gone) }, outgoing)
     }
 }
@@ -1538,6 +1543,12 @@ impl Page {
     /// Has the browser tell of something in the page.
     pub(super) fn feed(&self, method: &str, params: Value) {
         self.lease.client.receive(json!({"sessionId": self.session, "method": method, "params": params}).to_string().as_bytes());
+    }
+
+    /// Has the browser tell that the page is gone.
+    pub(super) fn destroy(&self) {
+        let gone = json!({"method": "Target.detachedFromTarget", "params": {"sessionId": self.session}});
+        self.lease.client.receive(gone.to_string().as_bytes());
     }
 
     /// Has the browser answer the call `sent`.

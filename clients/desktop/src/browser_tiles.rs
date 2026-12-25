@@ -3,7 +3,7 @@ use super::browser_dialog::PageDialog;
 use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile};
 use super::canvas_edit::{ContentZoom, Replay};
 use super::{
-    CanvasHit, HIGHLIGHT, INK, MUTED, PANEL, PREVIEW_HEIGHT, Tool, Viewer, graph_body, image_body, image_tiles, titled, xy,
+    CanvasHit, HIGHLIGHT, INK, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
 };
 use crate::answering::typed_key;
 use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, Input, Output, PageState, Picture, stream};
@@ -134,6 +134,8 @@ pub(super) struct Target {
 pub(super) struct Wheel {
     ticket: u64,
     point: [f64; 2],
+    /// How many of the page's pixels one on screen is.
+    scale: [f64; 2],
     phase: Option<WheelPhase>,
     gesture: Option<u64>,
     pending_pan: [f64; 2],
@@ -164,10 +166,12 @@ pub(super) struct Look {
 }
 
 impl Look {
-    pub(super) fn of(object: &BoardObject, body: Frame, zoom: f64, density: f32) -> Self {
-        let zoom = zoom * object.content_zoom;
-        let size = [body.w, body.h].map(|side| (side / zoom).round().max(1.));
-        Self { scale: scale(object, body, density), shape: Shape { size, density: zoom * f64::from(density), light: crate::palette::light() } }
+    /// Of `object`, whose `frame` on screen is at `zoom`, and its page's `body` there.
+    pub(super) fn of(object: &BoardObject, [frame, body]: [Frame; 2], zoom: f64, density: f32) -> Self {
+        // Its page has the same size at every zoom.
+        let size = page_size(Frame { w: frame.w / zoom, h: frame.h / zoom, ..frame }, object.content_zoom);
+        let density_now = zoom * object.content_zoom * f64::from(density);
+        Self { scale: scale(object, body, density), shape: Shape { size, density: density_now, light: crate::palette::light() } }
     }
 }
 
@@ -217,6 +221,7 @@ impl Wheel {
         Self {
             ticket,
             point,
+            scale: [1.; 2],
             phase: precise.then_some(if started { WheelPhase::Starting } else { WheelPhase::Touch }),
             gesture,
             pending_pan: [0.; 2],
@@ -230,30 +235,31 @@ impl Wheel {
 }
 
 pub(super) fn body(frame: Frame, zoom: f64) -> Option<Frame> {
-    if !titled(frame, zoom) || frame.h < PREVIEW_HEIGHT {
+    if !bodied(frame, zoom) {
         return None;
     }
-    let mut body = local_body(frame);
+    let mut body = local_body(frame, zoom);
     body.x += frame.x;
     body.y += frame.y;
     Some(body)
 }
 
-pub(super) fn local_body(frame: Frame) -> Frame {
-    let mut body = image_body(frame);
+pub(super) fn local_body(frame: Frame, zoom: f64) -> Frame {
+    let mut body = image_body(frame, zoom);
     // The visual bounds are local to the card; body() applies the canvas offset for input.
-    if super::browser_chrome::visible(frame, 0.5) {
-        body.y += super::browser_chrome::HEIGHT;
-        body.h -= super::browser_chrome::HEIGHT;
+    if super::browser_chrome::fits(frame, zoom) {
+        let bar = super::browser_chrome::HEIGHT * zoom;
+        body.y += bar;
+        body.h -= bar;
     }
     body
 }
 
-/// What a page lays out at, in CSS pixels, in a tile of `frame` that shows its content `zoom` times
-/// as large.
-pub(super) fn page_size(frame: Frame, zoom: f64) -> [f64; 2] {
-    let body = local_body(frame);
-    [body.w, body.h].map(|side| (side / zoom).round().max(1.))
+/// What a page lays out at, in CSS pixels, in a tile that has `frame` on its board and shows its
+/// content `content` times as large.
+pub(super) fn page_size(frame: Frame, content: f64) -> [f64; 2] {
+    let body = local_body(frame, 1.);
+    [body.w, body.h].map(|side| (side / content).round().max(1.))
 }
 
 pub(super) fn scale(object: &BoardObject, body: Frame, density: f32) -> f64 {
@@ -883,7 +889,11 @@ impl Browsers {
             None
         };
         let precise = matches!(event.delta, ScrollDelta::Pixels(_));
-        Wheel::new(target.ticket, target.point(xy(event.position)), gesture, event.modifiers.shift, precise, started)
+        let mut wheel = Wheel::new(target.ticket, target.point(xy(event.position)), gesture, event.modifiers.shift, precise, started);
+        if precise {
+            wheel.scale = [target.size[0] / target.fit.w, target.size[1] / target.fit.h];
+        }
+        wheel
     }
 
     pub(super) fn pan_delta(delta: ScrollDelta, shift: bool) -> [f64; 2] {
@@ -954,6 +964,7 @@ impl Browsers {
         let [x, y] = wheel.point;
         let mods = mods(event.modifiers);
         let sample = |[dx, dy]: [f64; 2], (phase, momentum)| {
+            let (dx, dy) = (dx * wheel.scale[0], dy * wheel.scale[1]);
             // Horizontal input is wheel motion, never a Back/Forward command.
             let mut input = json!({"kind":"scroll", "x":x, "y":y, "dx":dx, "dy":dy,
                 "precise":precise, "phase":phase, "momentum":momentum, "mods":mods});
@@ -1125,7 +1136,7 @@ impl Viewer {
     }
 
     /// Why a browser tile shows no page, and what the user can do about it.
-    pub(super) fn browser_blank(&self, object: &BoardObject, body: Frame, cx: &Context<Self>) -> Option<gpui::Div> {
+    pub(super) fn browser_blank(&self, object: &BoardObject, body: Frame, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
         if self.browsers.picture(object).is_some() || !matches!(self.availability, super::Availability::Live) {
             return None;
         }
@@ -1139,10 +1150,12 @@ impl Viewer {
             (None, Some(None)) => "No machine draws this".into(),
             (None, None) => return None,
         };
-        let chrome = self.chrome_text();
-        let mut card = div().flex().flex_col().items_center().gap_2()
-            .child(div().max_w_full().truncate().text_size(chrome.px(13.)).text_color(rgb(MUTED)).child(line));
-        let button = |label: &'static str| super::connect::button(label, true, true).h(chrome.px(28.)).text_size(chrome.px(12.));
+        let (chrome, zoom) = (self.chrome_text(), zoom as f32);
+        let sized = |base: f32| chrome.px(base * zoom);
+        let mut card = div().flex().flex_col().items_center().gap(sized(8.))
+            .child(div().max_w_full().truncate().text_size(sized(13.)).text_color(rgb(MUTED)).child(ZoomText::new(line, zoom)));
+        let button = |label: &'static str| super::connect::button(label, true, true)
+            .h(sized(28.)).px(sized(12.)).rounded(sized(6.)).text_size(sized(12.));
         if trouble.is_some() {
             if !*INSTALLED {
                 return Some(centered(body, card));
@@ -1161,7 +1174,7 @@ impl Viewer {
                 viewer.draw_here(id.clone(), cx);
             })));
         } else if !*INSTALLED {
-            card = card.child(div().text_size(chrome.px(12.)).text_color(rgb(INK)).child(install));
+            card = card.child(div().text_size(sized(12.)).text_color(rgb(INK)).child(ZoomText::new(install, zoom)));
         }
         Some(centered(body, card))
     }
@@ -1191,16 +1204,18 @@ impl Viewer {
         })
     }
 
-    pub(super) fn browser_notice(&self, object: &BoardObject, cx: &Context<Self>) -> Option<gpui::Div> {
+    pub(super) fn browser_notice(&self, object: &BoardObject, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
         let (ticket, line) = self.browsers.notice(object)?;
+        let zoom = zoom as f32;
+        let px = |length: f32| px(length * zoom);
         Some(
             div().absolute().left(px(4.)).right(px(4.)).bottom(px(3.)).h(px(18.))
-                .flex().items_center().px_1().gap_1().rounded(px(3.)).bg(rgb(PANEL))
+                .flex().items_center().px(px(4.)).gap(px(4.)).rounded(px(3.)).bg(rgb(PANEL))
                 .text_size(px(11.)).line_height(px(16.))
-                .child(div().flex_1().min_w_0().truncate().child(line.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(ZoomText::new(line.clone(), zoom)))
                 .child(
                     div().w(px(16.)).flex_none().text_center().text_color(rgb(MUTED))
-                        .cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))).child("×")
+                        .cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))).child(ZoomText::new("×", zoom))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             viewer.clear_browser_notice(ticket, cx);
@@ -1259,7 +1274,7 @@ impl Viewer {
 
     fn browser_target(&self, job: &Job, picture: &Picture, frame: Frame) -> Option<(Frame, Target)> {
         let body = if self.browsers.is_local(job.ticket) {
-            (titled(frame, self.camera.zoom()) && frame.h >= PREVIEW_HEIGHT).then(|| graph_body(frame))
+            bodied(frame, self.camera.zoom()).then(|| graph_body(frame, self.camera.zoom()))
         } else {
             body(frame, self.camera.zoom())
         }?;
@@ -1807,7 +1822,7 @@ pub(crate) mod tests {
                             id: id.into(), origin: String::new(), message: String::new(), kind: DialogKind::Confirm,
                         }, ticket));
                     }
-                    browsers.visible("brd_preview", &[(&tile, Look::of(&tile, tile.frame, 1., 1.))], window, cx);
+                    browsers.visible("brd_preview", &[(&tile, Look::of(&tile, [tile.frame; 2], 1., 1.))], window, cx);
                     assert!(
                         hidden.is_closed(),
                         "an offscreen stream still accepts input"
@@ -1855,6 +1870,15 @@ pub(crate) mod tests {
             "precise":true, "phase":1, "momentum":0, "mods":0}));
         assert!(legacy.handoff(1, 1).is_none());
 
+        // On a board at 50% the page keeps up with the finger, and a notch of a wheel stays a notch.
+        let half = Target { fit: Frame { x: 0., y: 0., w: 5., h: 5. }, ..target };
+        for (delta, dy) in [(ScrollDelta::Pixels(gpui::point(px(0.), px(5.))), 10.), (ScrollDelta::Lines(gpui::point(0., 1.)), 1.)] {
+            let scroll = ScrollEvent { delta, ..scroll.clone() };
+            let mut wheel = browsers.begin_wheel(half, &scroll, false);
+            browsers.wheel(&mut wheel, &scroll);
+            assert_eq!(next_event(&events)["dy"], dy);
+        }
+
         browsers.jobs[0].as_mut().unwrap().scroll_gestures = true;
         let mut wheel = browsers.begin_wheel(target, &scroll, true);
         for (phase, dy, expected_phase, expected_momentum) in [
@@ -1890,8 +1914,10 @@ pub(crate) mod tests {
             job.scroll_gestures = true;
             job.page = PageState { back: true, forward: true, ..Default::default() };
             let (painted, _) = channel::bounded(1);
-            let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(1, 1))]));
-            job.picture = Some(Picture { image, size: [300., 160.], painted });
+            let page = body(Frame { x: 0., y: 0., w: 300., h: 200. }, 1.).unwrap();
+            let pixels = image::RgbaImage::new(page.w as u32, page.h as u32);
+            let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]));
+            job.picture = Some(Picture { image, size: [page.w, page.h], painted });
             window.update(cx, |viewer, window, cx| {
                 viewer.updates = None;
                 viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({

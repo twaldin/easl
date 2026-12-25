@@ -57,6 +57,22 @@ struct Feed {
 struct HostWork {
     feeds: Vec<Feed>,
     problem: Option<SharedString>,
+    /// The action that each row waits for, and why the last one of a row failed.
+    pending: HashMap<SharedString, (u64, SharedString)>,
+    refused: HashMap<SharedString, SharedString>,
+}
+
+impl HostWork {
+    /// The action `ticket` ended. Returns whether a row waited for it.
+    fn acted(&mut self, ticket: u64, outcome: Result<(), String>) -> bool {
+        let key = self.pending.iter().find(|(_, (known, _))| *known == ticket).map(|(key, _)| key.clone());
+        let Some(key) = key else { return false };
+        self.pending.remove(&key);
+        if let Err(error) = outcome {
+            self.refused.insert(key, error.into());
+        }
+        true
+    }
 }
 
 struct Running {
@@ -64,7 +80,6 @@ struct Running {
     acts: Sender<WorkAct>,
     /// Closes once every process has ended.
     ended: Receiver<()>,
-    _updates: Task<()>,
 }
 
 struct Picture {
@@ -420,9 +435,6 @@ pub(super) struct Work {
     hosts: HashMap<Link, HostWork>,
     running: Option<Running>,
     tickets: u64,
-    /// The action that each row waits for, and why the last one of a row failed.
-    pending: HashMap<SharedString, (u64, SharedString)>,
-    refused: HashMap<SharedString, SharedString>,
     pictures: Vec<Picture>,
     clock: Option<Task<()>>,
 }
@@ -448,8 +460,6 @@ impl Default for Work {
             hosts: HashMap::new(),
             running: None,
             tickets: 0,
-            pending: HashMap::new(),
-            refused: HashMap::new(),
             pictures: Vec::new(),
             clock: None,
         }
@@ -522,30 +532,74 @@ impl Work {
         }
     }
 
-    /// Runs the command of a button on the row `key`, unless one of that row's runs already.
-    fn act(&mut self, key: SharedString, label: SharedString, command: Arc<[String]>, feed: Arc<[String]>) {
-        if self.pending.contains_key(&key) {
+    /// Runs the command of a button on the row `key` of the host `link`, unless one of that row's
+    /// runs already: also one that was started before the panel closed or the link went.
+    fn act(&mut self, link: &Link, key: SharedString, label: SharedString, command: Arc<[String]>, feed: Arc<[String]>) {
+        let host = self.hosts.entry(link.clone()).or_default();
+        if host.pending.contains_key(&key) {
             return;
         }
         self.tickets += 1;
         let ticket = self.tickets;
-        if self.running.as_ref().is_some_and(|running| running.acts.try_send(WorkAct { ticket, feed, command }).is_ok()) {
-            self.refused.remove(&key);
-            self.pending.insert(key, (ticket, label));
+        let running = self.running.as_ref().filter(|running| running.link == *link);
+        if running.is_some_and(|running| running.acts.try_send(WorkAct { ticket, feed, command }).is_ok()) {
+            host.refused.remove(&key);
+            host.pending.insert(key, (ticket, label));
         } else {
-            self.refused.insert(key, "Host disconnected".into());
+            host.refused.insert(key, "Host disconnected".into());
         }
     }
 
-    /// The action `ticket` ended. Returns whether a row waited for it.
-    fn acted(&mut self, ticket: u64, outcome: Result<(), String>) -> bool {
-        let key = self.pending.iter().find(|(_, (known, _))| *known == ticket).map(|(key, _)| key.clone());
-        let Some(key) = key else { return false };
-        self.pending.remove(&key);
-        if let Err(error) = outcome {
-            self.refused.insert(key, error.into());
+    /// Takes what the commands on `link` told, and returns whether it changes what shows. `follower` is what its
+    /// [`Running`] has as `ended`.
+    fn take(&mut self, link: &Link, follower: &Receiver<()>, update: WorkUpdate) -> bool {
+        // One that was replaced ends later, and what it read is older. Its actions have only it to tell how they ended.
+        let current = self.running.as_ref().is_some_and(|running| running.ended.same_channel(follower));
+        match update {
+            WorkUpdate::Acted { ticket, outcome: Ok(()) } if !current && self.read_after(link, ticket).is_some() => return false,
+            WorkUpdate::Acted { .. } => {}
+            _ if !current => return false,
+            _ => {}
         }
-        true
+        let host = self.hosts.entry(link.clone()).or_default();
+        match update {
+            WorkUpdate::Feeds(Ok(feeds)) => {
+                let same = host.problem.is_none() && host.feeds.iter().map(|feed| &feed.run).eq(feeds.iter().map(|feed: &WorkFeed| &feed.run));
+                let mut old = std::mem::take(&mut host.feeds);
+                host.feeds.extend(feeds.into_iter().map(|feed| match old.iter().position(|known| known.run == feed.run) {
+                    Some(index) => old.swap_remove(index),
+                    None => Feed { run: feed.run, sections: Vec::new(), error: None, read: None },
+                }));
+                host.problem = None;
+                !same
+            }
+            WorkUpdate::Feeds(Err(problem)) => {
+                host.problem = Some(problem.into());
+                true
+            }
+            WorkUpdate::Read { feed, sections } => {
+                let Some(feed) = host.feeds.iter_mut().find(|known| known.run == feed) else { return false };
+                match sections {
+                    Ok(sections) => {
+                        feed.read = Some(now());
+                        let changed = feed.error.take().is_some() || feed.sections != sections;
+                        feed.sections = sections;
+                        changed
+                    }
+                    Err(error) => feed.error.replace(error.clone().into()).is_none_or(|old| old != error),
+                }
+            }
+            WorkUpdate::Acted { ticket, outcome } => host.acted(ticket, outcome),
+        }
+    }
+
+    /// The commands that run on `link` now may have read the feed of the action `ticket` before it ended. They read
+    /// it again, and then tell that it ended.
+    fn read_after(&self, link: &Link, ticket: u64) -> Option<()> {
+        let running = self.running.as_ref().filter(|running| running.link == *link)?;
+        let (key, _) = self.hosts.get(link)?.pending.iter().find(|(_, (known, _))| *known == ticket)?;
+        let feed = self.row(key)?.feed.clone()?;
+        running.acts.try_send(WorkAct { ticket, feed, command: [].into() }).ok()
     }
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
@@ -721,10 +775,8 @@ impl Viewer {
             return;
         }
         let link = link.cloned();
-        // Closing `acts` ends the old one.
+        // Closing `acts` ends the old one, which still tells how each action ended.
         self.work.running = None;
-        let lost = self.work.pending.drain().map(|(key, _)| (key, "Host disconnected".into()));
-        self.work.refused.extend(lost);
         let Some(link) = link else { return };
         let (acts, queue) = channel::unbounded();
         let (send, updates) = channel::unbounded();
@@ -736,49 +788,20 @@ impl Viewer {
                 drop(alive);
             })
             .detach();
-        let from = link.clone();
-        let updates = cx.spawn(async move |this, cx| {
+        let (from, follower) = (link.clone(), ended.clone());
+        cx.spawn(async move |this, cx| {
             while let Ok(update) = updates.recv().await {
-                if this.update(cx, |viewer, cx| viewer.work_update(&from, update, cx)).is_err() {
+                if this.update(cx, |viewer, cx| viewer.work_update(&from, &follower, update, cx)).is_err() {
                     return;
                 }
             }
-        });
-        self.work.running = Some(Running { link, acts, ended, _updates: updates });
+        })
+        .detach();
+        self.work.running = Some(Running { link, acts, ended });
     }
 
-    fn work_update(&mut self, link: &Link, update: WorkUpdate, cx: &mut Context<Self>) {
-        let host = self.work.hosts.entry(link.clone()).or_default();
-        let changed = match update {
-            WorkUpdate::Feeds(Ok(feeds)) => {
-                let same = host.problem.is_none() && host.feeds.iter().map(|feed| &feed.run).eq(feeds.iter().map(|feed: &WorkFeed| &feed.run));
-                let mut old = std::mem::take(&mut host.feeds);
-                host.feeds.extend(feeds.into_iter().map(|feed| match old.iter().position(|known| known.run == feed.run) {
-                    Some(index) => old.swap_remove(index),
-                    None => Feed { run: feed.run, sections: Vec::new(), error: None, read: None },
-                }));
-                host.problem = None;
-                !same
-            }
-            WorkUpdate::Feeds(Err(problem)) => {
-                host.problem = Some(problem.into());
-                true
-            }
-            WorkUpdate::Read { feed, sections } => {
-                let Some(feed) = host.feeds.iter_mut().find(|known| known.run == feed) else { return };
-                match sections {
-                    Ok(sections) => {
-                        feed.read = Some(now());
-                        let changed = feed.error.take().is_some() || feed.sections != sections;
-                        feed.sections = sections;
-                        changed
-                    }
-                    Err(error) => feed.error.replace(error.clone().into()).is_none_or(|old| old != error),
-                }
-            }
-            WorkUpdate::Acted { ticket, outcome } => self.work.acted(ticket, outcome),
-        };
-        if changed {
+    fn work_update(&mut self, link: &Link, follower: &Receiver<()>, update: WorkUpdate, cx: &mut Context<Self>) {
+        if self.work.take(link, follower, update) {
             self.work.changes += 1;
             cx.notify();
         }
@@ -843,7 +866,9 @@ impl Viewer {
         self.work.needs = needs;
         self.work.install(lines);
         let work = &mut self.work;
-        work.refused.retain(|key, _| work.lines.iter().any(|line| line.key() == Some(key)));
+        if let Some(host) = self.live.as_ref().and_then(|live| work.hosts.get_mut(live.link())) {
+            host.refused.retain(|key, _| work.lines.iter().any(|line| line.key() == Some(key)));
+        }
         let Some(cursor) = work.cursor.clone() else { return };
         if let Some(at) = work.line(&cursor) {
             work.at = at;
@@ -1010,7 +1035,9 @@ impl Viewer {
                 }
             }
             Button::Act { label, command, feed } => {
-                self.work.act(key, label, command, feed);
+                if let Some(live) = &self.live {
+                    self.work.act(live.link(), key, label, command, feed);
+                }
                 cx.notify();
             }
         }
@@ -1281,8 +1308,9 @@ impl Viewer {
                 .bg(rgb(TILE))
                 .child(self.question_card(ask, Place::Panel, cx));
         }
-        let pending = self.work.pending.get(&row.key);
-        let refused = self.work.refused.get(&row.key);
+        let host = self.live.as_ref().and_then(|live| self.work.hosts.get(live.link()));
+        let pending = host.and_then(|host| host.pending.get(&row.key));
+        let refused = host.and_then(|host| host.refused.get(&row.key));
         let group = !item.items.is_empty();
         let unfolded = group && self.work.prefs.unfolded.iter().any(|key| *key == row.key);
         let (state, mark) = if pending.is_some() { (WorkState::Working, INK) } else { (item.state, row.color) };
@@ -1544,7 +1572,7 @@ mod tests {
 
     fn host(sections: Vec<WorkSection>) -> HostWork {
         let feed = Feed { run: ["feed".to_owned()].into(), sections, error: None, read: None };
-        HostWork { feeds: vec![feed], problem: None }
+        HostWork { feeds: vec![feed], ..HostWork::default() }
     }
 
     fn shown(agents: &[Arc<WorkItem>]) -> [Board<'_>; 1] {
@@ -1629,16 +1657,15 @@ mod tests {
     #[test]
     fn a_button_runs_what_it_said_and_only_its_own_row_waits_for_it() {
         let (acts, sent) = channel::unbounded();
-        let link = Link::Relay(easl_desktop::Relay::command("unused").unwrap());
-        let mut work = Work {
-            running: Some(Running { link, acts, ended: channel::bounded(1).1, _updates: Task::ready(()) }),
-            ..Work::default()
-        };
-        let press = |work: &mut Work, (key, button): (SharedString, Button)| {
+        let [link, other] = ["one", "two"].map(|host| Link::Relay(easl_desktop::Relay::command(host).unwrap()));
+        let running = |link: &Link| Some(Running { link: link.clone(), acts: acts.clone(), ended: channel::bounded(1).1 });
+        let mut work = Work { running: running(&link), ..Work::default() };
+        let press_on = |link: &Link, work: &mut Work, (key, button): (SharedString, Button)| {
             let Button::Act { label, command, feed } = button else { panic!("{button:?}") };
-            work.act(key, label, command, feed);
+            work.act(link, key, label, command, feed);
             sent.try_recv().map(|act| (act.ticket, act.command.join(" ")))
         };
+        let press = |work: &mut Work, on| press_on(&link, work, on);
         // The feed has one ID on two rows.
         work.install(lines_of(vec![offers("x", "Deploy"), offers("x", "Rollback")]));
         let [deploy, rollback] = <[_; 2]>::try_from(pressable(&work)).unwrap();
@@ -1649,9 +1676,64 @@ mod tests {
         assert!(press(&mut work, rollback.clone()).is_err(), "its row waits for the first press");
         let (second, command) = press(&mut work, deploy.clone()).unwrap();
         assert_eq!(command, "Deploy");
-        assert!(work.acted(first, Err("no".into())));
-        assert_eq!((work.pending.get(&deploy.0).map(|(ticket, _)| *ticket), work.pending.len()), (Some(second), 1));
-        assert!(work.refused.contains_key(&rollback.0) && !work.refused.contains_key(&deploy.0));
+        let host = work.hosts.get_mut(&link).unwrap();
+        assert!(host.acted(first, Err("no".into())));
+        assert_eq!((host.pending.get(&deploy.0).map(|(ticket, _)| *ticket), host.pending.len()), (Some(second), 1));
+        assert!(host.refused.contains_key(&rollback.0) && !host.refused.contains_key(&deploy.0));
+
+        // Another host has a row of the same name, and the first one's action still runs.
+        work.running = running(&other);
+        let (third, _) = press_on(&other, &mut work, deploy.clone()).unwrap();
+        work.running = running(&link);
+        assert!(press(&mut work, deploy.clone()).is_err(), "it runs twice");
+        assert!(!work.hosts.get_mut(&other).unwrap().acted(second, Err("late".into())));
+        assert_eq!(work.hosts[&other].pending[&deploy.0].0, third);
+        assert!(work.hosts[&other].refused.is_empty() && work.hosts.get_mut(&link).unwrap().acted(second, Ok(())));
+        assert!(press(&mut work, deploy).is_ok(), "the row is stuck");
+    }
+
+    #[test]
+    fn what_a_replaced_follower_read_does_not_cover_what_the_new_one_read() {
+        let link = Link::Relay(easl_desktop::Relay::command("one").unwrap());
+        let mut work = Work::default();
+        let start = |work: &mut Work| {
+            let ended = channel::bounded(1).1;
+            work.running = Some(Running { link: link.clone(), acts: channel::unbounded().0, ended: ended.clone() });
+            ended
+        };
+        let old = start(&mut work);
+        assert!(work.take(&link, &old, WorkUpdate::Feeds(Err("old".into()))));
+        work.hosts.get_mut(&link).unwrap().pending.insert("row".into(), (7, "Deploy".into()));
+        let new = start(&mut work);
+        assert!(work.take(&link, &new, WorkUpdate::Feeds(Err("new".into()))));
+        assert!(!work.take(&link, &old, WorkUpdate::Feeds(Err("late".into()))));
+        assert_eq!(work.hosts[&link].problem.as_deref(), Some("new"));
+        assert!(work.take(&link, &old, WorkUpdate::Acted { ticket: 7, outcome: Ok(()) }));
+        assert!(work.hosts[&link].pending.is_empty(), "the row is stuck");
+    }
+
+    #[test]
+    fn a_row_waits_for_a_reading_after_the_action_when_another_follower_ran_it() {
+        let link = Link::Relay(easl_desktop::Relay::command("one").unwrap());
+        let (acts, sent) = channel::unbounded();
+        let start = |work: &mut Work| {
+            let ended = channel::bounded(1).1;
+            work.running = Some(Running { link: link.clone(), acts: acts.clone(), ended: ended.clone() });
+            ended
+        };
+        let mut work = Work::default();
+        work.install(lines_of(vec![offers("x", "Deploy")]));
+        let [(key, Button::Act { label, command, feed })] = <[_; 1]>::try_from(pressable(&work)).unwrap() else { panic!() };
+        let old = start(&mut work);
+        work.act(&link, key.clone(), label, command, feed.clone());
+        let ticket = sent.try_recv().unwrap().ticket;
+        let new = start(&mut work);
+        assert!(!work.take(&link, &old, WorkUpdate::Acted { ticket, outcome: Ok(()) }));
+        let again = sent.try_recv().unwrap();
+        assert_eq!((again.ticket, again.feed, again.command.len()), (ticket, feed, 0));
+        assert!(work.hosts[&link].pending.contains_key(&key), "the row offers it again");
+        assert!(work.take(&link, &new, WorkUpdate::Acted { ticket, outcome: Ok(()) }));
+        assert!(work.hosts[&link].pending.is_empty(), "the row is stuck");
     }
 
     #[test]

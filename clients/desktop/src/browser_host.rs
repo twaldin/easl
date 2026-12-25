@@ -1980,6 +1980,8 @@ struct State {
     /// The text that an input method composes.
     composing: String,
     crashed: bool,
+    /// The browser has it no more.
+    destroyed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -2190,7 +2192,8 @@ impl Live {
 
     /// Whether its own script closed its window, rather than anything ending it.
     fn closed_itself(&self) -> bool {
-        self.left.get().is_none() && !lock(&self.state).crashed && !self.page.browser().is_over()
+        let state = lock(&self.state);
+        state.destroyed && !state.crashed && self.left.get().is_none() && !self.page.browser().is_over()
     }
 
     fn opened_others(&self) -> bool {
@@ -2439,6 +2442,7 @@ impl Live {
                 }
                 self.offer(url);
             }
+            "Target.detachedFromTarget" => lock(&self.state).destroyed = true,
             "Inspector.targetCrashed" => {
                 lock(&self.state).crashed = true;
                 self.over.0.close();

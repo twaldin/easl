@@ -286,8 +286,12 @@ async fn watch_board_attention(
     }).await;
 }
 
+/// The view that a fit gave, and the size of the window that it was first drawn in.
+type Fitted = (SavedViewport, Option<gpui::Size<gpui::Pixels>>);
+
 struct Parked {
     camera: Option<Camera>,
+    fitted: Option<Fitted>,
     drafts: HashMap<String, Draft>,
     editor: Option<NoteEditor>,
 }
@@ -521,6 +525,7 @@ pub(super) struct BoardTabs {
     parked: HashMap<BoardKey, Parked>,
     draining: HashMap<u64, DrainingBoard>,
     pub(super) connect_switch: bool,
+    fitted: Option<Fitted>,
     viewport: Option<Viewport>,
     read: Option<Task<()>>,
     store: Option<ViewportStore>,
@@ -545,6 +550,7 @@ impl BoardTabs {
             parked: HashMap::new(),
             draining: HashMap::new(),
             connect_switch: false,
+            fitted: None,
             viewport: None,
             read: None,
             store: dir.map(|dir| ViewportStore::new(dir.to_owned())),
@@ -1294,6 +1300,7 @@ impl Viewer {
             });
             self.board_tabs.parked.insert(key, Parked {
                 camera: (scene.is_some() && !load_interrupted).then_some(self.camera),
+                fitted: self.board_tabs.fitted.filter(|_| scene.is_some()),
                 drafts: self.answering.take_drafts(),
                 editor,
             });
@@ -1321,6 +1328,7 @@ impl Viewer {
     pub(super) fn arrive_board(&mut self, scene: &Scene, viewport: Frame) {
         let enabled = self.camera.expanded_zoom();
         let mut cached = None;
+        let mut fitted = None;
         let mut viewport_id = None;
         if let Some(live) = &self.live {
             let key = BoardKey::new(live.link().clone(), scene.board.clone());
@@ -1334,7 +1342,7 @@ impl Viewer {
             if let Some(parked) = self.board_tabs.activate(
                 key, self.connection.host.clone(), title, matches!(self.target, BoardTarget::Explicit(_)),
             ) {
-                cached = parked.camera;
+                (cached, fitted) = (parked.camera, parked.fitted);
                 self.answering.restore_drafts(parked.drafts);
                 self.editor = parked.editor.map(|mut editor| {
                     editor.resume(self.answering.stretch());
@@ -1356,11 +1364,35 @@ impl Viewer {
             camera
         });
         self.camera.set_expanded_zoom(enabled, center(viewport));
+        self.board_tabs.fitted = fitted.or_else(|| {
+            (cached.is_none() && last.is_none()).then(|| (SavedViewport::of(self.camera), None))
+        });
         self.board_tabs.viewport = viewport_id.map(|id| Viewport {
             id,
             last: SavedViewport::of(self.camera),
             loading: cached.is_none() && last.is_none(),
         });
+    }
+
+    pub(super) fn fit_board(&mut self, viewport: Frame) {
+        if let Some(scene) = &self.scene {
+            Self::fit_camera(&mut self.camera, scene, viewport);
+            self.board_tabs.fitted = Some((SavedViewport::of(self.camera), None));
+        }
+    }
+
+    /// Fits the board again if the window has another size than when it was fitted, and nobody has
+    /// moved the view since.
+    pub(super) fn keep_board_fitted(&mut self, viewport: Frame, window: gpui::Size<gpui::Pixels>) {
+        let Some((view, room)) = &mut self.board_tabs.fitted else { return };
+        if *view != SavedViewport::of(self.camera) || room.get_or_insert(window) == &window {
+            return;
+        }
+        self.fit_board(viewport);
+        // The user did not choose this view, so there is nothing to come back to.
+        if let Some(viewport) = &mut self.board_tabs.viewport {
+            viewport.last = SavedViewport::of(self.camera);
+        }
     }
 
     pub(super) fn clear_active_tab(&mut self) {
@@ -1631,7 +1663,7 @@ mod tests {
         }
         let mut saved = Camera::default();
         saved.pan([120., 140.]);
-        tabs.parked.insert(a.clone(), Parked { camera: Some(saved), drafts: HashMap::new(), editor: None });
+        tabs.parked.insert(a.clone(), Parked { camera: Some(saved), fitted: None, drafts: HashMap::new(), editor: None });
         assert_eq!(tabs.remove(0), None);
         assert_eq!(tabs.active_key(), Some(&b));
         assert_eq!(tabs.remove(0), Some(0));
@@ -2025,7 +2057,7 @@ mod tests {
         let mut camera = Camera::default();
         camera.pan([-521., 12.]);
         camera.zoom_to(0.25, [40., 50.]);
-        tabs.parked.insert(a.clone(), Parked { camera: Some(camera), drafts: HashMap::new(), editor: None });
+        tabs.parked.insert(a.clone(), Parked { camera: Some(camera), fitted: None, drafts: HashMap::new(), editor: None });
         assert!(tabs.activate(b, None, "Different host".into(), false).is_none());
         let restored = tabs.activate(a, None, "Same host".into(), false).unwrap().camera.unwrap();
         assert_eq!(SavedViewport::of(restored), SavedViewport::of(camera));
@@ -2074,6 +2106,7 @@ mod tests {
 
             tabs.parked.insert(a.clone(), Parked {
                 camera: None,
+                fitted: None,
                 drafts: answering.take_drafts(),
                 editor: None,
             });

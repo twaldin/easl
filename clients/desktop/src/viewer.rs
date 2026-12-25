@@ -134,6 +134,8 @@ mod web_page;
 mod web_tiles;
 #[path = "work_panel.rs"]
 mod work_panel;
+#[path = "zoom_text.rs"]
+pub(crate) mod zoom_text;
 use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
@@ -165,17 +167,24 @@ use std::sync::Arc;
 use std::time::Instant;
 use switcher::Switcher;
 use terminal_view::Terminals;
+use zoom_text::ZoomText;
 
 const FOOTER: f64 = 44.;
-/// A tile header's height in screen pixels: the height of a tile's title bar on macOS.
+/// From this zoom up a tile shows its title and what it holds, all of it scaled with the board, a
+/// shape its text, and an arrow its caption. Below it, a tile is a card with its name.
+pub(crate) const BODY_ZOOM: f64 = 0.35;
+/// A tile header's height at 100%: the height of a tile's title bar on macOS.
 const TILE_HEADER: f64 = 26.;
 /// A group's title band, in board units: the group's to click, drag, or draw a marquee across.
 const GROUP_HEADER: f64 = 32.;
-/// The space above a tile's preview, and the height of its one line, in screen pixels.
+/// The size of a tile's title at 100%, and the least it is on screen while its header holds it.
+const TILE_TITLE: f32 = 13.;
+const LEAST_TITLE: f32 = 9.;
+/// The space above a tile's preview, and the height of its one line, at 100%.
 const PREVIEW_GAP: f64 = 6.;
 const PREVIEW_LINE: f64 = 16.;
-/// The least height that holds a tile's header and its whole preview line inside its 1 px edge.
-/// A shorter tile leaves the preview out rather than show part of it.
+/// The least height at 100% that holds a tile's header and its whole preview line inside its 1 px
+/// edge. A shorter tile leaves the preview out rather than show part of it.
 const PREVIEW_HEIGHT: f64 = 1. + TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE + 1.;
 const ZOOM_SCROLL_STEP: f64 = 48.;
 /// The most rows of body text under a tile's header.
@@ -186,10 +195,8 @@ const ARROW_HEAD: f32 = 12.;
 /// How far an arrow's head and line reach past its frame, in screen pixels: its head's half
 /// width, and half its line's width, anti-aliased.
 pub(crate) const ARROW_REACH: f64 = 8.;
-/// An arrow shows its head from 25% and its caption from 50%, which is also where a tile shows
-/// its title.
+/// An arrow shows its head from 25%.
 const HEAD_ZOOM: f64 = 0.25;
-const CAPTION_ZOOM: f64 = 0.5;
 /// The shortest segment that a caption sits on, in screen pixels.
 const CAPTION_SEGMENT: f32 = 48.;
 const CAPTION_HEIGHT: f64 = 20.;
@@ -422,6 +429,9 @@ enum Availability {
     Failed(String),
 }
 
+/// The link is fine, but the host takes no edits from this app.
+const READ_ONLY: &str = "Read only: update easld";
+
 impl Availability {
     fn badge(&self, scene: Option<&Scene>) -> (&'static str, u32) {
         match self {
@@ -434,6 +444,8 @@ impl Availability {
                 ("Captured snapshot (host closed board)", INK)
             }
             Self::Captured => ("Captured snapshot", INK),
+            // An older easld does not say which opening of the board this is, which every edit names.
+            Self::Live if scene.is_some_and(|scene| scene.opening.is_none()) => (READ_ONLY, MUTED),
             Self::Live => ("Live", INK),
             Self::Closed if scene.is_none() => ("Board closed", STALE),
             Self::Closed => ("Stale: board closed", STALE),
@@ -1098,9 +1110,27 @@ fn pixels(value: f64) -> Pixels {
     px(value as f32)
 }
 
-/// Whether a card is large enough on screen to show its title: from 50%, at least 64 × 20 px.
+/// Whether a card whose `frame` on screen is at `zoom` has room for what makes one `w` × `h` at
+/// 100%, its edges with it, which are 1 px at every zoom.
+fn holds(frame: Frame, zoom: f64, w: f64, h: f64) -> bool {
+    // Less what the zoom rounds off.
+    let room = |side: f64, least: f64| side - 2. >= (least - 2.) * zoom - 1e-6;
+    room(frame.w, w) && room(frame.h, h)
+}
+
+/// How many rows `row` high fit whole in `room`, whatever a zoom rounds off both.
+fn whole_rows(room: f64, row: f64) -> usize {
+    (room / row + 1e-6).floor().max(0.) as usize
+}
+
+/// Whether a card is drawn large enough to show its title, and has room for one.
 fn titled(frame: Frame, zoom: f64) -> bool {
-    zoom >= 0.5 && frame.w >= 64. && frame.h >= 20.
+    zoom >= BODY_ZOOM && holds(frame, zoom, 64., 20.)
+}
+
+/// Whether a tile shows what it holds under its title.
+fn bodied(frame: Frame, zoom: f64) -> bool {
+    titled(frame, zoom) && holds(frame, zoom, 0., PREVIEW_HEIGHT)
 }
 
 /// A card's corner radius on screen. A tile without its title is square: macOS scales a tile's
@@ -1109,7 +1139,7 @@ fn radius(frame: Frame, group: bool, zoom: f64) -> f64 {
     let corner: f64 = if group {
         10.
     } else if titled(frame, zoom) {
-        8.
+        8. * zoom
     } else {
         0.
     };
@@ -1203,17 +1233,17 @@ enum Surface {
 type SurfaceRect = ([f32; 4], Surface);
 
 /// Where a titled tile's surface lies at display `scale`, for the tile's logical `[left, top,
-/// right, bottom]` and corner `radius`, all as device pixel `[left, top, right, bottom]`: a quad
-/// for each corner, top left, top right, bottom left, then bottom right, and the opaque
-/// rectangles painted over them. Without its edge, as under a selected tile's ring, the header
-/// band and the body reach the tile's sides, and each edge is empty.
+/// right, bottom]`, corner `radius`, and height of its `header`, all as device pixel `[left, top,
+/// right, bottom]`: a quad for each corner, top left, top right, bottom left, then bottom right,
+/// and the opaque rectangles painted over them. Without its edge, as under a selected tile's ring,
+/// the header band and the body reach the tile's sides, and each edge is empty.
 ///
 /// GPUI rounds each side of a rectangle to the nearest device pixel, so at a fractional scale a
 /// 1 px strip can cover one device pixel or two. GPUI's own 1 px border is the same whole number
 /// of device pixels on every side of a quad, and so is each edge here.
 fn surface(
     [left, top, right, bottom]: [f32; 4],
-    radius: f32,
+    [radius, header]: [f32; 2],
     scale: f32,
     edged: bool,
 ) -> ([[f32; 4]; 4], [SurfaceRect; 8]) {
@@ -1224,7 +1254,7 @@ fn surface(
     // Where each corner's arc meets a straight side, and where the header band meets the body.
     let (arc_l, arc_t) = (snap(left + radius), snap(top + radius));
     let (arc_r, arc_b) = (snap(right - radius), snap(bottom - radius));
-    let band = snap(top + (1. + TILE_HEADER) as f32);
+    let band = snap(top + 1. + header);
     let (near_x, near_y) = (snap(left + radius * 2.), snap(top + radius * 2.));
     let (far_x, far_y) = (snap(right - radius * 2.), snap(bottom - radius * 2.));
     let corners = [
@@ -1254,14 +1284,14 @@ fn surface(
 /// border widens them. Here a quad shades each corner, and opaque rectangles, painted after, fill
 /// the rest and hide all of each corner quad but its arc. The tile must reach a whole corner below
 /// its header band, so that each lower corner is all body. See `surface`.
-fn tile_surface(radius: f64, edge: Option<u32>) -> Canvas<()> {
+fn tile_surface(radius: f64, header: f64, edge: Option<u32>) -> Canvas<()> {
     gpui::canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
             let scale = window.scale_factor();
             let (corners, rects) = surface(
                 [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()].map(f32::from),
-                radius as f32,
+                [radius, header].map(|side| side as f32),
                 scale,
                 edge.is_some(),
             );
@@ -1312,27 +1342,44 @@ fn drawing(kind: &Kind) -> bool {
     matches!(kind, Kind::Shape | Kind::Arrow)
 }
 
+/// The size on screen of a tile's title that is `natural` at 100%.
+fn title_size(natural: Pixels, zoom: f32) -> Pixels {
+    (natural * zoom).max(px(LEAST_TITLE.min(TILE_HEADER as f32 * zoom)))
+}
+
 struct CardText {
-    title: Pixels,
-    group_title: Pixels,
+    chrome: ChromeTextSize,
+    zoom: f32,
+    /// A tile's title and a group's, each with what of its size at 100% that is.
+    title: (Pixels, f32),
+    group_title: (Pixels, f32),
     detail: Pixels,
     compact_line: Option<gpui::DefiniteLength>,
-    terminal_agent: Pixels,
-    restart: Pixels,
 }
 
 impl CardText {
     fn new(chrome: ChromeTextSize, zoom: f64) -> Self {
+        let scale = zoom as f32;
+        let title = title_size(chrome.px(TILE_TITLE), scale);
+        let group_title = chrome.px((15. * scale).max(13.)).min(pixels(GROUP_HEADER * zoom / 1.2));
         Self {
-            title: chrome.px(13.),
-            group_title: chrome.px((15. * zoom).clamp(13., 15.) as f32)
-                .min(pixels(GROUP_HEADER * zoom / 1.2)),
-            detail: chrome.px(11.),
+            chrome,
+            zoom: scale,
+            title: (title, title / chrome.px(TILE_TITLE)),
+            group_title: (group_title, group_title / chrome.px(15.)),
+            detail: chrome.px(11.) * scale,
             // Keep the default line box unless enlarged text needs to fit the fixed header.
             compact_line: (chrome != ChromeTextSize::default()).then_some(gpui::relative(1.2)),
-            terminal_agent: chrome.px(120.),
-            restart: chrome.px(terminal_view::RESTART_WIDTH),
         }
+    }
+
+    /// A length that grows with the app's text and with the board.
+    fn px(&self, base: f32) -> Pixels {
+        self.chrome.px(base) * self.zoom
+    }
+
+    fn text(&self, text: impl Into<SharedString>) -> ZoomText {
+        ZoomText::new(text, self.zoom)
     }
 }
 
@@ -1432,7 +1479,9 @@ fn card(
 ) -> Div {
     let group = object.kind == Kind::Group;
     let positioned = div().absolute().left(pixels(frame.x)).top(pixels(frame.y));
+    let shows_body = !group && bodied(frame, zoom);
     let titled = titled(frame, zoom);
+    let header = TILE_HEADER * zoom;
     let corners = radius(frame, group, zoom);
     let edge = edge(group, titled);
     let typing = browser_typing || terminal.as_ref().is_some_and(terminal_view::Card::typing);
@@ -1442,12 +1491,12 @@ fn card(
         .overflow_hidden();
     // A titled tile with a whole corner below its header paints its own surface; see
     // `tile_surface`.
-    let painted = titled && !group && frame.h >= 1. + TILE_HEADER + corners;
+    let painted = titled && !group && frame.h >= 1. + header + corners;
     card = if painted {
         // Padding takes the place of the edge, so the header and preview sit inside it. Selected,
         // the tile paints no edge under the ring, which would show through at its rounded corners.
         card.p(px(1.)).child(
-            tile_surface(corners, (!selected).then_some(edge))
+            tile_surface(corners, header, (!selected).then_some(edge))
                 .absolute()
                 .top_0()
                 .left_0()
@@ -1482,45 +1531,48 @@ fn card(
             ImageArt::Preview(..) => Some("Snapshot".into()),
             _ => Some("Snapshot unavailable".into()),
         };
+        let gap = pixels(8. * zoom);
         let author = author.and_then(|name| {
             let (sides, title_size, weight) = if group {
-                (28. * zoom, text.group_title, gpui::FontWeight::SEMIBOLD)
+                (28., text.group_title.0 / text.zoom, gpui::FontWeight::SEMIBOLD)
             } else {
-                (16., text.title, gpui::FontWeight::MEDIUM)
+                (16., text.title.0 / text.zoom, gpui::FontWeight::MEDIUM)
             };
+            // All in the lengths of 100%.
+            let detail = text.chrome.px(11.);
             let mut style = window.text_style();
             let measure = |label: SharedString, size, style: &gpui::TextStyle| {
                 let run = style.to_run(label.len());
-                window.text_system().layout_line(label, size, &[run], None).width.ceil()
+                window.text_system().layout_line(label, detail, &[run], None).width.ceil() * (size / detail)
             };
-            let mut space = pixels(frame.w - sides - 2.);
+            let mut space = pixels(frame.w / zoom - sides - 2.);
             if let Some(snapshot) = &snapshot {
-                space -= px(8.) + measure(snapshot.clone(), text.detail, &style);
+                space -= px(8.) + measure(snapshot.clone(), detail, &style);
             }
             if space < px(160.) {
                 return None;
             }
-            let size = if group { text.detail.min(text.group_title) } else { text.detail };
             let shown = short_line(name);
             let shortened = shown != name;
             let label: SharedString = format!("by {shown}").into();
-            let natural = measure(label.clone(), size, &style);
+            let natural = measure(label.clone(), detail, &style);
             style.font_weight = weight;
             let width = author_width(natural, measure(title.clone(), title_size, &style), space);
-            let mark = div().ml_auto().w(width).flex_none().truncate()
-                .text_size(size).line_height(gpui::relative(1.2)).text_color(rgb(MUTED))
-                .child(label);
+            let mark = div().ml_auto().w(width * text.zoom).flex_none().truncate()
+                .text_size(text.detail).line_height(gpui::relative(1.2)).text_color(rgb(MUTED))
+                .child(text.text(label));
             Some(if width < natural || shortened {
                 let name: SharedString = name.to_owned().into();
                 mark.id(SharedString::from(format!("author-mark:{}", object.id)))
-                    .tooltip(move |_, cx| cx.new(|_| drawing_toolbar::Tip(name.clone(), size)).into())
+                    .tooltip(move |_, cx| cx.new(|_| drawing_toolbar::Tip(name.clone(), detail)).into())
                     .into_any_element()
             } else {
                 mark.into_any_element()
             })
         });
-        let title = div().truncate().child(title)
-            .when(author.is_some(), |title| title.min_w_0().mr(px(8.)));
+        let title = div().truncate()
+            .child(ZoomText::new(title, if group { text.group_title.1 } else { text.title.1 }))
+            .when(author.is_some(), |title| title.min_w_0().mr(gap));
         card = card.child(if group {
             // As on macOS, the title band scales with the board. Its text scales too, but never
             // below a tile title's size.
@@ -1531,17 +1583,17 @@ fn card(
                 .items_center()
                 .child(
                     title
-                        .text_size(text.group_title)
+                        .text_size(text.group_title.0)
                         .line_height(gpui::relative(1.2))
                         .font_weight(gpui::FontWeight::SEMIBOLD),
                 )
                 .children(author)
         } else {
-            let mut title = title.text_size(text.title).font_weight(gpui::FontWeight::MEDIUM);
+            let mut title = title.text_size(text.title.0).font_weight(gpui::FontWeight::MEDIUM);
             title.style().text.line_height = text.compact_line;
             div()
-                .h(pixels(TILE_HEADER))
-                .px_2()
+                .h(pixels(header))
+                .px(gap)
                 .flex()
                 .items_center()
                 .child(title)
@@ -1549,24 +1601,25 @@ fn card(
                     terminal
                         .as_ref()
                         .and_then(terminal_view::Card::label)
-                        .map(|label| terminal_label(label, typing, text.detail)),
+                        .map(|label| terminal_label(label, typing, text)),
                 )
                 .when(object.kind == Kind::Terminal, |header| {
                     header.child(terminal_view::header(object, terminal.as_ref(), text))
                 })
                 .children(snapshot.map(|label| {
-                    terminal_label(label, false, text.detail)
+                    terminal_label(label, false, text)
                         .when(author.is_some(), |status| status.flex_none())
                 }))
                 .children(author)
         });
-        if !group && frame.h >= PREVIEW_HEIGHT {
-            card = if let Some(content) = terminal.as_ref().and_then(|card| card.content(pixels(corners - 1.))) {
+        if shows_body {
+            card = if let Some(content) = terminal.as_ref().and_then(|card| card.content(pixels((corners - 1.).max(0.)), frame, zoom)) {
                 card.child(content)
             } else if let Some(reason) = terminal.as_ref().and_then(terminal_view::Card::reason) {
-                card.child(div().px_2().pt_2().text_size(px(12.)).text_color(rgb(MUTED)).child(reason.to_owned()))
+                card.child(div().px(gap).pt(gap).text_size(px(12. * text.zoom)).text_color(rgb(MUTED))
+                    .child(ZoomText::new(reason.to_owned(), text.zoom).room((frame.w / zoom - 18.) as f32)))
             } else if let ImageArt::Preview(image, span) = image {
-                let mut body = image_body(frame);
+                let mut body = image_body(frame, zoom);
                 let caption = object.image_caption.as_deref()
                     .filter(|_| body.h >= 2. * IMAGE_CAPTION * zoom)
                     .map(|caption| {
@@ -1574,16 +1627,16 @@ fn card(
                         body.h -= height;
                         div().absolute().left_0().right_0().bottom_0().h(pixels(height)).px(pixels(10. * zoom))
                             .line_height(pixels(height)).text_size(pixels(12. * zoom)).text_color(rgb(MUTED))
-                            .truncate().child(short_line(caption))
+                            .truncate().child(text.text(short_line(caption)))
                     });
                 card.child(image_tiles::paint(image, body, span * zoom as f32)).children(caption)
             } else if let Some(preview) = preview {
                 card.child(preview)
             } else if let ImageArt::Local(Some(image), _) = image {
-                let body = image_body(frame);
+                let body = image_body(frame, zoom);
                 card.child(web_tiles::backdrop(&object.kind, &image, body)).child(image_tiles::paint(image, body, f32::INFINITY))
             } else {
-                card.child(body(object, frame, notice(object, &image)))
+                card.child(body(object, frame, zoom, notice(object, &image)))
             };
         }
     }
@@ -1610,25 +1663,27 @@ fn author_width(natural: Pixels, title: Pixels, space: Pixels) -> Pixels {
 
 /// A terminal's status beside its title. Both ellipsize, so a long one on a narrow tile, such as
 /// `↑ 10000 · Typing`, leaves the title room.
-fn terminal_label(label: gpui::SharedString, typing: bool, size: Pixels) -> Div {
+fn terminal_label(label: gpui::SharedString, typing: bool, text: &CardText) -> Div {
     div()
         .ml_auto()
-        .pl_2()
+        .pl(px(8. * text.zoom))
         .truncate()
-        .text_size(size)
+        .text_size(text.detail)
         .text_color(rgb(if typing { FOCUS_RING } else { MUTED }))
-        .child(label)
+        .child(text.text(label))
 }
 
 /// Swift's `LocalImage.captionHeight`: the one-line strip under an image, at 100%.
 const IMAGE_CAPTION: f64 = 24.;
 
-fn image_body(frame: Frame) -> Frame {
-    Frame { x: 1., y: 1. + TILE_HEADER, w: frame.w - 2., h: frame.h - TILE_HEADER - 2. }
+/// What a tile's edge and its header leave of it, from the tile's own left top.
+fn image_body(frame: Frame, zoom: f64) -> Frame {
+    let header = TILE_HEADER * zoom;
+    Frame { x: 1., y: 1. + header, w: frame.w - 2., h: frame.h - header - 2. }
 }
 
-fn graph_body(frame: Frame) -> Frame {
-    let body = image_body(frame);
+fn graph_body(frame: Frame, zoom: f64) -> Frame {
+    let body = image_body(frame, zoom);
     Frame { x: frame.x + body.x, y: frame.y + body.y, ..body }
 }
 
@@ -1641,11 +1696,16 @@ fn short_line(text: &str) -> String {
         .collect()
 }
 
-/// How many whole rows of body text fit under a tile's header and inside its edge: at least one,
-/// for a tile tall enough to show a preview at all.
-fn body_rows(height: f64) -> usize {
-    let rows = ((height - (PREVIEW_HEIGHT - PREVIEW_LINE)) / PREVIEW_LINE).floor();
-    (rows.max(1.) as usize).min(BODY_ROWS)
+/// The height that a tile `height` px high on screen has for its text: inside its edges, 1 px each
+/// at every zoom, and under its header.
+fn text_room(height: f64, zoom: f64) -> f64 {
+    height - 2. - (TILE_HEADER + PREVIEW_GAP) * zoom
+}
+
+/// How many whole rows of body text fit there: at least one, for a tile tall enough to show a
+/// preview at all.
+fn body_rows(height: f64, zoom: f64) -> usize {
+    whole_rows(text_room(height, zoom), PREVIEW_LINE * zoom).clamp(1, BODY_ROWS)
 }
 
 /// What a tile's body says where its props give nothing to show: its kind, but nothing for a
@@ -1680,19 +1740,20 @@ fn notice(object: &BoardObject, image: &ImageArt) -> Option<Notice> {
 /// A tile's lines under its header. They stay inside its edge, 8 px in from each side, so that
 /// they never reach a rounded corner, and end on a whole row so that none is cut in half. A broken
 /// tile's diagnostic takes the first row.
-fn body(object: &BoardObject, frame: Frame, notice: Option<Notice>) -> Div {
-    let rows = body_rows(frame.h);
+fn body(object: &BoardObject, frame: Frame, zoom: f64, notice: Option<Notice>) -> Div {
+    let rows = body_rows(frame.h, zoom);
+    let room = Room { width: (frame.w / zoom - 18.) as f32, zoom: zoom as f32 };
     let text = div()
-        .px_2()
-        .pt(pixels(PREVIEW_GAP))
-        .text_size(px(12.))
-        .line_height(pixels(PREVIEW_LINE))
+        .px(pixels(8. * zoom))
+        .pt(pixels(PREVIEW_GAP * zoom))
+        .text_size(pixels(12. * zoom))
+        .line_height(pixels(PREVIEW_LINE * zoom))
         .text_color(rgb(MUTED));
     let hint: Option<&str> = match notice {
         Some(Notice::Broken(label)) => {
-            let text = text.child(diagnostic(label));
+            let text = text.child(diagnostic(label, room));
             return match object.body().filter(|_| rows > 1) {
-                Some(body) => text.child(lines(body, rows - 1)),
+                Some(body) => text.child(lines(body, rows - 1, room)),
                 None => text,
             };
         }
@@ -1702,44 +1763,51 @@ fn body(object: &BoardObject, frame: Frame, notice: Option<Notice>) -> Div {
     let Some(body) = object.body() else {
         return text
             .truncate()
-            .children(hint.or_else(|| placeholder(object)).map(str::to_owned));
+            .children(hint.or_else(|| placeholder(object)).map(|hint| room.text(hint)));
     };
     let hint = hint.or(body.hint.as_deref()).filter(|_| rows > 1);
     let budget = rows - usize::from(hint.is_some());
-    text.child(lines(body, budget)).children(hint.map(|hint| {
+    text.child(lines(body, budget, room)).children(hint.map(|hint| {
         div()
-            .h(pixels(PREVIEW_LINE))
+            .h(room.rows(1))
             .truncate()
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(rgb(INK))
-            .child(hint.to_owned())
+            .child(room.text(hint))
     }))
 }
 
+/// How wide the lines of a tile's body are at 100%, and the zoom that they are drawn at.
+#[derive(Clone, Copy)]
+struct Room {
+    width: f32,
+    zoom: f32,
+}
+
+impl Room {
+    fn text(self, text: &str) -> ZoomText {
+        ZoomText::new(text.to_owned(), self.zoom).room(self.width)
+    }
+
+    fn rows(self, rows: usize) -> Pixels {
+        px(rows as f32 * PREVIEW_LINE as f32 * self.zoom)
+    }
+}
+
 /// Up to `budget` rows of a body's lines, as its font sets them.
-fn lines(body: &Body, budget: usize) -> Div {
+fn lines(body: &Body, budget: usize, room: Room) -> Div {
     match body.font {
-        BodyFont::Mono => div().font_family(settings::mono()).text_size(px(11.)).children(
-            body.lines.iter().take(budget).map(|line| {
-                div()
-                    .h(pixels(PREVIEW_LINE))
-                    .truncate()
-                    .child(line.to_string())
-            }),
+        BodyFont::Mono => div().font_family(settings::mono()).text_size(px(11. * room.zoom)).children(
+            body.lines.iter().take(budget).map(|line| div().h(room.rows(1)).truncate().child(room.text(line))),
         ),
         BodyFont::Prose => {
             // Paragraphs wrap, and the block ends on a whole row, as each paragraph is whole
             // rows tall. Each takes a row at least, a blank line of fenced code too, so no
             // more than `budget` of them show.
             div()
-                .max_h(pixels(budget as f64 * PREVIEW_LINE))
+                .max_h(room.rows(budget))
                 .overflow_hidden()
-                .children(
-                    body.lines
-                        .iter()
-                        .take(budget)
-                        .map(|line| div().min_h(pixels(PREVIEW_LINE)).child(line.to_string())),
-                )
+                .children(body.lines.iter().take(budget).map(|line| div().min_h(room.rows(1)).child(room.text(line))))
         }
     }
 }
@@ -1747,17 +1815,18 @@ fn lines(body: &Body, budget: usize) -> Div {
 /// A broken tile's diagnostic, a row high: what is wrong, in the error ink on its own surface, so
 /// that it reads as a fault and not as what the tile holds. The surface reaches 4 px into the side
 /// padding, so its text has the room of a body line and starts where the lines below it do.
-fn diagnostic(label: &'static str) -> Div {
-    div().h(pixels(PREVIEW_LINE)).mx(px(-4.)).flex().child(
+fn diagnostic(label: &'static str, room: Room) -> Div {
+    let px = |length: f32| px(length * room.zoom);
+    div().h(room.rows(1)).mx(px(-4.)).flex().child(
         div()
             .min_w_0()
-            .px_1()
+            .px(px(4.))
             .rounded(px(3.))
             .bg(rgb(ERROR_SURFACE))
             .truncate()
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(rgb(ERROR))
-            .child(label),
+            .child(room.text(label)),
     )
 }
 
@@ -1784,9 +1853,9 @@ fn chip_width(caption: &str) -> f32 {
 /// segment, `CAPTION_CLEARANCE` px off its line, above it or right of an upright one, or else on
 /// the other side: the first of them that keeps that far off every segment, and so off the head,
 /// which reaches less far from its own. None does where no segment is `CAPTION_SEGMENT` px long,
-/// below `CAPTION_ZOOM`, or where the route crowds both sides.
+/// below `BODY_ZOOM`, or where the route crowds both sides.
 fn chip_spot(frame: Frame, path: &[[f64; 2]], zoom: f64, width: f32) -> Option<[f32; 4]> {
-    if zoom < CAPTION_ZOOM {
+    if zoom < BODY_ZOOM {
         return None;
     }
     let screen = |[x, y]: [f64; 2]| [((x - frame.x) * zoom) as f32, ((y - frame.y) * zoom) as f32];
@@ -2024,15 +2093,15 @@ fn interior(fill: Fill, color: u32) -> Option<gpui::Rgba> {
 
 /// A rectangle's or ellipse's own text, centered, in the lines that fit whole: an ellipse's is
 /// kept inside the box inscribed in it.
-fn shape_label(lines: &[Box<str>], frame: Frame, ellipse: bool) -> Option<Div> {
+fn shape_label(lines: &[Box<str>], frame: Frame, zoom: f64, ellipse: bool) -> Option<Div> {
     let (inset_x, inset_y) = if ellipse {
-        (frame.w * 0.15 + 4., frame.h * 0.15 + 2.)
+        (frame.w * 0.15 + 4. * zoom, frame.h * 0.15 + 2. * zoom)
     } else {
-        (8., 4.)
+        (8. * zoom, 4. * zoom)
     };
-    let (w, h) = (frame.w - inset_x * 2., frame.h - inset_y * 2.);
-    let rows = (h / PREVIEW_LINE).floor();
-    (w >= 24. && rows >= 1.).then(|| {
+    let (w, h, line) = (frame.w - inset_x * 2., frame.h - inset_y * 2., PREVIEW_LINE * zoom);
+    let rows = whole_rows(h, line);
+    (w / zoom >= 24. - 1e-6 && rows >= 1).then(|| {
         div()
             .absolute()
             .left(pixels(inset_x))
@@ -2044,16 +2113,16 @@ fn shape_label(lines: &[Box<str>], frame: Frame, ellipse: bool) -> Option<Div> {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .text_size(px(13.))
-            .line_height(pixels(PREVIEW_LINE))
+            .text_size(pixels(13. * zoom))
+            .line_height(pixels(line))
             .text_color(rgb(INK))
-            .children(lines.iter().take(rows as usize).map(|line| {
+            .children(lines.iter().take(rows).map(|text| {
                 div()
                     .max_w_full()
                     .flex_none()
-                    .h(pixels(PREVIEW_LINE))
+                    .h(pixels(line))
                     .truncate()
-                    .child(line.to_string())
+                    .child(ZoomText::new(text.to_string(), zoom as f32))
             }))
     })
 }
@@ -2163,14 +2232,14 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
                 if !selected {
                     bounds = bounds.child(outline);
                 }
-                if zoom >= CAPTION_ZOOM {
-                    bounds = bounds.children(shape_label(&shape.text, frame, false));
+                if zoom >= BODY_ZOOM {
+                    bounds = bounds.children(shape_label(&shape.text, frame, zoom, false));
                 }
             }
             ShapeKind::Ellipse => {
                 bounds = bounds.child(ellipse_art(frame, interior(shape.fill, color), color));
-                if zoom >= CAPTION_ZOOM {
-                    bounds = bounds.children(shape_label(&shape.text, frame, true));
+                if zoom >= BODY_ZOOM {
+                    bounds = bounds.children(shape_label(&shape.text, frame, zoom, true));
                 }
             }
             ShapeKind::Text => {
@@ -2258,23 +2327,26 @@ fn ink_layer(tiles: Vec<(Arc<RenderImage>, [i64; 2])>) -> Canvas<()> {
 
 /// A text shape's own `lines`, at its `size` times 20 px times the zoom, wrapped at the width of
 /// its `frame` on screen, as on the host. It shows the whole lines that fit the frame's height and
-/// nothing where not one does, or where its font is under 8 px.
+/// nothing where not one does. Below `BODY_ZOOM` only text of 8 px and more shows.
 fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64, color: u32) -> Option<Div> {
-    let size = (text_measure::SHAPE_TEXT * size * zoom).min(400.);
+    let natural = text_measure::SHAPE_TEXT * size;
+    let size = (natural * zoom).min(400.);
     let line = size * text_measure::SHAPE_LINE;
-    let rows = (frame.h / line).floor();
-    (size >= 8. && rows >= 1.).then(|| {
+    let rows = whole_rows(frame.h, line);
+    ((zoom >= BODY_ZOOM || size >= 8.) && rows >= 1).then(|| {
+        let scale = size / natural;
+        let room = (frame.w / scale) as f32;
         div()
             .absolute()
             .top_0()
             .left_0()
             .w_full()
-            .max_h(pixels(rows * line))
+            .max_h(pixels(rows as f64 * line))
             .overflow_hidden()
             .text_size(pixels(size))
             .line_height(pixels(line))
             .text_color(rgb(color))
-            .children(lines.iter().map(|line| div().child(line.to_string())))
+            .children(lines.iter().map(|line| div().child(ZoomText::new(line.to_string(), scale as f32).room(room))))
     })
 }
 
@@ -2764,8 +2836,8 @@ impl Viewer {
                 return None;
             }
             let frame = camera.screen_frame(frame);
-            let body = graph_body(frame);
-            (titled(frame, camera.zoom()) && frame.h >= PREVIEW_HEIGHT && viewport.intersects(body))
+            let body = graph_body(frame, camera.zoom());
+            (bodied(frame, camera.zoom()) && viewport.intersects(body))
                 .then(|| image_tiles::snapshot_tier(body, scale))
         }, window, cx);
     }
@@ -4830,12 +4902,6 @@ impl Viewer {
         cx.notify();
     }
 
-    fn fit_board(&mut self, viewport: Frame) {
-        if let Some(scene) = &self.scene {
-            Self::fit_camera(&mut self.camera, scene, viewport);
-        }
-    }
-
     fn toggle_zoom_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dialogs().into_iter().any(|open| open) {
             self.change_zoom_limit(window, cx);
@@ -5087,7 +5153,7 @@ impl Viewer {
         self.notes.begin(board.objects.len(), objects, |object| {
             let Some(frame) = object.drawable_frame() else { return false };
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
-            NoteLayout::at(self.camera.screen_frame(frame), zoom, object.content_zoom)
+            NoteLayout::new(self.camera.screen_frame(frame), zoom, object.content_zoom)
                 .is_some_and(|layout| viewport.intersects(layout.rows))
         });
         let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
@@ -5107,7 +5173,7 @@ impl Viewer {
             };
             let Some(frame) = object.drawable_frame() else { continue };
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
-            let live_path = object.arrow().filter(|_| zoom >= 0.5).and_then(|arrow| {
+            let live_path = object.arrow().filter(|_| zoom >= BODY_ZOOM).and_then(|arrow| {
                 arrow.with_code_anchors(|id, line| {
                     let y = self.code.anchor(id, line, || {
                         let code = index.object(&board.objects, id)?;
@@ -5143,8 +5209,8 @@ impl Viewer {
             let mut art = ImageArt::Static;
             let mut content = None;
             let rendered = image_tiles::rendered(&object.kind);
-            if (object.kind == Kind::Image || rendered) && titled(frame, zoom) && frame.h >= PREVIEW_HEIGHT {
-                let mut body = image_body(frame);
+            if (object.kind == Kind::Image || rendered) && bodied(frame, zoom) {
+                let mut body = image_body(frame, zoom);
                 body.x += frame.x;
                 body.y += frame.y;
                 if viewport.intersects(body) {
@@ -5164,7 +5230,7 @@ impl Viewer {
                         } else if matches!(art, ImageArt::Static) && self.images.asking() {
                             art = ImageArt::Local(None, Some("Loading…".into()));
                         }
-                        let body = image_body(frame);
+                        let body = image_body(frame, zoom);
                         content = self.browsers.paint(object, body).zip(self.browsers.local_image()).map(|(painted, image)| {
                             div().absolute().top_0().left_0().size_full()
                                 .child(web_tiles::backdrop(&object.kind, image, body)).child(painted)
@@ -5177,14 +5243,14 @@ impl Viewer {
                 && let Some(body) = browser_tiles::body(frame, zoom)
                 && viewport.intersects(body)
             {
-                browsers.push((object, browser_tiles::Look::of(object, body, zoom, scale)));
-                let body = browser_tiles::local_body(frame);
+                browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
+                let body = browser_tiles::local_body(frame, zoom);
                 if let Some(painted) = self.browsers.paint(object, body) {
                     content = Some(div().absolute().top_0().left_0().size_full().cursor(self.browsers.cursor(object)).child(painted));
                 } else {
-                    content = self.browser_blank(object, body, cx);
+                    content = self.browser_blank(object, body, zoom, cx);
                 }
-                notice = self.browser_notice(object, cx);
+                notice = self.browser_notice(object, zoom, cx);
             }
             if object.kind == Kind::Code
                 && let Some(layout) = CodeLayout::new(object, frame, zoom)
@@ -5214,7 +5280,7 @@ impl Viewer {
             }
             if object.kind == Kind::Note
                 && object.problem().is_none()
-                && let Some(layout) = NoteLayout::at(frame, zoom, object.content_zoom)
+                && let Some(layout) = NoteLayout::new(frame, zoom, object.content_zoom)
                 && viewport.intersects(layout.rows)
             {
                 let (body, wanted) = self.notes.observe(object, layout, cx);
@@ -5229,16 +5295,17 @@ impl Viewer {
             if object.kind == Kind::Question {
                 content = self.question_tile(board, object, frame, zoom, cx);
             }
-            if object.kind == Kind::Diagram && titled(frame, zoom) && frame.h >= PREVIEW_HEIGHT {
-                let body = graph_body(frame);
+            if object.kind == Kind::Diagram && bodied(frame, zoom) {
+                let body = graph_body(frame, zoom);
                 if viewport.intersects(body) {
-                    content = self.graphs.paint(object, body, board, cx);
+                    content = self.graphs.paint(object, body, zoom, board, cx);
                 }
             }
             if let Some((id, message)) = &self.link_notice && id == &object.id {
+                let px = |length: f32| px(length * zoom as f32);
                 notice = Some(div().absolute().left(px(4.)).right(px(4.)).bottom(px(3.))
-                    .px_1().rounded(px(3.)).bg(rgb(PANEL)).text_size(px(11.))
-                    .truncate().child(*message));
+                    .px(px(4.)).rounded(px(3.)).bg(rgb(PANEL)).text_size(px(11.))
+                    .truncate().child(ZoomText::new(*message, zoom as f32)));
             }
             // Its content is still kept above, so nothing starts over after the picture.
             if self.picture.as_ref().is_some_and(|picture| picture.hides(&object.id)) {
@@ -5258,14 +5325,11 @@ impl Viewer {
                 }
                 // A question's own title bar says who asks.
                 let question = object.kind == Kind::Question && content.is_some();
-                let author = (!self.hide_board_chrome && zoom >= 0.5 && !question).then(|| {
+                let author = (!self.hide_board_chrome && zoom >= BODY_ZOOM && !question).then(|| {
                     object.author_name(board).filter(|_| {
-                        let (header, sides) = if object.kind == Kind::Group {
-                            (GROUP_HEADER * zoom, 28. * zoom)
-                        } else {
-                            (TILE_HEADER, 16.)
-                        };
-                        frame.w >= 160. + sides + 2. && frame.h >= header + 2.
+                        let (header, sides) =
+                            if object.kind == Kind::Group { (GROUP_HEADER, 28.) } else { (TILE_HEADER, 16.) };
+                        holds(frame, zoom, 160. + sides + 2., header + 2.)
                     })
                 }).flatten();
                 Some(card(object, frame, zoom, is_selected, &card_text, CardContent {
@@ -5291,8 +5355,9 @@ impl Viewer {
                 && (!matches!(reason, attention::Reason::Blocked | attention::Reason::Done) || !titled(frame, zoom))
             {
                 overview.flush(&mut children);
+                // On the corner, clear of a title however small the tile is.
                 children.push(attention::dot(reason).absolute()
-                    .left(pixels(frame.x + 3.)).top(pixels(frame.y - 4.)).into_any_element());
+                    .left(pixels(frame.x - 4.)).top(pixels(frame.y - 4.)).into_any_element());
             }
         }
         overview.flush(&mut children);
@@ -5505,6 +5570,7 @@ impl Render for Viewer {
         self.answering.follow_selection(self.selection.single());
         self.follow_work_settings();
         let viewport = self.viewport(window);
+        self.keep_board_fitted(viewport, window.viewport_size());
         if let Some((started, from)) = self.zoom_clamp {
             let remaining = 1. - started.elapsed().as_secs_f64() / 0.14;
             if remaining <= 0. || self.camera.zoom() <= 1. {
@@ -6518,6 +6584,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_fitted_board_fits_a_resized_window_until_the_user_moves_the_view() {
+        with_keyboard_board(json!([
+            {"id":"obj_note", "type":"note", "rev":1, "z":0, "frame":{"x":0, "y":0, "w":3000, "h":2000}, "props":{}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, _, _| {
+                let resize = |viewer: &mut Viewer, w: f64| {
+                    viewer.keep_board_fitted(Frame { x: 0., y: 0., w, h: 900. }, gpui::size(pixels(w), px(944.)));
+                    viewer.camera.zoom()
+                };
+                viewer.fit_board(Frame { x: 0., y: 0., w: 700., h: 900. });
+                let narrow = resize(viewer, 700.);
+                let wide = resize(viewer, 1400.);
+                assert!(wide > 1.5 * narrow, "{narrow} -> {wide}");
+                viewer.camera.pan([8., 0.]);
+                assert_eq!(resize(viewer, 700.), wide, "the user's own view changed");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn selecting_a_note_or_shape_clears_only_the_stroke_failure_present_at_press() {
         with_keyboard_board(json!([
             {"id":"obj_note", "type":"note", "rev":1, "z":0,
@@ -6572,6 +6659,11 @@ mod tests {
             assert_eq!(badge, None);
             assert_eq!(text.as_ref(), format!("{label}   ·   Rev 2"));
         }
+        let board = |opening| Scene::from_snapshot(serde_json::from_value(json!({
+            "board": "brd_1", "root": "/", "revision": 2, "opening": opening, "objects": [],
+        })).unwrap());
+        assert_eq!(Availability::Live.badge(Some(&board(Some("o1")))).0, "Live");
+        assert_eq!(Availability::Live.badge(Some(&board(None))).0, READ_ONLY, "an easld from before edits names no opening");
         let (badge, text) = footer_text(Availability::Live.badge(None).0, "Rev 2".into(), true);
         assert_eq!(badge, Some("Live"));
         assert_eq!(text.as_ref(), "Rev 2");
@@ -6901,7 +6993,7 @@ mod tests {
                 press_viewer_key(viewer, window, cx, "ctrl-i");
                 assert!(viewer.composer_owns_input());
                 let source = viewer.scene.as_ref().unwrap().object("obj_source").unwrap();
-                let rows = NoteLayout::new(viewer.camera.screen_frame(source.frame), 1.).unwrap().rows;
+                let rows = NoteLayout::new(viewer.camera.screen_frame(source.frame), 1., 1.).unwrap().rows;
                 ([rows.x + 12., rows.y + PREVIEW_LINE / 2.], viewer.camera.offset)
             }).unwrap();
             viewer_pointer(handle, cx, position, true);
@@ -6941,7 +7033,7 @@ mod tests {
                 press_viewer_key(viewer, window, cx, "ctrl-shift-i");
                 assert!(viewer.composer_owns_input());
                 let graph = viewer.scene.as_ref().unwrap().object("obj_graph").unwrap();
-                let [x, y] = center(graph_body(viewer.camera.screen_frame(graph.frame)));
+                let [x, y] = center(graph_body(viewer.camera.screen_frame(graph.frame), viewer.camera.zoom()));
                 [x + 100., y]
             }).unwrap();
             viewer_pointer(handle, cx, position, true);
@@ -7210,7 +7302,7 @@ mod tests {
 
     #[test]
     fn a_terminal_status_label_ellipsizes_beside_the_title() {
-        let mut label = terminal_label("↑ 10000 · Typing".into(), false, px(11.));
+        let mut label = terminal_label("↑ 10000 · Typing".into(), false, &CardText::new(ChromeTextSize::default(), 1.));
         let style = label.style();
         assert_eq!(style.text.white_space, Some(gpui::WhiteSpace::Nowrap));
         assert!(matches!(style.text.text_overflow, Some(gpui::TextOverflow::Truncate(_))));
@@ -7331,14 +7423,14 @@ mod tests {
     #[test]
     fn a_tile_without_its_title_shows_an_edge_at_3_to_1_on_any_ground() {
         use crate::palette::contrast;
-        // Screen frames: a fitted overview, the 25% preset, just under 50%, and a tile too small
-        // for its title at 100%.
+        // Screen frames: a fitted overview, the 25% preset, just under `BODY_ZOOM`, and a tile too
+        // small for its title at 100%.
         let tile = |w, h| Frame { x: 0., y: 0., w, h };
         for (zoom, frame) in [
             (0.08, tile(24., 16.)),
             (0.1, tile(36., 24.)),
             (0.25, tile(90., 60.)),
-            (0.49, tile(176., 118.)),
+            (0.34, tile(122., 82.)),
             (1., tile(60., 120.)),
             (1., tile(200., 18.)),
         ] {
@@ -7355,7 +7447,7 @@ mod tests {
         }
         // A titled tile keeps the quiet separator: its title already marks it.
         let titled_tile = tile(200., 120.);
-        for zoom in [0.5, 1.] {
+        for zoom in [BODY_ZOOM, 1.] {
             assert!(titled(titled_tile, zoom));
             assert_eq!(edge(false, titled(titled_tile, zoom)), HAIRLINE);
         }
@@ -7396,7 +7488,7 @@ mod tests {
                 let (l, t) = (40 + n, 30 + n);
                 let (r, b) = (l + 300 + n, t + 150 + n);
                 let bounds = [l, t, r, b].map(|device| device as f32 / scale);
-                let (corners, rects) = surface(bounds, 8., scale, edged);
+                let (corners, rects) = surface(bounds, [8., TILE_HEADER as f32], scale, edged);
                 let snap = |logical| device_pixel(logical, scale) as i32;
                 let (arc_l, arc_t) = (snap(bounds[0] + 8.), snap(bounds[1] + 8.));
                 let (arc_r, arc_b) = (snap(bounds[2] - 8.), snap(bounds[3] - 8.));
@@ -8098,7 +8190,7 @@ mod tests {
         let frame = at([0., 0., 400., 150.]);
         // Segments of 100, 150, and 300 px at 100%.
         let jog = [[0., 0.], [100., 0.], [100., 150.], [400., 150.]];
-        // Below 25%, a line alone; from 25%, a head; from 50%, a caption on the longest segment.
+        // Below 25%, a line alone; from 25%, a head; from 35%, a caption on the longest segment.
         let art = |zoom| arrow_art(frame, &jog, zoom, Some(60.)).unwrap();
         let middle = |art: ArrowArt| {
             let [left, top, w, h] = art.chip.unwrap();
@@ -8106,7 +8198,7 @@ mod tests {
         };
         assert_eq!((art(0.1).head, art(0.1).chip), (None, None));
         assert!(art(0.25).head.is_some() && art(0.25).chip.is_none());
-        assert!(art(0.49).chip.is_none());
+        assert!(art(0.34).chip.is_none());
         // At 50% the segments are 50, 75, and 150 px, each long enough for a caption.
         assert!(near(middle(art(0.5)), [125., 75.]));
         assert!(near(middle(art(1.)), [250., 150.]));
@@ -8210,7 +8302,7 @@ mod tests {
         // view but its chip, centered on it, is not.
         assert!(!paints(frame));
         assert!(shows(arrow, frame, 1., &paints));
-        // Below 50% the chip is gone, and the arrow with it.
+        // Below 35% the chip is gone, and the arrow with it.
         assert!(!shows(arrow, frame, 0.25, &paints));
     }
 
@@ -8223,9 +8315,10 @@ mod tests {
         assert!(text_block(&text, 1., at([0., 0., 120., 24.]), 1., INK).is_some());
         assert!(text_block(&text, 0.5, at([0., 0., 120., 11.9]), 1., INK).is_none());
         assert!(text_block(&text, 0.5, at([0., 0., 120., 12.]), 1., INK).is_some());
-        // Nor does any frame below an 8 px font.
-        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.39, INK).is_none());
-        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.4, INK).is_some());
+        // Nor does any frame of the overview below an 8 px font.
+        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.34, INK).is_none());
+        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), BODY_ZOOM, INK).is_some());
+        assert!(text_block(&text, 2., at([0., 0., 120., 100.]), 0.34, INK).is_some());
     }
 
     #[test]
@@ -8247,19 +8340,18 @@ mod tests {
 
     #[test]
     fn body_rows_are_the_whole_rows_under_the_header_and_inside_the_edge() {
-        // The least tile that shows a preview holds exactly one row.
-        assert_eq!(body_rows(PREVIEW_HEIGHT), 1);
-        assert_eq!(body_rows(PREVIEW_HEIGHT + PREVIEW_LINE - 0.5), 1);
-        assert_eq!(body_rows(PREVIEW_HEIGHT + PREVIEW_LINE), 2);
-        for rows in 1..=BODY_ROWS {
-            let height = PREVIEW_HEIGHT + PREVIEW_LINE * (rows - 1) as f64;
-            assert_eq!(body_rows(height), rows);
-            // The rows, the header, the gap, and both edges all fit in the tile.
-            let used = 1. + TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE * rows as f64 + 1.;
-            assert!(used <= height);
+        for zoom in [BODY_ZOOM, 0.5, 0.75, 1., 2.] {
+            for rows in 1..=BODY_ROWS {
+                // The header, the gap, the rows, and both edges, which are 1 px at every zoom.
+                let height = 1. + (TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE * rows as f64) * zoom + 1.;
+                assert_eq!(body_rows(height, zoom), rows, "{zoom}");
+                assert_eq!(body_rows(height - 0.5, zoom), (rows - 1).max(1), "{zoom}");
+                // The least tile that shows a preview holds exactly one row.
+                let shows = |h| bodied(Frame { x: 0., y: 0., w: 200., h }, zoom);
+                assert!(shows(height) && shows(height - 0.5) == (rows > 1), "{zoom}");
+            }
+            assert_eq!(body_rows(1e9, zoom), BODY_ROWS);
         }
-        assert_eq!(body_rows(1e9), BODY_ROWS);
-        assert_eq!(body_rows(f64::MAX), BODY_ROWS);
     }
 
     #[test]
@@ -8345,14 +8437,14 @@ mod tests {
         let text: Vec<Box<str>> = ["a", "b", "c", "d"].map(Box::from).into();
         let frame = at([0., 0., 200., 40.]);
         // 40 px less 8 px of padding is two rows; an ellipse takes 15% off each side besides.
-        assert!(shape_label(&text, frame, false).is_some());
-        assert!(shape_label(&text, at([0., 0., 200., 16.]), false).is_none());
-        assert!(shape_label(&text, at([0., 0., 200., 24.]), true).is_none());
-        assert!(shape_label(&text, at([0., 0., 40., 100.]), false).is_some());
-        assert!(shape_label(&text, at([0., 0., 39., 100.]), false).is_none());
-        assert!(shape_label(&text, at([0., 0., 22., 100.]), true).is_none());
-        assert!(shape_label(&text, at([0., 0., 90., 100.]), true).is_some());
-        assert!(shape_label(&text, at([0., 0., f64::MAX, f64::MAX]), false).is_some());
+        assert!(shape_label(&text, frame, 1., false).is_some());
+        assert!(shape_label(&text, at([0., 0., 200., 16.]), 1., false).is_none());
+        assert!(shape_label(&text, at([0., 0., 200., 24.]), 1., true).is_none());
+        assert!(shape_label(&text, at([0., 0., 40., 100.]), 1., false).is_some());
+        assert!(shape_label(&text, at([0., 0., 39., 100.]), 1., false).is_none());
+        assert!(shape_label(&text, at([0., 0., 22., 100.]), 1., true).is_none());
+        assert!(shape_label(&text, at([0., 0., 90., 100.]), 1., true).is_some());
+        assert!(shape_label(&text, at([0., 0., f64::MAX, f64::MAX]), 1., false).is_some());
     }
 
     #[test]
