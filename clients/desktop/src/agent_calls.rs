@@ -640,11 +640,17 @@ async fn terminal_text(
 ) -> Result<(Arc<Tail>, usize), Failure> {
     const SETTLE: Duration = Duration::from_millis(150);
     const SETTLED: Duration = Duration::from_millis(1500);
+    // The host has it, or it would not have asked: one just made may not be on the board here yet.
+    let arrives = Instant::now() + Duration::from_secs(2);
     let mut fresh = false;
     // What it last said, and when it first said something.
     let mut last: Option<(Arc<Tail>, Instant)> = None;
     loop {
-        let look = this.update(cx, |viewer, cx| viewer.look_at_terminal(key, id, lines, cx)).map_err(|_| window_closed())??;
+        let look = this.update(cx, |viewer, cx| viewer.look_at_terminal(key, id, lines, cx)).map_err(|_| window_closed())?;
+        let look = match look {
+            Err(failure) if failure.code == "not_found" && Instant::now() < arrives => Look::Attaching(false),
+            look => look?,
+        };
         match look {
             Look::Done((tail, session)) => {
                 // Its session may end between the question and the answer: the next look says why.
@@ -930,6 +936,32 @@ mod tests {
                 test(viewer, cx).await;
                 cx.update(|cx| cx.quit());
             }).detach();
+        });
+    }
+
+    #[test]
+    fn a_call_waits_for_a_terminal_that_the_host_has_just_made() {
+        run(async |viewer, cx| {
+            let board = |objects: Value| keyboard_scene("brd_a", Some("o1"), objects);
+            let host = || Link::Socket("/fixture/new.sock".into());
+            let (key, this) = viewer.update(cx, |viewer, window, cx| {
+                (show(viewer, host(), board(json!([])), window, cx), cx.weak_entity())
+            }).unwrap();
+            let (mut calls, deadline) = (cx.clone(), Instant::now() + TERMINAL_TIMEOUT);
+            let mut read = std::pin::pin!(terminal_text(&this, &mut calls, &key, "obj_term", 10, deadline));
+            assert!(smol::future::poll_once(&mut read).await.is_none(), "it gave up on the terminal at once");
+            let _recorded = viewer.update(cx, |viewer, window, cx| {
+                show(viewer, host(), board(terminal()), window, cx);
+                record_terminal(viewer, "obj_term")
+            }).unwrap();
+            let answer = async {
+                let asked = until(viewer, cx, "the terminal was never read", |viewer| {
+                    viewer.terminals.session("obj_term")?.asked_tail()
+                }).await;
+                asked.try_send(Arc::new(Tail::default())).unwrap();
+                smol::future::pending().await
+            };
+            assert!(smol::future::or(read, answer).await.is_ok());
         });
     }
 
