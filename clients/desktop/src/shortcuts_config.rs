@@ -34,6 +34,9 @@ const PRIMARY_SHIFT: Modifiers = Modifiers {
     ..PRIMARY
 };
 const CONTROL_COMMAND: Modifiers = Modifiers { control: true, platform: true, ..PLAIN };
+// A tiling desktop takes Super for itself, so a tile's zoom is the board's with Alt there, as it is
+// with the wheel.
+const TILE_ZOOM: Modifiers = if MAC { CONTROL_COMMAND } else { PRIMARY_ALT };
 // Keep Command and Control distinct when mapping ⌃⌥⌘ to non-Mac keyboards.
 const THREE: Modifiers = Modifiers {
     control: true,
@@ -212,9 +215,9 @@ actions! {
     AllowExpandedZoom => ("toggleBoardZoomPast100", "Allow Board Zoom Past 100%", "View", None);
     AllowDiagonalBoardScrolling => ("toggleDiagonalBoardScrolling", "Allow Diagonal Board Scrolling", "View", None);
     LassoSelection => ("toggleLassoSelection", "Lasso Selection", "View", None);
-    IncreaseChromeTextSize => ("increaseChromeText", "Increase Chrome Text Size", "View", Some(binding("=", PRIMARY_ALT)));
-    DecreaseChromeTextSize => ("decreaseChromeText", "Decrease Chrome Text Size", "View", Some(binding("-", PRIMARY_ALT)));
-    ResetChromeTextSize => ("resetChromeText", "Reset Chrome Text Size", "View", Some(binding("0", PRIMARY_ALT)));
+    IncreaseChromeTextSize => ("increaseChromeText", "Increase Chrome Text Size", "View", if MAC { Some(binding("=", PRIMARY_ALT)) } else { None });
+    DecreaseChromeTextSize => ("decreaseChromeText", "Decrease Chrome Text Size", "View", if MAC { Some(binding("-", PRIMARY_ALT)) } else { None });
+    ResetChromeTextSize => ("resetChromeText", "Reset Chrome Text Size", "View", if MAC { Some(binding("0", PRIMARY_ALT)) } else { None });
     Address => ("focusBrowserAddress", "Focus Browser Address", "View", Some(binding("l", PRIMARY)));
     ReloadPage => ("reloadPage", "Reload Page", "View", Some(binding("r", PRIMARY)));
     NavigateBack => ("navigateBack", "Back", "View", Some(binding("[", PRIMARY)));
@@ -242,9 +245,9 @@ actions! {
     Text => ("textTool", "Text", "Board", Some(binding("t", PLAIN)));
     Draw => ("drawTool", "Draw", "Board", Some(binding("p", PLAIN)));
     FollowFiles => ("toggleFollowFiles", "Follow Files", "Object", None);
-    ZoomContentIn => ("zoomContentIn", "Zoom Content In", "Object", Some(binding("=", CONTROL_COMMAND)));
-    ZoomContentOut => ("zoomContentOut", "Zoom Content Out", "Object", Some(binding("-", CONTROL_COMMAND)));
-    ResetContentZoom => ("zoomContent", "Reset Content Zoom", "Object", Some(binding("0", CONTROL_COMMAND)));
+    ZoomContentIn => ("zoomContentIn", "Zoom Content In", "Object", Some(binding("=", TILE_ZOOM)));
+    ZoomContentOut => ("zoomContentOut", "Zoom Content Out", "Object", Some(binding("-", TILE_ZOOM)));
+    ResetContentZoom => ("zoomContent", "Reset Content Zoom", "Object", Some(binding("0", TILE_ZOOM)));
     GoToDefinition => ("goToDefinition", "Go to Definition", "Code", Some(binding("j", CONTROL_COMMAND)));
     OpenDefinitionInNewTile => ("openDefinitionInNewTile", "Open Definition in New Tile", "Code", Some(binding("j", THREE)));
     FindReferences => ("findReferences", "Find References", "Code", Some(binding("r", CONTROL_COMMAND)));
@@ -282,6 +285,17 @@ impl Action {
                 | Self::HideBoardChrome | Self::AllowDiagonalBoardScrolling | Self::LassoSelection
                 | Self::IncreaseChromeTextSize | Self::DecreaseChromeTextSize | Self::ResetChromeTextSize
         )
+    }
+
+    /// A chord that works beside the default one: the keys of a tile's zoom on a Mac.
+    fn second_binding(self) -> Option<Binding<&'static str>> {
+        let key = match self {
+            Self::ZoomContentIn => "=",
+            Self::ZoomContentOut => "-",
+            Self::ResetContentZoom => "0",
+            _ => return None,
+        };
+        (!MAC).then_some(binding(key, CONTROL_COMMAND))
     }
 
     fn validate(self, chord: Option<Binding<&str>>) -> Result<(), &'static str> {
@@ -522,12 +536,10 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::ZoomContentOut,
         Action::ResetContentZoom,
     ] {
-        if !overrides.contains_key(&action)
-            && overrides.values().any(|custom| {
-                custom.as_ref().map(Binding::borrow) == action.default_binding()
-            })
-        {
-            overrides.insert(action, None);
+        let taken = |chord| overrides.values().flatten().any(|custom| custom.borrow() == chord);
+        if !overrides.contains_key(&action) && action.default_binding().is_some_and(taken) {
+            let second = action.second_binding().filter(|&second| !taken(second));
+            overrides.insert(action, second.map(Binding::own));
         }
     }
     // Validate the final assignment rather than each override against intermediate defaults.
@@ -749,10 +761,9 @@ impl Shortcuts {
         let mut modifiers = event_modifiers(&key, stroke.modifiers, MAC);
         let key = bracket_key(&key, &mut modifiers);
         let chord = binding(key, modifiers);
-        Action::ALL
-            .iter()
-            .copied()
-            .find(|&action| assigned(self.overrides(), action) == Some(chord))
+        let find = |has: &dyn Fn(Action) -> bool| Action::ALL.iter().copied().find(|&action| has(action));
+        find(&|action| assigned(self.overrides(), action) == Some(chord))
+            .or_else(|| find(&|action| action.second_binding() == Some(chord) && self.is_default(action)))
     }
 
     /// What `stroke` asks of the app while a terminal has the keyboard. On macOS the app's chords

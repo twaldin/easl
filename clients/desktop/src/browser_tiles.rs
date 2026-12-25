@@ -262,6 +262,15 @@ pub(super) fn page_size(frame: Frame, content: f64) -> [f64; 2] {
     [body.w, body.h].map(|side| (side / content).round().max(1.))
 }
 
+fn stretch(object: &BoardObject, picture: &Picture) -> f32 {
+    let now = if object.kind == Kind::Browser {
+        page_size(object.frame, object.content_zoom)
+    } else {
+        super::web_tiles::body_size(object).map(|side| side / object.content_zoom)
+    };
+    image_tiles::stretch(picture.size, now)
+}
+
 pub(super) fn scale(object: &BoardObject, body: Frame, density: f32) -> f64 {
     ((body.w.max(body.h) * f64::from(density)).min(DISPLAY_EDGE)
         / object.frame.w.max(object.frame.h).max(1.))
@@ -744,6 +753,7 @@ impl Browsers {
             picture.image.clone(),
             body,
             f32::INFINITY,
+            stretch(object, picture),
             move |ok| {
                 let _ = painted.try_send(ok);
                 painted.close();
@@ -1263,7 +1273,7 @@ impl Viewer {
         {
             return None;
         }
-        let (body, target) = self.browser_target(job, picture, frame)?;
+        let (body, target) = self.browser_target(job, picture, object, frame)?;
         (if in_image { target.fit } else { body }).contains(position).then_some(target)
     }
 
@@ -1272,14 +1282,16 @@ impl Viewer {
         self.camera.screen_frame(frame)
     }
 
-    fn browser_target(&self, job: &Job, picture: &Picture, frame: Frame) -> Option<(Frame, Target)> {
+    fn browser_target(&self, job: &Job, picture: &Picture, object: &BoardObject, frame: Frame) -> Option<(Frame, Target)> {
         let body = if self.browsers.is_local(job.ticket) {
             bodied(frame, self.camera.zoom()).then(|| graph_body(frame, self.camera.zoom()))
         } else {
             body(frame, self.camera.zoom())
         }?;
         let raster = picture.image.size(0);
-        let fit = fit(body, [f64::from(raster.width.0), f64::from(raster.height.0)]);
+        let stretch = f64::from(stretch(object, picture));
+        let room = Frame { w: body.w * stretch, h: body.h * stretch, ..body };
+        let fit = fit(room, [f64::from(raster.width.0), f64::from(raster.height.0)]);
         Some((body, Target { ticket: job.ticket, fit, size: picture.size }))
     }
 
@@ -1290,7 +1302,7 @@ impl Viewer {
     fn current_target(&self, ticket: u64) -> Option<Target> {
         let job = self.browsers.active(ticket)?;
         let object = self.scene.as_ref()?.object(&job.id)?;
-        let (_, target) = self.browser_target(job, job.picture.as_ref()?, self.browser_frame(object))?;
+        let (_, target) = self.browser_target(job, job.picture.as_ref()?, object, self.browser_frame(object))?;
         Some(target)
     }
 

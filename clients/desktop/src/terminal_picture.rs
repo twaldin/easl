@@ -120,6 +120,11 @@ impl Cells {
     /// Before a window has measured its font.
     pub(super) const GUESS: Self = Self { size: 13., scale: 1., w: 8., h: 17., baseline: 13., line: 1. };
 
+    #[cfg(test)]
+    pub(super) fn of(w: f32, h: f32) -> Self {
+        Self { w, h, ..Self::GUESS }
+    }
+
     pub(super) fn width(&self) -> f32 {
         self.w / self.scale
     }

@@ -1636,7 +1636,8 @@ impl Tab {
         }
         drop(show);
         live.light(light);
-        live.lay(size, density.clamp(0.1, 4.));
+        // Chrome refuses a scale of more than 10.
+        live.lay(size, density.clamp(0.1, 10.));
         live.cast(format);
     }
 

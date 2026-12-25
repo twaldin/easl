@@ -146,6 +146,7 @@ pub struct BoardObject {
     /// What it lacks of what its kind shows, which its tile names in its place.
     #[cfg(feature = "viewer")]
     problem: Option<Problem>,
+    /// What a code or changes tile shows the source or the diff of.
     #[cfg(feature = "viewer")]
     pub code_source: Option<u64>,
     #[cfg(feature = "viewer")]
@@ -178,6 +179,9 @@ pub struct BoardObject {
     /// How large a tile draws its content under a title bar that keeps its size.
     #[cfg(feature = "viewer")]
     pub content_zoom: f64,
+    /// Its level and frame on the board, while it shows another level than that.
+    #[cfg(feature = "viewer")]
+    board_level: Option<(f64, Frame)>,
     /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
     /// `full_text` has all of it.
     body: Option<Box<Body>>,
@@ -470,6 +474,47 @@ impl BoardObject {
         self.shape.as_deref()
     }
 
+    /// How large it shows what it holds: a tile's content zoom, or the size of a text shape's text.
+    /// None for an object that has only one size.
+    #[cfg(feature = "viewer")]
+    pub fn level(&self) -> Option<f64> {
+        match self.kind {
+            Kind::Terminal | Kind::Browser | Kind::Code | Kind::Changes | Kind::Note | Kind::Html
+            | Kind::Question | Kind::Diagram => Some(self.content_zoom),
+            Kind::Shape => self.shape().filter(|shape| shape.kind == ShapeKind::Text).map(|shape| shape.text_size),
+            _ => None,
+        }
+    }
+
+    /// Its level on the board, whatever [`Self::show_level`] has it show.
+    #[cfg(feature = "viewer")]
+    pub fn board_level(&self) -> Option<f64> {
+        self.board_level.map(|(level, _)| level).or_else(|| self.level())
+    }
+
+    /// Its frame on the board, and the one that it has at `level`: a tile's stays, and a text
+    /// shape's grows with its text from its left top.
+    #[cfg(feature = "viewer")]
+    pub fn frames_at(&self, level: f64) -> [Frame; 2] {
+        let frame = self.board_level.map_or(self.frame, |(_, frame)| frame);
+        let grown = if self.kind == Kind::Shape { self.board_level().map_or(1., |now| level / now) } else { 1. };
+        [frame, Frame { w: frame.w * grown, h: frame.h * grown, ..frame }]
+    }
+
+    /// Shows it at `level`, ahead of the board. None shows it as the board has it.
+    #[cfg(feature = "viewer")]
+    pub fn show_level(&mut self, level: Option<f64>) {
+        let Some(on_board) = self.board_level() else { return };
+        let shown = level.unwrap_or(on_board);
+        let [frame, grown] = self.frames_at(shown);
+        self.board_level = level.map(|_| (on_board, frame));
+        self.frame = grown;
+        match &mut self.shape {
+            Some(shape) => shape.text_size = shown,
+            None => self.content_zoom = shown,
+        }
+    }
+
     /// Whether a scene draws this object: not hidden, with a frame to draw in, and, for an arrow,
     /// with a route.
     fn drawn(&self) -> bool {
@@ -589,7 +634,11 @@ impl<'de> Deserialize<'de> for BoardObject {
         #[cfg(feature = "viewer")]
         let author_label = (kind == Kind::Terminal).then(|| props.terminal_author()).flatten();
         #[cfg(feature = "viewer")]
-        let code_source = (kind == Kind::Code).then(|| props.code_source()).flatten();
+        let code_source = match kind {
+            Kind::Code => props.code_source(),
+            Kind::Changes => Some(props.changes_source()),
+            _ => None,
+        };
         #[cfg(feature = "viewer")]
         let file_root = matches!(kind, Kind::Code | Kind::Changes | Kind::Note)
             .then(|| text(props.root)).flatten();
@@ -605,7 +654,9 @@ impl<'de> Deserialize<'de> for BoardObject {
             })
         }).flatten();
         #[cfg(feature = "viewer")]
-        let live_code_source = code_source.is_some()
+        let content_zoom = if matches!(kind, Kind::Image | Kind::Video) { 1. } else { props.content_zoom() };
+        #[cfg(feature = "viewer")]
+        let live_code_source = kind == Kind::Code && code_source.is_some()
             && text(props.git_ref).is_none_or(|value| value.is_empty())
             && text(props.pinned_commit).is_none_or(|value| value.is_empty());
         #[derive(Deserialize)]
@@ -757,7 +808,9 @@ impl<'de> Deserialize<'de> for BoardObject {
             terminal_lifecycle: lifecycle.map(|lifecycle| lifecycle.state.into_owned()),
             terminal_needs_seen,
             #[cfg(feature = "viewer")]
-            content_zoom: props.content_zoom(),
+            content_zoom,
+            #[cfg(feature = "viewer")]
+            board_level: None,
             arrow,
             shape,
             rows,
@@ -1002,6 +1055,17 @@ impl Props<'_> {
         .map(|value| value.map(RawValue::get))
         .hash(&mut key);
         Some(key.finish())
+    }
+
+    #[cfg(feature = "viewer")]
+    fn changes_source(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut key = DefaultHasher::new();
+        [self.root, self.git_ref, self.base, self.head, self.paths]
+            .map(|value| value.map(RawValue::get))
+            .hash(&mut key);
+        key.finish()
     }
 
     /// What the tile lacks of what its kind shows. `preview` is a note's Markdown as `display` read

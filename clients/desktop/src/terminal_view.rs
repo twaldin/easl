@@ -11,7 +11,7 @@ use crate::terminal_pty::{Attach, AttachFailure, TerminalHost};
 use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link, Scene};
 use gpui::prelude::*;
 use gpui::{
-    Canvas, Context, Div, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    AnyElement, Canvas, Context, Div, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Task, TouchPhase,
     Window, div, point, px,
 };
@@ -405,7 +405,7 @@ enum ScrollRoute {
     Changes { id: String, rev: u64, layout: CodeLayout },
     Note { id: String, rev: u64 },
     Question { id: String },
-    Graph { id: String, rev: u64 },
+    Graph { id: String, rev: u64, zoom: f64 },
     Terminal {
         id: String,
         row: u16,
@@ -709,6 +709,12 @@ impl Terminals {
             self.discarded_scroll = Some(gesture.device);
         }
         ScrollGesture::cancel(&mut self.scroll, browsers);
+    }
+
+    /// Ends the gesture that `event` goes on with, whose momentum then scrolls nothing.
+    pub(super) fn discard_scroll(&mut self, event: &ScrollEvent, browsers: &Browsers) {
+        ScrollGesture::cancel(&mut self.scroll, browsers);
+        self.discarded_scroll = scroll_phase(event).map(|_| (event.source, matches!(event.delta, ScrollDelta::Pixels(_))));
     }
 
     pub(super) fn reset(&mut self, browsers: &Browsers) {
@@ -1762,8 +1768,8 @@ impl Viewer {
                     }
                     return true;
                 }
-                ScrollRoute::Graph { id, rev } => {
-                    if self.graphs.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), zoom) == Some(true) {
+                ScrollRoute::Graph { id, rev, zoom: content } => {
+                    if self.graphs.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), zoom * *content) == Some(true) {
                         cx.notify();
                     }
                     return true;
@@ -1895,11 +1901,12 @@ impl Viewer {
                     route = ScrollRoute::Question { id: id.clone() };
                 }
                 Kind::Diagram if bodied(frame, zoom) => {
-                    if let Some(repaint) = self.graphs.scroll_at(id, rev, delta, graph_body(frame, zoom), zoom, position) {
+                    let content = object.content_zoom;
+                    if let Some(repaint) = self.graphs.scroll_at(id, rev, delta, graph_body(frame, zoom), zoom * content, position) {
                         if repaint {
                             cx.notify();
                         }
-                        route = ScrollRoute::Graph { id: id.clone(), rev };
+                        route = ScrollRoute::Graph { id: id.clone(), rev, zoom: content };
                     }
                 }
                 _ => {}
@@ -1941,7 +1948,8 @@ fn pty_size(frame: Frame, cells: Cells) -> Option<PtySize> {
     let height = (frame.h - TILE_HEADER - 2. - 2. * TOP).max(0.);
     let cols = ((width / f64::from(cells.width())) as u16).min(240);
     let rows = ((height / f64::from(cells.height())) as u16).min(100);
-    (cols >= 12 && rows >= 3).then(|| grid_size(rows, cols, cells))
+    // Text of 800% leaves a tile of the usual size about ten columns.
+    (cols >= 4 && rows >= 1).then(|| grid_size(rows, cols, cells))
 }
 
 fn grid_size(rows: u16, cols: u16, cells: Cells) -> PtySize {
@@ -1969,7 +1977,7 @@ enum CardPhase<'a> {
 
 /// How a terminal's program is doing, at the right of its title. Restart shows under the pointer, and while there is no
 /// program.
-pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText) -> Div {
+pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText, zoom: Option<AnyElement>) -> Div {
     let status = object.terminal_lifecycle();
     let failed = terminal.is_some_and(|card| card.reason().is_some());
     let dot = match status {
@@ -1996,6 +2004,7 @@ pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &C
             div().truncate().max_w(text.px(120.)).text_color(rgb(MUTED)).text_size(text.detail)
                 .child(text.text(object.model().map_or_else(|| label.to_owned(), |model| format!("{label} · {model}"))))
         }))
+        .children(zoom)
         .children(restarting.then(|| div().flex_none().text_color(rgb(MUTED)).text_size(text.detail).child(text.text("Restarting"))))
         .children((!restarting).then(|| {
             let side = text.px(RESTART_WIDTH);
@@ -2158,6 +2167,19 @@ pub(super) mod tests {
             }
             assert_eq!(grid.hit([shown.x + shown.w - 1., shown.y + shown.h - 1.]), None, "{zoom}");
         }
+    }
+
+    #[test]
+    fn a_terminal_gets_the_columns_and_rows_that_its_zoom_leaves_room_for() {
+        let frame = Frame { x: 0., y: 0., w: 640., h: 400. };
+        let grid = |w, h, content: f32| {
+            let size = pty_size(frame, Cells::of(w * content, h * content)).unwrap();
+            (size.cols, size.rows)
+        };
+        assert_eq!([1., 0.5, 2., 8.].map(|content| grid(8., 17., content)), [(77, 21), (155, 42), (38, 10), (9, 2)]);
+        // The program hears of as many pixels as its cells have.
+        let size = pty_size(frame, Cells::of(16., 34.)).unwrap();
+        assert_eq!((size.pixel_width, size.pixel_height), (38 * 16, 10 * 34));
     }
 
     #[cfg(target_os = "linux")]

@@ -96,6 +96,16 @@ impl CodeInput {
         self.find.is_some()
     }
 
+    /// The tile `id` went from one revision to another, and shows the same source.
+    pub(in crate::viewer) fn revise(&mut self, id: &str, from: u64, to: u64) {
+        if let Some(selection) = self.selection.as_mut().filter(|s| s.id == id && s.rev == from) {
+            selection.rev = to;
+        }
+        if let Some(find) = self.find.as_mut().filter(|f| f.id == id && f.rev == from) {
+            find.rev = to;
+        }
+    }
+
     pub(super) fn style(
         &self,
         id: &str,

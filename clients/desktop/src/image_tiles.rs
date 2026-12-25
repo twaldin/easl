@@ -71,13 +71,27 @@ fn failure(error: &PreviewError) -> &'static str {
 }
 
 pub(super) fn paint(image: Arc<RenderImage>, body: Frame, span: f32) -> Canvas<()> {
-    paint_presented(image, body, span, |_| {})
+    paint_presented(image, body, span, 1., |_| {})
+}
+
+/// A page's picture that is still at another zoom: `stretch` times the size of its tile's `body`, from
+/// its left top, until the page draws again.
+pub(super) fn paint_stretched(image: Arc<RenderImage>, body: Frame, stretch: f32) -> Canvas<()> {
+    paint_presented(image, body, f32::INFINITY, stretch, |_| {})
+}
+
+/// How many times the size of its tile a page's picture shows, that has `drawn` in the page's own pixels where
+/// the page has `now`. One of another shape is not just at another zoom, and shows whole.
+pub(super) fn stretch(drawn: [f64; 2], now: [f64; 2]) -> f32 {
+    let [across, down] = [drawn[0] / now[0], drawn[1] / now[1]];
+    if (across - 1.).abs() < 0.01 || (across / down - 1.).abs() > 0.02 { 1. } else { across as f32 }
 }
 
 pub(super) fn paint_presented(
     image: Arc<RenderImage>,
     body: Frame,
     span: f32,
+    stretch: f32,
     presented: impl FnOnce(bool) + 'static,
 ) -> Canvas<()> {
     canvas(
@@ -85,12 +99,13 @@ pub(super) fn paint_presented(
         move |bounds, (), window, _| {
             let pixels = image.size(0);
             let (w, h) = (pixels.width.0 as f32, pixels.height.0 as f32);
-            let scale = (f32::from(bounds.size.width) / w).min(f32::from(bounds.size.height) / h).min(span);
+            let room = bounds.size.map(|side| side * stretch);
+            let scale = (f32::from(room.width) / w).min(f32::from(room.height) / h).min(span);
             let image_size = size(px(w * scale), px(h * scale));
             let fit = Bounds::new(
                 point(
-                    bounds.origin.x + (bounds.size.width - image_size.width) / 2.,
-                    bounds.origin.y + (bounds.size.height - image_size.height) / 2.,
+                    bounds.origin.x + (room.width - image_size.width) / 2.,
+                    bounds.origin.y + (room.height - image_size.height) / 2.,
                 ),
                 image_size,
             );

@@ -235,7 +235,8 @@ pub(super) enum Act {
 pub(super) enum Control {
     /// The board has the tile at another revision.
     Changed,
-    Size([f64; 2]),
+    /// How large the tile's body is at 100%, and what it holds.
+    Size([f64; 2], f64),
 }
 
 /// A tile's page, drawn.
@@ -340,7 +341,7 @@ impl Object {
         };
         Some(Self {
             rev: object["rev"].as_u64()?,
-            zoom: props["zoom"].as_f64().filter(|zoom| (0.1..=10.).contains(zoom)).unwrap_or(1.),
+            zoom: props["zoom"].as_f64().filter(|zoom| *zoom > 0. && object["type"] == "html").map_or(1., |zoom| zoom.clamp(0.25, 8.)),
             body,
             state: props["state"].as_object().cloned().unwrap_or_default(),
             behind: false,
@@ -482,6 +483,9 @@ struct Session {
     seen: AtomicBool,
     /// Whether the browser sends the page's pictures.
     casting: AtomicBool,
+    /// How many pixels of the page's window one of the page is. More than one draws text that a zoom
+    /// enlarges as sharp as the display is.
+    fine: Mutex<f64>,
     messages: Budget,
     requests: Budget,
     bytes: Budget,
@@ -519,6 +523,7 @@ impl Session {
             world: Mutex::new(None),
             seen: AtomicBool::new(false),
             casting: AtomicBool::new(false),
+            fine: Mutex::new(1.),
             messages: Budget::new(WAITING),
             requests: Budget::new(REQUESTS),
             bytes: Budget::new(IN_FLIGHT),
@@ -847,9 +852,8 @@ impl Session {
         }
         next.behind = object.behind || next.body != object.body;
         next.body = object.body.clone();
-        if next.zoom != object.zoom {
-            self.reshape(&next);
-        }
+        // The viewer tells that, which may be ahead of the host.
+        next.zoom = object.zoom;
         if next.state != object.state {
             let state = Value::Object(next.state.clone());
             self.page.post("Runtime.evaluate", json!({"expression": format!("window.canvasKit?.receiveState({state})")}));
@@ -859,8 +863,8 @@ impl Session {
 
     /// Lays the page out for its tile's size and zoom, and has its pictures follow.
     fn reshape(&self, object: &Object) {
-        let view = object.view(*self.size.lock().unwrap(), None);
-        self.page.resize(view);
+        let view = object.view(*self.size.lock().unwrap(), Some(self.page.display()));
+        *self.fine.lock().unwrap() = self.page.magnify(view);
         if self.casting.load(Ordering::SeqCst) {
             // A film's frames are cheaper as JPEG; text keeps its edges only as PNG.
             let format = if self.video.is_some() { json!({"format": "jpeg", "quality": 90}) } else { json!({"format": "png"}) };
@@ -1254,6 +1258,9 @@ async fn leave(session: &Session) -> Result<Drawn, Fault> {
         };
         session.memory.lock().unwrap().time = video.zip(time);
     }
+    // A capture has the page's own density, whatever its window is.
+    let view = session.object.lock().unwrap().view(*session.size.lock().unwrap(), Some(session.page.display()));
+    session.page.resize(view);
     let image = session.page.capture().await?;
     let object = session.object.lock().unwrap();
     let memory = *session.memory.lock().unwrap();
@@ -1307,9 +1314,11 @@ async fn run(
                 send(session, input, &mut wheel).await;
                 None
             }
-            Step::Control(Some(Control::Size(size))) => {
+            Step::Control(Some(Control::Size(size, zoom))) => {
                 *session.size.lock().unwrap() = size;
-                session.reshape(&session.object.lock().unwrap());
+                let mut object = session.object.lock().unwrap();
+                object.zoom = zoom;
+                session.reshape(&object);
                 None
             }
             Step::Control(Some(Control::Changed)) => {
@@ -1384,8 +1393,9 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
         return;
     }
     let page = &session.page;
+    let fine = *session.fine.lock().unwrap();
     let mut post = |event: &Value| {
-        let Some((method, params)) = input(event) else { return };
+        let Some((method, mut params)) = input(event) else { return };
         let gesture = match (event["kind"].as_str(), event["action"].as_str()) {
             (Some("mouse"), Some("down")) => Some(Gesture::Click),
             (Some("key"), Some("down")) if event["repeat"] != true => {
@@ -1398,6 +1408,11 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
         }
         if event["kind"] == "scroll" {
             wheel.sent(event);
+        }
+        for key in ["x", "y", "deltaX", "deltaY"] {
+            if let Some(at) = params[key].as_f64() {
+                params[key] = (at * fine).into();
+            }
         }
         page.post(method, params);
     };
@@ -1452,7 +1467,8 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
         let Some(Sent { id, metadata }) = frame.params() else { break };
         let Some(image) = smol::unblock(move || picture(frame.json(), format)).await else { break };
         let (painted, done) = channel::bounded(1);
-        let picture = Picture { image, size: [metadata.width, metadata.height], painted };
+        let fine = *session.fine.lock().unwrap();
+        let picture = Picture { image, size: [metadata.width, metadata.height].map(|side| side / fine), painted };
         if output.send(Output::Picture(picture)).await.is_err() {
             break;
         }

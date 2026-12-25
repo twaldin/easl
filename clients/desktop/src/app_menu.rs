@@ -219,9 +219,16 @@ impl Viewer {
             }
             Action::ReviewBranch if browse && self.drag.is_none() => self.review_branch(window, cx),
             Action::FollowFiles if browse && self.drag.is_none() => self.toggle_follow_files(),
-            Action::ZoomContentIn if browse && self.drag.is_none() => self.zoom_content(ContentZoom::In),
-            Action::ZoomContentOut if browse && self.drag.is_none() => self.zoom_content(ContentZoom::Out),
-            Action::ResetContentZoom if browse && self.drag.is_none() => self.zoom_content(ContentZoom::To(1000)),
+            // Also while an answer is written in its own tile.
+            Action::ZoomContentIn | Action::ZoomContentOut | Action::ResetContentZoom
+                if self.drag.is_none() && (browse || self.answering.place == crate::answering::Place::Tile) =>
+            {
+                self.zoom_content(match action {
+                    Action::ZoomContentIn => ContentZoom::In,
+                    Action::ZoomContentOut => ContentZoom::Out,
+                    _ => ContentZoom::To(1000),
+                });
+            }
             Action::GoToDefinition | Action::OpenDefinitionInNewTile | Action::FindReferences | Action::ShowOutline
                 if canvas =>
             {

@@ -25,7 +25,8 @@ pub(super) type DiagramResult = Result<Arc<Diagram>, Failure>;
 #[derive(Clone, Debug)]
 pub(super) enum DiagramState {
     Source,
-    Rendering(u64),
+    /// Drawn for another width, and shown until it is drawn for this one.
+    Old(DiagramResult),
     Shown(DiagramResult),
 }
 
@@ -344,14 +345,14 @@ impl Document {
             let mut marker = block.marker;
             if let Some(fence) = &block.fence {
                 let status = match fence.request.map(|index| diagrams.get(index)) {
-                    Ok(Some(DiagramState::Shown(Ok(diagram)))) => {
+                    Ok(Some(DiagramState::Shown(Ok(diagram)) | DiagramState::Old(Ok(diagram)))) => {
                         if !rows.push(block.kind, inset, marker, "".into(), Art::Diagram(diagram.clone())) {
                             truncated = true;
                             break;
                         }
                         continue;
                     }
-                    Ok(Some(DiagramState::Shown(Err(failure)))) => Some(failure.label()),
+                    Ok(Some(DiagramState::Shown(Err(failure)) | DiagramState::Old(Err(failure)))) => Some(failure.label()),
                     Ok(_) => None,
                     Err(label) => Some(label),
                 };
@@ -1052,6 +1053,30 @@ pub(super) fn row_count(rows: &[Row]) -> usize {
     rows.last().map_or(0, |row| row.slots.end)
 }
 
+/// How much of the note is above the row `at`, in letters: the same however its text wraps.
+pub(super) fn place(rows: &[Row], at: f64) -> f64 {
+    let mut above = 0.;
+    for row in rows {
+        let part = (at - row.slots.start as f64) / row.slots.len() as f64;
+        if part < 1. {
+            return above + part.max(0.) * row.letters();
+        }
+        above += row.letters();
+    }
+    above
+}
+
+/// The row that has `place` above it.
+pub(super) fn row_at(rows: &[Row], mut place: f64) -> f64 {
+    for row in rows {
+        if place < row.letters() {
+            return row.slots.start as f64 + place / row.letters() * row.slots.len() as f64;
+        }
+        place -= row.letters();
+    }
+    row_count(rows) as f64
+}
+
 #[derive(Debug)]
 pub(super) struct Row {
     text: SharedString,
@@ -1067,6 +1092,14 @@ pub(super) struct Row {
 impl Row {
     pub(super) fn is_footer(&self) -> bool {
         matches!(self.art, Art::Footer)
+    }
+
+    /// How many letters it has, and one for a row without.
+    fn letters(&self) -> f64 {
+        if let Art::Table { cells, .. } = &self.art {
+            return cells.iter().flat_map(|cell| &cell.rows).map(Self::letters).sum();
+        }
+        self.text.bytes().filter(|byte| !byte.is_ascii_whitespace()).count().max(1) as f64
     }
 
     fn paint(

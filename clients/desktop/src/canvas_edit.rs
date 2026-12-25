@@ -429,6 +429,7 @@ impl Viewer {
 
     /// Zooms the content of what is selected, which a tile that has the keyboard always is.
     pub(super) fn zoom_content(&mut self, zoom: ContentZoom) {
+        self.end_wheel_zoom();
         if self.edit_scene().is_some() {
             self.edits.queue_zoom(&self.selection, zoom);
             self.drain_edits();
@@ -1301,8 +1302,8 @@ pub(super) enum ContentZoom {
 }
 
 impl ContentZoom {
-    /// The levels that In and Out step through, in thousandths: a browser's.
-    const LEVELS: [u32; 17] = [250, 330, 500, 670, 750, 800, 900, 1000, 1100, 1250, 1500, 1750, 2000, 2500, 3000, 4000, 5000];
+    /// The levels that In and Out step through, in thousandths: a browser's, and the most there is.
+    const LEVELS: [u32; 18] = [250, 330, 500, 670, 750, 800, 900, 1000, 1100, 1250, 1500, 1750, 2000, 2500, 3000, 4000, 5000, 8000];
 
     /// The level it takes `level` to, if that is another one.
     pub fn step(self, level: u32) -> Option<u32> {
@@ -1313,14 +1314,9 @@ impl ContentZoom {
         }
     }
 
-    /// The content zoom of `object`, if it has one that shows: a text shape's is its text's size.
+    /// The level of `object` on the board, if it has one.
     pub fn level(object: &BoardObject) -> Option<u32> {
-        let zoom = match object.kind {
-            Kind::Terminal | Kind::Browser | Kind::Code | Kind::Changes | Kind::Note | Kind::Html | Kind::Question => object.content_zoom,
-            Kind::Shape => object.shape().filter(|shape| shape.kind == ShapeKind::Text)?.text_size,
-            _ => return None,
-        };
-        Some((zoom * 1000.).round() as u32)
+        object.board_level().map(|level| (level * 1000.).round() as u32)
     }
 
     /// What it changes of `object`, and from what.
@@ -1330,16 +1326,16 @@ impl ContentZoom {
         if object.kind != Kind::Shape {
             return Some((DrawingChange::Zoom(level), DrawingChange::Zoom(next)));
         }
-        let grown = f64::from(next) / f64::from(level);
-        let frame = Frame { w: object.frame.w * grown, h: object.frame.h * grown, ..object.frame };
-        Some((DrawingChange::TextSize(level, object.frame), DrawingChange::TextSize(next, frame)))
+        let [frame, grown] = object.frames_at(f64::from(next) / 1000.);
+        Some((DrawingChange::TextSize(level, frame), DrawingChange::TextSize(next, grown)))
     }
 }
 
 fn current_style(object: &BoardObject, change: DrawingChange) -> Option<DrawingChange> {
     match change {
         DrawingChange::Zoom(_) => ContentZoom::level(object).map(DrawingChange::Zoom),
-        DrawingChange::TextSize(..) => ContentZoom::level(object).map(|size| DrawingChange::TextSize(size, object.frame)),
+        DrawingChange::TextSize(..) => ContentZoom::level(object)
+            .map(|size| DrawingChange::TextSize(size, object.frames_at(f64::from(size) / 1000.)[0])),
         DrawingChange::Color(_) => object.shape().map(|shape| shape.color)
             .or_else(|| object.arrow().map(|arrow| arrow.color)).map(DrawingChange::Color),
         DrawingChange::Fill(_) => object.shape()
@@ -1713,6 +1709,13 @@ impl Edits {
         }
     }
 
+    /// Whether the board does not have every zoom yet that was asked for.
+    pub fn zooming(&self) -> bool {
+        self.queued.iter().any(|(edit, _)| matches!(edit, QueuedEdit::Zoom(..)))
+            || matches!(&self.pending, Some(Pending { action: PendingAction::Style(targets), .. })
+                if matches!(targets[0].after, DrawingChange::Zoom(_) | DrawingChange::TextSize(..)))
+    }
+
     pub fn queue_replay(&mut self, direction: Replay) {
         if self.queued.iter().filter(|(edit, _)| matches!(edit, QueuedEdit::Replay(_))).count() >= REPLAY_LIMIT {
             self.notice = Some("Undo and redo queue is full.".into());
@@ -1940,13 +1943,20 @@ impl Edits {
             }
             (PendingAction::Style(targets), Ok(EditOutcome::Updated)) => {
                 self.landed(pending.step);
-                let level = match targets[0].after {
+                let mut levels = targets.iter().filter_map(|target| match target.after {
                     DrawingChange::Zoom(level) | DrawingChange::TextSize(level, _) => Some(level),
                     _ => None,
-                };
+                });
+                let zoomed = levels.next().map(|level| {
+                    if levels.all(|other| other == level) {
+                        format!("Content zoom {}%", (level + 5) / 10).into()
+                    } else {
+                        "Content zoomed.".into()
+                    }
+                });
                 self.styles.insert(pending.step, targets);
-                if let Some(level) = level {
-                    self.notice = Some(format!("Content zoom {}%", (level + 5) / 10).into());
+                if zoomed.is_some() {
+                    self.notice = zoomed;
                     return Finished::Edit;
                 }
                 "Drawing style updated."
@@ -2680,12 +2690,63 @@ mod tests {
         assert_eq!(changes(undo), [("obj_note".to_owned(), DrawingChange::Zoom(1300))]);
         edits.finish(Ok(EditOutcome::Updated));
 
-        for (zoom, step) in [(5., ContentZoom::In), (0.25, ContentZoom::Out), (1.5, ContentZoom::To(1500))] {
+        for (zoom, step) in [(8., ContentZoom::In), (0.25, ContentZoom::Out), (1.5, ContentZoom::To(1500))] {
             let mut note = Selection::default();
             note.select("obj_note");
             edits.queue_zoom(&note, step);
             assert!(edits.next_queued_edit(&board(json!({"markdown": "a", "zoom": zoom}), 3)).is_none());
         }
+    }
+
+    #[test]
+    fn a_wheel_that_showed_many_levels_saves_the_last_as_one_step() {
+        let board = |zoom: f64, size: f64, revision: u64| {
+            let objects = [("obj_note", "note", json!({"markdown": "a", "zoom": zoom})), ("obj_text", "shape", json!({"kind": "text", "text": "a", "textSize": size}))]
+                .map(|(id, kind, props)| json!({
+                    "id": id, "type": kind, "z": 1, "rev": revision,
+                    "frame": {"x": 10, "y": 20, "w": 80. * size, "h": 60. * size}, "props": props,
+                }));
+            Scene::from_snapshot(serde_json::from_str(&json!({
+                "board": "brd_zoom", "opening": "open_zoom", "root": "/edit", "revision": revision, "objects": objects,
+            }).to_string()).unwrap())
+        };
+        let changes = |edit: Edit| match edit.action {
+            EditAction::Batch { edit: BatchEdit::Restyle { changes }, .. } => {
+                changes.into_iter().map(|(_, _, change)| change).collect::<Vec<_>>()
+            }
+            other => panic!("{other:?}"),
+        };
+        let mut scene = board(1.3, 1., 1);
+        let mut edits = Edits::default();
+        for (id, level, before, after) in [
+            ("obj_note", 1.87, DrawingChange::Zoom(1300), DrawingChange::Zoom(1870)),
+            (
+                "obj_text", 2., DrawingChange::TextSize(1000, Frame { x: 10., y: 20., w: 80., h: 60. }),
+                DrawingChange::TextSize(2000, Frame { x: 10., y: 20., w: 160., h: 120. }),
+            ),
+        ] {
+            let object = scene.objects.iter_mut().find(|object| object.id == id).unwrap();
+            for shown in [1.4, 3., level] {
+                object.show_level(Some(shown));
+                assert_eq!(object.level(), Some(shown));
+            }
+            let mut tile = Selection::default();
+            tile.select(id);
+            edits.queue_zoom(&tile, ContentZoom::To((level * 1000.) as u32));
+            assert!(edits.zooming());
+            assert_eq!(changes(edits.next_queued_edit(&scene).unwrap()), [after]);
+            assert!(edits.zooming());
+            edits.finish(Ok(EditOutcome::Updated));
+            assert!(!edits.zooming());
+
+            let zoomed = if id == "obj_note" { board(1.87, 1., 2) } else { board(1.3, 2., 2) };
+            let undo = edits.replay(scene.epoch, Replay::Undo, Some(&zoomed)).unwrap();
+            assert_eq!(changes(undo), [before]);
+            edits.finish(Ok(EditOutcome::Updated));
+        }
+        let text = scene.objects.iter_mut().find(|object| object.id == "obj_text").unwrap();
+        text.show_level(None);
+        assert_eq!((text.level(), text.frame), (Some(1.), Frame { x: 10., y: 20., w: 80., h: 60. }));
     }
 
     #[test]

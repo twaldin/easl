@@ -1091,6 +1091,24 @@ impl Page {
         self.post("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display));
     }
 
+    /// Pixels to a point of the display that the browser started for.
+    pub(super) fn display(&self) -> f64 {
+        self.lease.client.display
+    }
+
+    /// Lays a live page out as `view`, which has a scale. Its frames have as many pixels as its window, so
+    /// that is as many times larger than the page as this says, and its input is in the window's.
+    pub(super) fn magnify(&self, view: View) -> f64 {
+        let display = self.display();
+        let [w, h] = view.sides();
+        let mut metrics = view.metrics(display);
+        let fine = metrics["deviceScaleFactor"].as_f64().filter(|density| *density > 0.).unwrap_or(display) / display;
+        (metrics["scale"], metrics["dontSetVisibleSize"]) = (fine.into(), true.into());
+        self.post("Emulation.setVisibleSize", json!({"width": (w * fine).round(), "height": (h * fine).round()}));
+        self.post("Emulation.setDeviceMetricsOverride", metrics);
+        fine
+    }
+
     /// Sends the page's frames from now on, as `format` has them. The page lays out as `view`.
     pub(super) fn screencast(&self, view: View, mut format: Value) {
         if let Some([w, h]) = view.frame(self.lease.client.display) {

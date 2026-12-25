@@ -126,6 +126,8 @@ mod code_search;
 mod terminal_view;
 #[path = "text_measure.rs"]
 mod text_measure;
+#[path = "tile_zoom.rs"]
+mod tile_zoom;
 #[path = "update.rs"]
 pub(crate) mod update;
 #[path = "web_engine.rs"]
@@ -290,6 +292,9 @@ pub(crate) struct Viewer {
     drag: Option<Drag>,
     edits: Edits,
     zoom_scroll: f64,
+    /// The tile whose title bar the pointer is in.
+    hovered_title: Option<String>,
+    wheel_zoom: Option<tile_zoom::WheelZoom>,
     zoom_clamp: Option<(Instant, f64)>,
     chrome_text: Option<ChromeTextSize>,
     diagonal_scroll: Option<bool>,
@@ -595,6 +600,8 @@ fn open_with_config(
             drag: None,
             edits: Edits::default(),
             zoom_scroll: 0.,
+            hovered_title: None,
+            wheel_zoom: None,
             menu_cursor: None,
             zoom_clamp: None,
             chrome_text: None,
@@ -1475,6 +1482,7 @@ struct CardContent<'a> {
     author: Option<&'a str>,
     preview: Option<Div>,
     title: Option<&'a str>,
+    zoom_control: Option<tile_zoom::ZoomControl>,
 }
 
 fn card(
@@ -1483,7 +1491,7 @@ fn card(
     zoom: f64,
     selected: bool,
     text: &CardText,
-    CardContent { terminal, image, preview, author, browser_typing, title }: CardContent<'_>,
+    CardContent { terminal, image, preview, author, browser_typing, title, zoom_control }: CardContent<'_>,
     window: &Window,
 ) -> Div {
     let group = object.kind == Kind::Group;
@@ -1555,6 +1563,9 @@ fn card(
                 window.text_system().layout_line(label, detail, &[run], None).width.ceil() * (size / detail)
             };
             let mut space = pixels(frame.w / zoom - sides - 2.);
+            if let Some(control) = &zoom_control {
+                space -= px(8.) + control.width;
+            }
             if let Some(snapshot) = &snapshot {
                 space -= px(8.) + measure(snapshot.clone(), detail, &style);
             }
@@ -1600,6 +1611,9 @@ fn card(
         } else {
             let mut title = title.text_size(text.title.0).font_weight(gpui::FontWeight::MEDIUM);
             title.style().text.line_height = text.compact_line;
+            let alone = author.is_none() && snapshot.is_none();
+            let mut control = zoom_control.map(|control| control.element);
+            let restart = (object.kind == Kind::Terminal).then(|| terminal_view::header(object, terminal.as_ref(), text, control.take()));
             div()
                 .group("title-bar")
                 .h(pixels(header))
@@ -1613,14 +1627,13 @@ fn card(
                         .and_then(terminal_view::Card::label)
                         .map(|label| terminal_label(label, typing, text)),
                 )
-                .when(object.kind == Kind::Terminal, |header| {
-                    header.child(terminal_view::header(object, terminal.as_ref(), text))
-                })
+                .children(restart)
                 .children(snapshot.map(|label| {
                     terminal_label(label, false, text)
                         .when(author.is_some(), |status| status.flex_none())
                 }))
                 .children(author)
+                .children(control.map(|control| div().flex_none().pl(gap).when(alone, |control| control.ml_auto()).child(control)))
         });
         if shows_body {
             card = if let Some(content) = terminal.as_ref().and_then(|card| card.content(pixels((corners - 1.).max(0.)), frame, zoom)) {
@@ -2816,7 +2829,9 @@ impl Viewer {
             self.code.pause();
             self.changes.pause();
         } else {
-            self.code.sync(scope, self.generation, scene);
+            for (id, from, to) in self.code.sync(scope, self.generation, scene) {
+                self.code_input.revise(&id, from, to);
+            }
             self.changes.sync(scope, self.generation, scene);
             self.sync_note_previews();
         }
@@ -2866,7 +2881,8 @@ impl Viewer {
         self.notes.sync(self.link, self.generation, self.scene.as_ref());
     }
 
-    fn install(&mut self, scene: Scene, viewport: Frame) {
+    fn install(&mut self, mut scene: Scene, viewport: Frame) {
+        self.keep_wheel_zoom(&mut scene);
         self.terminals.install(&scene);
         self.browsers.prune(&scene);
         if scene.closed {
@@ -3734,8 +3750,8 @@ impl Viewer {
                     return;
                 }
             }
-            let tile_command = matches!(action, Some(Action::LeaveTile | Action::ZoomContentIn | Action::ZoomContentOut
-                | Action::ResetContentZoom))
+            let zoom = matches!(action, Some(Action::ZoomContentIn | Action::ZoomContentOut | Action::ResetContentZoom));
+            let tile_command = zoom || action == Some(Action::LeaveTile)
                 || matches!(action, Some(Action::Address | Action::ReloadPage))
                     && self.browser_typing(window).is_some();
             // The physical editing chords still belong to the tile after a canvas rebind.
@@ -3751,7 +3767,7 @@ impl Viewer {
             }
             if let Some(action) = action.filter(|_| heading.is_none())
                 && self.keyboard.is_focused(window)
-                && matches!(self.answering.keys(), Keys::Browse)
+                && (matches!(self.answering.keys(), Keys::Browse) || zoom && self.answering.place == Place::Tile)
             {
                 cx.stop_propagation();
                 if !held && !self.answering.repeats(key) {
@@ -4856,7 +4872,7 @@ impl Viewer {
         if self.size_work(event.position.x.into(), event.dragging(), cx) {
             return;
         }
-        if std::mem::take(&mut self.review.redrawn) {
+        if std::mem::take(&mut self.review.redrawn) || self.title_under_pointer(window) != self.hovered_title.as_deref() {
             cx.notify();
         }
         if self.terminal_move(event, cx) || self.code_drag(event.position, event.dragging(), window, cx)
@@ -5245,6 +5261,15 @@ impl Viewer {
                             div().absolute().top_0().left_0().size_full()
                                 .child(web_tiles::backdrop(&object.kind, image, body)).child(painted)
                         });
+                        if content.is_none()
+                            && let ImageArt::Local(Some(image), _) = &art
+                            && let stretch = self.web.stretch(object)
+                            && stretch != 1.
+                        {
+                            content = Some(div().absolute().top_0().left_0().size_full()
+                                .child(web_tiles::backdrop(&object.kind, image, body))
+                                .child(image_tiles::paint_stretched(image.clone(), body, stretch)));
+                        }
                     }
                 }
             }
@@ -5302,13 +5327,14 @@ impl Viewer {
                     diagrams.push(object);
                 }
             }
+            let mut zoom_control = titled(frame, zoom).then(|| self.zoom_control(object, frame, zoom, cx)).flatten();
             if object.kind == Kind::Question {
-                content = self.question_tile(board, object, frame, zoom, cx);
+                content = self.question_tile(board, object, frame, zoom, &mut zoom_control, cx);
             }
             if object.kind == Kind::Diagram && bodied(frame, zoom) {
                 let body = graph_body(frame, zoom);
                 if viewport.intersects(body) {
-                    content = self.graphs.paint(object, body, zoom, board, cx);
+                    content = self.graphs.paint(object, body, zoom * object.content_zoom, board, cx);
                 }
             }
             if let Some((id, message)) = &self.link_notice && id == &object.id {
@@ -5345,6 +5371,7 @@ impl Viewer {
                 Some(card(object, frame, zoom, is_selected, &card_text, CardContent {
                     terminal, image: art, preview: content, author, browser_typing: browser_typing && is_selected,
                     title: if question { Some("") } else { self.code.follow_title(object) },
+                    zoom_control,
                 }, window)
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
                     .children(notice)
@@ -5593,6 +5620,7 @@ impl Render for Viewer {
             }
         }
         self.save_board_viewport();
+        self.settle_wheel_zoom();
         let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
         self.reveal_browser(window, cx);
@@ -5644,6 +5672,7 @@ impl Render for Viewer {
         };
         self.replay_review(window, cx);
         self.follow_page(viewport, window, cx);
+        self.hovered_title = self.title_under_pointer(window).map(str::to_owned);
         let (mut board, details) = self.draw_board(viewport, ink, window, cx);
         self.refresh_snapshots(window, cx);
         let window_width = window.viewport_size().width;
@@ -5749,6 +5778,9 @@ impl Render for Viewer {
                 if !event.modifiers.secondary(cx) {
                     viewer.zoom_scroll = 0.;
                 }
+                if !event.modifiers.secondary(cx) || !event.modifiers.alt {
+                    viewer.end_wheel_zoom();
+                }
             }))
             .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, _| {
                 viewer.turn_to_panel(event, window);
@@ -5808,6 +5840,10 @@ impl Render for Viewer {
                         return;
                     }
                     viewer.attention.focus_tile = None;
+                    if viewer.wheel_zooms_tile(event, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     let viewport = viewer.viewport(window);
                     let zooming = event.modifiers.secondary(cx);
                     if viewer.content_scroll(event, zooming, viewport, cx) {

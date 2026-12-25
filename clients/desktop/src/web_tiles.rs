@@ -107,6 +107,7 @@ struct Live {
     place: Place,
     rev: u64,
     size: [f64; 2],
+    zoom: f64,
     control: Sender<Control>,
     label: Option<SharedString>,
 }
@@ -270,6 +271,13 @@ impl WebTiles {
             entry.label.clone()
         };
         Some(Art::Local(image, label))
+    }
+
+    /// How many times the size of `object`'s tile its still shows.
+    pub(super) fn stretch(&self, object: &BoardObject) -> f32 {
+        let Some(entry) = self.entries.get(&object.id) else { return 1. };
+        let Some(still) = &entry.still else { return 1. };
+        super::image_tiles::stretch(still.size, entry.size.map(|side| side / object.content_zoom))
     }
 
     /// What the still of `id` may take: all but what the others in view have.
@@ -572,17 +580,17 @@ impl Viewer {
     /// Ends the page the user is in once its tile is no longer the one selected or out of view,
     /// and tells it of the tile's changes.
     pub(super) fn follow_page(&mut self, viewport: Frame, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.selected_page(viewport).map(|object| (object.id.clone(), object.rev, body_size(object)));
+        let shown = self.selected_page(viewport).map(|object| (object.id.clone(), object.rev, body_size(object), object.content_zoom));
         if let Some(live) = &mut self.web.live {
             match shown {
-                Some((id, rev, size)) if id == live.id => {
+                Some((id, rev, size, zoom)) if id == live.id => {
                     if rev != live.rev {
                         live.rev = rev;
                         let _ = live.control.try_send(Control::Changed);
                     }
-                    if size != live.size {
-                        live.size = size;
-                        let _ = live.control.try_send(Control::Size(size));
+                    if (size, zoom) != (live.size, live.zoom) {
+                        (live.size, live.zoom) = (size, zoom);
+                        let _ = live.control.try_send(Control::Size(size, zoom));
                     }
                 }
                 _ => self.browsers.end_local(),
@@ -642,14 +650,14 @@ impl Viewer {
             self.web.next = Some(object.id.clone());
             return true;
         }
-        let (id, rev, size) = (object.id.clone(), object.rev, body_size(object));
+        let (id, rev, size, zoom) = (object.id.clone(), object.rev, body_size(object), object.content_zoom);
         let entry = self.web.entries.entry(id.clone()).or_default();
         let memory = entry.memory;
         // A page that was left is not what opens again.
         let known = entry.key.filter(|_| entry.still.as_ref().is_some_and(|still| still.scale.is_some()));
         let (image, laid) = match &entry.still {
             Some(still) => (still.image.clone(), still.size),
-            None => (self.images.snapshot(&id).cloned().unwrap_or_else(|| blank(size)), size),
+            None => (self.images.snapshot(&id).cloned().unwrap_or_else(|| blank(size)), size.map(|side| side / zoom)),
         };
         let Some(place) = self.web.place.clone().filter(|place| place.is(&link, scene)) else { return false };
         let source = source(scene, &id, link, size);
@@ -658,7 +666,7 @@ impl Viewer {
         let (control, controls) = channel::bounded(16);
         let (acts, asked) = channel::unbounded();
         self.web.absent = None;
-        self.web.live = Some(Live { id: id.clone(), ticket, place: place.clone(), rev, size, control, label: Some("Loading…".into()) });
+        self.web.live = Some(Live { id: id.clone(), ticket, place: place.clone(), rev, size, zoom, control, label: Some("Loading…".into()) });
         let (engine, display) = (self.web.engine.clone(), window.scale_factor());
         let (leave, left) = channel::bounded(1);
         cx.background_executor().spawn(async move {
@@ -875,7 +883,7 @@ mod tests {
         visit(&mut tiles, "b", "two");
         assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
         let enter = |tiles: &mut WebTiles| tiles.live = Some(Live {
-            id: "obj_page".into(), ticket: 1, place: tiles.place.clone().unwrap(), rev: 1, size, control: channel::bounded(1).0, label: None,
+            id: "obj_page".into(), ticket: 1, place: tiles.place.clone().unwrap(), rev: 1, size, zoom: 1., control: channel::bounded(1).0, label: None,
         });
         let rest = |tiles: &mut WebTiles, time| {
             let live = tiles.live.take().unwrap();
@@ -934,7 +942,7 @@ mod tests {
         // The last picture of a page that the user left with its board counts too.
         let size = [2048.; 2];
         let live = Live {
-            id: "obj_page".into(), ticket: 1, place: tiles.left[4].0.clone(), rev: 1, size, control: channel::bounded(1).0, label: None,
+            id: "obj_page".into(), ticket: 1, place: tiles.left[4].0.clone(), rev: 1, size, zoom: 1., control: channel::bounded(1).0, label: None,
         };
         tiles.rest(&live, drawn(2100, 2), |_| gone += 1);
         assert_eq!((gone, left(&tiles)), (4, vec!["d".into(), "e".into()]));
@@ -1036,7 +1044,7 @@ mod tests {
                     let opening = viewer.browsers.occupy(LOCAL, viewer.scene.as_ref().unwrap().object("obj_page").unwrap());
                     viewer.web.live = Some(Live {
                         id: "obj_page".into(), ticket: opening.ticket, place: viewer.web.place.clone().unwrap(), rev: 1,
-                        size: [1.; 2], control: channel::bounded(1).0, label: Some("Loading…".into()),
+                        size: [1.; 2], zoom: 1., control: channel::bounded(1).0, label: Some("Loading…".into()),
                     });
                     opening
                 };

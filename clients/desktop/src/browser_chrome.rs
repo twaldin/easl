@@ -701,7 +701,7 @@ impl Viewer {
         cx.notify();
     }
 
-    fn chrome_press(&self, id: &str, event: &MouseDownEvent) -> bool {
+    pub(super) fn chrome_press(&self, id: &str, event: &MouseDownEvent) -> bool {
         if event.button != MouseButton::Left
             || self.tool != Tool::Select
             || self.space_down

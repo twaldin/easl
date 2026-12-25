@@ -259,7 +259,8 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | File | Review Branch | Ctrl+Alt+Cmd+R on macOS, Ctrl+Alt+Super+R on Linux, Ctrl+Alt+Win+R on Windows |
 | File | New HTML Tile | Shift+Primary+H |
 | View | Hide Board Chrome | Ctrl+Alt+Y on Linux, Alt+Primary+T on macOS and Windows |
-| View | Increase, Decrease, Reset Chrome Text Size | Alt+Primary+=, Alt+Primary+−, Alt+Primary+0 |
+| View | Increase, Decrease, Reset Chrome Text Size | Cmd+Option+=, Cmd+Option+−, Cmd+Option+0 on macOS; unbound on Linux and Windows |
+| Object | Zoom Content In, Zoom Content Out, Reset Content Zoom | Ctrl+Cmd+=, Ctrl+Cmd+−, Ctrl+Cmd+0 on macOS; Ctrl+Alt+=, Ctrl+Alt+−, Ctrl+Alt+0 on Linux and Windows, where Super or Win instead of Alt also works |
 | View | Allow Diagonal Board Scrolling | Unbound |
 | View | Lasso Selection | Unbound |
 | Edit | Select All, Copy, Paste | Primary+A, Primary+C, Primary+V |
@@ -295,6 +296,17 @@ Live updates and retry keep your pan and zoom. Retry uses the host's current rev
 Selecting a marked tile, typing in it, or keeping it in view at a readable zoom acknowledges the marker on the host. **View ▸ Clear Attention Markers** clears markers on the current board. It does not answer asks or change an agent's status. **Back** retraces a jump, including across tabs.
 
 Find, **Go to Next Needs-You**, and links to board objects give the destination a brief highlight.
+
+### Zoom one tile
+
+Each tile has a zoom of its own for what it holds: a terminal, code, changes, note, question, HTML, browser or diagram tile, or a text shape, from 25% to 800%. The tile keeps its size. A terminal gets more or fewer columns and rows, and a page or a note wraps again.
+
+- **Wheel**: hold Ctrl+Alt (Cmd+Option on macOS) and turn the wheel over the tile. Code, changes, notes and questions zoom around the pointer; a page and a terminal keep their top. Nothing else on the board moves.
+- **Title bar**: point at it for `− 100% +`. Click the percentage for 100%. A tile at another zoom always shows its percentage.
+- **Keys**: Ctrl+Alt+=, Ctrl+Alt+− and Ctrl+Alt+0 (Ctrl+Cmd on macOS), also while you type in the tile. Ctrl+Super works too, where the desktop leaves it to apps. In a web page, Ctrl+= and Ctrl+− (Cmd on macOS) do the same.
+- **Menu**: right-click ▸ **Content Zoom**.
+
+Several selected tiles zoom together, each from its own level. The zoom is saved on the board. One wheel gesture is one step to undo.
 
 ### Use a live terminal
 
@@ -351,8 +363,6 @@ A terminal program that uses the mouse, and a web page, get the right button the
 **New Terminal Here**, **New Note Here**, **Paste** and the other items of the empty board put what they create where you clicked.
 
 **Edit Here** on a row of a code or changes tile opens that file at that line in your editor, in a new terminal tile beside it. It runs on the board's host. The editor is `$VISUAL`, or else `$EDITOR`, as your shell on that host sets them; without either it is `nvim` or `vi`.
-
-**Content Zoom** (Ctrl+Super+= and Ctrl+Super+-, 0 for 100%) sets the text size of a terminal, code, changes, note, question, HTML or browser tile, or of a text shape, between 25% and 500%. The size is saved on the board and undoes like any edit.
 
 **Copy as Image** (Ctrl+Shift+C) and **Save as PNG** (Ctrl+Shift+E) take a picture of the selection at 100%, or at the largest zoom that fits the window. The picture has what the tiles show now, not what you would scroll to, and never more pixels than the window. The app reads its own window for it, so the other tiles go away for a moment. This works on Linux only. On Wayland it goes through the desktop's screenshot portal, which may ask you first. niri 26.04 refuses that with more than one monitor.
 

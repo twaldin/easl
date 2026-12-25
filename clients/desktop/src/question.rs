@@ -4,6 +4,7 @@
 use super::content_links::{links, web};
 use super::file_open::media_link;
 use super::note_editor::input_handler;
+use super::tile_zoom::ZoomControl;
 use super::{
     BODY_ZOOM, ChromeTextSize, PREVIEW_LINE, TILE_HEADER, Viewer, ZoomText, bodied, drawing_toolbar::Tip, ellipse, paint,
     pixels, short_line, stroke, title_size,
@@ -53,6 +54,8 @@ struct Scroll {
     options: usize,
     /// How large the tile was drawn as it scrolled there.
     zoom: f32,
+    /// How far under its top it stays where it is as that changes. None: at its top.
+    held: Option<f64>,
 }
 
 impl Questions {
@@ -64,6 +67,13 @@ impl Questions {
         let to = (at.y - pixels(rows * PREVIEW_LINE)).clamp(-handle.max_offset().y, px(0.));
         handle.set_offset(point(at.x, to));
         to != at.y
+    }
+
+    /// Has the tile of `id` keep what is `y` pixels under its title where it is as its text gets another size.
+    pub(super) fn hold(&self, id: &str, y: f64) {
+        if let Some(scroll) = self.scrolls.borrow_mut().get_mut(id) {
+            scroll.held = Some(y);
+        }
     }
 
     fn slides(&self, id: &str, place: Place) -> bool {
@@ -783,15 +793,16 @@ impl Viewer {
     /// What the tile of the question `object` shows, drawn at `frame` on screen: over the whole
     /// tile, its title bar included. None where the tile is too small.
     pub(super) fn question_tile(
-        &self, scene: &Scene, object: &BoardObject, frame: Frame, zoom: f64, cx: &mut Context<Self>,
+        &self, scene: &Scene, object: &BoardObject, frame: Frame, zoom: f64, control: &mut Option<ZoomControl>,
+        cx: &mut Context<Self>,
     ) -> Option<Div> {
         if !bodied(frame, zoom) {
             return None;
         }
         let title = Sizes { chrome: self.chrome_text(), zoom: zoom as f32 };
         let sizes = Sizes { zoom: (zoom * object.content_zoom) as f32, ..title };
-        let pad = if frame.w / zoom < 300. - 1e-6 { 12. } else { 16. };
-        let room = pixels((frame.w / zoom - 2.) / object.content_zoom) - sizes.chrome.px(2. * pad);
+        let natural_pad = if frame.w / zoom < 300. - 1e-6 { 12. } else { 16. };
+        let room = pixels((frame.w / zoom - 2.) / object.content_zoom) - sizes.chrome.px(2. * natural_pad);
         let card = Card { id: object.id.clone().into(), place: Place::Tile, sizes, room: Some(room), cx };
         let ask = scene.asks.iter().find(|ask| ask.id == object.id);
         let (heading, items, first, footer) = if let Some(ask) = ask {
@@ -809,16 +820,16 @@ impl Viewer {
             let scroll = scrolls.entry(object.id.clone()).or_default();
             scroll.options = first;
             // It stays at the same part of the question as the tile grows and shrinks.
-            if scroll.zoom != sizes.zoom {
+            let before = std::mem::replace(&mut scroll.zoom, sizes.zoom);
+            let held = px(scroll.held.take().unwrap_or_default() as f32);
+            if before != sizes.zoom && before != 0. {
                 let at = scroll.handle.offset();
-                if at.y != px(0.) {
-                    scroll.handle.set_offset(point(at.x, at.y * (sizes.zoom / scroll.zoom)));
-                }
-                scroll.zoom = sizes.zoom;
+                let y = (at.y - held) * (sizes.zoom / before) + held;
+                scroll.handle.set_offset(point(at.x, y.min(px(0.))));
             }
             scroll.handle.clone()
         };
-        let pad = sizes.px(pad);
+        let pad = sizes.px(natural_pad);
         // The buttons stay in view while there is room for some of the question above them.
         let (pinned, last) = if pixels(frame.h) >= sizes.px(144.) { (footer, None) } else { (None, footer) };
         Some(
@@ -834,7 +845,8 @@ impl Viewer {
                         .size_full()
                         .flex()
                         .flex_col()
-                        .child(heading.flex_none().h(pixels(TILE_HEADER * zoom)).px(pad))
+                        .child(heading.flex_none().h(pixels(TILE_HEADER * zoom)).px(title.px(natural_pad))
+                            .children(control.take().map(|control| control.element)))
                         .child(
                             div()
                                 .id("body")

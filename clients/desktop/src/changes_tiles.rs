@@ -36,8 +36,7 @@ impl Source for ChangesSource {
     }
 
     fn key(object: &BoardObject) -> Option<u64> {
-        // Every prop a diff depends on is in the revision.
-        (object.kind == Kind::Changes).then_some(0)
+        object.code_source.filter(|_| object.kind == Kind::Changes)
     }
 
     fn tiles(viewer: &mut Viewer) -> &mut PreviewTiles<Self> {
@@ -494,7 +493,7 @@ mod tests {
     #[test]
     fn only_changes_tiles_read_diffs() {
         let board = scene(1, "one");
-        assert_eq!(ChangesSource::key(&board.objects[0]), Some(0));
+        assert!(ChangesSource::key(&board.objects[0]).is_some());
         assert_eq!(ChangesSource::key(&board.objects[1]), None);
         let mut tiles = ChangesTiles::default();
         tiles.sync(Some((1, 1)), 1, Some(&board));
@@ -533,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn a_diff_paints_until_its_revision_changes_and_then_reads_again() {
+    fn a_diff_paints_until_the_one_of_its_next_revision_is_read() {
         let board = scene(1, "one");
         let changes = &board.objects[0];
         let layout = Layout::new(changes, changes.frame, 1.).unwrap();
@@ -554,7 +553,7 @@ mod tests {
         tiles.sync(Some((1, 1)), 2, Some(&edited));
         tiles.begin();
         let changes = &edited.objects[0];
-        assert!(matches!(tiles.observe(changes, layout), (None, Some(_))), "a new revision reads again");
+        assert!(matches!(tiles.observe(changes, layout), (Some(_), Some(_))), "a new revision reads again");
         let slot = tiles.pending(changes);
         assert!(tiles.complete(slot, &changes.id, Ok(Ok(window(400))), Instant::now()));
         tiles.begin();

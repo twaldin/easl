@@ -131,7 +131,7 @@ impl GraphTiles {
         };
         let expanded = detail.as_deref().map(|detail| detail.node);
         let layout = BodyLayout::new(frame, zoom, expanded.is_some(), problem.is_some());
-        let placement = Placement::new(layout.graph, zoom, graph.size);
+        let placement = Placement::new(layout.graph, zoom, graph.size).map(|placement| placement.fitted(object.content_zoom));
         let panel = layout.detail.zip(detail);
         let mut prepare = None;
         let drawer = panel.map(|(panel, detail)| {
@@ -241,6 +241,13 @@ impl Placement {
             w: width * scale,
             h: height * scale,
         } })
+    }
+
+    /// A graph that already fills its tile gets no larger with the tile's content zoom, so its text
+    /// must not either.
+    fn fitted(mut self, content_zoom: f64) -> Self {
+        self.zoom = self.scale.max(self.zoom / content_zoom.max(1.));
+        self
     }
 
     fn frame(self, frame: Frame) -> Frame {

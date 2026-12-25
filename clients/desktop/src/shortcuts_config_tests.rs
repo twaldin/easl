@@ -181,18 +181,38 @@ fn board_lifecycle_defaults_do_not_shadow_note_window_or_switcher_commands() {
 fn chrome_size_defaults_and_unbound_diagonal_action_round_trip() {
     let config = Config::new();
     let mut shortcuts = config.open();
-    for (key, action) in [
-        ("=", Action::IncreaseChromeTextSize),
-        ("-", Action::DecreaseChromeTextSize),
-        ("0", Action::ResetChromeTextSize),
+    for (key, chrome, tile) in [
+        ("=", Action::IncreaseChromeTextSize, Action::ZoomContentIn),
+        ("-", Action::DecreaseChromeTextSize, Action::ZoomContentOut),
+        ("0", Action::ResetChromeTextSize, Action::ResetContentZoom),
     ] {
-        assert_eq!(shortcuts.lookup(&stroke(key, PRIMARY_ALT)), Some(action));
+        assert_eq!(shortcuts.lookup(&stroke(key, PRIMARY_ALT)), Some(if MAC { chrome } else { tile }));
+        assert_eq!(shortcuts.lookup(&stroke(key, CONTROL_COMMAND)), Some(tile));
     }
     let diagonal = Action::AllowDiagonalBoardScrolling;
     assert_eq!(shortcuts.display(diagonal), None);
     let key = stroke("f8", PRIMARY);
     assert!(record(&mut shortcuts, diagonal, &key));
     assert_eq!(config.open().lookup(&key), Some(diagonal));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_tile_zooms_from_the_terminal_with_either_chord_until_the_user_gives_one_away() {
+    let config = Config::new();
+    let mut shortcuts = config.open();
+    let (alt, tiling) = (stroke("=", PRIMARY_ALT), stroke("=", CONTROL_COMMAND));
+    for chord in [&alt, &tiling] {
+        assert_eq!(shortcuts.lookup_from_terminal(chord), Some(Action::ZoomContentIn));
+    }
+    assert_eq!(shortcuts.display(Action::ZoomContentIn).as_deref(), Some("Ctrl+Alt+="));
+
+    assert!(record(&mut shortcuts, Action::Duplicate, &tiling));
+    assert_eq!(shortcuts.lookup(&tiling), Some(Action::Duplicate));
+    assert_eq!(shortcuts.lookup(&alt), Some(Action::ZoomContentIn));
+
+    assert!(record(&mut shortcuts, Action::ZoomContentOut, &stroke("f8", PRIMARY)));
+    assert_eq!(shortcuts.lookup(&stroke("-", CONTROL_COMMAND)), None);
 }
 
 #[test]
@@ -313,12 +333,14 @@ fn chrome_defaults_keep_all_saved_chords_including_their_conflicts() {
     fs::write(config.path(), &original).unwrap();
     let loaded = config.open();
     for (key, saved, new) in [
-        ("=", Action::ZoomIn, Action::IncreaseChromeTextSize),
-        ("-", Action::ZoomOut, Action::DecreaseChromeTextSize),
-        ("0", Action::ZoomFit, Action::ResetChromeTextSize),
+        ("=", Action::ZoomIn, if MAC { Action::IncreaseChromeTextSize } else { Action::ZoomContentIn }),
+        ("-", Action::ZoomOut, if MAC { Action::DecreaseChromeTextSize } else { Action::ZoomContentOut }),
+        ("0", Action::ZoomFit, if MAC { Action::ResetChromeTextSize } else { Action::ResetContentZoom }),
     ] {
         assert_eq!(loaded.lookup(&stroke(key, PRIMARY_ALT)), Some(saved));
-        assert_eq!(loaded.display(new), None);
+        // A tile's zoom keeps its other chord.
+        assert!(MAC || loaded.lookup(&stroke(key, CONTROL_COMMAND)) == Some(new));
+        assert_eq!(loaded.display(new).is_some(), !MAC);
     }
     assert_eq!(loaded.lookup(&stroke("f9", PRIMARY)), Some(Action::NewNote));
     assert_eq!(fs::read(config.path()).unwrap(), original);

@@ -25,9 +25,8 @@ use std::{
 
 pub(super) const ROW: f64 = 16.;
 const FONT: f32 = 11.;
-const MAX_ROWS: usize = 40;
-/// As many rows as a small content zoom shows, which leaves a window room to scroll in.
-const MAX_SMALL_ROWS: usize = 120;
+/// As many rows as leave a window room to scroll in.
+const MAX_ROWS: usize = 120;
 const PREFETCH: f64 = 24.;
 const PARALLEL: usize = 2;
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
@@ -88,8 +87,7 @@ impl Layout {
         let strip = if object.follow_history_present() { follow_files::STRIP } else { 0. };
         let top = (TILE_HEADER + 4. + strip) * zoom;
         let first = top + if header { row } else { 0. };
-        let most = if content < 1. { ((MAX_ROWS as f64 / content) as usize).min(MAX_SMALL_ROWS) } else { MAX_ROWS };
-        let count = whole_rows(frame.h - 2. - first, row).min(most);
+        let count = whole_rows(frame.h - 2. - first, row).min(MAX_ROWS);
         (count > 0).then_some(Self {
             rows: Frame {
                 x: frame.x + 1.,
@@ -409,7 +407,9 @@ impl<K: Source> PreviewTiles<K> {
         self.jobs.iter().all(Option::is_none)
     }
 
-    pub(super) fn sync(&mut self, scope: Option<(u64, u64)>, sample: u64, scene: Option<&Scene>) {
+    /// Gives the tiles that only have a new revision, each with the old and the new one.
+    pub(super) fn sync(&mut self, scope: Option<(u64, u64)>, sample: u64, scene: Option<&Scene>) -> Vec<(String, u64, u64)> {
+        let mut revised = Vec::new();
         let scope = scope.zip(scene.and_then(|scene| scene.opening.as_deref()));
         if self
             .scope
@@ -427,12 +427,19 @@ impl<K: Source> PreviewTiles<K> {
         } else if self.sample != sample && !self.entries.is_empty() {
             if let Some(scene) = scene {
                 for object in scene.on_board() {
-                    if let Some(entry) = self.entries.get_mut(&object.id)
-                        && K::key(object).is_some_and(|key| (object.rev, key) == entry.version
-                            || object.followed_terminal().is_some() && entry.held())
-                    {
+                    let Some(entry) = self.entries.get_mut(&object.id) else { continue };
+                    let Some(key) = K::key(object) else { continue };
+                    let followed = object.followed_terminal().is_some();
+                    if (object.rev, key) == entry.version || followed && entry.held() {
                         entry.sample = sample;
+                    } else if key == entry.version.1 && !followed {
+                        // Of the same source, such as after a move or a zoom: it stays where it was scrolled to.
+                        entry.sample = sample;
+                        revised.push((object.id.clone(), std::mem::replace(&mut entry.version.0, object.rev), object.rev));
                     }
+                }
+                for (id, ..) in &revised {
+                    self.reload(id);
                 }
             }
             self.entries.retain(|_, entry| {
@@ -446,6 +453,7 @@ impl<K: Source> PreviewTiles<K> {
             });
         }
         self.sample = sample;
+        revised
     }
 
     pub(super) fn begin(&mut self) {
@@ -671,6 +679,14 @@ impl<K: Source> PreviewTiles<K> {
             gpui::ScrollDelta::Lines(delta) => f64::from(delta.y) * 3. * zoom,
             gpui::ScrollDelta::Pixels(delta) => f64::from(delta.y) / ROW,
         }
+    }
+
+    /// Its rows get another size, and the one at `y` in the window stays there.
+    pub(super) fn rescale(&mut self, id: &str, (from, to): (Layout, Layout), y: f64) {
+        let Some(entry) = self.entries.get_mut(id) else { return };
+        let Some((_, offset, _)) = entry.position(from.count) else { return };
+        let row = |layout: Layout| ((y - layout.rows.y) / layout.row()).clamp(0., layout.count as f64);
+        entry.target = Some((offset + row(from) - row(to)).max(0.));
     }
 
     /// Reads the tile again, and shows what it has in the same place until then.
@@ -960,6 +976,43 @@ mod tests {
         tile.scroll(-100., 12);
         assert_eq!(tile.display(12, None).unwrap().0, 1);
         assert_eq!(tile.shown, 250.5);
+    }
+
+    #[test]
+    fn code_stays_where_it_was_scrolled_to_as_its_tile_zooms_or_moves() {
+        let board = |rev: u64, props: serde_json::Value| Scene::from_snapshot(serde_json::from_str(&serde_json::json!({
+            "board": "brd_code", "root": "/r", "revision": rev, "opening": "one", "objects": [{
+                "id": "obj_code", "type": "code", "rev": rev, "z": 0,
+                "frame": {"x": 0, "y": 0, "w": 300, "h": 400}, "props": props,
+            }],
+        }).to_string()).unwrap());
+        let [small, large] = [1., 1.5].map(|zoom| {
+            let board = board(1, serde_json::json!({"path": "source.rs", "zoom": zoom}));
+            Layout::new(&board.objects[0], board.objects[0].frame, 1.).unwrap()
+        });
+        let first = board(1, serde_json::json!({"path": "source.rs"}));
+        let mut code = CodeTiles::default();
+        code.sync(Some((1, 1)), 1, Some(&first));
+        let slot = code.pending(&first.objects[0]);
+        code.complete(slot, "obj_code", Ok(Ok(window(1))), Instant::now());
+        code.visible_window(&first.objects[0], small);
+        assert!(code.scroll("obj_code", 1, 4.5, small));
+        let before = code.offset("obj_code").unwrap();
+
+        // The row under the pointer stays there, and then the board has the zoom.
+        let y = small.rows.y + 100.;
+        code.rescale("obj_code", (small, large), y);
+        let after = code.offset("obj_code").unwrap();
+        let under = |offset: f64, layout: Layout| offset + (y - layout.rows.y) / layout.row();
+        assert!((under(before, small) - under(after, large)).abs() < 1e-9);
+        let zoomed = board(2, serde_json::json!({"path": "source.rs", "zoom": 1.5}));
+        assert_eq!(code.sync(Some((1, 1)), 2, Some(&zoomed)), [("obj_code".to_owned(), 1, 2)]);
+        let (shown, request) = code.visible_window(&zoomed.objects[0], large);
+        assert!(shown.is_some_and(|(entry, _)| entry.shown == after) && request.is_some());
+
+        let other = board(3, serde_json::json!({"path": "other.rs", "zoom": 1.5}));
+        assert!(code.sync(Some((1, 1)), 3, Some(&other)).is_empty());
+        assert_eq!(code.offset("obj_code"), None);
     }
 
     #[test]
