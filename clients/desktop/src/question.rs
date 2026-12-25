@@ -118,6 +118,13 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64)
 }
 
+/// What a question is called: who asks it, or asked it.
+pub(super) fn asks(asked: &Asked<'_>) -> String {
+    asked.asker.map_or_else(|| "Question".into(), |asker| {
+        format!("{} {}", short_line(asker), if asked.open { "asks" } else { "asked" })
+    })
+}
+
 fn cut(text: &str, bytes: usize) -> SharedString {
     if text.len() <= bytes {
         return text.to_owned().into();
@@ -645,7 +652,7 @@ impl Card<'_, '_> {
             sizes.text(div(), 11., 16., MUTED).flex().items_center().gap(px(8. * sizes.zoom))
                 .children(model).children(right.map(|right| div().flex_none().child(right))).into_any_element()
         });
-        (asked.asker.map_or_else(|| "Question".into(), short_line).into(), words)
+        (asks(asked).into(), words)
     }
 
     /// Who asks, and at the right how the question stands.
@@ -665,7 +672,7 @@ impl Card<'_, '_> {
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(ZoomText::new(asked.asker.map_or_else(|| "Question".into(), short_line), title / natural)),
+                    .child(ZoomText::new(asks(asked), title / natural)),
             )
             .children(asked.model.map(|model| div().min_w_0().truncate().child(sizes.words(short_line(model)))))
             .child(div().flex_1())

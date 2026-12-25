@@ -11,7 +11,7 @@ Each version's section is its GitHub release's notes.
 - Easl Desktop has a Work panel (H) with your asks, agents, pull requests, and any list that the commands in `~/.config/easl/work.json` on the board's host print.
 - Easl Desktop puts a ring and a bubble with the question on a terminal whose agent waits for you, at every zoom, and a pill at the edge of the board when it is out of view. Click either one to go there and answer. The Prompt shows the question too, and can answer it.
 - Easl Desktop has themes, accents, fonts, text sizes and terminal colors in **Settings…** and in `settings.json`, and terminals start with the look of your Ghostty config.
-- Easl Desktop has right-click menus, Edit Here, content zoom, and pictures of tiles. You can answer a question on its tile. Zooming out shrinks whole tiles, text included, and below 35% they show their names.
+- Easl Desktop has right-click menus, Edit Here, content zoom, and pictures of tiles. You can answer a question on its tile. A tile looks like itself at every zoom, text included, only smaller.
 - A typing terminal in Easl Desktop on Linux and Windows gets every Ctrl+letter. Press Shift with it for the board's shortcut, such as Ctrl+Shift+P for Go to.
 - Easl Desktop zooms what one tile holds with Ctrl+Alt+wheel over it (Cmd+Option on macOS), with `− 100% +` in its title bar, and with Ctrl+Alt+= and Ctrl+Alt+−, also while you type in it. On Linux and Windows, Chrome Text Size has no keys of its own any more.
 - Text in an Easl Desktop terminal wraps anew when its tile or its zoom changes. The end of a line was cut off before, and stayed lost.

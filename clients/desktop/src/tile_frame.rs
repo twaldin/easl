@@ -47,24 +47,7 @@ pub(super) fn mark(object: &BoardObject, terminal: Option<&terminal_view::Card<'
 pub(super) fn name<'a>(object: &'a BoardObject, followed: Option<&str>) -> Cow<'a, str> {
     match followed {
         Some(title) => Cow::Owned(title.to_owned()),
-        None => object.own_title().unwrap_or_else(|| kind_name(&object.kind)).into(),
-    }
-}
-
-/// What a tile without a title is called.
-fn kind_name(kind: &Kind) -> &str {
-    match kind {
-        Kind::Terminal => "Terminal",
-        Kind::Browser => "Browser",
-        Kind::Code => "Code",
-        Kind::Note => "Note",
-        Kind::Html => "Page",
-        Kind::Changes => "Changes",
-        Kind::Image => "Image",
-        Kind::Video => "Video",
-        Kind::Diagram => "Diagram",
-        Kind::Question => "Question",
-        kind => kind.as_str(),
+        None => object.title().into(),
     }
 }
 

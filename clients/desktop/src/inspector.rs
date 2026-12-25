@@ -1011,7 +1011,7 @@ mod tests {
         // Its group lists it by its title, not by its ID as if it were gone.
         assert_eq!(
             inspector(&resized, "obj_train").shown.wide().text,
-            "obj_note\nquestion\nobj_gone"
+            "obj_note\nQuestion\nobj_gone"
         );
         // Only a snapshot without it says it is deleted.
         assert!(sheet.refresh(&train(vec![])));

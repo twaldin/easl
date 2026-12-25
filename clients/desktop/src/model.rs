@@ -332,10 +332,11 @@ impl BoardObject {
     }
 
     pub fn title(&self) -> &str {
-        self.title.as_deref().unwrap_or_else(|| self.kind.as_str())
+        self.title.as_deref().unwrap_or_else(|| self.kind.name())
     }
 
-    /// The title its props give it, if any, without the kind that `title` falls back to.
+    /// The title its props give it, or the first line of a note without one, but not the kind that
+    /// `title` falls back to.
     pub fn own_title(&self) -> Option<&str> {
         self.title.as_deref()
     }
@@ -639,7 +640,8 @@ impl<'de> Deserialize<'de> for BoardObject {
         let knowledge = (kind == Kind::Diagram
             && parse::<String>(props.kind).as_deref() == Some("graph"))
             .then(|| KnowledgeGraph::decode(props.knowledge).map(Arc::new));
-        let title = title.or_else(|| knowledge.is_some().then(|| "Graph".into()));
+        let title = title.or_else(|| knowledge.is_some().then(|| "Graph".into()))
+            .or_else(|| preview.as_deref().filter(|_| kind == Kind::Note).and_then(first_words));
         let terminal_host = if kind == Kind::Terminal {
             props.host.map(|raw| text(Some(raw)).unwrap_or_default())
         } else {
@@ -1414,6 +1416,48 @@ fn shown_lines(text: &str, markdown: bool) -> impl Iterator<Item = (usize, &str)
             (!line.is_empty()).then_some((0, line))
         }
     })
+}
+
+/// The words of the first line of `markdown` that has some, as they show there.
+fn first_words(markdown: &str) -> Option<String> {
+    shown_lines(markdown, true).map(|(_, line)| words(line)).find(|words| !words.is_empty())
+}
+
+/// As much of a line of Markdown as a title shows, without the marks of its list, its styles and its links.
+fn words(line: &str) -> String {
+    let line = line.trim_start_matches(['-', '*', '+', '>', '#', ' ']);
+    let mut rest = ["[ ] ", "[x] ", "[X] "].iter().find_map(|task| line.strip_prefix(task)).unwrap_or(line);
+    let mut words = String::new();
+    let mut before = ' ';
+    while let Some(c) = rest.chars().next().filter(|_| words.len() < 160) {
+        let after = &rest[c.len_utf8()..];
+        let next = after.chars().next().unwrap_or(' ');
+        // An image shows its label too.
+        if c == '!' && next == '[' {
+            rest = after;
+            continue;
+        }
+        if c == '[' && let Some((label, target)) = after.split_once("](") && !label.contains(']')
+            && let Some((_, after)) = target.split_once(')')
+        {
+            words.push_str(&label.replace(['*', '`'], ""));
+            (rest, before) = (after, ' ');
+            continue;
+        }
+        let mark = match c {
+            '`' => true,
+            '~' => before == '~' || next == '~',
+            '*' => before != ' ' || next != ' ',
+            // Not within a name.
+            '_' => (before == ' ') != (next == ' ') || !before.is_alphanumeric() && !next.is_alphanumeric() && before != next,
+            _ => false,
+        };
+        if !mark {
+            words.push(c);
+        }
+        (rest, before) = (after, c);
+    }
+    words.trim().to_owned()
 }
 
 /// The block role of a line of Markdown, before wrapping it for a note tile.
@@ -3543,6 +3587,26 @@ impl From<String> for Kind {
 }
 
 impl Kind {
+    /// What the user reads for a tile of this kind that has no title.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Terminal => "Terminal",
+            Self::Browser => "Browser",
+            Self::Code => "Code",
+            Self::Note => "Note",
+            Self::Html => "Page",
+            Self::Changes => "Changes",
+            Self::Image => "Image",
+            Self::Video => "Video",
+            Self::Diagram => "Diagram",
+            Self::Question => "Question",
+            Self::Shape => "Shape",
+            Self::Arrow => "Arrow",
+            Self::Group => "Group",
+            Self::Unknown(value) => value,
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         match self {
             Self::Terminal => "terminal",
@@ -5314,6 +5378,26 @@ mod tests {
         );
         let many = "line\n".repeat(1000);
         assert_eq!(shape(json!({"kind": "rect", "text": many})).2, BODY_LINES);
+    }
+
+    #[test]
+    fn a_note_without_a_title_is_called_by_the_words_of_its_first_line() {
+        let title = |markdown: &str| {
+            let note: BoardObject = serde_json::from_str(&json!({
+                "id": "obj_note", "type": "note", "rev": 1, "z": 0,
+                "frame": {"x": 0, "y": 0, "w": 100, "h": 100}, "props": {"markdown": markdown}
+            }).to_string()).unwrap();
+            note.title().to_owned()
+        };
+        for (markdown, called) in [
+            ("\n\n## Release **0.2**\n\nText", "Release 0.2"),
+            ("- [ ] Ask `Mia` about [the sale](https://a.b/c_d)", "Ask Mia about the sale"),
+            ("Keep snake_case and 2 * 3, _not_ *this*", "Keep snake_case and 2 * 3, not this"),
+            ("---\n\nAfter a rule", "After a rule"),
+            ("", "Note"),
+        ] {
+            assert_eq!(title(markdown), called);
+        }
     }
 
     #[test]

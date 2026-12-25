@@ -822,7 +822,11 @@ impl Find {
             .map(|row| {
                 let destination = self.destination(scene, row);
                 let (title, detail) = if let Some(found) = self.matches.get(row) {
-                    (short_line(scene.objects[found.index].title()), self.detail(scene, found))
+                    {
+                        let object = &scene.objects[found.index];
+                        let title = scene.asked(object).map_or_else(|| short_line(object.title()), |asked| super::question::asks(&asked));
+                        (title, self.detail(scene, found))
+                    }
                 } else if let Some(Destination::Code(path, range)) = &destination {
                     let title = match range {
                         Some(range) if range.start() == range.end() => short_line(&format!("{path}:{}", range.start())),
