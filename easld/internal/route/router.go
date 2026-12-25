@@ -84,6 +84,8 @@ type Result struct {
 	Paths  map[string][]Point
 	Labels map[string]Label
 	memo   memo
+	// field is what the labels were first placed among, for the next routing.
+	field *labelField
 }
 
 // Steady reports whether routing the same board again with r as Settled gives r back, r having
@@ -203,7 +205,7 @@ func (r Router) Route(previous *Result) *Result {
 		frames[i] = g.Frame
 	}
 	centered := clonePaths(routes)
-	settle := func(routes [][]Point, chips []Rect) map[string]Label {
+	settle := func(routes [][]Point, chips []Rect, last *labelField) (map[string]Label, *labelField) {
 		blocks := append(append([]Rect(nil), rects...), chips...)
 		nudge(routes, movable, blocks, soft, true)
 		nudge(routes, movable, blocks, soft, false)
@@ -212,9 +214,13 @@ func (r Router) Route(previous *Result) *Result {
 				routes[i] = simplified(routes[i])
 			}
 		}
-		return placeLabels(r.Connectors, routes, rects, titles, frames)
+		return placeLabels(r.Connectors, routes, rects, titles, frames, last)
 	}
-	labels := settle(routes, nil)
+	var last *labelField
+	if previous != nil {
+		last = previous.field
+	}
+	labels, field := settle(routes, nil, last)
 	// A label left on another arrow's line: nudge that line's track clear of the chip, and keep
 	// the result when it leaves fewer labels on lines, tiles, or titles.
 	blocked := append(append([]Rect(nil), rects...), titles...)
@@ -228,7 +234,7 @@ func (r Router) Route(previous *Result) *Result {
 		for i, owner := range clashing {
 			clearChip(retry, chips[i], owner, movable, rects)
 		}
-		relabelled := settle(retry, chips)
+		relabelled, _ := settle(retry, chips, field)
 		if len(r.clashes(relabelled, retry, blocked)) < len(clashing) && !worsened(routes, retry, movable, rects) {
 			routes = retry
 			labels = relabelled
@@ -240,7 +246,7 @@ func (r Router) Route(previous *Result) *Result {
 			paths[c.ID] = routes[i]
 		}
 	}
-	return &Result{Paths: paths, Labels: labels, memo: m}
+	return &Result{Paths: paths, Labels: labels, memo: m, field: field}
 }
 
 // worsened: some movable route of `retry` crosses a tile its route in `routes` didn't.
