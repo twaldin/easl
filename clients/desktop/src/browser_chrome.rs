@@ -1,5 +1,6 @@
+use super::miniature::Pen;
 use super::{
-    Availability, CanvasHit, Tool, Viewer, browser_host::Go, browser_verbs, chrome_heading, focus, modal, paint, pixels, shortcut,
+    Availability, CanvasHit, ChromeTextSize, Tool, Viewer, browser_host::Go, browser_verbs, chrome_heading, focus, modal, paint, pixels, shortcut,
     stroke, titled, xy,
 };
 use crate::answering::Pasted;
@@ -294,22 +295,70 @@ enum Mark {
     Stop,
 }
 
+/// The buttons of the bar, and whether the page can do what each does. Of a page that nobody here has
+/// seen, the board does not say where it can go.
+fn buttons(page: Option<&PageState>) -> [(Mark, bool); 3] {
+    let can = |known: fn(&PageState) -> bool| page.is_none_or(known);
+    [
+        (Mark::Back, can(|page| page.back)),
+        (Mark::Forward, can(|page| page.forward)),
+        (if page.is_some_and(|page| page.loading) { Mark::Stop } else { Mark::Reload }, true),
+    ]
+}
+
+fn address_of<'a>(object: &'a BoardObject, page: Option<&'a PageState>) -> &'a str {
+    page.and_then(|page| page.url.as_deref()).or(object.full_text()).filter(|url| !url.is_empty()).unwrap_or("Address")
+}
+
+/// Draws the bar in the picture of the tile of `object`, where `browser_chrome_tile` has it.
+pub(super) fn draw_small(object: &BoardObject, page: Option<&PageState>, live: bool, chrome: ChromeTextSize, pen: &mut Pen<'_>) {
+    let scale = f64::from(f32::from(chrome.px(1.)));
+    let (point, height, gap, button) = (pen.point(), pen.whole(HEIGHT), pen.whole(4.), pen.whole(22.));
+    let bar = Frame { x: 1., y: 1. + pen.whole(super::TILE_HEADER), w: object.frame.w - 2., h: height };
+    pen.fill(bar, RAISED);
+    pen.fill(Frame { y: bar.y + height - point, h: point, ..bar }, HAIRLINE);
+    let middle = |side: f64| bar.y + (height - point - side) / 2.;
+    let side = 13. * scale;
+    for (n, (mark, can)) in buttons(page).into_iter().enumerate() {
+        let room = pen.whole(side);
+        let [x, y] = [bar.x + gap + n as f64 * (button + gap) + (button - room) / 2., middle(room)];
+        let at = |[across, down]: [f32; 2]| [x as f32 + across * side as f32, y as f32 + down * side as f32];
+        // The turn of Reload, as `icon` has it.
+        let turn = (0..=16).map(|step| (-29. - 20.2 * step as f32).to_radians()).map(|angle| [0.5 + 0.37 * angle.cos(), 0.5 + 0.37 * angle.sin()]);
+        let turn: Vec<_> = matches!(mark, Mark::Reload).then_some(turn).into_iter().flatten().map(at).collect();
+        pen.within([x, y], |pen| {
+            for line in mark.lines().iter().map(|line| line.iter().copied().map(at).collect()).chain(Some(turn)) {
+                pen.line(line, side * 0.108, if live && can { INK } else { MUTED });
+            }
+        });
+    }
+    let tall = pen.whole((22. * scale).min(26.));
+    let x = bar.x + gap + 3. * (button + gap);
+    let field = Frame { x, y: middle(tall), w: pen.right() - gap - x, h: tall };
+    pen.rounded(field, 4., TILE, Some(HAIRLINE));
+    let style = pen.style(false, gpui::FontWeight::NORMAL, [11. * scale, tall - 2. * point], MUTED);
+    pen.words(super::short_line(address_of(object, page)), style, [field.x + point + gap, field.y + point], field.w - 2. * (point + gap), 1);
+}
+
 impl Mark {
+    fn lines(self) -> &'static [&'static [[f32; 2]]] {
+        match self {
+            Self::Back => &[&[[0.62, 0.14], [0.26, 0.5], [0.62, 0.86]]],
+            Self::Forward => &[&[[0.38, 0.14], [0.74, 0.5], [0.38, 0.86]]],
+            Self::Stop => &[&[[0.2, 0.2], [0.8, 0.8]], &[[0.8, 0.2], [0.2, 0.8]]],
+            Self::Reload => &[&[[0.86, 0.08], [0.86, 0.34], [0.6, 0.34]]],
+        }
+    }
+
     fn icon(self, color: u32, side: Pixels) -> impl IntoElement {
         canvas(|_, _, _| {}, move |bounds, (), window, _| {
             let at = |[x, y]: [f32; 2]| bounds.origin + gpui::point(side * x, side * y);
             let mut path = stroke(f32::from(side) * 0.108);
-            let lines: &[&[[f32; 2]]] = match self {
-                Self::Back => &[&[[0.62, 0.14], [0.26, 0.5], [0.62, 0.86]]],
-                Self::Forward => &[&[[0.38, 0.14], [0.74, 0.5], [0.38, 0.86]]],
-                Self::Stop => &[&[[0.2, 0.2], [0.8, 0.8]], &[[0.8, 0.2], [0.2, 0.8]]],
-                Self::Reload => {
-                    path.move_to(at([0.82, 0.32]));
-                    path.arc_to(gpui::point(side * 0.37, side * 0.37), px(0.), true, false, at([0.87, 0.55]));
-                    &[&[[0.86, 0.08], [0.86, 0.34], [0.6, 0.34]]]
-                }
-            };
-            for line in lines {
+            if let Self::Reload = self {
+                path.move_to(at([0.82, 0.32]));
+                path.arc_to(gpui::point(side * 0.37, side * 0.37), px(0.), true, false, at([0.87, 0.55]));
+            }
+            for line in self.lines() {
                 path.move_to(at(line[0]));
                 for &next in &line[1..] {
                     path.line_to(at(next));
@@ -755,15 +804,7 @@ impl Viewer {
             .border_b_1()
             .border_color(rgb(HAIRLINE));
         let page = self.browsers.page(object);
-        let loading = page.is_some_and(|page| page.loading);
-        // Of a page that nobody here has seen, the board does not say where it can go.
-        let can = |known: fn(&PageState) -> bool| page.is_none_or(known);
-        let buttons = [
-            (Mark::Back, can(|page| page.back)),
-            (Mark::Forward, can(|page| page.forward)),
-            (if loading { Mark::Stop } else { Mark::Reload }, true),
-        ];
-        for (mark, can) in buttons {
+        for (mark, can) in buttons(page) {
             let id = id.clone();
             let usable = live && !busy && can;
             bar = bar.child(
@@ -831,10 +872,7 @@ impl Viewer {
                         .w_full()
                         .truncate()
                         .text_color(rgb(MUTED))
-                        .child(super::ZoomText::new(super::short_line(
-                            page.and_then(|page| page.url.as_deref()).or(object.full_text()).filter(|url| !url.is_empty())
-                                .unwrap_or("Address"),
-                        ), scale))
+                        .child(super::ZoomText::new(super::short_line(address_of(object, page)), scale))
                 })
                 .when(live && !busy, |button| {
                     button.cursor(CursorStyle::IBeam).on_mouse_down(

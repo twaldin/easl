@@ -468,7 +468,8 @@ impl NoteTiles {
         let Some(layout) = Layout::new(whole(object), 1., content) else { return Small::Drawn };
         let loads = self.scope.is_some();
         if let Some(rows) = self.prepare(object, layout).0 {
-            note_markdown::draw_small(rows.rows, rows.first, layout.count, [9., layout.rows.y], content, pen);
+            let top = 1. + pen.whole(TILE_HEADER) + pen.whole(PREVIEW_GAP);
+            note_markdown::draw_small(rows.rows, rows.first, layout.count, [1., top], content, pen);
         } else if object.preview().is_some() && !self.entries.contains_key(&object.id) {
             return Small::Waits(None);
         }

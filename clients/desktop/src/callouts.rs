@@ -6,7 +6,7 @@ use super::board_view::{BoardView, Bounds as Area};
 use super::canvas_edit::Gesture;
 use super::drawing_toolbar::Tip;
 use super::{
-    GROUP_HEADER, Overview, TILE_HEADER, Viewer, browser_chrome, drawing, overview, pixels, radius, short_line, titled,
+    GROUP_HEADER, TILE_HEADER, Viewer, browser_chrome, drawing, pixels, radius, short_line, titled,
 };
 use crate::palette::{BOARD, DONE, FLOATING, HAIRLINE, INK, MUTED, rgb, tint};
 use crate::settings;
@@ -16,6 +16,8 @@ use gpui::{
     canvas, div, point, prelude::*, px,
 };
 
+/// From this zoom up the title of a tile can be read.
+pub(super) const NAMED: f64 = 0.25;
 /// The space between two callouts, and between a bubble and the ring of its tile.
 const GAP: f64 = 4.;
 /// How far a callout stays from the sides of the board.
@@ -336,13 +338,10 @@ impl Viewer {
             let frame = object.drawable_frame()?;
             Some(self.camera.screen_frame(preview.map_or(frame, |gesture| gesture.shown(object, frame))))
         };
-        let names = Overview::new(chrome, zoom);
         let header = |object: &BoardObject, frame: Frame| {
             if titled(frame, zoom) {
                 let bar = object.kind == Kind::Browser && browser_chrome::fits(frame, zoom);
                 1. + (TILE_HEADER + if bar { browser_chrome::HEIGHT } else { 0. }) * zoom
-            } else if names.names(frame) {
-                f64::from(f32::from(chrome.px(overview::BAR as f32)))
             } else {
                 0.
             }
@@ -358,9 +357,8 @@ impl Viewer {
                 if object.kind == Kind::Group {
                     // Its title alone: its tiles say for themselves what they need.
                     let title = short_line(object.title()).chars().count() as f64;
-                    let (h, letter) = if titled(frame, zoom) { (GROUP_HEADER * zoom, 9. * zoom) } else { (16., 7.) };
-                    let y = if titled(frame, zoom) { frame.y } else { frame.y - h };
-                    return Some(Tile { at, frame: Frame { y, w: (title * letter + 14. * zoom).min(frame.w), h, ..frame }, header: h });
+                    let h = GROUP_HEADER * zoom;
+                    return Some(Tile { at, frame: Frame { w: ((title * 9. + 14.) * zoom).min(frame.w), h, ..frame }, header: h });
                 }
                 Some(Tile { at, frame, header: header(object, frame) })
             }));
@@ -377,16 +375,15 @@ impl Viewer {
             }
             let Some(object) = index.object(&board.objects, item.id()) else { continue };
             let Some(frame) = on_screen(object) else { continue };
-            let readable = titled(frame, zoom) || object.kind == Kind::Group || drawing(&object.kind);
+            let readable = zoom >= NAMED && titled(frame, zoom) || object.kind == Kind::Group || drawing(&object.kind);
             let blocked = item.reason == Reason::Blocked;
             let (stroke, inset): (f64, f64) = match item.reason {
-                Reason::Blocked => if readable { (3., 3.) } else { (2., 0.) },
+                Reason::Blocked => (3., 3.),
                 Reason::Ask | Reason::Marked => (2., 2.),
                 Reason::Done => (2., 0.),
             };
             let ring = grown(frame, [stroke + inset; 2]);
-            // Too small to read, a tile has its color all over, and a line of it round its edge.
-            if ring.intersects(viewport) && (readable || blocked) {
+            if ring.intersects(viewport) {
                 let color = if item.reason == Reason::Done { tint(DONE, 0xa8) } else { rgb(item.reason.color()) };
                 let corner = radius(frame, object.kind == Kind::Group, zoom) + stroke + inset;
                 marks.push(div().absolute().left(pixels(ring.x)).top(pixels(ring.y)).w(pixels(ring.w)).h(pixels(ring.h))

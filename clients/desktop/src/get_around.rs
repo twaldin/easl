@@ -41,7 +41,7 @@ impl Viewer {
         if resizable(object) && self.edit_scene().is_some() && Handle::at(shown, at).is_some() {
             return false;
         }
-        let text = holds_text(object) && titled(shown, zoom) && at[1] >= shown.y + TILE_HEADER * zoom;
+        let text = holds_text(object) && zoom >= BODY_ZOOM && titled(shown, zoom) && at[1] >= shown.y + TILE_HEADER * zoom;
         match object.kind {
             Kind::Group => self.enter_selected_group(window),
             Kind::Arrow => return false,

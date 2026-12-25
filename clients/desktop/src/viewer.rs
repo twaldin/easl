@@ -172,8 +172,8 @@ mod web_tiles;
 mod work_panel;
 #[path = "zoom_text.rs"]
 pub(crate) mod zoom_text;
-use miniature::Miniatures;
-use overview::{Contents, Needs, Overview, State};
+use miniature::{Miniatures, Spot};
+use overview::{Bar, Contents, Needs, Overview};
 use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
@@ -208,8 +208,8 @@ use terminal_view::Terminals;
 use zoom_text::ZoomText;
 
 const FOOTER: f64 = 44.;
-/// From this zoom up a tile shows its title and what it holds, all of it scaled with the board, a
-/// shape its text, and an arrow its caption. Below it, a tile is a card with its name.
+/// From this zoom up a tile takes clicks, scrolling and typing, and an arrow shows its caption. Below it, a
+/// tile looks the same, but most of the time what shows is a picture of it: a frame has many.
 pub(crate) const BODY_ZOOM: f64 = 0.35;
 /// A tile header's height at 100%: the height of a tile's title bar on macOS.
 const TILE_HEADER: f64 = 26.;
@@ -324,7 +324,7 @@ pub(crate) struct Viewer {
     drawing_style: DrawingStyle,
     drag: Option<Drag>,
     edits: Edits,
-    /// The tile whose title bar the pointer is in.
+    /// The tile whose title bar the pointer is in, or the tile itself where those are too small to read.
     hovered_title: Option<String>,
     wheel_zoom: Option<tile_zoom::WheelZoom>,
     zoom_clamp: Option<(Instant, f64)>,
@@ -1007,7 +1007,7 @@ fn focus(camera: &mut Camera, frame: Frame, viewport: Frame) {
     };
     // As `Camera::fit` leaves a margin.
     let room = |extent: f64| extent - 48_f64.min(extent / 2.);
-    if titled(screen, zoom) && screen.w <= room(viewport.w) && screen.h <= room(viewport.h) {
+    if zoom >= BODY_ZOOM && titled(screen, zoom) && screen.w <= room(viewport.w) && screen.h <= room(viewport.h) {
         camera.center_on(frame, viewport);
     } else {
         camera.fit(frame, viewport);
@@ -1149,9 +1149,9 @@ fn whole_rows(room: f64, row: f64) -> usize {
     (room / row + 1e-6).floor().max(0.) as usize
 }
 
-/// Whether a card is drawn large enough to show its title, and has room for one.
+/// Whether a card has room for its title.
 fn titled(frame: Frame, zoom: f64) -> bool {
-    zoom >= BODY_ZOOM && holds(frame, zoom, 64., 20.)
+    holds(frame, zoom, 64., 20.)
 }
 
 /// Whether a tile shows what it holds under its title.
@@ -1159,8 +1159,8 @@ fn bodied(frame: Frame, zoom: f64) -> bool {
     titled(frame, zoom) && holds(frame, zoom, 0., PREVIEW_HEIGHT)
 }
 
-/// A card's corner radius on screen. A tile without its title is square: macOS scales a tile's
-/// 8 pt corner with the board, to 2 px at 25%.
+/// A card's corner radius on screen. A tile's is scaled with the board, as on macOS, and one without
+/// room for its title is square.
 fn radius(frame: Frame, group: bool, zoom: f64) -> f64 {
     let own = f64::from(crate::palette::corners());
     let corner = if group {
@@ -1419,7 +1419,7 @@ struct CardContent<'a> {
     words: Option<AnyElement>,
     controls: Option<tile_frame::Controls>,
     /// What the tile showed last, for as long as it has nothing else to show.
-    stand_in: Option<(Arc<RenderImage>, usize)>,
+    stand_in: Option<miniature::Shot>,
 }
 
 fn card(
@@ -1470,7 +1470,7 @@ fn card(
         .border_1().border_color(rgb(edge))
     };
     if titled {
-        let title: SharedString = short_line(title.or(object.own_title()).unwrap_or_else(|| tile_frame::kind_name(&object.kind))).into();
+        let title: SharedString = short_line(&tile_frame::name(object, title)).into();
         let snapshot: Option<SharedString> = match &image {
             ImageArt::Local(_, label) => label.clone(),
             _ if !image_tiles::rendered(&object.kind) => None,
@@ -1570,10 +1570,10 @@ fn card(
                 let body = image_body(frame, zoom);
                 card.child(web_tiles::backdrop(&object.kind, &image, body, body_corner(zoom)))
                     .child(image_tiles::paint(image, body, body_corner(zoom), f32::INFINITY))
-            } else if let Some((picture, level)) = stand_in.filter(|_| {
+            } else if let Some(picture) = stand_in.filter(|_| {
                 object.problem().is_none() && matches!(image, ImageArt::Static | ImageArt::Local(None, _))
             }) {
-                card.child(overview::stand_in(picture, level, frame, zoom))
+                card.child(overview::stand_in(picture, frame, zoom))
             } else {
                 card.child(body(object, frame, zoom, notice(object, &image)))
             };
@@ -2157,15 +2157,11 @@ fn drawn(
                 if !selected {
                     bounds = bounds.child(outline);
                 }
-                if zoom >= BODY_ZOOM {
-                    bounds = bounds.children(shape_label(&shape.text, frame, zoom, false));
-                }
+                bounds = bounds.children(shape_label(&shape.text, frame, zoom, false));
             }
             ShapeKind::Ellipse => {
                 bounds = bounds.child(ellipse_art(frame, interior(shape.fill, color), color));
-                if zoom >= BODY_ZOOM {
-                    bounds = bounds.children(shape_label(&shape.text, frame, zoom, true));
-                }
+                bounds = bounds.children(shape_label(&shape.text, frame, zoom, true));
             }
             ShapeKind::Text => {
                 let color = if shape.color == easl_desktop::DrawingColor::Default { INK } else { color };
@@ -2252,13 +2248,13 @@ fn ink_layer(tiles: Vec<(Arc<RenderImage>, [i64; 2])>) -> Canvas<()> {
 
 /// A text shape's own `lines`, at its `size` times 20 px times the zoom, wrapped at the width of
 /// its `frame` on screen, as on the host. It shows the whole lines that fit the frame's height and
-/// nothing where not one does. Below `BODY_ZOOM` only text of 8 px and more shows.
+/// nothing where not one does.
 fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64, color: u32) -> Option<Div> {
     let natural = text_measure::SHAPE_TEXT * size;
     let size = (natural * zoom).min(400.);
     let line = size * text_measure::SHAPE_LINE;
     let rows = whole_rows(frame.h, line);
-    ((zoom >= BODY_ZOOM || size >= 8.) && rows >= 1).then(|| {
+    (rows >= 1).then(|| {
         let scale = size / natural;
         let room = (frame.w / scale) as f32;
         div()
@@ -2697,6 +2693,7 @@ impl Viewer {
         canvas(width, size.height.into(), panel, self.work.side(), self.footer_height(size.width))
     }
 
+    /// What the prompt bar takes of the board, also of the one that is about to open.
     fn composer_dock_height(&self) -> f64 {
         self.composer_dock_height_on(None)
     }
@@ -2794,7 +2791,7 @@ impl Viewer {
             let shown = camera.screen_frame(frame);
             // From afar only for the tile's picture, which is as sharp as a tile that can be read.
             let zoom = camera.zoom().max(BODY_ZOOM);
-            if camera.zoom() < BODY_ZOOM && !miniatures.lacks(object, scale) {
+            if camera.zoom() < BODY_ZOOM && !miniatures.lacks(object) {
                 return None;
             }
             let frame = Frame { w: frame.w * zoom, h: frame.h * zoom, ..shown };
@@ -5137,18 +5134,16 @@ impl Viewer {
         self.notes.begin(board.objects.len(), objects, |object| {
             let Some(frame) = object.drawable_frame() else { return false };
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
-            NoteLayout::new(self.camera.screen_frame(frame), zoom, object.content_zoom)
+            zoom >= BODY_ZOOM && NoteLayout::new(self.camera.screen_frame(frame), zoom, object.content_zoom)
                 .is_some_and(|layout| viewport.intersects(layout.rows))
         });
         let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
         let mut choices = Vec::new();
-        let far = zoom < BODY_ZOOM;
-        self.miniatures.begin((self.link, board.epoch), |id| index.object(&board.objects, id).is_some(), |image| {
+        let far = zoom < BODY_ZOOM && self.picture.is_none();
+        self.miniatures.begin((self.link, board.epoch), zoom, |id| index.object(&board.objects, id).is_some(), |image| {
             drop(window.drop_image(image));
         });
-        let mut overview = Overview::new(chrome, zoom);
-        // Names of groups whose own title is too small, above their frames and over all tiles.
-        let mut group_names = Vec::new();
+        let mut overview = Overview::default();
         for item in paint_order(candidates, ink) {
             let (object, aside) = match item {
                 Paint::Ink(tiles) => {
@@ -5196,23 +5191,40 @@ impl Viewer {
             }
             in_view += usize::from(viewport.intersects(frame));
             let is_tile = !drawing(&object.kind) && object.kind != Kind::Group;
-            let mut picture = None;
-            if is_tile && self.picture.is_none() && viewport.intersects(frame) && (far || bodied(frame, zoom)) {
+            let terminal = (object.kind == Kind::Terminal)
+                .then(|| self.terminals.card(&object.id))
+                .flatten();
+            // A question changes with what the user picks and types, and a board has few of them.
+            if is_tile && self.picture.is_none() && object.kind != Kind::Question && viewport.intersects(frame) && (far || bodied(frame, zoom)) {
+                // As it is where it can be read, there from the start when the board is zoomed out.
+                let at = if far { zoom } else { BODY_ZOOM };
+                let bar = Bar {
+                    title: tile_frame::name(object, self.code.follow_title(object)),
+                    mark: tile_frame::mark(object, terminal.as_ref()),
+                    says: (object.kind == Kind::Terminal).then(|| {
+                        terminal_view::says(object, terminal.as_ref(), terminal.as_ref().and_then(terminal_view::Card::standing))
+                    }),
+                    ended: terminal.as_ref().is_some_and(|card| card.reason().is_some()),
+                    author: object.author_name(board).filter(|_| !self.hide_board_chrome),
+                    percent: self.shown_zoom(object, object.frame.w),
+                };
                 let mut contents = Contents {
-                    board, notes: &mut self.notes, code: &mut self.code, changes: &mut self.changes, images: &mut self.images,
+                    notes: &mut self.notes, code: &mut self.code, changes: &mut self.changes, images: &mut self.images,
                     web: &mut self.web, browsers: &self.browsers, graphs: &self.graphs, terminals: &self.terminals, chrome,
-                    density: scale, live: can_read_notes,
+                    zoom: at, density: scale, live: can_read_notes,
                 };
                 let version = contents.version(object);
-                let stale = if far {
-                    let shown = self.miniatures.show(object, zoom, scale, version);
+                let key = bar.version();
+                let spot = Spot::new(object, at, scale);
+                let mut picture = None;
+                let (itself, stale) = if far {
+                    let shown = self.miniatures.show(object, spot, version, key);
                     picture = shown.picture;
-                    shown.stale
+                    (shown.itself, shown.stale)
                 } else {
-                    // There from the start when the board is zoomed out.
-                    self.miniatures.shows_itself(object)
+                    (true, self.miniatures.shows_itself(object))
                 };
-                if far && object.kind == Kind::Browser && (stale || version.is_some())
+                if !itself && object.kind == Kind::Browser && (stale || version.is_some())
                     && self.miniatures.visits(object, version.is_some())
                 {
                     let whole = Frame { w: object.frame.w * BODY_ZOOM, h: object.frame.h * BODY_ZOOM, ..frame };
@@ -5222,27 +5234,34 @@ impl Viewer {
                 // A page that is not open has nothing newer to show than the picture there is.
                 let closed = object.kind == Kind::Browser && picture.is_some() && version.is_none();
                 if stale && !closed && self.miniatures.turn(object) {
-                    match contents.sketch(object, window) {
-                        Ok(sketch) => self.miniatures.order(object, zoom, scale, version.unwrap_or(0), sketch),
+                    match contents.sketch(object, &bar, window) {
+                        Ok(sketch) => self.miniatures.order(object, spot, version.unwrap_or(0), key, sketch),
                         Err(needs) => {
                             self.miniatures.wait(object);
-                            match needs.filter(|_| far && board.opening.is_some()) {
+                            // A tile that shows itself asks for what it needs.
+                            match needs.filter(|_| !itself && board.opening.is_some()) {
                                 Some(Needs::Code(request)) => sources.push((object, request)),
                                 Some(Needs::Changes) => diffs.push(object),
                                 Some(Needs::Note) => notes.push(object),
                                 Some(Needs::Image(tier)) if can_fetch => previews.push((object, tier)),
                                 _ => {}
                             }
-                            if far && object.kind == Kind::Note && self.notes.wants_diagram(object, can_read_notes) {
+                            if !itself && object.kind == Kind::Note && self.notes.wants_diagram(object, can_read_notes) {
                                 diagrams.push(object);
                             }
                         }
                     }
                 }
+                if !itself {
+                    let corner = radius(frame, false, zoom);
+                    overview.push(overview::Tile { frame, picture, corner, edge: edge(false, titled(frame, zoom)) });
+                    if is_selected {
+                        overview.flush(&mut children);
+                        children.push(tile_frame::ring(frame, corner, ACCENT).into_any_element());
+                    }
+                    continue;
+                }
             }
-            let terminal = (object.kind == Kind::Terminal)
-                .then(|| self.terminals.card(&object.id))
-                .flatten();
             let mut art = ImageArt::Static;
             let mut content = None;
             let rendered = image_tiles::rendered(&object.kind);
@@ -5366,24 +5385,10 @@ impl Viewer {
                 let labeled = self.edits.texts.labeled(object);
                 let object = labeled.as_ref().unwrap_or(object);
                 Some(drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving, aside).into_any_element())
-            } else if is_tile && !titled(frame, zoom) && frame.w >= 2. && frame.h >= 2. {
-                let reason = attention::reason(board, object).filter(|_| self.picture.is_none());
-                let name = overview.names(frame).then(|| {
-                    question::overview(board, object)
-                        .unwrap_or_else(|| self.code.follow_title(object).map_or_else(|| short_name(object), short_line))
-                        .into()
-                });
-                overview.push(overview::Tile {
-                    frame, picture, name, state: State::of(object, reason), ring: is_selected.then_some(ACCENT),
-                });
-                None
             } else {
-                if object.kind == Kind::Group && !titled(frame, zoom) && frame.w >= 40. {
-                    group_names.push((frame, SharedString::from(short_line(object.title()).to_string())));
-                }
                 // A question's own title bar says who asks.
                 let question = object.kind == Kind::Question && content.is_some();
-                let author = (!self.hide_board_chrome && zoom >= BODY_ZOOM && !question).then(|| {
+                let author = (!self.hide_board_chrome && !question).then(|| {
                     object.author_name(board).filter(|_| {
                         let (header, sides) =
                             if object.kind == Kind::Group { (GROUP_HEADER, 28.) } else { (TILE_HEADER, 16.) };
@@ -5435,12 +5440,6 @@ impl Viewer {
             window.request_animation_frame();
         }
         self.miniatures.sleep(cx);
-        children.extend(group_names.into_iter().map(|(frame, name)| {
-            let line = chrome.px(16.);
-            div().absolute().left(pixels(frame.x)).top(pixels(frame.y) - line).h(line).max_w(pixels(frame.w.max(160.)))
-                .truncate().text_size(chrome.px(11.)).line_height(line).font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(MUTED)).child(name).into_any_element()
-        }));
         let watch_images = images_in_view && matches!(self.availability, Availability::Live) && self.picture.is_none();
         let browser_dialog = self.picture.is_none() && self.browsers.visible(&board.board, &browsers, window, cx);
         if matches!(self.availability, Availability::Live) && !board.closed {
@@ -5499,6 +5498,7 @@ impl Viewer {
             self.reveal = None;
         }
         scene = scene.children(self.callouts(board, index, preview, viewport, window, cx));
+        scene = scene.children(self.far_name(board, viewport).filter(|_| self.picture.is_none()));
         if let Some(frame) = handles {
             // A side resizes as well, which the pointer says there.
             scene = scene.children(Handle::points(frame).filter(|(handle, _)| handle.corner()).map(|(_, [x, y])| {
@@ -5607,17 +5607,6 @@ fn zoom_text(zoom: f64) -> String {
         format!("{percent:.2}%")
     } else {
         format!("{percent:.0}%")
-    }
-}
-
-/// What to call `object` where only its name shows: its title, or how a note starts.
-fn short_name(object: &BoardObject) -> String {
-    let start = object.preview().filter(|_| object.kind == Kind::Note && object.own_title().is_none()).and_then(|text| {
-        text.lines().map(|line| line.trim_start_matches(['#', '>', '-', '*', ' ', '\t']).trim()).find(|line| !line.is_empty())
-    });
-    match start {
-        Some(start) => short_line(&start.replace("**", "")),
-        None => short_line(object.title()),
     }
 }
 
@@ -7433,17 +7422,8 @@ mod tests {
     #[test]
     fn a_tile_without_its_title_shows_an_edge_at_3_to_1_on_any_ground() {
         use crate::palette::contrast;
-        // Screen frames: a fitted overview, the 25% preset, just under `BODY_ZOOM`, and a tile too
-        // small for its title at 100%.
         let tile = |w, h| Frame { x: 0., y: 0., w, h };
-        for (zoom, frame) in [
-            (0.08, tile(24., 16.)),
-            (0.1, tile(36., 24.)),
-            (0.25, tile(90., 60.)),
-            (0.34, tile(122., 82.)),
-            (1., tile(60., 120.)),
-            (1., tile(200., 18.)),
-        ] {
+        for (zoom, frame) in [(0.25, tile(15., 30.)), (1., tile(60., 120.)), (1., tile(200., 18.))] {
             assert!(!titled(frame, zoom), "{zoom} {frame:?}");
             let line = edge(false, titled(frame, zoom));
             // What a tile can sit on: the board, a group, or a tile it overlaps.
@@ -7472,8 +7452,9 @@ mod tests {
             h: 60.,
         };
         let corner = [0.5, 0.5];
-        // Without its title, at 25%, a tile is square; with it, at 100%, its corner is rounded off.
-        assert!(in_card(frame, false, 0.25, corner));
+        // A tile without room for its title is square; the corner of one with it is rounded off at any zoom.
+        assert!(in_card(Frame { w: 15., ..frame }, false, 0.25, corner));
+        assert!(!in_card(frame, false, 0.25, corner));
         assert!(!in_card(frame, false, 1., corner));
         // A group keeps its rounded corners.
         assert!(!in_card(frame, true, 0.25, corner));
@@ -8319,10 +8300,6 @@ mod tests {
         assert!(text_block(&text, 1., at([0., 0., 120., 24.]), 1., INK).is_some());
         assert!(text_block(&text, 0.5, at([0., 0., 120., 11.9]), 1., INK).is_none());
         assert!(text_block(&text, 0.5, at([0., 0., 120., 12.]), 1., INK).is_some());
-        // Nor does any frame of the overview below an 8 px font.
-        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.34, INK).is_none());
-        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), BODY_ZOOM, INK).is_some());
-        assert!(text_block(&text, 2., at([0., 0., 120., 100.]), 0.34, INK).is_some());
     }
 
     #[test]

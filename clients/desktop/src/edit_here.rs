@@ -2,7 +2,7 @@
 //! tile. It runs where the board is, so a board of another host opens that host's file.
 
 use super::content_links::{live_code_path, resolved};
-use super::{Viewer, code_tiles::Layout};
+use super::{BODY_ZOOM, Viewer, code_tiles::Layout};
 use easl_desktop::{BoardObject, EditAction, Kind};
 use gpui::{Context, Window};
 
@@ -41,7 +41,8 @@ impl Viewer {
     /// pointer aims it.
     pub(super) fn edit_target(&self, object: &BoardObject, at: Option<[f64; 2]>, window: &Window) -> Option<EditTarget> {
         let scene = self.scene.as_ref()?;
-        let layout = Layout::new(object, self.camera.screen_frame(object.frame), self.camera.zoom());
+        let zoom = self.camera.zoom();
+        let layout = Layout::new(object, self.camera.screen_frame(object.frame), zoom).filter(|_| zoom >= BODY_ZOOM);
         let (path, line) = match object.kind {
             Kind::Code => {
                 let path = live_code_path(object, &scene.root)?;

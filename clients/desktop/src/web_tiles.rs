@@ -8,7 +8,7 @@ use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
 use super::web_message::Target;
 use super::web_page::{self, Act, Control, Drawn, Left, Memory, Scroller, Source, Start, Wires};
 use super::{
-    Availability, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, graph_body, image_tiles::{Art, rendered}, xy,
+    Availability, BODY_ZOOM, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, graph_body, image_tiles::{Art, rendered}, xy,
 };
 use easl_desktop::browser_surface::Picture;
 use easl_desktop::{BatchEdit, BoardObject, EditAction, Frame, Kind, Link, PasteObject, Scene};
@@ -588,9 +588,13 @@ impl WebTiles {
 }
 
 /// The color beside a page whose tile, zoomed, has not quite its shape: the page's own at its corner.
-pub(super) fn backdrop(kind: &Kind, image: &RenderImage, body: Frame, corner: Pixels) -> Div {
+pub(super) fn beside(kind: &Kind, image: &RenderImage) -> u32 {
     let color = image.as_bytes(0).and_then(|bytes| bytes.first_chunk::<4>()).filter(|_| *kind == Kind::Html);
-    let color = color.map_or(0, |&[b, g, r, _]| u32::from_be_bytes([0, r, g, b]));
+    color.map_or(0, |&[b, g, r, _]| u32::from_be_bytes([0, r, g, b]))
+}
+
+pub(super) fn backdrop(kind: &Kind, image: &RenderImage, body: Frame, corner: Pixels) -> Div {
+    let color = beside(kind, image);
     div().absolute().left(px(body.x as f32)).top(px(body.y as f32)).w(px(body.w as f32)).h(px(body.h as f32))
         .rounded_b(corner).bg(rgb(color))
 }
@@ -620,8 +624,9 @@ impl Viewer {
         let frame = object.drawable_frame()?;
         let frame = self.edits.preview().map_or(frame, |moved| moved.shown(object, frame));
         let frame = self.camera.screen_frame(frame);
-        (rendered(&object.kind) && object.problem().is_none() && bodied(frame, self.camera.zoom()))
-            .then(|| graph_body(frame, self.camera.zoom()))
+        let zoom = self.camera.zoom();
+        (rendered(&object.kind) && object.problem().is_none() && zoom >= BODY_ZOOM && bodied(frame, zoom))
+            .then(|| graph_body(frame, zoom))
     }
 
     /// Whether the page that runs is still there for the user.

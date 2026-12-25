@@ -1,5 +1,5 @@
 use super::file_open::{CODE, media_link};
-use super::{CanvasHit, Tool, Viewer, xy};
+use super::{BODY_ZOOM, CanvasHit, Tool, Viewer, xy};
 use easl_desktop::{BoardObject, CodeRef, EditAction, Frame, Kind};
 use gpui::{Context, Pixels, Point, Window};
 use std::borrow::Cow;
@@ -684,7 +684,8 @@ fn note_destination<'a>(
 impl Viewer {
     pub(super) fn content_hit(&self, id: &str, at: Point<Pixels>, window: &Window) -> bool {
         let at = xy(at);
-        self.tool == Tool::Select
+        self.camera.zoom() >= BODY_ZOOM
+            && self.tool == Tool::Select
             && !self.space_down
             && self.drag.is_none()
             && self.open_menu.is_none()

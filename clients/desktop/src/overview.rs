@@ -1,85 +1,46 @@
-//! What the tiles of a board look like while it is too small to read them: each one's picture with
-//! its name over it, and the color of what its agent does.
+//! The tiles of a board that is zoomed out below [`BODY_ZOOM`]: each one's picture, which looks like the
+//! tile itself, only smaller.
 
-use super::attention::Reason;
 use super::browser_tiles::{self, Browsers};
 use super::changes_tiles::ChangesTiles;
 use super::code_tiles::{CodeTiles, Request};
 use super::graph_tiles::GraphTiles;
+use super::icons::{self, Icon};
 use super::image_tiles::{self, Art, Images};
-use super::miniature::{Pen, Sketch, Small, whole};
+use super::miniature::{Control, Pen, Shot, Sketch, Small, TitleBar, Type, whole};
 use super::note_tiles::NoteTiles;
 use super::terminal_view::Terminals;
-use super::web_tiles::WebTiles;
+use super::tile_frame::{CONTROL, GAP, LEFT, RIGHT};
+use super::web_tiles::{self, WebTiles};
 use super::{
-    BODY_ZOOM, ChromeTextSize, IMAGE_CAPTION, Notice, PREVIEW_GAP, PREVIEW_LINE, TILE_HEADER, browser_chrome, device_pixel,
-    graph_body, pixels, question, short_line,
+    BODY_ZOOM, CardText, ChromeTextSize, DETAIL, IMAGE_CAPTION, Notice, PREVIEW_GAP, PREVIEW_LINE, TILE_HEADER, TILE_TITLE,
+    author_width, browser_chrome, device_pixel, graph_body, pixels, short_line, tile_zoom, titled,
 };
-use crate::palette::{ACCENT, BOARD, ERROR, HAIRLINE, INK, MUTED, OUTLINE, RAISED, TILE, rgb, tint};
-use easl_desktop::{BoardObject, BodyFont, Frame, Kind, Scene};
+use crate::palette::{ERROR, INK, MUTED, TILE, rgb};
+use easl_desktop::{BoardObject, BodyFont, Frame, Kind};
 use gpui::{
-    AnyElement, App, Bounds, Corners, FontWeight, IntoElement, Pixels, RenderImage, ShapedLine, SharedString, Styled, TextAlign, TextRun,
-    Window, canvas, fill, point, px, size,
+    AnyElement, Bounds, Corners, FontWeight, IntoElement, Pixels, SharedString, Styled, Window, canvas, fill, point, px,
+    size,
 };
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-/// The least size of a tile on screen that has its name on it, and the height of the bar it is in.
-const NAMED: [f64; 2] = [44., 27.];
-pub(super) const BAR: f64 = 15.;
-/// The size of a name.
-const NAME: f32 = 10.5;
-/// The zoom from which on names are as they are to be read: up to [`BODY_ZOOM`] they turn into the
-/// tile's own title.
-const NAMES: f64 = 0.28;
-
-/// One tile of a board that is too small to read.
+/// One tile of a board that is zoomed out.
 pub(super) struct Tile {
     pub(super) frame: Frame,
-    pub(super) picture: Option<(Arc<RenderImage>, usize)>,
-    pub(super) name: Option<SharedString>,
-    /// What it wants of the user, or that its agent works.
-    pub(super) state: Option<State>,
-    /// The ring round a selected tile.
-    pub(super) ring: Option<u32>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum State {
-    Working,
-    Wants(Reason),
-}
-
-impl State {
-    pub(super) fn of(object: &BoardObject, reason: Option<Reason>) -> Option<Self> {
-        reason.map(Self::Wants).or_else(|| (object.terminal_lifecycle() == Some("working")).then_some(Self::Working))
-    }
-
-    fn color(self) -> u32 {
-        match self {
-            Self::Working => ACCENT,
-            Self::Wants(reason) => reason.color(),
-        }
-    }
+    pub(super) picture: Option<Shot>,
+    /// How round its corners are.
+    pub(super) corner: f64,
+    pub(super) edge: u32,
 }
 
 /// The tiles between two other things on the board, which share a canvas.
+#[derive(Default)]
 pub(super) struct Overview {
     tiles: Vec<Tile>,
-    chrome: ChromeTextSize,
-    zoom: f64,
 }
 
 impl Overview {
-    pub(super) fn new(chrome: ChromeTextSize, zoom: f64) -> Self {
-        Self { tiles: Vec::new(), chrome, zoom }
-    }
-
-    /// Whether a tile on `frame` has room for its name.
-    pub(super) fn names(&self, frame: Frame) -> bool {
-        let scale = f64::from(f32::from(self.chrome.px(1.)));
-        frame.w >= NAMED[0] && frame.h >= NAMED[1] * scale
-    }
-
     pub(super) fn push(&mut self, tile: Tile) {
         self.tiles.push(tile);
     }
@@ -88,117 +49,111 @@ impl Overview {
         if self.tiles.is_empty() {
             return;
         }
-        let (tiles, chrome, zoom) = (std::mem::take(&mut self.tiles), self.chrome, self.zoom);
-        children.push(canvas(|_, _, _| {}, move |area, (), window, cx| {
+        let tiles = std::mem::take(&mut self.tiles);
+        children.push(canvas(|_, _, _| {}, move |area, (), window, _| {
             for tile in tiles {
-                tile.paint(area.origin, chrome, zoom, window, cx);
+                tile.paint(area.origin, window);
             }
         }).absolute().inset_0().into_any_element());
     }
 }
 
-/// `bounds` on whole pixels of the display.
-fn snapped(bounds: Bounds<Pixels>, scale: f32) -> [f32; 4] {
-    [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()].map(|value| device_pixel(value.into(), scale))
-}
-
 impl Tile {
-    fn paint(self, origin: gpui::Point<Pixels>, chrome: ChromeTextSize, zoom: f64, window: &mut Window, cx: &mut App) {
-        let Self { frame, picture, name, state, ring } = self;
+    fn paint(self, origin: gpui::Point<Pixels>, window: &mut Window) {
+        let Self { frame, picture, corner, edge } = self;
         let scale = window.scale_factor();
-        let bounds = Bounds::new(origin + point(pixels(frame.x), pixels(frame.y)), size(pixels(frame.w), pixels(frame.h)));
-        let [left, top, right, bottom] = snapped(bounds, scale);
-        let at = |[left, top, right, bottom]: [f32; 4]| {
-            Bounds::from_corners(point(px(left / scale), px(top / scale)), point(px(right / scale), px(bottom / scale)))
-        };
-        let line = device_pixel(1., scale).max(1.);
-        let inner = [left + line, top + line, right - line, bottom - line];
-        let (width, height) = (inner[2] - inner[0], inner[3] - inner[1]);
-        // A picture and a name say where the tile is; without them its edge has to.
-        window.paint_quad(fill(at([left, top, right, bottom]), rgb(if picture.is_some() { HAIRLINE } else { OUTLINE })));
-        if width <= 0. || height <= 0. {
-            return;
-        }
+        // On whole pixels of the display, as the tile itself.
+        let whole = |length: Pixels| px(device_pixel(length.into(), scale) / scale);
+        let bounds = Bounds::new(
+            point(whole(origin.x + pixels(frame.x)), whole(origin.y + pixels(frame.y))),
+            size(whole(pixels(frame.w)), whole(pixels(frame.h))),
+        );
+        let corners = Corners::all(pixels(corner));
         match picture {
-            Some((image, level)) => {
-                let _ = window.paint_image(at(inner), at([left, top, right, bottom]), Corners::default(), image, level, false);
+            Some(Shot { image, level }) => {
+                let _ = window.paint_image(bounds, bounds, corners, image, level, false);
             }
-            None => window.paint_quad(fill(at(inner), rgb(TILE))),
+            None => window.paint_quad(fill(bounds, rgb(TILE)).corner_radii(corners)),
         }
-        let marked = state.filter(|state| *state != State::Working).map(State::color);
-        if let Some(color) = marked {
-            // The smaller the tile, the more of it has the color.
-            let strength = (46. - f64::from(height / scale) * 0.3).clamp(18., 46.) as u8;
-            window.paint_quad(fill(at(inner), tint(color, strength)));
-        }
-        // Out to where the board can be read, the bar is the tile's own header, as large as that.
-        let far = ((BODY_ZOOM - zoom) / (BODY_ZOOM - NAMES)).clamp(0., 1.);
-        let own = 1. + TILE_HEADER * zoom;
-        let bar = own + (f64::from(f32::from(chrome.px(BAR as f32))) - own).max(0.) * far;
-        let bar = [inner[0], inner[1], inner[2], device_pixel(bounds.top().into(), scale) + (bar as f32 * scale).round()];
-        let least = f32::from(super::title_size(chrome.px(super::TILE_TITLE), zoom as f32));
-        // In few steps, as each size of a letter is drawn once and kept.
-        let size = ((least + (f32::from(chrome.px(NAME)) - least) * far as f32) * 2.).round() / 2.;
-        let pad = 4. * scale;
-        // What wants something of the user has a ring round all of it.
-        let working = state == Some(State::Working);
-        let dot = if working { 6. * scale + pad } else { 0. };
-        let room = px((bar[2] - bar[0] - 2. * pad - dot) / scale);
-        if let Some(name) = name.and_then(|name| shaped(name, px(size), room, window)) {
-            window.paint_quad(fill(at(bar), rgb(RAISED)));
-            let line = at([bar[0] + pad, bar[1], bar[2], bar[3]]);
-            let _ = name.paint(line.origin, line.size.height, TextAlign::Left, None, window, cx);
-            if working {
-                let (x, y, r) = (bar[2] - pad - 3. * scale, (bar[1] + bar[3]) / 2., 3. * scale);
-                window.paint_quad(fill(at([x - r, y - r, x + r, y + r]), rgb(ACCENT)).corner_radii(px(r / scale)));
-            }
-        } else if working {
-            let r = (height.min(width) / 5.).clamp(2. * scale, 3.5 * scale);
-            let (x, y) = (inner[2] - r - 2. * scale, inner[1] + r + 2. * scale);
-            let ring = r + scale;
-            window.paint_quad(fill(at([x - ring, y - ring, x + ring, y + ring]), rgb(BOARD)).corner_radii(px(ring / scale)));
-            window.paint_quad(fill(at([x - r, y - r, x + r, y + r]), rgb(ACCENT)).corner_radii(px(r / scale)));
-        }
-        if let Some(color) = ring.or(marked) {
-            let thick = (2. * scale).round();
-            window.paint_quad(gpui::outline(at([left, top, right, bottom]), rgb(color), gpui::BorderStyle::Solid)
-                .border_widths(px(thick / scale)));
-        }
+        window.paint_quad(gpui::outline(bounds, rgb(edge), gpui::BorderStyle::Solid).corner_radii(corners));
     }
 }
 
-/// `name` on one line, cut with an ellipsis where it is longer than `room`, unless that leaves so few
-/// of its letters that they say nothing.
-fn shaped(name: SharedString, size: Pixels, room: Pixels, window: &Window) -> Option<ShapedLine> {
-    let mut font = window.text_style().font();
-    font.weight = FontWeight::MEDIUM;
-    let run = |text: &SharedString| [TextRun { len: text.len(), font: font.clone(), color: rgb(INK).into(), ..TextRun::default() }];
-    let mut line = window.text_system().shape_line(name.clone(), size, &run(&name), None);
-    if line.width > room {
-        if room < size * 4.5 {
-            return None;
-        }
-        let end = line.index_for_x(room - size * 0.8).unwrap_or(0);
-        let cut = SharedString::from(format!("{}…", name[..end].trim_end()));
-        line = window.text_system().shape_line(cut.clone(), size, &run(&cut), None);
+/// What the title bar of a tile says while the pointer is elsewhere.
+#[derive(Hash)]
+pub(super) struct Bar<'a> {
+    pub(super) title: Cow<'a, str>,
+    pub(super) mark: (Icon, u32),
+    /// How a terminal's program does.
+    pub(super) says: Option<(SharedString, u32)>,
+    /// Whether that has ended, and so Restart stays.
+    pub(super) ended: bool,
+    pub(super) author: Option<&'a str>,
+    /// The content zoom, unless that is 100%.
+    pub(super) percent: Option<u32>,
+}
+
+impl Bar<'_> {
+    /// Another for each thing that it can say.
+    pub(super) fn version(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        hasher.finish()
     }
-    Some(line)
+
+    /// Draws it where the tile at `zoom` has it. `snapshot` is what it says of the image that the tile holds.
+    fn draw(&self, object: &BoardObject, snapshot: Option<SharedString>, chrome: ChromeTextSize, zoom: f64, pen: &mut Pen<'_>) {
+        let text = CardText::new(chrome, zoom);
+        let style = |pen: &Pen<'_>, weight, size: Pixels, color| pen.style(false, weight, [f64::from(f32::from(size)) / zoom, TILE_HEADER], color);
+        let title = (SharedString::from(short_line(&self.title)), style(pen, FontWeight::MEDIUM, text.title.0, INK));
+        let detail = style(pen, FontWeight::NORMAL, text.detail.0, MUTED);
+        let mut controls = Vec::new();
+        let mut kept = 0.;
+        if self.ended || self.percent.is_some() {
+            let side = f64::from(CONTROL);
+            controls.push(Control::Space(side));
+            if object.kind == Kind::Terminal {
+                controls.push(if self.ended { Control::Icon(icons::RESTART, side) } else { Control::Space(side) });
+            }
+            kept = side * controls.len() as f64;
+            if let Some(percent) = self.percent {
+                let [value, step] = [tile_zoom::VALUE, tile_zoom::STEP].map(|width| f64::from(f32::from(chrome.px(width))));
+                let small = pen.style(false, FontWeight::NORMAL, [f64::from(f32::from(chrome.px(11.))), TILE_HEADER], MUTED);
+                controls.extend([Control::Space(step), Control::Text(format!("{percent}%").into(), small, value)]);
+                kept += value + step;
+            }
+        }
+        let mut words = Vec::new();
+        if let Some((says, color)) = self.says.clone().filter(|(says, _)| !says.is_empty()) {
+            words.push((says, Type { color, ..detail }, None));
+        } else {
+            let sides = f64::from(LEFT + RIGHT + 14. + GAP) + 2. + kept + snapshot.as_ref().map_or(0., |label| 8. + pen.width(label, detail));
+            let space = object.frame.w - sides;
+            words.extend(snapshot.map(|label| (label, detail, None)));
+            if let Some(author) = self.author.filter(|_| space >= 160.) {
+                let label = SharedString::from(format!("by {}", short_line(author)));
+                let width = author_width(pixels(pen.width(&label, detail)), pixels(pen.width(&title.0, title.1)), pixels(space));
+                words.push((label, detail, Some(f32::from(width).into())));
+            }
+        }
+        let natural = [TILE_TITLE, DETAIL].map(|size| f64::from(f32::from(chrome.px(size))));
+        pen.bar(TitleBar { mark: self.mark, title, natural, words, controls });
+    }
 }
 
 /// The body of a tile that can be read, from the picture of it: `picture` is of the whole tile, on
 /// `frame` at `zoom`.
-pub(super) fn stand_in(picture: Arc<RenderImage>, level: usize, frame: Frame, zoom: f64) -> impl IntoElement {
+pub(super) fn stand_in(Shot { image, level }: Shot, frame: Frame, zoom: f64) -> impl IntoElement {
     let body = super::image_body(frame, zoom);
     canvas(|_, _, _| {}, move |bounds, (), window, _| {
         let origin = bounds.origin - point(pixels(body.x), pixels(body.y));
         let whole = Bounds::new(origin, size(pixels(frame.w), pixels(frame.h)));
-        let _ = window.paint_image(bounds, whole, Corners::default(), picture, level, false);
+        let _ = window.paint_image(bounds, whole, Corners::default(), image, level, false);
     }).absolute().left(pixels(body.x)).top(pixels(body.y)).w(pixels(body.w)).h(pixels(body.h))
 }
 
 /// What has the contents of the tiles.
 pub(super) struct Contents<'a> {
-    pub(super) board: &'a Scene,
     pub(super) notes: &'a mut NoteTiles,
     pub(super) code: &'a mut CodeTiles,
     pub(super) changes: &'a mut ChangesTiles,
@@ -208,7 +163,8 @@ pub(super) struct Contents<'a> {
     pub(super) graphs: &'a GraphTiles,
     pub(super) terminals: &'a Terminals,
     pub(super) chrome: ChromeTextSize,
-    /// The pixels of the display to one of the window.
+    /// The zoom of the board, and the pixels of the display to one of the window.
+    pub(super) zoom: f64,
     pub(super) density: f32,
     /// The host answers, so what a tile waits for will come.
     pub(super) live: bool,
@@ -237,13 +193,17 @@ impl Contents<'_> {
     }
 
     /// What the picture of the tile is made of, once the tile has its contents, or what it needs for that.
-    pub(super) fn sketch(&mut self, object: &BoardObject, window: &Window) -> Result<Sketch, Option<Needs>> {
-        let mut pen = Pen::new(object, window.text_system());
+    pub(super) fn sketch(&mut self, object: &BoardObject, bar: &Bar<'_>, window: &Window) -> Result<Sketch, Option<Needs>> {
+        let mut snapshot = None;
+        let mut pen = Pen::new(object, self.zoom, self.density, window.text_system());
         let waits = |small: Small<Request>, needs: fn(Request) -> Needs| match small {
             Small::Drawn => None,
             Small::Waits(request) => Some(request.map(needs)),
         };
+        // An edge is one pixel at every zoom.
+        let edges = 2. * pen.point() - 2.;
         let body = graph_body(whole(object), 1.);
+        let body = Frame { w: body.w - edges, h: body.h - edges, ..body };
         let left = match object.kind {
             _ if object.problem().is_some() => {
                 plain(object, None, &mut pen);
@@ -272,15 +232,11 @@ impl Contents<'_> {
                 Small::Drawn => None,
                 Small::Waits(read) => Some(read.map(|()| Needs::Changes)),
             },
-            Kind::Question => {
-                question::draw_small(self.board, object, self.chrome, &mut pen);
-                None
-            }
             Kind::Diagram => {
                 self.graphs.draw_small(object, body, &mut pen);
                 None
             }
-            Kind::Image | Kind::Html | Kind::Video => self.picture(object, body, &mut pen),
+            Kind::Image | Kind::Html | Kind::Video => self.picture(object, body, &mut snapshot, &mut pen),
             Kind::Browser => {
                 self.page(object, &mut pen);
                 None
@@ -292,11 +248,18 @@ impl Contents<'_> {
         };
         match left {
             Some(needs) if self.live => Err(needs),
-            _ => Ok(pen.done()),
+            _ => {
+                if titled(object.frame, 1.) {
+                    bar.draw(object, snapshot, self.chrome, self.zoom, &mut pen);
+                }
+                Ok(pen.done())
+            }
         }
     }
 
-    fn picture(&mut self, object: &BoardObject, body: Frame, pen: &mut Pen<'_>) -> Option<Option<Needs>> {
+    fn picture(
+        &mut self, object: &BoardObject, body: Frame, snapshot: &mut Option<SharedString>, pen: &mut Pen<'_>,
+    ) -> Option<Option<Needs>> {
         let rendered = image_tiles::rendered(&object.kind);
         let far = Frame { w: body.w * BODY_ZOOM, h: body.h * BODY_ZOOM, ..body };
         let tier = image_tiles::tier(far, self.density);
@@ -309,6 +272,12 @@ impl Contents<'_> {
                 return Some(None);
             }
         }
+        *snapshot = match &art {
+            Art::Local(_, label) => label.clone(),
+            _ if !rendered => None,
+            Art::Preview(..) => Some("Snapshot".into()),
+            _ => Some("Snapshot unavailable".into()),
+        };
         match art {
             Art::Preview(image, span) => {
                 let caption = object.image_caption.as_deref().filter(|_| body.h >= 2. * IMAGE_CAPTION);
@@ -321,7 +290,8 @@ impl Contents<'_> {
                 None
             }
             Art::Local(Some(image), _) => {
-                pen.image(image, body, f32::INFINITY);
+                pen.fill(body, web_tiles::beside(&object.kind, &image));
+                pen.page(image, body, self.web.stretch(object));
                 None
             }
             Art::Local(None, _) if self.web.waits(&object.id) => Some(None),
@@ -339,16 +309,14 @@ impl Contents<'_> {
     }
 
     fn page(&self, object: &BoardObject, pen: &mut Pen<'_>) {
+        let edges = 2. * pen.point() - 2.;
         let body = browser_tiles::local_body(whole(object), 1.);
-        let bar = Frame { y: 1. + TILE_HEADER, h: browser_chrome::HEIGHT, ..body };
-        pen.fill(bar, RAISED);
-        pen.fill(Frame { y: bar.y + bar.h - 1., h: 1., ..bar }, HAIRLINE);
-        if let Some(page) = &object.page {
-            let style = pen.style(false, FontWeight::NORMAL, [12., bar.h], MUTED);
-            pen.words(short_line(&page.url), style, [bar.x + 92., bar.y], bar.w - 100., 1);
+        let body = Frame { w: body.w - edges, h: body.h - edges, ..body };
+        if browser_chrome::fits(whole(object), 1.) {
+            browser_chrome::draw_small(object, self.browsers.page(object), self.live, self.chrome, pen);
         }
         if let Some(image) = self.browsers.still(object) {
-            pen.image(image.clone(), body, f32::INFINITY);
+            pen.page(image.clone(), body, self.browsers.stretch(object));
         }
     }
 }

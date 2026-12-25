@@ -5,7 +5,7 @@ use crate::palette::{HAIRLINE, INK, MUTED, RAISED, rgb};
 use crate::viewer::code_nav::Aim;
 use crate::viewer::code_search::{first_name, word_at};
 use crate::viewer::nav_history::CodeView;
-use crate::viewer::{CanvasHit, TILE_HEADER, ZoomText, pixels, xy};
+use crate::viewer::{BODY_ZOOM, CanvasHit, TILE_HEADER, ZoomText, pixels, xy};
 use easl_desktop::{BoardObject, CODE_WINDOW, CodePreview, CodeRequest, Kind, Link, PreviewError, code_preview};
 use gpui::{
     Context, Div, KeyDownEvent, MouseDownEvent, Pixels, Point, ShapedLine, Task, TextRun, Window, div,
@@ -405,7 +405,7 @@ impl Viewer {
             .and_then(|id| self.scene.as_ref()?.object(id))
             .filter(|object| object.kind == Kind::Code)
             .filter(|o| {
-                Layout::new(o, self.camera.screen_frame(o.frame), self.camera.zoom())
+                self.camera.zoom() >= BODY_ZOOM && Layout::new(o, self.camera.screen_frame(o.frame), self.camera.zoom())
                     .is_some_and(|layout| self.viewport(window).intersects(layout.rows))
                     && self
                         .code

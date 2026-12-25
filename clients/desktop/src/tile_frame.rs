@@ -8,6 +8,7 @@ use super::{
 use crate::palette::{HEADER, HIGHLIGHT, MUTED, rgb};
 use easl_desktop::{BoardObject, Frame, Kind};
 use gpui::{AnyElement, Context, Div, Pixels, SharedString, Stateful, div, prelude::*, px};
+use std::borrow::Cow;
 
 /// How far the marks at the left and the words at the right are from the tile's edge, at 100%.
 pub(super) const LEFT: f32 = 6.;
@@ -16,7 +17,7 @@ pub(super) const RIGHT: f32 = 10.;
 pub(super) const GAP: f32 = 6.;
 /// The side of a control, at 100%: as far from the bar's end as from its top and bottom.
 pub(super) const CONTROL: f32 = 20.;
-const INSET: f32 = 3.;
+pub(super) const INSET: f32 = 3.;
 
 /// What lies over the right end of a title bar, and how much of that it takes also while the
 /// pointer is elsewhere.
@@ -42,8 +43,16 @@ pub(super) fn mark(object: &BoardObject, terminal: Option<&terminal_view::Card<'
     (icon, MUTED)
 }
 
+/// What the title bar of `object` calls it, `followed` for one that shows the file an agent is at.
+pub(super) fn name<'a>(object: &'a BoardObject, followed: Option<&str>) -> Cow<'a, str> {
+    match followed {
+        Some(title) => Cow::Owned(title.to_owned()),
+        None => object.own_title().unwrap_or_else(|| kind_name(&object.kind)).into(),
+    }
+}
+
 /// What a tile without a title is called.
-pub(super) fn kind_name(kind: &Kind) -> &str {
+fn kind_name(kind: &Kind) -> &str {
     match kind {
         Kind::Terminal => "Terminal",
         Kind::Browser => "Browser",
@@ -113,7 +122,7 @@ impl Viewer {
     pub(super) fn tile_controls(
         &self, object: &BoardObject, terminal: Option<&terminal_view::Card<'_>>, frame: Frame, zoom: f64, cx: &Context<Self>,
     ) -> Option<Controls> {
-        let hovered = self.hovered_title.as_deref() == Some(&object.id) && self.edit_scene().is_some();
+        let hovered = self.on_title(object, zoom);
         let scale = zoom as f32;
         let ended = terminal.is_some_and(|card| card.reason().is_some());
         let level = self.zoom_control(object, frame, zoom, cx);

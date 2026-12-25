@@ -236,9 +236,11 @@ fn owned_attach(host: &TerminalHost, board: &Scene, object: &BoardObject) -> Res
     ).map_err(AttachFailure::Permanent)
 }
 
-/// Where a terminal's cells begin in the tile whose `frame` on screen is at `zoom`.
-fn grid_start(frame: Frame, zoom: f64) -> Point<Pixels> {
-    point(pixels(frame.x + 1. + SIDE * zoom), pixels(frame.y + 1. + (TILE_HEADER + TOP) * zoom))
+/// Where a terminal's cells begin in the tile whose `frame` on screen is at `zoom`. The tile starts on a
+/// whole pixel, and its text stays in its place there as the board moves.
+fn grid_start(frame: Frame, zoom: f64, cells: Cells) -> Point<Pixels> {
+    let whole = |at: f64| f64::from(cells.whole(at as f32));
+    point(pixels(whole(frame.x) + 1. + SIDE * zoom), pixels(whole(frame.y) + 1. + (TILE_HEADER + TOP) * zoom))
 }
 
 #[derive(Clone, Copy)]
@@ -249,7 +251,7 @@ struct TerminalGrid {
 
 impl TerminalGrid {
     fn new(frame: Frame, zoom: f64, cells: Cells, dims: CellPoint) -> Self {
-        Self { grid: Grid::new(grid_start(frame, zoom), cells, zoom as f32), dims }
+        Self { grid: Grid::new(grid_start(frame, zoom, cells), cells, zoom as f32), dims }
     }
 
     /// The row and the column at `position`, which can be outside the terminal.
@@ -1981,7 +1983,7 @@ impl Viewer {
                     height,
                 };
             }
-        } else if content_first
+        } else if content_first && zoom >= BODY_ZOOM
             && let Some(object) = self.scene.as_ref().and_then(|board| {
                 let hit = CanvasHit::Select { shapes: false };
                 Self::object_at(board, self.camera, hit, self.edits.preview(), position, None)
@@ -2142,8 +2144,8 @@ pub(super) fn mark(object: &BoardObject, terminal: Option<&Card<'_>>) -> (icons:
     }
 }
 
-/// The same in words, at the right of its title.
-pub(super) fn words(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText) -> Option<AnyElement> {
+/// The same in words, at the right of its title, and their color. `label` is what its card says of it.
+pub(super) fn says(object: &BoardObject, terminal: Option<&Card<'_>>, label: Option<SharedString>) -> (SharedString, u32) {
     let status = object.terminal_lifecycle();
     let agent = status.map(|status| match status {
         "working" => "Working",
@@ -2152,18 +2154,21 @@ pub(super) fn words(object: &BoardObject, terminal: Option<&Card<'_>>, text: &Ca
         "done" | "idle" => "Idle",
         _ => "Unknown",
     });
-    let typing = terminal.is_some_and(Card::typing);
-    let (says, color) = if terminal.is_some_and(|card| card.restarting) {
+    if terminal.is_some_and(|card| card.restarting) {
         ("Restarting".into(), MUTED)
-    } else if let Some(label) = terminal.and_then(Card::label) {
-        (label, if typing { FOCUS_RING } else { MUTED })
+    } else if let Some(label) = label {
+        (label, if terminal.is_some_and(Card::typing) { FOCUS_RING } else { MUTED })
     } else {
         let says = match (agent, object.model()) {
             (Some(agent), Some(model)) => format!("{agent} · {model}").into(),
             (agent, _) => SharedString::new_static(agent.unwrap_or_default()),
         };
         (says, if status == Some("blocked") { STALE } else { MUTED })
-    };
+    }
+}
+
+pub(super) fn words(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText) -> Option<AnyElement> {
+    let (says, color) = says(object, terminal, terminal.and_then(Card::label));
     let bell = terminal.is_some_and(|card| card.bell).then(|| bell(text.detail.0));
     (bell.is_some() || !says.is_empty()).then(|| {
         div().flex().items_center().gap(px(super::tile_frame::GAP * text.zoom)).children(bell)
@@ -2208,6 +2213,11 @@ impl Card<'_> {
         }
     }
 
+    /// What its title bar says from afar, where terminals take turns to be attached.
+    pub(super) fn standing(&self) -> Option<SharedString> {
+        self.label().filter(|_| !matches!(self.phase, CardPhase::Connecting | CardPhase::Cached(_)))
+    }
+
     pub(super) fn reason(&self) -> Option<&str> {
         match self.phase {
             CardPhase::Unavailable(reason) => Some(reason),
@@ -2236,7 +2246,7 @@ impl Card<'_> {
                             window.paint_quad(gpui::fill(bounds, rgb(paper)).corner_radii(corners));
                         }
                         picture.paint(
-                            (grid_start(frame, zoom), zoom as f32),
+                            (grid_start(frame, zoom, picture.cells), zoom as f32),
                             typing && window.is_window_active(),
                             selection.as_ref(),
                             preedit.as_deref(),

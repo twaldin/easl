@@ -84,7 +84,7 @@ impl Viewer {
         let (_, picture) = self.terminals.attached.get(id)?.picture.as_ref()?;
         let frame = self.edits.preview().map_or(object.frame, |moved| moved.shown(object, object.frame));
         let zoom = self.camera.zoom();
-        let bounds = picture.place(grid_start(self.camera.screen_frame(frame), zoom), zoom as f32)?;
+        let bounds = picture.place(grid_start(self.camera.screen_frame(frame), zoom, picture.cells), zoom as f32)?;
         let viewer = cx.entity();
         Some(canvas(|_, _, _| (), move |_, (), window, cx| {
             let keyboard = viewer.read(cx).keyboard.clone();

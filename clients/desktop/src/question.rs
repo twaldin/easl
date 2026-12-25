@@ -3,7 +3,6 @@
 
 use super::content_links::{links, web};
 use super::file_open::media_link;
-use super::miniature::{Pen, Type, whole};
 use super::note_editor::input_handler;
 use super::{
     BODY_ZOOM, ChromeTextSize, PREVIEW_LINE, TILE_HEADER, Viewer, ZoomText, bodied, drawing_toolbar::Tip, ellipse, paint,
@@ -722,64 +721,6 @@ fn context_chip(scene: &Scene, item: &AskContext) -> (String, bool) {
     }
 }
 
-/// What a tile too small for its title says: the question, after how it closed. An open one has the
-/// dot that every tile waiting for the user has.
-pub(super) fn overview(scene: &Scene, object: &BoardObject) -> Option<String> {
-    let question = short_line(object.preview()?);
-    Some(match scene.asked(object)?.outcome {
-        None => question,
-        Some(outcome) => format!("{} · {question}", ending(outcome).1),
-    })
-}
-
-/// Draws the question in the picture of its tile.
-pub(super) fn draw_small(scene: &Scene, object: &BoardObject, chrome: ChromeTextSize, pen: &mut Pen<'_>) {
-    let Some(asked) = scene.asked(object) else { return };
-    let scale = f64::from(f32::from(chrome.px(1.))) * object.content_zoom;
-    let whole = whole(object);
-    let pad = if whole.w < 300. { 12. } else { 16. } * scale;
-    let room = whole.w - 2. * pad;
-    let style = |pen: &Pen<'_>, weight, size: f64, line: f64, color| {
-        pen.style(false, weight, [size * scale, line * scale], color)
-    };
-    let mut y = 1. + TILE_HEADER + 12. * scale;
-    let question = &*cut(object.preview().unwrap_or_default(), QUESTION_BYTES);
-    let Some(outcome) = asked.outcome else {
-        y += pen.paragraph(question, style(pen, FontWeight::SEMIBOLD, 15., 20., INK), [pad, y], room) + 12. * scale;
-        for (index, option) in asked.options.iter().enumerate() {
-            let (left, room) = (pad + 35. * scale, room - 44. * scale);
-            let lines = |pen: &Pen<'_>, text: &str, style: Type| pen.lines(text, style, room) as f64 * style.line;
-            let label = style(pen, FontWeight::MEDIUM, 13., 18., INK);
-            let why = option.why.as_deref().filter(|why| !why.is_empty());
-            let small = style(pen, FontWeight::NORMAL, 12., 16., MUTED);
-            let height = lines(pen, &option.label, label) + why.map_or(0., |why| lines(pen, why, small)) + 14. * scale;
-            pen.fill(Frame { x: pad, y, w: whole.w - 2. * pad, h: height }, RAISED);
-            let key = Frame { x: pad + 9. * scale, y: y + 7. * scale, w: 18. * scale, h: 18. * scale };
-            pen.fill(key, if option.recommended { ACCENT } else { PANEL });
-            if let Some(digit) = DIGITS.get(index) {
-                let digits = style(pen, FontWeight::MEDIUM, 11., 18., if option.recommended { BOARD } else { MUTED });
-                pen.runs((*digit).into(), vec![(digit.len(), digits.font, digits.color)], digits, [key.x, key.y], key.w, 1, 0.5);
-            }
-            let down = pen.paragraph(&option.label, label, [left, y + 7. * scale], room);
-            if let Some(why) = why {
-                pen.paragraph(why, small, [left, y + 7. * scale + down], room);
-            }
-            y += height + 4. * scale;
-        }
-        return;
-    };
-    y += pen.paragraph(question, style(pen, FontWeight::NORMAL, 13., 18., MUTED), [pad, y], room) + 4. * scale;
-    let picked = outcome.option.as_ref().map(|id| {
-        asked.options.iter().find(|option| option.id == *id).map_or(id.as_str(), |option| option.label.as_str())
-    });
-    let (_, word, color) = ending(outcome);
-    let answer = style(pen, FontWeight::SEMIBOLD, 15., 20., if picked.is_some() { INK } else { color });
-    y += pen.paragraph(picked.unwrap_or(word), answer, [pad, y], room) + 8. * scale;
-    if let Some(note) = &outcome.note {
-        pen.paragraph(note.trim(), style(pen, FontWeight::NORMAL, 13., 18., INK), [pad, y], room);
-    }
-}
-
 /// How a question closed, as a mark, a word and a color.
 fn ending(outcome: &Outcome) -> (Icon, &'static str, u32) {
     match (outcome.ending, outcome.correct.filter(|_| outcome.right.is_some())) {
@@ -1361,12 +1302,6 @@ mod tests {
             question("obj_late", json!({"status": "expired", "expiresAt": "2026-12-25T08:00:00Z"})),
         ]));
         let outcome = |id: &str| scene.asked(scene.object(id).unwrap()).unwrap().outcome.unwrap();
-        let word = |id: &str| overview(&scene, scene.object(id).unwrap()).unwrap();
-        assert_eq!(word("obj_plain"), "Answered · Ship it?");
-        assert_eq!(word("obj_right"), "Right · Ship it?");
-        assert_eq!(word("obj_wrong"), "Wrong · Ship it?");
-        assert_eq!(word("obj_back"), "Cancelled · Ship it?");
-        assert_eq!(word("obj_late"), "Expired · Ship it?");
         let right = outcome("obj_right");
         assert_eq!((right.confidence, right.by.as_deref(), right.at), (Some(85), Some("obj_term"), Some(1_798_187_371)));
         // A confidence that is no share, and a time that is none, are left out: the host's own

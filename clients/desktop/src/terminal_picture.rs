@@ -142,6 +142,11 @@ impl Cells {
     pub(super) fn height(&self) -> f32 {
         self.h / self.scale
     }
+
+    /// The whole pixel of the display nearest to `at`, where GPUI puts what is there.
+    pub(super) fn whole(&self, at: f32) -> f32 {
+        crate::viewer::device_pixel(at, self.scale) / self.scale
+    }
 }
 
 /// Where the cells of a terminal are in the window, on a tile that is drawn at `zoom`. Each edge of
@@ -404,49 +409,59 @@ impl Picture {
 
     /// Draws the screen in the picture of its tile, over `body` and with the grid's left top at
     /// `left` and `top`.
-    pub(super) fn draw_small(&self, paper: &mut Paper<'_>, body: [f32; 4], [left, top]: [f32; 2]) {
+    pub(super) fn draw_small(&self, paper: &mut Paper<'_>, body: [f32; 4], start: [f32; 2]) {
         let cells = self.cells;
-        // The cells are in pixels of the display.
-        let side = |x: f32| left + x / cells.scale;
-        let down = |y: f32| top + y / cells.scale;
+        // Where `paint` has it. The cells are in pixels of the display.
+        let (origin, scale) = (paper.start(start), paper.scale() / cells.scale);
+        let place = |x: f32, y: f32| [origin[0] + (x * scale).round(), origin[1] + (y * scale).round()];
+        let edge = paper.edge();
+        let line = |width: f32| (width * scale).round().max(edge);
+        let sides = |[left, top, right, bottom]: [f32; 4]| {
+            let ([left, top], [right, bottom]) = (place(left, top), place(right, bottom));
+            [left, top, right, bottom]
+        };
+        let cell = |row: usize, col: u16, cols: u16| {
+            let (x, y) = (f32::from(col) * cells.w, row as f32 * cells.h);
+            [x, y, x + f32::from(cols) * cells.w, y + cells.h]
+        };
         paper.fill(body, palette::resolve(self.colors.paper), 255);
-        for (n, row) in self.rows.iter().enumerate() {
-            let y = n as f32 * cells.h;
-            if down(y) >= body[3] {
-                break;
-            }
+        let height = paper.height();
+        let rows = || self.rows.iter().enumerate().take_while(|(n, _)| place(0., *n as f32 * cells.h)[1] < height);
+        for (n, row) in rows() {
             for band in &row.backgrounds {
-                let from = f32::from(band.col) * cells.w;
-                let to = from + f32::from(band.cols) * cells.w;
-                paper.fill([side(from), down(y), side(to), down(y + cells.h)], palette::resolve(band.color), 255);
+                paper.fill_pixels(sides(cell(n, band.col, band.cols)), palette::resolve(band.color), 255);
             }
         }
-        for (n, row) in self.rows.iter().enumerate() {
+        for (n, row) in rows() {
             let y = n as f32 * cells.h;
-            if down(y) >= body[3] {
-                break;
-            }
-            for &([x0, y0, x1, y1], color) in &row.rects {
-                let [x0, y0, x1, y1] = [x0, y0, x1, y1].map(|at| at as f32);
-                paper.fill([side(x0), down(y + y0), side(x1), down(y + y1)], palette::resolve(color), 255);
+            for &(rect, color) in &row.rects {
+                let [x0, y0, x1, y1] = rect.map(|at| at as f32);
+                let [left, top, right, bottom] = sides([x0, y + y0, x1, y + y1]);
+                let side = |length: f32, from: f32, to: f32| if length <= 2. * cells.line { from + line(length) } else { to };
+                paper.fill_pixels([left, top, side(x1 - x0, left, right), side(y1 - y0, top, bottom)], palette::resolve(color), 255);
             }
             for &(col, ch, color) in &row.curved {
                 let x = f32::from(col) * cells.w;
                 for [x0, y0, x1, y1] in glyphs::corner(ch, cells.w, cells.h, cells.line) {
-                    paper.fill([side(x + x0), down(y + y0), side(x + x1), down(y + y1)], palette::resolve(color), 255);
+                    paper.fill_pixels(sides([x + x0, y + y0, x + x1, y + y1]), palette::resolve(color), 255);
                 }
             }
+            let [left, baseline] = place(0., y + cells.baseline);
             let mut start = 0;
             for span in &row.spans {
                 let ink = Rgba::from(span.color);
                 let ink = u32::from(ink) >> 8;
                 let strengths = strengths(ink);
                 for glyph in &row.glyphs[start..span.end] {
-                    let at = [left + f32::from(glyph.at.x), down(y + cells.baseline) + f32::from(glyph.at.y)];
+                    let at = [left + f32::from(glyph.at.x) * paper.scale(), baseline + f32::from(glyph.at.y) * paper.scale()];
                     paper.glyph((span.font, glyph.id), span.size.into(), at, &strengths, ink, span.emoji);
                 }
                 start = span.end;
             }
+        }
+        // As it is while the keys go elsewhere.
+        if let Some(caret) = self.caret {
+            paper.outline(sides(cell(caret.at.0.into(), caret.at.1, caret.cols)), palette::resolve(self.colors.cursor));
         }
     }
 

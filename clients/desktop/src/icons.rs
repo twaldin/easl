@@ -4,7 +4,7 @@ use super::Pixels;
 use crate::palette::rgb;
 use gpui::{Canvas, SharedString, TransformationMatrix, canvas, prelude::*};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Hash)]
 pub(super) struct Icon {
     name: &'static str,
     svg: &'static str,
@@ -73,6 +73,10 @@ icons! {
 }
 
 impl Icon {
+    pub(super) fn svg(self) -> &'static str {
+        self.svg
+    }
+
     /// The icon in a square of `side`, in a color of the palette.
     pub(super) fn draw(self, side: Pixels, color: u32) -> Canvas<()> {
         canvas(|_, _, _| {}, move |bounds, (), window, cx| {

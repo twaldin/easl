@@ -4,7 +4,7 @@ use super::browser_dialog::PageDialog;
 use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile};
 use super::canvas_edit::{ContentZoom, Replay};
 use super::{
-    CanvasHit, HIGHLIGHT, INK, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
+    BODY_ZOOM, CanvasHit, HIGHLIGHT, INK, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
 };
 use crate::answering::typed_key;
 use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, Input, Output, PageState, Picture, stream};
@@ -772,6 +772,11 @@ impl Browsers {
         Some(&self.picture(object)?.1.image)
     }
 
+    /// How many times the size of its tile what the page of `object` last looked like shows.
+    pub(super) fn stretch(&self, object: &BoardObject) -> f32 {
+        self.picture(object).map_or(1., |(_, picture)| stretch(object, picture))
+    }
+
     pub(super) fn show_pictures(&mut self, pictures: HashMap<String, Lent>) {
         (self.pictured, self.troubles) = Default::default();
         for (id, (image, trouble)) in pictures {
@@ -880,7 +885,7 @@ impl Browsers {
     }
 
     pub(super) fn focus_ready(&mut self, object: &BoardObject, frame: Frame, zoom: f64) {
-        if body(frame, zoom).is_some()
+        if zoom >= BODY_ZOOM && body(frame, zoom).is_some()
             && let Some((job, _)) = self.picture(object)
             && self.send(job.ticket, json!({"kind":"focus", "on":true}))
         {
@@ -1321,10 +1326,13 @@ impl Viewer {
     }
 
     fn browser_target(&self, job: &Job, picture: &Picture, object: &BoardObject, frame: Frame) -> Option<(Frame, Target)> {
-        let body = if self.browsers.is_local(job.ticket) {
-            bodied(frame, self.camera.zoom()).then(|| graph_body(frame, self.camera.zoom()))
+        let zoom = self.camera.zoom();
+        let body = if zoom < BODY_ZOOM {
+            None
+        } else if self.browsers.is_local(job.ticket) {
+            bodied(frame, zoom).then(|| graph_body(frame, zoom))
         } else {
-            body(frame, self.camera.zoom())
+            body(frame, zoom)
         }?;
         let raster = picture.image.size(0);
         let stretch = f64::from(stretch(object, picture));

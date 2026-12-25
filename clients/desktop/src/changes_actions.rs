@@ -8,7 +8,7 @@ pub(super) use git::{Action, Diff, Line, Model, Scope, look, read as read_git, w
 use super::canvas_edit::{Replay, ReviewReplay};
 use super::changes_tiles::{Layout, Reveal, Shown};
 use super::content_links::resolved;
-use super::{CanvasHit, Keys, Tool, Viewer, xy};
+use super::{BODY_ZOOM, CanvasHit, Keys, Tool, Viewer, xy};
 use crate::answering::typed_key;
 use easl_desktop::{BoardObject, CodeHost, Kind, ReviewChange};
 use git::{Refused, Swap};
@@ -174,7 +174,8 @@ impl Viewer {
 
     fn changes_layout(&self, id: &str) -> Option<Layout> {
         let object = self.scene.as_ref()?.object(id).filter(|object| object.kind == Kind::Changes)?;
-        Layout::new(object, self.camera.screen_frame(object.frame), self.camera.zoom())
+        let zoom = self.camera.zoom();
+        Layout::new(object, self.camera.screen_frame(object.frame), zoom).filter(|_| zoom >= BODY_ZOOM)
     }
 
     /// Gives a tile the keyboard, at `at` or else at the first hunk in view.

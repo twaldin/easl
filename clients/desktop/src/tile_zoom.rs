@@ -1,19 +1,25 @@
 //! A tile's content zoom from its title bar and from the wheel.
 use super::{
-    CanvasHit, TILE_HEADER, Tool, Viewer, ZoomText,
+    BODY_ZOOM, CanvasHit, TILE_HEADER, Tool, Viewer, ZoomText,
     canvas_edit::{ContentZoom, Selection},
     code_tiles::Layout as CodeLayout,
+    callouts::NAMED,
     drawing_toolbar::Tip,
     graph_body, icons::{self, Icon}, note_tiles::Layout as NoteLayout,
     shortcuts_config::Action,
+    pixels, short_line,
+    style::{control, floating},
     terminal_view::NOTCH_LINES,
-    titled, xy,
+    tile_frame, titled, xy,
 };
 use crate::palette::{HIGHLIGHT, INK, MUTED, rgb};
 use easl_desktop::{BoardObject, Frame, Kind, Scene};
-use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, Pixels, ScrollEvent, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, MouseButton, MouseDownEvent, Pixels, ScrollEvent, SharedString, Task, Window, div, prelude::*, px};
 use std::time::Duration;
 
+/// How wide the percents are in a title bar, and each of the signs beside them, at 100%.
+pub(super) const VALUE: f32 = 38.;
+pub(super) const STEP: f32 = 20.;
 /// How far the wheel turns, in pixels, for content twice as large: five notches.
 const DOUBLED: f64 = 240.;
 /// The wheel's gesture is over once it rests this long with the keys still held.
@@ -58,7 +64,29 @@ impl Viewer {
         }
         let object = self.tile_at(self.scene.as_ref()?, at).filter(|object| object.kind != Kind::Shape)?;
         let (frame, zoom) = (self.shown_frame(object), self.camera.zoom());
-        (titled(frame, zoom) && at[1] < frame.y + 1. + TILE_HEADER * zoom).then_some(&object.id)
+        let there = if zoom < BODY_ZOOM { zoom < NAMED } else { titled(frame, zoom) && at[1] < frame.y + 1. + TILE_HEADER * zoom };
+        there.then_some(&object.id)
+    }
+
+    /// Whether the pointer is in the title bar of `object`, so that it shows its controls.
+    pub(super) fn on_title(&self, object: &BoardObject, zoom: f64) -> bool {
+        zoom >= BODY_ZOOM && self.hovered_title.as_deref() == Some(&object.id) && self.edit_scene().is_some()
+    }
+
+    /// The name of the tile under the pointer, above it where title bars are too small to read.
+    pub(super) fn far_name(&self, scene: &Scene, viewport: Frame) -> Option<Div> {
+        let object = self.hovered_title.as_deref().filter(|_| self.camera.zoom() < NAMED).and_then(|id| scene.object(id))?;
+        let (icon, color) = tile_frame::mark(object, self.terminals.card(&object.id).as_ref());
+        let name = tile_frame::name(object, self.code.follow_title(object));
+        let (chrome, frame) = (self.chrome_text(), self.shown_frame(object));
+        let height = chrome.px(24.);
+        Some(floating(div()).absolute()
+            .left(pixels(frame.x.max(viewport.x + 8.)))
+            .top(pixels((frame.y - 4.).max(viewport.y + 8. + f64::from(f32::from(height)))) - height)
+            .h(height).max_w(chrome.px(320.)).px(chrome.px(8.)).rounded(control())
+            .flex().items_center().gap(chrome.px(6.)).text_size(chrome.px(12.))
+            .child(icon.draw(chrome.px(13.), color))
+            .child(div().min_w_0().truncate().child(short_line(&name))))
     }
 
     fn tile_at<'a>(&self, scene: &'a Scene, at: [f64; 2]) -> Option<&'a BoardObject> {
@@ -72,6 +100,19 @@ impl Viewer {
         self.camera.screen_frame(frame)
     }
 
+    /// Whether the title bar of `object`, `wide` at 100%, has room for a control of `width`. The title keeps
+    /// as much as it needs to tell tiles apart, and a terminal has Restart too.
+    fn has_room(&self, object: &BoardObject, wide: f64, width: f32) -> bool {
+        let taken = if object.kind == Kind::Terminal { 150. } else { 90. };
+        f64::from(f32::from(self.chrome_text().px(width + taken))) <= wide
+    }
+
+    /// The percents that the title bar of `object`, `wide` at 100%, shows while the pointer is elsewhere.
+    pub(super) fn shown_zoom(&self, object: &BoardObject, wide: f64) -> Option<u32> {
+        let percent = (object.level().filter(|_| object.kind != Kind::Shape)? * 100.).round() as u32;
+        (percent != 100 && !self.hide_board_chrome && self.has_room(object, wide, VALUE + STEP)).then_some(percent)
+    }
+
     /// `−  125%  +` while the pointer is in the title bar of `object`, and else what it is zoomed
     /// to, if that is not 100%. That stays in its place, so that a pointer on its way to it does not
     /// end up on the `+`. None where the bar has no room for it.
@@ -79,13 +120,10 @@ impl Viewer {
         let level = object.level().filter(|_| object.kind != Kind::Shape)?;
         let percent = (level * 100.).round() as u32;
         let chrome = self.chrome_text();
-        let (value, step) = (chrome.px(38.), chrome.px(20.));
-        // The title keeps as much as it needs to tell tiles apart, and a terminal has Restart too.
-        let taken = chrome.px(if object.kind == Kind::Terminal { 150. } else { 90. });
-        let fits = |width: Pixels| f64::from(f32::from(width + taken)) <= frame.w / zoom;
-        let hovered = self.hovered_title.as_deref() == Some(&object.id) && self.edit_scene().is_some()
-            && fits(value + step * 2.);
-        let stays = percent != 100 && !self.hide_board_chrome && fits(value + step);
+        let (value, step) = (chrome.px(VALUE), chrome.px(STEP));
+        let hovered = self.on_title(object, zoom)
+            && self.has_room(object, frame.w / zoom, VALUE + STEP * 2.);
+        let stays = self.shown_zoom(object, frame.w / zoom).is_some();
         if !hovered && !stays {
             return None;
         }

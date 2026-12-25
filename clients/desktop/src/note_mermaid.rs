@@ -1058,30 +1058,55 @@ impl Diagram {
     /// Draws the diagram in the middle of `area` in the picture of its tile.
     pub(super) fn draw_small(&self, area: Frame, zoom: f64, pen: &mut Pen<'_>) {
         let scale = f64::from(self.scale) * zoom;
-        let left = area.x + (area.w - f64::from(self.width) * zoom) / 2.;
-        let top = area.y + (area.h - f64::from(self.height) * zoom) / 2.;
+        let middle = |room: f64, side: f32| (pen.whole(room) - pen.whole(f64::from(side) * zoom)) / 2.;
+        let at = [area.x + middle(area.w, self.width), area.y + middle(area.h, self.height)];
         let [x, y] = self.offset.map(f64::from);
-        let rect = |r: Rect| Frame {
-            x: left + (f64::from(r.x) + x) * scale, y: top + (f64::from(r.y) + y) * scale,
-            w: f64::from(r.w) * scale, h: f64::from(r.h) * scale,
+        let place = |[a, b]: [f32; 2]| [at[0] + (f64::from(a) + x) * scale, at[1] + (f64::from(b) + y) * scale];
+        let rect = |r: Rect, pen: &Pen<'_>| {
+            let [x, y] = place([r.x, r.y]);
+            let [w, h] = [r.w, r.h].map(|side| pen.whole(f64::from(side) * scale));
+            Frame { x, y, w, h }
         };
-        for &panel in self.drawing.panels.iter().rev() {
-            pen.boxed(rect(panel), PANEL, OUTLINE);
-        }
-        for segment in &self.drawing.strokes {
-            let ends = [segment.from, segment.to].map(|[a, b]| {
-                [(left + (f64::from(a) + x) * scale) as f32, (top + (f64::from(b) + y) * scale) as f32]
-            });
-            pen.line(ends.to_vec(), if segment.heavy { 2.4 } else { 1.2 } * scale, OUTLINE);
-        }
-        for block in &self.drawing.blocks {
-            pen.boxed(rect(block.rect), if block.shape == Shape::Start { INK } else { RAISED }, OUTLINE);
-        }
-        for caption in &self.drawing.captions {
-            let Frame { x, y, w, h } = rect(caption.rect);
-            let style = pen.style(false, FontWeight::NORMAL, [12. * scale, h], if caption.chip { MUTED } else { INK });
-            pen.runs(caption.text.clone(), vec![(caption.text.len(), style.font, style.color)], style, [x, y], w, 1, 0.5);
-        }
+        pen.within(at, |pen| {
+            for &panel in self.drawing.panels.iter().rev() {
+                let frame = rect(panel, pen);
+                pen.rounded(frame, 4. * scale, PANEL, Some(OUTLINE));
+            }
+            for segment in &self.drawing.strokes {
+                let ends = [segment.from, segment.to].map(|end| place(end).map(|at| at as f32));
+                pen.line(ends.to_vec(), if segment.heavy { 2.4 } else { 1.2 } * scale, OUTLINE);
+            }
+            for block in &self.drawing.blocks {
+                let frame = rect(block.rect, pen);
+                let radius = match block.shape {
+                    Shape::Box => 4. * scale,
+                    Shape::Round => 12. * scale,
+                    Shape::Diamond => {
+                        let [left, middle, right] = [0., 0.5, 1.].map(|part| frame.x + frame.w * part);
+                        let [top, center, bottom] = [0., 0.5, 1.].map(|part| frame.y + frame.h * part);
+                        pen.triangle([[left, center], [middle, top], [right, center]], RAISED);
+                        pen.triangle([[left, center], [middle, bottom], [right, center]], RAISED);
+                        let edge = [[middle, top], [right, center], [middle, bottom], [left, center], [middle, top]];
+                        pen.line(edge.iter().map(|at| at.map(|at| at as f32)).collect(), scale, OUTLINE);
+                        continue;
+                    }
+                    _ => f64::from(block.rect.h) * scale / 2.,
+                };
+                pen.rounded(frame, radius, if block.shape == Shape::Start { INK } else { RAISED }, Some(OUTLINE));
+                if block.shape == Shape::End {
+                    let dot = Frame { x: frame.x + 4. * scale + pen.point(), y: frame.y + 4. * scale + pen.point(), w: 10. * scale, h: 10. * scale };
+                    pen.rounded(dot, 5. * scale, INK, None);
+                }
+            }
+            for caption in &self.drawing.captions {
+                let frame = rect(caption.rect, pen);
+                if caption.chip {
+                    pen.rounded(frame, 3. * scale, TILE, None);
+                }
+                let style = pen.style(false, FontWeight::NORMAL, [12. * scale, frame.h], if caption.chip { MUTED } else { INK });
+                pen.runs(caption.text.clone(), vec![(caption.text.len(), style.font, style.color)], style, [frame.x, frame.y], frame.w, 1, 0.5);
+            }
+        });
     }
 
     pub(super) fn paint(self: &Arc<Self>, zoom: f32) -> Div {

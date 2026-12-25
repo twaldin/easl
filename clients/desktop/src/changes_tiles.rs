@@ -1222,11 +1222,6 @@ impl Painter<'_> {
     }
 }
 
-fn counted(added: usize, removed: usize) -> String {
-    let count = |sign: char, count: usize| if count == 0 { String::new() } else { format!("{sign}{count} ") };
-    count('+', added) + &count('−', removed)
-}
-
 /// What the tile says of what it does not show.
 fn left_out(model: &Model) -> String {
     match model.more {
@@ -1294,39 +1289,122 @@ impl ChangesTiles {
             return Small::Drawn;
         };
         let (scale, area) = (layout.scale, layout.rows());
-        let prose = |pen: &Pen<'_>, line: f64, color| pen.style(false, FontWeight::NORMAL, [11.5 * scale, line * scale], color);
-        let style = prose(pen, STRIP, INK);
+        let point = pen.point();
+        let text = |pen: &Pen<'_>, size: f64, color| pen.style(false, FontWeight::NORMAL, [size * scale, 16. * scale], color);
+        let counts = |pen: &mut Pen<'_>, x: &mut f64, row: [f64; 2], added: usize, removed: usize| {
+            for (count, sign, color) in [(added, '+', ADDED_MARK), (removed, '−', REMOVED_MARK)] {
+                if count > 0 {
+                    pen.say(x, row, format!("{sign}{count}"), text(pen, 11., color));
+                    *x += pen.whole(5. * scale);
+                }
+            }
+            *x -= pen.whole(5. * scale);
+        };
         let diff = &shown.diff;
-        pen.words(format!("{}   {}", diff.title, counted(diff.added, diff.removed)), style, [area.x + 10. * scale, layout.body.y], area.w - 20. * scale, 1);
-        pen.fill(Frame { y: area.y - 1., h: 1., ..area }, HAIRLINE);
+        let listed = diff.files.len() > 1;
+        let (lead, gap) = (pen.whole(Grid::LEAD * scale), pen.whole(8. * scale));
+        // As `paint` nests them.
+        pen.within([area.x, layout.body.y], |pen| {
+            let row = [layout.body.y, pen.whole(STRIP * scale) - point];
+            pen.fill(Frame { y: layout.body.y + row[1], h: point, ..area }, HAIRLINE);
+            let (pad, gap, between) = (pen.whole(5. * scale), pen.whole(6. * scale), pen.whole(3. * scale));
+            let mut x = area.x + pen.whole((Grid::LEAD - 5.) * scale) + pad;
+            let wide = layout.width() >= FILTERS;
+            pen.say(&mut x, row, diff.title.clone(), text(pen, 11.5, INK));
+            if diff.uncommitted && wide {
+                x += between;
+                pen.say(&mut x, row, "vs HEAD", text(pen, 11.5, MUTED));
+            }
+            x += between;
+            pen.icon(&mut x, row, icons::DOWN, 12. * scale, MUTED);
+            let count = diff.files.len() + shown.model.more;
+            if count > 0 {
+                x += pad + gap + if listed { pad } else { 0. };
+                let files = if count == 1 { "1 file".into() } else { format!("{count} files") };
+                pen.say(&mut x, row, files, text(pen, 11.5, MUTED));
+                if listed {
+                    x += between;
+                    pen.icon(&mut x, row, if tile.view.unlisted { icons::RIGHT } else { icons::DOWN }, 12. * scale, MUTED);
+                    x += pad;
+                }
+                x += gap;
+                counts(pen, &mut x, row, diff.added, diff.removed);
+            }
+            if wide && listed {
+                let (w, h) = (pen.whole(150. * scale), pen.whole(20. * scale));
+                let field = Frame { x: pen.right() - lead - w, y: row[0] + (row[1] - h) / 2., w, h };
+                pen.rounded(field, 5. * scale, PANEL, Some(HAIRLINE));
+                let words = if tile.view.filter.is_empty() { "Filter files" } else { &tile.view.filter };
+                let style = text(pen, 11., if tile.view.filter.is_empty() { MUTED } else { INK });
+                pen.words(words.to_owned(), style, [field.x + point + pen.whole(7. * scale), field.y + (h - style.line) / 2.], w - 14. * scale, 1);
+            }
+        });
         let laid = tile.laid.as_ref().unwrap();
         let code = pen.style(true, FontWeight::NORMAL, [f64::from(FONT) * scale, rows::LINE * scale], INK);
-        for at in laid.rows.visible(tile.offset, tile.offset + laid.page) {
+        let letter = pen.style(true, FontWeight::MEDIUM, [11. * scale, 16. * scale], INK);
+        pen.within([area.x, area.y], |pen| for at in laid.rows.visible(tile.offset, tile.offset + laid.page) {
             let y = area.y + (laid.rows.top(at) - tile.offset) * scale;
-            let bottom = (area.y + (laid.rows.top(at + 1) - tile.offset) * scale).min(area.y + area.h);
-            let band = Frame { y: y.max(area.y), h: bottom - y.max(area.y), ..area };
+            let height = (laid.rows.top(at + 1) - laid.rows.top(at)) * scale;
+            let band = Frame { y, h: height.min(area.y + area.h - y), ..area };
             if y < area.y || y + rows::LINE * scale > area.y + area.h {
                 continue;
             }
-            match laid.rows.row(at) {
+            pen.within([area.x, y], |pen| match laid.rows.row(at) {
                 Row::Listed(file) | Row::File(file) => {
                     let listed = matches!(laid.rows.row(at), Row::Listed(_));
                     let found = &diff.files[file];
+                    let (row, gap) = ([y, height], pen.whole(6. * scale));
+                    let mut x = area.x + if listed { pen.whole((Grid::LEAD + 16.) * scale) } else { lead };
                     if !listed {
                         pen.fill(band, HEADER);
+                        pen.fill(Frame { h: point, ..band }, HAIRLINE);
+                        let folded = tile.view.folded.contains(&found.path);
+                        pen.icon(&mut x, row, if folded { icons::RIGHT } else { icons::DOWN }, 12. * scale, MUTED);
+                        x += gap;
                     }
-                    let (letter, color) = found.letter;
-                    let style = prose(pen, band.h / scale, INK);
-                    pen.words(letter, Type { color, ..style }, [area.x + 26. * scale, y], 12. * scale, 1);
-                    pen.words(format!("{}   {}", found.name, counted(found.added, found.removed)), style, [area.x + 44. * scale, y], area.w - 54. * scale, 1);
+                    let mut from = x;
+                    pen.say(&mut from, row, found.letter.0, Type { color: found.letter.1, ..letter });
+                    x += pen.whole(12. * scale) + gap;
+                    let weight = if listed { FontWeight::NORMAL } else { FontWeight::MEDIUM };
+                    let style = |pen: &Pen<'_>, color| pen.style(false, weight, [11.5 * scale, 16. * scale], color);
+                    let viewed = tile.viewed.get(&found.path) == Some(&found.print);
+                    let own = found.name.rfind('/').map_or(0, |slash| slash + 1);
+                    if own > 0 {
+                        pen.say(&mut x, row, found.name[..own].to_owned(), style(pen, MUTED));
+                    }
+                    pen.say(&mut x, row, found.name[own..].to_owned(), style(pen, if listed && viewed { MUTED } else { INK }));
+                    x += gap;
+                    counts(pen, &mut x, row, found.added, found.removed);
+                    if !listed {
+                        let mut x = pen.right() - lead - pen.whole(58. * scale);
+                        let side = pen.whole(12. * scale);
+                        let square = Frame { x, y: y + (pen.whole(height) - side) / 2., w: side, h: side };
+                        pen.rounded(square, 3. * scale, if viewed { ACCENT } else { HEADER }, Some(if viewed { ACCENT } else { OUTLINE }));
+                        x += side + pen.whole(5. * scale);
+                        pen.say(&mut x, row, "Viewed", text(pen, 11., if viewed { INK } else { MUTED }));
+                    }
                 }
                 Row::Hunk(file, hunk) => {
                     let found = &diff.files[file].hunks[hunk];
-                    pen.words(format!("{}   {}", found.label, found.place), prose(pen, band.h / scale, MUTED), [area.x + 10. * scale, y], area.w - 20. * scale, 1);
+                    pen.shade(band, INK, 0x0a);
+                    let mut x = area.x + lead;
+                    pen.say(&mut x, [y, height], found.label.clone(), text(pen, 11., MUTED));
+                    if let Some((state, color)) = found.state {
+                        x += gap;
+                        pen.say(&mut x, [y, height], state, text(pen, 11., color));
+                    }
+                    x += gap;
+                    let style = pen.style(true, FontWeight::NORMAL, [10.5 * scale, 16. * scale], MUTED);
+                    pen.words(found.place.clone(), style, [x, y + (height - style.line) / 2.], area.x + area.w - lead - x, 1);
                 }
                 Row::Notice(_) | Row::More => {
-                    let text = if let Row::Notice(file) = laid.rows.row(at) { diff.files[file].notice.unwrap_or_default().into() } else { left_out(&shown.model) };
-                    pen.words(text, prose(pen, band.h / scale, MUTED), [area.x + 30. * scale, y], area.w - 40. * scale, 1);
+                    let (words, left) = if let Row::Notice(file) = laid.rows.row(at) {
+                        (diff.files[file].notice.unwrap_or_default().into(), Grid::LEAD + 20.)
+                    } else {
+                        (left_out(&shown.model), Grid::LEAD)
+                    };
+                    let mut x = area.x + left * scale;
+                    pen.say(&mut x, [y, height], words, text(pen, 11.5, MUTED));
                 }
                 Row::Line(file, hunk, line) => {
                     let found = &diff.files[file].hunks[hunk].lines[line];
@@ -1352,7 +1430,10 @@ impl ChangesTiles {
                         from = to;
                     }
                 }
-            }
+            });
+        });
+        if let Some((top, height)) = thumb(laid.rows.height(), laid.page, tile.offset) {
+            pen.rounded(Frame { x: pen.right() - pen.whole(2.) - pen.whole(3.), y: area.y + top * scale, w: 3., h: height * scale }, 1.5, OUTLINE, None);
         }
         Small::Drawn
     }

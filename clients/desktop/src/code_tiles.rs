@@ -935,31 +935,40 @@ impl CodeTiles {
 fn draw_small(object: &BoardObject, window: &CodePreview, entry: &Entry, layout: Layout, pen: &mut Pen<'_>) {
     let (scale, row) = (layout.scale, layout.row());
     let style = pen.style(true, FontWeight::NORMAL, [f64::from(FONT) * scale, row], MUTED);
-    let room = layout.rows.w - 16.;
-    if layout.header {
-        pen.words(object.body().unwrap().lines.join("  ·  "), style, [9., layout.top], room, 1);
-    }
-    if window.total == 0 {
-        return pen.words(if window.binary { "Binary file" } else { "Empty file" }, style, [9., layout.rows.y], room, 1);
-    }
-    let language = Language::of(object.title());
-    let gutter = f64::from(gutter(window.total)) * scale;
-    pen.fill(Frame { x: gutter, w: 1., h: layout.rows.h, ..layout.rows }, HAIRLINE);
-    for (n, shown) in entry.rows_from(window, entry.shown.floor()).take(layout.count).enumerate() {
-        let (line, text) = (shown.line, &window.lines[shown.line - window.start]);
-        let y = layout.rows.y + n as f64 * row;
-        if window.highlight.is_some_and(|(from, to)| (from..=to).contains(&line)) {
-            pen.fill(Frame { y, h: row, ..layout.rows }, HIGHLIGHT);
-            pen.fill(Frame { y, w: 2., h: row, ..layout.rows }, OUTLINE);
+    // As `paint` nests them.
+    pen.within([1., layout.top], |pen| {
+        let (side, wide) = (8. * scale, layout.rows.w);
+        if layout.header {
+            pen.words(object.body().unwrap().lines.join("  ·  "), style, [9., layout.top], wide - 16., 1);
         }
-        if shown.bytes.start == 0 {
-            let number = SharedString::from(line.to_string());
-            let run = (number.len(), style.font, MUTED);
-            pen.runs(number, vec![run], style, [1., y], gutter - 8., 1, 1.);
+        if window.total == 0 {
+            let empty = if window.binary { "Binary file" } else { "Empty file" };
+            return pen.words(empty, style, [1. + side, layout.rows.y], wide - 2. * side, 1);
         }
-        let runs = code_syntax::runs(text, &shown, language, style.font);
-        pen.runs(shown.text(text), runs, style, [1. + gutter + 8., y], layout.rows.w - gutter - 16., 1, 0.);
-    }
+        let language = Language::of(object.title());
+        let gutter = f64::from(gutter(window.total)) * scale;
+        pen.within([1., layout.rows.y], |pen| for (n, shown) in entry.rows_from(window, entry.shown.floor()).take(layout.count).enumerate() {
+            let (line, text) = (shown.line, &window.lines[shown.line - window.start]);
+            let y = layout.rows.y + n as f64 * row;
+            pen.within([1., y], |pen| {
+                if window.highlight.is_some_and(|(from, to)| (from..=to).contains(&line)) {
+                    pen.fill(Frame { y, h: row, ..layout.rows }, HIGHLIGHT);
+                    pen.fill(Frame { y, w: 2., h: row, ..layout.rows }, OUTLINE);
+                }
+                pen.within([1. + gutter, y], |pen| {
+                    let edge = pen.point();
+                    if shown.bytes.start == 0 {
+                        let number = SharedString::from(line.to_string());
+                        let run = (number.len(), style.font, MUTED);
+                        pen.runs(number, vec![run], style, [1., y], gutter - side - edge, 1, 1.);
+                    }
+                    pen.fill(Frame { x: 1. + gutter - edge, y, w: edge, h: row }, HAIRLINE);
+                    let runs = code_syntax::runs(text, &shown, language, style.font);
+                    pen.runs(shown.text(text), runs, style, [1. + gutter + side, y], wide - gutter - 2. * side, 1, 0.);
+                });
+            });
+        });
+    });
 }
 
 impl Entry {
