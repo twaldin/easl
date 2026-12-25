@@ -354,6 +354,9 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 			return nil, invalid("viewer must be a remote window's id: vw_ and 8 to 64 letters, digits, _ or -")
 		}
 	}
+	if first := b.FirstRouting(); first != nil {
+		return first, nil
+	}
 	boardObjects := b.Objects()
 	count := len(boardObjects)
 	var regions []string
