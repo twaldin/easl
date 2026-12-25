@@ -1609,9 +1609,9 @@ fn body_rows(height: f64, zoom: f64) -> usize {
 
 /// What a tile's body says where its props give nothing to show: its kind, but nothing for a
 /// note, which shows its Markdown and so nothing where that shows nothing, such as only blank
-/// lines or an empty fence.
+/// lines or an empty fence, nor for a page or a video, whose header says why it does not show.
 fn placeholder(object: &BoardObject) -> Option<&str> {
-    (object.kind != Kind::Note).then(|| object.kind.as_str())
+    (object.kind != Kind::Note && !image_tiles::rendered(&object.kind)).then(|| object.kind.as_str())
 }
 
 /// What a tile's body says in place of what it cannot show.
