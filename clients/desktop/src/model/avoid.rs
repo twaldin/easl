@@ -11,7 +11,11 @@
 use super::{
     ARROW_GAP, Frame, PARALLEL_SPACING, Target, boundary, clamp, overlap_middle, simplified,
 };
-use std::{cmp::Ordering, collections::{HashMap, HashSet}};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap},
+    sync::{Mutex, PoisonError},
+};
 
 /// `AvoidMargin`: the clearance an `avoid` route keeps from the tiles it passes. A search starts
 /// and ends this far off an outline.
@@ -47,12 +51,27 @@ const EPSILON: f64 = 0.001;
 /// The most grid nodes the host searches: a board with more routes every `avoid` arrow
 /// orthogonally.
 const MOST_NODES: usize = 1_000_000;
+/// How many boards' routes are kept: those of the tabs a user switches between.
+const KEPT: usize = 8;
 
 /// Outward from an outline: right, down, left, or up.
 type Heading = usize;
 
+/// Each arrow's route, `None` for one routed orthogonally: see `routes`.
+type Routes = Vec<Option<Box<[[f64; 2]]>>>;
+
+/// The routes last found, the newest last, each by all that its search read. Every snapshot of a
+/// board is routed, and most change no tile's frame and no arrow.
+pub(super) type Found = Mutex<Vec<(String, Routes)>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// An `avoid` arrow: its ends, the objects they bind, `None` for a free point, and its bounds on
 /// the wire, those of the host's route.
+#[derive(Debug)]
 pub(super) struct Avoid<'a> {
     pub id: &'a str,
     pub ends: [Target; 2],
@@ -61,23 +80,27 @@ pub(super) struct Avoid<'a> {
 }
 
 /// An arrow with both ends placed, of any route, from which the board's flow follows.
+#[derive(Debug)]
 pub(super) struct Link<'a> {
     pub objects: [Option<&'a str>; 2],
     pub aims: [Frame; 2],
 }
 
 /// What a route goes around: a tile, text, or a filled shape.
+#[derive(Debug)]
 pub(super) struct Obstacle<'a> {
     pub id: &'a str,
     pub rect: Frame,
 }
 
 /// A group: routes keep off its border and title, and follow its flow.
+#[derive(Debug)]
 pub(super) struct Region<'a> {
     pub id: &'a str,
     pub frame: Frame,
-    /// Its members, nested groups expanded.
-    pub members: HashSet<&'a str>,
+    /// Its members, nested groups expanded, in an order of their own, so that the same group
+    /// prints the same: see `Found`.
+    pub members: BTreeSet<&'a str>,
     pub flow: Option<Heading>,
 }
 
@@ -145,14 +168,14 @@ fn own_box(end: Target) -> Option<Frame> {
 /// Each arrow's route, from its tail to its head, in the order given: `None` for one the host
 /// routes orthogonally between its facing sides, as it does when no search finds a way or the
 /// board is too big to search. `regions` gives the board's groups, which only a board small
-/// enough to search needs.
+/// enough to search needs. A search that `known` has is not made again.
 pub(super) fn routes<'a>(
+    known: &Found,
     arrows: &[Avoid],
     links: &[Link],
     obstacles: &[Obstacle],
     regions: impl FnOnce() -> Vec<Region<'a>>,
-) -> Vec<Option<Box<[[f64; 2]]>>> {
-    let mut found = vec![None; arrows.len()];
+) -> Routes {
     // Every grid has a line at each edge of every obstacle grown by `MARGIN`, and more. A board
     // whose edges alone make more nodes than the host searches is routed orthogonally before its
     // groups' members are gathered, and before any work that grows with the square of its
@@ -167,10 +190,39 @@ pub(super) fn routes<'a>(
         ys.extend([rect.y, rect.y + rect.h]);
     }
     if grid_lines(xs.clone()).len() * grid_lines(ys.clone()).len() > MOST_NODES {
-        return found;
+        return vec![None; arrows.len()];
     }
     let regions = regions();
-    let regions = &regions[..];
+    // A number prints as the shortest text that reads back as it, so equal text is equal input.
+    let key = format!("{arrows:?}{links:?}{obstacles:?}{regions:?}");
+    let known = || known.lock().unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut known = known();
+        if let Some(at) = known.iter().position(|(of, _)| *of == key) {
+            known[at..].rotate_left(1);
+            return known.last().unwrap().1.clone();
+        }
+    }
+    // Not under the lock: another board's snapshot need not wait for this search.
+    let found = search(arrows, links, obstacles, &regions, xs, ys);
+    let mut known = known();
+    if known.len() == KEPT {
+        known.remove(0);
+    }
+    known.push((key, found.clone()));
+    found
+}
+
+/// `routes`, on a board small enough to search, with the edges of its grown obstacles.
+fn search(
+    arrows: &[Avoid],
+    links: &[Link],
+    obstacles: &[Obstacle],
+    regions: &[Region],
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+) -> Routes {
+    let mut found = vec![None; arrows.len()];
     // The host routes them in the order of their IDs.
     let mut order: Vec<usize> = (0..arrows.len()).collect();
     order.sort_by_key(|&index| arrows[index].id);
@@ -379,8 +431,16 @@ pub(super) fn routes<'a>(
                     }
                 }
             }
+            // Where no leg ran through a tile, the search without them is the one made before.
             let unchecked = attempts
                 .iter()
+                .filter(|(ports, keep)| {
+                    ports.iter().flatten().any(|port| {
+                        [port.stub, port.early()].into_iter().any(|stub| {
+                            keep.legs.iter().any(|&rect| through(port.point, stub, rect))
+                        })
+                    })
+                })
                 .map(|&(ports, keep)| (ports, Keep { legs: &[], ..keep }));
             for ([starts, goals], keep) in attempts.iter().copied().chain(unchecked) {
                 if best.as_ref().is_some_and(|(least, _)| *least == (0, 0, 0)) {
@@ -1193,6 +1253,8 @@ impl<'a> Grid<'a> {
         goals: &[Port],
         [i0, i1, j0, j1]: [usize; 4],
     ) -> Option<Chosen> {
+        #[cfg(test)]
+        SEARCHES.set(SEARCHES.get() + 1);
         if i0 >= i1 || j0 >= j1 {
             return None;
         }
