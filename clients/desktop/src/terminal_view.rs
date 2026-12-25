@@ -1,6 +1,7 @@
 use super::board_tabs::BoardKey;
 use super::{Availability, BODY_ZOOM, Browsers, CanvasHit, CardText, RestartButton, RestartConfirmation, TILE_HEADER, Viewer, bodied, center, graph_body, in_card, pixels, titled, xy};
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
+use super::miniature::Paper;
 use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
@@ -39,6 +40,11 @@ const MAX_ATTACHED: usize = 12;
 const SIDE: f64 = 8.;
 const TOP: f64 = 5.;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// How often a terminal's picture is drawn while the board is too small to read it.
+const FAR_INTERVAL: Duration = Duration::from_millis(400);
+/// How long a terminal keeps its attachment on such a board before one that waits gets it: its
+/// program may draw its screen anew once it hears of the attachment.
+const SETTLE: Duration = Duration::from_millis(800);
 const SCROLL_GAP: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// How long a tile's title shows that its program rang the bell.
@@ -64,6 +70,10 @@ pub(super) struct Terminals {
     restarting: HashMap<String, u64>,
     viewport: Option<Frame>,
     suspended: HashMap<String, Arc<Picture>>,
+    /// The revision at which each terminal was last seen long enough for a picture of it.
+    caught: HashMap<String, u64>,
+    /// How many pictures there have been of their screens.
+    screens: u64,
     look: Option<Rc<Look>>,
     /// What the user typed into the terminals of each board. It outlasts the board's tab and the
     /// tile's attachment: the line stands on.
@@ -109,6 +119,8 @@ struct Attached {
     session: TerminalSession,
     size: PtySize,
     picture: Option<(Arc<VisibleScreen>, Arc<Picture>)>,
+    /// When the first and the last of its pictures were made, and how many there were.
+    drawn: Option<(Instant, Instant, u64)>,
     selection: Option<TextRange>,
     /// The copy of an image on its way here, and what the user typed after it.
     held: Option<(u64, Vec<u8>)>,
@@ -122,7 +134,7 @@ struct Attached {
 
 impl Attached {
     fn new(session: TerminalSession, size: PtySize) -> Self {
-        Self { session, size, picture: None, selection: None, held: None, fresh: false, told: None, bell: None }
+        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, bell: None }
     }
     fn write(&mut self, bytes: Vec<u8>) {
         match &mut self.held {
@@ -436,14 +448,13 @@ impl Terminals {
                     executor.timer(wait).await;
                 }
                 let _ = receive.try_recv();
-                next = Instant::now() + FRAME_INTERVAL;
                 let seen = viewer.update(cx, |viewer, cx| {
                     viewer.terminals.take_copied(cx);
                     cx.notify();
+                    if viewer.camera.zoom() < BODY_ZOOM { FAR_INTERVAL } else { FRAME_INTERVAL }
                 });
-                if seen.is_err() {
-                    break;
-                }
+                let Ok(interval) = seen else { break };
+                next = Instant::now() + interval;
             }
         });
         self.link = Some(LiveLink {
@@ -766,6 +777,7 @@ impl Terminals {
     pub(super) fn install(&mut self, board: &easl_desktop::Scene) {
         self.failed.retain(|id, _| board.terminal(id).is_some());
         self.suspended.retain(|id, _| board.terminal(id).is_some());
+        self.caught.retain(|id, _| board.terminal(id).is_some());
         if self.mention_paste.as_ref().is_some_and(|paste| {
             board.closed || board.epoch != paste.epoch || board.board != paste.board || board.terminal(&paste.id).is_none()
         }) {
@@ -834,6 +846,27 @@ impl Terminals {
             return None;
         };
         Some(Card { phase, restarting, bell })
+    }
+}
+
+impl Terminals {
+    /// Which of the terminal's screens there is a picture of.
+    pub(super) fn screen_version(&self, id: &str) -> Option<u64> {
+        match self.attached.get(id).and_then(|entry| entry.drawn) {
+            Some((_, _, count)) => Some(count),
+            None => self.suspended.contains_key(id).then_some(0),
+        }
+    }
+
+    /// Why the terminal has no screen to show.
+    pub(super) fn trouble(&self, id: &str) -> Option<&str> {
+        self.failed.get(id).filter(|_| !self.attached.contains_key(id)).map(|failure| &*failure.reason)
+    }
+
+    pub(super) fn screen(&self, object: &BoardObject) -> Option<Screen> {
+        let picture = self.attached.get(&object.id).and_then(|entry| Some(&entry.picture.as_ref()?.1))
+            .or_else(|| self.suspended.get(&object.id))?;
+        Some(Screen { picture: Arc::clone(picture), size: [object.frame.w, object.frame.h].map(|side| side as f32) })
     }
 }
 
@@ -913,15 +946,15 @@ impl Viewer {
         // Keep the typing tile and the selection ahead of other visible attaches.
         let mut candidates = [None; MAX_ATTACHED];
         let mut count = 0;
-        let zoom = self.camera.zoom();
-        if zoom >= BODY_ZOOM {
-            terms.follow_look(window);
+        let far = self.camera.zoom() < BODY_ZOOM;
+        if far && terms.typing.is_some() {
+            // Nobody types into what they cannot read.
+            terms.blur();
         }
+        let mut in_view = 0;
+        terms.follow_look(window);
         let look = terms.look.clone();
         let visible = |object: &easl_desktop::BoardObject| {
-            if zoom < BODY_ZOOM {
-                return None;
-            }
             let frame = object.drawable_frame()?;
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
             viewport.intersects(self.camera.screen_frame(frame))
@@ -936,37 +969,40 @@ impl Viewer {
             }
         }
         terms.refuse_blocked_mention_retry(now);
-        if zoom >= BODY_ZOOM {
-            for object in board.drawn_terminals().rev() {
-                if terms.failed.get(&object.id).is_some_and(|f| !f.retry.ready(now))
-                    && !terms.attached.contains_key(&object.id)
-                {
-                    continue;
-                }
-                let Some(size) = visible(object) else {
-                    continue;
-                };
-                let rank = if terms.typing() == Some(&object.id) {
-                    0
-                } else if self.selection.contains(&object.id) {
-                    1
-                } else if terms.mention_paste.as_ref().is_some_and(|paste| paste.id == object.id) {
-                    2
-                } else if terms.attached.contains_key(&object.id) {
-                    3
-                } else {
-                    4
-                };
-                let pos = candidates[..count].partition_point(
-                    |item: &Option<(&easl_desktop::BoardObject, PtySize, u8)>| {
-                        item.is_some_and(|(_, _, other)| other <= rank)
-                    },
-                );
-                if pos < candidates.len() {
-                    count = (count + 1).min(candidates.len());
-                    candidates.copy_within(pos..count - 1, pos + 1);
-                    candidates[pos] = Some((object, size, rank));
-                }
+        for object in board.drawn_terminals().rev() {
+            if terms.failed.get(&object.id).is_some_and(|f| !f.retry.ready(now))
+                && !terms.attached.contains_key(&object.id)
+            {
+                continue;
+            }
+            let Some(size) = visible(object) else {
+                continue;
+            };
+            in_view += 1;
+            let attached = terms.attached.contains_key(&object.id);
+            let rank = if terms.typing() == Some(&object.id) {
+                0
+            } else if self.selection.contains(&object.id) {
+                1
+            } else if terms.mention_paste.as_ref().is_some_and(|paste| paste.id == object.id) {
+                2
+            } else if far && terms.caught.get(&object.id) != Some(&object.rev) {
+                // From afar more of them are in view than can be attached, and each has its turn.
+                if attached { 3 } else { 4 }
+            } else if attached {
+                5
+            } else {
+                6
+            };
+            let pos = candidates[..count].partition_point(
+                |item: &Option<(&easl_desktop::BoardObject, PtySize, u8)>| {
+                    item.is_some_and(|(_, _, other)| other <= rank)
+                },
+            );
+            if pos < candidates.len() {
+                count = (count + 1).min(candidates.len());
+                candidates.copy_within(pos..count - 1, pos + 1);
+                candidates[pos] = Some((object, size, rank));
             }
         }
         let paste_id = terms.mention_paste.as_ref().map(|paste| paste.id.as_str());
@@ -1042,9 +1078,26 @@ impl Viewer {
                     }
                     entry.bell = rang;
                     let cells = Look::cells(&look, object.content_zoom);
-                    let shown = entry.picture.as_ref().is_some_and(|(screen, picture)| {
+                    let mut shown = entry.picture.as_ref().is_some_and(|(screen, picture)| {
                         entry.fresh && picture.cells == cells && Arc::ptr_eq(screen, &snapshot.screen)
                     });
+                    if let Some((first, last, _)) = entry.drawn {
+                        let mut wake = |at: Instant| retry_at = Some(retry_at.map_or(at, |earliest| earliest.min(at)));
+                        if far && !shown && now < last + FAR_INTERVAL {
+                            shown = true;
+                            wake(last + FAR_INTERVAL);
+                        }
+                        if now < first + SETTLE {
+                            if far && in_view > MAX_ATTACHED {
+                                wake(first + SETTLE);
+                            }
+                        } else if terms.caught.get(&object.id) != Some(&object.rev) {
+                            terms.caught.insert(object.id.clone(), object.rev);
+                            if far && in_view > MAX_ATTACHED {
+                                wake(now);
+                            }
+                        }
+                    }
                     if !shown && let Some(look) = &look {
                         if let Some((before, previous)) = &entry.picture
                             && (previous.scrollback != snapshot.scrollback
@@ -1064,6 +1117,8 @@ impl Viewer {
                             &snapshot.screen, snapshot.scrollback, &look.face, cells, before, window.text_system(),
                         );
                         entry.picture = Some((snapshot.screen, Arc::new(picture)));
+                        terms.screens += 1;
+                        entry.drawn = Some((entry.drawn.map_or(now, |(first, ..)| first), now, terms.screens));
                         entry.fresh = true;
                     }
                 }
@@ -1148,7 +1203,7 @@ impl Viewer {
     }
 
     fn terminal_at(&self, position: [f64; 2], scoped: bool) -> Option<(&str, Frame)> {
-        let (object, frame) = self.terminal_object_at(position, scoped)?;
+        let (object, frame) = self.terminal_object_at(position, scoped).filter(|_| self.camera.zoom() >= BODY_ZOOM)?;
         let entry = self.terminals.attached.get(&object.id)?;
         (entry.picture.is_some()
             && position[1] >= frame.y + 1. + TILE_HEADER * self.camera.zoom()
@@ -1958,6 +2013,19 @@ fn grid_size(rows: u16, cols: u16, cells: Cells) -> PtySize {
         cols,
         pixel_width: (f32::from(cols) * cells.width()) as u16,
         pixel_height: (f32::from(rows) * cells.height()) as u16,
+    }
+}
+
+/// A terminal's screen, for the picture of its tile.
+pub(super) struct Screen {
+    picture: Arc<Picture>,
+    size: [f32; 2],
+}
+
+impl Screen {
+    pub(super) fn draw(&self, paper: &mut Paper<'_>) {
+        let ([w, h], top) = (self.size, 1. + TILE_HEADER as f32);
+        self.picture.draw_small(paper, [0., top, w, h], [1. + SIDE as f32, top + TOP as f32]);
     }
 }
 

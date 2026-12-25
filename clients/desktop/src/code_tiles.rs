@@ -7,6 +7,7 @@ pub(super) use follow_files::follow_deletion;
 
 use super::{TILE_HEADER, Viewer, ZoomText, holds, pixels, titled, whole_rows};
 use super::code_syntax::{self, Language};
+use super::miniature::{Pen, Small, whole};
 use follow_files::Reading;
 use crate::settings;
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, rgb};
@@ -14,7 +15,7 @@ use easl_desktop::{
     BoardObject, CODE_WINDOW, CodePreview, CodeRequest, Frame, Link, PreviewError, Scene,
     TransportError, code_preview,
 };
-use gpui::{Context, Div, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
 use smol::channel::{self, Receiver, Sender};
 use std::{
     collections::HashMap,
@@ -783,6 +784,68 @@ impl CodeTiles {
             body
         };
         (body, if held { None } else { request })
+    }
+}
+
+impl CodeTiles {
+    /// Draws the code in the picture of its tile.
+    pub(super) fn draw_code(&mut self, object: &BoardObject, pen: &mut Pen<'_>) -> Small<Request> {
+        self.draw_small(object, pen, |window, offset, layout, pen| draw_small(object, window, offset, layout, pen))
+    }
+}
+
+impl<K: Source> PreviewTiles<K> {
+    /// Draws what `draw` makes of the rows that the tile shows in its picture.
+    pub(super) fn draw_small(
+        &mut self, object: &BoardObject, pen: &mut Pen<'_>, draw: impl FnOnce(&CodePreview, f64, Layout, &mut Pen<'_>),
+    ) -> Small<Request> {
+        let Some(layout) = Layout::new(object, whole(object), 1.) else { return Small::Drawn };
+        let (shown, request) = self.visible_window(object, layout);
+        if let Some((entry, window)) = shown {
+            draw(window, entry.shown, layout, pen);
+            return Small::Drawn;
+        }
+        let entry = self.entries.get(&object.id);
+        let blocked = entry.is_some_and(|entry| !matches!(entry.retry, Retry::Ready(_)));
+        if blocked || self.scope.is_none() || self.unsupported || K::key(object).is_none() {
+            let style = pen.style(false, FontWeight::NORMAL, [12., ROW], MUTED);
+            let lines = object.body().map_or(&[][..], |body| &body.lines);
+            let notice = entry.and_then(|entry| entry.notice.as_deref());
+            for (n, line) in notice.into_iter().chain(lines.iter().map(|line| &**line)).enumerate() {
+                pen.words(line.to_owned(), style, [9., layout.top + n as f64 * ROW], layout.rows.w - 16., 1);
+            }
+            return Small::Drawn;
+        }
+        Small::Waits(request)
+    }
+}
+
+fn draw_small(object: &BoardObject, window: &CodePreview, offset: f64, layout: Layout, pen: &mut Pen<'_>) {
+    let (scale, row) = (layout.scale, layout.row());
+    let style = pen.style(true, FontWeight::NORMAL, [f64::from(FONT) * scale, row], MUTED);
+    let room = layout.rows.w - 16.;
+    if layout.header {
+        pen.words(object.body().unwrap().lines.join("  ·  "), style, [9., layout.top], room, 1);
+    }
+    if window.total == 0 {
+        return pen.words(if window.binary { "Binary file" } else { "Empty file" }, style, [9., layout.rows.y], room, 1);
+    }
+    let first = offset.floor() as usize + 1;
+    let language = Language::of(object.title());
+    let gutter = f64::from(gutter(window.total)) * scale;
+    pen.fill(Frame { x: gutter, w: 1., h: layout.rows.h, ..layout.rows }, HAIRLINE);
+    for line in first..first + layout.count {
+        let Some(text) = line.checked_sub(window.start).and_then(|index| window.lines.get(index)) else { break };
+        let y = layout.rows.y + (line - first) as f64 * row;
+        if window.highlight.is_some_and(|(from, to)| (from..=to).contains(&line)) {
+            pen.fill(Frame { y, h: row, ..layout.rows }, HIGHLIGHT);
+            pen.fill(Frame { y, w: 2., h: row, ..layout.rows }, OUTLINE);
+        }
+        let number = SharedString::from(line.to_string());
+        let run = (number.len(), style.font, MUTED);
+        pen.runs(number, vec![run], style, [1., y], gutter - 8., 1, 1.);
+        let runs = code_syntax::runs(text, language, style.font);
+        pen.runs(text.clone(), runs, style, [1. + gutter + 8., y], layout.rows.w - gutter - 16., 1, 0.);
     }
 }
 

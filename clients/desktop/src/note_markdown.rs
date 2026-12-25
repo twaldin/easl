@@ -1,10 +1,11 @@
 use super::{Keys, PREVIEW_LINE, Tool, Viewer, ZoomText, pixels};
+use super::miniature::Pen;
 use super::note_math::{self, Formula};
 use super::note_mermaid::{self, Diagram, Failure};
 use super::{content_links, file_open};
 use crate::settings;
 use crate::palette::{tint, ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, rgb};
-use easl_desktop::{BodyFont, MermaidLine, NoteKind, note_lines};
+use easl_desktop::{BodyFont, Frame, MermaidLine, NoteKind, note_lines};
 use gpui::{
     ClickEvent, Context, Div, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
     Point, Role, SharedString, Window, div, prelude::*, px, };
@@ -1242,6 +1243,87 @@ impl Row {
         }
     }
 
+    /// Draws the row in the picture of its tile, with its left top at `x` and `y`.
+    fn draw_small(&self, [x, y]: [f64; 2], header: bool, scale: f64, pen: &mut Pen<'_>) {
+        let px = |length: u16| f64::from(length) * scale;
+        let line = PREVIEW_LINE * scale;
+        let height = self.slots.len() as f64 * line;
+        let left = self.inset.quote + self.inset.list;
+        if self.inset.quote > 0 {
+            pen.fill(Frame { x, y, w: 2. * scale, h: height }, OUTLINE);
+        }
+        let small = pen.style(true, FontWeight::NORMAL, [11. * scale, line], MUTED);
+        if self.marker.len > 0 {
+            let width = (7 * (u16::from(self.marker.len) + 1)).min(self.inset.list);
+            let text = SharedString::from(self.marker.text().to_owned());
+            let run = (text.len(), small.font, small.color);
+            pen.runs(text, vec![run], small, [x + px(left - width), y], px(width) - 3. * scale, 1, 1.);
+        }
+        let x = x + px(left);
+        let room = px(self.inset.room + 2 * self.inset.code);
+        let area = Frame { x, y, w: room, h: height };
+        match &self.art {
+            Art::Display(_) | Art::Diagnostic => {
+                pen.boxed(area, PANEL, HAIRLINE);
+                let run = (self.text.len(), small.font, small.color);
+                pen.runs(self.text.clone(), vec![run], small, [x, y + (height - line) / 2.], room, 1, 0.5);
+                return;
+            }
+            Art::Diagram(diagram) => return diagram.draw_small(area, scale, pen),
+            Art::Table { cells, header } => {
+                let width = cells.iter().map(|cell| px(cell.width)).sum();
+                if *header {
+                    pen.fill(Frame { w: width, ..area }, PANEL);
+                }
+                let mut left = x;
+                for cell in cells {
+                    pen.fill(Frame { x: left, w: 1., ..area }, HAIRLINE);
+                    for row in &cell.rows {
+                        row.draw_small([left + px(cell.padding), y + row.slots.start as f64 * line], *header, scale, pen);
+                    }
+                    left += px(cell.width);
+                }
+                return pen.fill(Frame { y: y + height - 1., w: width, h: 1., ..area }, HAIRLINE);
+            }
+            _ => {}
+        }
+        if self.kind == NoteKind::Rule {
+            return pen.fill(Frame { y: y + height / 2., h: 1., ..area }, HAIRLINE);
+        }
+        let (code, size, weight, color) = match self.kind {
+            NoteKind::Code => (true, 11., FontWeight::NORMAL, INK),
+            NoteKind::Heading(1) => (false, 14., FontWeight::BOLD, INK),
+            NoteKind::Heading(2) => (false, 13., FontWeight::SEMIBOLD, INK),
+            NoteKind::Heading(_) => (false, 12., FontWeight::SEMIBOLD, INK),
+            _ if header => (false, 12., FontWeight::BOLD, INK),
+            _ => (false, 12., FontWeight::NORMAL, MUTED),
+        };
+        if code {
+            pen.fill(area, PANEL);
+        }
+        let style = pen.style(code, weight, [size * scale, line], color);
+        let mut runs = Vec::new();
+        let mut at = 0;
+        while at < self.text.len() {
+            let marked = self.styles.iter().find(|style| style.at.end > at);
+            let link = self.links.iter().find(|link| link.label.end > at);
+            // Up to where the style or the link ends, or the next one begins.
+            let end = [marked.map(|style| &style.at), link.map(|link| &link.label)].into_iter().flatten()
+                .map(|range| if range.start > at { range.start } else { range.end })
+                .min().unwrap_or(self.text.len());
+            let marks = marked.filter(|style| style.at.start <= at).map_or(0, |style| style.style);
+            let font = if marks == 0 { style.font } else {
+                let weight = if marks & rich::BOLD != 0 { FontWeight::BOLD } else { weight };
+                pen.font(code || marks & rich::CODE != 0, weight, marks & rich::ITALIC != 0)
+            };
+            let linked = link.is_some_and(|link| link.label.start <= at);
+            runs.push((end - at, font, if linked { ACCENT } else { color }));
+            at = end;
+        }
+        let lead = match self.inset.align { Align::Left => 0., Align::Center => 0.5, Align::Right => 1. };
+        pen.runs(self.text.clone(), runs, style, [x + px(self.inset.code), y], px(self.inset.room), 1, lead);
+    }
+
     fn paint_inline(&self, range: Range<usize>, parts: &mut &[InlinePart], zoom: f32) -> Div {
         let mut end = range.start;
         let mut content = div().flex_none().flex().items_center();
@@ -1380,6 +1462,17 @@ fn paint_link(
                 }
             }
         }))
+}
+
+/// Draws the `visible` rows from `first` on in the picture of a tile, from `x` and `y` on, with text
+/// `scale` times as large as at 100%.
+pub(super) fn draw_small(rows: &[Row], first: usize, visible: usize, [x, y]: [f64; 2], scale: f64, pen: &mut Pen<'_>) {
+    let first = first.min(row_count(rows).saturating_sub(visible));
+    let start = rows.partition_point(|row| row.slots.end <= first);
+    for row in rows[start..].iter().take_while(|row| row.slots.start < first + visible) {
+        let down = (row.slots.start as f64 - first as f64) * PREVIEW_LINE * scale;
+        row.draw_small([x, y + down], false, scale, pen);
+    }
 }
 
 /// The `visible` rows from `first` on, `height` px high in all, on a tile drawn at the zoom `tile`,

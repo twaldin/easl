@@ -1,4 +1,5 @@
 use super::code_tiles::{Layout, PreviewTiles, Read, ResultCode, Source, preview_rows};
+use super::miniature::{Pen, Type};
 use super::changes_actions::{Action, BUTTONS_WIDTH, Mark, Review, header_name, unquoted};
 use super::{Viewer, ZoomText, center, pixels};
 use crate::palette::{ADDED_MARK, ADDED_SURFACE, REMOVED_MARK, REMOVED_SURFACE, ACCENT, BOARD, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, RAISED, TILE, rgb};
@@ -412,6 +413,39 @@ fn thumb(total: usize, shown: usize, offset: f64, height: f64) -> Option<(f64, f
         let travel = (total - shown) as f64;
         (((height - size) * offset / travel).clamp(0., height - size), size)
     })
+}
+
+/// Draws the diff in the picture of its tile.
+pub(super) fn draw_small(window: &CodePreview, offset: f64, layout: Layout, pen: &mut Pen<'_>) {
+    let (scale, row) = (layout.scale, layout.row());
+    let style = pen.style(true, FontWeight::NORMAL, [11. * scale, row], MUTED);
+    let gutter = f64::from(MARKER) * scale;
+    if window.total == 0 {
+        return pen.words("No changes", style, [9., layout.rows.y], layout.rows.w - 16., 1);
+    }
+    let first = offset.floor() as usize + 1;
+    for line in first..first + layout.count {
+        let Some(index) = line.checked_sub(window.start).filter(|index| *index < window.lines.len()) else { break };
+        let text = &window.lines[index];
+        let in_hunk = window.changes.as_ref().is_some_and(|nav| nav.target(index).is_some());
+        let band = Frame { y: layout.rows.y + (line - first) as f64 * row, h: row, ..layout.rows };
+        let (surface, mark, color, text) = match kind(text, in_hunk) {
+            Line::File => (Some(RAISED), None, INK, file_name(text, &window.lines[index + 1..]).into()),
+            Line::Hunk | Line::Meta => (None, None, MUTED, text.clone()),
+            Line::Context => (None, None, INK, text[1..].to_owned().into()),
+            Line::Added => (Some(ADDED_SURFACE), Some(("+", ADDED_MARK)), INK, text[1..].to_owned().into()),
+            Line::Removed => (Some(REMOVED_SURFACE), Some(("-", REMOVED_MARK)), INK, text[1..].to_owned().into()),
+        };
+        if let Some(surface) = surface {
+            pen.fill(band, surface);
+        }
+        if let Some((mark, color)) = mark {
+            pen.fill(Frame { w: 2., ..band }, color);
+            pen.words(mark, Type { color, ..style }, [band.x + gutter / 3., band.y], gutter, 1);
+        }
+        let left = if surface == Some(RAISED) { 8. } else { gutter };
+        pen.words(text, Type { color, ..style }, [band.x + left, band.y], band.w - left - 8., 1);
+    }
 }
 
 #[cfg(test)]

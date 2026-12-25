@@ -280,6 +280,15 @@ impl WebTiles {
         super::image_tiles::stretch(still.size, entry.size.map(|side| side / object.content_zoom))
     }
 
+    /// Whether the tile still has to be drawn as it is now.
+    pub(super) fn waits(&self, id: &str) -> bool {
+        self.wanted.iter().any(|wanted| wanted.id == id) || self.jobs.iter().any(|job| job.id == id)
+    }
+
+    pub(super) fn still(&self, id: &str) -> Option<&Arc<RenderImage>> {
+        self.entries.get(id)?.still.as_ref().map(|still| &still.image)
+    }
+
     /// What the still of `id` may take: all but what the others in view have.
     fn room(&self, id: &str) -> usize {
         let others = self.entries.iter().filter(|(other, entry)| *other != id && entry.seen == self.frame)

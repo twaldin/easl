@@ -1,12 +1,13 @@
 use super::{
     CanvasHit, PREVIEW_LINE, Tool, Viewer, ZoomText, focus,
+    miniature::Pen,
     note_markdown::{self, Document, Row},
     pixels, whole_rows, xy,
 };
 use crate::palette::{ACCENT, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED, STALE, TILE, rgb};
 use easl_desktop::{BoardObject, Frame, GraphEdge, GraphNode, GraphSource, GraphStatus, KnowledgeGraph, Scene};
 use gpui::{
-    Context, Div, FillOptions, FillRule, MouseButton, MouseDownEvent, PathBuilder, PathStyle,
+    Context, Div, FillOptions, FontWeight, FillRule, MouseButton, MouseDownEvent, PathBuilder, PathStyle,
     Window, canvas, div, point, prelude::*, px, };
 use std::{collections::HashMap, sync::Arc};
 
@@ -175,6 +176,48 @@ impl GraphTiles {
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                 viewer.graph_press((&id, rev), (layout.detail, placement, zoom), event, window, cx);
             })))
+    }
+
+    /// Draws the graph in the picture of its tile.
+    pub(super) fn draw_small(&self, object: &BoardObject, body: Frame, pen: &mut Pen<'_>) {
+        let graph = match object.knowledge() {
+            Some(Ok(graph)) => graph,
+            Some(Err(error)) => {
+                let style = pen.style(false, FontWeight::NORMAL, [11., NOTICE_HEIGHT], STALE);
+                return pen.words(error.to_owned(), style, [body.x + 8., body.y], body.w - 16., 1);
+            }
+            None => return,
+        };
+        let Some(placement) = Placement::new(body, object.content_zoom, graph.size) else { return };
+        let scale = placement.scale;
+        for edge in &graph.edges {
+            let [start, a, b, end] = edge.curve;
+            let points = (0..=12).map(|n| {
+                let t = f64::from(n) / 12.;
+                let u = 1. - t;
+                [0, 1].map(|d| {
+                    let at = u * u * u * start[d] + 3. * u * u * t * a[d] + 3. * u * t * t * b[d] + t * t * t * end[d];
+                    ([placement.bounds.x, placement.bounds.y][d] + at * scale) as f32
+                })
+            });
+            pen.line(points.collect(), 1.5 * scale, OUTLINE);
+        }
+        for node in &graph.nodes {
+            let frame = placement.frame(node.frame);
+            pen.boxed(frame, RAISED, HAIRLINE);
+            if let Some(status) = node.status {
+                pen.fill(Frame { w: 4. * scale, ..frame }, status_color(status));
+            }
+            let (name, line) = ([14. * scale, 20. * scale], 14. * scale);
+            let top = if node.detail.is_some() { BADGE_TOP * scale } else { (frame.h - name[1]) / 2. };
+            let (left, room) = (frame.x + 10. * scale, frame.w - 18. * scale);
+            let style = pen.style(false, FontWeight::MEDIUM, name, INK);
+            pen.words(node.name.to_string(), style, [left, frame.y + top], room, 1);
+            let style = pen.style(false, FontWeight::NORMAL, [11. * scale, line], MUTED);
+            for (n, text) in node.excerpt.iter().enumerate() {
+                pen.words(text.to_string(), style, [left, frame.y + 32. * scale + n as f64 * line], room, 1);
+            }
+        }
     }
 
     fn prepare_detail(&mut self, object: &BoardObject, node: usize, width: u16, text: Arc<str>, cx: &mut Context<Viewer>) {

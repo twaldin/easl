@@ -1143,7 +1143,8 @@ impl Composer {
 
     fn with_clock(clock: Option<i64>) -> Self {
         Self {
-            dock_height: 0.,
+            // Of a prompt with nothing in it, until the first one measures itself.
+            dock_height: 94.,
             chip_overflow: false,
             chip_scroll: UniformListScrollHandle::new(),
             input: TextInput::new(String::new(), LINES),

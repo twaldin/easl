@@ -2,6 +2,7 @@ use super::{
     PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, bodied, pixels, text_room, whole_rows,
 };
 use super::note_markdown::{self, DiagramResult, DiagramState, Document, Row, row_count};
+use super::miniature::{Pen, Small, whole};
 use super::note_mermaid::{Renderer, Theme};
 use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, note_preview};
 use gpui::{Context, Div, Window, div, prelude::*};
@@ -380,6 +381,26 @@ impl NoteTiles {
             ))
         });
         (body, wanted)
+    }
+
+    /// Draws the note in the picture of its tile, once it has its whole text.
+    pub(super) fn draw_small(&mut self, object: &BoardObject, pen: &mut Pen<'_>) -> Small<()> {
+        let content = object.content_zoom;
+        let Some(layout) = Layout::new(whole(object), 1., content) else { return Small::Drawn };
+        let loads = self.scope.is_some();
+        if let Some(rows) = self.prepare(object, layout).0 {
+            note_markdown::draw_small(rows.rows, rows.first, layout.count, [9., layout.rows.y], content, pen);
+        } else if object.preview().is_some() && !self.entries.contains_key(&object.id) {
+            return Small::Waits(None);
+        }
+        let Some(entry) = self.entries.get(&object.id) else { return Small::Drawn };
+        let undrawn = |state: &DiagramState| !matches!(state, DiagramState::Shown(_));
+        match entry.read {
+            Read::Ready(_) if loads => Small::Waits(Some(())),
+            Read::Pending { .. } => Small::Waits(None),
+            _ if entry.content.as_ref().is_some_and(|content| content.diagrams.iter().any(undrawn)) => Small::Waits(None),
+            _ => Small::Drawn,
+        }
     }
 
     fn prepare(&mut self, object: &BoardObject, layout: Layout) -> (Option<Prepared<'_>>, bool) {

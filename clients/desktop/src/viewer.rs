@@ -82,6 +82,8 @@ pub(crate) use connect::atomic_private_write;
 pub(crate) use connect::config_dir;
 #[path = "file_open.rs"]
 mod file_open;
+#[path = "fit.rs"]
+mod fit;
 #[path = "find.rs"]
 mod find;
 #[path = "graph_tiles.rs"]
@@ -94,8 +96,12 @@ mod image_watch;
 mod inspector;
 #[path = "lifecycle.rs"]
 mod lifecycle;
+#[path = "miniature.rs"]
+pub(crate) mod miniature;
 #[path = "nav_history.rs"]
 mod nav_history;
+#[path = "overview.rs"]
+mod overview;
 #[path = "question.rs"]
 mod question;
 #[path = "view_render.rs"]
@@ -144,6 +150,8 @@ mod web_tiles;
 mod work_panel;
 #[path = "zoom_text.rs"]
 pub(crate) mod zoom_text;
+use miniature::Miniatures;
+use overview::{Contents, Needs, Overview, State};
 use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
@@ -216,6 +224,7 @@ pub(crate) struct Viewer {
     config_dir: Option<PathBuf>,
     scene: Option<Scene>,
     board_view: OnceCell<BoardView>,
+    miniatures: Miniatures,
     availability: Availability,
     live: Option<Follower>,
     terminals: Terminals,
@@ -533,6 +542,7 @@ fn open_with_config(
         let mut viewer = Viewer {
             scene: None,
             board_view: OnceCell::new(),
+            miniatures: Miniatures::default(),
             availability: Availability::Connecting,
             live: None,
             terminals: Terminals::default(),
@@ -1399,82 +1409,6 @@ impl CardText {
     }
 }
 
-/// Tiles too small for a header, each with its name in it at a fixed size where the name has room.
-/// They share a canvas until something must draw between them.
-struct Overview {
-    frames: Vec<Frame>,
-    names: Vec<(Frame, SharedString)>,
-    text: Pixels,
-}
-
-impl Overview {
-    const PAD: f64 = 5.;
-
-    fn new(chrome: ChromeTextSize) -> Self {
-        Self { frames: Vec::new(), names: Vec::new(), text: chrome.px(11.) }
-    }
-
-    fn push(&mut self, frame: Frame, children: &mut Vec<AnyElement>) {
-        // Names go over the tiles of their batch, so a tile over a name starts the next one.
-        if self.names.iter().any(|(named, _)| named.intersects(frame)) {
-            self.flush(children);
-        }
-        self.frames.push(frame);
-    }
-
-    fn name(&mut self, frame: Frame, name: impl FnOnce() -> String) {
-        let line = f64::from(f32::from(self.text)) * 1.3;
-        if frame.w >= 36. && frame.h >= line + 2. * Self::PAD {
-            let lines = ((frame.h - 2. * Self::PAD) / line).floor().min(4.);
-            let room = Frame {
-                x: frame.x + Self::PAD + 1.,
-                y: frame.y + Self::PAD,
-                w: frame.w - 2. * Self::PAD - 2.,
-                h: lines * line,
-            };
-            self.names.push((room, name().into()));
-        }
-    }
-
-    fn flush(&mut self, children: &mut Vec<AnyElement>) {
-        flush_overview(&mut self.frames, children);
-        let (text, line) = (self.text, self.text * 1.3);
-        children.extend(self.names.drain(..).map(|(room, name)| {
-            let lines = (pixels(room.h) / line).round() as usize;
-            div().absolute().left(pixels(room.x)).top(pixels(room.y)).w(pixels(room.w)).h(pixels(room.h))
-                .overflow_hidden().text_size(text).line_height(line).text_color(rgb(INK))
-                .map(|name| if lines > 1 { name.line_clamp(lines) } else { name.truncate() })
-                .child(name)
-                .into_any_element()
-        }));
-    }
-}
-
-fn flush_overview(frames: &mut Vec<Frame>, children: &mut Vec<AnyElement>) {
-    if frames.is_empty() {
-        return;
-    }
-    let frames = std::mem::take(frames);
-    children.push(gpui::canvas(|_, _, _| {}, move |canvas, (), window, _| {
-        let scale = window.scale_factor();
-        let line = device_pixel(1., scale).max(1.);
-        for frame in frames {
-            let origin = canvas.origin + gpui::point(pixels(frame.x), pixels(frame.y));
-            let bounds = Bounds::new(origin, gpui::size(pixels(frame.w), pixels(frame.h)));
-            window.paint_quad(gpui::fill(bounds, rgb(OUTLINE)));
-            let [left, top, right, bottom] = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
-                .map(|value| device_pixel(value.into(), scale));
-            if right - left > 2. * line && bottom - top > 2. * line {
-                let inner = Bounds::from_corners(
-                    gpui::point(px((left + line) / scale), px((top + line) / scale)),
-                    gpui::point(px((right - line) / scale), px((bottom - line) / scale)),
-                );
-                window.paint_quad(gpui::fill(inner, rgb(TILE)));
-            }
-        }
-    }).absolute().inset_0().into_any_element());
-}
-
 struct CardContent<'a> {
     browser_typing: bool,
     terminal: Option<terminal_view::Card<'a>>,
@@ -1483,6 +1417,8 @@ struct CardContent<'a> {
     preview: Option<Div>,
     title: Option<&'a str>,
     zoom_control: Option<tile_zoom::ZoomControl>,
+    /// What the tile showed last, for as long as it has nothing else to show.
+    stand_in: Option<(Arc<RenderImage>, usize)>,
 }
 
 fn card(
@@ -1491,7 +1427,7 @@ fn card(
     zoom: f64,
     selected: bool,
     text: &CardText,
-    CardContent { terminal, image, preview, author, browser_typing, title, zoom_control }: CardContent<'_>,
+    CardContent { terminal, image, preview, author, browser_typing, title, zoom_control, stand_in }: CardContent<'_>,
     window: &Window,
 ) -> Div {
     let group = object.kind == Kind::Group;
@@ -1658,6 +1594,10 @@ fn card(
             } else if let ImageArt::Local(Some(image), _) = image {
                 let body = image_body(frame, zoom);
                 card.child(web_tiles::backdrop(&object.kind, &image, body)).child(image_tiles::paint(image, body, f32::INFINITY))
+            } else if let Some((picture, level)) = stand_in.filter(|_| {
+                object.problem().is_none() && matches!(image, ImageArt::Static | ImageArt::Local(None, _))
+            }) {
+                card.child(overview::stand_in(picture, level, frame, zoom))
             } else {
                 card.child(body(object, frame, zoom, notice(object, &image)))
             };
@@ -2801,13 +2741,19 @@ impl Viewer {
 
     /// Whether no tile waits for content of its own.
     fn previews_idle(&self) -> bool {
-        self.images.idle() && self.code.idle() && self.changes.idle() && self.notes.idle()
+        self.images.idle() && self.code.idle() && self.changes.idle() && self.notes.idle() && self.miniatures.idle()
     }
 
     fn navigation_viewport(&self, window: &Window) -> Frame {
         let mut viewport = self.viewport(window);
         viewport.h = (viewport.h - self.composer_dock_height()).max(0.);
         viewport
+    }
+
+    /// The part of `viewport` that no toolbar and no prompt bar is over.
+    fn clear_of_chrome(&self, viewport: Frame) -> Frame {
+        let top = self.toolbar_bottom(viewport);
+        Frame { y: viewport.y + top, h: (viewport.h - top - self.composer_dock_height()).max(0.), ..viewport }
     }
 
     fn sync_previews(&mut self, window: &mut Window) {
@@ -2851,8 +2797,10 @@ impl Viewer {
             Some(Drag::Object(gesture)) => gesture.preview(),
             _ => self.edits.preview(),
         };
+        let drawn_here = self.web.draws();
+        let miniatures = &self.miniatures;
         self.images.refresh(scene, |object| {
-            if !image_tiles::rendered(&object.kind) {
+            if drawn_here || !image_tiles::rendered(&object.kind) {
                 return None;
             }
             let frame = object.drawable_frame()?;
@@ -2860,9 +2808,15 @@ impl Viewer {
             if preview.is_some_and(|gesture| gesture.shown(object, frame) != frame) {
                 return None;
             }
-            let frame = camera.screen_frame(frame);
-            let body = graph_body(frame, camera.zoom());
-            (bodied(frame, camera.zoom()) && viewport.intersects(body))
+            let shown = camera.screen_frame(frame);
+            // From afar only for the tile's picture, which is as sharp as a tile that can be read.
+            let zoom = camera.zoom().max(BODY_ZOOM);
+            if camera.zoom() < BODY_ZOOM && !miniatures.lacks(object, scale) {
+                return None;
+            }
+            let frame = Frame { w: frame.w * zoom, h: frame.h * zoom, ..shown };
+            let body = graph_body(frame, zoom);
+            (bodied(frame, zoom) && viewport.intersects(shown) && viewport.intersects(body))
                 .then(|| image_tiles::snapshot_tier(body, scale))
         }, window, cx);
     }
@@ -5060,33 +5014,6 @@ impl Viewer {
         }
     }
 
-    fn fit_camera(camera: &mut Camera, scene: &Scene, viewport: Frame) {
-        let mut frames = scene.objects.iter().filter_map(BoardObject::drawable_frame);
-        let Some(first) = frames.next() else {
-            return;
-        };
-        let [left, top, right, bottom] = frames.fold(
-            [first.x, first.y, first.x + first.w, first.y + first.h],
-            |[left, top, right, bottom], frame| {
-                [
-                    left.min(frame.x),
-                    top.min(frame.y),
-                    right.max(frame.x + frame.w),
-                    bottom.max(frame.y + frame.h),
-                ]
-            },
-        );
-        camera.fit(
-            Frame {
-                x: left,
-                y: top,
-                w: right - left,
-                h: bottom - top,
-            },
-            viewport,
-        );
-    }
-
     /// The board, with the layers of `ink` among its objects, and the footer's status.
     fn draw_board(&mut self, viewport: Frame, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
         let chrome = self.chrome_text();
@@ -5183,10 +5110,13 @@ impl Viewer {
                 .is_some_and(|layout| viewport.intersects(layout.rows))
         });
         let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
-        let mut overview = Overview::new(chrome);
+        let far = zoom < BODY_ZOOM;
+        self.miniatures.begin((self.link, board.epoch), |id| index.object(&board.objects, id).is_some(), |image| {
+            drop(window.drop_image(image));
+        });
+        let mut overview = Overview::new(chrome, zoom);
         // Names of groups whose own title is too small, above their frames and over all tiles.
         let mut group_names = Vec::new();
-        let has_attention = !self.board_tabs.active_attention().is_empty();
         for item in paint_order(candidates, ink) {
             let object = match item {
                 Paint::Ink(_) if self.picture.as_ref().is_some_and(|picture| !picture.ink) => continue,
@@ -5229,6 +5159,49 @@ impl Viewer {
                 handles = Some(frame);
             }
             in_view += usize::from(viewport.intersects(frame));
+            let is_tile = !drawing(&object.kind) && object.kind != Kind::Group;
+            let mut picture = None;
+            if is_tile && viewport.intersects(frame) && (far || bodied(frame, zoom)) {
+                let mut contents = Contents {
+                    board, notes: &mut self.notes, code: &mut self.code, changes: &mut self.changes, images: &mut self.images,
+                    web: &mut self.web, browsers: &self.browsers, graphs: &self.graphs, terminals: &self.terminals, chrome,
+                    density: scale, live: can_read_notes,
+                };
+                let version = contents.version(object);
+                let stale = if far {
+                    let shown = self.miniatures.show(object, zoom, scale, version);
+                    picture = shown.picture;
+                    shown.stale
+                } else {
+                    // There from the start when the board is zoomed out.
+                    self.miniatures.shows_itself(object)
+                };
+                if far && object.kind == Kind::Browser && (stale || version.is_some())
+                    && self.miniatures.visits(object, version.is_some())
+                {
+                    let whole = Frame { w: object.frame.w * BODY_ZOOM, h: object.frame.h * BODY_ZOOM, ..frame };
+                    let body = browser_tiles::local_body(whole, BODY_ZOOM);
+                    browsers.push((object, browser_tiles::Look::of(object, [whole, body], BODY_ZOOM, scale)));
+                }
+                if stale && self.miniatures.turn(object) {
+                    match contents.sketch(object, window) {
+                        Ok(sketch) => self.miniatures.order(object, zoom, scale, version.unwrap_or(0), sketch),
+                        Err(needs) => {
+                            self.miniatures.wait(object);
+                            match needs.filter(|_| far && board.opening.is_some()) {
+                                Some(Needs::Code(request)) => sources.push((object, request)),
+                                Some(Needs::Changes(request)) => diffs.push((object, request)),
+                                Some(Needs::Note) => notes.push(object),
+                                Some(Needs::Image(tier)) if can_fetch => previews.push((object, tier)),
+                                _ => {}
+                            }
+                            if far && object.kind == Kind::Note && self.notes.wants_diagram(object, can_read_notes) {
+                                diagrams.push(object);
+                            }
+                        }
+                    }
+                }
+            }
             let terminal = (object.kind == Kind::Terminal)
                 .then(|| self.terminals.card(&object.id))
                 .flatten();
@@ -5250,14 +5223,14 @@ impl Viewer {
                         previews.push((object, tier));
                     }
                     if rendered {
-                        let undrawn = self.images.undrawn(&object.id);
+                        let undrawn = self.web.draws() || self.images.undrawn(&object.id);
                         if let Some(local) = self.web.observe(object, zoom * f64::from(scale), undrawn) {
                             art = local;
                         } else if matches!(art, ImageArt::Static) && self.images.asking() {
                             art = ImageArt::Local(None, Some("Loading…".into()));
                         }
                         let body = image_body(frame, zoom);
-                        content = self.browsers.paint(object, body).zip(self.browsers.local_image()).map(|(painted, image)| {
+                        content = self.browsers.paint(object, body).zip(self.browsers.still(object)).map(|(painted, image)| {
                             div().absolute().top_0().left_0().size_full()
                                 .child(web_tiles::backdrop(&object.kind, image, body)).child(painted)
                         });
@@ -5350,10 +5323,16 @@ impl Viewer {
             let tile = if drawing(&object.kind) {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
                 Some(drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving).into_any_element())
-            } else if !is_selected && object.kind != Kind::Group && notice.is_none()
-                && !titled(frame, zoom) && frame.w >= 2. && frame.h >= 2.
-            {
-                overview.push(frame, &mut children);
+            } else if is_tile && !titled(frame, zoom) && frame.w >= 2. && frame.h >= 2. {
+                let reason = attention::reason(board, object).filter(|_| !picturing);
+                let name = overview.names(frame).then(|| {
+                    question::overview(board, object)
+                        .unwrap_or_else(|| self.code.follow_title(object).map_or_else(|| short_name(object), short_line))
+                        .into()
+                });
+                overview.push(overview::Tile {
+                    frame, picture, name, state: State::of(object, reason), ring: is_selected.then_some(ACCENT),
+                });
                 None
             } else {
                 if object.kind == Kind::Group && !titled(frame, zoom) && frame.w >= 40. {
@@ -5372,6 +5351,7 @@ impl Viewer {
                     terminal, image: art, preview: content, author, browser_typing: browser_typing && is_selected,
                     title: if question { Some("") } else { self.code.follow_title(object) },
                     zoom_control,
+                    stand_in: if is_tile { self.miniatures.stand_in(&object.id) } else { None },
                 }, window)
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
                     .children(notice)
@@ -5381,23 +5361,22 @@ impl Viewer {
                 overview.flush(&mut children);
                 children.push(tile);
             }
-            if !drawing(&object.kind) && object.kind != Kind::Group && !titled(frame, zoom) {
-                overview.name(frame, || {
-                    question::overview(board, object)
-                        .unwrap_or_else(|| self.code.follow_title(object).map_or_else(|| short_name(object), short_line))
-                });
-            }
-            if has_attention && !picturing
-                && let Some(reason) = attention::reason(board, object)
-                && (!matches!(reason, attention::Reason::Blocked | attention::Reason::Done) || !titled(frame, zoom))
-            {
-                overview.flush(&mut children);
-                // On the corner, clear of a title however small the tile is.
-                children.push(attention::dot(reason).absolute()
-                    .left(pixels(frame.x - 4.)).top(pixels(frame.y - 4.)).into_any_element());
-            }
         }
         overview.flush(&mut children);
+        if let Some(work) = self.miniatures.work() {
+            let drawn = cx.background_executor().spawn(async move { work() });
+            cx.spawn_in(window, async move |viewer, cx| {
+                let done = drawn.await;
+                let _ = viewer.update_in(cx, |viewer, window, cx| {
+                    viewer.miniatures.finish(done, |image| drop(window.drop_image(image)));
+                    cx.notify();
+                });
+            }).detach();
+        }
+        if self.miniatures.unloaded {
+            window.request_animation_frame();
+        }
+        self.miniatures.sleep(cx);
         children.extend(group_names.into_iter().map(|(frame, name)| {
             let line = chrome.px(16.);
             div().absolute().left(pixels(frame.x)).top(pixels(frame.y) - line).h(line).max_w(pixels(frame.w.max(160.)))
@@ -5574,7 +5553,10 @@ fn short_name(object: &BoardObject) -> String {
     let start = object.preview().filter(|_| object.kind == Kind::Note && object.own_title().is_none()).and_then(|text| {
         text.lines().map(|line| line.trim_start_matches(['#', '>', '-', '*', ' ', '\t']).trim()).find(|line| !line.is_empty())
     });
-    short_line(start.unwrap_or_else(|| object.title()))
+    match start {
+        Some(start) => short_line(&start.replace("**", "")),
+        None => short_line(object.title()),
+    }
 }
 
 fn footer_text(label: &'static str, details: String, compact_tabs: bool) -> (Option<&'static str>, SharedString) {
@@ -5955,6 +5937,7 @@ impl Render for Viewer {
             .children(self.browser_input(window, cx))
             .children(self.composer_visible().then(|| self.composer.render(footer_height, beside, pixels(viewport.h), chrome, cx)))
             .children(self.drawing_overlay(viewport, cx))
+            .children(self.way_back(viewport, footer_height, cx))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
@@ -7448,26 +7431,6 @@ mod tests {
     }
 
     #[test]
-    fn first_visit_fits_the_board() {
-        let fixture = |id| {
-            let snapshot = json!({
-                "board": id, "root": "/fixture", "revision": 1,
-                "objects": [{
-                    "id": "obj_note", "type": "note", "rev": 1, "z": 0,
-                    "frame": {"x": 200, "y": 300, "w": 1000, "h": 600},
-                    "props": {"text": "fixture"}
-                }]
-            });
-            Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
-        };
-        let board = fixture("brd_a");
-        let viewport = canvas(960., 660., false, FOOTER);
-        let mut camera = Camera::default();
-        Viewer::fit_camera(&mut camera, &board, viewport);
-        assert_eq!(camera.zoom(), 0.5);
-    }
-
-    #[test]
     fn a_tile_without_its_title_shows_an_edge_at_3_to_1_on_any_ground() {
         use crate::palette::contrast;
         // Screen frames: a fitted overview, the 25% preset, just under `BODY_ZOOM`, and a tile too
@@ -8545,7 +8508,7 @@ mod tests {
         focus(&mut camera, tile, viewport);
         assert_eq!(camera.zoom(), 0.5);
         assert!(centered(camera, tile));
-        // A group too wide for the canvas left of the drawer at 100% is fitted to a preset.
+        // A group too wide for the canvas left of the drawer at 100% is fitted to it.
         let group = Frame {
             x: 0.,
             y: 0.,
@@ -8554,7 +8517,7 @@ mod tests {
         };
         camera.zoom_to(1., [0., 0.]);
         focus(&mut camera, group, viewport);
-        assert_eq!(camera.zoom(), 0.1);
+        assert_eq!(camera.zoom(), (viewport.w - 48.) / group.w);
         assert!(centered(camera, group));
     }
 }

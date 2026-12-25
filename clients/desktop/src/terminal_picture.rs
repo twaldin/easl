@@ -6,10 +6,10 @@ use crate::{
     palette::{self, rgb, tint},
     settings::{self, Cursor, Settings, TerminalColors},
     terminal::{CellPoint, Line, TextRange, VisibleScreen},
-    viewer::zoom_text::{scaled, step},
+    viewer::{miniature::{Paper, strengths}, zoom_text::{scaled, step}},
 };
 use gpui::{
-    App, Bounds, DecorationRun, Font, FontFallbacks, FontId, GlyphId, Hsla, LineLayout, Pixels, Point, SharedString,
+    App, Bounds, DecorationRun, Font, FontFallbacks, FontId, GlyphId, Hsla, LineLayout, Pixels, Point, Rgba, SharedString,
     TextRun, UnderlineStyle, Window, WindowTextSystem, fill, point, px, size,
 };
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
@@ -390,6 +390,54 @@ impl Picture {
             }
         });
         Self { cells, scrollback, cols: screen.size().1, rows: Vec::new(), caret, place: screen.place, colors: colors.clone() }
+    }
+
+    /// Draws the screen in the picture of its tile, over `body` and with the grid's left top at
+    /// `left` and `top`.
+    pub(super) fn draw_small(&self, paper: &mut Paper<'_>, body: [f32; 4], [left, top]: [f32; 2]) {
+        let cells = self.cells;
+        // The cells are in pixels of the display.
+        let side = |x: f32| left + x / cells.scale;
+        let down = |y: f32| top + y / cells.scale;
+        paper.fill(body, palette::resolve(self.colors.paper), 255);
+        for (n, row) in self.rows.iter().enumerate() {
+            let y = n as f32 * cells.h;
+            if down(y) >= body[3] {
+                break;
+            }
+            for band in &row.backgrounds {
+                let from = f32::from(band.col) * cells.w;
+                let to = from + f32::from(band.cols) * cells.w;
+                paper.fill([side(from), down(y), side(to), down(y + cells.h)], palette::resolve(band.color), 255);
+            }
+        }
+        for (n, row) in self.rows.iter().enumerate() {
+            let y = n as f32 * cells.h;
+            if down(y) >= body[3] {
+                break;
+            }
+            for &([x0, y0, x1, y1], color) in &row.rects {
+                let [x0, y0, x1, y1] = [x0, y0, x1, y1].map(|at| at as f32);
+                paper.fill([side(x0), down(y + y0), side(x1), down(y + y1)], palette::resolve(color), 255);
+            }
+            for &(col, ch, color) in &row.curved {
+                let x = f32::from(col) * cells.w;
+                for [x0, y0, x1, y1] in glyphs::corner(ch, cells.w, cells.h, cells.line) {
+                    paper.fill([side(x + x0), down(y + y0), side(x + x1), down(y + y1)], palette::resolve(color), 255);
+                }
+            }
+            let mut start = 0;
+            for span in &row.spans {
+                let ink = Rgba::from(span.color);
+                let ink = u32::from(ink) >> 8;
+                let strengths = strengths(ink);
+                for glyph in &row.glyphs[start..span.end] {
+                    let at = [left + f32::from(glyph.at.x), down(y + cells.baseline) + f32::from(glyph.at.y)];
+                    paper.glyph((span.font, glyph.id), span.size.into(), at, &strengths, ink, span.emoji);
+                }
+                start = span.end;
+            }
+        }
     }
 
     /// The color behind it.

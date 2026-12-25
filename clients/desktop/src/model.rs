@@ -703,7 +703,7 @@ impl<'de> Deserialize<'de> for BoardObject {
                     .is_some_and(|report| parse::<Box<str>>(report.via).as_deref() == Some("notifications")),
             }));
         #[cfg(feature = "viewer")]
-        let updated = updated_at.filter(|_| matches!(kind, Kind::Terminal | Kind::Question))
+        let updated = updated_at
             .and_then(|raw| rfc3339(&parse::<String>(Some(raw))?));
         #[cfg(feature = "viewer")]
         let terminal_cwd = (kind == Kind::Terminal).then(|| text(props.cwd)).flatten();
@@ -4042,12 +4042,7 @@ impl Camera {
             return;
         }
         let inner = |extent: f64| extent - 48.0_f64.min(extent / 2.0);
-        let limit = (inner(viewport.w) / bounds.w).min(inner(viewport.h) / bounds.h);
-        self.scale = Self::ZOOM_PRESETS
-            .into_iter()
-            .rev()
-            .find(|&scale| scale <= limit)
-            .unwrap_or(limit);
+        self.scale = (inner(viewport.w) / bounds.w).min(inner(viewport.h) / bounds.h).min(1.);
         self.center_on(bounds, viewport);
     }
 

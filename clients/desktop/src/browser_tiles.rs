@@ -616,10 +616,6 @@ impl Browsers {
         stray
     }
 
-    pub(super) fn local_image(&self) -> Option<&std::sync::Arc<gpui::RenderImage>> {
-        Some(&self.jobs[LOCAL].as_ref()?.picture.as_ref()?.image)
-    }
-
     pub(super) fn is_local(&self, ticket: u64) -> bool {
         self.jobs[LOCAL].as_ref().is_some_and(|job| job.ticket == ticket)
     }
@@ -744,6 +740,11 @@ impl Browsers {
     fn picture(&self, object: &BoardObject) -> Option<(&Job, &Picture)> {
         let job = self.jobs.iter().flatten().find(|job| job.shows(object))?;
         Some((job, job.picture.as_ref()?))
+    }
+
+    /// What the page of `object` last looked like, if it shows here.
+    pub(super) fn still(&self, object: &BoardObject) -> Option<&std::sync::Arc<gpui::RenderImage>> {
+        Some(&self.picture(object)?.1.image)
     }
 
     pub(super) fn paint(&self, object: &BoardObject, body: Frame) -> Option<Canvas<()>> {

@@ -1,6 +1,7 @@
-use super::ZoomText;
+use super::{ZoomText, miniature::Pen};
 use crate::palette::{INK, MUTED, OUTLINE, PANEL, RAISED, TILE, rgb};
-use gpui::{Div, PathBuilder, SharedString, Styled, canvas, div, point, prelude::*, px};
+use easl_desktop::Frame;
+use gpui::{Div, FontWeight, PathBuilder, SharedString, Styled, canvas, div, point, prelude::*, px};
 use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
@@ -1052,6 +1053,35 @@ impl Diagram {
 
     pub(super) fn height(&self) -> f32 {
         self.height
+    }
+
+    /// Draws the diagram in the middle of `area` in the picture of its tile.
+    pub(super) fn draw_small(&self, area: Frame, zoom: f64, pen: &mut Pen<'_>) {
+        let scale = f64::from(self.scale) * zoom;
+        let left = area.x + (area.w - f64::from(self.width) * zoom) / 2.;
+        let top = area.y + (area.h - f64::from(self.height) * zoom) / 2.;
+        let [x, y] = self.offset.map(f64::from);
+        let rect = |r: Rect| Frame {
+            x: left + (f64::from(r.x) + x) * scale, y: top + (f64::from(r.y) + y) * scale,
+            w: f64::from(r.w) * scale, h: f64::from(r.h) * scale,
+        };
+        for &panel in self.drawing.panels.iter().rev() {
+            pen.boxed(rect(panel), PANEL, OUTLINE);
+        }
+        for segment in &self.drawing.strokes {
+            let ends = [segment.from, segment.to].map(|[a, b]| {
+                [(left + (f64::from(a) + x) * scale) as f32, (top + (f64::from(b) + y) * scale) as f32]
+            });
+            pen.line(ends.to_vec(), if segment.heavy { 2.4 } else { 1.2 } * scale, OUTLINE);
+        }
+        for block in &self.drawing.blocks {
+            pen.boxed(rect(block.rect), if block.shape == Shape::Start { INK } else { RAISED }, OUTLINE);
+        }
+        for caption in &self.drawing.captions {
+            let Frame { x, y, w, h } = rect(caption.rect);
+            let style = pen.style(false, FontWeight::NORMAL, [12. * scale, h], if caption.chip { MUTED } else { INK });
+            pen.runs(caption.text.clone(), vec![(caption.text.len(), style.font, style.color)], style, [x, y], w, 1, 0.5);
+        }
     }
 
     pub(super) fn paint(self: &Arc<Self>, zoom: f32) -> Div {

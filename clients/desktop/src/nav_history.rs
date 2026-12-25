@@ -560,13 +560,13 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_from_the_overview_shows_its_body_when_only_a_zoom_between_presets_does() {
+    fn a_stop_from_the_overview_shows_its_body() {
         let mut scene = scene(&["obj_stop"]);
         let viewport = Frame { x: 20., y: 10., w: 400., h: 300. };
         let mut overview = Camera::default();
         overview.zoom_to(0.25, [0.; 2]);
-        // All of the tall one fits at 40%, and all of the wide one.
-        for (w, h, zoom, top) in [(300., 650., 1., MARGIN), (900., 200., 0.4, 110.)] {
+        // All of the wide one fits at 39%, but of the tall one only at 32%, which shows no body.
+        for (w, h, zoom, top) in [(300., 800., 1., MARGIN), (900., 200., 352. / 900., 150. - 352. / 9.)] {
             scene.objects[0].frame = Frame { x: 1200., y: 960., w, h };
             let camera = present(overview, &scene, &scene.objects[0], viewport, true).unwrap();
             let shown = camera.screen_frame(scene.objects[0].frame);

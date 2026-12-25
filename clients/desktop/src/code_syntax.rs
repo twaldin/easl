@@ -1,6 +1,7 @@
-use crate::palette::{COMMENT, FOUND, FOUND_CURRENT, KEYWORD, NAME, NUMBER, STRING, rgb};
+use super::miniature::Run;
+use crate::palette::{COMMENT, FOUND, FOUND_CURRENT, INK, KEYWORD, NAME, NUMBER, STRING, rgb};
 use crate::viewer::zoom_text::ZoomText;
-use gpui::{HighlightStyle, SharedString};
+use gpui::{FontId, HighlightStyle, SharedString};
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,24 @@ impl Language {
 fn is_rust_char(text: &str) -> bool {
     let mut chars = text[1..].chars();
     matches!((chars.next(), chars.next()), (Some('\\'), Some(_)) | (Some(_), Some('\'')))
+}
+
+/// The stretches in `font` of `text`, each in its color.
+pub(super) fn runs(text: &str, language: Language, font: FontId) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut end = 0;
+    let mut add = |range: Range<usize>, color| {
+        if range.start > end {
+            runs.push((range.start - end, font, INK));
+        }
+        if !range.is_empty() {
+            runs.push((range.len(), font, color));
+        }
+        end = range.end;
+    };
+    language.tokens(text, &mut add);
+    add(text.len()..text.len(), INK);
+    runs
 }
 
 pub(super) fn styled(

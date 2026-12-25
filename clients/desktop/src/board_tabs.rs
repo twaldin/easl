@@ -3,6 +3,7 @@ use super::attention::{self, Item, Landing};
 use super::canvas_edit::Edits;
 use super::agent_calls::Places;
 use super::browser_host::BrowserHost;
+use super::fit::Shows;
 use super::icons;
 use super::style::{CONTROL, icon_button};
 use super::notifications;
@@ -288,8 +289,14 @@ async fn watch_board_attention(
     }).await;
 }
 
-/// The view that a fit gave, and the size of the window that it was first drawn in.
-type Fitted = (SavedViewport, Option<gpui::Size<gpui::Pixels>>);
+/// A view that the viewer chose, and nobody has moved since.
+#[derive(Clone, Copy)]
+struct Fitted {
+    shows: Shows,
+    view: SavedViewport,
+    /// The size of the window that it was first drawn in.
+    room: Option<gpui::Size<gpui::Pixels>>,
+}
 
 struct Parked {
     camera: Option<Camera>,
@@ -970,7 +977,7 @@ impl Viewer {
             let mut camera = self.board_tabs.parked.get(&key).and_then(|p| p.camera)
                 .unwrap_or_else(|| {
                     let mut camera = Camera::default();
-                    Self::fit_camera(&mut camera, &scene, self.viewport(window));
+                    Shows::Work.aim(&mut camera, &scene, self.clear_of_chrome(self.viewport(window)));
                     camera
                 });
             camera.set_expanded_zoom(self.camera.expanded_zoom(), center(self.viewport(window)));
@@ -1366,13 +1373,14 @@ impl Viewer {
                 camera.set_expanded_zoom(enabled, center(viewport));
                 view.restore(&mut camera, center(viewport));
             } else {
-                Self::fit_camera(&mut camera, scene, viewport);
+                Shows::Work.aim(&mut camera, scene, self.clear_of_chrome(viewport));
             }
             camera
         });
         self.camera.set_expanded_zoom(enabled, center(viewport));
         self.board_tabs.fitted = fitted.or_else(|| {
-            (cached.is_none() && last.is_none()).then(|| (SavedViewport::of(self.camera), None))
+            (cached.is_none() && last.is_none())
+                .then(|| Fitted { shows: Shows::Work, view: SavedViewport::of(self.camera), room: None })
         });
         self.board_tabs.viewport = viewport_id.map(|id| Viewport {
             id,
@@ -1381,21 +1389,33 @@ impl Viewer {
         });
     }
 
+    /// Zoom to Fit: the main cluster of work, and all of the board from there.
     pub(super) fn fit_board(&mut self, viewport: Frame) {
-        if let Some(scene) = &self.scene {
-            Self::fit_camera(&mut self.camera, scene, viewport);
-            self.board_tabs.fitted = Some((SavedViewport::of(self.camera), None));
+        let before = SavedViewport::of(self.camera);
+        self.show_board(Shows::Main, viewport);
+        if SavedViewport::of(self.camera) == before {
+            self.show_board(Shows::All, viewport);
         }
     }
 
-    /// Fits the board again if the window has another size than when it was fitted, and nobody has
-    /// moved the view since.
+    fn show_board(&mut self, shows: Shows, viewport: Frame) {
+        let viewport = self.clear_of_chrome(viewport);
+        if let Some(scene) = &self.scene
+            && shows.aim(&mut self.camera, scene, viewport)
+        {
+            self.board_tabs.fitted = Some(Fitted { shows, view: SavedViewport::of(self.camera), room: None });
+        }
+    }
+
+    /// Shows the same again if the window has another size than when the viewer chose the view, and
+    /// nobody has moved it since.
     pub(super) fn keep_board_fitted(&mut self, viewport: Frame, window: gpui::Size<gpui::Pixels>) {
-        let Some((view, room)) = &mut self.board_tabs.fitted else { return };
+        let Some(Fitted { shows, view, room }) = &mut self.board_tabs.fitted else { return };
         if *view != SavedViewport::of(self.camera) || room.get_or_insert(window) == &window {
             return;
         }
-        self.fit_board(viewport);
+        let shows = *shows;
+        self.show_board(shows, viewport);
         // The user did not choose this view, so there is nothing to come back to.
         if let Some(viewport) = &mut self.board_tabs.viewport {
             viewport.last = SavedViewport::of(self.camera);

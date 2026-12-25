@@ -521,6 +521,11 @@ impl Images {
         self.cache.entries.get(id)?.image.as_ref().map(|(_, image)| image)
     }
 
+    /// Whether the tile's image is on its way.
+    pub(super) fn waits(&self, id: &str) -> bool {
+        self.cache.entries.get(id).is_some_and(|entry| entry.pending.is_some())
+    }
+
     /// Whether an app is being asked to draw a page or a video.
     pub(super) fn asking(&self) -> bool {
         self.jobs[RENDER_SLOT].is_some()

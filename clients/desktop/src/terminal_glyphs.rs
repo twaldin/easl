@@ -33,6 +33,22 @@ pub(super) fn curved(ch: char) -> bool {
     matches!(ch, '\u{256D}'..='\u{2573}' | '\u{E0B0}'..='\u{E0BF}')
 }
 
+/// A [`curved`] character as rectangles, for a cell that is drawn too small to see its curve.
+pub(super) fn corner(ch: char, w: f32, h: f32, line: f32) -> Vec<[f32; 4]> {
+    let ([x, y], half) = ([w / 2., h / 2.], line / 2.);
+    let (up, down) = ([x - half, 0., x + half, y], [x - half, y, x + half, h]);
+    let (left, right) = ([0., y - half, x, y + half], [x, y - half, w, y + half]);
+    match ch {
+        '╭' => vec![down, right],
+        '╮' => vec![down, left],
+        '╯' => vec![up, left],
+        '╰' => vec![up, right],
+        '\u{E0B0}' | '\u{E0B4}' | '\u{E0B8}' | '\u{E0BC}' => vec![[0., 0., x, h]],
+        '\u{E0B2}' | '\u{E0B6}' | '\u{E0BA}' | '\u{E0BE}' => vec![[x, 0., w, h]],
+        _ => Vec::new(),
+    }
+}
+
 /// Adds the rectangles that make up `ch` in `cell` to `out`, each with its strength in quarters.
 /// False if `ch` is not made of rectangles.
 pub(super) fn rects(ch: char, cell: Cell, out: &mut Vec<(Rect, u8)>) -> bool {
