@@ -6,6 +6,7 @@ Each version's section is its GitHub release's notes.
 
 - `easld` rejects unknown props from agents and scripts without changing the board. Use `props.markdown` for notes, `props.path` for images and videos, and `props.html` for HTML tiles. Create and upsert require that content; update can leave existing content alone. If one batch op fails, none are applied. Viewer edits and saved boards still accept legacy props.
 - Easl Desktop labels tiles that are missing content and images it cannot read, instead of leaving them blank.
+- Easl Desktop draws HTML and video tiles as soon as a board opens. On a board without image or code tiles they stayed blank until something else changed in the window.
 
 ## 0.3.14
 
