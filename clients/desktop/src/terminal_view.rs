@@ -340,6 +340,9 @@ fn scroll_phase(event: &ScrollEvent) -> Option<TouchPhase> {
     (cfg!(target_os = "windows") && matches!(event.delta, ScrollDelta::Pixels(_))).then_some(TouchPhase::Moved)
 }
 
+/// How many rows a line of the wheel is, so that a notch is three: AppKit has one line a notch, the others three.
+pub(super) const NOTCH_LINES: f32 = if cfg!(target_os = "macos") { 3. } else { 1. };
+
 struct ScrollGesture {
     device: ScrollDevice,
     wheel_tick: Option<Instant>,
@@ -349,6 +352,16 @@ struct ScrollGesture {
 }
 
 impl ScrollGesture {
+    /// Whether an event of `device` begins a gesture, and does not go on with the `active` one.
+    fn fresh(active: Option<&Self>, device: ScrollDevice, phase: Option<TouchPhase>, now: Instant) -> bool {
+        phase == Some(TouchPhase::Started)
+            || active.is_none_or(|gesture| {
+                device != gesture.device
+                    || gesture.wheel_tick.is_some() != phase.is_none()
+                    || gesture.wheel_tick.is_some_and(|last| now.duration_since(last) >= SCROLL_GAP)
+            })
+    }
+
     fn observe(
         active: &mut Option<Self>,
         device: ScrollDevice,
@@ -356,12 +369,7 @@ impl ScrollGesture {
         now: Instant,
         browsers: &Browsers,
     ) -> bool {
-        let fresh = phase == Some(TouchPhase::Started)
-            || active.as_ref().is_none_or(|gesture| {
-                device != gesture.device
-                    || gesture.wheel_tick.is_some() != phase.is_none()
-                    || gesture.wheel_tick.is_some_and(|last| now.duration_since(last) >= SCROLL_GAP)
-            });
+        let fresh = Self::fresh(active.as_ref(), device, phase, now);
         if fresh {
             Self::cancel(active, browsers);
             *active = Some(Self {
@@ -753,6 +761,15 @@ impl Terminals {
     pub(super) fn cancel_scroll(&mut self, browsers: &Browsers) -> bool {
         self.discarded_scroll = None;
         ScrollGesture::cancel(&mut self.scroll, browsers)
+    }
+
+    /// Whether `event` is still to choose what its gesture scrolls.
+    pub(super) fn chooses_scroll(&self, event: &ScrollEvent) -> bool {
+        let device = (event.source, matches!(event.delta, ScrollDelta::Pixels(_)));
+        let phase = scroll_phase(event);
+        (self.discarded_scroll != Some(device) || phase.is_none())
+            && (ScrollGesture::fresh(self.scroll.as_ref(), device, phase, Instant::now())
+                || self.scroll.as_ref().is_some_and(|gesture| gesture.route.is_none()))
     }
 
     pub(super) fn cancel_scroll_for_go_to(&mut self, browsers: &Browsers) {
@@ -1823,12 +1840,9 @@ impl Viewer {
         }
         let delta = event.delta.pixel_delta(px(1.));
         let (position, zoom) = (xy(event.position), self.camera.zoom());
-        let fresh = ScrollGesture::observe(&mut terms.scroll, device, phase, Instant::now(), &self.browsers);
-        if fresh {
-            self.zoom_scroll = 0.;
-        }
+        ScrollGesture::observe(&mut terms.scroll, device, phase, Instant::now(), &self.browsers);
         let rows = |height: f32| match event.delta {
-            ScrollDelta::Lines(delta) => delta.y * 3.,
+            ScrollDelta::Lines(delta) => delta.y * NOTCH_LINES,
             ScrollDelta::Pixels(delta) => f32::from(delta.y) / height,
         };
         if let Some(route) = terms.scroll.as_mut().and_then(|g| g.route.as_mut()) {
@@ -3008,7 +3022,7 @@ pub(super) mod tests {
 
             momentum(cx, vertical);
             assert!(destination.try_recv().is_none(), "old momentum scrolled the destination");
-            scroll(cx, Moved, ScrollDelta::Lines(point(0., 1.)));
+            scroll(cx, Moved, ScrollDelta::Lines(point(0., 3. / NOTCH_LINES)));
             let wheel = destination.try_recv().expect("the mouse wheel did not scroll the destination");
             scroll(cx, Moved, vertical);
             let pixel = destination.try_recv().expect("unphased pixel input did not scroll the destination");

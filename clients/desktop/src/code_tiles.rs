@@ -8,6 +8,7 @@ pub(super) use follow_files::follow_deletion;
 use super::{TILE_HEADER, Viewer, ZoomText, holds, pixels, titled, whole_rows};
 use super::code_syntax::{self, Language};
 use super::miniature::{Pen, Small, whole};
+use super::terminal_view::NOTCH_LINES;
 use follow_files::Reading;
 use crate::settings;
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, rgb};
@@ -677,7 +678,7 @@ impl<K: Source> PreviewTiles<K> {
     /// screen. The content follows a finger, and a notch of a wheel is three rows of text at any zoom.
     pub(super) fn scroll_delta(delta: gpui::ScrollDelta, zoom: f64) -> f64 {
         -match delta {
-            gpui::ScrollDelta::Lines(delta) => f64::from(delta.y) * 3. * zoom,
+            gpui::ScrollDelta::Lines(delta) => f64::from(delta.y * NOTCH_LINES) * zoom,
             gpui::ScrollDelta::Pixels(delta) => f64::from(delta.y) / ROW,
         }
     }
@@ -1234,7 +1235,7 @@ mod tests {
         code.entries.insert("tile".into(), tile);
 
         for zoom in [0.35, 1., 2.] {
-            let notch = CodeTiles::scroll_delta(gpui::ScrollDelta::Lines(gpui::point(0., -1.)), zoom);
+            let notch = CodeTiles::scroll_delta(gpui::ScrollDelta::Lines(gpui::point(0., -3. / NOTCH_LINES)), zoom);
             assert!((notch / zoom - 3.).abs() < 1e-9, "a notch of a wheel moves other than three rows at {zoom}");
         }
         assert!(!code.can_scroll("tile", 3, 1., layout));

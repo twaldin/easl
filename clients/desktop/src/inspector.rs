@@ -728,7 +728,6 @@ impl Viewer {
         self.answering.release();
         self.space_down = false;
         self.drag = None;
-        self.zoom_scroll = 0.;
         self.overlay_click = false;
     }
 

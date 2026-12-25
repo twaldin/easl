@@ -330,7 +330,7 @@ class Replay:
         self.camera = (.5, (x + ax) / 2, (y + ay) / 2)
         self.shot(label, lambda im: dict(self.chrome_pixels(im, hidden), anchor=anchor, **self.note_pixels(im)),
                   lambda: win.xdo("mousemove", "--window", win.id, *anchor,
-                                  "keydown", "Control_L", "click", 5, "keyup", "Control_L"))
+                                  "keydown", "Control_L", "click", "--repeat", 3, 5, "keyup", "Control_L"))
 
     def picker(self, image, rows):
         state = switcher_state(self.window, image)

@@ -438,7 +438,6 @@ impl Viewer {
         self.leave_tile(window, cx);
         self.space_down = false;
         self.drag = None;
-        self.zoom_scroll = 0.;
         self.overlay_click = false;
         let session = self.answering.stretch();
         let input = cx.new(|_| AddressInput::new(text, session));

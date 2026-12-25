@@ -19,10 +19,11 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 const STREAMS: usize = 4;
-/// The slot after the host's streams is for the one HTML tile that takes the user's input.
+/// The slots after the host's streams are for the one HTML tile that runs, for one before it that is
+/// still ending, and for one that the user went to in between.
 pub(super) const LOCAL: usize = STREAMS;
 /// The rest is for the web pages that this app draws itself.
-const OWN: usize = LOCAL + 1;
+const OWN: usize = LOCAL + 3;
 const SLOTS: usize = OWN + 12;
 /// How long a tile keeps its size before its page is laid out for it: not at each step of a zoom.
 const RESHAPE: Duration = Duration::from_millis(150);
@@ -56,6 +57,8 @@ pub(super) struct Browsers {
     /// Which machines draw is known since the board opened.
     drawers_known: bool,
     typing: Option<u64>,
+    /// The page that the pointer is over.
+    over: Option<u64>,
     /// The viewer's own page ended under the user's typing, and they have not clicked or pressed Esc since.
     stray: bool,
     drag: Option<Drag>,
@@ -364,7 +367,7 @@ impl Browsers {
         }
         let mut reshaped = false;
         for (slot, job) in self.jobs.iter_mut().enumerate() {
-            let Some(job) = job.as_mut().filter(|job| slot != LOCAL && job.input.is_some()) else { continue };
+            let Some(job) = job.as_mut().filter(|job| !(LOCAL..OWN).contains(&slot) && job.input.is_some()) else { continue };
             if let Some((_, look)) = visible.iter().find(|(object, _)| job.shows(object)) {
                 if slot >= OWN && job.shape != Some(look.shape) {
                     job.shape = Some(look.shape);
@@ -483,7 +486,7 @@ impl Browsers {
             picture: None,
             notice: None,
             page: PageState::default(),
-            scroll_gestures: slot == LOCAL,
+            scroll_gestures: (LOCAL..OWN).contains(&slot),
             shape: None,
             told: None,
             caret: None,
@@ -518,7 +521,7 @@ impl Browsers {
                 ended(viewer, window);
                 let browsers = &mut viewer.browsers;
                 let job = browsers.jobs[slot].as_mut().unwrap();
-                if slot != LOCAL && job.input.is_some() {
+                if !(LOCAL..OWN).contains(&slot) && job.input.is_some() {
                     browsers
                         .failed
                         .insert(std::mem::take(&mut job.id), job.drawer.take());
@@ -566,16 +569,29 @@ impl Browsers {
         }
     }
 
-    /// Whether the slot of the viewer's own page is free: a page that ended still draws its last still.
-    pub(super) fn local_free(&self) -> bool {
-        self.jobs[LOCAL].is_none()
+    /// A slot for the viewer's own page.
+    pub(super) fn local_slot(&self) -> Option<usize> {
+        (LOCAL..OWN).find(|slot| self.jobs[*slot].is_none())
     }
 
-    /// Shows `picture` where the viewer's own page will be, so that a click there is already the page's.
-    pub(super) fn show_local(&mut self, picture: Picture) {
-        if let Some(job) = &mut self.jobs[LOCAL] {
+    /// Whether every other page of the viewer's own is gone: one that ended still draws its last still.
+    pub(super) fn local_alone(&self, ticket: u64) -> bool {
+        self.jobs[LOCAL..OWN].iter().flatten().all(|job| job.ticket == ticket)
+    }
+
+    /// Shows `picture` where the page of `slot` will be, so that a click there is already the page's.
+    pub(super) fn show_early(&mut self, slot: usize, picture: Picture) {
+        if let Some(job) = &mut self.jobs[slot] {
             job.picture = Some(picture);
         }
+    }
+
+    /// What the page of the tile `id` last showed, if it is still ending. The slot then no longer
+    /// stands for the tile, whose page opens again.
+    pub(super) fn retire(&mut self, id: &str) -> Option<Picture> {
+        let job = self.jobs[LOCAL..OWN].iter_mut().flatten().find(|job| job.id == id)?;
+        job.id.clear();
+        job.picture.take()
     }
 
     /// Ends the viewer's own page. Its last picture stays until its still is there.
@@ -583,7 +599,7 @@ impl Browsers {
         if self.typing.is_some_and(|ticket| self.is_local(ticket)) {
             self.blur();
         }
-        if let Some(input) = self.jobs[LOCAL].as_ref().and_then(|job| job.input.as_ref()) {
+        for input in self.jobs[LOCAL..OWN].iter().flatten().filter_map(|job| job.input.as_ref()) {
             input.close();
         }
     }
@@ -617,7 +633,12 @@ impl Browsers {
     }
 
     pub(super) fn is_local(&self, ticket: u64) -> bool {
-        self.jobs[LOCAL].as_ref().is_some_and(|job| job.ticket == ticket)
+        self.jobs[LOCAL..OWN].iter().flatten().any(|job| job.ticket == ticket)
+    }
+
+    /// Whether the keys go to the page of `ticket`, or did until the user selected something else.
+    pub(super) fn holds_keys(&self, ticket: u64) -> bool {
+        self.typing == Some(ticket)
     }
 
     /// Whether this app draws the page of `ticket`.
@@ -1357,7 +1378,7 @@ impl Viewer {
         true
     }
 
-    pub(super) fn browser_move(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn browser_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.dialogs().into_iter().any(|open| open) {
             return false;
         }
@@ -1380,18 +1401,36 @@ impl Viewer {
             }
             return true;
         }
-        if self.tool == Tool::Select
+        let free = self.tool == Tool::Select
             && !event.dragging()
             && self.drag.is_none()
             && !self.space_down
             && !self.drawer
-            && self.viewport(window).contains(at)
-            && let Some(target) = self.browser_at(at, true)
-        {
+            && self.viewport(window).contains(at);
+        let target = if free { self.browser_at(at, true) } else { None };
+        let left = std::mem::replace(&mut self.browsers.over, target.map(|target| target.ticket));
+        if let Some(left) = left.filter(|left| self.browsers.over != Some(*left)) {
+            // What the pointer was on in the page is not under it any more.
+            if self.browsers.is_local(left) || self.browsers.is_own(left) {
+                self.browsers.send(left, json!({"kind":"mouse", "action":"move", "x":-1, "y":-1, "clicks":1, "mods":0}));
+                cx.notify();
+            }
+        }
+        if let Some(target) = target {
             self.browsers
                 .send(target.ticket, target.mouse("move", at, 1, event.modifiers));
         }
+        self.web_hover(at, free && target.is_none(), window, cx);
         false
+    }
+
+    /// Tells the page of `ticket` where the pointer is, if that is on it.
+    pub(super) fn browser_point(&mut self, ticket: u64, window: &Window) {
+        let at = xy(window.mouse_position());
+        if let Some(target) = self.browser_at(at, true).filter(|target| target.ticket == ticket) {
+            self.browsers.over = Some(ticket);
+            self.browsers.send(ticket, target.mouse("move", at, 1, window.modifiers()));
+        }
     }
 
     pub(super) fn browser_release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
@@ -1448,11 +1487,8 @@ impl Viewer {
     ) {
         let stroke = typed_key(event);
         if crate::terminal::release_focus(&stroke) || stroke.key == "escape" && self.web.loading(ticket) {
-            if self.browsers.is_local(ticket) {
-                self.browsers.end_local();
-            } else {
-                self.browsers.blur();
-            }
+            self.browsers.blur();
+            self.leave_page();
             self.latch_key();
             cx.notify();
         } else if let Some(zoom) = page_zoom(&stroke).filter(|_| self.browsers.is_own(ticket)) {

@@ -547,7 +547,7 @@ OVERVIEW_EDGES = {
 
 def scene(zoom, anchor=(0, 0), pan=(0, 0), selected=False):
     def project(x, y):
-        return tuple(a + (v + o - a) * zoom + d for a, v, o, d in zip(anchor, (x, y), (68, 22), pan))
+        return tuple(a + (v + o - a) * zoom + d for a, v, o, d in zip(anchor, (x, y), (68, 0), pan))
 
     def check(image):
         detail = zoom >= BODY_ZOOM
@@ -656,13 +656,13 @@ def prove_canvas(window, receipt, started):
         act(name, scene(zoom, center), "key", key)
     act("06-select-through-shape", scene(.25, center, selected=True), "key", "2", "mousemove", "--window",
         window.id, round(center[0] + (465 + 68 - center[0]) * .25),
-        round(center[1] + (350 + 22 - center[1]) * .25), "click", 1)
+        round(center[1] + (350 - center[1]) * .25), "click", 1)
     act("07-clear-selection", scene(.25, center), "key", "Escape")
     act("08-restore-100", scene(1, center), "key", "4")
     pointer = (156, 520)
     act("09-modified-scroll-off-center", scene(.5, pointer), "mousemove", "--window", window.id, *pointer,
-        "keydown", "Control_L", "click", 5, "keyup", "Control_L")
-    act("10-modified-scroll-return", scene(1, pointer), "keydown", "Control_L", "click", 4, "keyup", "Control_L")
+        "keydown", "Control_L", "click", "--repeat", 3, 5, "keyup", "Control_L")
+    act("10-modified-scroll-return", scene(1, pointer), "keydown", "Control_L", "click", "--repeat", 3, 4, "keyup", "Control_L")
     time.sleep(SETTLE_S)
     act("10b-scroll-pans", scene(1, pan=(0, -48)), "click", 5)
     act("10c-fit-after-scroll", scene(1), "key", "Home")
@@ -698,8 +698,9 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
     with box.child("wide", viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
         window = Window(box, display, proc)
         scale = (window.width - 48) / 30000
-        require(0 < scale < .1 and 18000 * scale <= window.canvas_height - TOOLBAR_BOTTOM - 48, "wide test geometry")
-        center_x, center_y = window.width / 2, (TOOLBAR_BOTTOM + window.canvas_height) / 2
+        top, bottom = board_room(window)
+        require(0 < scale < .1 and 18000 * scale <= bottom - top - 48, "wide test geometry")
+        center_x, center_y = window.width / 2, (top + bottom) / 2
         left = (round(center_x - 14400 * scale), round(center_y - 8400 * scale))
         right = (round(center_x + 14400 * scale), round(center_y + 8400 * scale))
 
@@ -714,7 +715,7 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
         # The notes are too far from each other to be one piece of work: the board opens on one, close enough to read.
         frame(window, receipt, "19-wide-open", pixels([((round(center_x), round(center_y)), "body")], .75), started)
         # Home shows all of that one, and from there all of the board.
-        one = (window.canvas_height - TOOLBAR_BOTTOM - 48) / 1200
+        one = (bottom - top - 48) / 1200
         beside = [((round(center_x + side * (600 * one + reach)), round(center_y)), color)
                   for side in (-1, 1) for reach, color in ((-12, "body"), (12, "background"))]
         started = time.monotonic()
@@ -735,7 +736,7 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
         frame(window, receipt, "21-wide-home", pixels(fitted, scale), started)
         started = time.monotonic()
         window.xdo("mousemove", "--window", window.id, *left, "keydown", "Control_L",
-                   "click", 4, "keyup", "Control_L")
+                   "click", "--repeat", 3, 4, "keyup", "Control_L")
         zoomed = [(left, "body"), ((left[0] + 25, left[1]), "body"),
                   ((left[0] + 47, left[1]), "background"), (right, "background")]
         frame(window, receipt, "22-wide-wheel-in", pixels(zoomed, scale * 2), started)
@@ -755,8 +756,15 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
 TILE_HEADER = 26
 PREVIEW_HEIGHT = 50
 BODY_ZOOM = .35
-# How far down the board the toolbar reaches, as `toolbar_bottom` in src/drawing_toolbar.rs has it.
-TOOLBAR_BOTTOM = 50
+# How far down the board the toolbar reaches, as `toolbar_bottom` in src/drawing_toolbar.rs has it, and how much of its
+# bottom the Prompt takes, as `dock_height` in src/composer.rs has it.
+TOOLBAR_BOTTOM, PROMPT_DOCK = 50, 94
+
+
+def board_room(window):
+    """The top and the bottom of the part of the board that neither the toolbar nor the Prompt is over: the viewer fits
+    a board into that, on open and on Home."""
+    return TOOLBAR_BOTTOM, window.canvas_height - PROMPT_DOCK
 
 
 def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
@@ -6213,19 +6221,19 @@ class PerfBoard:
         self.views = {}
 
     def fit(self, window):
-        """The camera on Home: all of the board, as large as it fits below the toolbar, at most at 100%, and centered."""
+        """The camera on Home: all of the board, as large as it fits in `board_room`, at most at 100%, and centered."""
         frames = [frame[1:] for frame in self.frames if not frame[0]] or [frame[1:] for frame in self.frames]
         self.left, self.top = (min(frame[index] for frame in frames) for index in (0, 1))
         self.wide = max(x + w for x, _, w, _ in frames) - self.left
         self.high = max(y + h for _, y, _, h in frames) - self.top
-        height = window.canvas_height - TOOLBAR_BOTTOM
+        top, bottom = board_room(window)
 
         def inner(extent):
             return extent - min(48., extent / 2)
 
-        zoom = min(inner(window.width) / self.wide, inner(height) / self.high, 1.)
+        zoom = min(inner(window.width) / self.wide, inner(bottom - top) / self.high, 1.)
         return (zoom, window.width / 2 - (self.left + self.wide / 2) * zoom,
-                TOOLBAR_BOTTOM + height / 2 - (self.top + self.high / 2) * zoom)
+                (top + bottom) / 2 - (self.top + self.high / 2) * zoom)
 
     def opens(self, window):
         """The camera on a first visit: all of a board that fits at 50% or more, or else its first tile at 75%."""
@@ -6241,8 +6249,8 @@ class PerfBoard:
             place = start - tile * .75 + max((room - side * .75) / 2, 0)
             return min(max(place, start + room - (first + extent) * .75), start - first * .75)
 
-        return (.75, axis(0, window.width, x, w, self.left, self.wide),
-                axis(TOOLBAR_BOTTOM, window.canvas_height - TOOLBAR_BOTTOM, y, h, self.top, self.high))
+        top, bottom = board_room(window)
+        return .75, axis(0, window.width, x, w, self.left, self.wide), axis(top, bottom - top, y, h, self.top, self.high)
 
     def after(self, window, camera, move):
         """The camera after Home, a zoom preset key around the canvas center, or a (dx, dy) Space-drag."""

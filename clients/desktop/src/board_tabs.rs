@@ -1339,7 +1339,6 @@ impl Viewer {
         self.inspector = None;
         self.set_drawer(false);
         self.space_down = false;
-        self.zoom_scroll = 0.;
         self.switcher = None;
         for session in self.answering.abandoned() {
             clipboard::abandon(session);

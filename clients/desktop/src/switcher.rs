@@ -483,7 +483,6 @@ impl Viewer {
         self.leave_tile(window, cx);
         self.space_down = false;
         self.drag = None;
-        self.zoom_scroll = 0.;
         self.overlay_click = false;
         self.show_switcher(
             List::Loading,

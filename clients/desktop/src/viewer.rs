@@ -57,6 +57,8 @@ mod browser_verbs;
 mod canvas_clipboard;
 #[path = "canvas_edit.rs"]
 mod canvas_edit;
+#[path = "captions.rs"]
+mod captions;
 #[path = "changes_actions.rs"]
 mod changes_actions;
 #[path = "changes_tiles.rs"]
@@ -212,7 +214,8 @@ const PREVIEW_LINE: f64 = 16.;
 /// The least height at 100% that holds a tile's header and its whole preview line inside its 1 px
 /// edge. A shorter tile leaves the preview out rather than show part of it.
 const PREVIEW_HEIGHT: f64 = 1. + TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE + 1.;
-const ZOOM_SCROLL_STEP: f64 = 48.;
+/// How far the wheel turns, in pixels, for a board twice as large: three notches, as in the Mac app.
+const ZOOM_DOUBLED: f64 = 144.;
 /// The most rows of body text under a tile's header.
 const BODY_ROWS: usize = 40;
 /// The width of an arrow's line, and the size of its head, in screen pixels.
@@ -310,7 +313,6 @@ pub(crate) struct Viewer {
     drawing_style: DrawingStyle,
     drag: Option<Drag>,
     edits: Edits,
-    zoom_scroll: f64,
     /// The tile whose title bar the pointer is in.
     hovered_title: Option<String>,
     wheel_zoom: Option<tile_zoom::WheelZoom>,
@@ -537,7 +539,6 @@ fn open_with_config(
                 if viewer.drag.take().is_some_and(|drag| drag.canvas()) {
                     cx.notify();
                 }
-                viewer.zoom_scroll = 0.;
                 if viewer.review.drop_question() {
                     cx.notify();
                 }
@@ -624,7 +625,6 @@ fn open_with_config(
             drawing_style: DrawingStyle::default(),
             drag: None,
             edits: Edits::default(),
-            zoom_scroll: 0.,
             hovered_title: None,
             wheel_zoom: None,
             menu_cursor: None,
@@ -2153,7 +2153,10 @@ fn ink_dot(at: gpui::Point<Pixels>) -> Option<gpui::Path> {
 
 /// A shape or arrow on its frame. Selection adds the same 2 px accent ring as on a tile.
 /// Ink strokes are drawn with the rest of their layer in `ink`.
-fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_path: Option<&[[f64; 2]]>, moving: bool) -> Div {
+fn drawn(
+    object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_path: Option<&[[f64; 2]]>, moving: bool,
+    aside: Option<captions::Aside>,
+) -> Div {
     let mut bounds = drawing_bounds(frame);
     let color = object.shape().map(|shape| shape.color).or_else(|| object.arrow().map(|arrow| arrow.color))
         .map_or(OUTLINE, drawing_color);
@@ -2175,7 +2178,10 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
         let caption = arrow.caption();
         if let Some(art) = arrow_art(object.frame, live_path.unwrap_or_else(|| arrow.path()), zoom, caption.map(chip_width)) {
             bounds = bounds.child(arrow_line(&art, frame, color));
-            if let (Some(chip), Some(caption)) = (art.chip, caption) {
+            // A code tile that scrolled has moved the arrow, and maybe to where its caption has room.
+            let aside = aside.filter(|_| live_path.is_none() || art.chip.is_none());
+            bounds = bounds.children(aside.and_then(|aside| captions::leader(&art.line, frame, aside, color)));
+            if let (Some(chip), Some(caption)) = (aside.map(|aside| aside.chip).or(art.chip), caption) {
                 bounds = bounds.child(caption_chip(caption, chip));
             }
         }
@@ -4219,7 +4225,7 @@ impl Viewer {
         self.answering.release();
         self.terminals.blur();
         self.browsers.blur();
-        self.browsers.end_local();
+        self.leave_page();
         self.keyboard.focus(window, cx);
     }
 
@@ -5009,7 +5015,10 @@ impl Viewer {
         }
         let zoom = self.camera.zoom();
         let min = zoom.min(Camera::ZOOM_PRESETS[0]);
-        self.camera.zoom_to((zoom * factor).max(min), anchor);
+        let next = zoom * factor;
+        // As far out as in again is 100%, whatever the products round to.
+        let next = if (next - 1.).abs() < 1e-6 { 1. } else { next };
+        self.camera.zoom_to(next.max(min), anchor);
         if self.camera.zoom() != zoom {
             cx.notify();
         }
@@ -5065,6 +5074,7 @@ impl Viewer {
         let paints = paints_in(view);
         let index = self.board_view.get_or_init(|| BoardView::new(&board.objects));
         let can_fetch = self.images.begin();
+        let captions = index.captions(&board.objects, zoom);
         self.web.begin();
         self.code.begin();
         self.changes.begin();
@@ -5119,14 +5129,14 @@ impl Viewer {
         // Names of groups whose own title is too small, above their frames and over all tiles.
         let mut group_names = Vec::new();
         for item in paint_order(candidates, ink) {
-            let object = match item {
+            let (object, aside) = match item {
                 Paint::Ink(_) if self.picture.as_ref().is_some_and(|picture| !picture.ink) => continue,
                 Paint::Ink(tiles) => {
                     overview.flush(&mut children);
                     children.push(ink_layer(tiles).into_any_element());
                     continue;
                 }
-                Paint::Object(at) => &board.objects[at],
+                Paint::Object(at) => (&board.objects[at], captions.get(at)),
             };
             let Some(frame) = object.drawable_frame() else { continue };
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
@@ -5139,9 +5149,11 @@ impl Viewer {
                     Some(self.camera.world([0., y])[1])
                 })
             });
-            if !shows(object, frame, zoom, &paints) && !live_path.as_ref().is_some_and(|path| {
-                view.is_some_and(|view| shows_live_route(object, frame, path, zoom, view))
-            }) {
+            if !shows(object, frame, zoom, &paints) && !aside.is_some_and(|aside| paints(captions::bounds(aside.chip, frame, zoom)))
+                && !live_path.as_ref().is_some_and(|path| {
+                    view.is_some_and(|view| shows_live_route(object, frame, path, zoom, view))
+                })
+            {
                 continue;
             }
             let frame = self.camera.screen_frame(frame);
@@ -5331,7 +5343,7 @@ impl Viewer {
             }
             let tile = if drawing(&object.kind) {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
-                Some(drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving).into_any_element())
+                Some(drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving, aside).into_any_element())
             } else if is_tile && !titled(frame, zoom) && frame.w >= 2. && frame.h >= 2. {
                 let reason = attention::reason(board, object).filter(|_| !picturing);
                 let name = overview.names(frame).then(|| {
@@ -5372,6 +5384,7 @@ impl Viewer {
             }
         }
         overview.flush(&mut children);
+        drop(captions);
         if let Some(work) = self.miniatures.work() {
             let drawn = cx.background_executor().spawn(async move { work() });
             cx.spawn_in(window, async move |viewer, cx| {
@@ -5769,9 +5782,6 @@ impl Render for Viewer {
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
                 viewer.settle_keys(cx);
-                if !event.modifiers.secondary(cx) {
-                    viewer.zoom_scroll = 0.;
-                }
                 if !event.modifiers.secondary(cx) || !event.modifiers.alt {
                     viewer.end_wheel_zoom();
                 }
@@ -5840,53 +5850,22 @@ impl Render for Viewer {
                     }
                     let viewport = viewer.viewport(window);
                     let zooming = event.modifiers.secondary(cx);
+                    if !zooming {
+                        viewer.web_wheel(event, window, cx);
+                    }
                     if viewer.content_scroll(event, zooming, viewport, cx) {
                         cx.stop_propagation();
                         return;
                     }
                     if event.touch_phase == gpui::TouchPhase::Cancelled {
-                        viewer.zoom_scroll = 0.;
                         return;
                     }
-                    let anchor = xy(event.position);
-                    let delta = xy(event.delta.pixel_delta(px(16.)));
-                    if !zooming {
-                        viewer.zoom_scroll = 0.;
-                        viewer.pan_board_scroll(delta, cx);
-                        return;
-                    }
-                    if viewer.camera.expanded_zoom() {
-                        viewer.zoom_by(f64::exp2(delta[1] / 96.), anchor, cx);
-                        return;
-                    }
-                    use gpui::TouchPhase::*;
-                    match event.touch_phase {
-                        Started => viewer.zoom_scroll = 0.,
-                        Cancelled | Ended => {
-                            viewer.zoom_scroll = 0.;
-                            return;
-                        }
-                        Moved => {}
-                    }
-                    viewer.zoom_scroll += delta[1];
-                    if viewer.zoom_scroll.abs() < ZOOM_SCROLL_STEP {
-                        return;
-                    }
-                    let current = viewer.camera.zoom();
-                    let presets = Camera::ZOOM_PRESETS;
-                    let next = if viewer.zoom_scroll > 0. {
-                        if current < presets[0] {
-                            Some((current * 2.).min(presets[0]))
-                        } else {
-                            presets.into_iter().find(|zoom| *zoom > current)
-                        }
+                    let [dx, dy] = xy(event.delta.pixel_delta(px(16. * terminal_view::NOTCH_LINES)));
+                    // A turn that is mostly sideways pans with the zoom key held too.
+                    if zooming && dy.abs() >= dx.abs() {
+                        viewer.zoom_by(f64::exp2(dy / ZOOM_DOUBLED), xy(event.position), cx);
                     } else {
-                        presets.into_iter().rev().find(|zoom| *zoom < current)
-                    };
-                    viewer.zoom_scroll %= ZOOM_SCROLL_STEP;
-                    if let Some(next) = next {
-                        viewer.camera.zoom_to(next, anchor);
-                        cx.notify();
+                        viewer.pan_board_scroll([dx, dy], cx);
                     }
                 }),
             )

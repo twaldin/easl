@@ -292,7 +292,6 @@ impl Viewer {
         self.leave_tile(window, cx);
         self.drag = None;
         self.space_down = false;
-        self.zoom_scroll = 0.;
         match action {
             Action::New => self.folder_switcher(Folder::New, cx),
             Action::Open => self.folder_switcher(Folder::Open(Vec::new()), cx),
