@@ -134,6 +134,8 @@ pub(super) struct Target {
 pub(super) struct Wheel {
     ticket: u64,
     point: [f64; 2],
+    /// How many of the page's pixels one on screen is.
+    scale: [f64; 2],
     phase: Option<WheelPhase>,
     gesture: Option<u64>,
     pending_pan: [f64; 2],
@@ -219,6 +221,7 @@ impl Wheel {
         Self {
             ticket,
             point,
+            scale: [1.; 2],
             phase: precise.then_some(if started { WheelPhase::Starting } else { WheelPhase::Touch }),
             gesture,
             pending_pan: [0.; 2],
@@ -886,7 +889,11 @@ impl Browsers {
             None
         };
         let precise = matches!(event.delta, ScrollDelta::Pixels(_));
-        Wheel::new(target.ticket, target.point(xy(event.position)), gesture, event.modifiers.shift, precise, started)
+        let mut wheel = Wheel::new(target.ticket, target.point(xy(event.position)), gesture, event.modifiers.shift, precise, started);
+        if precise {
+            wheel.scale = [target.size[0] / target.fit.w, target.size[1] / target.fit.h];
+        }
+        wheel
     }
 
     pub(super) fn pan_delta(delta: ScrollDelta, shift: bool) -> [f64; 2] {
@@ -957,6 +964,7 @@ impl Browsers {
         let [x, y] = wheel.point;
         let mods = mods(event.modifiers);
         let sample = |[dx, dy]: [f64; 2], (phase, momentum)| {
+            let (dx, dy) = (dx * wheel.scale[0], dy * wheel.scale[1]);
             // Horizontal input is wheel motion, never a Back/Forward command.
             let mut input = json!({"kind":"scroll", "x":x, "y":y, "dx":dx, "dy":dy,
                 "precise":precise, "phase":phase, "momentum":momentum, "mods":mods});
@@ -1862,6 +1870,15 @@ pub(crate) mod tests {
             "precise":true, "phase":1, "momentum":0, "mods":0}));
         assert!(legacy.handoff(1, 1).is_none());
 
+        // On a board at 50% the page keeps up with the finger, and a notch of a wheel stays a notch.
+        let half = Target { fit: Frame { x: 0., y: 0., w: 5., h: 5. }, ..target };
+        for (delta, dy) in [(ScrollDelta::Pixels(gpui::point(px(0.), px(5.))), 10.), (ScrollDelta::Lines(gpui::point(0., 1.)), 1.)] {
+            let scroll = ScrollEvent { delta, ..scroll.clone() };
+            let mut wheel = browsers.begin_wheel(half, &scroll, false);
+            browsers.wheel(&mut wheel, &scroll);
+            assert_eq!(next_event(&events)["dy"], dy);
+        }
+
         browsers.jobs[0].as_mut().unwrap().scroll_gestures = true;
         let mut wheel = browsers.begin_wheel(target, &scroll, true);
         for (phase, dy, expected_phase, expected_momentum) in [
@@ -1897,8 +1914,10 @@ pub(crate) mod tests {
             job.scroll_gestures = true;
             job.page = PageState { back: true, forward: true, ..Default::default() };
             let (painted, _) = channel::bounded(1);
-            let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(1, 1))]));
-            job.picture = Some(Picture { image, size: [300., 160.], painted });
+            let page = body(Frame { x: 0., y: 0., w: 300., h: 200. }, 1.).unwrap();
+            let pixels = image::RgbaImage::new(page.w as u32, page.h as u32);
+            let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]));
+            job.picture = Some(Picture { image, size: [page.w, page.h], painted });
             window.update(cx, |viewer, window, cx| {
                 viewer.updates = None;
                 viewer.scene = Some(Scene::from_snapshot(serde_json::from_str(&json!({

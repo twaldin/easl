@@ -664,9 +664,11 @@ impl<K: Source> PreviewTiles<K> {
             .then(|| layout.rows.y + ((line - 1. - offset + 0.5) * layout.row()).clamp(0., layout.rows.h))
     }
 
-    pub(super) fn scroll_delta(delta: gpui::ScrollDelta) -> f64 {
+    /// How far `delta` moves what a tile shows on a board at `zoom`, in rows of [`ROW`] pixels on
+    /// screen. The content follows a finger, and a notch of a wheel is three rows of text at any zoom.
+    pub(super) fn scroll_delta(delta: gpui::ScrollDelta, zoom: f64) -> f64 {
         -match delta {
-            gpui::ScrollDelta::Lines(delta) => f64::from(delta.y) * 3.,
+            gpui::ScrollDelta::Lines(delta) => f64::from(delta.y) * 3. * zoom,
             gpui::ScrollDelta::Pixels(delta) => f64::from(delta.y) / ROW,
         }
     }
@@ -1115,6 +1117,10 @@ mod tests {
         tile.display(layout.count, None);
         code.entries.insert("tile".into(), tile);
 
+        for zoom in [0.35, 1., 2.] {
+            let notch = CodeTiles::scroll_delta(gpui::ScrollDelta::Lines(gpui::point(0., -1.)), zoom);
+            assert!((notch / zoom - 3.).abs() < 1e-9, "a notch of a wheel moves other than three rows at {zoom}");
+        }
         assert!(!code.can_scroll("tile", 3, 1., layout));
         assert!(!code.scroll("tile", 3, 1., layout));
         assert!(code.can_scroll("tile", 2, 1., layout));

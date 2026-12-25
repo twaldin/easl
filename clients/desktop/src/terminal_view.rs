@@ -1229,7 +1229,18 @@ impl Viewer {
         true
     }
 
+    /// The board can move and zoom under a button that is held on a terminal.
+    fn follow_held_terminal(&mut self) {
+        if let Some(pointer) = &mut self.terminals.pointer
+            && let Some(object) = self.scene.as_ref().and_then(|scene| scene.object(&pointer.id))
+        {
+            let TerminalGrid { grid, dims } = pointer.grid;
+            pointer.grid = TerminalGrid::new(self.camera.screen_frame(object.frame), self.camera.zoom(), grid.cells, dims);
+        }
+    }
+
     pub(super) fn terminal_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        self.follow_held_terminal();
         let terms = &mut self.terminals;
         let Some(pointer) = terms.pointer.as_mut() else {
             self.terminal_hover(event);
@@ -1285,6 +1296,7 @@ impl Viewer {
         if !self.terminals.pointer.as_ref().is_some_and(|pointer| pointer.button == event.button) {
             return false;
         }
+        self.follow_held_terminal();
         let pointer = self.terminals.pointer.take().unwrap();
         let position = xy(event.position);
         let link_hit = matches!(pointer.action, PointerAction::Link { .. })
@@ -1695,7 +1707,7 @@ impl Viewer {
             terms.discarded_scroll = None;
         }
         let delta = event.delta.pixel_delta(px(1.));
-        let position = xy(event.position);
+        let (position, zoom) = (xy(event.position), self.camera.zoom());
         let fresh = ScrollGesture::observe(&mut terms.scroll, device, phase, Instant::now(), &self.browsers);
         if fresh {
             self.zoom_scroll = 0.;
@@ -1718,7 +1730,7 @@ impl Viewer {
                 }
                 ScrollRoute::Code { id, rev, layout } => {
                     self.code.follow_interaction(id, *rev);
-                    if self.code.scroll(id, *rev, CodeTiles::scroll_delta(event.delta), *layout)
+                    if self.code.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), *layout)
                         || self.code.retry_due(id, *rev)
                     {
                         cx.notify();
@@ -1726,7 +1738,7 @@ impl Viewer {
                     return true;
                 }
                 ScrollRoute::Changes { id, rev, layout } => {
-                    if self.changes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta), *layout)
+                    if self.changes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), *layout)
                         || self.changes.retry_due(id, *rev)
                     {
                         cx.notify();
@@ -1734,14 +1746,14 @@ impl Viewer {
                     return true;
                 }
                 ScrollRoute::Question { id } => {
-                    if self.questions.scroll(id, CodeTiles::scroll_delta(event.delta)) {
+                    if self.questions.scroll(id, CodeTiles::scroll_delta(event.delta, zoom)) {
                         cx.notify();
                     }
                     return true;
                 }
                 ScrollRoute::Note { id, rev } => {
                     if matches!(
-                        self.notes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta)),
+                        self.notes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom)),
                         NoteScroll::Moved { repaint: true }
                     ) || self.notes.retry_due(id, *rev)
                     {
@@ -1750,7 +1762,7 @@ impl Viewer {
                     return true;
                 }
                 ScrollRoute::Graph { id, rev } => {
-                    if self.graphs.scroll(id, *rev, CodeTiles::scroll_delta(event.delta), self.camera.zoom()) == Some(true) {
+                    if self.graphs.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), zoom) == Some(true) {
                         cx.notify();
                     }
                     return true;
@@ -1793,7 +1805,6 @@ impl Viewer {
             let terms = &self.terminals;
             let entry = &terms.attached[id];
             let cells = entry.picture.as_ref().map_or(Cells::GUESS, |(_, picture)| picture.cells);
-            let zoom = self.camera.zoom();
             let (row, col) = TerminalGrid::new(frame, zoom, cells, (0, 0)).cell(position);
             let (row, col) = (row as u16, col as u16);
             let height = cells.height() * zoom as f32;
@@ -1821,8 +1832,7 @@ impl Viewer {
             // Where the viewer draws it, which a pending move commit has moved.
             let frame = self.edits.preview().map_or(object.frame, |moved| moved.shown(object, object.frame));
             let frame = self.camera.screen_frame(frame);
-            let zoom = self.camera.zoom();
-            let delta = CodeTiles::scroll_delta(event.delta);
+            let delta = CodeTiles::scroll_delta(event.delta, zoom);
             let (id, rev) = (&object.id, object.rev);
             match object.kind {
                 Kind::Code
@@ -2451,6 +2461,35 @@ pub(super) mod tests {
             {"id": "obj_quiet", "type": "terminal", "rev": 1, "z": 1,
                 "frame": {"x": 400, "y": 0, "w": 320, "h": 180}, "props": {}},
         ])
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_selection_goes_on_at_the_same_cells_when_the_board_zooms_under_it() {
+        use super::super::tests::with_keyboard_board;
+
+        with_keyboard_board(two_terminals(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let _host = record_terminal_with_modes(viewer, "obj_term", b"alpha beta gamma");
+                let cell = |viewer: &Viewer, col: f64| {
+                    let (shown, zoom) = (viewer.camera.screen_frame(Frame { x: 0., y: 0., w: 320., h: 180. }), viewer.camera.zoom());
+                    point(
+                        pixels(shown.x + 1. + (SIDE + (col + 0.5) * 8.) * zoom),
+                        pixels(shown.y + 1. + (TILE_HEADER + TOP + 0.5 * 17.) * zoom),
+                    )
+                };
+                let press = MouseDownEvent {
+                    button: MouseButton::Left, position: cell(viewer, 0.), modifiers: Modifiers::default(),
+                    click_count: 1, first_mouse: false,
+                };
+                assert!(viewer.terminal_press(&press, window, cx));
+                viewer.camera.zoom_to(0.5, [200., 90.]);
+                viewer.terminal_move(&MouseMoveEvent {
+                    position: cell(viewer, 9.), modifiers: Modifiers::default(), pressed_button: Some(MouseButton::Left),
+                }, cx);
+                assert_eq!(viewer.terminal_selected_text("obj_term").as_deref(), Some("alpha beta"));
+            }).unwrap();
+        });
     }
 
     /// The shell's history, vim and agents use these, also when a tile waits for the user.
