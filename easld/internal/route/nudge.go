@@ -33,8 +33,12 @@ type segment struct {
 // near where they were as that order allows, ParallelSpacing apart where the channel is wide
 // enough, else as far apart as it is. Only interior segments of `movable` routes move; tracks
 // keep trackClearance from tiles and, where there is room, borderClearance from group borders and
-// title bands.
-func nudge(routes [][]Point, movable []bool, obstacles []Rect, soft []softLine, vertical bool) {
+// title bands. The tiles are `tiles`, and chips more things to keep off.
+func nudge(routes [][]Point, movable []bool, tiles surroundings, chips []Rect, soft []softLine, vertical bool) {
+	below, above := tiles.up, tiles.down
+	if vertical {
+		below, above = tiles.left, tiles.right
+	}
 	c := func(p Point) float64 {
 		if vertical {
 			return p.X
@@ -73,8 +77,9 @@ func nudge(routes [][]Point, movable []bool, obstacles []Rect, soft []softLine, 
 			if i < last {
 				turns = append(turns, turn{e(b), pick(c(points[i+2]) < coord, -1, 1)})
 			}
-			freeLow, freeHigh := math.Inf(-1), math.Inf(1)
-			for _, rect := range obstacles {
+			freeLow := trackClearance - below.nearest(-coord, low-1, high+1, true)
+			freeHigh := above.nearest(coord, low-1, high+1, false) - trackClearance
+			for _, rect := range chips {
 				c0, c1, e0, e1 := spanOf(rect)
 				if !(e0 < high+1 && e1 > low-1) {
 					continue

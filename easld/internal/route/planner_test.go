@@ -218,9 +218,9 @@ func TestPrepareExemptsObstaclesAnArrowPassesThrough(t *testing.T) {
 		{"an end on nothing blocks too", Connector{From: RectEnd(around), To: PointEnd(Point{500, 500})}, []Rect{margin(unnamed)}, []Rect{margin(around)}},
 	}
 	for _, c := range cases {
-		got := planner{Router{Connectors: []Connector{c.c}, Obstacles: obstacles}}.prepare(0, FlowRight)
-		if !slices.Equal(got.exempt, c.exempt) || !slices.Equal(got.extra, c.extra) {
-			t.Errorf("%s: exempt %v, extra %v; want %v, %v", c.name, got.exempt, got.extra, c.exempt, c.extra)
+		p := newPlanner(Router{Connectors: []Connector{c.c}, Obstacles: obstacles}, surroundings{})
+		if exempt, extra := p.exempt(0), p.prepare(0, FlowRight).extra; !slices.Equal(exempt, c.exempt) || !slices.Equal(extra, c.extra) {
+			t.Errorf("%s: exempt %v, extra %v; want %v, %v", c.name, exempt, extra, c.exempt, c.extra)
 		}
 	}
 }
