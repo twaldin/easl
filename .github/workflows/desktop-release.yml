@@ -87,7 +87,7 @@ jobs:
           ref=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" \
             --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")
           if [[ -n "$ref" ]]; then
-            tagged_commit=$(gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha)
+            tagged_commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
             if [[ "$tagged_commit" != "$COMMIT" ]]; then
               printf 'Tag %s points to %s, not the built commit %s\n' "$TAG" "$tagged_commit" "$COMMIT" >&2
               exit 1
