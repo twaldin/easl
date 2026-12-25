@@ -203,8 +203,8 @@ type Board struct {
 	routing, first *FirstRouting
 	// settled is the drawing layer's last routing (Board.settledRouting).
 	settled *route.Result
-	// steady is what settled was routed from when routing that again gives settled back
-	// (route.Result.Steady); nil when it might not.
+	// steady is what settled was routed from, for which it stands; nil when nothing tells
+	// (restoreRoutes).
 	steady *routedFrom
 	// edits counts changes to what routing reads of the objects (a create, a delete, a commit
 	// routesAlike doesn't keep): all of the board routing reads.
@@ -266,7 +266,7 @@ type Board struct {
 	Clock func() time.Time
 }
 
-// routedFrom is what a steady routing was routed from: the objects as of Board.edits, and the
+// routedFrom is what a routing was routed from: the objects as of Board.edits, and the
 // label sizes; with the board's routing from it for the arrows it leaves out (unrouted), once
 // one is read.
 type routedFrom struct {
@@ -1568,7 +1568,7 @@ func (b *Board) ArrowPaths(ids []string) map[string][]route.Point {
 }
 
 // unrouted is the board's routing from object frames on from settled (route.Geometry.Routes) of
-// the arrows `ids`; a steady routing keeps it.
+// the arrows `ids`; kept as long as settled stands.
 func (b *Board) unrouted(ids []string) map[string][]route.Point {
 	geometry := route.Geometry{Objects: b.objects, Settled: b.settled}
 	if b.steady == nil || b.steady.edits != b.edits {
@@ -1716,8 +1716,8 @@ func (b *Board) Settled(labels map[string]route.Size) *route.Result {
 }
 
 // drawnRouting is the drawing layer's routing of the board as it is now, from the last
-// (route.Geometry.DrawnRouting); `settle` keeps it as the last. Once a routing comes out steady,
-// routing the same objects and labels again gives it back, so it stands until one changes.
+// (route.Geometry.SettledRouting); `settle` keeps it as the last. It then stands until an object or a
+// label changes: every read of one revision tells the same routes.
 func (b *Board) drawnRouting(labels map[string]route.Size, settle bool) *route.Result {
 	if b.steady != nil && b.steady.edits == b.edits && sameSizes(b.steady.labels, labels) {
 		return b.settled
@@ -1728,22 +1728,17 @@ func (b *Board) drawnRouting(labels map[string]route.Size, settle bool) *route.R
 		if drawn, ok := first.taken(labels); ok {
 			keepValue(b, &b.steady)
 			keepValue(b, &b.settled)
-			if drawn.Steady(first.geometry.Settled) {
-				b.steady = &routedFrom{edits: b.edits, labels: labels}
-			}
+			b.steady = &routedFrom{edits: b.edits, labels: labels}
 			b.settled = drawn
 			b.routed()
 			return drawn
 		}
 	}
-	drawn := route.Geometry{Objects: b.objects, LabelSizes: labels, Settled: b.settled}.DrawnRouting(nil)
+	drawn := route.Geometry{Objects: b.objects, LabelSizes: labels, Settled: b.settled}.SettledRouting(nil)
 	if settle {
 		keepValue(b, &b.steady)
 		keepValue(b, &b.settled)
-		b.steady = nil
-		if drawn.Steady(b.settled) {
-			b.steady = &routedFrom{edits: b.edits, labels: labels}
-		}
+		b.steady = &routedFrom{edits: b.edits, labels: labels}
 		b.settled = drawn
 		b.routed()
 	}

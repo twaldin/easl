@@ -29,10 +29,9 @@ func restarted(t *testing.T, r *Router, b *board.Board) (*Router, *board.Board) 
 	return next, opened
 }
 
-// Boards read the same whether or not easld restarted since: with edits its last routing hadn't seen
-// too, and between two reads of one change, the second of which may route some arrows again.
+// Boards read the same whether or not easld restarted since, with edits its last routing hadn't seen
+// too, and the same each time they are read at one revision.
 func TestARestartKeepsTheRouting(t *testing.T) {
-	settled := false // whether some change took two reads to settle
 	for seed := range uint64(3) {
 		objects := arrowBoardObjects(seed, 48, 40)
 		stays, a := openArrowBoard(t, objects)
@@ -83,12 +82,11 @@ func TestARestartKeepsTheRouting(t *testing.T) {
 			}
 			if rng.IntN(4) > 0 {
 				first := read(fmt.Sprintf("step %d (%s)", step, did), rng.IntN(2) == 0)
-				settled = !model.Equal(read(fmt.Sprintf("step %d (%s), read again", step, did), true), first) || settled
+				if again := read(fmt.Sprintf("step %d (%s), read again", step, did), true); !model.Equal(again, first) {
+					t.Fatalf("seed %d, step %d (%s): the board reads\n%v\nbut the first time\n%v", seed, step, did, again, first)
+				}
 			}
 		}
-	}
-	if !settled {
-		t.Fatal("no change took two reads to settle")
 	}
 }
 
