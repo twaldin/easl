@@ -243,7 +243,9 @@ impl WebTiles {
         if undrawn && stale && self.absent.is_none() {
             self.wanted.push(Wanted { id: object.id.clone(), size, scale, sharper: !changed });
         }
-        let image = entry.still.as_ref().map(|still| still.image.clone());
+        // Without a browser, one from before the user left the board could stay for good.
+        let old = entry.again && self.absent.is_some();
+        let image = entry.still.as_ref().filter(|_| !old).map(|still| still.image.clone());
         let label = if image.is_none() {
             self.absent.clone().or_else(|| entry.label.clone()).or_else(|| stale.then(|| "Loading…".into()))
         } else {
@@ -403,8 +405,11 @@ impl WebTiles {
         let bytes = |entries: &Entries| -> usize { entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum() };
         let mut left: usize = self.left.iter().map(|(_, entries)| bytes(entries)).sum();
         let mut bytes = bytes(&self.entries);
-        while left > 0 && bytes + left > CACHE_BYTES {
-            for still in self.left.remove(0).1.into_values().filter_map(|entry| entry.still) {
+        for (_, entries) in &mut self.left {
+            if bytes + left <= CACHE_BYTES {
+                break;
+            }
+            for still in entries.values_mut().filter_map(|entry| entry.still.take()) {
                 left -= still.bytes();
                 gone(still.image);
             }
@@ -743,8 +748,12 @@ mod tests {
         Drawn { rev: 1, key, image: Some(image), size: [1., 1.], label: None, memory: Memory::default() }
     }
 
+    fn held_in(entries: &Entries) -> usize {
+        entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum()
+    }
+
     fn held(tiles: &WebTiles) -> usize {
-        tiles.entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum()
+        held_in(&tiles.entries)
     }
 
     /// Five large pages, each entered and left, whose last pictures take 16 MB each.
@@ -837,6 +846,13 @@ mod tests {
         fail(&mut tiles);
         assert_eq!((visit(&mut tiles, "a", "three"), gone), ((true, false), 1));
 
+        // Nor does any without a browser to draw it again.
+        visit(&mut tiles, "b", "two");
+        tiles.absent = Some("Needs Chrome".into());
+        assert_eq!(visit(&mut tiles, "a", "three"), (false, false));
+        assert!(tiles.retry());
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
+
         // Without its tab a board's pictures go.
         visit(&mut tiles, "b", "two");
         let mut gone = 0;
@@ -850,19 +866,24 @@ mod tests {
         let (mut tiles, mut gone) = (WebTiles::default(), 0);
         for board in ["a", "b", "c", "d", "e", "f"] {
             visit(&mut tiles, board, "one");
-            tiles.keep("obj_page", [2048.; 2], Some(1.), drawn(2048, 1), |_| gone += 1);
+            let memory = Memory { scroll: 7., time: None };
+            tiles.keep("obj_page", [2048.; 2], Some(1.), Drawn { memory, ..drawn(2048, 1) }, |_| gone += 1);
         }
         assert_eq!(gone, 2);
-        let left = |tiles: &WebTiles| tiles.left.iter().map(|(place, _)| place.board.clone()).collect::<Vec<_>>();
+        let left = |tiles: &WebTiles| -> Vec<String> {
+            tiles.left.iter().filter(|(_, entries)| held_in(entries) > 0).map(|(place, _)| place.board.clone()).collect()
+        };
         assert_eq!(left(&tiles), ["c", "d", "e"]);
 
         // The last picture of a page that the user left with its board counts too.
         let size = [2048.; 2];
         let live = Live {
-            id: "obj_page".into(), ticket: 1, place: tiles.left[2].0.clone(), rev: 1, size, control: channel::bounded(1).0, label: None,
+            id: "obj_page".into(), ticket: 1, place: tiles.left[4].0.clone(), rev: 1, size, control: channel::bounded(1).0, label: None,
         };
         tiles.rest(&live, drawn(2100, 2), |_| gone += 1);
         assert_eq!((gone, left(&tiles)), (4, vec!["d".into(), "e".into()]));
+        // Where the user was in a page takes no room.
+        assert_eq!((visit(&mut tiles, "a", "one"), tiles.entries["obj_page"].memory.scroll), ((false, true), 7.));
     }
 
     #[test]
