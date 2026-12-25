@@ -123,7 +123,7 @@ type afresh struct {
 // leaves out. That routing becomes the last. The registry must be locked.
 func (a *afresh) next(ids []string) map[string][]route.Point {
 	labels, _ := a.b.LabelSizes(a.b.Texts)
-	drawn := route.Geometry{Objects: a.b.Objects(), LabelSizes: labels, Settled: a.last}.DrawnRouting(nil)
+	drawn := route.Geometry{Objects: a.b.Objects(), LabelSizes: labels, Settled: a.last}.SettledRouting(nil)
 	paths := map[string][]route.Point{}
 	var missing []string
 	for _, id := range ids {
@@ -161,7 +161,7 @@ func (a *afresh) read(when string) {
 		}
 	}
 	labels, _ := a.b.LabelSizes(a.b.Texts)
-	want := route.Geometry{Objects: a.b.Objects(), LabelSizes: labels, Settled: a.last}.DrawnRouting(nil)
+	want := route.Geometry{Objects: a.b.Objects(), LabelSizes: labels, Settled: a.last}.SettledRouting(nil)
 	if got := a.b.Settled(labels); !exact(got.Paths, want.Paths) || !exact(got.Labels, want.Labels) || !got.Steady(want) {
 		a.t.Fatalf("%s: settled routing differs from routing afresh", when)
 	}
@@ -245,10 +245,10 @@ func TestArrowReadsAreWhatRoutingAfreshOnEveryReadGives(t *testing.T) {
 	}
 }
 
-// A read only keeps a routing that routing again gives back. An `avoid` arrow from a tile back to
-// itself, created in a batch, routes to a dot when the batch reports it and around the tile the
-// next time: a read that kept the batch's routing would report the dot.
-func TestAReadKeepsNoRoutingThatRoutingAgainChanges(t *testing.T) {
+// Arrows are only told of as routing again would leave them. An `avoid` arrow from a tile back to
+// itself, created in a batch, first routes to a dot and then around the tile: the batch reports it
+// around the tile, and so does every read.
+func TestNoRoutingThatRoutingAgainChangesIsReported(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	var notes []model.Object
 	for i, frame := range []model.Frame{{X: 50, Y: 300, W: 20, H: 50}, {X: 100, Y: 350, W: 140, H: 20}} {
@@ -265,6 +265,9 @@ func TestAReadKeepsNoRoutingThatRoutingAgainChanges(t *testing.T) {
 		map[string]any{"method": "object.create", "params": map[string]any{"type": "arrow", "props": loop}},
 	}})
 	reported := result["results"].([]any)[0].(map[string]any)["object"].(map[string]any)
+	if frame := reported["frame"].(map[string]any); frame["w"].(float64) < 1 || frame["h"].(float64) < 1 {
+		t.Fatalf("the batch reported the arrow as a dot: %v", frame)
+	}
 	id := reported["id"].(string)
 	r.reg.Mu.Lock()
 	want := a.next([]string{id})[id]
