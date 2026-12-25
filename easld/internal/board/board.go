@@ -1531,6 +1531,12 @@ func (b *Board) unrouted(ids []string) map[string][]route.Point {
 // Reported is objects as the API reports them: an arrow's frame is the bounds of its routed
 // line, everything else as stored.
 func (b *Board) Reported(list []model.Object) []model.Object {
+	reported, _ := b.ReportedPaths(list)
+	return reported
+}
+
+// ReportedPaths is Reported, with the routed line of each arrow in list that has one (ArrowPaths).
+func (b *Board) ReportedPaths(list []model.Object) ([]model.Object, map[string][]route.Point) {
 	var arrows []string
 	for _, o := range list {
 		if o.Type == model.Arrow {
@@ -1538,7 +1544,7 @@ func (b *Board) Reported(list []model.Object) []model.Object {
 		}
 	}
 	if len(arrows) == 0 {
-		return list
+		return list, nil
 	}
 	paths := b.ArrowPaths(arrows)
 	out := make([]model.Object, len(list))
@@ -1548,7 +1554,7 @@ func (b *Board) Reported(list []model.Object) []model.Object {
 		}
 		out[i] = o
 	}
-	return out
+	return out, paths
 }
 
 func (b *Board) ReportedOne(o model.Object) model.Object { return b.Reported([]model.Object{o})[0] }

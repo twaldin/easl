@@ -2,18 +2,21 @@ package board
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/route"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
-// listedArrow is an arrow's routed frame as a cursor read last listed it, and that read's number:
+// listedArrow is an arrow's routed line as a cursor read last listed it, and that read's number:
 // routing moves an arrow around a tile that moved, and writes nothing to the arrow.
 type listedArrow struct {
-	frame model.Frame
-	read  int
+	path []route.Point
+	read int
 }
 
 // cursorNumbers is the length of a cursor after its opening: two numbers of a fixed width.
@@ -40,13 +43,13 @@ func (b *Board) readCursor(cursor string) (revision, read int, ok bool) {
 	return revision, read, err == nil && err2 == nil && revision <= b.revision && 1 <= read && read <= b.reads
 }
 
-// ListSince is what a reader that holds what cursor named lacks of listed, every object of the
-// board as the API reports it (Reported): the objects changed since, an arrow routed anew
+// ListSince is what a reader that holds what cursor named lacks of listed and paths, every object
+// of the board as the API reports it and its arrows' lines (ReportedPaths): the objects changed since, an arrow routed anew
 // included, the ids of those removed since, and the cursor that names listed ("" for a board of a
 // few objects). removed is nil, and changed all of listed, when cursor isn't one this opening gave
 // ("" for a first read) or when as much has changed as the board holds: a reply is never longer
 // than the whole board's.
-func (b *Board) ListSince(cursor string, listed []model.Object) (changed []model.Object, removed []string, next string) {
+func (b *Board) ListSince(cursor string, listed []model.Object, paths map[string][]route.Point) (changed []model.Object, removed []string, next string) {
 	// The longest reply an API write leaves room for (boardGetLen) lists every id as `changed`. A
 	// cursor's reply goes without, and must fit in their place, or a board at the limit couldn't be
 	// read: one of so few objects is always listed whole.
@@ -57,8 +60,8 @@ func (b *Board) ListSince(cursor string, listed []model.Object) (changed []model
 	b.reads++
 	for _, o := range listed {
 		last, seen := b.listedArrows[o.ID]
-		if o.Type == model.Arrow && (!seen || !sameFrame(last.frame, o.Frame)) {
-			last = listedArrow{o.Frame, b.reads}
+		if o.Type == model.Arrow && (!seen || !samePath(last.path, paths[o.ID])) {
+			last = listedArrow{paths[o.ID], b.reads}
 			b.listedArrows[o.ID] = last
 		}
 		if known && (b.changedAt[o.ID] > revision || last.read > read) {
@@ -80,4 +83,43 @@ func (b *Board) ListSince(cursor string, listed []model.Object) (changed []model
 	}
 	slices.Sort(removed)
 	return changed, removed, next
+}
+
+// samePath: the same points, bit for bit.
+func samePath(a, b []route.Point) bool {
+	return slices.EqualFunc(a, b, func(p, q route.Point) bool {
+		return math.Float64bits(p.X) == math.Float64bits(q.X) && math.Float64bits(p.Y) == math.Float64bits(q.Y)
+	})
+}
+
+// ListedRoutes is board.get's `routes`: the points of paths for each `avoid` arrow in listed that
+// has some, by its id. Nil when the reply's line may not have room for them (boardGetLen).
+func (b *Board) ListedRoutes(listed []model.Object, paths map[string][]route.Point) *swiftjson.Tape {
+	room := math.MaxInt
+	if b.MaxLine > 0 {
+		room = b.MaxLine - b.boardGetLen() - len(`,"routes":{}`)
+	}
+	routes := &swiftjson.Tape{}
+	w := routes.Writer()
+	w.BeginObject()
+	for _, o := range listed {
+		path := paths[o.ID]
+		if spec, ok := route.ParseArrow(o.Props); o.Type != model.Arrow || len(path) == 0 || !ok || spec.Route != route.Avoid {
+			continue
+		}
+		if room -= stringLen(o.ID) + len(`:[],`) + len(path)*(2*widestNumber+len(`[,],`)); room < 0 {
+			return nil
+		}
+		w.Key(o.ID)
+		w.BeginArray()
+		for _, p := range path {
+			w.BeginArray()
+			w.Number(p.X)
+			w.Number(p.Y)
+			w.EndArray()
+		}
+		w.EndArray()
+	}
+	w.EndObject()
+	return routes
 }
