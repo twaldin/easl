@@ -418,6 +418,8 @@ fn a_discard_that_would_change_nothing_says_so() {
     let repo = Repo::new(&[("a.txt", "one\r\ntwo\r\n")]);
     // Git now calls every line of it changed, and yet writes it out just as it is.
     repo.write(".gitattributes", "*.txt text\n");
+    // Git reads a file again only if it looks touched since it was added.
+    repo.write("a.txt", "one\r\ntwo\r\n");
     let model = repo.model();
     assert_eq!(repo.act(&model, "a.txt", None, Action::Discard).unwrap_err(), Refused::Unchanged);
     assert_eq!((repo.read("a.txt"), repo.records()), ("one\r\ntwo\r\n".into(), 0));
@@ -915,6 +917,8 @@ fn a_conflict_a_filter_and_a_locked_index_are_refused() {
     let model = repo.model();
     assert!(!repo.path("ran").exists(), "reading a diff runs no filter");
     assert_eq!(repo.act(&model, "b.filtered", Some(0), Action::Stage).unwrap_err(), Refused::Converted);
+    // With it, Git may find the file changed again right after a checkout, and refuse the merge.
+    repo.git(&["config", "--unset", "filter.upper.clean"]);
 
     repo.write("a.txt", "edited\n");
     let model = repo.model();
