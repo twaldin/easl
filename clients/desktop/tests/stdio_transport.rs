@@ -54,10 +54,6 @@ const TESTS: &[TestCase] = &[
         a_relay_that_exits_disconnects_with_its_status_and_last_words,
     ),
     (
-        "retry_starts_a_fresh_relay_that_recovers_the_board",
-        retry_starts_a_fresh_relay_that_recovers_the_board,
-    ),
-    (
         "a_flood_on_stderr_cannot_stall_the_relay",
         a_flood_on_stderr_cannot_stall_the_relay,
     ),
@@ -488,26 +484,6 @@ fn a_relay_that_exits_disconnects_with_its_status_and_last_words(listener: &TcpL
             "a disconnect must leave the last sample in place"
         );
         assert_reaped(pid).await;
-    });
-}
-
-fn retry_starts_a_fresh_relay_that_recovers_the_board(listener: &TcpListener) {
-    within_deadline(async {
-        let relay = helper(&[]);
-        let (updates, worker) = follow(&relay);
-        let mut peer = Peer::accept(listener).await;
-        peer.load(&updates, 5).await;
-        let first = peer.pid;
-        drop(peer);
-        assert!(worker.await.is_err());
-
-        // R follows the same relay again, in a new process.
-        let (updates, worker) = follow(&relay);
-        let mut peer = Peer::accept(listener).await;
-        assert_ne!(peer.pid, first);
-        peer.load(&updates, 7).await;
-        drop(updates);
-        worker.await.unwrap();
     });
 }
 

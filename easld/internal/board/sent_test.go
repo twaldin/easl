@@ -601,14 +601,18 @@ func clockedAt(root string) *Board {
 // allocated is the bytes f allocates, on average over n runs.
 func allocated(f func(), n int) uint64 {
 	f()
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	for range n {
-		f()
+	least := uint64(math.MaxUint64)
+	for range 3 { // What else allocates meanwhile only adds.
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		for range n {
+			f()
+		}
+		runtime.ReadMemStats(&after)
+		least = min(least, (after.TotalAlloc-before.TotalAlloc)/uint64(n))
 	}
-	runtime.ReadMemStats(&after)
-	return (after.TotalAlloc - before.TotalAlloc) / uint64(n)
+	return least
 }
 
 // The review of the answer path found a color change on a 65,536-point ink stroke traversing
