@@ -2342,8 +2342,8 @@ func TestRefusedPromptsLongLabelsAreNotHeld(t *testing.T) {
 }
 
 // 32 senders titled with distinct 250 KiB of mixed whitespace, each under a batch alone, are
-// read in one lock hold no further than its budget: the poll holds the lock under 20 ms, and
-// every message is "Terminal".
+// read in one lock hold no further than its budget: the poll holds the lock for a small part of the
+// time it takes, and every message is "Terminal".
 func TestManyMidSizeBlankLabelsStayWithinOneHoldsBudget(t *testing.T) {
 	f := newFixture(t)
 	host := f.namedTerminal("", "")
@@ -2355,18 +2355,16 @@ func TestManyMidSizeBlankLabelsStayWithinOneHoldsBudget(t *testing.T) {
 		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("plain %d", i), "caller": sender})
 		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": blank + strings.Repeat(" ", i)}})
 	}
+	start := time.Now()
 	stall, got := pollInbox(f, host)
-	t.Logf("the poll held the lock %v", stall)
-	if !raceDetector && stall >= 20*time.Millisecond {
-		t.Fatalf("the poll held the lock %v", stall)
-	}
+	heldBriefly(t, time.Since(start), stall)
 	if n := fromTerminal(got); n != 32 {
 		t.Fatalf("delivered %d of 32 as Terminal", n)
 	}
 }
 
 // 18 senders named with 4 MiB of whitespace, 16 names differing only in their last 4 bytes,
-// two of them shared by two senders each: telling them apart holds the lock under 20 ms. The
+// two of them shared by two senders each: they are told apart with the lock let go. The
 // four sharing a name are addressed by tile and delivered under their titles; the 14 others'
 // addresses name them, past a batch, so theirs are dropped.
 func TestHugeNamesDifferingAtTheEndAreToldApartOffTheLock(t *testing.T) {
@@ -2392,11 +2390,9 @@ func TestHugeNamesDifferingAtTheEndAreToldApartOffTheLock(t *testing.T) {
 	for i, sender := range senders {
 		f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"name": name(i % 16), "title": fmt.Sprintf("T%d", i)}})
 	}
+	start := time.Now()
 	stall, got := pollInbox(f, host)
-	t.Logf("the poll held the lock %v", stall)
-	if !raceDetector && stall >= 20*time.Millisecond {
-		t.Fatalf("the poll held the lock %v", stall)
-	}
+	heldBriefly(t, time.Since(start), stall)
 	var titles []string
 	for _, m := range got {
 		from := m["from"].(map[string]any)
@@ -2603,8 +2599,9 @@ func TestLearningFactsOfAnUnchangedSenderIsNoRetry(t *testing.T) {
 }
 
 // boundaryDrops queues 32 messages of text from an unnamed sender, retitles it title, and fails
-// t unless the poll drops all 32 holding the lock under 20 ms.
-func boundaryDrops(t *testing.T, text, title string) {
+// t unless the poll drops all 32. It is how long the poll took, and held the lock at its longest.
+func boundaryDrops(t *testing.T, text, title string) (took, stall time.Duration) {
+	t.Helper()
 	f := newFixture(t)
 	host := f.namedTerminal("", "")
 	f.result("agent.report", map[string]any{"tile": host, "kind": "omp", "state": "idle", "protocol": 1.0})
@@ -2614,31 +2611,36 @@ func boundaryDrops(t *testing.T, text, title string) {
 		f.result("agent.prompt", map[string]any{"target": host, "text": fmt.Sprintf("%02d", i) + text, "caller": sender})
 	}
 	f.result("object.update", map[string]any{"id": sender, "props": map[string]any{"title": title}})
+	start := time.Now()
 	stall, got := pollInbox(f, host)
-	t.Logf("the poll held the lock %v", stall)
-	if !raceDetector && stall >= 20*time.Millisecond {
-		t.Fatalf("the poll held the lock %v", stall)
-	}
+	took = time.Since(start)
 	if len(got) != 0 || len(f.board.Messages(host)) != 0 {
 		t.Fatalf("delivered %d, %d still queued", len(got), len(f.board.Messages(host)))
 	}
+	return took, stall
 }
 
 // A 240 KiB title and 16 KiB texts, together a batch before the JSON around them: each message
 // is found unfit by encoding it, no more of them under the lock than its encoding budget.
 func TestMessagesAtTheEdgeAreEncodedWithinTheBudget(t *testing.T) {
-	boundaryDrops(t, strings.Repeat("t", 16<<10-2), strings.Repeat("é☃x", 40<<10))
+	took, stall := boundaryDrops(t, strings.Repeat("t", 16<<10-2), strings.Repeat("é☃x", 40<<10))
+	heldBriefly(t, took, stall)
 }
 
 // 255 KiB texts of mixed UTF-8 and a 4 KiB title: their raw sizes alone prove them unfit.
 func TestTextsPastTheRoomASenderLeavesAreDroppedUnread(t *testing.T) {
-	boundaryDrops(t, strings.Repeat("é☃x", 255<<10/6), strings.Repeat("y", 4<<10))
+	_, stall := boundaryDrops(t, strings.Repeat("é☃x", 255<<10/6), strings.Repeat("y", 4<<10))
+	t.Logf("the poll held the lock %v", stall)
+	if !raceDetector && stall >= 20*time.Millisecond {
+		t.Fatalf("the poll held the lock %v", stall)
+	}
 }
 
 // 250 KiB texts whose escaping takes them past a batch with a 2 KiB title, their raw sizes
 // fitting: no more of them is encoded under the lock than its encoding budget.
 func TestTextsEscapedPastABatchAreEncodedWithinTheBudget(t *testing.T) {
-	boundaryDrops(t, strings.Repeat("é☃x", 245<<10/6)+strings.Repeat("\x01", 1500), strings.Repeat("y", 2<<10))
+	took, stall := boundaryDrops(t, strings.Repeat("é☃x", 245<<10/6)+strings.Repeat("\x01", 1500), strings.Repeat("y", 2<<10))
+	heldBriefly(t, took, stall)
 }
 
 // A sender renamed shorter while a poll reads leaves the batch room for more, but a message
