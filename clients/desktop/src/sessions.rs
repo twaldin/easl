@@ -44,7 +44,8 @@ fn name(argv: &[String]) -> Option<String> {
     let mut name = last_part(first);
     if INTERPRETERS.contains(&name.to_lowercase().trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')) {
         while let [option, rest @ ..] = words && option.starts_with('-') {
-            words = rest;
+            // What follows is source, and names nothing: only a shell's is a command.
+            words = if matches!(option.as_str(), "-c" | "-e") && !is_shell(argv) { &[] } else { rest };
         }
         if let [script, rest @ ..] = words && script.contains(['/', '.']) {
             (name, words) = (last_part(script), rest);
@@ -215,6 +216,7 @@ mod tests {
             ("node --no-warnings /opt/bin/gemini -m pro", "gemini"),
             ("/usr/bin/python3.12 tools/serve.py 8000", "serve.py 8000"),
             ("python3 -m http.server", "http.server"),
+            ("python3 -c time.sleep(3)", "python3"),
             ("node", "node"),
             ("-zsh", "-zsh"),
         ] {
