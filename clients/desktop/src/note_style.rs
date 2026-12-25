@@ -24,7 +24,7 @@ pub(super) const TABLE_INSET: u16 = 4;
 pub(super) const LEAST_COLUMN: f32 = 36.;
 /// Between two rows of a table.
 pub(super) const ROW_GAP: u16 = 2;
-/// A blank line where the note is typed: about the space between two paragraphs of it as it is read.
+/// A second blank line where the note is typed, which has no height where it is read.
 pub(super) const BLANK: f32 = 8.;
 
 #[derive(Clone, Copy)]

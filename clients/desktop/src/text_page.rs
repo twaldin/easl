@@ -238,7 +238,12 @@ impl Setting<'_> {
         let row = if part.kind == Kind::Table { TABLE_ROW } else { f32::from(set(part.kind).line) };
         let Some(above) = index.checked_sub(1).map(|index| &self.parts[index]) else { return [0., row] };
         if blank(part) {
-            return [0., if index + 1 == self.parts.len() { row } else { note_style::BLANK }];
+            // The first one is the space after what is above it. Where the note is read, more of them add nothing.
+            return [0., match above {
+                _ if index + 1 == self.parts.len() => row,
+                above if blank(above) => note_style::BLANK,
+                above => set(above.kind).after.into(),
+            }];
         }
         let lead = if blank(above) {
             set(part.kind).before
@@ -574,6 +579,7 @@ mod tests {
 
     fn with_window(test: impl FnOnce(&Window) + 'static) {
         gpui_platform::headless().run(|cx| {
+            settings::add_fonts(cx);
             let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)).unwrap();
             window.update(cx, |_, window, _| test(window)).unwrap();
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
@@ -639,6 +645,24 @@ mod tests {
             // Beside the end of a row the caret stays in that row.
             let end = page.lines[2].at.start + page.lines[2].row_end(0);
             assert_eq!(page.index(page.bounds(end).unwrap().origin + point(px(500.), px(2.))), end);
+        });
+    }
+
+    #[test]
+    fn a_note_is_as_high_where_it_is_typed_as_where_it_is_read() {
+        with_window(|window| {
+            for text in [
+                "One.\n\nTwo, which is long enough to go on in a second row of a box that is as narrow as this.\n\nThree.\nFour.",
+                "# Top\n\nText.\n\n## Next\nText.\n\n### Last\n\n#### Least\nText.",
+                "Text.\n\n- one\n- two\n\nText.\n1. one\n2. two\n\n> quote",
+                "Text.\n\n---\n\nText.",
+            ] {
+                let mut typed = Typed { text: text.into(), caret: 0, scroll: Scroll::default() };
+                let page = typed.page([200., 4000.], window);
+                let last = page.lines.last().unwrap();
+                let read = note_markdown::height(&note_markdown::Document::new(text).wrap(200));
+                assert_eq!(last.y + last.rows.len() as f32 * last.row, read as f32, "{text}");
+            }
         });
     }
 

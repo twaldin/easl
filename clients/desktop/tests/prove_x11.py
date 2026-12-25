@@ -11464,10 +11464,8 @@ def terminal_glyphs(image, crop, color, zoom=1):
     band = distance.point(lambda v: 255 if v <= 2 else 0).getbbox()
     require(band and band[2] - band[0] >= 60 * zoom and 10 * zoom <= band[3] - band[1] <= 22 * zoom,
             f"missing colored PTY line {color}; found {band}")
-    r, g, b = body.crop(band).split()
-    glyphs = ImageChops.multiply(ImageChops.multiply(r.point(lambda v: 255 if v > 160 else 0),
-                                                    g.point(lambda v: 255 if v > 130 else 0)),
-                                 b.point(lambda v: 255 if v < 100 else 0))
+    # What the ink, whose green is 230, covers at least half of, whatever the color under it.
+    glyphs = body.crop(band).getchannel("G").point(lambda v: 255 if v > (color[1] + 230) / 2 else 0)
     bounds = glyphs.getbbox()
     require(bounds and glyphs.histogram()[255] >= 50 * zoom**2, f"PTY line {color} has no rendered text")
     return glyphs.crop(bounds)
