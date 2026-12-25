@@ -1,3 +1,4 @@
+use super::ZoomText;
 use crate::palette::{INK, MUTED, OUTLINE, PANEL, RAISED, TILE, rgb};
 use gpui::{Div, PathBuilder, SharedString, Styled, canvas, div, point, prelude::*, px};
 use std::{
@@ -1066,8 +1067,7 @@ impl Diagram {
         let diagram = Arc::clone(self);
         div().relative().flex_none().overflow_hidden().w(px(self.width * zoom)).h(px(self.height * zoom))
             .children(self.drawing.panels.iter().rev().map(|&area| {
-                rect(area).bg(rgb(panel)).border_color(rgb(outline)).rounded(px(4. * scale))
-                    .when(scale > 0.35, |panel| panel.border_1())
+                rect(area).bg(rgb(panel)).border_1().border_color(rgb(outline)).rounded(px(4. * scale))
             }))
             .child(canvas(|_, _, _| (), move |bounds, (), window, _| {
                 let at = |[a, b]: [f32; 2]| bounds.origin + point(px((a + x) * scale), px((b + y) * scale));
@@ -1106,8 +1106,7 @@ impl Diagram {
                     Shape::Round => 12.,
                     _ => block.rect.h / 2.,
                 };
-                let body = rect(block.rect).rounded(px(radius * scale)).border_color(rgb(outline))
-                    .when(scale > 0.35, |block| block.border_1())
+                let body = rect(block.rect).rounded(px(radius * scale)).border_1().border_color(rgb(outline))
                     .bg(rgb(if block.shape == Shape::Start { ink } else { node }));
                 if block.shape == Shape::End {
                     body.child(div().absolute().left(px(4. * scale)).top(px(4. * scale))
@@ -1119,7 +1118,7 @@ impl Diagram {
             .children(self.drawing.captions.iter().map(|caption| {
                 let text = rect(caption.rect).text_size(px(12. * scale)).line_height(px(caption.rect.h * scale))
                     .text_center().text_color(rgb(if caption.chip { muted } else { ink }))
-                    .whitespace_nowrap().overflow_hidden().child(caption.text.clone());
+                    .whitespace_nowrap().overflow_hidden().child(ZoomText::new(caption.text.clone(), scale));
                 if caption.chip { text.bg(rgb(surface)).rounded(px(3. * scale)) } else { text }
             }))
     }

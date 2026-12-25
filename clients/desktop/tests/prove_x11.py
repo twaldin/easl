@@ -540,7 +540,7 @@ def contrast(a, b):
 
 
 # Where a tile's edge crosses what it sits on, in board units: a point on the edge, the outward direction, and the
-# ground there. Without titles, below 50%, the edge is all that shows a tile is there to select.
+# ground there. Without titles, below BODY_ZOOM, the edge is all that shows a tile is there to select.
 OVERVIEW_EDGES = {
     "back's top edge over the group": ((300, 136), (0, -1), "group"),
     "front's left edge over the back tile": ((344, 300), (-1, 0), "body"),
@@ -552,7 +552,7 @@ def scene(zoom, anchor=(0, 0), pan=(0, 0), selected=False):
         return tuple(a + (v + o - a) * zoom + d for a, v, o, d in zip(anchor, (x, y), (68, 22), pan))
 
     def check(image):
-        detail = zoom >= 0.5
+        detail = zoom >= BODY_ZOOM
         samples = {
             "back body": ((220, 260), "body"),
             "front over back and group": ((465, 260), "header" if detail else "body"),
@@ -732,32 +732,31 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
     require(receipt["wide_fit"]["unchanged"], "viewer changed the wide board")
 
 
-# A tile header's height in src/viewer.rs, and PREVIEW_HEIGHT there: the least height that holds the header and the
-# whole preview line inside the tile's 1 px edge.
+# A tile header's height in src/viewer.rs at 100%, and PREVIEW_HEIGHT there: the least height that holds the header and
+# the whole preview line inside the tile's 1 px edge. Both scale with the board from BODY_ZOOM, below which a tile shows
+# neither its header nor its body.
 TILE_HEADER = 26
 PREVIEW_HEIGHT = 50
+BODY_ZOOM = .35
 
 
 def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
-    """At 100% and at 50%, a tile PREVIEW_HEIGHT px tall shows all of the preview a tall tile shows, and one 1 px
-    shorter shows none of it."""
+    """At 100% and at 50%, a tile PREVIEW_HEIGHT board units tall shows all of the preview a tall tile shows, and one a
+    unit shorter shows none of it."""
     root = box.scratch / "cutoff"
     root.mkdir()
-    # For each zoom, a tall tile, one at the cutoff, and one under it. The board fits at 100%, and its even size and
-    # positions keep every edge and line on a whole pixel at both zooms.
+    # A tall tile, one at the cutoff, and one under it. The board fits at 100%, and its even size and positions keep
+    # every edge and line on a whole pixel at both zooms.
     frames = {
-        (1, "tall"): (0, 0, 200, 120),
-        (1, "cutoff"): (0, 140, 200, PREVIEW_HEIGHT),
-        (1, "under"): (0, 210, 200, PREVIEW_HEIGHT - 1),
-        (.5, "tall"): (240, 0, 200, 240),
-        (.5, "cutoff"): (240, 260, 200, 2 * PREVIEW_HEIGHT),
-        (.5, "under"): (240, 382, 200, 2 * (PREVIEW_HEIGHT - 1)),
+        "tall": (0, 0, 200, 120),
+        "cutoff": (0, 140, 200, PREVIEW_HEIGHT),
+        "under": (0, 210, 200, PREVIEW_HEIGHT - 1),
     }
-    cards = [card(f"obj_{role}_{round(zoom * 100)}", "note", bounds, index + 1, 1, title=role.title(),
-                  markdown="gypqjy Alpha") for index, ((zoom, role), bounds) in enumerate(frames.items())]
+    cards = [card(f"obj_{role}", "note", bounds, index + 1, 1, title=role.title(), markdown="gypqjy Alpha")
+             for index, (role, bounds) in enumerate(frames.items())]
     # Under its header a tile shows whole rows of body text: one 34 + 16 × k px tall shows k rows of a six-line note, and
     # one 1 px shorter shows k - 1.
-    rows = {"tall": (480, 0, 200, 240), "three": (480, 260, 200, 82), "under": (480, 360, 200, 81)}
+    rows = {"tall": (480, 0, 200, 240), "three": (480, 260, 200, 82), "under": (480, 359, 200, 81)}
     cards += [card(f"obj_rows_{role}", "note", bounds, 10 + index, 1, title=role.title(),
                    markdown="\n".join(["gypqjy Alphabet", "Bravo quebec", "jumpy pigs", "yoyo gypsy", "ghi jkl",
                                        "mno pqr"])) for index, (role, bounds) in enumerate(rows.items())]
@@ -776,8 +775,8 @@ def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
 
             def preview(image, role):
                 # Below the 1 px edge and the header, inside the side edges and clear of the rounded corners.
-                x, y, w, h = (round(v * scale + d) for v, d in zip(frames[scale, role], (dx, dy, 0, 0)))
-                return image.crop((x + 9, y + 1 + TILE_HEADER, x + w - 9, y + h - 1))
+                x, y, w, h = (round(v * scale + d) for v, d in zip(frames[role], (dx, dy, 0, 0)))
+                return image.crop((x + 9, y + 1 + round(TILE_HEADER * scale), x + w - 9, y + h - 1))
 
             def ink_rows(crop):
                 return [row for row in range(crop.height)
@@ -786,14 +785,14 @@ def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
             def check(image):
                 tall, cutoff, under = (preview(image, role) for role in ("tall", "cutoff", "under"))
                 rows = ink_rows(tall)
-                require(len(rows) >= 8, f"{scale:g}x: the tall tile shows no preview: ink rows {rows}")
+                require(len(rows) >= 8 * scale, f"{scale:g}x: the tall tile shows no preview: ink rows {rows}")
                 require(rows[-1] < cutoff.height,
                         f"{scale:g}x: the tall tile's preview reaches row {rows[-1]} under its header, past the "
-                        f"{cutoff.height} rows inside a {PREVIEW_HEIGHT} px tile")
+                        f"{cutoff.height} rows inside a tile {PREVIEW_HEIGHT} tall")
                 require(ImageChops.difference(tall.crop((0, 0, *cutoff.size)), cutoff).getbbox() is None,
-                        f"{scale:g}x: a {PREVIEW_HEIGHT} px tile shows less of its preview than a tall tile")
+                        f"{scale:g}x: a tile {PREVIEW_HEIGHT} tall shows less of its preview than a tall tile")
                 cut = ink_rows(under)
-                require(not cut, f"{scale:g}x: a {PREVIEW_HEIGHT - 1} px tile shows {len(cut)} of the preview's "
+                require(not cut, f"{scale:g}x: a tile {PREVIEW_HEIGHT - 1} tall shows {len(cut)} of the preview's "
                                  f"{len(rows)} ink rows")
                 return dict(zoom=scale, preview_ink_rows=[rows[0], rows[-1]], rows_inside_cutoff_tile=cutoff.height)
 
@@ -881,7 +880,7 @@ FIDELITY_CARDS = [
          **{"from": dict(object="obj_hidden"), "to": dict(object="obj_ask")}, label="answers"),
 ]
 # The viewer's arrow constants (ARROW_*, HEAD_ZOOM, CAPTION_* in src/viewer.rs), and the line's color, as a pixel value.
-HEAD_LENGTH, HEAD_ZOOM, CAPTION_ZOOM, CAPTION_SEGMENT, CAPTION_HEIGHT, CAPTION_CLEARANCE = 12, .25, .5, 48, 20, 6
+HEAD_LENGTH, HEAD_ZOOM, CAPTION_SEGMENT, CAPTION_HEIGHT, CAPTION_CLEARANCE = 12, .25, 48, 20, 6
 STROKE_PEAK = (0x40, 0x7c)
 # A tile body's rows start this far under the tile's header, and are this tall.
 ROW_GAP, ROW_HEIGHT = 6, 16
@@ -1079,7 +1078,7 @@ def body_slots(crop, scale=1):
     return {int((row - gap) // height) for row in rows if row >= gap}, [row for row in rows if row < gap]
 
 
-def corner_bleed(image, frame, radius=8):
+def corner_bleed(image, frame, radius):
     """The device pixels of a card's four corners, at scale 1, that lie more than 1.2 px outside its rounded corner
     and are not the backdrop."""
     left, top, right, bottom = frame
@@ -1176,7 +1175,7 @@ def prove_fidelity(box, display, viewer, endpoint, receipt):
             for id, path in routes.items():
                 points = [screen(point) for point in path]
                 segments = list(zip(points, points[1:]))
-                chip = chip_box(points, captions[id]) if captions[id] and zoom >= CAPTION_ZOOM else None
+                chip = chip_box(points, captions[id]) if captions[id] and zoom >= BODY_ZOOM else None
 
                 def under_chip(point, pad):
                     return chip is not None and (chip[0] - pad <= point[0] <= chip[2] + pad and
@@ -1246,7 +1245,7 @@ def prove_fidelity(box, display, viewer, endpoint, receipt):
 
             # Shapes are their own geometry. A rectangle is its bounds; an ellipse touches them only where it is
             # widest; text shows no outline; ink is its stroke.
-            detail = zoom >= CAPTION_ZOOM
+            detail = zoom >= BODY_ZOOM
             x, y, w, h = tile("obj_box")
             for label, point, color in (("rectangle interior", (x + 6, y + 6), "panel"),
                                         ("rectangle edge", (x + 1, y + h / 2), "outline")):
@@ -1299,25 +1298,27 @@ def prove_fidelity(box, display, viewer, endpoint, receipt):
             seen["obj_wrap"] = dict(bands=bands, below=spill)
 
             # Body rows: whole rows, inside the side padding, with nothing past a rounded corner. A narrow first line
-            # takes one row, and leaves the second row to the next line. A tile without its title, under 50% or
-            # 64 px wide, as `titled` in src/viewer.rs has it, is plain.
+            # takes one row, and leaves the second row to the next line. The rows are the same at every zoom that shows
+            # them. A tile without its title, under BODY_ZOOM or 64 board units wide, as `titled` in src/viewer.rs has
+            # it, is plain.
+            pad, header = round(8 * zoom), round(TILE_HEADER * zoom)
             for id, lines in (("obj_left", 5), ("obj_right", 99), ("obj_code", 3), ("obj_ask", 2), ("obj_narrow", 2)):
                 x, y, w, h = tile(id)
-                if not detail or w < 64:
+                if not detail or frames[id][2] < 64:
                     if not all(match(image.getpixel((i, j)), "body") for i in range(x + 10, x + w - 10)
                                for j in range(y + 2, y + h - 2)):
                         problems.append(f"{id}: a tile at {zoom:g}x is not plain")
                     continue
-                rows = max(1, (h - 34) // ROW_HEIGHT)
-                filled, gap = body_slots(image.crop((x + 9, y + 1 + 26, x + w - 9, y + h - 1)))
+                rows = max(1, (frames[id][3] - 34) // ROW_HEIGHT)
+                filled, gap = body_slots(image.crop((x + 1 + pad, y + 1 + header, x + w - 1 - pad, y + h - 1)), zoom)
                 if filled != set(range(min(lines, rows))) or gap:
                     problems.append(f"{id}: body rows {sorted(filled)} with ink in the gap at {gap}, not the first "
                                     f"{min(lines, rows)} of {rows} rows")
-                for side, strip in (("left", (x + 1, y + 27, x + 8, y + h - 9)),
-                                    ("right", (x + w - 8, y + 27, x + w - 1, y + h - 9))):
+                for side, strip in (("left", (x + 1, y + 1 + header, x + pad, y + h - 1 - pad)),
+                                    ("right", (x + w - pad, y + 1 + header, x + w - 1, y + h - 1 - pad))):
                     if any(not match(pixel, "body") for pixel in image.crop(strip).getdata()):
                         problems.append(f"{id}: text reaches the {side} padding")
-                if bleed := corner_bleed(image, (x, y, x + w, y + h)):
+                if bleed := corner_bleed(image, (x, y, x + w, y + h), pad):
                     problems.append(f"{id}: {len(bleed)} pixels past a rounded corner, such as {bleed[:3]}")
                 seen[id] = dict(rows=rows, filled=sorted(filled))
             require(not problems, f"{zoom:g}x: " + "; ".join(problems))
@@ -2535,7 +2536,7 @@ PAINTED_HEIGHT = 1 + TILE_HEADER + 8
 # and down than a multiple of 4, and is 1 px wider and taller than the last. A shape shows GPUI's own 1 px border, an
 # arrow its route, and the ask's context chips select a tile, the shape, and the arrow. Two tiles at the same phase of
 # the grid are 1 px under and just PAINTED_HEIGHT tall. The board fits at 100% with offset DEVICE_FIT, its short tile is
-# too short at 50% for a whole corner below its header, and its body tile holds DEVICE_BODY_ROWS rows, fewer than the 16
+# too short for a whole corner below its header, and its body tile holds DEVICE_BODY_ROWS rows, fewer than the 16
 # lines of its body, one of them long enough to wrap. Ink strokes of five points and of one lie right of the body tile.
 DEVICE_BODY = "\n".join(["first line of the body", "second line", "a third line that is long enough to wrap around "
                          "the side of the tile once", "fourth", "fifth line", "sixth", "seventh line", "eighth",
@@ -2548,7 +2549,7 @@ DEVICE_CARDS = [
     card("obj_rect", "shape", (0, 160, 200, 100), 5, 1, kind="rect"),
     card("obj_arrow", "arrow", (240, 160, 203, 103), 6, 1,
          **{"from": dict(point=[240, 160]), "to": dict(point=[443, 263])}),
-    card("obj_short", "note", (480, 160, 200, 50), 7, 1, title="Short", markdown=""),
+    card("obj_short", "note", (480, 160, 200, 30), 7, 1, title="Short", markdown=""),
     ask("obj_ring", (0, 300, 300, 200), "Ring?", [("a", "A", None)],
         context=[{"object": "obj_edge1"}, {"object": "obj_rect"}, {"object": "obj_arrow"}]),
     *(card(f"obj_corner{n}", "note", (520 + 180 * n, 240, 160, PAINTED_HEIGHT - 1 + n), 8 + n, 1, title="Corner")
@@ -2647,8 +2648,8 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                 return left + inset, top + inset, right - inset, bottom - inset
 
             def header_at(frame):
-                x, y, w, _ = frame
-                point = math.floor((x + w / 2) * scale), math.floor((y + 13) * scale)
+                x, y, w, h = frame
+                point = math.floor((x + w / 2) * scale), math.floor((y + h / 3) * scale)
                 return lambda image: match(image.getpixel(point), "header")
 
             def accent(image, frame):
@@ -2887,7 +2888,7 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                     return i + ((i + .5) / scale < x + w / 2), j + ((j + .5) / scale < y + h / 2)
 
                 def hits(point):
-                    return hits_card(short, 8, (point[0] / scale, point[1] / scale))
+                    return hits_card(short, 4, (point[0] / scale, point[1] / scale))
 
                 outside = [pixel for pixel in header if not hits(furthest_in(*pixel))]
                 clicks = {}
@@ -2899,7 +2900,7 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
                                          "bottom right": (x + w, y + h)}.items():
                     pixel = min(header, key=lambda p: math.dist(((p[0] + .5) / scale, (p[1] + .5) / scale), (cx, cy)))
                     hit = furthest_in(*pixel)
-                    miss = (left + 1 if cx == x else right - 2, top + 1 if cy == y else bottom - 2)
+                    miss = (left if cx == x else right - 1, top if cy == y else bottom - 1)
                     require(not hits(miss), f"{scale:g}x: {miss} is not outside the short tile's {corner} corner")
                     window.xdo("mousemove", "--window", window.id, *hit, "click", 1)
                     selected = shows(f"a click at {hit}, in the short tile's header pixel {pixel} nearest its {corner} "
@@ -6145,10 +6146,10 @@ class PerfBoard:
                 arrow_bounds.append(bounds)
                 continue
             cover.rectangle(bounds, fill=255)
-            # `radius` in src/viewer.rs rounds each corner of a titled tile by up to 8 pixels. A tile too small or far
-            # out for its title is square.
-            titled = zoom >= .5 and w >= 64 and h >= 20
-            radius = min(8, w / 2, h / 2) if titled else 0
+            # `radius` in src/viewer.rs rounds each corner of a titled tile by up to 8 board units. A tile too small or
+            # far out for its title is square.
+            titled = zoom >= BODY_ZOOM and w >= 64 * zoom and h >= 20 * zoom
+            radius = min(8 * zoom, w / 2, h / 2) if titled else 0
             arc = max(radius - PERF_CORNER_INSET, 0)
             for row in range(max(math.ceil(y + PERF_INSET - .5), 0),
                              min(math.floor(y + h - PERF_INSET - .5), height - 1) + 1):
@@ -6164,7 +6165,7 @@ class PerfBoard:
             samples = [((x + w - 4, y + h - 4), "body")]
             if titled:
                 # Terminal controls can reach the right edge. Sample above the header text and buttons.
-                samples.append(((x + w - 6, y + 3), "header"))
+                samples.append(((x + w - 6, y + 2), "header"))
             for point, color in samples:
                 point = tuple(map(math.floor, point))
                 if 0 <= point[0] < width and 0 <= point[1] < height:
@@ -12425,18 +12426,18 @@ def terminal_damage(window, *, crop=None):
         x11.XCloseDisplay(display)
 
 
-def terminal_glyphs(image, crop, color):
+def terminal_glyphs(image, crop, color, zoom=1):
     body = image.crop(crop)
     distance = ImageChops.difference(body, Image.new("RGB", body.size, color)).convert("L")
     band = distance.point(lambda v: 255 if v <= 2 else 0).getbbox()
-    require(band and band[2] - band[0] >= 60 and 10 <= band[3] - band[1] <= 22,
+    require(band and band[2] - band[0] >= 60 * zoom and 10 * zoom <= band[3] - band[1] <= 22 * zoom,
             f"missing colored PTY line {color}; found {band}")
     r, g, b = body.crop(band).split()
     glyphs = ImageChops.multiply(ImageChops.multiply(r.point(lambda v: 255 if v > 160 else 0),
                                                     g.point(lambda v: 255 if v > 130 else 0)),
                                  b.point(lambda v: 255 if v < 100 else 0))
     bounds = glyphs.getbbox()
-    require(bounds and glyphs.histogram()[255] >= 50, f"PTY line {color} has no rendered text")
+    require(bounds and glyphs.histogram()[255] >= 50 * zoom**2, f"PTY line {color} has no rendered text")
     return glyphs.crop(bounds)
 
 
@@ -13252,9 +13253,10 @@ IMAGE_ROWS = (("red", "green", "blue", "transparent", "half-alpha"),
               ("blue", "red", "green", "half-alpha", "transparent"))
 
 
-def image_tile_pixels(image, rect):
+def image_tile_pixels(image, rect, zoom):
     x, y, w, h = rect
-    body_top, body_h = y + 1 + TILE_HEADER, h - TILE_HEADER - 2
+    header = TILE_HEADER * zoom
+    body_top, body_h = y + 1 + header, h - header - 2
     art_w = min(w - 2, body_h * 2)
     art_h = art_w / 2
     left, top = x + (w - art_w) / 2, body_top + (body_h - art_h) / 2
@@ -13272,7 +13274,7 @@ def image_tile_pixels(image, rect):
             rgb = tuple((channel * alpha + tile * (255 - alpha) + 127) // 255
                         for channel, tile in zip((r, g, b), COLORS["body"]))
             pixel(f"{name}-{row}", (left + (column + .5) * art_w / 5, top + (row + .5) * art_h / 2), rgb)
-    pixel("header", (x + w - 16, y + 13), COLORS["header"])
+    pixel("header", (x + w - 16 * zoom, y + header / 2), COLORS["header"])
     pixel("outside", (x + w + 4, y + h * .75), COLORS["background"])
     # Probe both sides of the letterbox and just inside the picture so centered, cropped and stretched art differ.
     if left - x > 8:
@@ -13300,16 +13302,17 @@ IMAGE_FAILURES = {"Image file not found", "Image file unreadable"}
 DIAGNOSTIC_RED = 143
 
 
-def image_caption_pixels(image, rect, *, hint, dock_top):
+def image_caption_pixels(image, rect, zoom, *, hint, dock_top):
     x, y, w, h = map(round, rect)
-    title = bright_pixels(image, (x + 8, y + 4, x + w - 8, y + TILE_HEADER - 2))
+    header = round(TILE_HEADER * zoom)
+    title = bright_pixels(image, (x + 8, y + 2, x + w - 8, y + header))
     require(title >= 8, f"missing image tile title at {rect}")
-    crop = image.crop((x + 4, y + TILE_HEADER + 2, x + w - 4, min(y + h - 4, dock_top)))
+    crop = image.crop((x + 4, y + header + 2, x + w - 4, min(y + h - 4, dock_top)))
     band = None
     if hint in IMAGE_FAILURES:
         surface = [j for j in range(crop.height) if any(
             max(abs(a - b) for a, b in zip(crop.getpixel((i, j)), COLORS["error"])) <= 2 for i in range(crop.width))]
-        require(surface and surface[-1] - surface[0] < 17, f"missing {hint!r} diagnostic row at {rect}: {surface}")
+        require(surface and surface[-1] - surface[0] < 17 * zoom, f"missing {hint!r} diagnostic row at {rect}: {surface}")
         band = (0, surface[0], crop.width, surface[-1] + 1)
     plain = crop.copy()
     if band:
@@ -13318,10 +13321,6 @@ def image_caption_pixels(image, rect, *, hint, dock_top):
     require(not ImageChops.difference(red, green).getbbox() and not ImageChops.difference(green, blue).getbbox(),
             f"unexpected picture in text-only image tile at {rect}")
     ink = bright_pixels(plain, (0, 0, *plain.size))
-    if hint is None:
-        require(ink == 0, f"unexpected image body text ({ink} bright pixels) at {rect}")
-        return dict(title_ink=title, body_ink=ink)
-
     if band:
         line = crop.crop(band).getchannel("R").point(lambda value: 255 if value >= DIAGNOSTIC_RED else 0)
         require(line.getbbox(), f"missing {hint!r} diagnostic text at {rect}")
@@ -13333,6 +13332,12 @@ def image_caption_pixels(image, rect, *, hint, dock_top):
         top = max((y + 1 for y in range(bottom) if not rows[y]), default=0)
         line = mask.crop((0, top, mask.width, bottom))
     left, _, right, _ = line.getbbox()
+    expected = IMAGE_HINTS[hint]
+    if zoom < 1:
+        # The gaps between small words are as narrow as those in them: compare the width of the whole line.
+        full = (sum(expected) + 4 * (len(expected) - 1)) * zoom
+        require(abs(right - left - full) <= 4, f"expected {hint!r} {full:g} px wide at {rect}, got {right - left}")
+        return dict(title_ink=title, body_ink=ink, hint=hint, hint_width=right - left, diagnostic=band is not None)
     columns, _ = line.getprojection()
     # Compare the hint's word widths, not its caption, path, antialiasing, or absolute position.
     widths = []
@@ -13343,7 +13348,6 @@ def image_caption_pixels(image, rect, *, hint, dock_top):
             widths.append(gap[0] - start)
             start = gap[-1] + 1
     widths.append(right - start)
-    expected = IMAGE_HINTS[hint]
     require(len(widths) == len(expected) and all(abs(a - b) <= 2 for a, b in zip(widths, expected)),
             f"expected {hint!r} at {rect}, got word widths {widths} (expected {expected})")
     return dict(title_ink=title, body_ink=ink, hint=hint, hint_word_widths=widths, diagnostic=band is not None)
@@ -13431,7 +13435,7 @@ def prove_images(box, viewer, easld, receipt, save):
     }
     cards = [card(f"obj_image_{name}", "image", rect, 2, 1, title=title, path=path)
              for name, (rect, path, title) in tiles.items()]
-    # Fix the fit bounds to 1400 × 520 so the board starts at 50%, with the short tiles title-only.
+    # Fix the fit bounds to 1400 × 520 so the board starts at 50%.
     cards += [card("obj_fit_origin", "note", (0, 0, 40, 40), 1, 1),
               card("obj_fit_extent", "note", (1360, 480, 40, 40), 1, 1)]
     board = seed(box.home, root, cards)
@@ -13477,9 +13481,9 @@ def prove_images(box, viewer, easld, receipt, save):
                         dock_top = prompt_dock_top(image, window.canvas_height)
                         for name, state in states.items():
                             target = rect if name == "main" else project(tiles[name][0], zoom, pan)
-                            observations[name] = (image_tile_pixels(image, target) if state == "pixels"
-                                                  else image_caption_pixels(image, target, dock_top=dock_top,
-                                                                            hint=None if state == "title" else state))
+                            observations[name] = (image_tile_pixels(image, target, zoom) if state == "pixels"
+                                                  else image_caption_pixels(image, target, zoom, dock_top=dock_top,
+                                                                            hint=state))
                         if selected:
                             x, y, w, h = rect
                             ring = canvas_outline(image, window.width, window.canvas_height)
@@ -13514,8 +13518,8 @@ def prove_images(box, viewer, easld, receipt, save):
 
                 fallback = dict(original="No image preview" if mode == "relay" else "Image file unreadable",
                                 missing="Image file not found")
-                fitted = dict(fallback, main="pixels", short="title", outside="title")
-                expected = dict(main=[256], original=[256], missing=[256])
+                fitted = dict(fallback, main="pixels", short="pixels", outside="pixels")
+                expected = {name: [256] for name in tiles}
                 look("fit-50", .5, fitted)
                 checkpoint("fit-50", expected)
 
@@ -13551,13 +13555,12 @@ def prove_images(box, viewer, easld, receipt, save):
                     daemon.send_signal(signal.SIGCONT)
                 zoomed = dict(fallback, main="pixels", short="pixels")
                 look("zoom-100", 1, zoomed)
-                expected = dict(expected, main=[256, 512], short=[256], original=[256, 512])
+                expected = dict(expected, main=[256, 512], original=[256, 512])
                 checkpoint("zoom-100", expected)
 
                 started = time.monotonic()
                 window.drag((940, 470), (716, 482))
                 look("pan-reveals-offscreen-tile", 1, dict(zoomed, outside="pixels"), pan=(-224, 12))
-                expected = dict(expected, outside=[256])
                 checkpoint("pan", expected)
                 window.drag((716, 482), (940, 470))
                 act("key", "3")

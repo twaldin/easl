@@ -1,4 +1,4 @@
-use super::Selection;
+use super::{BODY_ZOOM, Selection};
 use super::board_tabs::BoardKey;
 use easl_desktop::{BoardObject, Camera, Frame, Scene};
 use std::{borrow::Cow, collections::VecDeque};
@@ -357,11 +357,11 @@ pub(super) fn present(
 }
 
 fn present_frame(mut camera: Camera, frame: Frame, viewport: Frame, authored: bool) -> Camera {
-    let from_overview = authored && camera.zoom() < 0.5;
+    let from_overview = authored && camera.zoom() < BODY_ZOOM;
     let max_zoom = if from_overview { 1. } else { camera.zoom().min(1.) };
     let width_zoom = (room(viewport.w) / frame.w).min(max_zoom);
     let height_zoom = room(viewport.h) / frame.h;
-    if height_zoom < 0.5 && height_zoom < width_zoom {
+    if height_zoom < BODY_ZOOM && height_zoom < width_zoom {
         camera.zoom_to(width_zoom, [viewport.x, viewport.y]);
         camera.center_on(frame, viewport);
         let top = viewport.y + (viewport.h - room(viewport.h)) / 2.;

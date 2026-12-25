@@ -242,7 +242,12 @@ fn address(text: &str, blank_allowed: bool) -> Option<String> {
 }
 
 pub(super) fn visible(frame: Frame, zoom: f64) -> bool {
-    titled(frame, zoom) && frame.w >= 108. && frame.h >= super::PREVIEW_HEIGHT + HEIGHT
+    titled(frame, zoom) && fits(frame, zoom)
+}
+
+/// Whether a tile whose `frame` on screen is at `zoom` has room for the bar.
+pub(super) fn fits(frame: Frame, zoom: f64) -> bool {
+    super::holds(frame, zoom, 108., super::PREVIEW_HEIGHT + HEIGHT)
 }
 
 fn render_address(field: &Field, keyboard: &gpui::FocusHandle, cx: &Context<Viewer>) -> Div {
@@ -290,7 +295,7 @@ impl Mark {
     fn icon(self, color: u32, side: Pixels) -> impl IntoElement {
         canvas(|_, _, _| {}, move |bounds, (), window, _| {
             let at = |[x, y]: [f32; 2]| bounds.origin + gpui::point(side * x, side * y);
-            let mut path = stroke(1.4);
+            let mut path = stroke(f32::from(side) * 0.108);
             let lines: &[&[[f32; 2]]] = match self {
                 Self::Back => &[&[[0.62, 0.14], [0.26, 0.5], [0.62, 0.86]]],
                 Self::Forward => &[&[[0.38, 0.14], [0.74, 0.5], [0.38, 0.86]]],
@@ -419,7 +424,7 @@ impl Viewer {
         }
         let screen = self.camera.screen_frame(frame);
         let popup =
-            !visible(screen, self.camera.zoom()) || screen.y + 1. + super::TILE_HEADER < viewport.y;
+            !visible(screen, self.camera.zoom()) || screen.y + 1. + super::TILE_HEADER * self.camera.zoom() < viewport.y;
         self.selection.select(id);
         self.open_browser_field(
             Destination::Tile {
@@ -742,16 +747,18 @@ impl Viewer {
         let field = self.browser_chrome.field.as_ref().filter(|field| matches!(&field.target, Destination::Tile { id: current, popup: false } if current == id));
         let busy = self.browser_chrome.pending(id);
         let live = matches!(self.availability, Availability::Live);
+        let scale = zoom as f32;
+        let size = |base: f32| px(base * scale);
         let mut bar = div()
             .absolute()
             .left(px(1.))
             .right(px(1.))
-            .top(pixels(1. + super::TILE_HEADER))
-            .h(pixels(HEIGHT))
+            .top(pixels(1. + super::TILE_HEADER * zoom))
+            .h(pixels(HEIGHT * zoom))
             .flex()
             .items_center()
-            .gap_1()
-            .px_1()
+            .gap(size(4.))
+            .px(size(4.))
             .bg(rgb(RAISED))
             .border_b_1()
             .border_color(rgb(HAIRLINE));
@@ -769,13 +776,13 @@ impl Viewer {
             let usable = live && !busy && can;
             bar = bar.child(
                 div()
-                    .size(px(22.))
+                    .size(size(22.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
-                    .child(mark.icon(if usable { INK } else { MUTED }, chrome.px(13.)))
+                    .rounded(size(4.))
+                    .child(mark.icon(if usable { INK } else { MUTED }, chrome.px(13. * scale)))
                     .when(live && !busy, |button| {
                         button
                             .when(usable, |button| button.cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))))
@@ -806,11 +813,11 @@ impl Viewer {
             );
         }
         let field_frame = div()
-            .h(chrome.px(22.).min(px(26.)))
+            .h(chrome.px(22. * scale).min(size(26.)))
             .flex_1()
             .min_w_0()
-            .px_1()
-            .rounded(px(4.))
+            .px(size(4.))
+            .rounded(size(4.))
             .border_1()
             .border_color(rgb(if field.is_some() {
                 FOCUS_RING
@@ -818,7 +825,7 @@ impl Viewer {
                 HAIRLINE
             }))
             .bg(rgb(TILE))
-            .text_size(chrome.px(11.))
+            .text_size(chrome.px(11. * scale))
             .flex()
             .items_center()
             .overflow_hidden();
@@ -832,10 +839,10 @@ impl Viewer {
                         .w_full()
                         .truncate()
                         .text_color(rgb(MUTED))
-                        .child(super::short_line(
+                        .child(super::ZoomText::new(super::short_line(
                             page.and_then(|page| page.url.as_deref()).or(object.full_text()).filter(|url| !url.is_empty())
                                 .unwrap_or("Address"),
-                        ))
+                        ), scale))
                 })
                 .when(live && !busy, |button| {
                     button.cursor(CursorStyle::IBeam).on_mouse_down(
@@ -862,13 +869,13 @@ impl Viewer {
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(pixels(HEIGHT))
+                .top(pixels(HEIGHT * zoom))
                 .bg(rgb(PANEL))
-                .px_2()
-                .py_1()
+                .px(size(8.))
+                .py(size(4.))
                 .text_color(rgb(ERROR))
-                .text_size(chrome.px(11.))
-                .child(text)
+                .text_size(chrome.px(11. * scale))
+                .child(super::ZoomText::new(text, scale))
         })))
     }
 

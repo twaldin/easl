@@ -1,4 +1,4 @@
-use super::{BODY_ROWS, PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, pixels, titled};
+use super::{BODY_ROWS, PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, bodied, pixels, whole_rows};
 use super::note_markdown::{self, DiagramResult, DiagramState, Document, Row, row_count};
 use super::note_mermaid::{Renderer, Theme};
 use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, note_preview};
@@ -24,30 +24,31 @@ pub(super) struct Layout {
     pub(super) rows: Frame,
     width: u16,
     count: usize,
-    /// The note's content zoom: it wraps as if its tile were that much smaller.
+    /// How large its text is: the board's zoom times the note's content zoom, as if its tile were
+    /// that much smaller.
     scale: f64,
 }
 
 impl Layout {
-    pub(super) fn new(frame: Frame, zoom: f64) -> Option<Self> {
-        Self::at(frame, zoom, 1.)
-    }
-
-    pub(super) fn at(frame: Frame, zoom: f64, scale: f64) -> Option<Self> {
-        if !titled(frame, zoom) || frame.h < PREVIEW_HEIGHT {
+    /// The rows of the note whose tile's `frame` on screen is at `zoom`, and which shows its text
+    /// `content` times as large.
+    pub(super) fn new(frame: Frame, zoom: f64, content: f64) -> Option<Self> {
+        if !bodied(frame, zoom) {
             return None;
         }
+        let scale = zoom * content;
         let line = PREVIEW_LINE * scale;
-        let count = ((frame.h - (PREVIEW_HEIGHT - PREVIEW_LINE)) / line).floor().min((BODY_ROWS as f64 / scale).max(BODY_ROWS as f64));
-        (count >= 1.).then(|| Self {
+        let most = (BODY_ROWS as f64 / content).max(BODY_ROWS as f64) as usize;
+        let count = whole_rows(frame.h - (PREVIEW_HEIGHT - PREVIEW_LINE) * zoom, line).min(most);
+        (count >= 1).then(|| Self {
             rows: Frame {
                 x: frame.x + 1.,
-                y: frame.y + 1. + TILE_HEADER + PREVIEW_GAP,
+                y: frame.y + 1. + (TILE_HEADER + PREVIEW_GAP) * zoom,
                 w: frame.w - 2.,
-                h: count * line,
+                h: count as f64 * line,
             },
-            width: ((frame.w - 18.) / scale) as u16 & !3,
-            count: count as usize,
+            width: ((frame.w / zoom - 18.) / content + 1e-6) as u16 & !3,
+            count,
             scale,
         })
     }
@@ -341,10 +342,12 @@ impl NoteTiles {
     pub(super) fn observe(
         &mut self, object: &BoardObject, layout: Layout, cx: &Context<Viewer>,
     ) -> (Option<Div>, bool) {
+        let zoom = layout.scale / object.content_zoom;
         let (preview, wanted) = self.prepare(object, layout);
         let body = preview.map(|preview| {
-            div().pt(pixels(PREVIEW_GAP)).child(note_markdown::paint(
-                preview.rows, preview.first, layout.count, layout.rows.h, layout.scale as f32, Some((&object.id, cx)),
+            div().pt(pixels(PREVIEW_GAP * zoom)).child(note_markdown::paint(
+                preview.rows, preview.first, layout.count, layout.rows.h, [zoom, layout.scale].map(|zoom| zoom as f32),
+                Some((&object.id, cx)),
             ))
         });
         (body, wanted)
@@ -534,7 +537,7 @@ mod tests {
     }
 
     fn layout(w: f64, h: f64) -> Layout {
-        Layout::new(Frame { x: 0., y: 0., w, h }, 1.).unwrap()
+        Layout::new(Frame { x: 0., y: 0., w, h }, 1., 1.).unwrap()
     }
 
     fn pending(tiles: &mut NoteTiles, id: &str) -> channel::Sender<Loaded> {

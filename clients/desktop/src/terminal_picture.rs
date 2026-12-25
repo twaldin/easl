@@ -1,13 +1,15 @@
-//! A terminal's screen as its tile shows it. Text is shaped once for each row that is new, and every
-//! frame after that only paints. All of it sits on whole device pixels, so that cells meet.
+//! A terminal's screen as its tile shows it. Text is shaped once for each row that is new, at the size
+//! that it has at 100%, and every frame after that only paints, at the zoom of the board. All of it
+//! sits on whole device pixels, so that cells meet.
 
 use crate::{
     palette::{self, rgb, tint},
     settings::{self, Cursor, Settings, TerminalColors},
     terminal::{CellPoint, Line, TextRange, VisibleScreen},
+    viewer::zoom_text::{scaled, step},
 };
 use gpui::{
-    App, Bounds, Font, FontFallbacks, FontId, GlyphId, Hsla, LineLayout, Pixels, Point, SharedString,
+    App, Bounds, DecorationRun, Font, FontFallbacks, FontId, GlyphId, Hsla, LineLayout, Pixels, Point, SharedString,
     TextRun, UnderlineStyle, Window, WindowTextSystem, fill, point, px, size,
 };
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
@@ -101,7 +103,8 @@ fn nerd(names: &[String], narrow: bool) -> Option<String> {
     }).min().cloned()
 }
 
-/// The size of a terminal's cells: `size` in pixels of the window, and the rest in the display's.
+/// The size of a terminal's cells at 100%: `size` in pixels of the window, and the rest in the
+/// display's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Cells {
     size: f32,
@@ -124,18 +127,65 @@ impl Cells {
     pub(super) fn height(&self) -> f32 {
         self.h / self.scale
     }
+}
 
-    /// Where the grid begins in a body whose padding ends at `at`: on a whole pixel.
-    fn origin(&self, at: Point<Pixels>) -> Point<Pixels> {
-        at.map(|at| px((f32::from(at) * self.scale).round() / self.scale))
+/// Where the cells of a terminal are in the window, on a tile that is drawn at `zoom`. Each edge of
+/// a cell is on the pixel of the display nearest to it, so that cells meet at every zoom.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Grid {
+    pub(super) cells: Cells,
+    zoom: f32,
+    /// Its left top, in pixels of the display.
+    origin: Point<f32>,
+}
+
+impl Grid {
+    /// The grid that begins at `at`.
+    pub(super) fn new(at: Point<Pixels>, cells: Cells, zoom: f32) -> Self {
+        Self { cells, zoom, origin: at.map(|at| (f32::from(at) * cells.scale).round()) }
+    }
+
+    /// `length` pixels of the display, in the window's.
+    fn px(&self, length: f32) -> Pixels {
+        px(length / self.cells.scale)
+    }
+
+    /// The place that is `x` and `y` from the grid's left top at 100%, in pixels of the display.
+    fn place(&self, x: f32, y: f32) -> Point<Pixels> {
+        let at = |origin: f32, length: f32| self.px(origin + (length * self.zoom).round());
+        point(at(self.origin.x, x), at(self.origin.y, y))
+    }
+
+    /// How wide a line is that is `width` at 100%.
+    fn line(&self, width: f32) -> Pixels {
+        self.px((width * self.zoom).round().max(1.))
     }
 
     /// The bounds of `cols` cells from `(row, col)`.
-    pub(super) fn bounds(&self, at: Point<Pixels>, (row, col): CellPoint, cols: u16) -> Bounds<Pixels> {
-        Bounds::new(
-            self.origin(at) + point(px(f32::from(col) * self.width()), px(f32::from(row) * self.height())),
-            size(px(f32::from(cols) * self.width()), px(self.height())),
-        )
+    fn bounds(&self, (row, col): CellPoint, cols: u16) -> Bounds<Pixels> {
+        let at = |row: u16, col: u16| self.place(f32::from(col) * self.cells.w, f32::from(row) * self.cells.h);
+        Bounds::from_corners(at(row, col), at(row + 1, col + cols))
+    }
+
+    /// `rect`, which is `top` below the grid's top at 100%.
+    fn rect(&self, [left, up, right, down]: glyphs::Rect, top: f32) -> Bounds<Pixels> {
+        let from = self.place(left as f32, top + up as f32);
+        let to = self.place(right as f32, top + down as f32);
+        // A line has one width wherever it is, and no zoom hides it.
+        let side = |length: i32, from: Pixels, to: Pixels| {
+            if length as f32 <= 2. * self.cells.line { self.line(length as f32) } else { to - from }
+        };
+        Bounds::new(from, size(side(right - left, from.x, to.x), side(down - up, from.y, to.y)))
+    }
+
+    /// The row and the column at `at`, which can be outside the terminal.
+    pub(super) fn cell(&self, at: Point<Pixels>) -> (f32, f32) {
+        let cell = |at: Pixels, origin: f32, side: f32| {
+            // That of the middle of the pixel under it, which is the one before where two meet there:
+            // `place` rounds up.
+            (((f32::from(at) * self.cells.scale).floor() + 0.5 - origin) / (side * self.zoom)).ceil() - 1.
+        };
+        (cell(at.y, self.origin.y, self.cells.h), cell(at.x, self.origin.x, self.cells.w))
     }
 }
 
@@ -342,16 +392,16 @@ impl Picture {
         self.colors.paper
     }
 
-    /// The cell where text goes, with the grid's left top at `at`.
-    pub(super) fn place(&self, at: Point<Pixels>) -> Option<Bounds<Pixels>> {
-        Some(self.cells.bounds(at, self.place?, 1))
+    /// The cell where text goes, with the grid's left top at `at` on a tile drawn at `zoom`.
+    pub(super) fn place(&self, at: Point<Pixels>, zoom: f32) -> Option<Bounds<Pixels>> {
+        Some(Grid::new(at, self.cells, zoom).bounds(self.place?, 1))
     }
 
-    /// Paints with the grid's left top at `at`. `keys` says that typing goes to it, and `preedit` is
-    /// what an input method composes there.
+    /// Paints with the grid's left top at `at`, on a tile drawn at `zoom`. `keys` says that typing
+    /// goes to it, and `preedit` is what an input method composes there.
     pub(super) fn paint(
         &self,
-        at: Point<Pixels>,
+        (at, zoom): (Point<Pixels>, f32),
         keys: bool,
         selection: Option<&TextRange>,
         preedit: Option<&str>,
@@ -359,22 +409,22 @@ impl Picture {
         cx: &mut App,
     ) {
         let cells = self.cells;
-        let origin = cells.origin(at);
-        let pixel = |x: i32, y: i32| origin + point(px(x as f32 / cells.scale), px(y as f32 / cells.scale));
+        let grid = Grid::new(at, cells, zoom);
         let shown = window.content_mask().bounds;
-        let row = |y: Pixels| (f32::from(y - origin.y) / cells.height()).clamp(0., self.rows.len() as f32);
-        let rows = row(shown.top()).floor() as usize..row(shown.bottom()).ceil() as usize;
+        let row = |y: Pixels| (grid.cell(point(px(0.), y)).0.max(0.) as usize).min(self.rows.len());
+        let rows = row(shown.top())..(row(shown.bottom()) + 1).min(self.rows.len());
         let caret = self.caret.filter(|_| preedit.is_none());
         let block = caret.filter(|caret| keys && caret.shape == Cursor::Block);
+        let glyph_zoom = step(zoom);
 
         let each = |from: usize| self.rows[rows.clone()].iter().enumerate().map(move |(n, row)| (from + n, row));
         for (n, row) in each(rows.start) {
             for band in &row.backgrounds {
-                window.paint_quad(fill(cells.bounds(at, (n as u16, band.col), band.cols), rgb(band.color)));
+                window.paint_quad(fill(grid.bounds((n as u16, band.col), band.cols), rgb(band.color)));
             }
         }
         for (n, columns) in selection.into_iter().flat_map(|selection| selection.rows(self.cols)) {
-            let mark = |columns: std::ops::Range<u16>| cells.bounds(at, (n, columns.start), columns.end - columns.start);
+            let mark = |columns: std::ops::Range<u16>| grid.bounds((n, columns.start), columns.end - columns.start);
             window.paint_quad(fill(mark(columns.clone()), rgb(self.colors.selection)));
             if self.colors.selected.is_some() {
                 continue;
@@ -388,54 +438,57 @@ impl Picture {
             }
         }
         for (n, row) in each(rows.start) {
-            let top = (n as f32 * cells.h) as i32;
-            for &([left, up, right, down], color) in &row.rects {
-                window.paint_quad(fill(Bounds::from_corners(pixel(left, top + up), pixel(right, top + down)), rgb(color)));
+            let top = n as f32 * cells.h;
+            for &(rect, color) in &row.rects {
+                window.paint_quad(fill(grid.rect(rect, top), rgb(color)));
             }
             for &(col, ch, color) in &row.curved {
-                glyphs::paint(ch, cells.bounds(at, (n as u16, col), 1), px(cells.line / cells.scale), cells.into(), color, window);
+                let left = f32::from(col) * cells.w;
+                let middle = |side: f32| ((side - cells.line) / 2.).floor();
+                let lines = grid.place(left + middle(cells.w), top + middle(cells.h));
+                glyphs::paint(ch, grid.bounds((n as u16, col), 1), lines, grid.line(cells.line), color, window);
             }
             for band in &row.curly {
-                let bounds = cells.bounds(at, (n as u16, band.col), band.cols);
-                let below = px((cells.baseline + cells.line) / cells.scale);
-                window.paint_underline(bounds.origin + point(px(0.), below), bounds.size.width, &UnderlineStyle {
+                let from = grid.place(f32::from(band.col) * cells.w, top + cells.baseline + cells.line);
+                window.paint_underline(from, grid.bounds((n as u16, band.col), band.cols).size.width, &UnderlineStyle {
                     color: Some(rgb(band.color).into()),
-                    thickness: px(cells.line / cells.scale),
+                    thickness: grid.line(cells.line),
                     wavy: true,
                 });
             }
         }
         if let Some(caret) = block {
-            window.paint_quad(fill(cells.bounds(at, caret.at, caret.cols), rgb(self.colors.cursor)));
+            window.paint_quad(fill(grid.bounds(caret.at, caret.cols), rgb(self.colors.cursor)));
         }
         for (n, row) in each(rows.start) {
-            let baseline = pixel(0, (n as f32 * cells.h + cells.baseline) as i32);
+            let baseline = grid.place(0., n as f32 * cells.h + cells.baseline);
             let covered = block.filter(|caret| usize::from(caret.at.0) == n);
             let selected = self.colors.selected.zip(selection.and_then(|selection| {
                 selection.rows(self.cols).find(|(row, _)| usize::from(*row) == n)
             }));
             let mut start = 0;
             for span in &row.spans {
+                let size = span.size * glyph_zoom;
                 for glyph in &row.glyphs[start..span.end] {
-                    let at = baseline + glyph.at;
+                    let at = baseline + glyph.at.map(|at| at * zoom);
                     let _ = if span.emoji {
-                        window.paint_emoji(at, span.font, glyph.id, span.size)
+                        window.paint_emoji(at, span.font, glyph.id, size)
                     } else {
                         let color = match (covered, &selected) {
                             (Some(caret), _) if caret.at.1 == glyph.col => rgb(caret.under).into(),
                             (_, Some((color, (_, columns)))) if columns.contains(&glyph.col) => rgb(*color).into(),
                             _ => span.color,
                         };
-                        window.paint_glyph(at, span.font, glyph.id, span.size, color)
+                        window.paint_glyph(at, span.font, glyph.id, size, color)
                     };
                 }
                 start = span.end;
             }
         }
         if let Some(caret) = caret.filter(|_| block.is_none()) {
-            let bounds = cells.bounds(at, caret.at, caret.cols);
+            let bounds = grid.bounds(caret.at, caret.cols);
             let color = rgb(self.colors.cursor);
-            let thick = px((cells.w / 6.).round().max(1.) / cells.scale);
+            let thick = grid.line((cells.w / 6.).round().max(1.));
             window.paint_quad(match caret.shape {
                 _ if !keys => gpui::outline(bounds, color, gpui::BorderStyle::Solid),
                 Cursor::Block => fill(bounds, color),
@@ -447,28 +500,34 @@ impl Picture {
             });
         }
         if let Some((preedit, place)) = preedit.zip(self.place) {
-            self.compose(preedit, place, at, window, cx);
+            self.compose(preedit, place, grid, window, cx);
         }
     }
 
     /// Paints what an input method composes over the cells from the cursor on.
-    fn compose(&self, preedit: &str, (row, col): CellPoint, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    fn compose(&self, preedit: &str, (row, col): CellPoint, grid: Grid, window: &mut Window, cx: &mut App) {
         let cells = self.cells;
-        let line = px(cells.line / cells.scale);
+        let line = grid.line(cells.line);
         let run = TextRun {
             len: preedit.len(),
             font: gpui::font(settings::get().terminal.font.clone().unwrap_or_else(settings::mono)),
-            color: rgb(self.colors.ink).into(),
-            underline: Some(UnderlineStyle { color: None, thickness: line, wavy: false }),
             ..TextRun::default()
         };
-        let text = window.text_system().shape_line(SharedString::from(preedit), px(cells.size), &[run], None);
+        let text = window.text_system().layout_line(preedit, px(cells.size), &[run], None);
         let width = (f32::from(text.width) / cells.width()).ceil().max(1.) as u16;
+        let text = scaled(&text, grid.zoom);
+        let mark = DecorationRun {
+            len: preedit.len() as u32,
+            color: rgb(self.colors.ink).into(),
+            background_color: None,
+            underline: Some(UnderlineStyle { color: None, thickness: line, wavy: false }),
+            strikethrough: None,
+        };
         // It stays on the row, as far as it fits there.
         let col = col.min(self.cols.saturating_sub(width));
-        let bounds = cells.bounds(at, (row, col), width);
+        let bounds = grid.bounds((row, col), width);
         window.paint_quad(fill(bounds, rgb(self.colors.paper)));
-        let _ = text.paint(bounds.origin, bounds.size.height, gpui::TextAlign::Left, None, window, cx);
+        let _ = text.paint(bounds.origin, bounds.size.height, gpui::TextAlign::Left, None, &[mark], window, cx);
         let end = bounds.origin + point(text.width, px(0.));
         window.paint_quad(fill(Bounds::new(end, size(line, bounds.size.height)), rgb(self.colors.cursor)));
     }
@@ -785,14 +844,25 @@ mod tests {
         for scale in [1., 1.25, 1.5, 2.] {
             for size in [6., 11.5, 13., 14., 48.] {
                 let cells = face.cells(size, scale);
-                for (row, col) in [(0, 0), (3, 7), (99, 239)] {
-                    let bounds = cells.bounds(point(px(10.3), px(20.7)), (row, col), 1);
-                    let next = cells.bounds(point(px(10.3), px(20.7)), (row, col + 1), 1);
-                    for edge in [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()] {
-                        let edge = f32::from(edge) * scale;
-                        assert!((edge - edge.round()).abs() < 0.01, "{size} at {scale}: {edge}");
+                for zoom in [0.35, 0.5, 0.613, 1., 2.] {
+                    let grid = Grid::new(point(px(10.3), px(20.7)), cells, zoom);
+                    for (row, col) in [(0, 0), (3, 7), (99, 239)] {
+                        let bounds = grid.bounds((row, col), 1);
+                        let next = grid.bounds((row, col + 1), 1);
+                        for edge in [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()] {
+                            let edge = f32::from(edge) * scale;
+                            assert!((edge - edge.round()).abs() < 0.01, "{size} at {scale} and {zoom}: {edge}");
+                        }
+                        assert!((bounds.right() - next.left()).abs() < px(0.001));
+                        // Every pixel that shows a cell is that cell's.
+                        let pixel = px(0.5 / scale);
+                        for at in [
+                            bounds.origin + point(pixel, pixel),
+                            point(bounds.right() - pixel, bounds.bottom() - pixel),
+                        ] {
+                            assert_eq!(grid.cell(at), (f32::from(row), f32::from(col)), "{size} at {scale} and {zoom}");
+                        }
                     }
-                    assert!((bounds.right() - next.left()).abs() < px(0.001));
                 }
                 assert!(cells.h + 0.5 >= (face.ascent + face.descent) * size * scale, "text fits its row");
             }
@@ -838,7 +908,7 @@ mod tests {
                     let began = Instant::now();
                     let ((), shaped) = calls(|| for (i, picture) in pictures.iter().enumerate() {
                         let at = bounds.origin + point(px((i % 4) as f32 * 960.), px((i / 4) as f32 * 680.));
-                        picture.paint(at, keys, None, None, window, cx);
+                        picture.paint((at, 1.), keys, None, None, window, cx);
                     });
                     let (elapsed, before) = spent.get();
                     spent.set((elapsed + began.elapsed(), before + shaped));

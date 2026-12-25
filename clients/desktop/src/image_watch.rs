@@ -2,7 +2,7 @@
 //! while an image tile is in view and the window is active, the viewer looks at the files' times
 //! and sizes, all of them at once.
 
-use super::{Availability, PREVIEW_HEIGHT, Viewer, graph_body, titled};
+use super::{Availability, Viewer, bodied, graph_body};
 use easl_desktop::{CodeHost, Kind, Link, media_file};
 use gpui::{Context, Task, Window};
 use std::{collections::HashMap, time::Duration};
@@ -113,7 +113,7 @@ impl Viewer {
             .filter(|object| object.kind == Kind::Image)
             .filter(|object| object.drawable_frame().is_some_and(|frame| {
                 let frame = self.camera.screen_frame(frame);
-                titled(frame, self.camera.zoom()) && frame.h >= PREVIEW_HEIGHT && graph_body(frame).intersects(viewport)
+                bodied(frame, self.camera.zoom()) && graph_body(frame, self.camera.zoom()).intersects(viewport)
             }))
             .filter_map(|object| {
                 let path = media_file(object.media_path.as_deref()?)?;

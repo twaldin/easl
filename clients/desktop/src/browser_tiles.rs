@@ -3,7 +3,7 @@ use super::browser_dialog::PageDialog;
 use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile};
 use super::canvas_edit::{ContentZoom, Replay};
 use super::{
-    CanvasHit, HIGHLIGHT, INK, MUTED, PANEL, PREVIEW_HEIGHT, Tool, Viewer, graph_body, image_body, image_tiles, titled, xy,
+    CanvasHit, HIGHLIGHT, INK, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
 };
 use crate::answering::typed_key;
 use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, Input, Output, PageState, Picture, stream};
@@ -164,10 +164,12 @@ pub(super) struct Look {
 }
 
 impl Look {
-    pub(super) fn of(object: &BoardObject, body: Frame, zoom: f64, density: f32) -> Self {
-        let zoom = zoom * object.content_zoom;
-        let size = [body.w, body.h].map(|side| (side / zoom).round().max(1.));
-        Self { scale: scale(object, body, density), shape: Shape { size, density: zoom * f64::from(density), light: crate::palette::light() } }
+    /// Of `object`, whose `frame` on screen is at `zoom`, and its page's `body` there.
+    pub(super) fn of(object: &BoardObject, [frame, body]: [Frame; 2], zoom: f64, density: f32) -> Self {
+        // Its page has the same size at every zoom.
+        let size = page_size(Frame { w: frame.w / zoom, h: frame.h / zoom, ..frame }, object.content_zoom);
+        let density_now = zoom * object.content_zoom * f64::from(density);
+        Self { scale: scale(object, body, density), shape: Shape { size, density: density_now, light: crate::palette::light() } }
     }
 }
 
@@ -230,30 +232,31 @@ impl Wheel {
 }
 
 pub(super) fn body(frame: Frame, zoom: f64) -> Option<Frame> {
-    if !titled(frame, zoom) || frame.h < PREVIEW_HEIGHT {
+    if !bodied(frame, zoom) {
         return None;
     }
-    let mut body = local_body(frame);
+    let mut body = local_body(frame, zoom);
     body.x += frame.x;
     body.y += frame.y;
     Some(body)
 }
 
-pub(super) fn local_body(frame: Frame) -> Frame {
-    let mut body = image_body(frame);
+pub(super) fn local_body(frame: Frame, zoom: f64) -> Frame {
+    let mut body = image_body(frame, zoom);
     // The visual bounds are local to the card; body() applies the canvas offset for input.
-    if super::browser_chrome::visible(frame, 0.5) {
-        body.y += super::browser_chrome::HEIGHT;
-        body.h -= super::browser_chrome::HEIGHT;
+    if super::browser_chrome::fits(frame, zoom) {
+        let bar = super::browser_chrome::HEIGHT * zoom;
+        body.y += bar;
+        body.h -= bar;
     }
     body
 }
 
-/// What a page lays out at, in CSS pixels, in a tile of `frame` that shows its content `zoom` times
-/// as large.
-pub(super) fn page_size(frame: Frame, zoom: f64) -> [f64; 2] {
-    let body = local_body(frame);
-    [body.w, body.h].map(|side| (side / zoom).round().max(1.))
+/// What a page lays out at, in CSS pixels, in a tile that has `frame` on its board and shows its
+/// content `content` times as large.
+pub(super) fn page_size(frame: Frame, content: f64) -> [f64; 2] {
+    let body = local_body(frame, 1.);
+    [body.w, body.h].map(|side| (side / content).round().max(1.))
 }
 
 pub(super) fn scale(object: &BoardObject, body: Frame, density: f32) -> f64 {
@@ -1121,7 +1124,7 @@ impl Viewer {
     }
 
     /// Why a browser tile shows no page, and what the user can do about it.
-    pub(super) fn browser_blank(&self, object: &BoardObject, body: Frame, cx: &Context<Self>) -> Option<gpui::Div> {
+    pub(super) fn browser_blank(&self, object: &BoardObject, body: Frame, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
         if self.browsers.picture(object).is_some() || !matches!(self.availability, super::Availability::Live) {
             return None;
         }
@@ -1135,10 +1138,12 @@ impl Viewer {
             (None, Some(None)) => "No machine draws this".into(),
             (None, None) => return None,
         };
-        let chrome = self.chrome_text();
-        let mut card = div().flex().flex_col().items_center().gap_2()
-            .child(div().max_w_full().truncate().text_size(chrome.px(13.)).text_color(rgb(MUTED)).child(line));
-        let button = |label: &'static str| super::connect::button(label, true, true).h(chrome.px(28.)).text_size(chrome.px(12.));
+        let (chrome, zoom) = (self.chrome_text(), zoom as f32);
+        let sized = |base: f32| chrome.px(base * zoom);
+        let mut card = div().flex().flex_col().items_center().gap(sized(8.))
+            .child(div().max_w_full().truncate().text_size(sized(13.)).text_color(rgb(MUTED)).child(ZoomText::new(line, zoom)));
+        let button = |label: &'static str| super::connect::button(label, true, true)
+            .h(sized(28.)).px(sized(12.)).rounded(sized(6.)).text_size(sized(12.));
         if trouble.is_some() {
             if !*INSTALLED {
                 return Some(centered(body, card));
@@ -1157,7 +1162,7 @@ impl Viewer {
                 viewer.draw_here(id.clone(), cx);
             })));
         } else if !*INSTALLED {
-            card = card.child(div().text_size(chrome.px(12.)).text_color(rgb(INK)).child(install));
+            card = card.child(div().text_size(sized(12.)).text_color(rgb(INK)).child(ZoomText::new(install, zoom)));
         }
         Some(centered(body, card))
     }
@@ -1187,16 +1192,18 @@ impl Viewer {
         })
     }
 
-    pub(super) fn browser_notice(&self, object: &BoardObject, cx: &Context<Self>) -> Option<gpui::Div> {
+    pub(super) fn browser_notice(&self, object: &BoardObject, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
         let (ticket, line) = self.browsers.notice(object)?;
+        let zoom = zoom as f32;
+        let px = |length: f32| px(length * zoom);
         Some(
             div().absolute().left(px(4.)).right(px(4.)).bottom(px(3.)).h(px(18.))
-                .flex().items_center().px_1().gap_1().rounded(px(3.)).bg(rgb(PANEL))
+                .flex().items_center().px(px(4.)).gap(px(4.)).rounded(px(3.)).bg(rgb(PANEL))
                 .text_size(px(11.)).line_height(px(16.))
-                .child(div().flex_1().min_w_0().truncate().child(line.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(ZoomText::new(line.clone(), zoom)))
                 .child(
                     div().w(px(16.)).flex_none().text_center().text_color(rgb(MUTED))
-                        .cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))).child("×")
+                        .cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))).child(ZoomText::new("×", zoom))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             viewer.clear_browser_notice(ticket, cx);
@@ -1255,7 +1262,7 @@ impl Viewer {
 
     fn browser_target(&self, job: &Job, picture: &Picture, frame: Frame) -> Option<(Frame, Target)> {
         let body = if self.browsers.is_local(job.ticket) {
-            (titled(frame, self.camera.zoom()) && frame.h >= PREVIEW_HEIGHT).then(|| graph_body(frame))
+            bodied(frame, self.camera.zoom()).then(|| graph_body(frame, self.camera.zoom()))
         } else {
             body(frame, self.camera.zoom())
         }?;
@@ -1803,7 +1810,7 @@ pub(crate) mod tests {
                             id: id.into(), origin: String::new(), message: String::new(), kind: DialogKind::Confirm,
                         }, ticket));
                     }
-                    browsers.visible("brd_preview", &[(&tile, Look::of(&tile, tile.frame, 1., 1.))], window, cx);
+                    browsers.visible("brd_preview", &[(&tile, Look::of(&tile, [tile.frame; 2], 1., 1.))], window, cx);
                     assert!(
                         hidden.is_closed(),
                         "an offscreen stream still accepts input"

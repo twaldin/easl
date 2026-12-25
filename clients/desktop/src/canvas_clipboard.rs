@@ -1232,7 +1232,7 @@ impl Viewer {
             let viewport = self.navigation_viewport(window);
             let mut after = super::nav_history::reveal(self.camera, *bounds, viewport);
             let zoom = self.camera.zoom();
-            if after.zoom() < 0.5 && zoom >= 0.5 {
+            if after.zoom() < super::BODY_ZOOM && zoom >= super::BODY_ZOOM {
                 // All of them would be bare outlines: show the first ones at the user's zoom, from
                 // one of them, as the corner of their bounds may be empty.
                 let first = Frame {

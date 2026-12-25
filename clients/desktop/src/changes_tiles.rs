@@ -1,7 +1,6 @@
-use super::code_tiles::{Layout, PreviewTiles, ROW, Read, ResultCode, Source, preview_rows};
+use super::code_tiles::{Layout, PreviewTiles, Read, ResultCode, Source, preview_rows};
 use super::changes_actions::{Action, BUTTONS_WIDTH, Mark, Review, header_name, unquoted};
-use super::{Viewer, center, pixels};
-use crate::settings;
+use super::{Viewer, ZoomText, center, pixels};
 use crate::palette::{ADDED_MARK, ADDED_SURFACE, REMOVED_MARK, REMOVED_SURFACE, ACCENT, BOARD, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, RAISED, TILE, rgb};
 use easl_desktop::{
     BoardObject, ChangesRequest, CodePreview, EditAction, Frame, Kind, Link, PreviewError, Scene,
@@ -144,22 +143,23 @@ fn file_name(text: &str, after: &[SharedString]) -> String {
     }
 }
 
-/// `name` is the file's, in its header.
-fn row(text: &SharedString, in_hunk: bool, scale: f64, name: impl FnOnce() -> String) -> Div {
-    let height = pixels(ROW * scale);
-    let gutter = px(MARKER * scale as f32);
-    let row = div().relative().h(height).flex();
-    let line = |text: SharedString| div().flex_1().min_w_0().pr_2().truncate().child(text);
+/// The row `at` its place. `name` is the file's, in its header.
+fn row(at: Div, text: &SharedString, in_hunk: bool, layout: Layout, name: impl FnOnce() -> String) -> Div {
+    let (height, side, scale) = (pixels(layout.row()), pixels(8. * layout.zoom), layout.scale as f32);
+    let gutter = px(MARKER * scale);
+    let row = at.flex();
+    let line = |text: SharedString| div().flex_1().min_w_0().pr(side).truncate().child(ZoomText::new(text, scale));
     let marked = |marker: &'static str, color| {
-        div().w(gutter).flex_none().flex().justify_center().text_color(rgb(color)).child(marker)
+        div().w(gutter).flex_none().flex().justify_center().text_color(rgb(color)).child(ZoomText::new(marker, scale))
     };
     match kind(text, in_hunk) {
         Line::File => row
             .bg(rgb(RAISED))
-            .px_2()
+            .px(side)
             .text_color(rgb(INK))
             .font_weight(gpui::FontWeight::MEDIUM)
-            .child(div().flex_1().min_w_0().truncate().child(name().replace(char::is_control, "\u{fffd}"))),
+            .child(div().flex_1().min_w_0().truncate()
+                .child(ZoomText::new(name().replace(char::is_control, "\u{fffd}"), scale))),
         Line::Hunk => row
             .text_color(rgb(MUTED))
             .child(div().absolute().top_0().left_0().w_full().h(px(1.)).bg(rgb(HAIRLINE)))
@@ -173,7 +173,7 @@ fn row(text: &SharedString, in_hunk: bool, scale: f64, name: impl FnOnce() -> St
         Line::Added => row
             .bg(rgb(ADDED_SURFACE))
             .text_color(rgb(INK))
-            .child(div().absolute().left_0().w(px(2.)).h(height).bg(rgb(ADDED_MARK)))
+            .child(div().absolute().left_0().w(pixels(2. * layout.zoom)).h(height).bg(rgb(ADDED_MARK)))
             .child(marked("+", ADDED_MARK))
             .child(line(text[1..].to_owned().into())),
         Line::Removed => row
@@ -186,18 +186,21 @@ fn row(text: &SharedString, in_hunk: bool, scale: f64, name: impl FnOnce() -> St
 
 /// One of a header's buttons.
 fn button(
-    source: &SharedString, line: usize, label: &'static str, action: Action, mark: &Mark, busy: bool, cx: &Context<Viewer>,
+    (source, line): (&SharedString, usize), label: &'static str, action: Action, mark: &Mark, busy: bool, scale: f32,
+    cx: &Context<Viewer>,
 ) -> Stateful<Div> {
     let asked = mark.asked && action == Action::Discard;
     let (model, file, hunk) = (mark.model, mark.file, mark.hunk);
     let surface = rgb(if asked { ERROR } else { HIGHLIGHT });
     div()
         .id(SharedString::from(format!("{source} {line} {}", if action == Action::Discard { "discard" } else { "index" })))
+        .w(px(58. * scale))
+        .h(px(14. * scale))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded_sm()
+        .rounded(px(2. * scale))
         .bg(surface)
         .border_1()
         .border_color(surface)
@@ -205,7 +208,7 @@ fn button(
         .font_family(".SystemUIFont")
         .font_weight(if asked { FontWeight::MEDIUM } else { FontWeight::NORMAL })
         .when(!busy, |button| button.cursor_pointer().when(!asked, |button| button.hover(|button| button.border_color(rgb(OUTLINE)))))
-        .child(label)
+        .child(ZoomText::new(label, scale))
         .on_mouse_down(MouseButton::Left, cx.listener({
             let source = source.clone();
             move |viewer, event: &MouseDownEvent, window, cx| {
@@ -238,28 +241,28 @@ fn button(
 /// A file's or a hunk's header with what git has of it, and what it can do about it while the
 /// pointer is over it or it is the current hunk.
 fn header(
-    item: Div, source: &SharedString, line: usize, mark: Mark, busy: bool, scale: f64, cx: &Context<Viewer>,
+    item: Div, source: &SharedString, line: usize, mark: Mark, busy: bool, layout: Layout, cx: &Context<Viewer>,
 ) -> Stateful<Div> {
     let group = SharedString::from(format!("{source} {line}"));
     let surface = if mark.hunk.is_none() || mark.current { RAISED } else { TILE };
-    let state = |text: &'static str| div().flex_none().pl_2().text_color(rgb(MUTED)).child(text);
+    let (side, scale) = (pixels(8. * layout.zoom), layout.scale as f32);
+    let state = |text: &'static str| div().flex_none().pl(side).text_color(rgb(MUTED)).child(ZoomText::new(text, scale));
     let shown = mark.current || mark.asked;
     let index = mark.index.map(|action| {
         let label = if action == Action::Stage { "Stage" } else { "Unstage" };
-        button(source, line, label, action, &mark, busy, cx).w(px(58. * scale as f32)).h(px(14. * scale as f32))
+        button((source, line), label, action, &mark, busy, scale, cx)
     });
     let discard = mark.discard.then(|| {
-        button(source, line, if mark.asked { "Discard?" } else { "Discard" }, Action::Discard, &mark, busy, cx)
-            .w(px(58. * scale as f32)).h(px(14. * scale as f32))
+        button((source, line), if mark.asked { "Discard?" } else { "Discard" }, Action::Discard, &mark, busy, scale, cx)
     });
     let (model, file, hunk) = (mark.model, mark.file, mark.hunk);
     let source = source.clone();
     let mut item = item
         .bg(rgb(surface))
         .when(mark.current, |item| {
-            item.child(div().absolute().left_0().top_0().w(px(2.)).h(pixels(ROW * scale)).bg(rgb(ACCENT)))
+            item.child(div().absolute().left_0().top_0().w(pixels(2. * layout.zoom)).h_full().bg(rgb(ACCENT)))
         })
-        .children(mark.state.map(|text| state(text).pr_2()))
+        .children(mark.state.map(|text| state(text).pr(side)))
         .id(group.clone())
         .group(group.clone())
         .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
@@ -274,13 +277,13 @@ fn header(
             .absolute()
             .right_0()
             .top(px(1.))
-            .h(pixels(ROW * scale - 1.))
-            .pr_2()
+            .h(pixels(layout.row() - 1.))
+            .pr(side)
             .flex()
             .items_center()
-            .gap_1()
+            .gap(side / 2.)
             .bg(rgb(surface))
-            .children(mark.state.map(|text| state(text).pr_1()))
+            .children(mark.state.map(|text| state(text).pr(side / 2.)))
             .children(index)
             .children(discard);
         item = item.child(if shown {
@@ -308,45 +311,27 @@ pub(super) fn paint(
     offset: f64,
     actions: Option<(Actions<'_>, &Context<Viewer>)>,
 ) -> Div {
-    let height = layout.row();
-    let mut diff = div()
-        .pt(px(4.))
-        .font_family(settings::mono())
-        .text_size(px(11. * layout.scale as f32))
-        .line_height(pixels(height));
-    if layout.header {
-        diff = diff.child(
-            div()
-                .h(pixels(height))
-                .px_2()
-                .truncate()
-                .text_color(rgb(MUTED))
-                .child(object.body().unwrap().lines.join("  ·  ")),
-        );
-    }
+    let (side, scale) = (pixels(8. * layout.zoom), layout.scale as f32);
+    let diff = layout.text(object);
     if window.total == 0 {
-        return diff.child(div().px_2().text_color(rgb(MUTED)).child("No changes"));
+        return diff.child(div().px(side).text_color(rgb(MUTED)).child(ZoomText::new("No changes", scale)));
     }
     let first = offset.floor() as usize + 1;
     let total = preview_rows(window);
     let source = SharedString::from(object.id.clone());
     let interaction = actions.zip(window.changes.as_ref()).map(|((_, cx), nav)| (cx, nav, source.clone()));
     let actions = actions.filter(|_| layout.rows.w >= BUTTONS_WIDTH * layout.scale);
-    let mut rows = div().relative().h(pixels(layout.rows.h)).overflow_hidden().child(
-        div()
-            .absolute()
-            .w_full()
-            .top(pixels(-offset.fract() * height))
+    let mut rows = layout.window()
             .children(
                 (first..first + layout.count + usize::from(offset.fract() > 0.)).filter_map(|line| {
+                    let place = || layout.place(line - first, offset);
                     if line == window.total + 1 && line <= total {
                         return Some(
-                            div()
-                                .h(pixels(height))
-                                .px_2()
+                            place()
+                                .px(side)
                                 .truncate()
                                 .text_color(rgb(MUTED))
-                                .child("Diff cut at preview limit")
+                                .child(ZoomText::new("Diff cut at preview limit", scale))
                                 .into_any_element(),
                         );
                     }
@@ -356,13 +341,13 @@ pub(super) fn paint(
                     let mut mark = actions.filter(|_| target.is_none())
                         .and_then(|(actions, _)| actions.review.mark(&object.id, line - 1, actions.keys));
                     let name = mark.as_mut().and_then(|mark| mark.name.take());
-                    let item = row(text, target.is_some(), layout.scale, || {
+                    let item = row(place(), text, target.is_some(), layout, || {
                         name.unwrap_or_else(|| file_name(text, &window.lines[index + 1..]))
                     });
                     if let Some((actions, cx)) = actions
                         && let Some(mark) = mark
                     {
-                        return Some(header(item, &source, line, mark, actions.busy, layout.scale, cx).into_any_element());
+                        return Some(header(item, &source, line, mark, actions.busy, layout, cx).into_any_element());
                     }
                     let Some((cx, nav, source)) = interaction.as_ref().filter(|_| target.is_some()) else {
                         return Some(item.into_any_element());
@@ -405,17 +390,16 @@ pub(super) fn paint(
                             .into_any_element(),
                     )
                 }),
-            ),
-    );
+            );
     if let Some((top, height)) = thumb(total, layout.count, offset, layout.rows.h) {
         rows = rows.child(
             div()
                 .absolute()
-                .right(px(2.))
+                .right(pixels(2. * layout.zoom))
                 .top(pixels(top))
-                .w(px(3.))
+                .w(pixels(3. * layout.zoom))
                 .h(pixels(height))
-                .rounded(px(1.5))
+                .rounded(pixels(1.5 * layout.zoom))
                 .bg(rgb(OUTLINE)),
         );
     }

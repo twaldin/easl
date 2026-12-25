@@ -5,7 +5,7 @@ pub(super) use interaction::CodeInput;
 mod follow_files;
 pub(super) use follow_files::follow_deletion;
 
-use super::{TILE_HEADER, Viewer, pixels, titled};
+use super::{TILE_HEADER, Viewer, ZoomText, holds, pixels, titled, whole_rows};
 use super::code_syntax::{self, Language};
 use follow_files::Reading;
 use crate::settings;
@@ -41,35 +41,67 @@ pub(super) struct Layout {
     pub(super) rows: Frame,
     pub(super) header: bool,
     pub(super) count: usize,
-    /// The tile's content zoom.
+    /// The zoom that the tile is drawn at.
+    pub(super) zoom: f64,
+    /// How large its text is: that, times its content zoom.
     pub(super) scale: f64,
+    /// Where its text begins, from the tile's top.
+    pub(super) top: f64,
 }
 
 impl Layout {
     pub(super) fn row(&self) -> f64 {
         ROW * self.scale
     }
+
+    /// The box of its text, with the line over the rows.
+    pub(super) fn text(&self, object: &BoardObject) -> Div {
+        let text = div().absolute().left(px(1.)).right(px(1.)).top(pixels(self.top))
+            .font_family(settings::mono())
+            .text_size(px(FONT * self.scale as f32))
+            .line_height(pixels(self.row()));
+        text.when(self.header, |text| {
+            text.child(div().h(pixels(self.row())).px(pixels(8. * self.zoom)).truncate().text_color(rgb(MUTED))
+                .child(ZoomText::new(object.body().unwrap().lines.join("  ·  "), self.scale as f32)))
+        })
+    }
+
+    /// The part of [`Self::text`] where the rows show.
+    pub(super) fn window(&self) -> Div {
+        div().absolute().left_0().w_full().top(pixels(if self.header { self.row() } else { 0. }))
+            .h(pixels(self.rows.h)).overflow_hidden()
+    }
+
+    /// The place there of the row `n` rows below the one that `offset` rows of scroll begin in: each
+    /// from the top, as rows that follow each other would add up what their pixels round off.
+    pub(super) fn place(&self, n: usize, offset: f64) -> Div {
+        div().absolute().left_0().w_full().top(pixels((n as f64 - offset.fract()) * self.row())).h(pixels(self.row()))
+    }
+
     pub(super) fn new(object: &BoardObject, frame: Frame, zoom: f64) -> Option<Self> {
-        if !titled(frame, zoom) || frame.w < 88. {
+        if !titled(frame, zoom) || !holds(frame, zoom, 88., 0.) {
             return None;
         }
         let header = object.body().is_some_and(|body| !body.lines.is_empty());
-        let scale = object.content_zoom;
-        let row = ROW * scale;
-        let top = 1. + TILE_HEADER + 4. + if header { row } else { 0. }
-            + if object.follow_history_present() { follow_files::STRIP } else { 0. };
-        let most = if scale < 1. { ((MAX_ROWS as f64 / scale) as usize).min(MAX_SMALL_ROWS) } else { MAX_ROWS };
-        let count = (((frame.h - top - 1.) / row).floor() as usize).min(most);
+        let content = object.content_zoom;
+        let (scale, row) = (zoom * content, ROW * zoom * content);
+        let strip = if object.follow_history_present() { follow_files::STRIP } else { 0. };
+        let top = (TILE_HEADER + 4. + strip) * zoom;
+        let first = top + if header { row } else { 0. };
+        let most = if content < 1. { ((MAX_ROWS as f64 / content) as usize).min(MAX_SMALL_ROWS) } else { MAX_ROWS };
+        let count = whole_rows(frame.h - first - 2. * zoom, row).min(most);
         (count > 0).then_some(Self {
             rows: Frame {
                 x: frame.x + 1.,
-                y: frame.y + top,
+                y: frame.y + 1. + first,
                 w: frame.w - 2.,
                 h: count as f64 * row,
             },
             header,
             count,
+            zoom,
             scale,
+            top: 1. + top,
         })
     }
 }
@@ -446,7 +478,9 @@ impl<K: Source> PreviewTiles<K> {
         let body = shown.map(|(entry, window)| paint(window, entry.shown));
         let body = body.or_else(|| {
             let notice = self.entries.get(&object.id)?.notice.clone()?;
-            Some(div().px_2().pt_1().text_size(px(12.)).text_color(rgb(MUTED)).truncate().child(notice))
+            let px = |length: f32| px(length * layout.zoom as f32);
+            Some(div().px(px(8.)).pt(px(4.)).text_size(px(12.)).text_color(rgb(MUTED)).truncate()
+                .child(ZoomText::new(notice, layout.zoom as f32)))
         });
         (body, request)
     }
@@ -725,7 +759,8 @@ impl CodeTiles {
             let reading = self.entries.get(&object.id).and_then(|entry| entry.follow.as_ref());
             let places = reading.map_or(&[][..], |reading| reading.history.as_slice());
             let title = reading.map_or_else(|| object.title(), |reading| reading.title.as_str());
-            Some(div().child(follow_files::strip(object, places, held, (title, range), cx)).children(body))
+            let strip = follow_files::strip(object, places, held, (title, range), layout.zoom as f32, cx);
+            Some(div().absolute().top_0().left_0().size_full().child(strip).children(body))
         } else {
             body
         };
@@ -769,31 +804,18 @@ fn paint(
     object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64,
     entry: Option<&Entry>, input: Option<&CodeInput>,
 ) -> Div {
-    let height = layout.row();
-    let mut code = div().relative()
-        .pt(px(4.))
-        .font_family(settings::mono())
-        .text_size(px(FONT * layout.scale as f32))
-        .line_height(pixels(height));
-    if layout.header {
-        code = code.child(
-            div()
-                .h(pixels(height))
-                .px_2()
-                .truncate()
-                .text_color(rgb(MUTED))
-                .child(object.body().unwrap().lines.join("  ·  ")),
-        );
-    }
+    let scale = layout.scale as f32;
+    let side = pixels(8. * layout.zoom);
+    let mut code = layout.text(object);
     if window.total == 0 {
-        return code.child(div().px_2().text_color(rgb(MUTED)).child(if window.binary {
+        return code.child(div().px(side).text_color(rgb(MUTED)).child(ZoomText::new(if window.binary {
             "Binary file"
         } else {
             "Empty file"
-        }));
+        }, scale)));
     }
     let first = offset.floor() as usize + 1;
-    let gutter = gutter(window.total) * layout.scale as f32;
+    let gutter = gutter(window.total) * scale;
     let rev = entry.map_or(object.rev, |entry| entry.version.0);
     let title = entry.and_then(|entry| entry.follow.as_ref())
         .map_or_else(|| object.title(), |reading| reading.title.as_str());
@@ -801,83 +823,69 @@ fn paint(
     let revealed = entry.and_then(|entry| entry.revealed).map(|line| line.min(window.total));
     let edits = object.follow_edits().filter(|_| rev == object.rev
         && entry.and_then(|entry| entry.follow.as_ref()?.flash).is_some_and(|until| until > Instant::now()));
-    let rows = code.child(
-        div()
-            .relative()
-            .h(pixels(layout.rows.h))
-            .overflow_hidden()
-            .child(
-                div()
-                    .absolute()
-                    .w_full()
-                    .top(pixels(-offset.fract() * height))
-                    .children(
-                        (first..first + layout.count + usize::from(offset.fract() > 0.))
-                            .filter_map(|line| {
-                                if line == window.total + 1 && line <= preview_rows(window) {
-                                    return Some(
-                                        div()
-                                            .h(pixels(height))
-                                            .px_2()
-                                            .truncate()
-                                            .text_color(rgb(MUTED))
-                                            .child("Source cut at preview limit"),
-                                    );
-                                }
-                                let text = window.lines.get(line - window.start)?;
-                                let marked = revealed == Some(line) || window
-                                    .highlight
-                                    .is_some_and(|(a, b)| (a..=b).contains(&line));
-                                let edited = edits.is_some_and(|edits| if edits.is_empty() {
-                                    window.highlight.is_none_or(|(a, b)| (a..=b).contains(&line))
-                                } else {
-                                    let at = edits.partition_point(|&[start, _]| start <= line);
-                                    at > 0 && line <= edits[at - 1][1]
-                                });
-                                let (selected, found) = input.map_or((None, None), |input| {
-                                    input.style(&object.id, rev, line, text)
-                                });
-                                let row =
-                                    div().relative().h(pixels(height)).flex().when(marked || edited, |row| {
-                                        row.bg(rgb(HIGHLIGHT)).child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .w(px(if edited { 3. } else { 2. }))
-                                                .h(pixels(height))
-                                                .bg(rgb(if edited { MUTED } else { OUTLINE })),
-                                        )
-                                    });
-                                Some(
-                                    row.child(
-                                        div()
-                                            .w(px(gutter))
-                                            .flex_none()
-                                            .pr_2()
-                                            .text_right()
-                                            .border_r_1()
-                                            .border_color(rgb(HAIRLINE))
-                                            .text_color(rgb(MUTED))
-                                            .child(line.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .px_2()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_color(rgb(INK))
-                                            .child(code_syntax::styled(text.clone(), language, selected, found)),
-                                    ),
-                                )
-                            }),
+    code = code.child(
+        layout.window().children(
+            (first..first + layout.count + usize::from(offset.fract() > 0.)).filter_map(|line| {
+                let place = || layout.place(line - first, offset);
+                if line == window.total + 1 && line <= preview_rows(window) {
+                    return Some(
+                        place()
+                            .px(side)
+                            .truncate()
+                            .text_color(rgb(MUTED))
+                            .child(ZoomText::new("Source cut at preview limit", scale)),
+                    );
+                }
+                let text = window.lines.get(line - window.start)?;
+                let marked = revealed == Some(line) || window
+                    .highlight
+                    .is_some_and(|(a, b)| (a..=b).contains(&line));
+                let edited = edits.is_some_and(|edits| if edits.is_empty() {
+                    window.highlight.is_none_or(|(a, b)| (a..=b).contains(&line))
+                } else {
+                    let at = edits.partition_point(|&[start, _]| start <= line);
+                    at > 0 && line <= edits[at - 1][1]
+                });
+                let (selected, found) = input.map_or((None, None), |input| {
+                    input.style(&object.id, rev, line, text)
+                });
+                let row = place().flex().when(marked || edited, |row| {
+                    row.bg(rgb(HIGHLIGHT)).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .w(pixels(if edited { 3. } else { 2. } * layout.zoom))
+                            .h_full()
+                            .bg(rgb(if edited { MUTED } else { OUTLINE })),
+                    )
+                });
+                Some(
+                    row.child(
+                        div()
+                            .w(px(gutter))
+                            .flex_none()
+                            .pr(side)
+                            .text_right()
+                            .border_r_1()
+                            .border_color(rgb(HAIRLINE))
+                            .text_color(rgb(MUTED))
+                            .child(ZoomText::new(line.to_string(), scale)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(side)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(rgb(INK))
+                            .child(code_syntax::styled(text.clone(), language, selected, found, scale)),
                     ),
-            ),
+                )
+            }),
+        ),
     );
-    rows.children(input.and_then(|input| input.bar(&object.id, rev)).map(|bar| {
-        bar.when(object.follow_history_present(), |bar| bar.top(pixels(1. - TILE_HEADER - follow_files::STRIP)))
-    }))
+    code.children(input.and_then(|input| input.bar(&object.id, rev, layout)))
 }
 
 #[cfg(test)]
@@ -893,6 +901,40 @@ mod tests {
             binary: false,
             truncated: false,
             changes: None,
+        }
+    }
+
+    fn rows(count: usize) -> Layout {
+        let rows = Frame { x: 0., y: 0., w: 200., h: ROW * count as f64 };
+        Layout { rows, header: false, count, zoom: 1., scale: 1., top: 0. }
+    }
+
+    #[test]
+    fn a_point_of_the_board_is_on_the_same_line_of_code_at_every_zoom() {
+        let object: BoardObject = serde_json::from_str(&serde_json::json!({
+            "id": "obj_code", "type": "code", "rev": 1, "z": 0,
+            "frame": {"x": 30, "y": 50, "w": 300, "h": 200},
+            "props": {"path": "source.rs", "contentZoom": 1.25},
+        }).to_string()).unwrap();
+        let at = |zoom| {
+            let frame = Frame { x: 30. * zoom, y: 50. * zoom, w: 300. * zoom, h: 200. * zoom };
+            Layout::new(&object, frame, zoom).unwrap()
+        };
+        let natural = at(1.);
+        let mut entry = Entry::new((1, 1), 1, 1);
+        entry.receive(Ok(window(1)), Instant::now(), CodeSource::PERMANENT);
+        entry.target = Some(40.5);
+        entry.display(natural.count, None);
+        let mut code = CodeTiles::default();
+        code.entries.insert("obj_code".into(), entry);
+        for zoom in [0.35, 0.5, 0.75, 1., 2.] {
+            let layout = at(zoom);
+            assert_eq!(layout.count, natural.count, "{zoom}");
+            for n in 1..natural.count {
+                // The middle of the row painted `n` rows below the one that is half scrolled away.
+                let point = [natural.rows.x + 40., natural.rows.y + n as f64 * natural.row()].map(|side| side * zoom);
+                assert_eq!(code.row_at("obj_code", layout, point).map(|(line, _)| line), Some(41 + n), "{zoom}");
+            }
         }
     }
 
@@ -959,7 +1001,7 @@ mod tests {
         }).to_string()).unwrap();
         let tile = object("obj_source");
         let other = object("obj_other");
-        let layout = Layout { rows: Frame { x: 0., y: 0., w: 200., h: ROW * 2. }, header: false, count: 2, scale: 1. };
+        let layout = rows(2);
         let input = CodeInput::default();
         let now = Instant::now();
         let preview = |start, total, lines| CodePreview {
@@ -1059,12 +1101,7 @@ mod tests {
     #[test]
     fn fresh_code_scroll_requires_current_revision_and_stops_at_truncation() {
         let mut code = CodeTiles::default();
-        let layout = Layout {
-            rows: Frame { x: 0., y: 0., w: 200., h: ROW },
-            header: false,
-            count: 1,
-            scale: 1.,
-        };
+        let layout = rows(1);
         let mut tile = Entry::new((2, 1), 1, 1);
         tile.receive(Ok(CodePreview {
             start: 1,

@@ -1,5 +1,6 @@
 use crate::palette::{COMMENT, FOUND, FOUND_CURRENT, KEYWORD, NAME, NUMBER, STRING, rgb};
-use gpui::{HighlightStyle, SharedString, StyledText};
+use crate::viewer::zoom_text::ZoomText;
+use gpui::{HighlightStyle, SharedString};
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,7 +117,8 @@ pub(super) fn styled(
     language: Language,
     selected: Option<Range<usize>>,
     found: Option<Range<usize>>,
-) -> StyledText {
+    zoom: f32,
+) -> ZoomText {
     let mut spans = Vec::new();
     let mut end = 0;
     let mut add = |range: Range<usize>, color: Option<u32>| {
@@ -157,7 +159,7 @@ pub(super) fn styled(
     };
     language.tokens(&text, |range, color| add(range, Some(color)));
     add(text.len()..text.len(), None);
-    StyledText::new(text).with_highlights(spans)
+    ZoomText::new(text, zoom).highlights(spans)
 }
 
 #[cfg(test)]

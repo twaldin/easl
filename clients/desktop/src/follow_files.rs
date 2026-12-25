@@ -1,10 +1,11 @@
-use super::{CodeTiles, Entry, Viewer, pixels};
-use crate::viewer::short_line;
+use super::{CodeTiles, Entry, Viewer, ZoomText, pixels};
+use crate::viewer::{TILE_HEADER, short_line};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED, rgb};
 use easl_desktop::{BatchEdit, BoardObject, EditAction, FollowPlace, Scene, follow_history, reaim_follow_file};
 use gpui::{Context, Div, MouseButton, Task, div, prelude::*, px};
 use std::time::{Duration, Instant};
 
+/// How high the strip is at 100%.
 pub(super) const STRIP: f64 = 22.;
 const HOLD: Duration = Duration::from_secs(10);
 pub(super) const FLASH: Duration = Duration::from_secs(3);
@@ -42,15 +43,17 @@ impl Reading {
 }
 
 pub(super) fn strip(
-    object: &BoardObject, places: &[FollowPlace], held: bool, aim: (&str, Option<[usize; 2]>), cx: &Context<Viewer>,
+    object: &BoardObject, places: &[FollowPlace], held: bool, aim: (&str, Option<[usize; 2]>), zoom: f32,
+    cx: &Context<Viewer>,
 ) -> Div {
+    let px = |length: f32| px(length * zoom);
     let tile: gpui::SharedString = object.id.clone().into();
-    let strip = div().id(tile.clone()).size_full().px_2().gap_1().flex().items_center().overflow_x_scroll()
+    let strip = div().id(tile.clone()).size_full().px(px(8.)).gap(px(4.)).flex().items_center().overflow_x_scroll()
         .text_size(px(11.))
         .children(held.then(|| {
             let id = tile.clone();
-            div().flex_none().cursor_pointer().text_color(rgb(INK)).px_1().rounded_sm()
-                .hover(|row| row.bg(rgb(HIGHLIGHT))).child("Live ›")
+            div().flex_none().cursor_pointer().text_color(rgb(INK)).px(px(4.)).rounded(px(2.))
+                .hover(|row| row.bg(rgb(HIGHLIGHT))).child(ZoomText::new("Live ›", zoom))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _, _, cx| {
                     cx.stop_propagation();
                     viewer.code.refresh(&id);
@@ -66,15 +69,16 @@ pub(super) fn strip(
             let active = *place.path == *aim.0 && place.range == aim.1;
             let id = tile.clone();
             let place = place.clone();
-            div().flex_none().max_w(px(184.)).px_1().truncate().rounded_sm().cursor_pointer()
+            div().flex_none().max_w(px(184.)).px(px(4.)).truncate().rounded(px(2.)).cursor_pointer()
                 .text_color(rgb(if active { INK } else { MUTED }))
-                .hover(|row| row.bg(rgb(HIGHLIGHT))).child(short_line(&label))
+                .hover(|row| row.bg(rgb(HIGHLIGHT))).child(ZoomText::new(short_line(&label), zoom))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _, _, cx| {
                     cx.stop_propagation();
                     viewer.pick_follow_place(&id, &place, cx);
                 }))
         }));
-    div().h(pixels(STRIP)).overflow_hidden().border_b_1().border_color(rgb(HAIRLINE))
+    div().absolute().left_0().right_0().mx(gpui::px(1.)).top(pixels(1. + TILE_HEADER * f64::from(zoom)))
+        .h(pixels(STRIP * f64::from(zoom))).overflow_hidden().border_b_1().border_color(rgb(HAIRLINE))
         .bg(rgb(RAISED)).child(strip)
 }
 

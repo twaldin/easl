@@ -188,12 +188,7 @@ impl Viewer {
         if space.w < 64. || space.h < 64. {
             return self.picture_said("The window is too small for a picture.", cx);
         }
-        // A terminal's text has one size on screen, so at another zoom its program would lay it out
-        // anew for this picture.
-        let laid_out = self.camera.zoom() >= 0.5
-            && scene.objects.iter().any(|object| object.kind == Kind::Terminal && shown.contains(&object.id));
-        let zoom = if laid_out { self.camera.zoom() } else { 1. };
-        let camera = aim(self.camera, area, zoom, space, scale);
+        let camera = aim(self.camera, area, 1., space, scale);
         let moved = camera.zoom() != self.camera.zoom();
         let from = self.camera;
         let area = camera.screen_frame(area);

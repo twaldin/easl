@@ -1,5 +1,5 @@
 use super::canvas_edit::Gesture;
-use super::{CAPTION_CLEARANCE, CAPTION_HEIGHT, CAPTION_ZOOM, chip_width};
+use super::{BODY_ZOOM, CAPTION_CLEARANCE, CAPTION_HEIGHT, chip_width};
 use easl_desktop::{BoardObject, Camera, Frame};
 use std::ops::Range;
 
@@ -61,9 +61,9 @@ impl Bounds {
             None
         });
         if let Some(caption) = arrow.caption() {
-            // The chip can sit beside any route segment. Its maximum world size is at 50%.
+            // The chip can sit beside any route segment. Its maximum world size is at `BODY_ZOOM`.
             let reach = (f64::from(chip_width(caption) + CAPTION_CLEARANCE) + CAPTION_HEIGHT)
-                / CAPTION_ZOOM;
+                / BODY_ZOOM;
             for axis in 0..2 {
                 let pad = reach + (self.high[axis] - self.low[axis]) * f64::from(f32::EPSILON) * 4.;
                 self.low[axis] = (self.low[axis] - pad).next_down();

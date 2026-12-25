@@ -1,4 +1,4 @@
-use super::{Keys, PREVIEW_LINE, Tool, Viewer, pixels};
+use super::{Keys, PREVIEW_LINE, Tool, Viewer, ZoomText, pixels};
 use super::note_math::{self, Formula};
 use super::note_mermaid::{self, Diagram, Failure};
 use super::{content_links, file_open};
@@ -1097,7 +1097,7 @@ impl Row {
                     .text_size(px(11.))
                     .text_right()
                     .truncate()
-                    .child(marker),
+                    .child(ZoomText::new(marker, zoom)),
             );
         }
         let content = div().ml(px(f32::from(left))).h_full();
@@ -1116,7 +1116,7 @@ impl Row {
             Art::Diagnostic => {
                 return row.child(content.flex().items_center().child(
                     div().rounded(px(4.)).px(px(5.)).bg(rgb(PANEL))
-                        .text_size(px(10.)).truncate().child(self.text.clone()),
+                        .text_size(px(10.)).truncate().child(ZoomText::new(self.text.clone(), zoom)),
                 ));
             }
             Art::Table { cells, header } => {
@@ -1195,6 +1195,7 @@ impl Row {
                 let body = (parts.first().is_some_and(|(range, _)| range.start < end)
                     || self.styles.get(first_style).is_some_and(|style| style.at.start < end))
                     .then(|| self.paint_inline(link.label.clone(), &mut parts, zoom));
+                let body = body.unwrap_or_else(|| div().child(ZoomText::new(label.clone(), zoom)));
                 content = content.child(paint_link(link, label, body, source.clone(), first_row || !link.continuation, cx));
             }
             if end < self.text.len() {
@@ -1202,7 +1203,7 @@ impl Row {
             }
             row.child(content)
         } else if parts.is_empty() && self.styles.is_empty() {
-            row.child(content.child(self.text.clone()))
+            row.child(content.child(ZoomText::new(self.text.clone(), zoom)))
         } else {
             row.child(content.flex().child(self.paint_inline(0..self.text.len(), &mut parts, zoom)))
         }
@@ -1219,7 +1220,7 @@ impl Row {
                 formula.paint(formula.scale_to(self.inset.room) * zoom)
             } else {
                 div().flex_none().font_family(settings::mono()).text_size(px(11. * zoom)).font_weight(FontWeight::NORMAL)
-                    .child(SharedString::from(&self.text[part.clone()]))
+                    .child(ZoomText::new(&self.text[part.clone()], zoom))
             });
             end = part.end;
             *parts = rest;
@@ -1233,7 +1234,7 @@ impl Row {
     fn paint_styled(&self, mut content: Div, range: Range<usize>, zoom: f32) -> Div {
         let mut start = range.start;
         let first = self.styles.partition_point(|style| style.at.end <= start);
-        let plain = |range: Range<usize>| div().flex_none().child(SharedString::from(&self.text[range]));
+        let plain = |range: Range<usize>| div().flex_none().child(ZoomText::new(&self.text[range], zoom));
         for run in self.styles[first..].iter().take_while(|run| run.at.start < range.end) {
             if start < run.at.start {
                 content = content.child(plain(start..run.at.start));
@@ -1278,24 +1279,23 @@ fn activate_link(viewer: &mut Viewer, source: &str, target: &str, window: &mut W
 fn paint_link(
     link: &RowLink,
     label: SharedString,
-    body: Option<Div>,
+    body: Div,
     source: SharedString,
     tab_stop: bool,
     cx: &Context<Viewer>,
 ) -> impl IntoElement {
-    let item = div()
+    div()
         .id(("note-link", link.label.start))
         .tab_index(0)
         .tab_stop(tab_stop)
         .role(Role::Link)
-        .aria_label(label.clone())
+        .aria_label(label)
         .flex_none()
         .cursor_pointer()
         .text_color(rgb(ACCENT))
         .underline()
-        .focus_visible(|style| style.bg(rgb(HIGHLIGHT)));
-    let item = if let Some(body) = body { item.child(body) } else { item.child(label) };
-    item
+        .focus_visible(|style| style.bg(rgb(HIGHLIGHT)))
+        .child(body)
         .on_mouse_down(MouseButton::Left, cx.listener({
             let source = source.clone();
             move |viewer, event: &MouseDownEvent, window, cx| {
@@ -1349,8 +1349,10 @@ fn paint_link(
         }))
 }
 
+/// The `visible` rows from `first` on, `height` px high in all, on a tile drawn at the zoom `tile`,
+/// with text `zoom` times as large as at 100%.
 pub(super) fn paint(
-    rows: &[Row], first: usize, visible: usize, height: f64, zoom: f32, scope: Option<(&str, &Context<Viewer>)>,
+    rows: &[Row], first: usize, visible: usize, height: f64, [tile, zoom]: [f32; 2], scope: Option<(&str, &Context<Viewer>)>,
 ) -> Div {
     let total = row_count(rows);
     let first = first.min(total.saturating_sub(visible));
@@ -1362,12 +1364,13 @@ pub(super) fn paint(
         .overflow_hidden()
         .text_size(px(12. * zoom))
         .text_color(rgb(MUTED))
-        // The space beside the text keeps its size, as the tile's edge does.
+        // The note's content zoom leaves the space beside the text as it is.
         .children(rows[start..].iter().take_while(|row| row.slots.start < first + visible)
-            .enumerate().map(|(index, row)| row.paint(first, first + visible, index == 0, 8. / zoom, zoom, scope)));
+            .enumerate().map(|(index, row)| row.paint(first, first + visible, index == 0, 8. * tile / zoom, zoom, scope)));
     if total <= visible || height < 6. {
         return body;
     }
+    let px = |length: f32| px(length * tile);
     let thumb = (height * visible as f64 / total as f64).clamp(6., height);
     let top = (height - thumb) * first as f64 / (total - visible) as f64;
     body.child(

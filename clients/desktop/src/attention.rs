@@ -1,4 +1,4 @@
-use super::{Availability, Viewer, board_tabs::BoardKey, nav_history, short_line};
+use super::{Availability, BODY_ZOOM, Viewer, board_tabs::BoardKey, nav_history, short_line};
 use crate::palette::{ASK, DONE, MARKED, STALE, rgb};
 use easl_desktop::{
     AttentionMarker, BoardObject, BoardSnapshot, Camera, Frame, Kind, Scene, Seen, WorkItem, WorkState, rfc3339,
@@ -389,7 +389,7 @@ impl Viewer {
         } else {
             let id = id.to_owned();
             let zoom = self.camera.zoom();
-            let focusable = matches!(object.kind, Kind::Terminal | Kind::Browser) && zoom >= 0.5;
+            let focusable = matches!(object.kind, Kind::Terminal | Kind::Browser) && zoom >= BODY_ZOOM;
             self.set_drawer(false);
             if focusable {
                 self.attention.focus_tile = Some(id);
@@ -459,11 +459,11 @@ impl Viewer {
         }
         let zoom = self.camera.zoom();
         let ready = match self.scene.as_ref().and_then(|scene| scene.object(id)) {
-            Some(object) if object.kind == Kind::Terminal && zoom >= 0.5 => {
+            Some(object) if object.kind == Kind::Terminal && zoom >= BODY_ZOOM => {
                 self.terminals.focus_ready(id, zoom);
                 self.terminals.typing() == Some(id)
             }
-            Some(object) if object.kind == Kind::Browser && zoom >= 0.5 => {
+            Some(object) if object.kind == Kind::Browser && zoom >= BODY_ZOOM => {
                 self.browsers.focus_ready(object, self.camera.screen_frame(object.frame), zoom);
                 self.browsers.typing(Some(id))
             }
@@ -529,7 +529,7 @@ impl Viewer {
         }
         let active = matches!(self.availability, Availability::Live)
             && window.is_window_active()
-            && self.camera.zoom() >= 0.5
+            && self.camera.zoom() >= BODY_ZOOM
             && !self.dialogs().into_iter().any(|open| open);
         let items = if active {
             self.board_tabs.active_attention()

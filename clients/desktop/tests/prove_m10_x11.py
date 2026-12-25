@@ -197,11 +197,11 @@ class Replay(m9.Replay):
         small = self.wait("complete 10% paste", lambda: self.paste_block(path, len(block), note))
         self.shot("n2-ten-percent-paste-consumed", lambda im: self.zoom_is(im, far, 10) | self.chips(im, 0))
         x, y, w, h = self.rect(far)
-        crop = (x + 2, y + TILE_HEADER, x + w - 2, y + h - 2)
+        crop = (x + 2, y + TILE_HEADER / 2, x + w - 2, y + h - 2)
 
         def ready(image):
             return self.zoom_is(image, far, 50) | dict(
-                ready_ink=terminal_glyphs(image, crop, TERMINAL_PROMPT).histogram()[255])
+                ready_ink=terminal_glyphs(image, crop, TERMINAL_PROMPT, .5).histogram()[255])
 
         started = time.monotonic()
         self.press("Home")

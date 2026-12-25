@@ -1,7 +1,7 @@
 use super::{
-    CanvasHit, PREVIEW_LINE, Tool, Viewer, focus,
+    CanvasHit, PREVIEW_LINE, Tool, Viewer, ZoomText, focus,
     note_markdown::{self, Document, Row},
-    pixels, xy,
+    pixels, whole_rows, xy,
 };
 use crate::palette::{ACCENT, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED, STALE, TILE, rgb};
 use easl_desktop::{BoardObject, Frame, GraphEdge, GraphNode, GraphSource, GraphStatus, KnowledgeGraph, Scene};
@@ -97,38 +97,47 @@ impl GraphTiles {
         state
     }
 
-    pub(super) fn scroll_at(&mut self, id: &str, rev: u64, delta: f64, body: Frame, position: [f64; 2]) -> Option<bool> {
+    /// Scrolls the detail under `position` in the graph whose `body` is drawn at `zoom`.
+    pub(super) fn scroll_at(
+        &mut self, id: &str, rev: u64, delta: f64, body: Frame, zoom: f64, position: [f64; 2],
+    ) -> Option<bool> {
         let tile = self.tiles.get_mut(id).filter(|tile| tile.rev == rev)?;
-        let layout = BodyLayout::new(body, true, tile.notice.is_some());
+        let layout = BodyLayout::new(body, zoom, true, tile.notice.is_some());
         if layout.detail?.contains(position) {
-            tile.detail.as_mut()?.scroll(delta)
+            tile.detail.as_mut()?.scroll(delta / zoom)
         } else {
             None
         }
     }
 
-    pub(super) fn scroll(&mut self, id: &str, rev: u64, delta: f64) -> Option<bool> {
-        self.tiles.get_mut(id).filter(|tile| tile.rev == rev)?.detail.as_mut()?.scroll(delta)
+    pub(super) fn scroll(&mut self, id: &str, rev: u64, delta: f64, zoom: f64) -> Option<bool> {
+        self.tiles.get_mut(id).filter(|tile| tile.rev == rev)?.detail.as_mut()?.scroll(delta / zoom)
     }
 
-    pub(super) fn paint(&mut self, object: &BoardObject, frame: Frame, _board: &Scene, cx: &mut Context<Viewer>) -> Option<Div> {
+    pub(super) fn paint(
+        &mut self, object: &BoardObject, frame: Frame, zoom: f64, _board: &Scene, cx: &mut Context<Viewer>,
+    ) -> Option<Div> {
         let body = div().relative().w(pixels(frame.w)).h(pixels(frame.h)).overflow_hidden();
         let graph = match object.knowledge()? {
             Ok(graph) => graph,
-            Err(error) => return Some(body.child(notice(error))),
+            Err(error) => return Some(body.child(notice(error, zoom))),
         };
+        let scale = zoom as f32;
+        let px = |length: f32| px(length * scale);
+        let text = |text: &str| ZoomText::new(text.to_owned(), scale);
         let (detail, problem) = match self.tiles.get_mut(&object.id).filter(|state| state.rev == object.rev) {
             Some(state) => (state.detail.as_mut(), state.notice.as_deref()),
             None => (None, None),
         };
         let expanded = detail.as_deref().map(|detail| detail.node);
-        let layout = BodyLayout::new(frame, expanded.is_some(), problem.is_some());
-        let placement = Placement::new(layout.graph, graph.size);
+        let layout = BodyLayout::new(frame, zoom, expanded.is_some(), problem.is_some());
+        let placement = Placement::new(layout.graph, zoom, graph.size);
         let panel = layout.detail.zip(detail);
         let mut prepare = None;
         let drawer = panel.map(|(panel, detail)| {
-            let width = (panel.w - 18.).floor().clamp(1., f64::from(u16::MAX)) as u16;
-            let visible = ((panel.h - DETAIL_HEADER - 1.) / PREVIEW_LINE).floor().max(0.) as usize;
+            // The edges of the tile and of the panel are 1 px at every zoom.
+            let width = ((panel.w + 4.) / zoom - 22. + 1e-6).clamp(1., f64::from(u16::MAX)) as u16;
+            let visible = whole_rows(panel.h - (DETAIL_HEADER + 1.) * zoom, PREVIEW_LINE * zoom);
             let node = &graph.nodes[detail.node];
             let current = detail.rows.as_ref().filter(|rows| rows.width == width);
             detail.visible = if current.is_some() { visible } else { 0 };
@@ -136,22 +145,23 @@ impl GraphTiles {
                 prepare = node.detail.as_ref().map(|text| (detail.node, width, Arc::clone(text)));
             }
             let content = current.map_or_else(
-                || div().px_2().text_size(px(11.)).text_color(rgb(MUTED)).child("Preparing detail…"),
+                || div().px(px(8.)).text_size(px(11.)).text_color(rgb(MUTED)).child(text("Preparing detail…")),
                 |wrapped| {
                     detail.offset = detail.offset.min(wrapped.count.saturating_sub(detail.visible) as f64);
-                    note_markdown::paint(&wrapped.rows, detail.offset as usize, detail.visible, detail.visible as f64 * PREVIEW_LINE, 1., None)
+                    let height = detail.visible as f64 * PREVIEW_LINE * zoom;
+                    note_markdown::paint(&wrapped.rows, detail.offset as usize, detail.visible, height, [scale; 2], None)
                 },
             );
             placed(panel, frame)
                 .border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL)).overflow_hidden()
-                .child(div().h(pixels(DETAIL_HEADER)).flex().items_center().gap_2().px_2()
+                .child(div().h(px(DETAIL_HEADER as f32)).flex().items_center().gap(px(8.)).px(px(8.))
                     .text_size(px(11.)).text_color(rgb(INK))
-                    .child(div().flex_1().truncate().child(node.name.clone()))
-                    .child(div().text_color(rgb(MUTED)).child("Close ×")))
+                    .child(div().flex_1().truncate().child(text(&node.name)))
+                    .child(div().text_color(rgb(MUTED)).child(text("Close ×"))))
                 .child(content)
         });
         let banner = problem.map(|problem| {
-            div().absolute().bottom_0().left_0().w_full().child(notice(problem))
+            div().absolute().bottom_0().left_0().w_full().child(notice(problem, zoom))
         });
         if let Some((node, width, text)) = prepare {
             self.prepare_detail(object, node, width, text, cx);
@@ -163,7 +173,7 @@ impl GraphTiles {
             .children(drawer)
             .children(banner)
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                viewer.graph_press((&id, rev), layout.detail, placement, event, window, cx);
+                viewer.graph_press((&id, rev), (layout.detail, placement, zoom), event, window, cx);
             })))
     }
 
@@ -203,9 +213,9 @@ struct BodyLayout {
 }
 
 impl BodyLayout {
-    fn new(frame: Frame, expanded: bool, notice: bool) -> Self {
-        let available = (frame.h - if notice { NOTICE_HEIGHT } else { 0. }).max(0.);
-        let drawer = if expanded { (available * 0.62).max(44.).min(available) } else { 0. };
+    fn new(frame: Frame, zoom: f64, expanded: bool, notice: bool) -> Self {
+        let available = (frame.h - if notice { NOTICE_HEIGHT * zoom } else { 0. }).max(0.);
+        let drawer = if expanded { (available * 0.62).max(44. * zoom).min(available) } else { 0. };
         let graph = Frame { h: available - drawer, ..frame };
         let detail = expanded.then_some(Frame {
             x: frame.x + 1., y: frame.y + graph.h, w: frame.w - 2., h: drawer,
@@ -216,14 +226,16 @@ impl BodyLayout {
 
 #[derive(Clone, Copy)]
 struct Placement {
+    /// How large the graph is, on a tile drawn at `zoom`.
     scale: f64,
+    zoom: f64,
     bounds: Frame,
 }
 
 impl Placement {
-    fn new(room: Frame, [width, height]: [f64; 2]) -> Option<Self> {
-        let scale = (room.w / width).min(room.h / height).min(1.);
-        (scale > 0.).then_some(Self { scale, bounds: Frame {
+    fn new(room: Frame, zoom: f64, [width, height]: [f64; 2]) -> Option<Self> {
+        let scale = (room.w / width).min(room.h / height).min(zoom);
+        (scale > 0.).then_some(Self { scale, zoom, bounds: Frame {
             x: room.x + (room.w - width * scale) / 2.,
             y: room.y + (room.h - height * scale) / 2.,
             w: width * scale,
@@ -240,10 +252,20 @@ impl Placement {
         }
     }
 
+    /// Whether the graph shows text.
+    fn legible(self) -> bool {
+        self.scale >= MIN_TEXT_SCALE * self.zoom
+    }
+
+    /// The size of text that has `size` in the graph and at least `least` at 100%.
+    fn text(self, size: f64, least: f64) -> gpui::Pixels {
+        pixels((size * self.scale).max(least * self.zoom))
+    }
+
     fn hit(self, graph: &KnowledgeGraph, position: [f64; 2]) -> Option<(usize, Part)> {
         let p = [(position[0] - self.bounds.x) / self.scale, (position[1] - self.bounds.y) / self.scale];
         let (index, node) = graph.nodes.iter().enumerate().find(|(_, node)| node.frame.contains(p))?;
-        if self.scale < MIN_TEXT_SCALE {
+        if !self.legible() {
             return Some((index, Part::Body));
         }
         let badges = Badges::new(node);
@@ -282,9 +304,10 @@ fn placed(frame: Frame, parent: Frame) -> Div {
         .w(pixels(frame.w)).h(pixels(frame.h))
 }
 
-fn notice(message: &str) -> Div {
-    div().h(pixels(NOTICE_HEIGHT)).px_2().flex().items_center().bg(rgb(PANEL))
-        .text_size(px(11.)).text_color(rgb(STALE)).child(div().truncate().child(message.to_owned()))
+fn notice(message: &str, zoom: f64) -> Div {
+    div().h(pixels(NOTICE_HEIGHT * zoom)).px(pixels(8. * zoom)).flex().items_center().bg(rgb(PANEL))
+        .text_size(pixels(11. * zoom)).text_color(rgb(STALE))
+        .child(div().truncate().child(ZoomText::new(message.to_owned(), zoom as f32)))
 }
 
 fn paint_graph(graph: &Arc<KnowledgeGraph>, placement: Placement, body: Frame, expanded: Option<usize>) -> Div {
@@ -294,7 +317,7 @@ fn paint_graph(graph: &Arc<KnowledgeGraph>, placement: Placement, body: Frame, e
         let curves = Arc::clone(graph);
         surface = surface.child(canvas(|_, _, _| (), move |bounds, (), window, _| {
             let point_at = |[x, y]: [f64; 2]| point(bounds.origin.x + pixels(x * scale), bounds.origin.y + pixels(y * scale));
-            let mut lines = PathBuilder::stroke(pixels((1.4 * scale).max(0.75)));
+            let mut lines = PathBuilder::stroke(placement.text(1.4, 0.75));
             // Multiple edges can share a tip; an even-odd fill would erase their arrowheads.
             let mut heads = PathBuilder::fill()
                 .with_style(PathStyle::Fill(FillOptions { fill_rule: FillRule::NonZero }));
@@ -319,7 +342,7 @@ fn paint_graph(graph: &Arc<KnowledgeGraph>, placement: Placement, body: Frame, e
     surface = surface.children(graph.nodes.iter().enumerate().map(|(index, node)| {
         paint_node(node, placement, expanded == Some(index))
     }));
-    if scale >= MIN_TEXT_SCALE {
+    if placement.legible() {
         surface = surface.children(graph.edges.iter().filter_map(|edge| edge_label(edge, placement)));
     }
     surface
@@ -329,17 +352,18 @@ fn edge_label(edge: &GraphEdge, placement: Placement) -> Option<Div> {
     let label = edge.label.as_deref()?;
     let [start, a, b, end] = edge.curve;
     let half = |d: usize| (start[d] + 3. * (a[d] + b[d]) + end[d]) / 8.;
-    let scale = placement.scale;
+    let (scale, zoom) = (placement.scale, placement.zoom);
     let looping = start[0] == end[0] + 1.;
-    let width = if looping { 110. * scale } else { ((end[0] - start[0]).abs() * scale).min(150.) };
+    let width = if looping { 110. * scale } else { ((end[0] - start[0]).abs() * scale).min(150. * zoom) };
     let left = half(0) * scale - if looping { 12. * scale } else { width / 2. };
     Some(div().absolute()
         .left(pixels(left.max(0.)))
-        .top(pixels(half(1) * scale - 8.))
+        .top(pixels(half(1) * scale - 8. * zoom))
         .w(pixels(width))
-        .h(px(16.)).flex().justify_center().items_center()
-        .text_size(pixels((11. * scale).max(8.5)))
-        .child(div().px_1().rounded_sm().bg(rgb(TILE)).text_color(rgb(MUTED)).truncate().child(label.to_owned())))
+        .h(pixels(16. * zoom)).flex().justify_center().items_center()
+        .text_size(placement.text(11., 8.5))
+        .child(div().px(pixels(4. * zoom)).rounded(pixels(2. * zoom)).bg(rgb(TILE)).text_color(rgb(MUTED)).truncate()
+            .child(ZoomText::new(label.to_owned(), zoom as f32))))
 }
 
 fn status_color(status: GraphStatus) -> u32 {
@@ -357,37 +381,38 @@ fn paint_node(node: &GraphNode, placement: Placement, expanded: bool) -> Div {
     let frame = placement.frame(node.frame);
     let surface = placed(frame, placement.bounds).rounded(pixels(6. * scale)).bg(rgb(RAISED))
         .border_color(rgb(if expanded { ACCENT } else { HAIRLINE }))
-        .when(expanded || scale >= MIN_TEXT_SCALE, |node| node.border_1())
+        .when(expanded || placement.legible(), |node| node.border_1())
         .when(node.detail.is_some(), |node| node.cursor_pointer())
         .overflow_hidden();
-    if scale < MIN_TEXT_SCALE {
+    if !placement.legible() {
         return surface;
     }
+    let text = |text: &str| ZoomText::new(text.to_owned(), placement.zoom as f32);
     let badges = Badges::new(node);
     let left = node.frame.x + 8.;
     let right = badges.status.or(badges.source).map_or(node.frame.x + node.frame.w, |first| first.x) - 8.;
     let y = if node.detail.is_some() { node.frame.y + BADGE_TOP } else { node.frame.y + (node.frame.h - BADGE_HEIGHT) / 2. };
     let name = placement.frame(Frame { x: left, y, w: right - left, h: BADGE_HEIGHT });
     let content = placed(name, frame).flex().items_center().text_color(rgb(INK))
-        .text_size(pixels((14. * scale).max(9.))).child(div().truncate().child(node.name.clone()));
+        .text_size(placement.text(14., 9.)).child(div().truncate().child(text(&node.name)));
     let excerpt = div().absolute().left(pixels(8. * scale)).right(pixels(8. * scale)).top(pixels(32. * scale))
-        .text_size(pixels((11. * scale).max(8.))).line_height(pixels((14. * scale).max(9.)))
-        .text_color(rgb(MUTED)).children(node.excerpt.iter().map(|line| div().truncate().child(line.to_string())));
+        .text_size(placement.text(11., 8.)).line_height(placement.text(14., 9.))
+        .text_color(rgb(MUTED)).children(node.excerpt.iter().map(|line| div().truncate().child(text(line))));
     let status = node.status.zip(badges.status).map(|(status, rect)| {
-        pill(placement.frame(rect), frame, status.label().into(), status_color(status), scale)
+        pill(placement.frame(rect), frame, status.label().into(), status_color(status), placement)
     });
     let source = badges.source.map(|rect| {
         let count = node.sources.len();
         let label = if count == 1 { "Source".into() } else { format!("{count} sources") };
-        pill(placement.frame(rect), frame, label, ACCENT, scale).cursor_pointer()
+        pill(placement.frame(rect), frame, label, ACCENT, placement).cursor_pointer()
     });
     surface.child(content).child(excerpt).children(status).children(source)
 }
 
-fn pill(frame: Frame, parent: Frame, label: String, color: u32, scale: f64) -> Div {
+fn pill(frame: Frame, parent: Frame, label: String, color: u32, placement: Placement) -> Div {
     placed(frame, parent).rounded(pixels(frame.h / 2.)).bg(rgb(HIGHLIGHT))
-        .flex().items_center().justify_center().text_size(pixels((11. * scale).max(8.5)))
-        .text_color(rgb(color)).child(div().truncate().child(label))
+        .flex().items_center().justify_center().text_size(placement.text(11., 8.5))
+        .text_color(rgb(color)).child(div().truncate().child(ZoomText::new(label, placement.zoom as f32)))
 }
 
 fn source_problem(source: &GraphSource, scene: &Scene) -> String {
@@ -408,8 +433,7 @@ impl Viewer {
     fn graph_press(
         &mut self,
         (id, rev): (&str, u64),
-        drawer: Option<Frame>,
-        placement: Option<Placement>,
+        (drawer, placement, zoom): (Option<Frame>, Option<Placement>, f64),
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -427,7 +451,7 @@ impl Viewer {
             .filter(|object| object.id == id && object.rev == rev) else { return };
         let Some(Ok(graph)) = object.knowledge() else { return };
         if let Some(panel) = drawer.filter(|panel| panel.contains(position)) {
-            if position[1] < panel.y + DETAIL_HEADER && position[0] >= panel.x + panel.w - 56. {
+            if position[1] < panel.y + DETAIL_HEADER * zoom && position[0] >= panel.x + panel.w - 56. * zoom {
                 self.graphs.state(id, rev).detail = None;
                 cx.notify();
             }
@@ -511,7 +535,7 @@ mod tests {
             }]}}
         }"#).unwrap();
         let graph = object.knowledge().unwrap().unwrap();
-        let placement = Placement::new(object.frame, graph.size).unwrap();
+        let placement = Placement::new(object.frame, 1., graph.size).unwrap();
         let node = placement.frame(graph.nodes[0].frame);
         let y = node.y + 16.;
         assert_eq!(placement.hit(graph, [node.x + 12., y]), Some((0, Part::Body)));

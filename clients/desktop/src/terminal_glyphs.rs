@@ -3,7 +3,7 @@
 //! leaves gaps between rows.
 
 use crate::viewer::paint as paint_path;
-use gpui::{Bounds, ContentMask, Corners, PathBuilder, Pixels, Window, point, px, quad, size, transparent_black};
+use gpui::{Bounds, ContentMask, Corners, PathBuilder, Pixels, Point, Window, point, px, quad, size, transparent_black};
 
 /// A cell in device pixels, and the width of a light line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,10 +173,10 @@ fn lines([up, right, down, left]: [u8; 4], Cell { w, h, line }: Cell, fill: &mut
     }
 }
 
-/// Paints a [`curved`] character over the cell at `bounds`, whose light lines are `line` wide.
-pub(super) fn paint(ch: char, bounds: Bounds<Pixels>, line: Pixels, cell: Cell, color: u32, window: &mut Window) {
+/// Paints a [`curved`] character over the cell at `bounds`, whose light lines are `line` wide and
+/// begin at `lines`: an upright one's left, and a level one's top.
+pub(super) fn paint(ch: char, bounds: Bounds<Pixels>, lines: Point<Pixels>, line: Pixels, color: u32, window: &mut Window) {
     let (w, h) = (bounds.size.width, bounds.size.height);
-    let unit = line / cell.line as f32;
     let at = |x: f32, y: f32| bounds.origin + point(w * x, h * y);
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         // The corner of a box whose other sides are outside the cell.
@@ -200,7 +200,7 @@ pub(super) fn paint(ch: char, bounds: Bounds<Pixels>, line: Pixels, cell: Cell, 
         };
         match ch {
             '╭' | '╮' | '╯' | '╰' => {
-                let (x, y) = (unit * ((cell.w - cell.line) / 2) as f32, unit * ((cell.h - cell.line) / 2) as f32);
+                let Point { x, y } = lines - bounds.origin;
                 let (right, below) = (matches!(ch, '╭' | '╰'), matches!(ch, '╭' | '╮'));
                 let radius = if right { w - x } else { x + line };
                 let side = size(w * 3., h * 3.);
