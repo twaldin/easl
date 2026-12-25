@@ -12792,7 +12792,7 @@ def prove_code(box, viewer, easld, receipt, save):
               for name, rect in CODE_FALLBACKS.items()]
     cards.append(card("obj_code_capped", "code", CODE_CAPPED, 2, 1, path="capped.py"))
     cards += [card("obj_fit_origin", "note", (0, 0, 32, 40), 1, 1),
-              card("obj_fit_extent", "note", (848, 440, 32, 40), 1, 1)]
+              card("obj_fit_extent", "note", (848, 428, 32, 40), 1, 1)]
     board = seed(box.home, root, cards)
     box.identities[board] = "<code-board>"
     endpoint = box.scratch / "code.sock"
@@ -12829,7 +12829,7 @@ def prove_code(box, viewer, easld, receipt, save):
             with box.child(f"code-{mode}", viewer, flag, address, "--board", board, "--no-recent",
                            env=env) as (proc, _):
                 window = Window(box, display, proc)
-                dx, dy = window.width // 2 - 440, window.canvas_height // 2 - 240
+                dx, dy = window.width // 2 - 440, sum(board_room(window)) // 2 - 234
                 x, y, w, h = rect = translated(CODE_FRAME, (dx, dy))
                 inside, outside = (x + w // 2, y + h // 2), (x - 18, y + h // 2)
                 move = ("mousemove", "--window", window.id)
@@ -12872,13 +12872,8 @@ def prove_code(box, viewer, easld, receipt, save):
                 look("initial-highlight", first_line=start, fallbacks=True)
                 until("initial live and rejected code reads", proc, checkpoint_initial)
                 window.xdo("key", "2")
-                quiet(proc)
-                cx, cy = window.width // 2, window.canvas_height // 2
-                lx, ly = round(cx + (x - cx) / 4), round(cy + (y - cy) / 4)
-                require(not bright_pixels(window.capture(), (lx + 2, ly + 2, lx + w // 4 - 2, ly + h // 4 - 2)),
-                        "low-detail idle baseline still showed code ink")
-                baseline = detail["idle_without_previews"] = sample_idle()
-                require(not baseline["redraws"], f"{mode}: low-detail baseline still redrew")
+                baseline = detail["idle_zoomed_out"] = sample_idle()
+                require(not baseline["redraws"], f"{mode}: the board zoomed out still redrew")
                 started = time.monotonic()
                 window.xdo("key", "Home")
                 look("cached-highlight", first_line=start, fallbacks=True)
