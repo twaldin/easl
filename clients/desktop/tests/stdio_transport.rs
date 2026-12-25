@@ -1574,9 +1574,12 @@ fn group_titles_and_shape_text_are_saved_as_viewer_steps(listener: &TcpListener)
             ("obj_s", "shape", "text", "", json!({"kind": "rect"})),
         ];
         for (step, (id, kind, prop, text, props)) in (1..).zip(labels) {
+            // A text's own box follows it.
+            let room = (prop == "text" && !text.is_empty()).then_some([4., 8., 120., 26.]);
             let save = EditAction::Label {
                 id: id.into(),
                 rev: step,
+                frame: room.map(|[x, y, w, h]| Frame { x, y, w, h }),
                 prop,
                 text: text.into(),
             };
@@ -1586,13 +1589,14 @@ fn group_titles_and_shape_text_are_saved_as_viewer_steps(listener: &TcpListener)
             } else {
                 json!(text)
             };
-            peer.expect_edit(
-                "object.update",
-                json!({
-                    "board": BOARD, "opening": "o1", "viewer": VIEWER, "step": step,
-                    "id": id, "rev": step, "props": {prop: written}
-                }),
-            )
+            let mut write = json!({
+                "board": BOARD, "opening": "o1", "viewer": VIEWER, "step": step,
+                "id": id, "rev": step, "props": {prop: written}
+            });
+            if let Some([x, y, w, h]) = room {
+                write["frame"] = json!({"x": x, "y": y, "w": w, "h": h});
+            }
+            peer.expect_edit("object.update", write)
             .await;
             let object = json!({
                 "id": id, "type": kind, "z": 1, "rev": step + 1, "frame": frame, "props": props

@@ -172,6 +172,9 @@ impl Viewer {
             self.step_walkthrough(heading, window, cx);
             return;
         }
+        if self.text_action(action, window, cx) {
+            return;
+        }
         let viewport = self.viewport(window);
         let typing = asked != Asked::Context
             && (self.terminals.typing().is_some() || self.browsers.typing(self.selection.single()));

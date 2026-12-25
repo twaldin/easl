@@ -22,7 +22,7 @@ from prove_attention_x11 import AttentionWire
 from prove_x11 import (config_dir, 
     PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, canvas_outline, identical, interrupts,
     isolate, match, owned_terminal_board, owned_terminal_pid, quiet, record, reply_to, require,
-    scrimmed, sha256, software_display, switcher_state, terminal_damage, terminal_glyphs, view_menu_rows,
+    sha256, software_display, switcher_state, terminal_damage, terminal_glyphs, view_menu_rows,
 )
 
 
@@ -499,15 +499,8 @@ class Replay(m7.Replay):
             enter([middle])
             self.press(shortcut)
             if label == "new-note":
-                def editor(image):
-                    require(scrimmed(win, image), "note editor closed")
-                    return dict(editor=True)
-
-                self.shot("n12-new-note-editor", editor)
                 self.type("Scope exit note")
-                self.press("Return")
-                self.type("A fresh canvas tile")
-                self.press("ctrl+Return")
+                self.press("Escape")
 
                 def created():
                     new = self.objects().keys() - baseline.keys()

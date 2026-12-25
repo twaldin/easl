@@ -55,7 +55,7 @@ pub use work_feed::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkS
 pub use language_server::{Answer as CodeAnswer, CodeHost, LanguageServer, Place, Position, Question, ServerConfig, Symbol};
 #[cfg(unix)]
 pub use live::{authenticate_peer, probe_local_socket};
-pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt};
+pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt, write_edits};
 #[cfg(feature = "viewer")]
 pub use live::{AttentionLifecycle, follow_board_attention};
 #[cfg(feature = "viewer")]
@@ -221,10 +221,11 @@ pub enum EditAction {
         markdown: Option<String>,
     },
     /// A group's title or a shape's text, as `prop` names it, `title` or `text`: an empty one
-    /// removes it.
+    /// removes it. A text's own box follows it to `frame`.
     Label {
         id: String,
         rev: u64,
+        frame: Option<Frame>,
         prop: &'static str,
         text: String,
     },
@@ -1167,6 +1168,8 @@ fn edit_request(
         id: &'a str,
         opening: &'a str,
         rev: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        frame: Option<Frame>,
         props: P,
     }
 
@@ -1442,6 +1445,7 @@ fn edit_request(
                 id,
                 opening,
                 rev: *rev,
+                frame: None,
                 props: Text {
                     title: title.as_deref().map(titled),
                     markdown: markdown.as_deref(),
@@ -1451,6 +1455,7 @@ fn edit_request(
         EditAction::Label {
             id,
             rev,
+            frame,
             prop,
             text,
         } => encode(
@@ -1460,6 +1465,7 @@ fn edit_request(
                 id,
                 opening,
                 rev: *rev,
+                frame: *frame,
                 props: HashMap::from([(*prop, titled(text))]),
             },
         ),
@@ -1470,6 +1476,7 @@ fn edit_request(
                 id,
                 opening,
                 rev: *rev,
+                frame: None,
                 props: serde_json::json!({"follow": enabled}),
             },
         ),
@@ -1480,6 +1487,7 @@ fn edit_request(
                 id,
                 opening,
                 rev: *rev,
+                frame: None,
                 // Null takes the prop away.
                 props: serde_json::json!({"viewed": (!viewed.is_empty()).then_some(viewed)}),
             },

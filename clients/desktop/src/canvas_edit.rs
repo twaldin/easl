@@ -2,6 +2,7 @@ use super::Viewer;
 use super::changes_actions::ReviewStep;
 use super::changes_tiles::Viewed;
 use super::close_tiles::Closed;
+use super::note_editor::{NoteEditor, Texts, Wrote};
 use easl_desktop::{
     Arrow, ArrowEndpoint, BatchEdit, BoardObject, Camera, Drawing, DrawingChange, DrawingStyle,
     Edit, EditAction, EditOutcome, Frame, INK_POINTS, Kind, QuestionStep, Scene, ShapeKind, TransportError,
@@ -967,6 +968,8 @@ pub(super) enum Drag {
     Marquee(Pointer),
     Ink(Freehand),
     Lasso(Lasso),
+    /// Selects in the text that is typed.
+    Text([f64; 2]),
 }
 
 impl Drag {
@@ -984,6 +987,7 @@ impl Drag {
                 Self::Object(gesture) => Some(gesture.pointer.at),
                 Self::Draw(gesture) => Some(gesture.pointer.at),
                 Self::Click(pointer, ..) | Self::Marquee(pointer) => Some(pointer.at),
+                Self::Text(at) => Some(at),
                 Self::Ink(path) | Self::Lasso(Lasso { path, .. }) => path.points.last().map(|sample| sample.at),
                 Self::Pan(_) => unreachable!(),
             }
@@ -1118,6 +1122,11 @@ impl Gesture {
         old != self.preview
     }
 
+    /// The pointer has not moved it.
+    pub fn still(&self) -> bool {
+        self.pointer.clicked()
+    }
+
     pub fn clicked(&self) -> Option<&str> {
         (self.batch.is_some() && self.pointer.clicked()).then_some(self.id.as_str())
     }
@@ -1231,6 +1240,8 @@ pub(super) struct Edits {
     review_replay: Option<ReviewReplay>,
     /// The reviews that the undo or redo first in the queue goes past, refused in the same press.
     passed: Vec<u64>,
+    /// What is typed on the board, and what of it the host does not have yet.
+    pub(super) texts: Texts,
     pub(super) stroke_failure: u64,
     pub stroke_notice: Option<SharedString>,
     pub notice: Option<SharedString>,
@@ -1325,9 +1336,8 @@ fn current_style(object: &BoardObject, change: DrawingChange) -> Option<DrawingC
 
 enum PendingAction {
     Frame(Gesture),
-    /// The note editor's new note, or its text, a group's title or a shape's text, with what the
-    /// notice says once the host takes it.
-    Note(&'static str),
+    /// What was typed ([`Texts`]), which says itself what came of it.
+    Text,
     Terminal,
     /// The terminal of Edit Here.
     Editor,
@@ -1351,24 +1361,10 @@ enum PendingAction {
     Replay(Replay),
 }
 
-/// What the notice says once the host takes the note editor's `action`.
-pub(super) fn saved(action: &EditAction) -> &'static str {
-    match action {
-        EditAction::CreateNote { .. } => "Note created.",
-        EditAction::CreateDrawing {
-            drawing: Drawing::Text(_),
-            ..
-        } => "Text created.",
-        EditAction::Label { prop: "title", .. } => "Group renamed.",
-        EditAction::Label { .. } => "Text saved.",
-        _ => "Note saved.",
-    }
-}
-
 /// Selection and editor effects of an edit's verdict.
 #[derive(Debug, PartialEq)]
 pub(super) enum Finished {
-    /// Not the editor's: a frame, a deletion, or a replay, which only the notice reports.
+    /// A frame, a deletion, or a replay, which only the notice reports.
     Edit,
     Grouped(String),
     Pasted { ids: Vec<String>, group: Option<String>, bounds: Frame, first: Frame },
@@ -1380,11 +1376,9 @@ pub(super) enum Finished {
     Code(String),
     GoToCode(CodeCreation),
     Ungrouped(Selection),
-    /// The editor's write landed: the ID of the note it created, if it created one.
-    Saved(Option<String>),
-    /// The editor's write did not land, as the notice says.
-    Unsaved,
     Closed(Closed),
+    /// What was typed made this object.
+    Typed(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1397,17 +1391,6 @@ pub(super) enum CodeCreation {
 impl Edits {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
-    }
-
-    /// The note editor's write is on its way.
-    pub fn saving(&self) -> bool {
-        matches!(
-            self.pending,
-            Some(Pending {
-                action: PendingAction::Note(_),
-                ..
-            })
-        )
     }
 
     /// The host still makes a new terminal.
@@ -1439,7 +1422,8 @@ impl Edits {
         } else if matches!(pending, Some(Pending { action: PendingAction::Ink(_), .. })) {
             self.warn_stroke("Stroke save unconfirmed.");
         }
-        if pending.is_some_and(|pending| !matches!(pending.action, PendingAction::Ink(_))) {
+        self.texts.lost();
+        if pending.is_some_and(|pending| !matches!(pending.action, PendingAction::Ink(_) | PendingAction::Text)) {
             self.notice = Some(format!("{reason}. {UNKNOWN_EDIT}").into());
         }
         self.queued.clear();
@@ -1448,11 +1432,11 @@ impl Edits {
             return;
         }
         self.viewer.clear();
-        self.undo.retain(|step| self.reviews.contains_key(step));
+        self.undo.retain(|step| self.reviews.contains_key(step) || self.texts.let_go.contains_key(step));
         self.redo.retain(|step| self.reviews.contains_key(step));
         self.styles.clear();
         // A redo that git still runs keeps its number.
-        if self.reviews.is_empty() && !self.reviewing {
+        if self.reviews.is_empty() && !self.reviewing && self.texts.let_go.is_empty() {
             self.next = 0;
         }
     }
@@ -1543,6 +1527,49 @@ impl Edits {
         {
             gesture.preview = None;
         }
+        self.texts.observe(scene);
+    }
+
+    /// What was typed is left: it is a step of its own from now on, and goes to the host once that
+    /// takes it.
+    pub fn leave_text(&mut self, mut editor: NoteEditor) {
+        if editor.step.is_none() {
+            self.next += 1;
+            editor.step = Some(self.next);
+        }
+        self.texts.left.push(editor);
+    }
+
+    /// Their version of a text stays, and undo brings back `editor` with what was typed.
+    pub fn let_go_text(&mut self, editor: NoteEditor) {
+        self.next += 1;
+        self.texts.let_go.insert(self.next, editor);
+        self.landed(self.next);
+    }
+
+    /// Makes the note that is typed, which so is a tile from the start.
+    pub fn make_text(&mut self, epoch: u64) -> Option<Edit> {
+        if self.busy() {
+            return None;
+        }
+        self.next += 1;
+        let step = self.next;
+        let editor = self.texts.open.as_mut()?;
+        editor.step = Some(step);
+        let action = editor.creation();
+        editor.sending(step);
+        Some(self.request(epoch, step, action, PendingAction::Text))
+    }
+
+    /// The first text that was typed and left, and that the host takes now.
+    fn next_text(&mut self, scene: &Scene) -> Option<Edit> {
+        let (editor, action) = self.texts.next(scene)?;
+        let step = *editor.step.get_or_insert_with(|| {
+            self.next += 1;
+            self.next
+        });
+        editor.sending(step);
+        Some(self.request(scene.epoch, step, action, PendingAction::Text))
     }
 
     fn name_viewer(&mut self) {
@@ -1613,6 +1640,7 @@ impl Edits {
     /// Deletes `ids` in one step. The host takes several at once, but each terminal alone.
     pub fn close(&mut self, scene: &Scene, mut ids: Vec<String>, after: Closed) -> Option<Edit> {
         ids.retain(|id| scene.object(id).is_some());
+        self.texts.forget(&ids);
         let (mut rest, mut together): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| scene.terminal(id).is_some());
         let action = if together.len() > 1 {
             EditAction::Batch { rev: scene.revision, edit: BatchEdit::Delete { ids: together } }
@@ -1635,8 +1663,7 @@ impl Edits {
         Some(self.request(scene.epoch, step, EditAction::Delete { id }, action))
     }
 
-    /// The note editor's new note, its text, a group's title or a shape's text, or what else is a
-    /// step of its own.
+    /// A new object, or what else is a step of its own.
     pub fn author(&mut self, epoch: u64, action: EditAction) -> Edit {
         self.next += 1;
         let pending = match action {
@@ -1655,7 +1682,7 @@ impl Edits {
                 ..
             } => PendingAction::Paste { notice: notice.clone(), group: group.clone() },
             EditAction::Batch { edit: BatchEdit::Arrange { .. }, .. } => PendingAction::Arrange,
-            _ => PendingAction::Note(saved(&action)),
+            _ => PendingAction::Text,
         };
         self.request(epoch, self.next, action, pending)
     }
@@ -1769,6 +1796,10 @@ impl Edits {
     }
 
     pub fn next_queued_edit(&mut self, scene: &Scene) -> Option<Edit> {
+        // Before an undo, which so takes back all that was typed.
+        if !self.busy() && let Some(edit) = self.next_text(scene) {
+            return Some(edit);
+        }
         while !self.busy() {
             if self.reviewing && matches!(self.queued.front(), Some((QueuedEdit::Replay(_), _))) {
                 return None;
@@ -1859,6 +1890,11 @@ impl Edits {
             }
             return None;
         };
+        if let Some(editor) = self.texts.let_go.remove(&step) {
+            self.undo.retain(|&local| local != step);
+            self.texts.left.push(editor);
+            return None;
+        }
         if let Some(review) = self.reviews.get(&step) {
             self.review_replay = Some(ReviewReplay { step, passed, direction, review: review.step.clone() });
             self.begin_review();
@@ -1886,6 +1922,7 @@ impl Edits {
         {
             self.styles.remove(&step);
             self.reviews.remove(&step);
+            self.texts.let_go.remove(&step);
         }
         self.undo.push_back(step);
     }
@@ -1916,10 +1953,28 @@ impl Edits {
         {
             self.stroke_notice = None;
         }
-        let note = matches!(pending.action, PendingAction::Note(_));
         if result.is_err() && matches!(pending.action, PendingAction::Close { begun: true, .. }) {
             // What went before the refusal can come back.
             self.landed(pending.step);
+        }
+        if matches!(pending.action, PendingAction::Text) {
+            if result.is_ok() {
+                self.undo.retain(|&step| step != pending.step);
+                self.landed(pending.step);
+                // It can land after a move that came later, as on the host.
+                let later = self.undo.iter().rev().take_while(|&&step| step >= pending.step).count();
+                let at = self.undo.len() - later;
+                self.undo.pop_back();
+                self.undo.insert(at, pending.step);
+            }
+            return match self.texts.wrote(pending.step, result) {
+                Wrote::Made(id) => Finished::Typed(id),
+                Wrote::Unmade => {
+                    self.undo.retain(|&step| step != pending.step);
+                    Finished::Edit
+                }
+                Wrote::Text => Finished::Edit,
+            };
         }
         if matches!(pending.action, PendingAction::Code { go_to: true }) {
             return match result {
@@ -1934,7 +1989,6 @@ impl Edits {
                 Ok(_) => unreachable!("edit response type follows its request"),
             };
         }
-        let mut saved = None;
         let text = match (pending.action, result) {
             (PendingAction::Frame(gesture), Ok(EditOutcome::Updated)) => {
                 self.landed(pending.step);
@@ -1943,16 +1997,6 @@ impl Edits {
                 } else {
                     "Moved."
                 }
-            }
-            (PendingAction::Note(done), Ok(EditOutcome::Created(id))) => {
-                self.landed(pending.step);
-                saved = Some(Some(id));
-                done
-            }
-            (PendingAction::Note(done), Ok(EditOutcome::Updated)) => {
-                self.landed(pending.step);
-                saved = Some(None);
-                done
             }
             (PendingAction::Terminal, Ok(EditOutcome::Created(id))) => {
                 self.landed(pending.step);
@@ -2153,24 +2197,16 @@ impl Edits {
             }
             (_, Err(TransportError::Unconfirmed)) => {
                 self.notice = Some(format!("Disconnected. {UNKNOWN_EDIT}").into());
-                return if note { Finished::Unsaved } else { Finished::Edit };
+                return Finished::Edit;
             }
             (_, Err(error)) => {
                 self.notice = Some(format!("Host refused edit: {error}").into());
-                return if note {
-                    Finished::Unsaved
-                } else {
-                    Finished::Edit
-                };
+                return Finished::Edit;
             }
             _ => unreachable!("edit response type follows its request"),
         };
         self.notice = Some(text.into());
-        match (note, saved) {
-            (false, _) => Finished::Edit,
-            (true, Some(created)) => Finished::Saved(created),
-            (true, None) => Finished::Unsaved,
-        }
+        Finished::Edit
     }
 }
 
@@ -3366,104 +3402,6 @@ mod tests {
         let reconnected = move_once(&mut edits, Ok(EditOutcome::Updated));
         assert_ne!(reconnected.viewer, first.viewer);
         assert_eq!(reconnected.step, 1);
-    }
-
-    #[test]
-    fn note_and_delete_steps_join_history_and_only_the_editors_report_to_it() {
-        let mut edits = Edits::default();
-        let created = edits.author(
-            1,
-            EditAction::CreateNote {
-                frame: Frame {
-                    x: 0.,
-                    y: 0.,
-                    w: 280.,
-                    h: 160.,
-                },
-                title: String::new(),
-                markdown: "hi".into(),
-            },
-        );
-        assert!(edits.saving());
-        edits.queue_replay(Replay::Undo);
-        assert_eq!(
-            edits.finish(Ok(EditOutcome::Created("obj_new".into()))),
-            Finished::Saved(Some("obj_new".into()))
-        );
-        let note = || EditAction::Note {
-            id: "obj_new".into(),
-            rev: 1,
-            title: None,
-            markdown: Some("hi!".into()),
-        };
-        let _ = edits.author(1, note());
-        let conflict = TransportError::Server {
-            code: "conflict".into(),
-            message: "stale".into(),
-        };
-        assert_eq!(edits.finish(Err(conflict)), Finished::Unsaved);
-        let deleted = close(&mut edits, &many(17), &["obj_note"]).unwrap();
-        assert!(edits.busy() && !edits.saving());
-        assert!(matches!(edits.finish(Ok(EditOutcome::Deleted)), Finished::Closed(_)));
-        assert_eq!(edits.notice.as_deref(), Some("Deleted."));
-        assert_eq!(edits.replay(1, Replay::Undo, None).unwrap().step, deleted.step);
-        edits.finish(Ok(EditOutcome::Replayed {
-            step: Some(deleted.step),
-            pushed: true,
-            retired: false,
-            kept: false,
-        }));
-        let undo = edits.replay(1, Replay::Undo, None).unwrap();
-        assert_eq!(undo.step, created.step, "the refused save left no step");
-        edits.finish(Ok(EditOutcome::Replayed {
-            step: Some(created.step),
-            pushed: true,
-            retired: false,
-            kept: false,
-        }));
-        let _ = edits.author(1, note());
-        edits.reset("Board closed");
-        assert!(!edits.saving());
-        assert_eq!(
-            edits.notice.as_deref(),
-            Some("Board closed. Pending edit outcome unknown.")
-        );
-    }
-
-    #[test]
-    fn a_group_title_or_a_shape_text_is_an_undoable_step_that_says_what_it_saved() {
-        let mut edits = Edits::default();
-        let replayed = |step| {
-            Ok(EditOutcome::Replayed {
-                step: Some(step),
-                pushed: true,
-                retired: false,
-                kept: false,
-            })
-        };
-        for (prop, notice) in [("title", "Group renamed."), ("text", "Text saved.")] {
-            let label = EditAction::Label {
-                id: "obj_x".into(),
-                rev: 1,
-                prop,
-                text: "x".into(),
-            };
-            let edit = edits.author(1, label);
-            assert!(edits.saving(), "{prop}");
-            assert_eq!(
-                edits.finish(Ok(EditOutcome::Updated)),
-                Finished::Saved(None)
-            );
-            assert_eq!(edits.notice.as_deref(), Some(notice));
-            let undo = edits.replay(1, Replay::Undo, None).unwrap();
-            assert_eq!((undo.action, undo.step), (EditAction::Undo, edit.step));
-            edits.finish(replayed(edit.step));
-            assert_eq!(edits.notice.as_deref(), Some("Undone."));
-            let redo = edits.replay(1, Replay::Redo, None).unwrap();
-            assert_eq!((redo.action, redo.step), (EditAction::Redo, edit.step));
-            edits.finish(replayed(edit.step));
-            assert_eq!(edits.notice.as_deref(), Some("Redone."));
-        }
     }
 
     #[test]

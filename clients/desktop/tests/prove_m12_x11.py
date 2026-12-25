@@ -22,7 +22,7 @@ import prove_m11_x11 as m11
 from prove_m8_x11 import visible_state
 from prove_x11 import (config_dir, 
     COLORS, DOCK_INSET, SIGNALS, THEME, LiveWire, Window, dock_span, identical, interrupts, isolate, match, owned_terminal_board,
-    quiet, record, require, rpc, scrimmed, sha256, software_display, until,
+    quiet, record, require, rpc, sha256, software_display, until,
 )
 
 TOOLS = ("Select", "Move", "Rectangle", "Ellipse", "Arrow", "Text", "Draw")
@@ -270,10 +270,8 @@ def prove_styles(proof, launch):
             proof.shot(f"toolbar-{label}-armed", lambda im: fill_pixels(proof, im, fill))
             if tool == "Text":
                 proof.click(*points[0])
-                proof.wait("Text opens the editor", lambda: require(scrimmed(proof.window, proof.window.capture()),
-                                                                    "Text editor is closed"))
                 proof.type("Room label")
-                proof.press("ctrl+Return")
+                proof.press("Return")
             else:
                 proof.drag_path(points)
             obj = proof.one_new(before, kind)

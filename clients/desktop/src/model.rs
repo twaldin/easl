@@ -355,6 +355,19 @@ impl BoardObject {
         self.preview.as_deref()
     }
 
+    /// A group with `text` as its title, or a shape with it as its text, as it shows before the
+    /// host has it.
+    #[cfg(feature = "viewer")]
+    pub fn showing(&self, text: &str) -> Self {
+        let mut object = self.clone();
+        if let Some(shape) = &mut object.shape {
+            shape.text = text_lines(text, false, BODY_LINES, BODY_COLUMNS).into();
+        } else {
+            object.title = Some(text.to_owned());
+        }
+        object
+    }
+
     /// Whether the host hides it: an archived question, which is still on the board.
     pub fn archived(&self) -> bool {
         self.archived

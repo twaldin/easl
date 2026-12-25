@@ -19,6 +19,7 @@ Each version's section is its GitHub release's notes.
 - Closing a terminal in Easl Desktop asks first, and on Linux names the programs that end with it. A title bar has a cross to close its tile.
 - A new terminal, note, page or file in Easl Desktop goes into the free space beside the selected tile, never on top of another one. A new terminal has the keys at once.
 - Double-click a title bar in Easl Desktop to see the tile at 100%, and again to go back. The middle button drags the board from anywhere.
+- In Easl Desktop you type in a note right on its tile: click its text, or press Enter. It is saved when you leave it, lists go on with Enter, and a click ticks a task box. If an agent changes the note meanwhile, both texts stay and you pick one.
 - Undo in Easl Desktop also takes back an answer to a question.
 - A Changes tile in Easl Desktop is now a review: a list of the files, line numbers, code colors, the words that changed in a line, files that fold, **Viewed** marks that the Mac app shares, and a filter. It follows the files as they change. Click a line's number to open the code there.
 - `easl render`, `easl view.snapshot` and `easl agent.read --block` work with only Easl Desktop open. A render draws every tile but call graphs as the app does, also on a background tab. Pictures are made on Linux only, and `view.snapshot` needs this version of `easld` on the board's machine too.

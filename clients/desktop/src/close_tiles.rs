@@ -40,6 +40,12 @@ impl Viewer {
     /// Closes the selected tiles. With `next`, the nearest tile left is selected, so that the same
     /// key closes that.
     pub(super) fn close_tiles(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // What was typed in them is saved first, so that undo brings that back too.
+        self.leave_text();
+        if self.edits.texts.saving() {
+            self.edits.texts.closing = Some(next);
+            return;
+        }
         if self.edits.busy() {
             return;
         }

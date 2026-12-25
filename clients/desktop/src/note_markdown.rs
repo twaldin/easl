@@ -15,6 +15,7 @@ use unicode_segmentation::UnicodeSegmentation;
 #[path = "note_rich.rs"]
 mod rich;
 use rich::{Align, StyleRun};
+pub(super) use rich::{BOLD, CODE, ITALIC, LINK, MARK, STRIKE, written};
 
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_ROWS: usize = 1536;
@@ -53,6 +54,8 @@ pub(super) struct Document {
 
 #[derive(Clone, Debug)]
 struct Block {
+    /// Where in the Markdown its text starts.
+    at: usize,
     text: Box<str>,
     links: Vec<InlineLink>,
     styles: Vec<StyleRun>,
@@ -140,6 +143,7 @@ impl Document {
         let mut shows = false;
         let mut open: Option<(Block, String)> = None;
         let (mut occurrences, mut requests) = (0, 0);
+        let mut at = 0;
         let mut lines = note_lines(markdown).peekable();
         'read: while let Some(mut line) = lines.next() {
             if !matches!(line.mermaid, Some(MermaidLine::Source))
@@ -171,7 +175,7 @@ impl Document {
                         source.push(SourceLine { text: "", spaces: 0, limit: 0 });
                     }
                     open = Some((Block {
-                        text: "".into(), kind: NoteKind::Code, quotes, list_columns, marker,
+                        at, text: "".into(), kind: NoteKind::Code, quotes, list_columns, marker,
                         links: Vec::new(), styles: Vec::new(), math: Vec::new(), fence: None, table: None,
                         continues: false,
                     }, String::new()));
@@ -202,6 +206,7 @@ impl Document {
                 {
                     lines.next();
                     shows = true;
+                    at = offset_in(markdown, line.text).unwrap_or(at);
                     let (mut cells, mut header) = (header, true);
                     loop {
                         if blocks.len() + table_cells + cells.len() >= row_limit {
@@ -211,7 +216,7 @@ impl Document {
                         table_cells += cells.len();
                         let (table, cut) = table_row(cells, aligns.clone(), header, &mut remaining);
                         blocks.push(Block {
-                            text: "".into(), kind: NoteKind::Prose, quotes, list_columns, marker,
+                            at, text: "".into(), kind: NoteKind::Prose, quotes, list_columns, marker,
                             links: Vec::new(), styles: Vec::new(), math: Vec::new(), fence: None,
                             table: Some(Box::new(table)), continues: false,
                         });
@@ -226,13 +231,15 @@ impl Document {
                             && next.marker.is_none() && (next.quotes, next.list_columns) == (line.quotes, line.list_columns))
                             .and_then(|next| rich::cells(next.text))
                             .filter(|next| next.len() <= aligns.len()) else { break };
-                        lines.next();
+                        at = lines.next().and_then(|line| offset_in(markdown, line.text)).unwrap_or(at);
                         cells = next;
                         header = false;
                     }
                     continue;
                 }
             }
+            // A line without text of its own is where the text before it was.
+            at = offset_in(markdown, line.text).unwrap_or(at);
             match line.kind {
                 NoteKind::Underline(level) => {
                     for block in blocks.iter_mut().rev() {
@@ -257,7 +264,10 @@ impl Document {
                 _ => {}
             }
             let (text, cut) = normalized(line.text.into(), line.spaces, line.kind, remaining, &mut []);
-            if let Some((_, source)) = &mut open {
+            if let Some((block, source)) = &mut open {
+                if source.is_empty() {
+                    block.at = at;
+                }
                 source.push_str(&text);
                 source.push('\n');
                 remaining = remaining.saturating_sub(text.len() + 1);
@@ -273,7 +283,7 @@ impl Document {
                 remaining -= text.len();
                 shows |= !text.trim().is_empty() || marker.len != 0 || line.kind == NoteKind::Rule;
                 blocks.push(Block {
-                    text, links: Vec::new(), kind: line.kind, quotes, list_columns, marker,
+                    at, text, links: Vec::new(), kind: line.kind, quotes, list_columns, marker,
                     styles: Vec::new(), math: Vec::new(), fence: None, table: None,
                     continues,
                 });
@@ -340,55 +350,8 @@ impl Document {
 
     pub(super) fn wrap_diagrams(&self, width: u16, diagrams: &[DiagramState]) -> Vec<Row> {
         let mut rows = Rows { items: Vec::new(), budget: self.row_limit };
-        let mut truncated = self.truncated;
-        for block in &self.blocks {
-            let inset = Inset::new(block, width);
-            let mut marker = block.marker;
-            if let Some(fence) = &block.fence {
-                let status = match fence.request.map(|index| diagrams.get(index)) {
-                    Ok(Some(DiagramState::Shown(Ok(diagram)) | DiagramState::Old(Ok(diagram)))) => {
-                        if !rows.push(block.kind, inset, marker, "".into(), Art::Diagram(diagram.clone())) {
-                            truncated = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    Ok(Some(DiagramState::Shown(Err(failure)) | DiagramState::Old(Err(failure)))) => Some(failure.label()),
-                    Ok(_) => None,
-                    Err(label) => Some(label),
-                };
-                if let Some(label) = status {
-                    if !rows.push(block.kind, inset, marker, label.into(), Art::Diagnostic) {
-                        truncated = true;
-                        break;
-                    }
-                    marker = Marker::default();
-                }
-                let source = fence.source.strip_suffix('\n').unwrap_or(&fence.source);
-                if !wrap_text(&mut rows, block.kind, inset, &mut marker, source, (&[], &[], &[])) {
-                    truncated = true;
-                    break;
-                }
-                continue;
-            }
-            let complete = if let Some(table) = &block.table {
-                wrap_table(&mut rows, inset, table)
-            } else if let [run] = block.math.as_slice()
-                && run.display
-                && block.kind == NoteKind::Prose
-                && block.links.is_empty()
-                && block.text.trim().len() == run.at.len()
-                && let Some(formula) = &run.formula
-            {
-                rows.push(block.kind, inset, marker, "".into(), Art::Display(formula.clone()))
-            } else {
-                wrap_text(&mut rows, block.kind, inset, &mut marker, &block.text, (&block.math, &block.links, &block.styles))
-            };
-            if !complete {
-                truncated = true;
-                break;
-            }
-        }
+        let complete = self.blocks.iter().all(|block| wrap_block(&mut rows, block, width, diagrams));
+        let truncated = self.truncated || !complete;
         if truncated {
             rows.items.truncate(self.row_limit - 1);
             rows.budget = 1;
@@ -397,6 +360,153 @@ impl Document {
         }
         rows.items
     }
+}
+
+/// What of a note's Markdown a click is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hit {
+    Text(usize),
+    /// The box of the task whose text starts here.
+    Task(usize),
+}
+
+impl Document {
+    /// What of `markdown`, which this is the document of, is `x` from the left in `row` of its text.
+    pub(super) fn hit(
+        &self, markdown: &str, width: u16, diagrams: &[DiagramState], [x, row]: [f32; 2], window: &Window,
+    ) -> Hit {
+        let mut wrapped = Rows { items: Vec::new(), budget: self.row_limit };
+        for (index, block) in self.blocks.iter().enumerate() {
+            let first = wrapped.items.len();
+            if !wrap_block(&mut wrapped, block, width, diagrams) {
+                break;
+            }
+            let rows = &wrapped.items[first..];
+            let Some(at) = rows.iter().position(|shown| shown.slots.end as f32 > row) else { continue };
+            let left = f32::from(rows[at].inset.quote + rows[at].inset.list);
+            if at == 0 && block.marker.task.is_some() && (left - 17. ..left + 2.).contains(&x) {
+                return Hit::Task(block.at);
+            }
+            let end = self.blocks[index..].iter().map(|next| next.at).find(|&next| next > block.at).unwrap_or(markdown.len());
+            let source = &markdown[block.at..end];
+            let place = if let Art::Table { cells, .. } = &rows[at].art {
+                let mut left = left;
+                let mut column = 0;
+                while column + 1 < cells.len() && x >= left + f32::from(cells[column].width) {
+                    left += f32::from(cells[column].width);
+                    column += 1;
+                }
+                let cell = &cells[column];
+                let line = source.lines().next().unwrap_or_default();
+                let Some(source) = rich::cells(line).and_then(|parts| parts.get(column).copied()) else {
+                    return Hit::Text(block.at + line.len());
+                };
+                let row = row - rows[at].slots.start as f32;
+                let at = cell.rows.iter().position(|shown| shown.slots.end as f32 > row).unwrap_or(cell.rows.len().max(1) - 1);
+                offset_in(markdown, source).unwrap_or(block.at)
+                    + place_in(source, &cell.rows, at, x - left - f32::from(cell.padding), window)
+            } else {
+                block.at + place_in(source, rows, at, x, window)
+            };
+            return Hit::Text(place);
+        }
+        Hit::Text(markdown.trim_end_matches('\n').len())
+    }
+
+    /// The first row of what the byte `at` of the Markdown is in.
+    pub(super) fn row_of(&self, at: usize, width: u16, diagrams: &[DiagramState]) -> usize {
+        let mut rows = Rows { items: Vec::new(), budget: self.row_limit };
+        let mut row = 0;
+        for block in self.blocks.iter().take_while(|block| block.at <= at) {
+            row = row_count(&rows.items);
+            if !wrap_block(&mut rows, block, width, diagrams) {
+                break;
+            }
+        }
+        row
+    }
+}
+
+/// The byte of `source` that shows `x` from the left in the row `at` of `rows`, which are its text.
+fn place_in(source: &str, rows: &[Row], at: usize, x: f32, window: &Window) -> usize {
+    let Some(row) = rows.get(at) else { return 0 };
+    if !matches!(row.art, Art::Text | Art::Inline(_)) {
+        return 0;
+    }
+    let column = row.index_at(x, window);
+    let before = &row.text[..column];
+    let shown = rows[..at].iter().filter(|row| matches!(row.art, Art::Text | Art::Inline(_)))
+        .flat_map(|row| row.text.chars()).chain(before.chars());
+    let place = written_place(source, shown);
+    let rest = &source[place..];
+    // After a space is before the word.
+    if before.ends_with(char::is_whitespace) || column == 0 && at > 0 {
+        place + rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len()
+    } else {
+        place
+    }
+}
+
+/// The byte of `source` after as much of it as shows `shown`, whose marks do not show.
+fn written_place(source: &str, shown: impl Iterator<Item = char>) -> usize {
+    let mut place = 0;
+    for c in shown.filter(|c| !c.is_whitespace()) {
+        let mut at = place;
+        while let Some(next) = source[at..].chars().next() {
+            if next == c {
+                place = at + next.len_utf8();
+                break;
+            }
+            // Where a link goes does not show.
+            at += match source[at..].strip_prefix(']').and_then(destination) {
+                Some((_, len)) => 1 + len,
+                None => next.len_utf8(),
+            };
+        }
+    }
+    place
+}
+
+/// Adds the rows of `block`. Returns whether all of them had room.
+fn wrap_block(rows: &mut Rows, block: &Block, width: u16, diagrams: &[DiagramState]) -> bool {
+    let inset = Inset::new(block, width);
+    let mut marker = block.marker;
+    if let Some(fence) = &block.fence {
+        let status = match fence.request.map(|index| diagrams.get(index)) {
+            Ok(Some(DiagramState::Shown(Ok(diagram)) | DiagramState::Old(Ok(diagram)))) => {
+                return rows.push(block.kind, inset, marker, "".into(), Art::Diagram(diagram.clone()));
+            }
+            Ok(Some(DiagramState::Shown(Err(failure)) | DiagramState::Old(Err(failure)))) => Some(failure.label()),
+            Ok(_) => None,
+            Err(label) => Some(label),
+        };
+        if let Some(label) = status {
+            if !rows.push(block.kind, inset, marker, label.into(), Art::Diagnostic) {
+                return false;
+            }
+            marker = Marker::default();
+        }
+        let source = fence.source.strip_suffix('\n').unwrap_or(&fence.source);
+        return wrap_text(rows, block.kind, inset, &mut marker, source, (&[], &[], &[]));
+    }
+    if let Some(table) = &block.table {
+        wrap_table(rows, inset, table)
+    } else if let [run] = block.math.as_slice()
+        && run.display
+        && block.kind == NoteKind::Prose
+        && block.links.is_empty()
+        && block.text.trim().len() == run.at.len()
+        && let Some(formula) = &run.formula
+    {
+        rows.push(block.kind, inset, marker, "".into(), Art::Display(formula.clone()))
+    } else {
+        wrap_text(rows, block.kind, inset, &mut marker, &block.text, (&block.math, &block.links, &block.styles))
+    }
+}
+
+/// Where `part`, if it is a slice of `text`, starts in it.
+fn offset_in(text: &str, part: &str) -> Option<usize> {
+    (part.as_ptr() as usize).checked_sub(text.as_ptr() as usize).filter(|&at| at <= text.len())
 }
 
 fn table_row(cells: Vec<&str>, aligns: Arc<[Align]>, header: bool, remaining: &mut usize) -> (TableRow, bool) {
@@ -408,7 +518,7 @@ fn table_row(cells: Vec<&str>, aligns: Arc<[Align]>, header: bool, remaining: &m
         *remaining -= text.len();
         cut |= shortened;
         let mut cell = Block {
-            text, kind: NoteKind::Prose, quotes: 0, list_columns: 0, marker: Marker::default(),
+            at: 0, text, kind: NoteKind::Prose, quotes: 0, list_columns: 0, marker: Marker::default(),
             links: Vec::new(), styles: Vec::new(), math: Vec::new(), fence: None, table: None,
             continues: false,
         };
@@ -1101,6 +1211,57 @@ impl Row {
             return cells.iter().flat_map(|cell| &cell.rows).map(Self::letters).sum();
         }
         self.text.bytes().filter(|byte| !byte.is_ascii_whitespace()).count().max(1) as f64
+    }
+
+    /// The byte of its text that is nearest to `x` from its left.
+    fn index_at(&self, x: f32, window: &Window) -> usize {
+        let (size, weight) = match self.kind {
+            NoteKind::Heading(1) => (14., FontWeight::BOLD),
+            NoteKind::Heading(2) => (13., FontWeight::SEMIBOLD),
+            NoteKind::Heading(_) => (12., FontWeight::SEMIBOLD),
+            NoteKind::Code => (11., FontWeight::NORMAL),
+            _ => (12., FontWeight::NORMAL),
+        };
+        let parts: &[InlinePart] = if let Art::Inline(parts) = &self.art { parts } else { &[] };
+        // Each stretch in one font, or one formula, with where it ends from the left.
+        let mut stretches = Vec::new();
+        let (mut at, mut left) = (0, 0.);
+        while at < self.text.len() {
+            let part = parts.iter().find(|(range, _)| range.end > at);
+            let style = self.styles.iter().find(|run| run.at.end > at);
+            let next = |range: Option<&Range<usize>>| range.map_or(self.text.len(), |range| if range.start > at { range.start } else { range.end });
+            let end = next(part.map(|(range, _)| range)).min(next(style.map(|run| &run.at))).min(self.text.len());
+            let part = part.filter(|(range, _)| range.start <= at);
+            let layout = if let Some((range, Some(formula))) = part {
+                left += formula.width() * formula.scale_to(self.inset.room);
+                stretches.push((at, range.end, left, None));
+                at = range.end;
+                continue;
+            } else {
+                let marks = style.filter(|run| run.at.start <= at).map_or(0, |run| run.style);
+                let mono = self.kind == NoteKind::Code || marks & CODE != 0 || part.is_some();
+                let mut font = gpui::font(if mono { settings::mono() } else { settings::ui_font() });
+                font.weight = if marks & BOLD != 0 { FontWeight::BOLD } else { weight };
+                if marks & ITALIC != 0 {
+                    font.style = gpui::FontStyle::Italic;
+                }
+                let run = gpui::TextRun {
+                    len: end - at, font, color: rgb(INK).into(), background_color: None, underline: None, strikethrough: None,
+                };
+                window.text_system().layout_line(&self.text[at..end], gpui::px(if mono { 11. } else { size }), &[run], None)
+            };
+            left += f32::from(layout.width);
+            stretches.push((at, end, left, Some(layout)));
+            at = end;
+        }
+        let spare = (f32::from(self.inset.room) - left).max(0.);
+        let x = x - f32::from(self.inset.quote + self.inset.list + self.inset.code) - match self.inset.align {
+            Align::Left => 0.,
+            Align::Center => spare / 2.,
+            Align::Right => spare,
+        };
+        let Some((start, _, end, layout)) = stretches.iter().find(|&&(.., end, _)| x < end) else { return self.text.len() };
+        layout.as_ref().map_or(*start, |layout| start + layout.closest_index_for_x(gpui::px(x - end) + layout.width))
     }
 
     fn paint(

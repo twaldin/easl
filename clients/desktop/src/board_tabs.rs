@@ -1,4 +1,4 @@
-use super::{Availability, ChromeTextSize, Viewer, center, connect::{self, HostKey}, note_editor::NoteEditor, short_line};
+use super::{Availability, ChromeTextSize, Viewer, center, connect::{self, HostKey}, note_editor::Texts, short_line};
 use super::attention::{self, Item, Landing};
 use super::canvas_edit::Edits;
 use super::agent_calls::Places;
@@ -302,7 +302,7 @@ struct Parked {
     camera: Option<Camera>,
     fitted: Option<Fitted>,
     drafts: HashMap<String, Draft>,
-    editor: Option<NoteEditor>,
+    texts: Texts,
 }
 
 struct DrainingBoard {
@@ -320,7 +320,8 @@ impl DrainingBoard {
             BoardUpdate::Sample(scene) if !scene.closed && scene.epoch == self.scene.epoch => {
                 self.edits.install(&scene);
                 self.scene = scene;
-                return true;
+                // What was typed in a new note waits for its revision.
+                return self.edits.busy() || self.send_next() || self.edits.texts.saving();
             }
             BoardUpdate::Sample(_) | BoardUpdate::Closed => "Board closed or reopened",
             BoardUpdate::Unavailable(_) => "Board unavailable",
@@ -329,12 +330,7 @@ impl DrainingBoard {
                 let disconnected = matches!(result, Err(TransportError::Unconfirmed | TransportError::Unsent));
                 self.edits.finish(result);
                 if !disconnected {
-                    let Some(edit) = self.edits.next_queued_edit(&self.scene) else { return false };
-                    if let Err(error) = self.host.edit(edit) {
-                        self.edits.finish(Err(error));
-                    } else {
-                        return true;
-                    }
+                    return self.send_next() || self.edits.texts.saving();
                 }
                 "Disconnected"
             }
@@ -342,6 +338,17 @@ impl DrainingBoard {
         };
         self.edits.reset(reason);
         false
+    }
+
+    /// Sends the next edit that waits. Returns whether there was one.
+    fn send_next(&mut self) -> bool {
+        let Some(edit) = self.edits.next_queued_edit(&self.scene) else { return false };
+        if let Err(error) = self.host.edit(edit) {
+            self.edits.finish(Err(error));
+            self.edits.reset("Disconnected");
+            return false;
+        }
+        true
     }
 }
 
@@ -787,16 +794,20 @@ impl BoardTabs {
         self.read = None;
         let draining = std::mem::take(&mut self.draining);
         let stopped: Vec<_> = draining.into_values().map(|mut board| {
+            let texts = board.edits.texts.write_last(board.follower.link().clone(), &board.scene);
             board.edits.reset("Window closed");
             if let Some(notice) = board.edits.footer_notice() {
                 eprintln!("{notice}");
             }
             drop(board.updates);
-            board.follower.stopped()
+            (texts, board.follower.stopped())
         }).collect();
         let store = self.store.take();
         async move {
-            for link in stopped {
+            for (texts, link) in stopped {
+                if let Some(texts) = texts {
+                    texts.await;
+                }
                 link.await;
             }
             if let Some(store) = store {
@@ -1199,6 +1210,9 @@ impl Viewer {
         let current = self.board_tabs.active == Some(index);
         if current {
             self.leave_tile(window, cx);
+            if let Some(texts) = self.write_last_texts() {
+                cx.background_executor().spawn(texts).detach();
+            }
             self.park_board();
         }
         let closing = &self.board_tabs.tabs[index].key;
@@ -1237,7 +1251,11 @@ impl Viewer {
 
     // Leave the old connection and its in-flight verdict with the queue, not with the new tab.
     pub(super) fn park_stroke_queue(&mut self) -> bool {
-        if self.edits.ink_previews().next().is_none() || super::editable(&self.availability, &self.scene).is_none() {
+        self.leave_text();
+        self.edits.texts.park();
+        if self.edits.ink_previews().next().is_none() && !self.edits.texts.saving()
+            || super::editable(&self.availability, &self.scene).is_none()
+        {
             return false;
         }
         let (Some(key), Some(follower), Some(_), Some(_)) = (
@@ -1249,7 +1267,11 @@ impl Viewer {
         let mut edits = std::mem::take(&mut self.edits);
         self.edits.keep_reviews(&mut edits);
         let scene = self.park_board_state().unwrap();
-        self.board_tabs.draining.insert(self.link, DrainingBoard { key, scene, edits, host, follower, updates });
+        let mut board = DrainingBoard { key, scene, edits, host, follower, updates };
+        if !board.edits.busy() {
+            board.send_next();
+        }
+        self.board_tabs.draining.insert(self.link, board);
         true
     }
 
@@ -1272,7 +1294,15 @@ impl Viewer {
     }
 
     fn finish_draining_board(&mut self, link: u64) {
-        let board = self.board_tabs.draining.remove(&link).unwrap();
+        let mut board = self.board_tabs.draining.remove(&link).unwrap();
+        // What the host did not take is still there when its board is.
+        board.edits.texts.lost();
+        let left = std::mem::take(&mut board.edits.texts.left);
+        if self.board_tabs.active_key() == Some(&board.key) && self.scene.is_some() {
+            self.edits.texts.left.extend(left);
+        } else if let Some(parked) = self.board_tabs.parked.get_mut(&board.key) {
+            parked.texts.left.extend(left);
+        }
         if let Some(notice) = board.edits.unknown_outcome() {
             self.edits.notice = Some(notice.clone());
         }
@@ -1300,10 +1330,10 @@ impl Viewer {
 
     fn park_board_state(&mut self) -> Option<Scene> {
         self.save_board_viewport();
-        let editor = self.editor.take().map(|mut editor| {
-            editor.park();
-            editor
-        });
+        self.leave_text();
+        let mut texts = std::mem::take(&mut self.edits.texts);
+        texts.park();
+        texts.lost();
         // Parking again during the same switch must keep the first reset's drop warning.
         if self.scene.is_some() {
             self.edits.stroke_notice = None;
@@ -1324,7 +1354,7 @@ impl Viewer {
                 camera: (scene.is_some() && !load_interrupted).then_some(self.camera),
                 fitted: self.board_tabs.fitted.filter(|_| scene.is_some()),
                 drafts: self.answering.take_drafts(),
-                editor,
+                texts,
             });
         } else {
             for session in self.answering.leave_board() {
@@ -1365,10 +1395,7 @@ impl Viewer {
             ) {
                 (cached, fitted) = (parked.camera, parked.fitted);
                 self.answering.restore_drafts(parked.drafts);
-                self.editor = parked.editor.map(|mut editor| {
-                    editor.resume(self.answering.stretch());
-                    editor
-                });
+                self.edits.texts = parked.texts;
             }
             self.board_tabs.reopening = false;
             self.board_tabs.save_session(self.connection.host.as_ref(), self.board_tabs.active);
@@ -1697,7 +1724,7 @@ mod tests {
         }
         let mut saved = Camera::default();
         saved.pan([120., 140.]);
-        tabs.parked.insert(a.clone(), Parked { camera: Some(saved), fitted: None, drafts: HashMap::new(), editor: None });
+        tabs.parked.insert(a.clone(), Parked { camera: Some(saved), fitted: None, drafts: HashMap::new(), texts: Texts::default() });
         assert_eq!(tabs.remove(0), None);
         assert_eq!(tabs.active_key(), Some(&b));
         assert_eq!(tabs.remove(0), Some(0));
@@ -2091,7 +2118,7 @@ mod tests {
         let mut camera = Camera::default();
         camera.pan([-521., 12.]);
         camera.zoom_to(0.25, [40., 50.]);
-        tabs.parked.insert(a.clone(), Parked { camera: Some(camera), fitted: None, drafts: HashMap::new(), editor: None });
+        tabs.parked.insert(a.clone(), Parked { camera: Some(camera), fitted: None, drafts: HashMap::new(), texts: Texts::default() });
         assert!(tabs.activate(b, None, "Different host".into(), false).is_none());
         let restored = tabs.activate(a, None, "Same host".into(), false).unwrap().camera.unwrap();
         assert_eq!(SavedViewport::of(restored), SavedViewport::of(camera));
@@ -2142,7 +2169,7 @@ mod tests {
                 camera: None,
                 fitted: None,
                 drafts: answering.take_drafts(),
-                editor: None,
+                texts: Texts::default(),
             });
             tabs.activate(b.clone(), None, "B".into(), false);
             answering.install(std::slice::from_ref(&other), (2, 0));

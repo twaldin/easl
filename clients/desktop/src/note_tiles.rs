@@ -2,13 +2,14 @@ use super::{
     PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, bodied, pixels, text_room, whole_rows,
 };
 use super::board_picture::State;
-use super::note_markdown::{self, DiagramResult, DiagramState, Document, Row, row_count};
+use super::note_markdown::{self, DiagramResult, DiagramState, Document, Hit, Row, row_count};
 use super::miniature::{Pen, Small, whole};
 use super::note_mermaid::{Renderer, Theme};
 use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, note_preview};
 use gpui::{Context, Div, Window, div, prelude::*};
 use smol::channel::{self, Receiver};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
@@ -29,11 +30,11 @@ const RETRY_MAX: Duration = Duration::from_secs(4);
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub(super) rows: Frame,
-    width: u16,
+    pub(super) width: u16,
     count: usize,
     /// How large its text is: the board's zoom times the note's content zoom, as if its tile were
     /// that much smaller.
-    scale: f64,
+    pub(super) scale: f64,
 }
 
 impl Layout {
@@ -61,6 +62,8 @@ impl Layout {
 }
 
 struct Content {
+    /// The Markdown that the board does not list whole.
+    whole: Option<Box<str>>,
     document: Arc<Document>,
     width: u16,
     rows: Vec<Row>,
@@ -77,7 +80,7 @@ impl Content {
     fn from_document(document: Document, width: u16) -> Self {
         let rows = document.wrap(width);
         let diagrams = document.diagrams(width).map(|_| DiagramState::Source).collect();
-        Self { document: Arc::new(document), width, rows, diagrams, rendering: None }
+        Self { whole: None, document: Arc::new(document), width, rows, diagrams, rendering: None }
     }
 
     fn reflow(&mut self) {
@@ -138,13 +141,25 @@ struct Entry {
     offset: f64,
     /// How far under its first row the row is that stays where it is as the rows get another size.
     held: f64,
+    /// The byte of its Markdown that shows at the top the next time.
+    top: Option<usize>,
+    /// Shows text that the board does not have yet: this version of it.
+    draft: Option<u64>,
     read: Read,
 }
 
-fn text_key(object: &BoardObject) -> u64 {
+fn text_key(text: Option<&str>) -> u64 {
     let mut key = DefaultHasher::new();
-    object.preview().hash(&mut key);
+    text.hash(&mut key);
     key.finish()
+}
+
+/// `markdown` as the board lists it.
+fn listed(markdown: &str) -> Cow<'_, str> {
+    match markdown.char_indices().nth(400) {
+        Some((end, _)) => format!("{}…", &markdown[..end]).into(),
+        None => markdown.into(),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,7 +173,7 @@ impl Entry {
     fn new(object: &BoardObject, sample: u64, seen: u64) -> Self {
         Self {
             rev: object.rev,
-            text: text_key(object),
+            text: text_key(object.preview()),
             long: object.listed_start(),
             sample,
             seen,
@@ -167,6 +182,8 @@ impl Entry {
             scale: 1.,
             offset: 0.,
             held: 0.,
+            top: None,
+            draft: None,
             read: if object.listed_start() { Read::Ready(RETRY_INITIAL) } else { Read::Done },
         }
     }
@@ -221,6 +238,9 @@ impl Entry {
                 Content::new(markdown, layout.width)
             }
         });
+        if let Some(top) = self.top.take() {
+            self.offset = content.document.row_of(top, content.width, &content.diagrams) as f64;
+        }
         let held = std::mem::take(&mut self.held);
         if content.width != layout.width || held != 0. {
             let place = note_markdown::place(&content.rows, self.offset + held / (PREVIEW_LINE * self.scale));
@@ -330,15 +350,22 @@ impl NoteTiles {
                         if let Some(slot) = entry.cancel() {
                             self.jobs[slot].as_mut().unwrap().cancel = None;
                         }
-                        if entry.long != object.listed_start() {
+                        if entry.long != object.listed_start() && entry.draft.is_none() {
                             // Readmitted under the other kind's bound.
                             continue;
                         }
                         let fresh = Entry::new(object, sample, entry.seen);
                         // A move or a zoom leaves the text as it is.
                         let content = entry.content.take().filter(|_| entry.text == fresh.text);
+                        // What was read of it before is the rest of what the board lists now.
+                        let read = if content.as_ref().is_some_and(|content| content.whole.is_some()) && entry.draft.is_some() {
+                            Read::Done
+                        } else {
+                            fresh.read
+                        };
                         *entry = Entry {
-                            content, visible_rows: entry.visible_rows, scale: entry.scale, offset: entry.offset, held: entry.held, ..fresh
+                            content, visible_rows: entry.visible_rows, scale: entry.scale, offset: entry.offset, held: entry.held,
+                            top: entry.top, read, ..fresh
                         };
                     }
                     entry.sample = sample;
@@ -400,10 +427,31 @@ impl NoteTiles {
         Some(entry)
     }
 
+    /// `draft` is its text that the board does not have yet, and which version of it that is.
     pub(super) fn observe(
-        &mut self, object: &BoardObject, layout: Layout, cx: &Context<Viewer>,
+        &mut self, object: &BoardObject, draft: Option<(&str, u64)>, layout: Layout, cx: &Context<Viewer>,
     ) -> (Option<Div>, bool) {
         let (zoom, bar) = (layout.scale / object.content_zoom, !self.whole.contains(&object.id));
+        if let Some((markdown, version)) = draft
+            && let Some(entry) = self.admit(object)
+        {
+            if entry.draft != Some(version) {
+                if let Some(slot) = entry.cancel() {
+                    self.jobs[slot].as_mut().unwrap().cancel = None;
+                }
+                let entry = self.entries.get_mut(&object.id).unwrap();
+                entry.text = text_key(Some(&listed(markdown)));
+                entry.content = Some(Content { whole: Some(markdown.into()), ..Content::new(markdown, layout.width) });
+                entry.draft = Some(version);
+                entry.read = Read::Done;
+            }
+        } else if let Some(entry) = self.entries.get_mut(&object.id)
+            && entry.draft.take().is_some()
+            && entry.text != text_key(object.preview())
+        {
+            // It is not what the board has after all.
+            *entry = Entry { offset: entry.offset, ..Entry::new(object, self.sample, self.frame) };
+        }
         let (preview, wanted) = self.prepare(object, layout);
         let body = preview.map(|preview| {
             div().pt(pixels(PREVIEW_GAP * zoom)).child(note_markdown::paint(
@@ -538,7 +586,7 @@ impl NoteTiles {
                         if note.markdown.len() <= prefix.len() || !note.markdown.starts_with(&prefix) {
                             return Err(PreviewError::Invalid("note preview changed since board snapshot"));
                         }
-                        Ok(Content::new(&note.markdown, width))
+                        Ok(Content { whole: Some(note.markdown.as_str().into()), ..Content::new(&note.markdown, width) })
                     });
                 let _ = send.try_send(result);
             }
@@ -573,6 +621,41 @@ impl NoteTiles {
             return true;
         }
         false
+    }
+
+    /// What of the Markdown of `object` is at `at` on screen, where `layout` shows it.
+    pub(super) fn hit(&self, object: &BoardObject, layout: Layout, [x, y]: [f64; 2], window: &Window) -> Option<Hit> {
+        let (content, markdown) = self.shown(object)?;
+        let first = self.entries[&object.id].offset as usize;
+        let row = first as f64 + (y - layout.rows.y) / (PREVIEW_LINE * layout.scale);
+        // The space beside the text is the tile's, whatever its content zoom.
+        let x = (x - layout.rows.x - 8. * layout.scale / object.content_zoom) / layout.scale;
+        Some(content.document.hit(markdown, content.width, &content.diagrams, [x as f32, row as f32], window))
+    }
+
+    /// The whole Markdown of `object`, if the board lists it or it was read.
+    pub(super) fn markdown<'a>(&'a self, object: &'a BoardObject) -> Option<&'a str> {
+        if object.listed_start() { Some(self.shown(object)?.1) } else { object.preview() }
+    }
+
+    fn shown<'a>(&'a self, object: &'a BoardObject) -> Option<(&'a Content, &'a str)> {
+        let entry = self.entries.get(&object.id).filter(|entry| entry.rev == object.rev)?;
+        let content = entry.content.as_ref()?;
+        Some((content, content.whole.as_deref().or_else(|| object.preview().filter(|_| !entry.long))?))
+    }
+
+    /// Whether all of the note shows.
+    pub(super) fn shows_all(&self, id: &str) -> bool {
+        self.entries.get(id).is_none_or(|entry| {
+            entry.content.as_ref().is_none_or(|content| row_count(&content.rows) <= entry.visible_rows)
+        })
+    }
+
+    /// Shows the note from the byte `top` of its Markdown on.
+    pub(super) fn show_from(&mut self, id: &str, top: usize) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.top = Some(top);
+        }
     }
 
     pub(super) fn scroll(&mut self, id: &str, rev: u64, delta: f64) -> Scroll {

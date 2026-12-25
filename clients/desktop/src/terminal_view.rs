@@ -1909,7 +1909,9 @@ impl Viewer {
                 }
                 ScrollRoute::Note { id, rev } => {
                     if matches!(
-                        self.notes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom)),
+                        super::note_editor::scroll(
+                            &mut self.edits.texts, &mut self.notes, id, *rev, CodeTiles::scroll_delta(event.delta, zoom),
+                        ),
                         NoteScroll::Moved { repaint: true }
                     ) || self.notes.retry_due(id, *rev)
                     {
@@ -2026,7 +2028,7 @@ impl Viewer {
                     if let Some(layout) = NoteLayout::new(frame, zoom, object.content_zoom)
                         && layout.rows.contains(position) =>
                 {
-                    match self.notes.scroll(id, rev, delta) {
+                    match super::note_editor::scroll(&mut self.edits.texts, &mut self.notes, id, rev, delta) {
                         NoteScroll::Moved { repaint } => {
                             if repaint || self.notes.retry_due(id, rev) {
                                 cx.notify();
@@ -2615,7 +2617,7 @@ pub(super) mod tests {
                     };
                     viewer.key_down(&event, window, cx);
                     assert!(viewer.edits.notice.is_none(), "{chord}");
-                    assert!(viewer.editor.is_none() && viewer.find.is_none(), "{chord}");
+                    assert!(viewer.edits.texts.open.is_none() && viewer.find.is_none(), "{chord}");
                     assert_eq!(viewer.terminals.typing(), Some("obj_term"), "{chord}");
                 }
                 for (action, notice) in [
@@ -2854,14 +2856,14 @@ pub(super) mod tests {
                     press_viewer_key(viewer, window, cx, key);
                     assert_eq!(writes.try_recv().as_deref(), Some(&[code][..]), "{key}");
                 }
-                assert!(viewer.confirmation.is_none() && viewer.editor.is_none() && !viewer.edits.busy());
+                assert!(viewer.confirmation.is_none() && viewer.edits.texts.open.is_none() && !viewer.edits.busy());
 
                 press_viewer_key(viewer, window, cx, "ctrl-shift-w");
                 assert!(viewer.confirmation.is_some());
                 press_viewer_key(viewer, window, cx, "escape");
                 assert_eq!(viewer.terminals.typing(), Some("obj_term"));
                 press_viewer_key(viewer, window, cx, "ctrl-shift-n");
-                assert!(viewer.editor.is_some());
+                assert!(viewer.edits.texts.open.is_some());
                 assert_eq!(writes.try_recv(), None);
             }).unwrap();
         });
@@ -2921,7 +2923,7 @@ pub(super) mod tests {
                 assert_eq!(viewer.terminals.typing(), Some("obj_term"));
 
                 viewer.menu_invoke(&Invoke(Action::NewNote), window, cx);
-                assert!(viewer.editor.is_some());
+                assert!(viewer.edits.texts.open.is_some());
                 assert_eq!(viewer.terminals.typing(), None);
             }).unwrap();
         });

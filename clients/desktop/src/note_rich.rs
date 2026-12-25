@@ -1,10 +1,13 @@
-use super::{Block, InlineLink, content_links, file_open};
+use super::{Block, InlineLink, MathRun, content_links, destination, file_open, note_math};
 use std::{collections::HashMap, ops::Range};
 
-pub(super) const ITALIC: u8 = 1;
-pub(super) const BOLD: u8 = 2;
-pub(super) const STRIKE: u8 = 4;
-pub(super) const CODE: u8 = 8;
+pub(in crate::viewer) const ITALIC: u8 = 1;
+pub(in crate::viewer) const BOLD: u8 = 2;
+pub(in crate::viewer) const STRIKE: u8 = 4;
+pub(in crate::viewer) const CODE: u8 = 8;
+/// What only says how the rest is written, and the name of a link: in the text as it is typed.
+pub(in crate::viewer) const MARK: u8 = 16;
+pub(in crate::viewer) const LINK: u8 = 32;
 
 #[derive(Clone, Debug)]
 pub(super) struct StyleRun {
@@ -97,27 +100,27 @@ fn code_ends(text: &str) -> HashMap<usize, usize> {
     ends
 }
 
-pub(super) fn format(block: &mut Block) {
-    let text = &*block.text;
+/// The marks of `text` around what they style, in their order.
+fn edits(text: &str, links: &[InlineLink], math: &[MathRun]) -> Vec<Edit> {
+    let mut edits = Vec::new();
     if !text.contains(['*', '_', '~', '`', '\\']) {
-        return;
+        return edits;
     }
     let ends = code_ends(text);
-    let mut edits = Vec::new();
     let mut delimiters: Vec<Delimiter> = Vec::new();
     let mut link = 0;
-    let mut math = 0;
+    let mut formula = 0;
     let mut at = 0;
     while let Some(offset) = text[at..].find(['*', '_', '~', '`', '\\']) {
         at += offset;
-        while block.links.get(link).is_some_and(|link| link.label.end <= at) {
+        while links.get(link).is_some_and(|link| link.label.end <= at) {
             link += 1;
         }
-        while block.math.get(math).is_some_and(|math| math.at.end <= at) {
-            math += 1;
+        while math.get(formula).is_some_and(|math| math.at.end <= at) {
+            formula += 1;
         }
-        let label = block.links.get(link).filter(|link| link.label.start <= at);
-        if let Some(end) = block.math.get(math).filter(|math| math.at.start <= at).map(|math| math.at.end)
+        let label = links.get(link).filter(|link| link.label.start <= at);
+        if let Some(end) = math.get(formula).filter(|math| math.at.start <= at).map(|math| math.at.end)
             .or_else(|| label.filter(|link| link.url.is_none()).map(|link| link.label.end))
         {
             at = end;
@@ -134,7 +137,7 @@ pub(super) fn format(block: &mut Block) {
             continue;
         }
         let start = at;
-        let boundary = block.links.get(link).map_or(text.len(), |link| {
+        let boundary = links.get(link).map_or(text.len(), |link| {
             if label.is_some() { link.label.end } else { link.label.start }
         });
         let width = text[start..boundary].bytes().take_while(|&byte| byte == mark).count();
@@ -143,7 +146,7 @@ pub(super) fn format(block: &mut Block) {
         if mark == b'`' {
             if let Some(&close) = ends.get(&start).filter(|&&close| match label {
                 Some(label) => close <= label.label.end,
-                None => block.links.get(link).is_none_or(|link| close <= link.label.start),
+                None => links.get(link).is_none_or(|link| close <= link.label.start),
             }) && end < close - width
             {
                 edits.push(Edit { at: start..end, style: CODE, opening: true, removed: 0 });
@@ -180,36 +183,110 @@ pub(super) fn format(block: &mut Block) {
             delimiters.push(Delimiter { at: end - remaining, mark, width: remaining, label });
         }
     }
-    if edits.is_empty() {
-        return;
-    }
     edits.sort_unstable_by_key(|edit| edit.at.start);
-    let mut shown = String::with_capacity(text.len());
-    let mut start = 0;
-    let mut depth = [0; 4];
-    let mut style = 0;
-    let mut removed = 0;
-    for edit in &mut edits {
-        append(text, start..edit.at.start, style, &mut shown, &mut block.styles);
-        for (i, depth) in depth.iter_mut().enumerate() {
+    edits
+}
+
+/// The styles that the marks up to one of them leave open.
+#[derive(Default)]
+struct Open {
+    depth: [u8; 4],
+    style: u8,
+}
+
+impl Open {
+    fn pass(&mut self, edit: &Edit) {
+        for (i, depth) in self.depth.iter_mut().enumerate() {
             let bit = 1 << i;
             if edit.style & bit != 0 {
                 if edit.opening {
                     *depth += 1;
-                    style |= bit;
+                    self.style |= bit;
                 } else {
                     *depth -= 1;
                     if *depth == 0 {
-                        style &= !bit;
+                        self.style &= !bit;
                     }
                 }
             }
         }
+    }
+}
+
+/// `line` as it is written, its marks with it: what each part of it, one after another, looks like.
+/// In a `table` the bars are marks too.
+pub(in crate::viewer) fn written(line: &str, table: bool) -> Vec<(Range<usize>, u8)> {
+    if table && line.bytes().all(|byte| matches!(byte, b'|' | b'-' | b':' | b' ' | b'\t')) {
+        return vec![(0..line.len(), MARK)];
+    }
+    // What is not read for marks: a formula, and where a link goes.
+    let mut kept: Vec<InlineLink> = note_math::spans(line).into_iter()
+        .map(|span| InlineLink { label: span.range, url: None }).collect();
+    let mut names = Vec::new();
+    for (at, _) in line.match_indices("](") {
+        let Some(open) = line[..at].rfind('[').filter(|&open| names.last().is_none_or(|name: &Range<usize>| name.end < open)) else {
+            continue;
+        };
+        if let Some((_, len)) = destination(&line[at + 1..]) {
+            names.push(open..at);
+            kept.push(InlineLink { label: at..at + 1 + len, url: None });
+        }
+    }
+    kept.sort_unstable_by_key(|link| link.label.start);
+    let mut reached = 0;
+    kept.retain(|link| link.label.start >= reached && { reached = link.label.end; true });
+    let mut runs = Vec::new();
+    let mut push = |range: Range<usize>, style: u8| {
+        let mut from = range.start;
+        let marks = kept.iter().map(|link| (link.label.clone(), if line.as_bytes()[link.label.start] == b'$' { CODE } else { MARK }))
+            .chain(names.iter().map(|name| (name.start..name.start + 1, MARK)));
+        let mut marks: Vec<_> = marks.filter(|(at, _)| at.start < range.end && range.start < at.end).collect();
+        if table {
+            marks.extend(line[range.clone()].match_indices('|').map(|(at, _)| (range.start + at..range.start + at + 1, MARK)));
+        }
+        marks.sort_unstable_by_key(|(at, _)| at.start);
+        for (at, mark) in marks.into_iter().chain([(range.end..range.end, 0)]) {
+            let linked = names.iter().any(|name| name.start < from && from < name.end);
+            if from < at.start {
+                runs.push((from..at.start, style | if linked { LINK } else { 0 }));
+            }
+            let end = at.end.min(range.end);
+            if from < end && at.start < end {
+                runs.push((at.start.max(from)..end, mark));
+            }
+            from = from.max(end);
+        }
+    };
+    let mut open = Open::default();
+    let mut start = 0;
+    for edit in edits(line, &kept, &[]) {
+        push(start..edit.at.start, open.style);
+        push(edit.at.clone(), MARK);
+        open.pass(&edit);
+        start = edit.at.end;
+    }
+    push(start..line.len(), open.style);
+    runs
+}
+
+pub(super) fn format(block: &mut Block) {
+    let text = &*block.text;
+    let mut edits = edits(text, &block.links, &block.math);
+    if edits.is_empty() {
+        return;
+    }
+    let mut shown = String::with_capacity(text.len());
+    let mut start = 0;
+    let mut open = Open::default();
+    let mut removed = 0;
+    for edit in &mut edits {
+        append(text, start..edit.at.start, open.style, &mut shown, &mut block.styles);
+        open.pass(edit);
         removed += edit.at.len();
         edit.removed = removed;
         start = edit.at.end;
     }
-    append(text, start..text.len(), style, &mut shown, &mut block.styles);
+    append(text, start..text.len(), open.style, &mut shown, &mut block.styles);
     let shift = |range: &mut Range<usize>| {
         for at in [&mut range.start, &mut range.end] {
             let next = edits.partition_point(|edit| edit.at.end <= *at);

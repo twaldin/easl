@@ -198,12 +198,10 @@ class Replay(m10.Replay):
             image = self.shot(f"chrome-{scale}-tile-bodies", body_pixels)
             if not bodies:
                 bodies = {name: image.crop(crop) for name, crop in local.items()}
-            self.press("ctrl+shift+n")
             modal = (48, 40, win.width - 48, 420)
-            sizes = dict(note=self.surface(f"chrome-{scale}-note-editor", modal, "New note", modal=True))
-            self.press("Escape", "ctrl+j")
+            self.press("ctrl+j")
             drawer = (win.width - 390, 8, win.width - 6, 460)
-            sizes["needs_you"] = self.surface(f"chrome-{scale}-needs-you", drawer, "Needs you")
+            sizes = dict(needs_you=self.surface(f"chrome-{scale}-needs-you", drawer, "Needs you"))
             sizes["ask_detail"] = self.surface(f"chrome-{scale}-ask-detail", drawer, "Do it now")
             self.press("Escape")
             self.home()
@@ -529,9 +527,10 @@ class Replay(m10.Replay):
             win.xdo("mouseup", 1)
         self.shot("draw-escape-clears-preview", no_ink)
         require(self.call("board.get") == before, "Escape committed part of the stroke")
-        self.press("ctrl+shift+n", "p", "Return", "p", "ctrl+Return")
+        self.press("ctrl+shift+n", "p", "Return", "p", "Escape")
         note = self.one_new(baseline, "note")
-        require(note["props"].get("title") == note["props"].get("markdown") == "p", f"bare p escaped note typing: {note}")
+        self.wait("p typed into the note", lambda: require(
+            self.objects()[note["id"]]["props"].get("markdown") == "p\np", "bare p escaped note typing"))
         self.evidence("draw", stroke=id, copied=copy["id"], moved_delta=[dx, dy], note=note["id"], escape_cancelled=True)
 
     def lasso(self, config, inside, corner, *, enabled, reopen=False):

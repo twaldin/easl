@@ -132,6 +132,8 @@ mod note_markdown;
 mod note_math;
 #[path = "note_mermaid.rs"]
 mod note_mermaid;
+#[path = "note_text.rs"]
+mod note_text;
 #[path = "note_tiles.rs"]
 mod note_tiles;
 #[path = "scene_chrome.rs"]
@@ -148,6 +150,8 @@ mod code_search;
 mod terminal_view;
 #[path = "text_measure.rs"]
 mod text_measure;
+#[path = "text_page.rs"]
+mod text_page;
 #[path = "tile_frame.rs"]
 mod tile_frame;
 #[path = "tile_zoom.rs"]
@@ -191,7 +195,7 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, };
 use image_tiles::{Art as ImageArt, Images};
 use inspector::Inspection;
-use note_editor::{NoteEditor, input_handler};
+use note_editor::input_handler;
 use shortcuts_config::{Action, Shortcuts};
 use note_tiles::{Layout as NoteLayout, NoteTiles};
 use std::borrow::Cow;
@@ -268,7 +272,6 @@ pub(crate) struct Viewer {
     find: Option<Find>,
     composer: composer::Composer,
     inspector: Option<Inspection>,
-    editor: Option<NoteEditor>,
     /// A press dismissed a dialog or chose from it: the second press of its double click, which
     /// may land on the board, does nothing.
     overlay_click: bool,
@@ -674,7 +677,6 @@ impl Viewer {
             find: None,
             composer: composer::Composer::new(),
             inspector: None,
-            editor: None,
             overlay_click: false,
             answers: None,
             link: 0,
@@ -2002,15 +2004,21 @@ fn interior(fill: Fill, color: u32) -> Option<gpui::Rgba> {
     }
 }
 
-/// A rectangle's or ellipse's own text, centered, in the lines that fit whole: an ellipse's is
-/// kept inside the box inscribed in it.
-fn shape_label(lines: &[Box<str>], frame: Frame, zoom: f64, ellipse: bool) -> Option<Div> {
-    let (inset_x, inset_y) = if ellipse {
+/// Where the text of a rectangle or an ellipse goes in it.
+fn label_room(frame: Frame, zoom: f64, ellipse: bool) -> Frame {
+    let (x, y) = if ellipse {
         (frame.w * 0.15 + 4. * zoom, frame.h * 0.15 + 2. * zoom)
     } else {
         (8. * zoom, 4. * zoom)
     };
-    let (w, h, line) = (frame.w - inset_x * 2., frame.h - inset_y * 2., PREVIEW_LINE * zoom);
+    Frame { x, y, w: frame.w - x * 2., h: frame.h - y * 2. }
+}
+
+/// A rectangle's or ellipse's own text, centered, in the lines that fit whole: an ellipse's is
+/// kept inside the box inscribed in it.
+fn shape_label(lines: &[Box<str>], frame: Frame, zoom: f64, ellipse: bool) -> Option<Div> {
+    let Frame { x: inset_x, y: inset_y, w, h } = label_room(frame, zoom, ellipse);
+    let line = PREVIEW_LINE * zoom;
     let rows = whole_rows(h, line);
     (w / zoom >= 24. - 1e-6 && rows >= 1).then(|| {
         div()
@@ -2357,9 +2365,6 @@ impl Viewer {
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.board_tabs.cancel_retry();
         self.reset_input("Connection changed", self.scene.is_some());
-        if let Some(editor) = &mut self.editor {
-            editor.forget_save();
-        }
         let Some(live) = &mut self.live else {
             return;
         };
@@ -2553,8 +2558,6 @@ impl Viewer {
                                         viewer.drain_edits();
                                     }
                                     cx.notify();
-                                } else if viewer.late_save(epoch, &result) {
-                                    cx.notify();
                                 }
                                 return;
                             }
@@ -2609,6 +2612,7 @@ impl Viewer {
             self.keys = None;
         }
         self.updates = None;
+        let texts = self.write_last_texts();
         self.edits.reset("Window closed");
         if let Some(notice) = self.edits.footer_notice() {
             eprintln!("{notice}");
@@ -2630,6 +2634,9 @@ impl Viewer {
         #[cfg(unix)]
         let daemon = self.connection.daemon.clone();
         async move {
+            if let Some(texts) = texts {
+                texts.await;
+            }
             if let Some(stopped) = stopped {
                 stopped.await;
             }
@@ -3474,6 +3481,10 @@ impl Viewer {
         let key = &event.keystroke;
         let dialog_open = dialogs.into_iter().any(|open| open);
         let composing = !dialog_open && self.composer.focused();
+        // Before every shortcut that a character or the text's own chords could be.
+        if !dialog_open && !composing && self.text_key(event, held, window, cx) {
+            return;
+        }
         let in_terminal = !dialog_open && !composing && self.terminals.typing().is_some()
             && self.terminals.typing() == self.selection.single();
         let action = if dialog_open || (composing && !key.modifiers.modified()) {
@@ -3563,7 +3574,7 @@ impl Viewer {
             cx.stop_propagation();
             return;
         }
-        if (!dialog_open || (self.editor.is_some() && !self.edits.busy() && dialogs.into_iter().filter(|open| *open).count() == 1))
+        if !dialog_open
             && self.board_tab_key(key, held, window, cx)
         {
             return;
@@ -3867,13 +3878,12 @@ impl Viewer {
         .absolute()
     }
 
-    fn dialogs(&self) -> [bool; 12] {
+    fn dialogs(&self) -> [bool; 11] {
         [
             self.settings_window.is_some(),
             self.switcher.is_some(),
             self.find.is_some(),
             self.inspector.is_some(),
-            self.editor.is_some(),
             self.connection.sheet.is_some(),
             self.lifecycle.showing(),
             self.browsers.dialog().is_some(),
@@ -3914,8 +3924,7 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The note editor takes every key, so that typing never reaches the board. A field takes
-        // AltGr's character as typed text, never as a Ctrl chord.
+        // A field takes AltGr's character as typed text, never as a Ctrl chord.
         let typed = typed_key(event);
         if self.connection.sheet.is_some() {
             let held = self.answering.held(&event.keystroke, held);
@@ -3924,11 +3933,6 @@ impl Viewer {
         }
         if self.lifecycle.showing() {
             self.lifecycle_key(&typed, held, window, cx);
-            return;
-        }
-        if self.editor.is_some() {
-            let held = self.answering.held(&event.keystroke, held);
-            self.editor_key(&typed, held, window, cx);
             return;
         }
         if self.switcher.is_some() {
@@ -4042,7 +4046,7 @@ impl Viewer {
         if let Some(open) = opens(&event.keystroke, repeats, self.drawer) {
             cx.stop_propagation();
             if event.keystroke.key == "enter" && matches!(self.answering.keys(), Keys::Browse)
-                && (self.web_enter(window, cx) || self.enter_tile(window))
+                && (self.web_enter(window, cx) || self.text_enter(window, cx) || self.enter_tile(window))
             {
                 return cx.notify();
             }
@@ -4181,6 +4185,7 @@ impl Viewer {
     }
 
     fn leave_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_text();
         self.attention.focus_tile = None;
         self.attention.focus_ask = None;
         self.code_input = CodeInput::default();
@@ -4376,13 +4381,7 @@ impl Viewer {
         if self.drag.take().is_some_and(|drag| drag.canvas()) {
             self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
         }
-        let saving = self.edits.saving();
         self.edits.reset(reason);
-        if !reconnecting && self.editor.as_ref().is_some_and(NoteEditor::drawing_draft) {
-            self.close_editor();
-        } else if saving {
-            self.keep_draft();
-        }
     }
 
     fn replay_board_edit(&mut self, replay: Replay) {
@@ -4395,7 +4394,8 @@ impl Viewer {
     }
 
     fn drain_edits(&mut self) {
-        while let Some(edit) = editable(&self.availability, &self.scene)
+        self.edits.texts.held = self.drag.as_ref().is_some_and(Drag::canvas);
+        if let Some(edit) = editable(&self.availability, &self.scene)
             .and_then(|scene| self.edits.next_queued_edit(scene))
         {
             self.send_edit(edit);
@@ -4579,6 +4579,11 @@ impl Viewer {
             self.clear_walk();
         }
         self.review.leave();
+        if self.text_press(event, window, cx) {
+            self.edits.stroke_notice = None;
+            self.acknowledge_selection(false, cx);
+            return;
+        }
         if self.code_press(event, window, cx) || self.changes_press(event, window, cx) {
             self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
@@ -4685,6 +4690,8 @@ impl Viewer {
                         self.selection.select(id);
                         self.edits.stroke_notice = None;
                     }
+                } else if gesture.still() {
+                    self.text_click(window, cx);
                 } else if let Some(scene) = self.edit_scene() {
                     if gesture.changed(scene) {
                         self.edits.notice =
@@ -4705,7 +4712,7 @@ impl Viewer {
                     let epoch = scene.epoch;
                     if let DrawingDraft::Shape(ShapeTool::Text, frame) = draft {
                         self.tool = Tool::Select;
-                        self.new_shape_text(frame, (self.link, epoch), window, cx);
+                        self.new_shape_text(frame, !gesture.pointer.clicked(), window, cx);
                     } else if let Some(action) = draft.action(self.drawing_style) {
                         self.tool = Tool::Select;
                         let edit = self.edits.author(epoch, action);
@@ -4848,6 +4855,10 @@ impl Viewer {
             Some(Drag::Click(pointer, ..)) => {
                 pointer.motion(end);
                 return;
+            }
+            Some(Drag::Text(at)) if *at != end => {
+                *at = end;
+                self.text_drag(event.position);
             }
             _ => return,
         }
@@ -5103,6 +5114,7 @@ impl Viewer {
             && selected_count == 1
             && self.terminals.typing().is_none()
             && !browser_typing
+            && self.edits.texts.open.is_none()
             && self.edit_scene().is_some();
         let preview = match &self.drag {
             Some(Drag::Object(gesture)) => gesture.preview(),
@@ -5117,6 +5129,7 @@ impl Viewer {
                 .is_some_and(|layout| viewport.intersects(layout.rows))
         });
         let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
+        let mut choices = Vec::new();
         let far = zoom < BODY_ZOOM;
         self.miniatures.begin((self.link, board.epoch), |id| index.object(&board.objects, id).is_some(), |image| {
             drop(window.drop_image(image));
@@ -5137,7 +5150,7 @@ impl Viewer {
                 continue;
             }
             let Some(frame) = object.drawable_frame() else { continue };
-            let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
+            let frame = self.text_frame(&object.id, preview.map_or(frame, |gesture| gesture.shown(object, frame)));
             let live_path = object.arrow().filter(|_| zoom >= BODY_ZOOM).and_then(|arrow| {
                 arrow.with_code_anchors(|id, line| {
                     let y = self.code.anchor(id, line, || {
@@ -5304,8 +5317,14 @@ impl Viewer {
                 && let Some(layout) = NoteLayout::new(frame, zoom, object.content_zoom)
                 && viewport.intersects(layout.rows)
             {
-                let (body, wanted) = self.notes.observe(object, layout, cx);
-                content = body;
+                let (body, wanted) = self.notes.observe(object, self.edits.texts.draft(&object.id), layout, cx);
+                // The text shows as it is typed, over the tile.
+                content = if self.types_in(&object.id) {
+                    Some(div())
+                } else {
+                    body.map(|body| body.mt(pixels(self.text_bar(&object.id)))
+                        .when(is_selected && handles.is_some(), |body| body.cursor(gpui::CursorStyle::IBeam)))
+                };
                 if wanted && can_read_notes {
                     notes.push(object);
                 }
@@ -5332,6 +5351,8 @@ impl Viewer {
             let mut ring = None;
             let tile = if drawing(&object.kind) {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
+                let labeled = self.edits.texts.labeled(object);
+                let object = labeled.as_ref().unwrap_or(object);
                 Some(drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving, aside).into_any_element())
             } else if is_tile && !titled(frame, zoom) && frame.w >= 2. && frame.h >= 2. {
                 let reason = attention::reason(board, object).filter(|_| self.picture.is_none());
@@ -5379,9 +5400,14 @@ impl Viewer {
                 overview.flush(&mut children);
                 children.push(tile);
                 children.extend(ring);
+                // Two versions of a text are to be chosen from, so no tile covers that.
+                let over = if self.edits.texts.split(&object.id) { &mut choices } else { &mut children };
+                over.extend(self.text_overlay(&object.id, frame, cx).map(IntoElement::into_any_element));
             }
         }
         overview.flush(&mut children);
+        children.append(&mut choices);
+        children.extend(self.loose_texts(cx).into_iter().map(IntoElement::into_any_element));
         drop(captions);
         if let Some(work) = self.miniatures.work() {
             let drawn = cx.background_executor().spawn(async move { work() });
@@ -5610,9 +5636,13 @@ impl Render for Viewer {
         for session in self.answering.abandoned() {
             clipboard::abandon(session);
         }
-        // Whatever left the note editor wanting a long note whole asked for this frame too: a read
-        // of it starts, in the link's turn.
-        self.read_editor(cx);
+        self.settle_text();
+        // What was typed and left goes to the host once nothing is dragged.
+        self.drain_edits();
+        if !self.edits.busy() && !self.edits.texts.saving() && let Some(next) = self.edits.texts.closing.take() {
+            self.close_tiles(next, window, cx);
+        }
+        self.read_texts(cx);
         let (label, status_color) = if self.board_tabs.reconnecting() {
             ("Reconnecting… · R: Retry now", STALE)
         } else {
@@ -5657,6 +5687,7 @@ impl Render for Viewer {
         self.replay_review(window, cx);
         self.follow_page(viewport, window, cx);
         self.hovered_title = self.title_under_pointer(window).map(str::to_owned);
+        self.lay_out_texts(window);
         let (mut board, details) = self.draw_board(viewport, shown.layers, window, cx);
         self.refresh_snapshots(window, cx);
         let window_width = window.viewport_size().width;
@@ -5901,6 +5932,7 @@ impl Render for Viewer {
                 div().absolute().left(px(12.)).top(px(12.)).px_2().py_1().rounded(px(4.))
                     .bg(rgb(PANEL)).text_size(chrome.px(12.)).text_color(rgb(STALE)).child(label)
             }))
+            .children(self.edits.texts.open.is_some().then(|| input_handler(cx)))
             .children(self.terminal_input(cx))
             .children(self.browser_input(window, cx))
             .children(self.composer_visible().then(|| self.composer.render(footer_height, beside, pixels(viewport.h), chrome, cx)))
@@ -5909,7 +5941,6 @@ impl Render for Viewer {
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
-            .children(self.note_editor(cx))
             .children(self.lifecycle.render(chrome, cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(chrome, cx)))
             .children(self.menu_popup(window, cx))
@@ -7055,12 +7086,11 @@ mod tests {
                 press_viewer_key(viewer, window, cx, "ctrl-i");
                 viewer.replace_text_in_range(None, "keep this draft", window, cx);
                 viewer.menu_invoke(&app_menu::Invoke(Action::NewNote), window, cx);
-                assert!(viewer.editor.is_some());
                 assert!(!viewer.composer.focused());
-                press_viewer_key(viewer, window, cx, "ctrl-i");
-                viewer.replace_text_in_range(None, "title", window, cx);
+                viewer.replace_text_in_range(None, "typed", window, cx);
+                assert_eq!(viewer.edits.texts.open.as_ref().unwrap().draft().0, "typed");
                 press_viewer_key(viewer, window, cx, "escape");
-                assert!(viewer.editor.is_none());
+                assert!(viewer.edits.texts.open.is_none());
 
                 press_viewer_key(viewer, window, cx, "ctrl-i");
                 viewer.menu_invoke(&app_menu::Invoke(Action::Move), window, cx);

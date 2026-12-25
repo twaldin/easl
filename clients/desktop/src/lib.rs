@@ -32,5 +32,5 @@ pub use transport::{
     Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate, Closing,
     CodeLocation, CodeRef, ComposerReceipt, Drawing, DrawingChange, Edit, EditAction, EditOutcome,
     Follower, Host, Link, NoteText, OpenBoard, PromptLink, QuestionStep, Relay, Seen, SeenReport, TransportError,
-    answer_channel, decode_reply, encode_rpc, follow_board, read_reply, spawn_prompt,
+    answer_channel, decode_reply, encode_rpc, follow_board, read_reply, spawn_prompt, write_edits,
 };

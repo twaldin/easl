@@ -1,5 +1,5 @@
 //! A field's text, its caret, and what it selects: what every field that takes typing shares, the
-//! note editor's title and text, an answer's note, Find's query and the switcher's filter. Every
+//! text of a note on the board, an answer's note, Find's query and the switcher's filter. Every
 //! place in the text is a byte offset on a character's boundary, and the keys step over, select
 //! and erase characters as a reader sees them, extended grapheme clusters, so no key splits one,
 //! and no place falls between the `\r` and the `\n` of a line break. A key says what it does to a
@@ -38,7 +38,7 @@ pub(crate) const LINE: Shape = Shape {
     lines: 1,
     chars: 48,
 };
-/// A field of lines: the text of a note or a shape, and an answer's note.
+/// A field of lines: an answer's note, and a prompt.
 pub(crate) const LINES: Shape = Shape {
     lines: 6,
     chars: 320,
@@ -174,6 +174,13 @@ impl TextInput {
     pub fn select(&mut self, range: Range<usize>) {
         (self.anchor, self.caret) = (range.start, range.end);
         self.goal = None;
+    }
+
+    /// Puts the selection's other end, and the caret, at `ends`.
+    fn place(&mut self, ends: [usize; 2]) {
+        [self.anchor, self.caret] = ends;
+        self.goal = None;
+        self.scroll();
     }
 
     /// What is selected, its start first: empty, at the caret, while nothing is.
@@ -526,6 +533,9 @@ pub(crate) trait Doc: Clone {
         _rest: &mut [Range<usize>],
     ) {}
 
+    /// `range` of the text is about to go.
+    fn removing(&mut self, _range: Range<usize>) {}
+
     /// `range` of the text went.
     fn removed(&mut self, _range: Range<usize>) {}
 
@@ -582,8 +592,7 @@ static LOGS: AtomicU64 = AtomicU64::new(0);
 /// no proof of anything, whatever order the answers come in. Typing or erasing over all of the
 /// text as it was asked for, and a paste of that kind that lands, leave the field the same
 /// however what waits before them comes out: that waits no more, and the reads of the clipboard
-/// for its pastes stop, unless a Save waits to hear whether an erase erased something
-/// ([`Step::watch`]).
+/// for its pastes stop.
 pub(crate) struct Waiting<D: Doc> {
     log: Option<Box<Log<D>>>,
 }
@@ -632,18 +641,14 @@ struct Step<P> {
     /// then, had it, and not because of an answer that came only since, which may be that
     /// something before it came to nothing.
     sure: bool,
-    /// An erase while a Save waits that may erase something other than what it showed erased, if
-    /// anything, once what waits comes out: the answers say whether it erased something
-    /// ([`Heard::erased`]), until another Save is pressed, which is for the draft with it, or the
-    /// draft changes ([`Waiting::unwatch`]). Until they have, nothing before it is let go, even
-    /// as a step goes over all of the text ([`Log::overwrites`]).
-    watch: bool,
     /// What its answer alone says came to nothing, has said so ([`Step::failed`]).
     said: bool,
 }
 
 enum Op<P> {
     Edit(Edit),
+    /// The pointer puts the selection's other end, and the caret, there.
+    Select([Place; 2]),
     /// Typing: `text` over what is selected, or over where the platform names.
     Type {
         at: Option<At>,
@@ -1002,6 +1007,7 @@ impl<D: Doc> Field<'_, D> {
     ) {
         let at = range.start;
         if !range.is_empty() {
+            self.doc.removing(range.clone());
             self.doc.input_mut().text.replace_range(range.clone(), "");
             self.doc.removed_with_intent(range.clone(), intent);
         }
@@ -1077,6 +1083,16 @@ impl<D: Doc> Field<'_, D> {
             }
             Op::Edit(Edit::All) => {
                 self.doc.input_mut().select_all();
+                Did::Kept
+            }
+            Op::Select(ends) => {
+                if let Some(tags) = self.tags.as_deref() {
+                    let input = self.doc.input();
+                    let ends = ends.map(|end| {
+                        snap(&input.text, end.locate(tags, &Tags::default()).unwrap_or(input.caret))
+                    });
+                    self.doc.input_mut().place(ends);
+                }
                 Did::Kept
             }
             Op::Edit(Edit::Erase(to)) => {
@@ -1211,15 +1227,13 @@ struct Run<D> {
 
 /// What came to nothing in the steps that an answer settled: the size of each paste that had no
 /// room, whether something typed had none, whether a paste brought nothing, and whether the
-/// clipboard refused a Cut, whose text is back; and whether an erase that was watched erased
-/// something ([`Step::watch`]).
+/// clipboard refused a Cut, whose text is back.
 #[derive(Default)]
 struct Settled {
     refused: Vec<String>,
     full: bool,
     empty: bool,
     back: bool,
-    erased: bool,
 }
 
 impl Settled {
@@ -1228,7 +1242,6 @@ impl Settled {
         self.full |= other.full;
         self.empty |= other.empty;
         self.back |= other.back;
-        self.erased |= other.erased;
     }
 }
 
@@ -1299,6 +1312,7 @@ impl<D: Doc> Log<D> {
                 };
                 [if *shift { anchor } else { caret }, caret]
             }
+            Op::Select(_) => lost,
             Op::Edit(Edit::Erase(_)) => [Pin { start, end }; 2],
             Op::Type { at: None, text } => {
                 let typed = [Pin {
@@ -1383,7 +1397,6 @@ impl<D: Doc> Log<D> {
             {
                 *same = matches!(step.op, Op::Paste { .. }) && did != Did::Changed;
             }
-            field.settled.erased |= step.watch && did == Did::Changed;
             if !step.said {
                 step.failed(&mut field.settled);
             }
@@ -1412,9 +1425,8 @@ impl<D: Doc> Log<D> {
 
     /// Lets go of the first `count` steps, the last of which leaves the field the same however
     /// what waited before it comes out ([`Self::overwrites`]): what waited goes, and its reads of
-    /// the clipboard stop. Returns whether an erase watched among them, before which nothing
-    /// waits, erased something.
-    fn let_go(&mut self, count: usize, same_paste: &mut Option<(u64, bool)>) -> bool {
+    /// the clipboard stop.
+    fn let_go(&mut self, count: usize, same_paste: &mut Option<(u64, bool)>) {
         for step in &self.steps[..count] {
             if let Op::Paste {
                 id,
@@ -1424,9 +1436,7 @@ impl<D: Doc> Log<D> {
                 crate::clipboard::forget(id);
             }
         }
-        let mut settled = Settled::default();
-        self.drain(count, &mut settled, same_paste);
-        settled.erased
+        self.drain(count, &mut Settled::default(), same_paste);
     }
 
     /// What `range` of the field, as `input` shows it, covers ([`Span`]), with the bytes that
@@ -1460,22 +1470,9 @@ impl<D: Doc> Log<D> {
         let mut settled = std::mem::take(&mut self.held);
         loop {
             self.repin();
-            // Not past an erase watched while a Save waits that a step before it still waits
-            // under: what it erases is for that step's answer to say ([`Step::watch`]).
-            let first = self.settled();
-            let open = self.steps[first..]
-                .iter()
-                .position(|step| step.watch)
-                .map_or(self.steps.len(), |at| first + at);
-            if let Some(last) = self.steps[..open]
-                .iter()
-                .rposition(|step| self.overwrites(step))
-            {
-                let erased = self.let_go(last + 1, &mut same_paste);
-                settled = Settled {
-                    erased: settled.erased || erased,
-                    ..Settled::default()
-                };
+            if let Some(last) = self.steps.iter().rposition(|step| self.overwrites(step)) {
+                self.let_go(last + 1, &mut same_paste);
+                settled = Settled::default();
             }
             // Settled, the steps leave the field as it is, which may tell more of the next ones.
             let count = self.settled();
@@ -1483,16 +1480,6 @@ impl<D: Doc> Log<D> {
                 break;
             }
             self.drain(count, &mut settled, &mut same_paste);
-        }
-        // A step that leaves the field the same however what waits before it comes out, which an
-        // erase watched before it keeps from letting go of that ([`Step::watch`]), makes what
-        // came to nothing before it no matter all the same.
-        let over = self.steps.iter().rposition(|step| self.overwrites(step));
-        if over.is_some() {
-            settled = Settled {
-                erased: settled.erased,
-                ..Settled::default()
-            };
         }
         // What came to nothing in the steps that settled waits for the last paste after them
         // that may yet go over all of the text; what its answer alone says came to nothing, in
@@ -1502,7 +1489,7 @@ impl<D: Doc> Log<D> {
         if last.is_some() {
             self.held = std::mem::take(&mut settled);
         }
-        for step in &mut self.steps[last.max(over).map_or(0, |last| last + 1)..] {
+        for step in &mut self.steps[last.map_or(0, |last| last + 1)..] {
             if !step.said {
                 step.said = step.failed(&mut settled);
             }
@@ -1533,7 +1520,6 @@ impl<D: Doc> Log<D> {
             full: settled.full,
             empty: settled.empty,
             back: settled.back,
-            erased: settled.erased,
         }
     }
 }
@@ -1556,8 +1542,6 @@ pub(crate) struct Heard {
     pub empty: bool,
     /// The clipboard did not take a Cut's text: it is back.
     pub back: bool,
-    /// An erase that was watched erased something ([`Waiting::edit_watched`]).
-    pub erased: bool,
 }
 
 impl<D: Doc> Waiting<D> {
@@ -1567,11 +1551,10 @@ impl<D: Doc> Waiting<D> {
     }
 
     /// Does `op` to `doc`, and keeps it if something waits, typing that may not fit, as the field
-    /// shows, all the same, and an erase that may erase something once what waits comes out
-    /// watched if `watch` ([`Step::watch`]). A step that leaves the field the same however every
-    /// answer comes out ([`Log::overwrites`]) lets go of every step, unless one of them, or it,
-    /// is watched: what waited goes, and its reads of the clipboard stop.
-    fn record(&mut self, doc: &mut D, op: Op<D::Paste>, watch: bool, intent: EditIntent) -> Did {
+    /// shows, all the same. A step that leaves the field the same however every answer comes out
+    /// ([`Log::overwrites`]) lets go of every step: what waited goes, and its reads of the
+    /// clipboard stop.
+    fn record(&mut self, doc: &mut D, op: Op<D::Paste>, intent: EditIntent) -> Did {
         let Some(log) = self.log.as_deref_mut() else {
             let mut field = Field {
                 doc,
@@ -1607,11 +1590,9 @@ impl<D: Doc> Waiting<D> {
             intent,
             whole,
             sure: whole,
-            watch,
             said: false,
         };
-        let watched = step.watch || log.steps.iter().any(|step| step.watch);
-        if watched || !log.overwrites(&step) {
+        if !log.overwrites(&step) {
             log.steps.push(step);
             return did;
         }
@@ -1630,62 +1611,18 @@ impl<D: Doc> Waiting<D> {
 
     /// Does a key's `edit` to `doc`: whether it changed the text.
     pub fn edit(&mut self, doc: &mut D, edit: Edit) -> bool {
-        self.record(doc, Op::Edit(edit), false, EditIntent::UserEdit) == Did::Changed
+        self.record(doc, Op::Edit(edit), EditIntent::UserEdit) == Did::Changed
     }
 
-    /// Does a key's `edit` to `doc` while a Save waits for what waits: whether it changed the
-    /// draft that the answers bring. An erase that may erase something once what waits comes out
-    /// ([`Self::may_erase`]) is watched, whether it shows something erased or nothing, as what it
-    /// erases then need not be what shows: None, and the answer that settles it says whether it
-    /// erased something ([`Heard::erased`]), over all of the text too.
-    pub fn edit_watched(&mut self, doc: &mut D, edit: Edit) -> Option<bool> {
-        let watch = matches!(edit, Edit::Erase(to) if self.may_erase(to));
-        let did = self.record(doc, Op::Edit(edit), watch, EditIntent::UserEdit);
-        (!watch).then_some(did == Did::Changed)
-    }
-
-    /// A Save was pressed for the draft as it shows, or the draft changed since one was: each
-    /// erase watched before it is part of that draft, whatever it comes to erase, and says no
-    /// more whether it erased something ([`Heard::erased`]). Only an erase after it can be for
-    /// another draft. What waited only for it, before a step that leaves the field the same
-    /// however that comes out, goes ([`Log::overwrites`]), and its reads of the clipboard stop.
-    pub fn unwatch(&mut self) {
-        let Some(log) = self.log.as_deref_mut() else {
-            return;
-        };
-        log.held.erased = false;
-        let mut watched = false;
-        for step in &mut log.steps {
-            watched |= std::mem::take(&mut step.watch);
-        }
-        // Unwatched, a step that leaves the field the same is let go of as it comes.
-        if !watched {
-            return;
-        }
-        if let Some(last) = log.steps.iter().rposition(|step| log.overwrites(step)) {
-            log.let_go(last + 1, &mut None);
-            if !log.waits() {
-                self.log = None;
-            }
-        }
-    }
-
-    /// Whether an erase toward `to` now may erase something once what waits comes out, whatever
-    /// shows: unless nothing is selected and the caret is at the text's end, for an erase forward,
-    /// or at its start, for one back, however what waits comes out.
-    pub fn may_erase(&self, to: To) -> bool {
-        let Some(log) = &self.log else {
-            return false;
-        };
-        let [anchor, caret] = log.pins;
-        let forward = matches!(
-            to,
-            To::Right | To::WordRight | To::LineEnd | To::End | To::Down
-        );
-        !if forward {
-            anchor.end && caret.end
+    /// Selects from `anchor` to the caret at `caret`, places in the text as it shows, by what is
+    /// around them there, wherever what waits takes that.
+    pub fn select(&mut self, doc: &mut D, anchor: usize, caret: usize) {
+        let ends = [anchor, caret].map(|at| snap(doc.input().text(), at));
+        if let Some(log) = &self.log {
+            let ends = ends.map(|at| Place::around(&log.tags.bytes, &(at..at)));
+            self.record(doc, Op::Select(ends), EditIntent::UserEdit);
         } else {
-            anchor.start && caret.start
+            doc.input_mut().place(ends);
         }
     }
 
@@ -1729,7 +1666,7 @@ impl<D: Doc> Waiting<D> {
         });
         let text = text.to_owned();
         let waits = self.log.is_some();
-        match self.record(doc, Op::Type { at, text }, false, intent) {
+        match self.record(doc, Op::Type { at, text }, intent) {
             Did::Full if !waits => None,
             did => Some(did),
         }
@@ -1743,7 +1680,6 @@ impl<D: Doc> Waiting<D> {
                 id: clipboard_request_id(),
                 came: Came::Text(paste),
             },
-            false,
             intent,
         ) == Did::Changed
     }
@@ -1766,7 +1702,6 @@ impl<D: Doc> Waiting<D> {
                 id,
                 came: Came::Waiting,
             },
-            false,
             EditIntent::UserEdit,
         );
         id
@@ -1786,7 +1721,6 @@ impl<D: Doc> Waiting<D> {
                 took,
                 taken: None,
             },
-            false,
             EditIntent::UserEdit,
         );
         id
@@ -2091,7 +2025,7 @@ fn back(text: &str, at: usize, chars: usize) -> usize {
 
 /// `at`, or, if it falls inside a character as a reader sees it, where that starts if `back`, or
 /// else where it ends.
-fn whole_char(text: &str, at: usize, back: bool) -> usize {
+pub(crate) fn whole_char(text: &str, at: usize, back: bool) -> usize {
     let mut cursor = GraphemeCursor::new(at, text.len(), true);
     if cursor.is_boundary(text, 0).unwrap_or(true) {
         return at;
@@ -2124,7 +2058,7 @@ pub(crate) fn chorded(modifiers: gpui::Modifiers) -> bool {
 }
 
 /// How wide the caret is.
-const CARET: f32 = 2.;
+pub(crate) const CARET: f32 = 2.;
 
 /// What an input method composes in a field: `text`, in place of `at`, which it replaces only once
 /// it commits, with the caret `caret` bytes into it.
@@ -2196,18 +2130,6 @@ impl Composition {
     #[cfg(test)]
     pub fn text(&self) -> &str {
         &self.text
-    }
-
-    /// What of the field it replaces once it commits.
-    #[cfg(test)]
-    pub fn at(&self) -> Range<usize> {
-        self.at.clone()
-    }
-
-    /// Where the input method has the caret, or a selection, in what it composes.
-    #[cfg(test)]
-    pub fn selection(&self) -> Option<Range<usize>> {
-        self.selection.clone()
     }
 
     /// `input`'s text as the platform sees it, with what is composed in place of what it replaces
@@ -2563,17 +2485,7 @@ pub(crate) fn render(
     focused: bool,
     placeholder: &str,
 ) -> Div {
-    render_colored(input, composing, focused, placeholder, INK)
-}
-
-pub(crate) fn render_colored(
-    input: &TextInput,
-    composing: Option<Composing>,
-    focused: bool,
-    placeholder: &str,
-    ink: u32,
-) -> Div {
-    render_field(input, composing, focused, placeholder, false, ink, (1., None))
+    render_field(input, composing, focused, placeholder, false, (1., None))
 }
 
 /// A field of several lines on a tile, whose text is `zoom` times as large as at 100%, and there in
@@ -2581,11 +2493,11 @@ pub(crate) fn render_colored(
 pub(crate) fn render_zoomed(
     input: &TextInput, composing: Option<Composing>, focused: bool, placeholder: &str, zoom: (f32, Option<f32>),
 ) -> Div {
-    render_field(input, composing, focused, placeholder, false, INK, zoom)
+    render_field(input, composing, focused, placeholder, false, zoom)
 }
 
 pub(crate) fn render_masked(input: &TextInput, composing: Option<Composing>, focused: bool, placeholder: &str) -> Div {
-    render_field(input, composing, focused, placeholder, true, INK, (1., None))
+    render_field(input, composing, focused, placeholder, true, (1., None))
 }
 
 pub(crate) fn bullets(count: usize) -> String {
@@ -2598,7 +2510,6 @@ fn render_field(
     focused: bool,
     placeholder: &str,
     masked: bool,
-    ink: u32,
     (zoom, room): (f32, Option<f32>),
 ) -> Div {
     let display_len = |text: &str| if masked { text.chars().count() * '•'.len_utf8() } else { text.len() };
@@ -2637,7 +2548,7 @@ fn render_field(
                 let underline = HighlightStyle {
                     underline: Some(UnderlineStyle {
                         thickness: px(1.),
-                        color: Some(rgb(ink).into()),
+                        color: Some(rgb(INK).into()),
                         wavy: false,
                     }),
                     ..Default::default()
@@ -2666,7 +2577,7 @@ fn render_field(
             }
         }
     };
-    let color = rgb(if placeholding { MUTED } else { ink });
+    let color = rgb(if placeholding { MUTED } else { INK });
     if input.shape.lines == 1 {
         return div().w_full().min_w_0().child(Line {
             text: display.into(),

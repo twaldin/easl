@@ -91,10 +91,7 @@ impl Item {
                     "tableShortfall": 0,
                 }));
             }
-            Kind::Text => {
-                let size = SHAPE_TEXT * self.text_size.unwrap_or(1.);
-                block(text, &self.text, size, size * SHAPE_LINE, self.width)?
-            }
+            Kind::Text => shape(text, &self.text, self.text_size.unwrap_or(1.), self.width)?,
             Kind::Label => block(text, &self.text, LABEL_SIZE, PREVIEW_LINE, self.width)?,
             Kind::ArrowLabel if self.text.is_empty() => [0., 0.],
             Kind::ArrowLabel => [f64::from(chip_width(&self.text)), CAPTION_HEIGHT],
@@ -105,6 +102,11 @@ impl Item {
         };
         Ok(json!({"w": w, "h": h}))
     }
+}
+
+/// The size of a text shape at `size` times its natural size, wrapped at `width`.
+pub(super) fn shape(system: &WindowTextSystem, text: &str, size: f64, width: Option<f64>) -> Result<[f64; 2], Failure> {
+    block(system, text, SHAPE_TEXT * size, SHAPE_TEXT * size * SHAPE_LINE, width)
 }
 
 /// Text in lines of `line` px, wrapped at `width`, with a pixel of room on each side so that it
