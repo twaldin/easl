@@ -222,6 +222,11 @@ func (c *Conn) Send(v any) bool {
 	return c.write(output{line: append(data, '\n')})
 }
 
+// SendEncoded queues line, one JSON line as Send encodes it with its newline, in Send's order and
+// output budget. line isn't copied: other connections may be sent the same one, and nobody may
+// change it. It is not a reply to a request.
+func (c *Conn) SendEncoded(line []byte) bool { return c.write(output{line: line}) }
+
 func (c *Conn) sendRaw(line string) bool {
 	return c.write(output{line: append([]byte(line), '\n')})
 }

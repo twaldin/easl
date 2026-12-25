@@ -16,12 +16,20 @@ import (
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/question"
 	"github.com/twaldin/easl/easld/internal/store"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
 // Sink is an event subscriber's connection.
 type Sink interface {
 	Send(v any) bool
 	IsOpen() bool
+}
+
+// LineSink is a Sink that takes an event as the line it is sent as, newline included, which the
+// caller encodes once for every subscriber and never changes.
+type LineSink interface {
+	Sink
+	SendEncoded(line []byte) bool
 }
 
 type subscriber struct {
@@ -390,6 +398,7 @@ func (r *Registry) broadcast(name string, data any, board string) {
 	}
 	message := map[string]any{"event": name, "board": board, "data": data}
 	sent := false
+	var line []byte
 	for _, s := range kept {
 		if s.board != "" && s.board != board {
 			continue
@@ -397,7 +406,19 @@ func (r *Registry) broadcast(name string, data any, board string) {
 		if s.events != nil && !s.events[name] {
 			continue
 		}
-		sent = s.sink.Send(message) || sent
+		lines, ok := s.sink.(LineSink)
+		if !ok {
+			sent = s.sink.Send(message) || sent
+			continue
+		}
+		if line == nil {
+			encoded, err := swiftjson.Encode(message, false, true)
+			if err != nil {
+				return // NaN or infinity: no subscriber can be sent it
+			}
+			line = append(encoded, '\n')
+		}
+		sent = lines.SendEncoded(line) || sent
 	}
 	if sent {
 		metrics.Shared.Record("event."+name, 0, 0)
