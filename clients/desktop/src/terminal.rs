@@ -241,14 +241,14 @@ impl Worker<'_> {
             master.resize(size).map_err(|err| format!("Resize terminal PTY: {err}"))?;
         }
         let mut state = self.state.lock().unwrap();
-        let screen = state.parser.screen_mut();
         let mut changed = false;
         if let Some(size) = size
-            && screen.size() != (size.rows, size.cols)
+            && state.parser.screen().size() != (size.rows, size.cols)
         {
-            screen.set_size(size.rows, size.cols);
+            state.parser.resize(size.rows, size.cols);
             changed = true;
         }
+        let screen = state.parser.screen_mut();
         if to_live || scroll != 0 {
             let before = screen.scrollback();
             let base = if to_live { 0 } else { before };

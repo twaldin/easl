@@ -559,6 +559,119 @@ impl Emulator {
         }
     }
 
+    /// Gives the screen another size. Its lines wrap anew, and the cursor and the part of the
+    /// history in view stay at their text. `vt100` would cut off what does not fit, so that text
+    /// would be gone once a tile that was zoomed or made smaller is as it was.
+    pub(super) fn resize(&mut self, rows: u16, cols: u16) {
+        let screen = self.parser.screen();
+        let (height, width) = screen.size();
+        if (height, width) == (rows, cols) {
+            return;
+        }
+        let mut modes = screen.input_mode_formatted();
+        if screen.hide_cursor() {
+            modes.extend(b"\x1b[?25l");
+        }
+        if screen.alternate_screen() {
+            // Its program draws it anew, and shows until then what fits. Leaving it shows the
+            // lines under it.
+            let (row, col) = screen.cursor_position();
+            modes.extend(b"\x1b[?1049h");
+            for (row, text) in screen.rows_formatted(0, cols).take(rows.into()).enumerate() {
+                modes.extend(format!("\x1b[m\x1b[{}H", row + 1).bytes());
+                modes.extend(text);
+            }
+            modes.extend(format!("\x1b[m\x1b[{};{}H", row + 1, col + 1).bytes());
+            self.parser.process(b"\x1b[?47l");
+        }
+
+        let screen = self.parser.screen_mut();
+        let viewed = screen.scrollback();
+        let (row, col) = screen.cursor_position();
+        screen.set_scrollback(0);
+        let used = (row + 1..height).rev().find(|&row| {
+            (0..width).any(|col| screen.cell(row, col).is_some_and(|cell| cell.has_contents() || cell.bgcolor() != Color::Default))
+        }).unwrap_or(row);
+        screen.set_scrollback(usize::MAX);
+        let above = screen.scrollback();
+        let (cursor, last) = (above + usize::from(row), above + usize::from(used));
+
+        // Where the next character goes, in rows from the first line of all, and where the row at
+        // the top of the screen, the one at the top of the view and the cursor went.
+        let mut at = (0, 0);
+        let (mut top, mut view, mut here) = (0, 0, at);
+        let mut next = Parser::new_with_callbacks(rows, cols, self.scrollback, Host::new(self.parser.callbacks().input.clone()));
+        let screen = self.parser.screen_mut();
+        let mut text = String::new();
+        let mut drawn = (Color::Default, Color::Default, [false; 5]);
+        for line in 0..=last {
+            let first = (line - line % usize::from(height)).min(above);
+            screen.set_scrollback(above - first);
+            let row = (line - first) as u16;
+            if line == above {
+                top = at.0;
+            }
+            if line == above - viewed {
+                view = at.0;
+            }
+            let cells = |col| screen.cell(row, col);
+            let written = (0..width).rev().find(|&col| cells(col).is_some_and(vt100::Cell::has_contents)).map_or(0, |col| col + 1);
+            let end = if line == cursor { written.max(col.min(width)) } else { written };
+            let mut style = |cell: &vt100::Cell, text: &mut String| {
+                let wanted = (cell.fgcolor(), cell.bgcolor(), [cell.bold(), cell.dim(), cell.italic(), cell.underline(), cell.inverse()]);
+                if wanted != drawn {
+                    drawn = wanted;
+                    let (fg, bg, [bold, dim, italic, underline, inverse]) = wanted;
+                    let line = if underline { Line::Single } else { Line::None };
+                    Style { bg, bold, dim, italic, inverse, line, ..Style::default() }.write(fg, text);
+                }
+            };
+            for (n, cell) in (0..end).filter_map(|n| Some((n, cells(n)?))).filter(|(_, cell)| !cell.is_wide_continuation()) {
+                let wide = if cell.is_wide() { 2 } else { 1 };
+                if at.1 + wide > cols {
+                    at = (at.0 + 1, 0);
+                }
+                if line == cursor && n <= col {
+                    here = at;
+                }
+                at.1 += wide;
+                style(cell, &mut text);
+                text.push_str(if cell.has_contents() { cell.contents() } else { " " });
+            }
+            if line == cursor && col >= end {
+                here = at;
+            }
+            if !screen.row_wrapped(row) {
+                // A bar goes on to the end of its row in whatever width.
+                if let Some(cell) = cells(width - 1).filter(|cell| written < width && at.1 < cols && cell.bgcolor() != Color::Default) {
+                    style(cell, &mut text);
+                    text.push_str("\x1b[K");
+                }
+                if line < last {
+                    text.push_str("\r\n");
+                    at = (at.0 + 1, 0);
+                }
+            }
+            next.process(text.as_bytes());
+            text.clear();
+        }
+
+        // Lines under free rows stay under what is above them, and else the last one is in sight.
+        let (rows, lines) = (usize::from(rows), at.0 + 1);
+        let free = if used + 1 < height { rows.saturating_sub(lines - top) } else { 0 };
+        let gone = (lines + free).saturating_sub(rows);
+        text.push_str("\x1b[m");
+        text.extend(std::iter::repeat_n("\r\n", free));
+        let _ = write!(text, "\x1b[{};{}H\x1b7", here.0.saturating_sub(gone) + 1, here.1 + 1);
+        next.process(text.as_bytes());
+        next.screen_mut().set_scrollback(if viewed == 0 { 0 } else { gone.saturating_sub(view) });
+        next.process(&modes);
+        std::mem::swap(self.parser.callbacks_mut(), next.callbacks_mut());
+        self.parser = next;
+        self.region = None;
+        self.restyle();
+    }
+
     /// Drops the lines above the screen. `vt100` cannot, so a new one takes the screen over.
     fn forget_history(&mut self) {
         if self.screen().alternate_screen() {
@@ -1133,6 +1246,51 @@ mod tests {
         }
         terminal.process(b"\r\n7");
         assert_eq!(terminal.screen().contents(), "3\n5\n6x\n7", "only its region scrolls");
+    }
+
+    #[test]
+    fn lines_wrap_anew_and_come_back_as_a_terminal_changes_its_size() {
+        let mut terminal = after("one\r\n\x1b[9mthe longer line\x1b[m two\r\n\r\nthree\r\n$ ls");
+        let text = |terminal: &Emulator| terminal.screen().contents();
+        let before = (text(&terminal), terminal.screen().cursor_position());
+        for (rows, cols, shown, cursor) in [
+            (4, 8, "two\n\nthree\n$ ls", (3, 4)),
+            (2, 20, "three\n$ ls", (1, 4)),
+            (3, 3, "ee\n$ ls", (2, 1)),
+            (4, 20, before.0.as_str(), before.1),
+        ] {
+            terminal.resize(rows, cols);
+            assert_eq!((text(&terminal).as_str(), terminal.screen().cursor_position()), (shown, cursor), "{rows}x{cols}");
+        }
+        let screen = terminal.snapshot().screen;
+        let struck = |row, col| screen.look(screen.cell(row, col).unwrap()).is_some_and(|look| look.strike);
+        assert!(struck(0, 14) && !struck(0, 16));
+
+        // Under a cleared screen's text there are free rows, not the lines from before.
+        terminal.process(b"\x1b[2J\x1b[Hnew\r\n$ ");
+        terminal.resize(8, 30);
+        assert_eq!((text(&terminal).as_str(), terminal.screen().cursor_position()), ("new\n$ ", (1, 2)));
+    }
+
+    #[test]
+    fn another_size_keeps_the_part_in_view_and_what_a_full_screen_program_covers() {
+        let mut terminal = after("1\r\n2 is a long line\r\n3\r\n4\r\n5\r\n6\r\n7");
+        terminal.screen_mut().set_scrollback(2);
+        assert_eq!(terminal.screen().contents(), "2 is a long line\n3\n4\n5");
+        terminal.resize(4, 10);
+        assert_eq!(terminal.screen().contents(), "2 is a long line\n3\n4");
+        terminal.resize(3, 20);
+        assert_eq!(terminal.screen().contents(), "2 is a long line\n3\n4");
+
+        terminal.process(b"\x1b[?1049h\x1b[2;3Hmenu\x1b[?1000h\x1b[?25l");
+        terminal.resize(4, 5);
+        let screen = terminal.screen();
+        assert_eq!((screen.contents().as_str(), screen.cursor_position()), ("\n  men", (1, 4)));
+        assert!(screen.alternate_screen() && screen.hide_cursor());
+        assert_eq!(screen.mouse_protocol_mode(), vt100::MouseProtocolMode::PressRelease);
+        terminal.resize(3, 20);
+        terminal.process(b"\x1b[?1049l");
+        assert_eq!(terminal.screen().contents(), "5\n6\n7");
     }
 
     #[test]
