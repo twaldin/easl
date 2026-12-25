@@ -57,8 +57,10 @@ struct Room {
     /// The board, clear of the toolbar and the prompt bar.
     clear: Frame,
     tiles: Vec<Tile>,
-    /// What none of them may hide: each other, and tiles that the user has to read, by their place.
-    taken: Vec<(Option<usize>, Frame)>,
+    /// The callouts that have their place.
+    placed: Vec<Frame>,
+    /// Tiles that the user has to read: the ones that ask, by their place, and the one that has the keys.
+    read: Vec<(Option<usize>, Frame)>,
 }
 
 fn grown(frame: Frame, [x, y]: [f64; 2]) -> Frame {
@@ -91,16 +93,23 @@ impl Room {
         }
     }
 
-    /// What a callout on `frame` hides of the tiles, and whether it is on what is taken.
+    /// How much a callout on `frame` hides. Another callout is the last thing to hide, after a tile to read.
     fn hides(&self, frame: Frame, own: Option<usize>) -> f64 {
         let hidden: f64 = self.tiles.iter().filter(|tile| Some(tile.at) != own)
             .map(|tile| shared(tile.frame, frame) + (TITLE - 1.) * shared(tile.title(), frame)).sum();
-        let taken = self.taken(own).any(|taken| grown(taken, [GAP - 0.5; 2]).intersects(frame));
-        hidden / frame.h + if taken { 1e6 } else { 0. }
+        let on = |taken: Frame| grown(taken, [GAP - 0.5; 2]).intersects(frame);
+        let read = self.read(own).filter(|&tile| on(tile)).count() as f64;
+        let placed = self.placed.iter().filter(|&&callout| on(callout)).count() as f64;
+        hidden / frame.h + read * 1e5 + placed * 1e7
     }
 
+    fn read(&self, own: Option<usize>) -> impl Iterator<Item = Frame> {
+        self.read.iter().filter(move |(at, _)| own.is_none() || *at != own).map(|(_, frame)| *frame)
+    }
+
+    /// What a callout goes beside: the others, and the tiles to read.
     fn taken(&self, own: Option<usize>) -> impl Iterator<Item = Frame> {
-        self.taken.iter().filter(move |(at, _)| own.is_none() || *at != own).map(|(_, frame)| *frame)
+        self.placed.iter().copied().chain(self.read(own))
     }
 
     /// The place of a bubble, at most `w` wide, for `tile` in its `ring`: in the free space nearest to the ring,
@@ -328,7 +337,7 @@ impl Viewer {
                 0.
             }
         };
-        let mut room = Room { clear: self.clear_of_chrome(viewport), tiles: Vec::new(), taken: Vec::new() };
+        let mut room = Room { clear: self.clear_of_chrome(viewport), tiles: Vec::new(), placed: Vec::new(), read: Vec::new() };
         if room.clear.w < SHORTEST + 2. * MARGIN || room.clear.h < 3. * f64::from(HEIGHT) {
             return Vec::new();
         }
@@ -385,13 +394,13 @@ impl Viewer {
                 let tile = room.tiles.iter().find(|tile| std::ptr::eq(&board.objects[tile.at], object));
                 let tile = tile.map_or(Tile { at: usize::MAX, frame, header: 0. }, |tile| Tile { frame, ..*tile });
                 if blocked && readable {
-                    room.taken.push((Some(tile.at), ring));
+                    room.read.push((Some(tile.at), ring));
                 }
                 bubbles.push((item, object, tile, ring, readable));
             }
         }
         if let Some(frame) = typing.and_then(|id| index.object(&board.objects, id)).and_then(on_screen) {
-            room.taken.push((None, frame));
+            room.read.push((None, frame));
         }
         let mut style = window.text_style();
         style.font_family = settings::ui_font();
@@ -410,7 +419,7 @@ impl Viewer {
             let natural = 2. * pad + named + width(&says, FontWeight::MEDIUM) + 1.;
             let most = if readable { ring.w.clamp(240., 480.) } else { 280. };
             let at = room.bubble(tile, ring, [natural.min(most), height], readable);
-            room.taken.push((None, at));
+            room.placed.push(at);
             let gap = distance(at, ring);
             if gap > GAP + 1. {
                 marks.push(tether(at, ring, item.reason.color()).into_any_element());
@@ -425,7 +434,7 @@ impl Viewer {
         if nothing_near {
             // The way back to the board's tiles is at the middle of the lower edge.
             let clear = room.clear;
-            room.taken.push((None, Frame { x: clear.x + clear.w / 2. - 120., y: clear.y + clear.h - 46., w: 240., h: 46. }));
+            room.placed.push(Frame { x: clear.x + clear.w / 2. - 120., y: clear.y + clear.h - 46., w: 240., h: 46. });
         }
         for edge in [Edge::Top, Edge::Right, Edge::Bottom, Edge::Left] {
             // What the work panel says beside the board needs no pill.
@@ -437,7 +446,7 @@ impl Viewer {
                 let named = width(&name, FontWeight::BOLD).min(COVER / 2.);
                 let natural = 2. * pad + icon + 2. * space + named + width(&says, FontWeight::MEDIUM) + 1.;
                 let at = room.pill(edge, one.at, [natural.min(300.), height]);
-                room.taken.push((None, at));
+                room.placed.push(at);
                 let quiet = one.item.reason == Reason::Done;
                 let cut = (at.w < natural).then(|| whole(board, one.item, one.object)).flatten();
                 marks.push(told(self.callout("pill", one.item, at, cx), cut, size)
@@ -449,7 +458,7 @@ impl Viewer {
             if let Some(first) = waiting.next() {
                 let more = SharedString::from(format!("+{}", count - shown));
                 let at = room.pill(edge, first.at, [2. * pad + icon + space + width(&more, FontWeight::BOLD) + 1., height]);
-                room.taken.push((None, at));
+                room.placed.push(at);
                 let color = if first.item.reason == Reason::Done { DONE } else { BOARD };
                 marks.push(self.callout("more", first.item, at, cx)
                     .child(arrow(chrome.px(ICON), [first.to[0] - at.x, first.to[1] - at.y], color))
@@ -497,7 +506,7 @@ mod tests {
     }
 
     fn room(tiles: &[Tile]) -> Room {
-        Room { clear: CLEAR, tiles: tiles.to_vec(), taken: Vec::new() }
+        Room { clear: CLEAR, tiles: tiles.to_vec(), placed: Vec::new(), read: Vec::new() }
     }
 
     fn bubble(room: &Room, tile: Tile, readable: bool) -> Frame {
@@ -544,14 +553,12 @@ mod tests {
         let tiles = [tile(0, 300., 300., 200., 100., 14.), tile(1, 520., 300., 200., 100., 14.)];
         let mut room = room(&tiles);
         let reading = Frame { x: 294., y: 200., w: 440., h: 94. };
-        room.taken.push((None, reading));
-        let mut placed: Vec<Frame> = Vec::new();
+        room.read.push((None, reading));
         for own in tiles {
             let at = bubble(&room, own, true);
             assert!(inside(at) && !at.intersects(reading), "{at:?}");
-            assert!(placed.iter().all(|other| !other.intersects(at)), "{at:?} {placed:?}");
-            room.taken.push((None, at));
-            placed.push(at);
+            assert!(room.placed.iter().all(|other| !other.intersects(at)), "{at:?} {:?}", room.placed);
+            room.placed.push(at);
         }
     }
 
@@ -580,14 +587,23 @@ mod tests {
     fn pills_for_one_direction_stack_and_keep_off_titles() {
         let shown = tile(0, 700., 380., 400., 300., 27.);
         let mut room = room(&[shown]);
-        let mut placed: Vec<Frame> = Vec::new();
         for _ in 0..4 {
             let (edge, on) = room.edge([3000., 400.]);
             let at = room.pill(edge, on, SIZE);
             assert!(inside(at) && shared(at, shown.title()) == 0., "{at:?}");
-            assert!(placed.iter().all(|other| !other.intersects(at)), "{at:?} {placed:?}");
-            room.taken.push((None, at));
-            placed.push(at);
+            assert!(room.placed.iter().all(|other| !other.intersects(at)), "{at:?} {:?}", room.placed);
+            room.placed.push(at);
+        }
+    }
+
+    #[test]
+    fn a_pill_hides_a_tile_that_asks_rather_than_another_pill() {
+        let mut room = room(&[]);
+        room.read.push((Some(0), Frame { x: 300., y: 100., w: 400., h: 650. }));
+        for x in [100., 500., 900.] {
+            let at = room.pill(Edge::Bottom, [x, 750.], SIZE);
+            assert!(room.placed.iter().all(|other| !other.intersects(at)), "{at:?} {:?}", room.placed);
+            room.placed.push(at);
         }
     }
 }
