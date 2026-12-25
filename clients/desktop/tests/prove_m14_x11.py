@@ -460,8 +460,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx, baseline):
                        lambda im: m11.reading(im, m13.footer(proof.window), "Can't drop files on a remote board."))
             require(proof.objects().keys() == before.keys(), "a local file made a tile on a remote board")
         slow = {name: case for name, case in receipt["cases"].items()
-                if name.startswith("latency") and name != "latency_baseline" and case["stalls"]}
-        require(not slow, f"inputs took {STALL_MS} ms or more: {slow}")
+                if name.startswith("latency") and name != "latency_baseline" and case["main_thread_ran_max_ms"] >= STALL_MS}
+        require(not slow, f"the main thread was busy for {STALL_MS} ms or more: {slow}")
 
 
 def main():

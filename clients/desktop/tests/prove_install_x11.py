@@ -309,7 +309,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         proof.window.xdo("key", "Return")
         until("the board", proof.proc, lambda: require(proof.session()["tabs"][0]["title"] == project.name, "not open"))
         (box.home / ".bash_profile").write_text('PS1="ready " HISTFILE=\n')
-        prompt = says("ready", box=(151, 131, 800, 500))
+        prompt = says("ready", box=(20, 90, 800, 500))
         proof.window.xdo("key", "ctrl+t")
         proof.shot("00-terminal", prompt)
         require(running("zmx", root / first), "not the zmx that came with the app")

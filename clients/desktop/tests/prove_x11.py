@@ -49,6 +49,11 @@ COLORS = {name: THEME[slot] for name, slot in dict(
     raised="raised", focus="highlight", ring="focusRing", reveal="reveal", diff_added="addedSurface",
     diff_removed="removedSurface",
 ).items()}
+# The commands of each menu, in their order in src/shortcuts_config.rs.
+MENU_COMMANDS = {}
+for label, menu in re.findall(r'^    \w+ => \("\w+", "([^"]+)", "(\w+)",', (
+        Path(__file__).parent.parent / "src/shortcuts_config.rs").read_text(), re.M):
+    MENU_COMMANDS.setdefault(menu, []).append(label)
 # A revealed tile's color is laid over its header at 30%.
 COLORS["reveal_header"] = tuple(round(a + .3 * (b - a)) for a, b in zip(COLORS["header"], COLORS["reveal"]))
 
@@ -180,7 +185,7 @@ def isolate():
 scratch_dirs = []
 
 # Walks `remove_tree` makes over a tree whose children keep vanishing underneath it, before it gives up.
-REMOVE_WALKS = 4
+REMOVE_WALKS = 20
 
 
 def remove_tree(path):
@@ -196,6 +201,8 @@ def remove_tree(path):
                 return
             if walk == REMOVE_WALKS - 1:
                 raise
+            # A browser that has just been told to stop still takes its own files away.
+            time.sleep(.1)
 
 
 def remove_scratch_dirs():
@@ -2565,7 +2572,7 @@ def canvas_outline(image, width, height):
 
 
 def view_menu_rows(window, image):
-    left = min(140, max(8, window.width - 340 - 8))
+    left = min(140, max(8, window.width - 384 - 8))
     bottom = window.canvas_height - 5
     top = bottom - 4
     require(match(image.getpixel((left + 3, top)), "floating"), "the View menu is closed")
@@ -3072,10 +3079,9 @@ def prove_drawer(box, viewer, easld, receipt, save):
                     bounds = canvas_outline(image, width, window.canvas_height - 116)
                     require(bounds is not None, "no selected object on the canvas")
                     left, top, right, bottom = bounds
-                    center = ((left + right) / 2, (top + bottom) / 2)
-                    require(abs(right - left - outline) <= 8 and abs(center[0] - width / 2) <= 4 and
-                            abs(center[1] - window.canvas_height / 2) <= 8,
-                            f"selected object outline {bounds} is not centered beside the drawer")
+                    require(abs(right - left - outline) <= 8 and 0 < left and right < width and top > TOOLBAR_BOTTOM and
+                            bottom < window.canvas_height - PROMPT_DOCK,
+                            f"selected object outline {bounds} is not all in view beside the drawer")
                     state["outline"] = bounds
                 return dict(detail=detail, **state)
             return check
@@ -3107,7 +3113,7 @@ def prove_drawer(box, viewer, easld, receipt, save):
         step("02-closed-25", zoomed, "2")
         # Chords are not shortcuts: none of them may open the drawer, select, move the camera or quit.
         step("03-chords-ignored-h-opens", drawer(0, "obj_ship", same_canvas_as="02-closed-25"),
-             "ctrl+h", "ctrl+alt+n", "alt+n", "super+q", "alt+Home", "ctrl+1", "alt+Right",
+             "ctrl+h", "ctrl+alt+h", "alt+n", "super+q", "alt+Home", "ctrl+1", "alt+Right",
              "shift+h", "shift+q", "shift+Home", "shift+3", "shift+Right", "shift+Down", "h")
         settled("03-chords-ignored-h-opens")
 
@@ -3123,7 +3129,7 @@ def prove_drawer(box, viewer, easld, receipt, save):
         step("03a-inert-context", drawer(0, "obj_ship", same_canvas_as="03-chords-ignored-h-opens"))
         settled("03a-inert-context")
         click_chip(drawable)
-        step("03b-context-centers-target", drawer(0, "obj_ship", outline=90))
+        step("03b-context-shows-target", drawer(0, "obj_ship", outline=90))
         require(rpc(endpoint, "board.get", board=board) == snapshot, "context clicks changed the board")
 
         others = len(DRAWER_CARDS) - 2
@@ -6081,9 +6087,9 @@ DOCK_INSET, DOCK_WIDEST, FLOAT_RADIUS = 12, 640, 10
 SHADOW_SIDE, SHADOW_ABOVE, SHADOW_BELOW = 60, 48, 72
 
 
-def dock_span(width):
-    """The left and right of the Prompt, centered in a canvas of `width`."""
-    left = max(DOCK_INSET, (width - DOCK_WIDEST) // 2)
+def dock_span(width, scale=100):
+    """The left and right of the Prompt, centered in a canvas of `width`, with chrome text of `scale` percent."""
+    left = max(DOCK_INSET, round((width - DOCK_WIDEST * scale / 100) / 2))
     return left, width - left
 
 
@@ -6342,7 +6348,7 @@ class PerfBoard:
         # The toolbar at 100%, and its shadow.
         center = window.width // 2
         toolbar = None
-        if match(image.getpixel((center - 98, 31)), "floating"):
+        if match(image.getpixel((center - 100, 31)), "floating"):
             toolbar = (center - 103 - SHADOW_SIDE, 0, center + 103 + SHADOW_SIDE, 50 + SHADOW_BELOW)
         painted, bare, colors, arrows, grid = self.view(window, camera, top, toolbar)
         canvas = image.crop((0, 0, window.width, window.canvas_height))
@@ -6717,14 +6723,18 @@ def tab_chips(window, image):
     """The board tabs up to the + after them, as (color, left, right): the active one by its fill, and any other, which
     has none, by its title and the 8 px at each side."""
     top = window.canvas_height + 7
+    # The + grows with the chrome text, as the footer does, which has two rows in a narrow window.
+    plus = 14 * min((image.height - window.canvas_height) / 44, 1.5)
     if not match(image.getpixel((4, top - 4)), "panel"):
         return
     inked = runs([any(not match(image.getpixel((x, y)), "panel") for y in range(top, top + 18))
                   for x in range(window.width * 2 // 3)], bool)
     spans = []
     for left, right in inked:
-        # A dot can be 8 px behind its title, and so is the +, which is wider, behind the last tab.
-        if spans and left - spans[-1][1] < (9 if right - left <= 8 else 8):
+        # A dot belongs to the title before it, which can be shorter than its tab.
+        row = [image.getpixel((x, y)) for x in range(left, right) for y in range(top, top + 18)]
+        dot = right - left <= 14 and max(max(rgb) - min(rgb) for rgb in row) > 40
+        if spans and (dot or left - spans[-1][1] < 8):
             spans[-1][1] = right
         else:
             spans.append([left, right])
@@ -6733,7 +6743,7 @@ def tab_chips(window, image):
         fill = image.getpixel((left + 6, top + 1))
         if shaded(fill, "raised") and not match(fill, "panel"):
             yield COLORS["raised"], left, right
-        elif right - left < 14:
+        elif right - left < plus:
             return
         else:
             yield COLORS["panel"], left - 8, right + 8
@@ -8898,7 +8908,13 @@ def near_frame(frame, rect):
 
 
 class CanvasEdits:
+    """Edits on a board of 800 × 520, in a window that is tall enough to show it at 100% clear of the toolbar and the
+    Prompt, in the middle of what is left."""
+
     def __init__(self, name, receipt, window, endpoint, board, requests, section="edit"):
+        lengthen(window, TOOLBAR_BOTTOM + 520 + 2 * 24 + PROMPT_DOCK + 48)
+        top, bottom = board_room(window)
+        self.origin = (window.width - 800) // 2, (top + bottom - 520) // 2
         self.name, self.receipt, self.window = name, receipt, window
         self.endpoint, self.board, self.requests = endpoint, board, requests
         self.detail = receipt[section][name] = {"checkpoints": {}}
@@ -8980,9 +8996,9 @@ class CanvasEdits:
         x, y = point
         self.mouse(point, "mousedown", 1, "mousemove", "--window", self.window.id, x + dx, y + dy, "mouseup", 1)
 
-    @staticmethod
-    def point(rect, dx, dy):
-        return 80 + rect[0] + dx, 48 + rect[1] + dy
+    def point(self, rect, dx, dy):
+        x, y = self.origin
+        return x + rect[0] + dx, y + rect[1] + dy
 
     def look(self, label, rect, *, selected=True, knobs=None, drawer=False, stale=None, members=()):
         x, y = self.point(rect, 0, 0)
@@ -12285,13 +12301,15 @@ def image_tile_pixels(image, rect, zoom):
         require(rgb == expected, f"{label} at {at}: got RGB {rgb}, expected {expected}")
         samples[label] = dict(point=at, rgb=rgb)
 
+    def on_tile(name):
+        *rgb, alpha = IMAGE_SWATCHES[name]
+        return tuple((channel * alpha + tile * (255 - alpha) + 127) // 255 for channel, tile in zip(rgb, COLORS["body"]))
+
     for row, names in enumerate(IMAGE_ROWS):
         for column, name in enumerate(names):
-            r, g, b, alpha = IMAGE_SWATCHES[name]
-            rgb = tuple((channel * alpha + tile * (255 - alpha) + 127) // 255
-                        for channel, tile in zip((r, g, b), COLORS["body"]))
-            pixel(f"{name}-{row}", (left + (column + .5) * art_w / 5, top + (row + .5) * art_h / 2), rgb)
-    pixel("header", (x + w - 16 * zoom, y + header / 2), COLORS["header"])
+            pixel(f"{name}-{row}", (left + (column + .5) * art_w / 5, top + (row + .5) * art_h / 2), on_tile(name))
+    # Above the title and the controls.
+    pixel("header", (x + w - 16 * zoom, y + 1 + 1.5 * zoom), COLORS["header"])
     pixel("outside", (x + w + 4, y + h * .75), COLORS["background"])
     # Probe both sides of the letterbox and just inside the picture so centered, cropped and stretched art differ.
     if left - x > 8:
@@ -12299,7 +12317,7 @@ def image_tile_pixels(image, rect, zoom):
         pixel("inside-left", (max(0, left + 4), mid), (255, 0, 0))
         if left >= 8:
             pixel("left-letterbox", (left - 4, mid), COLORS["body"])
-        pixel("inside-right", (left + art_w - 4, mid), (140, 140, 12))
+        pixel("inside-right", (left + art_w - 4, mid), on_tile("half-alpha"))
         pixel("right-letterbox", (left + art_w + 4, mid), COLORS["body"])
     else:
         col = left + art_w / 10
@@ -12394,13 +12412,20 @@ def prove_large_images(box, stack, viewer, endpoint, reads, receipt):
 
         def fitted():
             image = window.capture()
-            require(image.getpixel(point) == COLORS["body"]
-                    and image.getpixel((point[0] + 128, point[1])) == COLORS["background"],
+            require(image.getpixel(point) == colors[2]
+                    and image.getpixel((point[0] + 192, point[1])) == COLORS["background"],
                     "large-image board has not painted its fit view")
 
-        until("large-image board fit", proc, fitted)
+        # The board opens on the first of them: they are far from each other. Home shows them all.
+        until("large-image board", proc, lambda: require(
+            window.capture().getpixel((window.width // 4, point[1])) != COLORS["background"], "it has not painted"))
+        quiet(proc)
+        window.xdo("key", "Home")
+        # easld reads all five of them for it.
+        until("large-image board fit", proc, fitted, timeout=30)
         window.xdo("key", "4")
-        # Four decoded squares fill 64 MiB. The fifth evicts the first (tile 2), not the warm tile 0.
+        # Four decoded squares fill 64 MiB. The fifth evicts the first (tile 2), not the warm tile 0, which the board
+        # opened on.
         visits = (2, 1, 0, 3, 4, 0, 2)
         for step, i in enumerate(visits):
             started = time.monotonic()
@@ -12422,10 +12447,12 @@ def prove_large_images(box, stack, viewer, endpoint, reads, receipt):
             detail["idle"] = dict(sample, redraws=damage())
         detail["peak_rss_kib"] = peak_rss_kib(proc.pid)
         records = detail["previews"] = reads()[first:]
-        require([row["tile"] for row in records] == ["large2", "large1", "large0", "large3", "large4", "large2"],
+        # The view of all of them takes small ones.
+        whole = [row for row in records if row["maxPixels"] == 2048]
+        require([row["tile"] for row in whole] == ["large0", "large2", "large1", "large3", "large4", "large2"],
                 f"expected one re-fetch of the oldest raster and no idle reads, got {records}")
-        require(all(row["maxPixels"] == 2048 and row["output"] == (2048, 2048) and row["png_bytes"] > 0
-                    for row in records), f"expected 2048-square rasters: {records}")
+        require(all(row["output"] == (2048, 2048) and row["png_bytes"] > 0 for row in whole),
+                f"expected 2048-square rasters: {records}")
         require(detail["idle"]["redraws"] == 0, f"large-image viewer redrew while idle: {detail['idle']}")
         window.quit()
 
@@ -12452,9 +12479,9 @@ def prove_images(box, viewer, easld, receipt, save):
     }
     cards = [card(f"obj_image_{name}", "image", rect, 2, 1, title=title, path=path)
              for name, (rect, path, title) in tiles.items()]
-    # Fix the fit bounds to 1400 × 520 so the board starts at 50%.
-    cards += [card("obj_fit_origin", "note", (0, 0, 40, 40), 1, 1),
-              card("obj_fit_extent", "note", (1360, 480, 40, 40), 1, 1)]
+    # Fix the fit bounds to 1824 × 520 around the tiles so the board starts at 50%.
+    cards += [card("obj_fit_origin", "note", (-212, 0, 40, 40), 1, 1),
+              card("obj_fit_extent", "note", (1572, 480, 40, 40), 1, 1)]
     board = seed(box.home, root, cards)
     box.identities[board] = "<images-board>"
     endpoint = box.scratch / "images.sock"
@@ -12507,7 +12534,7 @@ def prove_images(box, viewer, easld, receipt, save):
                             require(ring and max(abs(a - b) for a, b in zip(ring, (x, y, x + w, y + h))) <= 2,
                                     f"image did not keep its selection ring: {ring}")
                             handle = tuple(map(round, (x + w, y + h)))
-                            require(match(image.getpixel(handle), "ink"), f"image resize handle missing at {handle}")
+                            require(min(image.getpixel(handle)) >= 230, f"image resize handle missing at {handle}")
                             observations["selection"] = ring
                         return dict(zoom=zoom, pan=pan, tiles=observations)
 
@@ -12552,13 +12579,11 @@ def prove_images(box, viewer, easld, receipt, save):
                         sample = idle(proc.pid, seconds=1)
                         return dict(sample, redraws=damage())
 
-                act("key", "2")
+                act("mousemove", "--window", window.id, 480, 520, "click", "--repeat", 60, "--delay", 5, 5)
                 quiet(proc)
-                x, y, w, h = project(original, .25, (0, 0))
-                require(window.capture().getpixel((round(x + w / 2), round(y + h / 2))) == COLORS["body"],
-                        "idle baseline still shows the image")
+                require((255, 0, 0) not in window.capture().getdata(), "idle baseline still shows the image")
                 baseline = detail["idle_without_previews"] = sample_idle()
-                act("key", "3")
+                act("key", "Home")
                 look("fit-cache", .5, fitted)
                 checkpoint("fit-cache", expected)
 
@@ -14238,7 +14263,7 @@ def browser_tile_pixels(image, rect, seq, around=4):
         require(max(rgb) - min(rgb) <= 4, f"frame {seq} fills its letterbox at row {row}: {rgb}")
     require(match(image.getpixel((x + w - 20, y + 8)), "header") and
             match(image.getpixel((x + w - 20, y - around)), "background") and
-            match(image.getpixel((x - around, y + 8)), "background") and
+            (x < around or match(image.getpixel((x - around, y + 8)), "background")) and
             match(image.getpixel((x + w + around - 1, y + 8)), "background"),
             f"frame {seq} moved the browser tile away from {rect}")
     return dict(seq=seq, rect=rect, png_pixels=samples)
@@ -14684,17 +14709,17 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
             rpc(endpoint, "board.close", board=board)
 
 
-def prompt_dock_top(image, canvas_height, canvas_width=None):
-    left = dock_span(canvas_width or image.width)[0]
+def prompt_dock_top(image, canvas_height, canvas_width=None, scale=100):
+    left = dock_span(canvas_width or image.width, scale)[0]
     # Past the corners, in the padding above and below what the dock holds.
     x = left + FLOAT_RADIUS + 4
     bottom = canvas_height - DOCK_INSET
     pixels = image.load()
-    require(match(pixels[x, bottom - 1], "edge") and match(pixels[x, bottom - 2], "floating"),
-            "no Prompt dock at the canvas bottom")
-    # The padding at the left runs from corner to corner.
-    end = next((y for y in range(bottom - 5, -1, -1) if not match(pixels[left + 6, y], "floating")), 0)
-    top = next((y for y in range(end + 1, max(end - 4, -1), -1) if match(pixels[x, y], "edge")), None)
+    edge = lambda y: match(pixels[x, y], "edge") or match(pixels[x, y], "ring")
+    require(edge(bottom - 1) and match(pixels[x, bottom - 2], "floating"), "no Prompt dock at the canvas bottom")
+    # The padding at the left, before the mentions, runs from corner to corner.
+    end = next((y for y in range(bottom - 5, -1, -1) if not match(pixels[left + 3, y], "floating")), 0)
+    top = next((y for y in range(end + 1, max(end - 4, -1), -1) if edge(y)), None)
     require(top is not None and match(pixels[x, top + 1], "floating"), "no top edge of Prompt dock")
     return top
 
@@ -14795,7 +14820,7 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
                 focused = False
                 if typing is not False:
                     x, y, w, h = map(round, expected)
-                    points = ((x + 1, y + h // 2), (x + w - 2, y + h // 2), (x + w // 2, y + 1))
+                    points = ((x, y + h // 2), (x + w - 1, y + h // 2), (x + w // 2, y))
                     focused = all(shaded(image.getpixel(p), "ring") for p in points)
                     require(typing is not True or focused, f"typing ring does not match {expected}")
                 if focused:
@@ -14843,16 +14868,18 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
         overview = layout.opens(window)
         zoom, x, y = overview
         tile_x, tile_y, tile_w, tile_h = rects[entry]
-        probe = (round(x + (tile_x + tile_w / 2) * zoom), round(y + (tile_y + tile_h / 2) * zoom))
+        # In its header: its page can be there before the board is looked at.
+        probe = (round(x + (tile_x + tile_w - 20) * zoom), round(y + (tile_y + 8) * zoom))
         until("painted walkthrough board", proc, lambda: require(
-            match(window.capture().getpixel(probe), "body"), "the entry card has not painted"))
+            match(window.capture().getpixel(probe), "header"), "the entry card has not painted"))
         press("4")
         _, dx, dy = layout.after(window, overview, "4")
         initial = translated(rects[entry], (dx, dy))
         look("before-drag", entry, rect=initial, ready=True, selected=False)
-        act(*move, 900, 310, "keydown", "space", "mousedown", 1, "key", "ctrl+alt+Right",
-            *move, 755, 310)
-        initial = translated(initial, (-145, 0))
+        # All of the tile stays in view, so that the first step finds it where it is.
+        act(*move, 755, 310, "keydown", "space", "mousedown", 1, "key", "ctrl+alt+Right",
+            *move, 900, 310)
+        initial = translated(initial, (145, 0))
         look("drag-blocks-step", entry, rect=initial, ready=True, selected=False)
         act("mouseup", 1, "keyup", "space")
 
@@ -15013,13 +15040,20 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
                 return state
             return shot(label, check)
 
-        def landed(label, w, h, *, original=None, typing=False):
+        def landed(label, w, h, *, original=None, typing=False, beside=False):
+            """A stop at `original`, or in the middle of the view, or where a new tile found room `beside` another."""
             def check(image):
                 require(not scrimmed(window, image), "a dialog still covers the board")
                 dock_top = prompt_dock_top(image, window.canvas_height)
                 rect = original or ((window.width - w) / 2, (dock_top - h) / 2, w, h)
+                if beside:
+                    ring = canvas_outline(image, window.width, dock_top)
+                    require(ring and max(abs(ring[2] - ring[0] - w), abs(ring[3] - ring[1] - h)) <= 3,
+                            f"no selected tile of {w} by {h}: {ring}")
+                    rect = (*ring[:2], w, h)
                 return walkthrough_stop_pixels(image, rect, dock_top, "ring" if typing else "selected")
-            return shot(label, check)
+            shot(label, check)
+            return receipt["frames"][f"go-to-{label}"]["stop_rect"]
 
         def pty_took(text):
             type_text(text)
@@ -15081,9 +15115,16 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         shot("empty-board", lambda image: footer(window, image))
         press("ctrl+t")
         terminal = until("created terminal", proc, lambda: only_tile("terminal"))
-        x, y, w, h = terminal_rect = tuple(terminal["frame"][key] for key in "xywh")
+        # A new terminal, which has the keys once it is there, is larger than this window's board. At this size Home
+        # shows it where it is.
+        quiet(proc)
+        x, y, w, h = terminal_rect = (120, 88, 720, 440)
         # "g" matches both titles, but only the terminal can match the repeating query.
-        rpc(endpoint, "object.update", board=board, id=terminal["id"], props=dict(title="Terminal " + "g" * 96))
+        rpc(endpoint, "object.update", board=board, id=terminal["id"], frame=dict(zip("xywh", terminal_rect)),
+            props=dict(title="Terminal " + "g" * 96))
+        press("ctrl+Escape")
+        quiet(proc)
+        press("Home")
         crop = tuple(map(round, (x + 2, y + TILE_HEADER, x + w - 2, y + h - 2)))
         shot("ready-terminal", lambda image: dict(prompt_pixels=terminal_glyphs(
             image, crop, TERMINAL_PROMPT).histogram()[255]))
@@ -15147,17 +15188,17 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
                 f"host Code preview did not land at {location}")
         detail["code"] = dict(path=source.name, line=line)
         code_w, code_h = (code["frame"][key] for key in "wh")
-        landed("new-code-selected", code_w, code_h)
+        code_rect = landed("new-code-selected", code_w, code_h, beside=True)
         press("ctrl+bracketleft")
         landed("back-from-new-code-to-terminal", w, h)
         press("ctrl+bracketright")
-        landed("forward-to-new-code", code_w, code_h)
+        landed("forward-to-new-code", code_w, code_h, original=code_rect)
         code_choice("repeat-created-code-destination", location)
         start = len(wire.records())
         press("Return")
         _, repeat = until("repeat validation", proc, lambda: exchange(start, "code.validate_location"))
         require(repeat["result"]["matches"] == {code["id"]: code["rev"]}, "repeat did not match the strict create")
-        landed("repeat-created-code-selected", code_w, code_h)
+        landed("repeat-created-code-selected", code_w, code_h, original=code_rect)
         require(code_ids() == {code["id"]} and not any(
             kind == "request" and msg["method"] == "object.create" for _, kind, msg in wire.records()[start:]
         ), "repeat Go to created another Code tile")

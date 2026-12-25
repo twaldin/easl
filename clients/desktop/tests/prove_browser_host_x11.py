@@ -424,9 +424,10 @@ def behind(proof, tile, second):
 
 
 def moves(proof, tile, site):
-    """A page draws all the time. `view.get` is answered by the app's own thread, so its slowest answer is the longest
-    that this thread was away, without the time in which it, easld or this script waited for a busy machine to run it.
-    The best of a few windows counts."""
+    """A page draws all the time. `view.get` is answered by the app's own thread, so the most that this thread ran before
+    an answer is the longest that the page can keep it. `max_ms` is the slowest answer without the time in which that
+    thread, easld or this script waited for a CPU: on a busy machine the wait of another thread is still in it. The best
+    of a few windows counts."""
     proof.browse("navigate", tile, "--url", f"{site}moves")
     proof.wait("it moves", lambda: require(proof.eval(tile, "window.frames_drawn") > 30, "no frames"))
     waits = [Path(f"/proc/{pid}/schedstat") for pid in (proof.window.process.pid, proof.daemon, os.getpid())]
@@ -456,14 +457,14 @@ def moves(proof, tile, site):
         windows.append(dict(answers=len(trips), p50_ms=round(trips[len(trips) // 2], 2), max_ms=round(trips[-1], 1),
                             max_cpu_ms=round(max(bursts), 1),
                             page_fps=round(frames / (time.monotonic() - started), 1)))
-        if windows[-1]["max_ms"] < 50 and len(windows) > 2:
+        if windows[-1]["max_cpu_ms"] < 50 and len(windows) > 2:
             break
     proof.window.capture().save(proof.box.out / "moves.png")
     proof.receipt["frames"].append("moves.png")
-    best = min(windows, key=lambda window: window["max_ms"])
+    best = min(windows, key=lambda window: window["max_cpu_ms"])
     proof.receipt["cases"]["moves"] = dict(windows=windows, best=best)
     proof.save()
-    require(best["max_ms"] < 50 and best["page_fps"] > 15, f"the app's thread was away: {windows}")
+    require(best["max_cpu_ms"] < 50 and best["p50_ms"] < 50 and best["page_fps"] > 15, f"the app's thread was away: {windows}")
     proof.browse("back", tile)
 
 

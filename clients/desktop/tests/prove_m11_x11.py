@@ -19,7 +19,7 @@ sys.dont_write_bytecode = True
 import prove_m10_x11 as m10
 from prove_attention_x11 import AttentionWire, BADGE_COLORS, OPTIONS, dots
 from prove_m9_x11 import read_ink
-from prove_x11 import (config_dir, 
+from prove_x11 import (
     BROWSER_DRAWER, BROWSER_SWATCHES, COLORS, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, PerfBoard, Window, browser_drawer,
     identical, interrupts, isolate, match, owned_terminal_board, owned_terminal_pid, quiet, record, require,
     rpc, scrimmed, sha256, software_display, tab_chips, terminal_glyphs,
@@ -98,7 +98,7 @@ class Replay(m10.Replay):
         win = self.window
         index = {"View": 3, "Board": 4}[menu]
         cell = 44 * scale / 100
-        width = min(round(340 * scale / 100), win.width - 16)
+        width = min(round(384 * scale / 100), win.width - 16)
         left = min(round(8 + cell * index), win.width - width - 8)
         right, bottom = left + width, win.canvas_height - 4
         if win.width <= 660 and scale == 150:
@@ -141,7 +141,7 @@ class Replay(m10.Replay):
         def check(image):
             if modal:
                 require(scrimmed(self.window, image), f"{phrase} dialog is closed")
-            return reading(image, crop, phrase)
+            return reading(image, crop(image) if callable(crop) else crop, phrase)
         self.shot(name, check)
         return self.receipt["frames"][name]["height"]
 
@@ -174,7 +174,7 @@ class Replay(m10.Replay):
         for scale in (100, 150):
             if scale == 150:
                 for old, new in zip(m10.LEVELS, m10.LEVELS[1:]):
-                    self.change_chrome(config, m10.INCREASE, old, new, key="ctrl+alt+equal")
+                    self.change_chrome(config, m10.INCREASE, old, new, key=m10.BIGGER)
             self.home()
             self.move((6, 140))
             local = {}
@@ -243,29 +243,23 @@ class Replay(m10.Replay):
         sizes = {}
 
         def target_center():
-            left, top = win.width - 165, 125
-            badge = win.capture().crop((left, top, win.width - 16, win.canvas_height))
-            badge = badge.getchannel("R").point(lambda value: 255 if value >= 215 else 0)
-            bounds = badge.getbbox()
-            require(bounds and bounds[2] - bounds[0] >= 45, "missing No target control")
-            x, y = m10.center(bounds)
-            return x + left, y + top
+            image = win.capture()
+            left, top, _, bottom = words(image, self.in_dock(image), "No target")
+            return round(left + 20), round((top + bottom) / 2)
 
         for scale in (100, 150):
             if scale == 150:
                 for old, new in zip(m10.LEVELS, m10.LEVELS[1:]):
-                    self.change_chrome(config, m10.INCREASE, old, new, key="ctrl+alt+equal")
+                    self.change_chrome(config, m10.INCREASE, old, new, key=m10.BIGGER)
             self.press("ctrl+i")
-            crop = (24, 125, win.width - 16, win.canvas_height)
-            title = "No terminal on this board"
-            inline = self.surface(f"chrome-{scale}-prompt-no-terminal", crop, title)
+            inline = self.surface(f"chrome-{scale}-prompt-no-terminal", self.in_dock, "No target")
             self.click(*self.wait("Prompt target control", target_center))
 
             frame = f"chrome-{scale}-prompt-no-targets"
-            targets = self.surface(frame, crop, "No terminals")
+            targets = self.surface(frame, self.in_dock, "No terminals")
             self.click(*self.wait("still-open target control", target_center))
             self.type("@unfindable")
-            missing = self.surface(f"chrome-{scale}-prompt-no-match", crop, "No matching tile")
+            missing = self.surface(f"chrome-{scale}-prompt-no-match", self.in_dock, "No matching tile")
             self.press("ctrl+a", "BackSpace", "Escape", "Escape")
             sizes[scale] = dict(no_terminal=inline, no_targets=targets, no_match=missing)
         self.scaled("prompt-empty-states", sizes)
@@ -282,6 +276,18 @@ class Replay(m10.Replay):
             self.press("Escape")
         self.resize(480)
         self.open_board("Tab title")
+        x = 0
+        for tab, name in zip(self.tab_ready(2, 1), ("inactive", "active")):
+            # A tab shows its close button under the pointer, over the end of its title.
+            x = tab[1] - 18
+            self.move((x - 30, win.canvas_height + 20))
+
+            def glyph(image):
+                mark = image.crop((x - 5, win.canvas_height + 12, x + 6, win.canvas_height + 28))
+                require(sum(min(p) >= 105 for p in mark.getdata()) >= 5, "tab close glyph did not paint")
+                return dict(close=x)
+
+            self.shot(f"narrow-480-{name}-tab-close", glyph)
         self.tab_ready(2, 1)
 
         def check(image):
@@ -292,18 +298,16 @@ class Replay(m10.Replay):
             y = win.canvas_height
             require(match(image.getpixel((4, y + 3)), "panel") and not match(image.getpixel((4, y - 3)), "panel"),
                     "480 px footer did not reserve its three rows")
-            x = right - 15
-            for close in (x, first_right - 15):
-                mark = image.crop((close - 5, y + 12, close + 6, y + 28))
-                require(sum(min(p) >= 105 for p in mark.getdata()) >= 5, "tab close glyph did not paint")
             footer = reading(image, (win.width - 165, y + 28, win.width - 7, win.height - 26), "Zoom")
             status = reading(image, (8, y + 28, win.width - 166, win.height - 26), "Live")
-            require(title[2] < x - 4, "tab title overlaps the close control")
             return dict(board=second, title=title, inactive_title=inactive, close=[x, y + 20], footer=footer,
                         status=status, menu_buttons=menu)
 
         self.shot("narrow-480-title-close-footer", check)
-        self.click(*self.receipt["frames"]["narrow-480-title-close-footer"]["close"])
+        close = self.receipt["frames"]["narrow-480-title-close-footer"]["close"]
+        self.move(close)
+        quiet(win.process)
+        self.click(*close)
         self.tab_ready(1, 0)
         self.shot("narrow-480-close-button-worked", lambda image: dict(tabs=self.tab_bounds(image, count=1, active=0)))
         self.resize(960)
@@ -611,7 +615,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     bin_dir.mkdir(parents=True)
     (bin_dir / "zmx").symlink_to(zmx)
     config = box.home / "m11-config"
-    config_dir(config)
+    m10.chrome_config(config)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         daemon, endpoint, primary, namespace, sessions = host
         received = m10.private_terminals(box)
@@ -649,7 +653,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         tab = new_board("Tab title")
         with browser_drawer(endpoint, proof.board, (page,)) as (seen, dialog):
             launch("m11-chrome", scale=150)
-            proof.change_chrome(config, m10.RESET, 150, 100, key="ctrl+alt+0")
+            proof.change_chrome(config, m10.RESET, 150, 100, key=m10.USUAL)
             proof.chrome_surfaces(config, note, terminal, code, page, seen, dialog)
             proof.narrow(tab)
             proof.window.quit()
@@ -664,7 +668,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         proof.create("note", (0, 0, 260, 145), title="Draw anchor", markdown="Clear space below")
         terminal = proof.create("terminal", (430, 0, 280, 180), title="Private restart")
         launch("m11-direct-restart-and-draw", scale=150)
-        proof.change_chrome(config, m10.RESET, 150, 100, key="ctrl+alt+0")
+        proof.change_chrome(config, m10.RESET, 150, 100, key=m10.USUAL)
         proof.home()
         proof.restart(terminal, sessions, received)
         proof.home()

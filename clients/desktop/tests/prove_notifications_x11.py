@@ -163,7 +163,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "--serve":
 
 from prove_attention_x11 import AttentionWire, BADGE_COLORS, dots
 from prove_x11 import (
-    SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab, frame, interrupts, isolate, owned_terminal_board,
+    SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab, config_dir, frame, interrupts, isolate, owned_terminal_board,
     prompt_dock_top, record, require, rpc, setup_scope, sha256, software_display,
     switcher_state, tab_chips, terminal_glyphs, until, walkthrough_stop_pixels,
 )
@@ -195,6 +195,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         _, endpoint, primary, namespace, _ = host
         display, env = software_display(box, stack, screen=SCREEN)
         address = f"unix:path={box.scratch / 'bus'}"
+        config_dir(box.home / "desktop-config")
         env = dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", ZMX_DIR=str(namespace),
                    DBUS_SESSION_BUS_ADDRESS=address, EASL_DESKTOP_CONFIG_DIR=str(box.home / "desktop-config"))
         if "LD_LIBRARY_PATH" in os.environ:

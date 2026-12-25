@@ -239,7 +239,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             tell("c")
             selection("clipboard", b"from the program")
             tell("n")
-            title = (x + w - 200, y + 3, x + w - 70, y + 24)
+            title = (x + w - 200, y + 3, x + w - 5, y + 24)
 
             def bell(image):
                 lit = sum(min(rgb) > 200 for rgb in image.crop(title).getdata())

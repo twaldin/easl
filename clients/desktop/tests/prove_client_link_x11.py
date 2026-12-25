@@ -20,7 +20,7 @@ from PIL import Image
 
 from prove_m14_x11 import FAKE_SSH, TARGET
 from prove_x11 import (
-    SIGNALS, THEME, Window, interrupts, isolate, owned_terminal_board, quiet, record, require, rpc, sha256,
+    SIGNALS, THEME, Window, dock_span, interrupts, isolate, owned_terminal_board, quiet, record, require, rpc, sha256,
     software_display, until,
 )
 
@@ -218,8 +218,13 @@ def typing(proof, id, journal, before):
 
 def write_line(proof, id):
     """Leave a line in a terminal that is not sent."""
-    proof.click(id)
-    proof.view(focused=id)
+    def takes_keys():
+        if proof.call("view.get", board=proof.board).get("focused") != id:
+            # Back on its board, a terminal takes the keys only once it is attached again.
+            proof.click(id)
+            raise AssertionError("the terminal has no keys")
+
+    proof.wait("the terminal takes the keys", takes_keys)
     proof.type("rm -r build")
 
 
@@ -351,8 +356,8 @@ def dock(proof, note, claude, toy):
             quiet(proof.window.process)
             image = proof.window.capture()
             footer = next(y for y in range(image.height - 2, 0, -1) if image.getpixel((2, y)) != image.getpixel((2, image.height - 2)))
-            # The dock keeps its field and its row of mentions at one height, with the target button above them.
-            proof.window.xdo("mousemove", "--window", proof.window.id, image.width - 60, footer - 192, "click", 1)
+            # The target is at the left of the Prompt's last line.
+            proof.window.xdo("mousemove", "--window", proof.window.id, dock_span(image.width)[0] + 40, footer - 31, "click", 1)
             quiet(proof.window.process)
             proof.shot("dock-targets")
             proof.key("space", "Down", "space", "Return")

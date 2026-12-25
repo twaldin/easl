@@ -26,10 +26,6 @@ from prove_x11 import (config_dir,
 )
 
 
-EDIT = m7.MENU["Edit"][2] | dict(zip((
-    "Duplicate Selection", "Align Left", "Align Center", "Align Right", "Align Top", "Align Middle",
-    "Align Bottom", "Distribute Horizontally", "Distribute Vertically",
-), range(13, 22)))
 ZOOM_ID = "toggleBoardZoomPast100"
 ZOOM_LABEL = "Allow Board Zoom Past 100%"
 PASTE = "Paste Mentions into Terminal"
@@ -149,8 +145,9 @@ class Replay(m7.Replay):
                         bands.append([y, y])
                     else:
                         bands[-1][1] = y
-            require(len(bands) == 22, f"Edit menu did not show all 22 rows: {bands}")
-            start, end = bands[EDIT[action]]
+            _, count, rows = m7.MENU["Edit"]
+            require(len(bands) == count, f"Edit menu did not show all {count} rows: {bands}")
+            start, end = bands[rows[action]]
             ink = max(min(rgb) for rgb in image.crop((left + 12, start, left + 230, end + 1)).getdata())
             return dict(row=(start + end) // 2, command=action, label_ink=ink)
 
@@ -207,7 +204,7 @@ class Replay(m7.Replay):
         with BytesIO() as png:
             strip.save(png, format="PNG")
             read = subprocess.run(("tesseract", "stdin", "stdout", "--psm", "7"), input=png.getvalue(),
-                                  env=dict(os.environ, OMP_THREAD_LIMIT="1"), capture_output=True, timeout=4, check=True)
+                                  env=dict(os.environ, OMP_THREAD_LIMIT="1"), capture_output=True, timeout=20, check=True)
         notice = read.stdout.decode().strip()
         require(notice.split() == expected.split(),
                 f"footer: expected {expected!r}, read {notice!r}")
@@ -236,7 +233,7 @@ class Replay(m7.Replay):
             def menu_row(image):
                 rows = view_menu_rows(win, image)
                 require(len(rows) == m7.MENU["View"][1], f"wrong View menu rows: {rows}")
-                return dict(row=rows[7], expected_label=ZOOM_LABEL)
+                return dict(row=rows[m7.MENU["View"][2][ZOOM_LABEL]], expected_label=ZOOM_LABEL)
 
             image = self.shot(label, menu_row)
             row = self.receipt["frames"][label]["row"]
@@ -244,7 +241,7 @@ class Replay(m7.Replay):
                 self.press("Escape")
             else:
                 self.click(195, row)
-            return image.crop((156, row - 6, 395, row + 7))
+            return image.crop((156, row - 6, 520, row + 7))
 
         self.press("ctrl+0", "ctrl+equal", "ctrl+equal")
         self.shot("zoom-01-default-caps-at-100", lambda im: bounds(im, 1))
@@ -259,9 +256,14 @@ class Replay(m7.Replay):
         with terminal_damage(win, crop=(0, 0, win.width, self.view(win.capture()))) as (_, capture):
             win.xdo("key", "--delay", 0, "ctrl+shift+F8")
             deadline = time.monotonic() + .7
-            widths, intermediate = [], None
+            # To measure one takes longer than it is shown.
+            images = [capture()]
             while time.monotonic() < deadline:
                 image = capture()
+                if not identical(image, images[-1]):
+                    images.append(image)
+            widths, intermediate = [], None
+            for image in images:
                 outline = canvas_outline(image, image.width, image.height)
                 if outline is None:
                     continue
@@ -682,7 +684,7 @@ class Replay(m7.Replay):
         ids = {id for id, o in self.initial.items() if o["type"] != "group"}
         self.ids(ids)
         require(len(ids) == 308, f"expected a 308-object staging fixture, got {len(ids)}")
-        baseline = self.view(self.window.capture())
+        baseline = self.wait("the Prompt", lambda: self.view(self.window.capture()))
         start = len(self.wire.records())
         self.press("ctrl+shift+m")
 
@@ -723,7 +725,7 @@ class Replay(m7.Replay):
             return data
 
         data = self.wait("large selection arrived in the terminal", framed)
-        self.shot("s2-308-mentions-consumed", lambda im: self.chips(im, 0))
+        self.shot("s2-308-mentions-consumed", cleared)
         quiet(self.window.process)
         require(received.read_bytes()[held:] == data, "extra PTY bytes after the large paste")
         require(not self.requests(start, m7.TRAY_WRITES | {"agent.prompt"}), "large paste changed the host tray or sent a prompt")

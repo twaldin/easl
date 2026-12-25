@@ -45,7 +45,7 @@ def command(proof, label=None):
         bounds = ink_box(image, (left + 5, below - 34, left + 130, below - 3), ACTIVE_INK)
         require(bounds and 50 <= bounds[2] - bounds[0] <= 115, f"Follow Files row not visible: {bounds}")
         # The checkmark is at the row's right end.
-        marked = ink_box(image, (left + 300, below - 34, left + 332, below - 3), ACTIVE_INK) is not None
+        marked = ink_box(image, (left + 344, below - 34, left + 376, below - 3), ACTIVE_INK) is not None
         return dict(command="Follow Files", bounds=bounds, marked=marked)
 
     info = proof.wait("Object > Follow Files", lambda: item(win.capture()))

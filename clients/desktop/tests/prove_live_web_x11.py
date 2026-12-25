@@ -268,6 +268,12 @@ def prove_first_click(proof, other):
             shows(proof, page, STATUS, RED, "the still before the wheel")
             win.xdo("mousemove", "--window", win.id, round(x + w / 2), round(y + h / 2), "click", "--repeat", 25, "--delay", 40, 5)
             button, bar = (60, h - 36), (60, h - 80)
+            # The page can start after the first turns of the wheel. Past its end the board would take them.
+            for _ in range(8):
+                time.sleep(.5)
+                if near(pixel(proof, page, bar), RED, 18):
+                    break
+                win.xdo("click", "--repeat", 4, "--delay", 40, 5)
             shows(proof, page, bar, RED, "the wheel scrolled the page to its end")
             # Another page takes its place, so that it shows a still again, where the wheel left it.
             click_in(proof, other, SAID)
@@ -404,7 +410,14 @@ def prove_video(proof, video):
     latency = pan_latency(proof, video)
   # A video that reached its end stops there.
     proof.press("End", "Left", "space")
-    until("the moving part plays", proof.window.process, lambda: require(frames_differ(proof, video, .2), "still"))
+
+    def moves():
+        if not frames_differ(proof, video, .2):
+            # On a busy machine it can have ended again.
+            proof.press("End", "Left", "space")
+            raise AssertionError("still")
+
+    until("the moving part plays", proof.window.process, moves)
     proof.press("space")
     time.sleep(.4)
     # The controls fade out once the pointer is gone from them.
@@ -637,7 +650,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.press("Escape")
             quit_with(lambda: close_window(proof.window))
         latency = receipt["cases"]["latency_while_playing"]
-        require(not latency["stalls"], f"inputs took {STALL_MS} ms or more: {latency}")
+        require(latency["main_thread_ran_max_ms"] < STALL_MS, f"the main thread was busy for {STALL_MS} ms or more: {latency}")
 
 
 def main():

@@ -198,7 +198,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             require(clicks.read_bytes() == seen, "the program also got the press that opened the menu")
             proof.press("ctrl+Escape")
 
-            # New Note Here puts the note's corner where the menu was opened.
+            # New Terminal Here puts its corner where the menu was opened, or as close to there as there is room.
             before = proof.objects().keys()
             proof.right(empty)
             proof.context("canvas", empty, "07-canvas-again")
@@ -212,7 +212,14 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
             made = proof.wait("New Terminal Here", created)
             frame, wanted = proof.objects()[made]["frame"], proof.world(empty)
-            require(max(abs(frame["x"] - wanted[0]), abs(frame["y"] - wanted[1])) < 3, f"{frame} is not at {wanted}")
+            others = [proof.objects()[id]["frame"] for id in before]
+
+            def meets(y):
+                return any(frame["x"] < o["x"] + o["w"] and o["x"] < frame["x"] + frame["w"] and
+                           y < o["y"] + o["h"] and o["y"] < y + frame["h"] for o in others)
+
+            require(abs(frame["x"] - wanted[0]) < 3 and frame["y"] > wanted[1] - 3 and not meets(frame["y"]) and
+                    (frame["y"] < wanted[1] + 3 or meets(wanted[1])), f"{frame} is not as close to {wanted} as there is room")
             proof.press("ctrl+Escape", "ctrl+z")
             proof.wait("undo removes it", lambda: require(made not in proof.objects(), "still there"))
             # The viewer logs a board before it shows it, and Home fits what it shows.

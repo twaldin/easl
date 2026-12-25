@@ -22,18 +22,28 @@ import prove_m8_x11 as m8
 import prove_m9_x11 as m9
 from prove_x11 import (config_dir, 
     LiveWire, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, match,
-    owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, scrimmed, sha256, software_display,
+    owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, save_json, scrimmed, sha256, software_display,
     terminal_glyphs, until,
 )
 
 INCREASE = "Increase Chrome Text Size"
 DECREASE = "Decrease Chrome Text Size"
+# Linux gives them no keys: these are the proofs' own.
+BIGGER, SMALLER, USUAL = "ctrl+shift+F10", "ctrl+shift+F9", "ctrl+shift+F11"
 RESET = "Reset Chrome Text Size"
 DIAGONAL = "Allow Diagonal Board Scrolling"
 RESTART = "Stops the current session and starts a fresh one."
 LEVELS = (100, 115, 130, 150)
 GRID = [(270 * col, 224 * row, 256, 210) for row in range(3) for col in range(4)]
 SCREEN = (1280, 880)
+
+
+def chrome_config(path):
+    config_dir(path)
+    modifiers = dict(control=True, shift=True, alt=False, platform=False, function=False)
+    save_json(path / "shortcuts.json", dict(overrides={
+        id: dict(key=keys.rpartition("+")[2].lower(), modifiers=modifiers)
+        for id, keys in (("increaseChromeText", BIGGER), ("decreaseChromeText", SMALLER), ("resetChromeText", USUAL))}))
 
 
 def text_lines(image, crop):
@@ -226,18 +236,19 @@ class Replay(m9.Replay):
         self.evidence("N2-preview", zoom_percent=10, restore_zoom_percent=50, preview_seconds=preview,
                       framed_pastes=2, typing="ready-input", terminal=far)
 
-    def chrome(self, image, level):
+    def chrome(self, image, level, *, menu=False):
+        """The footer of `level`, and the Prompt's top, which an open menu is over."""
         win = self.window
         footer = round(44 * level / 100)
         y = win.height - footer
         require(match(image.getpixel((4, y + 3)), "panel") and not match(image.getpixel((4, y - 3)), "panel"),
                 f"footer did not start at the expected {level}% boundary y={y}")
-        return dict(chrome_percent=level, footer_pixels=footer, dock_top=self.view(image))
+        return dict(chrome_percent=level, footer_pixels=footer, dock_top=None if menu else self.view(image))
 
     def view_command(self, label, scale, *, capture=None, click=True):
         win = self.window
         left = round(8 + 3 * 44 * scale / 100)
-        width = round(340 * scale / 100)
+        width = round(384 * scale / 100)
         bottom = win.canvas_height - 5
         self.click(left + 22 * scale / 100, win.canvas_height + 32 * scale / 100)
 
@@ -251,7 +262,7 @@ class Replay(m9.Replay):
             hits = [(text, box) for text, box in visible if label in text]
             require(len(hits) == 1, f"View menu did not show {label!r}: {visible}")
             text, box = hits[0]
-            return self.chrome(image, scale) | dict(label=label, ocr=text, click=center(box))
+            return self.chrome(image, scale, menu=True) | dict(label=label, ocr=text, click=center(box))
 
         quiet(win.process)
         try:
@@ -267,6 +278,7 @@ class Replay(m9.Replay):
         return info
 
     def change_chrome(self, config, action, old, new, *, changed=True, key=None):
+        quiet(self.window.process)
         if key:
             self.press(key)
         else:
@@ -287,6 +299,9 @@ class Replay(m9.Replay):
         x, y, w, _ = self.rect(tile)
         before = self.wait("restart fixture owns a live PTY", lambda: owned_terminal_pid(
             sessions(), self.box.home, self.board, tile, 1))
+        # The controls are there once the pointer is.
+        self.window.xdo("mousemove", "--window", self.window.id, round(x + w - 34), round(y + TILE_HEADER / 2))
+        quiet(self.window.process)
         self.click(x + w - 34, y + TILE_HEADER / 2)
         win = self.window
 
@@ -299,11 +314,11 @@ class Replay(m9.Replay):
             title = next((box for line, box in lines if line == "Restart terminal?"), None)
             detail = next((box for line, box in lines if line == RESTART), None)
             require(title and detail, f"wrong restart sheet: {lines!r}")
-            buttons = image.crop((crop[2] - round(150 * scale / 100), round(detail[3] + 3),
+            buttons = image.crop((crop[2] - round(275 * scale / 100), round(detail[3] + 3),
                                   crop[2], round(detail[3] + 52)))
             # Keep the Cancel focus outline from being recognized as part of its label.
             labels = m9.read_ink(buttons.convert("L").point(lambda value: 255 if value >= 180 else 0))
-            require(labels == "Cancel Restart", f"wrong restart controls: {labels!r}")
+            require(re.fullmatch(r"Cancel Restart Ctrl.{1,2}Backspace", labels), f"wrong restart controls: {labels!r}")
             return dict(chrome_percent=scale, detail=RESTART, title_height=title[3] - title[1])
 
         label = f"restart-sheet-{scale}"
@@ -539,7 +554,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     bin_dir.mkdir(parents=True)
     (bin_dir / "zmx").symlink_to(zmx)
     config = box.home / "m10-config"
-    config_dir(config)
+    chrome_config(config)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         _, endpoint, board, namespace, sessions = host
         received = private_terminals(box)
@@ -589,10 +604,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.press("Escape")
         min_title = replay.restart_sheet(tile, 100, sessions)
         replay.change_chrome(config, DECREASE, 100, 100, changed=False)
-        replay.change_chrome(config, INCREASE, 100, 115, key="ctrl+alt+equal")
+        replay.change_chrome(config, INCREASE, 100, 115, key=BIGGER)
         replay.change_chrome(config, INCREASE, 115, 130)
-        replay.change_chrome(config, DECREASE, 130, 115, key="ctrl+alt+minus")
-        replay.change_chrome(config, RESET, 115, 100, key="ctrl+alt+0")
+        replay.change_chrome(config, DECREASE, 130, 115, key=SMALLER)
+        replay.change_chrome(config, RESET, 115, 100, key=USUAL)
         for old, new in zip(LEVELS, LEVELS[1:]):
             replay.change_chrome(config, INCREASE, old, new)
         replay.change_chrome(config, INCREASE, 150, 150, changed=False)
