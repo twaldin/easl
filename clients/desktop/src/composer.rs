@@ -135,9 +135,13 @@ struct Asking {
     says: String,
 }
 
+fn waiting(scene: &Scene) -> impl Iterator<Item = &BoardObject> {
+    scene.on_board().filter(|object| object.terminal_lifecycle() == Some("blocked") && !object.archived())
+}
+
 /// The terminals of the board whose agents wait, in reading order.
 fn asking(scene: &Scene) -> Vec<Asking> {
-    let mut found: Vec<_> = scene.on_board().filter(|object| object.terminal_lifecycle() == Some("blocked") && !object.archived()).collect();
+    let mut found: Vec<_> = waiting(scene).collect();
     found.sort_by(|a, b| a.frame.y.total_cmp(&b.frame.y).then(a.frame.x.total_cmp(&b.frame.x)));
     found.into_iter().map(|object| Asking {
         id: object.id.clone(),
@@ -1994,13 +1998,14 @@ impl Composer {
         Ok(self.start(submitted, targets))
     }
 
-    /// How high the bar is on the board that is now shown, also before it is drawn: a tile that the user goes to
-    /// must not end up under what its agent asks.
-    pub(super) fn height(&self, chrome: ChromeTextSize) -> f64 {
+    /// How high the bar is once it is drawn over `scene`, or over the board that is shown. A tile that the user
+    /// goes to on another board must not end up under what its agent asks.
+    pub(super) fn height(&self, scene: Option<&Scene>, chrome: ChromeTextSize) -> f64 {
         let row = f64::from(f32::from(chrome.px(ASKING)) + ASKING_GAP);
-        match (self.dock_asks, self.asking.is_empty()) {
-            (false, false) => self.dock_height + row,
-            (true, true) => self.dock_height - row,
+        let asks = scene.map_or(!self.asking.is_empty(), |scene| waiting(scene).next().is_some());
+        match (self.dock_asks, asks) {
+            (false, true) => self.dock_height + row,
+            (true, false) => self.dock_height - row,
             _ => self.dock_height,
         }
     }

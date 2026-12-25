@@ -1008,7 +1008,9 @@ impl Viewer {
         &self, scene: &easl_desktop::Scene, id: &str, camera: easl_desktop::Camera, window: &Window,
     ) -> Option<easl_desktop::Camera> {
         let object = scene.object(id).filter(|object| object.drawable_frame().is_some())?;
-        nav_history::present(camera, scene, object, self.navigation_viewport(window), true)
+        let mut viewport = self.viewport(window);
+        viewport.h = (viewport.h - self.composer_dock_height_on(Some(scene))).max(0.);
+        nav_history::present(camera, scene, object, viewport, true)
     }
 
     fn press_work(&mut self, key: SharedString, button: Button, cx: &mut Context<Self>) {

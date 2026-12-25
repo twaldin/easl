@@ -410,7 +410,7 @@ impl Viewer {
             }
         }
         if let Some(frame) = typing.and_then(|id| index.object(&board.objects, id)).and_then(on_screen) {
-            room.read.push((None, frame));
+            room.read.push((None, grown(frame, [6.; 2])));
         }
         let mut style = window.text_style();
         style.font_family = settings::ui_font();

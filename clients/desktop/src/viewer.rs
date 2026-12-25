@@ -2691,7 +2691,12 @@ impl Viewer {
     }
 
     fn composer_dock_height(&self) -> f64 {
-        if self.composer_visible() { self.composer.height(self.chrome_text()) } else { 0. }
+        self.composer_dock_height_on(None)
+    }
+
+    /// The same over `scene`, a board that is about to be shown.
+    fn composer_dock_height_on(&self, scene: Option<&Scene>) -> f64 {
+        if self.composer_visible() { self.composer.height(scene, self.chrome_text()) } else { 0. }
     }
 
     fn composer_visible(&self) -> bool {
