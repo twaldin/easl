@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
@@ -15,16 +18,26 @@ import (
 
 // A save writes the bytes of the whole board as it stands, though it encodes only the objects that
 // changed since the last: whatever was written between them, deletes and the arrows they detach,
-// undos, reordering, agents' reports, batches, and batches refused and rolled back included.
+// undos and redos, reordering, regrouping, arrows made and restyled, attention, agents' reports,
+// batches, and batches refused and rolled back included. A save taken is the board as it was then,
+// whatever is written before its bytes are. What the store writes opens again as the same board, after
+// a close or in another easld, which then saves it alike.
 func TestASaveWritesTheWholeBoard(t *testing.T) {
 	const viewer = "vw_savechanged"
-	for seed := range uint64(3) {
+	accepted := map[string]int{}
+	for seed := range uint64(6) {
 		objects := arrowBoardObjects(seed, 24, 10)
 		objects = append(objects, model.Object{ID: "obj_term", Type: model.Terminal, Frame: model.Frame{X: -900, W: 400, H: 300},
 			Rev: 1, CreatedBy: model.Actor{Kind: "user"}, Props: map[string]any{}, Unknown: map[string]any{"fromANewerApp": []any{1.0}}})
 		r, b := openArrowBoard(t, objects)
 		rng := rand.New(rand.NewPCG(seed, 2))
-		accepted, lastDelete := map[string]int{}, 0.0
+		lastDelete := 0.0
+		type taken struct {
+			step  int
+			save  *store.Snapshot
+			whole []byte
+		}
+		var saves []taken // not encoded yet
 		pick := func(types ...model.ObjectType) string {
 			var ids []string
 			for id, o := range b.Objects() {
@@ -33,13 +46,17 @@ func TestASaveWritesTheWholeBoard(t *testing.T) {
 				}
 			}
 			slices.Sort(ids)
+			if len(ids) == 0 {
+				return ""
+			}
 			return ids[rng.IntN(len(ids))]
 		}
 		op := func(method string, params map[string]any) any {
 			return map[string]any{"method": method, "params": params}
 		}
 		for step := range 80 {
-			did := []string{"text", "move", "stack", "delete", "create", "batch", "refused batch", "undo", "report"}[rng.IntN(9)]
+			did := []string{"text", "move", "stack", "delete", "create", "batch", "refused batch", "undo", "report",
+				"redo", "regroup", "arrow", "arrow route", "attention", "reopen", "restart"}[rng.IntN(16)]
 			note, tile := pick(model.Note), pick(model.Note, model.Shape, model.Code)
 			var method string
 			var params map[string]any
@@ -64,15 +81,37 @@ func TestASaveWritesTheWholeBoard(t *testing.T) {
 					ops = append(ops, op("object.delete", map[string]any{"id": "obj_absent"}))
 				}
 				method, params = "object.batch", map[string]any{"board": b.ID(), "ops": ops}
-			case "undo":
-				method, params = "board.undo", map[string]any{"board": b.ID(), "viewer": viewer, "step": lastDelete}
+			case "undo", "redo":
+				method, params = "board."+did, map[string]any{"board": b.ID(), "viewer": viewer, "step": lastDelete}
 			case "report":
 				method, params = "agent.report", map[string]any{"tile": "obj_term", "kind": "omp", "state": []string{"working", "idle"}[step%2]}
+			case "regroup":
+				method, params = "object.update", map[string]any{"id": pick(model.Group), "props": map[string]any{"members": []any{note, tile}}}
+				if params["id"] == "" {
+					method, params = "object.create", map[string]any{"board": b.ID(), "type": "group", "props": map[string]any{"title": "g", "members": []any{note, tile}}}
+				}
+			case "arrow":
+				method, params = "object.create", map[string]any{"board": b.ID(), "type": "arrow", "props": map[string]any{
+					"from": map[string]any{"object": note}, "to": map[string]any{"object": tile}, "label": fmt.Sprint("step ", step)}}
+			case "arrow route":
+				method, params = "object.update", map[string]any{"id": pick(model.Arrow), "props": map[string]any{"route": []string{"straight", "orthogonal", "avoid"}[rng.IntN(3)]}}
+			case "attention":
+				method, params = "view.attention", map[string]any{"id": tile, "message": fmt.Sprint("step ", step)}
+			case "reopen":
+				callOK(t, r, "board.close", map[string]any{"board": b.ID()})
+				method, params = "board.open", map[string]any{"root": b.Root()}
+			case "restart":
+				r.reg.Flush()
+				reg := board.NewRegistry(r.reg.Store.Dir, time.Hour, "")
+				t.Cleanup(func() { reg.Store.Cancel(b.ID()) })
+				r = New(reg)
+				method, params = "board.open", map[string]any{"root": b.Root()}
 			}
 			reply := decoded(r.HandleConn(map[string]any{"id": "w", "method": method, "params": params}, &conn{}).(map[string]any))
 			if result, ok := reply["result"].(map[string]any); ok && !(did == "undo" && len(result["changed"].([]any)) == 0) {
 				accepted[did]++
 			}
+			b, _ = r.reg.Board(b.ID())
 			if rng.IntN(3) == 0 {
 				continue // several writes to one save
 			}
@@ -80,19 +119,56 @@ func TestASaveWritesTheWholeBoard(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			saved, err := b.Saving().Encode()
-			if err != nil || !bytes.Equal(saved, whole) {
-				t.Fatalf("seed %d step %d (%s): the save differs from the board (%v):\n%s\n%s", seed, step, did, err, saved, whole)
+			saves = append(saves, taken{step, b.Saving(), whole})
+			if rng.IntN(3) == 0 {
+				continue // its bytes are written after the writes to come
 			}
-		}
-		for _, did := range []string{"text", "move", "stack", "delete", "create", "batch", "undo", "report"} {
-			if accepted[did] == 0 {
-				t.Fatalf("seed %d: no %s was accepted: %v", seed, did, accepted)
+			for _, s := range saves {
+				if saved, err := s.save.Encode(); err != nil || !bytes.Equal(saved, s.whole) {
+					t.Fatalf("seed %d step %d (%s), saved at step %d: the save differs from the board (%v):\n%s\n%s", seed, step, did, s.step, err, saved, s.whole)
+				}
 			}
+			saves = nil
 		}
-		if accepted["refused batch"] > 0 {
-			t.Fatalf("seed %d: a batch deleting an absent object was accepted", seed)
+	}
+	for _, did := range []string{"text", "move", "stack", "delete", "create", "batch", "undo", "report", "redo", "regroup", "arrow", "arrow route", "attention", "reopen", "restart"} {
+		if accepted[did] == 0 {
+			t.Fatalf("no %s was accepted: %v", did, accepted)
 		}
+	}
+	if accepted["refused batch"] > 0 {
+		t.Fatalf("a batch deleting an absent object was accepted")
+	}
+}
+
+// Saves write their bytes with the registry's lock let go, while the board is written: under -race,
+// no write touches what a save holds, and the last one leaves the file holding the whole board.
+func TestSavesWhileTheBoardIsWritten(t *testing.T) {
+	objects := arrowBoardObjects(5, 40, 12)
+	r, b := openArrowBoard(t, objects)
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k, o := range objects[i*10 : i*10+10] {
+				if k == 9 {
+					callOK(t, r, "object.delete", map[string]any{"id": o.ID})
+					continue
+				}
+				callOK(t, r, "object.update", map[string]any{"id": o.ID, "frame": map[string]any{"x": o.Frame.X + 300, "y": o.Frame.Y - 200, "w": o.Frame.W, "h": o.Frame.H}})
+				r.reg.Flush()
+			}
+		}()
+	}
+	wg.Wait()
+	r.reg.Flush()
+	want, err := b.Snapshot().Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(r.reg.Store.Path(b.ID())); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("the file holds (%v)\n%s\nthe board\n%s", err, got, want)
 	}
 }
 
