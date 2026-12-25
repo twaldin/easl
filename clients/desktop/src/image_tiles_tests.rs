@@ -454,7 +454,10 @@ fn snapshot_failures_keep_last_good_pixels_or_static_fallback_without_redrawing(
     let mut images = Images::default();
     images.sync(Some((1, 1)), 1, Some(&board), drop);
     let _worker = start_snapshot(&mut images, html);
-    assert!(!images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(Err(PreviewError::NoRenderer)), drop));
+    assert!(
+        images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(Err(PreviewError::NoRenderer)), drop),
+        "the next frame draws the page here"
+    );
     assert!(matches!(images.observe(html, SNAPSHOT_SIDE).0, Art::Static));
     let visible = || [(html, SNAPSHOT_SIDE)].into_iter();
     assert!(images.next_snapshot(visible()).is_none());
