@@ -758,7 +758,7 @@ PREVIEW_HEIGHT = 50
 BODY_ZOOM = .35
 # How far down the board the toolbar reaches, as `toolbar_bottom` in src/drawing_toolbar.rs has it, and how much of its
 # bottom the Prompt takes, as `dock_height` in src/composer.rs has it.
-TOOLBAR_BOTTOM, PROMPT_DOCK = 50, 94
+TOOLBAR_BOTTOM, PROMPT_DOCK = 50, 50
 
 
 def board_room(window):
