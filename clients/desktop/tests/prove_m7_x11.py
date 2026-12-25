@@ -175,14 +175,14 @@ class Replay:
     def menu(self, name, action, label=None):
         index, count, row = MENU[name]
         win = self.window
-        left = 12 + 44 * index
+        left = 8 + 44 * index
         self.click(left + 22, win.height - 10)
 
         def rows(image):
             bottom = win.canvas_height - 5
-            top = bottom - 4
-            require(match(image.getpixel((left + 3, top)), "panel"), f"{name} menu is closed")
-            while top > 0 and match(image.getpixel((left + 3, top - 1)), "panel"):
+            top = bottom - 8
+            require(match(image.getpixel((left + 3, top)), "floating"), f"{name} menu is closed")
+            while top > 0 and match(image.getpixel((left + 3, top - 1)), "floating"):
                 top -= 1
             bands = []
             for y in range(top, bottom):

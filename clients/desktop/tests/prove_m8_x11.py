@@ -133,14 +133,14 @@ class Replay(m7.Replay):
         if name != "Edit":
             return super().menu(name, action, label)
         win = self.window
-        left = 100
+        left = 96
         self.click(left + 22, win.height - 10)
 
         def row(image):
             bottom = win.canvas_height - 5
-            top = bottom - 4
-            require(match(image.getpixel((left + 3, top)), "panel"), "Edit menu is closed")
-            while top and match(image.getpixel((left + 3, top - 1)), "panel"):
+            top = bottom - 8
+            require(match(image.getpixel((left + 3, top)), "floating"), "Edit menu is closed")
+            while top and match(image.getpixel((left + 3, top - 1)), "floating"):
                 top -= 1
             bands = []
             for y in range(top, bottom):

@@ -23,7 +23,7 @@ import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 import prove_m12_x11 as m12
 from prove_x11 import (config_dir, 
-    SIGNALS, TERMINAL_PROMPT, TILE_HEADER, LiveWire, PerfBoard, Window, cpu_ms, identical, interrupts,
+    DOCK_INSET, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, LiveWire, PerfBoard, Window, cpu_ms, dock_span, identical, interrupts,
     isolate, match, owned_terminal_board, owned_terminal_pid, record, require, rpc, sha256,
     software_display, terminal_damage, terminal_glyphs, until,
 )
@@ -645,12 +645,13 @@ def prove_empty_prompt(proof, config):
     proof.move((5, 150))
 
     def no_overlap(im):
-        dock = (12, proof.view(im), win.width - 12, win.canvas_height - 8)
+        left, right = dock_span(win.width)
+        dock = (left, proof.view(im), right, win.canvas_height - DOCK_INSET)
         m11.words(im, (dock[0], dock[1], dock[2], dock[1] + 50), "Prompt")
         m11.words(im, dock, "Overlap check")
         above = (0, 0, win.width, dock[1])
-        toolbar_top = (200, 0, win.width - 200, min(68, dock[1]))
-        bar = m12.surface_box(im, toolbar_top, "panel")
+        toolbar_top = (200, 0, win.width - 200, min(90, dock[1]))
+        bar = m12.surface_box(im, toolbar_top, "floating")
         notice = m12.surface_box(im, (20, 12, 400, dock[1]), "body")
         lines = list(m10.text_lines(im, above))
         if notice:

@@ -68,17 +68,17 @@ class Replay(m8.Replay):
 
     def long_menu(self, name, action, chord, label):
         win = self.window
-        left, row = (100, 9) if name == "Edit" else (144, 7)
+        left, row = (96, 9) if name == "Edit" else (140, 7)
         self.click(left + 22, win.height - 10)
 
         def check(image):
             bottom = win.canvas_height - 5
-            top = bottom - 4
+            top = bottom - 8
             pixels = image.load()
-            require(match(pixels[left + 3, top], "panel"), f"{name} menu is closed")
+            require(match(pixels[left + 3, top], "floating"), f"{name} menu is closed")
             right = next((x for x in range(left + 190, win.width) if match(pixels[x, top], "edge")), None)
             require(right is not None, f"{name} menu has no right border")
-            while top and match(pixels[left + 3, top - 1], "panel"):
+            while top and match(pixels[left + 3, top - 1], "floating"):
                 top -= 1
             bands = []
             for y in range(top, bottom):

@@ -21,7 +21,7 @@ import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 from prove_m8_x11 import visible_state
 from prove_x11 import (config_dir, 
-    COLORS, SIGNALS, LiveWire, Window, identical, interrupts, isolate, match, owned_terminal_board,
+    COLORS, DOCK_INSET, SIGNALS, THEME, LiveWire, Window, dock_span, identical, interrupts, isolate, match, owned_terminal_board,
     quiet, record, require, rpc, scrimmed, sha256, software_display, until,
 )
 
@@ -105,19 +105,13 @@ class Replay(m11.Replay):
     def toolbar_point(self, control, scale=100):
         win = self.window
         unit = scale / 100
-        button, padding, gap = 24 * unit, 5, 6
-        controls = TOOLS + PALETTE + (FILL,)
-        wide = len(controls) * button + 2 * gap + 2 * padding
-        if wide <= win.width - 24:
-            i = controls.index(control)
-            x = (win.width - wide) / 2 + padding + (i + .5) * button
-            x += gap * ((i >= len(TOOLS)) + (control == FILL))
-            return round(x), round(12 + padding + button / 2)
+        # A bar of tools, and below it one of colors and Fill.
+        tool, style, padding, divider = 28 * unit, 24 * unit, 5, 9
         if control in TOOLS:
-            return round(win.width / 2 + (TOOLS.index(control) - 3) * button), round(12 + padding + button / 2)
+            return round(win.width / 2 + (TOOLS.index(control) - 3) * tool), round(12 + padding + tool / 2)
         row = PALETTE + (FILL,)
-        x = (win.width - len(row) * button - gap) / 2 + (row.index(control) + .5) * button
-        return round(x + (gap if control == FILL else 0)), round(12 + padding + button * 1.5 + 2)
+        x = (win.width - len(row) * style - divider) / 2 + (row.index(control) + .5) * style
+        return round(x + divider * (control == FILL)), round(12 + 2 * padding + tool + 6 + padding + style / 2)
 
     def toolbar(self, control, scale=100):
         point = self.toolbar_point(control, scale)
@@ -186,8 +180,8 @@ def toolbar_presence(image):
 
 def read_only_toolbar(image):
     x = image.width // 2
-    require(image.getpixel((x - 9, 29)) == (46, 46, 46), "read-only toolbar has no active Select button")
-    require(all(match(image.getpixel((x + offset, 29)), "background") for offset in (-40, 40)),
+    require(match(image.getpixel((x - 10, 31)), "focus"), "read-only toolbar has no active Select button")
+    require(all(match(image.getpixel((x + offset, 31)), "background") for offset in (-40, 40)),
             "read-only toolbar exposes editing tools")
     return dict(editing_tools=False, select=True)
 
@@ -211,7 +205,7 @@ def palette_pixels(proof, image):
 def fill_pixels(proof, image, fill):
     x, y = proof.toolbar_point(FILL)
     cells = tuple(image.getpixel((x + dx, y)) for dx in (-2, 2))
-    off, on = (16, 16, 16), (163, 163, 163)
+    off, on = COLORS["floating"], THEME["muted"]
     expected = {None: (off, off), "semi": (on, off), "solid": (on, on)}
     require(cells == expected[fill], f"Fill icon for {fill} did not paint the expected interior: {cells}")
     return dict(fill=fill, fill_icon_pixels=cells)
@@ -801,7 +795,7 @@ def prove_notices(proof, launch, config):
 
                     def check(im):
                         crop = (0, 0, im.width, 250)
-                        toolbar = surface_box(im, crop, "panel")
+                        toolbar = surface_box(im, crop, "floating")
                         notice = surface_box(im, crop, color)
                         require((toolbar is None) == failed, f"{label}: wrong toolbar visibility: {toolbar}")
                         require(notice is not None and 12 <= notice[0] < notice[2] <= im.width - 12
@@ -836,15 +830,16 @@ def prove_short_prompt(proof, launch, config):
             proof.move((5, 200))
             proof.quiet()
             plain = win.capture()
-            toolbar = surface_box(plain, (0, 0, win.width, 12 + round(24 * scale / 100) + 10), "panel")
+            toolbar = surface_box(plain, (0, 0, win.width, 12 + round(28 * scale / 100) + 10), "floating")
             require(toolbar, "unfocused short window has no toolbar for the control capture")
             proof.press("ctrl+i")
             proof.type("Focus proof")
 
             def focused(im):
                 dock_top = proof.view(im)
-                dock = (12, dock_top, im.width - 12, win.canvas_height - 8)
-                bar = surface_box(im, (0, 0, im.width, dock_top), "panel")
+                left, right = dock_span(im.width)
+                dock = (left, dock_top, right, win.canvas_height - DOCK_INSET)
+                bar = surface_box(im, (0, 0, im.width, dock_top), "floating")
                 require(bar in (None, toolbar), f"only part of the drawing toolbar is visible: {bar}")
                 swatches = [im.getpixel(proof.toolbar_point(color, scale)) == rgb
                             for color, rgb in zip(PALETTE[1:], SWATCH_RGB[1:])]

@@ -38,27 +38,19 @@ REVISION = 19
 DPI = 96
 STAMP = "2025-10-09T08:53:20Z"
 MISSING_BOARD = "brd_00000000000000000000"
-# The colors from src/palette.rs that the checks sample: "edge" is a titled tile's hairline, "outline" a group's frame,
-# the edge of a tile without its title, or a shape's bounds, and "focus" the highlighted drawer row.
-COLORS = {
-    "background": (0x08, 0x08, 0x08),
-    "group": (0x10, 0x10, 0x10),
-    "body": (0x19, 0x19, 0x19),
-    "header": (0x24, 0x24, 0x24),
-    "edge": (0x30, 0x30, 0x30),
-    "selected": (0xa4, 0xc9, 0xff),
-    "error": (0x2b, 0x14, 0x14),
-    "outline": (0x73, 0x73, 0x73),
-    "ink": (0xed, 0xed, 0xed),
-    "stale": (0xff, 0xb3, 0x40),
-    "panel": (0x10, 0x10, 0x10),
-    "focus": (0x2e, 0x2e, 0x2e),
-    "ring": (0x8a, 0x8a, 0x8a),
-    "reveal": (191, 90, 242),
-    "reveal_header": (83, 52, 98),
-    "diff_added": (0x18, 0x34, 0x27),
-    "diff_removed": (0x38, 0x23, 0x26),
-}
+# The default theme's colors, by their names in src/palette.rs.
+THEME = {name: tuple(bytes.fromhex(color)) for name, color in re.findall(
+    r'= "(\w+)", 0x([0-9a-f]{6}),', (Path(__file__).parent.parent / "src/palette.rs").read_text())}
+# The ones that the checks sample: "edge" is the hairline of a group or a titled tile, "outline" the edge of a tile
+# without its title or a shape's bounds, and "focus" the highlighted drawer row.
+COLORS = {name: THEME[slot] for name, slot in dict(
+    background="board", group="panel", body="tile", header="header", edge="hairline", selected="accent",
+    error="errorSurface", outline="outline", ink="ink", stale="warning", panel="panel", floating="floating",
+    raised="raised", focus="highlight", ring="focusRing", reveal="reveal", diff_added="addedSurface",
+    diff_removed="removedSurface",
+).items()}
+# A revealed tile's color is laid over its header at 30%.
+COLORS["reveal_header"] = tuple(round(a + .3 * (b - a)) for a, b in zip(COLORS["header"], COLORS["reveal"]))
 
 
 def require(condition, message):
@@ -525,6 +517,12 @@ def match(rgb, color):
     return max(abs(a - b) for a, b in zip(rgb, COLORS[color])) <= 4
 
 
+def shaded(rgb, color):
+    """Whether `rgb` is `color`, or `color` under the shadow of what floats beside it."""
+    light = sum(rgb) / sum(COLORS[color])
+    return .4 <= light <= 1.02 and max(abs(a - b * light) for a, b in zip(rgb, COLORS[color])) <= 4
+
+
 def bright_pixels(image, box):
     return sum(min(rgb) >= 125 for rgb in image.crop(box).getdata())
 
@@ -615,11 +613,19 @@ def scene(zoom, anchor=(0, 0), pan=(0, 0), selected=False):
 
 
 def frame(window, receipt, name, check, started):
-    def probe():
-        image = window.capture()
-        return image, check(image)
+    image = None
 
-    image, observations = until(name, window.process, probe)
+    def probe():
+        nonlocal image
+        image = window.capture()
+        return check(image)
+
+    try:
+        observations = until(name, window.process, probe)
+    except AssertionError:
+        if image is not None:
+            image.save(window.sandbox.out / f"{name}-failed.png")
+        raise
     receipt["frames"][name] = dict(first_verified_capture_ms=elapsed(started), **observations)
     image.save(window.sandbox.out / f"{name}.png")
     return image
@@ -2431,7 +2437,7 @@ DRAWER_DETAIL = {
 }
 # How wide the work panel is, from src/work_panel.rs, and the mark of a row whose question waits for the user.
 WORK_WIDTH = 380
-QUESTION_MARK = (0x72, 0xd4, 0xf4)
+QUESTION_MARK = THEME["ask"]
 
 
 def ends_with_ellipsis(image, bounds):
@@ -2487,7 +2493,7 @@ def drawer_state(window, image):
     x0, x1 = left + 18, width - 17
     # Its parts are as wide as the card, but for the context's chips, which are lower than an option.
     raised = [(top + y0, top + y1) for y0, y1 in runs(
-        column(x0 + 4, top, end), lambda rgb: match(rgb, "header") or match(rgb, "focus"), 16)]
+        column(x0 + 4, top, end), lambda rgb: match(rgb, "raised") or match(rgb, "focus"), 16)]
     # An open question ends with its note, muted until there is one and ringed while keys type into it, and its buttons.
     fields = [(top + y0, top + y1) for y0, y1 in runs(column(x0 + 4, top, end), lambda rgb: match(rgb, "panel"), 24)]
     note = None
@@ -2501,7 +2507,7 @@ def drawer_state(window, image):
     for y0, y1 in raised:
         if y1 - y0 < 28:
             for start, stop in runs([image.getpixel((x, y0 + 3)) for x in range(x0, x1)],
-                                    lambda rgb: match(rgb, "header") or match(rgb, "focus"), 16):
+                                    lambda rgb: match(rgb, "raised") or match(rgb, "focus"), 16):
                 bounds = (x0 + start + 20, y0, x0 + stop - 4, y1)
                 ink = list(image.crop(bounds).getdata())
                 chips.append(dict(click=[(bounds[0] + bounds[2]) // 2, (y0 + y1) // 2], bounds=list(bounds),
@@ -2531,8 +2537,12 @@ def drawer_state(window, image):
 def canvas_outline(image, width, height):
     """What the selection's ring bounds. An option's Recommended has its color too, but no stroke as long as a side."""
     region = image.crop((0, 0, width, height))
-    accent = Image.new("RGB", region.size, COLORS["selected"])
-    mask = ImageChops.difference(region, accent).convert("L").point(lambda v: 255 if v <= 4 else 0)
+    mask = Image.new("L", region.size)
+    # The shadow of the toolbar or the Prompt can darken a part of it.
+    for shade in range(100, 68, -3):
+        accent = Image.new("RGB", region.size, tuple(round(v * shade / 100) for v in COLORS["selected"]))
+        near = ImageChops.difference(region, accent).convert("L").point(lambda v: 255 if v <= 4 else 0)
+        mask = ImageChops.lighter(mask, near)
     sides = []
     for dx, dy in ((1, 0), (0, 1)):
         ends = mask
@@ -2547,11 +2557,11 @@ def canvas_outline(image, width, height):
 
 
 def view_menu_rows(window, image):
-    left = min(144, window.width - min(384, window.width - 24) - 12)
+    left = min(140, max(8, window.width - 340 - 8))
     bottom = window.canvas_height - 5
     top = bottom - 4
-    require(match(image.getpixel((left + 3, top)), "panel"), "the View menu is closed")
-    while top > 0 and match(image.getpixel((left + 3, top - 1)), "panel"):
+    require(match(image.getpixel((left + 3, top)), "floating"), "the View menu is closed")
+    while top > 0 and match(image.getpixel((left + 3, top - 1)), "floating"):
         top -= 1
     bands = []
     for y in range(top, bottom):
@@ -2978,8 +2988,8 @@ def prove_drawer(box, viewer, easld, receipt, save):
         shots = {}
 
         def canvas_box():
-            """The board between the toolbar and Prompt, which make room for the panel."""
-            return (0, 56, drawer_left(window), window.canvas_height - 116)
+            """The board between the toolbar and Prompt with their shadows, which make room for the panel."""
+            return (0, 50 + SHADOW_BELOW, drawer_left(window) - SHADOW_SIDE, window.canvas_height - 100 - SHADOW_ABOVE)
 
         def step(name, check, *keys):
             nonlocal started
@@ -3049,11 +3059,12 @@ def prove_drawer(box, viewer, easld, receipt, save):
                     require(ImageChops.difference(image.crop(crop), shots[same_canvas_as].crop(crop)).getbbox() is None,
                             f"canvas changed since {same_canvas_as}")
                 if outline is not None:
-                    bounds = canvas_outline(image, crop[2], window.canvas_height - 116)
+                    width = drawer_left(window)
+                    bounds = canvas_outline(image, width, window.canvas_height - 116)
                     require(bounds is not None, "no selected object on the canvas")
                     left, top, right, bottom = bounds
                     center = ((left + right) / 2, (top + bottom) / 2)
-                    require(abs(right - left - outline) <= 8 and abs(center[0] - crop[2] / 2) <= 4 and
+                    require(abs(right - left - outline) <= 8 and abs(center[0] - width / 2) <= 4 and
                             abs(center[1] - window.canvas_height / 2) <= 8,
                             f"selected object outline {bounds} is not centered beside the drawer")
                     state["outline"] = bounds
@@ -3074,7 +3085,7 @@ def prove_drawer(box, viewer, easld, receipt, save):
 
         def opened(image):
             # The first frames can come before the settings have been read.
-            require(match(image.getpixel((200, window.canvas_height - 12)), "panel"), "Prompt is not shown")
+            require(match(image.getpixel((window.width // 2, window.canvas_height - 15)), "floating"), "Prompt is not shown")
             return closed(image)
 
         step("01-closed", opened)
@@ -3461,7 +3472,7 @@ def prove_connect(box, viewer, easld, receipt, save):
 
         def check(image):
             border = image.getpixel((middle, 56))
-            require(match(border, "edge") and match(image.getpixel((middle, 65)), "panel"),
+            require(match(border, "edge") and match(image.getpixel((middle, 65)), "floating"),
                     "the host launcher panel has not appeared")
             ink = bright_pixels(image, title)
             require(ink >= 20, "the host launcher has no heading")
@@ -6078,8 +6089,18 @@ PERF_INSET = 1
 PERF_CORNER_INSET = 1.5
 # An arrow's head and the edge of its stroke reach up to this many px past its frame, as ARROW_REACH in src/viewer.rs.
 PERF_ARROW_REACH = 8
-# Prompt inset and corner radius from src/composer.rs, in the proof's 1× captures.
-PERF_DOCK_X, PERF_DOCK_Y, PERF_DOCK_RADIUS = 12, 8, 10
+# The Prompt's inset and widest from src/composer.rs, its corner from src/style.rs, and how far the shadow of what floats
+# reaches at each side, in the proof's 1× captures.
+DOCK_INSET, DOCK_WIDEST, FLOAT_RADIUS = 12, 760, 10
+SHADOW_SIDE, SHADOW_ABOVE, SHADOW_BELOW = 60, 48, 72
+
+
+def dock_span(width):
+    """The left and right of the Prompt, centered in a canvas of `width`."""
+    left = max(DOCK_INSET, (width - DOCK_WIDEST) // 2)
+    return left, width - left
+
+
 PERF_KINDS = ("note", "note", "terminal", "code", "browser", "image", "html", "diagram", "changes")
 PERF_WORDS = ("anchor arrow board budget cache camera canvas drawer frame glyph group host label layout "
               "offset pan pixel preview render revision selection shader snapshot socket stream tile viewer "
@@ -6286,8 +6307,9 @@ class PerfBoard:
                 point = tuple(map(math.floor, point))
                 if 0 <= point[0] < width and 0 <= point[1] < height:
                     colors.append((point, color))
-        bottom = height - PERF_DOCK_Y
-        left, right, radius = PERF_DOCK_X, width - PERF_DOCK_X - 1, PERF_DOCK_RADIUS
+        bottom = height - DOCK_INSET
+        (left, right), radius = dock_span(width), FLOAT_RADIUS
+        right -= 1
         # Include GPUI's half-pixel of antialiasing beyond the rounded border, not the exposed corners.
         dock_rows = {}
         for row in range(dock_top, bottom):
@@ -6299,6 +6321,11 @@ class PerfBoard:
             cover.rectangle(span, fill=255)
         colors = [((x, y), color) for (x, y), color in colors
                   if y not in dock_rows or not dock_rows[y][0] <= x <= dock_rows[y][1]]
+        shaded = (left - SHADOW_SIDE, dock_top - SHADOW_ABOVE, right + SHADOW_SIDE, height)
+        fill.rectangle(shaded, fill=0)
+        cover.rectangle(shaded, fill=255)
+        colors = [((x, y), color) for (x, y), color in colors
+                  if not (shaded[0] <= x <= shaded[2] and y >= shaded[1])]
         if toolbar:
             fill.rectangle(toolbar, fill=0)
             cover.rectangle(toolbar, fill=255)
@@ -6324,20 +6351,13 @@ class PerfBoard:
     def check(self, window, camera):
         """A capture of `window` that shows the board under `camera`."""
         image = window.capture()
-        bottom = window.canvas_height - PERF_DOCK_Y
-        gutter = PERF_DOCK_X + PERF_DOCK_RADIUS
+        top = prompt_dock_top(image, window.canvas_height)
         pixels = image.load()
-        require(match(pixels[gutter, bottom - 1], "edge") and match(pixels[gutter, bottom - 2], "panel"),
-                "no Prompt dock at the canvas bottom")
-        top = next((y for y in range(bottom - 3, -1, -1) if not match(pixels[gutter, y], "panel")), None)
-        require(top is not None and match(pixels[gutter, top], "edge"), "no top edge of Prompt dock")
-        # Recognize the scale-100 toolbar by its visible swatches. Baseline builds have none.
+        # The toolbar at 100%, and its shadow.
         center = window.width // 2
         toolbar = None
-        if window.width >= 406 and window.canvas_height > 46 and [
-            pixels[center + dx, 29] for dx in (48, 72, 96)
-        ] == [(10, 132, 255), (50, 215, 75), (255, 159, 10)]:
-            toolbar = (center - 191, 12, center + 191, 45)
+        if match(image.getpixel((center - 98, 31)), "floating"):
+            toolbar = (center - 103 - SHADOW_SIDE, 0, center + 103 + SHADOW_SIDE, 50 + SHADOW_BELOW)
         painted, bare, colors, arrows, grid = self.view(window, camera, top, toolbar)
         canvas = image.crop((0, 0, window.width, window.canvas_height))
         red, green, blue = ImageChops.difference(canvas, Image.new("RGB", canvas.size, COLORS["background"])).split()
@@ -6649,9 +6669,9 @@ def switcher_state(window, image):
     """The open board switcher's panel, its filter, and its rows top to bottom as drawn, with the row the cursor is on
     and those that say Active; None when it is closed.
 
-    Along the panel's padded edges, the filter is the first full-width run of tile color 20 px or taller; board
-    rows are the following full-width runs of tile or highlight color. This excludes the lifecycle buttons.
-    A row cut to under 20 px is left out. Active is the one text at a row's right end brighter than muted text.
+    Along the panel's padded edges, the filter is the first full-width run of panel color 20 px or taller, and the row
+    with the cursor the one of highlight color. The other rows have no fill: they are as tall, 4 px apart, and are
+    there where their first line has text. Active is the one text at a row's right end brighter than muted text.
     """
     if not scrimmed(window, image):
         return None
@@ -6660,11 +6680,11 @@ def switcher_state(window, image):
 
     def edge(x, y, dx, dy):
         """The first point from (x, y) along (dx, dy) that is not the panel's fill."""
-        while 0 < x < window.width - 1 and 0 < y < window.height - 1 and match(image.getpixel((x, y)), "panel"):
+        while 0 < x < window.width - 1 and 0 < y < window.height - 1 and match(image.getpixel((x, y)), "floating"):
             x, y = x + dx, y + dy
         return x, y
 
-    require(match(image.getpixel((center, y)), "panel"), f"no switcher panel at {(center, y)}")
+    require(match(image.getpixel((center, y)), "floating"), f"no switcher panel at {(center, y)}")
     left, right, top = edge(center, y, -1, 0)[0], edge(center, y, 1, 0)[0], edge(center, y, 0, -1)[1]
     # Clear of the rounded corner and left of the panel's content.
     bottom = edge(left + 11, y, 0, 1)[1]
@@ -6675,37 +6695,64 @@ def switcher_state(window, image):
     runs, start, kind = [], None, None
     for row in range(top + 1, bottom + 1):
         a, b = (image.getpixel((x, row)) for x in (left + 16, right - 16))
-        now = next((name for name in ("body", "focus") if match(a, name) and match(b, name)), None)
+        now = next((name for name in ("panel", "focus") if match(a, name) and match(b, name)), None)
         if now != kind:
             if kind is not None and row - start >= 20:
                 runs.append((start, row, kind))
             start, kind = row, now
-    require(runs and runs[0][2] == "body" and 26 <= runs[0][1] - runs[0][0] <= 34,
+    require(runs and runs[0][2] == "panel" and 26 <= runs[0][1] - runs[0][0] <= 34,
             f"the switcher shows no filter under its heading: {runs}")
-    rows = runs[1:]
-    focused = [index for index, (_, _, kind) in enumerate(rows) if kind == "focus"]
-    require(len(focused) <= 1, f"more than one row is highlighted: {rows}")
+    lit = [(row_top, row_bottom) for row_top, row_bottom, kind in runs if kind == "focus"]
+    require(len(lit) <= 1, f"more than one row is highlighted: {lit}")
+    rows, focused = list(lit), []
+    if lit:
+        height = lit[0][1] - lit[0][0]
+
+        def listed(row_top):
+            """Whether the row from `row_top` shows its first line, which no button is over."""
+            line = (left + 20, row_top + 3, right - 20, row_top + min(height, 20))
+            return (runs[0][1] < row_top < bottom - 20 and match(image.getpixel((left + 18, row_top + height // 2)), "floating")
+                    and bright_pixels(image, line) >= 3)
+
+        while listed(rows[0][0] - height - 4):
+            rows.insert(0, (rows[0][0] - height - 4, rows[0][0] - 4))
+        focused = [len(rows) - 1]
+        while listed(rows[-1][1] + 4):
+            rows.append((rows[-1][1] + 4, min(rows[-1][1] + 4 + height, bottom)))
     lit = [sum(min(rgb) >= 0xc0 for rgb in image.crop((right - 77, row_top, right - 13, row_bottom)).getdata())
-           for row_top, row_bottom, _ in rows]
+           for row_top, row_bottom in rows]
     return dict(panel=[left, top, right + 1, bottom + 1], filter=list(runs[0][:2]),
-                rows=[[row_top, row_bottom] for row_top, row_bottom, _ in rows],
+                rows=[[row_top, row_bottom] for row_top, row_bottom in rows],
                 focused=focused[0] if focused else None, active=[index for index, ink in enumerate(lit) if ink >= 4],
                 active_ink=lit)
 
 
 def tab_chips(window, image):
-    """Read the solid band above the tab labels, not anti-aliased pixels from status text."""
-    y = window.canvas_height + 10
-    pixels = [(x, image.getpixel((x, y))) for x in range(8, window.width // 2)]
-    for color, points in groupby(pixels, key=lambda pixel: pixel[1]):
-        points = list(points)
-        if len(points) >= 20 and color in (COLORS["focus"], COLORS["header"]):
-            yield color, points[0][0], points[-1][0] + 1
+    """The board tabs up to the + after them, as (color, left, right): the active one by its fill, and any other, which
+    has none, by its title and the 8 px at each side."""
+    top = window.canvas_height + 7
+    if not match(image.getpixel((4, top - 4)), "panel"):
+        return
+    inked = runs([any(not match(image.getpixel((x, y)), "panel") for y in range(top, top + 18))
+                  for x in range(window.width * 2 // 3)], bool)
+    spans = []
+    for left, right in inked:
+        if spans and left - spans[-1][1] < 8:
+            spans[-1][1] = right
+        else:
+            spans.append([left, right])
+    for left, right in spans:
+        if match(image.getpixel((left + 6, top + 1)), "raised"):
+            yield COLORS["raised"], left, right
+        elif right - left < 14:
+            return
+        else:
+            yield COLORS["panel"], left - 8, right + 8
 
 
 def active_tab(window, image):
     tab = next(((left, right) for color, left, right in tab_chips(window, image)
-                if color == COLORS["focus"]), None)
+                if color == COLORS["raised"]), None)
     require(tab, "the footer shows no active tab")
     left, right = tab
     return [left, window.canvas_height + 6, right, window.canvas_height + 26]
@@ -7472,11 +7519,11 @@ def inspector_state(window, image):
 
     def edge(x, y, dx, dy):
         """The first point from (x, y) along (dx, dy) that is not the panel's fill."""
-        while 0 < x < window.width - 1 and 0 < y < window.height - 1 and match(image.getpixel((x, y)), "panel"):
+        while 0 < x < window.width - 1 and 0 < y < window.height - 1 and match(image.getpixel((x, y)), "floating"):
             x, y = x + dx, y + dy
         return x, y
 
-    if not match(image.getpixel((center, y)), "panel"):
+    if not match(image.getpixel((center, y)), "floating"):
         return None
     left, right, top = edge(center, y, -1, 0)[0], edge(center, y, 1, 0)[0], edge(center, y, 0, -1)[1]
     # Clear of the rounded corner and left of the panel's content.
@@ -7491,7 +7538,7 @@ def inspector_state(window, image):
     # one line of text and its padding at least.
     runs, start = [], None
     for row in range(top + 1, bottom + 1):
-        inside = match(image.getpixel((left + 16, row)), "body")
+        inside = match(image.getpixel((left + 16, row)), "panel")
         if inside and start is None:
             start = row
         elif not inside and start is not None:
@@ -7514,7 +7561,7 @@ def copy_button(window, image):
     require(state is not None, "the inspector is closed")
     left, bottom = state["panel"][0], state["panel"][3] - 1
     x = left + 13 + 6
-    rows = [y for y in range(bottom - 14, bottom - 60, -1) if match(image.getpixel((x, y)), "header")]
+    rows = [y for y in range(bottom - 14, bottom - 60, -1) if match(image.getpixel((x, y)), "raised")]
     require(len(rows) >= 12, f"no Copy button over the panel's bottom {bottom} at x={x}: {len(rows)} raised rows")
     return x + 4, (rows[0] + rows[-1]) // 2
 
@@ -7526,7 +7573,7 @@ def inspector_label_width(window, image):
     require(state is not None, "the inspector is closed")
     _, y = copy_button(window, image)
     left, right = state["panel"][0] + 3, state["panel"][2] - 3
-    inked = [x for x in range(left, right) if any(not match(image.getpixel((x, row)), "panel")
+    inked = [x for x in range(left, right) if any(not match(image.getpixel((x, row)), "floating")
                                                   for row in range(y - 6, y + 7))]
     require(inked, "the inspector's footer is empty")
     start = inked[-1]
@@ -7819,7 +7866,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         act("mousemove", "--window", window.id, view, window.height - 10, "click", 1)
 
         def view_menu_top(image):
-            require(match(image.getpixel((20, 8)), "panel"), "the View menu is not fitted vertically")
+            require(match(image.getpixel((20, 8)), "floating"), "the View menu is not fitted vertically")
             require(bright_pixels(image, (20, 8, 120, 28)) >= 15, "Go to is not visible")
             return {}
 
@@ -8984,19 +9031,18 @@ class CanvasEdits:
                         dy = -1 if iy == 0 else 1 if iy == h else 0
                         if knobs:
                             rgb = image.getpixel((cx, cy))
-                            require(max(rgb) - min(rgb) <= 2 and min(rgb) >= 0x58,
-                                    f"not a neutral handle at {(cx, cy)}: {rgb}")
-                            face = image.crop((cx - 2, cy - 2, cx + 3, cy + 3))
+                            require(match(rgb, "background"), f"not a hollow handle at {(cx, cy)}: {rgb}")
+                            face = image.crop((cx - 1, cy - 1, cx + 2, cy + 2))
                             require(all(max(abs(a - b) for a, b in zip(pixel, rgb)) <= 4 for pixel in face.getdata()),
                                     f"handle at {(cx, cy)} has no square face")
                             for px, py in ((cx - 3, cy), (cx + 3, cy), (cx, cy - 3), (cx, cy + 3)):
-                                require(match(image.getpixel((px, py)), "background"),
-                                        f"handle has no neutral border at {(px, py)}")
+                                require(match(image.getpixel((px, py)), "selected"),
+                                        f"handle has no border at {(px, py)}")
                             if not dx or not dy:
                                 edge = ((cx - 4, cy - (dy > 0)), (cx + 4, cy - (dy > 0))) if not dx else (
                                     (cx - (dx > 0), cy - 4), (cx - (dx > 0), cy + 4))
                                 require(all(match(image.getpixel(p), "selected") for p in edge),
-                                        f"handle does not interrupt the selection for exactly 7 px at {(cx, cy)}")
+                                        f"the selection does not go on past the 7 px of the handle at {(cx, cy)}")
                             samples.append(dict(point=(cx, cy), rgb=rgb))
                         else:
                             outside = image.getpixel((cx + 2 * dx, cy + 2 * dy))
@@ -9906,8 +9952,8 @@ TEXT_CARDS = [
     card("obj_fit_origin", "note", (0, 0, 40, 40), 2, 1, title="Fit origin", markdown=""),
     card("obj_fit_extent", "note", (760, 480, 40, 40), 2, 1, title="Fit extent", markdown=""),
 ]
-# The viewer's palette color for selected text.
-SELECTED_TEXT = (0x43, 0x4E, 0x5E)
+# The color behind selected text.
+SELECTED_TEXT = THEME["selectedText"]
 
 
 def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
@@ -15773,14 +15819,18 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
             rpc(endpoint, "board.close", board=board)
 
 
-def prompt_dock_top(image, canvas_height):
-    x = PERF_DOCK_X + PERF_DOCK_RADIUS
-    bottom = canvas_height - PERF_DOCK_Y
+def prompt_dock_top(image, canvas_height, canvas_width=None):
+    left = dock_span(canvas_width or image.width)[0]
+    # Past the corners, in the padding above and below what the dock holds.
+    x = left + FLOAT_RADIUS + 4
+    bottom = canvas_height - DOCK_INSET
     pixels = image.load()
-    require(match(pixels[x, bottom - 1], "edge") and match(pixels[x, bottom - 2], "panel"),
+    require(match(pixels[x, bottom - 1], "edge") and match(pixels[x, bottom - 2], "floating"),
             "no Prompt dock at the canvas bottom")
-    top = next((y for y in range(bottom - 3, -1, -1) if not match(pixels[x, y], "panel")), None)
-    require(top is not None and match(pixels[x, top], "edge"), "no top edge of Prompt dock")
+    # The padding at the left runs from corner to corner.
+    end = next((y for y in range(bottom - 5, -1, -1) if not match(pixels[left + 6, y], "floating")), 0)
+    top = next((y for y in range(end + 1, max(end - 4, -1), -1) if match(pixels[x, y], "edge")), None)
+    require(top is not None and match(pixels[x, top + 1], "floating"), "no top edge of Prompt dock")
     return top
 
 
@@ -15793,7 +15843,7 @@ def walkthrough_stop_pixels(image, rect, dock_top, color="selected"):
     span = right - left
     for row in (top, bottom - 1):
         for px in (left + span // 4, right - span // 4):
-            require(any(match(pixels[px, py], color)
+            require(any(shaded(pixels[px, py], color)
                         for py in range(max(0, row - 2), min(row + 3, dock_top))),
                     f"missing {color} stop edge at {(px, row)} above Prompt dock y={dock_top}")
     mid = top + (bottom - top) * 2 // 5
@@ -15881,7 +15931,7 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
                 if typing is not False:
                     x, y, w, h = map(round, expected)
                     points = ((x + 1, y + h // 2), (x + w - 2, y + h // 2), (x + w // 2, y + 1))
-                    focused = all(match(image.getpixel(p), "ring") for p in points)
+                    focused = all(shaded(image.getpixel(p), "ring") for p in points)
                     require(typing is not True or focused, f"typing ring does not match {expected}")
                 if focused:
                     observations = dict(typing_ring=expected)

@@ -12,7 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from prove_x11 import (
-    BROWSER_DRAWER, COLORS, LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab,
+    BROWSER_DRAWER, COLORS, LiveWire, SIGNALS, THEME, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab,
     bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline,
     drawer_left, drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
     require, rpc, scrimmed, setup_scope, software_display, switcher_state, tab_chips, terminal_glyphs, until,
@@ -21,9 +21,9 @@ from prove_x11 import (
 
 BADGE_COLORS = {
     "blocked": COLORS["stale"],
-    "question": (0x72, 0xd4, 0xf4),
-    "marked": (0xf0, 0x80, 0xb4),
-    "done": (0x62, 0xd1, 0x73),
+    "question": THEME["ask"],
+    "marked": THEME["marked"],
+    "done": THEME["done"],
 }
 OPTIONS = [dict(id="later", label="Later"), dict(id="now", label="Do it now")]
 
@@ -90,11 +90,17 @@ def marker_identity(marker):
     return {key: marker[key] for key in ("id", "raisedAt")}
 
 
+def tinged(rgb, color):
+    """Whether `rgb` is `color`, or a little darker under the shadow of the Prompt."""
+    light = sum(rgb) / sum(color)
+    return .85 <= light <= 1.02 and max(abs(a - b * light) for a, b in zip(rgb, color)) <= 3
+
+
 def dots(image, crop, color):
     left, top, _, _ = crop
     pixels = image.crop(crop)
     pending = {(left + i % pixels.width, top + i // pixels.width)
-               for i, rgb in enumerate(pixels.getdata()) if rgb == color}
+               for i, rgb in enumerate(pixels.getdata()) if tinged(rgb, color)}
     found = []
     while pending:
         group, queue = [], [pending.pop()]
@@ -165,7 +171,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             require(len(tabs) == count, f"expected {count} tab chips, got {tabs}")
             _, left, right = tabs[index]
             top = window.canvas_height + 8
-            found = dots(image, (left, top, min(left + 13, right), top + 16), BADGE_COLORS[color])
+            found = dots(image, (left, top, right, top + 16), BADGE_COLORS[color])
             require(bool(found) == present, f"tab {index + 1} {color} dot: {found}")
             return found
 
@@ -186,7 +192,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         def landed(label, target, *, typing=True, original=None, count=2, flash=False):
             def check(image):
                 require(not scrimmed(window, image), "a dialog covers the board")
-                dock = prompt_dock_top(image, window.canvas_height)
+                beside = drawer_left(window) if match(image.getpixel((window.width - 4, window.canvas_height - 4)), "panel") else None
+                dock = prompt_dock_top(image, window.canvas_height, beside)
                 w, h = (target["frame"][key] for key in "wh")
                 # The panel stays open from the first question on, and a tile lands beside it.
                 left = drawer_left(window)

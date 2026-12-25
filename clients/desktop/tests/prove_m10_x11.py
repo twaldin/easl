@@ -39,7 +39,7 @@ SCREEN = (1280, 880)
 def text_lines(image, crop):
     text = m9.read_ink(image.crop(crop), page=11, tsv=True)
     lines = {}
-    for row in csv.DictReader(text.splitlines(), delimiter="\t"):
+    for row in csv.DictReader(text.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE):
         if word := row["text"]:
             key = tuple(row[k] for k in ("block_num", "par_num", "line_num"))
             x, y, w, h = (int(row[k]) for k in ("left", "top", "width", "height"))
@@ -236,15 +236,15 @@ class Replay(m9.Replay):
 
     def view_command(self, label, scale, *, capture=None, click=True):
         win = self.window
-        left = round(12 + 3 * 44 * scale / 100)
-        width = round(384 * scale / 100)
+        left = round(8 + 3 * 44 * scale / 100)
+        width = round(340 * scale / 100)
         bottom = win.canvas_height - 5
         self.click(left + 22 * scale / 100, win.canvas_height + 32 * scale / 100)
 
         def read(image):
-            require(match(image.getpixel((left + 3, bottom - 4)), "panel"), "View menu is not open")
-            top = bottom - 4
-            while top and match(image.getpixel((left + 3, top - 1)), "panel"):
+            require(match(image.getpixel((left + 3, bottom - 8)), "floating"), "View menu is not open")
+            top = bottom - 8
+            while top and match(image.getpixel((left + 3, top - 1)), "floating"):
                 top -= 1
             crop = (left + 4, top, left + width - 5, bottom)
             visible = list(text_lines(image, crop))

@@ -60,7 +60,7 @@ class Menus(Replay):
                 sign = dx if step[0] else dy
                 px, py = corner
                 while (0 <= px < image.width and 0 <= py < image.height
-                       and any(match(image.getpixel((px, py)), name) for name in ("panel", "focus", "edge", "group"))):
+                       and any(match(image.getpixel((px, py)), name) for name in ("floating", "focus", "edge"))):
                     px, py = px + step[0] * sign, py + step[1] * sign
                 ends.append(px if step[0] else py)
             left, right = sorted((x, ends[0]))

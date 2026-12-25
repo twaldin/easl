@@ -20,7 +20,7 @@ from PIL import Image
 
 from prove_m14_x11 import FAKE_SSH, TARGET
 from prove_x11 import (
-    SIGNALS, Window, interrupts, isolate, owned_terminal_board, quiet, record, require, rpc, sha256,
+    SIGNALS, THEME, Window, interrupts, isolate, owned_terminal_board, quiet, record, require, rpc, sha256,
     software_display, until,
 )
 
@@ -298,7 +298,7 @@ def pictures(proof, serves, terminal, note, *, far=6000):
                     f"render {name} at {x}, {y}: {image.getpixel((x, y))}, not {color}")
         return reply
 
-    red, green, blue, header = (255, 0, 0), (0, 255, 0), (0, 0, 255), (0x24, 0x24, 0x24)
+    red, green, blue, header = (255, 0, 0), (0, 255, 0), (0, 0, 255), THEME["header"]
     # The page starts under the edge and the header, and its tile holds the first two of the three bands.
     one = render("card", card, states={card: "rendered"},
                  pixels={(200, 4): header, (4, 30): red, (380, 125): red, (200, 129): blue, (200, 225): blue})

@@ -11,7 +11,6 @@ import signal
 import sys
 import threading
 import time
-from itertools import groupby
 
 from PIL import ImageOps
 
@@ -23,7 +22,7 @@ from prove_m9_x11 import read_ink
 from prove_x11 import (config_dir, 
     BROWSER_DRAWER, BROWSER_SWATCHES, COLORS, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, PerfBoard, Window, browser_drawer,
     identical, interrupts, isolate, match, owned_terminal_board, owned_terminal_pid, quiet, record, require,
-    rpc, scrimmed, sha256, software_display, terminal_glyphs,
+    rpc, scrimmed, sha256, software_display, tab_chips, terminal_glyphs,
 )
 
 LASSO = "Lasso Selection"
@@ -36,7 +35,9 @@ def normalized(text):
 
 def words(image, crop, phrase, *, lines=None):
     lines = list(m10.text_lines(image, crop)) if lines is None else lines
-    found = [bounds for text, bounds in lines if normalized(phrase) in normalized(text)]
+    # At 11 to 13 px, OCR can miss a space.
+    wanted = normalized(phrase).replace(" ", "")
+    found = [bounds for text, bounds in lines if wanted in normalized(text).replace(" ", "")]
     require(len(found) == 1, f"expected one {phrase!r} in {crop}, saw {lines!r}")
     return found[0]
 
@@ -97,20 +98,20 @@ class Replay(m10.Replay):
         win = self.window
         index = {"View": 3, "Board": 4}[menu]
         cell = 44 * scale / 100
-        width = min(round(384 * scale / 100), win.width - 24)
-        left = min(round(12 + cell * index), win.width - width - 12)
-        right, bottom = left + width, win.canvas_height
+        width = min(round(340 * scale / 100), win.width - 16)
+        left = min(round(8 + cell * index), win.width - width - 8)
+        right, bottom = left + width, win.canvas_height - 4
         if win.width <= 660 and scale == 150:
             strip = (10, win.height - 23, win.width - 8, win.height - 3)
             button = self.wait(f"{menu} button in compact footer", lambda: menu_buttons(win.capture(), strip, menu)[menu])
         else:
-            button = (12 + (index + .5) * cell, bottom + 32 * scale / 100)
+            button = (8 + (index + .5) * cell, win.canvas_height + 32 * scale / 100)
         self.click(*button)
 
         def check(image):
             x, top = left + 3, bottom - 5
-            require(match(image.getpixel((x, top)), "panel"), f"{menu} menu is closed")
-            while top > 1 and match(image.getpixel((x, top - 1)), "panel"):
+            require(match(image.getpixel((x, top)), "floating"), f"{menu} menu is closed")
+            while top > 1 and match(image.getpixel((x, top - 1)), "floating"):
                 top -= 1
             crop = (left + 5, top, right - 5, bottom - 2)
             text = list(m10.text_lines(image, crop))
@@ -120,7 +121,7 @@ class Replay(m10.Replay):
                     self.unchecked_label_right = bounds[2]
                 require((bounds[2] > self.unchecked_label_right + 6) == checked,
                         f"{title} checkmark: expected {checked}, saw {text!r}")
-            require(12 <= left < right <= win.width - 12 and bounds[2] <= right - 5,
+            require(8 <= left < right <= win.width - 8 and bounds[2] <= right - 5,
                     f"menu label is clipped at width {win.width}: {bounds}")
             return dict(command=title, bounds=bounds, menu=(left, top, right, bottom), checked=checked)
 
@@ -152,16 +153,8 @@ class Replay(m10.Replay):
         return self.wait(f"persisted new {kind}", check)
 
     def tab_bounds(self, image, *, count, active):
-        win = self.window
-        y = win.canvas_height + 10
-        chips = [(color, tuple(points)) for color, points in groupby(range(8, win.width - 8),
-                 key=lambda x: image.getpixel((x, y))) if color in (COLORS["focus"], COLORS["header"])]
-        observed = [(color, points[0], points[-1] + 1) for color, points in chips if len(points) >= 24]
-        for i in range(1, len(observed)):
-            if observed[i][1] - observed[i - 1][2] > 10:
-                observed = observed[:i]
-                break
-        require(len(observed) == count and [i for i, item in enumerate(observed) if item[0] == COLORS["focus"]]
+        observed = list(tab_chips(self.window, image))
+        require(len(observed) == count and [i for i, item in enumerate(observed) if item[0] == COLORS["raised"]]
                 == [active], f"expected {count} tabs with {active} active, got {observed}")
         return [(left, right) for _, left, right in observed]
 

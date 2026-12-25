@@ -22,7 +22,7 @@ import prove_m12_x11 as m12
 import prove_m14_x11 as m14
 from prove_m14_x11 import BLUE, FAKE_SSH, GOLD, GREEN, RED, STALL_MS, TARGET, idle, near, tile_body
 from prove_x11 import (config_dir, 
-    SIGNALS, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, record, require, rpc, sha256,
+    SIGNALS, THEME, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, record, require, rpc, sha256,
     software_display, terminal_damage, until,
 )
 
@@ -255,7 +255,7 @@ def prove_links(proof, page, video):
     click_in(proof, page, DEMO)
     x, y, w, _ = map(round, proof.rect(video))
     proof.wait("the page went to the video", lambda: require(
-        near(proof.window.capture().getpixel((x + w // 4, y)), (0x9e, 0xc5, 0xff), 40), "the video is not selected"))
+        near(proof.window.capture().getpixel((x + w // 4, y)), THEME["accent"], 40), "the video is not selected"))
     proof.home()
     return dict(opened=code["props"], went_to="video")
 
