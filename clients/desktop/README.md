@@ -18,9 +18,9 @@ When the body is visible and large enough, the viewer requests a preview sized t
 
 The host leaves some files to the viewer: small images, GIF, WebP, SVG, and photos with a rotation or a color profile. The viewer reads those from this machine, or over the board's own SSH link, and checks again that the file is inside the board's folder and at most 4 MiB. A GIF shows its first frame. Over a custom `--relay` the viewer cannot reach the file, and the tile says **No image preview**.
 
-HTML and video tiles show stills from an attached Mac app, requested only for visible tiles, or else from the Chrome, Chromium, or Edge installed on this machine. Select a tile, then click into it or press Enter to use it. Esc or **View ▸ Leave Tile** returns to the board, and the tile keeps its last frame. In a video, Space plays and pauses, ← and → seek 5 seconds, and M mutes. **File ▸ New HTML Tile** adds an empty page.
+HTML and video tiles show stills from the Chrome, Chromium, or Edge installed on this machine, sharp at every zoom. Without one they show the smaller stills of an attached Mac app. Select a tile, then click into it or press Enter to use it. Esc or **View ▸ Leave Tile** returns to the board, and the tile keeps its last frame. In a video, Space plays and pauses, ← and → seek 5 seconds, and M mutes. **File ▸ New HTML Tile** adds an empty page.
 
-The browser runs hidden, in its own sandbox and with a temporary profile, never your own. It starts when a tile first needs it and ends a minute after the last use. Set `EASL_BROWSER` to use another Chromium-based browser. Without one, a tile says **Needs Chrome**. On Windows these tiles show stills from a Mac only.
+The browser runs hidden, in its own sandbox and with a temporary profile, never your own. It starts when a tile first needs it and ends a minute after the last use. Set `EASL_BROWSER` to use another Chromium-based browser. Without one, and without a Mac app on the board, a tile says **Needs Chrome**. On Windows these tiles show stills from a Mac only.
 
 A page can save state, submit, open code, and go to other tiles; `canvasKit.send` is not supported. It reads files only from the board's folder or a worktree of its repository, plus images from the temporary folder on a local board, and reaches only the hosts in its `allowNetwork`. A web link you click opens in your browser. On an `--ssh` board, pages have no network and open no links, and a video, up to 512 MB, is copied to a temporary file before it plays. If an agent changes the page you are in, the tile closes it and says **Page changed.** Click to open the new one. Until you click or press Esc, what you type goes nowhere.
 
@@ -308,7 +308,7 @@ On Linux and Windows, a typing terminal gets Ctrl with any letter, so Ctrl+P, Ct
 
 On Linux, selected text goes to the primary selection and a middle click pastes it, on X11 and Wayland. Wayland needs `wl-clipboard`. Set `copyOnSelect` to put selected text on the clipboard too.
 
-Keys, colors, and the cursor work as in Ghostty. Programs can tell Shift+Enter and Ctrl+Enter from Enter, and can ask for the kitty keyboard protocol. Input methods, dead keys, and the Compose key type at the cursor. The font, its size, the cursor, and the colors come from `terminal` in the settings and change at once. An installed Nerd Font supplies the icons that your font lacks. Box and block characters are drawn to meet without gaps.
+Keys, colors, and the cursor work as in Ghostty. Programs can tell Shift+Enter and Ctrl+Enter from Enter, and can ask for the kitty keyboard protocol. Input methods, dead keys, and the Compose key type at the cursor. The font, its size, the cursor, and the colors come from `terminal` in the settings and change at once. Prompts and status lines get their icons on Linux from the Nerd Fonts symbols that the app brings, and elsewhere from an installed Nerd Font. Box and block characters are drawn to meet without gaps.
 
 A program can set the clipboard (OSC 52), also over SSH, unless `clipboardWrite` is `false`. It can never read it. When a program rings the bell, its tile shows a bell in the title for two seconds.
 
