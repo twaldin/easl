@@ -40,19 +40,31 @@ jobs:
           if grep -qvE '^(easld/|clients/desktop/|docs/|CHANGELOG\.md$|\.github/workflows/desktop)' <<< "$files"; then mac=true; fi
           echo "mac=$mac" >> "$GITHUB_OUTPUT"
 
+  # The Mac suite runs as three jobs, one per build: the default build and its core tests, the native
+  # debug build, and the native release build.
   test:
     needs: changes
     if: needs.changes.outputs.mac == 'true'
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
+      - &checkout
+        uses: actions/checkout@v5
+      - &bun
+        uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.3'
-      - name: Select Swift 6.4
+      - &swift
+        name: Select Swift 6.4
         run: scripts/select-ci-swift.sh
+      - &swift-packages
+        name: Cache Swift package clones
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: swift-packages-${{ hashFiles('Package.resolved') }}
+          restore-keys: swift-packages-
       - name: Build
-        run: swift build -j 2
+        run: swift build -j 3
       - name: Test
         env:
           EASL_CI_TIMING_REPORT_ONLY: "1"
@@ -62,10 +74,31 @@ jobs:
           cores=$(sysctl -n hw.ncpu)
           width=$((cores * 4))
           printf 'hw.ncpu: %s\nCore parallelization width: %s\n' "$cores" "$width"
-          swift run -j 2 CanvasCoreTests --experimental-maximum-parallelization-width "$width"
+          swift run -j 3 CanvasCoreTests --experimental-maximum-parallelization-width "$width"
+      - name: Native board zoom limit and diagonal scrolling regression
+        run: |
+          work=$(mktemp -d /tmp/easl-zoom.XXXXXX)
+          export EASL_DEV_HOME="$work/home" EASL_DEV_APP="$work/fixture.app"
+          trap 'status=$?; if [ "$status" -ne 0 ] && [ -f "$EASL_DEV_HOME/app.log" ]; then tail -80 "$EASL_DEV_HOME/app.log"; fi; scripts/dev.sh stop; rm -rf "$work"; exit "$status"' EXIT
+          mkdir -p "$EASL_DEV_HOME" "$work/board"
+          printf '%s\n' '{"dismissed":true}' > "$EASL_DEV_HOME/get-started.json"
+          EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh
+          scripts/dev.sh start "$work/board"
+          python3 Tests/BoardZoom/run.py
+          python3 Tests/BoardDiagonalScroll/run.py
+
+  native:
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
+    runs-on: xcode-27
+    steps:
+      - *checkout
+      - *bun
+      - *swift
+      - *swift-packages
       - name: Native composer editing regression
         run: |
-          swift build --build-system native -j 2 --product Easl
+          swift build --build-system native -j 3 --product Easl
           python3 Tests/ComposerInput/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native composer delivery regression
         run: python3 Tests/ComposerDelivery/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
@@ -79,17 +112,6 @@ jobs:
         run: python3 Tests/MoveEscape/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native Hyper hover regression
         run: python3 Tests/HyperHover/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
-      - name: Native board zoom limit and diagonal scrolling regression
-        run: |
-          work=$(mktemp -d /tmp/easl-zoom.XXXXXX)
-          export EASL_DEV_HOME="$work/home" EASL_DEV_APP="$work/fixture.app"
-          trap 'status=$?; if [ "$status" -ne 0 ] && [ -f "$EASL_DEV_HOME/app.log" ]; then tail -80 "$EASL_DEV_HOME/app.log"; fi; scripts/dev.sh stop; rm -rf "$work"; exit "$status"' EXIT
-          mkdir -p "$EASL_DEV_HOME" "$work/board"
-          printf '%s\n' '{"dismissed":true}' > "$EASL_DEV_HOME/get-started.json"
-          EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh
-          scripts/dev.sh start "$work/board"
-          python3 Tests/BoardZoom/run.py
-          python3 Tests/BoardDiagonalScroll/run.py
       - name: Native browser initial admission regression
         run: python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native remote browser wheel negotiation regression
@@ -124,9 +146,31 @@ jobs:
         run: python3 Tests/VideoPlayback/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native note Mermaid regression
         run: python3 Tests/NoteMermaid/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Python client tests
+        run: cd clients/python && python3 -m unittest
+      - name: TS client tests
+        run: bun test clients/ts
+      - name: CLI tests
+        run: bun test cli
+      - name: Agent hook tests
+        run: bun test extensions/agent-hooks
+      - name: Lead rotation script
+        run: bun test scripts/rotate-lead.test.ts
+      - name: Script tests
+        run: python3 -m unittest discover -s scripts
+
+  native-release:
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
+    runs-on: xcode-27
+    steps:
+      - *checkout
+      - *bun
+      - *swift
+      - *swift-packages
       - name: Native note Mermaid prose churn regression
         run: |
-          swift build --build-system native -c release -j 2 --product Easl -Xswiftc -enable-testing
+          swift build --build-system native -c release -j 3 --product Easl -Xswiftc -enable-testing
           python3 Tests/NoteMermaidChurn/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --ci-timing-report-only
       - name: Install zmx for native keyboard regressions
         id: install-zmx
@@ -148,7 +192,7 @@ jobs:
       - name: Build native selection and typing regression
         id: selection-typing-build
         if: ${{ !cancelled() && steps.install-zmx.outcome == 'success' }}
-        run: swift build --build-system native -c release -j 2 --product Easl -Xswiftc -enable-testing
+        run: swift build --build-system native -c release -j 3 --product Easl -Xswiftc -enable-testing
       - name: Native selection and typing regression
         id: selection-typing
         if: ${{ !cancelled() && steps.selection-typing-build.outcome == 'success' }}
@@ -175,18 +219,6 @@ jobs:
         run: python3 Tests/StallSampler/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --output "${{ runner.temp }}/stall-sampler" --ci-timing-report-only
       - name: Native board save responsiveness and atomic crash regression
         run: python3 Tests/BoardSave/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --output "${{ runner.temp }}/board-save" --ci-timing-report-only
-      - name: Python client tests
-        run: cd clients/python && python3 -m unittest
-      - name: TS client tests
-        run: bun test clients/ts
-      - name: CLI tests
-        run: bun test cli
-      - name: Agent hook tests
-        run: bun test extensions/agent-hooks
-      - name: Lead rotation script
-        run: bun test scripts/rotate-lead.test.ts
-      - name: Script tests
-        run: python3 -m unittest discover -s scripts
 
   release-compatibility:
     runs-on: xcode-27
@@ -203,8 +235,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Select Swift 6.4
-        run: scripts/select-ci-swift.sh
+      - *swift
+      - *swift-packages
       - name: Released host and client compatibility
         run: python3 scripts/release-compatibility.py --output-dir "$RUNNER_TEMP/release-compatibility"
       - name: Preserve compatibility evidence
