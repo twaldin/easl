@@ -11,7 +11,7 @@ use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
 use crate::palette::rgb;
 use gpui::{
     Canvas, Context, CursorStyle, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent, SharedString, Task, TouchPhase, Window, div,
+    MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent, SharedString, Task, TouchPhase, Window, div,
     prelude::*, px, };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
@@ -747,12 +747,13 @@ impl Browsers {
         Some(&self.picture(object)?.1.image)
     }
 
-    pub(super) fn paint(&self, object: &BoardObject, body: Frame) -> Option<Canvas<()>> {
+    pub(super) fn paint(&self, object: &BoardObject, body: Frame, corner: Pixels) -> Option<Canvas<()>> {
         let (_, picture) = self.picture(object)?;
         let painted = picture.painted.clone();
         Some(image_tiles::paint_presented(
             picture.image.clone(),
             body,
+            corner,
             f32::INFINITY,
             stretch(object, picture),
             move |ok| {

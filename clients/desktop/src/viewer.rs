@@ -1175,6 +1175,11 @@ fn radius(frame: Frame, group: bool, zoom: f64) -> f64 {
     corner.min(frame.w.min(frame.h) / 2.)
 }
 
+/// The corner radius of what fills the body of a tile at `zoom`, inside its edge.
+fn body_corner(zoom: f64) -> Pixels {
+    pixels((f64::from(crate::palette::corners()) * zoom - 1.).max(0.))
+}
+
 fn in_card(frame: Frame, group: bool, zoom: f64, point: [f64; 2]) -> bool {
     in_rounded(frame, radius(frame, group, zoom), point)
 }
@@ -1575,7 +1580,7 @@ fn card(
                 .children(control.map(|control| div().flex_none().pl(gap).when(alone, |control| control.ml_auto()).child(control)))
         });
         if shows_body {
-            card = if let Some(content) = terminal.as_ref().and_then(|card| card.content(pixels((corners - 1.).max(0.)), frame, zoom)) {
+            card = if let Some(content) = terminal.as_ref().and_then(|card| card.content(body_corner(zoom), frame, zoom)) {
                 card.child(content)
             } else if let Some(reason) = terminal.as_ref().and_then(terminal_view::Card::reason) {
                 card.child(div().px(gap).pt(gap).text_size(px(12. * text.zoom)).text_color(rgb(MUTED))
@@ -1591,12 +1596,13 @@ fn card(
                             .line_height(pixels(height)).text_size(pixels(12. * zoom)).text_color(rgb(MUTED))
                             .truncate().child(text.text(short_line(caption)))
                     });
-                card.child(image_tiles::paint(image, body, span * zoom as f32)).children(caption)
+                card.child(image_tiles::paint(image, body, body_corner(zoom), span * zoom as f32)).children(caption)
             } else if let Some(preview) = preview {
                 card.child(preview)
             } else if let ImageArt::Local(Some(image), _) = image {
                 let body = image_body(frame, zoom);
-                card.child(web_tiles::backdrop(&object.kind, &image, body)).child(image_tiles::paint(image, body, f32::INFINITY))
+                card.child(web_tiles::backdrop(&object.kind, &image, body, body_corner(zoom)))
+                    .child(image_tiles::paint(image, body, body_corner(zoom), f32::INFINITY))
             } else if let Some((picture, level)) = stand_in.filter(|_| {
                 object.problem().is_none() && matches!(image, ImageArt::Static | ImageArt::Local(None, _))
             }) {
@@ -5236,9 +5242,9 @@ impl Viewer {
                             art = ImageArt::Local(None, Some("Loading…".into()));
                         }
                         let body = image_body(frame, zoom);
-                        content = self.browsers.paint(object, body).zip(self.browsers.still(object)).map(|(painted, image)| {
+                        content = self.browsers.paint(object, body, body_corner(zoom)).zip(self.browsers.still(object)).map(|(painted, image)| {
                             div().absolute().top_0().left_0().size_full()
-                                .child(web_tiles::backdrop(&object.kind, image, body)).child(painted)
+                                .child(web_tiles::backdrop(&object.kind, image, body, body_corner(zoom))).child(painted)
                         });
                         if content.is_none()
                             && let ImageArt::Local(Some(image), _) = &art
@@ -5246,8 +5252,8 @@ impl Viewer {
                             && stretch != 1.
                         {
                             content = Some(div().absolute().top_0().left_0().size_full()
-                                .child(web_tiles::backdrop(&object.kind, image, body))
-                                .child(image_tiles::paint_stretched(image.clone(), body, stretch)));
+                                .child(web_tiles::backdrop(&object.kind, image, body, body_corner(zoom)))
+                                .child(image_tiles::paint_stretched(image.clone(), body, body_corner(zoom), stretch)));
                         }
                     }
                 }
@@ -5259,7 +5265,7 @@ impl Viewer {
             {
                 browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
                 let body = browser_tiles::local_body(frame, zoom);
-                if let Some(painted) = self.browsers.paint(object, body) {
+                if let Some(painted) = self.browsers.paint(object, body, body_corner(zoom)) {
                     content = Some(div().absolute().top_0().left_0().size_full().cursor(self.browsers.cursor(object)).child(painted));
                 } else {
                     content = self.browser_blank(object, body, zoom, cx);

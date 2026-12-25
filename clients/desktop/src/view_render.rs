@@ -9,7 +9,7 @@ use super::web_engine::{Engine, Fault, LONGEST, RENDERED, within};
 use super::web_page::{self, Memory, Rendered};
 use super::web_tiles::{body_size, source, trouble};
 use super::{GROUP_HEADER, TILE_HEADER, image_body, short_line};
-use crate::palette::{BOARD, GRID_DOT, HAIRLINE, HEADER, INK, MUTED, OUTLINE, PANEL, TILE, resolve};
+use crate::palette::{BOARD, GRID_DOT, HAIRLINE, HEADER, INK, MUTED, PANEL, TILE, corners, resolve};
 use easl_desktop::{BoardObject, Frame, Kind, Link, Scene, board_scene, client_link::Failure, is_tile_preview};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -346,8 +346,8 @@ fn style(region: Frame, scale: f64) -> String {
          body{{margin:0;padding:0}}\
          .board{{position:absolute;left:0;top:0;width:{w}px;height:{h}px;transform:scale({scale});transform-origin:0 0;color:{ink}}}\
          .board>div{{position:absolute;box-sizing:border-box;overflow:hidden}}\
-         .tile{{border:1px solid {line};border-radius:8px;background:{tile}}}\
-         .group{{border:1px solid {outline};border-radius:10px;background:{panel}}}\
+         .tile{{border:1px solid {line};border-radius:{corner}px;background:{tile}}}\
+         .group{{border:1px solid {line};border-radius:calc({corner}px*1.25);background:{panel}}}\
          header{{display:flex;align-items:center;gap:8px;white-space:nowrap}}\
          .tile>header{{height:{TILE_HEADER}px;padding:0 8px;background:{header};font-size:13px}}\
          .group>header{{height:{GROUP_HEADER}px;padding:0 14px;font-size:15px}}\
@@ -358,7 +358,7 @@ fn style(region: Frame, scale: f64) -> String {
          p{{box-sizing:border-box;margin:0;padding:8px;overflow:hidden;color:{muted};font-size:12px}}\
          </style><div class=\"board\">",
         board = color(BOARD), dot = color(GRID_DOT), w = region.w, h = region.h, ink = color(INK), line = color(HAIRLINE),
-        tile = color(TILE), outline = color(OUTLINE), panel = color(PANEL), header = color(HEADER), muted = color(MUTED),
+        tile = color(TILE), corner = corners(), panel = color(PANEL), header = color(HEADER), muted = color(MUTED),
     )
 }
 

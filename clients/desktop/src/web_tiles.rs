@@ -13,7 +13,7 @@ use super::{
 use easl_desktop::{browser_surface::Picture, client_link::Failure};
 use easl_desktop::{BatchEdit, BoardObject, EditAction, Frame, Kind, Link, PasteObject, Scene};
 use crate::palette::{look, rgb};
-use gpui::{Context, Div, MouseButton, MouseDownEvent, RenderImage, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Div, MouseButton, MouseDownEvent, Pixels, RenderImage, SharedString, Window, div, prelude::*, px};
 use serde_json::{Map, Value, json};
 use smol::channel::{self, Receiver, Sender};
 use smol::{future, lock::Semaphore};
@@ -544,11 +544,11 @@ impl WebTiles {
 }
 
 /// The color beside a page whose tile, zoomed, has not quite its shape: the page's own at its corner.
-pub(super) fn backdrop(kind: &Kind, image: &RenderImage, body: Frame) -> Div {
-    let corner = image.as_bytes(0).and_then(|bytes| bytes.first_chunk::<4>()).filter(|_| *kind == Kind::Html);
-    let color = corner.map_or(0, |&[b, g, r, _]| u32::from_be_bytes([0, r, g, b]));
+pub(super) fn backdrop(kind: &Kind, image: &RenderImage, body: Frame, corner: Pixels) -> Div {
+    let color = image.as_bytes(0).and_then(|bytes| bytes.first_chunk::<4>()).filter(|_| *kind == Kind::Html);
+    let color = color.map_or(0, |&[b, g, r, _]| u32::from_be_bytes([0, r, g, b]));
     div().absolute().left(px(body.x as f32)).top(px(body.y as f32)).w(px(body.w as f32)).h(px(body.h as f32))
-        .rounded_b(px(7.)).bg(rgb(color))
+        .rounded_b(corner).bg(rgb(color))
 }
 
 pub(super) fn source(scene: &Scene, id: &str, link: Link, size: [f64; 2]) -> Source {

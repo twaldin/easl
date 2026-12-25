@@ -4,7 +4,7 @@ use easl_desktop::{
     image_original, image_preview, tile_render_preview,
 };
 use gpui::{
-    Bounds, Canvas, Context, Corners, RenderImage, Window, canvas, point, prelude::*, px, size,
+    Bounds, Canvas, Context, Corners, Pixels, RenderImage, Window, canvas, point, prelude::*, px, size,
 };
 use smol::{
     Timer,
@@ -70,14 +70,14 @@ fn failure(error: &PreviewError) -> &'static str {
     }
 }
 
-pub(super) fn paint(image: Arc<RenderImage>, body: Frame, span: f32) -> Canvas<()> {
-    paint_presented(image, body, span, 1., |_| {})
+pub(super) fn paint(image: Arc<RenderImage>, body: Frame, corner: Pixels, span: f32) -> Canvas<()> {
+    paint_presented(image, body, corner, span, 1., |_| {})
 }
 
 /// A page's picture that is still at another zoom: `stretch` times the size of its tile's `body`, from
 /// its left top, until the page draws again.
-pub(super) fn paint_stretched(image: Arc<RenderImage>, body: Frame, stretch: f32) -> Canvas<()> {
-    paint_presented(image, body, f32::INFINITY, stretch, |_| {})
+pub(super) fn paint_stretched(image: Arc<RenderImage>, body: Frame, corner: Pixels, stretch: f32) -> Canvas<()> {
+    paint_presented(image, body, corner, f32::INFINITY, stretch, |_| {})
 }
 
 /// How many times the size of its tile a page's picture shows, that has `drawn` in the page's own pixels where
@@ -90,6 +90,7 @@ pub(super) fn stretch(drawn: [f64; 2], now: [f64; 2]) -> f32 {
 pub(super) fn paint_presented(
     image: Arc<RenderImage>,
     body: Frame,
+    corner: Pixels,
     span: f32,
     stretch: f32,
     presented: impl FnOnce(bool) + 'static,
@@ -111,8 +112,8 @@ pub(super) fn paint_presented(
             );
             let fit = crisp(fit, (w, h), window.scale_factor());
             // Only an image that reaches the tile's rounded corners follows them.
-            let reaches = fit.left() - bounds.left() < px(7.) && bounds.bottom() - fit.bottom() < px(7.);
-            let corner = px(if reaches { 7. } else { 0. });
+            let reaches = fit.left() - bounds.left() < corner && bounds.bottom() - fit.bottom() < corner;
+            let corner = if reaches { corner } else { px(0.) };
             let corners = Corners { bottom_left: corner, bottom_right: corner, ..Corners::default() };
             presented(window.paint_image(bounds, fit, corners, image, 0, false).is_ok());
         },
