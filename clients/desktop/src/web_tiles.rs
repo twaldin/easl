@@ -11,7 +11,7 @@ use super::{
 };
 use easl_desktop::browser_surface::Picture;
 use easl_desktop::{BatchEdit, BoardObject, EditAction, Frame, Kind, Link, PasteObject, Scene};
-use crate::palette::{TILE, resolve, rgb};
+use crate::palette::{look, rgb};
 use gpui::{Context, Div, MouseButton, MouseDownEvent, RenderImage, SharedString, Window, div, prelude::*, px};
 use serde_json::{Map, Value, json};
 use smol::channel::{self, Receiver, Sender};
@@ -77,8 +77,8 @@ struct Place {
     board: String,
     opening: Option<String>,
     epoch: u64,
-    /// The theme's tile color, which the pages are drawn on.
-    tile: u32,
+    /// The colors and fonts that the pages are drawn in.
+    look: u64,
     /// Which one of the user's visits it is: an epoch counts on one connection only.
     visit: u64,
 }
@@ -86,7 +86,7 @@ struct Place {
 impl Place {
     fn is(&self, link: &Link, scene: &Scene) -> bool {
         self.epoch == scene.epoch && self.board == scene.board && self.opening == scene.opening && self.link == *link
-            && self.tile == resolve(TILE)
+            && self.look == look()
     }
 
     /// Whether the board has not been opened again since `before`, so that its revisions still count.
@@ -173,7 +173,7 @@ impl WebTiles {
             self.visits += 1;
             self.travel(now.map(|(link, scene)| Place {
                 link: link.clone(), board: scene.board.clone(), opening: scene.opening.clone(), epoch: scene.epoch,
-                tile: resolve(TILE), visit: self.visits,
+                look: look(), visit: self.visits,
             }));
             self.next = None;
         }

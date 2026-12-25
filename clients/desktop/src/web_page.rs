@@ -8,6 +8,7 @@ use super::web_message::{
     EXCERPT_BYTES, Gesture, Message, PAYLOAD_BYTES, Permit, Place, Reply, Target, allowed_host, excerpt, refused,
     set_state, submit,
 };
+use crate::settings::FONTS;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::browser_surface::{Clip, Input, Output, Picture};
 use easl_desktop::{CodeRef, Link, TransportError, api_call, media_file};
@@ -26,7 +27,7 @@ use std::{
     borrow::Cow,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -78,15 +79,24 @@ const KIT: &[(&str, &[u8])] = kit! {
 /// This browser's scroll bars take room and are light on some systems. A page's own rules win.
 const SCROLLBARS: &str = "<style>:where(html) { scrollbar-color: #8888 transparent } :where(*) { scrollbar-width: thin }</style>\n";
 
-/// Swift's `HtmlKit.document`.
+/// The app's own fonts, which the browser finds nowhere else.
+static FACES: LazyLock<String> = LazyLock::new(|| {
+    FONTS.iter().map(|(file, family, weight, style, _)| format!(
+        "@font-face{{font-family:\"{family}\";font-weight:{weight};font-style:{style};src:url(/kit/fonts/{file})}}"
+    )).collect()
+});
+
+/// Swift's `HtmlKit.document`, in the app's own colors and fonts where a page has none.
 fn document(html: &str) -> String {
+    let faces = &*FACES;
+    let theme = crate::palette::kit(&crate::settings::ui_font(), &crate::settings::mono());
     format!(
         "<!doctype html>\n<meta charset=\"utf-8\">\n\n\
          <meta name=\"viewport\" content=\"width=device-width\">\n\
          <meta name=\"color-scheme\" content=\"light dark\">\n\
          <link rel=\"stylesheet\" href=\"/kit/canvas-kit.css\">\n\
          <script src=\"/kit/canvas-kit.js\"></script>\n\
-         <script src=\"/kit/vendor/tailwindcss-browser.js\"></script>\n{SCROLLBARS}{html}"
+         <script src=\"/kit/vendor/tailwindcss-browser.js\"></script>\n<style>{faces}{theme}</style>\n{SCROLLBARS}{html}"
     )
 }
 
@@ -158,6 +168,9 @@ video.src = '/media';
 /// The kit's file at a request path. The page's origin is not the Mac app's scheme.
 fn kit(path: &str) -> Option<Cow<'static, [u8]>> {
     let name = path.strip_prefix("/kit/")?;
+    if let Some(font) = name.strip_prefix("fonts/") {
+        return FONTS.iter().find(|(file, ..)| *file == font).map(|(.., bytes)| Cow::Borrowed(*bytes));
+    }
     let (_, bytes) = KIT.iter().find(|(kit, _)| *kit == name)?;
     Some(if name == "canvas-kit.js" {
         String::from_utf8_lossy(bytes).replace("'canvas-kit:'", "location.protocol").into_bytes().into()

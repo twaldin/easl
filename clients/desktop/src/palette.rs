@@ -5,7 +5,7 @@
 
 use easl_desktop::DrawingColor;
 use gpui::Rgba;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::{fmt::Write as _, sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed}};
 
 /// Marks a theme slot, above the 24 bits of a literal color.
 const SLOT: u32 = 1 << 24;
@@ -156,6 +156,37 @@ impl Theme {
     }
 }
 
+/// Counts the changes of what web pages take from the app: its colors and fonts.
+static LOOK: AtomicU64 = AtomicU64::new(0);
+
+/// Which look is current. Another one means that a page was drawn in the one before.
+pub(crate) fn look() -> u64 {
+    LOOK.load(Relaxed)
+}
+
+pub(crate) fn new_look() {
+    LOOK.fetch_add(1, Relaxed);
+}
+
+/// The theme for the pages of HTML tiles, as the HTML kit's variables. `ui` and `mono` are fonts.
+pub(crate) fn kit(ui: &str, mono: &str) -> String {
+    let (card, muted, on_accent) = if light() { (PANEL, RAISED, 0xffffff) } else { (RAISED, HIGHLIGHT, 0x101010) };
+    let mut css = String::from(":root{");
+    for (name, color) in [
+        ("background", TILE), ("foreground", INK), ("muted", muted), ("muted-foreground", MUTED), ("border", HAIRLINE),
+        ("card", card), ("accent", ACCENT), ("accent-foreground", on_accent), ("code", PANEL), ("warn", STALE), ("ok", DONE),
+    ] {
+        let _ = write!(css, "--canvas-{name}:#{:06x};", resolve(color));
+    }
+    for (name, font, rest) in [("font", ui, "Inter,system-ui,sans-serif"), ("mono", mono, "ui-monospace,monospace")] {
+        // A font's name comes from a file, and must not end the string or the style.
+        let font: String = font.chars().filter(|c| c.is_alphanumeric() || " -_".contains(*c)).collect();
+        let _ = write!(css, "--canvas-{name}:\"{font}\",{rest};");
+    }
+    css.push('}');
+    css
+}
+
 /// Shows `theme` with the literal colors in `changed` in place of its own, by slot. Returns whether
 /// any color changed.
 pub(crate) fn show(theme: Theme, changed: impl IntoIterator<Item = (u32, u32)>) -> bool {
@@ -166,6 +197,9 @@ pub(crate) fn show(theme: Theme, changed: impl IntoIterator<Item = (u32, u32)>) 
     let mut new = false;
     for (current, color) in CURRENT.iter().zip(colors) {
         new |= current.swap(color, Relaxed) != color;
+    }
+    if new {
+        new_look();
     }
     new
 }
@@ -232,6 +266,14 @@ pub(crate) fn contrast(a: u32, b: u32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_font_name_cannot_leave_its_place_in_a_page() {
+        let css = kit("A\"}</style><script>x</script>", "Fira Code");
+        assert!(css.starts_with(":root{") && css.ends_with('}') && !css.contains('<'), "{css}");
+        assert!(css.contains("--canvas-font:\"Astylescriptxscript\","), "{css}");
+        assert!(css.contains("--canvas-mono:\"Fira Code\","), "{css}");
+    }
 
     /// The colors that `theme` gives a literal color or a slot.
     fn of(theme: Theme, color: u32) -> u32 {
