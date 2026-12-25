@@ -207,6 +207,7 @@ pub struct WorkAct {
     pub ticket: u64,
     /// The feed that the row came from, which is read again after it.
     pub feed: Arc<[String]>,
+    /// Empty if it has run already, and only the reading is left.
     pub command: Arc<[String]>,
 }
 
@@ -949,7 +950,7 @@ impl Work {
                 Done::Read(feed.run, sections)
             }
             Self::Act(act) => {
-                let outcome = commands.run(&act.command, LIMIT).await.map(drop);
+                let outcome = if act.command.is_empty() { Ok(()) } else { commands.run(&act.command, LIMIT).await.map(drop) };
                 Done::Acted(act, outcome)
             }
         }
@@ -1185,6 +1186,10 @@ wait
             send.send(WorkAct { ticket: 7, feed: feeds[0].run.clone(), command }).await.unwrap();
             assert_eq!(title(seen.recv().await.unwrap()), "after");
             assert_eq!(seen.recv().await.unwrap(), WorkUpdate::Acted { ticket: 7, outcome: Ok(()) });
+            fs::write(at("title"), "later").unwrap();
+            send.send(WorkAct { ticket: 8, feed: feeds[0].run.clone(), command: [].into() }).await.unwrap();
+            assert_eq!(title(seen.recv().await.unwrap()), "later");
+            assert_eq!(seen.recv().await.unwrap(), WorkUpdate::Acted { ticket: 8, outcome: Ok(()) });
             assert_eq!(fs::read_to_string(at("ran")).unwrap(), "x\n");
             let stuck = loop {
                 match fs::read_to_string(at("stuck")).unwrap_or_default().trim().parse::<u32>() {

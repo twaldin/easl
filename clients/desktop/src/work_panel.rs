@@ -555,8 +555,11 @@ impl Work {
     fn take(&mut self, link: &Link, follower: &Receiver<()>, update: WorkUpdate) -> bool {
         // One that was replaced ends later, and what it read is older. Its actions have only it to tell how they ended.
         let current = self.running.as_ref().is_some_and(|running| running.ended.same_channel(follower));
-        if !current && !matches!(update, WorkUpdate::Acted { .. }) {
-            return false;
+        match update {
+            WorkUpdate::Acted { ticket, outcome: Ok(()) } if !current && self.read_after(link, ticket).is_some() => return false,
+            WorkUpdate::Acted { .. } => {}
+            _ if !current => return false,
+            _ => {}
         }
         let host = self.hosts.entry(link.clone()).or_default();
         match update {
@@ -588,6 +591,15 @@ impl Work {
             }
             WorkUpdate::Acted { ticket, outcome } => host.acted(ticket, outcome),
         }
+    }
+
+    /// The commands that run on `link` now may have read the feed of the action `ticket` before it ended. They read
+    /// it again, and then tell that it ended.
+    fn read_after(&self, link: &Link, ticket: u64) -> Option<()> {
+        let running = self.running.as_ref().filter(|running| running.link == *link)?;
+        let (key, _) = self.hosts.get(link)?.pending.iter().find(|(_, (known, _))| *known == ticket)?;
+        let feed = self.row(key)?.feed.clone()?;
+        running.acts.try_send(WorkAct { ticket, feed, command: [].into() }).ok()
     }
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
@@ -1697,6 +1709,30 @@ mod tests {
         assert!(!work.take(&link, &old, WorkUpdate::Feeds(Err("late".into()))));
         assert_eq!(work.hosts[&link].problem.as_deref(), Some("new"));
         assert!(work.take(&link, &old, WorkUpdate::Acted { ticket: 7, outcome: Ok(()) }));
+        assert!(work.hosts[&link].pending.is_empty(), "the row is stuck");
+    }
+
+    #[test]
+    fn a_row_waits_for_a_reading_after_the_action_when_another_follower_ran_it() {
+        let link = Link::Relay(easl_desktop::Relay::command("one").unwrap());
+        let (acts, sent) = channel::unbounded();
+        let start = |work: &mut Work| {
+            let ended = channel::bounded(1).1;
+            work.running = Some(Running { link: link.clone(), acts: acts.clone(), ended: ended.clone() });
+            ended
+        };
+        let mut work = Work::default();
+        work.install(lines_of(vec![offers("x", "Deploy")]));
+        let [(key, Button::Act { label, command, feed })] = <[_; 1]>::try_from(pressable(&work)).unwrap() else { panic!() };
+        let old = start(&mut work);
+        work.act(&link, key.clone(), label, command, feed.clone());
+        let ticket = sent.try_recv().unwrap().ticket;
+        let new = start(&mut work);
+        assert!(!work.take(&link, &old, WorkUpdate::Acted { ticket, outcome: Ok(()) }));
+        let again = sent.try_recv().unwrap();
+        assert_eq!((again.ticket, again.feed, again.command.len()), (ticket, feed, 0));
+        assert!(work.hosts[&link].pending.contains_key(&key), "the row offers it again");
+        assert!(work.take(&link, &new, WorkUpdate::Acted { ticket, outcome: Ok(()) }));
         assert!(work.hosts[&link].pending.is_empty(), "the row is stuck");
     }
 
