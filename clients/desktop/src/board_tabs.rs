@@ -1178,6 +1178,7 @@ impl Viewer {
             self.clear_active_tab();
             self.board_tabs.retry_succeeded();
             self.connection.host = host;
+            self.wake_host(cx);
             self.target = if explicit { BoardTarget::Explicit(board.id) } else { BoardTarget::Listed(board) };
             self.connect_link(link, window, cx);
         }

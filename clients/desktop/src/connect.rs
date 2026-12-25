@@ -1082,6 +1082,27 @@ impl Viewer {
         .detach();
     }
 
+    /// Starts the default easld if the host is on it and does not answer: its tab may have come back
+    /// behind another host's. The link tries again until it is there.
+    pub(super) fn wake_host(&self, cx: &mut Context<Self>) {
+        #[cfg(unix)]
+        if let Some(HostKey::Local { socket }) = self.connection.host.clone() {
+            let daemon = self.connection.daemon.clone();
+            let reached = smol::unblock(move || reach_local(&socket, &daemon));
+            cx.spawn(async move |this, cx| {
+                if let Err(error) = reached.await {
+                    let _ = this.update(cx, |viewer, cx| {
+                        viewer.edits.notice = Some(error.into());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(unix))]
+        let _ = cx;
+    }
+
     pub(super) fn reopen(
         &mut self,
         last: Last,
