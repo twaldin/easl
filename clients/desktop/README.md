@@ -233,7 +233,7 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
 }
 ```
 
-`theme` is `graphite`, `black`, or `paper`. `accent` is `blue`, `teal`, `green`, `orange`, `red`, `violet`, or `gray`. `colors` replaces single colors of the theme; the names are in `src/palette.rs`. `terminal.colors` replaces the 16 ANSI colors in order; `foreground`, `background`, `cursorColor`, and `selectionBackground` replace the others. What `terminal` leaves out comes from your Ghostty config, with its theme and included files: fonts, colors, cursor style, copy on select, clipboard access, and keys bound to `text:`. The font size does not, because it sets how much a tile shows. Set `"ghostty": false` in `terminal` to turn this off. `promptBar` is `auto`, which shows the bar while a prompt has a target, text, or the keys, or `always`. `footer` is `slim`, or `full`, which shows the menus and every control. `updates` is the daily look for a new version. On Linux the app brings Inter and JetBrains Mono, its default fonts.
+`theme` is `graphite`, `black`, or `paper`. `accent` is `blue`, `teal`, `green`, `orange`, `red`, `violet`, or `gray`. `colors` replaces single colors of the theme; the names are in `src/palette.rs`. `terminal.colors` replaces the 16 ANSI colors in order; `foreground`, `background`, `cursorColor`, and `selectionBackground` replace the others. What `terminal` leaves out comes from your Ghostty config, with its theme and included files: fonts, colors, cursor style, copy on select, clipboard access, and keys bound to `text:`. The font size does not, because it sets how much a tile shows. Set `"ghostty": false` in `terminal` to turn this off. `promptBar` is `auto`, which shows the bar while a prompt has a target, text, or the keys, or `always`. `footer` is `slim`, or `full`, which shows the menus and every control. `updates` is the daily look for a new version. On Linux the app brings Inter and JetBrains Mono, its default fonts. HTML tiles get the theme and the fonts too, as the HTML kit's `--canvas-*` variables.
 
 ### Navigate
 
@@ -489,7 +489,7 @@ A command prints its sections:
 
 - An item needs an `id`, which no other item in its section has, and a `title`. `state` is `needs_you`, `failed`, `working`, `waiting`, `ready`, `done`, or `idle`.
 - `status`, `detail`, `project`, `at`, and `progress` (`{"done": 2, "total": 5}`) add to the row.
-- `object` is a tile to go to, and `url` a page to open. `image` and `video` are absolute paths on the board's host, in any folder, of a picture (`png`, `jpg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `heic`) or a video (`mp4`, `m4v`, `mov`). The app ignores any other file. `copy` is text for a **Copy** button.
+- `object` is a tile to go to, and `url` a page to open. `image` and `video` are files on the board's host: a picture (`png`, `jpg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `heic`) or a video (`mp4`, `m4v`, `mov`). The app ignores any other file. An absolute path or one from `~/` can be in any folder. A relative path starts at the `root` that the command prints beside `version`, an absolute path, or else at the folder of the board that you see, and `..` cannot leave that folder. `copy` is text for a **Copy** button.
 - `items` makes the item a group that folds.
 - An action runs once per press. The app then reads the command again.
 - The sections `needs_you` and `agents` join the panel's own. An item whose `object` is a question or terminal on an open board shares that tile's row.
