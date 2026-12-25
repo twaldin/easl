@@ -429,6 +429,9 @@ enum Availability {
     Failed(String),
 }
 
+/// The link is fine, but the host takes no edits from this app.
+const READ_ONLY: &str = "Read only: update easld";
+
 impl Availability {
     fn badge(&self, scene: Option<&Scene>) -> (&'static str, u32) {
         match self {
@@ -441,6 +444,8 @@ impl Availability {
                 ("Captured snapshot (host closed board)", INK)
             }
             Self::Captured => ("Captured snapshot", INK),
+            // An older easld does not say which opening of the board this is, which every edit names.
+            Self::Live if scene.is_some_and(|scene| scene.opening.is_none()) => (READ_ONLY, MUTED),
             Self::Live => ("Live", INK),
             Self::Closed if scene.is_none() => ("Board closed", STALE),
             Self::Closed => ("Stale: board closed", STALE),
@@ -4889,12 +4894,6 @@ impl Viewer {
         cx.notify();
     }
 
-    fn fit_board(&mut self, viewport: Frame) {
-        if let Some(scene) = &self.scene {
-            Self::fit_camera(&mut self.camera, scene, viewport);
-        }
-    }
-
     fn toggle_zoom_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dialogs().into_iter().any(|open| open) {
             self.change_zoom_limit(window, cx);
@@ -5563,6 +5562,7 @@ impl Render for Viewer {
         self.answering.follow_selection(self.selection.single());
         self.follow_work_settings();
         let viewport = self.viewport(window);
+        self.keep_board_fitted(viewport, window.viewport_size());
         if let Some((started, from)) = self.zoom_clamp {
             let remaining = 1. - started.elapsed().as_secs_f64() / 0.14;
             if remaining <= 0. || self.camera.zoom() <= 1. {
@@ -6576,6 +6576,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_fitted_board_fits_a_resized_window_until_the_user_moves_the_view() {
+        with_keyboard_board(json!([
+            {"id":"obj_note", "type":"note", "rev":1, "z":0, "frame":{"x":0, "y":0, "w":3000, "h":2000}, "props":{}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, _, _| {
+                let resize = |viewer: &mut Viewer, w: f64| {
+                    viewer.keep_board_fitted(Frame { x: 0., y: 0., w, h: 900. }, gpui::size(pixels(w), px(944.)));
+                    viewer.camera.zoom()
+                };
+                viewer.fit_board(Frame { x: 0., y: 0., w: 700., h: 900. });
+                let narrow = resize(viewer, 700.);
+                let wide = resize(viewer, 1400.);
+                assert!(wide > 1.5 * narrow, "{narrow} -> {wide}");
+                viewer.camera.pan([8., 0.]);
+                assert_eq!(resize(viewer, 700.), wide, "the user's own view changed");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn selecting_a_note_or_shape_clears_only_the_stroke_failure_present_at_press() {
         with_keyboard_board(json!([
             {"id":"obj_note", "type":"note", "rev":1, "z":0,
@@ -6630,6 +6651,11 @@ mod tests {
             assert_eq!(badge, None);
             assert_eq!(text.as_ref(), format!("{label}   ·   Rev 2"));
         }
+        let board = |opening| Scene::from_snapshot(serde_json::from_value(json!({
+            "board": "brd_1", "root": "/", "revision": 2, "opening": opening, "objects": [],
+        })).unwrap());
+        assert_eq!(Availability::Live.badge(Some(&board(Some("o1")))).0, "Live");
+        assert_eq!(Availability::Live.badge(Some(&board(None))).0, READ_ONLY, "an easld from before edits names no opening");
         let (badge, text) = footer_text(Availability::Live.badge(None).0, "Rev 2".into(), true);
         assert_eq!(badge, Some("Live"));
         assert_eq!(text.as_ref(), "Rev 2");

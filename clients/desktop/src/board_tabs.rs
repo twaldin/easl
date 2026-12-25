@@ -521,6 +521,9 @@ pub(super) struct BoardTabs {
     parked: HashMap<BoardKey, Parked>,
     draining: HashMap<u64, DrainingBoard>,
     pub(super) connect_switch: bool,
+    /// The view that the last fit gave, and the window's size at the last frame.
+    fitted: Option<SavedViewport>,
+    window: Option<gpui::Size<gpui::Pixels>>,
     viewport: Option<Viewport>,
     read: Option<Task<()>>,
     store: Option<ViewportStore>,
@@ -545,6 +548,8 @@ impl BoardTabs {
             parked: HashMap::new(),
             draining: HashMap::new(),
             connect_switch: false,
+            fitted: None,
+            window: None,
             viewport: None,
             read: None,
             store: dir.map(|dir| ViewportStore::new(dir.to_owned())),
@@ -1356,11 +1361,32 @@ impl Viewer {
             camera
         });
         self.camera.set_expanded_zoom(enabled, center(viewport));
+        self.board_tabs.fitted = (cached.is_none() && last.is_none()).then(|| SavedViewport::of(self.camera));
         self.board_tabs.viewport = viewport_id.map(|id| Viewport {
             id,
             last: SavedViewport::of(self.camera),
             loading: cached.is_none() && last.is_none(),
         });
+    }
+
+    pub(super) fn fit_board(&mut self, viewport: Frame) {
+        if let Some(scene) = &self.scene {
+            Self::fit_camera(&mut self.camera, scene, viewport);
+            self.board_tabs.fitted = Some(SavedViewport::of(self.camera));
+        }
+    }
+
+    /// Fits the board again if the window has another size than at the last frame, and nobody has
+    /// moved the view since it was fitted.
+    pub(super) fn keep_board_fitted(&mut self, viewport: Frame, window: gpui::Size<gpui::Pixels>) {
+        let resized = self.board_tabs.window.replace(window).is_some_and(|was| was != window);
+        if resized && self.board_tabs.fitted == Some(SavedViewport::of(self.camera)) {
+            self.fit_board(viewport);
+            // The user did not choose this view, so there is nothing to come back to.
+            if let Some(viewport) = &mut self.board_tabs.viewport {
+                viewport.last = SavedViewport::of(self.camera);
+            }
+        }
     }
 
     pub(super) fn clear_active_tab(&mut self) {
