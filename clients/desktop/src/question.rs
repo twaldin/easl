@@ -873,8 +873,13 @@ impl Viewer {
             let held = px(scroll.held.take().unwrap_or_default() as f32);
             if before != sizes.zoom && before != 0. {
                 let at = scroll.handle.offset();
-                let y = (at.y - held) * (sizes.zoom / before) + held;
-                scroll.handle.set_offset(point(at.x, y.min(px(0.))));
+                if self.answering.typing_at(&object.id, Place::Tile) && at.y <= px(1.) - scroll.handle.max_offset().y {
+                    // The note is at the end, and stays in view while it is typed.
+                    scroll.handle.scroll_to_bottom();
+                } else {
+                    let y = (at.y - held) * (sizes.zoom / before) + held;
+                    scroll.handle.set_offset(point(at.x, y.min(px(0.))));
+                }
             }
             scroll.handle.clone()
         };
@@ -1242,6 +1247,52 @@ mod tests {
             ("example.com/plan".into(), true),
             ("/etc/passwd".into(), false),
         ]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_note_stays_in_view_while_it_is_typed_and_its_question_zooms() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+
+        with_keyboard_board(json!([{
+            "id": "obj_ask", "type": "question", "rev": 1, "z": 0,
+            "frame": {"x": 20, "y": 80, "w": 420, "h": 300},
+            "props": {"question": "Ship the new checkout to everyone, or to 10% first?", "options": [
+                {"id": "some", "label": "10% first", "why": "Rolls back in a minute"},
+                {"id": "all", "label": "Everyone", "why": "No second deploy"},
+            ]},
+        }]), |cx, handle| {
+            let window: gpui::AnyWindowHandle = handle.into();
+            // How far the tile is scrolled once it is drawn at `level`, and how far it can be.
+            let drawn = |cx: &mut gpui::App, level: f64| {
+                handle.update(cx, |viewer, _, _| {
+                    viewer.scene.as_mut().unwrap().objects[0].show_level(Some(level));
+                }).unwrap();
+                window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+                handle.update(cx, |viewer, _, _| {
+                    let scroll = &viewer.questions.scrolls.borrow()["obj_ask"].handle;
+                    (-scroll.offset().y, scroll.max_offset().y)
+                }).unwrap()
+            };
+            drawn(cx, 1.);
+            handle.update(cx, |viewer, window, cx| {
+                let (answers, _requests) = easl_desktop::answer_channel();
+                viewer.answers = Some(answers);
+                viewer.selection.select("obj_ask");
+                press_viewer_key(viewer, window, cx, "tab");
+                assert!(viewer.answering.typing_at("obj_ask", Place::Tile));
+            }).unwrap();
+            for level in [1., 1.5, 2.2, 1.7] {
+                let (at, end) = drawn(cx, level);
+                assert!(at == end && (end > px(0.) || level == 1.), "{level}: {at:?} of {end:?}");
+            }
+
+            // Whoever scrolled up to read the question again stays there.
+            handle.update(cx, |viewer, _, _| {
+                viewer.questions.scrolls.borrow()["obj_ask"].handle.set_offset(point(px(0.), px(0.)));
+            }).unwrap();
+            assert_eq!([1.7, 2.].map(|level| drawn(cx, level).0), [px(0.); 2]);
+        });
     }
 
     #[test]
