@@ -18,6 +18,18 @@ type planned struct {
 // planner runs passes 1–3: sides, ports, and routes of the arrows routed here.
 type planner struct {
 	router Router
+	// around is the router's obstacles.
+	around surroundings
+	// obstacles are their ids.
+	obstacles map[string]bool
+}
+
+func newPlanner(r Router, around surroundings) planner {
+	p := planner{router: r, around: around, obstacles: make(map[string]bool, len(r.Obstacles))}
+	for _, o := range r.Obstacles {
+		p.obstacles[o.ID] = true
+	}
+	return p
 }
 
 const plannerMargin = AvoidMargin
@@ -26,13 +38,12 @@ type prepared struct {
 	index    int
 	from, to ArrowEnd
 	flow     Flow
-	// exempt: inflated obstacles this arrow may pass through (holding one of its ends).
-	exempt []Rect
 	// extra: inflated end boxes that aren't obstacles (a group, an unfilled shape).
 	extra []Rect
 }
 
-func (p planner) prepare(index int, flow Flow) prepared {
+// exempt: inflated obstacles this arrow may pass through (holding one of its ends).
+func (p planner) exempt(index int) []Rect {
 	c := p.router.Connectors[index]
 	isEnd := func(id string) bool { return id != "" && (id == c.FromObject || id == c.ToObject) }
 	var boxes []Rect
@@ -63,26 +74,23 @@ func (p planner) prepare(index int, flow Flow) prepared {
 			exempt = append(exempt, rect.InsetBy(-plannerMargin, -plannerMargin))
 		}
 	}
-	isObstacle := func(id string) bool {
-		for _, o := range p.router.Obstacles {
-			if o.ID == id {
-				return true
-			}
-		}
-		return false
-	}
+	return exempt
+}
+
+func (p planner) prepare(index int, flow Flow) prepared {
+	c := p.router.Connectors[index]
 	var extra []Rect
 	for _, end := range []struct {
 		object string
 		end    ArrowEnd
 	}{{c.FromObject, c.From}, {c.ToObject, c.To}} {
 		b, ok := end.end.box()
-		if !ok || (end.object != "" && isObstacle(end.object)) {
+		if !ok || (end.object != "" && p.obstacles[end.object]) {
 			continue
 		}
 		extra = append(extra, b.InsetBy(-plannerMargin, -plannerMargin))
 	}
-	return prepared{index: index, from: c.From, to: c.To, flow: flow, exempt: exempt, extra: extra}
+	return prepared{index: index, from: c.From, to: c.To, flow: flow, extra: extra}
 }
 
 // baseLines: grid lines every search shares: inflated obstacle edges, channel midlines, lines
@@ -98,17 +106,10 @@ func (p planner) baseLines(items []prepared) (xs, ys []float64, blocks []Rect) {
 		xs = append(xs, b.MinX(), b.MaxX())
 		ys = append(ys, b.MinY(), b.MaxY())
 	}
-	midlines := func(boxes []Rect, minimum float64) {
+	midlines := func(boxes []Rect, around surroundings, minimum float64) {
 		for _, a := range boxes {
-			right, below := math.Inf(1), math.Inf(1)
-			for _, b := range boxes {
-				if b.MinX() >= a.MaxX() && b.MinY() < a.MaxY() && b.MaxY() > a.MinY() {
-					right = swiftMin(right, b.MinX())
-				}
-				if b.MinY() >= a.MaxY() && b.MinX() < a.MaxX() && b.MaxX() > a.MinX() {
-					below = swiftMin(below, b.MinY())
-				}
-			}
+			right := around.right.nearest(a.MaxX(), a.MinY(), a.MaxY(), true)
+			below := around.down.nearest(a.MaxY(), a.MinX(), a.MaxX(), true)
 			if !math.IsInf(right, 0) && right-a.MaxX() > minimum {
 				xs = append(xs, (a.MaxX()+right)/2)
 			}
@@ -117,12 +118,12 @@ func (p planner) baseLines(items []prepared) (xs, ys []float64, blocks []Rect) {
 			}
 		}
 	}
-	midlines(rects, 2*plannerMargin)
+	midlines(rects, p.around, 2*plannerMargin)
 	frames := make([]Rect, len(p.router.Regions))
 	for i, g := range p.router.Regions {
 		frames[i] = g.Frame
 	}
-	midlines(frames, 2*regionClearance)
+	midlines(frames, surroundingsOf(frames), 2*regionClearance)
 	for _, f := range frames {
 		xs = append(xs, f.MinX()-regionClearance, f.MaxX()+regionClearance)
 		ys = append(ys, f.MinY()-regionClearance, f.MaxY()+regionClearance)
@@ -177,7 +178,7 @@ func (p planner) query(item prepared, g *grid, starts, goals []port, congestion,
 		window = [4]int{g.lower(g.xs, reach.MinX()), max(0, g.upper(g.xs, reach.MaxX())-1),
 			g.lower(g.ys, reach.MinY()), max(0, g.upper(g.ys, reach.MaxY())-1)}
 	}
-	return gridQuery{starts: starts, goals: goals, window: window, exempt: item.exempt, extra: item.extra, congestion: congestion}
+	return gridQuery{starts: starts, goals: goals, window: window, exempt: p.exempt(item.index), extra: item.extra, congestion: congestion}
 }
 
 func (p planner) search(item prepared, g *grid, starts, goals []port, congestion bool) *found {
