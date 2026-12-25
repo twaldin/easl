@@ -1110,10 +1110,12 @@ fn pixels(value: f64) -> Pixels {
     px(value as f32)
 }
 
-/// Whether a card whose `frame` on screen is at `zoom` is at least `w` × `h` at 100%.
+/// Whether a card whose `frame` on screen is at `zoom` has room for what makes one `w` × `h` at
+/// 100%, its edges with it, which are 1 px at every zoom.
 fn holds(frame: Frame, zoom: f64, w: f64, h: f64) -> bool {
     // Less what the zoom rounds off.
-    frame.w / zoom >= w - 1e-6 && frame.h / zoom >= h - 1e-6
+    let room = |side: f64, least: f64| side - 2. >= (least - 2.) * zoom - 1e-6;
+    room(frame.w, w) && room(frame.h, h)
 }
 
 /// How many rows `row` high fit whole in `room`, whatever a zoom rounds off both.
@@ -1694,10 +1696,16 @@ fn short_line(text: &str) -> String {
         .collect()
 }
 
-/// How many whole rows of body text fit under the header and inside the edge of a tile `height`
-/// high at 100%: at least one, for a tile tall enough to show a preview at all.
-fn body_rows(height: f64) -> usize {
-    whole_rows(height - (PREVIEW_HEIGHT - PREVIEW_LINE), PREVIEW_LINE).clamp(1, BODY_ROWS)
+/// The height that a tile `height` px high on screen has for its text: inside its edges, 1 px each
+/// at every zoom, and under its header.
+fn text_room(height: f64, zoom: f64) -> f64 {
+    height - 2. - (TILE_HEADER + PREVIEW_GAP) * zoom
+}
+
+/// How many whole rows of body text fit there: at least one, for a tile tall enough to show a
+/// preview at all.
+fn body_rows(height: f64, zoom: f64) -> usize {
+    whole_rows(text_room(height, zoom), PREVIEW_LINE * zoom).clamp(1, BODY_ROWS)
 }
 
 /// What a tile's body says where its props give nothing to show: its kind, but nothing for a
@@ -1733,7 +1741,7 @@ fn notice(object: &BoardObject, image: &ImageArt) -> Option<Notice> {
 /// they never reach a rounded corner, and end on a whole row so that none is cut in half. A broken
 /// tile's diagnostic takes the first row.
 fn body(object: &BoardObject, frame: Frame, zoom: f64, notice: Option<Notice>) -> Div {
-    let rows = body_rows(frame.h / zoom);
+    let rows = body_rows(frame.h, zoom);
     let room = Room { width: (frame.w / zoom - 18.) as f32, zoom: zoom as f32 };
     let text = div()
         .px(pixels(8. * zoom))
@@ -8332,19 +8340,18 @@ mod tests {
 
     #[test]
     fn body_rows_are_the_whole_rows_under_the_header_and_inside_the_edge() {
-        // The least tile that shows a preview holds exactly one row.
-        assert_eq!(body_rows(PREVIEW_HEIGHT), 1);
-        assert_eq!(body_rows(PREVIEW_HEIGHT + PREVIEW_LINE - 0.5), 1);
-        assert_eq!(body_rows(PREVIEW_HEIGHT + PREVIEW_LINE), 2);
-        for rows in 1..=BODY_ROWS {
-            let height = PREVIEW_HEIGHT + PREVIEW_LINE * (rows - 1) as f64;
-            assert_eq!(body_rows(height), rows);
-            // The rows, the header, the gap, and both edges all fit in the tile.
-            let used = 1. + TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE * rows as f64 + 1.;
-            assert!(used <= height);
+        for zoom in [BODY_ZOOM, 0.5, 0.75, 1., 2.] {
+            for rows in 1..=BODY_ROWS {
+                // The header, the gap, the rows, and both edges, which are 1 px at every zoom.
+                let height = 1. + (TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE * rows as f64) * zoom + 1.;
+                assert_eq!(body_rows(height, zoom), rows, "{zoom}");
+                assert_eq!(body_rows(height - 0.5, zoom), (rows - 1).max(1), "{zoom}");
+                // The least tile that shows a preview holds exactly one row.
+                let shows = |h| bodied(Frame { x: 0., y: 0., w: 200., h }, zoom);
+                assert!(shows(height) && shows(height - 0.5) == (rows > 1), "{zoom}");
+            }
+            assert_eq!(body_rows(1e9, zoom), BODY_ROWS);
         }
-        assert_eq!(body_rows(1e9), BODY_ROWS);
-        assert_eq!(body_rows(f64::MAX), BODY_ROWS);
     }
 
     #[test]

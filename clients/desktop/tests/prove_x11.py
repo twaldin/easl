@@ -741,15 +741,17 @@ BODY_ZOOM = .35
 
 
 def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
-    """At 100% and at 50%, a tile PREVIEW_HEIGHT board units tall shows all of the preview a tall tile shows, and one a
-    unit shorter shows none of it."""
+    """At 100% and at 50%, a tile of the least height that has room at 50% shows all of the preview a tall tile shows, and
+    one a unit too short at 100% shows none of it."""
     root = box.scratch / "cutoff"
     root.mkdir()
     # A tall tile, one at the cutoff, and one under it. The board fits at 100%, and its even size and positions keep
     # every edge and line on a whole pixel at both zooms.
+    # A tile's two edges are 1 px at every zoom, so at 50% they take 2 board units more than at 100%.
+    least = PREVIEW_HEIGHT + 2
     frames = {
         "tall": (0, 0, 200, 120),
-        "cutoff": (0, 140, 200, PREVIEW_HEIGHT),
+        "cutoff": (0, 140, 200, least),
         "under": (0, 210, 200, PREVIEW_HEIGHT - 1),
     }
     cards = [card(f"obj_{role}", "note", bounds, index + 1, 1, title=role.title(), markdown="gypqjy Alpha")
@@ -788,9 +790,9 @@ def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
                 require(len(rows) >= 8 * scale, f"{scale:g}x: the tall tile shows no preview: ink rows {rows}")
                 require(rows[-1] < cutoff.height,
                         f"{scale:g}x: the tall tile's preview reaches row {rows[-1]} under its header, past the "
-                        f"{cutoff.height} rows inside a tile {PREVIEW_HEIGHT} tall")
+                        f"{cutoff.height} rows inside a tile {least} tall")
                 require(ImageChops.difference(tall.crop((0, 0, *cutoff.size)), cutoff).getbbox() is None,
-                        f"{scale:g}x: a tile {PREVIEW_HEIGHT} tall shows less of its preview than a tall tile")
+                        f"{scale:g}x: a tile {least} tall shows less of its preview than a tall tile")
                 cut = ink_rows(under)
                 require(not cut, f"{scale:g}x: a tile {PREVIEW_HEIGHT - 1} tall shows {len(cut)} of the preview's "
                                  f"{len(rows)} ink rows")
@@ -6339,7 +6341,7 @@ class TestPerfCheckpoint(unittest.TestCase):
         draw = ImageDraw.Draw(image)
         for x, y, w, h in [(14, 22, 72, 144), (108, 30, 70, 60)]:
             draw.rounded_rectangle((x, y, x + w - 1, y + h - 1), 8, fill=COLORS["body"])
-            draw.rectangle((x + 5, y + 3, x + w - 6, y + 24), fill=COLORS["header"])
+            draw.rectangle((x + 5, y + 2, x + w - 6, y + 24), fill=COLORS["header"])
         draw.line((86, 60, 107, 60), fill=COLORS["outline"])
         image.putpixel((174, 42), (154, 154, 154))  # The Restart label can reach the old header probe.
         for row, inset in enumerate((6, 4, 3, 2, 1, 1)):
@@ -6357,7 +6359,7 @@ class TestPerfCheckpoint(unittest.TestCase):
             ((12, 120), "outline", "1 backdrop pixels show paint"),
             ((100, 192), "outline", "1 backdrop pixels show paint"),
             ((174, 86), "header", "first body"),
-            ((172, 33), "body", "first header"),
+            ((172, 32), "body", "first header"),
         ]:
             with self.subTest(point=point), self.assertRaisesRegex(AssertionError, error):
                 image = original.copy()

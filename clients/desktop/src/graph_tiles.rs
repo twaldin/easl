@@ -137,7 +137,7 @@ impl GraphTiles {
         let drawer = panel.map(|(panel, detail)| {
             // The edges of the tile and of the panel are 1 px at every zoom.
             let width = ((panel.w + 4.) / zoom - 22. + 1e-6).clamp(1., f64::from(u16::MAX)) as u16;
-            let visible = whole_rows(panel.h - (DETAIL_HEADER + 1.) * zoom, PREVIEW_LINE * zoom);
+            let visible = whole_rows(panel.h - 1. - DETAIL_HEADER * zoom, PREVIEW_LINE * zoom);
             let node = &graph.nodes[detail.node];
             let current = detail.rows.as_ref().filter(|rows| rows.width == width);
             detail.visible = if current.is_some() { visible } else { 0 };

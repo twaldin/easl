@@ -1,4 +1,6 @@
-use super::{BODY_ROWS, PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, bodied, pixels, whole_rows};
+use super::{
+    BODY_ROWS, PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, bodied, pixels, text_room, whole_rows,
+};
 use super::note_markdown::{self, DiagramResult, DiagramState, Document, Row, row_count};
 use super::note_mermaid::{Renderer, Theme};
 use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, note_preview};
@@ -39,7 +41,7 @@ impl Layout {
         let scale = zoom * content;
         let line = PREVIEW_LINE * scale;
         let most = (BODY_ROWS as f64 / content).max(BODY_ROWS as f64) as usize;
-        let count = whole_rows(frame.h - (PREVIEW_HEIGHT - PREVIEW_LINE) * zoom, line).min(most);
+        let count = whole_rows(text_room(frame.h, zoom), line).min(most);
         (count >= 1).then(|| Self {
             rows: Frame {
                 x: frame.x + 1.,

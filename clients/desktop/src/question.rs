@@ -297,7 +297,7 @@ impl Card<'_, '_> {
         }
         let words = words.links(ranges.clone());
         let shown = words.shown();
-        div().id("question").child(words)
+        div().id("question").role(Role::Label).aria_value(text.clone()).child(words)
             .on_click(self.cx.listener(move |viewer, event: &ClickEvent, _, cx| {
                 let ClickEvent::Mouse(event) = event else { return };
                 let link = |at| {

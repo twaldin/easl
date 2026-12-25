@@ -501,7 +501,7 @@ A section shows 200 rows at most, and a command can print 1 MiB.
 
 Answer a question on its tile, or in its row of the work panel. Both show the same answer, so you can start in one and finish in the other.
 
-A tile shows the whole question at 50% zoom and more, and scrolls when the question is taller than the tile. Below 50% it shows the question and how it closed. The title bar shows who asks, and the time left once that is under an hour. The options show their reasons, and **Recommended** marks the asker's pick. Click a context chip to go to a tile, open a web page, or open a file at its lines in a Code tile beside the question.
+A tile shows the whole question at 35% zoom and more, and scrolls when the question is taller than the tile. Below 35% it shows the question and how it closed. The title bar shows who asks, and the time left once that is under an hour. The options show their reasons, and **Recommended** marks the asker's pick. Click a context chip to go to a tile, open a web page, or open a file at its lines in a Code tile beside the question.
 
 Click an option to pick it, and click it again to unpick it. Add a note if you want to, and drag the **Confidence** slider if the question has one. The cross clears the confidence. Then click **Answer**. **Dismiss** takes the question back without an answer.
 

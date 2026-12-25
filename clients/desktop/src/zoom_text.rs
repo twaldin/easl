@@ -4,10 +4,10 @@
 use gpui::{
     App, Bounds, CursorStyle, DecorationRun, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox,
     HitboxBehavior, InspectorElementId, LayoutId, LineLayout, Pixels, Point, ShapedGlyph, ShapedRun,
-    SharedString, Size, Style, TextAlign, TextOverflow, TextRun, TruncateFrom, WhiteSpace, Window, WrappedLine,
-    point, px, size,
+    SharedString, Size, Style, TextAlign, TextOverflow, TextRun, TruncateFrom, WhiteSpace, Window, WrapBoundary,
+    WrappedLine, WrappedLineLayout, point, px, size,
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, iter, ops::Range, rc::Rc};
 
 /// The zoom whose glyphs stand for those of `zoom`: the nearest of twelve to each doubling. Each
 /// size of a glyph is drawn once and kept, so a gesture must not go through a new one every frame.
@@ -17,16 +17,45 @@ pub(crate) fn step(zoom: f32) -> f32 {
 
 /// `line`, shaped at 100%, as it is at `zoom`: its glyphs where they belong, in the size of a [`step`].
 pub(crate) fn scaled(line: &LineLayout, zoom: f32) -> LineLayout {
+    part(line, START, end(line), zoom)
+}
+
+const START: WrapBoundary = WrapBoundary { run_ix: 0, glyph_ix: 0 };
+
+fn end(line: &LineLayout) -> WrapBoundary {
+    WrapBoundary { run_ix: line.runs.len(), glyph_ix: 0 }
+}
+
+/// Where the rows of `line` begin and end. Glyphs are in the order that they are drawn in, which
+/// in Hebrew and Arabic is not that of their bytes.
+fn rows(line: &WrappedLineLayout) -> impl Iterator<Item = (WrapBoundary, WrapBoundary)> {
+    let wraps = || line.wrap_boundaries.iter().copied();
+    iter::once(START).chain(wraps()).zip(wraps().chain([end(&line.unwrapped_layout)]))
+}
+
+/// The glyphs of `line` from `from` up to `to`, [`scaled`]. They keep their bytes in `line`, whose
+/// marks are theirs too.
+fn part(line: &LineLayout, from: WrapBoundary, to: WrapBoundary, zoom: f32) -> LineLayout {
+    let x = |at: WrapBoundary| match line.runs.get(at.run_ix) {
+        _ if at == START => px(0.),
+        Some(run) => run.glyphs[at.glyph_ix].position.x,
+        None => line.width,
+    };
+    let left = point(x(from), px(0.));
     LineLayout {
         font_size: line.font_size * step(zoom),
-        width: line.width * zoom,
+        width: (x(to) - left.x) * zoom,
         ascent: line.ascent * zoom,
         descent: line.descent * zoom,
-        runs: line.runs.iter().map(|run| ShapedRun {
-            font_id: run.font_id,
-            glyphs: run.glyphs.iter()
-                .map(|glyph| ShapedGlyph { position: glyph.position.map(|at| at * zoom), ..glyph.clone() })
-                .collect(),
+        runs: line.runs.iter().enumerate().take(to.run_ix + 1).skip(from.run_ix).filter_map(|(ix, run)| {
+            let first = if ix == from.run_ix { from.glyph_ix } else { 0 };
+            let last = if ix == to.run_ix { to.glyph_ix } else { run.glyphs.len() };
+            (first < last).then(|| ShapedRun {
+                font_id: run.font_id,
+                glyphs: run.glyphs[first..last].iter()
+                    .map(|glyph| ShapedGlyph { position: (glyph.position - left).map(|at| at * zoom), ..glyph.clone() })
+                    .collect(),
+            })
         }).collect(),
         len: line.len,
     }
@@ -169,26 +198,19 @@ fn paint(Lines { lines, runs, .. }: &Lines, spec: &Spec, bounds: Bounds<Pixels>,
     }
     let mut marks = Marks { runs, used: 0 };
     let shown = window.content_mask().bounds;
-    let mut row = |row: &LineLayout, marks: &[DecorationRun], window: &mut Window| {
-        if origin.y < shown.bottom() && origin.y + height > shown.top() {
-            let width = Some(bounds.size.width);
-            let _ = row.paint_background(origin, height, spec.align, width, marks, window, cx);
-            let _ = row.paint(origin, height, spec.align, width, marks, window, cx);
-        }
-        origin.y += height;
-    };
+    let width = Some(bounds.size.width);
     for line in lines {
-        let mut rest = scaled(&line.unwrapped_layout, spec.zoom);
-        let mut from = 0;
-        for at in line.wrap_boundaries() {
-            let at = line.runs()[at.run_ix].glyphs[at.glyph_ix].index;
-            let (first, next) = rest.split_at(at - from);
-            row(&first, &marks.take(at - from), window);
-            (rest, from) = (next, at);
-        }
-        row(&rest, &marks.take(rest.len), window);
+        let marked = marks.take(line.len());
         // The line's end.
         marks.take(1);
+        for (from, to) in rows(line) {
+            if origin.y < shown.bottom() && origin.y + height > shown.top() {
+                let row = part(&line.unwrapped_layout, from, to, spec.zoom);
+                let _ = row.paint_background(origin, height, spec.align, width, &marked, window, cx);
+                let _ = row.paint(origin, height, spec.align, width, &marked, window, cx);
+            }
+            origin.y += height;
+        }
     }
 }
 
@@ -341,5 +363,36 @@ impl Element for ZoomText {
         if Rc::strong_count(&self.shown.0) > 1 {
             self.shown.0.replace(Some(Laid { lines: lines.lines, origin: bounds.origin, line: spec.line, zoom: spec.zoom }));
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrapped_line_of_hebrew_has_the_same_rows_at_every_zoom() {
+        gpui_platform::headless().run(|cx| {
+            let system = gpui::WindowTextSystem::new(cx.text_system().clone());
+            let text = SharedString::from("The שלום עולם זה משפט ארוך words");
+            let run = TextRun { len: text.len(), font: gpui::font(crate::settings::ui_font()), ..TextRun::default() };
+            let line = system.shape_text(text, px(12.), &[run], Some(px(80.)), None).unwrap().remove(0);
+            let drawn = |layout: &LineLayout| -> Vec<_> {
+                layout.runs.iter().flat_map(|run| &run.glyphs).map(|glyph| (glyph.id, glyph.index)).collect()
+            };
+            let whole = drawn(&line.unwrapped_layout);
+            assert!(!whole.is_sorted_by_key(|(_, byte)| *byte), "the Hebrew is drawn from its last byte to its first");
+            for zoom in [0.35, 0.5, 2.] {
+                let rows: Vec<_> = rows(&line).map(|(from, to)| part(&line.unwrapped_layout, from, to, zoom)).collect();
+                assert!(rows.len() >= 3);
+                assert_eq!(rows.iter().flat_map(drawn).collect::<Vec<_>>(), whole);
+                for glyphs in rows.iter().map(|row| row.runs.iter().flat_map(|run| &run.glyphs)) {
+                    let places: Vec<_> = glyphs.map(|glyph| f32::from(glyph.position.x)).collect();
+                    assert_eq!(places[0], 0.);
+                    assert!(places.is_sorted() && places.last().unwrap() <= &(80. * zoom + 0.01), "{zoom}: {places:?}");
+                }
+            }
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
     }
 }

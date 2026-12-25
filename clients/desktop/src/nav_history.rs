@@ -360,19 +360,22 @@ fn present_frame(mut camera: Camera, frame: Frame, viewport: Frame, authored: bo
     let from_overview = authored && camera.zoom() < BODY_ZOOM;
     let max_zoom = if from_overview { 1. } else { camera.zoom().min(1.) };
     let width_zoom = (room(viewport.w) / frame.w).min(max_zoom);
-    let height_zoom = room(viewport.h) / frame.h;
-    if height_zoom < BODY_ZOOM && height_zoom < width_zoom {
-        camera.zoom_to(width_zoom, [viewport.x, viewport.y]);
-        camera.center_on(frame, viewport);
-        let top = viewport.y + (viewport.h - room(viewport.h)) / 2.;
-        camera.pan([0., top - camera.screen_frame(frame).y]);
-        camera
-    } else if from_overview {
-        camera.fit(frame, viewport);
-        camera
+    let mut whole = camera;
+    if from_overview {
+        whole.fit(frame, viewport);
     } else {
-        reveal(camera, frame, viewport)
+        whole = reveal(camera, frame, viewport);
     }
+    if whole.zoom() >= BODY_ZOOM || whole.zoom() >= width_zoom {
+        return whole;
+    }
+    // All of it would show without its body: as wide as there is room for, from its top if the rest
+    // does not fit.
+    camera.zoom_to(width_zoom, [viewport.x, viewport.y]);
+    camera.center_on(frame, viewport);
+    let top = viewport.y + (viewport.h - room(viewport.h)) / 2.;
+    camera.pan([0., (top - camera.screen_frame(frame).y).max(0.)]);
+    camera
 }
 
 #[cfg(test)]
@@ -554,6 +557,22 @@ mod tests {
         assert_eq!(camera.zoom(), 1.);
         assert_eq!(shown.y, viewport.y + MARGIN);
         assert_eq!(shown.x + shown.w / 2., viewport.x + viewport.w / 2.);
+    }
+
+    #[test]
+    fn a_stop_from_the_overview_shows_its_body_when_only_a_zoom_between_presets_does() {
+        let mut scene = scene(&["obj_stop"]);
+        let viewport = Frame { x: 20., y: 10., w: 400., h: 300. };
+        let mut overview = Camera::default();
+        overview.zoom_to(0.25, [0.; 2]);
+        // All of the tall one fits at 40%, and all of the wide one.
+        for (w, h, zoom, top) in [(300., 650., 1., MARGIN), (900., 200., 0.4, 110.)] {
+            scene.objects[0].frame = Frame { x: 1200., y: 960., w, h };
+            let camera = present(overview, &scene, &scene.objects[0], viewport, true).unwrap();
+            let shown = camera.screen_frame(scene.objects[0].frame);
+            assert!((camera.zoom() - zoom).abs() < 1e-9, "{w} × {h} at {}", camera.zoom());
+            assert!((shown.y - viewport.y - top).abs() < 1e-6, "{w} × {h} at {}", shown.y);
+        }
     }
 
     #[test]

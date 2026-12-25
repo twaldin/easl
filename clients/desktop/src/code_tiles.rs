@@ -89,7 +89,7 @@ impl Layout {
         let top = (TILE_HEADER + 4. + strip) * zoom;
         let first = top + if header { row } else { 0. };
         let most = if content < 1. { ((MAX_ROWS as f64 / content) as usize).min(MAX_SMALL_ROWS) } else { MAX_ROWS };
-        let count = whole_rows(frame.h - first - 2. * zoom, row).min(most);
+        let count = whole_rows(frame.h - 2. - first, row).min(most);
         (count > 0).then_some(Self {
             rows: Frame {
                 x: frame.x + 1.,
