@@ -322,6 +322,7 @@ thread_local! {
     static BUCKETED_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BOUNDS_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANDIDATE_VISITS: std::cell::RefCell<HashMap<[i64; 2], usize>> = Default::default();
+    static TILE_MATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The strokes that reach each whole tile of `view`, in stroke order and tile row order.
@@ -567,22 +568,32 @@ impl<I: Clone> InkTiles<I> {
             // Most new scenes change no ink: a host edit of any object makes one. A tile drawn
             // whole shows on where its ink is the same, in whichever layer now holds it.
             if !zoomed {
-                let mut places = HashMap::<_, Vec<_>>::new();
+                // The tiles drawn at each place, from the bottom up, and the one over the last that
+                // a layer took: where nothing changed it is the next layer's.
+                let mut places = HashMap::<_, (Vec<_>, usize)>::new();
                 for layer in &before {
                     for tile in &layer.visible {
-                        places.entry(tile.key).or_default().push((layer, tile));
+                        places.entry(tile.key).or_default().0.push((layer, tile));
                     }
                 }
                 for layer in &mut self.layers {
                     layer.look(view);
                     for tile in &layer.visible {
                         let [row, column] = tile.key;
-                        for (old, was) in places.get(&tile.key).into_iter().flatten() {
+                        let Some((places, next)) = places.get_mut(&tile.key) else {
+                            continue;
+                        };
+                        for place in (*next..places.len()).chain(0..*next) {
+                            #[cfg(test)]
+                            TILE_MATCHES.set(TILE_MATCHES.get() + 1);
+                            let (old, was) = places[place];
                             let key = (old.at, column, row);
-                            if matches!(drawn.get(&key), Some((Tile::Drawn(_), _)))
-                                && tile.draws_as(&layer.strokes, was, &old.strokes)
+                            if tile.draws_as(&layer.strokes, was, &old.strokes)
+                                && let Entry::Occupied(entry) = drawn.entry(key)
+                                && matches!(entry.get().0, Tile::Drawn(_))
                             {
-                                self.tiles.insert((layer.at, column, row), drawn.remove(&key).unwrap());
+                                self.tiles.insert((layer.at, column, row), entry.remove());
+                                *next = place + 1;
                                 break;
                             }
                         }
@@ -1199,6 +1210,42 @@ mod tests {
             assert_eq!(made, redrawn, "scene {generation}");
             assert!(shown == show(&mut InkTiles::default(), &mut 0), "scene {generation}");
         }
+    }
+
+    /// Strokes on one spot, each in a layer of its own over a note that hides part of the one before.
+    #[test]
+    fn a_new_scene_finds_the_tiles_of_stacked_layers_without_a_search() {
+        const LAYERS: usize = 100;
+        // The stack with `under` notes below it, less the layer `without`.
+        let stack = |under: usize, without: usize| {
+            let mut objects = vec![("note", [600., 600., 40., 40.], json!({})); under];
+            for layer in (0..LAYERS).filter(|&layer| layer != without) {
+                objects.push(("note", [30., 0., 40., 30.], json!({})));
+                objects.push(("shape", [8., 4., 40., 20.], ink(json!([[layer as f64 / 5., 0], [40, 20]]))));
+            }
+            scene(objects)
+        };
+        let mut tiles = InkTiles::default();
+        let mut show = |board: &Scene, generation| {
+            let before = TILE_MATCHES.get();
+            let mut made = 0;
+            while tiles.show(
+                InkScene { objects: &board.objects, generation },
+                camera(1., [0., 0.]),
+                VIEWPORT,
+                1.,
+                |_| made += 1,
+                |_| {},
+            ).pending {}
+            (made, TILE_MATCHES.get() - before)
+        };
+        // Each scene's tiles drawn anew, and the old tiles looked at for the rest.
+        assert_eq!(show(&stack(0, LAYERS), 1), (LAYERS, 0));
+        assert_eq!(show(&stack(0, LAYERS), 2), (0, LAYERS), "nothing changed");
+        assert_eq!(show(&stack(1, LAYERS), 3), (0, LAYERS), "every stroke has another place on the board");
+        assert_eq!(show(&stack(1, 40), 4), (0, LAYERS), "one stroke went");
+        // The one that is back is looked for among all the others.
+        assert_eq!(show(&stack(1, LAYERS), 5), (1, 2 * (LAYERS - 1)));
     }
 
     #[test]
