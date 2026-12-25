@@ -1,5 +1,5 @@
 use crate::answering::{
-    Act, Answering, Draft, Keys, PasteTarget, Pasted, Phase, View, explain, typed_key,
+    Act, Answering, Keys, PasteTarget, Pasted, Place, View, explain, typed_key,
 };
 use crate::clipboard;
 use crate::ink::{self, InkTiles, ink_mark, tiny};
@@ -7,13 +7,15 @@ use crate::ink::{self, InkTiles, ink_mark, tiny};
 use crate::keyboard::X11Keys;
 use crate::palette::{
     ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE,
-    PANEL, RAISED, STALE, TILE,
-    drawing_color,
+    PANEL, RAISED, STALE, TILE, drawing_color, rgb, tint,
 };
-use crate::text_input::{self, Composing, LINES, TextInput};
+use crate::settings::{self, Side};
+use crate::text_input::{self, Composing, TextInput};
 use crate::{Launch, Source};
 #[cfg(target_os = "linux")]
 use x11rb::errors::ConnectionError;
+#[path = "agent_calls.rs"]
+mod agent_calls;
 #[path = "app_menu.rs"]
 mod app_menu;
 #[path = "attention.rs"]
@@ -22,6 +24,11 @@ mod attention;
 mod notifications;
 #[path = "browser_chrome.rs"]
 mod browser_chrome;
+#[path = "settings_window.rs"]
+mod settings_window;
+#[path = "footer.rs"]
+mod footer;
+use app_menu::MENUS;
 #[path = "shortcuts_config.rs"]
 mod shortcuts_config;
 #[path = "board_tabs.rs"]
@@ -30,10 +37,16 @@ mod board_tabs;
 mod board_view;
 #[path = "browser_dialog.rs"]
 mod browser_dialog;
+#[path = "browser_host.rs"]
+mod browser_host;
+#[path = "browser_input.rs"]
+mod browser_input;
 #[path = "browser_tiles.rs"]
 mod browser_tiles;
 #[path = "browser_upload.rs"]
 mod browser_upload;
+#[path = "browser_verbs.rs"]
+mod browser_verbs;
 #[path = "canvas_clipboard.rs"]
 mod canvas_clipboard;
 #[path = "canvas_edit.rs"]
@@ -48,12 +61,21 @@ mod code_tiles;
 mod code_syntax;
 #[path = "content_links.rs"]
 mod content_links;
+#[path = "context_menu.rs"]
+mod context_menu;
+#[path = "edit_here.rs"]
+mod edit_here;
+#[path = "export.rs"]
+mod export;
 #[path = "drawing_toolbar.rs"]
 mod drawing_toolbar;
 #[path = "composer.rs"]
 mod composer;
 #[path = "connect.rs"]
 mod connect;
+pub(crate) use connect::atomic_private_write;
+#[cfg(unix)]
+pub(crate) use connect::config_dir;
 #[path = "file_open.rs"]
 mod file_open;
 #[path = "find.rs"]
@@ -62,12 +84,16 @@ mod find;
 mod graph_tiles;
 #[path = "image_tiles.rs"]
 mod image_tiles;
+#[path = "image_watch.rs"]
+mod image_watch;
 #[path = "inspector.rs"]
 mod inspector;
 #[path = "lifecycle.rs"]
 mod lifecycle;
 #[path = "nav_history.rs"]
 mod nav_history;
+#[path = "question.rs"]
+mod question;
 #[path = "walkthrough.rs"]
 mod walkthrough;
 #[path = "note_editor.rs"]
@@ -82,6 +108,8 @@ mod note_mermaid;
 mod note_tiles;
 #[path = "scene_chrome.rs"]
 mod scene_chrome;
+#[path = "surface_host.rs"]
+mod surface_host;
 #[path = "switcher.rs"]
 mod switcher;
 #[path = "code_nav.rs"]
@@ -90,6 +118,10 @@ mod code_nav;
 mod code_search;
 #[path = "terminal_view.rs"]
 mod terminal_view;
+#[path = "text_measure.rs"]
+mod text_measure;
+#[path = "update.rs"]
+pub(crate) mod update;
 #[path = "web_engine.rs"]
 mod web_engine;
 #[path = "web_files.rs"]
@@ -100,6 +132,8 @@ mod web_message;
 mod web_page;
 #[path = "web_tiles.rs"]
 mod web_tiles;
+#[path = "work_panel.rs"]
+mod work_panel;
 use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
@@ -110,7 +144,7 @@ use changes_tiles::ChangesTiles;
 use code_tiles::{CodeInput, CodeTiles, Layout as CodeLayout};
 use connect::Connection;
 use easl_desktop::{
-    Answers, Ask, AskContext, BoardObject, BoardTarget, BoardUpdate, Body, BodyFont, Camera, DrawingStyle, Edit,
+    Answers, Ask, BoardObject, BoardTarget, BoardUpdate, Body, BodyFont, Camera, DrawingStyle, Edit,
     Fill, Follower, Frame, Host, Kind, Link, Scene, ShapeKind, TransportError, read_reply,
 };
 use find::Find;
@@ -118,8 +152,7 @@ use graph_tiles::GraphTiles;
 use gpui::{
     AnyElement, App, Bounds, Canvas, Context, Corners, Div, Edges, Entity, FocusHandle,
     MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render, RenderImage,
-    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
-};
+    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, };
 use image_tiles::{Art as ImageArt, Images};
 use inspector::Inspection;
 use note_editor::{NoteEditor, input_handler};
@@ -134,7 +167,6 @@ use switcher::Switcher;
 use terminal_view::Terminals;
 
 const FOOTER: f64 = 44.;
-const DRAWER_WIDTH: f64 = 300.;
 /// A tile header's height in screen pixels: the height of a tile's title bar on macOS.
 const TILE_HEADER: f64 = 26.;
 /// A group's title band, in board units: the group's to click, drag, or draw a marquee across.
@@ -148,13 +180,6 @@ const PREVIEW_HEIGHT: f64 = 1. + TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE + 1.;
 const ZOOM_SCROLL_STEP: f64 = 48.;
 /// The most rows of body text under a tile's header.
 const BODY_ROWS: usize = 40;
-/// Monospace for names and code: a path, a symbol, a command.
-#[cfg(target_os = "macos")]
-const MONO: &str = "Menlo";
-#[cfg(target_os = "windows")]
-const MONO: &str = "Consolas";
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const MONO: &str = "DejaVu Sans Mono";
 /// The width of an arrow's line, and the size of its head, in screen pixels.
 pub(crate) const ARROW_STROKE: f32 = 1.5;
 const ARROW_HEAD: f32 = 12.;
@@ -207,8 +232,10 @@ pub(crate) struct Viewer {
     /// Counts the links the viewer has made, so that an answer knows which link it went over.
     link: u64,
     updates: Option<Task<()>>,
+    update: update::Updates,
     camera: Camera,
     board_tabs: board_tabs::BoardTabs,
+    agent_calls: agent_calls::AgentCalls,
     notifications: notifications::Notifications,
     navigation: nav_history::History,
     attention: attention::Attention,
@@ -218,15 +245,26 @@ pub(crate) struct Viewer {
     selection: Selection,
     entered_group: Option<String>,
     canvas_paste: canvas_clipboard::CanvasPaste,
+    /// The work panel, and whether it has the keys. `drawer_cursor` is its highlighted row if that is
+    /// a question of the shown board.
+    work: work_panel::Work,
     drawer: bool,
     drawer_cursor: Option<String>,
-    drawer_scroll: ScrollHandle,
     /// The answers being composed or sent, and where the keys that compose them go.
     answering: Answering,
+    questions: question::Questions,
     keyboard: FocusHandle,
     shortcuts: Shortcuts,
     step_keys: StepKeys,
     open_menu: Option<usize>,
+    context_menu: Option<context_menu::ContextMenu>,
+    /// Where on the board an item of a context menu creates its tile.
+    here: std::cell::Cell<Option<[f64; 2]>>,
+    image_watch: image_watch::ImageWatch,
+    /// The picture being taken of the selection.
+    picture: Option<export::Picture>,
+    /// The folder of the last save.
+    saved_in: Option<PathBuf>,
     #[cfg(target_os = "macos")]
     menu_follow: bool,
     menu_scroll: ScrollHandle,
@@ -244,6 +282,8 @@ pub(crate) struct Viewer {
     zoom_preference_changed: bool,
     preferences_pending: Option<smol::channel::Receiver<()>>,
     preference_write: Option<smol::Task<()>>,
+    settings_window: Option<settings_window::SettingsWindow>,
+    setting_write: Option<Task<()>>,
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
     generation: u64,
@@ -436,11 +476,13 @@ fn open_with_config(
         let activation = cx.observe_window_activation(window, |viewer, window, cx| {
             let active = window.is_window_active();
             viewer.notifications.activation(active);
+            viewer.agent_calls.window_active(active);
+            viewer.sync_agent_calls(cx);
             if !active {
                 viewer.attention.focus_tile = None;
                 viewer.space_down = false;
                 viewer.shortcuts.cancel_recording();
-                if viewer.open_menu.take().is_some() || viewer.shortcuts.is_open() {
+                if viewer.open_menu.take().is_some() | viewer.context_menu.take().is_some() || viewer.shortcuts.is_open() {
                     cx.notify();
                 }
                 if viewer.drag.take().is_some_and(|drag| drag.canvas()) {
@@ -450,11 +492,13 @@ fn open_with_config(
                 if viewer.review.drop_question() {
                     cx.notify();
                 }
-                if viewer.terminals.blur() | viewer.browsers.blur() {
+                if viewer.terminals.leave_window() | viewer.browsers.blur() {
                     cx.notify();
                 }
                 viewer.answering.blur();
                 viewer.step_keys.captured.clear();
+            } else if viewer.terminals.return_to_window(viewer.selection.single()) {
+                cx.notify();
             }
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
@@ -494,8 +538,10 @@ fn open_with_config(
             answers: None,
             link: 0,
             updates: None,
+            update: Default::default(),
             camera: Camera::default(),
             board_tabs: board_tabs::BoardTabs::new(recent_dir),
+            agent_calls: Default::default(),
             notifications: notifications::Notifications::new(window.is_window_active()),
             navigation: nav_history::History::default(),
             attention: attention::Attention::default(),
@@ -505,14 +551,20 @@ fn open_with_config(
             selection: Selection::default(),
             entered_group: None,
             canvas_paste: Default::default(),
+            work: work_panel::Work::default(),
             drawer: false,
             drawer_cursor: None,
-            drawer_scroll: ScrollHandle::new(),
             answering: Answering::default(),
+            questions: question::Questions::default(),
             keyboard,
             shortcuts: Shortcuts::load(config_dir.as_deref().map(connect::shortcuts_path), cx),
             step_keys: Default::default(),
             open_menu: None,
+            context_menu: None,
+            here: Default::default(),
+            image_watch: Default::default(),
+            picture: None,
+            saved_in: None,
             #[cfg(target_os = "macos")]
             menu_follow: false,
             menu_scroll: ScrollHandle::new(),
@@ -530,6 +582,8 @@ fn open_with_config(
             zoom_preference_changed: false,
             preferences_pending: None,
             preference_write: None,
+            settings_window: None,
+            setting_write: None,
             config_dir,
             ink: InkTiles::default(),
             generation: 0,
@@ -570,6 +624,14 @@ fn open_with_config(
                 drop(ready);
             }).detach();
         }
+        viewer.follow_settings(cx);
+        if let Some(dir) = viewer.config_dir.clone().filter(|_| !launch.no_recent) {
+            viewer.follow_updates(dir, cx);
+        }
+        if !cfg!(test) && !matches!(launch.source, Source::Reply(_)) {
+            viewer.start_browser_host(window, cx);
+            viewer.start_agent_calls(viewer.config_dir.clone(), window, cx);
+        }
         #[cfg(unix)]
         {
             let daemon = viewer.connection.daemon.clone();
@@ -591,6 +653,10 @@ fn open_with_config(
                 let id = launch.board.expect("--reply requires --board");
                 viewer.updates = Some(viewer.load_capture(path, id, window, cx));
             }
+            Source::Auto if launch.board.is_none() => {
+                viewer.availability = Availability::Unlinked;
+                viewer.reopen_last(window, cx);
+            }
             source @ (Source::Auto | Source::Connect) => {
                 viewer.availability = Availability::Unlinked;
                 viewer.open_default_host(
@@ -609,16 +675,12 @@ fn xy(point: Point<Pixels>) -> [f64; 2] {
     [point.x.into(), point.y.into()]
 }
 
-fn drawer_width(window_w: f64) -> f64 {
-    DRAWER_WIDTH.min(window_w)
-}
-
-/// The board's part of the window: above the footer and left of an open drawer.
-fn canvas(width: f64, height: f64, drawer: bool, footer: f64) -> Frame {
+/// The board's part of the window: above the footer and beside the work panel, `panel` px wide.
+fn canvas(width: f64, height: f64, panel: f64, side: Side, footer: f64) -> Frame {
     Frame {
-        x: 0.,
+        x: if side == Side::Left { panel } else { 0. },
         y: 0.,
-        w: width - if drawer { drawer_width(width) } else { 0. },
+        w: width - panel,
         h: (height - footer).max(0.),
     }
 }
@@ -738,7 +800,7 @@ enum AnswerMode {
 
 fn drawer_hint(drawer: bool, has_asks: bool, mode: AnswerMode) -> Option<&'static str> {
     drawer.then_some(match (has_asks, mode) {
-        (_, AnswerMode::Orphaned) => "Esc: Back   ·   The ask you were answering has closed",
+        (_, AnswerMode::Orphaned) => "Esc: Back   ·   Question closed",
         (false, _) => "Esc: Close drawer",
         (true, AnswerMode::Idle) => "Esc: Close drawer   ·   ↑/↓: Move   ·   Enter: Select",
         (true, AnswerMode::Offered) => {
@@ -890,7 +952,7 @@ struct RestartConfirmation {
 
 fn restart_sheet(chrome: ChromeTextSize, focused: RestartButton, cx: &Context<Viewer>) -> Div {
     div().absolute().inset_0().occlude()
-        .flex().items_center().justify_center().px_3().bg(rgba(0x00000088))
+        .flex().items_center().justify_center().px_3().bg(tint(0, 0x88))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(div().w_full().max_w(chrome.px(420.)).flex().flex_col().gap_2().p_3()
             .rounded(px(10.)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL))
@@ -928,7 +990,7 @@ fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -
         .px_3()
         .pt(px(top))
         .pb_3()
-        .bg(rgba(0x00000088))
+        .bg(tint(0, 0x88))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
@@ -1275,7 +1337,57 @@ impl CardText {
     }
 }
 
-// Untitled cards without overlays share a canvas until something must draw between them.
+/// Tiles too small for a header, each with its name in it at a fixed size where the name has room.
+/// They share a canvas until something must draw between them.
+struct Overview {
+    frames: Vec<Frame>,
+    names: Vec<(Frame, SharedString)>,
+    text: Pixels,
+}
+
+impl Overview {
+    const PAD: f64 = 5.;
+
+    fn new(chrome: ChromeTextSize) -> Self {
+        Self { frames: Vec::new(), names: Vec::new(), text: chrome.px(11.) }
+    }
+
+    fn push(&mut self, frame: Frame, children: &mut Vec<AnyElement>) {
+        // Names go over the tiles of their batch, so a tile over a name starts the next one.
+        if self.names.iter().any(|(named, _)| named.intersects(frame)) {
+            self.flush(children);
+        }
+        self.frames.push(frame);
+    }
+
+    fn name(&mut self, frame: Frame, name: impl FnOnce() -> String) {
+        let line = f64::from(f32::from(self.text)) * 1.3;
+        if frame.w >= 36. && frame.h >= line + 2. * Self::PAD {
+            let lines = ((frame.h - 2. * Self::PAD) / line).floor().min(4.);
+            let room = Frame {
+                x: frame.x + Self::PAD + 1.,
+                y: frame.y + Self::PAD,
+                w: frame.w - 2. * Self::PAD - 2.,
+                h: lines * line,
+            };
+            self.names.push((room, name().into()));
+        }
+    }
+
+    fn flush(&mut self, children: &mut Vec<AnyElement>) {
+        flush_overview(&mut self.frames, children);
+        let (text, line) = (self.text, self.text * 1.3);
+        children.extend(self.names.drain(..).map(|(room, name)| {
+            let lines = (pixels(room.h) / line).round() as usize;
+            div().absolute().left(pixels(room.x)).top(pixels(room.y)).w(pixels(room.w)).h(pixels(room.h))
+                .overflow_hidden().text_size(text).line_height(line).text_color(rgb(INK))
+                .map(|name| if lines > 1 { name.line_clamp(lines) } else { name.truncate() })
+                .child(name)
+                .into_any_element()
+        }));
+    }
+}
+
 fn flush_overview(frames: &mut Vec<Frame>, children: &mut Vec<AnyElement>) {
     if frames.is_empty() {
         return;
@@ -1450,7 +1562,7 @@ fn card(
                 .children(author)
         });
         if !group && frame.h >= PREVIEW_HEIGHT {
-            card = if let Some(content) = terminal.as_ref().and_then(terminal_view::Card::content) {
+            card = if let Some(content) = terminal.as_ref().and_then(|card| card.content(pixels(corners - 1.))) {
                 card.child(content)
             } else if let Some(reason) = terminal.as_ref().and_then(terminal_view::Card::reason) {
                 card.child(div().px_2().pt_2().text_size(px(12.)).text_color(rgb(MUTED)).child(reason.to_owned()))
@@ -1608,7 +1720,7 @@ fn body(object: &BoardObject, frame: Frame, notice: Option<Notice>) -> Div {
 /// Up to `budget` rows of a body's lines, as its font sets them.
 fn lines(body: &Body, budget: usize) -> Div {
     match body.font {
-        BodyFont::Mono => div().font_family(MONO).text_size(px(11.)).children(
+        BodyFont::Mono => div().font_family(settings::mono()).text_size(px(11.)).children(
             body.lines.iter().take(budget).map(|line| {
                 div()
                     .h(pixels(PREVIEW_LINE))
@@ -1906,8 +2018,8 @@ fn interior(fill: Fill, color: u32) -> Option<gpui::Rgba> {
         (Fill::None, _) => None,
         (Fill::Semi, OUTLINE) => Some(rgb(PANEL)),
         (Fill::Solid, OUTLINE) => Some(rgb(TILE)),
-        (Fill::Semi, color) => Some(rgba((color << 8) | 0x24)),
-        (Fill::Solid, color) => Some(rgba((color << 8) | 0xd9)),
+        (Fill::Semi, color) => Some(tint(color, 0x24)),
+        (Fill::Solid, color) => Some(tint(color, 0xd9)),
     }
 }
 
@@ -2149,8 +2261,8 @@ fn ink_layer(tiles: Vec<(Arc<RenderImage>, [i64; 2])>) -> Canvas<()> {
 /// its `frame` on screen, as on the host. It shows the whole lines that fit the frame's height and
 /// nothing where not one does, or where its font is under 8 px.
 fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64, color: u32) -> Option<Div> {
-    let size = (20. * size * zoom).min(400.);
-    let line = size * 1.2;
+    let size = (text_measure::SHAPE_TEXT * size * zoom).min(400.);
+    let line = size * text_measure::SHAPE_LINE;
     let rows = (frame.h / line).floor();
     (size >= 8. && rows >= 1.).then(|| {
         div()
@@ -2196,286 +2308,7 @@ fn caption_chip(caption: &str, [left, top, width, height]: [f32; 4]) -> Div {
         )
 }
 
-fn context_chip(scene: &Scene, item: &AskContext) -> (String, Option<String>) {
-    match item {
-        AskContext::Object(id) => match scene.ask_context_target(id) {
-            Some((title, frame)) => (short_line(title), frame.map(|_| id.clone())),
-            None => (format!("{} (gone)", short_line(id)), None),
-        },
-        AskContext::Text(text) => (short_line(text), None),
-    }
-}
-
 impl Viewer {
-    /// The highlighted ask's options, its note and the answer being composed for it, expiry, and
-    /// context references.
-    fn ask_detail(&self, ask: &Ask, cx: &mut Context<Self>) -> Option<Div> {
-        let can_answer = self.can_answer();
-        let draft = self.answering.draft(&ask.id);
-        if !can_answer
-            && ask.options.is_empty()
-            && ask.expires_at.is_none()
-            && ask.context.is_empty()
-        {
-            return None;
-        }
-        let scene = self.scene.as_ref()?;
-        let chrome = self.chrome_text();
-        let field = can_answer.then(|| self.note_field(ask, draft, cx));
-        let panel = draft.map(|draft| self.draft_panel(ask, draft, cx));
-        let choosing = self.answering.composing(&ask.id) && !self.answering.typing(&ask.id);
-        let note = |text: String| {
-            div()
-                .truncate()
-                .text_size(chrome.px(11.))
-                .text_color(rgb(MUTED))
-                .child(text)
-        };
-        let options = ask.options.iter().enumerate().map(|(index, option)| {
-            let picked = draft.is_some_and(|draft| draft.picked(ask) == Some(index));
-            let (ask_id, option_id) = (ask.id.clone(), option.id.clone());
-            div()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(if picked {
-                    FOCUS_RING
-                } else if option.recommended {
-                    ACCENT
-                } else {
-                    HAIRLINE
-                }))
-                .bg(rgb(if picked { RAISED } else { PANEL }))
-                .when(can_answer, |option| option.cursor_pointer())
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        // The keys that pick appear while they choose this ask's options.
-                        .when(choosing && index < 9, |line| {
-                            line.child(
-                                div()
-                                    .flex_none()
-                                    .text_color(rgb(MUTED))
-                                    .child((index + 1).to_string()),
-                            )
-                        })
-                        .child(div().min_w_0().truncate().child(short_line(&option.label)))
-                        .when(option.recommended, |line| {
-                            line.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(chrome.px(11.))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(rgb(ACCENT))
-                                    .child("Recommended"),
-                            )
-                        }),
-                )
-                .children(option.why.as_deref().map(|why| note(short_line(why))))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
-                        // A press on an option must not activate the surrounding ask row.
-                        cx.stop_propagation();
-                        if event.click_count == 1 {
-                            viewer.click_option(&ask_id, &option_id);
-                            cx.notify();
-                        }
-                    }),
-                )
-        });
-        let context = ask.context.iter().map(|item| {
-            let (label, target) = context_chip(scene, item);
-            div()
-                .rounded(px(4.))
-                .px_2()
-                .bg(rgb(RAISED))
-                .text_size(chrome.px(11.))
-                .text_color(rgb(if target.is_some() { ACCENT } else { MUTED }))
-                .when(target.is_some(), |chip| chip.cursor_pointer())
-                .when(target.is_none(), |chip| {
-                    chip.cursor(gpui::CursorStyle::Arrow)
-                })
-                .child(div().truncate().child(label))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
-                        // A chip press must not activate the surrounding ask row.
-                        cx.stop_propagation();
-                        // The second press of a double click lands where the first did, which a
-                        // control may have just left, as when Cancel drops the answer above.
-                        if event.click_count > 1 {
-                            return;
-                        }
-                        if let Some((id, frame)) = target
-                            .as_ref()
-                            .and_then(|id| Some((id, viewer.context_frame(id)?)))
-                        {
-                            viewer.show_link_target(id, frame, window);
-                            viewer.acknowledge_selection(false, cx);
-                            cx.notify();
-                        }
-                    }),
-                )
-        });
-        Some(
-            div()
-                .pt_2()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_size(chrome.px(12.))
-                .children(options)
-                .children(field)
-                .children(panel)
-                .children(
-                    ask.expires_at
-                        .as_deref()
-                        .map(|at| note(format!("Expires {}", short_line(at)))),
-                )
-                .children(context),
-        )
-    }
-
-    /// The highlighted ask's note. A click there types into it, even before an answer has started,
-    /// so a note alone can answer by mouse too.
-    fn note_field(&self, ask: &Ask, draft: Option<&Draft>, cx: &Context<Self>) -> Div {
-        let typing = self.answering.typing(&ask.id);
-        let none = TextInput::new(String::new(), LINES);
-        let note = draft.map_or(&none, |draft| draft.note.input());
-        let placeholder = if ask.options.is_empty() {
-            "Type your answer"
-        } else {
-            "Add a note (optional)"
-        };
-        // Only what shows around the caret: laying out the whole of a long paste on every frame
-        // would hold up the window. The answer takes all of it.
-        let composing = (typing && draft.is_some_and(|draft| !draft.busy()))
-            .then(|| self.answering.composition().composing())
-            .flatten();
-        let text = text_input::render(note, composing, typing, placeholder);
-        let id = ask.id.clone();
-        div()
-            .px_2()
-            .py_1()
-            // A box to write in once it is written in, a line until then.
-            .when(typing || note.len() != 0, |field| field.min_h(self.chrome_text().px(44.)))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(if typing { FOCUS_RING } else { HAIRLINE }))
-            .bg(rgb(PANEL))
-            .when(!draft.is_some_and(Draft::busy), |field| {
-                field.cursor(gpui::CursorStyle::IBeam)
-            })
-            .child(text)
-            .when(typing && !draft.is_some_and(Draft::busy), |field| {
-                field.relative().child(input_handler(cx))
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if event.click_count == 1 {
-                        viewer.click_note(&id);
-                        cx.notify();
-                    }
-                }),
-            )
-    }
-
-    /// The buttons that send or drop the answer being composed, and below them how it stands, on a
-    /// line kept for it whether or not it says anything. So keeping an answer for a question that
-    /// changed moves nothing, even in a drawer scrolled to its end, and the second press of a
-    /// double click lands where the first did.
-    fn draft_panel(&self, ask: &Ask, draft: &Draft, cx: &Context<Self>) -> Div {
-        let busy = draft.busy();
-        let chrome = self.chrome_text();
-        let review = self.answering.review(ask);
-        // Clipped like the drawer's other lines, so that a glyph's edge never leaves the row's padding.
-        let line = |text: String, color: u32| {
-            div()
-                .overflow_hidden()
-                .text_size(chrome.px(11.))
-                .text_color(rgb(color))
-                .child(text)
-        };
-        let button = |label: &'static str, enabled: bool| {
-            div()
-                .flex_none()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(HAIRLINE))
-                .bg(rgb(RAISED))
-                .text_color(rgb(if enabled { INK } else { MUTED }))
-                .when(enabled, |button| button.cursor_pointer())
-                .child(label)
-        };
-        let (send_id, drop_id) = (ask.id.clone(), ask.id.clone());
-        let status = if let Some(review) = review {
-            // On one line, as tall as the line left once it is kept.
-            line(review.notice().into(), STALE).truncate()
-        } else if self.answering.pasting(&ask.id) {
-            line("Waiting for the clipboard…".into(), MUTED)
-        } else {
-            match &draft.phase {
-                Phase::Ready => line("\u{a0}".into(), MUTED),
-                Phase::Sending => line("Sending…".into(), MUTED),
-                Phase::Sent => line("Answered. Waiting for the board…".into(), MUTED),
-                Phase::Failed(problem) => line(problem.clone(), ERROR),
-            }
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .children((!matches!(draft.phase, Phase::Sent)).then(|| {
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        button(
-                            if review.is_some() {
-                                "Keep answer"
-                            } else {
-                                "Answer"
-                            },
-                            review.is_some() || self.answering.can_send(ask),
-                        )
-                        // As wide for either label, so that Cancel stays where it is.
-                        .flex()
-                        .justify_center()
-                        .min_w(chrome.px(100.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                // A double click is one press: it cannot both keep and send.
-                                if event.click_count == 1 {
-                                    viewer.confirm(&send_id, window, cx);
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                    )
-                    .child(button("Cancel", !busy).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            if event.click_count == 1 {
-                                viewer.answering.discard(&drop_id);
-                                cx.notify();
-                            }
-                        }),
-                    ))
-            }))
-            .child(status)
-    }
-
     fn read_error(err: TransportError) -> String {
         eprintln!("board.get failed: {err}");
         err.to_string()
@@ -2586,6 +2419,10 @@ impl Viewer {
                         {
                             return;
                         }
+                        if viewer.skip_closed_board(&update, window, cx) {
+                            cx.notify();
+                            return;
+                        }
                         viewer.availability = match update {
                             BoardUpdate::RestoreRefused { root, message } => {
                                 if viewer.connection.local() {
@@ -2620,6 +2457,7 @@ impl Viewer {
                                     Availability::Connecting
                                 } else {
                                     viewer.board_tabs.retry_succeeded();
+                                    viewer.board_tabs.reopening = false;
                                     if !matches!(viewer.target, BoardTarget::HostOnly) {
                                         viewer.connection.ready(None, None);
                                     }
@@ -2646,6 +2484,9 @@ impl Viewer {
                                 let manual = viewer.connection.connect_pending();
                                 viewer.host_failed(&error, cx);
                                 if !manual {
+                                    if viewer.board_tabs.reopening_failed() {
+                                        viewer.show_unreached(error.clone(), window, cx);
+                                    }
                                     viewer.schedule_board_retry(window, cx);
                                 }
                                 Availability::Disconnected(error)
@@ -2707,6 +2548,8 @@ impl Viewer {
                                         viewer.show_link_target_in(id, frame, viewer.navigation_viewport(window));
                                     } else if let Finished::Code(id) = &finished {
                                         viewer.code_opened(id, window);
+                                    } else if let Finished::Editor(id) = &finished {
+                                        viewer.editor_opened(id, window);
                                     } else {
                                         viewer.finish_edit(finished);
                                     }
@@ -2723,6 +2566,7 @@ impl Viewer {
                             }
                         };
                         viewer.sync_attention_tabs(window, cx);
+                        viewer.sync_work(cx);
                         viewer.resume_prompts(cx);
                         viewer.sync_previews(window);
                         viewer.sync_browser_streams(window, cx);
@@ -2761,8 +2605,10 @@ impl Viewer {
         // The window has closed, so no key is its, and the application quits once this ends.
         self.save_board_viewport();
         let viewports = self.board_tabs.stop();
+        let agent_calls = self.agent_calls.stop();
         let notifications = self.notifications.stop();
         let preferences = self.preference_write.take();
+        let setting = self.setting_write.take();
         self.code_input = CodeInput::default();
         #[cfg(target_os = "linux")]
         {
@@ -2778,6 +2624,7 @@ impl Viewer {
         let images = self.images.stop();
         let terminals = self.terminals.stop(&self.browsers);
         let browsers = self.browsers.stop();
+        let work = self.work.stop();
         let web = self.web.stop();
         let code = self.code.stop();
         let code_nav = self.code_nav.stop();
@@ -2796,6 +2643,7 @@ impl Viewer {
             images.await;
             web.await;
             browsers.await;
+            work.await;
             code.await;
             code_nav.await;
             changes.await;
@@ -2803,10 +2651,14 @@ impl Viewer {
             notes.await;
             clipboard.await;
             viewports.await;
+            agent_calls.await;
             if let Some(notifications) = notifications {
                 notifications.await;
             }
             if let Some(write) = preferences {
+                write.await;
+            }
+            if let Some(write) = setting {
                 write.await;
             }
             #[cfg(unix)]
@@ -2815,7 +2667,7 @@ impl Viewer {
     }
 
     fn viewport(&self, window: &Window) -> Frame {
-        self.canvas_for(window, self.drawer)
+        self.canvas_for(window, self.work.open)
     }
 
     fn compact_footer(&self, width: Pixels) -> bool {
@@ -2827,13 +2679,21 @@ impl Viewer {
         if self.hide_board_chrome {
             return 0.;
         }
-        let base = if self.live.is_some() && self.compact_footer(width) { FOOTER + 20. } else { FOOTER };
+        let base = if self.slim_footer() {
+            footer::SLIM
+        } else if self.live.is_some() && self.compact_footer(width) {
+            FOOTER + 20.
+        } else {
+            FOOTER
+        };
         base * f64::from(self.chrome_text().percent()) / 100.
     }
 
-    fn canvas_for(&self, window: &Window, drawer: bool) -> Frame {
+    fn canvas_for(&self, window: &Window, panel: bool) -> Frame {
         let size = window.viewport_size();
-        canvas(size.width.into(), size.height.into(), drawer, self.footer_height(size.width))
+        let width = f64::from(size.width);
+        let panel = if panel { self.work.width(width) } else { 0. };
+        canvas(width, size.height.into(), panel, self.work.side(), self.footer_height(size.width))
     }
 
     fn composer_dock_height(&self) -> f64 {
@@ -2841,7 +2701,13 @@ impl Viewer {
     }
 
     fn composer_visible(&self) -> bool {
-        self.scene.is_some() && (!self.hide_board_chrome || self.composer.focused())
+        self.scene.is_some() && (self.composer.focused() || !self.hide_board_chrome
+            && (settings::get().prompt_bar == settings::PromptBar::Always || self.composer.in_use()))
+    }
+
+    /// Whether no tile waits for content of its own.
+    fn previews_idle(&self) -> bool {
+        self.images.idle() && self.code.idle() && self.changes.idle() && self.notes.idle()
     }
 
     fn navigation_viewport(&self, window: &Window) -> Frame {
@@ -2977,7 +2843,7 @@ impl Viewer {
         }
         self.sync_browser_chrome();
         self.generation += 1;
-        if self.drawer {
+        if self.work.open && (self.drawer_cursor.is_some() || self.drawer && !self.work.highlighted()) {
             let asks = self.open_asks();
             // An ask that leaves hands its row to the one that takes its place.
             let focus = drawer_index(asks, self.drawer_cursor.as_deref(), old_focus.unwrap_or(0));
@@ -2993,9 +2859,11 @@ impl Viewer {
         self.scene.as_ref().map_or(&[], |scene| &scene.asks)
     }
 
+    /// Puts the keys in the work panel, which opens for it, or takes them out.
     fn set_drawer(&mut self, open: bool) {
         self.drawer = open;
         if open {
+            self.work.open = true;
             self.attention.focus_tile = None;
             self.terminals.blur();
             self.browsers.blur();
@@ -3007,12 +2875,11 @@ impl Viewer {
             // A drawer that opens again must not find the keyboard typing into a note.
             self.answering.release();
         }
-        let focus = if open {
-            drawer_index(self.open_asks(), self.selection.single(), 0)
-        } else {
-            None
-        };
-        self.focus_drawer(focus);
+        if open {
+            self.focus_drawer(drawer_index(self.open_asks(), self.selection.single(), 0));
+        } else if !self.work.open {
+            self.focus_drawer(None);
+        }
     }
 
     fn focus_drawer(&mut self, index: Option<usize>) {
@@ -3022,9 +2889,7 @@ impl Viewer {
         }
         // An answer keeps the keys only while its row is highlighted.
         self.answering.highlight(self.drawer_cursor.as_deref());
-        if let Some(index) = index {
-            self.drawer_scroll.scroll_to_item(index);
-        }
+        self.work.follow_ask(self.drawer_cursor.as_deref());
     }
 
     fn activate_ask(&mut self, index: usize, viewport: Frame) {
@@ -3285,6 +3150,7 @@ impl Viewer {
             return;
         };
         if let Some(ask) = Self::open_ask(&self.scene, &id) {
+            self.answering.place = Place::Panel;
             self.answering.begin(ask);
             self.reveal(&id);
         }
@@ -3293,11 +3159,8 @@ impl Viewer {
     /// Scrolls the drawer so that the whole of the highlighted ask's row shows: an answer in
     /// progress makes its row taller than the ask's detail.
     fn reveal(&self, ask_id: &str) {
-        if !self.drawer || self.drawer_cursor.as_deref() != Some(ask_id) {
-            return;
-        }
-        if let Some(index) = ask_index(self.open_asks(), Some(ask_id)) {
-            self.drawer_scroll.scroll_to_item(index);
+        if self.drawer_cursor.as_deref() == Some(ask_id) {
+            self.work.reveal();
         }
     }
 
@@ -3391,12 +3254,17 @@ impl Viewer {
                     && self.scene.as_ref().and_then(|scene| scene.object(&id))
                         .is_some_and(|object| object.kind == Kind::Terminal) =>
             {
-                self.terminals.focus(id)
+                self.type_in_terminal(id)
             }
             PriorInput::Browser(ticket) => {
                 self.browsers.resume_typing(ticket, self.selection.single())
             }
-            PriorInput::Ask { id, typing } if self.drawer_cursor.as_deref() == Some(&id) => {
+            PriorInput::Ask { id, typing }
+                if match self.answering.place {
+                    Place::Panel => self.drawer_cursor.as_deref() == Some(&id),
+                    Place::Tile => self.selection.single() == Some(id.as_str()),
+                } =>
+            {
                 self.answering.resume(&id, typing);
             }
             _ => {}
@@ -3439,12 +3307,12 @@ impl Viewer {
     fn failure(&self, error: &TransportError, view: View) -> String {
         match (error, &self.availability) {
             (TransportError::Unsent, Availability::Closed) => {
-                "The host closed this board. Answer again once it reopens.".into()
+                "Not sent: the board is closed".into()
             }
             (TransportError::Unsent, _)
                 if view.0 == self.link && view != self.answering.view() =>
             {
-                "The host closed this board and opened it again: nothing was sent. Check the ask, then answer again.".into()
+                "Not sent: the board reopened".into()
             }
             _ => explain(error),
         }
@@ -3730,14 +3598,23 @@ impl Viewer {
         if self.shortcuts.is_open() {
             cx.stop_propagation();
             self.shortcut_key(key, held, cx);
+        } else if self.settings_window.is_some() {
+            cx.stop_propagation();
+            self.settings_key(key, window, cx);
         } else if self.open_menu.is_some() {
             cx.stop_propagation();
             self.menu_key(&event.keystroke, window, cx);
+        } else if self.context_menu.is_some() {
+            cx.stop_propagation();
+            self.context_key(&event.keystroke, held, window, cx);
         } else if self.browser_chrome.active() {
             let held = self.answering.held(&event.keystroke, held);
             self.browser_chrome_key(&typed_key(event), held, window, cx);
         } else if dialog_open {
             self.take_key(event, held, window, cx);
+        } else if !held && self.context_menu_key(key, window) {
+            cx.stop_propagation();
+            self.context_menu_from_key(window, cx);
         } else {
             let heading = action.and_then(Action::walk_heading);
             if let Some(heading) = heading
@@ -3756,12 +3633,13 @@ impl Viewer {
                     return;
                 }
             }
-            let tile_command = action == Some(Action::LeaveTile)
+            let tile_command = matches!(action, Some(Action::LeaveTile | Action::ZoomContentIn | Action::ZoomContentOut
+                | Action::ResetContentZoom))
                 || matches!(action, Some(Action::Address | Action::ReloadPage))
                     && self.browser_typing(window).is_some();
             // The physical editing chords still belong to the tile after a canvas rebind.
             if (!tile_command || Replay::shortcut(key).is_some())
-                && (self.terminal_key(event, held, cx) || self.browser_key(event, held, window, cx))
+                && (self.terminal_key(event, held, window, cx) || self.browser_key(event, held, window, cx))
             {
                 return;
             }
@@ -3816,6 +3694,7 @@ impl Viewer {
             cx.stop_propagation();
         } else {
             self.browser_key_up(key, window, cx);
+            self.terminal_key_up(key, window);
         }
         self.answering.key_up(key);
         if key.key == "space" {
@@ -3965,8 +3844,9 @@ impl Viewer {
         .absolute()
     }
 
-    fn dialogs(&self) -> [bool; 11] {
+    fn dialogs(&self) -> [bool; 12] {
         [
+            self.settings_window.is_some(),
             self.switcher.is_some(),
             self.find.is_some(),
             self.inspector.is_some(),
@@ -3976,7 +3856,7 @@ impl Viewer {
             self.browsers.dialog().is_some(),
             self.shortcuts.is_open(),
             self.browser_chrome.active(),
-            self.open_menu.is_some(),
+            self.open_menu.is_some() || self.context_menu.is_some(),
             self.restart_confirmation.is_some(),
         ]
     }
@@ -4067,6 +3947,12 @@ impl Viewer {
         {
             self.begin_answer();
         }
+        self.answering.follow_selection(self.selection.single());
+        if !repeats && self.take_up_tile(&typed) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let asks = self.scene.as_ref().map_or(&[][..], |scene| &scene.asks);
         match self.answering.key(asks, &typed, held) {
             Act::Pass => {}
@@ -4075,6 +3961,9 @@ impl Viewer {
                 cx.stop_propagation();
                 if let Some(id) = self.drawer_cursor.clone() {
                     self.reveal(&id);
+                }
+                if let Keys::Compose { ask, .. } = self.answering.keys() {
+                    self.reveal_on_tile(ask);
                 }
                 cx.notify();
                 return;
@@ -4112,6 +4001,15 @@ impl Viewer {
                 cx.notify();
                 return;
             }
+        }
+        let mods = event.keystroke.modifiers;
+        if self.drawer && event.keystroke.key == "tab" && (!mods.modified() || mods == gpui::Modifiers::shift()) {
+            cx.stop_propagation();
+            if !repeats {
+                self.step_work_button(mods.shift);
+                cx.notify();
+            }
+            return;
         }
         if self.focus_note_tab(&event.keystroke, repeats, window, cx) {
             cx.stop_propagation();
@@ -4220,21 +4118,13 @@ impl Viewer {
                 );
             }
             "home" => self.fit_board(viewport),
+            key @ ("left" | "right") if self.drawer && !repeats && self.work.highlighted() => self.fold_work(key == "left", cx),
             "left" => self.camera.pan([64., 0.]),
             "right" => self.camera.pan([-64., 0.]),
-            key @ ("up" | "down" | "k" | "j") if self.drawer && !self.open_asks().is_empty() => {
-                let previous = matches!(key, "up" | "k");
-                let index = step_ask(self.open_asks(), self.drawer_cursor.as_deref(), previous);
-                self.focus_drawer(index);
-            }
+            key @ ("up" | "down" | "k" | "j") if self.drawer => self.step_work(matches!(key, "up" | "k")),
             "up" => self.camera.pan([0., 64.]),
             "down" => self.camera.pan([0., -64.]),
-            "enter" if self.drawer => {
-                let Some(index) = ask_index(self.open_asks(), self.drawer_cursor.as_deref()) else {
-                    return;
-                };
-                self.activate_ask(index, viewport);
-            }
+            "enter" if self.drawer && !repeats => self.activate_work(window, cx),
             "n" => {
                 let previous = event.keystroke.modifiers.shift;
                 let Some(index) = step_ask(self.open_asks(), self.selection.single(), previous)
@@ -4244,7 +4134,7 @@ impl Viewer {
                 self.activate_ask(index, viewport);
             }
             "b" if !repeats => return self.app_action(Action::OpenBoard, window, cx),
-            "escape" if self.drawer => self.set_drawer(false),
+            "escape" if self.drawer => self.toggle_work(cx),
             "escape" if self.hide_board_chrome && !repeats => {
                 return self.app_action(Action::HideBoardChrome, window, cx);
             }
@@ -4257,7 +4147,7 @@ impl Viewer {
                 self.selection.clear();
                 self.edits.stroke_notice = None;
             }
-            "h" if !repeats => self.set_drawer(!self.drawer),
+            "h" if !repeats => self.toggle_work(cx),
             "q" => window.remove_window(),
             _ => return,
         }
@@ -4417,7 +4307,12 @@ impl Viewer {
     }
 
     fn edit_scene(&self) -> Option<&Scene> {
-        if self.drawer || self.draining_current_board() || self.dialogs().into_iter().any(|open| open) {
+        self.writable_scene().filter(|_| !self.drawer)
+    }
+
+    /// The board that a press can edit, also while the work panel has the keys.
+    fn writable_scene(&self) -> Option<&Scene> {
+        if self.draining_current_board() || self.dialogs().into_iter().any(|open| open) {
             return None;
         }
         editable(&self.availability, &self.scene)
@@ -4450,6 +4345,7 @@ impl Viewer {
         }
         self.browser_chrome.reset();
         self.open_menu = None;
+        self.context_menu = None;
         self.tool = Tool::Select;
         if self.drag.take().is_some_and(|drag| drag.canvas()) {
             self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
@@ -4687,6 +4583,9 @@ impl Viewer {
             self.pick_drag(position, event.click_count, event.modifiers.shift)
                 .or_else(|| (self.tool == Tool::Move).then_some(Drag::Pan(position)))
         });
+        if self.answering.leave_tile(self.selection.single()) {
+            cx.notify();
+        }
         if self.drag.as_ref().is_some_and(Drag::canvas) {
             self.terminals.cancel_scroll(&self.browsers);
         }
@@ -4702,22 +4601,36 @@ impl Viewer {
     }
 
     fn press_terminal_button(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open_menu.is_none() && !self.dialogs().into_iter().any(|open| open)
-            && self.viewport(window).contains(xy(event.position))
-            && self.terminal_press(event, window, cx)
-        {
+        if self.dialogs().into_iter().any(|open| open) || !self.viewport(window).contains(xy(event.position)) {
+            return;
+        }
+        if self.drawer && event.button == MouseButton::Right {
+            self.set_drawer(false);
+        }
+        if self.browser_press(event) {
+            self.terminals.blur();
+            self.acknowledge_selection(false, cx);
+            cx.notify();
+        } else if self.terminal_press(event, window, cx) {
             self.code_input = CodeInput::default();
             self.release_composer();
             self.browsers.blur();
             self.keyboard.focus(window, cx);
+        } else if event.button == MouseButton::Right {
+            self.context_press(event, window, cx);
         }
     }
 
     fn release_terminal_button(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.terminal_release(event, window, cx);
+        if !self.terminal_release(event, window, cx) {
+            self.browser_release(event, cx);
+        }
     }
 
     fn release_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.size_work(event.position.x.into(), false, cx) {
+            return;
+        }
         if self.terminal_release(event, window, cx) || self.code_drag(event.position, false, window, cx)
             || self.browser_release(event, cx)
         {
@@ -4838,6 +4751,9 @@ impl Viewer {
     }
 
     fn move_drag(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.size_work(event.position.x.into(), event.dragging(), cx) {
+            return;
+        }
         if std::mem::take(&mut self.review.redrawn) {
             cx.notify();
         }
@@ -4901,9 +4817,12 @@ impl Viewer {
     }
 
     fn toggle_zoom_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialogs().into_iter().any(|open| open) {
-            return;
+        if !self.dialogs().into_iter().any(|open| open) {
+            self.change_zoom_limit(window, cx);
         }
+    }
+
+    fn change_zoom_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let anchor = center(self.viewport(window));
         let enabled = !self.expanded_zoom();
         if !enabled && self.camera.zoom() > 1. {
@@ -4918,6 +4837,40 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Reads the settings file now and whenever it changes.
+    fn follow_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.config_dir.clone() else { return };
+        #[cfg(target_os = "linux")]
+        let changes = settings::watch(dir.clone());
+        cx.spawn(async move |this, cx| loop {
+            let from = dir.clone();
+            let read = smol::unblock(move || settings::load(&from, &crate::ghostty::Places::here())).await;
+            let shown = this.update(cx, |viewer, cx| match read {
+                Ok(read) => viewer.show_settings(read, cx),
+                Err(error) => {
+                    viewer.edits.notice = Some(error.into());
+                    cx.notify();
+                }
+            });
+            if shown.is_err() {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if changes.recv().await.is_err() {
+                return;
+            }
+            #[cfg(not(target_os = "linux"))]
+            return;
+        }).detach();
+    }
+
+    fn show_settings(&mut self, settings: settings::Settings, cx: &mut Context<Self>) {
+        if settings::install(settings) {
+            cx.refresh_windows();
+            cx.notify();
+        }
+    }
+
     fn chrome_text(&self) -> ChromeTextSize {
         self.chrome_text.unwrap_or_default()
     }
@@ -4926,9 +4879,13 @@ impl Viewer {
         let current = self.chrome_text();
         let next = current.adjusted(action);
         if next != current || self.chrome_text.is_none() && action == Action::ResetChromeTextSize {
-            self.chrome_text = Some(next);
-            self.save_preference(CHROME_TEXT_PREFERENCE, next.percent());
+            self.set_chrome_text(next);
         }
+    }
+
+    fn set_chrome_text(&mut self, size: ChromeTextSize) {
+        self.chrome_text = Some(size);
+        self.save_preference(CHROME_TEXT_PREFERENCE, size.percent());
     }
 
     fn diagonal_scrolling(&self) -> bool {
@@ -5058,7 +5015,8 @@ impl Viewer {
             };
             return (scene.bg(rgb(BOARD)).child(notice), String::new());
         };
-        let scene = scene.child(scene_chrome::dot_grid(self.camera));
+        let picturing = self.picture.is_some();
+        let scene = if picturing { scene.bg(rgb(BOARD)) } else { scene.child(scene_chrome::dot_grid(self.camera)) };
         let zoom = self.camera.zoom();
         let card_text = CardText::new(chrome, zoom);
         let view = PaintBounds::viewport(self.camera, viewport);
@@ -5078,6 +5036,7 @@ impl Viewer {
         let can_read_notes = matches!(self.availability, Availability::Live) && !board.closed;
         let changes_keys = self.changes_keys().is_some();
         let mut in_view = 0;
+        let mut images_in_view = false;
         let mut handles = None;
         let marquee = match &self.drag {
             Some(Drag::Marquee(pointer)) => pointer.bounds(viewport),
@@ -5095,6 +5054,7 @@ impl Viewer {
             && selected_count == 1
             && self.terminals.typing().is_none()
             && !browser_typing
+            && !picturing
             && self.edit_scene().is_some();
         let preview = match &self.drag {
             Some(Drag::Object(gesture)) => gesture.preview(),
@@ -5105,16 +5065,19 @@ impl Viewer {
         self.notes.begin(board.objects.len(), objects, |object| {
             let Some(frame) = object.drawable_frame() else { return false };
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
-            NoteLayout::new(self.camera.screen_frame(frame), zoom)
+            NoteLayout::at(self.camera.screen_frame(frame), zoom, object.content_zoom)
                 .is_some_and(|layout| viewport.intersects(layout.rows))
         });
         let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
-        let mut overview = Vec::new();
+        let mut overview = Overview::new(chrome);
+        // Names of groups whose own title is too small, above their frames and over all tiles.
+        let mut group_names = Vec::new();
         let has_attention = !self.board_tabs.active_attention().is_empty();
         for item in paint_order(candidates, ink) {
             let object = match item {
+                Paint::Ink(_) if self.picture.as_ref().is_some_and(|picture| !picture.ink) => continue,
                 Paint::Ink(tiles) => {
-                    flush_overview(&mut overview, &mut children);
+                    overview.flush(&mut children);
                     children.push(ink_layer(tiles).into_any_element());
                     continue;
                 }
@@ -5146,7 +5109,7 @@ impl Viewer {
                 }
                 hit
             } else {
-                self.selection.contains(&object.id)
+                !picturing && self.selection.contains(&object.id)
             };
             if is_selected && resize && resizable(object) {
                 handles = Some(frame);
@@ -5166,6 +5129,7 @@ impl Viewer {
                     let tier = image_tiles::tier(body, scale);
                     let (shown, wanted) = self.images.observe(object, tier);
                     art = shown;
+                    images_in_view |= !rendered;
                     if can_fetch && wanted && !rendered && board.opening.is_some()
                         && matches!(self.availability, Availability::Live) && !board.closed
                     {
@@ -5175,6 +5139,8 @@ impl Viewer {
                         let undrawn = self.images.undrawn(&object.id);
                         if let Some(local) = self.web.observe(object, zoom * f64::from(scale), undrawn) {
                             art = local;
+                        } else if matches!(art, ImageArt::Static) && self.images.asking() {
+                            art = ImageArt::Local(None, Some("Loading…".into()));
                         }
                         let body = image_body(frame);
                         content = self.browsers.paint(object, body).zip(self.browsers.local_image()).map(|(painted, image)| {
@@ -5189,9 +5155,12 @@ impl Viewer {
                 && let Some(body) = browser_tiles::body(frame, zoom)
                 && viewport.intersects(body)
             {
-                browsers.push((object, browser_tiles::scale(object, body, scale)));
-                if let Some(painted) = self.browsers.paint(object, browser_tiles::local_body(frame)) {
-                    content = Some(div().absolute().top_0().left_0().size_full().child(painted));
+                browsers.push((object, browser_tiles::Look::of(object, body, zoom, scale)));
+                let body = browser_tiles::local_body(frame);
+                if let Some(painted) = self.browsers.paint(object, body) {
+                    content = Some(div().absolute().top_0().left_0().size_full().cursor(self.browsers.cursor(object)).child(painted));
+                } else {
+                    content = self.browser_blank(object, body, cx);
                 }
                 notice = self.browser_notice(object, cx);
             }
@@ -5223,7 +5192,7 @@ impl Viewer {
             }
             if object.kind == Kind::Note
                 && object.problem().is_none()
-                && let Some(layout) = NoteLayout::new(frame, zoom)
+                && let Some(layout) = NoteLayout::at(frame, zoom, object.content_zoom)
                 && viewport.intersects(layout.rows)
             {
                 let (body, wanted) = self.notes.observe(object, layout, cx);
@@ -5234,6 +5203,9 @@ impl Viewer {
                 if self.notes.wants_diagram(object, can_read_notes) {
                     diagrams.push(object);
                 }
+            }
+            if object.kind == Kind::Question {
+                content = self.question_tile(board, object, frame, zoom, cx);
             }
             if object.kind == Kind::Diagram && titled(frame, zoom) && frame.h >= PREVIEW_HEIGHT {
                 let body = graph_body(frame);
@@ -5246,16 +5218,25 @@ impl Viewer {
                     .px_1().rounded(px(3.)).bg(rgb(PANEL)).text_size(px(11.))
                     .truncate().child(*message));
             }
+            // Its content is still kept above, so nothing starts over after the picture.
+            if self.picture.as_ref().is_some_and(|picture| picture.hides(&object.id)) {
+                continue;
+            }
             let tile = if drawing(&object.kind) {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
                 Some(drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving).into_any_element())
             } else if !is_selected && object.kind != Kind::Group && notice.is_none()
                 && !titled(frame, zoom) && frame.w >= 2. && frame.h >= 2.
             {
-                overview.push(frame);
+                overview.push(frame, &mut children);
                 None
             } else {
-                let author = (!self.hide_board_chrome && zoom >= 0.5).then(|| {
+                if object.kind == Kind::Group && !titled(frame, zoom) && frame.w >= 40. {
+                    group_names.push((frame, SharedString::from(short_line(object.title()).to_string())));
+                }
+                // A question's own title bar says who asks.
+                let question = object.kind == Kind::Question && content.is_some();
+                let author = (!self.hide_board_chrome && zoom >= 0.5 && !question).then(|| {
                     object.author_name(board).filter(|_| {
                         let (header, sides) = if object.kind == Kind::Group {
                             (GROUP_HEADER * zoom, 28. * zoom)
@@ -5267,26 +5248,39 @@ impl Viewer {
                 }).flatten();
                 Some(card(object, frame, zoom, is_selected, &card_text, CardContent {
                     terminal, image: art, preview: content, author, browser_typing: browser_typing && is_selected,
-                    title: self.code.follow_title(object),
+                    title: if question { Some("") } else { self.code.follow_title(object) },
                 }, window)
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
                     .children(notice)
                     .into_any_element())
             };
             if let Some(tile) = tile {
-                flush_overview(&mut overview, &mut children);
+                overview.flush(&mut children);
                 children.push(tile);
             }
-            if has_attention
+            if !drawing(&object.kind) && object.kind != Kind::Group && !titled(frame, zoom) {
+                overview.name(frame, || {
+                    question::overview(board, object)
+                        .unwrap_or_else(|| self.code.follow_title(object).map_or_else(|| short_name(object), short_line))
+                });
+            }
+            if has_attention && !picturing
                 && let Some(reason) = attention::reason(board, object)
                 && (!matches!(reason, attention::Reason::Blocked | attention::Reason::Done) || !titled(frame, zoom))
             {
-                flush_overview(&mut overview, &mut children);
+                overview.flush(&mut children);
                 children.push(attention::dot(reason).absolute()
                     .left(pixels(frame.x + 3.)).top(pixels(frame.y - 4.)).into_any_element());
             }
         }
-        flush_overview(&mut overview, &mut children);
+        overview.flush(&mut children);
+        children.extend(group_names.into_iter().map(|(frame, name)| {
+            let line = chrome.px(16.);
+            div().absolute().left(pixels(frame.x)).top(pixels(frame.y) - line).h(line).max_w(pixels(frame.w.max(160.)))
+                .truncate().text_size(chrome.px(11.)).line_height(line).font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(MUTED)).child(name).into_any_element()
+        }));
+        let watch_images = images_in_view && matches!(self.availability, Availability::Live);
         let browser_dialog = self.browsers.visible(&board.board, &browsers, window, cx);
         if matches!(self.availability, Availability::Live) && !board.closed {
             self.web.draw(board, window, cx);
@@ -5320,7 +5314,7 @@ impl Viewer {
             }
         }
         let mut scene = scene.children(children);
-        if let Some(group) = group
+        if let Some(group) = group.filter(|_| !picturing)
             && let Some(frame) = group.drawable_frame()
         {
             let frame = preview.map_or(frame, |gesture| gesture.shown(group, frame));
@@ -5335,7 +5329,7 @@ impl Viewer {
             let frame = self.camera.screen_frame(frame);
             viewport.intersects(frame).then_some((frame, strength))
         });
-        if let Some((frame, strength)) = flash {
+        if let Some((frame, strength)) = flash.filter(|_| !picturing) {
             scene = scene.child(scene_chrome::flash(frame, zoom, strength));
             self.reveal.as_mut().unwrap().schedule(cx);
         } else {
@@ -5363,7 +5357,7 @@ impl Viewer {
                     .h(pixels(area.h.max(1.)))
                     .border_1()
                     .border_color(rgb(MUTED))
-                    .bg(rgba((MUTED << 8) | 0x20)),
+                    .bg(tint(MUTED, 0x20)),
             );
         }
         if let Some(Drag::Draw(gesture)) = &self.drag
@@ -5379,18 +5373,9 @@ impl Viewer {
             Some(Drag::Lasso(lasso)) => scene = scene.child(freehand_preview(lasso.path.points(), ACCENT, true)),
             _ => {}
         }
-        let percent = zoom * 100.;
-        let (limit, decimals) = if percent < 0.1 {
-            ("<", 1)
-        } else if zoom < Camera::ZOOM_PRESETS[0] {
-            ("", 2)
-        } else {
-            ("", 0)
-        };
-        let percent = percent.max(0.1);
         let mut status = format!(
-            "Rev {}   ·   {limit}{percent:.decimals$}%   ·   {} of {} in view",
-            board.revision, in_view, board.objects.len(),
+            "Rev {}   ·   {}   ·   {} of {} in view",
+            board.revision, zoom_text(zoom), in_view, board.objects.len(),
         );
         if let Some(group) = group {
             status.push_str("   ·   ");
@@ -5405,118 +5390,10 @@ impl Viewer {
         if browser_dialog {
             self.sync_browser_dialog(window, cx);
         }
+        if watch_images {
+            self.watch_images(window, cx);
+        }
         (scene, status)
-    }
-
-    fn needs_you(&self, width: f64, cx: &mut Context<Self>) -> impl IntoElement {
-        let asks = self.open_asks();
-        let chrome = self.chrome_text();
-        let rows = asks.iter().map(|ask| {
-            let id = ask.id.clone();
-            let focused = self.drawer_cursor.as_ref() == Some(&ask.id);
-            let selected = self.selection.contains(&ask.id);
-            div()
-                .p_2()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(if selected {
-                    ACCENT
-                } else if focused {
-                    FOCUS_RING
-                } else {
-                    HAIRLINE
-                }))
-                .bg(rgb(if focused { HIGHLIGHT } else { TILE }))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(chrome.px(13.))
-                        .child(short_line(&ask.question)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .text_size(chrome.px(11.))
-                        .text_color(rgb(MUTED))
-                        .children(
-                            ask.asker
-                                .as_deref()
-                                .map(|asker| div().min_w_0().truncate().child(short_line(asker))),
-                        )
-                        .children(ask.model.as_deref().map(|model| {
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .px_1()
-                                .rounded(px(4.))
-                                .bg(rgb(RAISED))
-                                .child(short_line(model))
-                        }))
-                        .when(ask.frame.is_none(), |line| {
-                            line.child(div().flex_none().child("off-canvas"))
-                        }),
-                )
-                .when(focused, |row| row.children(self.ask_detail(ask, cx)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
-                        // The second press of a double click lands where the first did, which a
-                        // control may have just left, as when keeping an answer: it does nothing.
-                        if event.click_count > 1 {
-                            return;
-                        }
-                        // A click on the row, off its controls, takes the keys from its note
-                        // and its options, as a click beside a text field does.
-                        viewer.answering.release();
-                        if let Some(index) = ask_index(viewer.open_asks(), Some(&id)) {
-                            viewer.activate_ask(index, viewer.viewport(window));
-                        }
-                        cx.notify();
-                    }),
-                )
-        });
-        // The left hairline takes a pixel of the padding, so rows keep their place.
-        div()
-            .absolute()
-            .top_0()
-            .right_0()
-            .bottom_0()
-            .w(pixels(width))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .pl(px(11.))
-            .border_l_1()
-            .border_color(rgb(HAIRLINE))
-            .bg(rgb(PANEL))
-            .child(
-                div()
-                    .text_size(chrome.px(16.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(format!("Needs you ({})", asks.len())),
-            )
-            .when(asks.is_empty(), |panel| {
-                panel.child(
-                    div()
-                        .text_size(chrome.px(13.))
-                        .text_color(rgb(MUTED))
-                        .child("Nothing needs you"),
-                )
-            })
-            .child(
-                div()
-                    .id("needs-you")
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.drawer_scroll)
-                    .children(rows),
-            )
     }
 }
 
@@ -5556,6 +5433,25 @@ fn message_body(title: &'static str, detail: &str, failed: bool, width: Pixels, 
         )
 }
 
+fn zoom_text(zoom: f64) -> String {
+    let percent = zoom * 100.;
+    if percent < 0.1 {
+        "<0.1%".into()
+    } else if zoom < Camera::ZOOM_PRESETS[0] {
+        format!("{percent:.2}%")
+    } else {
+        format!("{percent:.0}%")
+    }
+}
+
+/// What to call `object` where only its name shows: its title, or how a note starts.
+fn short_name(object: &BoardObject) -> String {
+    let start = object.preview().filter(|_| object.kind == Kind::Note && object.own_title().is_none()).and_then(|text| {
+        text.lines().map(|line| line.trim_start_matches(['#', '>', '-', '*', ' ', '\t']).trim()).find(|line| !line.is_empty())
+    });
+    short_line(start.unwrap_or_else(|| object.title()))
+}
+
 fn footer_text(label: &'static str, details: String, compact_tabs: bool) -> (Option<&'static str>, SharedString) {
     if compact_tabs && label == "Live" {
         (Some(label), details.into())
@@ -5584,6 +5480,8 @@ impl Render for Viewer {
         } else {
             self.availability.badge(self.scene.as_ref())
         };
+        self.answering.follow_selection(self.selection.single());
+        self.follow_work_settings();
         let viewport = self.viewport(window);
         if let Some((started, from)) = self.zoom_clamp {
             let remaining = 1. - started.elapsed().as_secs_f64() / 0.14;
@@ -5598,6 +5496,7 @@ impl Render for Viewer {
         self.save_board_viewport();
         let scale = window.scale_factor();
         self.sync_terminals(viewport, window, cx);
+        self.reveal_browser(window, cx);
         self.finish_attention_focus(window);
         self.refresh_attention_dwell(viewport, window, cx);
         #[cfg(target_os = "macos")]
@@ -5650,15 +5549,21 @@ impl Render for Viewer {
         self.refresh_snapshots(window, cx);
         let window_width = window.viewport_size().width;
         let footer_height = self.footer_height(window_width);
-        let drawer_width = if self.drawer {
-            let width = drawer_width(window_width.into());
-            board = board.child(self.needs_you(width, cx));
-            width as f32
-        } else {
-            0.
-        };
+        self.sync_work(cx);
+        self.refresh_work();
+        let panel_width = self.work.width(window_width.into());
+        let mut beside = [0.; 2];
+        if self.work.open {
+            board = board.child(self.work_panel(panel_width, window, cx));
+            beside[usize::from(self.work.side() == Side::Right)] = panel_width as f32;
+        }
+        self.follow_question_times(cx);
         let chrome = self.chrome_text();
-        let status = (!self.hide_board_chrome).then(|| {
+        let slim = (!self.hide_board_chrome && self.slim_footer()).then(|| {
+            let zoom = self.scene.as_ref().map(|_| zoom_text(self.camera.zoom())).unwrap_or_default();
+            self.footer_row((label, status_color), window_width, zoom, cx)
+        });
+        let status = (!self.hide_board_chrome && slim.is_none()).then(|| {
             let compact = self.compact_footer(window_width);
             let (badge, status) = footer_text(label, details, compact && self.live.is_some());
             let status = if self.live.is_none() {
@@ -5678,20 +5583,20 @@ impl Render for Viewer {
                 self.host_pill(cx).when(compact, |pill| pill.max_w(chrome.px(96.)))
             });
             let asks = self.open_asks().len();
-            let needs = (asks > 0 || self.drawer).then(|| {
+            let waiting = self.work.needs;
+            let needs = (waiting > 0 || self.work.open || !compact).then(|| {
                 div()
                     .flex_none()
                     .text_size(chrome.px(13.))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(if waiting > 0 { ACCENT } else { MUTED }))
                     .cursor_pointer()
-                    .child(if compact { format!("Needs you ({asks})") } else { format!("Needs you ({asks})   ·   H") })
+                    .child(if compact { format!("Needs you ({waiting})") } else { format!("Needs you ({waiting})   ·   H") })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
                             if event.click_count == 1 {
-                                viewer.set_drawer(!viewer.drawer);
-                                cx.notify();
+                                viewer.toggle_work(cx);
                             }
                         }),
                     )
@@ -5723,7 +5628,7 @@ impl Render for Viewer {
             .relative()
             .flex()
             .flex_col()
-            .font_family(".SystemUIFont")
+            .font_family(settings::ui_font())
             .text_color(rgb(INK))
             .track_focus(&self.keyboard)
             .on_action(cx.listener(Self::menu_invoke))
@@ -5745,6 +5650,9 @@ impl Render for Viewer {
                 if !event.modifiers.secondary(cx) {
                     viewer.zoom_scroll = 0.;
                 }
+            }))
+            .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, _| {
+                viewer.turn_to_panel(event, window);
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
                 let overlay_click = std::mem::take(&mut viewer.overlay_click);
@@ -5795,6 +5703,9 @@ impl Render for Viewer {
                         && (viewer.open_menu.is_some() || viewer.dialogs().into_iter().any(|open| open)
                             || viewer.drag.as_ref().is_some_and(Drag::canvas))
                     {
+                        return;
+                    }
+                    if viewer.over_panel(xy(event.position), window) {
                         return;
                     }
                     viewer.attention.focus_tile = None;
@@ -5851,6 +5762,7 @@ impl Render for Viewer {
                 }),
             )
             .child(board)
+            .children(slim)
             .children(status.map(|(tabs, status, asks)| {
                 div()
                     .flex_none()
@@ -5864,6 +5776,7 @@ impl Render for Viewer {
                     .child(
                         div().flex().items_center().gap_3()
                             .child(status.flex_1().min_w_0())
+                            .children(self.update_item(cx))
                             .children((!self.compact_footer(window_width) && self.edit_scene().is_some()).then(|| {
                                 div().flex_none().px_1().rounded(px(4.)).text_size(chrome.px(11.))
                                     .text_color(rgb(if self.tool == Tool::Move { ACCENT } else { MUTED }))
@@ -5903,7 +5816,9 @@ impl Render for Viewer {
                 div().absolute().left(px(12.)).top(px(12.)).px_2().py_1().rounded(px(4.))
                     .bg(rgb(PANEL)).text_size(chrome.px(12.)).text_color(rgb(STALE)).child(label)
             }))
-            .children(self.composer_visible().then(|| self.composer.render(footer_height, drawer_width, pixels(viewport.h), chrome, cx)))
+            .children(self.terminal_input(cx))
+            .children(self.browser_input(window, cx))
+            .children(self.composer_visible().then(|| self.composer.render(footer_height, beside, pixels(viewport.h), chrome, cx)))
             .children(self.drawing_overlay(viewport, cx))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
@@ -5912,10 +5827,13 @@ impl Render for Viewer {
             .children(self.lifecycle.render(chrome, cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(chrome, cx)))
             .children(self.menu_popup(window, cx))
+            .children(self.context_menu_layer(window, cx))
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
+            .children(self.settings_window.as_ref().map(|settings| settings.render(self, cx)))
             .children(self.browsers.dialog().map(|dialog| dialog.render(chrome, cx)))
-            .children(self.restart_confirmation.as_ref().map(|sheet| restart_sheet(chrome, sheet.focused, cx)));
+            .children(self.restart_confirmation.as_ref().map(|sheet| restart_sheet(chrome, sheet.focused, cx)))
+            .children(self.picture.as_ref().and_then(export::Picture::markers));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
         root
@@ -5928,6 +5846,11 @@ mod tests {
 
     use easl_desktop::BoardSnapshot;
     use serde_json::json;
+
+    /// The board with the work panel closed, or open at 300 px.
+    fn canvas(width: f64, height: f64, panel: bool, footer: f64) -> Frame {
+        super::canvas(width, height, if panel { width.min(300.) } else { 0. }, Side::Right, footer)
+    }
 
     #[test]
     fn author_width_uses_room_left_by_short_titles_and_reserves_a_share_for_long_titles() {
@@ -6265,6 +6188,7 @@ mod tests {
                 invoke(viewer, window, cx, Action::StepDown);
                 assert_eq!(viewer.selection.single(), Some("obj_c"));
 
+                viewer.composer.commit_text(None, "Draft");
                 viewer.composer.dock_height = viewer.viewport(window).h;
                 invoke(viewer, window, cx, Action::StepUp);
                 assert_eq!(viewer.selection.single(), Some("obj_c"));
@@ -6415,7 +6339,7 @@ mod tests {
             press_viewer_key(viewer, window, cx, "enter");
             assert!(matches!(
                 &viewer.answering.draft("obj_ask").unwrap().phase,
-                Phase::Sending
+                crate::answering::Phase::Sending
             ));
             assert_eq!(viewer.composer.text(), "prompt");
         });
@@ -6697,12 +6621,13 @@ mod tests {
                 }])), visible);
                 viewer.camera = Camera::default();
                 viewer.selection.select("obj_edge");
+                viewer.composer.commit_text(None, "Draft");
                 assert!(viewer.composer_visible());
                 assert!(!visible.contains(point));
 
                 press_viewer_key(viewer, window, cx, "ctrl-alt-y");
                 let full = viewer.viewport(window);
-                assert_eq!(full.h - visible.h, FOOTER);
+                assert_eq!(full.h - visible.h, footer::SLIM);
                 assert!(full.contains(point));
                 assert!(!viewer.composer_visible());
                 assert_eq!(viewer.selection.single(), Some("obj_edge"));
@@ -7073,7 +6998,7 @@ mod tests {
             }).unwrap();
             let write = handle.update(cx, |viewer, window, cx| {
                 let before = viewer.viewport(window);
-                assert_eq!(viewer.footer_height(window.viewport_size().width), FOOTER);
+                assert_eq!(viewer.footer_height(window.viewport_size().width), footer::SLIM);
                 assert!(!viewer.diagonal_scrolling());
                 let offset = viewer.camera.offset;
                 viewer.pan_board_scroll([5., 12.], cx);
@@ -7085,7 +7010,7 @@ mod tests {
                     viewer.app_action(Action::IncreaseChromeTextSize, window, cx);
                     assert_eq!(viewer.chrome_text().percent(), expected);
                 }
-                assert_eq!(before.h - viewer.viewport(window).h, 22.);
+                assert_eq!(before.h - viewer.viewport(window).h, footer::SLIM / 2.);
                 viewer.app_action(Action::DecreaseChromeTextSize, window, cx);
                 assert_eq!(viewer.chrome_text().percent(), 130);
                 viewer.app_action(Action::ResetChromeTextSize, window, cx);
@@ -7634,50 +7559,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn context_chips_distinguish_titles_untitled_tiles_and_gone_tiles() {
-        let note = |id, width, title| {
-            json!({
-                "id": id, "type": "note", "z": 1, "rev": 1,
-                "frame": {"x": 0, "y": 0, "w": width, "h": 100},
-                "props": {"title": title},
-            })
-        };
-        let snapshot = json!({
-            "board": "brd_fixture", "root": "/fixture", "revision": 1,
-            "objects": [
-                note("obj_titled", 100, "Release notes"),
-                note("obj_empty", 100, ""),
-                note("obj_hidden", 0, "Hidden notes"),
-                {
-                    "id": "obj_ask", "type": "question", "z": 2, "rev": 1,
-                    "frame": {"x": 0, "y": 200, "w": 100, "h": 100},
-                    "props": {"context": [
-                        {"object": "obj_titled"}, {"object": "obj_empty"},
-                        {"object": "obj_hidden"}, {"object": "obj_missing"},
-                        {"path": "README.md"},
-                    ]},
-                },
-            ],
-        });
-        let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
-        let chips = scene.asks[0]
-            .context
-            .iter()
-            .map(|item| context_chip(&scene, item))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            chips,
-            [
-                ("Release notes".into(), Some("obj_titled".into())),
-                ("obj_empty".into(), Some("obj_empty".into())),
-                ("Hidden notes".into(), None),
-                ("obj_missing (gone)".into(), None),
-                ("README.md".into(), None),
-            ]
-        );
-    }
-
     fn ask(id: &str, frame: Option<Frame>) -> Ask {
         Ask {
             board: "brd_fixture".into(),
@@ -7689,6 +7570,7 @@ mod tests {
             frame,
             options: vec![],
             context: vec![],
+            ask_confidence: false,
             expires_at: None,
         }
     }
@@ -8113,7 +7995,10 @@ mod tests {
     #[test]
     fn narrow_drawer_uses_only_the_window_width_and_keeps_camera_finite() {
         let width = 240.;
-        assert_eq!(drawer_width(width), width);
+        let mut work = work_panel::Work::default();
+        assert_eq!(work.width(width), 0.);
+        work.open = true;
+        assert_eq!(work.width(width), width);
         let visible = canvas(width, 660., true, FOOTER);
         assert_eq!(visible.w, 0.);
         assert_eq!(canvas(width, 660., false, FOOTER).w, width);

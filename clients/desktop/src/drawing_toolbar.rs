@@ -1,14 +1,14 @@
 use super::{Action, ChromeTextSize, Frame, Viewer, app_menu, ellipse, message_body, paint, pixels, stroke};
-use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, drawing_color};
+use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, drawing_color, rgb};
 use easl_desktop::{DrawingChange, DrawingColor, Fill};
-use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, PathBuilder, Pixels, Render, SharedString, Window, canvas, div, fill, point, prelude::*, px, quad, rgb, size, transparent_black};
+use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, PathBuilder, Pixels, Render, SharedString, Window, canvas, div, fill, point, prelude::*, px, quad, size, transparent_black};
 
 const TOOLS: [(Action, Icon); 7] = [
     (Action::Select, Icon::Select), (Action::Move, Icon::Move), (Action::Rectangle, Icon::Rect),
     (Action::Ellipse, Icon::Ellipse), (Action::Arrow, Icon::Arrow), (Action::Text, Icon::Text),
     (Action::Draw, Icon::Draw),
 ];
-const SWATCHES: [(DrawingColor, &str); 7] = [
+pub(super) const SWATCHES: [(DrawingColor, &str); 7] = [
     (DrawingColor::Default, "Default"), (DrawingColor::Grey, "Grey"), (DrawingColor::Blue, "Blue"),
     (DrawingColor::Green, "Green"), (DrawingColor::Orange, "Orange"), (DrawingColor::Red, "Red"),
     (DrawingColor::Violet, "Violet"),
@@ -17,13 +17,13 @@ const GAP: f32 = 6.;
 pub(super) const NOTICE_TOP: f64 = 24.;
 
 #[derive(Clone, Copy)]
-enum Icon {
+pub(super) enum Icon {
     Select, Move, Rect, Ellipse, Arrow, Text, Draw, Color(DrawingColor, bool), Fill(Fill),
 }
 
 const ICON_STROKE: f32 = 1.35;
 
-fn glyph(icon: Icon, active: bool, diameter: Pixels) -> Canvas<()> {
+pub(super) fn glyph(icon: Icon, active: bool, diameter: Pixels) -> Canvas<()> {
     canvas(|_, _, _| {}, move |bounds, (), window, _| {
         let center = bounds.center();
         if let Icon::Color(swatch, active) = icon {
@@ -134,10 +134,15 @@ impl Layout {
 
 impl Viewer {
     fn drawing_toolbar_layout(&self, viewport: Frame) -> Option<Layout> {
-        if self.hide_board_chrome || self.drawer || self.dialogs().into_iter().any(|open| open) {
+        // A context menu is over the board, not instead of it.
+        if self.hide_board_chrome || self.picture.is_some()
+            || self.context_menu.is_none() && self.dialogs().into_iter().any(|open| open)
+        {
             return None;
         }
-        Some(Layout::new(viewport, self.chrome_text(), self.edit_scene().is_some()))
+        let writable = self.writable_scene().is_some()
+            || self.context_menu.is_some() && super::editable(&self.availability, &self.scene).is_some();
+        Some(Layout::new(viewport, self.chrome_text(), writable))
     }
 
     pub(super) fn view_below_toolbar(&self, viewport: Frame, shown: Frame) -> Option<Frame> {
@@ -250,7 +255,7 @@ impl Viewer {
         bar.child(row).when(!wrap, |bar| bar.child(divider())).child(styles)
     }
 
-    fn choose_drawing_style(&mut self, change: DrawingChange, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_drawing_style(&mut self, change: DrawingChange, window: &mut Window, cx: &mut Context<Self>) {
         if self.edit_scene().is_none() {
             return;
         }
@@ -258,6 +263,7 @@ impl Viewer {
         match change {
             DrawingChange::Color(color) => self.drawing_style.color = color,
             DrawingChange::Fill(fill) => self.drawing_style.fill = fill,
+            DrawingChange::Zoom(_) | DrawingChange::TextSize(..) => {}
         }
         self.edits.queue_style(&self.selection, change);
         self.drain_edits();

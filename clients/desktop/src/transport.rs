@@ -41,12 +41,20 @@ pub use preview::{
 #[path = "relay.rs"]
 mod relay;
 #[cfg(feature = "viewer")]
+#[path = "client_link.rs"]
+pub mod client_link;
+#[cfg(feature = "viewer")]
 #[path = "language_server.rs"]
 mod language_server;
 #[cfg(feature = "viewer")]
+#[path = "work_feed.rs"]
+mod work_feed;
+#[cfg(feature = "viewer")]
+pub use work_feed::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
+#[cfg(feature = "viewer")]
 pub use language_server::{Answer as CodeAnswer, CodeHost, LanguageServer, Place, Position, Question, ServerConfig, Symbol};
 #[cfg(unix)]
-pub use live::probe_local_socket;
+pub use live::{authenticate_peer, probe_local_socket};
 pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt};
 #[cfg(feature = "viewer")]
 pub use live::{AttentionLifecycle, follow_board_attention};
@@ -169,9 +177,19 @@ pub enum EditAction {
     CreateTerminal {
         frame: Frame,
     },
+    /// A terminal whose login shell runs `command`, an argument list, before it prompts.
+    RunTerminal {
+        frame: Frame,
+        title: String,
+        command: Vec<String>,
+        /// Absent, the host picks the directory.
+        cwd: Option<String>,
+    },
     CreateBrowser {
         frame: Frame,
         url: String,
+        /// The `drawingMachine` that runs its page. Absent, the host picks one.
+        drawer: Option<serde_json::Value>,
     },
     CreateChanges {
         frame: Frame,
@@ -258,10 +276,14 @@ pub enum BatchEdit {
     Restyle { changes: Vec<(String, u64, DrawingChange)> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DrawingChange {
     Color(DrawingColor),
     Fill(Fill),
+    /// A tile's content zoom, in thousandths.
+    Zoom(u32),
+    /// A text shape's size, in thousandths, and its frame, which grows with it.
+    TextSize(u32, Frame),
 }
 
 #[derive(Debug, PartialEq)]
@@ -592,6 +614,8 @@ pub struct Answer {
     pub option: Option<String>,
     /// Free text, kept as given: the caller trims it and leaves out one that is empty.
     pub note: Option<String>,
+    /// How sure the user is, in percent, for a question that asks.
+    pub confidence: Option<u8>,
     /// The [`Scene::epoch`] of the snapshot that showed the question: the opening of the board that
     /// the answer was composed in. The link writes nothing once the board has closed since, even
     /// if it has reopened with a question of the same ID and revision, nor once it has switched to
@@ -607,9 +631,43 @@ pub struct Answered {
     pub rev: u64,
 }
 
+/// What the user does with a question other than answer it: `object.update` with
+/// `{"status": "cancelled"}` for an open one, or with `{"archived": true}` for a closed one, held
+/// to the question's revision and its opening of the board as an [`Answer`] is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Closing {
+    /// The question's object ID.
+    pub ask: String,
+    pub rev: u64,
+    pub epoch: u64,
+    /// Hides a closed question, rather than take back an open one.
+    pub archive: bool,
+}
+
 struct Submission {
-    answer: Answer,
+    write: QuestionWrite,
     reply: WriteReply<Answered>,
+}
+
+enum QuestionWrite {
+    Answer(Answer),
+    Close(Closing),
+}
+
+impl QuestionWrite {
+    fn ask(&self) -> &str {
+        match self {
+            Self::Answer(answer) => &answer.ask,
+            Self::Close(closing) => &closing.ask,
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        match self {
+            Self::Answer(answer) => answer.epoch,
+            Self::Close(closing) => closing.epoch,
+        }
+    }
 }
 
 /// A queued write resolves even if the worker is dropped before its verdict.
@@ -691,17 +749,26 @@ impl Answers {
         if answer.option.is_none() && answer.note.is_none() {
             return Err(TransportError::EmptyAnswer);
         }
+        self.write(QuestionWrite::Answer(answer)).await
+    }
+
+    /// Dismisses or archives a question, with the outcomes that [`Self::submit`] has.
+    pub async fn close(&self, closing: Closing) -> Result<Answered, TransportError> {
+        self.write(QuestionWrite::Close(closing)).await
+    }
+
+    async fn write(&self, write: QuestionWrite) -> Result<Answered, TransportError> {
         let (reply, outcome) = WriteReply::channel();
-        let submission = Submission { answer, reply };
+        let submission = Submission { write, reply };
         // Queued at once. A refused submission is dropped, and so resolves as unsent.
         let _ = self.0.send(submission).await;
         outcome.recv().await.unwrap_or(Err(TransportError::Unsent))
     }
 }
 
-/// The `object.update` line that writes `answer`; to the board and its opening `scope`, if the host
-/// named the opening.
-fn answer_request(answer: &Answer, scope: Option<(&str, &str)>) -> Result<Vec<u8>, TransportError> {
+/// The `object.update` line for `write`; to the board and its opening `scope`, if the host named the
+/// opening.
+fn answer_request(write: &QuestionWrite, scope: Option<(&str, &str)>) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
     struct Request<'a> {
         id: &'a str,
@@ -722,8 +789,12 @@ fn answer_request(answer: &Answer, scope: Option<(&str, &str)>) -> Result<Vec<u8
 
     #[derive(Serialize)]
     struct Props<'a> {
-        status: &'a str,
-        answer: Body<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        answer: Option<Body<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
     }
 
     #[derive(Serialize)]
@@ -732,23 +803,36 @@ fn answer_request(answer: &Answer, scope: Option<(&str, &str)>) -> Result<Vec<u8
         option: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confidence: Option<f64>,
     }
+
+    let (rev, props) = match write {
+        QuestionWrite::Answer(answer) => (answer.rev, Props {
+            status: Some("answered"),
+            answer: Some(Body {
+                option: answer.option.as_deref(),
+                note: answer.note.as_deref(),
+                confidence: answer.confidence.map(|sure| f64::from(sure) / 100.),
+            }),
+            archived: None,
+        }),
+        QuestionWrite::Close(closing) => (closing.rev, Props {
+            status: (!closing.archive).then_some("cancelled"),
+            answer: None,
+            archived: closing.archive.then_some(true),
+        }),
+    };
 
     let mut line = serde_json::to_vec(&Request {
         id: ANSWER_ID,
         method: "object.update",
         params: Params {
-            id: &answer.ask,
+            id: write.ask(),
             board: scope.map(|(board, _)| board),
             opening: scope.map(|(_, opening)| opening),
-            rev: answer.rev,
-            props: Props {
-                status: "answered",
-                answer: Body {
-                    option: answer.option.as_deref(),
-                    note: answer.note.as_deref(),
-                },
-            },
+            rev,
+            props,
         },
     })
     .map_err(TransportError::Json)?;
@@ -791,7 +875,7 @@ fn seen_request(seen: &Seen, scope: Option<(&str, &str)>) -> Result<Vec<u8>, Tra
     )
 }
 
-fn decode_answered(reply: Reply<'_>, ask: &str) -> Result<Answered, TransportError> {
+fn decode_answered(reply: Reply<'_>, write: &QuestionWrite) -> Result<Answered, TransportError> {
     #[derive(Deserialize)]
     struct Updated {
         object: Object,
@@ -807,19 +891,28 @@ fn decode_answered(reply: Reply<'_>, ask: &str) -> Result<Answered, TransportErr
     #[derive(Deserialize)]
     struct Props {
         status: Option<String>,
+        archived: Option<bool>,
     }
 
     let Updated { object } = parse_object(reply.rpc_result(ANSWER_ID)?.get().as_bytes())
         .map_err(TransportError::Json)?;
-    if object.id != ask {
+    if object.id != write.ask() {
         return Err(TransportError::InvalidReply(
             "object.update answered another object",
         ));
     }
-    if object.props.status.as_deref() != Some("answered") {
-        return Err(TransportError::InvalidReply(
-            "object.update left the question unanswered",
-        ));
+    let status = object.props.status.as_deref();
+    match write {
+        QuestionWrite::Answer(_) if status != Some("answered") => {
+            return Err(TransportError::InvalidReply("object.update left the question unanswered"));
+        }
+        QuestionWrite::Close(closing) if !closing.archive && status != Some("cancelled") => {
+            return Err(TransportError::InvalidReply("object.update left the question open"));
+        }
+        QuestionWrite::Close(closing) if closing.archive && object.props.archived != Some(true) => {
+            return Err(TransportError::InvalidReply("object.update left the question shown"));
+        }
+        _ => {}
     }
     Ok(Answered {
         ask: object.id,
@@ -1081,6 +1174,11 @@ fn edit_request(
     enum StyleProp<'a> {
         Color { color: Option<Cow<'a, str>> },
         Fill { fill: Option<Fill> },
+        Zoom { zoom: Option<f64> },
+        TextSize {
+            #[serde(rename = "textSize")]
+            text_size: Option<f64>,
+        },
     }
 
     #[derive(Serialize)]
@@ -1099,7 +1197,14 @@ fn edit_request(
         #[serde(rename = "object.create")]
         Paste(&'a PasteObject),
         #[serde(rename = "object.update")]
-        Restyle { id: &'a str, opening: &'a str, rev: u64, props: StyleProp<'a> },
+        Restyle {
+            id: &'a str,
+            opening: &'a str,
+            rev: u64,
+            props: StyleProp<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            frame: Option<&'a Frame>,
+        },
     }
 
     #[derive(Serialize)]
@@ -1139,6 +1244,7 @@ fn edit_request(
         | EditAction::CreateBrowser { .. }
         | EditAction::CreateChanges { .. }
         | EditAction::CreateCode { .. }
+        | EditAction::RunTerminal { .. }
         | EditAction::CreateTerminal { .. } => "object.create",
         EditAction::Delete { .. } => "object.delete",
         EditAction::Batch { .. } => "object.batch",
@@ -1169,17 +1275,20 @@ fn edit_request(
                 require_location: None,
             },
         ),
-        EditAction::CreateBrowser { frame, url } => encode(
-            method,
-            Create {
-                replay: params,
-                opening,
-                kind: "browser",
-                props: serde_json::json!({"url": url}),
-                frame,
-                require_location: None,
-            },
-        ),
+        EditAction::RunTerminal { frame, title, command, cwd } => {
+            let mut props = serde_json::json!({"title": title, "command": command});
+            if let Some(cwd) = cwd {
+                props["cwd"] = cwd.as_str().into();
+            }
+            encode(method, Create { replay: params, opening, kind: "terminal", props, frame, require_location: None })
+        }
+        EditAction::CreateBrowser { frame, url, drawer } => {
+            let mut props = serde_json::json!({"url": url});
+            if let Some(drawer) = drawer {
+                props["drawingMachine"] = drawer.clone();
+            }
+            encode(method, Create { replay: params, opening, kind: "browser", props, frame, require_location: None })
+        }
         EditAction::CreateChanges { frame, base } => encode(
             method,
             Create {
@@ -1382,6 +1491,8 @@ fn edit_request(
                     send(&ops)
                 }
                 BatchEdit::Restyle { changes } => {
+                    // 100% is the host's default, which it keeps by leaving the prop out.
+                    let level = |thousandths: u32| (thousandths != 1000).then(|| f64::from(thousandths) / 1000.);
                     // The host's viewer-scoped batch accepts no object.update ops.
                     let ops: Vec<_> = changes.iter().map(|(id, rev, change)| {
                         BatchOp::Restyle {
@@ -1393,6 +1504,12 @@ fn edit_request(
                                 DrawingChange::Fill(fill) => StyleProp::Fill {
                                     fill: (fill != Fill::None).then_some(fill),
                                 },
+                                DrawingChange::Zoom(zoom) => StyleProp::Zoom { zoom: level(zoom) },
+                                DrawingChange::TextSize(size, _) => StyleProp::TextSize { text_size: level(size) },
+                            },
+                            frame: match change {
+                                DrawingChange::TextSize(_, frame) => Some(frame),
+                                _ => None,
                             },
                         }
                     }).collect();
@@ -1527,6 +1644,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         | EditAction::CreateBrowser { .. }
         | EditAction::CreateChanges { .. }
         | EditAction::CreateCode { .. }
+        | EditAction::RunTerminal { .. }
         | EditAction::CreateTerminal { .. } => {
             let object = written(result)?;
             if object.id.0.is_empty() {

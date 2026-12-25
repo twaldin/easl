@@ -140,8 +140,9 @@ pub(super) async fn open_socket(
     .await
 }
 
+/// Refuses a socket whose other end is not `uid`'s.
 #[cfg(unix)]
-fn authenticate_peer(socket: &impl std::os::fd::AsRawFd, uid: u32) -> Result<(), TransportError> {
+pub fn authenticate_peer(socket: &impl std::os::fd::AsRawFd, uid: u32) -> Result<(), TransportError> {
     let fd = socket.as_raw_fd();
     #[cfg(target_os = "linux")]
     let (status, peer_uid) = {
@@ -1584,7 +1585,7 @@ impl Follow<'_> {
         // another question of the same ID and revision. What the host last said counts, not what
         // the board was when the user sent it: nothing goes to a board that is closed, or that has
         // closed since the answer was composed.
-        if !matches!(self.status, Status::Tracking { .. }) || submission.answer.epoch != self.epoch
+        if !matches!(self.status, Status::Tracking { .. }) || submission.write.epoch() != self.epoch
         {
             submission.reply.resolve(Err(TransportError::Unsent));
             return Ok(());
@@ -1597,7 +1598,7 @@ impl Follow<'_> {
             submission.reply.resolve(Err(TransportError::Unscoped));
             return Ok(());
         }
-        let request = match answer_request(&submission.answer, scope) {
+        let request = match answer_request(&submission.write, scope) {
             Ok(request) => request,
             Err(error) => {
                 submission.reply.resolve(Err(error));
@@ -1611,7 +1612,7 @@ impl Follow<'_> {
                 "object.update",
                 RPC_TIMEOUT,
                 &mut submission.reply.written,
-                |reply, _| decode_answered(reply, &submission.answer.ask),
+                |reply, _| decode_answered(reply, &submission.write),
             )
             .await;
         match outcome {
@@ -1624,7 +1625,7 @@ impl Follow<'_> {
             }
             // The host closed the board, and maybe opened it again, before the answer reached it,
             // and refused it for the opening that it was composed in: nothing was written.
-            Err(TransportError::Server { .. }) if submission.answer.epoch != self.epoch => {
+            Err(TransportError::Server { .. }) if submission.write.epoch() != self.epoch => {
                 submission.reply.resolve(Err(TransportError::Unsent));
                 Ok(())
             }
@@ -1967,9 +1968,9 @@ impl Follow<'_> {
     fn unsend_queued(&mut self) {
         let epoch = self.epoch;
         self.kept
-            .retain(|submission| submission.answer.epoch == epoch);
+            .retain(|submission| submission.write.epoch() == epoch);
         while let Ok(submission) = self.requests.0.try_recv() {
-            if submission.answer.epoch == epoch {
+            if submission.write.epoch() == epoch {
                 self.kept.push_back(submission);
             }
         }
@@ -2596,6 +2597,7 @@ mod tests {
             action: crate::EditAction::CreateBrowser {
                 frame: crate::Frame { x: -36., y: 24., w: 720., h: 460. },
                 url: "https://example.com/a#section".into(),
+                drawer: Some(json!({"id": "mch_here", "host": "desk"})),
             },
         };
         let (_, line) = edit_request(&edit, "brd_example", "opening123").unwrap();
@@ -2604,7 +2606,7 @@ mod tests {
         assert_eq!(request["params"], json!({
             "board":"brd_example", "opening":"opening123", "viewer":"vw_desktop", "step":6,
             "type":"browser", "frame":{"x":-36., "y":24., "w":720., "h":460.},
-            "props":{"url":"https://example.com/a#section"}
+            "props":{"url":"https://example.com/a#section", "drawingMachine":{"id":"mch_here", "host":"desk"}}
         }));
     }
 
@@ -2709,6 +2711,7 @@ mod tests {
                         rev: 3,
                         option: Some("now".into()),
                         note: None,
+                        confidence: None,
                         epoch: scene.epoch,
                     })
                     .await;

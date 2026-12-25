@@ -2,14 +2,22 @@ mod answering;
 mod clipboard;
 #[cfg(unix)]
 mod daemon_spawn;
+mod ghostty;
 mod ink;
+#[cfg(unix)]
+mod instance;
 #[cfg(target_os = "linux")]
 mod keyboard;
 mod palette;
+#[cfg(target_os = "linux")]
+mod raise;
+mod settings;
 mod terminal;
 mod terminal_pty;
 mod text_input;
 mod viewer;
+#[cfg(target_os = "linux")]
+mod xkb_x11;
 
 use easl_desktop::{Link, Relay};
 use gpui::{
@@ -22,7 +30,7 @@ use viewer::Viewer;
 const USAGE: &str = "Usage: easl-desktop [--connect | --socket ABSOLUTE_PATH | --ssh TARGET [--host-socket PATH] | --relay COMMAND] [--board BOARD_ID] [--no-recent]\n       easl-desktop --reply FILE --board BOARD_ID\n       easl-desktop -V | --version";
 const SOURCES: &str = "--socket, --ssh, --relay or --reply";
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Source {
     Live(Link),
     Reply(PathBuf),
@@ -30,7 +38,7 @@ enum Source {
     Connect,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Launch {
     source: Source,
     board: Option<String>,
@@ -160,16 +168,37 @@ fn main() -> ExitCode {
         println!("easl-desktop {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    let launch = match Launch::parse(args) {
+    let args: Vec<_> = args.collect();
+    let launch = match Launch::parse(args.iter().cloned()) {
         Ok(launch) => launch,
         Err(problem) => {
             eprintln!("easl-desktop: {problem}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
+    #[cfg(target_os = "linux")]
+    if let Err(problem) = display() {
+        eprintln!("easl-desktop: {problem}");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(unix)]
+    let alone = launch.no_recent || matches!(launch.source, Source::Reply(_));
+    #[cfg(unix)]
+    let instance = match viewer::config_dir().filter(|_| !alone) {
+        None => None,
+        Some(dir) => {
+            let token = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|token| !token.is_empty());
+            match instance::claim(&dir, &instance::name(), &args, token) {
+                instance::Claim::First(instance) => instance,
+                instance::Claim::Running => return ExitCode::SUCCESS,
+            }
+        }
+    };
     gpui_platform::application().run(move |cx: &mut App| {
         // Grayscale like macOS: subpixel text fringes light ink on the near-black board with color.
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+        #[cfg(target_os = "linux")]
+        settings::add_fonts(cx);
         let bounds = Bounds::centered(None, size(px(960.), px(660.)), cx);
         let window = match cx.open_window(
             WindowOptions {
@@ -178,6 +207,9 @@ fn main() -> ExitCode {
                     title: Some("easl · Board".into()),
                     ..Default::default()
                 }),
+                app_id: Some("easl-desktop".into()),
+                #[cfg(target_os = "linux")]
+                icon: icon(),
                 ..Default::default()
             },
             |window, cx| viewer::open(launch, window, cx),
@@ -189,6 +221,21 @@ fn main() -> ExitCode {
             }
         };
         clipboard::watch(cx);
+        #[cfg(unix)]
+        let mut instance = instance.map(|instance| {
+            cx.spawn(async move |cx| loop {
+                let request = instance.next().await;
+                let (launch, token) = (request.launch.clone(), request.token.clone());
+                let opened = window.update(cx, |viewer, window, cx| {
+                    viewer.open_launch(launch, window, cx);
+                    bring_forward(token, window, cx);
+                });
+                // Closed: the launch takes over once this app has quit.
+                if opened.is_ok() {
+                    request.taken().await;
+                }
+            })
+        });
         let viewer = window
             .update(cx, |_, _, cx| cx.entity())
             .expect("the viewer window is open");
@@ -197,15 +244,74 @@ fn main() -> ExitCode {
         cx.set_quit_mode(QuitMode::Explicit);
         cx.on_window_closed(move |cx, _| {
             let stopped = viewer.update(cx, Viewer::stop);
+            #[cfg(unix)]
+            let instance = instance.take();
             cx.spawn(async move |cx| {
                 stopped.await;
+                // Everything is saved, so a launch that waits can start.
+                #[cfg(unix)]
+                drop(instance);
                 cx.update(|cx| cx.quit());
             })
             .detach();
         })
         .detach();
     });
+    #[cfg(unix)]
+    if let Some(exe) = viewer::update::restart() {
+        use std::os::unix::process::CommandExt;
+        // The new version finds the tabs again, unless this window kept nothing.
+        let args = if alone { &args[..] } else { &[] };
+        eprintln!("Could not restart: {}", std::process::Command::new(exe).args(args).exec());
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
+}
+
+#[cfg(target_os = "linux")]
+fn on_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
+/// Whether the window goes to an X server, as GPUI picks it. `gpui::guess_compositor` does not
+/// know of X11 in this build.
+#[cfg(target_os = "linux")]
+fn on_x11() -> bool {
+    !on_wayland() && std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
+/// Why no window can open here. GPUI would run without one, or crash.
+#[cfg(target_os = "linux")]
+fn display() -> Result<(), &'static str> {
+    if on_wayland() || on_x11() && xkb_x11::available() {
+        Ok(())
+    } else if on_x11() {
+        Err("X11 needs libxkbcommon-x11.so.0. Install libxkbcommon-x11-0 (apt) or libxkbcommon-x11 (dnf, pacman).")
+    } else {
+        Err("no display: neither WAYLAND_DISPLAY nor DISPLAY is set")
+    }
+}
+
+/// The window's icon on X11. Wayland takes it from the desktop entry that `app_id` names.
+#[cfg(target_os = "linux")]
+fn icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    if !on_x11() {
+        return None;
+    }
+    let png = include_bytes!("../packaging/icons/easl-desktop-128.png");
+    image::load_from_memory(png).ok().map(|icon| std::sync::Arc::new(icon.into_rgba8()))
+}
+
+#[cfg(unix)]
+fn bring_forward(token: Option<String>, window: &gpui::Window, cx: &App) {
+    #[cfg(target_os = "linux")]
+    if raise::raise(window, token) {
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(token);
+    cx.activate(true);
+    window.activate_window();
 }
 
 #[cfg(test)]

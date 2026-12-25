@@ -259,7 +259,7 @@ impl Viewer {
     fn changes_layout(&self, id: &str) -> Option<Layout> {
         let object = self.scene.as_ref()?.object(id).filter(|object| object.kind == Kind::Changes)?;
         Layout::new(object, self.camera.screen_frame(object.frame), self.camera.zoom())
-            .filter(|layout| layout.rows.w >= BUTTONS_WIDTH)
+            .filter(|layout| layout.rows.w >= BUTTONS_WIDTH * layout.scale)
     }
 
     /// A press in a diff's header gives its tile the keyboard, at that hunk.

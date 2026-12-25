@@ -1,4 +1,4 @@
-use super::file_open::media_link;
+use super::file_open::{clear_spot, media_link, taken};
 use super::{CanvasHit, Tool, Viewer, center, xy};
 use easl_desktop::{BoardObject, CodeRef, EditAction, Frame, Kind};
 use gpui::{Context, Pixels, Point, Window};
@@ -664,6 +664,8 @@ pub(super) fn existing_code(scene: &easl_desktop::Scene, path: &str, first: Opti
 enum Origin<'a> {
     Directory(Option<&'a str>),
     Note(&'a str),
+    /// A question on the board: a new tile goes beside it, as it is still to be answered.
+    Question(&'a str),
 }
 
 fn note_destination<'a>(
@@ -685,7 +687,6 @@ impl Viewer {
         self.tool == Tool::Select
             && !self.space_down
             && self.drag.is_none()
-            && !self.drawer
             && self.open_menu.is_none()
             && self.viewport(window).contains(at)
             && !self.dialogs().into_iter().any(|open| open)
@@ -744,6 +745,7 @@ impl Viewer {
                     resolved(target, root.filter(|root| !root.is_empty()).unwrap_or(&scene.root))
                 }
                 Origin::Note(id) => note_destination(scene.object(id), target, &scene.root).0,
+                Origin::Question(_) => resolved(target, &scene.root),
             }.into_owned();
             self.open_media(&path, window, cx);
         }
@@ -758,6 +760,12 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.jump_code(path, line, Origin::Directory(root), window, cx);
+    }
+
+    pub(super) fn open_code_beside(
+        &mut self, question: &str, path: &str, line: usize, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.jump_code(path, line, Origin::Question(question), window, cx);
     }
 
     fn jump_code(
@@ -777,6 +785,7 @@ impl Viewer {
                 (resolved(path, root), None)
             }
             Origin::Note(id) => note_destination(scene.object(id), path, &scene.root),
+            Origin::Question(_) => (resolved(path, &scene.root), None),
         };
         let existing = if reference.is_none() {
             existing_code(scene, &destination, None)
@@ -795,12 +804,16 @@ impl Viewer {
             let reference = reference.cloned();
             let viewport = self.viewport(window);
             let [x, y] = self.camera.world(center(viewport));
-            let frame = Frame {
+            let mut frame = Frame {
                 x: x - 300.,
                 y: y - 190.,
                 w: 600.,
                 h: 380.,
             };
+            if let Origin::Question(id) = origin && let Some(tile) = scene.object(id) {
+                let tile = tile.frame;
+                frame = clear_spot(Frame { x: tile.x + tile.w + 24., y: tile.y, ..frame }, &taken(scene));
+            }
             self.leave_tile(window, cx);
             let edit = self
                 .edits

@@ -21,6 +21,7 @@ fn item(id: &str, kind: &str, title: &str, y: f64) -> Item {
         excerpt: format!("{title} body"),
         terminal: kind == "terminal",
         agent: kind == "terminal" && title.contains("omp"),
+        takes_mentions: kind == "terminal",
         x: 0.,
         y,
     }
@@ -198,6 +199,34 @@ fn paste_mentions_does_not_fall_back_from_an_empty_or_stale_explicit_dock_target
     composer.set_targets(&[]);
     assert_eq!(composer.mention_target(&scene, None, selected), None);
     assert_eq!(composer.mention_target(&scene, selected, selected), selected);
+}
+
+#[test]
+fn a_prompt_goes_to_the_agent_that_had_the_keys_last() {
+    let mut composer = Composer::at(CLOCK);
+    let terminal = |id: &str, agent| Item { agent, ..item(id, "terminal", id, 0.) };
+    let items = || vec![terminal("obj_a", true), terminal("obj_b", true), terminal("obj_shell", false)];
+    let open = |composer: &mut Composer| {
+        composer.open();
+        composer.sync_items("brd_desk", "/repo", items(), None);
+        let target = composer.targets().to_vec();
+        composer.close();
+        target
+    };
+    assert!(open(&mut composer).is_empty(), "no reason to pick one of two agents");
+    composer.terminal_focused("obj_b", true);
+    assert!(composer.targets().is_empty(), "a bar that nobody opened stays out of the way");
+    composer.terminal_focused("obj_shell", false);
+    assert_eq!(open(&mut composer), ["obj_b"], "a shell takes no prompts from an agent");
+    composer.terminal_focused("obj_a", true);
+    assert_eq!(open(&mut composer), ["obj_a"]);
+
+    composer.open();
+    composer.commit_text(None, "for b");
+    composer.set_targets(&["obj_b"]);
+    composer.close();
+    composer.terminal_focused("obj_a", true);
+    assert_eq!(open(&mut composer), ["obj_b"], "a draft keeps the target picked for it");
 }
 
 #[test]
@@ -462,6 +491,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 excerpt: String::new(),
                 terminal: false,
                 agent: false,
+                takes_mentions: false,
                 x: 0.,
                 y: 80.,
             },
@@ -473,6 +503,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 excerpt: String::new(),
                 terminal: false,
                 agent: false,
+                takes_mentions: false,
                 x: 0.,
                 y: 40.,
             },
@@ -484,6 +515,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 excerpt: String::new(),
                 terminal: false,
                 agent: false,
+                takes_mentions: false,
                 x: 10.,
                 y: 5.,
             },
@@ -495,6 +527,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 excerpt: "holds parser".into(),
                 terminal: false,
                 agent: false,
+                takes_mentions: false,
                 x: 0.,
                 y: 1.,
             },
@@ -567,6 +600,30 @@ fn return_inserts_a_newline_and_ime_stays_out_until_it_commits() {
     composer.uncompose(true);
     assert!(composer.text().contains("かな"));
     assert!(!composer.visible().contains("かな") || composer.text().contains("かな"));
+}
+
+#[test]
+fn a_terminal_that_takes_no_mentions_gets_them_as_text_and_its_receipt_is_asked_for_that_text() {
+    let mut composer = Composer::at(CLOCK);
+    let shell = Item { takes_mentions: false, ..item("obj_shell", "terminal", "zsh", 40.) };
+    let items = vec![item("obj_note", "note", "Audit log", 10.), item("obj_omp", "terminal", "omp", 30.), shell];
+    composer.sync_items("brd_desk", "/repo", items, None);
+    composer.open();
+    composer.commit_text(None, "see @au");
+    composer.press(&key("enter"));
+    composer.set_targets(&["obj_omp", "obj_shell"]);
+    let (ticket, mut calls) = send_ready(&mut composer);
+    let [beside, within] = &mut calls[..] else { panic!("one call for each target") };
+    assert_eq!(beside.params["staged"][0]["target"]["object"], "obj_note");
+    assert!(beside.written.is_empty());
+    // The host refuses a prompt with mentions that nothing there would take.
+    assert!(within.params.get("staged").is_none());
+    assert_eq!(within.written[0].object, "obj_note");
+    let typed = within.params["text"].as_str().unwrap().to_owned();
+    composer.write_mentions(within, "<canvas-mentions>\n".into());
+    assert_eq!(within.params["text"], format!("<canvas-mentions>\n{typed}"));
+    let again = composer.land(ticket, within.kind.clone(), Err(Fault::Lost));
+    assert_eq!(again[0].params["text"], within.params["text"], "another text would be another prompt");
 }
 
 #[test]

@@ -45,6 +45,9 @@ pub(crate) const IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The writer of every Copy's and Cut's text.
 static WRITER: Writer = Writer::new(WRITE);
+/// The writer of the text that is selected in a terminal, on Wayland.
+#[cfg(target_os = "linux")]
+static PRIMARY: Writer = Writer::new(WRITE);
 /// The reader of every paste's text.
 static READER: Reader = Reader::new(WAIT, &WRITER);
 
@@ -69,31 +72,13 @@ pub(crate) fn image(cx: &App) -> Task<Option<Vec<u8>>> {
     {
         let x11 = cx.compositor_name() == "X11";
         executor.spawn(async move {
-            use smol::io::AsyncReadExt as _;
             if x11 {
                 return smol::unblock(|| x11::image(Instant::now() + WAIT)).await;
             }
             for kind in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
-                let mut command = smol::process::Command::new("wl-paste");
-                command.args(["--no-newline", "--type", kind])
-                    .stdin(smol::process::Stdio::null()).stdout(smol::process::Stdio::piped())
-                    .stderr(smol::process::Stdio::null()).kill_on_drop(true);
-                let read = async {
-                    let mut child = command.spawn().ok()?;
-                    let mut bytes = Vec::new();
-                    child.stdout.take()?.take(IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes).await.ok()?;
-                    // Too large, and ended here rather than waited for.
-                    if bytes.len() > IMAGE_BYTES {
-                        return Some(bytes);
-                    }
-                    Some(if child.status().await.ok()?.success() { bytes } else { Vec::new() })
-                };
-                let bytes = smol::future::or(read, async {
-                    smol::Timer::after(WAIT).await;
-                    None
-                }).await?;
+                let bytes = helper_output(&["wl-paste", "--no-newline", "--type", kind], IMAGE_BYTES).await?;
                 if !bytes.is_empty() {
-                    return (bytes.len() <= IMAGE_BYTES).then_some(bytes);
+                    return Some(bytes);
                 }
             }
             None
@@ -195,6 +180,89 @@ pub(crate) fn write(cx: &App, text: String) -> Task<bool> {
     ))
 }
 
+/// Makes `text` the primary selection, which a middle click pastes. Only Linux has one.
+pub(crate) fn write_primary(cx: &App, text: String) {
+    #[cfg(target_os = "linux")]
+    match cx.compositor_name() {
+        // GPUI serves it from a thread of its own.
+        "X11" => cx.write_to_primary(gpui::ClipboardItem::new_string(text)),
+        "Wayland" => drop(PRIMARY.write(Sink::Helper(WL_COPY_PRIMARY), text)),
+        _ => {}
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (cx, text);
+}
+
+/// The primary selection's text, off the UI thread, within [`WAIT`]. None if it is longer than a
+/// note holds.
+pub(crate) fn primary(cx: &App) -> Task<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let read = match cx.compositor_name() {
+            "X11" => smol::unblock(|| x11::primary(Instant::now() + WAIT)),
+            "Wayland" => {
+                return cx.background_executor().spawn(async {
+                    let command = &["wl-paste", "--primary", "--no-newline", "--type", "text"];
+                    String::from_utf8(helper_output(command, crate::answering::NOTE_BYTES).await?).ok()
+                });
+            }
+            _ => return Task::ready(None),
+        };
+        cx.background_executor().spawn(read)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cx;
+        Task::ready(None)
+    }
+}
+
+/// What `command` prints, within [`WAIT`]: nothing if it fails, and None if it is more than `most`
+/// bytes.
+#[cfg(target_os = "linux")]
+async fn helper_output(command: &[&str], most: usize) -> Option<Vec<u8>> {
+    use smol::io::AsyncReadExt as _;
+    let mut child = smol::process::Command::new(command[0]);
+    child.args(&command[1..])
+        .stdin(smol::process::Stdio::null()).stdout(smol::process::Stdio::piped())
+        .stderr(smol::process::Stdio::null()).kill_on_drop(true);
+    let read = async {
+        let mut child = child.spawn().ok()?;
+        let mut bytes = Vec::new();
+        child.stdout.take()?.take(most as u64 + 1).read_to_end(&mut bytes).await.ok()?;
+        // Too much, and ended here rather than waited for.
+        if bytes.len() > most {
+            return None;
+        }
+        Some(if child.status().await.ok()?.success() { bytes } else { Vec::new() })
+    };
+    smol::future::or(read, async {
+        smol::Timer::after(WAIT).await;
+        None
+    }).await
+}
+
+/// Puts a picture, encoded as PNG, on the clipboard, off the UI thread, and says whether the
+/// clipboard took it, within [`WAIT`]. GPUI's own calls offer text alone on Linux.
+pub(crate) fn write_png(cx: &App, png: Vec<u8>) -> Task<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = Instant::now() + WAIT;
+        let write = match sink(cx.compositor_name()) {
+            Some(Sink::X11) => smol::unblock(move || x11::put_png(&WRITER, &png, deadline)),
+            Some(_) => smol::unblock(move || helper::write(&WRITER, WL_COPY_PNG, &png, deadline)),
+            None => return Task::ready(false),
+        };
+        cx.background_executor().spawn(write)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+        Task::ready(true)
+    }
+}
+
 /// The viewer is closing. The reads of the clipboard stop, as no paste can land any more, and no
 /// read starts a helper after it. The write on its way ends at once, with all that its helper
 /// started, the copy that waits for it hears that the clipboard did not take its text, and no
@@ -213,7 +281,7 @@ pub(crate) fn stop(cx: &App) -> impl Future<Output = ()> + use<> {
     let read = READER.stop();
     let written = WRITER.stop();
     #[cfg(target_os = "linux")]
-    let held = x11::release(deadline);
+    let (selected, held) = (PRIMARY.stop(), x11::release(deadline));
     let late = cx
         .background_executor()
         .timer(deadline.saturating_duration_since(Instant::now()));
@@ -222,7 +290,7 @@ pub(crate) fn stop(cx: &App) -> impl Future<Output = ()> + use<> {
             let _ = read.recv().await;
             let _ = written.recv().await;
             #[cfg(target_os = "linux")]
-            let _ = held.recv().await;
+            let _ = (selected.recv().await, held.recv().await);
         },
         late,
     )
@@ -239,6 +307,10 @@ pub(crate) fn pasteboard_child() -> Option<std::process::ExitCode> {
 /// `wl-copy`, with the arguments that offer what it takes as UTF-8 text.
 #[cfg(target_os = "linux")]
 const WL_COPY: &[&str] = &["wl-copy", "--type", "text/plain;charset=utf-8"];
+#[cfg(target_os = "linux")]
+const WL_COPY_PNG: &[&str] = &["wl-copy", "--type", "image/png"];
+#[cfg(target_os = "linux")]
+const WL_COPY_PRIMARY: &[&str] = &["wl-copy", "--primary", "--type", "text/plain;charset=utf-8"];
 
 /// Where Copy and Cut put their text on Linux under `compositor`: on Wayland, `wl-copy`, which
 /// takes the text, and serves it from a process of its own; on X11, the viewer's own hold on the
@@ -1408,6 +1480,7 @@ mod x11 {
         let (mut bytes, mut breaks, mut cut) = (Vec::new(), 0, None);
         let still = || look(deadline).is_some_and(|now| reader.still(id, now));
         let whole = read(
+            b"CLIPBOARD",
             b"UTF8_STRING",
             deadline,
             Arc::clone(&bell),
@@ -1449,6 +1522,11 @@ mod x11 {
             && holds(writer, text, deadline)
     }
 
+    /// Has the hold take the clipboard for the picture `png` by `deadline`: whether it did.
+    pub(super) fn put_png(writer: &Writer, png: &[u8], deadline: Instant) -> bool {
+        hold(writer, deadline).is_some_and(|hold| hold.take_bytes(png, true, deadline))
+    }
+
     /// Whether the clipboard holds `text`, as its owner hands it back by `deadline` to a
     /// connection of `writer`'s own, whose waits a stop of the writer ends at once.
     fn holds(writer: &Writer, text: &str, deadline: Instant) -> bool {
@@ -1460,7 +1538,7 @@ mod x11 {
             return false;
         };
         let mut rest = text.as_bytes();
-        let read = read(b"UTF8_STRING", deadline, Arc::clone(&bell), None, |page| {
+        let read = read(b"CLIPBOARD", b"UTF8_STRING", deadline, Arc::clone(&bell), None, |page| {
             follows(&mut rest, &page)
         });
         read.is_some() && rest.is_empty()
@@ -1475,11 +1553,24 @@ mod x11 {
         true
     }
 
+    /// The primary selection's text.
+    pub(super) fn primary(deadline: Instant) -> Option<String> {
+        let mut bytes = Vec::new();
+        read(b"PRIMARY", b"UTF8_STRING", deadline, bell()?, None, |page| {
+            let fits = bytes.len() + page.len() <= NOTE_BYTES;
+            if fits {
+                bytes.extend(page);
+            }
+            fits
+        })?;
+        String::from_utf8(bytes).ok()
+    }
+
     /// The clipboard's image, in the first encoding of these that its owner has.
     pub(super) fn image(deadline: Instant) -> Option<Vec<u8>> {
         [&b"image/png"[..], b"image/jpeg", b"image/webp", b"image/gif"].into_iter().find_map(|target| {
             let mut bytes = Vec::new();
-            read(target, deadline, bell()?, None, |page| {
+            read(b"CLIPBOARD", target, deadline, bell()?, None, |page| {
                 let fits = bytes.len() + page.len() <= super::IMAGE_BYTES;
                 if fits {
                     bytes.extend(page);
@@ -1490,7 +1581,7 @@ mod x11 {
         })
     }
 
-    /// Reads what the clipboard holds as `target`, such as its UTF-8 text, over a connection of its own, a page at a time into `take`,
+    /// Reads what `selection` holds as `target`, such as the clipboard its UTF-8 text, over a connection of its own, a page at a time into `take`,
     /// which says whether the read goes on, until its owner has handed all of it over, by
     /// `deadline`, which ends each of the read's waits, from looking up the X server's address on;
     /// as `bell` ends each at once once it rings. A paste's read asks the owner only while `still`
@@ -1498,6 +1589,7 @@ mod x11 {
     /// clipboard has no text, or another owner, its owner refuses text or does not hand it all
     /// over in time, the read stops, or `take` ends it.
     fn read(
+        selection: &[u8],
         target: &[u8],
         deadline: Instant,
         bell: Bell,
@@ -1508,7 +1600,7 @@ mod x11 {
         let (socket, peer) = connect(display.connect_instruction(), deadline, &bell)?;
         let stream = Timed::new(socket, deadline, bell);
         let conn = setup(stream, &display, &peer, xauthority().as_deref())?;
-        fetch(&conn, display.screen.into(), target, still, take)
+        fetch(&conn, display.screen.into(), selection, target, still, take)
     }
 
     /// Why an address took no connection.
@@ -2400,6 +2492,7 @@ mod x11 {
     pub(super) fn fetch(
         conn: &RustConnection<Timed>,
         screen: usize,
+        selection: &[u8],
         target: &[u8],
         still: Option<&dyn Fn() -> bool>,
         mut take: impl FnMut(Vec<u8>) -> bool,
@@ -2421,13 +2514,12 @@ mod x11 {
         )
         .ok()?;
         let atom = |name: &[u8]| Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom);
-        let [clipboard, target, incr, property] =
-            [&b"CLIPBOARD"[..], target, b"INCR", b"EASL_PASTE"].map(atom);
-        let (clipboard, target, incr, property) = (clipboard?, target?, incr?, property?);
+        let [selection, target, incr, property] = [selection, target, b"INCR", b"EASL_PASTE"].map(atom);
+        let (selection, target, incr, property) = (selection?, target?, incr?, property?);
         if still.is_some_and(|still| !still()) {
             return None;
         }
-        conn.convert_selection(window, clipboard, target, property, CURRENT_TIME)
+        conn.convert_selection(window, selection, target, property, CURRENT_TIME)
             .ok()?;
         match still {
             // The X server has taken the ask once it answers a request after it: the ask went to
@@ -2821,8 +2913,9 @@ mod x11 {
     /// What the hold's thread is asked to do.
     #[derive(Default)]
     struct Asked {
-        /// A text to take the clipboard for while its time lasts, and who hears whether it did.
-        text: Option<(Vec<u8>, Instant, mpsc::SyncSender<bool>)>,
+        /// A text, or a picture if it says so, to take the clipboard for while its time lasts, and
+        /// who hears whether it did.
+        text: Option<(Vec<u8>, bool, Instant, mpsc::SyncSender<bool>)>,
         /// The viewer is closing: the hold hands its text over to the clipboard manager by then,
         /// and ends.
         closing: Option<Instant>,
@@ -2858,8 +2951,13 @@ mod x11 {
         /// Has the hold's thread take the clipboard for `text`, unless the time runs out first,
         /// whether it waits for the thread to see to it or not: whether it took it by `deadline`.
         pub(super) fn take(&self, text: &str, deadline: Instant) -> bool {
+            self.take_bytes(text.as_bytes(), false, deadline)
+        }
+
+        /// As [`Self::take`], for a text's bytes, or a picture's in PNG.
+        pub(super) fn take_bytes(&self, bytes: &[u8], png: bool, deadline: Instant) -> bool {
             let (told, hears) = mpsc::sync_channel(1);
-            lock(&self.asked).text = Some((text.as_bytes().to_vec(), deadline, told));
+            lock(&self.asked).text = Some((bytes.to_vec(), png, deadline, told));
             self.ring()
                 && deadline
                     .checked_duration_since(Instant::now())
@@ -2882,9 +2980,9 @@ mod x11 {
         /// with as the viewer closes.
         multiple: Atom,
         timestamp: Atom,
-        utf8: Atom,
-        /// `text/plain;charset=utf-8`, which some clients ask for in place of `UTF8_STRING`.
-        utf8_mime: Atom,
+        /// `UTF8_STRING`, `text/plain;charset=utf-8`, which some clients ask for in its place, and
+        /// `image/png`.
+        bytes: [Atom; 3],
         manager: Atom,
         save_targets: Atom,
         null: Atom,
@@ -2893,16 +2991,18 @@ mod x11 {
     }
 
     impl Atoms {
-        /// The targets that the hold offers, as it names them when asked for TARGETS.
-        fn offered(&self) -> [Atom; 6] {
-            [
-                self.targets,
-                self.multiple,
-                self.timestamp,
-                self.utf8,
-                self.utf8_mime,
-                self.save_targets,
-            ]
+        /// The targets that the hold offers for a text or a picture, as it names them when asked
+        /// for TARGETS.
+        fn offered(&self, png: bool) -> Vec<Atom> {
+            let mut offered = vec![self.targets, self.multiple, self.timestamp];
+            offered.extend(self.bytes(png));
+            offered.push(self.save_targets);
+            offered
+        }
+
+        /// The targets that ask for the text's own bytes, or the picture's.
+        fn bytes(&self, png: bool) -> &[Atom] {
+            if png { &self.bytes[2..] } else { &self.bytes[..2] }
         }
     }
 
@@ -2910,6 +3010,8 @@ mod x11 {
     /// and when the hold heard that time, by its own clock.
     struct Selection {
         bytes: Vec<u8>,
+        /// The bytes are a picture's, not a text's.
+        png: bool,
         time: Timestamp,
         at: Instant,
         sequence: u64,
@@ -2959,6 +3061,7 @@ mod x11 {
                 b"TIMESTAMP",
                 b"UTF8_STRING",
                 b"text/plain;charset=utf-8",
+                b"image/png",
                 b"CLIPBOARD_MANAGER",
                 b"SAVE_TARGETS",
                 b"NULL",
@@ -2971,6 +3074,7 @@ mod x11 {
                 timestamp,
                 utf8,
                 utf8_mime,
+                png,
                 manager,
                 save_targets,
                 null,
@@ -2983,8 +3087,7 @@ mod x11 {
                 targets: targets?,
                 multiple: multiple?,
                 timestamp: timestamp?,
-                utf8: utf8?,
-                utf8_mime: utf8_mime?,
+                bytes: [utf8?, utf8_mime?, png?],
                 manager: manager?,
                 save_targets: save_targets?,
                 null: null?,
@@ -3136,8 +3239,8 @@ mod x11 {
                     let mut asked = lock(&hold.asked);
                     (asked.text.take(), asked.closing)
                 };
-                if let Some((text, deadline, told)) = text {
-                    let taken = self.take(text, deadline);
+                if let Some((text, png, deadline, told)) = text {
+                    let taken = self.take(text, png, deadline);
                     let _ = told.try_send(taken == Some(true));
                     taken?;
                 }
@@ -3156,7 +3259,7 @@ mod x11 {
         /// owns the clipboard, when the hold keeps the text, as it may own the clipboard once the
         /// server goes on, and the write's read back tells whether it does. None if the connection
         /// failed.
-        fn take(&mut self, text: Vec<u8>, deadline: Instant) -> Option<bool> {
+        fn take(&mut self, text: Vec<u8>, png: bool, deadline: Instant) -> Option<bool> {
             if Instant::now() >= deadline {
                 return Some(false);
             }
@@ -3203,6 +3306,7 @@ mod x11 {
             }
             self.selection = Some(Selection {
                 bytes: text,
+                png,
                 time,
                 at,
                 sequence,
@@ -3267,11 +3371,10 @@ mod x11 {
             };
             let asked = request.selection == self.atoms.clipboard
                 && property != NONE
-                && self.atoms.offered().contains(&request.target)
-                && self
-                    .selection
-                    .as_ref()
-                    .is_some_and(|selected| sequence >= selected.sequence);
+                && self.selection.as_ref().is_some_and(|selected| {
+                    sequence >= selected.sequence
+                        && self.atoms.offered(selected.png).contains(&request.target)
+                });
             let given = if asked && self.owned(request.time)? {
                 // A SelectionClear that came meanwhile waits for its turn: the hold still has the
                 // text.
@@ -3329,7 +3432,7 @@ mod x11 {
             let atoms = &self.atoms;
             let replace = PropMode::REPLACE;
             Some(if target == atoms.targets {
-                let offered = atoms.offered();
+                let offered = atoms.offered(selected.png);
                 self.conn
                     .change_property32(replace, requestor, property, AtomEnum::ATOM, &offered)
             } else if target == atoms.timestamp {
@@ -3343,7 +3446,7 @@ mod x11 {
             } else if target == atoms.save_targets {
                 self.conn
                     .change_property32(replace, requestor, property, atoms.null, &[])
-            } else if target == atoms.utf8 || target == atoms.utf8_mime {
+            } else if atoms.bytes(selected.png).contains(&target) {
                 self.conn
                     .change_property8(replace, requestor, property, target, &selected.bytes)
             } else {
@@ -3824,7 +3927,7 @@ mod helper {
     /// Hands `text` to the helper `command`, which puts it on the clipboard and ends: whether it
     /// did by `deadline` ([`give`]).
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn write(writer: &Writer, command: &[&str], text: &str, deadline: Instant) -> bool {
+    pub(super) fn write(writer: &Writer, command: &[&str], text: impl AsRef<[u8]>, deadline: Instant) -> bool {
         let Some((program, args)) = command.split_first() else {
             return false;
         };
@@ -3839,7 +3942,7 @@ mod helper {
     pub(super) fn give(
         writer: &Writer,
         command: &mut Command,
-        text: &str,
+        text: impl AsRef<[u8]>,
         deadline: Instant,
     ) -> bool {
         let Some(start) = Start::new() else {
@@ -3862,7 +3965,7 @@ mod helper {
                 .child
                 .stdin
                 .take()
-                .is_some_and(|stdin| feed(stdin, text.as_bytes(), deadline));
+                .is_some_and(|stdin| feed(stdin, text.as_ref(), deadline));
         // A helper that has all of the text is about to end on its own.
         let well = finish(group, fed, deadline);
         drop(writing);
@@ -6248,7 +6351,7 @@ mod tests {
             });
             let conn = x11::setup(stream, &display, &peer, None).expect("the server refused");
             let mut rest = &b"cut"[..];
-            let read = x11::fetch(&conn, 0, b"UTF8_STRING", None, |page| x11::follows(&mut rest, &page));
+            let read = x11::fetch(&conn, 0, b"CLIPBOARD", b"UTF8_STRING", None, |page| x11::follows(&mut rest, &page));
             let ended = Instant::now();
             drop(conn);
             server.join().unwrap();
@@ -7514,7 +7617,7 @@ mod tests {
                 if looks.get() == 1 { before } else { after }
             };
             let mut text = Vec::new();
-            let fetched = x11::fetch(&conn, 0, b"UTF8_STRING", Some(&still), |page| {
+            let fetched = x11::fetch(&conn, 0, b"CLIPBOARD", b"UTF8_STRING", Some(&still), |page| {
                 text.extend(page);
                 true
             });

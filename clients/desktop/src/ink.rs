@@ -9,7 +9,7 @@
 //! Layers entirely off the view need no stroke scan, and layers that reach none of its tiles
 //! allocate no buckets.
 
-use crate::palette::drawing_color;
+use crate::palette::{drawing_color, resolve};
 use crate::viewer::{ARROW_REACH, ARROW_STROKE, Opaque, chip_bounds, opaque};
 use easl_desktop::{BoardObject, Camera, Frame, Kind, ShapeKind, Stroke};
 use std::collections::hash_map::Entry;
@@ -220,7 +220,7 @@ fn place(
         origin[1] + f64::from(high[1]) * ratio + reach,
     ];
     let tile = TILE as f64;
-    let color = drawing_color(shape.color);
+    let color = resolve(drawing_color(shape.color));
     let run = match previous {
         Some(stroke) if stroke.run.color == color => stroke.run,
         _ => ColorRun { first: index, color },
@@ -1510,7 +1510,7 @@ mod tests {
                         }
                     }
                 }
-                pixels(&alpha, crate::palette::OUTLINE).unwrap()
+                pixels(&alpha, resolve(crate::palette::OUTLINE)).unwrap()
             };
             let checks: Vec<_> = layer
                 .1

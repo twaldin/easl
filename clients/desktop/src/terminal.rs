@@ -19,7 +19,7 @@ use std::{
     io::{Read, Write},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
 };
@@ -28,28 +28,44 @@ use vt100::{MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
 #[path = "terminal_screen.rs"]
 mod screen;
 pub(crate) use screen::{CellPoint, TextRange, Unit, VisibleScreen};
+#[path = "terminal_tail.rs"]
+mod tail;
+pub(crate) use tail::Tail;
+#[path = "terminal_keys.rs"]
+mod keys;
+#[path = "terminal_vt.rs"]
+mod vt;
+pub(crate) use keys::{Press, encode as key, unshifted};
+pub(crate) use vt::{Copied, Line, url_path};
+use vt::{DA1_REPLY, Emulator};
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
 const MAX_SCROLLBACK: usize = 100_000;
 const MAX_ROWS: u16 = 160;
 const MAX_COLS: u16 = 256;
 const FRAME: Duration = Duration::from_millis(16);
-const DA1_REPLY: &[u8] = b"\x1b[?1;2c";
 const MAX_QUEUED_REPLIES: usize = 64;
 // The attach PTY has no forwarding acknowledgement. This is a best-effort
 // window for zmx (and SSH) to read and forward bytes, not a delivery guarantee.
 const PASTE_FORWARDING_GRACE: Duration = Duration::from_secs(2);
 const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PASTE_FINISH_GRACE: Duration = Duration::from_secs(2);
+/// How long a prompt waits between its text and Enter, as in the Mac app: a program takes an Enter
+/// that follows the text within a few milliseconds as part of the paste, and never sends it.
+const SUBMIT_DELAY: Duration = Duration::from_millis(80);
 #[cfg(any(windows, test))]
 const CONPTY_WRITE_CHUNK: usize = 4096;
 const INPUT_TIMED_OUT: &str = "Terminal input timed out";
 pub(crate) const MENTION_PASTE_TIMED_OUT: &str = "Terminal paste timed out. Mentions were kept.";
 pub(crate) const MENTION_PASTE_NOT_READY: &str = "Terminal is not ready. Mentions were kept.";
-const MENTION_PASTE_MODE_OFF: &str = "Terminal does not have bracketed paste enabled. Mentions were kept.";
-const MENTION_PASTE_UNCONFIRMED: &str = "Couldn't confirm the terminal paste. Mentions were kept.";
+pub(crate) const MENTION_PASTE_MODE_OFF: &str = "Terminal does not have bracketed paste enabled. Mentions were kept.";
+pub(crate) const MENTION_PASTE_UNCONFIRMED: &str = "Couldn't confirm the terminal paste. Mentions were kept.";
 static BLANK: LazyLock<Arc<VisibleScreen>> =
-    LazyLock::new(|| Arc::new(VisibleScreen::new(Parser::new(1, 1, 0).screen())));
+    LazyLock::new(|| Arc::new(VisibleScreen::blank(1, 1)));
+
+fn scrollback_rows() -> usize {
+    scrollback_limit(std::env::var("EASL_TERMINAL_SCROLLBACK").ok().as_deref())
+}
 
 fn scrollback_limit(value: Option<&str>) -> usize {
     value
@@ -70,6 +86,8 @@ pub(crate) struct Snapshot {
     pub(crate) status: Status,
     pub(crate) screen: Arc<VisibleScreen>,
     pub(crate) cwd: Option<Arc<str>>,
+    /// When the program last rang the bell.
+    pub(crate) bell: Option<Instant>,
     pub(crate) scrollback: usize,
     max_scrollback: usize,
 }
@@ -78,10 +96,16 @@ pub(crate) struct Snapshot {
 pub(crate) enum ScrollMode {
     History,
     Mouse,
+    /// The wheel moves the cursor of a program that has the whole screen.
+    Arrows,
     Shell,
 }
 
 impl Snapshot {
+    fn new(status: Status, screen: Arc<VisibleScreen>) -> Self {
+        Self { status, screen, cwd: None, bell: None, scrollback: 0, max_scrollback: 0 }
+    }
+
     fn mouse_wheel(&self, typing: bool, modifiers: Modifiers) -> bool {
         typing && !modifiers.shift && self.scrollback == 0
             && self.screen.mouse_mode != MouseProtocolMode::None
@@ -90,6 +114,8 @@ impl Snapshot {
     fn program_scroll(&self, typing: bool, modifiers: Modifiers) -> Option<ScrollMode> {
         if self.mouse_wheel(typing, modifiers) {
             Some(ScrollMode::Mouse)
+        } else if typing && self.screen.modes.wheel_arrows {
+            Some(ScrollMode::Arrows)
         } else {
             (typing && self.max_scrollback == 0).then_some(ScrollMode::Shell)
         }
@@ -103,7 +129,7 @@ mod scroll_tests {
     #[test]
     fn short_shell_keeps_the_wheel_only_with_typing_focus() {
         let screen = Arc::clone(&BLANK);
-        let frame = Snapshot { status: Status::Ready, screen, cwd: None, scrollback: 0, max_scrollback: 0 };
+        let frame = Snapshot::new(Status::Ready, screen);
         assert_eq!(frame.program_scroll(false, Modifiers::default()), None);
         assert_eq!(frame.program_scroll(true, Modifiers::default()), Some(ScrollMode::Shell));
         let frame = Snapshot { max_scrollback: 1, ..frame };
@@ -119,13 +145,7 @@ mod scroll_tests {
         let dummy = channel::bounded(1).0;
         let session = TerminalSession {
             shared: Arc::new(Shared {
-                shown: Mutex::new(Snapshot {
-                    status: Status::Ready,
-                    screen: Arc::new(VisibleScreen::new(parser.screen())),
-                    cwd: None,
-                    scrollback: 0,
-                    max_scrollback: 0,
-                }),
+                shown: Mutex::new(Snapshot::new(Status::Ready, Arc::new(VisibleScreen::new(parser.screen())))),
                 pending: Mutex::new(Pending::default()),
                 controls: dummy.clone(),
                 dirty: dummy.clone(),
@@ -133,10 +153,12 @@ mod scroll_tests {
                 finished: AtomicBool::new(false),
                 preview: AtomicBool::new(true),
                 paste_activity: Mutex::new(PasteActivity::default()),
+                copied: Mutex::new(Copied::default()),
             }),
             input,
             stop,
             worker: None,
+            serial: next_serial(),
         };
         let modifiers = Modifiers::default();
         assert_eq!(session.scroll(1, [2, 3], modifiers, false, None), None);
@@ -151,7 +173,7 @@ mod scroll_tests {
 
 struct State {
     ready: bool,
-    parser: Parser<Replies>,
+    parser: Emulator,
 }
 
 #[derive(Default)]
@@ -159,65 +181,7 @@ struct Pending {
     size: Option<PtySize>,
     to_live: bool,
     scroll: i32,
-}
-
-struct Replies(InputSender, Option<Arc<str>>);
-
-impl vt100::Callbacks for Replies {
-    fn unhandled_osc(&mut self, _: &mut Screen, params: &[&[u8]]) {
-        if let [b"7", url] = params
-            && let Some(path) = cwd_from_url(url)
-            && self.1.as_deref() != Some(path.as_ref())
-        {
-            self.1 = Some(Arc::from(path.as_ref()));
-        }
-    }
-
-    fn unhandled_csi(
-        &mut self,
-        screen: &mut Screen,
-        first: Option<u8>,
-        second: Option<u8>,
-        params: &[&[u16]],
-        command: char,
-    ) {
-        if first.is_some() || second.is_some() || params.len() > 1 {
-            return;
-        }
-        let param = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
-        match (param, command) {
-            (0, 'c') => self.0.reply(|| DA1_REPLY.to_vec()),
-            (5, 'n') => self.0.reply(|| b"\x1b[0n".to_vec()),
-            (6, 'n') => self.0.reply(|| {
-                let (row, col) = screen.cursor_position();
-                let (_, cols) = screen.size();
-                format!("\x1b[{};{}R", row + 1, col.min(cols - 1) + 1).into_bytes()
-            }),
-            _ => {}
-        }
-    }
-}
-
-fn cwd_from_url(url: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
-    let rest = url.strip_prefix(b"file://")?;
-    let path = &rest[rest.iter().position(|&byte| byte == b'/')?..];
-    let path: std::borrow::Cow<'_, str> = if path.contains(&b'%') {
-        let mut decoded = Vec::with_capacity(path.len());
-        let mut chars = path.iter().copied();
-        while let Some(byte) = chars.next() {
-            decoded.push(if byte == b'%' {
-                let hi = (chars.next()? as char).to_digit(16)?;
-                let lo = (chars.next()? as char).to_digit(16)?;
-                (hi * 16 + lo) as u8
-            } else {
-                byte
-            });
-        }
-        String::from_utf8(decoded).ok()?.into()
-    } else {
-        std::str::from_utf8(path).ok()?.into()
-    };
-    (!path.chars().any(char::is_control)).then_some(path)
+    tails: Vec<tail::TailRequest>,
 }
 
 struct Shared {
@@ -229,6 +193,8 @@ struct Shared {
     finished: AtomicBool,
     preview: AtomicBool,
     paste_activity: Mutex<PasteActivity>,
+    /// What the program put on the clipboard, for the UI thread to take.
+    copied: Mutex<Copied>,
 }
 
 impl Shared {
@@ -253,17 +219,23 @@ impl Worker<'_> {
     fn output(&self, bytes: &[u8], became_ready: bool) {
         let mut state = self.state.lock().unwrap();
         state.ready |= became_ready;
+        let mut copied = Copied::default();
         if !bytes.is_empty() {
             state.parser.process(bytes);
+            copied = state.parser.take_copied();
         }
         drop(state);
+        if !copied.is_empty() {
+            self.shared.copied.lock().unwrap().merge(copied);
+            self.shared.wake();
+        }
         if became_ready || self.shared.preview.load(Ordering::Relaxed) {
             let _ = self.shared.dirty.try_send(());
         }
     }
 
     fn apply_controls(&self, master: &dyn MasterPty) -> Result<(), String> {
-        let Pending { size, to_live, scroll } =
+        let Pending { size, to_live, scroll, tails } =
             std::mem::take(&mut *self.shared.pending.lock().unwrap());
         if let Some(size) = size {
             master.resize(size).map_err(|err| format!("Resize terminal PTY: {err}"))?;
@@ -283,6 +255,9 @@ impl Worker<'_> {
             screen.set_scrollback(base.saturating_add_signed(scroll as isize));
             changed |= before != screen.scrollback();
         }
+        for (lines, reply) in tails {
+            let _ = reply.try_send(Arc::new(Tail::read(screen, lines, scrollback_rows())));
+        }
         drop(state);
         if changed {
             let _ = self.shared.dirty.try_send(());
@@ -290,7 +265,15 @@ impl Worker<'_> {
         Ok(())
     }
     async fn publish(&self, dirty: Receiver<()>) -> Result<(), AttachFailure> {
-        while dirty.recv().await.is_ok() {
+        // When a synchronized update has held the screen back for too long.
+        let mut overdue = None;
+        while future::or(async { dirty.recv().await.is_ok() }, async {
+            match overdue {
+                Some(at) => Timer::at(at).await,
+                None => future::pending().await,
+            };
+            true
+        }).await {
             Timer::after(FRAME).await;
             let _ = dirty.try_recv();
             let snapshot = {
@@ -306,19 +289,11 @@ impl Worker<'_> {
                     }
                     continue;
                 }
-                let cwd = state.parser.callbacks().1.clone();
-                let screen = state.parser.screen_mut();
-                let scrollback = screen.scrollback();
-                screen.set_scrollback(usize::MAX);
-                let max_scrollback = screen.scrollback();
-                screen.set_scrollback(scrollback);
-                Snapshot {
-                    status: Status::Ready,
-                    screen: Arc::new(VisibleScreen::new(screen)),
-                    cwd,
-                    scrollback,
-                    max_scrollback,
-                }
+                let now = Instant::now();
+                let frame = state.parser.frame(now);
+                overdue = state.parser.overdue().filter(|at| now < *at);
+                let Some(frame) = frame else { continue };
+                frame
             };
             // Never clone or free a screen while the UI is trying to fetch the latest frame.
             let previous = std::mem::replace(&mut *self.shared.shown.lock().unwrap(), snapshot);
@@ -409,12 +384,28 @@ impl Drop for PasteWrite {
 
 pub(crate) struct PendingPaste {
     bytes: BracketedPaste,
+    prompt: Option<Prompt>,
     write: PasteWrite,
+}
+
+/// A paste that Enter follows, once it has landed.
+struct Prompt {
+    /// The text as keys, for a program that takes no paste: only one line of printable text, as a
+    /// line break would run what came before it, and a control character is a key.
+    typed: Option<Vec<u8>>,
+    /// It goes as those keys.
+    plain: bool,
 }
 
 impl PendingPaste {
     pub(crate) fn new(bytes: BracketedPaste, deadline: Instant, permit: PastePermit) -> Self {
-        Self { bytes, write: PasteWrite { permit, deadline, stop: None, activity: None } }
+        Self { bytes, prompt: None, write: PasteWrite { permit, deadline, stop: None, activity: None } }
+    }
+
+    /// Pastes `text` and presses Enter. The receipt comes once both are written.
+    pub(crate) fn prompt(text: &str, deadline: Instant, permit: PastePermit) -> Self {
+        let typed = (!text.is_empty() && !text.contains(char::is_control)).then(|| text.as_bytes().to_vec());
+        Self { prompt: Some(Prompt { typed, plain: false }), ..Self::new(BracketedPaste::new(text), deadline, permit) }
     }
 
     pub(crate) fn refuse(self, reason: &'static str) {
@@ -430,9 +421,26 @@ struct QueuedInput {
     bytes: Vec<u8>,
     automatic: bool,
     paste: Option<PasteWrite>,
+    prompt: Option<Prompt>,
 }
 
 impl QueuedInput {
+    /// Types a prompt that the program would not take as a paste.
+    fn settle(&mut self, worker: &Worker<'_>) {
+        if let Some(prompt) = &mut self.prompt
+            && !worker.state.lock().unwrap().parser.screen().bracketed_paste()
+            && let Some(typed) = prompt.typed.take()
+        {
+            self.bytes = typed;
+            prompt.plain = true;
+        }
+    }
+
+    /// What follows the bytes once they have landed.
+    fn enter(&self) -> &'static [u8] {
+        if self.prompt.is_some() { b"\r" } else { b"" }
+    }
+
     fn may_start(&self, worker: &Worker<'_>) -> bool {
         let Some(paste) = &self.paste else { return true };
         if paste.permit.is_closed() {
@@ -444,7 +452,9 @@ impl QueuedInput {
                 Some(MENTION_PASTE_TIMED_OUT)
             } else if !state.ready || paste.stop.as_ref().is_some_and(Sender::is_closed) {
                 Some(MENTION_PASTE_NOT_READY)
-            } else if !state.parser.screen().bracketed_paste() {
+            } else if !state.parser.screen().bracketed_paste()
+                && !self.prompt.as_ref().is_some_and(|prompt| prompt.plain)
+            {
                 Some(MENTION_PASTE_MODE_OFF)
             } else {
                 None
@@ -500,14 +510,16 @@ fn input_channel() -> (InputSender, InputReceiver) {
 
 impl InputSender {
     fn try_send(&self, bytes: Vec<u8>) -> bool {
-        self.enqueue(false, None, || bytes)
+        self.enqueue(false, None, None, || bytes)
     }
 
     fn reply(&self, bytes: impl FnOnce() -> Vec<u8>) {
-        self.enqueue(true, None, bytes);
+        self.enqueue(true, None, None, bytes);
     }
 
-    fn enqueue(&self, automatic: bool, paste: Option<PasteWrite>, bytes: impl FnOnce() -> Vec<u8>) -> bool {
+    fn enqueue(
+        &self, automatic: bool, paste: Option<PasteWrite>, prompt: Option<Prompt>, bytes: impl FnOnce() -> Vec<u8>,
+    ) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if self.ready.is_closed() {
             return false;
@@ -517,10 +529,10 @@ impl InputSender {
         }
         // Preserve the last move of a drag before input that ends its coalescing run.
         if let Some(Motion::Drag(report)) = queue.motion.take() {
-            queue.fifo.push_back(QueuedInput { bytes: report.into_bytes(), automatic: false, paste: None });
+            queue.fifo.push_back(QueuedInput { bytes: report.into_bytes(), automatic: false, paste: None, prompt: None });
         }
         queue.last_motion = None;
-        queue.fifo.push_back(QueuedInput { bytes: bytes(), automatic, paste });
+        queue.fifo.push_back(QueuedInput { bytes: bytes(), automatic, paste, prompt });
         queue.queued_replies += usize::from(automatic);
         drop(queue);
         let _ = self.ready.try_send(());
@@ -565,6 +577,7 @@ impl InputReceiver {
             },
             automatic: false,
             paste: None,
+            prompt: None,
         })
     }
 
@@ -691,11 +704,17 @@ impl<'a> WriteWatch<'a> {
     }
 }
 
+fn next_serial() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) struct TerminalSession {
     shared: Arc<Shared>,
     input: InputSender,
     stop: Sender<()>,
     worker: Option<JoinHandle<()>>,
+    serial: usize,
 }
 
 impl TerminalSession {
@@ -721,13 +740,7 @@ impl TerminalSession {
         let (dirty, frames) = channel::bounded(1);
         let (stop, stopped) = channel::bounded(1);
         let shared = Arc::new(Shared {
-            shown: Mutex::new(Snapshot {
-                status: Status::Connecting,
-                screen: Arc::clone(&BLANK),
-                cwd: None,
-                scrollback: 0,
-                max_scrollback: 0,
-            }),
+            shown: Mutex::new(Snapshot::new(Status::Connecting, Arc::clone(&BLANK))),
             pending: Mutex::new(Pending::default()),
             controls,
             dirty,
@@ -735,9 +748,10 @@ impl TerminalSession {
             finished: AtomicBool::new(false),
             preview: AtomicBool::new(preview),
             paste_activity: Mutex::new(PasteActivity::default()),
+            copied: Mutex::new(Copied::default()),
         });
         let worker_state = shared.clone();
-        let replies = Replies(input.clone(), None);
+        let replies = input.clone();
         let worker = thread::Builder::new().name("easl-terminal".into()).spawn(move || {
             let result = run(command, (size, write_timeout), &worker_state, writes, (control_events, frames), replies, &stopped);
             if !stopped.is_closed() {
@@ -747,7 +761,7 @@ impl TerminalSession {
             worker_state.finished.store(true, Ordering::Release);
             worker_state.wake();
         }).map_err(|err| format!("Start terminal worker: {err}"))?;
-        Ok(Self { shared, input, stop, worker: Some(worker) })
+        Ok(Self { shared, input, stop, worker: Some(worker), serial: next_serial() })
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
@@ -809,7 +823,7 @@ impl TerminalSession {
         paste.write.stop = Some(self.stop.clone());
         self.shared.paste_activity.lock().unwrap().queued += 1;
         paste.write.activity = Some(Arc::clone(&self.shared));
-        if !self.input.enqueue(false, Some(paste.write), || paste.bytes.0) {
+        if !self.input.enqueue(false, Some(paste.write), paste.prompt, || paste.bytes.0) {
             return Err(MENTION_PASTE_NOT_READY);
         }
         if self.preview() {
@@ -823,6 +837,31 @@ impl TerminalSession {
 
     pub(crate) fn ready(&self) -> bool {
         !self.stop.is_closed() && self.shared.shown.lock().unwrap().status == Status::Ready
+    }
+
+    /// Which attachment this is, among those of this run.
+    pub(crate) fn serial(&self) -> usize {
+        self.serial
+    }
+
+    /// Tells the program what it asked to hear of, which is no typing: the view stays where it is.
+    pub(crate) fn report(&self, bytes: &[u8]) {
+        if self.ready() {
+            self.input.try_send(bytes.to_vec());
+        }
+    }
+
+    /// What the program put on the clipboard since the last call.
+    pub(crate) fn take_copied(&self) -> Option<Copied> {
+        let copied = std::mem::take(&mut *self.shared.copied.lock().unwrap());
+        (!copied.is_empty()).then_some(copied)
+    }
+
+    /// The end of its text, at most `lines` of it. Nothing comes if it ends first.
+    pub(crate) fn tail(&self, lines: usize) -> Receiver<Arc<Tail>> {
+        let (reply, tail) = channel::bounded(1);
+        self.shared.control(|pending| pending.tails.push((lines, reply)));
+        tail
     }
 
     pub(crate) fn mouse(&self, action: MouseAction, at: CellPoint, modifiers: Modifiers) -> bool {
@@ -863,6 +902,13 @@ impl TerminalSession {
                     }
                 }
                 Some(ScrollMode::Mouse)
+            }
+            Some(ScrollMode::Arrows) => {
+                if typing && frame.screen.modes.wheel_arrows {
+                    let arrow = [0x1b, if frame.screen.modes.keys.cursor { b'O' } else { b'[' }, if lines > 0 { b'A' } else { b'B' }];
+                    let _ = self.input.try_send(arrow.repeat(lines.unsigned_abs().min(64) as usize));
+                }
+                Some(ScrollMode::Arrows)
             }
             Some(ScrollMode::Shell) => Some(ScrollMode::Shell),
             _ => {
@@ -919,7 +965,7 @@ fn run(
     shared: &Shared,
     writes: InputReceiver,
     (controls, frames): (Receiver<()>, Receiver<()>),
-    replies: Replies,
+    replies: InputSender,
     stop: &Receiver<()>,
 ) -> Result<(), AttachFailure> {
     if stop.is_closed() {
@@ -937,11 +983,7 @@ fn run(
         write_timeout,
         state: Mutex::new(State {
             ready: false,
-            parser: Parser::new_with_callbacks(
-                size.rows, size.cols,
-                scrollback_limit(std::env::var("EASL_TERMINAL_SCROLLBACK").ok().as_deref()),
-                replies,
-            ),
+            parser: Emulator::new(size.rows, size.cols, scrollback_rows(), replies),
         }),
     };
     run_pty(pair, command, &worker, writes, controls, frames, stop)
@@ -1213,7 +1255,7 @@ impl<'a> Output<'a> {
                 };
                 if start + offset + len > previous_len {
                     let state = self.worker.state.lock().unwrap();
-                    state.parser.callbacks().0.reply(|| reply.to_vec());
+                    state.parser.callbacks().reply(|| reply.to_vec());
                 }
             }
         }
@@ -1355,42 +1397,50 @@ async fn write_nonblocking_pty<T: Future>(
     write: impl AsyncFn(&QueuedInput, &[u8]) -> std::io::Result<Option<usize>>,
     at: impl Fn(Instant) -> T,
 ) -> Result<(), AttachFailure> {
-    'input: while let Some(item) = watch.writes.recv().await {
+    'input: while let Some(mut item) = watch.writes.recv().await {
+        item.settle(worker);
         if !item.may_start(worker) {
             continue;
         }
         if item.paste.is_none() && !watch.begin(&item) {
             break;
         }
-        let mut remaining = item.bytes.as_slice();
-        while !remaining.is_empty() {
-            let first_paste = item.paste.as_ref().filter(|_| remaining.len() == item.bytes.len());
-            let result = if let Some(paste) = first_paste {
-                // Waiting for the first nonblocking write is safe to cancel without closing the PTY.
-                future::or(async {
-                    at(paste.deadline + PASTE_FINISH_GRACE).await;
-                    paste.permit.refuse(MENTION_PASTE_TIMED_OUT);
-                    Ok(None)
-                }, write(&item, remaining)).await
-            } else {
-                write(&item, remaining).await
-            };
-            match result {
-                Ok(None) => continue 'input,
-                Ok(Some(0)) => return Err("Terminal PTY stopped taking input".into()),
-                Ok(Some(n)) => remaining = &remaining[n..],
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(format!("Write terminal PTY: {err}").into()),
-            }
-            if !remaining.is_empty() {
-                if first_paste.is_some() {
-                    if !watch.begin(&item) {
-                        break 'input;
-                    }
-                } else {
-                    watch.progress();
+        for (enter, mut remaining) in [(false, item.bytes.as_slice()), (true, item.enter())] {
+            if enter && !remaining.is_empty() {
+                at(Instant::now() + SUBMIT_DELAY).await;
+                if !watch.begin(&item) {
+                    break 'input;
                 }
-                future::yield_now().await;
+            }
+            while !remaining.is_empty() {
+                let first_paste = item.paste.as_ref().filter(|_| !enter && remaining.len() == item.bytes.len());
+                let result = if let Some(paste) = first_paste {
+                    // Waiting for the first nonblocking write is safe to cancel without closing the PTY.
+                    future::or(async {
+                        at(paste.deadline + PASTE_FINISH_GRACE).await;
+                        paste.permit.refuse(MENTION_PASTE_TIMED_OUT);
+                        Ok(None)
+                    }, write(&item, remaining)).await
+                } else {
+                    write(&item, remaining).await
+                };
+                match result {
+                    Ok(None) => continue 'input,
+                    Ok(Some(0)) => return Err("Terminal PTY stopped taking input".into()),
+                    Ok(Some(n)) => remaining = &remaining[n..],
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(format!("Write terminal PTY: {err}").into()),
+                }
+                if !remaining.is_empty() {
+                    if first_paste.is_some() {
+                        if !watch.begin(&item) {
+                            break 'input;
+                        }
+                    } else {
+                        watch.progress();
+                    }
+                    future::yield_now().await;
+                }
             }
         }
         let finished = Instant::now();
@@ -1507,7 +1557,8 @@ fn with_conpty_io(
                 }
             }
             smol::block_on(async {
-                while let Some(item) = writes.recv().await {
+                while let Some(mut item) = writes.recv().await {
+                    item.settle(worker);
                     if !item.may_start(worker) {
                         continue;
                     }
@@ -1515,27 +1566,35 @@ fn with_conpty_io(
                         break;
                     }
                     let result = (|| {
-                        let mut remaining = item.bytes.as_slice();
-                        while !remaining.is_empty() && !watch.is_stopped() {
-                            if remaining.len() == item.bytes.len()
-                                && item.paste.as_ref().is_some_and(|paste| paste.permit.is_closed())
-                            {
-                                break;
+                        for (enter, mut remaining) in [(false, item.bytes.as_slice()), (true, item.enter())] {
+                            if enter && !remaining.is_empty() {
+                                thread::sleep(SUBMIT_DELAY);
+                                watch.progress();
                             }
-                            // Synchronous pipe writes may wait for the entire requested chunk.
-                            match writer.write(&remaining[..remaining.len().min(CONPTY_WRITE_CHUNK)]) {
-                                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-                                Ok(n) => {
-                                    remaining = &remaining[n..];
-                                    if !remaining.is_empty() {
-                                        watch.progress();
-                                    }
+                            while !remaining.is_empty() && !watch.is_stopped() {
+                                if !enter && remaining.len() == item.bytes.len()
+                                    && item.paste.as_ref().is_some_and(|paste| paste.permit.is_closed())
+                                {
+                                    break;
                                 }
-                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                                Err(err) => return Err(err),
+                                // Synchronous pipe writes may wait for the entire requested chunk.
+                                match writer.write(&remaining[..remaining.len().min(CONPTY_WRITE_CHUNK)]) {
+                                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                                    Ok(n) => {
+                                        remaining = &remaining[n..];
+                                        if !remaining.is_empty() {
+                                            watch.progress();
+                                        }
+                                    }
+                                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                            if !remaining.is_empty() {
+                                return Ok(false);
                             }
                         }
-                        Ok(remaining.is_empty())
+                        Ok(true)
                     })();
                     let finished = Instant::now();
                     if !watch.finish() {
@@ -1590,71 +1649,6 @@ pub(crate) fn release_focus(key: &Keystroke) -> bool {
     let m = key.modifiers;
     key.key == "escape" && m.shift && !m.alt && !m.function
         && (m.control && !m.platform || cfg!(target_os = "macos") && m.platform && !m.control)
-}
-
-pub(crate) fn key(key: &Keystroke, application_cursor: bool) -> Option<Vec<u8>> {
-    let m = key.modifiers;
-    if m.platform || release_focus(key) {
-        return None;
-    }
-    let name = key.key.as_str();
-    let modifier = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.control);
-    if let Some(suffix) = match name {
-        "up" => Some('A'), "down" => Some('B'), "right" => Some('C'), "left" => Some('D'),
-        "home" => Some('H'), "end" => Some('F'), _ => None,
-    } {
-        return Some(if modifier != 1 {
-            format!("\x1b[1;{modifier}{suffix}").into_bytes()
-        } else {
-            vec![0x1b, if application_cursor { b'O' } else { b'[' }, suffix as u8]
-        });
-    }
-    if let Some(suffix) = match name {
-        "f1" => Some(b'P'), "f2" => Some(b'Q'), "f3" => Some(b'R'), "f4" => Some(b'S'), _ => None,
-    } {
-        return Some(if modifier == 1 { vec![0x1b, b'O', suffix] }
-            else { format!("\x1b[1;{modifier}{}", suffix as char).into_bytes() });
-    }
-    if let Some(code) = match name {
-        "insert" => Some(2), "delete" => Some(3), "pageup" => Some(5), "pagedown" => Some(6),
-        "f5" => Some(15), "f6" => Some(17), "f7" => Some(18), "f8" => Some(19),
-        "f9" => Some(20), "f10" => Some(21), "f11" => Some(23), "f12" => Some(24), _ => None,
-    } {
-        return Some(if modifier == 1 { format!("\x1b[{code}~").into_bytes() }
-            else { format!("\x1b[{code};{modifier}~").into_bytes() });
-    }
-    let mut bytes = Vec::with_capacity(8);
-    if m.alt { bytes.push(0x1b); }
-    match name {
-        "escape" => bytes.push(0x1b),
-        "enter" => bytes.push(b'\r'),
-        "tab" if m.shift => bytes.extend(b"\x1b[Z"),
-        "tab" => bytes.push(b'\t'),
-        "backspace" => bytes.push(if m.control { 0x08 } else { 0x7f }),
-        _ if m.control => bytes.push(match name.as_bytes() {
-            [c @ (b'a'..=b'z' | b'A'..=b'Z')] => c & 0x1f,
-            b"space" | b" " | b"@" | b"2" => 0,
-            b"[" | b"3" => 0x1b,
-            b"\\" | b"4" => 0x1c,
-            b"]" | b"5" => 0x1d,
-            b"^" | b"6" => 0x1e,
-            b"_" | b"/" | b"7" | b"-" => 0x1f,
-            b"?" | b"8" => 0x7f,
-            _ => return None,
-        }),
-        _ => {
-            let text = key.key_char.as_deref().or_else(|| match name {
-                "space" => Some(" "),
-                name if name.chars().count() == 1 => Some(name),
-                _ => None,
-            })?;
-            if text.is_empty() || text.chars().any(char::is_control) {
-                return None;
-            }
-            bytes.extend(text.as_bytes());
-        }
-    }
-    Some(bytes)
 }
 
 pub(crate) fn paste(text: &str, bracketed: bool) -> Vec<u8> {
@@ -1768,7 +1762,7 @@ fn wheel(lines: i32, row: u16, col: u16, m: Modifiers, screen: &VisibleScreen) -
 }
 
 #[cfg(test)]
-pub(crate) use tests::record_input;
+pub(crate) use tests::{record_input, screen_after};
 
 #[cfg(test)]
 mod tests {
@@ -1778,13 +1772,7 @@ mod tests {
     fn output_fixture() -> (Shared, InputSender, InputReceiver) {
         let (input, writes) = input_channel();
         let shared = Shared {
-            shown: Mutex::new(Snapshot {
-                status: Status::Connecting,
-                screen: Arc::clone(&BLANK),
-                cwd: None,
-                scrollback: 0,
-                max_scrollback: 0,
-            }),
+            shown: Mutex::new(Snapshot::new(Status::Connecting, Arc::clone(&BLANK))),
             pending: Mutex::new(Pending::default()),
             controls: channel::bounded(1).0,
             dirty: channel::bounded(1).0,
@@ -1792,8 +1780,17 @@ mod tests {
             finished: AtomicBool::new(false),
             preview: AtomicBool::new(true),
             paste_activity: Mutex::new(PasteActivity::default()),
+            copied: Mutex::new(Copied::default()),
         };
         (shared, input, writes)
+    }
+
+    /// The screen that `bytes` leave on a new terminal.
+    pub(crate) fn screen_after(rows: u16, cols: u16, bytes: &str) -> Arc<VisibleScreen> {
+        let (input, _) = input_channel();
+        let mut terminal = Emulator::new(rows, cols, 0, input);
+        terminal.process(bytes.as_bytes());
+        terminal.frame(Instant::now()).unwrap().screen
     }
 
     pub(crate) fn record_input(screen: Arc<VisibleScreen>) -> (TerminalSession, InputReceiver, Receiver<()>) {
@@ -1802,7 +1799,7 @@ mod tests {
         snapshot.status = Status::Ready;
         snapshot.screen = screen;
         let (stop, stopped) = channel::bounded(1);
-        (TerminalSession { shared: Arc::new(shared), input, stop, worker: None }, writes, stopped)
+        (TerminalSession { shared: Arc::new(shared), input, stop, worker: None, serial: next_serial() }, writes, stopped)
     }
 
     fn output_worker(shared: &Shared, input: InputSender) -> Worker<'_> {
@@ -1811,7 +1808,7 @@ mod tests {
             write_timeout: INPUT_WRITE_TIMEOUT,
             state: Mutex::new(State {
                 ready: false,
-                parser: Parser::new_with_callbacks(3, 24, DEFAULT_SCROLLBACK, Replies(input, None)),
+                parser: Emulator::new(3, 24, DEFAULT_SCROLLBACK, input),
             }),
         }
     }
@@ -1840,6 +1837,27 @@ mod tests {
                 assert_eq!(smol::block_on(receipt.received()), Err(MENTION_PASTE_MODE_OFF));
                 assert_eq!(bytes, b"next key");
             }
+        }
+    }
+
+    #[test]
+    fn a_prompt_lands_whole_and_then_enter_runs_it_once() {
+        for (paste, text, expected) in [
+            (true, "first\nsecond", Ok(&b"\x1b[200~first\rsecond\x1b[201~\rnext key"[..])),
+            (false, "one line", Ok(b"one line\rnext key")),
+            // Its first line would run on its own.
+            (false, "first\nsecond", Err(MENTION_PASTE_MODE_OFF)),
+        ] {
+            let (session, writes, _stopped) = record_input(Arc::clone(&BLANK));
+            let worker = output_worker(&session.shared, session.input.clone());
+            worker.output(if paste { b"\x1b[?2004h" } else { b"\x1b[?2004l" }, true);
+            let (permit, receipt) = PastePermit::new();
+            session.queue_paste(PendingPaste::prompt(text, Instant::now() + Duration::from_secs(30), permit)).unwrap();
+            session.write(b"next key".to_vec());
+            let mut bytes = Vec::new();
+            with_conpty_io(&b""[..], &mut bytes, &worker, writes, |_, _, _, _| Ok(())).unwrap();
+            assert_eq!(smol::block_on(receipt.received()), expected.map(drop));
+            assert_eq!(bytes, expected.unwrap_or(b"next key"));
         }
     }
 
@@ -2221,8 +2239,8 @@ mod tests {
             let (ready, connected) = channel::bounded(1);
             let mut output = Output::new(&worker, ready, true);
             for (part, expected) in [
-                (parts[0], [b"\x1b[1;1R".as_slice(), b"\x1b[?1;2c".as_slice()]),
-                (parts[1], [b"\x1b[?1;2c".as_slice(), b"\x1b[1;1R".as_slice()]),
+                (parts[0], [b"\x1b[1;1R".as_slice(), b"\x1b[?62;22c".as_slice()]),
+                (parts[1], [b"\x1b[?62;22c".as_slice(), b"\x1b[1;1R".as_slice()]),
             ] {
                 let (first, second) = part.split_at(split.min(part.len()));
                 output.process(first);
@@ -2239,7 +2257,7 @@ mod tests {
             output.process(second);
             assert_eq!(connected.try_recv(), Ok(()));
             assert_eq!(writes.try_recv().unwrap(), b"\x1b[1;6R");
-            assert_eq!(writes.try_recv().unwrap(), b"\x1b[?1;2c");
+            assert_eq!(writes.try_recv().unwrap(), b"\x1b[?62;22;52c");
             assert!(writes.try_recv().is_none());
             let state = worker.state.lock().unwrap();
             let screen = state.parser.screen();
@@ -2285,9 +2303,9 @@ mod tests {
             stop.close();
             smol::block_on(stopped(&stopped_rx))?;
             console_output.write_all(b"SSH banner\x1b[6n\x1b[c").map_err(|err| err.to_string())?;
-            let mut reply = [0; 13];
+            let mut reply = [0; 15];
             console_input.read_exact(&mut reply).map_err(|err| err.to_string())?;
-            assert_eq!(&reply, b"\x1b[1;1R\x1b[?1;2c");
+            assert_eq!(&reply, b"\x1b[1;1R\x1b[?62;22c");
             assert!(connected.try_recv().is_err());
             console_output.write_all(&[b'x'; 8192]).map_err(|err| err.to_string())?;
             Ok(())
@@ -2299,7 +2317,7 @@ mod tests {
     fn conpty_drains_startup_replies_at_eof_and_preserves_the_attach_error() {
         for (query, expected) in [
             (b"".as_slice(), b"".as_slice()),
-            (b"\x1b[0c\x1b[6n".as_slice(), b"\x1b[?1;2c\x1b[1;1R".as_slice()),
+            (b"\x1b[0c\x1b[6n".as_slice(), b"\x1b[?62;22c\x1b[1;1R".as_slice()),
         ] {
             let (shared, input, writes) = output_fixture();
             let worker = output_worker(&shared, input);
@@ -2462,33 +2480,9 @@ mod tests {
     }
 
     #[test]
-    fn control_and_navigation_send_terminal_bytes() {
-        let mut parser = Parser::new(3, 12, 0);
-        let cases: &[(&str, &[u8])] = &[
-            ("ctrl-space", b"\x00"), ("ctrl-[", b"\x1b"), ("ctrl-\\", b"\x1c"),
-            ("ctrl-]", b"\x1d"), ("ctrl-6", b"\x1e"), ("ctrl-/", b"\x1f"),
-            ("ctrl-8", b"\x7f"), ("ctrl-v", b"\x16"), ("escape", b"\x1b"),
-            ("alt-b", b"\x1bb"), ("enter", b"\r"), ("backspace", b"\x7f"),
-            ("up", b"\x1b[A"), ("end", b"\x1b[F"), ("ctrl-left", b"\x1b[1;5D"),
-            ("shift-tab", b"\x1b[Z"), ("delete", b"\x1b[3~"),
-            ("pageup", b"\x1b[5~"), ("pagedown", b"\x1b[6~"),
-            ("f1", b"\x1bOP"), ("shift-f12", b"\x1b[24;2~"),
-        ];
-        for (stroke, expected) in cases {
-            let stroke = Keystroke::parse(stroke).unwrap();
-            assert_eq!(key(&stroke, parser.screen().application_cursor()).as_deref(), Some(*expected), "{stroke:?}");
-        }
-        let mut stroke = Keystroke::parse("ctrl-a").unwrap();
-        for (index, letter) in ('a'..='z').enumerate() {
-            stroke.key = letter.to_string();
-            assert_eq!(key(&stroke, parser.screen().application_cursor()), Some(vec![index as u8 + 1]));
-        }
-        parser.process(b"\x1b[?1h");
-        let up = Keystroke::parse("up").unwrap();
-        assert_eq!(key(&up, parser.screen().application_cursor()).as_deref(), Some(b"\x1bOA".as_slice()));
-        let release = Keystroke::parse("ctrl-shift-escape").unwrap();
-        assert!(release_focus(&release));
-        assert_eq!(key(&release, parser.screen().application_cursor()), None);
+    fn the_chord_that_leaves_a_terminal_never_reaches_its_program() {
+        assert!(release_focus(&Keystroke::parse("ctrl-shift-escape").unwrap()));
+        assert!(!release_focus(&Keystroke::parse("shift-escape").unwrap()));
         if cfg!(target_os = "macos") {
             assert!(release_focus(&Keystroke::parse("cmd-shift-escape").unwrap()));
         }
@@ -2511,6 +2505,21 @@ mod tests {
         assert!(screen.hide_cursor());
         assert_eq!(paste("a\n\x1b[201~b", screen.bracketed_paste()), b"\x1b[200~a\r[201~b\x1b[201~");
         assert_eq!(wheel(2, 1, 3, Modifiers::default(), &VisibleScreen::new(screen)), b"\x1b[<64;4;2M\x1b[<64;4;2M");
+    }
+
+    #[test]
+    fn the_wheel_moves_the_cursor_of_a_program_that_has_the_whole_screen_and_no_mouse() {
+        let scroll = |modes: &str, lines, typing| {
+            let (session, writes, _stopped) = record_input(screen_after(4, 20, modes));
+            let mode = session.scroll(lines, [0, 0], Modifiers::default(), typing, None);
+            (mode == Some(ScrollMode::Arrows), writes.try_recv())
+        };
+        assert_eq!(scroll("\x1b[?1049h", 2, true), (true, Some(b"\x1b[A\x1b[A".to_vec())));
+        assert_eq!(scroll("\x1b[?1049h\x1b[?1h", -1, true), (true, Some(b"\x1bOB".to_vec())));
+        assert_eq!(scroll("\x1b[?1049h", 1, false).1, None, "it does not have the keys");
+        for other in ["", "\x1b[?1049h\x1b[?1007l"] {
+            assert_eq!(scroll(other, 1, true), (false, None), "{other:?}");
+        }
     }
 
     #[test]
@@ -2655,11 +2664,11 @@ mod tests {
         let mut screen = Parser::new(4, 12, 0);
         screen.process(b"\x1b[?1002h\x1b[?1006h");
         let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(screen.screen())));
-        let mut parser = Parser::new_with_callbacks(4, 12, 0, Replies(session.input.clone(), None));
+        let mut parser = Emulator::new(4, 12, 0, session.input.clone());
         let (resume, paused) = channel::bounded(1);
         let keys = 33..=126;
         let mut writer = std::pin::pin!(async {
-            assert_eq!(writes.recv().await.unwrap().bytes, DA1_REPLY);
+            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[?62;22;52c");
             paused.recv().await.unwrap();
             for _ in 0..64 {
                 assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[0n");
@@ -2691,7 +2700,7 @@ mod tests {
         assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
         assert!(writes.try_recv().is_none());
         parser.process(b"\x1b[c");
-        assert_eq!(writes.try_recv().unwrap(), DA1_REPLY);
+        assert_eq!(writes.try_recv().unwrap(), b"\x1b[?62;22;52c");
     }
 
     #[test]
@@ -2709,12 +2718,12 @@ mod tests {
     #[test]
     fn the_last_valid_reported_directory_resolves_percent_encoded_paths() {
         let (input, _) = input_channel();
-        let mut parser = Parser::new_with_callbacks(2, 12, 0, Replies(input, None));
+        let mut parser = Emulator::new(2, 12, 0, input);
         parser.process(b"\x1b]7;file://host/worktree/a%20b/%E7%95%8C\x07");
-        assert_eq!(parser.callbacks().1.as_deref(), Some("/worktree/a b/界"));
+        assert_eq!(parser.callbacks().cwd.as_deref(), Some("/worktree/a b/界"));
         parser.process(b"\x1b]7;file://host/forged%00tail\x07\x1b]7;https://host/not-a-directory\x07");
-        assert_eq!(parser.callbacks().1.as_deref(), Some("/worktree/a b/界"));
+        assert_eq!(parser.callbacks().cwd.as_deref(), Some("/worktree/a b/界"));
         parser.process(b"\x1b]7;file:///other\x1b\\");
-        assert_eq!(parser.callbacks().1.as_deref(), Some("/other"));
+        assert_eq!(parser.callbacks().cwd.as_deref(), Some("/other"));
     }
 }

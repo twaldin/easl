@@ -2,15 +2,15 @@
 //! and its text, which a tile on the board cuts to the rows it has room for, or hides when zoomed
 //! out. It writes nothing: an open ask's answer goes through the Needs-you drawer.
 
-use super::{Action, ChromeTextSize, MONO, Viewer, ask_index, chrome_heading, modal, short_line, shortcut};
+use super::{Action, ChromeTextSize, Viewer, ask_index, chrome_heading, modal, short_line, shortcut};
 use crate::answering::byte_size;
 use crate::clipboard;
-use crate::palette::{HAIRLINE, INK, MUTED, RAISED, STALE, TILE};
+use crate::settings;
+use crate::palette::{HAIRLINE, INK, MUTED, RAISED, STALE, TILE, rgb};
 use easl_desktop::{AskOption, BoardObject, BodyFont, Frame, Scene};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Window, div,
-    point, prelude::*, px, rgb,
-};
+    point, prelude::*, px, };
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -574,7 +574,7 @@ impl Inspector {
         } else {
             div()
                 .when(shown.font == BodyFont::Mono, |text| {
-                    text.font_family(MONO).text_size(chrome.px(12.))
+                    text.font_family(settings::mono()).text_size(chrome.px(12.))
                 })
                 .child(text_box.text.clone())
         };

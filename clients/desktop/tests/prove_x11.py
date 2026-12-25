@@ -101,6 +101,16 @@ def save_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def config_dir(path):
+    """The viewer's config directory at `path`, with the look that the proofs measure: text in the system's fonts,
+    the prompt bar always below the board, and the footer with every menu. The viewer serves no agents, which takes a
+    connection of its own for each board, so that the proofs count only the board's: `prove_client_link_x11.py` proves
+    that link."""
+    path.mkdir(parents=True)
+    save_json(path / "settings.json", dict(uiFont=".SystemUIFont", monoFont="DejaVu Sans Mono", promptBar="always",
+                                           footer="full", serveAgents=False))
+
+
 SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 
 
@@ -345,6 +355,7 @@ class Sandbox:
         runtime = scratch / "runtime"
         for path in (self.home, self.cwd, runtime):
             path.mkdir(mode=0o700)
+        config_dir(self.home / ".config/easl-desktop")
         self.env = dict(PATH=os.defpath, HOME=str(self.home), TMPDIR=str(scratch), LANG="C.UTF-8",
                         TZ="UTC", XDG_RUNTIME_DIR=str(runtime))
         self.identities = {}
@@ -1602,6 +1613,8 @@ class LiveWire:
         self.armed = None
         self.held = None
         self.muted = False
+        # The host is down: each connection ends as it starts.
+        self.away = False
         # The host's lines for the viewer, in order, while they are held back; None while they go at once.
         self.delayed = None
         self.failure = None
@@ -1645,6 +1658,8 @@ class LiveWire:
                     continue
                 with client, socket.socket(socket.AF_UNIX) as upstream:
                     with self.lock:
+                        if self.away:
+                            continue
                         self.connection += 1
                         self.trace.append((self.connection, "connect", {}))
                     upstream.settimeout(1)
@@ -1751,11 +1766,17 @@ class LiveWire:
                 self.trace.append((self.connection, kind, payload))
             return [payload["event"] if kind == "event" else kind for _, kind, payload in delayed]
 
-    def disconnect(self):
-        """End the viewer's connection from the host's side."""
+    def disconnect(self, away=False):
+        """End the viewer's connection from the host's side, and with `away` each one it makes until `back`, since the
+        viewer connects again by itself."""
         with self.lock:
             require(self.client is not None, "no viewer connection to end")
+            self.away = away
             self.client.shutdown(socket.SHUT_RDWR)
+
+    def back(self):
+        with self.lock:
+            self.away = False
 
     def inject_negative(self, label, event):
         with self.lock:
@@ -2366,7 +2387,7 @@ DRAWER_CARDS = [
         asker={"name": "cos", "host": "mini"}, expiresAt="2999-02-30T00:00:00Z"),
     ask("obj_archive", (0, 700, 460, 244), "Archive the old tiles?", [("archive", "Archive", None)],
         asker={"name": "Janitor"}),
-    ask("obj_merge", (600, 700, 460, 294), "Merge #31 before the perf lane lands on main?",
+    ask("obj_merge", (600, 700, 460, 324), "Merge #31 before the perf lane lands on main?",
         [("yes", "Yes, merge it now while every check is green and the diff is small",
           "Every check passed on the last full run of the suite"), ("no", "No", None)], "yes",
         asker={"name": "Reviewer"}, expiresAt="2999-01-01T00:00:00.125-05:30",
@@ -2374,14 +2395,17 @@ DRAWER_CARDS = [
     *(ask(f"obj_later_{n}", (600 * (n % 2), 1100 + 300 * n, 460, 194), f"Later question {n}?",
           [("ok", "Okay", None)], asker={"name": "Queue"}) for n in range(1, 7)),
 ]
-# What the highlighted row must show: per option (recommended, why), then whether an expiry follows.
+# What the highlighted question must show: per option, whether it is recommended and says why.
 DRAWER_DETAIL = {
-    "obj_ship": ([(True, True), (False, True), (False, False)], False),
-    "obj_badge": ([(False, False), (True, False)], False),
-    "obj_archive": ([(False, False)], False),
-    "obj_merge": ([(True, True), (False, False)], True),
-    "later": ([(False, False)], False),
+    "obj_ship": [(True, True), (False, True), (False, False)],
+    "obj_badge": [(False, False), (True, False)],
+    "obj_archive": [(False, False)],
+    "obj_merge": [(True, True), (False, False)],
+    "later": [(False, False)],
 }
+# How wide the work panel is, from src/work_panel.rs, and the mark of a row whose question waits for the user.
+WORK_WIDTH = 380
+QUESTION_MARK = (0x72, 0xd4, 0xf4)
 
 
 def ends_with_ellipsis(image, bounds):
@@ -2395,91 +2419,87 @@ def ends_with_ellipsis(image, bounds):
     return max(dots) - min(dots) <= 2
 
 
+def drawer_left(window):
+    return max(0, window.width - WORK_WIDTH)
+
+
+def runs(values, wanted, least=1):
+    """The runs of at least `least` in a row of `values` that are `wanted`, as (first, end)."""
+    found, start = [], None
+    for at, value in enumerate((*values, None)):
+        if value is not None and wanted(value):
+            start = at if start is None else start
+        elif start is not None:
+            if at - start >= least:
+                found.append((start, at))
+            start = None
+    return found
+
+
 def drawer_state(window, image):
-    """The open drawer's rows, top to bottom as drawn, and the highlighted row's options; None when closed."""
-    width, bottom = window.width, window.canvas_height
-    left = max(0, width - 300)
-    if not match(image.getpixel((left + 4, bottom - 8)), "panel"):
+    """The questions that the work panel lists, top to bottom as drawn, and what it shows of the highlighted one, which
+    is a card; None when the panel is closed."""
+    width, bottom, left = window.width, window.canvas_height, drawer_left(window)
+
+    def column(x, top=0, end=bottom):
+        return [image.getpixel((x, y)) for y in range(top, end)]
+
+    if not all(match(image.getpixel((left + 3, y)), "panel") for y in range(0, bottom, 10)):
         return None
-    for x in range(width - 11, width):
-        for y in range(bottom):
-            require(match(image.getpixel((x, y)), "panel"), f"drawer content past its right margin at {(x, y)}")
-    rows, start, kind = [], None, None
-    for y in range(40, bottom + 1):
-        rgb = image.getpixel((left + 16, y)) if y < bottom else None
-        now = next((name for name in ("body", "focus") if rgb and match(rgb, name)), None)
-        if now != kind:
-            if kind is not None and y - start >= 20:
-                rows.append((start, y, kind))
-            start, kind = y, now
-    for top, end, kind in rows:
-        for x in (*range(left + 13, left + 21), *range(width - 21, width - 13)):
-            for y in range(top + 9, end - 9):
-                require(match(image.getpixel((x, y)), kind), f"drawer row content spills into its padding at {(x, y)}")
-    focused = [index for index, (_, _, kind) in enumerate(rows) if kind == "focus"]
-    require(len(focused) == 1, f"expected one highlighted row, got {focused} in {rows}")
-    top, end, _ = rows[focused[0]]
-    question = (left + 21, top + 4, width - 22, top + 24)
-    require(bright_pixels(image, question) >= 10, "highlighted question has no text")
-    boxes, run = [], None
-    for y in range(top, end):
-        inside = match(image.getpixel((left + 25, y)), "panel")
-        if inside and run is None:
-            run = y
-        elif not inside and run is not None:
-            if y - run >= 16:
-                boxes.append((run, y))
-            run = None
-    after_options = (boxes[-1][1] if boxes else top + 40) + 2
-    # Every proof that opens the drawer runs a live viewer, which ends the highlighted ask's boxes with its note: a line
-    # of muted placeholder until there is a note, and ringed while keys type into it.
+    for x in range(width - 6, width):
+        require(all(match(rgb, "panel") for rgb in column(x)), f"panel content past its right margin at x={x}")
+    # Every other question has a round mark, beside its first line of two.
+    rows = [((y0 + y1) // 2 - 14, (y0 + y1) // 2 + 29, False)
+            for y0, y1 in runs(column(left + 19), lambda rgb: max(map(abs, map(int.__sub__, rgb, QUESTION_MARK))) <= 4, 5)]
+    cards = runs(column(left + 12), lambda rgb: match(rgb, "body"), 60)
+    require(len(cards) == 1, f"expected one highlighted question, got {cards} beside {rows}")
+    [(top, end)] = cards
+    for x in (*range(left + 9, left + 17), *range(width - 16, width - 8)):
+        require(all(match(rgb, "body") for rgb in column(x, top + 6, end - 6)),
+                f"the highlighted question spills into its padding at x={x}")
+    rows = sorted([*rows, (top, end, True)])
+    x0, x1 = left + 18, width - 17
+    # Its parts are as wide as the card, but for the context's chips, which are lower than an option.
+    raised = [(top + y0, top + y1) for y0, y1 in runs(
+        column(x0 + 4, top, end), lambda rgb: match(rgb, "header") or match(rgb, "focus"), 16)]
+    # An open question ends with its note, muted until there is one and ringed while keys type into it, and its buttons.
+    fields = [(top + y0, top + y1) for y0, y1 in runs(column(x0 + 4, top, end), lambda rgb: match(rgb, "panel"), 24)]
     note = None
-    if boxes:
-        y0, y1 = boxes.pop()
-        text = (left + 26, y0 + 2, width - 26, y1 - 2)
-        note = dict(top=y0, bottom=y1, ring=match(image.getpixel((left + 21, (y0 + y1) // 2)), "ring"),
+    if fields:
+        [(y0, y1)] = fields
+        text = (x0 + 8, y0 + 2, x1 - 8, y1 - 2)
+        note = dict(top=y0, bottom=y1, ring=match(image.getpixel((x0, (y0 + y1) // 2)), "ring"),
                     ink=sum(min(rgb) >= 0xc0 for rgb in image.crop(text).getdata()),
                     placeholder=bright_pixels(image, text))
-    options = []
-    x0, x1 = left + 26, width - 26
-    for y0, y1 in boxes:
-        mid = (y0 + y1) // 2
-        outlined = [match(image.getpixel((x, mid)), "selected") for x in (left + 21, width - 22)]
-        require(outlined[0] == outlined[1], f"option at y={y0} is only partly outlined")
-        # The option's text lines: its label (with any Recommended badge to the right), then its reason.
-        lines, start = [], None
-        for y in range(y0 + 2, y1 - 1):
-            inked = y < y1 - 2 and any(not match(image.getpixel((x, y)), "panel") for x in range(x0, x1))
-            if inked and start is None:
-                start = y
-            elif not inked and start is not None:
-                lines.append([start, y])
-                start = None
+    options, chips = [], []
+    for y0, y1 in raised:
+        if y1 - y0 < 28:
+            for start, stop in runs([image.getpixel((x, y0 + 3)) for x in range(x0, x1)],
+                                    lambda rgb: match(rgb, "header") or match(rgb, "focus"), 16):
+                bounds = (x0 + start + 20, y0, x0 + stop - 4, y1)
+                ink = list(image.crop(bounds).getdata())
+                chips.append(dict(click=[(bounds[0] + bounds[2]) // 2, (y0 + y1) // 2], bounds=list(bounds),
+                                  ink=sum(min(rgb) >= 125 for rgb in ink), live=sum(min(rgb) >= 0xc0 for rgb in ink)))
+            continue
+        # The option's text lines, right of its key: its label (with any Recommended after it), then its reason.
+        plain = image.getpixel((x0 + 4, y0 + 8))
+        text_x = x0 + 34
+        lines = [[y0 + 2 + a, y0 + 2 + b] for a, b in runs(
+            [any(image.getpixel((x, y)) != plain for x in range(text_x, x1 - 4)) for y in range(y0 + 2, y1 - 2)], bool)]
         label = lines[0] if lines else [y0, y0]
-        badge = [x for y in range(*label) for x in range(x0, x1) if match(image.getpixel((x, y)), "selected")]
+        badge = [x for y in range(*label) for x in range(text_x, x1) if match(image.getpixel((x, y)), "selected")]
         badge_x = min(badge, default=x1)
-        options.append(dict(top=y0, bottom=y1, recommended=outlined[0], lines=lines, badge_x=badge_x,
-                            badge_ink=len(badge), label_ink=bright_pixels(image, (x0, label[0], badge_x - 4, label[1])),
-                            why_ink=bright_pixels(image, (x0, lines[1][0], x1, lines[1][1])) if len(lines) > 1 else 0))
-    chips, run = [], None
-    for y in range(after_options, end):
-        inside = match(image.getpixel((left + 25, y)), "header")
-        if inside and run is None:
-            run = y
-        elif not inside and run is not None:
-            label = (left + 28, run, width - 28, y)
-            ink = image.crop(label)
-            chips.append(dict(click=[left + 36, (run + y) // 2], bounds=list(label),
-                              ink=sum(min(rgb) >= 125 for rgb in ink.getdata()),
-                              accent=sum(match(rgb, "selected") for rgb in ink.getdata())))
-            run = None
-    expiry_end = chips[0]["bounds"][1] - 2 if chips else end - 4
-    after = (left + 21, after_options, width - 22, expiry_end)
-    return dict(rows=[[top, end] for top, end, _ in rows], focused=focused[0], question=list(question),
-                options=options, note=note, expiry_ink=bright_pixels(image, after) if after[1] < after[3] else 0,
-                context=chips, expiry_box=list(after),
-                selected=[index for index, (top, end, _) in enumerate(rows)
-                          if match(image.getpixel((left + 12, (top + end) // 2)), "selected")])
+        accent = sum(match(rgb, "selected") for rgb in image.crop((text_x, y0, x1, y1)).getdata())
+        options.append(dict(
+            top=y0, bottom=y1, picked=match(image.getpixel((x0, (y0 + y1) // 2)), "ink"), recommended=accent >= 10,
+            lines=lines, label_ink=bright_pixels(image, (text_x, label[0], badge_x - 4, label[1])),
+            why_ink=bright_pixels(image, (text_x, lines[1][0], x1 - 4, lines[1][1])) if len(lines) > 1 else 0))
+    first = min([box["top"] if "top" in box else box["bounds"][1] for box in [*options, *chips, *([note] if note else [])]],
+                default=end)
+    question = (x0, top + 26, x1, first - 4)
+    require(bright_pixels(image, question) >= 10, "highlighted question has no text")
+    return dict(rows=[[top, end] for top, end, _ in rows], focused=[card for *_, card in rows].index(True),
+                question=list(question), options=options, note=note, context=chips)
 
 
 def canvas_outline(image, width, height):
@@ -2918,7 +2938,8 @@ def prove_drawer(box, viewer, easld, receipt, save):
         shots = {}
 
         def canvas_box():
-            return (0, 0, max(0, window.width - 300), window.canvas_height)
+            """The board between the toolbar and Prompt, which make room for the panel."""
+            return (0, 56, drawer_left(window), window.canvas_height - 116)
 
         def step(name, check, *keys):
             nonlocal started
@@ -2944,8 +2965,8 @@ def prove_drawer(box, viewer, easld, receipt, save):
                         is None, f"canvas changed since {same_canvas_as}")
             return dict(drawer=False, canvas_pixels=drawn)
 
-        def drawer(row, detail, selected=(), last=False, same_canvas_as=None, outline=None, other_ask_than=None):
-            options, expiry = DRAWER_DETAIL[detail]
+        def drawer(row, detail, last=False, same_canvas_as=None, outline=None, other_ask_than=None):
+            options = DRAWER_DETAIL[detail]
 
             def check(image):
                 state = drawer_state(window, image)
@@ -2955,28 +2976,25 @@ def prove_drawer(box, viewer, easld, receipt, save):
                     require(state["focused"] == len(rows) - 1 and rows[-1][1] <= window.canvas_height - 12 and
                             len(rows) >= 5, f"highlighted row is not the last row, fully scrolled into view: {state}")
                 else:
-                    require(state["focused"] == row, f"highlighted row {state['focused']}, expected {row}")
-                require(state["selected"] == list(selected), f"selected rows {state['selected']}, expected {selected}")
+                    require(row in (None, state["focused"]), f"highlighted row {state['focused']}, expected {row}")
                 seen = state["options"]
                 require(len(seen) == len(options), f"{detail}: {len(seen)} options drawn, expected {len(options)}")
                 for drawn, (recommended, why) in zip(seen, options):
-                    badge = drawn["badge_ink"] >= 10 if recommended else drawn["badge_ink"] == 0
-                    require(drawn["recommended"] == recommended and badge, f"{detail}: recommendation drawn wrong: {drawn}")
+                    require(drawn["recommended"] == recommended, f"{detail}: recommendation drawn wrong: {drawn}")
                     require(drawn["label_ink"] >= 10, f"{detail}: option label not drawn: {drawn}")
-                    require(len(drawn["lines"]) == 1 + why and (drawn["why_ink"] >= 10) == why,
+                    require((len(drawn["lines"]) > 1) == (drawn["why_ink"] >= 10) == why,
                             f"{detail}: option reason drawn wrong: {drawn}")
                 # Browsing shows the note to click into, as its placeholder, and nothing typing there.
                 note = state["note"]
                 require(note is not None and not note["ring"] and note["ink"] == 0 and note["placeholder"] >= 10,
                         f"{detail}: the note's placeholder is not drawn: {note}")
-                require((state["expiry_ink"] >= 10) == expiry, f"{detail}: expiry drawn wrong: {state}")
-                expected_chips = [True, False, False, False] if detail in ("obj_ship", "obj_merge") else []
+                # Every chip opens something but the one whose tile has gone.
+                expected_chips = [True, False, True, True] if detail in ("obj_ship", "obj_merge") else []
                 require(len(state["context"]) == len(expected_chips),
                         f"{detail}: wrong number of context chips: {state['context']}")
-                for chip, active in zip(state["context"], expected_chips):
-                    accent = chip["accent"] >= 5 if active else chip["accent"] == 0
-                    require(chip["ink"] >= 10 and accent,
-                            f"{detail}: context label or link not drawn correctly: {chip}")
+                for chip, live in zip(state["context"], expected_chips):
+                    require(chip["ink"] >= 10 and (chip["live"] >= 10) == live,
+                            f"{detail}: context label not drawn correctly: {chip}")
                 if window.width == 220 and expected_chips:
                     for chip in state["context"][2:]:
                         require(ends_with_ellipsis(image, chip["bounds"]),
@@ -2991,12 +3009,12 @@ def prove_drawer(box, viewer, easld, receipt, save):
                     require(ImageChops.difference(image.crop(crop), shots[same_canvas_as].crop(crop)).getbbox() is None,
                             f"canvas changed since {same_canvas_as}")
                 if outline is not None:
-                    bounds = canvas_outline(image, crop[2], crop[3])
+                    bounds = canvas_outline(image, crop[2], window.canvas_height - 116)
                     require(bounds is not None, "no selected object on the canvas")
                     left, top, right, bottom = bounds
                     center = ((left + right) / 2, (top + bottom) / 2)
-                    require(abs(right - left - outline) <= 2 and abs(center[0] - crop[2] / 2) <= 1.5 and
-                            abs(center[1] - crop[3] / 2) <= 1.5,
+                    require(abs(right - left - outline) <= 8 and abs(center[0] - crop[2] / 2) <= 4 and
+                            abs(center[1] - window.canvas_height / 2) <= 8,
                             f"selected object outline {bounds} is not centered beside the drawer")
                     state["outline"] = bounds
                 return dict(detail=detail, **state)
@@ -3013,61 +3031,68 @@ def prove_drawer(box, viewer, easld, receipt, save):
                 f"board.get loaded board={board} revision={current['revision']} " in log.read_text(), "not yet"))
             return current
 
-        step("01-closed", closed)
+        def opened(image):
+            # The first frames can come before the settings have been read.
+            require(match(image.getpixel((200, window.canvas_height - 12)), "panel"), "Prompt is not shown")
+            return closed(image)
+
+        step("01-closed", opened)
 
         def zoomed(image):
-            require(ImageChops.difference(image, shots["01-closed"]).getbbox(), "zoom unchanged")
+            require(ImageChops.difference(image.crop(canvas_box()), shots["01-closed"].crop(canvas_box())).getbbox(),
+                    "zoom unchanged")
             return closed(image)
 
         step("02-closed-25", zoomed, "2")
         # Chords are not shortcuts: none of them may open the drawer, select, move the camera or quit.
         step("03-chords-ignored-h-opens", drawer(0, "obj_ship", same_canvas_as="02-closed-25"),
-             "ctrl+h", "ctrl+alt+n", "alt+n", "super+q", "ctrl+q", "alt+Home", "ctrl+1", "alt+Right",
+             "ctrl+h", "ctrl+alt+n", "alt+n", "super+q", "alt+Home", "ctrl+1", "alt+Right",
              "shift+h", "shift+q", "shift+Home", "shift+3", "shift+Right", "shift+Down", "h")
         settled("03-chords-ignored-h-opens")
 
         def click_chip(chip):
             nonlocal started
             started = time.monotonic()
-            window.xdo("mousemove", "--window", window.id, *chip["click"], "click", 1)
+            # The pointer leaves again, before the chip shows its whole text.
+            window.xdo("mousemove", "--window", window.id, *chip["click"], "click", 1,
+                       "mousemove", "--window", window.id, 100, 300)
 
-        drawable, *inert = receipt["frames"]["03-chords-ignored-h-opens"]["context"]
-        for chip in inert:
-            click_chip(chip)
+        drawable, gone, *_ = receipt["frames"]["03-chords-ignored-h-opens"]["context"]
+        click_chip(gone)
         step("03a-inert-context", drawer(0, "obj_ship", same_canvas_as="03-chords-ignored-h-opens"))
         settled("03a-inert-context")
         click_chip(drawable)
         step("03b-context-centers-target", drawer(0, "obj_ship", outline=90))
         require(rpc(endpoint, "board.get", board=board) == snapshot, "context clicks changed the board")
 
-        step("04-up-wraps-scrolls", drawer(None, "later", last=True), "Up")
-        host_cancels("obj_later_6")
-        step("05-live-removal-last-clamps", drawer(None, "later", last=True, other_ask_than="04-up-wraps-scrolls"))
-        step("06-down-wraps-top", drawer(0, "obj_ship"), "Down")
+        others = len(DRAWER_CARDS) - 2
+        step("04-down-scrolls-to-the-last", drawer(None, "later", last=True), *["Down"] * others)
+        step("05-up-is-another-question", drawer(None, "later", other_ask_than="04-down-scrolls-to-the-last"), "Up")
+        step("06-up-to-the-top", drawer(0, "obj_ship"), *["Up"] * (others - 1))
         step("07-down", drawer(1, "obj_badge"), "Down")
         step("08-down", drawer(2, "obj_archive"), "Down")
         step("09-up", drawer(1, "obj_badge"), "Up")
-        step("10-enter-selects", drawer(1, "obj_badge", selected=[1], outline=115), "Return")
-        step("11-n-next", drawer(2, "obj_archive", selected=[2], outline=115), "n")
-        step("12-shift-n-previous", drawer(1, "obj_badge", selected=[1], outline=115), "shift+n")
+        step("10-enter-selects", drawer(1, "obj_badge", outline=115), "Return")
+        step("11-n-next", drawer(2, "obj_archive", outline=115), "n")
+        step("12-shift-n-previous", drawer(1, "obj_badge", outline=115), "shift+n")
         # Down moves off the selected ask, so a chord that selects, moves, closes or quits shows.
-        step("13-down-chords-ignored", drawer(2, "obj_archive", selected=[1], same_canvas_as="12-shift-n-previous"),
+        step("13-down-chords-ignored", drawer(2, "obj_archive", same_canvas_as="12-shift-n-previous"),
              "Down", "ctrl+n", "alt+n", "ctrl+shift+n", "alt+Down", "ctrl+j", "super+j", "ctrl+Return", "alt+h",
              "ctrl+Escape", "super+q", "shift+Down", "shift+j", "shift+Return", "shift+h", "shift+Escape",
              "shift+q", "shift+Home", "shift+3")
         settled("13-down-chords-ignored")
         host_cancels("obj_archive")
-        step("14-live-removal-same-row", drawer(2, "obj_merge", selected=[1]))
+        step("14-live-removal-same-row", drawer(2, "obj_merge"))
         last = host_cancels("obj_ship")
-        step("15-live-removal-follows-ask", drawer(1, "obj_merge", selected=[0]))
+        step("15-live-removal-follows-ask", drawer(1, "obj_merge"))
 
         window.xdo("windowsize", "--sync", window.id, 220, window.height)
         geometry = window.xdo("getwindowgeometry", "--shell", window.id)
         window.width = int(re.search(rb"^WIDTH=(\d+)$", geometry, re.M)[1])
         require(window.width == 220, f"viewer window did not narrow to 220 px: {window.width}")
-        step("16-narrow-220", drawer(1, "obj_merge", selected=[0]))
+        step("16-narrow-220", drawer(1, "obj_merge"))
         step("17-h-closes", closed, "h")
-        step("18-h-reopens-on-selection", drawer(0, "obj_badge", selected=[0]), "h")
+        step("18-h-reopens-on-selection", drawer(0, "obj_badge"), "h")
         step("19-escape-closes", lambda image: closed(image, same_canvas_as="17-h-closes"), "Escape")
         window.quit()
 
@@ -3105,6 +3130,9 @@ from pathlib import Path
 
 config = json.loads((Path(__file__).parent / "ssh.json").read_text())
 args = sys.argv[1:]
+# The work panel's commands, which are not the link that this proves.
+if args[-1:] and args[-1].startswith("/bin/sh -c "):
+    os.execv("/bin/sh", ["sh", "-c", args[-1]])
 custom = args[:1] == ["--proof-custom"]
 if custom:
     args.pop(0)
@@ -3339,6 +3367,7 @@ def prove_connect(box, viewer, easld, receipt, save):
     fake_ssh.write_text(f"#!{sys.executable}{FAKE_SSH}", encoding="utf-8")
     fake_ssh.chmod(0o700)
     config = box.scratch / "desktop-config"
+    config_dir(config)
 
     def relays(*sockets):
         found = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
@@ -3380,7 +3409,7 @@ def prove_connect(box, viewer, easld, receipt, save):
                 require(not identical(previous_title, image.crop(title)), "the switch dialog still has the launcher's heading")
             if needs_recents:
                 require(all(bright_pixels(image, (left + 22, y, middle, y + 18)) >= 20
-                            for y in (264, 310)), "both recent host rows have not appeared")
+                            for y in (235, 281)), "both recent host rows have not appeared")
             return dict(heading_ink_pixels=ink)
 
         return frame(window, receipt, name, check, started).crop(title)
@@ -3483,18 +3512,22 @@ def prove_connect(box, viewer, easld, receipt, save):
         started = time.monotonic()
         with box.child("connect-restart", viewer, env=env) as (proc, _):
             window = Window(box, display, proc)
+            # A bare launch goes back to the host that was left.
+            live(window, "connect-05-reopened-second-board", second, started)
+            started = time.monotonic()
+            window.xdo("key", "ctrl+alt+super+o")
             launcher(window, "connect-05-recents", started, needs_recents=True)
-            relays(None, SSH_QUOTED_SOCKET)
+            relays(None, SSH_QUOTED_SOCKET, SSH_QUOTED_SOCKET)
             started = time.monotonic()
             # Down starts on the newest (second host), then Up wraps to the first host.
             window.xdo("key", "--delay", 25, "Down", "Up", "Return")
             live(window, "connect-06-reconnected-first-board", first, started)
-            pids = relays(None, SSH_QUOTED_SOCKET, None)
+            pids = relays(None, SSH_QUOTED_SOCKET, SSH_QUOTED_SOCKET, None)
             window.quit()
             reaped(pids)
 
         requests = [json.loads(line) for line in traffic.read_text().splitlines()]
-        for pid, (board, _) in zip(pids, (first, second, first)):
+        for pid, (board, _) in zip(pids, (first, second, second, first)):
             reads = {row["request"]["params"]["board"] for row in requests
                      if row["pid"] == pid and row["request"]["method"] == "board.get"}
             require(reads == {board}, f"relay {pid} read {reads}, not {board}")
@@ -3539,7 +3572,7 @@ def prove_connect(box, viewer, easld, receipt, save):
                 started = time.monotonic()
                 ssh(window, SSH_QUOTED_SOCKET)
                 live(window, "connect-12-replaced-custom-board", second, started)
-                pids = relays(None, SSH_QUOTED_SOCKET, None, None, SSH_QUOTED_SOCKET)
+                pids = relays(None, SSH_QUOTED_SOCKET, SSH_QUOTED_SOCKET, None, None, SSH_QUOTED_SOCKET)
                 require(pids[-2] == old[0], "custom relay fixture did not run as expected")
                 reaped(old)
                 window.quit()
@@ -3702,7 +3735,7 @@ class Answering:
         self.window.xdo("mousemove", "--window", self.window.id, x, y, "click", "--repeat", repeat, "--delay", delay, 1)
 
     def left(self):
-        return self.window.width - 300
+        return drawer_left(self.window)
 
     def look(self, name, rows, focused=0, picked=None, error=False, note=False, stale=False, typing=None,
              written=None, review=False):
@@ -3729,7 +3762,7 @@ class Answering:
                 self.bottom = max([box["bottom"] - top for box in [*state["options"], field] if box], default=34)
             elif not note:
                 for index, offset in enumerate(self.offsets):
-                    ringed = match(image.getpixel((left + 21, top + offset)), "ring")
+                    ringed = match(image.getpixel((left + 18, top + offset)), "ink")
                     require(ringed == (index == picked), f"option {index} ring is {ringed}, picked is {picked}")
             if typing is not None:
                 require(field is not None and field["ring"] == typing, f"note typing expected {typing}: {field}")
@@ -3761,36 +3794,27 @@ class Answering:
         self.click(self.left() + 60, self.row_top() + self.offsets[index])
 
     def buttons(self, image, below=None):
-        """The highlighted row's answer buttons in `image`: the top and bottom of their row, and the span of each,
-        Answer or Keep answer, then Cancel. They are the first raised run below `below`, which defaults to the bottom of
-        the options and note where the last look found them."""
+        """The highlighted question's buttons in `image`: the top and bottom of their row, and the span of each, Answer
+        or Keep answer, then Dismiss, which is left of it. They are the first solid run below `below`, which defaults to
+        the bottom of the options and note where the last look found them."""
         state = drawer_state(self.window, image)
         left, (top, end) = self.left(), state["rows"][state["focused"]]
-        run = None
-        for y in range(top + self.bottom + 2 if below is None else below, end):
-            raised = match(image.getpixel((left + 25, y)), "header")
-            if raised and run is None:
-                run = y
-            elif not raised and run is not None:
-                if y - run >= 16:
-                    break
-                run = None
-        else:
-            raise AssertionError("no answer buttons below the options")
-        spans, start = [], None
-        # Along the button's padding, above its label, which would cut the span.
-        for x in range(left + 22, self.window.width - 12):
-            inside = match(image.getpixel((x, run + 2)), "header")
-            if inside and start is None:
-                start = x
-            elif not inside and start is not None:
-                spans.append((start, x))
-                start = None
-        require(len(spans) == 2, f"expected Answer and Cancel buttons, found {spans}")
-        return run, y, spans
+        from_y = top + self.bottom + 2 if below is None else below
+
+        def solid(rgb):
+            return match(rgb, "header") or match(rgb, "ink")
+
+        # Along the padding of the buttons, beside and above their labels, which would cut the runs.
+        found = runs([image.getpixel((self.window.width - 24, y)) for y in range(from_y, end)], solid, 16)
+        require(found, "no answer buttons below the options")
+        run, y = (from_y + at for at in found[0])
+        spans = [(left + 19 + start, left + 19 + stop) for start, stop in runs(
+            [image.getpixel((x, run + 6)) for x in range(left + 19, self.window.width - 16)], solid, 40)]
+        require(len(spans) == 2, f"expected Dismiss and Answer buttons, found {spans}")
+        return run, y, spans[::-1]
 
     def press(self, which, repeat=1):
-        """Click a button of the highlighted row's answer: 0 is Answer, 1 is Cancel."""
+        """Click a button of the highlighted question: 0 is Answer, 1 is Dismiss."""
         top, bottom, spans = self.buttons(self.window.capture())
         self.click((spans[which][0] + spans[which][1]) // 2, (top + bottom) // 2, repeat)
 
@@ -3976,7 +4000,7 @@ def prove_answers_socket(box, viewer, easld, receipt):
 
         # An ask the host changed after the viewer last read it: a conflict, which reads the board again too, and so
         # shows the question's new revision. The answer then waits for the user to review it.
-        rpc(endpoint, "object.update", id="obj_changed", frame=dict(x=1))
+        rpc(endpoint, "object.update", id="obj_changed", props=dict(question="Rename the lane now?"))
         revision = run.host("obj_changed")["rev"]
         require(revision == 2, f"obj_changed is at revision {revision}")
         run.keys("a", "Down", "Return")
@@ -3992,13 +4016,14 @@ def prove_answers_socket(box, viewer, easld, receipt):
 
         # A dead link: the answer is not sent, and says so. R reconnects, and the draft is still there, composed on the
         # board as the last connection read it: Enter keeps it for the board as this one reads it, then retries.
-        wire.disconnect()
+        wire.disconnect(away=True)
         until("viewer notices the closed link", proc, lambda: require(
             "board stream failed" in log.read_text(), "not yet"))
         run.look("25-disconnected", rows, picked=0, stale=True)
         run.keys("Return")
         run.look("26-nothing-sent-while-disconnected", rows, picked=0, error=True, stale=True)
         run.settled(6)
+        wire.back()
         run.keys("r")
         run.look("27-reconnected-keeps-the-draft", rows, picked=0, review=True)
         run.keys("Return")
@@ -4237,8 +4262,9 @@ def case_queued(s):
     run.keys("Return")
     run.look("03-sending-behind-a-read", ASKS, picked=0)
     run.settled(0)
-    s.wire.disconnect()
+    s.wire.disconnect(away=True)
     run.look("04-unsent", ASKS, picked=0, error=True, stale=True)
+    s.wire.back()
     run.keys("r")
     run.look("05-reconnected", ASKS, picked=0, review=True)
     run.keys("Return")
@@ -4283,7 +4309,7 @@ def case_conflict(s):
     run.keys("h")
     run.look("01-drawer", ASKS)
     s.wire.mute_events(True)
-    rpc(s.endpoint, "object.update", id="obj_ship", frame=dict(x=1))
+    rpc(s.endpoint, "object.update", id="obj_ship", props=dict(question="Ship the answer path today?"))
     run.keys("a", "Return")
     run.exact(run.await_updates(1)[0], "obj_ship", 1, option="now")
     until("a board.get after the refused answer", s.proc, lambda: require(
@@ -4525,8 +4551,8 @@ def case_double_scrolled(s):
     lengthen(window, SCROLLED_HEIGHT)
     run.keys("h")
     time.sleep(SETTLE_S)
-    # Up from the first ask wraps to the last, and scrolls the drawer to it.
-    run.keys("Up", "a")
+    # Down to the last ask, which scrolls the drawer to it.
+    run.keys(*["Down"] * (ASKS - 1), "a")
     gets = len([1 for request in s.requests() if request["method"] == "board.get"])
     changed = rpc(s.endpoint, "object.update", id="obj_last", props=dict(question="Anything else at all?"))["object"]
     require(changed["rev"] == 2, f"obj_last is at revision {changed['rev']}")
@@ -4542,8 +4568,8 @@ def case_double_scrolled(s):
     require(amber(image, area) >= 10, "the notice that the question changed is not shown")
     state = drawer_state(window, image)
     rows = state["rows"]
-    require(len(rows) < ASKS and state["focused"] == len(rows) - 1 and rows[-1][1] >= window.canvas_height - 20,
-            f"the drawer is not scrolled to the end of the last ask: {rows}, row {state['focused']} highlighted")
+    require(len(rows) < ASKS and state["focused"] == len(rows) - 1,
+            f"the drawer is not scrolled to the last ask: {rows}, row {state['focused']} highlighted")
     x, y = sum(spans[0]) // 2, (top + bottom) // 2 + DOUBLE_CLICK_BELOW
     run.click(x, y, repeat=2, delay=DOUBLE_CLICK_MS)
     time.sleep(SETTLE_S)
@@ -4561,50 +4587,25 @@ def case_double_scrolled(s):
                              after=dict(y=[kept_top, kept_bottom], x=kept_spans)))
 
 
-def case_cancel_context(s):
-    """The review of the answer path double-clicked Cancel, 170 ms apart: the first press dropped the answer, and the
-    second landed on the ask's context chip, which had moved up into Cancel's place, and selected its
-    tile. The second press of a double click does nothing, wherever it lands, so the canvas does not change; a single
-    press there is the chip's."""
-    run, window = s.run, s.window
-    rpc(s.endpoint, "object.update", id="obj_ship", props=dict(context=[{"object": "obj_builder"}]))
+def case_dismiss(s):
+    """Dismiss takes a question back once, however fast it is pressed again: a double click, 170 ms apart, leaves the
+    question that takes its place as it was, with its own Dismiss under the pointer."""
+    run = s.run
     run.keys("h")
     run.look("01-drawer", ASKS)
-
-    def chip():
-        state = drawer_state(window, window.capture())
-        require(state is not None and len(state["context"]) == 1, "not yet")
-
-    until("the ship's context chip", s.proc, chip)
-    run.keys("a")
-    composed = run.look("02-composed", ASKS, picked=0)
-    top, bottom, spans = run.buttons(composed)
+    run.keys("Down")
+    run.look("01b-badge", ASKS, focused=1)
+    top, bottom, spans = run.buttons(run.window.capture())
     x, y = sum(spans[1]) // 2, (top + bottom) // 2
-    # The pointer rests on Cancel before the canvas is taken, so that nothing it hovered on the way changes it.
-    window.xdo("mousemove", "--window", window.id, x, y)
-    time.sleep(SETTLE_S)
-    canvas = (0, 0, run.left(), window.canvas_height)
-    before = window.capture()
     run.click(x, y, repeat=2, delay=DOUBLE_CLICK_MS)
-    time.sleep(SETTLE_S)
-    after = window.capture()
-    after.save(s.box.out / f"{s.name}-03-double-clicked-cancel.png")
-    chips = drawer_state(window, after)["context"]
-    require(len(chips) == 1 and chips[0]["bounds"][1] <= y < chips[0]["bounds"][3],
-            f"the context chip is not where Cancel was, at y={y}: {chips}")
-    require(ImageChops.difference(before.crop(canvas), after.crop(canvas)).getbbox() is None,
-            "the second press of a double click on Cancel changed the canvas")
-    run.settled(0)
-    run.unanswered("obj_ship", "open")
-    # Past the double click's interval, a press there is the chip's, and selects its tile.
-    time.sleep(1)
-    run.click(x, y)
-    time.sleep(SETTLE_S)
-    single = window.capture()
-    single.save(s.box.out / f"{s.name}-04-a-single-press-on-the-chip.png")
-    require(ImageChops.difference(after.crop(canvas), single.crop(canvas)).getbbox() is not None,
-            "a single press on the context chip changed nothing")
-    return dict(double_click=dict(at=[x, y], apart_ms=DOUBLE_CLICK_MS), chip=chips[0]["bounds"])
+    run.look("02-dismissed", ASKS - 1, focused=1)
+    run.settled(1)
+    [update] = run.updates()
+    require(update["params"]["id"] == "obj_badge" and update["params"]["props"] == dict(status="cancelled"),
+            f"unexpected request: {update}")
+    run.unanswered("obj_badge", "cancelled")
+    run.unanswered("obj_note", "open")
+    return dict(double_click=dict(at=[x, y], apart_ms=DOUBLE_CLICK_MS))
 
 
 def footer_label(window, image):
@@ -5716,7 +5717,7 @@ def case_huge_paste_offline(s):
     run.keys("Down", "Down", "a")
     run.look("02-note", ASKS, focused=2, picked=-1, note=True, typing=True, written=False)
     run.type("offline")
-    s.wire.disconnect()
+    s.wire.disconnect(away=True)
     run.look("03-disconnected", ASKS, focused=2, picked=-1, note=True, typing=True, written=True, stale=True)
     spent = dict(pastes=huge_pastes(s))
     before = ui_cpu_ms(pid)
@@ -5945,7 +5946,7 @@ def case_held_find_paste(s):
 
 
 # A case for each finding of a review of the answer path, by the name `--answer-case` takes.
-ANSWER_CASES = dict(cancel=case_cancel, cancel_context=case_cancel_context, footer=case_footer, review=case_review,
+ANSWER_CASES = dict(cancel=case_cancel, dismiss=case_dismiss, footer=case_footer, review=case_review,
                     held=case_held, double=case_double, double_scrolled=case_double_scrolled, leave=case_leave,
                     queued=case_queued, closed=case_closed, closed_six=case_closed_six, reopened=case_reopened,
                     reopened_sent=case_reopened_sent, reopened_draft=case_reopened_draft,

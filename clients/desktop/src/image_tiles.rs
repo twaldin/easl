@@ -365,7 +365,10 @@ pub(super) struct Images {
     cache: Cache,
     jobs: [Option<Job>; PARALLEL + 1],
     render_ready: Option<Instant>,
+    /// Whether the last answer was that no app draws tiles, which holds until another one.
     no_renderer: bool,
+    /// The apps on the board changed since then, so that one may.
+    ask_again: bool,
 }
 
 impl Images {
@@ -377,7 +380,7 @@ impl Images {
         mut drop_image: impl FnMut(Arc<RenderImage>),
     ) {
         if scope != self.cache.scope {
-            self.no_renderer = false;
+            (self.no_renderer, self.ask_again) = (false, false);
         }
         self.cache
             .sync(scope, sample, scene, |pending, image, bytes| {
@@ -397,6 +400,24 @@ impl Images {
                 self.jobs[slot].as_mut().unwrap().cancel = None;
             }
         }
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        self.jobs[..PARALLEL].iter().all(Option::is_none)
+    }
+
+    /// Reads the file again for `id`, which keeps its picture until then. False while a read is on
+    /// its way, which may have met the file as it was.
+    pub(super) fn reread(&mut self, id: &str) -> bool {
+        let Some(entry) = self.cache.entries.get_mut(id) else { return true };
+        if entry.pending.is_some() {
+            return false;
+        }
+        (entry.missing, entry.original_tiers, entry.unavailable_tiers) = (false, 0, 0);
+        if let Some((tier, _)) = &mut entry.image {
+            *tier = 0;
+        }
+        true
     }
 
     pub(super) fn begin(&mut self) -> bool {
@@ -419,8 +440,13 @@ impl Images {
         self.cache.entries.get(id)?.image.as_ref().map(|(_, image)| image)
     }
 
+    /// Whether an app is being asked to draw a page or a video.
+    pub(super) fn asking(&self) -> bool {
+        self.jobs[RENDER_SLOT].is_some()
+    }
+
     pub(super) fn renderer_changed(&mut self) {
-        self.no_renderer = false;
+        self.ask_again = true;
         self.cancel_hidden_render(|_, _| false);
     }
 
@@ -439,7 +465,7 @@ impl Images {
         &self,
         visible: impl Iterator<Item = (&'a BoardObject, u32)>,
     ) -> Option<(&'a BoardObject, u32)> {
-        if self.cache.scope.is_none() || self.no_renderer || self.jobs[RENDER_SLOT].is_some() {
+        if self.cache.scope.is_none() || (self.no_renderer && !self.ask_again) || self.jobs[RENDER_SLOT].is_some() {
             return None;
         }
         visible
@@ -472,6 +498,7 @@ impl Images {
         });
         let visible = scene.objects.iter().rev().filter_map(|object| Some((object, tier_for(object)?)));
         if let Some((object, tier)) = self.next_snapshot(visible) {
+            self.ask_again = false;
             self.start_at(RENDER_SLOT, scene, object, tier, window, cx);
         }
     }
@@ -620,8 +647,12 @@ impl Images {
             return false;
         }
         let result = result.unwrap_or(Err(PreviewError::Invalid("image preview worker closed")));
-        if matches!(result, Err(PreviewError::NoRenderer)) {
-            self.no_renderer = true;
+        if slot == RENDER_SLOT {
+            match result {
+                Ok(_) => self.no_renderer = false,
+                Err(PreviewError::NoRenderer) => self.no_renderer = true,
+                Err(_) => {}
+            }
         }
         let mut tier = tier;
         if let Ok(Some(preview)) = &result {

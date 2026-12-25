@@ -2,7 +2,7 @@
 
 [package]
 name = "easl-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT"
@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["viewer"]
-viewer = ["dep:base64", "dep:gpui", "dep:gpui_platform", "dep:image", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:regex", "dep:rustix", "dep:zbus", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:portable-pty", "dep:vt100", "dep:windows", "dep:windows-registry"]
+viewer = ["dep:base64", "dep:gpui", "dep:gpui_platform", "dep:image", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:regex", "dep:rustix", "dep:semver", "dep:wayland-backend", "dep:wayland-client", "dep:wayland-protocols", "dep:zbus", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:portable-pty", "dep:vt100", "dep:windows", "dep:windows-registry"]
 
 [[bin]]
 name = "easl-desktop"
@@ -38,6 +38,8 @@ unicode-segmentation = { version = "1.13", optional = true }
 portable-pty = { version = "0.9", optional = true }
 vt100 = { version = "0.16.2", optional = true }
 regex = { version = "1", optional = true }
+# Which release is newer; cargo's own rules.
+semver = { version = "1", features = ["serde"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -65,6 +67,11 @@ xkbcommon = { version = "0.8", default-features = false, features = ["x11"], opt
 raw-window-handle = { version = "0.6", optional = true }
 rustix = { version = "1", default-features = false, features = ["std", "event", "net"], optional = true }
 zbus = { version = "5", optional = true }
+# Passing the token of a second launch to the window that is open, which GPUI does only for the
+# first window; gpui's.
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"], optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { git = "https://github.com/twaldin/zed", rev = "1c2b6d469de47d84f4a20c9c5899daa0bfaf24bf", default-features = false, optional = true, features = ["font-kit", "runtime_shaders"] }

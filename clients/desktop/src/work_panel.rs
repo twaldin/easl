@@ -1,0 +1,1576 @@
+//! The work panel, docked beside the board: what waits on the user and the agents, over all open
+//! boards, and the sections that the shown board's host adds ([`easl_desktop::follow_work`]).
+
+use super::attention::{Item, Landing, Reason};
+use super::board_tabs::BoardKey;
+use super::drawing_toolbar::Tip;
+use super::{
+    Availability, ChromeTextSize, Viewer, ask_index, content_links::web, ellipse, image_tiles, nav_history, paint,
+    pixels, short_line, stroke, xy,
+};
+use crate::answering::Place;
+use crate::clipboard;
+use crate::palette::{
+    ACCENT, ASK, DONE, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MARKED, MUTED, OUTLINE, PANEL, RAISED, STALE, TILE,
+    rgb,
+};
+use crate::settings::{self, Settings, Side, WorkPanel};
+use easl_desktop::{
+    Frame, Kind, Link, WorkAct, WorkFeed, WorkItem, WorkSection, WorkState, WorkUpdate, follow_work, image_original,
+};
+use gpui::{
+    AnyElement, Canvas, Context, Div, FontWeight, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels,
+    RenderImage, SharedString, Stateful, Task, Window, canvas, div, list, point, prelude::*, px,
+};
+use serde_json::{Value, json};
+use smol::channel::{self, Receiver, Sender};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const NEEDS: &str = "needs_you";
+const AGENTS: &str = "agents";
+const MIN_WIDTH: f32 = 280.;
+const MAX_WIDTH: f32 = 800.;
+/// How long the settings file has to follow a change made in the panel.
+const SAVED: Duration = Duration::from_secs(5);
+/// How far into the panel its edge can be taken hold of.
+const EDGE: f64 = 4.;
+const PICTURE_HEIGHT: f32 = 180.;
+const PICTURES: usize = 8;
+/// The most buttons for a row's own actions.
+const ACTIONS: usize = 3;
+
+/// A feed of the host's, and what it last printed.
+struct Feed {
+    run: Arc<[String]>,
+    sections: Vec<WorkSection>,
+    error: Option<SharedString>,
+    read: Option<i64>,
+}
+
+#[derive(Default)]
+struct HostWork {
+    feeds: Vec<Feed>,
+    problem: Option<SharedString>,
+}
+
+struct Running {
+    link: Link,
+    acts: Sender<WorkAct>,
+    /// Closes once every process has ended.
+    ended: Receiver<()>,
+    _updates: Task<()>,
+}
+
+struct Picture {
+    link: Link,
+    path: SharedString,
+    /// None until it is read, and then None if it cannot be shown.
+    image: Option<Option<Arc<RenderImage>>>,
+    _cancel: Receiver<()>,
+}
+
+/// Where a row leads. A board of None is the one shown.
+#[derive(Clone, Debug, PartialEq)]
+enum Spot {
+    Ask(Option<BoardKey>),
+    Tile(Option<BoardKey>),
+    /// Wherever its item says.
+    Feed,
+}
+
+struct Row {
+    key: SharedString,
+    item: Arc<WorkItem>,
+    /// The second line, and the time at its right.
+    about: SharedString,
+    time: SharedString,
+    color: u32,
+    spot: Spot,
+    feed: Option<Arc<[String]>>,
+    depth: u8,
+}
+
+struct Head {
+    id: SharedString,
+    title: SharedString,
+    total: usize,
+    /// Why its rows are old, and how old they are.
+    error: Option<(SharedString, SharedString)>,
+    folded: bool,
+}
+
+enum Line {
+    Problem(SharedString),
+    Head(Head),
+    Row(Row),
+    More(usize),
+    Hidden(Vec<(SharedString, SharedString)>),
+}
+
+impl Line {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Problem(_), Self::Problem(_)) | (Self::More(_), Self::More(_)) | (Self::Hidden(_), Self::Hidden(_)) => true,
+            (Self::Head(a), Self::Head(b)) => a.id == b.id,
+            (Self::Row(a), Self::Row(b)) => a.key == b.key,
+            _ => false,
+        }
+    }
+
+    /// What the highlight knows it by, if it can be highlighted: a row, or a folded section.
+    fn key(&self) -> Option<&SharedString> {
+        match self {
+            Self::Row(row) => Some(&row.key),
+            Self::Head(head) if head.folded => Some(&head.id),
+            _ => None,
+        }
+    }
+}
+
+/// An open board: what needs the user there, and its agents.
+struct Board<'a> {
+    /// None if it is the one shown.
+    key: Option<&'a BoardKey>,
+    title: &'a str,
+    items: &'a [Item],
+    agents: &'a [Arc<WorkItem>],
+}
+
+/// A row before the panel's arrangement.
+struct Source {
+    item: Arc<WorkItem>,
+    spot: Spot,
+    color: u32,
+    feed: Option<Arc<[String]>>,
+    /// The board it is on, if that is not the one shown.
+    board: Option<SharedString>,
+}
+
+fn color(state: WorkState) -> u32 {
+    match state {
+        WorkState::NeedsYou => STALE,
+        WorkState::Failed => ERROR,
+        WorkState::Ready | WorkState::Done => DONE,
+        WorkState::Working => INK,
+        WorkState::Waiting | WorkState::Idle => MUTED,
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64)
+}
+
+/// How far `at` is from `now`, by the minutes of the clock, so that all times change at once.
+fn age(at: i64, now: i64) -> SharedString {
+    let minutes = now.div_euclid(60) - at.div_euclid(60);
+    let span = match minutes.abs() {
+        0 => return "now".into(),
+        minutes @ 1..60 => format!("{minutes}m"),
+        minutes if minutes < 24 * 60 => format!("{}h", minutes / 60),
+        minutes if minutes < 14 * 24 * 60 => format!("{}d", minutes / (24 * 60)),
+        minutes => format!("{}w", minutes / (7 * 24 * 60)),
+    };
+    if minutes < 0 { format!("in {span}").into() } else { span.into() }
+}
+
+fn leaves(items: &[Arc<WorkItem>]) -> usize {
+    items.iter().map(|item| if item.items.is_empty() { 1 } else { leaves(&item.items) }).sum()
+}
+
+/// `item` of a feed. A terminal of an open board says its state itself.
+fn told(item: &Arc<WorkItem>, feed: &Feed, agents: &[Source]) -> Source {
+    let live = item.object.as_ref().and_then(|object| agents.iter().find(|agent| agent.item.object.as_ref() == Some(object)));
+    let (item, spot) = match live {
+        Some(live) => (
+            Arc::new(WorkItem { state: live.item.state, ..WorkItem::clone(item) }),
+            live.spot.clone(),
+        ),
+        None => (item.clone(), Spot::Feed),
+    };
+    Source { color: color(item.state), item, spot, feed: Some(feed.run.clone()), board: None }
+}
+
+/// Puts a feed's section into the app's own of the same name, and returns how many rows it adds. What
+/// both have is one row, which keeps the board's own state. `stale` tells what the board knows to be over.
+fn merge(
+    rows: &mut Vec<Source>, section: &WorkSection, feed: &Feed, stale: impl Fn(&str) -> bool, told: impl Fn(&Arc<WorkItem>) -> Source,
+) -> usize {
+    let mut total = section.total;
+    for item in &section.items {
+        if let Some(object) = &item.object {
+            let known = rows.iter_mut().find(|row| row.feed.is_none() && row.item.object.as_ref() == Some(object));
+            if let Some(row) = known {
+                let board = &row.item;
+                let urgent = matches!(board.state, WorkState::NeedsYou | WorkState::Failed);
+                let (first, second) = if urgent { (&board.detail, &item.detail) } else { (&item.detail, &board.detail) };
+                row.item = Arc::new(WorkItem {
+                    id: board.id.clone(),
+                    title: board.title.clone(),
+                    state: board.state,
+                    status: None,
+                    detail: first.as_ref().or(second.as_ref()).cloned(),
+                    project: item.project.clone().or(board.project.clone()),
+                    at: board.at.or(item.at),
+                    ..WorkItem::clone(item)
+                });
+                row.feed = Some(feed.run.clone());
+                total = total.saturating_sub(1);
+                continue;
+            }
+            if stale(object) {
+                total = total.saturating_sub(1);
+                continue;
+            }
+        }
+        rows.push(told(item));
+    }
+    total
+}
+
+struct Built {
+    lines: Vec<Line>,
+    /// How many things wait on the user.
+    needs: usize,
+}
+
+/// `answered` tells whether the shown board has a question that no longer waits.
+fn build(boards: &[Board<'_>], work: &HostWork, prefs: &WorkPanel, now: i64, answered: impl Fn(&str) -> bool) -> Built {
+    let own = |board: &Board<'_>, item: &Arc<WorkItem>, spot: fn(Option<BoardKey>) -> Spot, color| Source {
+        item: item.clone(),
+        spot: spot(board.key.cloned()),
+        color,
+        feed: None,
+        board: board.key.map(|_| short_line(board.title).into()),
+    };
+    let mut needs: Vec<_> = boards
+        .iter()
+        .flat_map(|board| board.items.iter().filter(|item| item.reason != Reason::Done).map(move |item| match item.reason {
+            Reason::Ask => own(board, &item.row, Spot::Ask, ASK),
+            Reason::Marked => own(board, &item.row, Spot::Tile, MARKED),
+            _ => own(board, &item.row, Spot::Tile, STALE),
+        }))
+        .collect();
+    let mut agents: Vec<_> = boards
+        .iter()
+        .flat_map(|board| board.agents.iter().map(move |agent| own(board, agent, Spot::Tile, color(agent.state))))
+        .collect();
+    let (mut waiting, mut listed) = (needs.len(), agents.len());
+
+    // A later feed's section takes the place of an earlier one's.
+    let mut told_sections: Vec<(&Feed, &WorkSection)> = Vec::new();
+    for (feed, section) in work.feeds.iter().flat_map(|feed| feed.sections.iter().map(move |section| (feed, section))) {
+        match told_sections.iter_mut().find(|(_, known)| known.id == section.id) {
+            Some(known) => *known = (feed, section),
+            None => told_sections.push((feed, section)),
+        }
+    }
+    let mut sections: Vec<(Head, Vec<Source>)> = Vec::new();
+    let (mut needs_error, mut agents_error) = (None, None);
+    let error = |feed: &Feed, section: &WorkSection| {
+        let (error, since) = match (&section.error, &feed.error) {
+            (Some(error), _) => (error, section.as_of.or(feed.read)),
+            (None, Some(error)) => (error, feed.read),
+            (None, None) => return None,
+        };
+        Some((error.clone(), since.map_or_else(SharedString::default, |since| age(since, now))))
+    };
+    for (feed, section) in told_sections {
+        match section.id.as_ref() {
+            NEEDS => {
+                let working = |object: &str| {
+                    agents.iter().any(|agent| agent.item.object.as_deref() == Some(object) && agent.item.state == WorkState::Working)
+                };
+                waiting += merge(&mut needs, section, feed, |object| answered(object) || working(object), |item| {
+                    Source { color: color(item.state), item: item.clone(), ..told(item, feed, &agents) }
+                });
+                needs_error = error(feed, section);
+            }
+            AGENTS => {
+                let mut rows = std::mem::take(&mut agents);
+                listed += merge(&mut rows, section, feed, |_| false, |item| told(item, feed, &[]));
+                agents = rows;
+                agents_error = error(feed, section);
+            }
+            _ => {
+                let rows = section.items.iter().map(|item| told(item, feed, &agents)).collect();
+                let head = Head {
+                    id: section.id.clone(), title: section.title.clone(), total: section.total,
+                    error: error(feed, section), folded: false,
+                };
+                sections.push((head, rows));
+            }
+        }
+    }
+    agents.sort_by(|a, b| {
+        let since = |item: &WorkItem| {
+            let at = item.at.unwrap_or(now);
+            if item.state < WorkState::Ready { at } else { -at }
+        };
+        (a.item.state, since(&a.item), &a.item.title).cmp(&(b.item.state, since(&b.item), &b.item.title))
+    });
+    let head = |id: &'static str, title: &'static str, total, error| Head { id: id.into(), title: title.into(), total, error, folded: false };
+    sections.splice(0..0, [
+        (head(NEEDS, "Needs you", waiting, needs_error), needs),
+        (head(AGENTS, "Agents", listed, agents_error), agents),
+    ]);
+    let place = |id: &str| prefs.order.iter().position(|known| known == id).unwrap_or(usize::MAX);
+    sections.sort_by_key(|(head, _)| place(&head.id));
+
+    let mut lines = Vec::new();
+    lines.extend(work.problem.clone().map(Line::Problem));
+    lines.extend(work.feeds.iter().filter(|feed| feed.sections.is_empty()).filter_map(|feed| feed.error.clone()).map(Line::Problem));
+    let mut hidden = Vec::new();
+    for (mut head, rows) in sections {
+        if prefs.hidden.iter().any(|id| *id == head.id) {
+            hidden.push((head.id, head.title));
+            continue;
+        }
+        head.folded = prefs.folded.iter().any(|id| *id == head.id);
+        let (id, folded, total) = (head.id.clone(), head.folded, head.total);
+        lines.push(Line::Head(head));
+        if folded {
+            continue;
+        }
+        let shown: usize = rows.iter().map(|row| leaves(std::slice::from_ref(&row.item))).sum();
+        arrange(&mut lines, &id, None, rows, 0, prefs, now);
+        if total > shown {
+            lines.push(Line::More(total - shown));
+        }
+    }
+    if !hidden.is_empty() {
+        lines.push(Line::Hidden(hidden));
+    }
+    Built { lines, needs: waiting }
+}
+
+/// Adds `rows` and those of unfolded groups. What `parent` says already, they do not repeat.
+fn arrange(
+    lines: &mut Vec<Line>, prefix: &str, parent: Option<&str>, rows: Vec<Source>, depth: u8, prefs: &WorkPanel, now: i64,
+) {
+    for Source { item, spot, color: mark, feed, board } in rows {
+        let project = board.as_ref().or(item.project.as_ref())
+            .filter(|project| **project != item.title && Some(project.as_ref()) != parent
+                && ![&item.status, &item.detail].contains(&&Some((*project).clone())));
+        let mut about = String::new();
+        for part in [item.status.as_ref(), item.detail.as_ref(), project].into_iter().flatten() {
+            if !about.is_empty() {
+                about.push_str("  ·  ");
+            }
+            about.push_str(part);
+        }
+        let key = SharedString::from(format!("{prefix}/{}", item.id));
+        let unfolded = !item.items.is_empty() && prefs.unfolded.iter().any(|open| *open == key);
+        let children: Vec<_> = item.items.iter().filter(|_| unfolded).map(|item| Source {
+            item: item.clone(), spot: Spot::Feed, color: color(item.state), feed: feed.clone(), board: None,
+        }).collect();
+        let title = item.title.clone();
+        lines.push(Line::Row(Row {
+            key: key.clone(),
+            about: about.into(),
+            time: item.at.map_or_else(SharedString::default, |at| age(at, now)),
+            color: mark,
+            item, spot, feed, depth,
+        }));
+        arrange(lines, &key, Some(&title), children, depth + 1, prefs, now);
+    }
+}
+
+pub(super) struct Work {
+    pub(super) open: bool,
+    settings: Arc<Settings>,
+    prefs: WorkPanel,
+    /// What the user changed here, until the settings file has it.
+    unsaved: Option<Instant>,
+    /// Where a drag of the edge began, and the width then.
+    sizing: Option<(f32, f32)>,
+    /// What `lines` was built from.
+    stamp: u64,
+    changes: u64,
+    lines: Vec<Line>,
+    pub(super) needs: usize,
+    cursor: Option<SharedString>,
+    /// The line that had the highlight.
+    at: usize,
+    /// The button that has the keys on the highlighted row.
+    button: Option<usize>,
+    /// For how many more frames to bring the highlighted row into view: its height is only known once
+    /// it was drawn.
+    reveal: Cell<u8>,
+    list: ListState,
+    hosts: HashMap<Link, HostWork>,
+    running: Option<Running>,
+    tickets: u64,
+    /// The action that each row waits for, and why the last one of a row failed.
+    pending: HashMap<SharedString, (u64, SharedString)>,
+    refused: HashMap<SharedString, SharedString>,
+    pictures: Vec<Picture>,
+    clock: Option<Task<()>>,
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        let settings = settings::get();
+        Self {
+            open: settings.work_panel.open,
+            prefs: settings.work_panel.clone(),
+            settings,
+            unsaved: None,
+            sizing: None,
+            stamp: 0,
+            changes: 0,
+            lines: Vec::new(),
+            needs: 0,
+            cursor: None,
+            at: 0,
+            button: None,
+            reveal: Cell::new(0),
+            list: ListState::new(0, ListAlignment::Top, px(120.)),
+            hosts: HashMap::new(),
+            running: None,
+            tickets: 0,
+            pending: HashMap::new(),
+            refused: HashMap::new(),
+            pictures: Vec::new(),
+            clock: None,
+        }
+    }
+}
+
+impl Work {
+    pub(super) fn width(&self, window: f64) -> f64 {
+        if self.open { f64::from(self.prefs.width.clamp(MIN_WIDTH, MAX_WIDTH)).min(window) } else { 0. }
+    }
+
+    pub(super) fn side(&self) -> Side {
+        self.prefs.side
+    }
+
+    pub(super) fn highlighted(&self) -> bool {
+        self.cursor.is_some()
+    }
+
+    pub(super) fn reveal(&self) {
+        self.reveal.set(2);
+    }
+
+    fn line(&self, key: &str) -> Option<usize> {
+        self.lines.iter().position(|line| line.key().is_some_and(|known| known.as_ref() == key))
+    }
+
+    fn row(&self, key: &str) -> Option<&Row> {
+        match &self.lines[self.line(key)?] {
+            Line::Row(row) => Some(row),
+            _ => None,
+        }
+    }
+
+    /// The highlight of the shown board's asks moved to `id`.
+    pub(super) fn follow_ask(&mut self, id: Option<&str>) {
+        self.highlight(id.map(|id| format!("{NEEDS}/{id}").into()));
+    }
+
+    fn highlight(&mut self, key: Option<SharedString>) {
+        if self.cursor != key {
+            self.cursor = key;
+            self.button = None;
+        }
+        if let Some(at) = self.cursor.as_ref().and_then(|key| self.line(key)) {
+            self.at = at;
+        }
+        self.reveal();
+    }
+
+    /// Shows `lines` in place of the ones shown, which keep their scroll position.
+    fn install(&mut self, lines: Vec<Line>) {
+        let same = |(old, new): &(&Line, &Line)| old.same(new);
+        let first = self.lines.iter().zip(&lines).take_while(same).count();
+        let last = self.lines[first..].iter().rev().zip(lines[first..].iter().rev()).take_while(same).count();
+        let (old, new) = (first..self.lines.len() - last, lines.len() - last - first);
+        if !old.is_empty() || new > 0 {
+            self.list.splice(old, new);
+        }
+        self.lines = lines;
+    }
+
+    pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        self.pictures.clear();
+        let ended = self.running.take().map(|running| running.ended);
+        async move {
+            if let Some(ended) = ended {
+                let _ = ended.recv().await;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Listed {
+    Hidden,
+    Folded,
+    Unfolded,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Button {
+    Act(usize),
+    Copy,
+    Open,
+}
+
+/// What the buttons of a row do, from left to right.
+fn buttons(item: &WorkItem) -> impl Iterator<Item = (Button, SharedString)> {
+    let actions = item.actions.iter().take(ACTIONS).enumerate().map(|(index, action)| (Button::Act(index), action.label.clone()));
+    let copy = item.copy.as_ref().map(|_| (Button::Copy, "Copy".into()));
+    let open = item.url.as_ref().filter(|_| item.object.is_some()).map(|_| (Button::Open, "Open".into()));
+    actions.chain(copy).chain(open)
+}
+
+/// Whether a row has more to show below its lines.
+fn unfolds(item: &WorkItem) -> bool {
+    !item.steps.is_empty() || item.image.is_some() || item.video.is_some()
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    State(WorkState),
+    Fold(bool),
+    Up,
+    Down,
+    Hide,
+    Show,
+    Play,
+}
+
+/// `icon` in a square of `side`.
+fn glyph(icon: Icon, side: Pixels, color: u32) -> Canvas<()> {
+    canvas(|_, _, _| {}, move |bounds, (), window, _| {
+        let half = side / 2.;
+        let center = bounds.center();
+        let at = |[x, y]: [f32; 2]| center + point(half * (x - 1.), half * (y - 1.));
+        let round = |builder, size: f32| ellipse(builder, at([1. - size, 1. - size]), [f32::from(side) * size; 2], 0.);
+        let width = f32::from(side) * 0.17;
+        let lines: &[&[[f32; 2]]] = match icon {
+            Icon::State(WorkState::NeedsYou) => return paint(window, round(gpui::PathBuilder::fill(), 0.94).build(), color),
+            Icon::State(WorkState::Idle) => return paint(window, round(gpui::PathBuilder::fill(), 0.42).build(), color),
+            Icon::State(WorkState::Waiting) => return paint(window, round(stroke(width), 0.8).build(), color),
+            Icon::State(WorkState::Working) => {
+                let on = |turn: f32| {
+                    let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+                    at([1. + 0.8 * sin, 1. - 0.8 * cos])
+                };
+                let mut path = stroke(width);
+                path.move_to(on(0.));
+                path.arc_to(point(half * 0.8, half * 0.8), px(0.), true, true, on(0.7));
+                return paint(window, path.build(), color);
+            }
+            Icon::State(WorkState::Ready) => {
+                let mut path = gpui::PathBuilder::fill();
+                path.add_polygon(&[[1., 0.], [2., 1.], [1., 2.], [0., 1.]].map(at), true);
+                return paint(window, path.build(), color);
+            }
+            Icon::Play => {
+                let mut path = gpui::PathBuilder::fill();
+                path.add_polygon(&[[0.45, 0.2], [1.75, 1.], [0.45, 1.8]].map(at), true);
+                return paint(window, path.build(), color);
+            }
+            Icon::State(WorkState::Done) => &[&[[0.1, 1.05], [0.75, 1.65], [1.9, 0.35]]],
+            Icon::State(WorkState::Failed) => &[&[[0.25, 0.25], [1.75, 1.75]], &[[1.75, 0.25], [0.25, 1.75]]],
+            Icon::Fold(true) => &[&[[0.65, 0.3], [1.35, 1.], [0.65, 1.7]]],
+            Icon::Fold(false) | Icon::Down => &[&[[0.3, 0.65], [1., 1.35], [1.7, 0.65]]],
+            Icon::Up => &[&[[0.3, 1.35], [1., 0.65], [1.7, 1.35]]],
+            Icon::Hide => &[&[[0.3, 1.], [1.7, 1.]]],
+            Icon::Show => &[&[[0.3, 1.], [1.7, 1.]], &[[1., 0.3], [1., 1.7]]],
+        };
+        let mut path = stroke(width);
+        for line in lines {
+            path.move_to(at(line[0]));
+            for &to in &line[1..] {
+                path.line_to(at(to));
+            }
+        }
+        paint(window, path.build(), color);
+    })
+    .flex_none()
+    .size(side)
+}
+
+impl Viewer {
+    /// Opens the panel with the keyboard in it, or closes it, for this launch and the next.
+    pub(super) fn toggle_work(&mut self, cx: &mut Context<Self>) {
+        let open = !self.work.open;
+        self.work.open = open;
+        self.set_drawer(open);
+        self.work.prefs.open = open;
+        self.keep_work(&["workPanel", "open"], json!(open), cx);
+        self.sync_work(cx);
+    }
+
+    /// Writes a change of the panel's settings, which it shows already.
+    fn keep_work(&mut self, path: &'static [&'static str], value: Value, cx: &mut Context<Self>) {
+        self.work.unsaved = Some(Instant::now());
+        self.work.changes += 1;
+        self.set(path, Some(value), cx);
+        cx.notify();
+    }
+
+    /// Puts `id` in one of the panel's lists, or takes it out.
+    fn toggle_in(&mut self, listed: Listed, id: &str, cx: &mut Context<Self>) {
+        let prefs = &mut self.work.prefs;
+        let (ids, path): (_, &'static [&'static str]) = match listed {
+            Listed::Hidden => (&mut prefs.hidden, &["workPanel", "hidden"]),
+            Listed::Folded => (&mut prefs.folded, &["workPanel", "folded"]),
+            Listed::Unfolded => (&mut prefs.unfolded, &["workPanel", "unfolded"]),
+        };
+        match ids.iter().position(|known| known == id) {
+            Some(index) => drop(ids.remove(index)),
+            None => ids.push(id.to_owned()),
+        }
+        let value = json!(ids);
+        self.keep_work(path, value, cx);
+    }
+
+    fn move_section(&mut self, id: &str, up: bool, cx: &mut Context<Self>) {
+        let mut order: Vec<_> = self.work.lines.iter()
+            .filter_map(|line| if let Line::Head(head) = line { Some(head.id.to_string()) } else { None })
+            .collect();
+        let Some(at) = order.iter().position(|known| known == id) else { return };
+        let Some(to) = (if up { at.checked_sub(1) } else { Some(at + 1).filter(|to| *to < order.len()) }) else { return };
+        order.swap(at, to);
+        order.extend(self.work.prefs.hidden.iter().cloned());
+        let value = json!(order);
+        self.work.prefs.order = order;
+        self.keep_work(&["workPanel", "order"], value, cx);
+    }
+
+    /// Starts or stops the host's commands: they run while the panel shows a live board.
+    pub(super) fn sync_work(&mut self, cx: &mut Context<Self>) {
+        // A test's board is on this machine, whose user's commands are none of its business.
+        let link = self.live.as_ref().map(|live| live.link())
+            .filter(|_| !cfg!(test) && self.work.open && matches!(self.availability, Availability::Live));
+        if self.work.running.as_ref().map(|running| &running.link) == link {
+            return;
+        }
+        let link = link.cloned();
+        // Closing `acts` ends the old one.
+        self.work.running = None;
+        let lost = self.work.pending.drain().map(|(key, _)| (key, "Host disconnected".into()));
+        self.work.refused.extend(lost);
+        let Some(link) = link else { return };
+        let (acts, queue) = channel::unbounded();
+        let (send, updates) = channel::unbounded();
+        let Some(work) = follow_work(&link, queue, send) else { return };
+        let (alive, ended) = channel::bounded(1);
+        cx.background_executor()
+            .spawn(async move {
+                work.await;
+                drop(alive);
+            })
+            .detach();
+        let from = link.clone();
+        let updates = cx.spawn(async move |this, cx| {
+            while let Ok(update) = updates.recv().await {
+                if this.update(cx, |viewer, cx| viewer.work_update(&from, update, cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        self.work.running = Some(Running { link, acts, ended, _updates: updates });
+    }
+
+    fn work_update(&mut self, link: &Link, update: WorkUpdate, cx: &mut Context<Self>) {
+        let host = self.work.hosts.entry(link.clone()).or_default();
+        let changed = match update {
+            WorkUpdate::Feeds(Ok(feeds)) => {
+                let same = host.problem.is_none() && host.feeds.iter().map(|feed| &feed.run).eq(feeds.iter().map(|feed: &WorkFeed| &feed.run));
+                let mut old = std::mem::take(&mut host.feeds);
+                host.feeds.extend(feeds.into_iter().map(|feed| match old.iter().position(|known| known.run == feed.run) {
+                    Some(index) => old.swap_remove(index),
+                    None => Feed { run: feed.run, sections: Vec::new(), error: None, read: None },
+                }));
+                host.problem = None;
+                !same
+            }
+            WorkUpdate::Feeds(Err(problem)) => {
+                host.problem = Some(problem.into());
+                true
+            }
+            WorkUpdate::Read { feed, sections } => {
+                let Some(feed) = host.feeds.iter_mut().find(|known| known.run == feed) else { return };
+                match sections {
+                    Ok(sections) => {
+                        feed.read = Some(now());
+                        let changed = feed.error.take().is_some() || feed.sections != sections;
+                        feed.sections = sections;
+                        changed
+                    }
+                    Err(error) => feed.error.replace(error.clone().into()).is_none_or(|old| old != error),
+                }
+            }
+            WorkUpdate::Acted { ticket, outcome } => {
+                let key = self.work.pending.iter().find(|(_, (known, _))| *known == ticket).map(|(key, _)| key.clone());
+                let Some(key) = key else { return };
+                self.work.pending.remove(&key);
+                if let Err(error) = outcome {
+                    self.work.refused.insert(key, error.into());
+                }
+                true
+            }
+        };
+        if changed {
+            self.work.changes += 1;
+            cx.notify();
+        }
+    }
+
+    /// Takes up what the settings file says now, before the board is given the room beside the panel.
+    pub(super) fn follow_work_settings(&mut self) {
+        let settings = settings::get();
+        if Arc::ptr_eq(&settings, &self.work.settings)
+            // A change made here is ahead of the file, which for a moment says what came before it.
+            || self.work.unsaved.is_some_and(|since| since.elapsed() <= SAVED)
+        {
+            return;
+        }
+        let (work, new) = (&mut self.work, &settings.work_panel);
+        if work.prefs != *new {
+            if work.prefs.open != new.open {
+                work.open = new.open;
+            }
+            work.prefs = new.clone();
+            work.changes += 1;
+        }
+        work.unsaved = None;
+        work.settings = settings;
+    }
+
+    /// Brings the panel's lines up to date with the boards, the feeds and the clock.
+    pub(super) fn refresh_work(&mut self) {
+        let now = now();
+        let mut stamp = DefaultHasher::new();
+        (self.generation, self.work.changes, self.work.open).hash(&mut stamp);
+        if self.work.open {
+            now.div_euclid(60).hash(&mut stamp);
+        }
+        for tab in self.board_tabs.work() {
+            (tab.shown, tab.title, Arc::as_ptr(tab.items).addr(), tab.items.len(), Arc::as_ptr(tab.agents).addr()).hash(&mut stamp);
+        }
+        let stamp = stamp.finish();
+        if stamp == self.work.stamp {
+            return;
+        }
+        self.work.stamp = stamp;
+        let shown = self.board_tabs.active_key().is_some();
+        // A captured board has no tab.
+        let captured = self.scene.as_ref().filter(|_| !shown).map(|scene| {
+            (super::attention::items(scene), super::attention::agents(scene.on_board(), &[]))
+        });
+        let mut boards: Vec<_> = captured.iter()
+            .map(|(items, agents)| Board { key: None, title: "", items, agents })
+            .chain(self.board_tabs.work().map(|tab| Board {
+                key: (!tab.shown).then_some(tab.key), title: tab.title, items: tab.items, agents: tab.agents,
+            }))
+            .collect();
+        boards.sort_by_key(|board| board.key.is_some());
+        let none = HostWork::default();
+        let host = self.live.as_ref().and_then(|live| self.work.hosts.get(live.link())).unwrap_or(&none);
+        let answered = |object: &str| self.scene.as_ref().is_some_and(|scene| {
+            scene.object(object).is_some_and(|object| object.kind == Kind::Question)
+                && !scene.asks.iter().any(|ask| ask.id == object)
+        });
+        let Built { lines, needs } = build(&boards, host, &self.work.prefs, now, answered);
+        self.work.needs = needs;
+        self.work.install(lines);
+        let work = &mut self.work;
+        work.refused.retain(|key, _| work.lines.iter().any(|line| line.key() == Some(key)));
+        let Some(cursor) = work.cursor.clone() else { return };
+        if let Some(at) = work.line(&cursor) {
+            work.at = at;
+            return;
+        }
+        // A row that leaves hands the highlight to the one that takes its place, if any does.
+        let next = work.lines.get(work.at).and_then(Line::key).cloned();
+        self.highlight_work(next.filter(|_| self.drawer));
+    }
+
+    fn highlight_work(&mut self, key: Option<SharedString>) {
+        let ask = key.as_deref().and_then(|key| match self.work.row(key)? {
+            Row { spot: Spot::Ask(None), item, .. } => ask_index(self.open_asks(), item.object.as_deref()),
+            _ => None,
+        });
+        if ask.is_some() {
+            return self.focus_drawer(ask);
+        }
+        self.drawer_cursor = None;
+        self.answering.highlight(None);
+        self.work.highlight(key);
+    }
+
+    pub(super) fn step_work(&mut self, previous: bool) {
+        self.refresh_work();
+        let lines = &self.work.lines;
+        let stops: Vec<_> = lines.iter().enumerate().filter(|(_, line)| line.key().is_some()).map(|(index, _)| index).collect();
+        let here = self.work.cursor.as_deref().and_then(|key| self.work.line(key));
+        let next = match (here, previous) {
+            (None, false) => stops.first(),
+            (None, true) => stops.last(),
+            (Some(here), false) => stops.iter().find(|stop| **stop > here).or(stops.first()),
+            (Some(here), true) => stops.iter().rev().find(|stop| **stop < here).or(stops.last()),
+        };
+        let key = next.and_then(|&next| lines[next].key().cloned());
+        self.highlight_work(key);
+    }
+
+    /// Moves the keys to the highlighted row's next button, or back to the row after the last.
+    pub(super) fn step_work_button(&mut self, previous: bool) {
+        let Some(row) = self.work.cursor.as_deref().and_then(|key| self.work.row(key)) else { return };
+        let count = buttons(&row.item).count();
+        self.work.button = match (self.work.button, previous) {
+            _ if count == 0 => None,
+            (None, false) => Some(0),
+            (None, true) => Some(count - 1),
+            (Some(at), false) => Some(at + 1).filter(|at| *at < count),
+            (Some(at), true) => at.checked_sub(1),
+        };
+    }
+
+    /// Folds the highlighted group, or the section that the highlight is in, or unfolds what it is on.
+    pub(super) fn fold_work(&mut self, fold: bool, cx: &mut Context<Self>) {
+        self.refresh_work();
+        let Some(key) = self.work.cursor.clone() else { return };
+        let unfolded = self.work.prefs.unfolded.iter().any(|known| *known == key);
+        match self.work.row(&key) {
+            None if !fold => self.toggle_in(Listed::Folded, &key, cx),
+            Some(row) if !row.item.items.is_empty() && unfolded == fold => self.toggle_in(Listed::Unfolded, &key, cx),
+            Some(_) if fold => {
+                let above = self.work.lines[..self.work.at].iter().rev();
+                let section = above.filter_map(|line| if let Line::Head(head) = line { Some(head.id.clone()) } else { None }).next();
+                if let Some(section) = section {
+                    self.toggle_in(Listed::Folded, &section, cx);
+                    self.refresh_work();
+                    self.highlight_work(Some(section));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Enter on the highlight, or a press on its row.
+    pub(super) fn activate_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_work();
+        let Some(key) = self.work.cursor.clone() else { return };
+        let Some(row) = self.work.row(&key) else {
+            return self.toggle_in(Listed::Folded, &key, cx);
+        };
+        let item = row.item.clone();
+        if let Some((button, _)) = self.work.button.and_then(|at| buttons(&item).nth(at)) {
+            return self.press_work(&key, button, cx);
+        }
+        let object = item.object.as_deref();
+        match row.spot.clone() {
+            Spot::Ask(None) => {
+                if let Some(index) = ask_index(self.open_asks(), object) {
+                    self.activate_ask(index, self.viewport(window));
+                }
+            }
+            Spot::Ask(Some(board)) => self.land_on_tab(board, Landing::Visit(item.id.to_string()), window, cx),
+            Spot::Tile(board) => self.go_to_tile(board, object.unwrap_or_default(), window, cx),
+            Spot::Feed if !item.items.is_empty() => self.toggle_in(Listed::Unfolded, &key, cx),
+            Spot::Feed => {
+                let here = object.filter(|id| self.scene.as_ref().is_some_and(|scene| scene.object(id).is_some()));
+                let there = object.and_then(|id| {
+                    self.board_tabs.work().find(|tab| tab.items.iter().any(|item| item.id() == id)).map(|tab| tab.key.clone())
+                });
+                if let Some(id) = here {
+                    self.go_to_tile(None, id, window, cx);
+                } else if let Some(board) = there {
+                    self.go_to_tile(Some(board), object.unwrap(), window, cx);
+                } else if let Some(url) = item.url.as_deref().filter(|url| web(url)) {
+                    cx.open_url(url);
+                } else if object.is_some() {
+                    self.edits.notice = Some("That tile is on no open board.".into());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn go_to_tile(&mut self, board: Option<BoardKey>, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(board) = board {
+            return self.land_on_tab(board, Landing::Tile(id.to_owned()), window, cx);
+        }
+        if !self.availability.records_navigation() || self.navigation_takes_text() || self.drag.is_some() {
+            return;
+        }
+        let Some(scene) = &self.scene else { return };
+        if let Some((item, camera)) = self.attention_destination(scene, id, self.camera, window) {
+            self.visit_needs_you(item, camera, self.attention_origin(), None, window, cx);
+        } else if let Some(camera) = self.tile_destination(scene, id, self.camera, window) {
+            self.visit_tile(id, camera, self.attention_origin(), None, window, cx);
+        }
+    }
+
+    /// Where the camera shows the tile `id` of `scene`, from `camera`.
+    pub(super) fn tile_destination(
+        &self, scene: &easl_desktop::Scene, id: &str, camera: easl_desktop::Camera, window: &Window,
+    ) -> Option<easl_desktop::Camera> {
+        let object = scene.object(id).filter(|object| object.drawable_frame().is_some())?;
+        nav_history::present(camera, scene, object, self.navigation_viewport(window), true)
+    }
+
+    fn press_work(&mut self, key: &str, button: Button, cx: &mut Context<Self>) {
+        let Some(row) = self.work.row(key) else { return };
+        match button {
+            Button::Copy => {
+                let Some(text) = row.item.copy.clone() else { return };
+                let written = clipboard::write(cx, text.into());
+                cx.spawn(async move |this, cx| {
+                    let notice = if written.await { "Copied." } else { "Copy failed." };
+                    let _ = this.update(cx, |viewer, cx| {
+                        viewer.edits.notice = Some(notice.into());
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Button::Open => {
+                if let Some(url) = row.item.url.as_deref().filter(|url| web(url)) {
+                    cx.open_url(url);
+                }
+            }
+            Button::Act(index) => {
+                let (Some(action), Some(feed)) = (row.item.actions.get(index), row.feed.clone()) else { return };
+                if self.work.pending.contains_key(key) {
+                    return;
+                }
+                let (label, command, key) = (action.label.clone(), action.command.clone(), row.key.clone());
+                self.work.tickets += 1;
+                let ticket = self.work.tickets;
+                let act = WorkAct { ticket, feed, command };
+                if self.work.running.as_ref().is_some_and(|running| running.acts.try_send(act).is_ok()) {
+                    self.work.refused.remove(&key);
+                    self.work.pending.insert(key, (ticket, label));
+                } else {
+                    self.work.refused.insert(key, "Host disconnected".into());
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// A press in the panel puts the keyboard there. Says whether it was one that the panel takes.
+    fn press_panel(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        cx.stop_propagation();
+        cx.notify();
+        let overlay = std::mem::take(&mut self.overlay_click);
+        self.dismiss_browser_address(window, cx);
+        if self.open_menu.take().is_some() || self.dialogs().into_iter().any(|open| open) || event.click_count > 1 && overlay {
+            return false;
+        }
+        self.keyboard.focus(window, cx);
+        self.release_composer();
+        self.terminals.blur();
+        self.browsers.blur();
+        self.attention.focus_tile = None;
+        event.click_count == 1
+    }
+
+    fn press_row(&mut self, key: SharedString, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The second press of a double click lands where the first did, which may have moved the row.
+        if !self.press_panel(event, window, cx) {
+            return;
+        }
+        // Off its controls, a press takes the keys from an answer, as one beside a text field does.
+        self.answering.release();
+        let first = self.work.cursor.as_ref() != Some(&key);
+        self.highlight_work(Some(key.clone()));
+        self.work.button = None;
+        let opens = self.work.row(&key).is_some_and(|row| {
+            first && unfolds(&row.item) && row.item.object.is_none() && row.item.items.is_empty()
+        });
+        if !opens {
+            self.activate_work(window, cx);
+        }
+    }
+
+    /// The panel's edge follows the pointer.
+    pub(super) fn size_work(&mut self, x: f32, dragging: bool, cx: &mut Context<Self>) -> bool {
+        let Some((start, width)) = self.work.sizing else { return false };
+        if dragging {
+            let by = if self.work.prefs.side == Side::Left { x - start } else { start - x };
+            self.work.prefs.width = (width + by).clamp(MIN_WIDTH, MAX_WIDTH).round();
+            cx.notify();
+        } else {
+            self.work.sizing = None;
+            let width = self.work.prefs.width;
+            self.keep_work(&["workPanel", "width"], json!(width), cx);
+        }
+        true
+    }
+
+    /// Draws the panel again at the next minute, when its times read otherwise.
+    fn follow_clock(&mut self, cx: &mut Context<Self>) {
+        if self.work.clock.is_some() {
+            return;
+        }
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let wait = Duration::from_secs(60) - Duration::from_nanos((since.as_nanos() % 60_000_000_000) as u64);
+        let timer = cx.background_executor().timer(wait + Duration::from_millis(5));
+        self.work.clock = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |viewer, cx| {
+                viewer.work.clock = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn work_panel(&mut self, width: f64, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.follow_clock(cx);
+        self.show_picture(window, cx);
+        if self.work.reveal.get() > 0 {
+            self.work.reveal.set(self.work.reveal.get() - 1);
+            if let Some(line) = self.work.cursor.as_deref().and_then(|key| self.work.line(key)) {
+                self.work.list.scroll_to_reveal_item(line);
+            }
+            if self.work.reveal.get() > 0 {
+                window.request_animation_frame();
+            }
+        }
+        let left = self.work.prefs.side == Side::Left;
+        let edge = div()
+            .id("work-edge")
+            .group("work-edge")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(7.))
+            .map(|edge| if left { edge.right(px(-3.)) } else { edge.left(px(-4.)) })
+            .flex()
+            .justify_center()
+            .cursor(gpui::CursorStyle::ResizeColumn)
+            .child(div().w(px(2.)).h_full().group_hover("work-edge", |line| line.bg(rgb(OUTLINE)))
+                .when(self.work.sizing.is_some(), |line| line.bg(rgb(ACCENT))))
+            .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if event.click_count == 2 {
+                    viewer.work.sizing = None;
+                    viewer.work.prefs.width = WorkPanel::default().width;
+                    viewer.keep_work(&["workPanel", "width"], json!(WorkPanel::default().width), cx);
+                } else {
+                    viewer.work.sizing = Some((event.position.x.into(), viewer.work.prefs.width.clamp(MIN_WIDTH, MAX_WIDTH)));
+                }
+            }));
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .map(|panel| if left { panel.left_0().border_r_1() } else { panel.right_0().border_l_1() })
+            .w(pixels(width))
+            .flex()
+            .flex_col()
+            .border_color(rgb(HAIRLINE))
+            .bg(rgb(PANEL))
+            .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
+                viewer.press_panel(event, window, cx);
+            }))
+            .child(
+                // The list gives a line no more width than it asks for.
+                list(self.work.list.clone(), cx.processor(|viewer, line, _, cx| {
+                    div().w_full().flex().flex_col().child(viewer.work_line(line, cx)).into_any_element()
+                }))
+                    .flex_1()
+                    .min_h_0()
+                    .pb(px(12.)),
+            )
+            .child(edge)
+    }
+
+    fn work_line(&self, line: usize, cx: &mut Context<Self>) -> AnyElement {
+        let chrome = self.chrome_text();
+        match self.work.lines.get(line) {
+            None => div().into_any_element(),
+            Some(Line::Head(head)) => self.work_head(line, head, cx).into_any_element(),
+            Some(Line::Row(row)) => self.work_row(line, row, cx).into_any_element(),
+            Some(Line::Problem(problem)) => small(div(), chrome)
+                .flex()
+                .gap(px(8.))
+                .px(px(12.))
+                .pt(px(8.))
+                .child(mark_box(chrome.px(15.)).child(glyph(Icon::State(WorkState::Failed), chrome.px(8.), ERROR)))
+                .child(div().min_w_0().text_color(rgb(ERROR)).child(problem.clone()))
+                .into_any_element(),
+            Some(Line::More(count)) => small(div(), chrome).pl(px(32.)).py(px(2.)).child(format!("{count} more")).into_any_element(),
+            Some(Line::Hidden(sections)) => div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .px(px(12.))
+                .pt(px(16.))
+                .children(sections.iter().enumerate().map(|(index, (id, title))| {
+                    let id = id.clone();
+                    small(button(("work-hidden", index), chrome), chrome)
+                        .child(glyph(Icon::Show, chrome.px(8.), MUTED))
+                        .child(title.clone())
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
+                            if viewer.press_panel(event, window, cx) {
+                                viewer.toggle_in(Listed::Hidden, &id, cx);
+                            }
+                        }))
+                }))
+                .into_any_element(),
+        }
+    }
+
+    fn work_head(&self, line: usize, head: &Head, cx: &Context<Self>) -> Stateful<Div> {
+        let chrome = self.chrome_text();
+        let focused = self.work.cursor.as_ref() == Some(&head.id);
+        let last = !self.work.lines[line + 1..].iter().any(|line| matches!(line, Line::Head(_)));
+        let first = !self.work.lines[..line].iter().any(|line| matches!(line, Line::Head(_)));
+        let tool = |id: &'static str, icon, act: fn(&mut Viewer, &str, &mut Context<Viewer>)| {
+            let section = head.id.clone();
+            button((id, line), chrome).w(chrome.px(20.)).px_0().justify_center()
+                .child(glyph(icon, chrome.px(8.), INK))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
+                    if viewer.press_panel(event, window, cx) {
+                        act(viewer, &section, cx);
+                    }
+                }))
+        };
+        let key = head.id.clone();
+        div()
+            .id(("work-head", line))
+            .group("work-head")
+            .relative()
+            .mx(px(6.))
+            .mt(px(if first { 6. } else { 10. }))
+            .mb(px(2.))
+            .px(px(6.))
+            .h(chrome.px(26.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .when(focused, |row| row.bg(rgb(RAISED)))
+            .child(mark_box(chrome.px(26.)).child(glyph(Icon::Fold(head.folded), chrome.px(8.), MUTED)))
+            .child(
+                div().text_size(chrome.px(12.)).font_weight(FontWeight::SEMIBOLD).truncate().child(head.title.clone()),
+            )
+            .children(head.error.as_ref().map(|(error, since)| {
+                let error = error.clone();
+                small(div(), chrome)
+                    .id(("work-error", line))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_color(rgb(ERROR))
+                    .child(glyph(Icon::State(WorkState::Failed), chrome.px(8.), ERROR))
+                    .child(since.clone())
+                    .tooltip(move |_, cx| cx.new(|_| Tip(error.clone(), chrome.px(11.))).into())
+            }))
+            .child(div().flex_1())
+            .child(small(div(), chrome).flex_none().child(head.total.to_string()))
+            .child(
+                over(RAISED)
+                    .group_hover("work-head", |tools| tools.visible())
+                    .when(!first, |tools| tools.child(tool("work-up", Icon::Up, |viewer, id, cx| viewer.move_section(id, true, cx))))
+                    .when(!last, |tools| tools.child(tool("work-down", Icon::Down, |viewer, id, cx| viewer.move_section(id, false, cx))))
+                    .child(tool("work-hide", Icon::Hide, |viewer, id, cx| viewer.toggle_in(Listed::Hidden, id, cx))),
+            )
+            .hover(|row| row.bg(rgb(RAISED)))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
+                if viewer.press_panel(event, window, cx) {
+                    viewer.toggle_in(Listed::Folded, &key, cx);
+                }
+            }))
+    }
+
+    fn mark(state: WorkState, color: u32, side: Pixels) -> Div {
+        div().flex_none().size(side).child(glyph(Icon::State(state), side, color))
+    }
+
+    fn work_row(&self, line: usize, row: &Row, cx: &mut Context<Self>) -> Stateful<Div> {
+        let chrome = self.chrome_text();
+        let item = &row.item;
+        let focused = self.work.cursor.as_ref() == Some(&row.key);
+        let typing = focused && self.drawer;
+        let ask = match &row.spot {
+            Spot::Ask(None) if focused => super::Viewer::open_ask(&self.scene, item.object.as_deref().unwrap_or_default()),
+            _ => None,
+        };
+        let key = row.key.clone();
+        let frame = div()
+            .id(("work-row", line))
+            .group("work-row")
+            .relative()
+            .mx(px(6.))
+            .pl(px(6. + 16. * f32::from(row.depth)))
+            .pr(px(6.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
+                viewer.press_row(key.clone(), event, window, cx);
+            }));
+        if let Some(ask) = ask {
+            return frame
+                .my(px(4.))
+                .p(px(10.))
+                .border_1()
+                .border_color(rgb(if typing { FOCUS_RING } else { HAIRLINE }))
+                .bg(rgb(TILE))
+                .child(self.question_card(ask, Place::Panel, cx));
+        }
+        let pending = self.work.pending.get(&row.key);
+        let refused = self.work.refused.get(&row.key);
+        let group = !item.items.is_empty();
+        let unfolded = group && self.work.prefs.unfolded.iter().any(|key| *key == row.key);
+        let (state, mark) = if pending.is_some() { (WorkState::Working, INK) } else { (item.state, row.color) };
+        let opened = focused && unfolds(item);
+        let quiet = item.state == WorkState::Idle || pending.is_some();
+        let count = group.then(|| leaves(&item.items).to_string());
+        let two = !row.about.is_empty() || pending.is_some() || refused.is_some();
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(chrome.px(13.))
+                    .line_height(chrome.px(18.))
+                    .text_color(rgb(if quiet { MUTED } else { INK }))
+                    .child(div().flex_1().min_w_0().when(!focused, |title| title.truncate()).child(item.title.clone()))
+                    .children(item.progress.filter(|progress| progress.total > 0).map(|progress| {
+                        let part = (progress.done as f32 / progress.total as f32).clamp(0., 1.);
+                        small(div(), chrome).flex().flex_none().items_center().gap(px(6.))
+                            .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(rgb(HIGHLIGHT))
+                                .child(div().h_full().w(gpui::relative(part)).rounded_full().bg(rgb(MUTED))))
+                            .child(format!("{}/{}", progress.done, progress.total))
+                    }))
+                    .children(count.map(|count| {
+                        small(div(), chrome).flex_none().flex().items_center().gap(px(6.)).child(count)
+                            .child(glyph(Icon::Fold(!unfolded), chrome.px(7.), MUTED))
+                    }))
+                    .when(!two && !row.time.is_empty(), |line| {
+                        line.child(small(div(), chrome).flex_none().child(row.time.clone()))
+                    }),
+            )
+            .when(two, |text| {
+                text.child(
+                    small(div(), chrome)
+                        .flex()
+                        .gap(px(8.))
+                        .child(match refused {
+                            Some(refused) => div().flex_1().min_w_0().truncate().text_color(rgb(ERROR)).child(refused.clone()),
+                            None => div().flex_1().min_w_0().when(!focused, |about| about.truncate()).child(row.about.clone()),
+                        })
+                        .child(div().flex_none().child(match pending {
+                            Some((_, label)) => format!("{label}…").into(),
+                            None => row.time.clone(),
+                        })),
+                )
+            })
+            .when(opened, |text| text.children(self.work_details(item, cx)));
+        // Buttons that wait for one of them keep their place, so that no other row moves under the pointer.
+        let buttons = (focused || pending.is_none()).then(|| {
+            buttons(item).enumerate().map(|(index, (press, label))| {
+                let key = row.key.clone();
+                small(button(("work-button", line * 8 + index), chrome), chrome)
+                    .when(pending.is_none(), |button| button.text_color(rgb(INK)))
+                    .when(typing && self.work.button == Some(index), |button| button.border_color(rgb(FOCUS_RING)))
+                    .child(label)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
+                        if viewer.press_panel(event, window, cx) {
+                            viewer.press_work(&key, press, cx);
+                        }
+                    }))
+            }).collect::<Vec<_>>()
+        }).filter(|buttons| !buttons.is_empty());
+        frame
+            .flex()
+            .gap(px(8.))
+            .when(focused, |row| row.bg(rgb(if typing { RAISED } else { TILE })))
+            .hover(|row| row.bg(rgb(RAISED)))
+            .child(mark_box(chrome.px(18.)).child(Self::mark(state, mark, chrome.px(8.))))
+            .map(|row| match buttons {
+                None => row.child(text),
+                // The highlighted row shows all of its text, which buttons over it would hide.
+                Some(buttons) if focused => {
+                    row.child(text.child(div().pt(px(6.)).pb(px(2.)).flex().flex_wrap().gap(px(4.)).children(buttons)))
+                }
+                Some(buttons) => row.child(text).child(
+                    over(RAISED).group_hover("work-row", |tools| tools.visible()).children(buttons),
+                ),
+            })
+    }
+
+    /// The steps and the picture of a row, below its lines.
+    fn work_details(&self, item: &WorkItem, cx: &Context<Self>) -> Vec<AnyElement> {
+        let chrome = self.chrome_text();
+        let mut parts = Vec::new();
+        if !item.steps.is_empty() {
+            parts.push(
+                div().pt(px(6.)).flex().flex_col().gap(px(3.)).text_size(chrome.px(12.)).line_height(chrome.px(17.))
+                    .children(item.steps.iter().enumerate().map(|(index, step)| {
+                        div().flex().gap(px(6.))
+                            .child(div().flex_none().w(chrome.px(16.)).text_right().text_color(rgb(MUTED)).child((index + 1).to_string()))
+                            .child(div().min_w_0().flex_1().child(step.clone()))
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let media = item.video.as_ref().or(item.image.as_ref());
+        if let Some(media) = media {
+            let path = media.clone();
+            let open = cx.listener(move |viewer: &mut Self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
+                if viewer.press_panel(event, window, cx) {
+                    // The board takes no edit while the panel has the keys.
+                    viewer.set_drawer(false);
+                    viewer.open_media(&path, window, cx);
+                }
+            });
+            let picture = item.image.as_ref().and_then(|path| self.work.pictures.iter().find(|picture| picture.path == *path));
+            let image = picture.and_then(|picture| picture.image.as_ref()).cloned();
+            let shown = match (&item.image, image) {
+                // Its place is kept while it is read.
+                (Some(_), None | Some(Some(_))) => div().h(chrome.px(PICTURE_HEIGHT)).children(image_of(picture)),
+                _ => div().h(chrome.px(40.)),
+            };
+            parts.push(
+                shown.mt(px(6.)).relative().w_full().rounded(px(6.)).bg(rgb(HIGHLIGHT)).overflow_hidden()
+                    .when(item.video.is_some(), |shown| {
+                        shown.child(div().absolute().inset_0().flex().items_center().justify_center().child(
+                            div().size(chrome.px(28.)).rounded_full().bg(rgb(PANEL)).flex().items_center().justify_center()
+                                .child(glyph(Icon::Play, chrome.px(11.), INK)),
+                        ))
+                    })
+                    .on_mouse_down(MouseButton::Left, open)
+                    .into_any_element(),
+            );
+        }
+        parts
+    }
+
+    /// Reads the picture of the highlighted row, if it has one that is not there yet.
+    fn show_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.work.cursor.as_deref().and_then(|key| self.work.row(key)?.item.image.clone()) else { return };
+        let (Some(live), Some(scene)) = (&self.live, &self.scene) else { return };
+        let link = live.link().clone();
+        if self.work.pictures.iter().any(|picture| picture.path == path && picture.link == link) {
+            return;
+        }
+        if self.work.pictures.len() == PICTURES {
+            let old = self.work.pictures.remove(0);
+            if let Some(image) = old.image.flatten() {
+                let _ = window.drop_image(image);
+            }
+        }
+        let side = Frame { x: 0., y: 0., w: f64::from(self.work.prefs.width), h: f64::from(PICTURE_HEIGHT) };
+        let (root, tier, svg) = (scene.root.clone(), image_tiles::tier(side, window.scale_factor()), cx.svg_renderer());
+        let (canceled, cancel) = channel::bounded::<()>(1);
+        let read = cx.background_executor().spawn({
+            let (link, path) = (link.clone(), path.clone());
+            async move {
+                image_original(&link, &root, &path, tier, &svg, async { canceled.closed().await }).await.ok().flatten()
+            }
+        });
+        self.work.pictures.push(Picture { link: link.clone(), path: path.clone(), image: None, _cancel: cancel });
+        cx.spawn(async move |this, cx| {
+            let image = read.await.map(|preview| preview.image);
+            let _ = this.update(cx, |viewer, cx| {
+                if let Some(picture) = viewer.work.pictures.iter_mut().find(|picture| picture.path == path && picture.link == link) {
+                    picture.image = Some(image);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Before anything sees a press: one on the board takes the keys from the panel, and one in the
+    /// panel puts them there.
+    pub(super) fn turn_to_panel(&mut self, event: &MouseDownEvent, window: &Window) {
+        if !self.work.open || self.dialogs().into_iter().any(|open| open) {
+            return;
+        }
+        let (at, board) = (xy(event.position), self.viewport(window));
+        if board.contains(at) {
+            if self.drawer {
+                self.set_drawer(false);
+            }
+        } else if at[1] < board.h && (at[0] < board.x - EDGE || at[0] > board.x + board.w + EDGE) {
+            self.drawer = true;
+        }
+    }
+
+    /// Whether `at` is over the panel, whose list scrolls by itself.
+    pub(super) fn over_panel(&self, at: [f64; 2], window: &Window) -> bool {
+        let board = self.viewport(window);
+        self.work.open && at[1] < board.h && !(board.x..board.x + board.w).contains(&at[0])
+    }
+}
+
+fn image_of(picture: Option<&Picture>) -> Option<AnyElement> {
+    let image = picture?.image.as_ref()?.clone()?;
+    Some(gpui::img(gpui::ImageSource::Render(image)).size_full().object_fit(gpui::ObjectFit::Contain).into_any_element())
+}
+
+fn small<T: Styled>(item: T, chrome: ChromeTextSize) -> T {
+    item.text_size(chrome.px(11.)).line_height(chrome.px(15.)).text_color(rgb(MUTED))
+}
+
+fn mark_box(height: Pixels) -> Div {
+    div().flex_none().w(px(12.)).h(height).flex().items_center().justify_center()
+}
+
+fn button(id: (&'static str, usize), chrome: ChromeTextSize) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h(chrome.px(20.))
+        .px(px(8.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(rgb(HAIRLINE))
+        .bg(rgb(HIGHLIGHT))
+        .cursor_pointer()
+        .hover(|button| button.border_color(rgb(OUTLINE)))
+}
+
+/// Buttons over the right end of a row, which keeps its layout.
+fn over(ground: u32) -> Div {
+    div()
+        .invisible()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .pl(px(10.))
+        .bg(rgb(ground))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, state: WorkState) -> WorkItem {
+        WorkItem { id: id.to_owned().into(), title: id.to_owned().into(), state, ..WorkItem::default() }
+    }
+
+    fn on(object: &str, item: WorkItem) -> WorkItem {
+        WorkItem { object: Some(object.to_owned().into()), ..item }
+    }
+
+    fn section(id: &str, items: Vec<WorkItem>) -> WorkSection {
+        let items: Vec<_> = items.into_iter().map(Arc::new).collect();
+        WorkSection { id: id.to_owned().into(), title: id.to_owned().into(), total: leaves(&items), as_of: None, error: None, items }
+    }
+
+    fn host(sections: Vec<WorkSection>) -> HostWork {
+        let feed = Feed { run: ["feed".to_owned()].into(), sections, error: None, read: None };
+        HostWork { feeds: vec![feed], problem: None }
+    }
+
+    fn shown(agents: &[Arc<WorkItem>]) -> [Board<'_>; 1] {
+        [Board { key: None, title: "", items: &[], agents }]
+    }
+
+    /// The panel's lines: a section as `id total`, a folded one in brackets, and a row as its ID.
+    fn text(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|line| match line {
+            Line::Problem(problem) => format!("! {problem}"),
+            Line::Head(head) if head.folded => format!("[{} {}]", head.id, head.total),
+            Line::Head(head) => format!("{} {}", head.id, head.total),
+            Line::Row(row) => format!("{}{}", " ".repeat(1 + usize::from(row.depth)), row.item.id),
+            Line::More(count) => format!(" +{count}"),
+            Line::Hidden(sections) => format!("hidden {}", sections.len()),
+        }).collect()
+    }
+
+    #[test]
+    fn a_feed_row_for_a_live_agent_is_that_agents_row_and_keeps_its_state() {
+        let agents = [Arc::new(on("obj_a", item("obj_a", WorkState::Working))), Arc::new(on("obj_b", item("obj_b", WorkState::Idle)))];
+        let told = |state| WorkItem { detail: Some("Compares two plans".into()), ..on("obj_a", item("owner:a", state)) };
+        let work = host(vec![
+            section("agents", vec![told(WorkState::Failed), item("owner:c", WorkState::Failed)]),
+            // The board sees it work, so it waits for no one.
+            section("needs_you", vec![told(WorkState::NeedsYou), on("obj_done", item("ask", WorkState::NeedsYou)), item("todo", WorkState::NeedsYou)]),
+        ]);
+        let built = build(&shown(&agents), &work, &WorkPanel::default(), 0, |object| object == "obj_done");
+        assert_eq!(text(&built.lines), ["needs_you 1", " todo", "agents 3", " owner:c", " obj_a", " obj_b"]);
+        assert_eq!(built.needs, 1);
+        let Line::Row(row) = &built.lines[4] else { panic!() };
+        assert_eq!((row.item.state, row.about.as_ref()), (WorkState::Working, "Compares two plans"));
+    }
+
+    #[test]
+    fn agents_go_by_who_waits_longest_and_idle_ones_come_last() {
+        let agent = |id: &str, state, at| Arc::new(WorkItem { at: Some(at), ..on(id, item(id, state)) });
+        let agents = [
+            agent("idle", WorkState::Idle, 10), agent("works", WorkState::Working, 5), agent("asked", WorkState::NeedsYou, 90),
+            agent("asked first", WorkState::NeedsYou, 30), agent("done", WorkState::Done, 1),
+        ];
+        let built = build(&shown(&agents), &HostWork::default(), &WorkPanel::default(), 100, |_| false);
+        assert_eq!(text(&built.lines)[2..], [" asked first", " asked", " works", " done", " idle"]);
+    }
+
+    #[test]
+    fn sections_keep_the_users_order_folds_and_hidden_ones() {
+        let group = WorkItem {
+            items: vec![Arc::new(item("one", WorkState::Ready)), Arc::new(item("two", WorkState::Ready))],
+            ..item("repo", WorkState::Ready)
+        };
+        let mut prs = section("prs", vec![group]);
+        prs.total = 9;
+        let mut work = host(vec![prs, section("tickets", vec![item("t", WorkState::Idle)]), section("slack", Vec::new())]);
+        work.feeds.push(Feed {
+            run: ["later".to_owned()].into(), sections: vec![section("tickets", vec![item("u", WorkState::Idle)])], error: None, read: None,
+        });
+        work.feeds.push(Feed { run: ["broken".to_owned()].into(), sections: Vec::new(), error: Some("broken: not found".into()), read: None });
+        let list = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let mut prefs = WorkPanel { order: list(&["tickets", "prs"]), hidden: list(&["slack"]), folded: list(&["agents"]), ..WorkPanel::default() };
+        let lines = |prefs: &WorkPanel| text(&build(&[], &work, prefs, 0, |_| false).lines);
+        assert_eq!(lines(&prefs), ["! broken: not found", "tickets 1", " u", "prs 9", " repo", " +7", "needs_you 0", "[agents 0]", "hidden 1"]);
+        prefs.unfolded = list(&["prs/repo"]);
+        assert_eq!(lines(&prefs)[3..8], ["prs 9", " repo", "  one", "  two", " +7"]);
+    }
+
+    #[test]
+    fn times_change_with_the_minute_and_say_what_is_still_to_come() {
+        let at = 1_000 * 60 + 59;
+        assert_eq!(age(at, at), "now");
+        assert_eq!(age(at, at + 1), "1m");
+        assert_eq!(age(at, at + 3 * 3600), "3h");
+        assert_eq!(age(at, at + 15 * 24 * 3600), "2w");
+        assert_eq!(age(at + 2 * 24 * 3600, at), "in 2d");
+    }
+
+    #[test]
+    fn new_rows_do_not_move_what_the_list_shows() {
+        let mut work = Work::default();
+        let lines = |ids: &[&str]| {
+            let work = host(vec![section("s", ids.iter().map(|id| item(id, WorkState::Idle)).collect())]);
+            build(&[], &work, &WorkPanel::default(), 0, |_| false).lines
+        };
+        work.install(lines(&["a", "b", "c", "d"]));
+        // The two built-in sections and the feed's own come first.
+        work.list.scroll_to(gpui::ListOffset { item_ix: 5, offset_in_item: px(3.) });
+        work.install(lines(&["new", "a", "b", "c", "d"]));
+        assert_eq!((work.list.item_count(), work.list.logical_scroll_top().item_ix), (8, 6));
+    }
+}

@@ -1,25 +1,25 @@
 use super::{
-    Availability, CanvasHit, Tool, Viewer, center, chrome_heading, focus, modal, pixels, shortcut, titled,
-    xy,
+    Availability, CanvasHit, Tool, Viewer, browser_host::Go, browser_verbs, chrome_heading, focus, modal, paint, pixels, shortcut,
+    stroke, titled, xy,
 };
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::{ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, TILE};
+use crate::palette::{ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, TILE, rgb};
 use crate::text_input::{self, Composition, Key, LINE, TextInput, Waiting, utf16_bytes};
+use easl_desktop::browser_surface::PageState;
 use easl_desktop::{
     BoardObject, BrowserCommand, EditAction, Frame, Kind, TransportError, browser_call,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, Entity,
     EntityInputHandler, Keystroke, MouseButton, MouseDownEvent, Pixels, Point, SharedString,
-    Subscription, UTF16Selection, Window, canvas, div, prelude::*, px, rgb,
-};
+    Subscription, UTF16Selection, Window, canvas, div, prelude::*, px, };
 use smol::channel::{self, Sender};
 use std::{collections::HashMap, ops::Range};
 
 pub(super) const HEIGHT: f64 = 28.;
 const URL_BYTES: usize = 16 * 1024;
-const INVALID_URL: &str = "Enter a complete URL, such as https://example.com.";
+const INVALID_URL: &str = "Not an address";
 
 #[derive(Default)]
 pub(super) struct Chrome {
@@ -234,22 +234,11 @@ impl EntityInputHandler for AddressInput {
 }
 
 /// The board edit writes the URL directly into props, rather than through WebKit's address bar.
-fn address(text: &str, blank_allowed: bool) -> Option<&str> {
-    let text = text.trim();
-    if text.is_empty() && blank_allowed {
-        return Some("about:blank");
+fn address(text: &str, blank_allowed: bool) -> Option<String> {
+    if text.trim().is_empty() && blank_allowed {
+        return Some("about:blank".into());
     }
-    let (scheme, rest) = text.split_once(':')?;
-    let valid = if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
-        rest.strip_prefix("//")
-            .is_some_and(|tail| !tail.starts_with(['/', '?', '#']) && !tail.is_empty())
-    } else {
-        ["about", "file", "data"]
-            .iter()
-            .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
-            && !rest.is_empty()
-    };
-    (valid && !text.contains(char::is_whitespace)).then_some(text)
+    browser_verbs::address(text)
 }
 
 pub(super) fn visible(frame: Frame, zoom: f64) -> bool {
@@ -286,6 +275,41 @@ fn render_address(field: &Field, keyboard: &gpui::FocusHandle, cx: &Context<View
             .absolute()
             .inset_0(),
         )
+}
+
+/// What a button of the bar does, drawn as the canvas's own tools are.
+#[derive(Clone, Copy)]
+enum Mark {
+    Back,
+    Forward,
+    Reload,
+    Stop,
+}
+
+impl Mark {
+    fn icon(self, color: u32, side: Pixels) -> impl IntoElement {
+        canvas(|_, _, _| {}, move |bounds, (), window, _| {
+            let at = |[x, y]: [f32; 2]| bounds.origin + gpui::point(side * x, side * y);
+            let mut path = stroke(1.4);
+            let lines: &[&[[f32; 2]]] = match self {
+                Self::Back => &[&[[0.62, 0.14], [0.26, 0.5], [0.62, 0.86]]],
+                Self::Forward => &[&[[0.38, 0.14], [0.74, 0.5], [0.38, 0.86]]],
+                Self::Stop => &[&[[0.2, 0.2], [0.8, 0.8]], &[[0.8, 0.2], [0.2, 0.8]]],
+                Self::Reload => {
+                    path.move_to(at([0.82, 0.32]));
+                    path.arc_to(gpui::point(side * 0.37, side * 0.37), px(0.), true, false, at([0.87, 0.55]));
+                    &[&[[0.86, 0.08], [0.86, 0.34], [0.6, 0.34]]]
+                }
+            };
+            for line in lines {
+                path.move_to(at(line[0]));
+                for &next in &line[1..] {
+                    path.line_to(at(next));
+                }
+            }
+            paint(window, path.build(), color);
+        }).size(side)
+    }
 }
 
 impl Viewer {
@@ -326,8 +350,8 @@ impl Viewer {
         if self.edits.busy() {
             return;
         }
-        let [x, y] = self.camera.world(center(self.viewport(window)));
         let (w, h) = (720., 460.);
+        let [x, y] = self.new_tile_middle(self.viewport(window), [w, h]);
         self.open_browser_field(
             Destination::New(
                 Frame {
@@ -385,7 +409,8 @@ impl Viewer {
         else {
             return;
         };
-        let url = object.full_text().unwrap_or_default().to_owned();
+        let shown = self.browsers.page(object).and_then(|page| page.url.clone());
+        let url = shown.or_else(|| object.full_text().map(str::to_owned)).unwrap_or_default();
         let viewport = self.viewport(window);
         let frame = object.frame;
         let screen = self.camera.screen_frame(frame);
@@ -469,7 +494,7 @@ impl Viewer {
             if matches!(field.target, Destination::ReviewBranch(_)) {
                 Some(text.trim().to_owned())
             } else {
-                address(text, matches!(field.target, Destination::New(..))).map(str::to_owned)
+                address(text, matches!(field.target, Destination::New(..)))
             }
         });
         let Some(value) = value else {
@@ -489,7 +514,7 @@ impl Viewer {
                 self.tool = Tool::Select;
                 let edit = self
                     .edits
-                    .author(epoch, EditAction::CreateBrowser { frame, url: value });
+                    .author(epoch, EditAction::CreateBrowser { frame, url: value, drawer: self.browsers.machine() });
                 self.send_edit(edit);
             }
             Destination::Tile { id, .. } => {
@@ -630,6 +655,18 @@ impl Viewer {
         {
             return;
         }
+        if let Some(scene) = &self.scene
+            && let Some(object) = scene.object(&id)
+            && self.browsers.go(object, match &command {
+                BrowserCommand::Navigate(url) => Go::To(url.clone()),
+                BrowserCommand::Back => Go::Back,
+                BrowserCommand::Forward => Go::Forward,
+                BrowserCommand::Reload => Go::Reload,
+            })
+        {
+            cx.notify();
+            return;
+        }
         let Some(link) = self.browsers.link.clone() else {
             return;
         };
@@ -718,29 +755,30 @@ impl Viewer {
             .bg(rgb(RAISED))
             .border_b_1()
             .border_color(rgb(HAIRLINE));
-        type Button = (&'static str, fn() -> BrowserCommand);
-        let buttons: [Button; 3] = [
-            ("←", || BrowserCommand::Back),
-            ("→", || BrowserCommand::Forward),
-            ("↻", || BrowserCommand::Reload),
+        let page = self.browsers.page(object);
+        let loading = page.is_some_and(|page| page.loading);
+        // Of a page that nobody here has seen, the board does not say where it can go.
+        let can = |known: fn(&PageState) -> bool| page.is_none_or(known);
+        let buttons = [
+            (Mark::Back, can(|page| page.back)),
+            (Mark::Forward, can(|page| page.forward)),
+            (if loading { Mark::Stop } else { Mark::Reload }, true),
         ];
-        for (glyph, command) in buttons {
+        for (mark, can) in buttons {
             let id = id.clone();
+            let usable = live && !busy && can;
             bar = bar.child(
                 div()
-                    .w(px(22.))
-                    .h(px(22.))
+                    .size(px(22.))
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .rounded(px(4.))
-                    .text_center()
-                    .line_height(px(22.))
-                    .text_size(chrome.px(14.))
-                    .text_color(rgb(if live && !busy { INK } else { MUTED }))
-                    .child(glyph)
+                    .child(mark.icon(if usable { INK } else { MUTED }, chrome.px(13.)))
                     .when(live && !busy, |button| {
                         button
-                            .cursor_pointer()
-                            .hover(|button| button.bg(rgb(HIGHLIGHT)))
+                            .when(usable, |button| button.cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
@@ -749,7 +787,19 @@ impl Viewer {
                                     }
                                     cx.stop_propagation();
                                     viewer.dismiss_browser_address(window, cx);
-                                    viewer.run_browser_command(id.clone(), command(), cx);
+                                    let command = match mark {
+                                        _ if !can => return,
+                                        Mark::Back => BrowserCommand::Back,
+                                        Mark::Forward => BrowserCommand::Forward,
+                                        Mark::Reload => BrowserCommand::Reload,
+                                        Mark::Stop => {
+                                            if let Some(object) = viewer.scene.as_ref().and_then(|scene| scene.object(&id)) {
+                                                viewer.browsers.halt(object);
+                                            }
+                                            return;
+                                        }
+                                    };
+                                    viewer.run_browser_command(id.clone(), command, cx);
                                 }),
                             )
                     }),
@@ -782,7 +832,10 @@ impl Viewer {
                         .w_full()
                         .truncate()
                         .text_color(rgb(MUTED))
-                        .child(super::short_line(object.full_text().unwrap_or("Address")))
+                        .child(super::short_line(
+                            page.and_then(|page| page.url.as_deref()).or(object.full_text()).filter(|url| !url.is_empty())
+                                .unwrap_or("Address"),
+                        ))
                 })
                 .when(live && !busy, |button| {
                     button.cursor(CursorStyle::IBeam).on_mouse_down(

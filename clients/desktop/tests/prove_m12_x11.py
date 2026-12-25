@@ -20,7 +20,7 @@ from PIL import Image, ImageChops, ImageFilter
 import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 from prove_m8_x11 import visible_state
-from prove_x11 import (
+from prove_x11 import (config_dir, 
     COLORS, SIGNALS, LiveWire, Window, identical, interrupts, isolate, match, owned_terminal_board,
     quiet, record, require, rpc, scrimmed, sha256, software_display, until,
 )
@@ -974,7 +974,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     os.environ.clear()
     os.environ.update(box.env)
     config = box.home / "desktop-config"
-    config.mkdir()
+    config_dir(config)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         daemon, endpoint, board, namespace, _sessions = host
         x11, env = software_display(box, stack)

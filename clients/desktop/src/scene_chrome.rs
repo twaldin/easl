@@ -1,7 +1,7 @@
 use super::{Viewer, pixels, xy};
-use crate::palette::{BOARD, GRID_DOT, REVEAL};
+use crate::palette::{BOARD, GRID_DOT, REVEAL, rgb};
 use easl_desktop::{Camera, Frame, Scene};
-use gpui::{Bounds, Canvas, Context, Hsla, Pixels, Task, Window, canvas, dot_lattice, fill, hsla, point, prelude::*, quad, rgb};
+use gpui::{Bounds, Canvas, Context, Hsla, Pixels, Task, Window, canvas, dot_lattice, fill, hsla, point, prelude::*, quad};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 

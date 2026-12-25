@@ -5,15 +5,15 @@ mod transport;
 pub use graph_model::{GraphEdge, GraphNode, GraphSource, GraphStatus, KnowledgeGraph};
 pub use model::{
     Arrow, Ask, AskContext, AskOption, Asked, AttentionMarker, BODY_COLUMNS, BODY_LINES, BoardObject,
-    BoardSnapshot, Body, BodyFont, Camera, DrawingColor, DrawingStyle, Fill, Frame, INK_POINTS, Kind,
-    RouteStyle, Scene, Shape, ShapeKind, Stroke,
+    BoardSnapshot, Body, BodyFont, Camera, DrawingColor, DrawingStyle, Ending, Fill, Frame, INK_POINTS, Kind,
+    Outcome, RouteStyle, Scene, Shape, ShapeKind, Stroke, rfc3339,
 };
 #[cfg(feature = "viewer")]
-pub use model::{Comparison, MermaidLine, NoteKind, Problem, note_lines};
+pub use model::{AgentReport, Comparison, MermaidLine, NoteKind, PageIntent, Problem, WebPage, note_lines};
 #[cfg(unix)]
-pub use transport::probe_local_socket;
+pub use transport::{authenticate_peer, probe_local_socket};
 #[cfg(feature = "viewer")]
-pub use transport::{AttentionLifecycle, BrowserCommand, browser_call, browser_surface, follow_board_attention};
+pub use transport::{AttentionLifecycle, BrowserCommand, browser_call, browser_surface, client_link, follow_board_attention};
 #[cfg(feature = "viewer")]
 pub use transport::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, PreviewError,
@@ -25,9 +25,11 @@ pub use transport::{
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 #[cfg(feature = "viewer")]
 pub use transport::{CodeAnswer, CodeHost, LanguageServer, Place, Position, Question, ServerConfig, Symbol};
+#[cfg(feature = "viewer")]
+pub use transport::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
 pub use transport::{ClipboardObject, PasteObject};
 pub use transport::{
-    Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate,
+    Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate, Closing,
     CodeLocation, CodeRef, ComposerReceipt, Drawing, DrawingChange, Edit, EditAction, EditOutcome,
     Follower, Host, Link, NoteText, OpenBoard, PromptLink, Relay, Seen, SeenReport, TransportError,
     answer_channel, decode_reply, encode_rpc, follow_board, read_reply, spawn_prompt,

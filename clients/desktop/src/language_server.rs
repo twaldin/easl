@@ -84,7 +84,12 @@ impl CodeHost {
         }
     }
 
-    fn command(&self, script: &str, args: &[&str]) -> Relay {
+    /// Whether it is this machine.
+    pub fn here(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(super) fn command(&self, script: &str, args: &[&str]) -> Relay {
         match &self.0 {
             Some(relay) => relay.running(Relay::remote_command(script, args)).expect("the link is SSH"),
             #[cfg(unix)]

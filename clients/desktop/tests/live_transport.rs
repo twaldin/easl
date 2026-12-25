@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use easl_desktop::{
-    Answer, Answered, Answers, BoardTarget, BoardUpdate, CodeLocation, Follower, Host, Link,
+    Answer, Answered, Answers, BoardTarget, BoardUpdate, Closing, CodeLocation, Follower, Host, Link,
     NoteText, OpenBoard, Scene, Seen, TransportError, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
@@ -762,6 +762,7 @@ fn pick(option: &str) -> Answer {
         rev: 3,
         option: Some(option.into()),
         note: None,
+        confidence: None,
         epoch: 0,
     }
 }
@@ -997,6 +998,53 @@ fn a_note_and_an_option_travel_together_and_an_empty_answer_never_leaves() {
         );
         peer.answered("obj_a", 5).await;
         second.await.unwrap();
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn a_confidence_a_dismissal_and_an_archive_go_with_the_revision_they_were_made_for() {
+    let (_dir, path, listener) = listen();
+    within_deadline(async {
+        let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
+        load_ask(&mut peer, &updates).await;
+        let answered = |props: Value| {
+            json!({"id": ANSWER_ID, "ok": true, "result": {"object": {"id": "obj_a", "rev": 4, "props": props}}})
+        };
+
+        let sure = smol::spawn({
+            let answers = answers.clone();
+            async move { answers.submit(Answer { confidence: Some(85), ..pick("now") }).await }
+        });
+        let request = peer.expect_answer().await;
+        assert_eq!(request["params"]["props"]["answer"], json!({"option": "now", "confidence": 0.85}));
+        peer.send(answered(json!({"status": "answered"}))).await;
+        assert_eq!(sure.await.unwrap().rev, 4);
+        peer.expect_get().await;
+        peer.snapshot("brd_live", 5, false).await;
+
+        for (archive, wrote, done) in [
+            (false, json!({"status": "cancelled"}), json!({"status": "cancelled"})),
+            (true, json!({"archived": true}), json!({"status": "expired", "archived": true})),
+        ] {
+            let closing = Closing { ask: "obj_a".into(), rev: 3, epoch: 0, archive };
+            let sent = smol::spawn({
+                let answers = answers.clone();
+                async move { answers.close(closing).await }
+            });
+            let request = peer.expect_answer().await;
+            assert_eq!(request["params"]["rev"], 3);
+            assert_eq!(request["params"]["props"], wrote);
+            peer.send(answered(done)).await;
+            assert_eq!(sent.await.unwrap().rev, 4);
+            peer.expect_get().await;
+            peer.snapshot("brd_live", 5, false).await;
+        }
+        // One made in an earlier opening of the board never leaves.
+        let late = Closing { ask: "obj_a".into(), rev: 3, epoch: 7, archive: false };
+        assert!(matches!(answers.close(late).await, Err(TransportError::Unsent)));
+        peer.expect_quiet().await;
         drop(updates);
         worker.await.unwrap();
     });

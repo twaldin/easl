@@ -13,7 +13,7 @@ import sys
 sys.dont_write_bytecode = True
 
 from prove_m12_x11 import Replay
-from prove_x11 import (TERMINAL_PROMPT, Window, interrupts, isolate, owned_terminal_board, record,
+from prove_x11 import (config_dir, TERMINAL_PROMPT, Window, interrupts, isolate, owned_terminal_board, record,
                        match, require, software_display, terminal_glyphs, until)
 
 FIRST, SECOND, THIRD = "alpha.txt", "bravo.txt", "charlie.txt"
@@ -115,7 +115,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     os.environ.clear()
     os.environ.update(box.env)
     config, bindir = box.home / "desktop-config", box.home / ".local/bin"
-    config.mkdir()
+    config_dir(config)
     bindir.mkdir(parents=True)
     (bindir / "zmx").symlink_to(zmx)
     for name, (at, word, ordinary) in FIXTURES.items():

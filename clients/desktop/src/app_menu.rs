@@ -1,13 +1,23 @@
 use super::shortcuts_config::{Action, Shortcuts};
-use super::canvas_edit::{Arrange, Edge};
+use super::canvas_edit::{Arrange, ContentZoom, Edge};
 use super::{
     ACCENT, Drag, GroupCommand, HAIRLINE, HIGHLIGHT, Keys, MUTED, PANEL, Replay, ShapeTool, Tool, Viewer,
     center, lifecycle, pixels, shortcut,
 };
+use crate::palette::rgb;
 use gpui::{
     App, Bounds, Context, Div, Menu, MenuItem, MouseButton, MouseDownEvent, Pixels, ScrollHandle,
-    Window, div, point, prelude::*, px, rgb, size,
+    Window, div, point, prelude::*, px, size,
 };
+
+/// What asked for a command. While a tile has the keys, its own keys come before the board's
+/// commands. An item of a context menu always means the selection.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Asked {
+    Key,
+    Menu,
+    Context,
+}
 
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = desktop, no_json)]
@@ -38,7 +48,10 @@ fn arrangement(action: Action) -> Option<Arrange> {
     Some(Arrange::Align { vertical, edge })
 }
 
-const MENUS: &[&str] = &["Easl", "File", "Edit", "View", "Board", "Object", "Code", "Window"];
+pub(super) const MENUS: &[&str] = &["Easl", "File", "Edit", "View", "Board", "Object", "Code", "Window"];
+
+/// A menu scrolled to its first item.
+pub(super) const TOP: gpui::Point<Pixels> = gpui::Point { x: Pixels::ZERO, y: Pixels::ZERO };
 
 fn actions(menu: &str) -> impl Iterator<Item = Action> + '_ {
     Action::ALL
@@ -131,7 +144,8 @@ impl Viewer {
         if self.open_menu.take().is_some() {
             self.overlay_click = true;
         }
-        self.dispatch_action(command.0, true, window, cx);
+        self.here.take();
+        self.dispatch_action(command.0, Asked::Menu, window, cx);
     }
 
     pub(super) fn app_action(
@@ -140,13 +154,14 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dispatch_action(action, false, window, cx);
+        self.here.take();
+        self.dispatch_action(action, Asked::Key, window, cx);
     }
 
-    fn dispatch_action(
+    pub(super) fn dispatch_action(
         &mut self,
         action: Action,
-        from_menu: bool,
+        asked: Asked,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -162,9 +177,15 @@ impl Viewer {
             return;
         }
         let viewport = self.viewport(window);
-        let typing =
-            self.terminals.typing().is_some() || self.browsers.typing(self.selection.single());
+        let typing = asked != Asked::Context
+            && (self.terminals.typing().is_some() || self.browsers.typing(self.selection.single()));
         let browse = matches!(self.answering.keys(), Keys::Browse);
+        // The work panel stays open beside the board, so what begins new work there takes the keys back.
+        if self.drawer && browse && (action.is_drawing() || matches!(action, Action::NewNote | Action::NewTerminal
+            | Action::NewBrowser | Action::NewHtml | Action::ReviewChanges | Action::ReviewBranch))
+        {
+            self.set_drawer(false);
+        }
         let canvas = !typing
             && !self.navigation_takes_text()
             && self.drag.is_none()
@@ -172,12 +193,13 @@ impl Viewer {
         match action {
             Action::Settings => {
                 self.release_composer();
-                self.shortcuts.open();
+                self.show_settings_tab(super::settings_window::Tab::Appearance);
                 self.keyboard.focus(window, cx);
                 self.space_down = false;
                 self.drag = None;
                 self.terminals.cancel_scroll(&self.browsers);
             }
+            Action::CheckForUpdates => self.check_updates(cx),
             Action::Quit | Action::Close => window.remove_window(),
             Action::Minimize => window.minimize_window(),
             Action::NewBoard if browse => self.board_action(lifecycle::Action::New, window, cx),
@@ -201,11 +223,19 @@ impl Viewer {
             }
             Action::ReviewBranch if browse && self.drag.is_none() => self.review_branch(window, cx),
             Action::FollowFiles if browse && self.drag.is_none() => self.toggle_follow_files(),
+            Action::ZoomContentIn if browse && self.drag.is_none() => self.zoom_content(ContentZoom::In),
+            Action::ZoomContentOut if browse && self.drag.is_none() => self.zoom_content(ContentZoom::Out),
+            Action::ResetContentZoom if browse && self.drag.is_none() => self.zoom_content(ContentZoom::To(1000)),
             Action::GoToDefinition | Action::OpenDefinitionInNewTile | Action::FindReferences | Action::ShowOutline
                 if canvas =>
             {
                 self.code_command(action, window, cx);
             }
+            Action::EditHere if canvas => self.edit_selected_file(window, cx),
+            Action::CopyAsImage | Action::SaveAsPng if canvas => {
+                self.picture_selection(action == Action::SaveAsPng, window, cx);
+            }
+            Action::SaveNoteMarkdown if canvas => self.save_note_markdown(cx),
             Action::WritePrompt if self.drag.is_none() && !self.composer.focused() => {
                 if self.hide_board_chrome && self.scene.is_some() {
                     self.hide_board_chrome = false;
@@ -217,7 +247,11 @@ impl Viewer {
             Action::LeaveTile => self.leave_tile(window, cx),
             Action::NewBrowser if browse && self.drag.is_none() => self.new_browser(window, cx),
             Action::NewHtml if browse && self.drag.is_none() => self.new_html_tile(window, cx),
-            Action::NewTerminal if browse && self.drag.is_none() => self.create_terminal(viewport),
+            Action::NewTerminal if browse && self.drag.is_none() => {
+                let [x, y] = self.new_tile_middle(viewport, [660., 400.]);
+                let middle = self.camera.screen_frame(super::Frame { x, y, w: 0., h: 0. });
+                self.create_terminal(middle);
+            }
             Action::NewNote if browse && self.drag.is_none() => self.new_note(window, cx),
             Action::Address => self.focus_browser_address(window, cx),
             Action::ReloadPage => self.reload_browser(window, cx),
@@ -259,7 +293,7 @@ impl Viewer {
             }
             Action::BringToFront | Action::SendToBack
                 if !self.navigation_takes_text()
-                    && (from_menu || !typing)
+                    && (asked == Asked::Menu || !typing)
                     && self.drag.is_none()
                     && !self.drawer =>
             {
@@ -400,8 +434,12 @@ impl Viewer {
         let chrome = self.chrome_text();
         let footer = pixels(self.footer_height(available));
         let width = chrome.px(384.).min(available - margin * 2.);
-        let left = (px(12.) + chrome.px(44.) * index as f32).min(available - width - margin);
-        let mut height = (size.height - footer).max(px(0.));
+        // The slim footer has one button for all menus, so their names go below the open one's items.
+        let slim = self.slim_footer();
+        let names = slim.then(|| self.menu_strip(available, cx)).flatten();
+        let left = if slim { px(8.) } else { (px(12.) + chrome.px(44.) * index as f32).min(available - width - margin) };
+        let strip = if slim { chrome.px(30.) } else { px(0.) };
+        let mut height = (size.height - footer - strip).max(px(0.));
         let row_height = chrome.px(26.);
         let whole_rows = width == chrome.px(384.) && height >= row_height + px(10.);
         if whole_rows {
@@ -469,8 +507,12 @@ impl Viewer {
                 .border_color(rgb(HAIRLINE))
                 .bg(rgb(PANEL))
                 .child(rows)
-                .child(div().absolute().right_1().top_1().bottom_1().w(px(3.))
-                    .child(scroll_cue(self.menu_scroll.clone()))),
+                .child(div().absolute().right_1().top_1().bottom(strip + px(4.)).w(px(3.))
+                    .child(scroll_cue(self.menu_scroll.clone())))
+                .children(names.map(|names| {
+                    div().h(strip).flex().items_center().justify_center().border_t_1().border_color(rgb(HAIRLINE))
+                        .text_size(chrome.px(11.)).child(names)
+                })),
         )
     }
 }

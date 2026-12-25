@@ -1,13 +1,13 @@
-use super::{Keys, MONO, PREVIEW_LINE, Tool, Viewer, pixels};
+use super::{Keys, PREVIEW_LINE, Tool, Viewer, pixels};
 use super::note_math::{self, Formula};
 use super::note_mermaid::{self, Diagram, Failure};
 use super::{content_links, file_open};
-use crate::palette::{ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL};
+use crate::settings;
+use crate::palette::{tint, ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, rgb};
 use easl_desktop::{BodyFont, MermaidLine, NoteKind, note_lines};
 use gpui::{
     ClickEvent, Context, Div, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
-    Point, Role, SharedString, Window, div, prelude::*, px, rgb, rgba,
-};
+    Point, Role, SharedString, Window, div, prelude::*, px, };
 use std::{borrow::Cow, iter::Peekable, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -1069,11 +1069,14 @@ impl Row {
         matches!(self.art, Art::Footer)
     }
 
-    fn paint(&self, first: usize, last: usize, first_row: bool, padding: f32, scope: Option<(&str, &Context<Viewer>)>) -> Div {
+    fn paint(
+        &self, first: usize, last: usize, first_row: bool, padding: f32, zoom: f32, scope: Option<(&str, &Context<Viewer>)>,
+    ) -> Div {
+        let px = |length: f32| px(length * zoom);
         let left = self.inset.quote + self.inset.list;
         let mut row = div().absolute().left(px(padding)).right(px(padding))
-            .top(pixels((self.slots.start as f64 - first as f64) * PREVIEW_LINE))
-            .h(pixels(self.slots.len() as f64 * PREVIEW_LINE));
+            .top(px((self.slots.start as f32 - first as f32) * PREVIEW_LINE as f32))
+            .h(px(self.slots.len() as f32 * PREVIEW_LINE as f32));
         if self.inset.quote > 0 {
             row = row.child(div().absolute().left_0().h_full().w(px(2.)).bg(rgb(OUTLINE)));
         }
@@ -1090,7 +1093,7 @@ impl Row {
                     .left(px(f32::from(left - width)))
                     .w(px(f32::from(width)))
                     .pr(px(3.))
-                    .font_family(MONO)
+                    .font_family(settings::mono())
                     .text_size(px(11.))
                     .text_right()
                     .truncate()
@@ -1104,11 +1107,11 @@ impl Row {
                 return row.child(content.flex().items_center().justify_center().py(px(2.)).child(
                     div().flex().items_center().justify_center().w_full().h_full()
                         .border_1().border_color(rgb(HAIRLINE)).rounded(px(4.))
-                        .bg(rgb(PANEL)).child(formula.paint(scale)),
+                        .bg(rgb(PANEL)).child(formula.paint(scale * zoom)),
                 ));
             }
             Art::Diagram(diagram) => {
-                return row.child(content.flex().items_center().justify_center().child(diagram.paint()));
+                return row.child(content.flex().items_center().justify_center().child(diagram.paint(zoom)));
             }
             Art::Diagnostic => {
                 return row.child(content.flex().items_center().child(
@@ -1130,7 +1133,7 @@ impl Row {
                         .overflow_hidden().border_l_1().border_color(rgb(HAIRLINE))
                         .children(cell.rows[start..].iter().take_while(|row| row.slots.start < local_last)
                             .enumerate().map(|(index, row)| row.paint(
-                                0, local_last, index == 0 && first_row, f32::from(cell.padding), scope,
+                                0, local_last, index == 0 && first_row, f32::from(cell.padding), zoom, scope,
                             )))
                 })));
             }
@@ -1154,7 +1157,7 @@ impl Row {
             content = content
                 .bg(rgb(PANEL))
                 .px(px(f32::from(self.inset.code)))
-                .font_family(MONO)
+                .font_family(settings::mono())
                 .text_size(px(11.))
                 .text_color(rgb(INK));
         } else if let NoteKind::Heading(level) = self.kind {
@@ -1167,7 +1170,7 @@ impl Row {
         } else if self.is_footer() {
             content = content.truncate();
         } else if self.inset.quote > 0 {
-            content = content.text_color(rgba((MUTED << 8) | 0xe0));
+            content = content.text_color(tint(MUTED, 0xe0));
         }
         content = match self.inset.align {
             Align::Left => content,
@@ -1184,50 +1187,50 @@ impl Row {
             let mut end = 0;
             for link in &self.links {
                 if end < link.label.start {
-                    content = content.child(self.paint_inline(end..link.label.start, &mut parts));
+                    content = content.child(self.paint_inline(end..link.label.start, &mut parts, zoom));
                 }
                 end = link.label.end;
                 let label = SharedString::from(&self.text[link.label.clone()]);
                 let first_style = self.styles.partition_point(|style| style.at.end <= link.label.start);
                 let body = (parts.first().is_some_and(|(range, _)| range.start < end)
                     || self.styles.get(first_style).is_some_and(|style| style.at.start < end))
-                    .then(|| self.paint_inline(link.label.clone(), &mut parts));
+                    .then(|| self.paint_inline(link.label.clone(), &mut parts, zoom));
                 content = content.child(paint_link(link, label, body, source.clone(), first_row || !link.continuation, cx));
             }
             if end < self.text.len() {
-                content = content.child(self.paint_inline(end..self.text.len(), &mut parts));
+                content = content.child(self.paint_inline(end..self.text.len(), &mut parts, zoom));
             }
             row.child(content)
         } else if parts.is_empty() && self.styles.is_empty() {
             row.child(content.child(self.text.clone()))
         } else {
-            row.child(content.flex().child(self.paint_inline(0..self.text.len(), &mut parts)))
+            row.child(content.flex().child(self.paint_inline(0..self.text.len(), &mut parts, zoom)))
         }
     }
 
-    fn paint_inline(&self, range: Range<usize>, parts: &mut &[InlinePart]) -> Div {
+    fn paint_inline(&self, range: Range<usize>, parts: &mut &[InlinePart], zoom: f32) -> Div {
         let mut end = range.start;
         let mut content = div().flex_none().flex().items_center();
         while let Some(((part, formula), rest)) = parts.split_first().filter(|((part, _), _)| part.start < range.end) {
             if end < part.start {
-                content = self.paint_styled(content, end..part.start);
+                content = self.paint_styled(content, end..part.start, zoom);
             }
             content = content.child(if let Some(formula) = formula {
-                formula.paint(formula.scale_to(self.inset.room))
+                formula.paint(formula.scale_to(self.inset.room) * zoom)
             } else {
-                div().flex_none().font_family(MONO).text_size(px(11.)).font_weight(FontWeight::NORMAL)
+                div().flex_none().font_family(settings::mono()).text_size(px(11. * zoom)).font_weight(FontWeight::NORMAL)
                     .child(SharedString::from(&self.text[part.clone()]))
             });
             end = part.end;
             *parts = rest;
         }
         if end < range.end {
-            content = self.paint_styled(content, end..range.end);
+            content = self.paint_styled(content, end..range.end, zoom);
         }
         content
     }
 
-    fn paint_styled(&self, mut content: Div, range: Range<usize>) -> Div {
+    fn paint_styled(&self, mut content: Div, range: Range<usize>, zoom: f32) -> Div {
         let mut start = range.start;
         let first = self.styles.partition_point(|style| style.at.end <= start);
         let plain = |range: Range<usize>| div().flex_none().child(SharedString::from(&self.text[range]));
@@ -1239,7 +1242,7 @@ impl Row {
             let end = run.at.end.min(range.end);
             let mut span = plain(start..end);
             if run.style & rich::CODE != 0 {
-                span = span.font_family(MONO).text_size(px(11.)).bg(rgb(PANEL));
+                span = span.font_family(settings::mono()).text_size(px(11. * zoom)).bg(rgb(PANEL));
             }
             if run.style & rich::BOLD != 0 {
                 span = span.font_weight(FontWeight::BOLD);
@@ -1347,7 +1350,7 @@ fn paint_link(
 }
 
 pub(super) fn paint(
-    rows: &[Row], first: usize, visible: usize, height: f64, scope: Option<(&str, &Context<Viewer>)>,
+    rows: &[Row], first: usize, visible: usize, height: f64, zoom: f32, scope: Option<(&str, &Context<Viewer>)>,
 ) -> Div {
     let total = row_count(rows);
     let first = first.min(total.saturating_sub(visible));
@@ -1355,12 +1358,13 @@ pub(super) fn paint(
     let body = div()
         .relative()
         .h(pixels(height))
-        .line_height(pixels(PREVIEW_LINE))
+        .line_height(px(PREVIEW_LINE as f32 * zoom))
         .overflow_hidden()
-        .text_size(px(12.))
+        .text_size(px(12. * zoom))
         .text_color(rgb(MUTED))
+        // The space beside the text keeps its size, as the tile's edge does.
         .children(rows[start..].iter().take_while(|row| row.slots.start < first + visible)
-            .enumerate().map(|(index, row)| row.paint(first, first + visible, index == 0, 8., scope)));
+            .enumerate().map(|(index, row)| row.paint(first, first + visible, index == 0, 8. / zoom, zoom, scope)));
     if total <= visible || height < 6. {
         return body;
     }

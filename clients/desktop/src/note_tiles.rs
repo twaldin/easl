@@ -1,4 +1,4 @@
-use super::{PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, body_rows, pixels, titled};
+use super::{BODY_ROWS, PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, pixels, titled};
 use super::note_markdown::{self, DiagramResult, DiagramState, Document, Row, row_count};
 use super::note_mermaid::{Renderer, Theme};
 use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, note_preview};
@@ -24,23 +24,31 @@ pub(super) struct Layout {
     pub(super) rows: Frame,
     width: u16,
     count: usize,
+    /// The note's content zoom: it wraps as if its tile were that much smaller.
+    scale: f64,
 }
 
 impl Layout {
     pub(super) fn new(frame: Frame, zoom: f64) -> Option<Self> {
+        Self::at(frame, zoom, 1.)
+    }
+
+    pub(super) fn at(frame: Frame, zoom: f64, scale: f64) -> Option<Self> {
         if !titled(frame, zoom) || frame.h < PREVIEW_HEIGHT {
             return None;
         }
-        let count = body_rows(frame.h);
-        Some(Self {
+        let line = PREVIEW_LINE * scale;
+        let count = ((frame.h - (PREVIEW_HEIGHT - PREVIEW_LINE)) / line).floor().min((BODY_ROWS as f64 / scale).max(BODY_ROWS as f64));
+        (count >= 1.).then(|| Self {
             rows: Frame {
                 x: frame.x + 1.,
                 y: frame.y + 1. + TILE_HEADER + PREVIEW_GAP,
                 w: frame.w - 2.,
-                h: count as f64 * PREVIEW_LINE,
+                h: count * line,
             },
-            width: (frame.w - 18.) as u16 & !3,
-            count,
+            width: ((frame.w - 18.) / scale) as u16 & !3,
+            count: count as usize,
+            scale,
         })
     }
 }
@@ -75,6 +83,18 @@ impl Content {
     }
 }
 
+/// The height of a tile `width` wide that shows all of the note at 100%, without a scroll.
+pub(super) fn fitting_height(markdown: &str, width: f64, diagrams: &Renderer) -> f64 {
+    let mut content = Content::new(markdown, (width.max(40.) - 18.) as u16 & !3);
+    if !content.diagrams.is_empty() {
+        content.diagrams = content.document.diagrams(content.width)
+            .map(|(source, width)| DiagramState::Shown(diagrams.render(source, width, Theme::Dark)))
+            .collect();
+        content.reflow();
+    }
+    PREVIEW_HEIGHT - PREVIEW_LINE + row_count(&content.rows).max(1) as f64 * PREVIEW_LINE
+}
+
 struct Prepared<'a> {
     rows: &'a [Row],
     first: usize,
@@ -103,6 +123,7 @@ struct Entry {
     seen: u64,
     content: Option<Content>,
     visible_rows: usize,
+    scale: f64,
     offset: f64,
     read: Read,
 }
@@ -123,6 +144,7 @@ impl Entry {
             seen,
             content: None,
             visible_rows: 0,
+            scale: 1.,
             offset: 0.,
             read: if object.listed_start() { Read::Ready(RETRY_INITIAL) } else { Read::Done },
         }
@@ -188,6 +210,7 @@ impl Entry {
             content.reflow();
         }
         self.visible_rows = layout.count;
+        self.scale = layout.scale;
         let rows = &content.rows;
         let offset = self.offset.min(row_count(rows).saturating_sub(layout.count) as f64);
         if matches!(self.read, Read::Done) {
@@ -200,7 +223,7 @@ impl Entry {
         let Some(content) = self.content.as_ref() else { return Scroll::Edge };
         let max = row_count(&content.rows).saturating_sub(self.visible_rows) as f64;
         let current = self.offset.min(max);
-        let next = (current + delta).clamp(0., max);
+        let next = (current + delta / self.scale).clamp(0., max);
         if next != current {
             self.offset = next;
             Scroll::Moved { repaint: next as usize != current as usize }
@@ -228,6 +251,10 @@ pub(super) struct NoteTiles {
 }
 
 impl NoteTiles {
+    pub(super) fn idle(&self) -> bool {
+        self.jobs.iter().all(Option::is_none)
+    }
+
     pub(super) fn sync(&mut self, link: u64, sample: u64, scene: Option<&Scene>) {
         let scope = scene.map(|s| (link, s.epoch, s.board.as_str(), s.opening.as_deref()));
         if self.scope.as_ref().map(|(link, epoch, board, opening)| {
@@ -317,7 +344,7 @@ impl NoteTiles {
         let (preview, wanted) = self.prepare(object, layout);
         let body = preview.map(|preview| {
             div().pt(pixels(PREVIEW_GAP)).child(note_markdown::paint(
-                preview.rows, preview.first, layout.count, layout.rows.h, Some((&object.id, cx)),
+                preview.rows, preview.first, layout.count, layout.rows.h, layout.scale as f32, Some((&object.id, cx)),
             ))
         });
         (body, wanted)

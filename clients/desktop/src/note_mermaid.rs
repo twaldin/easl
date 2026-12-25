@@ -1,5 +1,5 @@
-use crate::palette::{INK, MUTED, OUTLINE, PANEL, RAISED, TILE};
-use gpui::{Div, PathBuilder, SharedString, Styled, canvas, div, point, prelude::*, px, rgb};
+use crate::palette::{INK, MUTED, OUTLINE, PANEL, RAISED, TILE, rgb};
+use gpui::{Div, PathBuilder, SharedString, Styled, canvas, div, point, prelude::*, px};
 use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
@@ -1053,18 +1053,18 @@ impl Diagram {
         self.height
     }
 
-    pub(super) fn paint(self: &Arc<Self>) -> Div {
+    pub(super) fn paint(self: &Arc<Self>, zoom: f32) -> Div {
         let [surface, panel, node, outline, ink, muted] = match self.theme {
             Theme::Dark => [TILE, PANEL, RAISED, OUTLINE, INK, MUTED],
             #[cfg(test)]
             Theme::Light => [0xffffff, 0xf2f2f2, 0xe7e7e7, 0x6b6b6b, 0x222222, 0x505050],
         };
-        let scale = self.scale;
+        let scale = self.scale * zoom;
         let [x, y] = self.offset;
         let rect = |r: Rect| div().absolute().left(px((r.x + x) * scale)).top(px((r.y + y) * scale))
             .w(px(r.w * scale)).h(px(r.h * scale));
         let diagram = Arc::clone(self);
-        div().relative().flex_none().overflow_hidden().w(px(self.width)).h(px(self.height))
+        div().relative().flex_none().overflow_hidden().w(px(self.width * zoom)).h(px(self.height * zoom))
             .children(self.drawing.panels.iter().rev().map(|&area| {
                 rect(area).bg(rgb(panel)).border_color(rgb(outline)).rounded(px(4. * scale))
                     .when(scale > 0.35, |panel| panel.border_1())

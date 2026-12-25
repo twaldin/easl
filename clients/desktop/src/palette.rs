@@ -1,35 +1,193 @@
-//! Neutral chrome and semantic accents for the viewer, and the Mac palette for artwork.
+//! The viewer's colors: a theme's surfaces, lines, ink and accents, and the Mac palette for artwork.
+//!
+//! A color is a `u32`: 24 bits of RGB, or one of the theme's slots below, which [`rgb`] looks up as
+//! it draws. The rest of the viewer names slots, so a new theme reaches all of it at its next frame.
 
 use easl_desktop::DrawingColor;
+use gpui::Rgba;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-/// A neutral gray: `value` in each of red, green and blue.
-const fn gray(value: u8) -> u32 {
-    value as u32 * 0x01_01_01
+/// Marks a theme slot, above the 24 bits of a literal color.
+const SLOT: u32 = 1 << 24;
+
+macro_rules! slots {
+    ($($(#[$doc:meta])* $name:ident = $key:literal, $graphite:literal, $black:literal, $paper:literal;)+) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        enum Index { $($name),+ }
+        $($(#[$doc])* pub(crate) const $name: u32 = SLOT | Index::$name as u32;)+
+        /// Every slot, by the name that the settings file's `colors` give it.
+        pub(crate) const SLOTS: &[(&str, u32)] = &[$(($key, $name)),+];
+        const GRAPHITE: [u32; SLOTS.len()] = [$($graphite),+];
+        const BLACK: [u32; SLOTS.len()] = [$($black),+];
+        const PAPER: [u32; SLOTS.len()] = [$($paper),+];
+        static CURRENT: [AtomicU32; SLOTS.len()] = [$(AtomicU32::new($graphite)),+];
+    };
 }
 
-// Surfaces, darkest first. Each one sits a step above the one it is drawn on.
+slots! {
+    // Surfaces. In a dark theme each one sits a step above the one it is drawn on.
+    /// The canvas behind everything on the board.
+    BOARD = "board", 0x080808, 0x000000, 0xe9e9e9;
+    GRID_DOT = "gridDot", 0x303030, 0x262626, 0xc4c4c4;
+    /// Groups, the drawer, the footer, the wells that hold an ask's options, and the interior of a
+    /// semi-filled shape.
+    PANEL = "panel", 0x101010, 0x0a0a0a, 0xf3f3f3;
+    /// Tile bodies, drawer rows, notices on the canvas, a solid shape's interior, and an arrow's
+    /// caption chip.
+    TILE = "tile", 0x191919, 0x121212, 0xffffff;
+    /// Raised chrome: tile headers, context chips, and model badges.
+    RAISED = "raised", 0x242424, 0x1c1c1c, 0xeaeaea;
+    /// The drawer row that the keyboard highlights.
+    HIGHLIGHT = "highlight", 0x2e2e2e, 0x282828, 0xdedede;
 
-/// The canvas behind everything on the board.
-pub(crate) const BOARD: u32 = gray(0x08);
-pub(crate) const GRID_DOT: u32 = gray(0x30);
-/// Groups, the Needs-you drawer, the footer, the wells that hold an ask's options, and the
-/// interior of a semi-filled shape.
-pub(crate) const PANEL: u32 = gray(0x10);
-/// Tile bodies, drawer rows, notices on the canvas, a solid shape's interior, and an arrow's
-/// caption chip.
-pub(crate) const TILE: u32 = gray(0x19);
-/// Raised chrome: tile headers, context chips, and model badges.
-pub(crate) const RAISED: u32 = gray(0x24);
-/// The drawer row that the keyboard highlights.
-pub(crate) const HIGHLIGHT: u32 = gray(0x2e);
+    // Lines.
+    /// The 1 px edge of a titled tile, drawer row, notice, drawer, or footer. It only sharpens an
+    /// edge that a surface step or text already marks, so it stays as quiet as a macOS separator.
+    HAIRLINE = "hairline", 0x303030, 0x2a2a2a, 0xd0d0d0;
+    /// Group frames, default drawing outlines, and the edge of an untitled tile.
+    OUTLINE = "outline", 0x737373, 0x737373, 0x767676;
+    /// The ring around the highlighted drawer row and the field that has the keys, and its caret.
+    FOCUS_RING = "focusRing", 0x8a8a8a, 0x8a8a8a, 0x6a6a6a;
 
-// Lines.
+    // Ink.
+    /// Titles, questions, labels, and the footer's status.
+    INK = "ink", 0xededed, 0xf2f2f2, 0x171717;
+    /// Previews, askers, reasons, expiry, inert context, and key hints.
+    MUTED = "muted", 0xa3a3a3, 0xa3a3a3, 0x505050;
 
-/// The 1 px edge of a titled tile, drawer row, notice, drawer, or footer. It only sharpens an edge
-/// that a surface step or text already marks, so it stays as quiet as a macOS separator.
-pub(crate) const HAIRLINE: u32 = gray(0x30);
-/// Group frames, default drawing outlines, and the edge of an untitled tile.
-pub(crate) const OUTLINE: u32 = gray(0x73);
+    // Accents.
+    /// Selection, the recommended option, context that leads to a tile, and the Needs-you count.
+    ACCENT = "accent", 0xa4c9ff, 0xa4c9ff, 0x0b57c2;
+    REVEAL = "reveal", 0xbf5af2, 0xbf5af2, 0x9a2fd0;
+    /// Behind selected text in a field: the selection's accent, dimmed for its ink to read on it.
+    SELECTED_TEXT = "selectedText", 0x434e5e, 0x3c4757, 0xb9d3fb;
+    /// What no longer matches the host: a view that no longer follows it, and an answer or a note
+    /// composed for what it has since changed. Also an agent that waits for its person.
+    STALE = "warning", 0xffb340, 0xffb340, 0x8a5000;
+    /// A board that could not be read, on its notice's title and edge, and an answer or a note save
+    /// that failed.
+    ERROR = "error", 0xff6961, 0xff6961, 0xb3261e;
+    /// Behind the notice for a board that could not be read.
+    ERROR_SURFACE = "errorSurface", 0x2b1414, 0x260f0f, 0xfbe4e2;
+    /// Finished work.
+    DONE = "done", 0x62d173, 0x62d173, 0x1c6e2e;
+    /// An open question.
+    ASK = "ask", 0x72d4f4, 0x72d4f4, 0x0a5f7d;
+    /// A tile that someone marked for attention.
+    MARKED = "marked", 0xf080b4, 0xf080b4, 0xa12463;
+
+    // Diffs.
+    ADDED_SURFACE = "addedSurface", 0x183427, 0x10291d, 0xd9f2e2;
+    ADDED_MARK = "added", 0x7bd89c, 0x7bd89c, 0x1a6b3a;
+    REMOVED_SURFACE = "removedSurface", 0x382326, 0x2e181b, 0xfadfe0;
+    REMOVED_MARK = "removed", 0xe88e91, 0xe88e91, 0xa3262c;
+
+    // Code.
+    COMMENT = "comment", 0x9098a7, 0x9098a7, 0x5c6470;
+    STRING = "string", 0xa9d997, 0xa9d997, 0x2f6b1d;
+    NUMBER = "number", 0xe7bc83, 0xe7bc83, 0x8a4b00;
+    KEYWORD = "keyword", 0xcfb5f9, 0xcfb5f9, 0x6a35b8;
+    NAME = "name", 0x90cdee, 0x90cdee, 0x12608a;
+    FOUND = "found", 0x5c4324, 0x5c4324, 0xffe08a;
+    FOUND_CURRENT = "foundCurrent", 0x294d75, 0x294d75, 0xa9cdfb;
+
+    // The 16 colors that a terminal's programs name by number, unless `terminal.colors` sets them.
+    // On paper the two whites are grays, as programs take them for text on their own background.
+    ANSI_BLACK = "ansiBlack", 0x1b1b1b, 0x1b1b1b, 0x171717;
+    ANSI_RED = "ansiRed", 0xe5534b, 0xe5534b, 0xb3261e;
+    ANSI_GREEN = "ansiGreen", 0x43b05c, 0x43b05c, 0x1c6e2e;
+    ANSI_YELLOW = "ansiYellow", 0xe5c07b, 0xe5c07b, 0x7a5200;
+    ANSI_BLUE = "ansiBlue", 0x538ae6, 0x538ae6, 0x0b57c2;
+    ANSI_MAGENTA = "ansiMagenta", 0xb472df, 0xb472df, 0x8f2fb8;
+    ANSI_CYAN = "ansiCyan", 0x49b7c5, 0x49b7c5, 0x0a5f7d;
+    ANSI_WHITE = "ansiWhite", 0xe0e0e0, 0xe0e0e0, 0x5c5c5c;
+    ANSI_BRIGHT_BLACK = "ansiBrightBlack", 0x7c7c7c, 0x7c7c7c, 0x6e6e6e;
+    ANSI_BRIGHT_RED = "ansiBrightRed", 0xff7a72, 0xff7a72, 0xc9302a;
+    ANSI_BRIGHT_GREEN = "ansiBrightGreen", 0x62d173, 0x62d173, 0x23803a;
+    ANSI_BRIGHT_YELLOW = "ansiBrightYellow", 0xf3df89, 0xf3df89, 0x8f6100;
+    ANSI_BRIGHT_BLUE = "ansiBrightBlue", 0x79a9ff, 0x79a9ff, 0x1f6fe0;
+    ANSI_BRIGHT_MAGENTA = "ansiBrightMagenta", 0xd993ff, 0xd993ff, 0xa43fd0;
+    ANSI_BRIGHT_CYAN = "ansiBrightCyan", 0x65ddeb, 0x65ddeb, 0x0f7392;
+    ANSI_BRIGHT_WHITE = "ansiBrightWhite", 0xffffff, 0xffffff, 0x757575;
+}
+
+/// The slots of a terminal's 16 colors, in their order.
+pub(crate) const ANSI: [u32; 16] = [
+    ANSI_BLACK, ANSI_RED, ANSI_GREEN, ANSI_YELLOW, ANSI_BLUE, ANSI_MAGENTA, ANSI_CYAN, ANSI_WHITE,
+    ANSI_BRIGHT_BLACK, ANSI_BRIGHT_RED, ANSI_BRIGHT_GREEN, ANSI_BRIGHT_YELLOW, ANSI_BRIGHT_BLUE,
+    ANSI_BRIGHT_MAGENTA, ANSI_BRIGHT_CYAN, ANSI_BRIGHT_WHITE,
+];
+
+/// A named set of colors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Theme {
+    /// Neutral grays on near-black.
+    #[default]
+    Graphite,
+    /// The same on true black, for an OLED display.
+    Black,
+    /// Dark ink on light grays.
+    Paper,
+}
+
+impl Theme {
+    pub(crate) const ALL: [Self; 3] = [Self::Graphite, Self::Black, Self::Paper];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Graphite => "Graphite",
+            Self::Black => "Black",
+            Self::Paper => "Paper",
+        }
+    }
+
+    const fn colors(self) -> &'static [u32; SLOTS.len()] {
+        match self {
+            Self::Graphite => &GRAPHITE,
+            Self::Black => &BLACK,
+            Self::Paper => &PAPER,
+        }
+    }
+
+    /// The theme's own color for `slot`, whichever theme is current.
+    pub(crate) const fn color(self, slot: u32) -> u32 {
+        self.colors()[(slot & 0xff) as usize]
+    }
+}
+
+/// Shows `theme` with the literal colors in `changed` in place of its own, by slot. Returns whether
+/// any color changed.
+pub(crate) fn show(theme: Theme, changed: impl IntoIterator<Item = (u32, u32)>) -> bool {
+    let mut colors = *theme.colors();
+    for (slot, color) in changed {
+        colors[(slot & 0xff) as usize] = color & 0xffffff;
+    }
+    let mut new = false;
+    for (current, color) in CURRENT.iter().zip(colors) {
+        new |= current.swap(color, Relaxed) != color;
+    }
+    new
+}
+
+/// The RGB of a literal color, or of a theme slot now.
+pub(crate) fn resolve(color: u32) -> u32 {
+    if color & SLOT == 0 { color } else { CURRENT[(color & 0xff) as usize].load(Relaxed) }
+}
+
+/// Whether the theme now has dark ink on light tiles.
+pub(crate) fn light() -> bool {
+    resolve(TILE) & 0xff00 > 0x8000
+}
+
+pub(crate) fn rgb(color: u32) -> Rgba {
+    gpui::rgb(resolve(color))
+}
+
+/// `color` at `alpha` of 255.
+pub(crate) fn tint(color: u32, alpha: u8) -> Rgba {
+    gpui::rgba((resolve(color) << 8) | u32::from(alpha))
+}
 
 pub(crate) const fn drawing_color(color: DrawingColor) -> u32 {
     match color {
@@ -43,40 +201,16 @@ pub(crate) const fn drawing_color(color: DrawingColor) -> u32 {
         DrawingColor::Hex(rgb) => rgb & 0xffffff,
     }
 }
-/// The ring around the highlighted drawer row and the field that has the keys, and its caret.
-pub(crate) const FOCUS_RING: u32 = gray(0x8a);
-
-// Ink.
-
-/// Titles, questions, labels, and the footer's status.
-pub(crate) const INK: u32 = gray(0xed);
-/// Previews, askers, reasons, expiry, inert context, and key hints.
-pub(crate) const MUTED: u32 = gray(0xa3);
-
-// Accents.
-
-/// Selection, the recommended option, context that leads to a tile, and the Needs-you count.
-pub(crate) const ACCENT: u32 = 0xa4c9ff;
-pub(crate) const REVEAL: u32 = 0xbf5af2;
-/// Behind selected text in a field: the selection's accent, dimmed for its ink to read on it.
-pub(crate) const SELECTED_TEXT: u32 = 0x434e5e;
-/// What no longer matches the host: a view that no longer follows it, and an answer or a note
-/// composed for what it has since changed.
-pub(crate) const STALE: u32 = 0xffb340;
-/// A board that could not be read, on its notice's title and edge, and an answer or a note save
-/// that failed.
-pub(crate) const ERROR: u32 = 0xff6961;
-/// Behind the notice for a board that could not be read.
-pub(crate) const ERROR_SURFACE: u32 = 0x2b1414;
 
 #[cfg(test)]
 fn channels(color: u32) -> [u8; 3] {
     [(color >> 16) as u8, (color >> 8) as u8, color as u8]
 }
 
-/// WCAG 2 relative luminance of an sRGB color.
+/// WCAG 2 relative luminance of an sRGB color, or of a theme slot now.
 #[cfg(test)]
 fn luminance(color: u32) -> f64 {
+    let color = resolve(color);
     let [r, g, b] = channels(color).map(|channel| {
         let c = f64::from(channel) / 255.;
         if c <= 0.04045 {
@@ -99,114 +233,69 @@ pub(crate) fn contrast(a: u32, b: u32) -> f64 {
 mod tests {
     use super::*;
 
-    const NEUTRALS: [(&str, u32); 11] = [
-        ("BOARD", BOARD),
-        ("GRID_DOT", GRID_DOT),
-        ("PANEL", PANEL),
-        ("TILE", TILE),
-        ("RAISED", RAISED),
-        ("HIGHLIGHT", HIGHLIGHT),
-        ("HAIRLINE", HAIRLINE),
-        ("OUTLINE", OUTLINE),
-        ("FOCUS_RING", FOCUS_RING),
-        ("INK", INK),
-        ("MUTED", MUTED),
-    ];
+    /// The colors that `theme` gives a literal color or a slot.
+    fn of(theme: Theme, color: u32) -> u32 {
+        if color & SLOT == 0 { color } else { theme.color(color) }
+    }
 
-    #[test]
-    fn neutral_surfaces_lines_and_ink_have_no_tint() {
-        for (name, color) in NEUTRALS {
-            let [r, g, b] = channels(color);
-            assert!(r == g && g == b, "{name} #{color:06x} is tinted");
+    fn name(color: u32) -> &'static str {
+        SLOTS.iter().find(|(_, slot)| *slot == color).unwrap().0
+    }
+
+    fn check(minimum: f64, pairs: impl IntoIterator<Item = (u32, u32)>) {
+        for (ink, surface) in pairs {
+            for theme in Theme::ALL {
+                let ratio = contrast(of(theme, ink), of(theme, surface));
+                assert!(ratio >= minimum, "{theme:?}: {} on {} is {ratio:.2}:1, under {minimum}:1", name(ink), name(surface));
+            }
         }
     }
 
     #[test]
-    fn surfaces_step_up_from_the_board_in_the_spec_values() {
-        assert_eq!(
-            [BOARD, PANEL, TILE, RAISED, INK],
-            [0x080808, 0x101010, 0x191919, 0x242424, 0xededed]
-        );
-        let stack = [BOARD, PANEL, TILE, RAISED, HIGHLIGHT, HAIRLINE];
-        for pair in stack.windows(2) {
-            assert!(
-                luminance(pair[0]) < luminance(pair[1]),
-                "#{:06x} is not darker than #{:06x}",
-                pair[0],
-                pair[1]
-            );
+    fn neutral_surfaces_lines_and_ink_have_no_tint() {
+        for color in [BOARD, GRID_DOT, PANEL, TILE, RAISED, HIGHLIGHT, HAIRLINE, OUTLINE, FOCUS_RING, INK, MUTED] {
+            for theme in Theme::ALL {
+                let [r, g, b] = channels(of(theme, color));
+                assert!(r == g && g == b, "{theme:?}: {} is tinted", name(color));
+            }
+        }
+    }
+
+    #[test]
+    fn dark_surfaces_step_up_from_the_board() {
+        for theme in [Theme::Graphite, Theme::Black] {
+            let stack = [BOARD, PANEL, TILE, RAISED, HIGHLIGHT, HAIRLINE].map(|slot| luminance(of(theme, slot)));
+            assert!(stack.windows(2).all(|pair| pair[0] < pair[1]), "{theme:?}");
         }
     }
 
     #[test]
     fn text_meets_wcag_aa_on_every_surface_it_sits_on() {
         let surfaces = [BOARD, PANEL, TILE, RAISED, HIGHLIGHT, ERROR_SURFACE];
-        let pairs = surfaces
-            .iter()
-            .flat_map(|&surface| [INK, MUTED, ACCENT].map(|ink| (ink, surface)))
-            .chain([
-                (STALE, PANEL),
-                // An answer's notice and failure sit on its highlighted row.
-                (STALE, HIGHLIGHT),
-                (ERROR, PANEL),
-                (ERROR, HIGHLIGHT),
-                (ERROR, ERROR_SURFACE),
-                // Selected text in a field.
-                (INK, SELECTED_TEXT),
-            ]);
-        for (ink, surface) in pairs {
-            let ratio = contrast(ink, surface);
-            assert!(
-                ratio >= 4.5,
-                "#{ink:06x} on #{surface:06x} is {ratio:.2}:1, under 4.5:1"
-            );
-        }
+        check(4.5, surfaces.into_iter().flat_map(|surface| [INK, MUTED, ACCENT].map(|ink| (ink, surface))));
+        // A row's notice, failure and state sit on the panel, the row, and the highlighted row.
+        check(4.5, [PANEL, TILE, HIGHLIGHT].into_iter().flat_map(|surface| [STALE, ERROR].map(|ink| (ink, surface))));
+        check(4.5, [(ERROR, ERROR_SURFACE), (INK, SELECTED_TEXT)]);
+        check(4.5, [TILE].into_iter().flat_map(|surface| [COMMENT, STRING, NUMBER, KEYWORD, NAME].map(|ink| (ink, surface))));
+        // A program's own text on its tile, but for black, which is for backgrounds.
+        check(4., ANSI[1..].iter().map(|&ink| (ink, TILE)));
+        check(4.5, [(INK, ADDED_SURFACE), (ADDED_MARK, ADDED_SURFACE), (INK, REMOVED_SURFACE), (REMOVED_MARK, REMOVED_SURFACE), (INK, FOUND), (INK, FOUND_CURRENT)]);
     }
 
     #[test]
     fn rings_outlines_and_frames_meet_wcag_non_text_contrast() {
         // Selection rings and outlines on the canvas, where shapes and arrows cross every surface.
-        let canvas = [BOARD, PANEL, TILE, RAISED]
-            .iter()
-            .flat_map(|&surface| [(ACCENT, surface), (OUTLINE, surface)]);
-        // Rings in the drawer: a selected or highlighted row on the panel, and the recommended
-        // option's ring between its well and the row.
-        let drawer = [PANEL, TILE, HIGHLIGHT]
-            .iter()
-            .map(|&surface| (ACCENT, surface))
-            .chain([(FOCUS_RING, PANEL), (FOCUS_RING, HIGHLIGHT)]);
-        // A field's caret, on the tile of the editor's fields and the panel of an answer's note.
-        let caret = [(FOCUS_RING, TILE), (FOCUS_RING, PANEL)];
-        let pairs = canvas
-            .chain(drawer)
-            .chain(caret)
-            .chain([(ERROR, BOARD), (ERROR, ERROR_SURFACE)]);
-        for (line, surface) in pairs {
-            let ratio = contrast(line, surface);
-            assert!(
-                ratio >= 3.,
-                "#{line:06x} on #{surface:06x} is {ratio:.2}:1, under 3:1"
-            );
-        }
+        check(3., [BOARD, PANEL, TILE, RAISED].into_iter().flat_map(|surface| [(ACCENT, surface), (OUTLINE, surface)]));
+        // The dots that say how a tile is doing, on its header and on the canvas.
+        check(3., [BOARD, PANEL, RAISED].into_iter().flat_map(|surface| [DONE, ASK, MARKED, STALE].map(|dot| (dot, surface))));
+        // Rings in the drawer, and a field's caret.
+        check(3., [(ACCENT, HIGHLIGHT), (FOCUS_RING, HIGHLIGHT), (FOCUS_RING, TILE), (FOCUS_RING, PANEL), (ERROR, BOARD)]);
     }
 
     #[test]
-    fn shape_interiors_and_arrow_captions_keep_their_strokes_and_text_readable() {
-        // A shape's interior is one step up from what it is drawn on, and is never lighter than
-        // a tile.
-        assert!(luminance(BOARD) < luminance(PANEL) && luminance(PANEL) < luminance(TILE));
-        for fill in [PANEL, TILE] {
-            for (name, ink, minimum) in [
-                ("INK", INK, 4.5),
-                ("MUTED", MUTED, 4.5),
-                ("OUTLINE", OUTLINE, 3.),
-            ] {
-                let ratio = contrast(ink, fill);
-                assert!(
-                    ratio >= minimum,
-                    "{name} on a #{fill:06x} interior is {ratio:.2}:1, under {minimum}:1"
-                );
-            }
-        }
+    fn a_literal_color_draws_as_itself_and_a_slot_as_the_themes() {
+        assert_eq!(resolve(0x0a84ff), 0x0a84ff);
+        assert_eq!(resolve(drawing_color(DrawingColor::Default)), Theme::Graphite.color(OUTLINE));
+        assert_eq!(tint(0x0a84ff, 0x24), gpui::rgba(0x0a84ff24));
     }
 }

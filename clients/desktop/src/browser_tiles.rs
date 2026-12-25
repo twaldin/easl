@@ -1,23 +1,31 @@
+use super::board_tabs::BoardKey;
 use super::browser_dialog::PageDialog;
-use super::canvas_edit::Replay;
+use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile};
+use super::canvas_edit::{ContentZoom, Replay};
 use super::{
-    CanvasHit, HIGHLIGHT, MUTED, PANEL, PREVIEW_HEIGHT, Tool, Viewer, graph_body, image_body, image_tiles, titled, xy,
+    CanvasHit, HIGHLIGHT, INK, MUTED, PANEL, PREVIEW_HEIGHT, Tool, Viewer, graph_body, image_body, image_tiles, titled, xy,
 };
 use crate::answering::typed_key;
-use easl_desktop::browser_surface::{Answer, AnswerValue, DialogKind, Input, Output, Picture, stream};
+use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, Input, Output, PageState, Picture, stream};
 use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
+use crate::palette::rgb;
 use gpui::{
-    Canvas, Context, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent, SharedString, TouchPhase, Window, div,
-    prelude::*, px, rgb,
-};
+    Canvas, Context, CursorStyle, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent, SharedString, Task, TouchPhase, Window, div,
+    prelude::*, px, };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 const STREAMS: usize = 4;
-/// The slot after the host's streams is for the one page this viewer runs itself.
+/// The slot after the host's streams is for the one HTML tile that takes the user's input.
 pub(super) const LOCAL: usize = STREAMS;
+/// The rest is for the web pages that this app draws itself.
+const OWN: usize = LOCAL + 1;
+const SLOTS: usize = OWN + 12;
+/// How long a tile keeps its size before its page is laid out for it: not at each step of a zoom.
+const RESHAPE: Duration = Duration::from_millis(150);
 const INPUTS: usize = 256;
 const DISPLAY_EDGE: f64 = 1280.;
 const DIALOGS: usize = 16;
@@ -29,9 +37,24 @@ pub(super) struct Browsers {
     scope: Option<(u64, u64)>,
     next: u64,
     next_gesture: u64,
-    jobs: [Option<Job>; STREAMS + 1],
+    jobs: [Option<Job>; SLOTS],
+    /// Draws the pages of the tiles that name this app.
+    host: Option<BrowserHost>,
+    /// The board that the app shows.
+    place: Option<BoardKey>,
+    /// Why a page that this app draws is not there, by its tile.
+    troubles: HashMap<String, SharedString>,
+    reshaping: Option<Task<()>>,
+    /// What an input method composes in the page that the user types into: how long it is.
+    composing: usize,
+    /// The tile to go to once the board has it.
+    revealing: Option<(BoardKey, String)>,
+    /// The right press that the page has not said yet that it leaves to the tile's menu.
+    pressed: Option<MouseDownEvent>,
     failed: HashMap<String, Option<String>>,
     drawers: Vec<(String, String)>,
+    /// Which machines draw is known since the board opened.
+    drawers_known: bool,
     typing: Option<u64>,
     /// The viewer's own page ended under the user's typing, and they have not clicked or pressed Esc since.
     stray: bool,
@@ -60,7 +83,14 @@ struct Job {
     input: Option<Sender<Input>>,
     picture: Option<Picture>,
     notice: Option<SharedString>,
+    page: PageState,
     scroll_gestures: bool,
+    /// How large its tile shows a page that this app draws, and what the page was told.
+    shape: Option<Shape>,
+    told: Option<Shape>,
+    caret: Option<[f64; 4]>,
+    /// What the page has the pointer look like.
+    cursor: CursorStyle,
     done: Receiver<()>,
 }
 
@@ -120,8 +150,30 @@ enum WheelPhase {
 
 struct Drag {
     target: Target,
+    button: MouseButton,
     last: [f64; 2],
     clicks: usize,
+}
+
+/// How a tile shows its page now.
+#[derive(Clone, Copy)]
+pub(super) struct Look {
+    /// What a stream of it is to be scaled by.
+    scale: f64,
+    shape: Shape,
+}
+
+impl Look {
+    pub(super) fn of(object: &BoardObject, body: Frame, zoom: f64, density: f32) -> Self {
+        let zoom = zoom * object.content_zoom;
+        let size = [body.w, body.h].map(|side| (side / zoom).round().max(1.));
+        Self { scale: scale(object, body, density), shape: Shape { size, density: zoom * f64::from(density), light: crate::palette::light() } }
+    }
+}
+
+fn centered(body: Frame, card: gpui::Div) -> gpui::Div {
+    div().absolute().left(super::pixels(body.x)).top(super::pixels(body.y)).w(super::pixels(body.w)).h(super::pixels(body.h))
+        .flex().items_center().justify_center().overflow_hidden().child(card)
 }
 
 fn fit(body: Frame, [w, h]: [f64; 2]) -> Frame {
@@ -146,6 +198,17 @@ impl Target {
     fn mouse(self, action: &str, at: [f64; 2], clicks: usize, modifiers: Modifiers) -> Value {
         let [x, y] = self.point(at);
         json!({"kind":"mouse", "action":action, "x":x, "y":y, "clicks":clicks.max(1), "mods":mods(modifiers)})
+    }
+
+    fn button(self, button: MouseButton, action: &str, at: [f64; 2], clicks: usize, modifiers: Modifiers) -> Value {
+        let mut event = self.mouse(action, at, clicks, modifiers);
+        match button {
+            MouseButton::Right => event["button"] = "right".into(),
+            MouseButton::Middle => event["button"] = "middle".into(),
+            // Other viewers' hosts know this one alone, and need not be told.
+            _ => {}
+        }
+        event
     }
 }
 
@@ -186,6 +249,13 @@ pub(super) fn local_body(frame: Frame) -> Frame {
     body
 }
 
+/// What a page lays out at, in CSS pixels, in a tile of `frame` that shows its content `zoom` times
+/// as large.
+pub(super) fn page_size(frame: Frame, zoom: f64) -> [f64; 2] {
+    let body = local_body(frame);
+    [body.w, body.h].map(|side| (side / zoom).round().max(1.))
+}
+
 pub(super) fn scale(object: &BoardObject, body: Frame, density: f32) -> f64 {
     ((body.w.max(body.h) * f64::from(density)).min(DISPLAY_EDGE)
         / object.frame.w.max(object.frame.h).max(1.))
@@ -197,7 +267,9 @@ impl Browsers {
         if self.scope != scope {
             self.scope = scope;
             self.failed.clear();
+            self.troubles.clear();
             self.drawers.clear();
+            self.drawers_known = false;
             let dialog = !self.dialogs.is_empty();
             self.dialogs.clear();
             for job in self.jobs.iter_mut().flatten() {
@@ -211,6 +283,14 @@ impl Browsers {
     }
 
     pub(super) fn prune(&mut self, scene: &Scene) {
+        if self.place.as_ref().is_none_or(|place| place.board() != scene.board || Some(place.link()) != self.link.as_ref()) {
+            self.place = self.link.clone().map(|link| BoardKey::new(link, scene.board.clone()));
+        }
+        if let (Some(host), Some(place)) = (&self.host, &self.place) {
+            host.sync(place, scene.objects.iter()
+                .filter(|object| object.kind == Kind::Browser && host.draws(object.drawing_machine.as_deref()))
+                .filter_map(|object| Some((&*object.id, Tile::of(object)?))));
+        }
         self.failed.retain(|id, _| {
             scene
                 .object(id)
@@ -240,6 +320,7 @@ impl Browsers {
             }
         }
         self.drawers = next;
+        redraw |= !std::mem::replace(&mut self.drawers_known, true);
         let dialog = self.prune_dialogs();
         self.let_go();
         (redraw, dialog)
@@ -248,39 +329,102 @@ impl Browsers {
     pub(super) fn retry(&mut self) -> bool {
         let retry = !self.failed.is_empty();
         self.failed.clear();
+        self.troubles.clear();
         retry
     }
 
     pub(super) fn visible(
         &mut self,
         board: &str,
-        visible: &[(&BoardObject, f64)],
+        visible: &[(&BoardObject, Look)],
         window: &mut Window,
         cx: &mut Context<Viewer>,
     ) -> bool {
         if self.scope.is_none() {
             return false;
         }
-        for job in self.jobs[..STREAMS].iter_mut().flatten() {
-            if job.input.is_some() && !visible.iter().any(|(object, _)| job.shows(object)) {
+        let mut reshaped = false;
+        for (slot, job) in self.jobs.iter_mut().enumerate() {
+            let Some(job) = job.as_mut().filter(|job| slot != LOCAL && job.input.is_some()) else { continue };
+            if let Some((_, look)) = visible.iter().find(|(object, _)| job.shows(object)) {
+                if slot >= OWN && job.shape != Some(look.shape) {
+                    job.shape = Some(look.shape);
+                    reshaped = true;
+                }
+            } else {
                 job.cancel();
                 job.clear_picture(window);
             }
         }
+        if reshaped {
+            self.reshape(cx);
+        }
         let dialog = self.prune_dialogs();
         self.let_go();
-        for &(object, scale) in visible.iter().rev() {
-            let Some(slot) = self.jobs[..STREAMS].iter().position(Option::is_none) else {
-                break;
+        for &(object, look) in visible.iter().rev() {
+            let own = self.host.as_ref().is_some_and(|host| host.draws(object.drawing_machine.as_deref()));
+            let slots = if own { OWN..SLOTS } else { 0..STREAMS };
+            let start = slots.start;
+            let Some(slot) = self.jobs[slots].iter().position(Option::is_none).map(|slot| slot + start) else {
+                continue;
             };
             if self.failed.get(&object.id) == Some(&object.drawing_machine)
                 || self.jobs.iter().flatten().any(|job| job.id == object.id)
             {
                 continue;
             }
-            self.start(slot, board, object, scale, window, cx);
+            if own {
+                self.draw(slot, object, look.shape, window, cx);
+            } else {
+                self.start(slot, board, object, look.scale, window, cx);
+            }
         }
         dialog
+    }
+
+    /// Tells the pages how large their tiles are, once those stay as they are.
+    fn reshape(&mut self, cx: &mut Context<Viewer>) {
+        self.reshaping = Some(cx.spawn(async move |viewer, cx| {
+            cx.background_executor().timer(RESHAPE).await;
+            let _ = viewer.update(cx, |viewer, _| {
+                let browsers = &mut viewer.browsers;
+                let (Some(host), Some(board)) = (&browsers.host, &browsers.place) else { return };
+                for job in browsers.jobs[OWN..].iter_mut().flatten().filter(|job| job.told != job.shape) {
+                    job.told = job.shape;
+                    if let Some(shape) = job.shape {
+                        host.reshape(board, &job.id, shape);
+                    }
+                }
+            });
+        }));
+    }
+
+    /// Shows a page that this app draws.
+    fn draw(
+        &mut self, slot: usize, object: &BoardObject, shape: Shape, window: &mut Window, cx: &mut Context<Viewer>,
+    ) {
+        let (Some(host), Some(board), Some(tile)) = (self.host.clone(), self.place.clone(), Tile::of(object)) else { return };
+        let id = object.id.clone();
+        let Opening { input, sender, output, shown, finish, .. } = self.occupy(slot, object);
+        let job = self.jobs[slot].as_mut().unwrap();
+        (job.shape, job.told) = (Some(shape), Some(shape));
+        job.page.url = Some(tile.url.clone()).filter(|url| !url.is_empty());
+        let (trouble, troubles) = channel::bounded(1);
+        cx.background_executor().spawn({
+            let id = id.clone();
+            async move {
+                if let Err(failure) = host.show((board, id), tile, shape, input, sender, output.clone()).await {
+                    let _ = trouble.try_send(failure.message);
+                }
+                output.close();
+                drop(finish);
+            }
+        }).detach();
+        self.watch(slot, shown, move |viewer, _| {
+            if let Ok(message) = troubles.try_recv() {
+                viewer.browsers.troubles.insert(id, message.into());
+            }
+        }, window, cx);
     }
 
     fn start(
@@ -319,7 +463,12 @@ impl Browsers {
             input: Some(sender.clone()),
             picture: None,
             notice: None,
+            page: PageState::default(),
             scroll_gestures: slot == LOCAL,
+            shape: None,
+            told: None,
+            caret: None,
+            cursor: CursorStyle::Arrow,
             done,
         });
         Opening { ticket: self.next, input, sender, output, shown, finish }
@@ -387,9 +536,13 @@ impl Browsers {
             })
         });
         self.dialogs.clear();
+        let host = self.host.as_ref().map(BrowserHost::stop);
         async move {
             for done in jobs.into_iter().flatten() {
                 let _ = done.recv().await;
+            }
+            if let Some(host) = host {
+                host.await;
             }
         }
     }
@@ -450,6 +603,51 @@ impl Browsers {
 
     pub(super) fn is_local(&self, ticket: u64) -> bool {
         self.jobs[LOCAL].as_ref().is_some_and(|job| job.ticket == ticket)
+    }
+
+    /// Whether this app draws the page of `ticket`.
+    fn is_own(&self, ticket: u64) -> bool {
+        self.jobs[OWN..].iter().flatten().any(|job| job.ticket == ticket)
+    }
+
+    /// What the page's own controls say of the page that `object` shows.
+    pub(super) fn page(&self, object: &BoardObject) -> Option<&PageState> {
+        let job = self.jobs.iter().flatten().find(|job| job.shows(object) && job.active())?;
+        (job.shape.is_some() || job.picture.is_some()).then_some(&job.page)
+    }
+
+    /// Has the page of a tile that this app draws go somewhere. False if another one draws it.
+    pub(super) fn go(&mut self, object: &BoardObject, go: Go) -> bool {
+        let (Some(host), Some(place)) = (&self.host, &self.place) else { return false };
+        if !host.draws(object.drawing_machine.as_deref()) {
+            return false;
+        }
+        host.go(place, &object.id, go);
+        // One that did not load is loaded again.
+        self.failed.remove(&object.id);
+        self.troubles.remove(&object.id);
+        true
+    }
+
+    /// Stops the page that `object` shows from loading, wherever it runs.
+    pub(super) fn halt(&self, object: &BoardObject) {
+        if let Some(job) = self.jobs.iter().flatten().find(|job| job.shows(object)) {
+            self.send(job.ticket, json!({"kind":"command", "name":"stop"}));
+        }
+    }
+
+    /// The machine that draws the tile `object` is not there: its name, or none if there is no such
+    /// machine.
+    fn away<'a>(&self, object: &'a BoardObject) -> Option<Option<&'a str>> {
+        let machine = object.drawing_machine.as_deref();
+        let there = machine.is_some_and(|machine| self.drawers.iter().any(|(identity, _)| identity == machine));
+        let own = self.host.as_ref().is_some_and(|host| host.draws(machine));
+        (self.drawers_known && !there && !own).then(|| object.page.as_ref()?.drawer.as_deref().filter(|_| machine.is_some()))
+    }
+
+    /// The `drawingMachine` of a tile that is made here, if its page can run here.
+    pub(super) fn machine(&self) -> Option<Value> {
+        self.host.as_ref()?.machine()
     }
 
     pub(super) fn type_in(&mut self, ticket: u64) {
@@ -543,6 +741,11 @@ impl Browsers {
         ))
     }
 
+    /// What the pointer looks like over the page of `object`.
+    pub(super) fn cursor(&self, object: &BoardObject) -> CursorStyle {
+        self.jobs[OWN..].iter().flatten().find(|job| job.shows(object)).map_or(CursorStyle::Arrow, |job| job.cursor)
+    }
+
     fn send(&self, ticket: u64, event: Value) -> bool {
         self.enqueue(ticket, Input::Event(event))
     }
@@ -634,16 +837,8 @@ impl Browsers {
     }
 
     fn release_page_drag(&mut self) {
-        if let Some(Drag {
-            target,
-            last,
-            clicks,
-        }) = self.drag.take()
-        {
-            self.send(
-                target.ticket,
-                target.mouse("up", last, clicks, Modifiers::default()),
-            );
+        if let Some(Drag { target, button, last, clicks }) = self.drag.take() {
+            self.send(target.ticket, target.button(button, "up", last, clicks, Modifiers::default()));
         }
     }
 
@@ -653,11 +848,26 @@ impl Browsers {
         #[cfg(target_os = "linux")]
         self.releases.clear();
         self.release_page_drag();
+        self.compose("", 0, 0);
         if let Some(ticket) = self.typing.take() {
             self.send(ticket, json!({"kind":"focus", "on":false}));
             true
         } else {
             false
+        }
+    }
+
+    /// How long what an input method composes in the page is, in UTF-16.
+    pub(super) fn composing(&self) -> usize {
+        self.composing
+    }
+
+    pub(super) fn composed(&mut self, units: usize, event: Value) {
+        if let Some(ticket) = self.typing {
+            self.composing = units;
+            self.send(ticket, event);
+        } else {
+            self.composing = 0;
         }
     }
 
@@ -787,7 +997,7 @@ impl Viewer {
             }
             Output::ScrollUnhandled(_) => {}
             Output::Notice(notice) => {
-                let line = notice.line(self.browsers.host_label());
+                let line = notice.line((!self.browsers.is_own(ticket)).then(|| self.browsers.host_label()));
                 if self.browsers.set_notice(ticket, line) {
                     cx.notify();
                 }
@@ -827,7 +1037,154 @@ impl Viewer {
             Output::DialogAnswered { id, outcome } => {
                 self.browser_dialog_answered(ticket, &id, outcome, window, cx);
             }
+            Output::Page(page) => {
+                if job.page != page {
+                    job.page = page;
+                    cx.notify();
+                }
+            }
+            Output::Caret(caret) => {
+                job.caret = Some(caret);
+                window.invalidate_character_coordinates();
+            }
+            Output::Cursor(cursor) => {
+                let cursor = pointer(&cursor);
+                if job.cursor != cursor {
+                    job.cursor = cursor;
+                    cx.notify();
+                }
+            }
+            Output::Menu => {
+                if let Some(event) = self.browsers.pressed.take()
+                    && self.browsers.typing == Some(ticket)
+                {
+                    self.browsers.release_page_drag();
+                    self.context_press(&event, window, cx);
+                }
+            }
         }
+    }
+
+    /// Starts to draw the pages of the tiles that name this app, and does what they ask of it.
+    pub(super) fn start_browser_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (host, asks) = BrowserHost::new(self.agent_calls.identity(), super::browser_host::data_dir());
+        self.agent_calls.add(std::sync::Arc::new(host.clone()));
+        self.browsers.host = Some(host);
+        cx.spawn_in(window, async move |viewer, cx| {
+            while let Ok(ask) = asks.recv().await {
+                if viewer.update_in(cx, |viewer, window, cx| viewer.browser_ask(ask, window, cx)).is_err() {
+                    return;
+                }
+            }
+        }).detach();
+    }
+
+    fn browser_ask(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
+        match ask {
+            Ask::Clip(Clip::Text(text)) => crate::clipboard::write(cx, text).detach(),
+            Ask::Clip(Clip::Png(png)) => crate::clipboard::write_png(cx, png).detach(),
+            Ask::Open(url) => cx.open_url(&url),
+            // The board tells of the tile in its own time.
+            Ask::Reveal { board, tile } => self.browsers.revealing = Some((board, tile)),
+            Ask::Return { board, closed, opener } => {
+                if self.browsers.place.as_ref() == Some(&board) && self.selection.single() == Some(&closed) {
+                    self.browsers.revealing = Some((board, opener));
+                }
+            }
+        }
+        self.reveal_browser(window, cx);
+    }
+
+    /// Goes to the tile that a page of the user's opened, once the board has it.
+    pub(super) fn reveal_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((board, tile)) = &self.browsers.revealing else { return };
+        let Some(scene) = self.scene.as_ref().filter(|_| self.browsers.place.as_ref() == Some(board)) else {
+            self.browsers.revealing = None;
+            return;
+        };
+        let Some(object) = scene.object(tile) else { return };
+        let frame = object.frame;
+        let (_, tile) = self.browsers.revealing.take().unwrap();
+        self.browsers.blur();
+        self.selection.select(&tile);
+        let viewport = self.viewport(window);
+        let shown = self.camera.screen_frame(frame);
+        // No further than it must, so that the user sees where the page came from.
+        let nearer = |at: f64, side: f64, start: f64, room: f64| {
+            const EDGE: f64 = 24.;
+            let (least, most) = (start + EDGE - at, start + room - EDGE - at - side);
+            if least > most { least } else { 0_f64.clamp(least, most) }
+        };
+        self.camera.pan([nearer(shown.x, shown.w, viewport.x, viewport.w), nearer(shown.y, shown.h, viewport.y, viewport.h)]);
+        self.attention.focus_tile = Some(tile);
+        cx.notify();
+    }
+
+    /// Why a browser tile shows no page, and what the user can do about it.
+    pub(super) fn browser_blank(&self, object: &BoardObject, body: Frame, cx: &Context<Self>) -> Option<gpui::Div> {
+        if self.browsers.picture(object).is_some() || !matches!(self.availability, super::Availability::Live) {
+            return None;
+        }
+        let away = self.browsers.away(object);
+        let trouble = self.browsers.troubles.get(&object.id).cloned();
+        let install = if cfg!(target_os = "macos") { "Install Google Chrome" } else { "Install chromium" };
+        let line: SharedString = match (&trouble, away) {
+            (Some(_), _) if !*INSTALLED => install.into(),
+            (Some(trouble), _) => trouble.clone(),
+            (None, Some(Some(name))) => format!("{name} offline").into(),
+            (None, Some(None)) => "No machine draws this".into(),
+            (None, None) => return None,
+        };
+        let chrome = self.chrome_text();
+        let mut card = div().flex().flex_col().items_center().gap_2()
+            .child(div().max_w_full().truncate().text_size(chrome.px(13.)).text_color(rgb(MUTED)).child(line));
+        let button = |label: &'static str| super::connect::button(label, true, true).h(chrome.px(28.)).text_size(chrome.px(12.));
+        if trouble.is_some() {
+            if !*INSTALLED {
+                return Some(centered(body, card));
+            }
+            let id = object.id.clone();
+            card = card.child(button("Reload").on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                viewer.browsers.failed.remove(&id);
+                viewer.browsers.troubles.remove(&id);
+                cx.notify();
+            })));
+        } else if self.browsers.machine().is_some() {
+            let id = object.id.clone();
+            card = card.child(button("Draw Here").on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                viewer.draw_here(id.clone(), cx);
+            })));
+        } else if !*INSTALLED {
+            card = card.child(div().text_size(chrome.px(12.)).text_color(rgb(INK)).child(install));
+        }
+        Some(centered(body, card))
+    }
+
+    fn draw_here(&mut self, id: String, cx: &mut Context<Self>) {
+        let (Some(host), Some(place)) = (self.browsers.host.clone(), self.browsers.place.clone()) else { return };
+        let taking = host.take(place, id.clone());
+        cx.spawn(async move |viewer, cx| {
+            if let Err(failure) = taking.await {
+                let _ = viewer.update(cx, |viewer, cx| {
+                    viewer.browsers.troubles.insert(id, failure.message.into());
+                    cx.notify();
+                });
+            }
+        }).detach();
+    }
+
+    /// Where the caret of the page that the user types into is, or else the page.
+    pub(super) fn browser_caret(&self, ticket: u64) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let target = self.current_target(ticket)?;
+        let caret = self.browsers.active(ticket)?.caret;
+        let scale = target.fit.w / target.size[0];
+        let [x, y, w, h] = caret.map_or([0., 0., 0., 0.], |caret| caret.map(|side| side * scale));
+        Some(gpui::Bounds {
+            origin: gpui::point(super::pixels(target.fit.x + x), super::pixels(target.fit.y + y)),
+            size: gpui::size(super::pixels(w), super::pixels(h)),
+        })
     }
 
     pub(super) fn browser_notice(&self, object: &BoardObject, cx: &Context<Self>) -> Option<gpui::Div> {
@@ -919,28 +1276,40 @@ impl Viewer {
     }
 
     pub(super) fn browser_press(&mut self, event: &MouseDownEvent) -> bool {
+        let left = event.button == MouseButton::Left;
         // GPUI can report native swipes as Navigate buttons. Never turn them into page clicks.
-        if event.button != MouseButton::Left || self.space_down || self.tool == Tool::Move {
+        if !left && !matches!(event.button, MouseButton::Right | MouseButton::Middle)
+            || self.space_down || self.tool == Tool::Move
+        {
             return false;
         }
         let at = xy(event.position);
         if self.tool == Tool::Select
             && !self.drawer
-            && !event.modifiers.shift
             && let Some(target) = self.browser_at(at, true)
+            // Shift belongs to the board, but for a click in the page that has the keys. Another
+            // machine's page takes the left button alone.
+            && if left {
+                !event.modifiers.shift || self.browsers.is_own(target.ticket) && self.browsers.typing == Some(target.ticket)
+            } else {
+                !event.modifiers.shift && self.browsers.is_own(target.ticket)
+            }
             && self.browsers.send(
                 target.ticket,
-                target.mouse("down", at, event.click_count, event.modifiers),
+                target.button(event.button, "down", at, event.click_count, event.modifiers),
             )
         {
-            self.capture_browser_press(target, at, event.click_count)
+            self.browsers.pressed = (event.button == MouseButton::Right).then(|| event.clone());
+            self.capture_browser_press(target, event.button, at, event.click_count)
         } else {
-            self.browsers.blur();
+            if left {
+                self.browsers.blur();
+            }
             false
         }
     }
 
-    fn capture_browser_press(&mut self, target: Target, at: [f64; 2], clicks: usize) -> bool {
+    fn capture_browser_press(&mut self, target: Target, button: MouseButton, at: [f64; 2], clicks: usize) -> bool {
         let Some(job) = self.browsers.active(target.ticket) else {
             return true;
         };
@@ -951,7 +1320,7 @@ impl Viewer {
         }
         self.browsers.clear_notice(target.ticket);
         self.drag = None;
-        self.browsers.drag = Some(Drag { target, last: at, clicks });
+        self.browsers.drag = Some(Drag { target, button, last: at, clicks });
         true
     }
 
@@ -962,8 +1331,8 @@ impl Viewer {
         let at = xy(event.position);
         if let Some(mut drag) = self.browsers.drag.take() {
             let target = self.captured_target(drag.target);
-            let clicks = drag.clicks;
-            let action = if event.dragging() {
+            let (clicks, button) = (drag.clicks, drag.button);
+            let action = if event.pressed_button == Some(button) {
                 drag.target = target;
                 drag.last = at;
                 self.browsers.drag = Some(drag);
@@ -971,7 +1340,7 @@ impl Viewer {
             } else {
                 "up"
             };
-            if self.browsers.send(target.ticket, target.mouse(action, at, clicks, event.modifiers))
+            if self.browsers.send(target.ticket, target.button(button, action, at, clicks, event.modifiers))
                 && action == "drag"
             {
                 self.clear_browser_notice(target.ticket, cx);
@@ -993,11 +1362,11 @@ impl Viewer {
     }
 
     pub(super) fn browser_release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
-        if let Some(Drag { target, clicks, .. }) = self.browsers.drag.take() {
+        if let Some(Drag { target, button, clicks, .. }) = self.browsers.drag.take_if(|drag| drag.button == event.button) {
             let target = self.captured_target(target);
             if self.browsers.send(
                 target.ticket,
-                target.mouse("up", xy(event.position), clicks, event.modifiers),
+                target.button(button, "up", xy(event.position), clicks, event.modifiers),
             ) {
                 self.clear_browser_notice(target.ticket, cx);
             }
@@ -1053,17 +1422,26 @@ impl Viewer {
             }
             self.latch_key();
             cx.notify();
+        } else if let Some(zoom) = page_zoom(&stroke).filter(|_| self.browsers.is_own(ticket)) {
+            if !held {
+                self.zoom_content(zoom);
+                cx.notify();
+            }
         } else if stroke.key != "space"
             || (!self.space_down && (!held || self.page_holds_space(ticket)))
         {
             match page_key_down(&stroke, held, cfg!(target_os = "macos")) {
                 Err(ClipboardChord::Paste) if !held => {
                     let read = crate::clipboard::text(cx, 0, crate::text_input::clipboard_request_id());
+                    let image = self.browsers.is_own(ticket).then(|| crate::clipboard::image(cx));
                     if self.browsers.enqueue(ticket, Input::Paste(Box::pin(async move {
-                        let pasted = read.await?;
+                        let Some(pasted) = read.await else { return image?.await.map(Clip::Png) };
                         let len = pasted.len();
                         let text = pasted.into_text();
-                        (text.len() == len).then_some(text)
+                        if text.is_empty() && let Some(image) = image {
+                            return image.await.map(Clip::Png);
+                        }
+                        (text.len() == len).then_some(Clip::Text(text))
                     }))) {
                         self.clear_browser_notice(ticket, cx);
                     }
@@ -1077,6 +1455,12 @@ impl Viewer {
                                 cx.update(|cx| crate::clipboard::write(cx, text).detach());
                             }
                         }).detach();
+                    }
+                }
+                Err(ClipboardChord::Cut) if !held => {
+                    // Another machine's page takes nothing out by a chord that it cannot copy with.
+                    if self.browsers.is_own(ticket) && self.browsers.enqueue(ticket, Input::Cut) {
+                        self.clear_browser_notice(ticket, cx);
                     }
                 }
                 Ok(Some(event)) => {
@@ -1163,9 +1547,51 @@ impl Viewer {
     }
 }
 
+/// A CSS `cursor` as this platform has it. The ones that it lacks are the arrow.
+fn pointer(css: &str) -> CursorStyle {
+    match css {
+        "pointer" => CursorStyle::PointingHand,
+        "text" => CursorStyle::IBeam,
+        "vertical-text" => CursorStyle::IBeamCursorForVerticalLayout,
+        "crosshair" | "cell" => CursorStyle::Crosshair,
+        "grab" | "move" | "all-scroll" => CursorStyle::OpenHand,
+        "grabbing" => CursorStyle::ClosedHand,
+        "ew-resize" => CursorStyle::ResizeLeftRight,
+        "ns-resize" => CursorStyle::ResizeUpDown,
+        "e-resize" => CursorStyle::ResizeRight,
+        "w-resize" => CursorStyle::ResizeLeft,
+        "n-resize" => CursorStyle::ResizeUp,
+        "s-resize" => CursorStyle::ResizeDown,
+        "nwse-resize" | "nw-resize" | "se-resize" => CursorStyle::ResizeUpLeftDownRight,
+        "nesw-resize" | "ne-resize" | "sw-resize" => CursorStyle::ResizeUpRightDownLeft,
+        "col-resize" => CursorStyle::ResizeColumn,
+        "row-resize" => CursorStyle::ResizeRow,
+        "not-allowed" | "no-drop" => CursorStyle::OperationNotAllowed,
+        "copy" => CursorStyle::DragCopy,
+        "alias" => CursorStyle::DragLink,
+        "context-menu" => CursorStyle::ContextualMenu,
+        _ => CursorStyle::Arrow,
+    }
+}
+
+/// A browser's own keys for a larger or smaller page. The board keeps how large it is.
+fn page_zoom(stroke: &Keystroke) -> Option<ContentZoom> {
+    let m = stroke.modifiers;
+    if !(if cfg!(target_os = "macos") { m.platform && !m.control } else { m.control && !m.platform }) || m.alt {
+        return None;
+    }
+    match stroke.key.as_str() {
+        "=" | "+" => Some(ContentZoom::In),
+        "-" => Some(ContentZoom::Out),
+        "0" => Some(ContentZoom::To(1000)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ClipboardChord {
     Copy,
+    Cut,
     Paste,
     Suppress,
 }
@@ -1180,7 +1606,7 @@ fn clipboard_chord(stroke: &Keystroke, macos: bool) -> Option<ClipboardChord> {
     match stroke.key.as_bytes() {
         [b'c' | b'C'] => Some(if shortcut { ClipboardChord::Copy } else { ClipboardChord::Suppress }),
         [b'v' | b'V'] => Some(if shortcut { ClipboardChord::Paste } else { ClipboardChord::Suppress }),
-        [b'x' | b'X'] => Some(ClipboardChord::Suppress),
+        [b'x' | b'X'] => Some(if shortcut { ClipboardChord::Cut } else { ClipboardChord::Suppress }),
         _ => None,
     }
 }
@@ -1257,6 +1683,19 @@ fn key(stroke: &Keystroke, down: bool, repeat: bool) -> Option<Value> {
         "end" => (119, "\u{f72b}"),
         "pageup" => (116, "\u{f72c}"),
         "pagedown" => (121, "\u{f72d}"),
+        "insert" => (114, "\u{f746}"),
+        "f1" => (122, "\u{f704}"),
+        "f2" => (120, "\u{f705}"),
+        "f3" => (99, "\u{f706}"),
+        "f4" => (118, "\u{f707}"),
+        "f5" => (96, "\u{f708}"),
+        "f6" => (97, "\u{f709}"),
+        "f7" => (98, "\u{f70a}"),
+        "f8" => (100, "\u{f70b}"),
+        "f9" => (101, "\u{f70c}"),
+        "f10" => (109, "\u{f70d}"),
+        "f11" => (103, "\u{f70e}"),
+        "f12" => (111, "\u{f70f}"),
         _ => {
             const KEYS: &[u8] = b"asdfhgzxcv\0bqwerty123465=97-80]ou[ip\0lj'k;\\,/nm.";
             if let Some(code) = name
@@ -1293,7 +1732,11 @@ pub(crate) mod tests {
     pub(super) fn job(ticket: u64, id: &str, capacity: usize) -> (Job, Receiver<Input>) {
         let (input, events) = channel::bounded(capacity);
         let (_, done) = channel::bounded(1);
-        (Job { ticket, id: id.into(), drawer: None, input: Some(input), picture: None, notice: None, scroll_gestures: false, done }, events)
+        let page = PageState::default();
+        (Job {
+            ticket, id: id.into(), drawer: None, input: Some(input), picture: None, notice: None, page, scroll_gestures: false,
+            shape: None, told: None, caret: None, cursor: CursorStyle::Arrow, done,
+        }, events)
     }
 
     pub(crate) fn next_event(events: &Receiver<Input>) -> Value {
@@ -1337,7 +1780,12 @@ pub(crate) mod tests {
                                 input: Some(input),
                                 picture: None,
                                 notice: None,
+                                page: PageState::default(),
                                 scroll_gestures: false,
+                                shape: None,
+                                told: None,
+                                caret: None,
+                                cursor: CursorStyle::Arrow,
                                 done,
                             });
                             (events, finish)
@@ -1355,7 +1803,7 @@ pub(crate) mod tests {
                             id: id.into(), origin: String::new(), message: String::new(), kind: DialogKind::Confirm,
                         }, ticket));
                     }
-                    browsers.visible("brd_preview", &[(&tile, 1.)], window, cx);
+                    browsers.visible("brd_preview", &[(&tile, Look::of(&tile, tile.frame, 1., 1.))], window, cx);
                     assert!(
                         hidden.is_closed(),
                         "an offscreen stream still accepts input"
@@ -1370,6 +1818,7 @@ pub(crate) mod tests {
                     );
                     assert!(browsers.dialog().is_none());
 
+                    browsers.drawers_known = true;
                     browsers.failed.insert(tile.id, Some("mch_drawer".into()));
                     assert!(
                         !browsers.drawers(vec![("mch_unrelated".into(), "cli_new".into())], window).0
@@ -1435,6 +1884,7 @@ pub(crate) mod tests {
             }).unwrap();
             let (mut job, events) = job(1, "obj_page", 8);
             job.scroll_gestures = true;
+            job.page = PageState { back: true, forward: true, ..Default::default() };
             let (painted, _) = channel::bounded(1);
             let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::new(1, 1))]));
             job.picture = Some(Picture { image, size: [300., 160.], painted });
@@ -1520,7 +1970,7 @@ pub(crate) mod tests {
             }).unwrap();
             let footer = window_handle.update(cx, |_, window, cx| {
                 let size = window.viewport_size();
-                let footer = [f64::from(size.width) - 180., f64::from(size.height) - 32.];
+                let footer = [f64::from(size.width) - 90., f64::from(size.height) - 16.];
                 window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
                     button: MouseButton::Left, position: point(pixels(footer[0]), pixels(footer[1])),
                     click_count: 1, modifiers: Modifiers::default(), first_mouse: false,
@@ -1812,7 +2262,7 @@ pub(crate) mod tests {
                 assert_eq!(next_event(&events)["action"], "down");
                 drop(events);
 
-                assert!(viewer.capture_browser_press(target, at, 1));
+                assert!(viewer.capture_browser_press(target, MouseButton::Left, at, 1));
                 assert_eq!(viewer.selection.single(), None);
                 assert!(viewer.browsers.typing.is_none());
                 assert!(!viewer.browser_release(&MouseUpEvent {
@@ -1832,14 +2282,14 @@ pub(crate) mod tests {
                 let stage = |viewer: &mut Viewer, ticket| {
                     let mut dialog = PageDialog::new(ticket, Dialog {
                         id: "dlg_file".into(), origin: "example.test".into(), message: String::new(),
-                        kind: DialogKind::File { multiple: false, accept: vec![] },
+                        kind: DialogKind::File { multiple: false, accept: vec![], take: easl_desktop::browser_surface::Take::Contents },
                     }, 1);
                     assert!(dialog.begin_file().is_some());
                     viewer.browsers.dialogs.push_back(dialog);
                 };
-                let files = || Ok(Some(vec![SurfaceFile {
+                let files = || Ok(Some(AnswerValue::Files(vec![SurfaceFile {
                     name: "local.txt".into(), mime: "text/plain", modified: None, data: "YQ==".into(),
-                }]));
+                }])));
                 stage(viewer, 1);
                 assert!(viewer.browser_file_active(1, "dlg_file"));
                 viewer.browser_output(0, Output::DialogClosed("dlg_file".into()), window, cx);
@@ -2197,7 +2647,7 @@ pub(crate) mod tests {
                 for (name, expected) in [
                     ("v", ClipboardChord::Paste),
                     ("c", ClipboardChord::Copy),
-                    ("x", ClipboardChord::Suppress),
+                    ("x", ClipboardChord::Cut),
                 ] {
                     let stroke = Keystroke { key: name.into(), key_char: None, modifiers };
                     assert_eq!(page_key_down(&stroke, false, macos), Err(expected));

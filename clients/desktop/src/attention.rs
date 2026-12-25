@@ -1,10 +1,13 @@
-use super::{Availability, Viewer, board_tabs::BoardKey, nav_history};
-use crate::palette::STALE;
-use easl_desktop::{BoardObject, BoardSnapshot, Camera, Frame, Kind, Scene, Seen};
-use gpui::{Context, Div, Task, Window, div, prelude::*, px, rgb};
+use super::{Availability, Viewer, board_tabs::BoardKey, nav_history, short_line};
+use crate::palette::{ASK, DONE, MARKED, STALE, rgb};
+use easl_desktop::{
+    AttentionMarker, BoardObject, BoardSnapshot, Camera, Frame, Kind, Scene, Seen, WorkItem, WorkState, rfc3339,
+};
+use gpui::{Context, Div, Task, Window, div, prelude::*, px};
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -20,9 +23,9 @@ impl Reason {
     pub(super) fn color(self) -> u32 {
         match self {
             Self::Blocked => STALE,
-            Self::Ask => 0x72d4f4,
-            Self::Marked => 0xf080b4,
-            Self::Done => 0x62d173,
+            Self::Ask => ASK,
+            Self::Marked => MARKED,
+            Self::Done => DONE,
         }
     }
 }
@@ -40,6 +43,8 @@ pub(super) struct Item {
     id: String,
     pub(super) reason: Reason,
     frame: Frame,
+    /// How the work panel lists it.
+    pub(super) row: Arc<WorkItem>,
 }
 
 impl Item {
@@ -103,32 +108,96 @@ pub(super) fn items(scene: &Scene) -> Vec<Item> {
         .on_board()
         .filter_map(|object| {
             let reason = reason(scene, object)?;
-            item(object, reason)
+            let asker = match reason {
+                Reason::Ask => scene.asks.iter().find(|ask| ask.id == object.id)?.asker.as_deref(),
+                _ => None,
+            };
+            item(object, reason, asker, scene.marker(&object.id))
         })
         .collect();
     items.sort_unstable_by(Item::order);
     items
 }
 
-fn item(object: &BoardObject, reason: Reason) -> Option<Item> {
-    (reason == Reason::Ask || object.drawable_frame().is_some()).then(|| Item {
+fn item(object: &BoardObject, reason: Reason, asker: Option<&str>, marker: Option<&AttentionMarker>) -> Option<Item> {
+    if reason != Reason::Ask && object.drawable_frame().is_none() {
+        return None;
+    }
+    let (title, detail, at) = match reason {
+        Reason::Ask => (object.preview().unwrap_or(object.title()), asker, object.updated),
+        Reason::Marked => {
+            (object.title(), marker.and_then(|marker| marker.message.as_deref()), marker.and_then(|marker| rfc3339(&marker.raised_at)))
+        }
+        Reason::Blocked | Reason::Done => (agent_name(object), object.terminal_lifecycle_message(), object.updated),
+    };
+    Some(Item {
         id: object.id.clone(),
         reason,
         frame: object.frame,
+        row: Arc::new(WorkItem {
+            id: object.id.clone().into(),
+            title: short_line(title).into(),
+            state: if reason == Reason::Done { WorkState::Done } else { WorkState::NeedsYou },
+            detail: detail.map(|detail| short_line(detail).into()),
+            at,
+            object: Some(object.id.clone().into()),
+            ..WorkItem::default()
+        }),
     })
+}
+
+fn agent_name(object: &BoardObject) -> &str {
+    object.agent_report.as_ref().and_then(|agent| agent.name.as_deref()).unwrap_or(object.terminal_notice_name())
+}
+
+/// The terminals of a board with an agent, as the work panel lists them. The board says when an agent
+/// last reported, not since when it is in its state, which goes on from `old`.
+pub(super) fn agents<'a>(objects: impl IntoIterator<Item = &'a BoardObject>, old: &[Arc<WorkItem>]) -> Arc<[Arc<WorkItem>]> {
+    let rows = objects.into_iter().filter_map(|object| {
+        let agent = object.agent_report.as_ref()?;
+        let error = agent.error.as_deref();
+        let state = match object.terminal_lifecycle() {
+            Some("blocked") => WorkState::NeedsYou,
+            Some("working") => WorkState::Working,
+            Some("done") if object.terminal_needs_seen() => WorkState::Done,
+            _ if error.is_some() => WorkState::Failed,
+            _ => WorkState::Idle,
+        };
+        let name = agent_name(object);
+        let doing = error.filter(|_| state == WorkState::Failed)
+            .or(object.terminal_lifecycle_message())
+            .or(object.own_title().filter(|title| *title != name))
+            .unwrap_or(&agent.kind);
+        let folder = object.terminal_cwd().and_then(|cwd| cwd.trim_end_matches('/').rsplit('/').next());
+        let at = old.iter().find(|row| row.id == object.id.as_str() && row.state == state).map_or(object.updated, |row| row.at);
+        Some(Arc::new(WorkItem {
+            id: object.id.clone().into(),
+            title: short_line(name).into(),
+            state,
+            detail: Some(short_line(doing).into()),
+            project: folder.filter(|folder| !folder.is_empty() && *folder != name).map(|folder| folder.to_owned().into()),
+            at,
+            object: Some(object.id.clone().into()),
+            ..WorkItem::default()
+        }))
+    });
+    rows.collect()
 }
 
 pub(super) fn snapshot_items(snapshot: BoardSnapshot) -> Vec<Item> {
     if snapshot.closed {
         return Vec::new();
     }
-    let marked: HashSet<_> = snapshot.attention.iter().map(|marker| marker.id.as_str()).collect();
+    let marked: HashMap<_, _> = snapshot.attention.iter().map(|marker| (marker.id.as_str(), marker)).collect();
     // Arrow routing can change a marked arrow's frame and its place in reading order.
-    if !marked.is_empty() && snapshot.objects.iter().any(|o| o.kind == Kind::Arrow && marked.contains(o.id.as_str())) {
+    if !marked.is_empty() && snapshot.objects.iter().any(|o| o.kind == Kind::Arrow && marked.contains_key(o.id.as_str())) {
         return items(&Scene::from_snapshot(snapshot));
     }
     let mut items: Vec<_> = snapshot.objects.iter().filter(|object| !object.archived())
-        .filter_map(|object| item(object, classify(object, object.open_ask(), marked.contains(object.id.as_str()))?))
+        .filter_map(|object| {
+            let marker = marked.get(object.id.as_str()).copied();
+            item(object, classify(object, object.open_ask(), marker.is_some())?, object.asker(), marker)
+        })
         .collect();
     items.sort_unstable_by(Item::order);
     items
@@ -136,6 +205,8 @@ pub(super) fn snapshot_items(snapshot: BoardSnapshot) -> Vec<Item> {
 
 pub(super) enum Landing {
     Visit(String),
+    /// Any tile, whether or not it needs the user.
+    Tile(String),
     Notification(String),
     History(nav_history::Step),
 }
@@ -258,9 +329,9 @@ impl Viewer {
     ) -> Option<(Item, Camera)> {
         let object = scene.object(id)?;
         let reason = reason(scene, object)?;
-        let item = item(object, reason)?;
+        let item = item(object, reason, None, None)?;
         let ask = scene.asks.iter().position(|ask| ask.id == item.id);
-        let mut viewport = self.canvas_for(window, ask.is_some());
+        let mut viewport = self.canvas_for(window, self.work.open || ask.is_some());
         viewport.h = (viewport.h - self.composer_dock_height()).max(0.);
         let camera = match nav_history::present(camera, scene, object, viewport, true) {
             Some(camera) => camera,
@@ -274,8 +345,16 @@ impl Viewer {
         &mut self, item: Item, camera: Camera, origin: nav_history::Origin,
         boards: Option<(BoardKey, BoardKey)>, window: &mut Window, cx: &mut Context<Self>,
     ) {
+        self.visit_tile(&item.id, camera, origin, boards, window, cx);
+        self.board_tabs.visited(item);
+    }
+
+    pub(super) fn visit_tile(
+        &mut self, id: &str, camera: Camera, origin: nav_history::Origin,
+        boards: Option<(BoardKey, BoardKey)>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
         self.camera = camera;
-        self.selection.select(&item.id);
+        self.selection.select(id);
         self.reconcile_group_selection();
         self.reveal_selected();
         self.clear_walk();
@@ -284,10 +363,9 @@ impl Viewer {
         self.terminals.cancel_scroll_for_go_to(&self.browsers);
         self.leave_tile(window, cx);
         self.focus_attention_selection();
-        self.navigation.attention(origin, boards, camera, &item.id, self.attention_focus());
+        self.navigation.attention(origin, boards, camera, id, self.attention_focus());
         self.finish_attention_focus(window);
         self.acknowledge_selection(true, cx);
-        self.board_tabs.visited(item);
     }
 
     pub(super) fn focus_attention_selection(&mut self) {

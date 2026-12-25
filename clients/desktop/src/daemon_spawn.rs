@@ -33,7 +33,7 @@ struct Owner {
 
 fn executable(
     override_bin: Option<PathBuf>,
-    viewer: Option<PathBuf>,
+    viewer: [Option<PathBuf>; 2],
     path: &OsStr,
 ) -> Result<PathBuf, String> {
     if let Some(bin) = override_bin {
@@ -43,26 +43,54 @@ fn executable(
         return Ok(bin);
     }
     viewer
+        .into_iter()
+        .flatten()
         .filter(|exe| exe.is_absolute())
         .map(|exe| exe.with_file_name("easld"))
-        .into_iter()
         .chain(
             env::split_paths(path)
                 .filter(|dir| dir.is_absolute())
                 .map(|dir| dir.join("easld")),
         )
         .find(|bin| fs::metadata(bin).is_ok_and(|f| f.is_file() && f.mode() & 0o111 != 0))
-        .ok_or_else(|| {
-            "Can't find easld. Install it next to easl-desktop or set EASL_DAEMON_BIN to its absolute path."
-                .into()
-        })
+        .ok_or_else(|| "easld is not installed.".into())
+}
+
+/// What this machine has for local boards. Boards on another host need neither.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Installed {
+    pub(crate) easld: bool,
+    /// Runs the terminals. easld looks for it in the same places.
+    zmx: bool,
+}
+
+impl Installed {
+    pub(crate) fn here() -> Self {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let home = env::home_dir().map(|home| home.join(".local/bin"));
+        Self {
+            easld: command().is_ok(),
+            zmx: env::split_paths(&path).chain(home).any(|dir| dir.join("zmx").is_file()),
+        }
+    }
+
+    pub(crate) fn needs(self) -> Option<&'static str> {
+        match (self.easld, self.zmx) {
+            (true, true) => None,
+            (true, false) => Some("Needs zmx"),
+            (false, true) => Some("Needs easld"),
+            (false, false) => Some("Needs easld, zmx"),
+        }
+    }
 }
 
 fn command() -> Result<Command, String> {
     let path = env::var_os("PATH").unwrap_or_default();
     let bin = executable(
         env::var_os("EASL_DAEMON_BIN").map(PathBuf::from),
-        env::current_exe().ok(),
+        // Also beside the link that install-linux.sh makes in ~/.local/bin, which a desktop
+        // session need not have on its PATH.
+        [env::current_exe().ok(), env::args_os().next().map(PathBuf::from)],
         &path,
     )?;
     let mut command = Command::new(bin);
@@ -258,13 +286,15 @@ mod tests {
         fs::write(&fallback, "").unwrap();
         fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700)).unwrap();
         let path = env::join_paths([Path::new("."), Path::new(""), &bin]).unwrap();
-        let locate = |bin| executable(bin, Some(viewer.clone()), &path);
+        let locate = |bin| executable(bin, [Some(viewer.clone()), Some("easl-desktop".into())], &path);
         assert_eq!(locate(None).unwrap(), fallback);
         fs::set_permissions(&sibling, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(locate(None).unwrap(), sibling);
         assert_eq!(locate(Some(fallback.clone())).unwrap(), fallback);
         assert!(locate(Some("./easld".into())).is_err());
-        assert!(executable(None, None, OsStr::new(":.:bin")).is_err());
+        assert!(executable(None, [None, None], OsStr::new(":.:bin")).is_err());
+        let linked = [None, Some(viewer)];
+        assert_eq!(executable(None, linked, OsStr::new("")).unwrap(), sibling);
     }
 
     fn shell(script: &str) -> Command {

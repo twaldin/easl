@@ -1,0 +1,604 @@
+//! Serves the browser pages that this app draws to other viewers of their board (`surface.*`,
+//! docs/contracts.md): the page's own frames as JPEG, and input for it. A viewer acknowledges each
+//! frame before it gets another one, so a slow connection makes a page slower and never late.
+
+use super::{
+    browser_host::{Asked, Drawn, Fits, Given, Held, Live, Shared, Tab, Actor, acts, lock},
+    browser_verbs::address,
+    web_engine::within,
+    web_page::Wheels,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use easl_desktop::browser_surface::{AnswerValue, Dialog, DialogKind, PageState, Secret, SurfaceNotice};
+use easl_desktop::client_link::{Call, Failure, Pusher, Reply};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use smol::{
+    channel::{self, Receiver, Sender},
+    future,
+};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher, RandomState},
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
+};
+
+/// The most events that one call brings, and the most calls that wait for the page.
+const BATCH: usize = 128;
+const QUEUE: usize = 32;
+/// What a stream may have to say before its viewer is there to hear it.
+const EARLY: usize = 32;
+const EARLY_BYTES: usize = 256 * 1024;
+/// How long the page has to take a batch, and to say what is selected in it.
+const DELIVERY: Duration = Duration::from_secs(2);
+const FILES: usize = 32;
+const FILE_BYTES: usize = 8 * 1024 * 1024;
+
+fn invalid(message: impl Into<String>) -> Failure {
+    Failure::new("invalid_params", message)
+}
+
+/// Every open stream, by its id.
+#[derive(Default)]
+pub(super) struct Streams(Mutex<HashMap<String, Arc<Stream>>>);
+
+/// One viewer's stream of a page. It belongs to the connection that opened it.
+pub(super) struct Stream {
+    pub(super) id: String,
+    link: Pusher,
+    hears: Vec<String>,
+    /// Pixels to a CSS pixel, as the viewer asked for them.
+    pub(super) scale: f64,
+    pub(super) png: bool,
+    shared: Weak<Shared>,
+    tab: Weak<Tab>,
+    flow: Mutex<Flow>,
+    batches: Sender<Batch>,
+}
+
+#[derive(Default)]
+struct Flow {
+    /// The viewer has the stream's id: before that it could not tell whose the events are.
+    started: bool,
+    closed: bool,
+    early: Vec<(&'static str, Value)>,
+    early_bytes: usize,
+    /// The last frame that went out, and whether the viewer has not shown it yet.
+    sent: u64,
+    waits: bool,
+    /// The page's own number of it, and what the page's controls said then.
+    drawn: u64,
+    page: Option<PageState>,
+    /// The last input event that was taken, and that the page has.
+    accepted: u64,
+    delivered: u64,
+    acted: Option<Instant>,
+    wheel: Wheels,
+}
+
+impl Flow {
+    /// The viewer has shown a frame, or, with 0, is ready for the first. True: it is there now.
+    fn shown(&mut self, frame: u64) -> Result<bool, Failure> {
+        if frame > self.sent {
+            return Err(invalid(format!("frame {frame} wasn't sent")));
+        }
+        if frame == self.sent {
+            self.waits = false;
+        }
+        Ok(!std::mem::replace(&mut self.started, true))
+    }
+
+    /// Those of `events` that were not taken before, in a call that was sent again.
+    fn fresh(&self, mut events: Vec<Value>) -> Vec<Value> {
+        events.retain(|event| seq(event) > self.accepted);
+        events
+    }
+}
+
+struct Batch {
+    events: Vec<Value>,
+    last: u64,
+    /// Waits for what the page has selected.
+    copy: Option<Reply>,
+}
+
+#[derive(Serialize)]
+struct FrameLine<'a> {
+    stream: &'a str,
+    seq: u64,
+    input: u64,
+    size: Size,
+    scale: f64,
+    format: &'static str,
+    data: &'a str,
+    width: u32,
+    height: u32,
+    back: bool,
+    forward: bool,
+    loading: bool,
+}
+
+#[derive(Serialize)]
+struct Size {
+    w: f64,
+    h: f64,
+}
+
+impl Streams {
+    pub(super) const SERVES: [&'static str; 6] =
+        ["surface.stream", "surface.ack", "surface.progress", "surface.input", "surface.answer", "surface.stop"];
+
+    /// Runs on the connection's worker, so that input and acknowledgements keep their order.
+    pub(super) fn call(&self, shared: &Arc<Shared>, call: Call, reply: Reply) {
+        if call.method == "surface.stream" {
+            let shared = shared.clone();
+            smol::spawn(async move { reply.finish(shared.streams.open(&shared, &call).await) }).detach();
+            return;
+        }
+        let stream = match self.owned(&call) {
+            Ok(stream) => stream,
+            Err(failure) => return reply.finish(Err::<Value, _>(failure)),
+        };
+        match &*call.method {
+            "surface.ack" => reply.finish(stream.ack(&call).map(|()| json!({}))),
+            // Only a frame in parts has any, and this app sends none.
+            "surface.progress" => reply.finish(Err::<Value, _>(invalid("refresh frame wasn't sent"))),
+            "surface.input" => stream.input(&call, reply),
+            "surface.answer" => smol::spawn(async move { reply.finish(stream.answer(&call).await.map(|()| json!({}))) }).detach(),
+            "surface.stop" => {
+                stream.end(None);
+                reply.ok(json!({"stopped": true}));
+            }
+            method => reply.error("unsupported", format!("{method} is not served here")),
+        }
+    }
+
+    fn owned(&self, call: &Call) -> Result<Arc<Stream>, Failure> {
+        #[derive(Deserialize)]
+        struct Named {
+            stream: String,
+        }
+        let Named { stream: id } = call.parse()?;
+        lock(&self.0).get(&id).filter(|stream| stream.link.board() == call.board()).cloned()
+            .ok_or_else(|| Failure::new("not_found", format!("stream {id} is not open on this connection")))
+    }
+
+    async fn open(&self, shared: &Arc<Shared>, call: &Call) -> Result<Value, Failure> {
+        #[derive(Deserialize)]
+        struct Wanted {
+            id: String,
+            scale: Option<f64>,
+            format: Option<String>,
+        }
+        let wanted: Wanted = call.parse()?;
+        let scale = wanted.scale.unwrap_or(1.);
+        if !(scale > 0. && scale <= 2.) {
+            return Err(invalid("scale must be above 0 and at most 2"));
+        }
+        let png = match wanted.format.as_deref().unwrap_or("jpeg") {
+            "png" => true,
+            // A viewer that takes the video format takes its JPEG frames as well.
+            "jpeg" | "h264" => false,
+            _ => return Err(invalid("format must be jpeg, png or h264")),
+        };
+        if !call.surface_events.iter().any(|event| event == "surface.frame") {
+            return Err(invalid(format!(
+                "subscribe this connection to surface.frame on board {} (events.subscribe) before surface.stream", call.board(),
+            )));
+        }
+        let tab = shared.asked(&call.link, &wanted.id).await?;
+        tab.driven().await?;
+        let (batches, queue) = channel::bounded(QUEUE);
+        let stream = Arc::new(Stream {
+            id: stream_id(),
+            link: call.link.clone(),
+            hears: call.surface_events.clone(),
+            scale,
+            png,
+            shared: Arc::downgrade(shared),
+            tab: Arc::downgrade(&tab),
+            flow: Mutex::default(),
+            batches,
+        });
+        lock(&self.0).insert(stream.id.clone(), stream.clone());
+        let live = tab.live().filter(|_| tab.attach(stream.clone()));
+        let Some(live) = live else {
+            stream.end(None);
+            return Err(Failure::unavailable(format!("browser tile {} closed while its stream opened", wanted.id)));
+        };
+        smol::spawn(stream.clone().deliver(queue)).detach();
+        let ([w, h], density) = live.size();
+        Ok(json!({
+            "stream": stream.id, "size": {"w": w, "h": h}, "scale": density,
+            "scrollGestures": stream.hears("surface.scrollUnhandled"),
+        }))
+    }
+}
+
+/// Nobody can guess the next one from this one.
+fn stream_id() -> String {
+    let part = || RandomState::new().hash_one(Instant::now());
+    format!("str_{:016x}{:016x}", part(), part())
+}
+
+impl Stream {
+    pub(super) fn hears(&self, event: &str) -> bool {
+        self.hears.iter().any(|heard| heard == event)
+    }
+
+    /// When its viewer last did something in the page.
+    pub(super) fn acted(&self) -> Option<Instant> {
+        lock(&self.flow).acted
+    }
+
+    /// Tells the viewer something, once it knows of the stream.
+    fn tell(&self, event: &'static str, mut data: Value) {
+        if !self.hears(event) {
+            return;
+        }
+        data["stream"] = self.id.clone().into();
+        let mut flow = lock(&self.flow);
+        if flow.started {
+            drop(flow);
+            self.link.event(event, self.link.board(), data);
+            return;
+        }
+        flow.early_bytes += data.to_string().len();
+        if flow.early.len() < EARLY && flow.early_bytes <= EARLY_BYTES {
+            flow.early.push((event, data));
+        }
+    }
+
+    pub(super) fn dialog(&self, dialog: &Dialog) {
+        let mut data = json!({"dialog": dialog.id, "origin": dialog.origin});
+        if !dialog.message.is_empty() {
+            data["message"] = dialog.message.clone().into();
+        }
+        data["kind"] = match &dialog.kind {
+            DialogKind::Alert => "alert",
+            DialogKind::Confirm => "confirm",
+            DialogKind::Prompt(text) => {
+                data["text"] = text.clone().into();
+                "prompt"
+            }
+            DialogKind::Login(user) => {
+                if !user.is_empty() {
+                    data["text"] = user.clone().into();
+                }
+                "login"
+            }
+            DialogKind::Select { choices, selected } => {
+                data["choices"] = choices.clone().into();
+                if let Some(selected) = selected {
+                    data["selected"] = (*selected).into();
+                }
+                "select"
+            }
+            DialogKind::File { multiple, accept, .. } => {
+                data["multiple"] = (*multiple).into();
+                data["accept"] = accept.clone().into();
+                "file"
+            }
+        }.into();
+        self.tell("surface.dialog", data);
+    }
+
+    pub(super) fn dialog_closed(&self, id: &str) {
+        self.tell("surface.notice", json!({"kind": "dialogClosed", "dialog": id}));
+    }
+
+    pub(super) fn notice(&self, notice: &SurfaceNotice) {
+        let mut data = json!({"kind": notice.kind});
+        for (key, value) in [("reason", &notice.reason), ("name", &notice.name), ("state", &notice.state)] {
+            if let Some(value) = value {
+                data[key] = value.clone().into();
+            }
+        }
+        self.tell("surface.notice", data);
+    }
+
+    /// The page has used the wheel, or has left it to the viewer's canvas.
+    pub(super) fn wheeled(&self, used: bool) {
+        let left = lock(&self.flow).wheel.told(used);
+        if let Some(gesture) = left {
+            self.tell("surface.scrollUnhandled", json!({"gesture": gesture}));
+        }
+    }
+
+    /// Sends the page's newest frame if the viewer has shown the one before, and the page has drawn
+    /// since or its controls changed.
+    pub(super) fn offer(&self, live: &Live) {
+        let page = live.state();
+        let mut flow = lock(&self.flow);
+        if !flow.started || flow.waits || flow.closed {
+            return;
+        }
+        let changed = flow.page.as_ref().is_none_or(|told| {
+            (told.back, told.forward, told.loading) != (page.back, page.forward, page.loading)
+        });
+        let Some(frame) = live.frame(if changed { 0 } else { flow.drawn }) else { return };
+        let Some(data) = frame.data() else { return };
+        flow.sent += 1;
+        flow.waits = true;
+        flow.drawn = frame.number;
+        let [w, h] = frame.size;
+        let line = FrameLine {
+            stream: &self.id,
+            seq: flow.sent,
+            input: flow.delivered,
+            size: Size { w, h },
+            scale: frame.density,
+            format: if Drawn::is_png(data) { "png" } else { "jpeg" },
+            data,
+            width: frame.pixels[0],
+            height: frame.pixels[1],
+            back: page.back,
+            forward: page.forward,
+            loading: page.loading,
+        };
+        flow.page = Some(page);
+        drop(flow);
+        self.link.event("surface.frame", self.link.board(), line);
+    }
+
+    fn ack(&self, call: &Call) -> Result<(), Failure> {
+        #[derive(Deserialize)]
+        struct Shown {
+            frame: u64,
+        }
+        let Shown { frame } = call.parse()?;
+        let early = {
+            let mut flow = lock(&self.flow);
+            if flow.shown(frame)? { std::mem::take(&mut flow.early) } else { Vec::new() }
+        };
+        for (event, data) in early {
+            self.link.event(event, self.link.board(), data);
+        }
+        if let Some(live) = self.tab.upgrade().and_then(|tab| tab.live()) {
+            self.offer(&live);
+        }
+        Ok(())
+    }
+
+    fn input(&self, call: &Call, reply: Reply) {
+        #[derive(Deserialize)]
+        struct Sent {
+            events: Vec<Value>,
+        }
+        let sent = call.parse::<Sent>().and_then(|sent| {
+            checked(&sent.events)?;
+            Ok(sent.events)
+        });
+        let events = match sent {
+            Ok(events) => events,
+            Err(failure) => return reply.finish(Err::<Value, _>(failure)),
+        };
+        let mut flow = lock(&self.flow);
+        let events = flow.fresh(events);
+        let Some(last) = events.last().map(seq) else {
+            let accepted = flow.accepted;
+            drop(flow);
+            return reply.ok(json!({"accepted": accepted}));
+        };
+        if self.batches.is_full() {
+            drop(flow);
+            return reply.error("unavailable", format!(
+                "the page hasn't taken the stream's last {QUEUE} batches yet; nothing in this batch was accepted",
+            ));
+        }
+        flow.accepted = last;
+        if events.iter().any(acts) {
+            flow.acted = Some(Instant::now());
+        }
+        let copies = events.iter().any(|event| event["kind"] == "command" && event["name"] == "copy");
+        let (copy, reply) = if copies { (Some(reply), None) } else { (None, Some(reply)) };
+        // It has room, as only this connection fills it.
+        let _ = self.batches.try_send(Batch { events, last, copy });
+        drop(flow);
+        if let Some(reply) = reply {
+            reply.ok(json!({"accepted": last}));
+        }
+    }
+
+    /// Hands the page the viewer's input in its order, until the stream or its connection ends.
+    async fn deliver(self: Arc<Self>, batches: Receiver<Batch>) {
+        let mut held = Held::default();
+        loop {
+            let next = future::or(async { batches.recv().await.ok() }, async {
+                self.link.closed().await;
+                None
+            }).await;
+            let Some(Batch { events, last, copy }) = next else { break };
+            let live = self.tab.upgrade().and_then(|tab| Some((tab.live()?, tab)));
+            let mut selected = None;
+            if let Some((live, tab)) = &live {
+                let mut taken = None;
+                for event in &events {
+                    if acts(event) {
+                        tab.act_as(Actor::User);
+                    }
+                    if event["kind"] == "scroll" {
+                        lock(&self.flow).wheel.sent(event);
+                    }
+                    held.note(event);
+                    if event["name"] == "copy" {
+                        selected = within(DELIVERY, live.selected()).await.flatten();
+                    } else {
+                        taken = live.act(event).or(taken);
+                    }
+                }
+                if let Some(taken) = taken {
+                    let _ = within(DELIVERY, taken.recv()).await;
+                }
+            }
+            lock(&self.flow).delivered = last;
+            if let Some(reply) = copy {
+                match selected {
+                    Some(text) => reply.ok(json!({"accepted": last, "text": text})),
+                    None => reply.error("unavailable", "the page's selection couldn't be read; the batch's input was accepted"),
+                }
+            }
+        }
+        if let Some(live) = self.tab.upgrade().and_then(|tab| tab.live()) {
+            for event in held.release() {
+                live.act(&event);
+            }
+        }
+        self.end(None);
+    }
+
+    async fn answer(&self, call: &Call) -> Result<(), Failure> {
+        let said: Said = call.parse()?;
+        let dialog = said.dialog.clone();
+        let asked = Asked::Stream(self.id.clone());
+        let live = self.tab.upgrade().and_then(|tab| Some((tab.live()?, tab)));
+        let open = live.and_then(|(live, tab)| Some((live.fits(&asked, &dialog)?, live, tab)));
+        let Some((fits, live, tab)) = open else {
+            return Err(Failure::new("not_found", format!("dialog {dialog} is not open on stream {}", self.id)));
+        };
+        let given = given(said, fits)?;
+        tab.act_as(Actor::User);
+        live.answer(&asked, &dialog, given).await
+    }
+
+    /// Ends the stream; `reason` tells a viewer that is still there why.
+    pub(super) fn end(&self, reason: Option<&str>) {
+        if std::mem::replace(&mut lock(&self.flow).closed, true) {
+            return;
+        }
+        if let Some(reason) = reason {
+            self.tell("surface.notice", json!({"kind": "closed", "reason": reason}));
+        }
+        self.batches.close();
+        if let Some(shared) = self.shared.upgrade() {
+            lock(&shared.streams.0).remove(&self.id);
+        }
+        if let Some(tab) = self.tab.upgrade() {
+            tab.detach(&self.id);
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Said {
+    dialog: String,
+    accept: bool,
+    text: Option<String>,
+    user: Option<String>,
+    password: Option<String>,
+    choice: Option<usize>,
+    files: Option<Vec<Value>>,
+}
+
+/// The answer that `said` is to a dialog, if the dialog can take it.
+fn given(said: Said, fits: Fits) -> Result<Given, Failure> {
+    // Whatever becomes of the answer, the password does not stay in memory.
+    let password = said.password.map(Secret::new);
+    if said.text.is_some() && fits != Fits::Text {
+        return Err(invalid("text answers a prompt only"));
+    }
+    if (said.user.is_some() || password.is_some()) && fits != Fits::Login {
+        return Err(invalid("user and password answer a login only"));
+    }
+    if said.choice.is_some() && !matches!(fits, Fits::Choice(_)) {
+        return Err(invalid("choice answers a select only"));
+    }
+    if said.files.is_some() && !matches!(fits, Fits::Files { .. }) {
+        return Err(invalid("files answer a file picker only"));
+    }
+    Ok(match fits {
+        Fits::Files { .. } if !said.accept && said.files.is_some() => return Err(invalid("a cancelled file picker takes no files")),
+        _ if !said.accept => Given::Answer(AnswerValue::Cancel),
+        Fits::Yes => Given::Answer(AnswerValue::Accept),
+        Fits::Text => Given::Answer(said.text.map_or(AnswerValue::Accept, AnswerValue::Text)),
+        Fits::Login => Given::Answer(AnswerValue::Login {
+            user: said.user.unwrap_or_default(),
+            password: password.unwrap_or_else(|| Secret::new(String::new())),
+        }),
+        Fits::Choice(count) => Given::Answer(AnswerValue::Choice(
+            said.choice.filter(|&choice| choice < count)
+                .ok_or_else(|| invalid(format!("accepting this select takes a choice below {count}")))?,
+        )),
+        Fits::Files { multiple } => {
+            let files = said.files.unwrap_or_default();
+            if files.is_empty() || files.len() > if multiple { FILES } else { 1 } {
+                let takes = if multiple { "1 to 32 files" } else { "one file" };
+                return Err(invalid(format!("accepting this file picker takes {takes}")));
+            }
+            let mut bytes = 0;
+            for file in &files {
+                let named = file["name"].as_str().is_some_and(|name| !name.is_empty() && !name.contains(['/', '\0'])) && file["type"].is_string();
+                let data = file["data"].as_str().and_then(|data| STANDARD.decode(data).ok());
+                let Some(data) = data.filter(|_| named) else { return Err(invalid("a file has a name, a type and base64 data")) };
+                bytes += data.len();
+            }
+            if bytes > FILE_BYTES {
+                return Err(invalid("the files are over 8 MiB"));
+            }
+            Given::Files(files.into())
+        }
+    })
+}
+
+fn seq(event: &Value) -> u64 {
+    event["seq"].as_u64().unwrap_or(0)
+}
+
+/// Whether the page can take all of a batch: nothing of it is done otherwise.
+fn checked(events: &[Value]) -> Result<(), Failure> {
+    if !(1..=BATCH).contains(&events.len()) {
+        return Err(invalid(format!("events must hold 1 to {BATCH} events")));
+    }
+    let mut last = 0;
+    for (index, event) in events.iter().enumerate() {
+        let wrong = |what: &str| invalid(format!("events[{index}].{what}"));
+        let now = seq(event);
+        if now == 0 {
+            return Err(wrong("seq must be a whole number above 0"));
+        }
+        if now <= last {
+            return Err(wrong(&format!("seq {now} must be above the previous event's {last}")));
+        }
+        last = now;
+        let action = event["action"].as_str().unwrap_or_default();
+        let numbers: &[&str] = match event["kind"].as_str().unwrap_or_default() {
+            "mouse" if !["down", "up", "drag", "move"].contains(&action) => {
+                return Err(wrong("action must be down, up, drag or move"));
+            }
+            "mouse" if event.get("button").is_some_and(|button| button != "left") => return Err(wrong("button must be left")),
+            "mouse" => &["x", "y"],
+            "scroll" => &["x", "y", "dx", "dy"],
+            "key" if !["down", "up"].contains(&action) => return Err(wrong("action must be down or up")),
+            "key" if !event["chars"].is_string() || !event["plain"].is_string() => return Err(wrong("chars and plain must be strings")),
+            "key" => &["code"],
+            "text" if !event["text"].is_string() => return Err(wrong("text must be a string")),
+            "compose" if !event["text"].is_string() => return Err(wrong("text must be a string")),
+            "compose" => &["start", "length"],
+            "focus" if !event["on"].is_boolean() => return Err(wrong("on must be true or false")),
+            "text" | "unmark" | "focus" => &[],
+            "command" => match event["name"].as_str().unwrap_or_default() {
+                "paste" if !event["text"].is_string() => return Err(wrong("paste needs its text")),
+                "copy" | "selectAll" | "back" | "forward" | "reload" | "stop" | "paste" => &[],
+                name => return Err(wrong(&format!("name: unknown command {name}"))),
+            },
+            "navigate" => {
+                let url = event["url"].as_str().unwrap_or_default();
+                if address(url).is_none() {
+                    return Err(wrong(&format!("url {url} is not an address")));
+                }
+                &[]
+            }
+            kind => return Err(wrong(&format!("kind: unknown kind {kind}"))),
+        };
+        if let Some(missing) = numbers.iter().find(|key| !event[**key].is_number()) {
+            return Err(wrong(&format!("{missing} must be a number")));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "surface_host_tests.rs"]
+mod tests;

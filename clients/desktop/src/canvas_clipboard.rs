@@ -223,6 +223,11 @@ struct SourceObject {
     endpoints: Option<[[f64; 2]; 2]>,
 }
 
+/// Whether Copy would take anything of `selection`.
+pub(super) fn copies(scene: &Scene, selection: &Selection) -> bool {
+    !sources(scene, selection).0.is_empty()
+}
+
 fn sources(scene: &Scene, selection: &Selection) -> (Vec<SourceObject>, Skipped) {
     let mut objects: Vec<_> = scene.on_board().filter(|object| selection.contains(&object.id)).collect();
     let mut skipped = Skipped::default();
@@ -883,6 +888,8 @@ struct PasteContext {
     group: Option<String>,
     camera: Camera,
     viewport: Frame,
+    /// Where a context menu asked for the paste.
+    here: Option<[f64; 2]>,
     last: Option<Cascade>,
     copy: Option<CanvasCopy>,
     copy_sequence: Option<u64>,
@@ -930,7 +937,9 @@ impl PasteContext {
         let prior = payload.and_then(|payload| {
             self.last.as_ref().filter(|last| last.scope == self.scope && last.payload == payload)
         });
-        let delta = if let Some(prior) = prior.filter(|prior| visible(prior.delta)) {
+        let delta = if let Some([x, y]) = self.here {
+            [x - bounds.x, y - bounds.y]
+        } else if let Some(prior) = prior.filter(|prior| visible(prior.delta)) {
             prior.delta.map(|d| d + OFFSET)
         } else if prior.is_none() && same_board && visible([0.; 2]) {
             [OFFSET; 2]
@@ -1079,6 +1088,7 @@ impl Viewer {
             group: self.entered_group.clone(),
             camera: self.camera,
             viewport: self.navigation_viewport(window),
+            here: self.here.take(),
             last: self.canvas_paste.last,
             copy: self.canvas_paste.copy.clone(),
             copy_sequence,
@@ -1256,7 +1266,7 @@ mod tests {
         PasteContext {
             request, scope: (1, 1), board: "brd_same".into(), board_key: None,
             group: None, camera: Camera::default(), viewport: Frame { x: 0., y: 0., w: 500., h: 250. },
-            last: None, copy: None, copy_sequence: Some(sequence),
+            here: None, last: None, copy: None, copy_sequence: Some(sequence),
         }
     }
 
@@ -1377,7 +1387,7 @@ mod tests {
         let mut context = PasteContext {
             request: 1, scope: (1, 1), board: "brd_same".into(), board_key: Some(board.clone()),
             group: None, camera: Camera::default(), viewport: Frame { x: 0., y: 0., w: 500., h: 250. },
-            last: None, copy: None, copy_sequence: Some(7),
+            here: None, last: None, copy: None, copy_sequence: Some(7),
         };
         let assert_foreign = |plan: PastePlan, header| {
             let [html, browser, code] = plan.objects.as_slice() else { panic!("expected three foreign tiles") };
@@ -1598,7 +1608,7 @@ mod tests {
         let viewport = Frame { x: 4., y: 18., w: 500., h: 250. };
         let mut context = PasteContext {
             request: 1, scope: (1, 1), board: "brd_same".into(), board_key: None, group: None,
-            camera: Camera::default(), viewport, last: None, copy: None, copy_sequence: Some(1),
+            camera: Camera::default(), viewport, here: None, last: None, copy: None, copy_sequence: Some(1),
         };
         let (first, last) = context.placement(&plan, payload(&raw, Some(1)));
         assert_eq!(first, [28., 28.]);

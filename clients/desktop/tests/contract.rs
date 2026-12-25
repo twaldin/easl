@@ -260,6 +260,7 @@ fn open(
         frame,
         options: vec![],
         context: vec![],
+        ask_confidence: false,
         expires_at: None,
     }
 }
@@ -337,6 +338,7 @@ fn projects_open_asks_before_the_scene_drops_what_it_cannot_draw() {
         [
             open("obj_off_canvas", same, Some("cos@mini"), None, None),
             Ask {
+                ask_confidence: false,
                 expires_at: Some("2999-01-01T00:00:00Z".into()),
                 ..open(
                     "obj_drawn",
@@ -439,10 +441,10 @@ fn projects_ask_options_recommendation_context_and_expiry_from_board_get() {
         asked.context,
         [
             AskContext::Object("obj_builder".into()),
-            AskContext::Text("https://example.com/one".into()),
-            AskContext::Text("notes/one".into()),
-            AskContext::Text("notes/two:8-12".into()),
-            AskContext::Text("notes/three:2".into()),
+            AskContext::Url("https://example.com/one".into()),
+            AskContext::Path("notes/one".into(), None),
+            AskContext::Path("notes/two".into(), Some((8, 12))),
+            AskContext::Path("notes/three".into(), Some((2, 2))),
         ]
     );
     assert!(plain.options.iter().all(|option| !option.recommended));

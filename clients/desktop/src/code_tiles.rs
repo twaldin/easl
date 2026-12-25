@@ -5,15 +5,16 @@ pub(super) use interaction::CodeInput;
 mod follow_files;
 pub(super) use follow_files::follow_deletion;
 
-use super::{MONO, TILE_HEADER, Viewer, pixels, titled};
+use super::{TILE_HEADER, Viewer, pixels, titled};
 use super::code_syntax::{self, Language};
 use follow_files::Reading;
-use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE};
+use crate::settings;
+use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, rgb};
 use easl_desktop::{
     BoardObject, CODE_WINDOW, CodePreview, CodeRequest, Frame, Link, PreviewError, Scene,
     TransportError, code_preview,
 };
-use gpui::{Context, Div, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Div, Window, div, prelude::*, px};
 use smol::channel::{self, Receiver, Sender};
 use std::{
     collections::HashMap,
@@ -25,6 +26,8 @@ use std::{
 pub(super) const ROW: f64 = 16.;
 const FONT: f32 = 11.;
 const MAX_ROWS: usize = 40;
+/// As many rows as a small content zoom shows, which leaves a window room to scroll in.
+const MAX_SMALL_ROWS: usize = 120;
 const PREFETCH: f64 = 24.;
 const PARALLEL: usize = 2;
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
@@ -38,26 +41,35 @@ pub(super) struct Layout {
     pub(super) rows: Frame,
     pub(super) header: bool,
     pub(super) count: usize,
+    /// The tile's content zoom.
+    pub(super) scale: f64,
 }
 
 impl Layout {
+    pub(super) fn row(&self) -> f64 {
+        ROW * self.scale
+    }
     pub(super) fn new(object: &BoardObject, frame: Frame, zoom: f64) -> Option<Self> {
         if !titled(frame, zoom) || frame.w < 88. {
             return None;
         }
         let header = object.body().is_some_and(|body| !body.lines.is_empty());
-        let top = 1. + TILE_HEADER + 4. + if header { ROW } else { 0. }
+        let scale = object.content_zoom;
+        let row = ROW * scale;
+        let top = 1. + TILE_HEADER + 4. + if header { row } else { 0. }
             + if object.follow_history_present() { follow_files::STRIP } else { 0. };
-        let count = (((frame.h - top - 1.) / ROW).floor() as usize).min(MAX_ROWS);
+        let most = if scale < 1. { ((MAX_ROWS as f64 / scale) as usize).min(MAX_SMALL_ROWS) } else { MAX_ROWS };
+        let count = (((frame.h - top - 1.) / row).floor() as usize).min(most);
         (count > 0).then_some(Self {
             rows: Frame {
                 x: frame.x + 1.,
                 y: frame.y + top,
                 w: frame.w - 2.,
-                h: count as f64 * ROW,
+                h: count as f64 * row,
             },
             header,
             count,
+            scale,
         })
     }
 }
@@ -361,6 +373,10 @@ impl<K> Default for PreviewTiles<K> {
 }
 
 impl<K: Source> PreviewTiles<K> {
+    pub(super) fn idle(&self) -> bool {
+        self.jobs.iter().all(Option::is_none)
+    }
+
     pub(super) fn sync(&mut self, scope: Option<(u64, u64)>, sample: u64, scene: Option<&Scene>) {
         let scope = scope.zip(scene.and_then(|scene| scene.opening.as_deref()));
         if self
@@ -577,6 +593,7 @@ impl<K: Source> PreviewTiles<K> {
     }
 
     pub(super) fn can_scroll(&self, id: &str, rev: u64, delta: f64, layout: Layout) -> bool {
+        let delta = delta / layout.scale;
         self.entries.get(id).is_some_and(|entry| {
             entry.version.0 == rev
                 && (entry.next_offset(delta, layout.count).is_some()
@@ -597,7 +614,7 @@ impl<K: Source> PreviewTiles<K> {
     pub(super) fn scroll(&mut self, id: &str, rev: u64, delta: f64, layout: Layout) -> bool {
         self.entries
             .get_mut(id)
-            .is_some_and(|entry| entry.version.0 == rev && entry.scroll(delta, layout.count))
+            .is_some_and(|entry| entry.version.0 == rev && entry.scroll(delta / layout.scale, layout.count))
     }
 
     pub(super) fn anchor(
@@ -610,7 +627,7 @@ impl<K: Source> PreviewTiles<K> {
         let layout = layout()?;
         let (_, offset, _) = entry.position(layout.count)?;
         (entry.windows[0].as_ref()?.total > 0)
-            .then(|| layout.rows.y + ((line - 1. - offset + 0.5) * ROW).clamp(0., layout.rows.h))
+            .then(|| layout.rows.y + ((line - 1. - offset + 0.5) * layout.row()).clamp(0., layout.rows.h))
     }
 
     pub(super) fn scroll_delta(delta: gpui::ScrollDelta) -> f64 {
@@ -752,15 +769,16 @@ fn paint(
     object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64,
     entry: Option<&Entry>, input: Option<&CodeInput>,
 ) -> Div {
+    let height = layout.row();
     let mut code = div().relative()
         .pt(px(4.))
-        .font_family(MONO)
-        .text_size(px(FONT))
-        .line_height(pixels(ROW));
+        .font_family(settings::mono())
+        .text_size(px(FONT * layout.scale as f32))
+        .line_height(pixels(height));
     if layout.header {
         code = code.child(
             div()
-                .h(pixels(ROW))
+                .h(pixels(height))
                 .px_2()
                 .truncate()
                 .text_color(rgb(MUTED))
@@ -775,7 +793,7 @@ fn paint(
         }));
     }
     let first = offset.floor() as usize + 1;
-    let gutter = gutter(window.total);
+    let gutter = gutter(window.total) * layout.scale as f32;
     let rev = entry.map_or(object.rev, |entry| entry.version.0);
     let title = entry.and_then(|entry| entry.follow.as_ref())
         .map_or_else(|| object.title(), |reading| reading.title.as_str());
@@ -792,14 +810,14 @@ fn paint(
                 div()
                     .absolute()
                     .w_full()
-                    .top(pixels(-offset.fract() * ROW))
+                    .top(pixels(-offset.fract() * height))
                     .children(
                         (first..first + layout.count + usize::from(offset.fract() > 0.))
                             .filter_map(|line| {
                                 if line == window.total + 1 && line <= preview_rows(window) {
                                     return Some(
                                         div()
-                                            .h(pixels(ROW))
+                                            .h(pixels(height))
                                             .px_2()
                                             .truncate()
                                             .text_color(rgb(MUTED))
@@ -820,13 +838,13 @@ fn paint(
                                     input.style(&object.id, rev, line, text)
                                 });
                                 let row =
-                                    div().relative().h(pixels(ROW)).flex().when(marked || edited, |row| {
+                                    div().relative().h(pixels(height)).flex().when(marked || edited, |row| {
                                         row.bg(rgb(HIGHLIGHT)).child(
                                             div()
                                                 .absolute()
                                                 .left_0()
                                                 .w(px(if edited { 3. } else { 2. }))
-                                                .h(pixels(ROW))
+                                                .h(pixels(height))
                                                 .bg(rgb(if edited { MUTED } else { OUTLINE })),
                                         )
                                     });
@@ -941,7 +959,7 @@ mod tests {
         }).to_string()).unwrap();
         let tile = object("obj_source");
         let other = object("obj_other");
-        let layout = Layout { rows: Frame { x: 0., y: 0., w: 200., h: ROW * 2. }, header: false, count: 2 };
+        let layout = Layout { rows: Frame { x: 0., y: 0., w: 200., h: ROW * 2. }, header: false, count: 2, scale: 1. };
         let input = CodeInput::default();
         let now = Instant::now();
         let preview = |start, total, lines| CodePreview {
@@ -1045,6 +1063,7 @@ mod tests {
             rows: Frame { x: 0., y: 0., w: 200., h: ROW },
             header: false,
             count: 1,
+            scale: 1.,
         };
         let mut tile = Entry::new((2, 1), 1, 1);
         tile.receive(Ok(CodePreview {

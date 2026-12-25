@@ -3,13 +3,12 @@ use super::lifecycle::{self, Folder};
 use super::{Availability, LIST_ROW, Viewer, chrome_heading, field, list_row, modal, no_rows, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::MUTED;
+use crate::palette::{MUTED, rgb};
 use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
 use easl_desktop::{Answers, BoardTarget, OpenBoard};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Task, Window, div,
-    prelude::*, px, rgb,
-};
+    prelude::*, px, };
 use std::ops::Range;
 use std::path::Path;
 

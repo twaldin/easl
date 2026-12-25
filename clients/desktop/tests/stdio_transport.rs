@@ -828,6 +828,7 @@ fn ship() -> Answer {
         rev: 2,
         option: Some("now".into()),
         note: Some("go".into()),
+        confidence: None,
         epoch: 0,
     }
 }

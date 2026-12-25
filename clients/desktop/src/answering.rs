@@ -24,6 +24,20 @@ pub(crate) enum Phase {
 /// it shows on that link ([`easl_desktop::Scene::epoch`]). A later one compares greater.
 pub(crate) type View = (u64, u64);
 
+/// Where the user composes an answer. A question can show in both at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Its row in the drawer.
+    #[default]
+    Panel,
+    /// Its tile on the board.
+    Tile,
+}
+
+/// How far a key moves a confidence, and what a click on its slider snaps to, in percent.
+const SURER: u8 = 10;
+const SURE_STEP: f64 = 5.;
+
 /// Why a draft waits for the user to review it before it can be sent. The first Enter, or a click
 /// on Keep answer, takes it as the answer to the question as the board shows it now, in the
 /// board's opening as it is now, and sends nothing.
@@ -41,12 +55,12 @@ pub(crate) enum Review {
 }
 
 impl Review {
-    /// What the drawer says of it, in a line short enough not to wrap.
+    /// What the question says of it.
     pub fn notice(self) -> &'static str {
         match self {
-            Self::Changed => "Question updated — review before sending",
-            Self::Reread => "Board reloaded — review before sending",
-            Self::Unrecorded => "Not recorded — review before sending again",
+            Self::Changed => "Question changed",
+            Self::Reread => "Board reloaded",
+            Self::Unrecorded => "Not recorded",
         }
     }
 }
@@ -57,15 +71,18 @@ pub(crate) struct Draft {
     /// The picked option's ID. An option that has left the ask counts as none.
     pick: Option<String>,
     pub note: Note,
-    /// The question as the user answered it. The answer goes with its revision, so the host
-    /// refuses the answer if the question has changed since; and a draft whose question the board
-    /// shows otherwise waits for the user to review it.
+    /// How sure the user is, in percent, once they say.
+    confidence: Option<u8>,
+    /// The question as the user answered it. A draft whose question the board shows otherwise waits
+    /// for the user to review it; one that only moved on the board does not.
     basis: Ask,
     /// The view that showed `basis`: the answer goes in its opening of the board, over its link,
     /// and nowhere else. A draft that a later view shows waits for review.
     view: View,
     /// The host recorded the answer from `view`, and a later view shows the ask open.
     unrecorded: bool,
+    /// The view the user dismissed the question in, while that is what is on its way or done.
+    dismissed: Option<View>,
     pub phase: Phase,
     /// Waits for the host's reply while the draft is [`Phase::Sending`].
     task: Option<Task<()>>,
@@ -88,9 +105,11 @@ impl Draft {
         Self {
             pick: None,
             note: Note::default(),
+            confidence: None,
             basis: ask.clone(),
             view,
             unrecorded: false,
+            dismissed: None,
             phase: Phase::Ready,
             task: None,
         }
@@ -101,12 +120,22 @@ impl Draft {
         matches!(self.phase, Phase::Sending | Phase::Sent)
     }
 
+    /// Whether what is on its way, or done, takes the question back rather than answers it.
+    pub fn dismissed(&self) -> bool {
+        self.dismissed.is_some()
+    }
+
+    /// How sure the user is, in percent, if `ask` wants to know and the user said.
+    pub fn confidence(&self, ask: &Ask) -> Option<u8> {
+        self.confidence.filter(|_| ask.ask_confidence)
+    }
+
     /// Why the draft waits for review, when `view` shows its question as `ask`: the question is
     /// not the one the user answered, or the board has been read anew since.
     pub fn review(&self, ask: &Ask, view: View) -> Option<Review> {
         if self.busy() {
             None
-        } else if self.basis != *ask {
+        } else if !self.basis.asks_same(ask) {
             Some(Review::Changed)
         } else if self.view != view {
             Some(if self.unrecorded {
@@ -247,13 +276,16 @@ impl Draft {
     }
 
     /// What sending this draft would write, if it can be sent: the option and the trimmed note,
-    /// left out if it is empty, in the opening of the board that it was composed in.
+    /// left out if it is empty, in the opening of the board that it was composed in. It names the
+    /// question's revision as `ask` shows it, so the host refuses it if the question has changed
+    /// since.
     pub fn answer(&self, ask: &Ask, view: View) -> Option<Answer> {
         self.can_send(ask, view).then(|| Answer {
             ask: ask.id.clone(),
-            rev: self.basis.rev,
+            rev: ask.rev,
             option: self.picked(ask).map(|index| ask.options[index].id.clone()),
             note: self.note.has_words().then(|| self.note.words().to_owned()),
+            confidence: self.confidence(ask),
             epoch: self.view.1,
         })
     }
@@ -666,6 +698,8 @@ pub(crate) enum Act {
 pub(crate) struct Answering {
     drafts: HashMap<String, Draft>,
     keys: Keys,
+    /// Where the user last took up an answer, and so where its caret shows while it has the keys.
+    pub place: Place,
     /// The last [`Keys::Compose`] session.
     sessions: u64,
     /// The pastes that wait for the clipboard, each in its draft's note, in the order they were
@@ -711,6 +745,11 @@ impl Answering {
     /// Keys go to `ask`'s draft.
     pub fn composing(&self, ask: &str) -> bool {
         matches!(&self.keys, Keys::Compose { ask: id, .. } if id == ask)
+    }
+
+    /// Keys type into `ask`'s note as `place` shows it.
+    pub fn typing_at(&self, ask: &str, place: Place) -> bool {
+        self.place == place && self.typing(ask)
     }
 
     /// Keys type into `ask`'s note.
@@ -918,6 +957,14 @@ impl Answering {
         }
     }
 
+    /// Gives `ask`'s answer the keys as a key that picks one of its options does, with nothing
+    /// picked if there is none in progress.
+    pub fn turn_to(&mut self, ask: &Ask) {
+        let view = self.view;
+        self.drafts.entry(ask.id.clone()).or_insert_with(|| Draft::blank(ask, view));
+        self.resume(&ask.id, false);
+    }
+
     pub fn resume(&mut self, ask: &str, typing: bool) {
         if self.draft(ask).is_some_and(|draft| !draft.busy()) {
             self.compose(ask, typing);
@@ -935,6 +982,27 @@ impl Answering {
             return;
         }
         draft.toggle(ask, index);
+        if !self.composing(&ask.id) {
+            self.compose(&ask.id, false);
+        }
+    }
+
+    /// Says how sure the user is, from 0 to 1, or no longer says it, starting an answer if there is
+    /// none.
+    pub fn set_confidence(&mut self, ask: &Ask, sure: Option<f64>) {
+        let view = self.view;
+        let draft = self
+            .drafts
+            .entry(ask.id.clone())
+            .or_insert_with(|| Draft::blank(ask, view));
+        if draft.busy() || !ask.ask_confidence {
+            return;
+        }
+        let sure = sure.map(|sure| ((sure.clamp(0., 1.) * 100. / SURE_STEP).round() * SURE_STEP) as u8);
+        if draft.confidence != sure {
+            draft.confidence = sure;
+            draft.edited();
+        }
         if !self.composing(&ask.id) {
             self.compose(&ask.id, false);
         }
@@ -995,6 +1063,22 @@ impl Answering {
         }
     }
 
+    /// `ask` is being dismissed, and `task` waits for the host's reply. What the user composed for
+    /// it stays, should the host refuse.
+    pub fn dismissing(&mut self, ask: &Ask, task: Task<()>) {
+        let view = self.view;
+        let draft = self
+            .drafts
+            .entry(ask.id.clone())
+            .or_insert_with(|| Draft::blank(ask, view));
+        draft.dismissed = Some(view);
+        draft.phase = Phase::Sending;
+        draft.task = Some(task);
+        if self.composing(&ask.id) {
+            self.hand(Keys::Browse);
+        }
+    }
+
     /// The host's verdict on `ask`'s answer, or why it went unsent. A recorded answer hands the
     /// keys back to the drawer. Returns whether the draft is still there to show it.
     pub fn settle(&mut self, ask: &str, outcome: Result<(), String>) -> bool {
@@ -1019,18 +1103,43 @@ impl Answering {
         draft.task = None;
         draft.phase = match outcome {
             Ok(()) => Phase::Sent,
-            Err(problem) => Phase::Failed(problem),
+            Err(problem) => {
+                draft.dismissed = None;
+                Phase::Failed(problem)
+            }
         };
         true
     }
 
-    /// The highlight moved to `cursor`: an answer keeps the keys only on its own row.
+    /// The highlight moved to `cursor`: an answer composed in the drawer keeps the keys only on its
+    /// own row.
     pub fn highlight(&mut self, cursor: Option<&str>) {
-        if let Keys::Compose { ask, .. } = &self.keys
-            && cursor != Some(ask.as_str())
-        {
+        self.keep_at(Place::Panel, cursor);
+    }
+
+    /// `selected` is the one selected tile: an answer composed on a tile keeps the keys only while
+    /// that is the tile. Returns whether it lost them.
+    pub fn follow_selection(&mut self, selected: Option<&str>) -> bool {
+        self.keep_at(Place::Tile, selected)
+    }
+
+    /// A press on the board, off a question's controls: what the user types next is no longer meant
+    /// for a question that left its tile while its note had the keys.
+    pub fn leave_tile(&mut self, selected: Option<&str>) -> bool {
+        if self.place == Place::Tile && self.keys == Keys::Orphaned {
+            self.hand(Keys::Browse);
+            return true;
+        }
+        self.follow_selection(selected)
+    }
+
+    fn keep_at(&mut self, place: Place, at: Option<&str>) -> bool {
+        let gone = self.place == place
+            && matches!(&self.keys, Keys::Compose { ask, .. } if at != Some(ask.as_str()));
+        if gone {
             self.hand(Keys::Browse);
         }
+        gone
     }
 
     /// The drawer closed, or the user clicked a row: the keys go back to the drawer.
@@ -1107,9 +1216,9 @@ impl Answering {
             self.hand(keys);
         }
         for draft in self.drafts.values_mut() {
-            if matches!(draft.phase, Phase::Sent) && draft.view < view {
+            if matches!(draft.phase, Phase::Sent) && draft.dismissed.unwrap_or(draft.view) < view {
                 draft.phase = Phase::Ready;
-                draft.unrecorded = true;
+                draft.unrecorded = draft.dismissed.take().is_none();
             }
         }
     }
@@ -1203,6 +1312,11 @@ impl Answering {
         }
         let options = ask.options.len();
         match stroke.key.as_str() {
+            key @ ("left" | "right") if ask.ask_confidence => {
+                let sure = draft.confidence.unwrap_or(50);
+                let sure = if key == "left" { sure.saturating_sub(SURER) } else { sure + SURER };
+                self.set_confidence(ask, Some(f64::from(sure) / 100.));
+            }
             "up" | "k" if options > 0 => draft.step(ask, true),
             "down" | "j" if options > 0 => draft.step(ask, false),
             // Every digit picks while there are options to pick, so none of them zooms: one past
@@ -1439,20 +1553,16 @@ pub(crate) fn explain(error: &TransportError) -> String {
     match error {
         TransportError::Server { code, message } => match code.as_str() {
             "invalid_params" => match closed_as(message) {
-                Some(status) => format!("Already {status}: the host closed this ask first."),
-                None => format!("The host refused this answer: {message}"),
+                Some(status) => format!("Already {status}"),
+                None => format!("Refused: {message}"),
             },
-            "conflict" => "The ask changed on the host. Look again, then answer.".into(),
-            "not_found" => "This ask is gone from the host.".into(),
-            "too_large" => {
-                "Too large for the host to keep: nothing was recorded. Shorten the note, then answer again.".into()
-            }
-            _ => format!("The host refused this answer ({code}): {message}"),
+            "conflict" => "Changed on the host".into(),
+            "not_found" => "Gone from the host".into(),
+            "too_large" => "Not sent: the note is too large".into(),
+            _ => format!("Refused ({code}): {message}"),
         },
-        TransportError::Unsent => "Not connected: nothing was sent. Reconnect, then answer again.".into(),
-        TransportError::Unconfirmed => {
-            "The connection ended before the host replied. Reconnect and check whether the ask is still open.".into()
-        }
+        TransportError::Unsent => "Not sent: not connected".into(),
+        TransportError::Unconfirmed => "Connection lost: may not have arrived".into(),
         other => other.to_string(),
     }
 }
@@ -1494,6 +1604,7 @@ mod tests {
             frame: None,
             options,
             context: vec![],
+            ask_confidence: false,
             expires_at: None,
         }
     }
@@ -2051,6 +2162,7 @@ mod tests {
             rev: 7,
             option: None,
             note: Some("go\nnow".into()),
+            confidence: None,
             epoch: 3,
         };
         assert_eq!(draft.answer(&ask, view), Some(note.clone()));
@@ -2359,6 +2471,7 @@ mod tests {
                 rev: 8,
                 option: Some("now".into()),
                 note: None,
+                confidence: None,
                 epoch: 0,
             })
         );
@@ -2400,6 +2513,110 @@ mod tests {
             Phase::Ready
         ));
         assert_eq!(answering.confirm(changed), Act::Send("obj_ship".into()));
+    }
+
+    #[test]
+    fn an_answer_picked_on_a_tile_is_reviewed_once_its_question_changes_but_not_once_it_moves() {
+        let first = [ship()];
+        let mut answering = Answering { place: Place::Tile, ..Default::default() };
+        answering.click_option(&first[0], 1);
+        // Dragging the tile, or resizing it to read it whole, is a revision of the same question.
+        let moved = [Ask {
+            rev: 8,
+            frame: Some(easl_desktop::Frame { x: 40., y: 0., w: 460., h: 400. }),
+            ..ship()
+        }];
+        answering.install(&moved, (0, 0));
+        assert_eq!(answering.review(&moved[0]), None);
+        assert_eq!(answering.answer(&moved[0]).map(|answer| answer.rev), Some(8));
+
+        // The host swaps what the options say, and keeps their IDs.
+        let mut options = moved[0].options.clone();
+        let (now, later) = (options[0].label.clone(), options[1].label.clone());
+        (options[0].label, options[1].label) = (later, now);
+        let changed = [Ask { rev: 9, options, ..moved[0].clone() }];
+        answering.install(&changed, (0, 0));
+        assert_eq!(answering.review(&changed[0]), Some(Review::Changed));
+        assert_eq!(answering.answer(&changed[0]), None);
+        assert_eq!(answering.confirm(&changed[0]), Act::Changed, "the first press only keeps it");
+        assert_eq!(answering.confirm(&changed[0]), Act::Send("obj_ship".into()));
+        assert_eq!(answering.answer(&changed[0]).map(|answer| answer.rev), Some(9));
+    }
+
+    #[test]
+    fn a_confidence_goes_only_once_said_and_only_to_a_question_that_asks_for_it() {
+        let asks = [Ask { ask_confidence: true, ..ship() }];
+        let mut answering = Answering::default();
+        answering.click_option(&asks[0], 0);
+        assert_eq!(answering.answer(&asks[0]).unwrap().confidence, None, "never said");
+        // The first key moves it from the middle, where the slider shows it.
+        press(&mut answering, &asks, &["right", "right"]);
+        assert_eq!(answering.answer(&asks[0]).unwrap().confidence, Some(70));
+        press(&mut answering, &asks, &["right"; 6]);
+        assert_eq!(answering.answer(&asks[0]).unwrap().confidence, Some(100));
+        press(&mut answering, &asks, &["left"; 12]);
+        assert_eq!(answering.answer(&asks[0]).unwrap().confidence, Some(0));
+        answering.set_confidence(&asks[0], Some(0.837));
+        assert_eq!(answering.answer(&asks[0]).unwrap().confidence, Some(85));
+        answering.set_confidence(&asks[0], None);
+        assert_eq!(answering.answer(&asks[0]).unwrap().confidence, None, "taken back");
+
+        // One said before the question stopped asking, which the host would refuse, stays behind.
+        answering.set_confidence(&asks[0], Some(0.5));
+        let plain = [ship()];
+        answering.install(&plain, (0, 0));
+        answering.confirm(&plain[0]);
+        assert_eq!(answering.answer(&plain[0]).unwrap().confidence, None);
+        assert_eq!(press(&mut answering, &plain, &["left"]), Act::Pass, "the arrow pans the board");
+    }
+
+    #[test]
+    fn a_dismissal_the_host_refuses_leaves_the_answer_and_one_the_board_lost_can_be_made_again() {
+        let asks = [ship()];
+        let mut answering = Answering::default();
+        answering.install(&asks, (1, 0));
+        answering.click_option(&asks[0], 1);
+        answering.dismissing(&asks[0], Task::ready(()));
+        assert_eq!(answering.keys(), &Keys::Browse);
+        assert!(!answering.can_send(&asks[0]), "one write at a time");
+        answering.settle("obj_ship", Err("Not sent".into()));
+        assert!(!answering.draft("obj_ship").unwrap().dismissed());
+        assert_eq!(answering.answer(&asks[0]).unwrap().option.as_deref(), Some("later"));
+
+        answering.dismissing(&asks[0], Task::ready(()));
+        answering.settle("obj_ship", Ok(()));
+        // Until the board shows it gone, it stays dismissed.
+        answering.install(&asks, (1, 0));
+        assert!(answering.draft("obj_ship").unwrap().busy());
+        // A board restored from an older copy shows it open.
+        answering.install(&asks, (1, 1));
+        let draft = answering.draft("obj_ship").unwrap();
+        assert!(!draft.busy() && !draft.dismissed());
+        assert_eq!(answering.review(&asks[0]), Some(Review::Reread), "nothing was answered");
+    }
+
+    #[test]
+    fn keys_typed_into_a_tile_stop_with_its_selection_and_the_drawer_does_not_take_them() {
+        let asks = [note_only(), badge()];
+        let mut answering = Answering { place: Place::Tile, ..Default::default() };
+        answering.click_note(&asks[0]);
+        type_into(&mut answering, &asks, "go");
+        // The drawer's highlight is on another row.
+        answering.highlight(Some("obj_badge"));
+        assert!(answering.typing_at("obj_note", Place::Tile) && !answering.typing_at("obj_note", Place::Panel));
+        assert!(!answering.follow_selection(Some("obj_note")));
+        assert!(answering.follow_selection(Some("obj_terminal")));
+        assert_eq!(answering.keys(), &Keys::Browse);
+        assert_eq!(note_text(&answering), "go");
+
+        // Its question closes while its note has the keys: they do nothing until a press elsewhere.
+        answering.click_note(&asks[0]);
+        answering.install(&asks[1..], (0, 0));
+        assert_eq!(press(&mut answering, &asks[1..], &["q"]), Act::Kept);
+        assert!(!answering.follow_selection(None));
+        assert_eq!(press(&mut answering, &asks[1..], &["q"]), Act::Kept);
+        assert!(answering.leave_tile(None));
+        assert_eq!(press(&mut answering, &asks[1..], &["q"]), Act::Pass);
     }
 
     #[test]
@@ -2491,6 +2708,7 @@ mod tests {
                 rev: 7,
                 option: Some("now".into()),
                 note: Some("for shipping only".into()),
+                confidence: None,
                 epoch: 2,
             })
         );
@@ -2747,6 +2965,7 @@ mod tests {
                 rev: 7,
                 option: None,
                 note: Some("maybe".into()),
+                confidence: None,
                 epoch: 0,
             })
         );
@@ -2801,13 +3020,10 @@ mod tests {
             ))
         };
         for status in ["answered", "cancelled", "expired"] {
-            assert_eq!(
-                closed(status),
-                format!("Already {status}: the host closed this ask first.")
-            );
+            assert_eq!(closed(status), format!("Already {status}"));
         }
-        assert!(explain(&server("conflict", "rev mismatch")).contains("changed"));
-        assert!(explain(&server("not_found", "object obj_a")).contains("gone"));
+        assert!(explain(&server("conflict", "rev mismatch")).contains("Changed"));
+        assert!(explain(&server("not_found", "object obj_a")).contains("Gone"));
         assert!(
             explain(&server(
                 "invalid_params",
@@ -2817,10 +3033,10 @@ mod tests {
         );
         assert!(explain(&server("unavailable", "app not running")).contains("(unavailable)"));
         assert!(
-            explain(&server("too_large", "obj_a would be 41943200 bytes")).contains("Too large")
+            explain(&server("too_large", "obj_a would be 41943200 bytes")).contains("too large")
         );
-        assert!(explain(&TransportError::Unsent).contains("nothing was sent"));
-        assert!(explain(&TransportError::Unconfirmed).contains("before the host replied"));
+        assert!(explain(&TransportError::Unsent).contains("Not sent"));
+        assert!(explain(&TransportError::Unconfirmed).contains("may not have arrived"));
     }
 
     /// The review of the answer path pasted 40 MiB four times and pressed Enter: the window's

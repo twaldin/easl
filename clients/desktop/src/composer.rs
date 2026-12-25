@@ -9,7 +9,7 @@ use super::canvas_edit::Selection;
 use super::find::rank_query;
 use super::{ChromeTextSize, field_frame, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
-use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE};
+use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE, rgb};
 use crate::terminal::{
     BracketedPaste, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, PastePermit, PasteReceipt,
     PendingPaste,
@@ -19,7 +19,7 @@ use crate::text_input::{
     To, Waiting,
 };
 use easl_desktop::{BoardObject, Host, Kind, Link, Scene, TransportError};
-use gpui::{Context, Div, Keystroke, MouseButton, Pixels, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, Div, Keystroke, MouseButton, Pixels, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -50,6 +50,8 @@ pub(super) struct Item {
     pub excerpt: String,
     pub terminal: bool,
     pub agent: bool,
+    /// A terminal whose agent takes mentions beside a prompt. Another one gets them as text.
+    pub takes_mentions: bool,
     pub x: f64,
     pub y: f64,
 }
@@ -72,7 +74,8 @@ impl Item {
             path,
             excerpt: excerpt_of(excerpt),
             terminal: object.kind == Kind::Terminal,
-            agent: object.kind == Kind::Terminal && object.model().is_some(),
+            agent: object.runs_agent(),
+            takes_mentions: object.takes_mentions(),
             x: object.frame.x,
             y: object.frame.y,
         }
@@ -952,6 +955,8 @@ pub(super) struct Call {
     pub method: &'static str,
     pub params: Value,
     pub timeout: Duration,
+    /// Mentions to write before the text once they are read, as the target takes none beside it.
+    pub written: Vec<Staged>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1380,7 +1385,7 @@ impl Composer {
         self.remember_targets();
     }
 
-    fn mention_target<'a>(
+    pub(super) fn mention_target<'a>(
         &'a self, scene: &'a Scene, typing: Option<&'a str>, selected: Option<&'a str>,
     ) -> Option<&'a str> {
         let terminal = |id: &&str| scene.terminal(id).is_some();
@@ -1392,12 +1397,36 @@ impl Composer {
             dock.filter(terminal)
                 .or_else(|| selected.filter(terminal))
                 .or_else(|| choose_target(
-                    || scene.drawn_terminals().map(|tile| (tile.id.as_str(), tile.model().is_some())),
+                    || scene.drawn_terminals().map(|tile| (tile.id.as_str(), tile.runs_agent())),
                     None,
                     self.last_agent.as_deref(),
                     self.last_terminal.as_deref(),
                 ))
         })
+    }
+
+    /// Terminal `id` took the keys: the bar sends to it from now on, or, if it runs no agent, to
+    /// the agent that had them last. A target picked for a draft holds.
+    fn terminal_focused(&mut self, id: &str, agent: bool) {
+        if agent {
+            self.last_agent = Some(id.to_owned());
+        }
+        self.last_terminal = Some(id.to_owned());
+        let drafted = self.input.len() != 0 || !self.tokens.is_empty();
+        if self.recall.is_some() || !self.inflight.is_empty() || self.targets_chosen && drafted {
+            return;
+        }
+        let known = |id: &&str| self.items.iter().any(|item| item.terminal && item.id == **id);
+        let target = self.last_agent.as_deref().filter(|last| agent || known(last)).unwrap_or(id);
+        if self.targets.iter().ne([target]) {
+            let target = target.to_owned();
+            self.targets_edited_at = self.ticket;
+            // An empty bar picks its target as it opens.
+            let shown = !self.targets.is_empty() || drafted;
+            self.targets.clear();
+            self.targets.extend(shown.then_some(target));
+        }
+        self.targets_chosen = false;
     }
 
     fn edit_targets(&mut self) {
@@ -1844,6 +1873,7 @@ impl Composer {
                 method: "agent.prompt_epoch",
                 params: json!({}),
                 timeout: EPOCH_TIMEOUT,
+                written: Vec::new(),
             }],
         )
     }
@@ -1909,7 +1939,7 @@ impl Composer {
     }
 
     pub(super) fn render(
-        &self, footer: f64, drawer_width: f32, canvas_height: Pixels, chrome: ChromeTextSize, cx: &Context<super::Viewer>,
+        &self, footer: f64, [left, right]: [f32; 2], canvas_height: Pixels, chrome: ChromeTextSize, cx: &Context<super::Viewer>,
     ) -> Div {
         let title = self.target_label();
         let mut panel = div()
@@ -2001,8 +2031,8 @@ impl Composer {
         div()
             .absolute()
             .bottom(px(footer as f32))
-            .left_0()
-            .right(px(drawer_width))
+            .left(px(left))
+            .right(px(right))
             .px_3()
             .pb_2()
             .child(panel)
@@ -2024,10 +2054,7 @@ impl Composer {
         let phase = self.phase().map(|phase| match phase {
             Phase::Sending => "Sending…".into(),
             Phase::Checking => "Delivery unknown, checking…".into(),
-            Phase::Delivered { receipt, legacy: true } => {
-                format!("Delivered ({receipt}). This host cannot reconcile a lost reply.")
-            }
-            Phase::Delivered { receipt, legacy: false } => format!("Delivered ({receipt})"),
+            Phase::Delivered { .. } => "Delivered".into(),
             Phase::NotDelivered { detail } => format!("Not delivered. {detail}"),
             Phase::Unconfirmed { detail, .. } => detail.clone(),
         });
@@ -2049,7 +2076,7 @@ impl Composer {
             } else {
                 ERROR
             }))
-            .child(div().flex_1().child(text));
+            .child(div().flex_1().min_w_0().child(text));
         if self.phase().is_some() && self.can_retry() {
             let board = self.board.clone();
             row = row.child(action_button("Retry", chrome, cx, move |viewer, cx| {
@@ -2096,6 +2123,8 @@ impl Composer {
         let order = token.order;
         let detail = if token.excerpt.is_empty() {
             token.location.clone()
+        } else if token.location == token.object {
+            token.excerpt.clone()
         } else {
             format!("{} · {}", token.location, token.excerpt)
         };
@@ -2265,17 +2294,35 @@ impl Composer {
                             }
                         }),
                     )
-                    .child(if on { "✓" } else { " " })
-                    .child(item.label())
-                    .child(
+                    .child(div().w(chrome.px(14.)).flex_none().child(if on { "✓" } else { "" }))
+                    .child(div().text_size(chrome.px(13.)).child(item.label()))
+                    .children(terminals.iter().any(|other| other.id != item.id && other.title == item.title).then(|| {
                         div()
                             .text_size(chrome.px(11.))
                             .text_color(rgb(MUTED))
-                            .child(item.id.clone()),
-                    ),
+                            .child(item.id.clone())
+                    })),
             );
         }
         col
+    }
+
+    /// Whether the bar has something to show while it lacks the keys.
+    pub(super) fn in_use(&self) -> bool {
+        self.input.len() != 0 || !self.tokens.is_empty() || !self.targets.is_empty() || self.notice.is_some()
+            || !self.inflight.is_empty() || self.approved.is_some()
+    }
+
+    /// Why each target that refused did, by its name on the board.
+    fn failures(&self, targets: &[(String, TargetState)]) -> String {
+        targets.iter().filter_map(|(target, state)| match state {
+            TargetState::Refused { detail } => {
+                let name = self.items.iter().find(|item| item.id == *target).map(|item| item.title.as_str())
+                    .filter(|title| !title.is_empty()).unwrap_or(target);
+                Some(format!("{name}: {detail}"))
+            }
+            _ => None,
+        }).collect::<Vec<_>>().join("; ")
     }
 
     fn target_label(&self) -> String {
@@ -2620,9 +2667,11 @@ impl Composer {
         for index in approved.targets {
             let target = &ledger.targets[index].0;
             let submission = epoch.map(|_| submission_id());
+            let writes = self.items.iter().any(|item| item.id == *target && !item.takes_mentions);
             let staged = saved
                 .tokens
                 .iter()
+                .filter(|_| !writes)
                 .map(|token| {
                     let id = format!("men_{}", unique_tail());
                     (id, token.clone())
@@ -2656,9 +2705,22 @@ impl Composer {
                 method: "agent.prompt",
                 params,
                 timeout: PROMPT_TIMEOUT,
+                written: if writes { saved.tokens.clone() } else { Vec::new() },
             });
         }
         calls
+    }
+
+    /// Puts `mentions` before the text of `call`, and of what later asks for its receipt.
+    fn write_mentions(&mut self, call: &mut Call, mut mentions: String) {
+        mentions.push_str(call.params["text"].as_str().unwrap_or_default());
+        call.params["text"] = mentions.into();
+        call.written.clear();
+        if let CallKind::Prompt { submission } = &call.kind
+            && let Some(index) = self.inflight_index(submission.as_deref())
+        {
+            self.inflight[index].params["text"] = call.params["text"].clone();
+        }
     }
 
     fn land_epoch(&mut self, result: Result<Value, Fault>) -> Vec<Call> {
@@ -2793,6 +2855,7 @@ impl Composer {
             method: "agent.prompt",
             params,
             timeout: PROMPT_TIMEOUT,
+            written: Vec::new(),
         })
     }
 
@@ -2801,7 +2864,7 @@ impl Composer {
     }
 
     fn checking_phase(&mut self, ledger: &Submission) {
-        let detail = failures(&ledger.targets);
+        let detail = self.failures(&ledger.targets);
         let phase = if detail.is_empty() {
             if self.inflight.iter().any(|attempt| matches!(ledger.targets[attempt.target].1, TargetState::Checking)) {
                 Phase::Checking
@@ -2829,7 +2892,7 @@ impl Composer {
         let legacy_lost = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::LegacyLost));
         let unknown = ledger.targets.iter().any(|(_, state)| matches!(state, TargetState::Checking | TargetState::Unknown));
         let phase = if refused {
-            let detail = failures(&ledger.targets);
+            let detail = self.failures(&ledger.targets);
             let suffix = if unknown || legacy_lost {
                 "Delivery unknown for other targets. Retry sends only to the refused targets."
             } else {
@@ -3359,13 +3422,6 @@ fn needs_reconcile(attempt: &Inflight, state: &TargetState) -> bool {
     attempt.submission.is_some() && matches!(state, TargetState::Checking | TargetState::Unknown)
 }
 
-fn failures(targets: &[(String, TargetState)]) -> String {
-    targets.iter().filter_map(|(target, state)| match state {
-        TargetState::Refused { detail } => Some(format!("{target}: {detail}")),
-        _ => None,
-    }).collect::<Vec<_>>().join("; ")
-}
-
 fn chip_range(text: &str, mut at: usize) -> Range<usize> {
     let mut end = at + MARK.len_utf8();
     if text[end..].starts_with(' ') {
@@ -3553,6 +3609,14 @@ impl super::Viewer {
         cx.notify();
     }
 
+    /// Gives terminal `id` the keys.
+    pub(super) fn type_in_terminal(&mut self, id: String) {
+        if let Some(object) = self.scene.as_ref().and_then(|scene| scene.terminal(&id)) {
+            self.composer.terminal_focused(&id, object.runs_agent());
+        }
+        self.terminals.focus(id);
+    }
+
     pub(super) fn stage_selection_mentions(&mut self, cx: &mut Context<Self>) {
         self.edits.notice = match &self.scene {
             Some(scene) => self.composer.stage_selection(scene, &self.selection).err().map(Into::into),
@@ -3595,20 +3659,10 @@ impl super::Viewer {
         let target = self.composer.mention_target(scene, self.terminals.typing(), self.selection.single())
             .ok_or("No terminal to paste into. Focus a terminal or choose a prompt target.")?
             .to_owned();
-        let block = MentionBlock::snapshot(
-            &self.composer.board.1, &self.composer.root, &target, &self.composer.tokens, scene,
-        )?;
         let (link, epoch) = (self.link, scene.epoch);
-        let host = self.host.clone();
+        let text = self.mentions_text(scene, &target, &self.composer.tokens)?;
         let (permit, receipt) = self.composer.track_mention_paste(&target);
-        let prepared = cx.background_executor().spawn(async move {
-            const NOTE_UNAVAILABLE: &str = "Couldn't read a mentioned note. Mentions were kept.";
-            let host = host.as_ref();
-            block.render(|ids| async move {
-                let notes = host.ok_or(NOTE_UNAVAILABLE)?.notes(epoch, ids).await.map_err(|_| NOTE_UNAVAILABLE)?;
-                Ok(notes.into_iter().map(|note| note.markdown).collect())
-            }).await.map(|text| BracketedPaste::new(&text))
-        });
+        let prepared = cx.background_executor().spawn(async move { text.await.map(|text| BracketedPaste::new(&text)) });
         cx.spawn(async move |this, cx| {
             let result = smol::future::or(receipt.received(), async {
                 // Dropping the reads on their deadline sends no window of notes not yet asked for.
@@ -3642,6 +3696,40 @@ impl super::Viewer {
             });
         }).detach();
         Ok(())
+    }
+
+    /// Reads what `tokens` mention for the agent in `target`, as text. Not on the UI thread: the
+    /// block can be a megabyte.
+    fn mentions_text(
+        &self, scene: &Scene, target: &str, tokens: &[Staged],
+    ) -> Result<impl Future<Output = Result<String, &'static str>> + Send + use<>, &'static str> {
+        const NOTE_UNAVAILABLE: &str = "Couldn't read a mentioned note. Mentions were kept.";
+        let block = MentionBlock::snapshot(&scene.board, &self.composer.root, target, tokens, scene)?;
+        let (host, epoch) = (self.host.clone(), scene.epoch);
+        Ok(async move {
+            let host = host.as_ref();
+            block.render(|ids| async move {
+                let notes = host.ok_or(NOTE_UNAVAILABLE)?.notes(epoch, ids).await.map_err(|_| NOTE_UNAVAILABLE)?;
+                Ok(notes.into_iter().map(|note| note.markdown).collect())
+            }).await
+        })
+    }
+
+    /// The mentions to write into a prompt to a terminal that takes none beside it.
+    fn prompt_mentions(&self, call: &Call, cx: &Context<Self>) -> Task<Result<String, &'static str>> {
+        let text = self.scene.as_ref()
+            .filter(|scene| !scene.closed && scene.board == self.composer.board.1 && call.params["board"] == scene.board)
+            .ok_or("The board changed. Nothing was sent.")
+            .and_then(|scene| self.mentions_text(scene, call.params["target"].as_str().unwrap_or_default(), &call.written));
+        match text {
+            Ok(text) => cx.background_executor().spawn(async move {
+                smol::future::or(text, async {
+                    smol::Timer::after(MENTION_READ_TIMEOUT).await;
+                    Err(MENTION_READ_TIMED_OUT)
+                }).await
+            }),
+            Err(why) => Task::ready(Err(why)),
+        }
     }
 
     pub(super) fn composer_key(
@@ -3707,14 +3795,28 @@ impl super::Viewer {
         cx.background_executor().spawn(worker).detach();
         cx.spawn(async move |this, cx| {
             let mut pending = std::collections::VecDeque::from(calls);
-            while let Some(call) = pending.pop_front() {
+            while let Some(mut call) = pending.pop_front() {
                 let reconcile = matches!(call.kind, CallKind::Reconcile { .. });
+                let mut unread = None;
+                if !call.written.is_empty() {
+                    let Ok(mentions) = this.update(cx, |viewer, cx| viewer.prompt_mentions(&call, cx)) else { return };
+                    match mentions.await {
+                        Ok(text) => {
+                            if this.update(cx, |viewer, _| viewer.composer.write_mentions(&mut call, text)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(why) => unread = Some(why),
+                    }
+                }
                 let Ok(current) = this.update(cx, |viewer, _| {
                     viewer.link == generation && viewer.host.is_some()
                 }) else {
                     return;
                 };
-                let result = if current {
+                let result = if let Some(why) = unread {
+                    Err(TransportError::Server { code: "unavailable".into(), message: why.into() })
+                } else if current {
                     prompt
                         .call(
                             format!("composer-{}", composer_rpc()),

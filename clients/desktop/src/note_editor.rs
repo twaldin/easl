@@ -5,10 +5,10 @@
 //! once the host changes it, before Save goes over it.
 
 use super::canvas_edit::{Finished, saved};
-use super::{Availability, ChromeTextSize, Viewer, center, chrome_heading, editable, modal};
+use super::{Availability, ChromeTextSize, Viewer, chrome_heading, editable, modal};
 use crate::answering::{NOTE_BYTES, Pasted, View, byte_size};
 use crate::clipboard;
-use crate::palette::{ERROR, FOCUS_RING, HAIRLINE, INK, MUTED, RAISED, STALE, TILE, drawing_color};
+use crate::palette::{ERROR, FOCUS_RING, HAIRLINE, INK, MUTED, RAISED, STALE, TILE, drawing_color, rgb};
 use crate::text_input::{
     self, Commit, Composing, Composition, Edit, Heard, Kept, Key, LINE, LINES, TextInput, Waiting,
     utf16_bytes,
@@ -20,8 +20,7 @@ use easl_desktop::{
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, EntityInputHandler,
     Keystroke, MouseButton, MouseDownEvent, Pixels, Point, SharedString, UTF16Selection, Window,
-    canvas, div, prelude::*, px, rgb,
-};
+    canvas, div, prelude::*, px, };
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -50,6 +49,11 @@ enum Subject {
     Note,
     Group,
     Shape,
+}
+
+/// Whether the editor writes `object`'s text.
+pub(super) fn holds_text(object: &BoardObject) -> bool {
+    Subject::of(object).is_some()
 }
 
 impl Subject {
@@ -1420,7 +1424,7 @@ impl Viewer {
         if self.edit_scene().is_none() {
             self.edits.notice = Some("Board editing is unavailable.".into());
         } else if !self.edits.busy() {
-            let middle = self.camera.world(center(self.viewport(window)));
+            let middle = self.new_tile_middle(self.viewport(window), NEW_NOTE);
             self.open_editor(NoteEditor::create(middle), window, cx);
         }
     }
@@ -1660,7 +1664,8 @@ impl Viewer {
     /// created, and keeps its text, saying why, if the write did not land.
     pub(super) fn finish_edit(&mut self, finished: Finished) {
         match finished {
-            Finished::Grouped(id) | Finished::Browser(id) | Finished::Code(id) | Finished::Changes(id) => self.selection.select(&id),
+            Finished::Grouped(id) | Finished::Browser(id) | Finished::Code(id) | Finished::Changes(id)
+            | Finished::Editor(id) => self.selection.select(&id),
             Finished::Drawn(id) if self.tool == super::Tool::Select => self.selection.select(&id),
             Finished::Drawn(_) => {}
             Finished::GoToCode(outcome) => self.finish_go_to_code(outcome),

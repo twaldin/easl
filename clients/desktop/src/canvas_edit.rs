@@ -132,7 +132,7 @@ impl Selection {
         self.0.extend(ids.map(str::to_owned));
     }
 
-    fn objects<'a>(&'a self, scene: &'a Scene) -> impl Iterator<Item = &'a BoardObject> {
+    pub(super) fn objects<'a>(&'a self, scene: &'a Scene) -> impl Iterator<Item = &'a BoardObject> {
         scene
             .on_board()
             .filter(|object| !object.archived() && self.contains(&object.id))
@@ -424,6 +424,16 @@ impl Viewer {
             }
             Ok(None) => {}
             Err(notice) => self.edits.notice = Some(notice.into()),
+        }
+    }
+
+    /// Zooms the content of what is selected, which a tile that has the keyboard always is.
+    pub(super) fn zoom_content(&mut self, zoom: ContentZoom) {
+        if self.edit_scene().is_some() {
+            self.edits.queue_zoom(&self.selection, zoom);
+            self.drain_edits();
+        } else {
+            self.edits.notice = Some("Board editing is unavailable.".into());
         }
     }
 
@@ -1272,6 +1282,7 @@ struct Pending {
 enum QueuedEdit {
     Ink(SavedStroke),
     Style(Selection, DrawingChange),
+    Zoom(Selection, ContentZoom),
     Replay(Replay),
 }
 
@@ -1281,8 +1292,54 @@ struct StyleTarget {
     after: DrawingChange,
 }
 
+/// Zoom Content In, Out, or to a level in thousandths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContentZoom {
+    In,
+    Out,
+    To(u32),
+}
+
+impl ContentZoom {
+    /// The levels that In and Out step through, in thousandths: a browser's.
+    const LEVELS: [u32; 17] = [250, 330, 500, 670, 750, 800, 900, 1000, 1100, 1250, 1500, 1750, 2000, 2500, 3000, 4000, 5000];
+
+    /// The level it takes `level` to, if that is another one.
+    pub fn step(self, level: u32) -> Option<u32> {
+        match self {
+            Self::In => Self::LEVELS.into_iter().find(|&next| next > level),
+            Self::Out => Self::LEVELS.into_iter().rev().find(|&next| next < level),
+            Self::To(next) => (next != level).then_some(next),
+        }
+    }
+
+    /// The content zoom of `object`, if it has one that shows: a text shape's is its text's size.
+    pub fn level(object: &BoardObject) -> Option<u32> {
+        let zoom = match object.kind {
+            Kind::Terminal | Kind::Browser | Kind::Code | Kind::Changes | Kind::Note | Kind::Html | Kind::Question => object.content_zoom,
+            Kind::Shape => object.shape().filter(|shape| shape.kind == ShapeKind::Text)?.text_size,
+            _ => return None,
+        };
+        Some((zoom * 1000.).round() as u32)
+    }
+
+    /// What it changes of `object`, and from what.
+    fn change(self, object: &BoardObject) -> Option<(DrawingChange, DrawingChange)> {
+        let level = Self::level(object)?;
+        let next = self.step(level)?;
+        if object.kind != Kind::Shape {
+            return Some((DrawingChange::Zoom(level), DrawingChange::Zoom(next)));
+        }
+        let grown = f64::from(next) / f64::from(level);
+        let frame = Frame { w: object.frame.w * grown, h: object.frame.h * grown, ..object.frame };
+        Some((DrawingChange::TextSize(level, object.frame), DrawingChange::TextSize(next, frame)))
+    }
+}
+
 fn current_style(object: &BoardObject, change: DrawingChange) -> Option<DrawingChange> {
     match change {
+        DrawingChange::Zoom(_) => ContentZoom::level(object).map(DrawingChange::Zoom),
+        DrawingChange::TextSize(..) => ContentZoom::level(object).map(|size| DrawingChange::TextSize(size, object.frame)),
         DrawingChange::Color(_) => object.shape().map(|shape| shape.color)
             .or_else(|| object.arrow().map(|arrow| arrow.color)).map(DrawingChange::Color),
         DrawingChange::Fill(_) => object.shape()
@@ -1297,6 +1354,8 @@ enum PendingAction {
     /// notice says once the host takes it.
     Note(&'static str),
     Terminal,
+    /// The terminal of Edit Here.
+    Editor,
     Browser,
     Changes,
     Code { go_to: bool },
@@ -1337,6 +1396,7 @@ pub(super) enum Finished {
     Grouped(String),
     Pasted { ids: Vec<String>, group: Option<String>, bounds: Frame, first: Frame },
     Terminal(String),
+    Editor(String),
     Drawn(String),
     Browser(String),
     Changes(String),
@@ -1560,6 +1620,7 @@ impl Edits {
                 ..
             } => PendingAction::Delete,
             EditAction::CreateTerminal { .. } => PendingAction::Terminal,
+            EditAction::RunTerminal { .. } => PendingAction::Editor,
             EditAction::CreateDrawing {
                 drawing: Drawing::Rect | Drawing::Ellipse | Drawing::Arrow { .. },
                 ..
@@ -1646,6 +1707,12 @@ impl Edits {
         }
     }
 
+    pub fn queue_zoom(&mut self, selection: &Selection, zoom: ContentZoom) {
+        if selection.len() != 0 {
+            self.queued.push_back((QueuedEdit::Zoom(selection.clone(), zoom), self.stroke_failure));
+        }
+    }
+
     pub fn queue_replay(&mut self, direction: Replay) {
         if self.queued.iter().filter(|(edit, _)| matches!(edit, QueuedEdit::Replay(_))).count() >= REPLAY_LIMIT {
             self.notice = Some("Undo and redo queue is full.".into());
@@ -1667,16 +1734,18 @@ impl Edits {
                     Some(self.request(scene.epoch, self.next, stroke.action(), PendingAction::Ink(stroke)))
                 }
                 QueuedEdit::Style(selection, change) => {
-                    let targets: Vec<_> = selection.objects(scene).filter_map(|object| {
+                    let targets = selection.objects(scene).filter_map(|object| {
                         let before = current_style(object, change)?;
                         (before != change).then(|| StyleTarget { id: object.id.clone(), before, after: change })
                     }).collect();
-                    if targets.is_empty() {
-                        continue;
-                    }
-                    let action = Self::style_action(scene, &targets, Replay::Redo).0.unwrap();
-                    self.next += 1;
-                    Some(self.request(scene.epoch, self.next, action, PendingAction::Style(targets)))
+                    self.restyle(scene, targets)
+                }
+                QueuedEdit::Zoom(selection, zoom) => {
+                    let targets = selection.objects(scene).filter_map(|object| {
+                        let (before, after) = zoom.change(object)?;
+                        Some(StyleTarget { id: object.id.clone(), before, after })
+                    }).collect();
+                    self.restyle(scene, targets)
                 }
             };
             if let Some(pending) = &mut self.pending {
@@ -1685,6 +1754,12 @@ impl Edits {
             }
         }
         None
+    }
+
+    fn restyle(&mut self, scene: &Scene, targets: Vec<StyleTarget>) -> Option<Edit> {
+        let action = Self::style_action(scene, &targets, Replay::Redo).0?;
+        self.next += 1;
+        Some(self.request(scene.epoch, self.next, action, PendingAction::Style(targets)))
     }
 
     fn style_action(
@@ -1828,6 +1903,10 @@ impl Edits {
                 self.notice = Some("Terminal created.".into());
                 return Finished::Terminal(id);
             }
+            (PendingAction::Editor, Ok(EditOutcome::Created(id))) => {
+                self.landed(pending.step);
+                return Finished::Editor(id);
+            }
             (PendingAction::Browser, Ok(EditOutcome::Created(id))) => {
                 self.landed(pending.step);
                 self.notice = Some("Browser created.".into());
@@ -1861,7 +1940,15 @@ impl Edits {
             }
             (PendingAction::Style(targets), Ok(EditOutcome::Updated)) => {
                 self.landed(pending.step);
+                let level = match targets[0].after {
+                    DrawingChange::Zoom(level) | DrawingChange::TextSize(level, _) => Some(level),
+                    _ => None,
+                };
                 self.styles.insert(pending.step, targets);
+                if let Some(level) = level {
+                    self.notice = Some(format!("Content zoom {}%", (level + 5) / 10).into());
+                    return Finished::Edit;
+                }
                 "Drawing style updated."
             }
             (PendingAction::StyleReplay { direction, skipped }, Ok(EditOutcome::Updated)) => {
@@ -2555,6 +2642,49 @@ mod tests {
             assert_eq!(redo.action, EditAction::Batch { rev: 3, edit: BatchEdit::Restyle {
                 changes: vec![("obj_untouched".into(), 3, change)],
             } });
+        }
+    }
+
+    #[test]
+    fn content_zoom_steps_within_its_limits_and_undo_goes_back_to_each_tiles_own() {
+        let board = |note: serde_json::Value, revision: u64| {
+            let objects = [("obj_note", "note", note), ("obj_terminal", "terminal", json!({})), ("obj_shape", "shape", json!({"kind": "rect"}))]
+                .map(|(id, kind, props)| json!({
+                    "id": id, "type": kind, "z": 1, "rev": revision,
+                    "frame": {"x": 0, "y": 0, "w": 80, "h": 60}, "props": props,
+                }));
+            Scene::from_snapshot(serde_json::from_str(&json!({
+                "board": "brd_zoom", "opening": "open_zoom", "root": "/edit", "revision": revision, "objects": objects,
+            }).to_string()).unwrap())
+        };
+        let mut selection = Selection::default();
+        for id in ["obj_note", "obj_terminal", "obj_shape"] {
+            selection.toggle(id);
+        }
+        let changes = |edit: Edit| match edit.action {
+            EditAction::Batch { edit: BatchEdit::Restyle { changes }, .. } => {
+                changes.into_iter().map(|(id, _, change)| (id, change)).collect::<Vec<_>>()
+            }
+            other => panic!("{other:?}"),
+        };
+        let mut edits = Edits::default();
+        // Between two levels, In goes to the next one up. A shape without a text size stays.
+        let first = board(json!({"markdown": "a", "zoom": 1.3}), 1);
+        edits.queue_zoom(&selection, ContentZoom::In);
+        assert_eq!(changes(edits.next_queued_edit(&first).unwrap()), [
+            ("obj_note".to_owned(), DrawingChange::Zoom(1500)), ("obj_terminal".to_owned(), DrawingChange::Zoom(1100)),
+        ]);
+        edits.finish(Ok(EditOutcome::Updated));
+        let zoomed = board(json!({"markdown": "a", "zoom": 1.5}), 2);
+        let undo = edits.replay(first.epoch, Replay::Undo, Some(&zoomed)).unwrap();
+        assert_eq!(changes(undo), [("obj_note".to_owned(), DrawingChange::Zoom(1300))]);
+        edits.finish(Ok(EditOutcome::Updated));
+
+        for (zoom, step) in [(5., ContentZoom::In), (0.25, ContentZoom::Out), (1.5, ContentZoom::To(1500))] {
+            let mut note = Selection::default();
+            note.select("obj_note");
+            edits.queue_zoom(&note, step);
+            assert!(edits.next_queued_edit(&board(json!({"markdown": "a", "zoom": zoom}), 3)).is_none());
         }
     }
 

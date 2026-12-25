@@ -41,13 +41,22 @@ const MAX_PENDING: usize = 4;
 const MAX_CONTROL_QUEUE: usize = 32;
 
 type Result<T, E = TransportError> = std::result::Result<T, E>;
-type PasteText = Pin<Box<dyn Future<Output = Option<String>> + std::marker::Send>>;
+type PasteClip = Pin<Box<dyn Future<Output = Option<Clip>> + std::marker::Send>>;
+
+/// What the clipboard has for a page.
+pub enum Clip {
+    Text(String),
+    /// Only a page this app draws takes one.
+    Png(Vec<u8>),
+}
 
 pub enum Input {
     Event(Value),
     ScrollEnd([Value; 2]),
     Copy(Sender<String>),
-    Paste(PasteText),
+    /// Copies what the page has selected and takes it out. Only for a page this app draws.
+    Cut,
+    Paste(PasteClip),
     Answer(Answer),
 }
 
@@ -66,6 +75,23 @@ pub enum Output {
     DialogClosed(String),
     DialogAnswered { id: String, outcome: AnswerOutcome },
     Notice(SurfaceNotice),
+    Page(PageState),
+    /// Where the caret is while an input method composes: x, y, width and height.
+    Caret([f64; 4]),
+    /// What the page has the pointer look like: a CSS `cursor`.
+    Cursor(String),
+    /// The page has no menu of its own for the user's last right click.
+    Menu,
+}
+
+/// What a browser's own controls say of the page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageState {
+    /// Where it is now. None: the board knows better than the stream.
+    pub url: Option<String>,
+    pub back: bool,
+    pub forward: bool,
+    pub loading: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,7 +109,17 @@ pub enum DialogKind {
     Prompt(String),
     Login(String),
     Select { choices: Vec<String>, selected: Option<usize> },
-    File { multiple: bool, accept: Vec<String> },
+    File { multiple: bool, accept: Vec<String>, take: Take },
+}
+
+/// What a page takes of the files that the user picks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Take {
+    /// What is in them: the page is on another machine.
+    Contents,
+    Paths,
+    /// The path of one folder.
+    Folder,
 }
 
 pub struct Answer {
@@ -104,6 +140,7 @@ pub enum AnswerValue {
     Login { user: String, password: Secret },
     Choice(usize),
     Files(Vec<SurfaceFile>),
+    Paths(Vec<std::path::PathBuf>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,15 +192,17 @@ impl Drop for Secret {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceNotice {
-    kind: String,
-    reason: Option<String>,
-    name: Option<String>,
-    state: Option<String>,
+    pub kind: String,
+    pub reason: Option<String>,
+    pub name: Option<String>,
+    pub state: Option<String>,
 }
 
 impl SurfaceNotice {
-    pub fn line(&self, host: &str) -> String {
+    /// One line of it. `host` draws the page; none is this machine.
+    pub fn line(&self, host: Option<&str>) -> String {
         fn clip(text: &str) -> String {
             let end = text.char_indices().nth(180).map_or(text.len(), |(end, _)| end);
             let mut line: String = text[..end].chars()
@@ -183,7 +222,7 @@ impl SurfaceNotice {
                     Some("running") => "Downloading",
                     _ => "Download",
                 };
-                let mut line = format!("{action} on {host}");
+                let mut line = host.map_or_else(|| action.to_owned(), |host| format!("{action} on {host}"));
                 if let Some(name) = &self.name {
                     line.push_str(": ");
                     line.push_str(&clip(name));
@@ -304,7 +343,7 @@ struct Inputs<'a> {
     batch: Vec<Value>,
     deferred: VecDeque<Input>,
     copy: Option<Sender<String>>,
-    paste: Option<PasteText>,
+    paste: Option<PasteClip>,
     sent: u64,
 }
 
@@ -332,6 +371,7 @@ impl<'a> Inputs<'a> {
                 self.copy = Some(reply);
                 self.batch.push(json!({"kind":"command", "name":"copy"}));
             }
+            Input::Cut => {}
             Input::Paste(read) => self.paste = Some(read),
             Input::Answer(answer) => return Some(answer),
         }
@@ -356,7 +396,9 @@ impl<'a> Inputs<'a> {
                 None
             }).await;
             self.paste = None;
-            if let Some(text) = text.filter(|text| !text.is_empty()) {
+            if let Some(Clip::Text(text)) = text
+                && !text.is_empty()
+            {
                 self.batch.push(json!({"kind":"command", "name":"paste", "text":text}));
             }
             return None;
@@ -957,6 +999,7 @@ struct Session<'a> {
     wheel: Option<WheelDelivery>,
     controls: Controls<'a>,
     dialogs: HashMap<String, bool>,
+    navigation: [bool; 3],
 }
 
 enum Wake {
@@ -1123,7 +1166,7 @@ impl<'a> Session<'a> {
             }
             AnswerValue::Choice(choice) => params.choice = Some(*choice),
             AnswerValue::Files(files) => params.files = Some(files),
-            AnswerValue::Accept | AnswerValue::Cancel => {}
+            AnswerValue::Accept | AnswerValue::Cancel | AnswerValue::Paths(_) => {}
         }
         // Reserve worst-case JSON escaping so a credential-bearing allocation never grows.
         let secret_capacity = params.password.map(|password| {
@@ -1261,7 +1304,9 @@ impl<'a> Session<'a> {
                         choices: strings(dialog.choices),
                         selected: dialog.selected.and_then(|index| usize::try_from(index).ok()),
                     },
-                    "file" => DialogKind::File { multiple: dialog.multiple.unwrap_or_default(), accept: strings(dialog.accept) },
+                    "file" => DialogKind::File {
+                        multiple: dialog.multiple.unwrap_or_default(), accept: strings(dialog.accept), take: Take::Contents,
+                    },
                     _ => return self.answer(wire, stream, Answer { dialog: id, value: AnswerValue::Cancel }, false).await,
                 };
                 if self.dialogs.len() == MAX_CONTROL_QUEUE {
@@ -1350,6 +1395,11 @@ impl<'a> Session<'a> {
         };
         let image = self.decoder.decode(info.format, &bytes, info.raster, info.canvas, info.supersedes.is_some())?;
         self.credit = Credit::present(info, image, output);
+        if self.navigation != info.navigation {
+            self.navigation = info.navigation;
+            let [back, forward, loading] = info.navigation;
+            self.controls.push(output, Output::Page(PageState { url: None, back, forward, loading }))?;
+        }
         Ok(())
     }
 }

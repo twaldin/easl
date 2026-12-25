@@ -460,9 +460,12 @@ fn snapshot_failures_keep_last_good_pixels_or_static_fallback_without_redrawing(
     assert!(images.next_snapshot(visible()).is_none());
     images.renderer_changed();
     assert!(images.next_snapshot(visible()).is_some());
+    // The viewer's own drawing of it goes on until an app answers.
+    assert!(images.undrawn(&html.id));
     let retained = pixels(SNAPSHOT_SIDE);
     let _worker = start_snapshot(&mut images, html);
     assert!(images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(Ok(Some(preview(retained.clone())))), drop));
+    assert!(!images.undrawn(&html.id));
     for result in [Ok(None), Err(PreviewError::Invalid("invalid PNG"))] {
         let _worker = start_snapshot(&mut images, html);
         assert!(!images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(result), drop));
