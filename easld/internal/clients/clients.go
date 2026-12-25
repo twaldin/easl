@@ -140,6 +140,8 @@ type Registry struct {
 	request uint64
 	// labels are exact arrow caption chips by caption, as clients measured them.
 	labels map[string]measure.TextSize
+	// approximate are the glyph table's chips, by caption, for those no client measures.
+	approximate map[string]measure.TextSize
 	// MeasureDeadline is how long text.measure waits for a client before the glyph table answers.
 	MeasureDeadline time.Duration
 	onPresence      func([]string)
@@ -147,7 +149,7 @@ type Registry struct {
 
 // New is a registry with no clients.
 func New() *Registry {
-	return &Registry{clients: map[Conn]*Client{}, pending: map[string]*call{}, labels: map[string]measure.TextSize{}, MeasureDeadline: MeasureDeadline}
+	return &Registry{clients: map[Conn]*Client{}, pending: map[string]*call{}, labels: map[string]measure.TextSize{}, approximate: map[string]measure.TextSize{}, MeasureDeadline: MeasureDeadline}
 }
 
 // OnPresence sets the detach hook. It runs without the registry lock, after the client is
@@ -644,16 +646,47 @@ func (r *Registry) MeasureText(items []measure.TextItem) []measure.TextSize {
 	}
 	sizes := r.measureByClient(batch)
 	if sizes == nil {
-		sizes = textmeasure.Approximate(batch)
+		sizes = r.approximated(batch)
 	}
 	r.mu.Lock()
 	for i, index := range missing {
 		out[index] = sizes[i]
 		if items[index].Kind == "arrowLabel" && !sizes[i].Approximate {
-			if len(r.labels) >= labelCacheCapacity {
-				clear(r.labels)
-			}
-			r.labels[items[index].Text] = sizes[i]
+			keepLabel(r.labels, items[index].Text, sizes[i])
+		}
+	}
+	r.mu.Unlock()
+	return out
+}
+
+func keepLabel(labels map[string]measure.TextSize, caption string, size measure.TextSize) {
+	if len(labels) >= labelCacheCapacity {
+		clear(labels)
+	}
+	labels[caption] = size
+}
+
+// approximated is textmeasure.Approximate of items. An arrow's caption is measured by its text alone,
+// and every read of a board asks for all of its captions, so each is measured once.
+func (r *Registry) approximated(items []measure.TextItem) []measure.TextSize {
+	out := make([]measure.TextSize, len(items))
+	var missing []int
+	r.mu.Lock()
+	for i, item := range items {
+		if size, ok := r.approximate[item.Text]; ok && item.Kind == "arrowLabel" {
+			out[i] = size
+		} else {
+			missing = append(missing, i)
+		}
+	}
+	r.mu.Unlock()
+	for _, i := range missing {
+		out[i] = textmeasure.Approximate(items[i : i+1])[0]
+	}
+	r.mu.Lock()
+	for _, i := range missing {
+		if items[i].Kind == "arrowLabel" {
+			keepLabel(r.approximate, items[i].Text, out[i])
 		}
 	}
 	r.mu.Unlock()
