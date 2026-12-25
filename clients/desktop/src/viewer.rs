@@ -5187,7 +5187,9 @@ impl Viewer {
                     let body = browser_tiles::local_body(whole, BODY_ZOOM);
                     browsers.push((object, browser_tiles::Look::of(object, [whole, body], BODY_ZOOM, scale)));
                 }
-                if stale && self.miniatures.turn(object) {
+                // A page that is not open has nothing newer to show than the picture there is.
+                let closed = object.kind == Kind::Browser && picture.is_some() && version.is_none();
+                if stale && !closed && self.miniatures.turn(object) {
                     match contents.sketch(object, window) {
                         Ok(sketch) => self.miniatures.order(object, zoom, scale, version.unwrap_or(0), sketch),
                         Err(needs) => {

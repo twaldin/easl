@@ -18,13 +18,13 @@ use super::{
 use crate::palette::{ACCENT, BOARD, ERROR, HAIRLINE, INK, MUTED, OUTLINE, RAISED, TILE, rgb, tint};
 use easl_desktop::{BoardObject, BodyFont, Frame, Kind, Scene};
 use gpui::{
-    AnyElement, App, Bounds, Corners, FontWeight, IntoElement, Pixels, RenderImage, SharedString, Styled, TextAlign, TextRun,
+    AnyElement, App, Bounds, Corners, FontWeight, IntoElement, Pixels, RenderImage, ShapedLine, SharedString, Styled, TextAlign, TextRun,
     Window, canvas, fill, point, px, size,
 };
 use std::sync::Arc;
 
 /// The least size of a tile on screen that has its name on it, and the height of the bar it is in.
-const NAMED: [f64; 2] = [56., 27.];
+const NAMED: [f64; 2] = [44., 27.];
 pub(super) const BAR: f64 = 15.;
 /// The size of a name.
 const NAME: f32 = 10.5;
@@ -131,27 +131,28 @@ impl Tile {
             let strength = (46. - f64::from(height / scale) * 0.3).clamp(18., 46.) as u8;
             window.paint_quad(fill(at(inner), tint(color, strength)));
         }
-        if let Some(name) = name {
-            // Out to where the board can be read, the bar is the tile's own header, as large as that.
-            let far = ((BODY_ZOOM - zoom) / (BODY_ZOOM - NAMES)).clamp(0., 1.);
-            let own = 1. + TILE_HEADER * zoom;
-            let bar = own + (f64::from(f32::from(chrome.px(BAR as f32))) - own).max(0.) * far;
-            let bar = [inner[0], inner[1], inner[2], device_pixel(bounds.top().into(), scale) + (bar as f32 * scale).round()];
+        // Out to where the board can be read, the bar is the tile's own header, as large as that.
+        let far = ((BODY_ZOOM - zoom) / (BODY_ZOOM - NAMES)).clamp(0., 1.);
+        let own = 1. + TILE_HEADER * zoom;
+        let bar = own + (f64::from(f32::from(chrome.px(BAR as f32))) - own).max(0.) * far;
+        let bar = [inner[0], inner[1], inner[2], device_pixel(bounds.top().into(), scale) + (bar as f32 * scale).round()];
+        let least = f32::from(super::title_size(chrome.px(super::TILE_TITLE), zoom as f32));
+        // In few steps, as each size of a letter is drawn once and kept.
+        let size = ((least + (f32::from(chrome.px(NAME)) - least) * far as f32) * 2.).round() / 2.;
+        let pad = 4. * scale;
+        // What wants something of the user has a ring round all of it.
+        let working = state == Some(State::Working);
+        let dot = if working { 6. * scale + pad } else { 0. };
+        let room = px((bar[2] - bar[0] - 2. * pad - dot) / scale);
+        if let Some(name) = name.and_then(|name| shaped(name, px(size), room, window)) {
             window.paint_quad(fill(at(bar), rgb(RAISED)));
-            let least = f32::from(super::title_size(chrome.px(super::TILE_TITLE), zoom as f32));
-            // In few steps, as each size of a letter is drawn once and kept.
-            let size = ((least + (f32::from(chrome.px(NAME)) - least) * far as f32) * 2.).round() / 2.;
-            let pad = 4. * scale;
-            // What wants something of the user has a ring round all of it.
-            let working = state == Some(State::Working);
-            let dot = if working { 6. * scale + pad } else { 0. };
-            let room = px((bar[2] - bar[0] - 2. * pad - dot) / scale);
-            write(name, px(size), room, at([bar[0] + pad, bar[1], bar[2], bar[3]]), window, cx);
+            let line = at([bar[0] + pad, bar[1], bar[2], bar[3]]);
+            let _ = name.paint(line.origin, line.size.height, TextAlign::Left, None, window, cx);
             if working {
                 let (x, y, r) = (bar[2] - pad - 3. * scale, (bar[1] + bar[3]) / 2., 3. * scale);
                 window.paint_quad(fill(at([x - r, y - r, x + r, y + r]), rgb(ACCENT)).corner_radii(px(r / scale)));
             }
-        } else if state == Some(State::Working) {
+        } else if working {
             let r = (height.min(width) / 5.).clamp(2. * scale, 3.5 * scale);
             let (x, y) = (inner[2] - r - 2. * scale, inner[1] + r + 2. * scale);
             let ring = r + scale;
@@ -166,21 +167,22 @@ impl Tile {
     }
 }
 
-/// `name` at the left of `bar`, cut with an ellipsis where it is longer than `room`.
-fn write(name: SharedString, size: Pixels, room: Pixels, bar: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    if room < size {
-        return;
-    }
+/// `name` on one line, cut with an ellipsis where it is longer than `room`, unless that leaves so few
+/// of its letters that they say nothing.
+fn shaped(name: SharedString, size: Pixels, room: Pixels, window: &Window) -> Option<ShapedLine> {
     let mut font = window.text_style().font();
     font.weight = FontWeight::MEDIUM;
     let run = |text: &SharedString| [TextRun { len: text.len(), font: font.clone(), color: rgb(INK).into(), ..TextRun::default() }];
     let mut line = window.text_system().shape_line(name.clone(), size, &run(&name), None);
     if line.width > room {
+        if room < size * 4.5 {
+            return None;
+        }
         let end = line.index_for_x(room - size * 0.8).unwrap_or(0);
         let cut = SharedString::from(format!("{}…", name[..end].trim_end()));
         line = window.text_system().shape_line(cut.clone(), size, &run(&cut), None);
     }
-    let _ = line.paint(bar.origin, bar.size.height, TextAlign::Left, None, window, cx);
+    Some(line)
 }
 
 /// The body of a tile that can be read, from the picture of it: `picture` is of the whole tile, on

@@ -692,8 +692,8 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
     with box.child("wide", viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
         window = Window(box, display, proc)
         scale = (window.width - 48) / 30000
-        require(0 < scale < .1 and 18000 * scale <= window.canvas_height - 48, "wide test geometry")
-        center_x, center_y = window.width / 2, window.canvas_height / 2
+        require(0 < scale < .1 and 18000 * scale <= window.canvas_height - TOOLBAR_BOTTOM - 48, "wide test geometry")
+        center_x, center_y = window.width / 2, (TOOLBAR_BOTTOM + window.canvas_height) / 2
         left = (round(center_x - 14400 * scale), round(center_y - 8400 * scale))
         right = (round(center_x + 14400 * scale), round(center_y + 8400 * scale))
 
@@ -705,8 +705,19 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
                 return dict(zoom=zoom, samples=samples)
             return check
 
+        # The notes are too far from each other to be one piece of work: the board opens on one, close enough to read.
+        frame(window, receipt, "19-wide-open", pixels([((round(center_x), round(center_y)), "body")], .75), started)
+        # Home shows all of that one, and from there all of the board.
+        one = (window.canvas_height - TOOLBAR_BOTTOM - 48) / 1200
+        beside = [((round(center_x + side * (600 * one + reach)), round(center_y)), color)
+                  for side in (-1, 1) for reach, color in ((-12, "body"), (12, "background"))]
+        started = time.monotonic()
+        window.xdo("key", "Home")
+        frame(window, receipt, "19a-wide-home-on-one", pixels(beside, one), started)
         fitted = [(left, "body"), (right, "body"), ((12, left[1]), "background")]
-        frame(window, receipt, "19-wide-open", pixels(fitted, scale), started)
+        started = time.monotonic()
+        window.xdo("key", "Home")
+        frame(window, receipt, "19b-wide-home-on-all", pixels(fitted, scale), started)
         started = time.monotonic()
         window.xdo("mousemove", "--window", window.id, *left, "keydown", "Control_L",
                    "click", 5, "keyup", "Control_L")
@@ -714,7 +725,7 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
         moved = [((x, y + 44), "body") for x, y in (left, right)] + [(left, "background")]
         frame(window, receipt, "20-wide-wheel-out-then-pan", pixels(moved, scale), started)
         started = time.monotonic()
-        window.xdo("key", "Home")
+        window.xdo("key", "--delay", 100, "Home", "Home")
         frame(window, receipt, "21-wide-home", pixels(fitted, scale), started)
         started = time.monotonic()
         window.xdo("mousemove", "--window", window.id, *left, "keydown", "Control_L",
@@ -738,6 +749,8 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
 TILE_HEADER = 26
 PREVIEW_HEIGHT = 50
 BODY_ZOOM = .35
+# How far down the board the toolbar reaches, as `toolbar_bottom` in src/drawing_toolbar.rs has it.
+TOOLBAR_BOTTOM = 50
 
 
 def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
@@ -824,7 +837,7 @@ def prove_preview_cutoff(box, display, viewer, endpoint, receipt):
 
             return check
 
-        camera = layout.fit(window)
+        camera = layout.opens(window)
         frame(window, receipt, "22a-preview-cutoff-100", previews(camera), started)
         started = time.monotonic()
         frame(window, receipt, "22c-row-cutoff-100", row_cutoff(camera), started)
@@ -1331,7 +1344,7 @@ def prove_fidelity(box, display, viewer, endpoint, receipt):
     started = time.monotonic()
     with box.child("fidelity", viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
         window = Window(box, display, proc)
-        camera = layout.fit(window)
+        camera = layout.opens(window)
         require(camera[0] == 1, f"the fidelity board does not fit at 100%: {camera}")
         frame(window, receipt, "23a-fidelity-100", check_at(camera), started)
         for name, key in (("23b-fidelity-50", "3"), ("23c-fidelity-25", "2")):
@@ -1471,7 +1484,7 @@ def prove_routes(box, display, viewer, endpoint, receipt):
     started = time.monotonic()
     with box.child("routes", viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
         window = Window(box, display, proc)
-        camera = layout.fit(window)
+        camera = layout.opens(window)
         require(camera[0] == 1, f"the route board does not fit at 100%: {camera}")
         frame(window, receipt, "23d-routes-100", check_at(camera), started)
         window.quit()
@@ -1537,7 +1550,7 @@ def prove_ink(box, display, viewer, endpoint, receipt):
         started = time.monotonic()
         with box.child(name, viewer, "--socket", endpoint, "--board", board, env=display) as (proc, log):
             window = Window(box, display, proc)
-            camera = layout.fit(window)
+            camera = layout.opens(window)
             if name == "ink-pan":
                 frame(window, receipt, "24a-ink-pan-fit", lit(camera, {"obj_shown": (456, 0)}), started)
                 started = time.monotonic()
@@ -3464,7 +3477,7 @@ def prove_connect(box, viewer, easld, receipt, save):
     def live(window, name, fixture, started):
         board, note = fixture
         layout = PerfBoard([note])
-        camera = layout.fit(window)
+        camera = layout.opens(window)
         _, x, y = camera
         left, top = math.floor(x), math.floor(y)
 
@@ -6054,7 +6067,7 @@ PERF_PANS = [(200, 0), (0, 150), (-200, 0), (0, -150)] * 5
 # Fit, then each zoom preset in turn, five times over: every key is a zoom change that draws a frame.
 PERF_PRESETS = ["Home", "2", "3", "4"] * 5
 # Each phase: its name, the key that starts it, and what each of its laps sends.
-PERF_PHASES = (("pan-fit", None, PERF_PANS), ("zoom-25", "2", PERF_PANS), ("zoom-50", "3", PERF_PANS),
+PERF_PHASES = (("pan-fit", "Home", PERF_PANS), ("zoom-25", "2", PERF_PANS), ("zoom-50", "3", PERF_PANS),
                ("zoom-100", "4", PERF_PANS), ("presets", None, PERF_PRESETS))
 ZOOM_PRESETS = (.1, .25, .5, 1.)  # Camera::ZOOM_PRESETS in src/model.rs: keys 1 to 4
 # Camera checkpoints compare only pixels whose centers are at least PERF_INSET from the frame of every tile and arrow,
@@ -6173,22 +6186,42 @@ class PerfBoard:
 
     def __init__(self, objects):
         self.frames = [(o["type"] == "arrow", *(o["frame"][key] for key in "xywh")) for o in objects]
+        self.tiles = [tuple(o["frame"][key] for key in "xywh") for o in objects if o["type"] not in ("arrow", "group")]
         self.arrows = [(o["id"], o["props"]["from"]["point"], o["props"]["to"]["point"]) for o in objects
                        if o["type"] == "arrow" and all("point" in o["props"].get(end, {}) for end in ("from", "to"))]
         self.views = {}
 
     def fit(self, window):
-        """The camera on open and on Home: the largest preset at or under the zoom that fits the board, centered."""
-        left, top = (min(frame[index] for frame in self.frames) for index in (1, 2))
-        width = max(x + w for _, x, _, w, _ in self.frames) - left
-        height = max(y + h for _, _, y, _, h in self.frames) - top
+        """The camera on Home: all of the board, as large as it fits below the toolbar, at most at 100%, and centered."""
+        frames = [frame[1:] for frame in self.frames if not frame[0]] or [frame[1:] for frame in self.frames]
+        self.left, self.top = (min(frame[index] for frame in frames) for index in (0, 1))
+        self.wide = max(x + w for x, _, w, _ in frames) - self.left
+        self.high = max(y + h for _, y, _, h in frames) - self.top
+        height = window.canvas_height - TOOLBAR_BOTTOM
 
         def inner(extent):
             return extent - min(48., extent / 2)
 
-        limit = min(inner(window.width) / width, inner(window.canvas_height) / height)
-        zoom = next((preset for preset in reversed(ZOOM_PRESETS) if preset <= limit), limit)
-        return zoom, window.width / 2 - (left + width / 2) * zoom, window.canvas_height / 2 - (top + height / 2) * zoom
+        zoom = min(inner(window.width) / self.wide, inner(height) / self.high, 1.)
+        return (zoom, window.width / 2 - (self.left + self.wide / 2) * zoom,
+                TOOLBAR_BOTTOM + height / 2 - (self.top + self.high / 2) * zoom)
+
+    def opens(self, window):
+        """The camera on a first visit: all of a board that fits at 50% or more, or else its first tile at 75%."""
+        camera = self.fit(window)
+        if camera[0] >= .5:
+            return camera
+        x, y, w, h = min(self.tiles, key=lambda frame: (frame[1], frame[0]))
+
+        def axis(start, length, tile, side, first, extent):
+            start, room = start + 24, length - 48
+            if extent * .75 <= room:
+                return start + (room - extent * .75) / 2 - first * .75
+            place = start - tile * .75 + max((room - side * .75) / 2, 0)
+            return min(max(place, start + room - (first + extent) * .75), start - first * .75)
+
+        return (.75, axis(0, window.width, x, w, self.left, self.wide),
+                axis(TOOLBAR_BOTTOM, window.canvas_height - TOOLBAR_BOTTOM, y, h, self.top, self.high))
 
     def after(self, window, camera, move):
         """The camera after Home, a zoom preset key around the canvas center, or a (dx, dy) Space-drag."""
@@ -6394,7 +6427,7 @@ class PerfViewer:
         self.proc, self.log = self.stack.enter_context(self.box.child(
             f"viewer-{self.record['run']}-{len(launches) + 1}", *self.command, env=self.viewer_env))
         self.window = Window(self.box, self.display, self.proc)
-        self.camera = self.layout.fit(self.window)
+        self.camera = self.layout.opens(self.window)
         self.show()
         first_frame_ms = elapsed(started)
         quiet(self.proc)
@@ -6451,7 +6484,7 @@ class PerfViewer:
 
 
 def perf_journey(viewers, laps):
-    """Every viewer opens and fits the board, pans at fit zoom, zooms to each preset and pans again, then cycles
+    """Every viewer opens the board, fits it and pans at that zoom, zooms to each preset and pans again, then cycles
     through fit and the presets.
 
     The viewers take turns launch by launch and lap by lap, so a change in the shared host's load lands on all of
@@ -6464,7 +6497,7 @@ def perf_journey(viewers, laps):
             viewer.launch()
     for viewer in viewers:
         launches = [launch["cpu_ms"] for launch in viewer.record["launches"]]
-        viewer.begin("open", f"{laps} launches; fit on open", launch_cpu_ms=launches)
+        viewer.begin("open", f"{laps} launches", launch_cpu_ms=launches)
         viewer.checkpoint(round(statistics.mean(launches), 1))
     for name, key, moves in PERF_PHASES:
         kind = "Space-drags" if isinstance(moves[0], tuple) else "zoom keys"
@@ -6940,7 +6973,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
             def opened():
                 require(f"board.get loaded board={discovered} revision={REVISION} " in other_log.read_text(),
                         "the viewer has not loaded the first open board")
-                return layout.check(other_window, layout.fit(other_window))
+                return layout.check(other_window, layout.opens(other_window))
 
             until("switcher-06-discovered", other, opened).save(box.out / "switcher-06-discovered.png")
             receipt["frames"]["switcher-06-discovered"] = dict(first_verified_capture_ms=elapsed(started),
@@ -6976,7 +7009,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
         switcher("switcher-11-filter-by-id", rows=1, focused=0)
         press("Return")
         layout_a = PerfBoard(snapshots[alpha]["objects"])
-        a_fit = layout_a.fit(window)
+        a_fit = layout_a.opens(window)
         pill_alpha = view("switcher-12-enter-opens-alpha-fitted", alpha, a_fit)
 
         # On alpha: a camera of its own, and the keys and clicks that switch nothing.
@@ -7015,7 +7048,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
         plus_click()
         row_click(switcher("switcher-23-plus-opens-it", rows=2, focused=a, active=a), b, repeat=2)
         layout_b = PerfBoard(snapshots[beta]["objects"])
-        b_fit = layout_b.fit(window)
+        b_fit = layout_b.opens(window)
         pill_beta = view("switcher-24-double-click-opens-beta-fitted", beta, b_fit)
         require(not identical(pill_alpha, pill_beta), "the pill shows the same board on alpha and beta")
         press("2")
@@ -7592,7 +7625,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
     return queued, `/`, Ctrl+F and `b` open their dialog once and type nothing into it, and Enter jumps once; so does `/`
     held while Shift goes down, or once Caps Lock, Escape when the viewer started, is mapped back and tapped, or Shift
     and the Caps Lock key are tapped under `caps:escape_shifted_capslock`; and Space held over a drag, behind `x` tapped,
-    pans the board, live or queued. Enter or `i` then inspects the selection, a double click
+    pans the board, live or queued. Enter or `i` then inspects the selection, `i`
     inspects an ask, and the inspector's text scrolls, copies onto the clipboard, follows a host edit, and shows the
     object deleted. An ask that the host resizes to no width under the sheet stays live in it, neutral, and `i` closes
     and opens it again. `A` takes an open ask to the Needs-you drawer, Esc closes each, the link's end closes Find, and
@@ -7757,8 +7790,9 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         def clipboard():
             return clipboard_bytes().decode()
 
-        # Fitted on open: the far note is a speck, and nothing is selected.
+        # Fitted: the far note is a speck, and nothing is selected.
         until("the find board's first load", proc, lambda: require(loads(find_board) == 1, "not yet"))
+        press("Home")
         zoom, x, y = PerfBoard(FIND_CARDS).fit(window)
         far_pixel = (round(x + 4150 * zoom), round(y + 3100 * zoom))
         fitted = board_view("find-01-fit", tile_pixel=far_pixel)
@@ -8188,14 +8222,14 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
 
         def switched():
             require(loads(perf_board) == 1, "the perf board has not loaded")
-            image = layout.check(window, layout.fit(window))
+            image = layout.check(window, layout.opens(window))
             require(not scrimmed(window, image), "a dialog is open")
             return image
 
         until("find-33-the-switch-closes-the-inspector", proc, switched).save(
             box.out / "find-33-the-switch-closes-the-inspector.png")
         receipt["frames"]["find-33-the-switch-closes-the-inspector"] = dict(
-            first_verified_capture_ms=elapsed(started), camera=layout.fit(window))
+            first_verified_capture_ms=elapsed(started), camera=layout.opens(window))
 
         # On the 600-object board, fitted with every tile in view: what the window's thread takes to open Find and
         # for each key typed into it, each until the viewer is idle again.
@@ -11788,8 +11822,7 @@ def prove_multiselect_socket(run, wire):
 
     click(left)
     click(right, shift=True)
-    click(terminal, shift=True)
-    rings("notes-and-terminal-selected", moved, *members, MULTI_TERMINAL)
+    rings("notes-selected", moved, *members)
     delete, _ = batch("batch delete", lambda: run.act("key", "Delete"),
                       *(op("object.delete", id=id) for id in members))
     survivors = {id: row for id, row in moved.items() if id not in members}
@@ -11800,7 +11833,7 @@ def prove_multiselect_socket(run, wire):
     replay("redo batch delete", "redo", delete, survivors, empty_pixels)
     click(terminal)
     rings("terminal-remains-after-batch", survivors, MULTI_TERMINAL)
-    run.act("key", "BackSpace")
+    run.act("key", "BackSpace", "ctrl+BackSpace")
     terminal_delete = run.sent("object.delete")["params"]
     require(terminal_delete["id"] == MULTI_TERMINAL and terminal_delete["opening"] == current["opening"],
             f"the terminal delete was not scoped to the selection and opening: {terminal_delete}")
@@ -12921,7 +12954,8 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
                 return dict(selection=bounds)
 
             frame(window, receipt, "terminal-selected-for-delete", selected_for_delete, time.monotonic())
-            window.xdo("key", "Delete")
+            # A terminal ends what runs in it, so it asks first.
+            window.xdo("key", "Delete", "ctrl+BackSpace")
 
             def deleted():
                 require(not snapshot()["objects"], "canvas Delete left the terminal object")
@@ -15338,9 +15372,10 @@ def browser_response(window, detail, label, crop, dispatch, check):
 
 def browser_typing_shortcuts(window, typing):
     before = len(typing())
-    chords = ("ctrl+t", "ctrl+w", "ctrl+n", "ctrl+f", "ctrl+z", "ctrl+y")
+    # The board keeps Ctrl+T, W and N, as a browser does.
+    chords = ("ctrl+f", "ctrl+z", "ctrl+y")
     # Page undo and redo are Command+Z and Command+Shift+Z even on Linux.
-    keys = [(key, 1 << 18) for key in "twnf"] + [("z", 1 << 20), ("z", (1 << 20) | (1 << 17))]
+    keys = [(key, 1 << 18) for key in "f"] + [("z", 1 << 20), ("z", (1 << 20) | (1 << 17))]
     expected = [(key, mods, action) for key, mods in keys for action in ("down", "up")]
     window.xdo("key", *chords)
 
@@ -15890,7 +15925,7 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
         until("walkthrough board load", proc,
               lambda: require("board.get loaded " in log.read_text(), "the board is still loading"))
         layout = PerfBoard(rpc(endpoint, "board.get", board=board)["objects"])
-        overview = layout.fit(window)
+        overview = layout.opens(window)
         zoom, x, y = overview
         tile_x, tile_y, tile_w, tile_h = rects[entry]
         probe = (round(x + (tile_x + tile_w / 2) * zoom), round(y + (tile_y + tile_h / 2) * zoom))

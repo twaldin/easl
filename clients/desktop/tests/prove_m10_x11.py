@@ -21,7 +21,7 @@ sys.dont_write_bytecode = True
 import prove_m8_x11 as m8
 import prove_m9_x11 as m9
 from prove_x11 import (config_dir, 
-    LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, match,
+    LiveWire, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, match,
     owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, scrimmed, sha256, software_display,
     terminal_glyphs, until,
 )
@@ -75,6 +75,13 @@ with (Path(sys.argv[1]) / os.environ["EASL_TILE_ID"]).open("ab", buffering=0) as
 
 
 class Replay(m9.Replay):
+    def half(self):
+        """Home, then 50% around the middle of the canvas."""
+        self.home()
+        self.press("3")
+        self.camera = PerfBoard(self.initial.values()).after(self.window, self.camera, "3")
+        quiet(self.window.process)
+
     def collapse_wheel(self, notes):
         self.pick(*notes, header=True)
         self.ids(set(notes))
@@ -151,7 +158,7 @@ class Replay(m9.Replay):
             x, y, _, _ = self.rect(far)
             self.click(x + 16, y + 12)
 
-        require(self.camera[0] == .5, f"budget board must fit at 50%, got {self.camera}")
+        self.half()
         self.pick(note, header=True)
         self.press("ctrl+shift+m")
         select_far()
@@ -184,15 +191,14 @@ class Replay(m9.Replay):
                 f"slot did not return about 2 seconds after the framed write: paste {landed}, return {returned}")
         self.shot("n2-twelve-visible-again", lambda im: self.chips(im, 0))
 
-        self.home()
+        self.half()
         self.pick(note, header=True)
         self.press("ctrl+shift+m")
         select_far()
         settle(1)
         self.press("1")
         self.shot("n2-target-at-ten-percent", lambda im: self.zoom_is(im, far, 10))
-        self.wait("ten-percent view releases Far's normal preview", lambda: require(clients()[-1] == 0,
-                                                                                   "Far still has a normal preview"))
+        self.wait("Far shows its screen at ten percent too", lambda: require(clients()[-1] == 1, "Far is not attached"))
         self.press(m9.PASTE_KEY)
         small = self.wait("complete 10% paste", lambda: self.paste_block(path, len(block), note))
         self.shot("n2-ten-percent-paste-consumed", lambda im: self.zoom_is(im, far, 10) | self.chips(im, 0))
@@ -204,7 +210,7 @@ class Replay(m9.Replay):
                 ready_ink=terminal_glyphs(image, crop, TERMINAL_PROMPT, .5).histogram()[255])
 
         started = time.monotonic()
-        self.press("Home")
+        self.press("3")
         until("ready preview restored within 1.5 seconds", self.window.process,
               lambda: ready(self.window.capture()), timeout=1.5)
         preview = time.monotonic() - started

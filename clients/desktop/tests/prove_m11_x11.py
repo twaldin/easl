@@ -322,7 +322,7 @@ class Replay(m10.Replay):
         canvas = (8, 8, win.width - 8, self.view(win.capture()) - 2)
         snapshot = self.objects()
         camera = PerfBoard(snapshot.values()).fit(win)
-        require(camera[0] == .5, f"saved 150% must force this fixture to 50% fit: {camera}")
+        require(camera[0] < 1, f"saved 150% must keep this fixture from 100%: {camera}")
         zoom, dx, dy = camera
         content = snapshot[anchor]["frame"]
         point = (round(dx + zoom * (content["x"] + content["w"] / 2)),

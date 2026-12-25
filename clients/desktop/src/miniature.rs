@@ -800,3 +800,44 @@ impl Miniatures {
         self.orders.is_empty() && (self.painter.is_some() || !self.started)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tile(rev: u64) -> BoardObject {
+        serde_json::from_str(&json!({
+            "id": "obj_note", "type": "note", "rev": rev, "z": 0,
+            "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "props": {"markdown": "One"}
+        }).to_string()).unwrap()
+    }
+
+    /// Whether the next frame has a picture of `tile`, and whether it needs another.
+    fn see(pictures: &mut Miniatures, tile: &BoardObject) -> [bool; 2] {
+        pictures.begin((1, 1), |_| true, |_| {});
+        let shown = pictures.show(tile, 0.25, 1., None);
+        [shown.picture.is_some(), shown.stale]
+    }
+
+    #[test]
+    fn a_tile_keeps_its_picture_until_there_is_a_newer_one_and_each_is_drawn_once() {
+        let mut pictures = Miniatures::default();
+        let (first, second) = (tile(1), tile(2));
+        assert_eq!(see(&mut pictures, &first), [false, true]);
+        for tile in [first, second] {
+            pictures.order(&tile, 0.25, 1., 0, Sketch { size: [400., 300.], marks: Vec::new() });
+            let had = tile.rev == 2;
+            assert_eq!(see(&mut pictures, &tile), [had, false], "what is on its way is not asked for again");
+            let made = pictures.orders.drain(..).map(|order| {
+                (order.id, order.key, order.version, order.top, RenderImage::new([Still::new(RgbaImage::new(8, 8))]))
+            }).collect();
+            let mut gone = 0;
+            pictures.finish(Done { painter: Painter::default(), pictures: made }, |_| gone += 1);
+            assert_eq!((see(&mut pictures, &tile), gone), ([true, false], usize::from(had)));
+        }
+        // A tile that showed itself may have scrolled since.
+        assert!(!pictures.shows_itself(&tile(2)));
+        assert_eq!(see(&mut pictures, &tile(2)), [true, true]);
+    }
+}

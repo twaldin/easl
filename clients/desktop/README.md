@@ -797,9 +797,9 @@ python3 tests/prove_x11.py --perf \
 
 The command seeds a fixed board of 600 objects: 560 tiles with titles and previews in a 28 × 20 grid, and 40 arrows. A private `easld` serves it to viewers in authenticated Xvfb at 96 DPI, with lavapipe software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as in the capture set. Three runs each take this journey:
 
-1. `open`: Launch a fresh viewer, which fits the board. Each run launches five times and keeps its last viewer.
-2. `pan-fit`: Pan with 20 Space-drags at the fitted zoom, which shows every tile. Each run pans five laps of 20 drags.
-3. `zoom-25`, `zoom-50`, `zoom-100`: Press `2`, `3`, or `4`, then pan five laps of 20 drags at that zoom. Tile text appears from 35%.
+1. `open`: Launch a fresh viewer, which opens at the first tile of the board. Each run launches five times and keeps its last viewer.
+2. `pan-fit`: Press Home, then pan with 20 Space-drags at the fitted zoom, which shows every tile. Each run pans five laps of 20 drags.
+3. `zoom-25`, `zoom-50`, `zoom-100`: Press `2`, `3`, or `4`, then pan five laps of 20 drags at that zoom. Below 35% each tile is a picture.
 4. `presets`: Press Home, `2`, `3`, and `4` in turn, five times over. Each run makes five laps of these 20 zoom changes.
 
 Each launch, key, and drag waits for a capture at the expected camera position. The check skips the Prompt dock and drawing toolbar. The tile interiors must be painted, and the areas outside the tiles and arrow routes must be clear except for the dot grid. The check samples each tile's body and header colors and checks for ink on visible arrow routes. A camera 2 px or 2% off fails the check, as does a frame that only changes the footer. The three runs take turns at each launch and lap. An earlier, uncounted run fills the private shader cache.
@@ -808,7 +808,7 @@ Each launch, key, and drag waits for a capture at the expected camera position. 
 
 - CPU time per phase: user plus system time of all viewer threads, from `/proc/<pid>/stat` in 10 ms ticks. Each launch, key, or lap counts from just before its first input until the viewer goes idle. `open` is the mean of the run's five launches. Every other phase is the CPU time of the key that starts it, if any, plus that of its five laps, divided by five. For example, `zoom-50` = (`3` + lap 1 + … + lap 5) ÷ 5. So a slow zoom key shows in its zoom phase and, 15 times a lap, in `presets`.
 - Peak RSS: `VmHWM` from `/proc/<pid>/status`, after the last phase.
-- First frame: The median of the run's launches, from launch until a capture shows the fitted board. It includes capture overhead.
+- First frame: The median of the run's launches, from launch until a capture shows the board. It includes capture overhead.
 
 The output directory also holds each viewer's log and a PNG of each run at the end of each phase. The command writes `manifest.json` with `ok` false before it starts the private display. It then replaces the whole file after each phase, after each run, and when it ends, with `ok` true or the failure. A manifest with `ok` false and no `failure` comes from a command that is still running or was killed. The command fails if a phase's CPU time or the peak RSS in any run differs from the three-run median by more than 15%, if a median is 0 so that the runs cannot be compared, or if any run exceeds a budget:
 
