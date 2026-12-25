@@ -763,6 +763,11 @@ impl Turn {
         starts
     }
 
+    /// Nothing reads it any more: the actions that waited for that.
+    fn settled(self) -> impl Iterator<Item = u64> {
+        self.reading.into_iter().chain(self.waiting)
+    }
+
     /// The reading ended: the actions that it was for.
     fn ended(&mut self, now: Instant) -> Vec<u64> {
         let wait = if std::mem::take(&mut self.again) { Duration::ZERO } else { Duration::from_secs(self.feed.every) };
@@ -807,7 +812,9 @@ async fn follow(commands: &Commands, acts: Receiver<WorkAct>, updates: Sender<Wo
     let mut config = None;
     let mut config_due = Some(Instant::now());
     let mut found_path = false;
-    let mut acting = 0;
+    let mut acting = Vec::new();
+    // A row waits for each action until this has told how it ended.
+    let acted = |ticket, outcome| drop(updates.try_send(WorkUpdate::Acted { ticket, outcome }));
     loop {
         let now = Instant::now();
         if config_due.is_some_and(|due| due <= now) {
@@ -834,7 +841,7 @@ async fn follow(commands: &Commands, acts: Receiver<WorkAct>, updates: Sender<Wo
         let update = match future::or(act, future::or(done, timer)).await {
             Next::Act(None) => break,
             Next::Act(Some(act)) => {
-                acting += 1;
+                acting.push(act.ticket);
                 start(Work::Act(act));
                 continue;
             }
@@ -859,6 +866,7 @@ async fn follow(commands: &Commands, acts: Receiver<WorkAct>, updates: Sender<Wo
                             None => Turn::new(feed.clone(), now),
                         }
                     }));
+                    old.into_iter().flat_map(Turn::settled).for_each(|ticket| acted(ticket, Ok(())));
                 }
                 WorkUpdate::Feeds(feeds)
             }
@@ -866,13 +874,11 @@ async fn follow(commands: &Commands, acts: Receiver<WorkAct>, updates: Sender<Wo
                 let Some(turn) = turns.iter_mut().find(|turn| turn.feed.run == feed) else { continue };
                 let settled = turn.ended(Instant::now());
                 let _ = updates.try_send(WorkUpdate::Read { feed, sections });
-                for ticket in settled {
-                    let _ = updates.try_send(WorkUpdate::Acted { ticket, outcome: Ok(()) });
-                }
+                settled.into_iter().for_each(|ticket| acted(ticket, Ok(())));
                 continue;
             }
             Next::Done(Done::Acted(act, outcome)) => {
-                acting -= 1;
+                acting.retain(|ticket| *ticket != act.ticket);
                 let turn = turns.iter_mut().find(|turn| turn.feed.run == act.feed);
                 if let Some(turn) = turn {
                     turn.hurry(Instant::now());
@@ -888,15 +894,20 @@ async fn follow(commands: &Commands, acts: Receiver<WorkAct>, updates: Sender<Wo
             break;
         }
     }
-    let acted = async {
-        while acting > 0 {
-            acting -= usize::from(matches!(endings.recv().await, Ok(Done::Acted(..))));
+    turns.into_iter().flat_map(Turn::settled).for_each(|ticket| acted(ticket, Ok(())));
+    let drained = async {
+        while !acting.is_empty() {
+            if let Ok(Done::Acted(act, outcome)) = endings.recv().await {
+                acting.retain(|ticket| *ticket != act.ticket);
+                acted(act.ticket, outcome);
+            }
         }
     };
-    future::or(acted, async {
+    future::or(drained, async {
         Timer::after(LAST).await;
     })
     .await;
+    acting.into_iter().for_each(|ticket| acted(ticket, Err("Stopped".into())));
 }
 
 enum Work {
@@ -1107,6 +1118,30 @@ wait
         fs::remove_file(home.path().join("stall")).unwrap();
         run("second", 20).unwrap();
         assert!(!home.path().join("first").exists());
+    }
+
+    /// Its row would else offer to run it once more while it still runs.
+    #[test]
+    fn an_action_that_outlasts_the_panel_still_tells_how_it_ended() {
+        let home = tempfile::tempdir().unwrap();
+        let at = |name: &str| home.path().join(name);
+        fs::create_dir_all(at(".config/easl")).unwrap();
+        fs::write(at(".config/easl/work.json"), r#"{"feeds": [{"run": ["false"], "every": 3600}]}"#).unwrap();
+        let (send, acts) = channel::unbounded();
+        let (updates, seen) = channel::unbounded();
+        let work = smol::spawn(follow_work(&ssh(home.path()), acts, updates).unwrap());
+        smol::block_on(async {
+            let command = ["sh", "-c", "touch runs; while ! [ -e go ]; do sleep 0.01; done; echo no >&2; exit 3"].map(str::to_owned).into();
+            send.send(WorkAct { ticket: 7, feed: [].into(), command }).await.unwrap();
+            while !at("runs").exists() {
+                Timer::after(Duration::from_millis(5)).await;
+            }
+            drop(send);
+            fs::write(at("go"), "").unwrap();
+            work.await;
+        });
+        let told: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok()).filter(|update| matches!(update, WorkUpdate::Acted { .. })).collect();
+        assert_eq!(told, [WorkUpdate::Acted { ticket: 7, outcome: Err("no".into()) }]);
     }
 
     /// The host's end of the link is a process of its own there, which only learns of the viewer's by
