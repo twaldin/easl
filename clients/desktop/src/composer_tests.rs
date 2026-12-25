@@ -214,9 +214,11 @@ fn a_prompt_goes_to_the_agent_that_had_the_keys_last() {
         composer.close();
         target
     };
-    assert!(open(&mut composer).is_empty(), "no reason to pick one of two agents");
+    assert_eq!(open(&mut composer), ["obj_a"], "the first agent, until one is used");
+    let mut composer = Composer::at(CLOCK);
+    composer.sync_items("brd_desk", "/repo", items(), None);
     composer.terminal_focused("obj_b", true);
-    assert!(composer.targets().is_empty(), "a bar that nobody opened stays out of the way");
+    assert!(!composer.in_use(), "a bar that nobody opened stays out of the way");
     composer.terminal_focused("obj_shell", false);
     assert_eq!(open(&mut composer), ["obj_b"], "a shell takes no prompts from an agent");
     composer.terminal_focused("obj_a", true);

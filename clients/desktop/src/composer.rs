@@ -7,11 +7,11 @@
 use super::app_menu::scroll_cue;
 use super::canvas_edit::Selection;
 use super::find::rank_query;
-use super::{ChromeTextSize, field_frame, input_handler, list_row, no_rows};
+use super::{ChromeTextSize, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use super::icons;
 use super::style::{control, INSET, floating};
-use crate::palette::{ACCENT, ERROR, HIGHLIGHT, INK, MUTED, RAISED, STALE, rgb};
+use crate::palette::{ACCENT, ERROR, FOCUS_RING, HIGHLIGHT, INK, MUTED, RAISED, STALE, rgb};
 use crate::terminal::{
     BracketedPaste, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, PastePermit, PasteReceipt,
     PendingPaste,
@@ -34,6 +34,9 @@ use unicode_segmentation::UnicodeSegmentation;
 const MARK: char = '\u{FFFC}';
 const HISTORY_LIMIT: usize = 100;
 const PICKER_ROWS: usize = 8;
+/// The bar's line at 100% chrome text, and how tall it grows with what is typed.
+const LINE: f32 = 28.;
+const TALLEST: f32 = 120.;
 const VISIBLE_CHIPS: usize = 3;
 const MENTION_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MENTION_READ_TIMED_OUT: &str = "Reading the mentioned notes timed out. Mentions were kept.";
@@ -1075,6 +1078,8 @@ struct MentionPaste {
 
 pub(super) struct Composer {
     pub(super) dock_height: f64,
+    /// The selection that [`Self::follow_selection`] saw last.
+    selected: Option<String>,
     input: TextInput,
     waiting: Waiting<Draft>,
     composition: Composition,
@@ -1153,7 +1158,8 @@ impl Composer {
     fn with_clock(clock: Option<i64>) -> Self {
         Self {
             // Of a prompt with nothing in it, until the first one measures itself.
-            dock_height: 94.,
+            dock_height: 50.,
+            selected: None,
             chip_overflow: false,
             chip_scroll: UniformListScrollHandle::new(),
             input: TextInput::new(String::new(), LINES),
@@ -1362,7 +1368,13 @@ impl Composer {
                 selected,
                 self.last_agent.as_deref(),
                 self.last_terminal.as_deref(),
-            );
+            )
+            // Nothing says which one it is: the bar names it before anything goes there.
+            .or_else(|| {
+                let first = |agent: bool| self.items.iter().filter(|item| item.terminal && (item.agent || !agent))
+                    .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+                first(true).or_else(|| first(false)).map(|item| item.id.as_str())
+            });
             self.targets.extend(target.map(str::to_owned));
             self.remember_targets();
             if self
@@ -1439,6 +1451,17 @@ impl Composer {
             self.targets.extend(shown.then_some(target));
         }
         self.targets_chosen = false;
+    }
+
+    /// The terminal that is selected gets the next prompt, as one that takes the keys does.
+    pub(super) fn follow_selection(&mut self, selected: Option<&str>, scene: &Scene) {
+        if self.selected.as_deref() == selected {
+            return;
+        }
+        self.selected = selected.map(str::to_owned);
+        if let Some(object) = selected.and_then(|id| scene.terminal(id)) {
+            self.terminal_focused(&object.id, object.runs_agent());
+        }
     }
 
     fn edit_targets(&mut self) {
@@ -1963,15 +1986,16 @@ impl Composer {
     pub(super) fn render(
         &self, footer: f64, [left, right]: [f32; 2], canvas_height: Pixels, chrome: ChromeTextSize, cx: &Context<super::Viewer>,
     ) -> Div {
-        let title = self.target_label();
         let mut panel = floating(div())
             .w_full()
-            .max_w(chrome.px(760.))
-            .when(self.focused, |panel| panel.max_h((canvas_height - px(24.)).max(px(0.))))
+            .max_w(chrome.px(640.))
+            .when(self.focused, |panel| {
+                panel.border_color(rgb(FOCUS_RING)).max_h((canvas_height - px(24.)).max(px(0.)))
+            })
             .flex()
             .flex_col()
-            .gap_2()
-            .p_2()
+            .gap_1()
+            .p(px(INSET))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
@@ -1981,74 +2005,66 @@ impl Composer {
                     }
                 }),
             );
+        // What the line needs is above it, so that the line stays where it is.
         if let Some(banner) = self.banner() {
             panel = panel.child(self.banner_row(banner, chrome, cx));
         }
         if let Some(asking) = self.asking() {
             panel = panel.child(self.asking_row(asking, chrome, cx));
         }
-        panel = panel.child(
-            div().flex().flex_none().items_center().justify_between().gap_2()
-                .child(div()
-                    .pl(px(INSET))
-                    .text_size(chrome.px(13.))
-                    .flex_none()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child("Prompt"))
-            .child(
-                div()
-                    .id("composer-targets")
-                    .min_w_0()
-                    .flex_none()
-                    .max_w(gpui::relative(0.5))
-                    .h(chrome.px(24.))
-                    .pl_2()
-                    .pr_1()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded(control())
-                    .hover(|target| target.bg(rgb(HIGHLIGHT)))
-                    .text_size(chrome.px(12.))
-                    .text_color(rgb(if self.targets.is_empty() { ERROR } else { INK }))
-                    .cursor_pointer()
-                    .child(div().min_w_0().truncate().child(title))
-                    .child(icons::DOWN.draw(chrome.px(16.), MUTED))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if event.click_count == 1 {
-                                if !viewer.composer.focused() {
-                                    viewer.focus_composer(window, cx);
-                                }
-                                viewer.composer.target_menu = !viewer.composer.target_menu;
-                                viewer.composer.dismiss_picker();
-                                cx.notify();
-                            }
-                        }),
-                    ),
-            ),
-        );
         if self.target_menu {
             panel = panel.child(self.target_rows(chrome, cx));
-        } else if self.focused && self.targets.is_empty() && self.items.iter().all(|item| !item.terminal) {
-            panel = panel.child(
-                no_rows("No terminal on this board.".into())
-                    .flex_none()
-                    .text_size(chrome.px(13.)),
-            );
+        }
+        if self.focused && self.picker_open() {
+            panel = panel.child(self.picker_rows(chrome, cx));
         }
         if !self.tokens.is_empty() {
             panel = panel.child(self.chips(chrome, cx));
         }
-        let field = field_frame(false)
-            .h(chrome.px(if self.focused { 120. } else { 32. }))
-            .when(self.focused, |field| field.flex_shrink(1.).min_h(chrome.px(32.)))
+        let target = div()
+            .id("composer-targets")
+            .flex_none()
+            .max_w(gpui::relative(0.4))
+            .h(chrome.px(LINE))
+            .pl_2()
+            .pr_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded(control())
+            .hover(|target| target.bg(rgb(HIGHLIGHT)).text_color(rgb(INK)))
             .text_size(chrome.px(13.))
-            .items_start()
+            .line_height(chrome.px(LINE - 8.))
+            .text_color(rgb(MUTED))
+            .cursor_pointer()
+            .child(div().min_w_0().truncate().child(self.target_label()))
+            .child(icons::DOWN.draw(chrome.px(16.), MUTED))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 1 {
+                        if !viewer.composer.focused() {
+                            viewer.focus_composer(window, cx);
+                        }
+                        viewer.composer.target_menu = !viewer.composer.target_menu;
+                        viewer.composer.dismiss_picker();
+                        cx.notify();
+                    }
+                }),
+            );
+        let field = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h(chrome.px(LINE))
+            .max_h(chrome.px(if self.focused { TALLEST } else { LINE }))
+            .px_1()
+            .py(chrome.px(4.))
             .overflow_hidden()
-            .py_1()
+            .cursor_text()
+            .text_size(chrome.px(13.))
+            .line_height(chrome.px(LINE - 8.))
             .child(text_input::render(
                 &self.input,
                 self.composition.composing(),
@@ -2056,10 +2072,7 @@ impl Composer {
                 &self.answers().map_or_else(|| "Write a prompt".to_owned(), |name| format!("Answer {name}")),
             ))
             .when(self.focused, |field| field.child(input_handler(cx)));
-        panel = panel.child(field);
-        if self.focused && self.picker_open() {
-            panel = panel.child(self.picker_rows(chrome, cx));
-        }
+        panel = panel.child(div().flex().flex_shrink(1.).min_h(chrome.px(LINE)).items_start().child(target).child(field));
         let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
             viewer.composer.dock_height = bounds.size.height.into();
         });
@@ -2369,7 +2382,7 @@ impl Composer {
 
     /// Whether the bar has something to show while it lacks the keys.
     pub(super) fn in_use(&self) -> bool {
-        self.input.len() != 0 || !self.tokens.is_empty() || !self.targets.is_empty() || self.notice.is_some()
+        self.input.len() != 0 || !self.tokens.is_empty() || self.notice.is_some()
             || !self.inflight.is_empty() || self.approved.is_some()
     }
 
@@ -2392,7 +2405,7 @@ impl Composer {
                 .items
                 .iter()
                 .find(|item| item.id == *one)
-                .map(Item::label)
+                .map(|item| item.title.clone())
                 .unwrap_or_else(|| one.clone()),
             many => format!("{} terminals", many.len()),
         }
