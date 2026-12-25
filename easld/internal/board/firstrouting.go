@@ -41,7 +41,7 @@ func (b *Board) FirstRouting() *FirstRouting {
 
 // Make routes, or waits for the caller that does. The registry's lock must not be held.
 func (f *FirstRouting) Make() {
-	f.once.Do(func() { f.result = f.geometry.DrawnRouting(nil) })
+	f.once.Do(func() { f.result = f.geometry.SettledRouting(nil) })
 }
 
 // Keep gives the board the routing made, with the registry's lock held: what the board's next

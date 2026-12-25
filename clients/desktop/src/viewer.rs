@@ -2780,9 +2780,12 @@ impl Viewer {
         });
         let scope = scene.map(|scene| (self.link, scene.epoch));
         let retained = self.scene.as_ref();
-        self.images.sync(retained.map(|scene| (self.link, scene.epoch)), self.generation, retained, |image| {
-            let _ = window.drop_image(image);
-        });
+        let tabs = &self.board_tabs;
+        self.images.sync(
+            retained.map(|scene| (self.link, scene.epoch)), self.generation, retained,
+            |link, board| tabs.holds(link, board),
+            |image| drop(window.drop_image(image)),
+        );
         if !matches!(self.availability, Availability::Live) || retained.is_some_and(|scene| scene.closed) {
             self.images.pause();
         }
