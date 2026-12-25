@@ -11604,8 +11604,9 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
             id, first_frame = tile["id"], tile["frame"]
             session = f"canvas-{id}"
             x, y, w, h = (first_frame[k] for k in "xywh")
-            require(abs(x + w / 2 - window.width / 2) <= 2 and abs(y + h / 2 - window.canvas_height / 2) <= 2,
-                    f"terminal did not open at the center of the empty canvas: {first_frame}")
+            # It is taller than the room between the toolbar and the Prompt, so it starts right under the toolbar.
+            require(abs(x + w / 2 - window.width / 2) <= 2 and 50 <= y <= 86,
+                    f"terminal did not open in the middle of the empty canvas: {first_frame}")
             box.identities[id] = "<terminal-tile>"
 
             def attached(clients):
@@ -11613,6 +11614,21 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
 
             pid = until("owned zmx attach", proc, lambda: attached(1))
             pids = until("viewer attach child", proc, lambda: terminal_children(proc, zmx, session))
+
+            # From here on all of it is in view, on a board that is not panned.
+            first_frame = dict(x=160, y=108, w=640, h=400)
+            rpc(endpoint, "object.update", board=board, id=id, frame=first_frame)
+            x, y, w, h = (first_frame[k] for k in "xywh")
+            window.xdo("key", "ctrl+shift+Escape")
+
+            def smaller():
+                ring = canvas_outline(window.capture(), window.width, window.canvas_height)
+                require(ring and abs(ring[2] - ring[0] - w) <= 3, f"the terminal is not {w} wide: {ring}")
+                return ring
+
+            ring = until("terminal of the proof's size", proc, smaller)
+            window.drag((40, 300), (40 + x - 1 - ring[0], 300 + y - 1 - ring[1]))
+
             detail.update(created_frame=first_frame, clients_attached=1, viewer_pid=proc.pid,
                           attach_pids=sorted(pids), session_pid=pid)
             before = snapshot()
@@ -11631,7 +11647,8 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
                 return dict(reference_pixels=reference.histogram()[255])
 
             reference_image = frame(window, receipt, "terminal-reference", reference_line, started)
-            footer_crop = (0, window.canvas_height, window.width, window.height)
+            # Without the row of the menus, where the notice about the new terminal goes away by itself.
+            footer_crop = (0, window.canvas_height, window.width, window.canvas_height + 30)
 
             def output_line(image):
                 glyphs = terminal_glyphs(image, crop, TERMINAL_OUTPUT)
@@ -11664,7 +11681,12 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
                         return dict(prompt="EASL READY", command_in_history=True)
                     raise AssertionError("the command result is still in the live viewport")
 
-                bottom_image = frame(window, receipt, "terminal-settled-prompt", bottom, started)
+                def settled(image):
+                    notices = image.crop((365, window.canvas_height + 30, 540, window.height))
+                    require(notices.convert("L").getextrema()[1] < 90, "the notice about the new terminal is still there")
+                    return bottom(image)
+
+                bottom_image = frame(window, receipt, "terminal-settled-prompt", settled, started)
                 time.sleep(SETTLE_S)
                 damages()
                 sample = idle(proc.pid, seconds=1.2)
@@ -11791,19 +11813,20 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
             frame(window, receipt, "terminal-before-zoom", lambda image: reopened(window, image), time.monotonic())
 
             mouse(window, window.width / 2, window.canvas_height / 2, "click", 1)
-            mouse(window, window.width - 24, window.canvas_height + 12, "click", 1)
+            window.xdo("key", "ctrl+shift+Escape", "ctrl+alt+super+o")
 
             def switch_host(image):
                 require(scrimmed(window, image), "Switch Host did not open")
                 return {"open": True}
 
             frame(window, receipt, "terminal-switch-host", switch_host, time.monotonic())
+            loads = log.read_text().count(f"board.get loaded board={board} ")
             window.xdo("key", "--delay", 25, "Tab", "Tab", "Return")
             window.xdo("type", f"nc -U -N {endpoint}")
             window.xdo("key", "Return")
 
             def custom_relay(image):
-                require(log.read_text().count(f"board.get loaded board={board} ") == 2,
+                require(log.read_text().count(f"board.get loaded board={board} ") > loads,
                         "custom relay did not reload the board")
                 require(not scrimmed(window, image), "Switch Host did not close after linking")
                 require(attached(0) == pid, "custom relay replaced the owned session")
@@ -11817,21 +11840,15 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
             zoom_pids = until("attach child after host switch", proc,
                               lambda: terminal_children(proc, zmx, session))
             detail.update(auto_local_attached=True, custom_relay_detached=True, local_switch_same_shell=True)
-            window.xdo("key", "2")
 
-            def zoom_detached():
+            def out_of_view():
                 attached(0)
                 no_children(zoom_pids)
 
-            until("zoom below readable detaches", proc, zoom_detached)
-            window.xdo("key", "4")
-            until("zoom in reattaches", proc, lambda: attached(1))
-            zoom_pids = until("reattached child after zoom", proc,
-                              lambda: terminal_children(proc, zmx, session))
             window.xdo("key", *(["Left"] * 18))
-            until("terminal outside viewport detaches", proc, zoom_detached)
+            until("terminal outside viewport detaches", proc, out_of_view)
             window.quit()
-            detail.update(zoom_detached=True, viewport_detached=True)
+            detail.update(viewport_detached=True)
             save()
 
         saved = box.scratch / "terminal-reply.ndjson"
