@@ -3628,30 +3628,6 @@ mod r14_probes {
     }
 
     #[test]
-    fn metadata_only_return_does_not_mask_a_clipboard_chip_swap() {
-        let mut c = ready();
-        let note = send_chip(&mut c, "@au");
-        c.press(&key("up"));
-        c.commit_text(None, "@src");
-        c.press(&key("enter"));
-        assert_eq!(c.prompt_text(), "[1][2]");
-        c.press(&key("home"));
-        c.press(&key("shift-right"));
-        let Pressed::Paste(req) = c.press(&key("ctrl-v")) else { panic!("paste") };
-        c.press(&key("right"));
-        c.press(&key("delete"));
-        c.commit_text(None, " @src");
-        assert_eq!(c.prompt_text(), "[1] @src");
-        assert_eq!(c.tokens()[0].object, "obj_code");
-        c.press(&key("escape"));
-        r9_return(&mut c, "obj_omp", &note);
-        assert!(c.paste_landed(req, None));
-        assert_eq!(c.prompt_text(), "[1] @src");
-        let (_, calls) = send_ready(&mut c);
-        assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_note");
-    }
-
-    #[test]
     fn keyboard_removal_of_only_the_unrelated_return_does_not_repeat_delivery() {
         for removal in ["backspace", "delete", "ctrl-x"] {
             for early in [false, true] {

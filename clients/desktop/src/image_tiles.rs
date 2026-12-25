@@ -647,12 +647,10 @@ impl Images {
             return false;
         }
         let result = result.unwrap_or(Err(PreviewError::Invalid("image preview worker closed")));
-        if slot == RENDER_SLOT {
-            match result {
-                Ok(_) => self.no_renderer = false,
-                Err(PreviewError::NoRenderer) => self.no_renderer = true,
-                Err(_) => {}
-            }
+        // The viewer draws pages and videos itself from the next frame on.
+        let refused = slot == RENDER_SLOT && matches!(result, Err(PreviewError::NoRenderer));
+        if refused || slot == RENDER_SLOT && result.is_ok() {
+            self.no_renderer = refused;
         }
         let mut tier = tier;
         if let Ok(Some(preview)) = &result {
@@ -661,7 +659,7 @@ impl Images {
                 tier = u32::MAX;
             }
         }
-        self.cache.finish(id, tier, result.map(|preview| preview.map(|preview| preview.image)), drop_image)
+        self.cache.finish(id, tier, result.map(|preview| preview.map(|preview| preview.image)), drop_image) || refused
     }
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {

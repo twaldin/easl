@@ -944,7 +944,7 @@ pub(crate) mod tests {
     use crate::terminal::{Snapshot, Status, TerminalSession};
     use portable_pty::PtySize;
     use smol::channel;
-    use std::{fs, path::{Path, PathBuf}, os::unix::fs::PermissionsExt, sync::atomic::{AtomicUsize, Ordering}, thread, time::Instant};
+    use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicUsize, Ordering}, thread, time::Instant};
 
     const BOARD: &str = "brd_current";
     const MERGED: &str = "brd_old";
@@ -1113,9 +1113,17 @@ exec "$ssh" -G -F "${0%/*}/ssh_config" "$@"
         }
     }
 
-    fn script(path: &Path, contents: &str) {
-        fs::write(path, contents).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    /// Writes a script from a child process. A file open for writing here leaks into whatever
+    /// another test forks meanwhile, and running it then fails as busy (ETXTBSY).
+    pub(crate) fn script(path: &Path, contents: &str) {
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"cat > "$0" && chmod 700 "$0""#])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut writer.stdin.take().unwrap(), contents.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
     }
 
     fn start(attach: Attach) -> (TerminalSession, Receiver<()>) {

@@ -105,8 +105,7 @@ impl Repo {
         &self, input: &[u8], request: &Request, record: &str, (program, text): (&str, &str), limit: &str,
     ) -> String {
         let bin = tempfile::tempdir().unwrap();
-        fs::write(bin.path().join(program), format!("#!/bin/sh\n{text}\n")).unwrap();
-        fs::set_permissions(bin.path().join(program), fs::Permissions::from_mode(0o755)).unwrap();
+        crate::terminal_pty::tests::script(&bin.path().join(program), &format!("#!/bin/sh\n{text}\n"));
         let size = request.input.len().to_string();
         let mut child = Command::new("/bin/sh").args(["-c", SCRIPT, "easl"])
             .args(request.args(&self.scope, record, limit, &size))
@@ -419,6 +418,8 @@ fn a_discard_that_would_change_nothing_says_so() {
     let repo = Repo::new(&[("a.txt", "one\r\ntwo\r\n")]);
     // Git now calls every line of it changed, and yet writes it out just as it is.
     repo.write(".gitattributes", "*.txt text\n");
+    // Git reads a file again only if it looks touched since it was added.
+    repo.write("a.txt", "one\r\ntwo\r\n");
     let model = repo.model();
     assert_eq!(repo.act(&model, "a.txt", None, Action::Discard).unwrap_err(), Refused::Unchanged);
     assert_eq!((repo.read("a.txt"), repo.records()), ("one\r\ntwo\r\n".into(), 0));
@@ -916,6 +917,8 @@ fn a_conflict_a_filter_and_a_locked_index_are_refused() {
     let model = repo.model();
     assert!(!repo.path("ran").exists(), "reading a diff runs no filter");
     assert_eq!(repo.act(&model, "b.filtered", Some(0), Action::Stage).unwrap_err(), Refused::Converted);
+    // With it, Git may find the file changed again right after a checkout, and refuse the merge.
+    repo.git(&["config", "--unset", "filter.upper.clean"]);
 
     repo.write("a.txt", "edited\n");
     let model = repo.model();
