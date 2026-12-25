@@ -2,7 +2,7 @@
 //! to its text shows all of it here. The host may hold its boards while it waits, so nothing here
 //! asks it anything, and nothing here needs the UI thread.
 
-use super::{CAPTION_HEIGHT, PREVIEW_LINE, chip_width, note_mermaid::Renderer, note_tiles};
+use super::{CAPTION_HEIGHT, PREVIEW_LINE, chip_width, note_mermaid::Renderer, note_style, note_tiles};
 use crate::settings;
 use easl_desktop::client_link::{Call, Failure, Reply, Service};
 use gpui::{TextRun, TextSystem, WindowTextSystem, px};
@@ -84,6 +84,7 @@ impl Item {
                     // The host has the files, and measures the note with them.
                     return Err(Failure::unavailable("a note with file excerpts or images is measured where its files are"));
                 }
+                note_style::measure(text);
                 let width = self.width.unwrap_or(NOTE_WIDTH);
                 return Ok(json!({
                     "w": width, "h": note_tiles::fitting_height(&self.text, width, diagrams),

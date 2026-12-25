@@ -148,7 +148,7 @@ impl Cells {
 
     /// The whole pixel of the display nearest to `at`, where GPUI puts what is there.
     pub(super) fn whole(&self, at: f32) -> f32 {
-        crate::viewer::device_pixel(at, self.scale) / self.scale
+        crate::viewer::device_pixel(at, self.display) / self.display
     }
 
     /// The same cells at the size at which `rows` and `cols` of them fill `width` and `height` as far

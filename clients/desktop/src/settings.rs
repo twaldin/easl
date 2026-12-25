@@ -22,15 +22,15 @@ const FILE: &str = "settings.json";
 const BYTES: u64 = 1 << 20;
 
 #[cfg(target_os = "macos")]
-const MONO: &str = "Menlo";
+pub(crate) const MONO: &str = "Menlo";
 #[cfg(target_os = "windows")]
-const MONO: &str = "Consolas";
+pub(crate) const MONO: &str = "Consolas";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const MONO: &str = "JetBrains Mono";
+pub(crate) const MONO: &str = "JetBrains Mono";
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-const UI: &str = ".SystemUIFont";
+pub(crate) const UI: &str = ".SystemUIFont";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const UI: &str = "Inter";
+pub(crate) const UI: &str = "Inter";
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -401,8 +401,9 @@ pub(crate) fn ui_font() -> SharedString {
 
 /// The app's own fonts, as Linux has no one system font: each one's file, family, weight, style and bytes.
 #[cfg(target_os = "linux")]
-pub(crate) const FONTS: [(&str, &str, u16, &str, &[u8]); 8] = [
+pub(crate) const FONTS: [(&str, &str, u16, &str, &[u8]); 9] = [
     ("Inter-Regular.ttf", UI, 400, "normal", include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+    ("Inter-Italic.ttf", UI, 400, "italic", include_bytes!("../assets/fonts/Inter-Italic.ttf")),
     ("Inter-Medium.ttf", UI, 500, "normal", include_bytes!("../assets/fonts/Inter-Medium.ttf")),
     ("Inter-SemiBold.ttf", UI, 600, "normal", include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
     ("JetBrainsMono-Regular.ttf", MONO, 400, "normal", include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),

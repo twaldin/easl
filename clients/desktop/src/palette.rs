@@ -199,6 +199,11 @@ pub(crate) const fn is_light(rgb: u32) -> bool {
     rgb & 0xff00 > 0x8000
 }
 
+pub(crate) fn is_gray(rgb: u32) -> bool {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    r.max(g).max(b) - r.min(g).min(b) < 24
+}
+
 pub(crate) fn css(rgb: u32) -> String {
     format!("#{rgb:06x}")
 }

@@ -253,7 +253,7 @@ def several(proof, tiles, bank):
 def whole(proof, tiles):
     """All that a tile holds, also what is far below its frame."""
     said = {}
-    for name, rows in (("long", 300 * 16), ("letter", 160 * 16), ("html", 600)):
+    for name, rows in (("long", 300 * 16), ("letter", 80 * 23), ("html", 600)):
         reply, image = proof.render(f"whole-{name}", tiles[name], "--full")
         rendered(reply, [tiles[name]])
         drawn = next(o for o in reply["objects"] if o["id"] == tiles[name])

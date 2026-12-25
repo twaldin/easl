@@ -13071,7 +13071,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
                     ring = any(match(image.getpixel((x + w // 4, row)), "selected")
                                for row in range(y - 2, y + 3))
                     require(ring == (id == picked), f"{id}: unexpected selection ring ({ring})")
-                top = dy + NOTE_BODY_TOP
+                top = dy + NOTE_BODY_TOP + 6
                 focused = [row for row in range(2) if any(match(rgb, "focus") for rgb in image.crop(
                     (dx + 9, top + row * 16, dx + 130, top + (row + 1) * 16)).getdata())]
                 require(focused == ([] if focus is None else [focus]), f"unexpected link focus {focused}")
@@ -13149,7 +13149,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
 NOTE_FRAME = (32, 64, 602, 294)
 NOTE_SHORT = {"short": (654, 64, 194, 108), "boundary": (654, 190, 194, 252)}
 NOTE_OFFSCREEN = (32, 760, *NOTE_FRAME[2:])
-NOTE_BODY_TOP = TILE_HEADER + 1 + 6
+NOTE_BODY_TOP = TILE_HEADER + 1
 NOTE_LINES = 58
 
 
@@ -13245,12 +13245,13 @@ def note_frame_pixels(image, rect):
 def note_row_pixels(image, rect, *, styled=False):
     note_frame_pixels(image, rect)
     x, y, w, h = rect
-    top = y + NOTE_BODY_TOP
-    bottom = top + (h - NOTE_BODY_TOP - 1) // 16 * 16
-    body = image.crop((x + 2, top, x + w - 8, bottom))
+    body = image.crop((x + 2, y + NOTE_BODY_TOP, x + w - 8, y + h - 1))
     rows, earlier, numbers, leading = [], [], [], []
-    for index, yy in enumerate(range(0, body.height, 16)):
-        row = body.crop((0, yy, body.width, yy + 16))
+    # A note scrolls by the pixel, so that the edges of its tile may cut a row.
+    lines = [(up, down) for up, down in ink_bands(body.getchannel("R").point(CODE_INK).getprojection()[1], gap=1)
+             if up > 0 and down < body.height]
+    for index, (up, down) in enumerate(lines):
+        row = body.crop((0, up, body.width, down))
         mask = row.getchannel("R").point(CODE_INK)
         columns, _ = mask.getprojection()
         groups = ink_bands(columns, gap=12)
@@ -13266,17 +13267,14 @@ def note_row_pixels(image, rect, *, styled=False):
     require(numbers, "no readable fenced source rows")
     require(numbers[:-1] == list(range(numbers[0], numbers[0] + len(numbers) - 1)),
             f"nonconsecutive fenced rows: {numbers}")
-    require(not bright_pixels(image, (x + 6, bottom, x + w - 16, y + h - 1)),
-            "note drew part of another row at the bottom")
     stats = dict(first_line=numbers[0], last_line=numbers[-1], source_rows=len(numbers))
     if styled:
-        require(numbers[:2] == [1, 2] and numbers[-1] >= 8 and len(earlier) == 5,
+        require(numbers[:2] == [1, 2] and numbers[-1] >= 6 and len(earlier) == 5,
                 f"expected a heading, paragraph, two lists and a quote before the fenced source: {earlier}, {numbers}")
         heading, prose, bullet, ordered, quote = (rows[index] for index in earlier)
-        peak = lambda row: row[0].getchannel("R").getextrema()[1]
         head_ink = heading[1].histogram()[255]
         prose_ink = prose[1].histogram()[255]
-        require(peak(heading) > peak(prose) and head_ink > prose_ink,
+        require(heading[0].height > prose[0].height and head_ink > prose_ink,
                 f"heading did not stand out from the same paragraph text: {head_ink}, {prose_ink}")
         markers = [ink_bands(row[2], gap=4) for row in (bullet, ordered)]
         require(all(len(mark) >= 2 and mark[-1][1] - mark[0][1] > 35 for mark in markers)
@@ -13287,10 +13285,9 @@ def note_row_pixels(image, rect, *, styled=False):
                   for yy in range(quote[0].height)]
         accent_ink = sum(max(rgb) == min(rgb) and rgb[0] > COLORS["body"][0] + 8 for rgb in accent)
         require(accent_ink >= 8, "no neutral quote accent to the left of the quote")
-        rule = sum(1 for row, mask, _ in rows[earlier[-1] + 1:] if not mask.getbbox()
-                   for yy in range(16)
+        rule = sum(1 for yy in range(lines[earlier[-1]][1], lines[earlier[-1] + 1][0])
                    if sum(max(rgb) == min(rgb) and rgb[0] > COLORS["body"][0] + 8
-                          for rgb in row.crop((20, yy, row.width - 20, yy + 1)).getdata()) >= row.width * .8)
+                          for rgb in body.crop((20, yy, body.width - 20, yy + 1)).getdata()) >= body.width * .8)
         require(1 <= rule <= 2, f"expected a thin rule across the body, found {rule} pixel rows")
         code_strip = next(row.getpixel((row.width - 16, 8)) for row, mask, columns in rows
                           if len(ink_bands(columns, gap=12)) == 11)
@@ -13348,7 +13345,7 @@ def prove_note_tiles(box, viewer, easld, receipt, save):
             cards = [card(ids[name], "note", rect, 2, 1, title=name, markdown=shorts.get(name, markdown))
                      for name, rect in frames.items()]
             cards += [card("obj_p17_origin", "note", (0, 0, 32, 40), 1, 1),
-                      card("obj_p17_extent", "note", (848, 440, 32, 40), 1, 1)]
+                      card("obj_p17_extent", "note", (848, 428, 32, 40), 1, 1)]
             board = seed(box.home, root, cards)
             box.identities[board] = f"<note-{mode}-board>"
             require(rpc(endpoint, "board.open", root=str(root))["board"] == board, "note board did not open")
@@ -13368,7 +13365,7 @@ def prove_note_tiles(box, viewer, easld, receipt, save):
             with note_read_proxy(proxy, endpoint) as (reads, total_rpcs), box.child(
                     f"note-{mode}", viewer, *access, "--board", board, "--no-recent", env=env) as (proc, _):
                 window = Window(box, display, proc)
-                dx, dy = window.width // 2 - 440, window.canvas_height // 2 - 240
+                dx, dy = window.width // 2 - 440, sum(board_room(window)) // 2 - 234
                 x, y, w, h = rect = translated(NOTE_FRAME, (dx, dy))
                 inside, outside = (x + w // 2, y + h // 2), (x - 18, y + h // 2)
                 move = ("mousemove", "--window", window.id)
@@ -13377,7 +13374,7 @@ def prove_note_tiles(box, viewer, easld, receipt, save):
                 def look(label, *, last=None, styled=False, shift=0):
                     def pixels(image):
                         result = note_row_pixels(image, translated(rect, (0, shift)), styled=styled)
-                        require(last is None or result["last_line"] == last,
+                        require(last is None or result["last_line"] in (last if isinstance(last, range) else (last,)),
                                 f"wanted visible source row {last}, got {result}")
                         if styled:
                             for name, original in NOTE_SHORT.items():
@@ -13426,7 +13423,8 @@ def prove_note_tiles(box, viewer, easld, receipt, save):
                 started = time.monotonic()
                 window.xdo(*move, *inside, "click", "--delay", 12, 5,
                            *move, *outside, "click", "--delay", 12, 5)
-                crossing = look("same-burst-outside", last=first + 2 * step)
+                # A notch is no whole number of rows.
+                crossing = look("same-burst-outside", last=range(first + 2 * step - 1, first + 2 * step + 2))
                 detail.update(wheel_rows_per_tick=step, crossing_last_line=crossing["last_line"])
 
                 time.sleep(SETTLE_S)

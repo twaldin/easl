@@ -7,6 +7,7 @@
 use super::canvas_edit::{Drag, Finished, Replay};
 use super::nav_history::pan_to;
 use super::note_markdown::Hit;
+use super::note_style::{SIDE, Style};
 use super::note_text::{self, Part, Text};
 use super::note_tiles::{Layout as NoteLayout, NoteTiles, Scroll as NoteScroll};
 use super::shortcuts_config::Action;
@@ -22,7 +23,7 @@ use crate::text_input::{
     self, Commit, Composition, Doc, Edit, Heard, Kept, Key, LINE, LINES, TextInput, Waiting, utf16_bytes,
 };
 use easl_desktop::{
-    BoardObject, Drawing, DrawingColor, DrawingStyle, Edit as HostEdit, EditAction, EditOutcome, Frame, Kind, Link, NoteText,
+    BoardObject, Drawing, DrawingColor, DrawingStyle, Edit as HostEdit, EditAction, EditOutcome, Frame, Kind, Link, NoteKind, NoteText,
     Scene, ShapeKind, TransportError, write_edits,
 };
 use gpui::{
@@ -603,18 +604,19 @@ impl NoteEditor {
     /// Where its text goes in the box of its object, which is at `frame` on screen: None if no text shows
     /// there, or it is too small.
     fn place(&self, object: Option<&BoardObject>, frame: Frame, zoom: f64, chrome: ChromeTextSize) -> Option<Place> {
+        let prose = Style::of(NoteKind::Prose);
         let look = Look {
-            size: 12., row: PREVIEW_LINE as f32, weight: FontWeight::NORMAL, color: INK, markdown: false, wraps: true, middle: false,
+            size: prose.size, row: prose.line.into(), weight: FontWeight::NORMAL, color: INK, markdown: false, wraps: true, middle: false,
         };
         match self.subject {
             Subject::Note => {
                 let layout = NoteLayout::new(frame, zoom, object.map_or(1., |object| object.content_zoom))?;
                 let bar = if self.theirs.is_some() { BAR } else { 0. };
                 let area = Frame {
-                    x: layout.rows.x + 8. * zoom,
+                    x: layout.rows.x + SIDE * zoom,
                     y: layout.rows.y + bar,
                     w: f64::from(layout.width) * layout.scale,
-                    h: (layout.rows.h - bar).max(PREVIEW_LINE * layout.scale),
+                    h: (layout.rows.h - bar).max(f64::from(prose.line) * layout.scale),
                 };
                 Some(Place { area, look: Look { markdown: true, ..look }, scale: layout.scale })
             }
@@ -643,7 +645,7 @@ impl NoteEditor {
                 let room = label_room(frame, zoom, kind == ShapeKind::Ellipse);
                 let area = Frame { x: frame.x + room.x, y: frame.y + room.y, ..room };
                 (zoom >= BODY_ZOOM && area.w >= 24. * zoom && area.h >= PREVIEW_LINE * zoom)
-                    .then_some(Place { area, look: Look { size: 13., middle: true, ..look }, scale: zoom })
+                    .then_some(Place { area, look: Look { row: PREVIEW_LINE as f32, middle: true, ..look }, scale: zoom })
             }
         }
     }
@@ -1436,8 +1438,9 @@ impl Viewer {
                 true
             }
             Some(Hit::Text(at)) => {
-                let row = PREVIEW_LINE * layout.scale;
-                let y = (((position[1] - layout.rows.y) / row).floor() * PREVIEW_LINE) as f32;
+                // The row under the pointer stays there.
+                let half = f64::from(Style::of(NoteKind::Prose).line) / 2.;
+                let y = ((position[1] - layout.rows.y) / layout.scale - half).max(0.) as f32;
                 let spot = Spot { id: object.id.clone(), at, y };
                 if clicks == 2 && self.edit_text(&object, Some(spot.clone()), window, cx) {
                     if let Some(editor) = &mut self.edits.texts.open {
@@ -2253,10 +2256,10 @@ mod tests {
             {"id": "obj_note", "type": "note", "rev": 1, "z": 0,
              "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {"markdown": "# Top\n\n- [ ] first\n- [ ] second"}},
         ]), |cx, handle| {
-            let at = |row: f64| [70., 40. + 32. + 16. * (row + 0.5)];
-            viewer_pointer(handle, cx, at(2.), true);
+            let at = |down: f64| [100., 40. + TILE_HEADER + super::super::note_style::TOP + down];
+            viewer_pointer(handle, cx, at(10.), true);
             handle.update(cx, |viewer, _, _| assert!(viewer.edits.texts.open.is_none(), "the first click selects")).unwrap();
-            viewer_pointer(handle, cx, at(3.), true);
+            viewer_pointer(handle, cx, at(62.), true);
             handle.update(cx, |viewer, window, cx| {
                 assert_eq!(viewer.edits.texts.open.as_ref().map(NoteEditor::text), Some("# Top\n\n- [ ] first\n- [ ] second"));
                 viewer.replace_text_in_range(None, "X", window, cx);

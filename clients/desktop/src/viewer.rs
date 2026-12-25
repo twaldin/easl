@@ -132,6 +132,8 @@ mod note_markdown;
 mod note_math;
 #[path = "note_mermaid.rs"]
 mod note_mermaid;
+#[path = "note_style.rs"]
+mod note_style;
 #[path = "note_text.rs"]
 mod note_text;
 #[path = "note_tiles.rs"]
@@ -5629,6 +5631,7 @@ impl Render for Viewer {
             self.connect(window, cx);
         }
         self.end_notice(cx);
+        note_style::measure(cx.text_system());
         if let Some(scene) = &self.scene {
             self.composer.follow_selection(self.selection.single(), scene);
         }

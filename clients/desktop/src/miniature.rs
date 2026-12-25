@@ -184,6 +184,15 @@ impl<'a> Pen<'a> {
         self.text.resolve_font(&font)
     }
 
+    /// The look of text in `family`, which is not a font of the settings.
+    pub(super) fn serif(&self, family: &'static str, italic: bool, [size, line]: [f64; 2], color: u32) -> Type {
+        let mut font = font(family);
+        if italic {
+            font.style = FontStyle::Italic;
+        }
+        Type { font: self.text.resolve_font(&font), size, line, color }
+    }
+
     pub(super) fn fill(&mut self, frame: Frame, color: u32) {
         self.marks.push(Mark::Fill(frame, resolve(color)));
     }

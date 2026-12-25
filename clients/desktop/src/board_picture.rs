@@ -7,7 +7,7 @@ use super::code_tiles::Layout as CodeLayout;
 use super::note_tiles::Layout as NoteLayout;
 use super::terminal_view::LentScreen;
 use super::{
-    Availability, BoardObject, Frame, Kind, Link, PREVIEW_LINE, Scene, TILE_HEADER, Viewer, whole_rows,
+    Availability, BoardObject, Frame, Kind, Link, Scene, TILE_HEADER, Viewer, whole_rows,
 };
 use crate::offscreen::Offscreen;
 use crate::palette::{INK, rgb};
@@ -384,7 +384,7 @@ impl Viewer {
         let (rows, row, all) = match object.kind {
             Kind::Note => {
                 let layout = NoteLayout::new(frame, 1., object.content_zoom)?;
-                (layout.rows, PREVIEW_LINE * object.content_zoom, self.notes.pictured(id).1)
+                (layout.rows, object.content_zoom, self.notes.pictured(id).1)
             }
             Kind::Code => {
                 let layout = CodeLayout::new(object, frame, 1.)?;

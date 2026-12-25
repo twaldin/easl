@@ -4,10 +4,11 @@
 
 use super::note_markdown::{self, BOLD, CODE, ITALIC, LINK, MARK, STRIKE};
 use super::note_text::{Kind, Part, marks};
-use super::zoom_text;
+use super::{note_style::{self, Style}, zoom_text};
 use crate::palette::{ACCENT, INK, MUTED, OUTLINE, SELECTED_TEXT, rgb};
 use crate::settings;
 use crate::text_input::{CARET, whole_char};
+use easl_desktop::NoteKind;
 use gpui::{
     App, Bounds, ContentMask, DecorationRun, FontStyle, FontWeight, Pixels, Point, SharedString, StrikethroughStyle, TextAlign, TextRun,
     UnderlineStyle, Window, WrappedLine, fill, font, point, px, size,
@@ -79,7 +80,7 @@ pub(super) struct Page {
     size: [f32; 2],
     left: f32,
     lines: Vec<Line>,
-    caret: Option<[f32; 2]>,
+    caret: Option<[f32; 3]>,
     lit: Vec<[f32; 4]>,
     composed: Vec<[f32; 4]>,
     /// Whether there is more above, and below.
@@ -91,7 +92,11 @@ pub(super) struct Page {
 
 struct Line {
     at: Range<usize>,
+    /// Where its first row is.
     y: f32,
+    /// The space above it, and how high each of its rows is.
+    lead: f32,
+    row: f32,
     text: WrappedLine,
     marks: Vec<DecorationRun>,
     /// The byte that each of its rows starts with, and where that is in the line laid out as one.
@@ -130,7 +135,8 @@ impl Line {
 
     /// The boxes around `range`, from this line's start, one for each of its rows that has some of it.
     /// `on` says that it goes on after the line.
-    fn boxes<'a>(&'a self, range: Range<usize>, on: bool, row: f32) -> impl Iterator<Item = [f32; 4]> + 'a {
+    fn boxes<'a>(&'a self, range: Range<usize>, on: bool) -> impl Iterator<Item = [f32; 4]> + 'a {
+        let row = self.row;
         (0..self.rows.len()).filter_map(move |index| {
             let from = self.rows[index].0;
             let end = self.rows.get(index + 1).map_or(self.at.len(), |next| next.0);
@@ -148,6 +154,18 @@ impl Line {
     }
 }
 
+/// How high a row of a table is where it is typed: with the space that is below it where it is read.
+const TABLE_ROW: f32 = 19.;
+
+fn set(kind: Kind) -> Style {
+    Style::of(match kind {
+        Kind::Heading(level) => NoteKind::Heading(level),
+        Kind::Code | Kind::Fence | Kind::Table => NoteKind::Code,
+        Kind::Rule => NoteKind::Rule,
+        Kind::Prose => NoteKind::Prose,
+    })
+}
+
 /// Lays out one line at a time.
 struct Setting<'a> {
     text: &'a str,
@@ -161,17 +179,15 @@ impl Setting<'_> {
     fn line(&self, index: usize) -> Line {
         let Part { at, kind } = &self.parts[index];
         let text = SharedString::from(self.text[at.clone()].to_owned());
+        let [lead, row] = self.rows(index);
         let (size, weight) = match kind {
-            Kind::Heading(1) => (14., FontWeight::BOLD),
-            Kind::Heading(2) => (13., FontWeight::SEMIBOLD),
-            Kind::Heading(_) => (12., FontWeight::SEMIBOLD),
-            Kind::Code | Kind::Fence | Kind::Table => (11., self.look.weight),
-            Kind::Prose | Kind::Rule => (self.look.size, self.look.weight),
+            _ if !self.look.markdown || matches!(kind, Kind::Prose | Kind::Rule) => (self.look.size, self.look.weight),
+            kind => (set(*kind).size, set(*kind).weight),
         };
         let mono = matches!(kind, Kind::Code | Kind::Fence | Kind::Table);
         let run = |len: usize, style: u8| {
             let mut font = font(if mono || style & CODE != 0 { settings::mono() } else { settings::ui_font() });
-            font.weight = if style & BOLD != 0 { FontWeight::BOLD } else { weight };
+            font.weight = if style & BOLD != 0 { FontWeight::SEMIBOLD } else { weight };
             font.style = if style & ITALIC != 0 { FontStyle::Italic } else { FontStyle::Normal };
             let color = rgb(if style & MARK != 0 { MUTED } else if style & LINK != 0 { ACCENT } else { self.look.color }).into();
             TextRun {
@@ -208,11 +224,38 @@ impl Setting<'_> {
                 _ => (0, 0.),
             }
         }).collect();
-        Line { at: at.clone(), y: 0., text: shaped, marks, rows }
+        Line { at: at.clone(), y: 0., lead, row, text: shaped, marks, rows }
+    }
+
+    /// The space above the line `index`, and how high its rows are: as where the note is read, so that its
+    /// text stays where it is as it is typed in.
+    fn rows(&self, index: usize) -> [f32; 2] {
+        if !self.look.markdown {
+            return [0., self.look.row];
+        }
+        let blank = |part: &Part| part.kind == Kind::Prose && self.text[part.at.clone()].trim().is_empty();
+        let part = &self.parts[index];
+        let row = if part.kind == Kind::Table { TABLE_ROW } else { f32::from(set(part.kind).line) };
+        let Some(above) = index.checked_sub(1).map(|index| &self.parts[index]) else { return [0., row] };
+        if blank(part) {
+            return [0., if index + 1 == self.parts.len() { row } else { note_style::BLANK }];
+        }
+        let lead = if blank(above) {
+            set(part.kind).before
+        } else {
+            let item = || marks(&self.text[part.at.clone()]) > 0;
+            match (above.kind, part.kind) {
+                (Kind::Prose, Kind::Prose) if !item() => 0,
+                (Kind::Code | Kind::Fence, Kind::Code | Kind::Fence) | (Kind::Table, Kind::Table) => 0,
+                (above, below) => set(above).after + set(below).before,
+            }
+        };
+        [f32::from(lead), row]
     }
 
     fn height(&self, index: usize) -> f32 {
-        self.line(index).rows.len() as f32 * self.look.row
+        let line = self.line(index);
+        line.lead + line.rows.len() as f32 * line.row
     }
 
     /// The line that `at` is in.
@@ -250,13 +293,16 @@ impl Scroll {
     fn follow(&mut self, setting: &Setting, caret: usize, height: f32) {
         let part = setting.part_of(caret);
         let line = setting.line(part);
-        let row = setting.look.row;
-        let top = line.row_of(caret - line.at.start) as f32 * row;
+        let row = line.row;
+        let at = line.row_of(caret - line.at.start);
+        let top = line.lead + at as f32 * row;
+        // With the space above its first row.
+        let show = if at == 0 { 0. } else { top };
         if let Want::CaretAt(y) = self.want {
             (self.first, self.above) = (part, top);
             self.back(setting, y.clamp(0., (height - row).max(0.)));
         } else if part < self.first || part == self.first && top < self.above {
-            (self.first, self.above) = (part, top);
+            (self.first, self.above) = (part, show);
         } else {
             let mut y = -self.above;
             for index in self.first..part {
@@ -297,8 +343,8 @@ impl Page {
                     break;
                 }
                 let mut line = setting.line(index);
-                line.y = end;
-                end += line.rows.len() as f32 * look.row;
+                line.y = end + line.lead;
+                end = line.y + line.rows.len() as f32 * line.row;
                 lines.push(line);
             }
             // Not past its end, unless it is all there.
@@ -346,12 +392,12 @@ impl Page {
         if self.look.middle { (self.size[0] - line.width(row)) / 2. } else { -self.left }
     }
 
-    /// The left top of the character at `at`, if its line shows.
-    fn place(&self, at: usize) -> Option<[f32; 2]> {
+    /// The left top of the character at `at`, and how high its row is, if its line shows.
+    fn place(&self, at: usize) -> Option<[f32; 3]> {
         let line = self.lines.iter().rev().find(|line| line.at.start <= at && at <= line.at.end)?;
         let row = line.row_of(at - line.at.start);
-        let y = line.y + row as f32 * self.look.row;
-        (y > -self.look.row && y < self.size[1]).then(|| [self.lead(line, row) + line.x(at - line.at.start), y])
+        let y = line.y + row as f32 * line.row;
+        (y > -line.row && y < self.size[1]).then(|| [self.lead(line, row) + line.x(at - line.at.start), y, line.row])
     }
 
     fn boxes(&self, range: &Range<usize>, text: &str) -> Vec<[f32; 4]> {
@@ -361,8 +407,8 @@ impl Page {
         self.lines.iter().filter(|line| line.at.start <= range.end && range.start <= line.at.end).flat_map(|line| {
             let within = range.start.max(line.at.start) - line.at.start..range.end.min(line.at.end) - line.at.start;
             let on = range.end > line.at.end && text[line.at.end..].starts_with(['\r', '\n']);
-            line.boxes(within, on, self.look.row).map(|[x, y, w, h]| {
-                let row = ((y - line.y) / self.look.row).round() as usize;
+            line.boxes(within, on).map(|[x, y, w, h]| {
+                let row = ((y - line.y) / line.row).round() as usize;
                 [x + self.lead(line, row), y, w, h]
             })
         }).collect()
@@ -376,9 +422,9 @@ impl Page {
     /// The place in the text nearest to `at` on screen.
     pub(super) fn index(&self, at: Point<Pixels>) -> usize {
         let [x, y] = self.page_point(at);
-        let after = self.lines.partition_point(|line| line.y <= y);
+        let after = self.lines.partition_point(|line| line.y - line.lead <= y);
         let Some(line) = self.lines.get(after.max(1) - 1) else { return 0 };
-        let row = (((y - line.y) / self.look.row).max(0.) as usize).min(line.rows.len() - 1);
+        let row = (((y - line.y) / line.row).max(0.) as usize).min(line.rows.len() - 1);
         line.at.start + line.nearest(row, x - self.lead(line, row))
     }
 
@@ -393,7 +439,7 @@ impl Page {
 
     /// Where what shows of the text ends.
     pub(super) fn tall(&self) -> f32 {
-        self.lines.last().map_or(0., |line| line.y + line.rows.len() as f32 * self.look.row)
+        self.lines.last().map_or(0., |line| line.y + line.rows.len() as f32 * line.row)
     }
 
     /// Makes its box no higher than its text.
@@ -409,7 +455,7 @@ impl Page {
     /// The first byte of the text that shows.
     pub(super) fn top(&self) -> usize {
         self.lines.first().map_or(0, |line| {
-            let above = (-line.y / self.look.row).round().max(0.) as usize;
+            let above = (-line.y / line.row).round().max(0.) as usize;
             line.at.start + line.rows[above.min(line.rows.len() - 1)].0
         })
     }
@@ -427,8 +473,8 @@ impl Page {
 
     /// Where the caret at `at` is on screen.
     pub(super) fn bounds(&self, at: usize) -> Option<Bounds<Pixels>> {
-        let [x, y] = self.place(at)?;
-        Some(self.on_screen([x, y, 0., self.look.row], self.origin.get()))
+        let [x, y, row] = self.place(at)?;
+        Some(self.on_screen([x, y, 0., row], self.origin.get()))
     }
 
     fn on_screen(&self, [x, y, w, h]: [f32; 4], origin: Point<Pixels>) -> Bounds<Pixels> {
@@ -439,7 +485,6 @@ impl Page {
     pub(super) fn paint(&self, bounds: Bounds<Pixels>, typing: bool, window: &mut Window, cx: &mut App) {
         self.origin.set(bounds.origin);
         let on_screen = |area| self.on_screen(area, bounds.origin);
-        let height = px(self.look.row * self.zoom);
         // The caret at the start of a line is half beside it.
         let mask = Bounds::new(bounds.origin - point(px(CARET), px(0.)), bounds.size + size(px(2. * CARET), px(0.)));
         window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
@@ -449,13 +494,13 @@ impl Page {
             window.paint_layer(|window| {
                 for line in &self.lines {
                     for (row, (from, to)) in zoom_text::rows(&line.text).enumerate() {
-                        let y = line.y + row as f32 * self.look.row;
-                        if y <= -self.look.row || y >= self.size[1] {
+                        let y = line.y + row as f32 * line.row;
+                        if y <= -line.row || y >= self.size[1] {
                             continue;
                         }
                         let glyphs = zoom_text::part(&line.text.unwrapped_layout, from, to, self.zoom);
                         let origin = on_screen([self.lead(line, row), y, 0., 0.]).origin;
-                        let _ = glyphs.paint(origin, height, TextAlign::Left, None, &line.marks, window, cx);
+                        let _ = glyphs.paint(origin, px(line.row * self.zoom), TextAlign::Left, None, &line.marks, window, cx);
                     }
                 }
             });
@@ -464,9 +509,11 @@ impl Page {
                 let style = UnderlineStyle { thickness: px(1.), color: Some(rgb(INK).into()), wavy: false };
                 window.paint_underline(line.origin - point(px(0.), px(2.)), line.size.width, &style);
             }
-            if let Some([x, y]) = self.caret.filter(|_| typing) {
-                let at = on_screen([x, y, 0., self.look.row]).origin - point(px(CARET / 2.), px(0.));
-                window.paint_quad(fill(Bounds::new(at, size(px(CARET), height)), rgb(INK)));
+            if let Some([x, y, row]) = self.caret.filter(|_| typing) {
+                // As high as text also on a blank line, which is lower.
+                let high = row.max(self.look.row.min(self.size[1]));
+                let at = on_screen([x, y - (high - row) / 2., 0., 0.]).origin - point(px(CARET / 2.), px(0.));
+                window.paint_quad(fill(Bounds::new(at, size(px(CARET), px(high * self.zoom))), rgb(INK)));
             }
         });
         if let Some([at, long]) = self.thumb {
@@ -522,7 +569,7 @@ mod tests {
     use gpui::{Empty, WindowOptions, prelude::*};
 
     const LOOK: Look = Look {
-        size: 12., row: 16., weight: FontWeight::NORMAL, color: INK, markdown: true, wraps: true, middle: false,
+        size: 13., row: 17., weight: FontWeight::NORMAL, color: INK, markdown: true, wraps: true, middle: false,
     };
 
     fn with_window(test: impl FnOnce(&Window) + 'static) {
@@ -605,8 +652,8 @@ mod tests {
                 typed.caret = whole_char(&typed.text, caret, true);
                 typed.scroll.want = Want::Caret;
                 let page = typed.page([200., 100.], window);
-                let [_, y] = page.caret.unwrap_or_else(|| panic!("no caret at {caret}"));
-                assert!((0. ..=84.).contains(&y), "{caret}: {y}");
+                let [_, y, _] = page.caret.unwrap_or_else(|| panic!("no caret at {caret}"));
+                assert!((0. ..=83.).contains(&y), "{caret}: {y}");
                 assert!(page.lines.len() < 12);
                 assert_eq!(page.more, [caret > 0, caret < len]);
             }
