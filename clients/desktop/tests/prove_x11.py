@@ -1311,7 +1311,7 @@ def prove_fidelity(box, display, viewer, endpoint, receipt):
                                for j in range(y + 2, y + h - 2)):
                         problems.append(f"{id}: a tile at {zoom:g}x is not plain")
                     continue
-                rows = max(1, (frames[id][3] - 34) // ROW_HEIGHT)
+                rows = max(1, int((h - 2 - 32 * zoom) // (ROW_HEIGHT * zoom)))
                 filled, gap = body_slots(image.crop((x + 1 + pad, y + 1 + header, x + w - 1 - pad, y + h - 1)), zoom)
                 if filled != set(range(min(lines, rows))) or gap:
                     problems.append(f"{id}: body rows {sorted(filled)} with ink in the gap at {gap}, not the first "
