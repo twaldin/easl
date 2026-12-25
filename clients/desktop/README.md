@@ -90,15 +90,22 @@ mkdir easl-desktop && tar -xzf easl-desktop-linux-x64.tar.gz -C easl-desktop
 easl-desktop/install-linux.sh
 ```
 
-Open **Easl Desktop** from your app menu, or run `easl-desktop`. Run the installer of a newer archive to update.
+Open **Easl Desktop** from your app menu, or run `easl-desktop`. The archive has everything for boards on this machine and their terminals: `easld`, which keeps the boards, [zmx](https://github.com/neurosnap/zmx) 0.8.1, which keeps terminals running when you quit, and the `easl` command with the files that agents use. Run the installer of a newer archive to update them all.
 
 | Path | What |
 | --- | --- |
-| `~/.local/share/easl-desktop/<version>` | The app. The one it replaced stays until the next install, and `current` links to the one in use |
+| `~/.local/share/easl-desktop/<version>` | The app and all that comes with it. The one it replaced stays until the next install, and `current` links to the one in use |
 | `~/.local/bin/easl-desktop` | A link to the current version |
+| `~/.local/bin/easld`, `~/.local/bin/zmx`, `~/.local/bin/easl`, `~/.local/share/easl` | Links to the current version, each only if you had none |
 | `~/.local/share/applications`, `~/.local/share/icons/hicolor` | The app menu entry and its icon |
 
-A file by one of these names that the installer did not make moves aside, to `easl-desktop.before-<version>` for the command. It touches no other file. `XDG_DATA_HOME` replaces `~/.local/share` if you set it. `~/.local/share/easl-desktop/current/install-linux.sh --uninstall` removes what it made and nothing else. Your settings stay in `~/.config/easl-desktop`.
+If you have an `easld`, `zmx`, `easl`, or `~/.local/share/easl` of your own, it stays as it is, and the installer says **Kept** with its path. The installer starts and stops nothing: an `easld` that runs, yours or the app's, keeps running until you restart it or quit the app. To hand one of them over to the installer, delete yours and install again.
+
+In terminals on boards here, Claude Code, Codex, opencode, and Gemini CLI (before 0.60) report to the board with no setup. For [omp](https://github.com/can1357/oh-my-pi), link the extension once: `ln -s ~/.local/share/easl/extensions/omp/easl.ts ~/.omp/agent/extensions/easl.ts`.
+
+A file named like the app, its menu entry, or its icons that the installer did not make moves aside, to `easl-desktop.before-<version>` for the command. It touches no other file. `XDG_DATA_HOME` replaces `~/.local/share` if you set it, except for `~/.local/share/easl`.
+
+To uninstall, delete the terminals on your boards first, because they keep running without the app. Then run `~/.local/share/easl-desktop/current/install-linux.sh --uninstall`. It removes what it made and nothing else. Your settings stay in `~/.config/easl-desktop`, and your boards in `~/.local/state/easl`.
 
 The installer names what is missing on your system and prints the `apt`, `dnf`, or `pacman` command for it:
 
@@ -109,7 +116,7 @@ The installer names what is missing on your system and prints the `apt`, `dnf`, 
 | `libwayland-client`, `wl-clipboard` | Wayland, and its clipboard |
 | `libxkbcommon-x11` | X11 only |
 | Chrome or Chromium | Web, HTML, and video tiles without a Mac |
-| `easld`, `zmx` | Boards on this machine, and their terminals. Boards on another host need neither |
+| [Bun](https://bun.sh) 1.4.3 | The `easl` command and the status of agents, on boards on this machine |
 
 Ubuntu 22.04, Debian 12, Fedora 36, Arch, and anything newer have that glibc.
 
@@ -140,7 +147,7 @@ On Linux and macOS there is one window per desktop. If you start the app again, 
 
 The first time, and whenever `$EASL_SOCKET` is set, the app opens the local host instead. On Linux and macOS it tries `$EASL_SOCKET`, then the local `easl.sock`. The default home is `$EASL_HOME` if absolute, otherwise `~/Library/Application Support/Easl` on macOS or `${XDG_STATE_HOME:-$HOME/.local/state}/easl` on Linux.
 
-If neither socket answers, the desktop starts `easld --home <default home> --own-terminals` and waits up to five seconds for the socket. It stops only the child it started when you quit. It never manages a system service. Install `easld` next to `easl-desktop`, next to its link in `~/.local/bin`, or in an absolute directory on `PATH`. To override these, set `EASL_DAEMON_BIN` to the absolute path of the executable. From a source checkout you can build it with `cd easld && go build -o "$HOME/.local/bin/easld" ./cmd/easld`.
+If neither socket answers, the desktop starts `easld --home <default home> --own-terminals` and waits up to five seconds for the socket. It stops only the child it started when you quit. It never manages a system service. It uses the `easld` that came with it, next to `easl-desktop`. An app without one, such as a build from source, looks in the absolute directories on `PATH` and in `~/.local/bin`. To use another, set `EASL_DAEMON_BIN` to the absolute path of the executable. From a source checkout you can build it with `cd easld && go build -o "$HOME/.local/bin/easld" ./cmd/easld`.
 
 Without `easld`, the app starts at **SSH host**, and **Local easld** says what is missing. If startup fails, **Connect to Host** shows the reason. Use **Start local host** to retry or choose another host. On Windows use SSH or a relay. `--connect` opens the launcher without starting a daemon.
 
@@ -608,13 +615,15 @@ On Debian or Ubuntu, install `libxkbcommon-x11-dev libxcb1-dev libwayland-dev li
 
 The macOS build uses font-kit and runtime Metal shaders. The Windows build needs Microsoft's MSVC tools and the Windows SDK for GPUI's Direct3D renderer. GPUI finds the SDK's `fxc.exe` through the registry, `PATH`, or `GPUI_FXC_PATH`. Build on Windows, not from Linux. In PowerShell, set `$env:RUSTFLAGS = '-C target-feature=+crt-static'` before building to make the `.exe` run without the Visual C++ redistributable.
 
-Run the packaging script on the matching platform and architecture. Pass the built executable and a directory for the archive. For example, on Linux:
+Run the packaging script on the matching platform and architecture. On Linux, pass the built executable, `easld`, `zmx`, and a directory for the archive:
 
 ```sh
-packaging/package-linux.sh "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-desktop" target/dist
+CGO_ENABLED=0 go build -C ../../easld -o "$PWD/target/easld" ./cmd/easld
+packaging/package-linux.sh "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-desktop" \
+  target/easld "$(../../scripts/fetch-zmx.sh target)" target/dist
 ```
 
-On Apple silicon, use `packaging/package-macos.sh` with the same arguments. The script needs Python 3.11 or newer to read the version from `Cargo.toml`. On Windows, run `.\packaging\package-windows.ps1 -Binary .\target\release\easl-desktop.exe -OutputDirectory .\target\dist` in PowerShell. The script uses `rustc` to build the Explorer launcher.
+On Apple silicon, pass `packaging/package-macos.sh` the executable and the directory. The script needs Python 3.11 or newer to read the version from `Cargo.toml`. On Windows, run `.\packaging\package-windows.ps1 -Binary .\target\release\easl-desktop.exe -OutputDirectory .\target\dist` in PowerShell. The script uses `rustc` to build the Explorer launcher.
 
 The `desktop` workflow builds, tests, and packages the app on all three platforms. The `Desktop release` workflow uses the same builds. It publishes on a `desktop-v*` tag push when the tag matches the version in `clients/desktop/Cargo.toml`. To stage a draft manually, leave the tag input blank. The workflow builds the selected ref and derives `desktop-v<VERSION>` from its Cargo version. To build an existing desktop tag instead, enter that tag. Manual runs leave the release as a draft unless you set `draft` to false.
 
@@ -651,7 +660,7 @@ Run `tests/prove_work_panel_x11.py` with `--viewer`, `--easld`, `--out`, and `--
 
 Run `tests/prove_ask_tile_x11.py` with the same arguments. It needs Tesseract too. It answers one question on its tile with the mouse and one with the keyboard, then one that changes under its answer, and dismisses and archives another. It checks what the host recorded each time.
 
-`tests/prove_install_x11.py` takes `--viewer`, `--easld`, and `--out`, and needs Tesseract and binutils. It installs the package in a private home, starts it from the desktop entry, reopens tabs over a stand-in for SSH, and updates from a local server.
+`tests/prove_install_x11.py` takes `--viewer`, `--easld`, `--zmx`, and `--out`, and needs Tesseract and binutils. It installs the package in a private home without `easld` and `zmx`, opens a board there and types in a terminal, starts the app from the desktop entry, reopens tabs over a stand-in for SSH, and updates from a local server while the terminal runs. In a second home it checks that an `easld` that runs there keeps its files and its process.
 
 Add `--code` to check live code-tile pixels, range highlights, wheel ownership, window boundaries, and idle work against a private `easld`.
 

@@ -703,12 +703,17 @@ mod tests {
             let archive = dir.path().join("archive");
             let tools = dir.path().join("tools");
             fs::create_dir_all(archive.join("icons")).unwrap();
-            fs::create_dir(&tools).unwrap();
+            for made in [&archive.join("licenses"), &archive.join("resources"), &tools] {
+                fs::create_dir(made).unwrap();
+            }
             let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging");
             for name in [INSTALLER, "easl-desktop.desktop"] {
                 fs::copy(packaging.join(name), archive.join(name)).unwrap();
             }
-            for name in ["README.md", "THIRD_PARTY_LICENSES.txt", "icons/easl-desktop-16.png", "icons/easl-desktop.svg"] {
+            for name in [
+                "easl", "easld", "zmx", "LICENSE", "README.md", "THIRD_PARTY_LICENSES.txt", "THIRD_PARTY_NOTICES.md",
+                "icons/easl-desktop-16.png", "icons/easl-desktop.svg",
+            ] {
                 fs::write(archive.join(name), name).unwrap();
             }
             // An `mv` that kills the installer after as many moves as KILL_AFTER says.

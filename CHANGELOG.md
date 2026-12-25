@@ -17,6 +17,7 @@ Each version's section is its GitHub release's notes.
 - Text in an Easl Desktop terminal wraps anew when its tile or its zoom changes. The end of a line was cut off before, and stayed lost.
 - `easl render` of HTML and video tiles works with only Easl Desktop open. The board's `easld` must be this version too.
 - Easl Desktop installs on Linux without root, updates itself after it checks the checksum, opens one window per desktop, and starts with your last boards.
+- Easl Desktop's Linux archive brings what boards on your machine need: `easld`, zmx, and the `easl` command. An `easld` or zmx of your own stays as it is.
 
 ## 0.3.14
 
