@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The most that all images take together, those of the boards that the user left included.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 256;
 const PARALLEL: usize = 2;
@@ -133,6 +134,9 @@ struct Entry {
     pending: Option<usize>,
     image: Option<(u32, Arc<RenderImage>)>,
     span: f32,
+    /// The user left the board since `image` was read: it shows until it has been read again, as its
+    /// file can have changed.
+    again: bool,
     missing: bool,
     // The tier sizes are powers of two, so each size is also its own flag.
     original_tiers: u32,
@@ -146,7 +150,7 @@ impl Entry {
         self.pending.is_none()
             && !self.missing
             && ((self.original_tiers | self.unavailable_tiers) & tier) == 0
-            && self.image.as_ref().is_none_or(|(cached, _)| *cached < tier)
+            && (self.again || self.image.as_ref().is_none_or(|(cached, _)| *cached < tier))
     }
 
     fn matches(&self, object: &BoardObject) -> bool {
@@ -164,9 +168,16 @@ struct Cache {
     scope: Option<(u64, u64)>,
     sample: u64,
     frame: u64,
+    /// What the images of `entries` and of `left` take.
     bytes: usize,
     entries: HashMap<String, Entry>,
+    /// The board that `entries` are of.
+    place: Option<Place>,
+    /// The images of the boards that the user left, the last one last.
+    left: Vec<(Place, HashMap<String, Entry>)>,
 }
+
+type Place = (Link, String);
 
 fn release(
     image: Option<(u32, Arc<RenderImage>)>,
@@ -213,6 +224,45 @@ impl Cache {
         self.sample = sample;
     }
 
+    /// Keeps the images of the board that the user leaves.
+    fn leave(&mut self) {
+        let Some(place) = self.place.take() else { return };
+        let images: HashMap<_, _> =
+            self.entries.extract_if(|_, entry| entry.image.is_some() && entry.snapshot.is_none()).collect();
+        if !images.is_empty() {
+            self.left.push((place, images));
+        }
+    }
+
+    /// Shows the images again that the user left at `place`, which `scene` is now.
+    fn arrive(&mut self, place: Place, scene: &Scene, drop_image: &mut impl FnMut(Arc<RenderImage>)) {
+        if let Some(at) = self.left.iter().position(|(left, _)| *left == place) {
+            let (_, mut images) = self.left.remove(at);
+            for object in scene.on_board() {
+                if images.get(&object.id).is_some_and(|entry| entry.matches(object)) {
+                    let (id, entry) = images.remove_entry(&object.id).unwrap();
+                    let entry = Entry {
+                        sample: self.sample, again: true, missing: false, original_tiers: 0, unavailable_tiers: 0, ..entry
+                    };
+                    self.entries.insert(id, entry);
+                }
+            }
+            for entry in images.into_values() {
+                release(entry.image, &mut self.bytes, &mut *drop_image);
+            }
+        }
+        self.place = Some(place);
+    }
+
+    /// Frees the images of boards that were left and that `open` no longer names.
+    fn forget(&mut self, open: impl Fn(&Link, &str) -> bool, drop_image: &mut impl FnMut(Arc<RenderImage>)) {
+        for (_, images) in self.left.extract_if(.., |((link, board), _)| !open(link, board)) {
+            for entry in images.into_values() {
+                release(entry.image, &mut self.bytes, &mut *drop_image);
+            }
+        }
+    }
+
     fn observe(&mut self, object: &BoardObject, tier: u32) -> (Art, bool) {
         let Some(entry) = self.entries.get_mut(&object.id) else {
             return (Art::Static, object.media_path.is_some() || rendered(&object.kind));
@@ -242,6 +292,11 @@ impl Cache {
         } else {
             true
         };
+        while self.bytes + reserved > CACHE_BYTES && !self.left.is_empty() {
+            for entry in self.left.remove(0).1.into_values() {
+                release(entry.image, &mut self.bytes, &mut drop_image);
+            }
+        }
         let fits = |cache: &Self| {
             cache.bytes + reserved <= CACHE_BYTES
                 && (!new_entry || cache.entries.len() < CACHE_ENTRIES)
@@ -295,6 +350,7 @@ impl Cache {
                     pending: Some(slot),
                     image: None,
                     span: f32::INFINITY,
+                    again: false,
                     missing: false,
                     original_tiers: 0,
                     unavailable_tiers: 0,
@@ -320,9 +376,11 @@ impl Cache {
     ) -> bool {
         let entry = self.entries.get_mut(id).unwrap();
         entry.pending = None;
+        // One to be read again goes even if it cannot be.
+        let gone = std::mem::take(&mut entry.again) || matches!(result, Ok(Some(_)));
+        release(entry.image.take_if(|_| gone), &mut self.bytes, drop_image);
         match result {
             Ok(Some(image)) => {
-                release(entry.image.take(), &mut self.bytes, drop_image);
                 self.bytes += image.as_bytes(0).unwrap().len();
                 entry.image = Some((tier, image));
                 return true;
@@ -374,10 +432,14 @@ impl Images {
         scope: Option<(u64, u64)>,
         sample: u64,
         scene: Option<&Scene>,
+        open: impl Fn(&Link, &str) -> bool,
         mut drop_image: impl FnMut(Arc<RenderImage>),
     ) {
-        if scope != self.cache.scope {
+        let moved = scope != self.cache.scope;
+        if moved {
             self.no_renderer = false;
+            self.pause();
+            self.cache.leave();
         }
         self.cache
             .sync(scope, sample, scene, |pending, image, bytes| {
@@ -386,6 +448,10 @@ impl Images {
                 }
                 release(image, bytes, &mut drop_image);
             });
+        if moved && let Some((link, scene)) = self.link.as_ref().zip(scene) {
+            self.cache.arrive((link.clone(), scene.board.clone()), scene, &mut drop_image);
+        }
+        self.cache.forget(open, &mut drop_image);
     }
 
     pub(super) fn pause(&mut self) {

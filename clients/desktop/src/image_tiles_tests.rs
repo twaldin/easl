@@ -258,7 +258,7 @@ fn a_finished_worker_can_install_its_image_but_an_ended_opening_cannot() {
     let object = board.object("image").unwrap();
     let mut images = Images::default();
     for (scope, next) in [((1, 1), None), ((1, 2), Some((2, 1)))] {
-        images.sync(Some(scope), 1, Some(&board), drop);
+        images.sync(Some(scope), 1, Some(&board), |_, _| true, drop);
         assert!(images.cache.admit(object, 0, 128 * 128 * 4, drop));
         let (worker, cancel) = channel::bounded(1);
         images.jobs[0] = Some(Job {
@@ -268,7 +268,7 @@ fn a_finished_worker_can_install_its_image_but_an_ended_opening_cannot() {
             render: None,
         });
         if let Some(next) = next {
-            images.sync(Some(next), 2, Some(&board), drop);
+            images.sync(Some(next), 2, Some(&board), |_, _| true, drop);
             assert!(worker.is_closed());
         }
         drop(worker);
@@ -290,7 +290,7 @@ fn a_closed_outcome_releases_its_slot_but_only_marks_a_current_job_unavailable()
     let reserved = 128 * 128 * 4;
     for invalidate in [false, true] {
         let mut images = Images::default();
-        images.sync(Some((1, 1)), 1, Some(&board), drop);
+        images.sync(Some((1, 1)), 1, Some(&board), |_, _| true, drop);
         let objects = [object, board.object("other").unwrap()];
         for (slot, tile) in objects.into_iter().enumerate() {
             assert!(images.cache.admit(tile, slot, (slot + 1) * reserved, drop));
@@ -305,7 +305,7 @@ fn a_closed_outcome_releases_its_slot_but_only_marks_a_current_job_unavailable()
             });
         }
         if invalidate {
-            images.sync(Some((1, 2)), 2, Some(&board), drop);
+            images.sync(Some((1, 2)), 2, Some(&board), |_, _| true, drop);
         }
         assert!(!images.begin());
         let outcome = images.jobs[0].as_ref().unwrap().outcome.clone();
@@ -358,7 +358,7 @@ fn snapshots_skip_tiles_without_what_the_app_renders() {
     let board = scene(vec![no_page, no_path, render_tile("page", "html")]);
     let [no_page, no_path, page] = ["no_page", "no_path", "page"].map(|id| board.object(id).unwrap());
     let mut images = Images::default();
-    images.sync(Some((1, 1)), 1, Some(&board), drop);
+    images.sync(Some((1, 1)), 1, Some(&board), |_, _| true, drop);
     assert!(images.next_snapshot([(no_page, SNAPSHOT_SIDE), (no_path, SNAPSHOT_SIDE)].into_iter()).is_none());
     let visible = [(no_page, SNAPSHOT_SIDE), (page, SNAPSHOT_SIDE), (no_path, SNAPSHOT_SIDE)];
     assert_eq!(images.next_snapshot(visible.into_iter()).unwrap().0.id, "page");
@@ -393,7 +393,7 @@ fn snapshots_queue_only_visible_tiles_and_rotate_after_each_attempt() {
     let visible = [(html, SNAPSHOT_SIDE), (video, SNAPSHOT_SIDE)];
     let mut images = Images::default();
     assert!(images.next_snapshot(visible.into_iter()).is_none());
-    images.sync(Some((1, 1)), 1, Some(&board), drop);
+    images.sync(Some((1, 1)), 1, Some(&board), |_, _| true, drop);
     assert!(images.next_snapshot(std::iter::empty()).is_none());
     assert!(images.render_ready.is_none());
     let (first, _) = images.next_snapshot(visible.into_iter()).unwrap();
@@ -415,7 +415,7 @@ fn snapshots_cancel_stale_jobs_but_wait_for_the_worker_before_replacing_them() {
     let video = board.object("video").unwrap();
     for reason in ["hidden", "tier", "revision", "geometry", "close", "disconnect", "switch"] {
         let mut images = Images::default();
-        images.sync(Some((1, 1)), 1, Some(&board), drop);
+        images.sync(Some((1, 1)), 1, Some(&board), |_, _| true, drop);
         let retained = pixels(128);
         let _worker = start_snapshot(&mut images, video);
         assert!(images.complete(RENDER_SLOT, &video.id, SNAPSHOT_SIDE, Ok(Ok(Some(preview(retained.clone())))), drop));
@@ -429,10 +429,10 @@ fn snapshots_cancel_stale_jobs_but_wait_for_the_worker_before_replacing_them() {
                 } else {
                     updated["frame"]["x"] = json!(30);
                 }
-                images.sync(Some((1, 1)), 2, Some(&scene(vec![updated])), drop);
+                images.sync(Some((1, 1)), 2, Some(&scene(vec![updated])), |_, _| true, drop);
             }
             "close" | "disconnect" => images.pause(),
-            "switch" => images.sync(Some((1, 2)), 2, Some(&board), drop),
+            "switch" => images.sync(Some((1, 2)), 2, Some(&board), |_, _| true, drop),
             _ => unreachable!(),
         }
         assert!(worker.is_closed(), "{reason}");
@@ -452,7 +452,7 @@ fn snapshot_failures_keep_last_good_pixels_or_static_fallback_without_redrawing(
     let board = scene(vec![render_tile("html", "html")]);
     let html = board.object("html").unwrap();
     let mut images = Images::default();
-    images.sync(Some((1, 1)), 1, Some(&board), drop);
+    images.sync(Some((1, 1)), 1, Some(&board), |_, _| true, drop);
     let _worker = start_snapshot(&mut images, html);
     assert!(
         images.complete(RENDER_SLOT, &html.id, SNAPSHOT_SIDE, Ok(Err(PreviewError::NoRenderer)), drop),
@@ -504,7 +504,7 @@ fn a_whole_image_keeps_its_size_and_is_not_read_again_for_a_larger_tile() {
     let board = scene(vec![tile("image", "a.png", 1)]);
     let object = board.object("image").unwrap();
     let mut images = Images::default();
-    images.sync(Some((1, 1)), 1, Some(&board), drop);
+    images.sync(Some((1, 1)), 1, Some(&board), |_, _| true, drop);
     let (cancel, _stopped) = channel::bounded(1);
     let (_send, outcome) = channel::bounded(1);
     let _cancel = cancel;
@@ -513,4 +513,60 @@ fn a_whole_image_keeps_its_size_and_is_not_read_again_for_a_larger_tile() {
     let whole = ImagePreview { image: pixels(64), span: 1., whole: true };
     assert!(images.complete(0, "image", 128, Ok(Ok(Some(whole))), drop));
     assert!(matches!(images.observe(object, 2048), (Art::Preview(_, 1.), false)));
+}
+
+/// A board's images show at once when the user comes back to it, and are read again behind that.
+#[test]
+fn a_board_that_the_user_comes_back_to_shows_its_images_until_they_are_read_again() {
+    let mut images = Images { link: Some(Link::Relay(easl_desktop::Relay::command("ssh host").unwrap())), ..Images::default() };
+    let gone = std::cell::Cell::new(0);
+    let board = |name: &str, rev: u64| {
+        let snapshot = json!({"board": name, "root": "/", "revision": 1, "objects": [tile("image", "a.png", rev), tile("other", "b.png", 1)]});
+        Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    };
+    let scope = std::cell::Cell::new(0);
+    let visit = |images: &mut Images, scene: Option<&Scene>, open: &str| {
+        scope.set(scope.get() + 1);
+        images.sync(scene.map(|_| (1, scope.get())), scope.get(), scene, |_, board| open.contains(board), |_| gone.set(gone.get() + 1));
+    };
+    let read = |images: &mut Images, scene: &Scene, result| {
+        let object = scene.object("image").unwrap();
+        assert!(images.cache.admit(object, 0, 512 * 512 * 4, |_| gone.set(gone.get() + 1)));
+        images.cache.finish("image", 512, result, |_| gone.set(gone.get() + 1));
+    };
+    // Whether the image shows, and whether it is to be read.
+    let state = |images: &mut Images, scene: &Scene| {
+        let (art, wanted) = images.observe(scene.object("image").unwrap(), 512);
+        (matches!(art, Art::Preview(..)), wanted)
+    };
+    let (a, b) = (board("a", 1), board("b", 1));
+
+    visit(&mut images, Some(&a), "a b");
+    assert_eq!(state(&mut images, &a), (false, true));
+    read(&mut images, &a, Ok(Some(pixels(512))));
+    assert_eq!(state(&mut images, &a), (true, false));
+
+    visit(&mut images, None, "a b");
+    visit(&mut images, Some(&b), "a b");
+    assert_eq!(state(&mut images, &b), (false, true), "the image of another board");
+    visit(&mut images, Some(&a), "a b");
+    assert_eq!((state(&mut images, &a), gone.get()), ((true, true), 0));
+    read(&mut images, &a, Ok(Some(pixels(256))));
+    assert_eq!((state(&mut images, &a), gone.get()), ((true, false), 1), "it is read over and over");
+    assert_eq!(images.cache.bytes, 256 * 256 * 4);
+
+    // The same board on another link, as after the host restarted; and its file is gone.
+    visit(&mut images, Some(&a), "a b");
+    assert_eq!(state(&mut images, &a), (true, true));
+    read(&mut images, &a, Err(TransportError::Server { code: "not_found".into(), message: String::new() }.into()));
+    assert!(matches!(images.observe(a.object("image").unwrap(), 512), (Art::Failed("Image file not found"), false)));
+
+    // Neither a tile that changed nor a closed tab keeps its image.
+    for (next, open) in [(board("a", 2), "a b"), (board("b", 1), "b")] {
+        visit(&mut images, Some(&a), "a b");
+        read(&mut images, &a, Ok(Some(pixels(64))));
+        let before = gone.get();
+        visit(&mut images, Some(&next), open);
+        assert_eq!((gone.get(), images.cache.bytes), (before + 1, 0));
+    }
 }
