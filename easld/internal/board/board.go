@@ -202,6 +202,8 @@ type Board struct {
 	// edits counts changes to what routing reads of the objects (a create, a delete, a commit
 	// routesAlike doesn't keep): all of the board routing reads.
 	edits uint64
+	// captions is labelItems as of the last edit it was asked at.
+	captions *captions
 
 	// Lock serialises timer callbacks with requests. A standalone board without one
 	// leaves expiry to its caller.
@@ -261,6 +263,14 @@ type routedFrom struct {
 	edits    uint64
 	labels   map[string]route.Size
 	unrouted map[string][]route.Point
+}
+
+// captions is every arrow with a caption, as of Board.edits: by id, and its chip as LabelSizes
+// measures it.
+type captions struct {
+	edits uint64
+	ids   []string
+	items []measure.TextItem
 }
 
 // New is an empty board.
@@ -1769,8 +1779,13 @@ func (b *Board) LabelSizes(texts measure.Texts) (sizes map[string]route.Size, ap
 	return sizes, approximate
 }
 
-// labelItems is every arrow with a caption, by id, and its chip as LabelSizes measures it.
+// labelItems is every arrow with a caption, by id, and its chip as LabelSizes measures it: read
+// only, it is kept until an edit.
 func (b *Board) labelItems() (ids []string, items []measure.TextItem) {
+	if c := b.captions; c != nil && c.edits == b.edits {
+		return c.ids, c.items
+	}
+	defer func() { b.captions = &captions{b.edits, ids, items} }()
 	for _, id := range b.sortedIDs() {
 		o := b.objects[id]
 		if o.Type != model.Arrow {
