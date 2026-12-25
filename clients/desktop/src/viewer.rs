@@ -6325,10 +6325,10 @@ mod tests {
                 assert_eq!(viewer.selection.single(), Some("obj_c"));
 
                 viewer.composer.commit_text(None, "Draft");
-                viewer.composer.dock_height = viewer.viewport(window).h;
+                viewer.composer.dock_height = Some(viewer.viewport(window).h);
                 invoke(viewer, window, cx, Action::StepUp);
                 assert_eq!(viewer.selection.single(), Some("obj_c"));
-                viewer.composer.dock_height = 0.;
+                viewer.composer.dock_height = Some(0.);
                 invoke(viewer, window, cx, Action::StepUp);
                 assert_eq!(viewer.selection.single(), Some("obj_a"));
 

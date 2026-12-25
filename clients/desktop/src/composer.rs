@@ -1093,7 +1093,7 @@ struct MentionPaste {
 }
 
 pub(super) struct Composer {
-    pub(super) dock_height: f64,
+    pub(super) dock_height: Option<f64>,
     /// Whether `dock_height` has the row of what an agent asks in it.
     dock_asks: bool,
     /// The selection that [`Self::follow_selection`] saw last.
@@ -1178,7 +1178,7 @@ impl Composer {
     fn with_clock(clock: Option<i64>) -> Self {
         Self {
             // Of a prompt with nothing in it, until the first one measures itself.
-            dock_height: 50.,
+            dock_height: None,
             dock_asks: false,
             selected: None,
             chip_overflow: false,
@@ -2003,10 +2003,12 @@ impl Composer {
     pub(super) fn height(&self, scene: Option<&Scene>, chrome: ChromeTextSize) -> f64 {
         let row = f64::from(f32::from(chrome.px(ASKING)) + ASKING_GAP);
         let asks = scene.map_or(!self.asking.is_empty(), |scene| waiting(scene).next().is_some());
+        // Until it is first drawn: its one line, the space round that, and the space below the bar.
+        let drawn = self.dock_height.unwrap_or_else(|| f64::from(f32::from(chrome.px(LINE)) + 2. * (1. + INSET) + 12.));
         match (self.dock_asks, asks) {
-            (false, true) => self.dock_height + row,
-            (true, false) => self.dock_height - row,
-            _ => self.dock_height,
+            (false, true) => drawn + row,
+            (true, false) => drawn - row,
+            _ => drawn,
         }
     }
 
@@ -2108,7 +2110,7 @@ impl Composer {
             .when(self.focused, |field| field.child(input_handler(cx)));
         panel = panel.child(div().flex().flex_shrink(1.).min_h(chrome.px(LINE)).items_start().child(target).child(field));
         let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
-            viewer.composer.dock_height = bounds.size.height.into();
+            viewer.composer.dock_height = Some(bounds.size.height.into());
             viewer.composer.dock_asks = !viewer.composer.asking.is_empty();
         });
         div()
