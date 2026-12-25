@@ -2000,7 +2000,7 @@ pub(crate) mod tests {
             }).unwrap();
             let footer = window_handle.update(cx, |_, window, cx| {
                 let size = window.viewport_size();
-                let footer = [f64::from(size.width) - 90., f64::from(size.height) - 16.];
+                let footer = [f64::from(size.width) - 40., f64::from(size.height) - 16.];
                 window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
                     button: MouseButton::Left, position: point(pixels(footer[0]), pixels(footer[1])),
                     click_count: 1, modifiers: Modifiers::default(), first_mouse: false,
