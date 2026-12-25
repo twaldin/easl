@@ -3,7 +3,7 @@
 //! frame before it gets another one, so a slow connection makes a page slower and never late.
 
 use super::{
-    browser_host::{Asked, Drawn, Fits, Given, Held, Live, Shared, Tab, Actor, acts, lock},
+    browser_host::{Asked, Drawn, Fits, Given, Held, Live, Shared, Tab, Actor, acts, lock, outlives},
     browser_verbs::address,
     web_engine::within,
     web_page::Wheels,
@@ -99,8 +99,20 @@ impl Flow {
 struct Batch {
     events: Vec<Value>,
     last: u64,
+    /// The page that its viewer saw and the document in it, if there was one.
+    seen: Option<(Weak<Live>, u64)>,
     /// Waits for what the page has selected.
     copy: Option<Reply>,
+}
+
+impl Batch {
+    /// Those of its events that are for the document in `live`, as it is when each one's turn comes.
+    fn meant<'a>(&'a self, live: &'a Arc<Live>) -> impl Iterator<Item = &'a Value> {
+        let (page, document) = self.seen.as_ref().map_or_else(|| (true, live.document()), |(page, document)| {
+            (std::ptr::eq(page.as_ptr(), Arc::as_ptr(live)), *document)
+        });
+        self.events.iter().filter(move |event| page && (live.document() == document || outlives(event)))
+    }
 }
 
 #[derive(Serialize)]
@@ -377,9 +389,8 @@ impl Stream {
         let mut flow = lock(&self.flow);
         let events = flow.fresh(events);
         let Some(last) = events.last().map(seq) else {
-            let accepted = flow.accepted;
             drop(flow);
-            return reply.ok(json!({"accepted": accepted}));
+            return reply.ok(json!({"accepted": 0}));
         };
         if self.batches.is_full() {
             drop(flow);
@@ -391,13 +402,15 @@ impl Stream {
         if events.iter().any(acts) {
             flow.acted = Some(Instant::now());
         }
+        let accepted = events.len();
         let copies = events.iter().any(|event| event["kind"] == "command" && event["name"] == "copy");
         let (copy, reply) = if copies { (Some(reply), None) } else { (None, Some(reply)) };
+        let seen = self.tab.upgrade().and_then(|tab| tab.live()).map(|live| (Arc::downgrade(&live), live.document()));
         // It has room, as only this connection fills it.
-        let _ = self.batches.try_send(Batch { events, last, copy });
+        let _ = self.batches.try_send(Batch { events, last, seen, copy });
         drop(flow);
         if let Some(reply) = reply {
-            reply.ok(json!({"accepted": last}));
+            reply.ok(json!({"accepted": accepted}));
         }
     }
 
@@ -409,12 +422,12 @@ impl Stream {
                 self.link.closed().await;
                 None
             }).await;
-            let Some(Batch { events, last, copy }) = next else { break };
+            let Some(batch) = next else { break };
             let live = self.tab.upgrade().and_then(|tab| Some((tab.live()?, tab)));
             let mut selected = None;
             if let Some((live, tab)) = &live {
                 let mut taken = None;
-                for event in &events {
+                for event in batch.meant(live) {
                     if acts(event) {
                         tab.act_as(Actor::User);
                     }
@@ -432,10 +445,10 @@ impl Stream {
                     let _ = within(DELIVERY, taken.recv()).await;
                 }
             }
-            lock(&self.flow).delivered = last;
-            if let Some(reply) = copy {
+            lock(&self.flow).delivered = batch.last;
+            if let Some(reply) = batch.copy {
                 match selected {
-                    Some(text) => reply.ok(json!({"accepted": last, "text": text})),
+                    Some(text) => reply.ok(json!({"accepted": batch.events.len(), "text": text})),
                     None => reply.error("unavailable", "the page's selection couldn't be read; the batch's input was accepted"),
                 }
             }

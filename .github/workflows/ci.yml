@@ -19,7 +19,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Nothing in the Mac suite builds, runs or reads easld. The `easld` job checks its generated files.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      mac: ${{ steps.files.outputs.mac }}
+    steps:
+      # A pull request is checked out merged into its base: the first parent. Its `base.sha` can be older.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      - id: files
+        env:
+          PUSHED_ONTO: ${{ github.event_name == 'push' && github.event.before || '' }}
+        run: |
+          if [ -n "$PUSHED_ONTO" ]; then git fetch --depth=1 origin "$PUSHED_ONTO"; fi
+          files=$(git diff --name-only --no-renames "${PUSHED_ONTO:-HEAD^1}" HEAD)
+          printf '%s\n' "$files"
+          mac=false
+          if grep -qvE '^(easld/|clients/desktop/|docs/|CHANGELOG\.md$|\.github/workflows/desktop)' <<< "$files"; then mac=true; fi
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v5
@@ -152,8 +175,6 @@ jobs:
         run: python3 Tests/StallSampler/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --output "${{ runner.temp }}/stall-sampler" --ci-timing-report-only
       - name: Native board save responsiveness and atomic crash regression
         run: python3 Tests/BoardSave/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --output "${{ runner.temp }}/board-save" --ci-timing-report-only
-      - name: Generated clients are current
-        run: bun scripts/gen-clients.ts --check
       - name: Python client tests
         run: cd clients/python && python3 -m unittest
       - name: TS client tests
@@ -225,6 +246,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: easld/go.mod
+      - name: Generated clients are current
+        run: bun scripts/gen-clients.ts --check
       - name: Vet
         working-directory: easld
         run: go vet ./...

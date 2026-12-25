@@ -319,12 +319,20 @@ impl BracketedPaste {
 }
 
 #[derive(Clone)]
-pub(crate) struct PastePermit(Sender<Result<(), &'static str>>);
+pub(crate) struct PastePermit {
+    written: Sender<Result<(), &'static str>>,
+    begun: Arc<AtomicBool>,
+}
 
 impl PastePermit {
     pub(crate) fn new() -> (Self, PasteReceipt) {
         let (written, receipt) = channel::bounded(1);
-        (Self(written), PasteReceipt(receipt))
+        (Self { written, begun: Arc::default() }, PasteReceipt(receipt))
+    }
+
+    /// Some of it may be in the terminal, whatever its receipt says.
+    pub(crate) fn begun(&self) -> bool {
+        self.begun.load(Ordering::Acquire)
     }
 
     pub(crate) fn refuse(&self, reason: &'static str) {
@@ -332,12 +340,12 @@ impl PastePermit {
     }
 
     fn finish(&self, result: Result<(), &'static str>) {
-        let _ = self.0.try_send(result);
-        self.0.close();
+        let _ = self.written.try_send(result);
+        self.written.close();
     }
 
     fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.written.is_closed()
     }
 }
 
@@ -464,7 +472,9 @@ impl QueuedInput {
             paste.permit.refuse(reason);
             false
         } else {
-            !paste.permit.is_closed()
+            let starts = !paste.permit.is_closed();
+            paste.permit.begun.store(starts, Ordering::Release);
+            starts
         }
     }
 
@@ -561,6 +571,12 @@ impl InputReceiver {
     #[cfg(test)]
     pub(crate) fn try_recv(&self) -> Option<Vec<u8>> {
         self.next().map(|item| item.bytes)
+    }
+
+    /// Whether the next input is a paste, and one whose sender still waits for it.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn paste_wanted(&self) -> Option<bool> {
+        Some(!self.queue.lock().unwrap().fifo.front()?.paste.as_ref()?.permit.is_closed())
     }
 
     fn next(&self) -> Option<QueuedInput> {
@@ -862,6 +878,12 @@ impl TerminalSession {
         let (reply, tail) = channel::bounded(1);
         self.shared.control(|pending| pending.tails.push((lines, reply)));
         tail
+    }
+
+    /// Where a reader waits for the text of a terminal that has no worker to give it.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn asked_tail(&self) -> Option<Sender<Arc<Tail>>> {
+        self.shared.pending.lock().unwrap().tails.pop().map(|(_, reply)| reply)
     }
 
     pub(crate) fn mouse(&self, action: MouseAction, at: CellPoint, modifiers: Modifiers) -> bool {

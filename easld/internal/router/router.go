@@ -284,7 +284,8 @@ func (r *Router) Handle(req any, c *server.Conn) any {
 
 // HandleConn is Handle for any connection. The sessions of owned terminals a request created or
 // deleted are up or gone (or their failure logged) before it is answered, and a finite diagram
-// reload has waited for its graph: both happen once the registry's lock is let go. A measured
+// reload has waited for its graph: both happen once the registry's lock is let go, as a board's
+// first routing does, after which its board.get is read again. A measured
 // read (layout.check, text.measure) creates and deletes none, so waits for no session. A
 // successful preview queues its own reply before releasing its admission slot.
 func (r *Router) HandleConn(req any, c Conn) any {
@@ -294,7 +295,19 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if reply, ok := r.surfaceCall(req, c); ok {
 		return reply
 	}
-	reply, before, after := r.locked(req, c, blankSender(req))
+	blankFrom := blankSender(req)
+	reply, before, after := r.locked(req, c, blankFrom)
+	for {
+		first, ok := reply.(*board.FirstRouting)
+		if !ok {
+			break
+		}
+		first.Make()
+		r.reg.Mu.Lock()
+		first.Keep()
+		r.reg.Mu.Unlock()
+		reply, before, after = r.locked(req, c, blankFrom)
+	}
 	if after != before && !measuredRead(req) {
 		r.waitSessions(after)
 	}
@@ -365,6 +378,9 @@ func (r *Router) handle(req any, c Conn, blankFrom bool, work *requestWork) any 
 	}
 	if wait, ok := result.(diagramWait); ok {
 		return wait
+	}
+	if first, ok := result.(*board.FirstRouting); ok {
+		return first
 	}
 	if read, ok := result.(imagePreviewRead); ok {
 		read.requestID = id
@@ -476,7 +492,7 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool, wo
 			}
 		}
 		r.reg.Subscribe(c, boardID, events)
-		c.Send(okReply(id, map[string]any{"boardCursor": true}))
+		c.Send(okReply(id, map[string]any{"boardCursor": true, "boardRoutes": true}))
 		return nil, nil
 	case "agent.wait":
 		return r.wait(id, p, c)

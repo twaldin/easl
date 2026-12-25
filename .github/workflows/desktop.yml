@@ -6,6 +6,14 @@ on:
       - "clients/desktop/**"
       - ".github/workflows/desktop.yml"
       - ".github/workflows/desktop-release.yml"
+  # Pull requests can read main's Rust cache but not each other's, so build it here when its key changes.
+  push:
+    branches: [main]
+    paths:
+      - "clients/desktop/Cargo.toml"
+      - "clients/desktop/Cargo.lock"
+      - "clients/desktop/rust-toolchain.toml"
+      - ".github/workflows/desktop.yml"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -72,7 +80,10 @@ jobs:
       # tests/prove_x11.py stays local: Ubuntu 24.04 restricts its unprivileged user namespaces.
       - name: Test
         run: cargo test --locked --release -j 4
+      # The tests already built this binary. On macOS a test-only crate (tempfile) turns on a rustix
+      # default feature, so this step compiles the app again; pull requests package the first one.
       - name: Build
+        if: runner.os != 'macOS' || github.event_name != 'pull_request'
         run: cargo build --locked --release -j 4
       - name: Package macOS
         if: runner.os == 'macOS'

@@ -619,6 +619,8 @@ pub(crate) struct Modes {
     pub(crate) cursor: Option<Cursor>,
     /// The wheel moves its cursor, as it has the whole screen and no mouse.
     pub(crate) wheel_arrows: bool,
+    /// It has the whole screen, which shows what was there before once it ends.
+    pub(crate) alternate: bool,
 }
 
 /// The kitty keyboard flags that a program pushed, last first out. Each screen has its own.
@@ -705,6 +707,7 @@ impl Host {
             cursor: self.cursor,
             wheel_arrows: self.wheel_arrows && alternate
                 && screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None,
+            alternate,
         }
     }
 

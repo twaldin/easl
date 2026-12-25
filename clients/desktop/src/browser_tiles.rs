@@ -285,14 +285,16 @@ impl Browsers {
         false
     }
 
+    pub(super) fn host(&self) -> Option<&BrowserHost> {
+        self.host.as_ref()
+    }
+
     pub(super) fn prune(&mut self, scene: &Scene) {
         if self.place.as_ref().is_none_or(|place| place.board() != scene.board || Some(place.link()) != self.link.as_ref()) {
             self.place = self.link.clone().map(|link| BoardKey::new(link, scene.board.clone()));
         }
         if let (Some(host), Some(place)) = (&self.host, &self.place) {
-            host.sync(place, scene.objects.iter()
-                .filter(|object| object.kind == Kind::Browser && host.draws(object.drawing_machine.as_deref()))
-                .filter_map(|object| Some((&*object.id, Tile::of(object)?))));
+            host.sync(place, &scene.objects, true);
         }
         self.failed.retain(|id, _| {
             scene
@@ -315,7 +317,9 @@ impl Browsers {
         let count = self.failed.len();
         self.failed.retain(|_, drawer| !changed(drawer));
         let mut redraw = self.failed.len() != count;
-        for job in self.jobs.iter_mut().flatten() {
+        // The first list is no news to a page that streams already.
+        let known = self.drawers_known;
+        for job in self.jobs.iter_mut().flatten().filter(|_| known) {
             if changed(&job.drawer) && job.input.is_some() {
                 job.cancel();
                 job.clear_picture(window);

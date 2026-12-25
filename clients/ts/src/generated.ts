@@ -1389,6 +1389,8 @@ export type BoardGetParams = {
   since?: number;
   /** easld only, when events.subscribe answered `boardCursor`: the `cursor` of this reader's last reply, whose listing it still holds, or an empty string on its first read. The reply then holds only what differs (see `removed`), or the whole board when the cursor no longer applies. Ignored with `branch` or `since`. */
   cursor?: string;
+  /** easld only, when events.subscribe answered `boardRoutes`: answer `routes` too. */
+  routes?: boolean;
   /** only branch `branch`'s part of a repository board: the regions keyed `branch:<branch>` and what they hold, objects whose `ref` is the branch, terminals that started on it (`branch`), and arrows between those */
   branch?: string;
 };
@@ -1412,8 +1414,10 @@ export type BoardGetResult = {
   changed?: Id[];
   /** With `cursor`: opaque; names what the reader holds once it has applied this reply. Pass it to the next read. Omitted for a board of a few objects, which is always listed whole. */
   cursor?: string;
-  /** With `cursor`: present when `objects` holds only the objects changed since that cursor, arrows routed anew included. Drop these ids, then replace or add `objects`. Absent: `objects` is the whole board. Every other field is always whole. */
+  /** With `cursor`: present when `objects` holds only the objects changed since that cursor, arrows routed anew included. Drop these ids, then replace or add `objects`. Absent: `objects` is the whole board. Every other field but `routes` is always whole. */
   removed?: Id[];
+  /** With `routes`: the line of each `avoid` arrow in `objects`, by the arrow's id, as its [x, y] points in canvas coordinates; the arrow's frame is their bounds. An arrow without a line (an end is gone) has none. Omitted when the reply would be too long: route the arrows in `objects` yourself. */
+  routes?: Record<string, unknown>;
   /** with `branch`: the ids of the branch's regions (groups keyed `branch:<branch>`), `[]` when it has none */
   regions?: Id[];
 };
@@ -2483,6 +2487,8 @@ export type EventsSubscribeParams = {
 export type EventsSubscribeResult = {
   /** easld only: board.get takes `cursor` and answers with what changed. Omitted by hosts that always send the whole board. */
   boardCursor?: boolean;
+  /** easld only: board.get takes `routes` and answers with the lines of `avoid` arrows. Omitted by hosts that send only their bounds. */
+  boardRoutes?: boolean;
 };
 
 export type ViewerActivityParams = {

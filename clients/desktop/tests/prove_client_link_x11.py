@@ -213,6 +213,42 @@ def typing(proof, id, journal, before):
     proof.passed("typing_guard", refused=refused, waited_s=round(waited, 1))
 
 
+def write_line(proof, id):
+    """Leave a line in a terminal that is not sent."""
+    proof.click(id)
+    proof.view(focused=id)
+    proof.type("rm -r build")
+
+
+def unsent(proof, id, journal, daemon):
+    """A line that the user left holds prompts behind another tab too, and none comes late once its sender was refused."""
+    before = len(journal())
+    write_line(proof, id)
+    proof.key("ctrl+shift+Escape", "ctrl+2")
+    proof.view(visible=False)
+    refused = proof.easl("agent.prompt", "--target", id, "--text", "Interrupt.", fails="conflict")
+    require(len(journal()) == before, "a prompt from behind another tab was typed into the user's line")
+    proof.key("ctrl+1")
+    proof.view(visible=True)
+    write_line(proof, id)
+    with proof.start("agent.prompt", "--target", id, "--text", "Too late.") as command:
+        # Time to reach the viewer, which holds it back.
+        time.sleep(3)
+        require(command.poll() is None, "the prompt did not wait for the user's line")
+        daemon.send_signal(signal.SIGSTOP)
+        try:
+            proof.key("ctrl+u")
+            time.sleep(8)
+            require(len(journal()) == before, "a prompt was typed for a host that is away")
+        finally:
+            daemon.send_signal(signal.SIGCONT)
+        out, late = command.communicate(timeout=20)
+        require(command.returncode == 1, f"the prompt is said to be typed: {out}")
+    proof.wait("the host is back", lambda: require(alive(proof.endpoint), "easld does not answer"))
+    require(len(journal()) == before, "a prompt was typed after its sender was refused")
+    proof.passed("unsent_line", behind_a_tab=refused, host_away=late.strip())
+
+
 def elsewhere(proof, name, id, journal, board):
     """A terminal that no tile on the screen shows: off the canvas, or on a tab in the background."""
     text = f"Work\non {name}."
@@ -399,14 +435,28 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
             proof.attached("the first viewer stays", [board, other])
             proof.passed("second_viewer", identities=len(identities))
 
-            # easld is replaced, as by an update. The terminals run on.
-            box.stop(daemon)
+            unsent(proof, *toy, daemon)
+
+            # easld is replaced, as by an update. The terminals run on. A prompt that waits then is lost with it.
+            count = len(toy[1]())
+            write_line(proof, toy[0])
+            with proof.start("agent.prompt", "--target", toy[0], "--text", "Lost.") as lost:
+                time.sleep(3)
+                require(lost.poll() is None, "the prompt did not wait for the user's line")
+                box.stop(daemon)
+                lost.communicate(timeout=20)
+                require(lost.returncode == 1, "the prompt is said to be typed")
             proof.wait("the host is gone", lambda: require(not alive(endpoint), "easld still answers"))
             daemon_env = dict(box.env, ZMX_DIR=str(namespace), EASL_HOME=str(box.home), SHELL="/bin/sh")
             stack.enter_context(box.child("replaced-easld", easld, "--home", box.home, "--socket", endpoint,
                                           "--own-terminals", "--zmx", zmx, env=daemon_env))
             again = proof.wait("attached to the new easld", lambda: attached_as(proof, first["identity"], board), 60)
-            count = len(toy[1]())
+            # The line stands on in the terminal, which took no keys meanwhile.
+            proof.easl("agent.prompt", "--target", toy[0], "--text", "Interrupt.", fails="conflict")
+            require(len(toy[1]()) == count, "a prompt was typed into the line from before the restart")
+            proof.click(toy[0])
+            proof.view(focused=toy[0])
+            proof.key("ctrl+u", "ctrl+shift+Escape")
             sent = proof.wait("prompt after the restart", lambda: prompt_after(proof, toy[0]), 20)
             require(proof.asked(toy[1], count + 1)["text"] == "Still there?", "the prompt after the restart is lost")
             proof.passed("host_restarted", clients=again, prompt=sent)

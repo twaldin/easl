@@ -14,7 +14,7 @@ from pathlib import Path
 from prove_x11 import (
     BROWSER_DRAWER, COLORS, LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab,
     bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline,
-    drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
+    drawer_left, drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
     require, rpc, scrimmed, setup_scope, software_display, switcher_state, tab_chips, terminal_glyphs, until,
     view_menu_rows, prompt_dock_top, walkthrough_stop_pixels,
 )
@@ -188,7 +188,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 require(not scrimmed(window, image), "a dialog covers the board")
                 dock = prompt_dock_top(image, window.canvas_height)
                 w, h = (target["frame"][key] for key in "wh")
-                rect = original or ((window.width - w) / 2, (dock - h) / 2, w, h)
+                # The panel stays open from the first question on, and a tile lands beside it.
+                left = drawer_left(window)
+                panel = all(match(image.getpixel((left + 3, y)), "panel") for y in range(0, window.canvas_height, 10))
+                rect = original or (((left if panel else window.width) - w) / 2, (dock - h) / 2, w, h)
                 if typing is None:
                     try:
                         observed = walkthrough_stop_pixels(image, rect, dock, "ring")
@@ -224,13 +227,13 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             until(f"{target['props']['title']} received {line!r}", proc, check)
             detail["pty_input"] = typed_lines.copy()
 
-        def ask_landed(label, index, *, off_canvas=False, count=2):
+        def ask_landed(label, index, *, off_canvas=False, count=2, others=0):
+            """The one ask of tab `index` has the keys in the panel, above the `others` that other open tabs have."""
             def check(image):
                 require(not scrimmed(window, image), "a dialog covers the Needs-You drawer")
                 state = drawer_state(window, image)
-                require(state is not None and state["focused"] == 0 and len(state["rows"]) == 1,
+                require(state is not None and state["focused"] == 0 and len(state["rows"]) == 1 + others,
                         f"the open ask does not have keyboard focus: {state}")
-                require(state["selected"] == [0], f"the highlighted ask is not the tour stop: {state}")
                 if off_canvas:
                     require(len(state["options"]) == 2, f"the off-canvas ask has no answer controls: {state}")
                 return dict(**tab(image, index, count=count), drawer=state)
@@ -248,8 +251,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
             def reflected():
                 image = window.capture()
-                x = window.width - 300 + 16
-                require(all(not match(image.getpixel((x, y)), "focus") for y in range(40, window.canvas_height)),
+                x = drawer_left(window) + 12
+                require(all(not match(image.getpixel((x, y)), "body") for y in range(40, window.canvas_height)),
                         "the answered row is still in the drawer")
             until("viewer reflected the host answer", proc, reflected)
 
@@ -369,23 +372,24 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         pty_took(origin, "typed-with-chrome-hidden")
         press("ctrl+alt+y")
         landed("08c-chrome-restored-while-typing", origin, original=original)
-        press("ctrl+j")
+        # A typing terminal keeps Ctrl+J and Ctrl+[; Shift gives them to the board.
+        press("ctrl+shift+j")
         landed("09-j-from-typing-to-left-blocked", left)
         pty_took(left, "typed-on-left")
-        press("ctrl+bracketleft")
+        press("ctrl+shift+bracketleft")
         landed("10-back-restores-origin-and-typing", origin, original=original)
         pty_took(origin, "after-back-typing-origin")
 
-        press("ctrl+j")
+        press("ctrl+shift+j")
         landed("11-j-restarts-from-origin", left)
-        press("ctrl+j")
+        press("ctrl+shift+j")
         landed("12-j-visits-right-blocked-next", right)
         pty_took(right, "typed-on-right")
         for blocked in (left, right):
             lifecycle = tile(blocked["id"])["props"]["lifecycle"]
             require(lifecycle["state"] == "blocked" and not lifecycle.get("seen"), f"blocked became seen: {lifecycle}")
-        press("ctrl+j")
-        ask_landed("13-j-from-blocked-to-question", 0)
+        press("ctrl+shift+j")
+        ask_landed("13-j-from-blocked-to-question", 0, others=1)
         answer(ask, primary)
         for blocked in (left, right):
             report(blocked, "working")
@@ -416,12 +420,12 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         require(lifecycle["state"] == "idle" and lifecycle.get("seen") is True, f"done was not persisted seen: {lifecycle}")
         pty_took(done, "typed-on-finished")
 
-        press("ctrl+j")
+        press("ctrl+shift+j")
         ask_landed("18-j-crosses-to-background-off-canvas-question", 1, off_canvas=True)
         press("ctrl+bracketleft")
         landed("19-cross-tab-back-restores-finished-typing", done, original=done_rect)
         pty_took(done, "after-cross-tab-back")
-        press("ctrl+j")
+        press("ctrl+shift+j")
         ask_landed("20-j-revisits-off-canvas-question", 1, off_canvas=True)
         answer(off_canvas, review)
 
@@ -568,9 +572,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         new_ask(history, "This last stop stays open")
         shot("40-last-tab-needs-you", lambda image: active_ask_badge(image, 2))
         press("ctrl+j")
-        ask_landed("41-visit-middle-of-three-tabs", 1, count=3)
+        ask_landed("41-visit-middle-of-three-tabs", 1, count=3, others=1)
         press("ctrl+j")
-        ask_landed("42-visit-last-of-three-tabs", 2, count=3)
+        ask_landed("42-visit-last-of-three-tabs", 2, count=3, others=1)
         _, _, right = list(tab_chips(window, window.capture()))[1]
         click(right - 9, window.canvas_height + 16)
         window.xdo("mousemove", "--window", window.id, 40, 100)

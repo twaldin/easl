@@ -155,6 +155,17 @@ fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     unreachable!()
 }
 
+/// Writes `bytes` to the path that the file dialog gave. It asked before it gave a file that
+/// exists, but not about the one that `name`'s extension makes of the path.
+fn write_chosen(path: PathBuf, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    if path.extension().is_none() && let Some((_, extension)) = name.rsplit_once('.')
+        && let (Some(dir), Some(stem)) = (path.parent(), path.file_name().and_then(|stem| stem.to_str()))
+    {
+        return write_new(dir, &format!("{stem}.{extension}"), bytes);
+    }
+    std::fs::write(&path, bytes).map(|()| path)
+}
+
 impl Viewer {
     /// Whether this window's picture can be read.
     pub(super) fn takes_pictures(cx: &gpui::App) -> bool {
@@ -301,12 +312,7 @@ impl Viewer {
                 Ok(Ok(None)) | Err(_) => return,
             };
             let written = smol::unblock(move || match path {
-                Some(mut path) => {
-                    if path.extension().is_none() && let Some((_, extension)) = name.rsplit_once('.') {
-                        path.set_extension(extension);
-                    }
-                    std::fs::write(&path, bytes).map(|()| path)
-                }
+                Some(path) => write_chosen(path, &name, &bytes),
                 None => write_new(&dir, &name, &bytes),
             }).await;
             let _ = this.update(cx, |viewer, cx| match written {
@@ -525,6 +531,17 @@ mod tests {
         }
         assert_eq!(file_name(Some(&tile("note", "notes.md")), "md"), "notes.md");
         assert_eq!(file_name(None, "png"), "easl.png");
+    }
+
+    #[test]
+    fn a_save_replaces_only_the_file_that_the_dialog_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("report.png"), "old").unwrap();
+        assert_eq!(write_chosen(at("report"), "Tile.png", b"new").unwrap(), at("report 2.png"));
+        assert_eq!(std::fs::read(at("report.png")).unwrap(), b"old");
+        assert_eq!(write_chosen(at("report.png"), "Tile.png", b"new").unwrap(), at("report.png"));
+        assert_eq!(std::fs::read(at("report.png")).unwrap(), b"new");
     }
 
     #[test]

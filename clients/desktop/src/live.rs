@@ -778,6 +778,7 @@ async fn follow_stream(
         board: None,
         named: false,
         cursors: false,
+        routes: false,
         listing: None,
         updates,
         requests,
@@ -821,7 +822,7 @@ async fn follow_stream(
             },
         )
         .await?;
-    follow.cursors = subscribed.board_cursor;
+    (follow.cursors, follow.routes) = (subscribed.board_cursor, subscribed.board_routes);
     // Subscribed first, so that no event of the board it picks goes unheard.
     if discover {
         follow.discover(&mut wire).await?;
@@ -1179,10 +1180,14 @@ struct Subscribed {
     /// `board.get` takes a cursor, and lists only what changed since.
     #[serde(default)]
     board_cursor: bool,
+    /// `board.get` answers with the lines of `avoid` arrows where asked to.
+    #[serde(default)]
+    board_routes: bool,
 }
 
-/// `cursor` is None for a host that always lists the whole board: it refuses the field.
-fn board_get(board: &str, viewer: &str, cursor: Option<&str>) -> Result<Vec<u8>, TransportError> {
+/// `cursor` is None for a host that always lists the whole board, and `routes` false for one that
+/// draws no lines: they refuse the fields.
+fn board_get(board: &str, viewer: &str, cursor: Option<&str>, routes: bool) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
     struct Request<'a> {
         id: &'static str,
@@ -1197,12 +1202,14 @@ fn board_get(board: &str, viewer: &str, cursor: Option<&str>) -> Result<Vec<u8>,
         viewer: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         cursor: Option<&'a str>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        routes: bool,
     }
 
     let mut line = serde_json::to_vec(&Request {
         id: REQUEST_ID,
         method: "board.get",
-        params: Params { board, viewer, cursor },
+        params: Params { board, viewer, cursor, routes },
     })
     .map_err(TransportError::Json)?;
     line.push(b'\n');
@@ -1435,6 +1442,8 @@ struct Follow<'a> {
     named: bool,
     /// The host lists what changed since a cursor.
     cursors: bool,
+    /// The host lists the lines of `avoid` arrows.
+    routes: bool,
     /// `board` as the last cursor read left it: none until the first, nor of another board.
     listing: Option<Listing>,
     updates: &'a Sender<BoardUpdate>,
@@ -1898,7 +1907,7 @@ impl Follow<'_> {
         let cursor = self
             .cursors
             .then(|| self.listing.as_ref().map_or("", |listing| listing.cursor.as_str()));
-        let get = board_get(self.board.as_deref().unwrap_or_default(), &self.viewer, cursor)?;
+        let get = board_get(self.board.as_deref().unwrap_or_default(), &self.viewer, cursor, self.routes)?;
         // A switch waits its turn, so the listing can be lent out to the exchange.
         let mut listing = self.listing.take();
         let mut snapshot = self

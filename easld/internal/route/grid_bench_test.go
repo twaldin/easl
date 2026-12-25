@@ -113,7 +113,7 @@ func BenchmarkPlaceLabels(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				placeLabels(connectors, in.routes, in.obstacles, in.titles, in.frames)
+				placeLabels(connectors, in.routes, in.obstacles, in.titles, in.frames, nil)
 			}
 		})
 	}

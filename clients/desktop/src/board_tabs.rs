@@ -2,6 +2,7 @@ use super::{Availability, ChromeTextSize, Viewer, center, connect::{self, HostKe
 use super::attention::{self, Item, Landing};
 use super::canvas_edit::Edits;
 use super::agent_calls::Places;
+use super::browser_host::BrowserHost;
 use super::notifications;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
@@ -161,7 +162,7 @@ enum AttentionStatus {
 #[derive(Clone, Default, PartialEq)]
 struct TabAttention {
     items: Arc<[Item]>,
-    /// The terminals of a board in the background, whose scene the viewer does not keep.
+    /// The board's terminals, also while it is in the background and the viewer has no scene of it.
     places: Arc<Places>,
     /// The agents in its terminals.
     agents: Arc<[Arc<WorkItem>]>,
@@ -174,7 +175,6 @@ pub(super) struct OpenTab<'a> {
     pub(super) shown: bool,
     /// The host has it open and the link to it is up.
     pub(super) live: bool,
-    /// Of a board in the background.
     pub(super) places: &'a Places,
 }
 
@@ -190,7 +190,7 @@ impl TabAttention {
     fn live(scene: &Scene, old: &Self) -> Self {
         Self {
             items: attention::items(scene).into(),
-            places: Arc::default(),
+            places: Places::of(&old.places, &scene.merged, scene.terminal_home.as_deref(), || scene.on_board()),
             agents: attention::agents(scene.on_board(), &old.agents),
             status: AttentionStatus::Live,
         }
@@ -213,9 +213,9 @@ impl TabAttention {
     fn update(&mut self, update: BoardUpdate) -> bool {
         match update {
             BoardUpdate::AttentionSample(snapshot) if !snapshot.closed => {
-                if !self.places.current(&snapshot) {
-                    self.places = Arc::new(Places::of(&snapshot));
-                }
+                self.places = Places::of(
+                    &self.places, &snapshot.merged, snapshot.terminal_home.as_deref(), || snapshot.objects.iter(),
+                );
                 let agents = attention::agents(&snapshot.objects, &self.agents);
                 if agents != self.agents {
                     self.agents = agents;
@@ -245,7 +245,7 @@ enum NotificationUpdate {
 }
 
 async fn watch_board_attention(
-    key: &BoardKey, scope: &Mutex<TabScope>, notify: bool,
+    key: &BoardKey, scope: &Mutex<TabScope>, notify: bool, pages: Option<BrowserHost>,
     send: smol::channel::Sender<(TabAttention, Option<NotificationUpdate>)>,
 ) {
     let (snapshot, updates) = smol::channel::bounded(1);
@@ -254,6 +254,9 @@ async fn watch_board_attention(
         let mut published = None;
         let mut continued = false;
         while let Ok(update) = updates.recv().await {
+            if let (Some(pages), BoardUpdate::AttentionSample(sample)) = (&pages, &update) && !sample.closed {
+                pages.sync(key, &sample.objects, false);
+            }
             let notice = if notify {
                 match &update {
                     BoardUpdate::AttentionSample(sample) if !sample.closed => Some(NotificationUpdate::Sample(
@@ -692,8 +695,15 @@ impl BoardTabs {
         }
     }
 
+    /// Whether the board has a tab, and the host did not close it.
+    pub(super) fn holds(&self, link: &Link, board: &str) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.key.link == *link && tab.key.board == board && tab.scope.lock().unwrap().opening != Opening::Closed
+        })
+    }
+
     pub(super) fn has_history_board(&self, key: &BoardKey) -> bool {
-        self.tabs.iter().any(|tab| &tab.key == key && tab.scope.lock().unwrap().opening != Opening::Closed)
+        self.holds(&key.link, &key.board)
     }
 
     pub(super) fn visited(&mut self, item: Item) {
@@ -1041,14 +1051,19 @@ impl Viewer {
                 let key = tab.key.clone();
                 let scope = tab.scope.clone();
                 let notify = self.notifications.enabled();
+                let pages = self.browsers.host().cloned();
+                if let Some(pages) = &pages {
+                    pages.leave(&key);
+                }
                 tab.watch = Some(cx.spawn_in(window, async move |this, cx| {
                     let mut failures = 0;
                     loop {
                         let (send, receive) = smol::channel::bounded(1);
                         let endpoint = key.clone();
                         let scope = scope.clone();
+                        let pages = pages.clone();
                         cx.background_executor().spawn(async move {
-                            watch_board_attention(&endpoint, &scope, notify, send).await;
+                            watch_board_attention(&endpoint, &scope, notify, pages, send).await;
                         }).detach();
                         while let Ok((needs, notice)) = receive.recv().await {
                             failures = 0;
@@ -1882,7 +1897,7 @@ mod tests {
                 let watch_key = b.clone();
                 let watch_scope = scope.clone();
                 let _watcher = smol::spawn(async move {
-                    watch_board_attention(&watch_key, &watch_scope, false, summaries).await;
+                    watch_board_attention(&watch_key, &watch_scope, false, None, summaries).await;
                 });
                 smol::block_on(future::or(async {
                     let (stream, _) = listener.accept().await.unwrap();

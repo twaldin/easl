@@ -81,9 +81,12 @@ func pathEqual(a, b []Point) bool {
 // Result is a routing: every arrow's path and label, and what it came from (so routing the board
 // again keeps what nothing touched; pass it back as Geometry.Settled).
 type Result struct {
+	origin
 	Paths  map[string][]Point
 	Labels map[string]Label
 	memo   memo
+	// field is what the labels were first placed among, for the next routing.
+	field *labelField
 }
 
 // Steady reports whether routing the same board again with r as Settled gives r back, r having
@@ -170,12 +173,17 @@ func (r Router) Route(previous *Result) *Result {
 	for _, g := range r.Regions {
 		m.regions[g.ID] = g.Frame
 	}
+	rects := make([]Rect, len(r.Obstacles))
+	for i, o := range r.Obstacles {
+		rects[i] = o.Rect
+	}
+	around := surroundingsOf(rects)
 	if len(pending) > 0 {
 		var prev *memo
 		if previous != nil {
 			prev = &previous.memo
 		}
-		planner := planner{router: r}
+		planner := newPlanner(r, around)
 		for index, path := range planner.solve(pending, flows, r.kept(pending, flows, prev)) {
 			c := r.Connectors[index]
 			// Nudging moves routes in place; the memo keeps them as planned.
@@ -191,10 +199,6 @@ func (r Router) Route(previous *Result) *Result {
 			m.flows[c.ID] = flows[index]
 		}
 	}
-	rects := make([]Rect, len(r.Obstacles))
-	for i, o := range r.Obstacles {
-		rects[i] = o.Rect
-	}
 	soft := r.softLines()
 	titles := make([]Rect, len(r.Regions))
 	frames := make([]Rect, len(r.Regions))
@@ -203,21 +207,27 @@ func (r Router) Route(previous *Result) *Result {
 		frames[i] = g.Frame
 	}
 	centered := clonePaths(routes)
-	settle := func(routes [][]Point, chips []Rect) map[string]Label {
-		blocks := append(append([]Rect(nil), rects...), chips...)
-		nudge(routes, movable, blocks, soft, true)
-		nudge(routes, movable, blocks, soft, false)
+	settle := func(routes [][]Point, chips []Rect, last *labelField) (map[string]Label, *labelField) {
+		nudge(routes, movable, around, chips, soft, true)
+		nudge(routes, movable, around, chips, soft, false)
 		for i := range routes {
 			if movable[i] {
 				routes[i] = simplified(routes[i])
 			}
 		}
-		return placeLabels(r.Connectors, routes, rects, titles, frames)
+		return placeLabels(r.Connectors, routes, rects, titles, frames, last)
 	}
-	labels := settle(routes, nil)
+	var last *labelField
+	if previous != nil {
+		last = previous.field
+	}
+	labels, field := settle(routes, nil, last)
 	// A label left on another arrow's line: nudge that line's track clear of the chip, and keep
 	// the result when it leaves fewer labels on lines, tiles, or titles.
-	blocked := append(append([]Rect(nil), rects...), titles...)
+	blocked := make([]edges, 0, len(rects)+len(titles))
+	for _, rect := range append(rects[:len(rects):len(rects)], titles...) {
+		blocked = append(blocked, edgesOf(rect))
+	}
 	clashing := r.clashes(labels, routes, blocked)
 	if len(clashing) > 0 {
 		retry := centered
@@ -228,7 +238,7 @@ func (r Router) Route(previous *Result) *Result {
 		for i, owner := range clashing {
 			clearChip(retry, chips[i], owner, movable, rects)
 		}
-		relabelled := settle(retry, chips)
+		relabelled, _ := settle(retry, chips, field)
 		if len(r.clashes(relabelled, retry, blocked)) < len(clashing) && !worsened(routes, retry, movable, rects) {
 			routes = retry
 			labels = relabelled
@@ -240,7 +250,7 @@ func (r Router) Route(previous *Result) *Result {
 			paths[c.ID] = routes[i]
 		}
 	}
-	return &Result{Paths: paths, Labels: labels, memo: m}
+	return &Result{Paths: paths, Labels: labels, memo: m, field: field}
 }
 
 // worsened: some movable route of `retry` crosses a tile its route in `routes` didn't.
@@ -283,7 +293,13 @@ func clonePaths(paths [][]Point) [][]Point {
 }
 
 // clashes: connectors whose label lies on another arrow's line, or on a tile or title.
-func (r Router) clashes(labels map[string]Label, routes [][]Point, obstacles []Rect) []int {
+func (r Router) clashes(labels map[string]Label, routes [][]Point, obstacles []edges) []int {
+	lines := make([][]edges, len(routes))
+	for i, route := range routes {
+		for k := range len(route) - 1 {
+			lines[i] = append(lines[i], segmentEdges(route[k], route[k+1]))
+		}
+	}
 	var out []int
 	for index, c := range r.Connectors {
 		label, ok := labels[c.ID]
@@ -291,9 +307,10 @@ func (r Router) clashes(labels map[string]Label, routes [][]Point, obstacles []R
 			continue
 		}
 		inner := label.Rect.InsetBy(0.5, 0.5)
+		sides := edgesOf(inner)
 		hit := false
 		for _, o := range obstacles {
-			if o.Intersects(inner) {
+			if o.intersects(sides) {
 				hit = true
 				break
 			}
@@ -303,8 +320,8 @@ func (r Router) clashes(labels map[string]Label, routes [][]Point, obstacles []R
 				continue
 			}
 			route := routes[other]
-			for i := range len(route) - 1 {
-				if segmentIntersects(route[i], route[i+1], inner) {
+			for i, line := range lines[other] {
+				if !line.apart(sides, 0) && segmentIntersects(route[i], route[i+1], inner) {
 					hit = true
 					break
 				}

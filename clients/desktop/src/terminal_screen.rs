@@ -4,6 +4,15 @@ use vt100::{Cell, MouseProtocolEncoding, MouseProtocolMode, Screen};
 
 pub(crate) type CellPoint = (u16, u16);
 
+pub(super) fn row_text<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> String {
+    let mut text = String::new();
+    for cell in cells.into_iter().filter(|cell| !cell.is_wide_continuation()) {
+        text.push_str(if cell.has_contents() { cell.contents() } else { " " });
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
 /// A published viewport copies only visible cells, not the parser's scrollback buffer.
 pub(crate) struct VisibleScreen {
     rows: Vec<Row>,
@@ -70,6 +79,11 @@ impl VisibleScreen {
 
     pub(crate) fn size(&self) -> CellPoint {
         (self.rows.len() as u16, self.cols)
+    }
+
+    /// The text of the row where text goes. None in the history.
+    pub(crate) fn typing_row(&self) -> Option<String> {
+        self.place.map(|(row, _)| row_text(&self.rows[usize::from(row)].cells))
     }
 
     pub(crate) fn cell(&self, row: u16, col: u16) -> Option<&Cell> {

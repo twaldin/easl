@@ -34,10 +34,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The schema this was written against, `schema/easl-api.json`: its `version`, which `easld`
-/// compares with its own, and the first 16 hex digits of its SHA-256, which it only logs.
+/// The `version` of `schema/easl-api.json` that this was written against, which `easld` compares
+/// with its own.
 const SCHEMA_VERSION: u64 = 2;
-const SCHEMA_HASH: &str = "3f1dd8cf47443820";
 /// The longest line `easld` reads. It closes a connection that sends a longer one, which would fail
 /// every other call on it.
 const MAX_LINE: usize = 64 << 20;
@@ -152,6 +151,11 @@ impl Reply {
     /// Nobody waits for it any more: its connection is gone.
     pub fn is_closed(&self) -> bool {
         self.out.is_closed()
+    }
+
+    /// Resolves once nobody waits for it any more.
+    pub async fn closed(&self) {
+        self.out.closed().await;
     }
 
     fn fail(&self, id: &str, code: &str, message: &str) {
@@ -562,7 +566,8 @@ impl Worker {
                     "client.attach",
                     Attach {
                         version: SCHEMA_VERSION,
-                        schema: SCHEMA_HASH,
+                        // `easld` only logs it.
+                        schema: concat!("easl-desktop ", env!("CARGO_PKG_VERSION")),
                         app: env!("CARGO_PKG_VERSION"),
                         host: &host,
                         identity: self.identity.id(),
@@ -867,7 +872,12 @@ mod tests {
         assert!(!second.lasting() && second.id() != first.id());
         let id = first.id().to_owned();
         drop((first, second));
-        assert_eq!(Identity::claim(Some(&config)).id(), id);
+        // A process that another test starts holds the lock too until it runs its program.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Identity::claim(Some(&config)).id() != id {
+            assert!(Instant::now() < deadline, "the lasting identity is lost");
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         // A file that someone else wrote is not theirs to lose, nor an id.
         fs::write(config.join(Identity::FILE), "not an id\n").unwrap();
@@ -877,11 +887,8 @@ mod tests {
 
     #[test]
     fn names_the_schema_it_was_written_against() {
-        use sha2::{Digest, Sha256};
         let schema = include_bytes!("../../../schema/easl-api.json");
         let version = serde_json::from_slice::<Value>(schema).unwrap()["version"].as_u64();
         assert_eq!(version, Some(SCHEMA_VERSION));
-        let hash: String = Sha256::digest(schema).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(hash, SCHEMA_HASH, "read what changed in the schema, then set SCHEMA_HASH");
     }
 }

@@ -21,10 +21,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long a launch waits for an app that is quitting, which saves and stops its links first.
-const QUITTING: Duration = Duration::from_secs(15);
-/// How long a launch waits for the running app to answer before it opens a window of its own.
-const REPLY: Duration = Duration::from_secs(2);
+/// How long a launch waits for an app that opens its window, or that is quitting, which saves and
+/// stops its links first. Then it opens a window of its own.
+const BUSY: Duration = Duration::from_secs(15);
+/// How long the running app waits for what a launch asks.
+const REQUEST: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(50);
 const BYTES: u64 = 64 * 1024;
 const DONE: &[u8] = b"ok\n";
@@ -100,14 +101,14 @@ pub(crate) fn claim(dir: &Path, name: &str, args: &[OsString], token: Option<Str
             .open(dir.join(format!("{name}.lock")))
     });
     let Ok(lock) = lock else { return Claim::First(None) };
-    let deadline = Instant::now() + QUITTING;
+    let deadline = Instant::now() + BUSY;
     loop {
         match lock.try_lock() {
             Ok(()) => return Claim::First(listen(socket, lock).ok()),
             Err(fs::TryLockError::WouldBlock) => {}
             Err(fs::TryLockError::Error(_)) => return Claim::First(None),
         }
-        match hand(&socket, &line) {
+        match hand(&socket, &line, deadline) {
             Ok(true) => return Claim::Running,
             // It has the lock but no window: it is starting or quitting.
             Ok(false) => {}
@@ -131,18 +132,24 @@ fn listen(socket: PathBuf, lock: fs::File) -> io::Result<Instance> {
     Ok(Instance { listener: Async::new(listener)?, socket, _lock: lock })
 }
 
-/// Whether the running app took `line`. It ends the connection without a reply while it quits.
-fn hand(socket: &Path, line: &[u8]) -> io::Result<bool> {
+/// Whether the running app took `line` by the `deadline`. It replies once its window is open, and
+/// ends the connection without a reply while it quits.
+fn hand(socket: &Path, line: &[u8], deadline: Instant) -> io::Result<bool> {
     let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(REPLY))?;
-    stream.set_write_timeout(Some(REPLY))?;
+    // One request that waits, or the app would find every retry once it is open.
+    let left = deadline.saturating_duration_since(Instant::now()).max(RETRY);
+    stream.set_read_timeout(Some(left))?;
+    stream.set_write_timeout(Some(left))?;
     if stream.write_all(line).is_err() {
         return Ok(false);
     }
     let mut reply = Vec::new();
     match io::BufReader::new(stream.take(DONE.len() as u64)).read_until(b'\n', &mut reply) {
         Ok(_) => Ok(reply == DONE),
-        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => Ok(false),
+        Err(error) if matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -153,11 +160,11 @@ impl Instance {
         loop {
             let Ok((stream, _)) = self.listener.accept().await else {
                 // Out of descriptors, for one: a launch meanwhile opens its own window.
-                smol::Timer::after(REPLY).await;
+                smol::Timer::after(REQUEST).await;
                 continue;
             };
             let read = smol::future::or(read(stream), async {
-                smol::Timer::after(REPLY).await;
+                smol::Timer::after(REQUEST).await;
                 None
             });
             if let Some(request) = read.await {
@@ -207,6 +214,21 @@ mod tests {
             assert!(!third.is_finished());
             drop(first);
             assert!(matches!(third.join().unwrap(), Claim::First(Some(_))));
+        });
+    }
+
+    #[test]
+    fn a_second_launch_waits_while_the_first_opens_its_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let claim = || super::claim(dir.path(), "instance", &[], None);
+        let Claim::First(Some(first)) = claim() else { panic!("nothing runs yet") };
+        std::thread::scope(|scope| {
+            let (ended, second) = std::sync::mpsc::channel();
+            scope.spawn(move || ended.send(matches!(claim(), Claim::Running)));
+            // The socket is there from the start, but nobody accepts before the window is open.
+            assert!(second.recv_timeout(REQUEST + Duration::from_millis(200)).is_err(), "it gave up");
+            smol::block_on(async { first.next().await.taken().await });
+            assert!(second.recv().unwrap(), "it opened a window of its own");
         });
     }
 }

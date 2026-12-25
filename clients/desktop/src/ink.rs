@@ -14,6 +14,7 @@ use crate::viewer::{ARROW_REACH, ARROW_STROKE, Opaque, chip_bounds, opaque};
 use easl_desktop::{BoardObject, Camera, Frame, Kind, ShapeKind, Stroke};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 /// The side of a tile, in display pixels. Each tile is an image this size, far inside the least
 /// texture size a GPU gives GPUI's atlas, so that no ink is ever too large for it.
@@ -181,10 +182,21 @@ struct ColorRun {
 /// tile bounds, from its first column and row to before its last.
 struct Placed {
     index: usize,
+    points: Arc<[[f32; 2]]>,
     mark: InkMark,
     run: ColorRun,
     origin: [f64; 2],
     tiles: [i64; 4],
+}
+
+impl Placed {
+    /// Whether it draws what `other` does, of another scene at the same zoom and display scale.
+    fn draws_as(&self, other: &Self) -> bool {
+        self.mark == other.mark
+            && self.origin == other.origin
+            && self.run.color == other.run.color
+            && (Arc::ptr_eq(&self.points, &other.points) || self.points == other.points)
+    }
 }
 
 /// The mark of `objects[index]`, if it shows one at `zoom` on a display of `scale`, `ratio`
@@ -227,6 +239,7 @@ fn place(
     };
     Some(Placed {
         index,
+        points: stroke.points().clone(),
         mark,
         run,
         origin,
@@ -256,6 +269,32 @@ struct TileStrokes {
     indices: Vec<usize>,
 }
 
+impl TileStrokes {
+    /// Whether the tile's image is the one `other` has in another scene at the same zoom and
+    /// display scale: the same strokes in the same order, which change color runs at the same ones.
+    fn draws_as(&self, strokes: &[Placed], other: &Self, others: &[Placed]) -> bool {
+        let runs = |strokes: &[Placed], [a, b]: [usize; 2]| strokes[a].run.first == strokes[b].run.first;
+        self.indices.len() == other.indices.len()
+            && self.indices.iter().zip(&other.indices).all(|(&a, &b)| strokes[a].draws_as(&others[b]))
+            && self.indices.array_windows().zip(other.indices.array_windows())
+                .all(|(&a, &b)| runs(strokes, a) == runs(others, b))
+    }
+}
+
+impl Placing {
+    /// Finds the tiles of `view` that its strokes reach, unless it has for that view.
+    fn look(&mut self, view: [i64; 4]) {
+        if self.view != Some(view) {
+            self.visible = if meet(self.around, view).is_some() {
+                reached(&self.strokes, view)
+            } else {
+                Vec::new()
+            };
+            self.view = Some(view);
+        }
+    }
+}
+
 /// The tiles round those of `a` and of `b`, each from its first column and row to before its
 /// last.
 fn join(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
@@ -283,6 +322,7 @@ thread_local! {
     static BUCKETED_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BOUNDS_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANDIDATE_VISITS: std::cell::RefCell<HashMap<[i64; 2], usize>> = Default::default();
+    static TILE_MATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The strokes that reach each whole tile of `view`, in stroke order and tile row order.
@@ -427,8 +467,10 @@ pub(crate) struct InkScene<'a> {
 
 /// The tiles a board's ink is drawn in, of images of type `I`.
 pub(crate) struct InkTiles<I> {
-    /// The scene, by its generation, and the zoom the layers and tiles are for.
-    board: Option<(u64, u64)>,
+    /// The scene, by its generation, that the layers are for.
+    scene: Option<u64>,
+    /// The zoom the layers and tiles are for.
+    zoom: u64,
     /// The display scale the tiles are for.
     scale: u32,
     layers: Vec<Placing>,
@@ -442,7 +484,8 @@ pub(crate) struct InkTiles<I> {
 impl<I> Default for InkTiles<I> {
     fn default() -> Self {
         Self {
-            board: None,
+            scene: None,
+            zoom: 0,
             scale: 0,
             excluded: Vec::new(),
             layers: Vec::new(),
@@ -457,19 +500,20 @@ impl<I: Clone> InkTiles<I> {
         if !self.excluded.iter().map(String::as_str).eq(ids.clone()) {
             self.excluded.clear();
             self.excluded.extend(ids.map(str::to_owned));
-            self.board = None;
+            self.scene = None;
         }
     }
 
     /// The ink of `objects`, the scene of `generation`, that shows in `viewport` through `camera`
     /// on a display of `scale`. Tiles are drawn up to `FRAME_WORK`, and each one drawn whole
     /// becomes an image through `make`; every tile this frame does not show goes, its image to
-    /// `free`, as do all of them when the scene, the zoom, or the scale changes. The layers and
-    /// their strokes' places are found once for a scene, a zoom and a scale, and the tiles each
-    /// layer's strokes reach once for each view of them: at once for a layer whose strokes all lie
-    /// in a box of tiles off the view, and by a look at each of its strokes, with no buckets
-    /// allocated if none reach the view's tiles. A frame that shows what the one before it did
-    /// does little more than show its images, and an offscreen layer needs only its view check.
+    /// `free`, as do all of them when the zoom or the scale changes, and those a new scene draws
+    /// other ink in. The layers and their strokes' places are found once for a scene, a zoom and a
+    /// scale, and the tiles each layer's strokes reach once for each view of them: at once for a
+    /// layer whose strokes all lie in a box of tiles off the view, and by a look at each of its
+    /// strokes, with no buckets allocated if none reach the view's tiles. A frame that shows what
+    /// the one before it did does little more than show its images, and an offscreen layer needs
+    /// only its view check.
     pub(crate) fn show(
         &mut self,
         InkScene { objects, generation }: InkScene<'_>,
@@ -480,15 +524,25 @@ impl<I: Clone> InkTiles<I> {
         mut free: impl FnMut(I),
     ) -> Shown<I> {
         let zoom = camera.zoom();
-        let board = Some((generation, zoom.to_bits()));
         let (scale_bits, scale, tile) = (scale.to_bits(), f64::from(scale), TILE as f64);
         let ratio = zoom * scale;
-        if self.board != board || self.scale != scale_bits {
-            for (tile, _) in self.tiles.drain().map(|(_, tile)| tile) {
-                if let Tile::Drawn(Some(image)) = tile {
-                    free(image);
-                }
-            }
+        // Where the board's display pixels start on screen: on a whole pixel, so that each pixel
+        // of a tile is one of the display's.
+        let offset = camera.offset.map(|at| (at * scale).round());
+        // The tiles of the board's display pixels that the viewport shows. A tile holds all the
+        // ink that reaches it, not only what the viewport shows of it, as a pan can show the rest
+        // of it.
+        let view = [
+            ((viewport.x * scale - offset[0]) / tile).floor(),
+            ((viewport.y * scale - offset[1]) / tile).floor(),
+            (((viewport.x + viewport.w) * scale - offset[0]) / tile).ceil(),
+            (((viewport.y + viewport.h) * scale - offset[1]) / tile).ceil(),
+        ]
+        .map(|edge| edge as i64);
+        let zoomed = self.zoom != zoom.to_bits() || self.scale != scale_bits;
+        if zoomed || self.scene != Some(generation) {
+            let mut drawn = std::mem::take(&mut self.tiles);
+            let before = std::mem::take(&mut self.layers);
             self.layers = layers(objects, zoom)
                 .into_iter()
                 .filter_map(|layer| {
@@ -511,33 +565,53 @@ impl<I: Clone> InkTiles<I> {
                     })
                 })
                 .collect();
-            (self.board, self.scale) = (board, scale_bits);
+            // Most new scenes change no ink: a host edit of any object makes one. A tile drawn
+            // whole shows on where its ink is the same, in whichever layer now holds it.
+            if !zoomed {
+                // The tiles drawn at each place, from the bottom up, and the one over the last that
+                // a layer took: where nothing changed it is the next layer's.
+                let mut places = HashMap::<_, (Vec<_>, usize)>::new();
+                for layer in &before {
+                    for tile in &layer.visible {
+                        places.entry(tile.key).or_default().0.push((layer, tile));
+                    }
+                }
+                for layer in &mut self.layers {
+                    layer.look(view);
+                    for tile in &layer.visible {
+                        let [row, column] = tile.key;
+                        let Some((places, next)) = places.get_mut(&tile.key) else {
+                            continue;
+                        };
+                        for place in (*next..places.len()).chain(0..*next) {
+                            #[cfg(test)]
+                            TILE_MATCHES.set(TILE_MATCHES.get() + 1);
+                            let (old, was) = places[place];
+                            let key = (old.at, column, row);
+                            if tile.draws_as(&layer.strokes, was, &old.strokes)
+                                && let Entry::Occupied(entry) = drawn.entry(key)
+                                && matches!(entry.get().0, Tile::Drawn(_))
+                            {
+                                self.tiles.insert((layer.at, column, row), entry.remove());
+                                *next = place + 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            for (tile, _) in drawn.into_values() {
+                if let Tile::Drawn(Some(image)) = tile {
+                    free(image);
+                }
+            }
+            (self.scene, self.zoom, self.scale) = (Some(generation), zoom.to_bits(), scale_bits);
         }
         self.frame += 1;
         let frame = self.frame;
-        // Where the board's display pixels start on screen: on a whole pixel, so that each pixel
-        // of a tile is one of the display's.
-        let offset = camera.offset.map(|at| (at * scale).round());
-        // The tiles of the board's display pixels that the viewport shows. A tile holds all the
-        // ink that reaches it, not only what the viewport shows of it, as a pan can show the rest
-        // of it.
-        let view = [
-            ((viewport.x * scale - offset[0]) / tile).floor(),
-            ((viewport.y * scale - offset[1]) / tile).floor(),
-            (((viewport.x + viewport.w) * scale - offset[0]) / tile).ceil(),
-            (((viewport.y + viewport.h) * scale - offset[1]) / tile).ceil(),
-        ]
-        .map(|edge| edge as i64);
         let (mut work, mut pending, mut shown) = (0, false, Vec::new());
         for layer in &mut self.layers {
-            if layer.view != Some(view) {
-                layer.visible = if meet(layer.around, view).is_some() {
-                    reached(&layer.strokes, view)
-                } else {
-                    Vec::new()
-                };
-                layer.view = Some(view);
-            }
+            layer.look(view);
             let mut tiles = Vec::new();
             for candidates in &layer.visible {
                 let [row, column] = candidates.key;
@@ -1079,17 +1153,99 @@ mod tests {
         let (made, freed, shows, _) = show(camera(1., [-10_000., 0.]), 1., 1);
         assert_eq!((made, shows), (0, 0));
         assert_eq!(freed, now);
-        // A new zoom, a new display scale, or a new scene draws it anew.
+        // A new zoom or a new display scale draws it anew.
         let (first, ..) = show(camera(1., [0., 0.]), 1., 1);
-        for (camera, scale, generation) in [
-            (camera(0.5, [0., 0.]), 1., 1),
-            (camera(0.5, [0., 0.]), 2., 1),
-            (camera(0.5, [0., 0.]), 2., 2),
-        ] {
-            let (_, freed, ..) = show(camera, scale, generation);
+        for scale in [1., 2.] {
+            let (_, freed, ..) = show(camera(0.5, [0., 0.]), scale, 1);
             assert!(freed > 0);
         }
         assert!(first > 0);
+    }
+
+    #[test]
+    fn a_new_scene_redraws_only_the_tiles_whose_ink_changed() {
+        let bar = |x: f64, y: f64, w: f64, color: &str| {
+            ("shape", [x, y, w, 8.], json!({"kind": "ink", "color": color, "points": [[0, 4], [w, 4]]}))
+        };
+        let note = |x| ("note", [x, 300., 40., 40.], json!({}));
+        let side = TILE as f64;
+        let row = |color| {
+            [bar(8., 20., 40., "red"), bar(side + 8., 20., 40., color), bar(side * 2. + 8., 20., 40., "red")]
+        };
+        let mut tiles = InkTiles::default();
+        for (generation, (objects, redrawn)) in [
+            (Vec::from(row("red")), 3),
+            // The same ink, at other places among the board's objects.
+            ([vec![note(0.), note(60.)], row("red").into()].concat(), 0),
+            // A stroke that crosses the first two tiles over the ink there.
+            ([Vec::from(row("red")), vec![bar(60., 60., 100., "red")]].concat(), 2),
+            // One color changes, which also parts the run of the two red strokes in the first tile.
+            ([Vec::from(row("blue")), vec![bar(60., 60., 100., "red")]].concat(), 2),
+            // A card under the last stroke puts it in a layer of its own.
+            ([Vec::from(row("blue")), vec![("note", [60., 50., 100., 40.], json!({})), bar(60., 60., 100., "red")]]
+                .concat(), 4),
+            (Vec::from(row("blue")), 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let board = scene(objects);
+            let mut made = 0;
+            let show = |tiles: &mut InkTiles<Vec<u8>>, made: &mut usize| {
+                let shown = tiles.show(
+                    InkScene { objects: &board.objects, generation: generation as u64 },
+                    camera(1., [0., 0.]),
+                    VIEWPORT,
+                    1.,
+                    |pixels| {
+                        *made += 1;
+                        pixels
+                    },
+                    |_| {},
+                );
+                assert!(!shown.pending);
+                shown.layers
+            };
+            let shown = show(&mut tiles, &mut made);
+            assert_eq!(made, redrawn, "scene {generation}");
+            assert!(shown == show(&mut InkTiles::default(), &mut 0), "scene {generation}");
+        }
+    }
+
+    /// Strokes on one spot, each in a layer of its own over a note that hides part of the one before.
+    #[test]
+    fn a_new_scene_finds_the_tiles_of_stacked_layers_without_a_search() {
+        const LAYERS: usize = 100;
+        // The stack with `under` notes below it, less the layer `without`.
+        let stack = |under: usize, without: usize| {
+            let mut objects = vec![("note", [600., 600., 40., 40.], json!({})); under];
+            for layer in (0..LAYERS).filter(|&layer| layer != without) {
+                objects.push(("note", [30., 0., 40., 30.], json!({})));
+                objects.push(("shape", [8., 4., 40., 20.], ink(json!([[layer as f64 / 5., 0], [40, 20]]))));
+            }
+            scene(objects)
+        };
+        let mut tiles = InkTiles::default();
+        let mut show = |board: &Scene, generation| {
+            let before = TILE_MATCHES.get();
+            let mut made = 0;
+            while tiles.show(
+                InkScene { objects: &board.objects, generation },
+                camera(1., [0., 0.]),
+                VIEWPORT,
+                1.,
+                |_| made += 1,
+                |_| {},
+            ).pending {}
+            (made, TILE_MATCHES.get() - before)
+        };
+        // Each scene's tiles drawn anew, and the old tiles looked at for the rest.
+        assert_eq!(show(&stack(0, LAYERS), 1), (LAYERS, 0));
+        assert_eq!(show(&stack(0, LAYERS), 2), (0, LAYERS), "nothing changed");
+        assert_eq!(show(&stack(1, LAYERS), 3), (0, LAYERS), "every stroke has another place on the board");
+        assert_eq!(show(&stack(1, 40), 4), (0, LAYERS), "one stroke went");
+        // The one that is back is looked for among all the others.
+        assert_eq!(show(&stack(1, LAYERS), 5), (1, 2 * (LAYERS - 1)));
     }
 
     #[test]

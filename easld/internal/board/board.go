@@ -5,6 +5,7 @@
 package board
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math"
@@ -21,6 +22,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/question"
 	"github.com/twaldin/easl/easld/internal/route"
 	"github.com/twaldin/easl/easld/internal/store"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 	"github.com/twaldin/easl/easld/internal/textmeasure"
 )
 
@@ -189,11 +191,16 @@ type Board struct {
 	OnNoticesDropped func(terminals []string)
 	// OnChange is called after any persisted change (the store debounces saves).
 	OnChange func()
+	// OnRouted hears of each new routing of the board's arrows (SavedRouting).
+	OnRouted func()
 	// Viewport is the canvas rect a window shows; easld has none (nil), so placement ignores it.
 	Viewport func() *model.Frame
 	// Texts measures arrow captions for routing (DrawingStyle.arrowLabel); nil: arrows route
 	// without their labels.
 	Texts measure.Texts
+	// routing is the board's first routing while it is made (FirstRouting), and first the same once
+	// it is, until a read takes it.
+	routing, first *FirstRouting
 	// settled is the drawing layer's last routing (Board.settledRouting).
 	settled *route.Result
 	// steady is what settled was routed from when routing that again gives settled back
@@ -202,6 +209,8 @@ type Board struct {
 	// edits counts changes to what routing reads of the objects (a create, a delete, a commit
 	// routesAlike doesn't keep): all of the board routing reads.
 	edits uint64
+	// captions is labelItems as of the last edit it was asked at.
+	captions *captions
 
 	// Lock serialises timer callbacks with requests. A standalone board without one
 	// leaves expiry to its caller.
@@ -250,6 +259,9 @@ type Board struct {
 	moving                    int
 	attentionSum, receiptsLen int
 	pendingReceiptsLen        int
+	// filed is each object's JSON as its board file holds it, kept from the last save until the
+	// object changes (indexed). Its bytes are never changed: a save writes them with no lock held.
+	filed map[string][]byte
 	// Clock is the time an object write stamps; nil is time.Now.
 	Clock func() time.Time
 }
@@ -261,6 +273,14 @@ type routedFrom struct {
 	edits    uint64
 	labels   map[string]route.Size
 	unrouted map[string][]route.Point
+}
+
+// captions is every arrow with a caption, as of Board.edits: by id, and its chip as LabelSizes
+// measures it.
+type captions struct {
+	edits uint64
+	ids   []string
+	items []measure.TextItem
 }
 
 // New is an empty board.
@@ -279,19 +299,21 @@ func New(id, root string) *Board {
 		workingDirectories: map[string]string{}, promptTarget: store.PromptTargetState{FocusOrder: []string{}}, viewers: map[string]*viewerHistory{},
 		defaultQuestionArchiveAfter: question.DefaultArchiveAfter,
 		mentionIndex:                mention.NewIndex(), names: map[int]map[string]string{},
-		sized: map[string]jsonSizes{}, unlisted: map[string]bool{}, attentionSum: -1, receiptsLen: -1,
+		sized: map[string]jsonSizes{}, filed: map[string][]byte{}, unlisted: map[string]bool{}, attentionSum: -1, receiptsLen: -1,
 	}
 }
 
 // indexed keeps the board's indexes as an object changes from was (nil: new) to now (nil:
 // gone): the objects whose later slack the change may change are measured again
 // (unlistDependents), and the receipts its composer prompts may return counted again
-// (partialReturns).
+// (partialReturns). Its JSON is no longer what the last save wrote (filed).
 func (b *Board) indexed(was, now *model.Object) {
 	if now != nil {
 		b.unlist(now.ID, false)
+		delete(b.filed, now.ID)
 	} else if was != nil {
 		b.unlist(was.ID, true)
+		delete(b.filed, was.ID)
 	}
 	if was == nil && now != nil {
 		b.idsLen += valueLen(now.ID) + 1
@@ -664,12 +686,48 @@ func MigratedZoom(o model.Object) model.Object {
 
 // Snapshot is the board as saved (Board.snapshot).
 func (b *Board) Snapshot() *store.Snapshot {
-	format := store.Format
-	s := &store.Snapshot{Format: &format, ID: b.id, Root: b.root, Revision: b.revision, HasTray: true}
+	s := b.snapshotBesideObjects()
 	for _, o := range b.objects {
 		s.Objects = append(s.Objects, o.Clone())
 	}
 	store.SortObjects(s.Objects)
+	return s
+}
+
+// Saving is Snapshot for a save, which only encodes it: the objects are their JSON, encoded again
+// only for those that changed since the last one, and nothing of the rest is copied.
+func (b *Board) Saving() *store.Snapshot {
+	type filed struct {
+		z    float64
+		id   string
+		json []byte
+	}
+	list := make([]filed, 0, len(b.objects))
+	for id, o := range b.objects {
+		json, kept := b.filed[id]
+		if !kept {
+			var err error
+			if json, err = swiftjson.EncodeCompact(o.WriteFile); err != nil {
+				// NaN or infinity: encoding the snapshot fails on it too, and the file stays as it was.
+				return b.Snapshot()
+			}
+			b.filed[id] = json
+		}
+		list = append(list, filed{o.Z, id, json})
+	}
+	// As store.SortObjects orders them.
+	slices.SortFunc(list, func(x, y filed) int { return cmp.Or(cmp.Compare(x.z, y.z), cmp.Compare(x.id, y.id)) })
+	s := b.snapshotBesideObjects()
+	s.Filed = make([][]byte, len(list))
+	for i, o := range list {
+		s.Filed[i] = o.json
+	}
+	return s
+}
+
+func (b *Board) snapshotBesideObjects() *store.Snapshot {
+	format := store.Format
+	s := &store.Snapshot{Format: &format, ID: b.id, Root: b.root, Revision: b.revision, HasTray: true}
 	s.Tray = append([]model.Mention{}, b.tray...)
 	if len(b.attention) > 0 {
 		for _, a := range b.attention {
@@ -1531,6 +1589,12 @@ func (b *Board) unrouted(ids []string) map[string][]route.Point {
 // Reported is objects as the API reports them: an arrow's frame is the bounds of its routed
 // line, everything else as stored.
 func (b *Board) Reported(list []model.Object) []model.Object {
+	reported, _ := b.ReportedPaths(list)
+	return reported
+}
+
+// ReportedPaths is Reported, with the routed line of each arrow in list that has one (ArrowPaths).
+func (b *Board) ReportedPaths(list []model.Object) ([]model.Object, map[string][]route.Point) {
 	var arrows []string
 	for _, o := range list {
 		if o.Type == model.Arrow {
@@ -1538,7 +1602,7 @@ func (b *Board) Reported(list []model.Object) []model.Object {
 		}
 	}
 	if len(arrows) == 0 {
-		return list
+		return list, nil
 	}
 	paths := b.ArrowPaths(arrows)
 	out := make([]model.Object, len(list))
@@ -1548,7 +1612,7 @@ func (b *Board) Reported(list []model.Object) []model.Object {
 		}
 		out[i] = o
 	}
-	return out
+	return out, paths
 }
 
 func (b *Board) ReportedOne(o model.Object) model.Object { return b.Reported([]model.Object{o})[0] }
@@ -1658,6 +1722,20 @@ func (b *Board) drawnRouting(labels map[string]route.Size, settle bool) *route.R
 	if b.steady != nil && b.steady.edits == b.edits && sameSizes(b.steady.labels, labels) {
 		return b.settled
 	}
+	if first := b.first; first != nil && settle {
+		keepValue(b, &b.first)
+		b.first = nil
+		if drawn, ok := first.taken(labels); ok {
+			keepValue(b, &b.steady)
+			keepValue(b, &b.settled)
+			if drawn.Steady(first.geometry.Settled) {
+				b.steady = &routedFrom{edits: b.edits, labels: labels}
+			}
+			b.settled = drawn
+			b.routed()
+			return drawn
+		}
+	}
 	drawn := route.Geometry{Objects: b.objects, LabelSizes: labels, Settled: b.settled}.DrawnRouting(nil)
 	if settle {
 		keepValue(b, &b.steady)
@@ -1667,8 +1745,35 @@ func (b *Board) drawnRouting(labels map[string]route.Size, settle bool) *route.R
 			b.steady = &routedFrom{edits: b.edits, labels: labels}
 		}
 		b.settled = drawn
+		b.routed()
 	}
 	return drawn
+}
+
+// routed tells OnRouted of a new routing.
+func (b *Board) routed() {
+	if b.OnRouted != nil {
+		b.OnRouted()
+	}
+}
+
+// SavedRouting is the encoding of the board's last routing, for restoreRoutes: made of what never
+// changes, so the caller lets the registry's lock go before it runs it. Nil without a routing.
+func (b *Board) SavedRouting() func() ([]byte, error) {
+	settled, steady := b.settled, b.steady != nil
+	if settled == nil || settled.Restored() {
+		return nil
+	}
+	return func() ([]byte, error) { return settled.Save(steady) }
+}
+
+// restoreRoutes starts the board from the routing an easld saved of it (SavedRouting): what routing
+// reads being the same, it is the board's; else the board is routed on from it, as from any last
+// routing. One that can't be read, or that another version of the routing made, is left out.
+func (b *Board) restoreRoutes(data []byte) {
+	if restored, err := route.Restore(data); err == nil {
+		b.settled = restored
+	}
 }
 
 // sameSizes: the same label sizes, bit for bit.
@@ -1769,8 +1874,13 @@ func (b *Board) LabelSizes(texts measure.Texts) (sizes map[string]route.Size, ap
 	return sizes, approximate
 }
 
-// labelItems is every arrow with a caption, by id, and its chip as LabelSizes measures it.
+// labelItems is every arrow with a caption, by id, and its chip as LabelSizes measures it: read
+// only, it is kept until an edit.
 func (b *Board) labelItems() (ids []string, items []measure.TextItem) {
+	if c := b.captions; c != nil && c.edits == b.edits {
+		return c.ids, c.items
+	}
+	defer func() { b.captions = &captions{b.edits, ids, items} }()
 	for _, id := range b.sortedIDs() {
 		o := b.objects[id]
 		if o.Type != model.Arrow {

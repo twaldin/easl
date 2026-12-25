@@ -1,4 +1,5 @@
 use super::*;
+use crate::viewer::browser_host::tests as pages;
 
 fn message<T>(result: Result<T, Failure>) -> String {
     let failure = result.err().expect("it was taken");
@@ -45,6 +46,30 @@ fn input_that_was_taken_once_is_not_done_again() {
     let flow = Flow { accepted: 4, ..Flow::default() };
     let fresh = flow.fresh((3..=6).map(|seq| json!({"kind": "unmark", "seq": seq})).collect());
     assert_eq!(fresh.iter().map(seq).collect::<Vec<_>>(), [5, 6]);
+}
+
+/// Another machine's user typed it for the page that they saw.
+#[test]
+fn input_that_waits_does_not_reach_another_page() {
+    let (_host, _, live, _calls) = pages::open();
+    let (_other, _, next, _) = pages::open();
+    pages::go_to(&live, "https://example.com/");
+    let batch = Batch {
+        events: vec![
+            json!({"kind": "text", "text": "a"}), json!({"kind": "text", "text": "secret"}), json!({"kind": "key", "action": "up"}),
+            json!({"kind": "navigate", "url": "https://example.com/b"}),
+        ],
+        last: 4,
+        seen: Some((Arc::downgrade(&live), live.document())),
+        copy: None,
+    };
+    let mut meant = batch.meant(&live);
+    assert_eq!(meant.next().unwrap()["text"], "a");
+    pages::go_to(&live, "https://other.example/");
+    assert_eq!(meant.next().unwrap()["action"], "up", "a key stays down, or the new page was typed into");
+    assert_eq!(meant.next().unwrap()["kind"], "navigate", "an address is for whatever page is there");
+    assert!(meant.next().is_none());
+    assert_eq!(batch.meant(&next).count(), 0, "it was done with the sign-ins of another profile");
 }
 
 #[test]

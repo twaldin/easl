@@ -315,19 +315,23 @@ pub(crate) fn ui_font() -> SharedString {
     get().ui_font.clone().unwrap_or(SharedString::new_static(UI))
 }
 
-/// Linux has no one system font, so the app brings the two it is drawn with.
+/// The app's own fonts, as Linux has no one system font: each one's file, family, weight, style and bytes.
+#[cfg(target_os = "linux")]
+pub(crate) const FONTS: [(&str, &str, u16, &str, &[u8]); 7] = [
+    ("Inter-Regular.ttf", UI, 400, "normal", include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+    ("Inter-Medium.ttf", UI, 500, "normal", include_bytes!("../assets/fonts/Inter-Medium.ttf")),
+    ("Inter-SemiBold.ttf", UI, 600, "normal", include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
+    ("JetBrainsMono-Regular.ttf", MONO, 400, "normal", include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),
+    ("JetBrainsMono-Bold.ttf", MONO, 700, "normal", include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf")),
+    ("JetBrainsMono-Italic.ttf", MONO, 400, "italic", include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf")),
+    ("JetBrainsMono-BoldItalic.ttf", MONO, 700, "italic", include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf")),
+];
+#[cfg(not(target_os = "linux"))]
+pub(crate) const FONTS: [(&str, &str, u16, &str, &[u8]); 0] = [];
+
 #[cfg(target_os = "linux")]
 pub(crate) fn add_fonts(cx: &gpui::App) {
-    let fonts: [&'static [u8]; 7] = [
-        include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-        include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-        include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
-        include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-        include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
-        include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf"),
-        include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf"),
-    ];
-    if let Err(error) = cx.text_system().add_fonts(fonts.map(std::borrow::Cow::Borrowed).to_vec()) {
+    if let Err(error) = cx.text_system().add_fonts(FONTS.map(|(.., bytes)| std::borrow::Cow::Borrowed(bytes)).to_vec()) {
         eprintln!("easl-desktop: the app's own fonts: {error:#}");
     }
 }
@@ -393,6 +397,9 @@ pub(crate) fn install(settings: Settings) -> bool {
     let mut current = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
     let new = **current != settings;
     if new {
+        if (&current.ui_font, &current.mono_font) != (&settings.ui_font, &settings.mono_font) {
+            palette::new_look();
+        }
         *current = Arc::new(settings);
     }
     new || colors

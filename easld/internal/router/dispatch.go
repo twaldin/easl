@@ -363,10 +363,16 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 		count = len(scope)
 		regions = b.RegionsOfBranch(branch)
 	}
-	ordered := make([]model.Object, 0, count)
+	ordered, arrows := make([]model.Object, 0, count), false
 	for id, o := range boardObjects {
 		if scope == nil || scope[id] {
 			ordered = append(ordered, o)
+			arrows = arrows || o.Type == model.Arrow
+		}
+	}
+	if arrows {
+		if first := b.FirstRouting(); first != nil {
+			return first, nil
 		}
 	}
 	store.SortObjects(ordered)
@@ -374,11 +380,11 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 	// recorded here, as the lock is held: a copy of the props nothing else holds, which the
 	// encoding then writes. Recording is also where a NaN or infinity is found, as the reply's
 	// encoding would have.
-	reported := b.Reported(ordered)
+	reported, paths := b.ReportedPaths(ordered)
 	var removed []string
 	next := ""
 	if cursor, ok := optStr(p, "cursor"); ok && scope == nil && p["since"] == nil {
-		reported, removed, next = b.ListSince(cursor, reported)
+		reported, removed, next = b.ListSince(cursor, reported, paths)
 	}
 	objects := swiftjson.NewTape(len(reported)*tokensPerObject, len(reported)*stringsPerObject, len(reported)*numbersPerObject)
 	w := objects.Writer()
@@ -394,6 +400,11 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 		return nil, err
 	}
 	result := map[string]any{"board": b.ID(), "root": b.Root(), "revision": float64(b.Revision()), "objects": objects}
+	if wanted, _ := p["routes"].(bool); wanted {
+		if routes := b.ListedRoutes(reported, paths); routes != nil {
+			result["routes"] = routes
+		}
+	}
 	if next != "" {
 		result["cursor"] = next
 	}

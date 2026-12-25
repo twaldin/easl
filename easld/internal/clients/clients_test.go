@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -346,6 +347,28 @@ func TestCallFailsUnavailableWhenTheClientDisconnects(t *testing.T) {
 	}
 	_, failure := r.Call(context.Background(), c, board, "view.render", map[string]any{"board": board}, time.Minute)
 	expectFailure(t, failure, api.CodeUnavailable, "easl 0.2.0 on studio (client "+c.ID+") disconnected before answering view.render")
+}
+
+// What the glyph table measures it measures the same each time it is asked, a caption's text as another
+// kind of item too, and while it is asked by many at once.
+func TestMeasureTextRepeatsTheGlyphTable(t *testing.T) {
+	r := New()
+	items := []measure.TextItem{{Kind: "arrowLabel", Text: "calls"}, {Kind: "text", Text: "calls"}, {Kind: "arrowLabel", Text: "a caption long enough to wrap onto a second line"},
+		{Kind: "label", Text: "calls"}, {Kind: "arrowLabel", Text: "calls"}}
+	want := textmeasure.Approximate(items)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 3 {
+				if got := r.MeasureText(items); !slices.Equal(got, want) {
+					t.Errorf("measured %v, want %v", got, want)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestMeasureTextFallsBackToTheGlyphTableWhenTheClientMissesItsDeadline(t *testing.T) {

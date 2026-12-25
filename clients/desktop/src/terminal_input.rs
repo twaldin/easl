@@ -99,7 +99,7 @@ impl Viewer {
         let ready = self.terminals.typing().and_then(|id| self.terminals.attached.get(id))
             .is_some_and(|entry| matches!(entry.session.snapshot().status, Status::Ready));
         if ready && !text.is_empty() {
-            self.type_into_terminal(text.as_bytes().to_vec(), text.as_bytes(), cx);
+            self.type_into_terminal(text.as_bytes().to_vec(), text, cx);
         }
     }
 }

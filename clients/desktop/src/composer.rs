@@ -1649,6 +1649,11 @@ impl Composer {
         }
     }
 
+    /// Whether the staged mentions are on their way into `terminal`.
+    pub(super) fn pastes_mentions_into(&self, terminal: &str) -> bool {
+        self.mention_paste.as_ref().is_some_and(|paste| paste.target == terminal && !paste.confirmed)
+    }
+
     fn land_mention_paste(&mut self, result: Result<(), &'static str>) -> Option<&'static str> {
         let mut paste = self.mention_paste.take()?;
         if paste.board == self.board && self.notice.as_deref() == Some(MENTION_PASTE_PENDING) {
@@ -3662,6 +3667,8 @@ impl super::Viewer {
         let (link, epoch) = (self.link, scene.epoch);
         let text = self.mentions_text(scene, &target, &self.composer.tokens)?;
         let (permit, receipt) = self.composer.track_mention_paste(&target);
+        let (written, tab) = (permit.clone(), self.board_tabs.active_key().cloned());
+        let pasted = target.clone();
         let prepared = cx.background_executor().spawn(async move { text.await.map(|text| BracketedPaste::new(&text)) });
         cx.spawn(async move |this, cx| {
             let result = smol::future::or(receipt.received(), async {
@@ -3689,6 +3696,9 @@ impl super::Viewer {
                 Err(MENTION_PASTE_TIMED_OUT)
             }).await;
             let _ = this.update(cx, |viewer, cx| {
+                if let Some(tab) = tab.filter(|_| written.begun()) {
+                    viewer.terminals.line_filled(&tab, &pasted);
+                }
                 if let Some(notice) = viewer.composer.land_mention_paste(result) {
                     viewer.edits.notice = Some(notice.into());
                 }

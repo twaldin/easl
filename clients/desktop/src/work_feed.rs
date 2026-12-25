@@ -3,6 +3,7 @@
 //! on that host, only while the panel is open, and end with it.
 
 use super::live::before_deadline;
+use super::preview::{Media, media};
 use super::{CodeHost, Link, Relay, TransportError, io_error};
 use crate::model::rfc3339;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -56,7 +57,9 @@ shift
 "$@" </dev/null 3<&-"#;
 /// The login shell's `PATH`: SSH gives a command only the system's.
 const LOGIN: &str = r#"exec "${SHELL:-/bin/sh}" -lc 'printf "\036%s\036" "$PATH"'"#;
-const READ_CONFIG: &str = r#"file=$HOME/.config/easl/work.json
+/// The home directory on a line of its own, then the file.
+const READ_CONFIG: &str = r#"printf '%s\n' "$HOME"
+file=$HOME/.config/easl/work.json
 [ ! -e "$file" ] || exec cat "$file""#;
 
 /// Runs one command at the far end of an SSH link, as the leader of a process group of its own: its
@@ -153,7 +156,7 @@ pub struct WorkItem {
     /// An object on a board.
     #[serde(default)]
     pub object: Option<SharedString>,
-    /// Paths under the board's root.
+    /// Files on the board's host. A path that is not whole counts from the board's folder.
     #[serde(default)]
     pub image: Option<SharedString>,
     #[serde(default)]
@@ -243,9 +246,53 @@ fn one_line(text: &mut SharedString) {
     }
 }
 
+/// The folders on the host that a feed's paths count from.
+#[derive(Clone, Copy, Default)]
+struct Folders<'a> {
+    /// What the feed says it is. Without it they count from the board's, which only the panel knows.
+    root: Option<&'a str>,
+    home: Option<&'a str>,
+}
+
+impl Folders<'_> {
+    /// Where the picture or video `path` is, or None if it is another file. The panel reads these, and the
+    /// desktop's own viewer may open them, which would run some other files.
+    fn file(self, path: &SharedString, kind: Media) -> Option<SharedString> {
+        if path.contains(char::is_control) || media(path) != Some(kind) {
+            return None;
+        }
+        if path.starts_with('/') {
+            return Some(path.clone());
+        }
+        if path.contains("://") || path.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
+            return None;
+        }
+        let (folder, path) = match path.strip_prefix("~/") {
+            Some(path) => (Some(self.home?), path),
+            None => (self.root, &**path),
+        };
+        let mut parts = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                // It would leave the folder.
+                ".." => {
+                    parts.pop()?;
+                }
+                part => parts.push(part),
+            }
+        }
+        let path = parts.join("/");
+        Some(match folder {
+            Some(folder) => format!("{}/{path}", folder.trim_end_matches('/')).into(),
+            None => path.into(),
+        })
+    }
+}
+
 /// Keeps `items` to what a row can show and to `left` rows in all, and returns how many leaves they
 /// held before.
-fn tidy(items: &mut Vec<Arc<WorkItem>>, left: &mut usize, depth: usize) -> usize {
+fn tidy(items: &mut Vec<Arc<WorkItem>>, left: &mut usize, depth: usize, folders: Folders) -> usize {
     let mut leaves = 0;
     items.retain_mut(|item| {
         let item = Arc::get_mut(item).expect("a new item has one owner");
@@ -259,6 +306,9 @@ fn tidy(items: &mut Vec<Arc<WorkItem>>, left: &mut usize, depth: usize) -> usize
         item.steps.truncate(ROWS);
         item.steps.iter_mut().for_each(one_line);
         item.actions.iter_mut().for_each(|action| one_line(&mut action.label));
+        for (path, kind) in [(&mut item.image, Media::Image), (&mut item.video, Media::Video)] {
+            *path = path.take().and_then(|path| folders.file(&path, kind));
+        }
         item.url.take_if(|url| !(url.starts_with("https://") || url.starts_with("http://")));
         if item.items.is_empty() {
             leaves += 1;
@@ -266,11 +316,16 @@ fn tidy(items: &mut Vec<Arc<WorkItem>>, left: &mut usize, depth: usize) -> usize
             leaves += item.items.len();
             item.items.clear();
         } else {
-            leaves += tidy(&mut item.items, left, depth - 1);
+            leaves += tidy(&mut item.items, left, depth - 1, folders);
         }
         kept
     });
     leaves
+}
+
+/// Whether `folder` is one on its own, wherever the board's is.
+fn whole(folder: &str) -> bool {
+    folder.starts_with('/') && !folder.contains(char::is_control)
 }
 
 fn invalid(error: serde_json::Error) -> String {
@@ -301,19 +356,23 @@ fn read_feeds(bytes: &[u8]) -> Result<Vec<WorkFeed>, String> {
     Ok(feeds)
 }
 
-fn read_sections(bytes: &[u8]) -> Result<Vec<WorkSection>, String> {
+/// What a feed printed, on a host whose home directory is `home`.
+fn read_sections(bytes: &[u8], home: Option<&str>) -> Result<Vec<WorkSection>, String> {
     #[derive(Deserialize)]
     struct Output {
         version: u32,
+        #[serde(default)]
+        root: Option<String>,
         sections: Vec<WorkSection>,
     }
     let output: Output = serde_json::from_slice(bytes).map_err(invalid)?;
     if output.version != 1 {
         return Err(format!("Version {} is newer than this app", output.version));
     }
+    let folders = Folders { root: output.root.as_deref().filter(|root| whole(root)), home };
     let mut sections = output.sections;
     for section in &mut sections {
-        let leaves = tidy(&mut section.items, &mut { ROWS }, DEPTH);
+        let leaves = tidy(&mut section.items, &mut { ROWS }, DEPTH, folders);
         section.total = section.total.max(leaves);
         one_line(&mut section.title);
         if section.title.is_empty() {
@@ -406,7 +465,7 @@ fn read_pulls(bytes: &[u8]) -> Result<Vec<WorkSection>, String> {
         group.items.push(item);
     }
     let mut items = groups.into_iter().map(Arc::new).collect();
-    tidy(&mut items, &mut { ROWS }, DEPTH);
+    tidy(&mut items, &mut { ROWS }, DEPTH, Folders::default());
     Ok(vec![WorkSection {
         id: "prs".into(), title: "Pull requests".into(), total: pulls.total_count, as_of: None, error: None, items,
     }])
@@ -470,8 +529,8 @@ impl Job {
 
 type Jobs = Mutex<HashMap<u64, Job>>;
 
-/// Runs the helper over `relay` until `stop` closes or the link ends, and holds `alive` meanwhile.
-async fn help(relay: Relay, orders: Receiver<Order>, stop: Receiver<()>, alive: Sender<()>) {
+/// Runs the helper over `relay` until `stop` or `late` closes or the link ends, and holds `alive` meanwhile.
+async fn help(relay: Relay, orders: Receiver<Order>, late: Receiver<()>, stop: Receiver<()>, alive: Sender<()>) {
     let jobs = Jobs::default();
     let result = relay
         .run(|pipe| async {
@@ -510,7 +569,7 @@ async fn help(relay: Relay, orders: Receiver<Order>, stop: Receiver<()>, alive: 
                 }
             };
             let stopped = async {
-                let _ = stop.recv().await;
+                let _ = future::or(stop.recv(), late.recv()).await;
                 Ok(())
             };
             future::or(stopped, future::or(write, read)).await
@@ -551,13 +610,21 @@ fn take(line: &[u8], jobs: &mut HashMap<u64, Job>, ended: &mut String) {
     }
 }
 
+struct Helper {
+    orders: Sender<Order>,
+    /// Closes when an order gets no answer in time, which ends the helper and its link.
+    late: Sender<()>,
+}
+
 /// The commands of a feed, on the board's host.
 #[derive(Clone)]
 struct Commands {
     host: CodeHost,
     /// The helper's queue, once a command has started it. Unused where the host is this machine.
-    helper: Arc<Mutex<Option<Sender<Order>>>>,
+    helper: Arc<Mutex<Option<Helper>>>,
     path: Arc<OnceLock<String>>,
+    /// The host's home directory, known once `work.json` has been read.
+    home: Arc<OnceLock<String>>,
     /// Closes with the panel, which ends every command.
     stop: Receiver<()>,
     /// Held by all that runs.
@@ -614,33 +681,41 @@ impl Commands {
         let mut words = String::new();
         for word in ["/bin/sh", "-c", RUN, "easl"].iter().chain(args) {
             // The helper reads its input by lines.
-            words += &Relay::quoted(word).replace('\n', r#"'"$nl"'"#);
+            for (at, line) in word.split('\n').enumerate() {
+                words += if at == 0 { "" } else { r#""$nl""# };
+                words += &Relay::quoted(line);
+            }
             words.push(' ');
         }
         let (reply, answer) = channel::bounded(1);
-        self.send(Order { within, words, program: args[1].into(), reply });
+        let helper = self.send(Order { within, words, program: args[1].into(), reply });
         let answered = async { answer.recv().await.unwrap_or_else(|_| Err(refusal(None, None, ""))) };
         let late = async {
             Timer::after(within + SLACK).await;
+            // The order may still be on its way over a link that stalls. It must not run once this has said that it
+            // failed: the user may press the button again.
+            helper.close();
             Err(too_late(within))
         };
         future::or(answered, late).await
     }
 
-    /// Gives `order` to the helper, or to a new one if there is none or its link has ended.
-    fn send(&self, order: Order) {
+    /// Gives `order` to the helper, or to a new one if there is none or its link has ended. Returns that one's `late`.
+    fn send(&self, order: Order) -> Sender<()> {
         let mut helper = self.helper.lock().unwrap();
         let order = match &*helper {
-            Some(orders) => match orders.try_send(order) {
-                Ok(()) => return,
+            Some(Helper { orders, late }) if !late.is_closed() => match orders.try_send(order) {
+                Ok(()) => return late.clone(),
                 Err(refused) => refused.into_inner(),
             },
-            None => order,
+            _ => order,
         };
         let (orders, queue) = channel::unbounded();
         let _ = orders.try_send(order);
-        *helper = Some(orders);
-        smol::spawn(help(self.host.command(HELPER, &[JOB]), queue, self.stop.clone(), self.alive.clone())).detach();
+        let (late, ends) = channel::bounded(1);
+        *helper = Some(Helper { orders, late: late.clone() });
+        smol::spawn(help(self.host.command(HELPER, &[JOB]), queue, ends, self.stop.clone(), self.alive.clone())).detach();
+        late
     }
 }
 
@@ -705,7 +780,7 @@ pub fn follow_work(
     Some(async move {
         let (open, stop) = channel::bounded(1);
         let (alive, gone) = channel::bounded::<()>(1);
-        let commands = Commands { host, helper: Arc::default(), path: Arc::default(), stop, alive };
+        let commands = Commands { host, helper: Arc::default(), path: Arc::default(), home: Arc::default(), stop, alive };
         follow(&commands, acts, updates).await;
         drop(open);
         drop(commands);
@@ -844,14 +919,21 @@ impl Work {
                 }
                 Done::Path
             }
-            Self::Config => Done::Config(commands.script(READ_CONFIG, LIMIT).await),
+            Self::Config => Done::Config(commands.script(READ_CONFIG, LIMIT).await.map(|mut bytes| {
+                let Some(end) = bytes.iter().position(|&byte| byte == b'\n') else { return bytes };
+                if let Ok(home) = std::str::from_utf8(&bytes[..end]) && whole(home) {
+                    let _ = commands.home.set(home.into());
+                }
+                bytes.drain(..=end);
+                bytes
+            })),
             Self::Read(feed) => {
                 let read = commands.run(&feed.run, LIMIT).await;
                 let sections = match read {
                     // Without a `gh` that is signed in there are no pull requests to show, rather than a failure.
                     Err(error) if feed.pulls && ["gh: not found", "gh auth login", "GH_TOKEN"].iter().any(|sign| error.contains(sign)) => Ok(Vec::new()),
                     read if feed.pulls => read.and_then(|bytes| read_pulls(&bytes)),
-                    read => read.and_then(|bytes| read_sections(&bytes)),
+                    read => read.and_then(|bytes| read_sections(&bytes, commands.home.get().map(String::as_str))),
                 };
                 Done::Read(feed.run, sections)
             }
@@ -877,6 +959,7 @@ mod tests {
                      "progress":{"done":2,"total":5},"steps":["one"],"more":1,
                      "actions":[{"id":"done","label":"Done","command":["finish","a"]}]},
                     {"id":"b","title":"B","state":"resting","at":"soon","items":[{"id":"c","title":"C","state":"failed"}]}]}]}"#,
+            None,
         )
         .unwrap();
         let [section] = &sections[..] else { panic!("{sections:?}") };
@@ -887,6 +970,42 @@ mod tests {
         assert_eq!((b.state, b.at, b.items[0].state), (WorkState::Idle, None, WorkState::Failed));
     }
 
+    /// The panel reads these files, and hands them to the desktop's own viewer.
+    #[test]
+    fn a_feed_can_only_open_pictures_and_videos() {
+        let refused = [
+            "file:///home/a/page.png", "File:/home/a/page.png", "https://example.com/a.png", "/home/a/run.desktop",
+            "run.desktop", "/home/a/page.html", "/home/a/png", "/home/a/.png", ".png", "/home/a/a.png\n.desktop", "~/a.png",
+            "../a.png", "shots/../../a.png", "",
+        ];
+        for path in refused {
+            for kind in [Media::Image, Media::Video] {
+                assert_eq!(Folders::default().file(&path.into(), kind), None, "{path:?}");
+            }
+        }
+        assert_eq!(Folders::default().file(&"/srv/clip.mp4".into(), Media::Image), None);
+        assert_eq!(Folders::default().file(&"/srv/a.png".into(), Media::Video), None);
+    }
+
+    #[test]
+    fn a_feeds_paths_count_from_its_root_or_else_from_the_boards() {
+        let files = |root: serde_json::Value| {
+            let paths = ["/srv/a b.PNG", "shots/./day 1/../b.png", "~/c.png", "~/../d.png", "../e.png"];
+            let items: Vec<_> = paths.iter().map(|path| serde_json::json!({"id": "a", "title": "a", "image": path})).collect();
+            let output = serde_json::json!({"version": 1, "root": root, "sections": [{"id": "s", "items": items}]});
+            let sections = read_sections(output.to_string().as_bytes(), Some("/home/ann")).unwrap();
+            sections[0].items.iter().map(|item| item.image.as_deref().map(str::to_owned)).collect::<Vec<_>>()
+        };
+        for (root, from_root) in [
+            (serde_json::json!("/srv/work/"), "/srv/work/shots/b.png"),
+            (serde_json::json!("work"), "shots/b.png"),
+            (serde_json::Value::Null, "shots/b.png"),
+        ] {
+            let paths = [Some("/srv/a b.PNG"), Some(from_root), Some("/home/ann/c.png"), None, None];
+            assert_eq!(files(root), paths.map(|path| path.map(str::to_owned)));
+        }
+    }
+
     #[test]
     fn a_section_holds_at_most_200_rows_and_still_says_how_many_there_are() {
         let items: Vec<_> = (0..90)
@@ -894,7 +1013,7 @@ mod tests {
                 {"id": format!("g{n}a"), "title": "a"}, {"id": format!("g{n}b"), "title": "b"}]}))
             .collect();
         let output = serde_json::json!({"version": 1, "sections": [{"id": "all", "items": items}]});
-        let sections = read_sections(output.to_string().as_bytes()).unwrap();
+        let sections = read_sections(output.to_string().as_bytes(), None).unwrap();
         let shown: usize = sections[0].items.iter().map(|group| 1 + group.items.len()).sum();
         assert_eq!((shown, sections[0].total), (200, 180));
     }
@@ -932,6 +1051,7 @@ mod tests {
         let program = home.join("ssh");
         let script = r#"#!/bin/sh
 for command; do :; done
+while [ -e "${0%/*}/stall" ]; do sleep .05; done
 exec 3<&0
 setsid env -i HOME="${0%/*}" PATH=/usr/bin:/bin /bin/sh -c "$command" <&3 3<&- &
 exec 3<&-
@@ -949,7 +1069,7 @@ wait
         let (open, stop) = channel::bounded(1);
         let (alive, gone) = channel::bounded(1);
         std::mem::forget((open, gone));
-        Commands { host: CodeHost::of(&link).unwrap(), helper: Arc::default(), path: Arc::default(), stop, alive }
+        Commands { host: CodeHost::of(&link).unwrap(), helper: Arc::default(), path: Arc::default(), home: Arc::default(), stop, alive }
     }
 
     #[test]
@@ -962,6 +1082,11 @@ wait
                 smol::block_on(commands.run(&argv, Duration::from_secs(within)))
             };
             assert_eq!(run(&["/bin/sh", "-c", "printf 'a\n%s' \"$1\"", "sh", "it's\n$HOME"], 20).unwrap(), b"a\nit's\n$HOME", "far: {far}");
+            // Each of them ends or begins a line with a quote, or has nothing but one on it.
+            for word in ["don't\n", "x'\ny", "'\n'", "\n", "a\n\n'b'\n", "\\\n'\"\n$x `y`\n#"] {
+                let said = run(&["printf", "%s.", word], 20).unwrap();
+                assert_eq!(String::from_utf8(said).unwrap(), format!("{word}."), "far: {far}");
+            }
             assert_eq!(run(&["/bin/sh", "-c", "echo no; echo ' why not ' >&2; exit 3"], 20).unwrap_err(), "why not");
             assert_eq!(run(&["/bin/sh", "-c", "exit 3"], 20).unwrap_err(), "Exit 3");
             assert_eq!(run(&["no-such-program"], 20).unwrap_err(), "no-such-program: not found");
@@ -969,6 +1094,19 @@ wait
             assert_eq!(run(&["head", "-c", "1048577", "/dev/zero"], 20).unwrap_err(), "Output is over 1 MB");
             assert_eq!(run(&["/bin/sh", "-c", "sleep 600 | cat"], 1).unwrap_err(), "No answer in 1 s");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_whose_answer_was_late_never_runs() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("stall"), "").unwrap();
+        let commands = host(home.path(), true);
+        let run = |file: &str, within| smol::block_on(commands.run(&["touch", file].map(str::to_owned), Duration::from_secs(within)));
+        assert_eq!(run("first", 1).unwrap_err(), "No answer in 1 s");
+        fs::remove_file(home.path().join("stall")).unwrap();
+        run("second", 20).unwrap();
+        assert!(!home.path().join("first").exists());
     }
 
     /// The host's end of the link is a process of its own there, which only learns of the viewer's by
@@ -981,7 +1119,7 @@ wait
         fs::create_dir_all(at(".config/easl")).unwrap();
         fs::write(at("title"), "before").unwrap();
         let config = serde_json::json!({"feeds": [
-            {"run": ["sh", "-c", r#"printf '{"version":1,"sections":[{"id":"s","title":"%s"}]}' "$(cat title)""#], "every": 3600},
+            {"run": ["sh", "-c", r#"printf '{"version":1,"sections":[{"id":"s","title":"%s","items":[{"id":"a","title":"a","image":"~/a.png"}]}]}' "$(cat title)""#], "every": 3600},
             {"run": ["sh", "-c", "echo $$ > stuck; sleep 600 | cat"]}]});
         fs::write(at(".config/easl/work.json"), config.to_string()).unwrap();
         let link = ssh(home.path());
@@ -991,7 +1129,10 @@ wait
         smol::block_on(async {
             let WorkUpdate::Feeds(Ok(feeds)) = seen.recv().await.unwrap() else { panic!() };
             let title = |update| match update {
-                WorkUpdate::Read { feed, sections: Ok(sections) } if feed == feeds[0].run => sections[0].title.clone(),
+                WorkUpdate::Read { feed, sections: Ok(sections) } if feed == feeds[0].run => {
+                    assert_eq!(sections[0].items[0].image.as_deref(), at("a.png").to_str());
+                    sections[0].title.clone()
+                }
                 other => panic!("{other:?}"),
             };
             assert_eq!(title(seen.recv().await.unwrap()), "before");

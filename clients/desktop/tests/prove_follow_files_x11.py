@@ -22,6 +22,8 @@ FIXTURES = {
     SECOND: (126, "bravo marker: changed lines beside the same terminal", "bravo revision"),
     THIRD: (74, "charlie anchor: the latest reported location after reading stays in view", "charlie response line"),
 }
+# A menu row's height.
+ROW = 24
 INK = tuple(255 if i >= 144 else 0 for i in range(256))
 ACTIVE_INK = tuple(255 if i >= 208 else 0 for i in range(256))
 
@@ -38,7 +40,9 @@ def command(proof, label=None):
 
     def item(image):
         require(match(image.getpixel((left + 3, bottom - 7)), "panel"), "Object menu did not open")
-        bounds = ink_box(image, (left + 5, bottom - 34, left + 220, bottom - 3), ACTIVE_INK)
+        # The three Content Zoom rows come after it.
+        below = bottom - 3 * ROW
+        bounds = ink_box(image, (left + 5, below - 34, left + 130, below - 3), ACTIVE_INK)
         require(bounds and 50 <= bounds[2] - bounds[0] <= 115, f"Follow Files row not visible: {bounds}")
         return dict(command="Follow Files", bounds=bounds)
 

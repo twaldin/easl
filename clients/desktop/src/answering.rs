@@ -1203,12 +1203,15 @@ impl Answering {
     /// link or while the host had it closed: once reviewed, the draft can be sent again.
     pub fn install(&mut self, asks: &[Ask], view: View) {
         self.view = view;
+        // The board can show an answer before the host's reply to it is read: the user is done with
+        // its note either way.
+        let sent = matches!(&self.keys, Keys::Compose { ask, .. } if self.drafts.get(ask).is_some_and(Draft::busy));
         self.drafts
             .retain(|id, _| asks.iter().any(|ask| &ask.id == id));
         if let Keys::Compose { ask, typing, .. } = &self.keys
             && !self.drafts.contains_key(ask)
         {
-            let keys = if *typing {
+            let keys = if *typing && !sent {
                 Keys::Orphaned
             } else {
                 Keys::Browse
@@ -2437,6 +2440,17 @@ mod tests {
         assert_eq!(answering.keys(), &Keys::Browse);
         assert_eq!(press(&mut answering, &left, &["enter"]), Act::Pass);
         assert_eq!(press(&mut answering, &left, &["2"]), Act::Pass);
+
+        // The board shows an answer before the host's reply to it is read: its note is done with.
+        let mut answering = Answering::default();
+        answering.install(&both, (1, 0));
+        answering.begin(&both[0]);
+        press(&mut answering, &both, &["tab"]);
+        type_into(&mut answering, &both, "ship");
+        assert_eq!(press(&mut answering, &both, &["enter"]), Act::Send("obj_ship".into()));
+        answering.sending("obj_ship", Task::ready(()));
+        answering.install(&left, (1, 0));
+        assert_eq!(answering.keys(), &Keys::Browse);
     }
 
     #[test]

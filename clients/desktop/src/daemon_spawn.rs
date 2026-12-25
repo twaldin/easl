@@ -20,6 +20,9 @@ use std::{
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const POLL: Duration = Duration::from_millis(25);
+/// Where easl's programs are, below the home directory. A desktop session need not have it on its
+/// PATH.
+const LOCAL_BIN: &str = ".local/bin";
 
 #[derive(Default, Clone)]
 pub(crate) struct Daemon(Arc<Owner>);
@@ -33,8 +36,9 @@ struct Owner {
 
 fn executable(
     override_bin: Option<PathBuf>,
-    viewer: [Option<PathBuf>; 2],
+    viewer: Option<PathBuf>,
     path: &OsStr,
+    home: Option<PathBuf>,
 ) -> Result<PathBuf, String> {
     if let Some(bin) = override_bin {
         if !bin.is_absolute() {
@@ -43,12 +47,11 @@ fn executable(
         return Ok(bin);
     }
     viewer
-        .into_iter()
-        .flatten()
-        .filter(|exe| exe.is_absolute())
         .map(|exe| exe.with_file_name("easld"))
+        .into_iter()
         .chain(
             env::split_paths(path)
+                .chain(home.map(|home| home.join(LOCAL_BIN)))
                 .filter(|dir| dir.is_absolute())
                 .map(|dir| dir.join("easld")),
         )
@@ -67,7 +70,7 @@ pub(crate) struct Installed {
 impl Installed {
     pub(crate) fn here() -> Self {
         let path = env::var_os("PATH").unwrap_or_default();
-        let home = env::home_dir().map(|home| home.join(".local/bin"));
+        let home = env::home_dir().map(|home| home.join(LOCAL_BIN));
         Self {
             easld: command().is_ok(),
             zmx: env::split_paths(&path).chain(home).any(|dir| dir.join("zmx").is_file()),
@@ -88,10 +91,9 @@ fn command() -> Result<Command, String> {
     let path = env::var_os("PATH").unwrap_or_default();
     let bin = executable(
         env::var_os("EASL_DAEMON_BIN").map(PathBuf::from),
-        // Also beside the link that install-linux.sh makes in ~/.local/bin, which a desktop
-        // session need not have on its PATH.
-        [env::current_exe().ok(), env::args_os().next().map(PathBuf::from)],
+        env::current_exe().ok(),
         &path,
+        env::home_dir(),
     )?;
     let mut command = Command::new(bin);
     let path = env::join_paths(env::split_paths(&path).filter(|dir| dir.is_absolute()))
@@ -275,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_binary_then_executable_sibling_then_absolute_path() {
+    fn explicit_binary_then_executable_sibling_then_absolute_path_then_home() {
         let dir = Home::new();
         let bin = dir.0.join("bin");
         fs::create_dir(&bin).unwrap();
@@ -286,15 +288,22 @@ mod tests {
         fs::write(&fallback, "").unwrap();
         fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700)).unwrap();
         let path = env::join_paths([Path::new("."), Path::new(""), &bin]).unwrap();
-        let locate = |bin| executable(bin, [Some(viewer.clone()), Some("easl-desktop".into())], &path);
+        let locate = |bin| executable(bin, Some(viewer.clone()), &path, None);
         assert_eq!(locate(None).unwrap(), fallback);
         fs::set_permissions(&sibling, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(locate(None).unwrap(), sibling);
         assert_eq!(locate(Some(fallback.clone())).unwrap(), fallback);
         assert!(locate(Some("./easld".into())).is_err());
-        assert!(executable(None, [None, None], OsStr::new(":.:bin")).is_err());
-        let linked = [None, Some(viewer)];
-        assert_eq!(executable(None, linked, OsStr::new("")).unwrap(), sibling);
+        assert!(executable(None, None, OsStr::new(":.:bin"), None).is_err());
+
+        // An installed app runs from a directory of its own, also after an update restarts it.
+        let installed = Some(dir.0.join(".local/share/easl-desktop/current/easl-desktop"));
+        let home = dir.0.join(".local/bin/easld");
+        fs::create_dir_all(home.parent().unwrap()).unwrap();
+        fs::copy(&sibling, &home).unwrap();
+        let find = |path: &OsStr| executable(None, installed.clone(), path, Some(dir.0.clone())).unwrap();
+        assert_eq!(find(OsStr::new("/nowhere")), home);
+        assert_eq!(find(&path), fallback);
     }
 
     fn shell(script: &str) -> Command {

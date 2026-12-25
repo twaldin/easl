@@ -17,7 +17,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::browser_surface::{
     Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, Input, Output, PageState, Picture, SurfaceNotice, Take,
 };
-use easl_desktop::{BoardObject, Frame, Kind, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name}};
+use easl_desktop::{
+    BoardObject, Frame, Kind, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
+};
 use image::ImageFormat;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -68,10 +70,11 @@ const SETTLED: Duration = Duration::from_millis(400);
 /// The most pixels of a page that this machine shows, and of one that goes over a connection.
 const PIXELS: f64 = 3840. * 2160.;
 const STREAMED_PIXELS: f64 = 3_900_000.;
-/// What a page asks for that nobody here is asked about.
+/// What a page asks for that nobody here is asked about, as `navigator.permissions` names it.
 const DENIED: [&str; 15] = [
     "geolocation", "notifications", "camera", "microphone", "midi", "clipboard-read", "idle-detection", "local-fonts",
-    "window-management", "display-capture", "persistent-storage", "background-sync", "storage-access", "bluetooth", "local-network-access",
+    "window-management", "display-capture", "persistent-storage", "background-sync",
+    "local-network-access", "local-network", "loopback-network",
 ];
 const WORLD: &str = "easl";
 const SCRIPT: &str = include_str!("browser_page.js");
@@ -232,29 +235,47 @@ impl BrowserHost {
         (Self(Arc::new(shared)), asks)
     }
 
-    /// The tiles of `board`, which the app shows, that are drawn here. One that is gone from it
-    /// takes its page along.
-    pub(super) fn sync<'a>(&self, board: &BoardKey, tiles: impl Iterator<Item = (&'a str, Tile)>) {
+    /// What `board` holds now, which the app shows or has in a tab behind. A tile that is gone from
+    /// it, or that another app draws now, takes its page along, and what an agent waits for in it.
+    pub(super) fn sync(&self, board: &BoardKey, objects: &[BoardObject], shows: bool) {
+        // Held to the end: a tab behind may have come to the front since its board was read.
         let mut shown = lock(&self.0.shown);
-        if shown.as_ref() != Some(board) {
+        if shows && shown.as_ref() != Some(board) {
             *shown = Some(board.clone());
+        } else if !shows && shown.as_ref() == Some(board) {
+            return;
         }
-        drop(shown);
         let mut kept = Vec::new();
-        for (id, tile) in tiles {
-            let tab = self.0.put(board, id, tile);
-            tab.synced.store(true, Ordering::Relaxed);
-            kept.push(tab);
+        for object in objects {
+            if object.kind == Kind::Browser && self.draws(object.drawing_machine.as_deref()) && let Some(tile) = Tile::of(object) {
+                let tab = self.0.put(board, &object.id, tile);
+                tab.synced.store(true, Ordering::Relaxed);
+                kept.push(tab);
+            }
         }
-        // One that an agent or a page made a moment ago is not in the app's own board yet.
-        let mut tabs = lock(&self.0.tabs);
-        let gone: Vec<_> = tabs.extract_if(|key, tab| {
-            key.0 == *board && tab.synced.load(Ordering::Relaxed) && !kept.iter().any(|kept| Arc::ptr_eq(kept, tab))
-        }).collect();
-        drop(tabs);
-        for (_, tab) in gone {
-            tab.close();
+        let mut gone = Vec::new();
+        lock(&self.0.tabs).retain(|key, tab| {
+            if key.0 != *board || kept.iter().any(|kept| Arc::ptr_eq(kept, tab)) {
+                return true;
+            }
+            let synced = tab.synced.load(Ordering::Relaxed);
+            gone.push((synced, tab.clone()));
+            !synced
+        });
+        drop(shown);
+        for (synced, tab) in gone {
+            if synced {
+                tab.close();
+            } else {
+                // An agent or a page made it, or an agent used it, since the board was read last.
+                smol::spawn(self.0.clone().confirm(tab)).detach();
+            }
         }
+    }
+
+    /// The app shows `board` no more: what it hears of it in a tab behind counts from now on.
+    pub(super) fn leave(&self, board: &BoardKey) {
+        lock(&self.0.shown).take_if(|shown| shown == board);
     }
 
     /// Whether this app draws the pages of the tiles that name `machine`.
@@ -296,10 +317,11 @@ impl BrowserHost {
     pub(super) fn go(&self, board: &BoardKey, tile: &str, go: Go) {
         let Some(tab) = self.tab(board, tile) else { return };
         tab.act_as(Actor::User);
+        let mut bound = lock(&tab.bound);
         if let Some(live) = tab.live() {
             live.go(go);
         } else if let Go::To(url) = go {
-            lock(&tab.tile).url = url;
+            *bound = Some((url, Actor::User));
         }
     }
 
@@ -392,6 +414,22 @@ impl Shared {
         Ok(self.put(&key.0, id, tile))
     }
 
+    /// Closes a tile that no board of the app has had, unless its host still has it for this app.
+    async fn confirm(self: Arc<Self>, tab: Arc<Tab>) {
+        let Some(link) = self.link(&tab.key.0) else { return };
+        let object = match within(HOST, link.request("object.get", json!({"id": tab.key.1}))).await {
+            Some(Ok(got)) => got,
+            Some(Err(TransportError::Server { code, .. })) if code == "not_found" => Value::Null,
+            _ => return,
+        };
+        let drawer = object.get("object").unwrap_or(&object)["props"]["drawingMachine"]["id"].as_str();
+        if BrowserHost(self.clone()).draws(drawer) || tab.synced.load(Ordering::Relaxed) {
+            return;
+        }
+        lock(&self.tabs).retain(|_, known| !Arc::ptr_eq(known, &tab));
+        tab.close();
+    }
+
     async fn browse(self: &Arc<Self>, call: &Call) -> Result<Value, Failure> {
         #[derive(Deserialize)]
         struct Asked {
@@ -418,6 +456,7 @@ impl Shared {
         let limit = Duration::from_millis(asked.timeout.unwrap_or(15_000).min(600_000));
         let tab = self.asked(&call.link, &asked.id).await?;
         let actor = asked.caller.map_or(Actor::System, Actor::Agent);
+        let _running = tab.running();
         tab.act_as(actor.clone());
         // A page that was not loaded is loaded now, which is all that there is to do.
         let cold = tab.live().is_none();
@@ -426,6 +465,9 @@ impl Shared {
             live.go(Go::Reload);
         }
         let mut loaded = !limit.is_zero() && tab.until(&Until::Complete, Instant::now() + limit).await.is_ok();
+        if tab.is_closed() {
+            return Err(tab.gone());
+        }
         tab.act_as(actor);
         let live = tab.live().unwrap_or(live);
         let mut result = json!({"id": asked.id, "url": live.url()});
@@ -441,6 +483,11 @@ impl Shared {
         let data = self.data.as_ref().ok_or_else(|| Failure::unavailable("there is no place for a browser profile"))?;
         let dir = profile_dir(name);
         Ok(lock(&self.profiles).entry(dir).or_insert_with_key(|dir| Arc::new(Profile::new(data.join(dir)))).clone())
+    }
+
+    /// Whether `tile` has the sign-ins of `profile`.
+    fn signs_in(&self, tile: &Tile, profile: &Arc<Profile>) -> bool {
+        self.profile(tile.profile.as_deref()).is_ok_and(|named| Arc::ptr_eq(&named, profile))
     }
 
     fn page(&self, target: &str) -> Option<Arc<Live>> {
@@ -475,12 +522,23 @@ impl Shared {
         drop(open);
     }
 
-    /// Makes a tile of the window that a page opened, beside that page's own. The page in it stays
+    /// Makes a tile of the page that another one opened, beside that one's own. The page in it stays
     /// the one that was opened, which knows its opener: a sign-in window reports back to it.
     async fn adopt(self: Arc<Self>, profile: Arc<Profile>, popup: Popup) {
-        let Some(opener) = self.page(&popup.opener) else { return };
-        let Some(lease) = opener.page.browser().again() else { return };
-        let live = Live::start(&self, &profile, Page::adopt(lease, popup, setup()), Some(opener.page.frame.clone()));
+        let known = popup.opener.is_some();
+        let (opener, aside) = match &popup.opener {
+            Some(opener) => (self.page(opener), None),
+            None => profile.aside().await.map_or((None, None), |(from, opens)| (from.upgrade(), Some(opens))),
+        };
+        // Any page of the profile has its browser.
+        let any = opener.clone().or_else(|| {
+            lock(&self.pages).values().filter_map(Weak::upgrade).find(|live| Arc::ptr_eq(&live.profile, &profile) && !live.is_over())
+        });
+        let Some(lease) = any.and_then(|live| live.page.browser().again()) else { return };
+        // The new tab of a browser shortcut is nobody's.
+        let Some(opener) = opener else { return Page::adopt(lease, popup, Vec::new()).close() };
+        let page = Page::adopt(lease, popup, setup());
+        let live = Live::start(&self, &profile, page, known.then(|| opener.page.frame.clone()), true);
         // The link that downloads a file opens a window too, which the browser closes again.
         let until = Instant::now() + POPUP;
         loop {
@@ -493,12 +551,16 @@ impl Shared {
                 break;
             }
         }
-        let Some(from) = opener.tab() else { return live.page.close() };
+        let opens = aside.or_else(|| lock(&opener.state).opens.take());
+        // A link of another app leaves its window empty.
+        let app = opens.as_ref().is_some_and(|opens| is_apps(&opens.url));
+        let Some(from) = opener.tab().filter(|_| !app) else { return live.page.close() };
         let user = from.actor() == Actor::User;
         let _adopting = self.adopting.lock().await;
-        let url = Some(live.url()).filter(|url| !url.is_empty()).unwrap_or_else(|| "about:blank".into());
-        let asked = lock(&opener.state).opens.take();
-        let made = self.create(&from, url, asked).await;
+        let url = Some(live.url()).filter(|url| !matches!(&**url, "" | "about:blank"))
+            .or_else(|| opens.as_ref().map(|opens| opens.url.clone()).filter(|url| !url.is_empty()))
+            .unwrap_or_else(|| "about:blank".into());
+        let made = self.create(&from, url, opens.and_then(|opens| opens.size)).await;
         let Ok((id, tile)) = made else {
             if let Err(failure) = made {
                 from.notice(&SurfaceNotice { kind: "refused".into(), reason: Some(failure.message), ..Default::default() });
@@ -507,9 +569,10 @@ impl Shared {
         };
         let board = from.key.0.clone();
         let tab = self.put(&board, &id, tile);
-        *lock(&live.tab) = Arc::downgrade(&tab);
-        *lock(&tab.live) = Some(live.clone());
         tab.act_as(from.actor());
+        if !tab.hold(&live, false) {
+            return live.leave();
+        }
         // What it said of itself before it had a tile.
         lock(&tab.report).title = lock(&live.state).title.clone().map(Some);
         if live.is_over() {
@@ -518,18 +581,9 @@ impl Shared {
             tab.settle();
             live.moved();
         }
-        if user {
+        // Whoever opens a link aside stays where they are.
+        if user && known {
             let _ = self.ask.try_send(Ask::Reveal { board, tile: id });
-        }
-    }
-
-    /// Opens a link that the user pressed with the middle button, or with Ctrl: beside its page,
-    /// which stays the one they are in.
-    async fn open_aside(self: Arc<Self>, from: Arc<Tab>, url: String) {
-        let _adopting = self.adopting.lock().await;
-        match self.create(&from, url, None).await {
-            Ok((id, tile)) => drop(self.put(&from.key.0, &id, tile)),
-            Err(failure) => from.notice(&SurfaceNotice { kind: "refused".into(), reason: Some(failure.message), ..Default::default() }),
         }
     }
 
@@ -600,7 +654,23 @@ struct Profile {
     clipboard: AsyncMutex<Weak<Clipboard>>,
     /// When the user last acted in one of its pages, and in which.
     acted: Mutex<Option<(Instant, Weak<Tab>)>>,
+    /// The links that were opened aside, with the middle button or with Ctrl, and the page of each.
+    /// The browser hands over the page behind one without a word of where it comes from.
+    asides: (Sender<Aside>, Receiver<Aside>),
     downloads: Mutex<HashMap<String, Download>>,
+}
+
+struct Aside {
+    at: Instant,
+    from: Weak<Live>,
+    opens: Opens,
+}
+
+/// What a page opens in a window of its own.
+struct Opens {
+    url: String,
+    /// The size that it asks for.
+    size: Option<[f64; 2]>,
 }
 
 struct Download {
@@ -615,8 +685,22 @@ impl Profile {
             dir,
             clipboard: AsyncMutex::default(),
             acted: Mutex::default(),
+            asides: channel::unbounded(),
             downloads: Mutex::default(),
         }
+    }
+
+    /// The page of the link that was opened aside just now.
+    async fn aside(&self) -> Option<(Weak<Live>, Opens)> {
+        within(POPUP, async {
+            loop {
+                let Aside { at, from, opens } = self.asides.1.recv().await.ok()?;
+                // One whose page never came is not the next one's.
+                if at.elapsed() < 2 * POPUP {
+                    return Some((from, opens));
+                }
+            }
+        }).await.flatten()
     }
 
     fn staging(&self) -> PathBuf {
@@ -918,6 +1002,9 @@ pub(super) struct Tab {
     /// Held while a page is made for it.
     opening: AsyncMutex<()>,
     live: Mutex<Option<Arc<Live>>>,
+    /// Where the page is to go once there is one, whatever the tile says of where it was. Held while
+    /// that is decided, and while a page comes or goes for it.
+    bound: Mutex<Option<(String, Actor)>>,
     show: Mutex<Show>,
     credit: Mutex<Option<(Actor, Instant)>>,
     report: Mutex<Report>,
@@ -928,6 +1015,8 @@ pub(super) struct Tab {
 struct Show {
     local: Option<Local>,
     streams: Vec<Arc<Stream>>,
+    /// The agents' calls that run on it now.
+    calls: usize,
     /// An agent uses it until then.
     driven: Option<Instant>,
     /// Since when nobody does.
@@ -970,6 +1059,20 @@ enum Asker {
     Stream(Arc<Stream>),
 }
 
+/// A call that runs on a page, which stays for as long.
+struct Running(Arc<Tab>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        {
+            let mut show = lock(&self.0.show);
+            show.calls -= 1;
+            show.driven = Some(Instant::now() + DRIVEN);
+        }
+        self.0.settle();
+    }
+}
+
 impl Tab {
     fn new(shared: &Arc<Shared>, key: Key, tile: Tile) -> Arc<Self> {
         Arc::new(Self {
@@ -979,6 +1082,7 @@ impl Tab {
             synced: AtomicBool::new(false),
             opening: AsyncMutex::default(),
             live: Mutex::default(),
+            bound: Mutex::default(),
             show: Mutex::default(),
             credit: Mutex::default(),
             report: Mutex::default(),
@@ -991,6 +1095,7 @@ impl Tab {
 
     /// The tile has changed on its board.
     fn update(self: &Arc<Self>, tile: Tile) {
+        let mut bound = lock(&self.bound);
         let mut known = lock(&self.tile);
         if *known == tile {
             return;
@@ -999,8 +1104,18 @@ impl Tab {
         let resized = known.size != tile.size;
         *known = tile;
         drop(known);
+        if let Some((_, url, actor)) = intent {
+            *bound = Some((url, actor));
+        }
         let Some(live) = self.live() else { return };
-        if let Some((_, url, actor)) = intent
+        if !self.fits(&live) {
+            // Nothing that is done from now on may be done with the old sign-ins.
+            *lock(&self.live) = None;
+            live.leave();
+            self.cut();
+            return;
+        }
+        if let Some((url, actor)) = bound.take()
             && url != live.url()
         {
             self.act_as(actor);
@@ -1009,6 +1124,52 @@ impl Tab {
         if resized {
             self.lay(&live);
         }
+    }
+
+    /// Whether `live` is in the profile that the tile names.
+    fn fits(&self, live: &Live) -> bool {
+        self.shared.upgrade().is_some_and(|shared| shared.signs_in(&lock(&self.tile), &live.profile))
+    }
+
+    /// Makes `live` the tile's page and sends it where it is to go: one that comes `empty` else goes
+    /// to where the tile was. False if the tile is gone by now or names another profile.
+    fn hold(self: &Arc<Self>, live: &Arc<Live>, empty: bool) -> bool {
+        let mut bound = lock(&self.bound);
+        if !self.fits(live) {
+            return false;
+        }
+        *lock(&live.tab) = Arc::downgrade(self);
+        if lock(&self.live).replace(live.clone()).is_some() {
+            self.cut();
+        }
+        if self.is_closed() {
+            *lock(&self.live) = None;
+            return false;
+        }
+        self.lay(live);
+        if let Some((url, actor)) = bound.take() {
+            self.act_as(actor);
+            live.go(Go::To(url));
+        } else if empty {
+            let url = lock(&self.tile).url.clone();
+            live.go(Go::To(if url.is_empty() { "about:blank".into() } else { url }));
+        }
+        true
+    }
+
+    /// Ends what other viewers see: that is the page which went, not the tile.
+    fn cut(&self) {
+        let streams = std::mem::take(&mut lock(&self.show).streams);
+        for stream in streams {
+            stream.end(Some("the page ended"));
+        }
+    }
+
+    fn running(self: &Arc<Self>) -> Running {
+        let mut show = lock(&self.show);
+        show.calls += 1;
+        show.idle = None;
+        Running(self.clone())
     }
 
     fn close(&self) {
@@ -1041,36 +1202,42 @@ impl Tab {
         lock(&self.credit).as_ref().filter(|(_, at)| at.elapsed() < CREDIT).map_or(Actor::System, |(actor, _)| actor.clone())
     }
 
+    fn gone(&self) -> Failure {
+        Failure::new("not_found", format!("surface {} was closed", self.key.1))
+    }
+
     /// The tile's page, loaded now if it is not.
     async fn ensure(self: &Arc<Self>) -> Result<Arc<Live>, Failure> {
-        let gone = || Failure::new("not_found", format!("surface {} was closed", self.key.1));
-        let shared = self.shared.upgrade().ok_or_else(gone)?;
+        let shared = self.shared.upgrade().ok_or_else(|| self.gone())?;
         drop(shared.adopting.lock().await);
         let _opening = self.opening.lock().await;
         if self.is_closed() {
-            return Err(gone());
+            return Err(self.gone());
         }
         if let Some(live) = self.live() {
             return Ok(live);
         }
-        let tile = lock(&self.tile).clone();
-        let profile = shared.profile(tile.profile.as_deref())?;
-        let page = async { Page::browse(profile.lease(&shared).await?, setup()).await }.await.map_err(refusal)?;
-        let live = Live::start(&shared, &profile, page, None);
-        *lock(&live.tab) = Arc::downgrade(self);
-        if self.is_closed() {
+        loop {
+            let name = lock(&self.tile).profile.clone();
+            let profile = shared.profile(name.as_deref())?;
+            let page = async { Page::browse(profile.lease(&shared).await?, setup()).await }.await.map_err(refusal)?;
+            let live = Live::start(&shared, &profile, page, None, false);
+            if self.hold(&live, true) {
+                return Ok(live);
+            }
             live.leave();
-            return Err(gone());
+            if self.is_closed() {
+                return Err(self.gone());
+            }
         }
-        *lock(&self.live) = Some(live.clone());
-        self.lay(&live);
-        live.go(Go::To(if tile.url.is_empty() { "about:blank".into() } else { tile.url }));
-        Ok(live)
     }
 
     /// The page for an agent or another viewer: visible to its scripts for a while from now on.
     pub(super) async fn driven(self: &Arc<Self>) -> Result<Arc<Live>, Failure> {
-        let mark = || lock(&self.show).driven = Some(Instant::now() + DRIVEN);
+        let mark = || {
+            let mut show = lock(&self.show);
+            (show.driven, show.idle) = (Some(Instant::now() + DRIVEN), None);
+        };
         mark();
         let live = self.ensure().await?;
         // It may have taken a while to start the browser.
@@ -1082,30 +1249,48 @@ impl Tab {
     /// Runs an agent's command.
     async fn run(self: &Arc<Self>, command: Command, caller: Option<String>) -> Result<Value, Failure> {
         let deadline = Instant::now() + command.limit();
-        let hidden = self.live().is_some_and(|live| !lock(&live.state).visible);
+        let _running = self.running();
+        let profile = lock(&self.tile).profile.clone();
+        // What an agent does is for the document that is there now, unless one is on its way.
+        let (hidden, seen) = self.live().map_or((false, None), |live| {
+            let state = lock(&live.state);
+            (!state.visible, state.is(&Until::Interactive).then_some(state.document))
+        });
         let actor = caller.map_or(Actor::System, Actor::Agent);
         if command.acts() {
             self.act_as(actor.clone());
         }
-        let live = self.driven().await?;
+        let mut live = self.driven().await?;
+        let mut document = None;
         if command.reads() {
             // A page that is not loaded yet has nothing to act on.
             self.until(&Until::Interactive, deadline).await?;
+            live = self.live().unwrap_or(live);
+            document = Some(live.document());
+            if command.acts() && seen.is_some() && seen != document {
+                return Err(Trouble::Changed.into());
+            }
             if hidden {
-                let shown = live.eval(World::Ours, "new Promise((done) => requestAnimationFrame(() => done(1)))", Run::Copy { awaits: true }, deadline);
-                within(FIRST_FRAME, shown).await;
+                const FRAME: &str = "new Promise((done) => requestAnimationFrame(() => done(1)))";
+                within(FIRST_FRAME, live.eval(World::Ours, None, FRAME, Run::Copy { awaits: true }, deadline)).await;
             }
         }
-        let live = self.live().unwrap_or(live);
+        // Only a wait goes on in the page of another profile.
+        if !matches!(command, Command::Wait(..)) && lock(&self.tile).profile != profile {
+            return Err(Trouble::Changed.into());
+        }
         let acts = command.acts();
-        let done = self.carry_out(command, &live, deadline).await;
+        let done = self.carry_out(command, &live, document.filter(|_| acts), deadline).await;
         if acts {
             self.act_as(actor);
         }
-        done
+        if self.is_closed() { done.map_err(|_| self.gone()) } else { done }
     }
 
-    async fn carry_out(self: &Arc<Self>, command: Command, live: &Arc<Live>, deadline: Instant) -> Result<Value, Failure> {
+    /// `document` is the one that a command acts in.
+    async fn carry_out(
+        self: &Arc<Self>, command: Command, live: &Arc<Live>, document: Option<u64>, deadline: Instant,
+    ) -> Result<Value, Failure> {
         let at = |live: &Live| json!({"url": live.url()});
         Ok(match command {
             Command::Navigate(url) => {
@@ -1125,13 +1310,13 @@ impl Tab {
             }
             Command::Url => {
                 let soon = Instant::now() + Duration::from_secs(1);
-                let title = live.eval(World::Ours, "document.title", Run::Copy { awaits: false }, soon).await.ok()
+                let title = live.eval(World::Ours, None, "document.title", Run::Copy { awaits: false }, soon).await.ok()
                     .and_then(|title| title.as_str().map(str::to_owned))
                     .or_else(|| lock(&live.state).title.clone());
                 json!({"url": live.url(), "title": title.unwrap_or_default()})
             }
-            Command::Eval(script) => json!({"value": live.script(&script, deadline).await?}),
-            Command::Act(call) | Command::Look(call) => live.agent(&call, deadline).await?,
+            Command::Eval(script) => json!({"value": live.script(&script, document, deadline).await?}),
+            Command::Act(call) | Command::Look(call) => live.agent(&call, document, deadline).await?,
             Command::Screenshot => live.screenshot(deadline).await?,
             Command::Wait(until, _) => {
                 self.until(&until, deadline).await?;
@@ -1150,7 +1335,7 @@ impl Tab {
                 Until::Interactive | Until::Complete => lock(&live.state).is(until),
                 Until::Selector(selector) => {
                     let left = deadline.saturating_duration_since(Instant::now()).as_millis();
-                    match live.agent(&format!("waitFor({}, {left})", json!(selector)), deadline).await {
+                    match live.agent(&format!("waitFor({}, {left})", json!(selector)), None, deadline).await {
                         Ok(found) => found == true,
                         Err(failure) if failure.code == "invalid_params" => return Err(failure),
                         Err(_) => false,
@@ -1182,6 +1367,7 @@ impl Tab {
             clipboard: None,
         });
         let mut ends: Vec<Instant> = Vec::new();
+        let mut again = false;
         let result = loop {
             let live = match future::or(async { Some(self.ensure().await) }, async { sender.closed().await; None }).await {
                 None => break Ok(()),
@@ -1189,6 +1375,10 @@ impl Tab {
                 Some(Ok(live)) => live,
             };
             self.settle();
+            let mut held = Held::default();
+            if std::mem::replace(&mut again, true) {
+                self.skip(&live, &input, &output, &mut held);
+            }
             push(&output, Output::ScrollGestures(true));
             if let Some(local) = &mut lock(&self.show).local {
                 local.page = None;
@@ -1197,7 +1387,6 @@ impl Tab {
             if lock(&live.state).failed.is_some() {
                 self.retry(&live);
             }
-            let mut held = Held::default();
             let left = future::or(
                 future::or(async { self.drive(&live, &input, &output, &mut held).await; true }, async { live.paint(&output).await; true }),
                 async { live.over().await; false },
@@ -1208,12 +1397,15 @@ impl Tab {
             if left {
                 break Ok(());
             }
-            // Its process or its browser ended. It loads again, but one that ends each time does not.
-            let now = Instant::now();
-            ends.retain(|at| now - *at < CRASH_WINDOW);
-            ends.push(now);
-            if ends.len() >= CRASHES {
-                break Err(Failure::unavailable("The page crashed"));
+            // Its process or its browser ended, unless its profile did. It loads again, but one that
+            // ends each time does not.
+            if live.left.get().is_none() {
+                let now = Instant::now();
+                ends.retain(|at| now - *at < CRASH_WINDOW);
+                ends.push(now);
+                if ends.len() >= CRASHES {
+                    break Err(Failure::unavailable("The page crashed"));
+                }
             }
             if self.is_closed() {
                 break Ok(());
@@ -1248,41 +1440,58 @@ impl Tab {
         };
         let mut clipboard = Some(clipboard);
         let mut ready: Option<Arc<Clipboard>> = None;
-        while let Ok(input) = input.recv().await {
-            match input {
+        while let Ok(next) = input.recv().await {
+            match next {
                 Input::Event(event) => self.user(live, &event, held),
                 Input::ScrollEnd(events) => events.iter().for_each(|event| self.user(live, event, held)),
                 Input::Copy(_) => self.copy(live, "c", held),
                 Input::Cut => self.copy(live, "x", held),
                 Input::Paste(read) => {
-                    let Some(Some(clip)) = within(Duration::from_secs(5), read).await else { continue };
+                    let document = live.document();
+                    let clip = within(Duration::from_secs(5), read).await.flatten();
                     if let Some(opening) = clipboard.take() {
                         ready = within(Duration::from_secs(5), opening).await.flatten();
                     }
-                    if let Some(clipboard) = &ready && clipboard.put(&clip).await {
+                    let put = if let (Some(clip), Some(clipboard)) = (&clip, &ready) { clipboard.put(clip).await } else { false };
+                    if live.document() != document {
+                        self.skip(live, input, output, held);
+                    } else if put {
                         self.chord(live, "v", held);
-                    } else if let Clip::Text(text) = clip {
+                    } else if let Some(Clip::Text(text)) = clip {
                         self.user(live, &json!({"kind": "text", "text": text}), held);
                     }
                 }
-                Input::Answer(answer) => {
-                    self.acted();
-                    let Answered { dialog, value } = answer;
-                    let asked = lock(&self.show).local.as_ref().map(|local| Asked::Local(local.ticket));
-                    let Some(asked) = asked else { continue };
-                    let (live, output) = (live.clone(), output.clone());
-                    // A dialog can be the answer to another, and the page may wait on either.
-                    smol::spawn(async move {
-                        let outcome = match live.answer(&asked, &dialog, Given::Answer(value)).await {
-                            Ok(()) => AnswerOutcome::Accepted,
-                            Err(failure) if failure.code == "invalid_params" => AnswerOutcome::InvalidParams,
-                            Err(_) => AnswerOutcome::Failed,
-                        };
-                        push(&output, Output::DialogAnswered { id: dialog, outcome });
-                    }).detach();
-                }
+                Input::Answer(answer) => self.answer(live, answer, output),
             }
         }
+    }
+
+    /// Drops what the user did for the page that they saw, which `live` or its document replaced.
+    fn skip(self: &Arc<Self>, live: &Arc<Live>, input: &Receiver<Input>, output: &Sender<Output>, held: &mut Held) {
+        while let Ok(late) = input.try_recv() {
+            match late {
+                Input::Event(event) if outlives(&event) => self.user(live, &event, held),
+                Input::Answer(answer) => self.answer(live, answer, output),
+                _ => {}
+            }
+        }
+    }
+
+    fn answer(self: &Arc<Self>, live: &Arc<Live>, answer: Answered, output: &Sender<Output>) {
+        self.acted();
+        let Answered { dialog, value } = answer;
+        let asked = lock(&self.show).local.as_ref().map(|local| Asked::Local(local.ticket));
+        let Some(asked) = asked else { return };
+        let (live, output) = (live.clone(), output.clone());
+        // A dialog can be the answer to another, and the page may wait on either.
+        smol::spawn(async move {
+            let outcome = match live.answer(&asked, &dialog, Given::Answer(value)).await {
+                Ok(()) => AnswerOutcome::Accepted,
+                Err(failure) if failure.code == "invalid_params" => AnswerOutcome::InvalidParams,
+                Err(_) => AnswerOutcome::Failed,
+            };
+            push(&output, Output::DialogAnswered { id: dialog, outcome });
+        }).detach();
     }
 
     fn copy(self: &Arc<Self>, live: &Arc<Live>, letter: &str, held: &mut Held) {
@@ -1353,7 +1562,7 @@ impl Tab {
         let now = Instant::now();
         let (visible, keep) = {
             let mut show = lock(&self.show);
-            let visible = show.seen() || show.driven.is_some_and(|until| until > now);
+            let visible = show.seen() || show.calls > 0 || show.driven.is_some_and(|until| until > now);
             if visible {
                 show.idle = None;
             } else if show.idle.is_none() {
@@ -1491,6 +1700,7 @@ impl Tab {
             }
             *held = None;
         }
+        self.cut();
         let (url, commits) = { let state = lock(&live.state); (state.url.clone(), state.commits) };
         if commits > 0 {
             lock(&self.tile).url = url;
@@ -1568,7 +1778,7 @@ impl Show {
 
     /// When what the page needs changes by itself.
     fn due(&self) -> Option<Instant> {
-        if self.seen() || self.closed {
+        if self.seen() || self.calls > 0 || self.closed {
             return None;
         }
         self.idle.map(|since| since + RELEASE).or(self.driven)
@@ -1583,6 +1793,12 @@ pub(super) fn acts(event: &Value) -> bool {
         Some("text" | "compose" | "unmark" | "command" | "navigate") => true,
         _ => false,
     }
+}
+
+/// Whether an event is still for the page once another one took the place of the page that whoever
+/// sent it saw. What is not, such as a password, must not reach it.
+pub(super) fn outlives(event: &Value) -> bool {
+    event["action"] == "up" || event["kind"] == "focus" || event["kind"] == "navigate"
 }
 
 /// Whether a chord is one that a browser keeps to itself, even from the page: for a new tab or window,
@@ -1639,6 +1855,27 @@ fn refusal(fault: Fault) -> Failure {
         Fault::Slow => Failure::unavailable("the browser does not answer"),
         Fault::Refused(reason) => Failure::unavailable(reason),
     }
+}
+
+fn scheme_of(url: &str) -> String {
+    url.split(':').next().unwrap_or_default().to_ascii_lowercase()
+}
+
+/// A number that no other document of any page has.
+fn next_document() -> u64 {
+    static DOCUMENTS: AtomicU64 = AtomicU64::new(1);
+    DOCUMENTS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether `url` is for another app, rather than a page of the browser's.
+fn is_apps(url: &str) -> bool {
+    const PAGES: [&str; 13] = [
+        "", "http", "https", "about", "data", "blob", "file", "javascript", "ftp", "ws", "wss", "filesystem", "view-source",
+    ];
+    // Elsewhere than on Linux the browser hands these over itself, without a question.
+    const HANDED: [&str; 3] = ["mailto", "news", "snews"];
+    let scheme = scheme_of(url);
+    !PAGES.contains(&&*scheme) && !scheme.starts_with("chrome") && (cfg!(target_os = "linux") || !HANDED.contains(&&*scheme))
 }
 
 /// What each page is told before it runs.
@@ -1721,6 +1958,7 @@ struct State {
     next: u64,
     ready: Ready,
     commits: u64,
+    document: u64,
     /// The browser shows its own page about an address that did not load; and why, once it is known.
     failed: Option<Option<String>>,
     retrying: bool,
@@ -1737,8 +1975,8 @@ struct State {
     size: [f64; 2],
     density: f64,
     pixels: [u32; 2],
-    /// The size that it asked for the window it opens next.
-    opens: Option<[f64; 2]>,
+    /// What the window that it opens next is for.
+    opens: Option<Opens>,
     /// The text that an input method composes.
     composing: String,
     crashed: bool,
@@ -1856,7 +2094,8 @@ pub(super) struct Live {
 }
 
 impl Live {
-    fn start(shared: &Arc<Shared>, profile: &Arc<Profile>, page: Page, opener: Option<String>) -> Arc<Self> {
+    /// `adopted` is of a page that the browser opened, which may have a document already.
+    fn start(shared: &Arc<Shared>, profile: &Arc<Profile>, page: Page, opener: Option<String>, adopted: bool) -> Arc<Self> {
         let live = Arc::new(Self {
             page,
             shared: Arc::downgrade(shared),
@@ -1872,7 +2111,8 @@ impl Live {
             over: channel::bounded(1),
         });
         lock(&shared.pages).insert(live.page.frame.clone(), Arc::downgrade(&live));
-        smol::spawn(live.clone().run()).detach();
+        let document = adopted.then(|| live.page.send("Page.getFrameTree", json!({})));
+        smol::spawn(live.clone().run(document)).detach();
         smol::spawn({
             let live = live.clone();
             async move {
@@ -1891,9 +2131,25 @@ impl Live {
         live
     }
 
-    async fn run(self: Arc<Self>) {
-        while let Some(event) = self.page.event().await {
-            self.hear(event);
+    async fn run(self: Arc<Self>, mut document: Option<Receiver<Answer>>) {
+        loop {
+            // What the browser told before it answered is taken first.
+            let event = future::or(async { Ok(self.page.event().await) }, async {
+                match &document {
+                    Some(answer) => Err(answer.recv().await),
+                    None => future::pending().await,
+                }
+            }).await;
+            match event {
+                Ok(Some(event)) => self.hear(event),
+                Ok(None) => break,
+                Err(answer) => {
+                    document = None;
+                    if let Ok(Ok(answer)) = answer {
+                        self.catch_up(&serde_json::from_str(answer.get()).unwrap_or_default());
+                    }
+                }
+            }
         }
         self.over.0.close();
         self.changed.wake();
@@ -1909,11 +2165,6 @@ impl Live {
         }
         if let Some(tab) = self.tab() {
             tab.ended(&self);
-            // What another viewer sees is this page, not the tile.
-            let streams = std::mem::take(&mut lock(&tab.show).streams);
-            for stream in streams {
-                stream.end(Some("the page ended"));
-            }
         }
     }
 
@@ -1982,7 +2233,69 @@ impl Live {
 
     /// Asks `browser_page.js` for something, which it has at once.
     async fn host(&self, call: &str) -> Option<Value> {
-        self.eval(World::Ours, &format!("easlHost.{call}"), Run::Copy { awaits: false }, Instant::now() + Duration::from_secs(1)).await.ok()
+        let soon = Instant::now() + Duration::from_secs(1);
+        self.eval(World::Ours, None, &format!("easlHost.{call}"), Run::Copy { awaits: false }, soon).await.ok()
+    }
+
+    /// Takes up a document that came before this app could listen: the browser loads a link that the
+    /// user opens aside at once, whatever waits.
+    fn catch_up(self: &Arc<Self>, tree: &Value) {
+        let frame = &tree["frameTree"]["frame"];
+        if matches!(frame["url"].as_str(), None | Some("" | "about:blank")) || lock(&self.state).commits > 0 {
+            return;
+        }
+        self.navigated(frame, Ready::Loading);
+        let (live, document) = (self.clone(), self.document());
+        smol::spawn(async move {
+            live.page.call("Page.createIsolatedWorld", json!({"frameId": live.page.frame, "worldName": WORLD})).await.ok()?;
+            // Every later document gets the script from the browser.
+            let run = format!("if (!globalThis.easlHost) {{ {SCRIPT} }}\ndocument.readyState");
+            let soon = Instant::now() + Duration::from_secs(5);
+            let ready = live.eval(World::Ours, None, &run, Run::Copy { awaits: false }, soon).await.ok()?;
+            {
+                let mut state = lock(&live.state);
+                if state.document == document {
+                    state.ready = state.ready.max(match ready.as_str() {
+                        Some("complete") => Ready::Complete,
+                        Some("interactive") => Ready::Interactive,
+                        _ => Ready::Loading,
+                    });
+                }
+            }
+            live.tell();
+            Some(())
+        }).detach();
+    }
+
+    /// Which document is there.
+    pub(super) fn document(&self) -> u64 {
+        lock(&self.state).document
+    }
+
+    /// It has another document.
+    fn navigated(self: &Arc<Self>, frame: &Value, ready: Ready) {
+        let text = |key: &str| frame[key].as_str().unwrap_or_default();
+        let failed = frame["unreachableUrl"].as_str();
+        {
+            let mut state = lock(&self.state);
+            state.url = failed.map_or_else(|| format!("{}{}", text("url"), text("urlFragment")), str::to_owned);
+            state.commits += 1;
+            state.document = next_document();
+            if state.commits == 1 && self.opener.is_none() {
+                // The blank page that it was made with is nowhere to go back to.
+                self.page.post("Page.resetNavigationHistory", json!({}));
+            }
+            state.navigating = 0;
+            state.ready = ready;
+            state.failed = failed.map(|_| None);
+            state.title = None;
+            state.composing.clear();
+        }
+        self.forget(|pending| matches!(pending, Pending::Select { .. } | Pending::File { .. }));
+        self.moved();
+        if failed.is_some() && let Some(tab) = self.tab() && lock(&tab.show).seen() {
+            tab.retry(self);
+        }
     }
 
     fn hear(self: &Arc<Self>, event: Event) {
@@ -1997,33 +2310,11 @@ impl Live {
                 if !frame["parentId"].is_null() {
                     return;
                 }
-                let text = |key: &str| frame[key].as_str().unwrap_or_default();
-                let failed = frame["unreachableUrl"].as_str();
-                {
-                    let mut state = lock(&self.state);
-                    state.url = failed.map_or_else(|| format!("{}{}", text("url"), text("urlFragment")), str::to_owned);
-                    state.commits += 1;
-                    if state.commits == 1 && self.opener.is_none() {
-                        // The blank page that it was made with is nowhere to go back to.
-                        self.page.post("Page.resetNavigationHistory", json!({}));
-                    }
-                    state.navigating = 0;
-                    if state.ours.is_some() {
-                        // The first document of a pop-up takes over the window of the blank one that it
-                        // opened with, but none of its listeners.
-                        self.run_script(&state);
-                    }
-                    // One that was kept whole for Back comes as it was left, and tells nothing more.
-                    state.ready = if said["type"] == "BackForwardCacheRestore" { Ready::Complete } else { Ready::Loading };
-                    state.failed = failed.map(|_| None);
-                    state.title = None;
-                    state.composing.clear();
-                }
-                self.forget(|pending| matches!(pending, Pending::Select { .. } | Pending::File { .. }));
-                self.moved();
-                if failed.is_some() && let Some(tab) = self.tab() && lock(&tab.show).seen() {
-                    tab.retry(self);
-                }
+                // The first document of a pop-up takes over the window of the blank one that it
+                // opened with, but none of its listeners.
+                self.run_script(&lock(&self.state));
+                // One that was kept whole for Back comes as it was left, and tells nothing more.
+                self.navigated(frame, if said["type"] == "BackForwardCacheRestore" { Ready::Complete } else { Ready::Loading });
             }
             // A document that is written anew keeps its window as well, and drops the listeners.
             "Page.documentOpened" if main(&said["frame"]["id"]) => self.run_script(&lock(&self.state)),
@@ -2088,6 +2379,8 @@ impl Live {
             "Runtime.executionContextsCleared" => {
                 let mut state = lock(&self.state);
                 (state.ours, state.theirs) = (None, None);
+                // One that was kept for Back has its worlds before it is told of.
+                state.document = next_document();
             }
             "Runtime.bindingCalled" if said["name"] == "easlPage" => {
                 let told = said["payload"].as_str().and_then(|payload| serde_json::from_str::<(String, Value)>(payload).ok());
@@ -2100,8 +2393,10 @@ impl Live {
                     said["windowFeatures"].as_array()?.iter().filter_map(Value::as_str)
                         .find_map(|feature| feature.split_once('=').filter(|(key, _)| *key == name)?.1.parse::<f64>().ok())
                 };
-                let size = side("width").zip(side("height")).filter(|(w, h)| *w > 0. && *h > 0.);
-                lock(&self.state).opens = size.map(|(w, h)| [w, h]);
+                let size = side("width").zip(side("height")).filter(|(w, h)| *w > 0. && *h > 0.).map(|(w, h)| [w, h]);
+                let url = said["url"].as_str().unwrap_or_default().to_owned();
+                self.offer(&url);
+                lock(&self.state).opens = Some(Opens { url, size });
             }
             "Page.javascriptDialogOpening" => {
                 let text = |key: &str| said[key].as_str().unwrap_or_default().to_owned();
@@ -2130,31 +2425,19 @@ impl Live {
             }
             "Page.frameRequestedNavigation" => {
                 let url = said["url"].as_str().unwrap_or_default();
-                let scheme = url.split(':').next().unwrap_or_default().to_ascii_lowercase();
-                // The browser goes to these itself, and hands the last ones to their app without a question.
-                let browses = [
-                    "http", "https", "about", "data", "blob", "file", "javascript", "ftp", "ws", "wss", "filesystem", "mailto", "news", "snews",
-                ];
-                let user = self.tab().is_some_and(|tab| {
-                    lock(&tab.show).local.as_ref().and_then(|local| local.acted).is_some_and(|at| at.elapsed() < ACTED)
-                });
+                let disposition = said["disposition"].as_str();
                 // The page says so before the click that did it is over, and a wait may follow at once.
-                if main(&said["frameId"]) && said["disposition"] == "currentTab" && matches!(&*scheme, "http" | "https" | "file") {
+                if main(&said["frameId"]) && disposition == Some("currentTab") && matches!(&*scheme_of(url), "http" | "https" | "file") {
                     let mut state = lock(&self.state);
                     if url.split('#').next() != state.url.split('#').next() || !url.contains('#') {
                         state.leaves();
                     }
                 }
-                // A new tab of the browser's own, which it does not say who opened: it is closed at once.
-                if user && matches!(&*scheme, "http" | "https") && matches!(said["disposition"].as_str(), Some("newTab" | "newWindow"))
-                    && let (Some(tab), Some(shared)) = (self.tab(), self.shared.upgrade())
-                {
-                    smol::spawn(shared.open_aside(tab, url.to_owned())).detach();
+                if matches!(disposition, Some("newTab" | "newWindow")) {
+                    let opens = Opens { url: url.to_owned(), size: None };
+                    let _ = self.profile.asides.0.try_send(Aside { at: Instant::now(), from: Arc::downgrade(self), opens });
                 }
-                if user && !browses.contains(&&*scheme) && !scheme.starts_with("chrome") && url.len() <= 8192 {
-                    lock(&self.state).navigating = 0;
-                    self.ask(Pending::App(url.to_owned()), DialogKind::Confirm, &self.url(), format!("Open {url} in its app?"));
-                }
+                self.offer(url);
             }
             "Inspector.targetCrashed" => {
                 lock(&self.state).crashed = true;
@@ -2162,6 +2445,17 @@ impl Live {
                 self.page.close();
             }
             _ => {}
+        }
+    }
+
+    /// Asks the user before a link of theirs goes to another app. Nothing else opens one.
+    fn offer(self: &Arc<Self>, url: &str) {
+        let user = || self.tab().is_some_and(|tab| {
+            lock(&tab.show).local.as_ref().and_then(|local| local.acted).is_some_and(|at| at.elapsed() < ACTED)
+        });
+        if is_apps(url) && url.len() <= 8192 && user() {
+            lock(&self.state).navigating = 0;
+            self.ask(Pending::App(url.to_owned()), DialogKind::Confirm, &self.url(), format!("Open {url} in its app?"));
         }
     }
 
@@ -2807,12 +3101,18 @@ impl Live {
         self.host("selected()").await?.as_str().map(str::to_owned)
     }
 
-    async fn world(&self, world: World, deadline: Instant) -> Result<String, Trouble> {
+    /// What runs scripts in `document`, or in whichever one is there.
+    async fn world(&self, world: World, document: Option<u64>, deadline: Instant) -> Result<String, Trouble> {
         loop {
             let heard = self.changed.listen();
-            let context = { let state = lock(&self.state); match world { World::Ours => state.ours.clone(), World::Theirs => state.theirs.clone() } };
-            if let Some(context) = context {
-                return Ok(context);
+            {
+                let state = lock(&self.state);
+                if document.is_some_and(|document| document != state.document) {
+                    return Err(Trouble::Changed);
+                }
+                if let Some(context) = match world { World::Ours => &state.ours, World::Theirs => &state.theirs } {
+                    return Ok(context.clone());
+                }
             }
             if self.is_over() {
                 return Err(Trouble::Changed);
@@ -2823,8 +3123,10 @@ impl Live {
         }
     }
 
-    /// The value of `expression` in the page, as JSON has it.
-    async fn eval(&self, world: World, expression: &str, run: Run, deadline: Instant) -> Result<Value, Trouble> {
+    /// The value of `expression` in the page, as JSON has it. What acts for someone names the
+    /// `document` that it acts in: it runs in no other one, and alone counts as the user's own act,
+    /// with which a page may open windows.
+    async fn eval(&self, world: World, document: Option<u64>, expression: &str, run: Run, deadline: Instant) -> Result<Value, Trouble> {
         #[derive(Deserialize)]
         struct Evaluated {
             result: Remote,
@@ -2849,13 +3151,18 @@ impl Live {
             line: i64,
             exception: Option<Remote>,
         }
-        let context = self.world(world, deadline).await?;
+        let context = self.world(world, document, deadline).await?;
         let (Run::Copy { awaits } | Run::Judge { awaits }) = run;
         let copies = matches!(run, Run::Copy { .. });
         // Even with no time left, the page has one round trip.
         let limit = deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100);
         let call = async |method: &str, params: Value| -> Result<Evaluated, Trouble> {
-            let answer = within(limit, self.page.send(method, params).recv()).await.ok_or(Trouble::Late)?;
+            // A page that is closed answers no more.
+            let answer = future::or(async { Ok(self.page.send(method, params).recv().await) }, async {
+                self.over().await;
+                Err(Trouble::Changed)
+            });
+            let answer = within(limit, answer).await.ok_or(Trouble::Late)??;
             let answer = match answer {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(Fault::Refused(reason))) if reason.contains("chain is too long") => {
@@ -2881,7 +3188,7 @@ impl Live {
             Err(Trouble::Failed(Failure::new("js_error", message + &line)))
         };
         let done = call("Runtime.evaluate", json!({
-            "expression": expression, "uniqueContextId": context, "awaitPromise": awaits, "userGesture": true, "objectGroup": "easl",
+            "expression": expression, "uniqueContextId": context, "awaitPromise": awaits, "userGesture": document.is_some(), "objectGroup": "easl",
             "returnByValue": copies,
         })).await?.result;
         if copies {
@@ -2906,30 +3213,30 @@ impl Live {
     }
 
     /// `browser.eval`: an expression is awaited; statements run as a program, whose last value it is.
-    async fn script(&self, script: &str, deadline: Instant) -> Result<Value, Failure> {
+    async fn script(&self, script: &str, document: Option<u64>, deadline: Instant) -> Result<Value, Failure> {
         // Its own lines keep a comment at its end from taking the rest along.
         let body = format!("(async function () {{ return (\n{script}\n); }})");
-        self.world(World::Theirs, deadline).await?;
+        self.world(World::Theirs, document, deadline).await?;
         let checked = self.page.call("Runtime.compileScript", json!({"expression": body, "sourceURL": "", "persistScript": false})).await
             .map_err(refusal)?;
         let checked: Value = serde_json::from_str(checked.get()).unwrap_or_default();
         Ok(if checked["exceptionDetails"].is_null() {
-            self.eval(World::Theirs, &format!("{body}()"), Run::Judge { awaits: true }, deadline).await?
+            self.eval(World::Theirs, document, &format!("{body}()"), Run::Judge { awaits: true }, deadline).await?
         } else {
-            self.eval(World::Theirs, script, Run::Judge { awaits: false }, deadline).await?
+            self.eval(World::Theirs, document, script, Run::Judge { awaits: false }, deadline).await?
         })
     }
 
     /// Calls the helper that agents have in a page.
-    async fn agent(&self, call: &str, deadline: Instant) -> Result<Value, Failure> {
+    async fn agent(&self, call: &str, document: Option<u64>, deadline: Instant) -> Result<Value, Failure> {
         // Only a wait takes its time. The rest is done when the script is, before a page that it had go
         // elsewhere can take the answer along.
         let awaits = call.starts_with("waitFor");
         let asked = verbs::asked(call, awaits);
         for _ in 0..3 {
-            let mut done = self.eval(World::Ours, &asked, Run::Copy { awaits }, deadline).await?;
+            let mut done = self.eval(World::Ours, document, &asked, Run::Copy { awaits }, deadline).await?;
             if done["missing"] == true {
-                self.eval(World::Ours, verbs::AGENT, Run::Copy { awaits: false }, deadline).await?;
+                self.eval(World::Ours, document, verbs::AGENT, Run::Copy { awaits: false }, deadline).await?;
                 continue;
             }
             let Some(code) = done["code"].as_str() else { return Ok(done["value"].take()) };
@@ -3008,4 +3315,4 @@ fn failure_words(code: &str) -> String {
 
 #[cfg(test)]
 #[path = "browser_host_tests.rs"]
-mod tests;
+pub(super) mod tests;
