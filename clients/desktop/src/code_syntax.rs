@@ -1,3 +1,4 @@
+use super::code_tiles::Row;
 use super::miniature::Run;
 use crate::palette::{COMMENT, FOUND, FOUND_CURRENT, INK, KEYWORD, NAME, NUMBER, STRING, rgb};
 use crate::viewer::zoom_text::ZoomText;
@@ -113,16 +114,19 @@ fn is_rust_char(text: &str) -> bool {
     matches!((chars.next(), chars.next()), (Some('\\'), Some(_)) | (Some(_), Some('\'')))
 }
 
-/// The stretches in `font` of `text`, each in its color.
-pub(super) fn runs(text: &str, language: Language, font: FontId) -> Vec<Run> {
-    let mut runs = Vec::new();
+/// The stretches in `font` of what `row` shows of its line `text`, each in its color.
+pub(super) fn runs(text: &str, row: &Row, language: Language, font: FontId) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    if row.indent > 0 {
+        runs.push((row.indent, font, INK));
+    }
     let mut end = 0;
     let mut add = |range: Range<usize>, color| {
-        if range.start > end {
-            runs.push((range.start - end, font, INK));
-        }
-        if !range.is_empty() {
-            runs.push((range.len(), font, color));
+        for (at, color) in [(end..range.start, INK), (range.clone(), color)] {
+            let at = row.clip(&at);
+            if !at.is_empty() {
+                runs.push((at.len(), font, color));
+            }
         }
         end = range.end;
     };
@@ -132,10 +136,10 @@ pub(super) fn runs(text: &str, language: Language, font: FontId) -> Vec<Run> {
 }
 
 pub(super) fn styled(
-    text: SharedString,
+    text: &SharedString,
+    row: &Row,
     language: Language,
-    selected: Option<Range<usize>>,
-    found: Option<Range<usize>>,
+    [selected, found]: [Option<Range<usize>>; 2],
     zoom: f32,
 ) -> ZoomText {
     let mut spans = Vec::new();
@@ -161,9 +165,10 @@ pub(super) fn styled(
                         }
                     }
                 }
-                if color.is_some() || bg.is_some() {
+                let shown = row.clip(&(at..next));
+                if !shown.is_empty() && (color.is_some() || bg.is_some()) {
                     spans.push((
-                        at..next,
+                        shown,
                         HighlightStyle {
                             color: color.map(|color| rgb(color).into()),
                             background_color: bg.map(|color| rgb(color).into()),
@@ -176,9 +181,9 @@ pub(super) fn styled(
         }
         end = range.end;
     };
-    language.tokens(&text, |range, color| add(range, Some(color)));
+    language.tokens(text, |range, color| add(range, Some(color)));
     add(text.len()..text.len(), None);
-    ZoomText::new(text, zoom).highlights(spans)
+    ZoomText::new(row.text(text), zoom).highlights(spans)
 }
 
 #[cfg(test)]

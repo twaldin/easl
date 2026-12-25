@@ -5084,6 +5084,7 @@ impl Viewer {
         let captions = index.captions(&board.objects, zoom);
         self.web.begin();
         self.code.begin();
+        self.code.measure(window.text_system());
         self.changes.begin();
         let scale = window.scale_factor();
         let mut previews = Vec::new();

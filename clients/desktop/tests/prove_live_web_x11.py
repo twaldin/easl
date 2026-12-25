@@ -615,6 +615,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         with launch("live-web-no-browser", env=dict(env, EASL_BROWSER=str(box.scratch / "none"))):
             proof.home()
+            # Over a tile, its controls have the place of what it says.
+            proof.move((480, 600))
             proof.shot("needs-chrome", header(proof, page, "Needs Chrome"))
             quit_with(lambda: proof.window.xdo("key", "q"))
 

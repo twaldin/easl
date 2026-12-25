@@ -7,22 +7,24 @@ pub(super) use follow_files::follow_deletion;
 
 use super::board_picture::State;
 use super::{TILE_HEADER, Viewer, ZoomText, holds, pixels, titled, whole_rows};
+use super::changes_actions::wrap;
 use super::code_syntax::{self, Language};
 use super::miniature::{Pen, Small, whole};
 use super::terminal_view::NOTCH_LINES;
 use follow_files::Reading;
 use crate::settings;
-use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, rgb};
+use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, rgb, tint};
 use easl_desktop::{
     BoardObject, CODE_WINDOW, CodePreview, CodeRequest, Frame, Link, PreviewError, Scene,
     TransportError, code_preview,
 };
-use gpui::{Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, SharedString, Window, WindowTextSystem, div, prelude::*, px};
 use smol::channel::{self, Receiver, Sender};
 use std::{
     collections::HashMap,
     future::Future,
     marker::PhantomData,
+    ops::Range,
     time::{Duration, Instant},
 };
 
@@ -31,6 +33,7 @@ pub(super) const FONT: f32 = 11.;
 /// As many rows as leave a window room to scroll in.
 const MAX_ROWS: usize = 120;
 const PREFETCH: f64 = 24.;
+const LEAST_COLUMNS: f64 = 8.;
 const PARALLEL: usize = 2;
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(4);
@@ -54,6 +57,14 @@ pub(super) struct Layout {
 impl Layout {
     pub(super) fn row(&self) -> f64 {
         ROW * self.scale
+    }
+
+    /// How many characters `advance` wide at 100% fit beside the numbers of `total` lines: as many at
+    /// every zoom of the board.
+    fn columns(&self, advance: f64, total: usize) -> usize {
+        let content = self.scale / self.zoom;
+        let room = (self.rows.w + 2.) / self.zoom - 18. - f64::from(gutter(total)) * content;
+        (room / (advance * content) + 1e-6).max(LEAST_COLUMNS) as usize
     }
 
     /// The box of its text, with the line over the rows.
@@ -193,6 +204,43 @@ struct Entry {
     /// The windows show what was there before; the next read replaces them.
     reload: bool,
     follow: Option<Box<Reading>>,
+    /// How many characters fit in a row.
+    columns: usize,
+    /// Each line of the windows that is longer, counted from 0: where its other rows begin, and how many
+    /// columns those are set in.
+    wraps: HashMap<usize, (Vec<usize>, usize)>,
+}
+
+/// One row of the text: a line, counted from 1, or a part of one that has several.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Row {
+    line: usize,
+    bytes: Range<usize>,
+    /// How many columns it is set in.
+    pub(super) indent: usize,
+}
+
+impl Row {
+    /// What it shows of `text`, which is its line.
+    pub(super) fn text(&self, text: &SharedString) -> SharedString {
+        if self.bytes == (0..text.len()) {
+            text.clone()
+        } else {
+            format!("{:1$}{2}", "", self.indent, &text[self.bytes.clone()]).into()
+        }
+    }
+
+    /// The byte of its line at `at` in what it shows.
+    fn byte(&self, at: usize) -> usize {
+        self.bytes.start + at.saturating_sub(self.indent)
+    }
+
+    /// Where `range` of its line is in what it shows, or an empty one.
+    pub(super) fn clip(&self, range: &Range<usize>) -> Range<usize> {
+        let [start, end] = [range.start, range.end]
+            .map(|at| at.clamp(self.bytes.start, self.bytes.end) - self.bytes.start + self.indent);
+        start..end
+    }
 }
 
 impl Entry {
@@ -210,19 +258,102 @@ impl Entry {
             direction: 1.,
             reload: false,
             follow: None,
+            columns: usize::MAX,
+            wraps: HashMap::new(),
         }
+    }
+
+    /// Breaks its lines for a tile laid out as `layout`, in characters `advance` wide. 0: they do not break.
+    fn fit(&mut self, layout: Layout, advance: f64) {
+        let columns = match &self.windows[0] {
+            Some(window) if advance > 0. && window.total > 0 => layout.columns(advance, window.total),
+            _ => usize::MAX,
+        };
+        if columns != self.columns {
+            self.wrap(columns);
+        }
+    }
+
+    fn wrap(&mut self, columns: usize) {
+        self.columns = columns;
+        self.wraps.clear();
+        for window in self.windows.iter().flatten() {
+            for (line, text) in window.lines.iter().enumerate().filter(|(_, text)| text.len() > columns) {
+                let (starts, indent) = wrap(text, columns);
+                if !starts.is_empty() {
+                    self.wraps.insert(window.start - 1 + line, (starts, indent));
+                }
+            }
+        }
+    }
+
+    /// How many rows the line at `line`, counted from 0, has. One that is not here counts as one.
+    fn rows_of(&self, line: usize) -> f64 {
+        self.wraps.get(&line).map_or(1., |(starts, _)| (starts.len() + 1) as f64)
+    }
+
+    /// How many rows of its line are over `at`. A place in the text is a line, counted from 0, and as its
+    /// fraction the part of that line's rows that is over it.
+    fn above(&self, at: f64) -> f64 {
+        // What a third of a line comes to, in rows, must not be just under one.
+        (at.fract() * self.rows_of(at as usize) * 4096.).round() / 4096.
+    }
+
+    /// The place `rows` rows below `at`.
+    fn moved(&self, at: f64, rows: f64) -> f64 {
+        if self.wraps.is_empty() {
+            return at + rows;
+        }
+        let mut line = at as usize;
+        let mut row = self.above(at) + rows;
+        while row < 0. && line > 0 {
+            line -= 1;
+            row += self.rows_of(line);
+        }
+        while row >= self.rows_of(line) {
+            row -= self.rows_of(line);
+            line += 1;
+        }
+        line as f64 + row / self.rows_of(line)
+    }
+
+    /// How many rows `to` is below `from`.
+    fn between(&self, from: f64, to: f64) -> f64 {
+        if self.wraps.is_empty() {
+            return to - from;
+        }
+        if to < from {
+            return -self.between(to, from);
+        }
+        let lines = from as usize..to as usize;
+        let more: usize = self.wraps.iter().filter(|(line, _)| lines.contains(line)).map(|(_, (starts, _))| starts.len()).sum();
+        (lines.len() + more) as f64 + self.above(to) - self.above(from)
+    }
+
+    /// The rows of `window` from the one that `offset` begins in.
+    fn rows_from(&self, window: &CodePreview, offset: f64) -> impl Iterator<Item = Row> {
+        let first = offset as usize;
+        window.lines.iter().enumerate().skip((first + 1).saturating_sub(window.start)).flat_map(move |(at, text)| {
+            let line = window.start + at;
+            let (starts, indent) = self.wraps.get(&(line - 1)).map_or((&[][..], 0), |(starts, indent)| (&starts[..], *indent));
+            (0..=starts.len()).map(move |row| Row {
+                line,
+                bytes: row.checked_sub(1).map_or(0, |row| starts[row])..starts.get(row).map_or(text.len(), |end| *end),
+                indent: if row == 0 { 0 } else { indent },
+            })
+        }).skip(self.above(offset) as usize)
     }
 
     fn max_start(&self, rows: usize) -> f64 {
         self.windows[0]
             .as_ref()
-            .map_or(0., |window| preview_rows(window).saturating_sub(rows) as f64)
+            .map_or(0., |window| self.moved(preview_rows(window) as f64, -(rows as f64)).max(0.))
     }
 
     fn next_offset(&self, delta: f64, rows: usize) -> Option<f64> {
         let max = self.max_start(rows);
         let current = self.target?.clamp(0., max);
-        let next = (current + delta).clamp(0., max);
+        let next = self.moved(current, delta).clamp(0., max);
         (next != current).then_some(next)
     }
 
@@ -244,10 +375,10 @@ impl Entry {
         let target = self
             .target
             .unwrap_or_else(|| {
-                latest.highlight.map_or(latest.start - 1, |(first, last)| {
-                    let context = rows.saturating_sub(last.saturating_sub(first) + 1).min(3);
-                    first.saturating_sub(1 + context)
-                }) as f64
+                latest.highlight.map_or((latest.start - 1) as f64, |(first, last)| {
+                    let taken: f64 = (first..=last).take(rows).map(|line| self.rows_of(line - 1)).sum();
+                    self.moved((first - 1) as f64, -(rows as f64 - taken).clamp(0., 3.)).max(0.)
+                })
             })
             .clamp(0., max_start);
         let mut closest = (0, f64::INFINITY, 0.);
@@ -257,7 +388,7 @@ impl Entry {
             .enumerate()
             .filter_map(|(i, w)| Some((i, w.as_ref()?)))
         {
-            let [lo, hi] = limits(window, rows);
+            let [lo, hi] = self.limits(window, rows);
             let offset = target.clamp(lo, hi);
             let distance = (offset - target).abs();
             if distance < closest.1 {
@@ -265,6 +396,14 @@ impl Entry {
             }
         }
         Some((closest.0, closest.2, target))
+    }
+
+    /// The first and the last place from which `rows` rows are all in `window`.
+    fn limits(&self, window: &CodePreview, rows: usize) -> [f64; 2] {
+        let lo = window.start - 1;
+        let end = lo + window.lines.len();
+        let end = if end == window.total { preview_rows(window) } else { end };
+        [lo as f64, self.moved(end as f64, -(rows as f64)).max(lo as f64)]
     }
 
     fn can_request(&mut self, retry_at: Option<Instant>) -> bool {
@@ -290,7 +429,7 @@ impl Entry {
         let probe = (target + self.direction * PREFETCH).clamp(0., max_start);
         let covers = |row| {
             self.windows.iter().flatten().any(|window| {
-                let [lo, hi] = limits(window, rows);
+                let [lo, hi] = self.limits(window, rows);
                 lo <= row && row <= hi
             })
         };
@@ -328,6 +467,7 @@ impl Entry {
                     self.windows[1] = None;
                 }
                 self.windows[0] = Some(window);
+                self.wrap(self.columns);
                 if let Some(reading) = &mut self.follow
                     && reading.flash.is_none()
                 {
@@ -356,13 +496,6 @@ pub(super) fn preview_rows(window: &CodePreview) -> usize {
     window.total + usize::from(window.truncated && !window.binary)
 }
 
-fn limits(window: &CodePreview, rows: usize) -> [f64; 2] {
-    let lo = window.start - 1;
-    let end = lo + window.lines.len();
-    let end = if end == window.total { preview_rows(window) } else { end };
-    [lo as f64, lo.max(end.saturating_sub(rows)) as f64]
-}
-
 pub(super) struct PreviewTiles<K> {
     pub(super) link: Option<Link>,
     /// How many more tiles than a window it may hold at once.
@@ -376,6 +509,9 @@ pub(super) struct PreviewTiles<K> {
     entries: HashMap<String, Entry>,
     jobs: [Option<Job>; PARALLEL],
     pending_jump: Option<(String, usize)>,
+    /// How wide a character of the text is at 100%. Lines longer than their tile go on in the next row,
+    /// but for 0.
+    advance: f64,
     source: PhantomData<K>,
 }
 
@@ -393,6 +529,7 @@ impl<K> Default for PreviewTiles<K> {
             entries: HashMap::new(),
             jobs: [None, None],
             pending_jump: None,
+            advance: 0.,
             source: PhantomData,
         }
     }
@@ -485,6 +622,7 @@ impl<K: Source> PreviewTiles<K> {
         let Some(entry) = self.entries.get_mut(&object.id) else {
             return (None, Some(Request(jump.map(near))));
         };
+        entry.fit(layout, self.advance);
         if let Some(line) = jump {
             entry.reveal(line);
             self.pending_jump = None;
@@ -644,7 +782,7 @@ impl<K: Source> PreviewTiles<K> {
         let layout = layout()?;
         let (_, offset, _) = entry.position(layout.count)?;
         (entry.windows[0].as_ref()?.total > 0)
-            .then(|| layout.rows.y + ((line - 1. - offset + 0.5) * layout.row()).clamp(0., layout.rows.h))
+            .then(|| layout.rows.y + ((entry.between(offset, (line - 1.).max(0.)) + 0.5) * layout.row()).clamp(0., layout.rows.h))
     }
 
     /// How far `delta` moves what a tile shows on a board at `zoom`, in rows of [`ROW`] pixels on
@@ -661,7 +799,9 @@ impl<K: Source> PreviewTiles<K> {
         let Some(entry) = self.entries.get_mut(id) else { return };
         let Some((_, offset, _)) = entry.position(from.count) else { return };
         let row = |layout: Layout| ((y - layout.rows.y) / layout.row()).clamp(0., layout.count as f64);
-        entry.target = Some((offset + row(from) - row(to)).max(0.));
+        let under = entry.moved(offset, row(from));
+        entry.fit(to, self.advance);
+        entry.target = Some(entry.moved(under, -row(to)).max(0.));
     }
 
     /// Reads the tile again, and shows what it has in the same place until then.
@@ -727,6 +867,12 @@ impl<K: Source> PreviewTiles<K> {
 }
 
 impl CodeTiles {
+    /// Takes how wide a character is now, as the user can choose another font.
+    pub(super) fn measure(&mut self, text: &WindowTextSystem) {
+        let font = text.resolve_font(&gpui::font(settings::mono()));
+        self.advance = text.advance(font, px(FONT), 'M').map_or(0., |size| f64::from(size.width));
+    }
+
     pub(super) fn refresh_at(&mut self, id: &str, line: usize) {
         self.refresh(id);
         self.jump(id, line);
@@ -747,7 +893,7 @@ impl CodeTiles {
         let (shown, request) = self.visible_window(object, layout);
         let show_strip = cx.filter(|_| object.follow_history_present());
         let body = shown.map(|(entry, window)| {
-            paint(object, layout, window, entry.shown, Some(entry), Some(input))
+            paint(object, layout, window, entry, input)
         });
         let body = if let Some(cx) = show_strip {
             let range = shown.and_then(|(_, window)| window.highlight.map(|(a, b)| [a, b]));
@@ -766,24 +912,15 @@ impl CodeTiles {
 impl CodeTiles {
     /// Draws the code in the picture of its tile.
     pub(super) fn draw_code(&mut self, object: &BoardObject, pen: &mut Pen<'_>) -> Small<Request> {
-        self.draw_small(object, pen, |window, offset, layout, pen| draw_small(object, window, offset, layout, pen))
-    }
-}
-
-impl<K: Source> PreviewTiles<K> {
-    /// Draws what `draw` makes of the rows that the tile shows in its picture.
-    pub(super) fn draw_small(
-        &mut self, object: &BoardObject, pen: &mut Pen<'_>, draw: impl FnOnce(&CodePreview, f64, Layout, &mut Pen<'_>),
-    ) -> Small<Request> {
         let Some(layout) = Layout::new(object, whole(object), 1.) else { return Small::Drawn };
         let (shown, request) = self.visible_window(object, layout);
         if let Some((entry, window)) = shown {
-            draw(window, entry.shown, layout, pen);
+            draw_small(object, window, entry, layout, pen);
             return Small::Drawn;
         }
         let entry = self.entries.get(&object.id);
         let blocked = entry.is_some_and(|entry| !matches!(entry.retry, Retry::Ready(_)));
-        if blocked || self.scope.is_none() || self.unsupported || K::key(object).is_none() {
+        if blocked || self.scope.is_none() || self.unsupported || CodeSource::key(object).is_none() {
             let style = pen.style(false, FontWeight::NORMAL, [12., ROW], MUTED);
             let lines = object.body().map_or(&[][..], |body| &body.lines);
             for (n, line) in lines.iter().enumerate() {
@@ -795,7 +932,7 @@ impl<K: Source> PreviewTiles<K> {
     }
 }
 
-fn draw_small(object: &BoardObject, window: &CodePreview, offset: f64, layout: Layout, pen: &mut Pen<'_>) {
+fn draw_small(object: &BoardObject, window: &CodePreview, entry: &Entry, layout: Layout, pen: &mut Pen<'_>) {
     let (scale, row) = (layout.scale, layout.row());
     let style = pen.style(true, FontWeight::NORMAL, [f64::from(FONT) * scale, row], MUTED);
     let room = layout.rows.w - 16.;
@@ -805,22 +942,23 @@ fn draw_small(object: &BoardObject, window: &CodePreview, offset: f64, layout: L
     if window.total == 0 {
         return pen.words(if window.binary { "Binary file" } else { "Empty file" }, style, [9., layout.rows.y], room, 1);
     }
-    let first = offset.floor() as usize + 1;
     let language = Language::of(object.title());
     let gutter = f64::from(gutter(window.total)) * scale;
     pen.fill(Frame { x: gutter, w: 1., h: layout.rows.h, ..layout.rows }, HAIRLINE);
-    for line in first..first + layout.count {
-        let Some(text) = line.checked_sub(window.start).and_then(|index| window.lines.get(index)) else { break };
-        let y = layout.rows.y + (line - first) as f64 * row;
+    for (n, shown) in entry.rows_from(window, entry.shown.floor()).take(layout.count).enumerate() {
+        let (line, text) = (shown.line, &window.lines[shown.line - window.start]);
+        let y = layout.rows.y + n as f64 * row;
         if window.highlight.is_some_and(|(from, to)| (from..=to).contains(&line)) {
             pen.fill(Frame { y, h: row, ..layout.rows }, HIGHLIGHT);
             pen.fill(Frame { y, w: 2., h: row, ..layout.rows }, OUTLINE);
         }
-        let number = SharedString::from(line.to_string());
-        let run = (number.len(), style.font, MUTED);
-        pen.runs(number, vec![run], style, [1., y], gutter - 8., 1, 1.);
-        let runs = code_syntax::runs(text, language, style.font);
-        pen.runs(text.clone(), runs, style, [1. + gutter + 8., y], layout.rows.w - gutter - 16., 1, 0.);
+        if shown.bytes.start == 0 {
+            let number = SharedString::from(line.to_string());
+            let run = (number.len(), style.font, MUTED);
+            pen.runs(number, vec![run], style, [1., y], gutter - 8., 1, 1.);
+        }
+        let runs = code_syntax::runs(text, &shown, language, style.font);
+        pen.runs(shown.text(text), runs, style, [1. + gutter + 8., y], layout.rows.w - gutter - 16., 1, 0.);
     }
 }
 
@@ -863,13 +1001,10 @@ fn gutter(total: usize) -> f32 {
     12. + f32::from(total.ilog10().max(3) as u8 + 1) * 7.
 }
 
-fn paint(
-    object: &BoardObject, layout: Layout, window: &CodePreview, offset: f64,
-    entry: Option<&Entry>, input: Option<&CodeInput>,
-) -> Div {
+fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, entry: &Entry, input: &CodeInput) -> Div {
     let scale = layout.scale as f32;
     let side = pixels(8. * layout.zoom);
-    let mut code = layout.text(object);
+    let code = layout.text(object);
     if window.total == 0 {
         return code.child(div().px(side).text_color(rgb(MUTED)).child(ZoomText::new(if window.binary {
             "Binary file"
@@ -877,78 +1012,53 @@ fn paint(
             "Empty file"
         }, scale)));
     }
-    let first = offset.floor() as usize + 1;
     let gutter = gutter(window.total) * scale;
-    let rev = entry.map_or(object.rev, |entry| entry.version.0);
-    let title = entry.and_then(|entry| entry.follow.as_ref())
-        .map_or_else(|| object.title(), |reading| reading.title.as_str());
+    let rev = entry.version.0;
+    let title = entry.follow.as_ref().map_or_else(|| object.title(), |reading| reading.title.as_str());
     let language = Language::of(title);
-    let revealed = entry.and_then(|entry| entry.revealed).map(|line| line.min(window.total));
+    let revealed = entry.revealed.map(|line| line.min(window.total));
     let edits = object.follow_edits().filter(|_| rev == object.rev
-        && entry.and_then(|entry| entry.follow.as_ref()?.flash).is_some_and(|until| until > Instant::now()));
-    code = code.child(
-        layout.window().children(
-            (first..first + layout.count + usize::from(offset.fract() > 0.)).filter_map(|line| {
-                let place = || layout.place(line - first, offset);
-                if line == window.total + 1 && line <= preview_rows(window) {
-                    return Some(
-                        place()
-                            .px(side)
-                            .truncate()
-                            .text_color(rgb(MUTED))
-                            .child(ZoomText::new("Source cut at preview limit", scale)),
-                    );
-                }
-                let text = window.lines.get(line - window.start)?;
-                let marked = revealed == Some(line) || window
-                    .highlight
-                    .is_some_and(|(a, b)| (a..=b).contains(&line));
-                let edited = edits.is_some_and(|edits| if edits.is_empty() {
-                    window.highlight.is_none_or(|(a, b)| (a..=b).contains(&line))
-                } else {
-                    let at = edits.partition_point(|&[start, _]| start <= line);
-                    at > 0 && line <= edits[at - 1][1]
-                });
-                let (selected, found) = input.map_or((None, None), |input| {
-                    input.style(&object.id, rev, line, text)
-                });
-                let row = place().flex().when(marked || edited, |row| {
-                    row.bg(rgb(HIGHLIGHT)).child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .w(pixels(if edited { 3. } else { 2. } * layout.zoom))
-                            .h_full()
-                            .bg(rgb(if edited { MUTED } else { OUTLINE })),
-                    )
-                });
-                Some(
-                    row.child(
-                        div()
-                            .w(px(gutter))
-                            .flex_none()
-                            .pr(side)
-                            .text_right()
-                            .border_r_1()
-                            .border_color(rgb(HAIRLINE))
-                            .text_color(rgb(MUTED))
-                            .child(ZoomText::new(line.to_string(), scale)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px(side)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_color(rgb(INK))
-                            .child(code_syntax::styled(text.clone(), language, selected, found, scale)),
-                    ),
+        && entry.follow.as_ref().and_then(|reading| reading.flash).is_some_and(|until| until > Instant::now()));
+    // How many rows of its first line are over the tile's.
+    let above = entry.above(entry.shown);
+    let count = layout.count + usize::from(above.fract() > 0.);
+    let row = |(n, shown): (usize, Row)| {
+        let (line, text) = (shown.line, &window.lines[shown.line - window.start]);
+        let marked = revealed == Some(line) || window.highlight.is_some_and(|(a, b)| (a..=b).contains(&line));
+        let edited = edits.is_some_and(|edits| if edits.is_empty() {
+            window.highlight.is_none_or(|(a, b)| (a..=b).contains(&line))
+        } else {
+            let at = edits.partition_point(|&[start, _]| start <= line);
+            at > 0 && line <= edits[at - 1][1]
+        });
+        let marks = input.style(&object.id, rev, line, text);
+        let (number, color): (SharedString, _) = if shown.bytes.start == 0 {
+            (line.to_string().into(), rgb(MUTED))
+        } else {
+            ("↪".into(), tint(MUTED, 0x80))
+        };
+        layout.place(n, above).flex()
+            .when(marked || edited, |row| {
+                row.bg(rgb(HIGHLIGHT)).child(
+                    div().absolute().left_0().w(pixels(if edited { 3. } else { 2. } * layout.zoom)).h_full()
+                        .bg(rgb(if edited { MUTED } else { OUTLINE })),
                 )
-            }),
-        ),
-    );
-    code.children(input.and_then(|input| input.bar(&object.id, rev, layout)))
+            })
+            .child(
+                div().w(px(gutter)).flex_none().pr(side).text_right().border_r_1().border_color(rgb(HAIRLINE)).text_color(color)
+                    .child(ZoomText::new(number, scale)),
+            )
+            .child(
+                div().flex_1().min_w_0().px(side).overflow_hidden().whitespace_nowrap().text_color(rgb(INK))
+                    .child(code_syntax::styled(text, &shown, language, marks, scale)),
+            )
+    };
+    let mut rows: Vec<Div> = entry.rows_from(window, entry.shown).take(count).enumerate().map(row).collect();
+    if rows.len() < count && window.start - 1 + window.lines.len() == window.total && preview_rows(window) > window.total {
+        rows.push(layout.place(rows.len(), above).px(side).truncate().text_color(rgb(MUTED))
+            .child(ZoomText::new("Source cut at preview limit", scale)));
+    }
+    code.child(layout.window().children(rows)).children(input.bar(&object.id, rev, layout))
 }
 
 #[cfg(test)]
@@ -967,9 +1077,83 @@ mod tests {
         }
     }
 
-    fn rows(count: usize) -> Layout {
+    fn rows_of(count: usize) -> Layout {
         let rows = Frame { x: 0., y: 0., w: 200., h: ROW * count as f64 };
         Layout { rows, header: false, count, zoom: 1., scale: 1., top: 0. }
+    }
+
+    /// Three lines over and over, the second of which takes five rows of 10 characters.
+    fn wrapped() -> (Entry, Vec<Row>) {
+        let lines: Vec<SharedString> = ["let a", "    abcdefghijklmnopqrstuv", "tail"].map(SharedString::from).into_iter().cycle().take(30).collect();
+        let mut tile = Entry::new((1, 1), 1, 1);
+        tile.wrap(10);
+        tile.receive(Ok(CodePreview { total: 30, lines, highlight: Some((2, 2)), ..window(1) }), Instant::now(), CodeSource::PERMANENT);
+        let rows = tile.rows_from(tile.windows[0].as_ref().unwrap(), 0.).collect();
+        (tile, rows)
+    }
+
+    #[test]
+    fn a_line_longer_than_its_tile_goes_on_in_rows_that_are_set_in() {
+        let (tile, rows) = wrapped();
+        assert_eq!(rows.len(), 70);
+        let text = |row: &Row| row.text(&tile.windows[0].as_ref().unwrap().lines[row.line - 1]);
+        let shown: Vec<_> = rows[..8].iter().map(|row| (row.line, text(row))).collect();
+        assert_eq!(shown, [
+            (1, "let a".into()), (2, "    abcdef".into()), (2, "     ghijk".into()), (2, "     lmnop".into()), (2, "     qrstu".into()),
+            (2, "     v".into()), (3, "tail".into()), (4, "let a".into()),
+        ]);
+        // What is marked from "ef" to "lm" is so in each of its rows, and never in what they are set in by.
+        let marked: Vec<_> = rows[..5].iter().filter(|row| row.line == 2).map(|row| text(row)[row.clip(&(8..17))].to_owned()).collect();
+        assert_eq!(marked, ["ef", "ghijk", "lm", ""]);
+        assert_eq!([0, 5, 7].map(|at| rows[2].byte(at)), [10, 10, 12]);
+    }
+
+    #[test]
+    fn scrolling_goes_by_the_rows_that_show() {
+        let (mut tile, rows) = wrapped();
+        for (n, row) in rows.iter().enumerate() {
+            let place = tile.moved(0., n as f64);
+            assert_eq!(tile.rows_from(tile.windows[0].as_ref().unwrap(), place).next().as_ref(), Some(row), "{n}");
+            assert!((tile.between(0., place) - n as f64).abs() < 1e-3 && tile.moved(place, -(n as f64)).abs() < 1e-3, "{n}");
+        }
+        // The tile opens with its range in view, and a wheel goes to the last row and no further.
+        tile.display(12, None);
+        assert_eq!(tile.shown, 0.);
+        assert!(tile.scroll(3., 12));
+        tile.display(12, None);
+        assert_eq!(tile.rows_from(tile.windows[0].as_ref().unwrap(), tile.shown).next(), Some(rows[3].clone()));
+        assert!(tile.scroll(500., 12));
+        tile.display(12, None);
+        assert_eq!(tile.rows_from(tile.windows[0].as_ref().unwrap(), tile.shown).collect::<Vec<_>>(), rows[58..]);
+        assert!(!tile.scroll(3., 12));
+
+        // A click is on the row that is painted there, and so are an arrow's end and a mark.
+        tile.target = Some(tile.moved(0., 2.5));
+        tile.display(12, None);
+        let mut code = CodeTiles::default();
+        code.entries.insert("obj_code".into(), tile);
+        let layout = rows_of(12);
+        for n in 1..12 {
+            let line = code.row_at("obj_code", layout, [40., n as f64 * ROW]).map(|(line, _)| line);
+            assert_eq!(line, Some(rows[2 + n].line), "{n}");
+        }
+        let anchor = code.anchor("obj_code", 4., || Some(layout)).unwrap();
+        assert!((anchor - 5. * ROW).abs() < 0.01, "{anchor}");
+    }
+
+    #[test]
+    fn a_tile_breaks_its_lines_at_the_same_places_at_every_zoom() {
+        let object: BoardObject = serde_json::from_str(&serde_json::json!({
+            "id": "obj_code", "type": "code", "rev": 1, "z": 0,
+            "frame": {"x": 0, "y": 0, "w": 420, "h": 300}, "props": {"path": "source.rs", "zoom": 1.25},
+        }).to_string()).unwrap();
+        let at = |zoom: f64| Layout::new(&object, Frame { w: 420. * zoom, h: 300. * zoom, ..object.frame }, zoom).unwrap();
+        let columns = at(1.).columns(6.6, 800);
+        // 402 px of text, but for the numbers, in characters of 8.25 px.
+        assert_eq!(columns, 42);
+        for zoom in [0.35, 0.4123, 0.5, 0.79, 2.] {
+            assert_eq!(at(zoom).columns(6.6, 800), columns, "{zoom}");
+        }
     }
 
     #[test]
@@ -1101,7 +1285,7 @@ mod tests {
         }).to_string()).unwrap();
         let tile = object("obj_source");
         let other = object("obj_other");
-        let layout = rows(2);
+        let layout = rows_of(2);
         let input = CodeInput::default();
         let now = Instant::now();
         let preview = |start, total, lines| CodePreview {
@@ -1201,7 +1385,7 @@ mod tests {
     #[test]
     fn fresh_code_scroll_requires_current_revision_and_stops_at_truncation() {
         let mut code = CodeTiles::default();
-        let layout = rows(1);
+        let layout = rows_of(1);
         let mut tile = Entry::new((2, 1), 1, 1);
         tile.receive(Ok(CodePreview {
             start: 1,

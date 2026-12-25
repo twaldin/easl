@@ -753,6 +753,8 @@ struct CodeReply {
     highlight_end: Option<usize>,
     binary: bool,
     truncated: bool,
+    #[serde(default)]
+    truncated_line: bool,
 }
 
 pub struct CodePreview {
@@ -825,10 +827,16 @@ impl CodeReply {
         };
         let mut lines = Vec::with_capacity(self.lines.len());
         for line in self.lines {
-            if line.chars().count() > CODE_COLUMNS || line.contains(['\0', '\n']) {
+            let columns = line.chars().count();
+            if columns > CODE_COLUMNS || line.contains(['\0', '\n']) {
                 return Err(PreviewError::Invalid("invalid code preview row"));
             }
-            lines.push(expand_tabs(line).into());
+            let mut line = expand_tabs(line);
+            // The host sends only the start of a longer line, so say that it goes on.
+            if self.truncated_line && columns == CODE_COLUMNS {
+                line.push('…');
+            }
+            lines.push(line.into());
         }
         Ok(CodePreview {
             total: self.total_lines,
@@ -1344,6 +1352,15 @@ mod tests {
         assert_eq!(&*preview.lines[0], "é   v");
         assert_eq!(&*preview.lines[1], "    completed");
         assert_eq!(preview.highlight, Some((2, 3)));
+    }
+
+    #[test]
+    fn a_code_line_that_the_host_shortened_says_that_it_goes_on() {
+        let long = "x".repeat(CODE_COLUMNS);
+        let wire = format!(r#"{{"opening":"test","rev":2,"totalLines":2,"startLine":1,"lines":["short","{long}"],
+            "binary":false,"truncated":false,"truncatedLine":true}}"#);
+        let preview = parse_object::<CodeReply>(wire.as_bytes()).unwrap().prepare("test", 2, None).unwrap();
+        assert_eq!(preview.lines, ["short".to_owned(), format!("{long}…")]);
     }
 
     #[test]

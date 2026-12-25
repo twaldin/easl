@@ -1,4 +1,4 @@
-use super::{CodeTiles, Entry, FONT, Layout, PreviewTiles, ROW, Source, Viewer, gutter};
+use super::{CodeTiles, Entry, FONT, Layout, PreviewTiles, ROW, Row, Source, Viewer, gutter};
 use crate::answering::{Keys, typed_key};
 use crate::settings;
 use crate::palette::{HAIRLINE, INK, MUTED, RAISED, rgb};
@@ -112,7 +112,7 @@ impl CodeInput {
         rev: u64,
         line: usize,
         text: &str,
-    ) -> (Option<Range<usize>>, Option<Range<usize>>) {
+    ) -> [Option<Range<usize>>; 2] {
         let selected = self
             .selection
             .as_ref()
@@ -130,7 +130,7 @@ impl CodeInput {
                 }
                 _ => None,
             });
-        (selected, matched)
+        [selected, matched]
     }
 
     pub(super) fn bar(&self, id: &str, rev: u64, layout: Layout) -> Option<Div> {
@@ -179,13 +179,14 @@ impl CodeInput {
 }
 
 impl<K: Source> PreviewTiles<K> {
-    /// The row under `at`, counted from 1, and the window that holds it.
+    /// The line under `at`, counted from 1, and the window that holds it.
     pub(in crate::viewer) fn row_at(&self, id: &str, layout: Layout, at: [f64; 2]) -> Option<(usize, &CodePreview)> {
         let entry = self.entries.get(id)?;
         let (_, shown, _) = entry.position(layout.count)?;
-        let row = (shown + (at[1] - layout.rows.y) / layout.row()).floor() as usize + 1;
-        let window = entry.windows.iter().flatten().find(|w| (w.start..w.start + w.lines.len()).contains(&row))?;
-        layout.rows.contains(at).then_some((row, window))
+        let row = (at[1] - layout.rows.y) / layout.row();
+        let line = entry.moved(shown, row.max(0.)) as usize + 1;
+        let window = entry.windows.iter().flatten().find(|w| (w.start..w.start + w.lines.len()).contains(&line))?;
+        layout.rows.contains(at).then_some((line, window))
     }
 }
 
@@ -197,13 +198,17 @@ impl Entry {
             .find_map(|w| w.lines.get(line.checked_sub(w.start)?))
     }
 
-    /// The line at `at`, and how far into its text that is, both at the size that text has at 100%.
-    fn shaped(&self, layout: Layout, at: [f64; 2], window: &mut Window) -> Option<(usize, ShapedLine, Pixels)> {
+    /// The row at `at`, what it shows, and how far into that `at` is, both at the size that text has at 100%.
+    fn shaped(&self, layout: Layout, at: [f64; 2], window: &mut Window) -> Option<(Row, ShapedLine, Pixels)> {
         let (_, shown, _) = self.position(layout.count)?;
-        let total = self.windows[0].as_ref()?.total;
+        let latest = self.windows[0].as_ref()?;
+        let total = latest.total;
         let y = (at[1] - layout.rows.y).clamp(0., layout.rows.h - 0.01);
-        let line = ((shown + y / layout.row()).floor() as usize + 1).min(total);
-        let text = self.line(line)?;
+        let last = self.moved(total as f64, -1.);
+        let place = self.moved(shown, y / layout.row()).min(last);
+        let holder = self.windows.iter().flatten().find(|w| (w.start..w.start + w.lines.len()).contains(&(place as usize + 1)))?;
+        let row = self.rows_from(holder, place).next()?;
+        let text = row.text(self.line(row.line)?);
         let origin = layout.rows.x + f64::from(gutter(total)) * layout.scale + 8. * layout.zoom;
         let x = pixels((at[0] - origin) / layout.scale);
         let run = TextRun {
@@ -216,20 +221,20 @@ impl Entry {
         };
         let shaped = window
             .text_system()
-            .shape_line(text.clone(), px(FONT), &[run], None);
-        Some((line, shaped, x))
+            .shape_line(text, px(FONT), &[run], None);
+        Some((row, shaped, x))
     }
 
     fn point(&self, layout: Layout, at: [f64; 2], window: &mut Window) -> Option<Spot> {
-        let (line, shaped, x) = self.shaped(layout, at, window)?;
-        Some((line, shaped.closest_index_for_x(x)))
+        let (row, shaped, x) = self.shaped(layout, at, window)?;
+        Some((row.line, row.byte(shaped.closest_index_for_x(x))))
     }
 
     /// The character under `at`.
     fn aim(&self, layout: Layout, at: [f64; 2], window: &mut Window) -> Option<Aim> {
-        let (line, shaped, x) = self.shaped(layout, at, window)?;
-        let at = shaped.index_for_x(x).filter(|_| x >= px(0.))?;
-        Some(Aim { line, at, text: self.line(line)?.clone() })
+        let (row, shaped, x) = self.shaped(layout, at, window)?;
+        let at = shaped.index_for_x(x).filter(|at| x >= px(0.) && *at >= row.indent)?;
+        Some(Aim { line: row.line, at: row.byte(at), text: self.line(row.line)?.clone() })
     }
 }
 
@@ -269,9 +274,10 @@ impl Viewer {
         }
         let rows = Layout::new(tile, self.camera.screen_frame(tile.frame), self.camera.zoom()).map_or(1, |layout| layout.count);
         let top = entry.shown.floor() as usize + 1;
+        let end = entry.moved(entry.shown, rows as f64).ceil() as usize + 1;
         let marked = entry.revealed.or(entry.windows[0].as_ref()?.highlight.map(|(first, _)| first));
-        let first = marked.filter(|line| (top..top + rows).contains(line)).unwrap_or(top);
-        (first..top + rows).find_map(|line| aim(line, first_name(entry.line(line)?)?))
+        let first = marked.filter(|line| (top..end).contains(line)).unwrap_or(top);
+        (first..end).find_map(|line| aim(line, first_name(entry.line(line)?)?))
     }
 
     pub(in crate::viewer) fn code_press(
@@ -796,7 +802,7 @@ mod tests {
                         assert_eq!(viewer.selection.single(), Some("obj_code"));
                         assert_eq!(viewer.camera.offset, camera);
                         assert_eq!(
-                            viewer.code_input.style("obj_code", 1, 1, "fn main()").0,
+                            viewer.code_input.style("obj_code", 1, 1, "fn main()")[0],
                             Some(0..4),
                         );
 
