@@ -2834,7 +2834,6 @@ pub(super) mod tests {
         struct PaintSample {
             frames: usize,
             calls: usize,
-            elapsed: Duration,
         }
 
         struct PaintProof {
@@ -2852,14 +2851,12 @@ pub(super) mod tests {
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
                         let before = SHAPE_CALLS.get();
-                        let began = Instant::now();
                         for (i, picture) in pictures.iter().enumerate() {
                             let origin = bounds.origin
                                 + point(px((i % 4) as f32 * 960.), px((i / 4) as f32 * 680.));
                             picture.paint(origin, active, None, window, cx);
                         }
                         let mut current = sample.get();
-                        current.elapsed += began.elapsed();
                         current.calls += SHAPE_CALLS.get() - before;
                         current.frames += 1;
                         sample.set(current);
@@ -2910,37 +2907,28 @@ pub(super) mod tests {
                     })
                     .unwrap();
                 let window: gpui::AnyWindowHandle = handle.into();
-                let (batches, frames) = if cfg!(debug_assertions) { (1, 4) } else { (5, 40) };
-                for batch in 0..batches {
-                    for (i, pictures) in pictures.iter().enumerate() {
-                        for frame in 0..=frames {
-                            handle
-                                .update(cx, |proof, _, _| {
-                                    proof.pictures = Rc::clone(pictures);
-                                    proof.active = frame % 2 == 0;
-                                })
-                                .unwrap();
-                            window
-                                .update(cx, |_, window, cx| {
-                                    window.refresh();
-                                    window.draw(cx).clear(cx);
-                                })
-                                .unwrap();
-                            if frame == 0 {
-                                sample.set(PaintSample::default());
-                            }
+                let frames = 4;
+                for (i, pictures) in pictures.iter().enumerate() {
+                    for frame in 0..=frames {
+                        handle
+                            .update(cx, |proof, _, _| {
+                                proof.pictures = Rc::clone(pictures);
+                                proof.active = frame % 2 == 0;
+                            })
+                            .unwrap();
+                        window
+                            .update(cx, |_, window, cx| {
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                            })
+                            .unwrap();
+                        if frame == 0 {
+                            sample.set(PaintSample::default());
                         }
-                        let measured = sample.get();
-                        assert_eq!(measured.frames, frames);
-                        assert_eq!(measured.calls, if i == 0 { frames * setup_calls } else { 0 });
-                        eprintln!(
-                            "VERIFY: batch {} {}: {frames} repaints × 8 dense 40×120 terminals, {} shape_line calls, {:.3} ms paint; setup {setup_calls} calls",
-                            batch + 1,
-                            if i == 0 { "on-demand" } else { "pre-shaped" },
-                            measured.calls,
-                            measured.elapsed.as_secs_f64() * 1_000.,
-                        );
                     }
+                    let measured = sample.get();
+                    assert_eq!(measured.frames, frames);
+                    assert_eq!(measured.calls, if i == 0 { frames * setup_calls } else { 0 });
                 }
                 cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
             });

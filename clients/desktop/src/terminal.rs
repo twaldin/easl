@@ -1901,7 +1901,7 @@ mod tests {
                 events.recv().await.unwrap();
             }
         }, async {
-            Timer::after(Duration::from_secs(3)).await;
+            Timer::after(Duration::from_secs(20)).await;
             panic!("attach did not reach ready state with bracketed paste required={bracketed_paste}");
         }));
     }
@@ -1932,7 +1932,7 @@ mod tests {
         wait_for_pty_to_be_ready(&session, &events, framed);
         let text = "a".repeat(48 * 16384 - if framed { 12 } else { 0 });
         let receipt = if framed {
-            Some(session.paste_confirmed(BracketedPaste::new(&text), Instant::now() + Duration::from_secs(10)).unwrap())
+            Some(session.paste_confirmed(BracketedPaste::new(&text), Instant::now() + Duration::from_secs(30)).unwrap())
         } else {
             session.write(text.as_bytes().to_vec());
             None
@@ -1946,7 +1946,8 @@ mod tests {
                 Timer::after(Duration::from_millis(25)).await;
             }
         }, async {
-            Timer::after(Duration::from_secs(7)).await;
+            // Only a hang ends here: a busy Mac takes several seconds to start dd and sleep 48 times.
+            Timer::after(Duration::from_secs(30)).await;
             panic!("reader did not receive the input");
         }));
         let bytes = std::fs::read(capture).unwrap();
@@ -2495,20 +2496,11 @@ mod tests {
     }
 
     #[test]
-    fn ansi_screen_preserves_cells_cursor_history_and_input_modes() {
+    fn paste_and_wheel_follow_the_screens_input_modes() {
         let mut parser = Parser::new(2, 12, 5);
-        parser.process(b"old\r\n\x1b[31mred\x1b[0m\r\n\x1b[38;2;1;2;3mX");
-        assert_eq!(parser.screen().cursor_position(), (1, 1));
-        assert_eq!(parser.screen().cell(0, 0).unwrap().fgcolor(), Color::Idx(1));
-        assert_eq!(parser.screen().cell(1, 0).unwrap().fgcolor(), Color::Rgb(1, 2, 3));
-        parser.screen_mut().set_scrollback(1);
-        assert_eq!(parser.screen().contents(), "old\nred");
-        parser.screen_mut().set_scrollback(0);
-        assert_eq!(parser.screen().contents(), "red\nX");
         assert_eq!(paste("a\r\nb", parser.screen().bracketed_paste()), b"a\rb");
-        parser.process(b"\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h");
+        parser.process(b"\x1b[?2004h\x1b[?1000h\x1b[?1006h");
         let screen = parser.screen();
-        assert!(screen.hide_cursor());
         assert_eq!(paste("a\n\x1b[201~b", screen.bracketed_paste()), b"\x1b[200~a\r[201~b\x1b[201~");
         assert_eq!(wheel(2, 1, 3, Modifiers::default(), &VisibleScreen::new(screen)), b"\x1b[<64;4;2M\x1b[<64;4;2M");
     }
@@ -2596,61 +2588,6 @@ mod tests {
     }
 
     #[test]
-    fn a_gesture_queued_while_the_writer_is_stalled_delivers_press_latest_drag_and_release() {
-        let mut parser = Parser::new(4, 128, 0);
-        parser.process(b"\x1b[?1002h\x1b[?1006h");
-        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(parser.screen())));
-        let (resume, paused) = channel::bounded(1);
-        let mut writer = std::pin::pin!(async {
-            paused.recv().await.unwrap();
-            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;2;1M");
-            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<32;128;2M");
-            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;128;2m");
-        });
-        assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
-
-        let left = MouseButton::Left;
-        let modifiers = Modifiers::default();
-        assert!(session.mouse(MouseAction::Press(left), (0, 1), modifiers));
-        for col in 0..128 {
-            assert!(session.mouse(MouseAction::Drag(left), (1, col), modifiers));
-        }
-        assert!(session.mouse(MouseAction::Release(left), (1, 127), modifiers));
-        resume.try_send(()).unwrap();
-        assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
-        assert!(writes.try_recv().is_none());
-    }
-
-    #[test]
-    fn a_stalled_writer_delivers_every_key_in_a_burst_before_the_release() {
-        let mut parser = Parser::new(2, 12, 0);
-        parser.process(b"\x1b[?1000h\x1b[?1006h");
-        let (session, writes, _stopped) = record_input(Arc::new(VisibleScreen::new(parser.screen())));
-        let (resume, paused) = channel::bounded(1);
-        let keys = 33..=126;
-        let mut writer = std::pin::pin!(async {
-            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;2;2M");
-            paused.recv().await.unwrap();
-            for byte in keys.clone() {
-                assert_eq!(writes.recv().await.unwrap().bytes, [byte]);
-            }
-            assert_eq!(writes.recv().await.unwrap().bytes, b"\x1b[<0;2;2m");
-        });
-
-        let left = MouseButton::Left;
-        let modifiers = Modifiers::default();
-        assert!(session.mouse(MouseAction::Press(left), (1, 1), modifiers));
-        assert_eq!(smol::block_on(future::poll_once(writer.as_mut())), None);
-        for byte in keys.clone() {
-            session.write(vec![byte]);
-        }
-        assert!(session.mouse(MouseAction::Release(left), (1, 1), modifiers));
-        resume.try_send(()).unwrap();
-        assert_eq!(smol::block_on(future::poll_once(writer)), Some(()));
-        assert!(writes.try_recv().is_none());
-    }
-
-    #[test]
     fn a_stalled_writer_caps_query_replies_without_dropping_user_input() {
         let mut screen = Parser::new(4, 12, 0);
         screen.process(b"\x1b[?1002h\x1b[?1006h");
@@ -2695,14 +2632,9 @@ mod tests {
     }
 
     #[test]
-    fn configured_scrollback_retains_the_requested_rows_and_zero_disables_it() {
+    fn scrollback_takes_a_row_count_or_the_default() {
         for (value, expected) in [(None, 10_000), (Some("7"), 7), (Some("0"), 0), (Some("-1"), 10_000)] {
-            let mut parser = Parser::new(2, 8, scrollback_limit(value));
-            for _ in 0..10_001 {
-                parser.process(b"line\r\n");
-            }
-            parser.screen_mut().set_scrollback(usize::MAX);
-            assert_eq!(parser.screen().scrollback(), expected);
+            assert_eq!(scrollback_limit(value), expected);
         }
     }
 

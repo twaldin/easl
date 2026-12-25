@@ -105,8 +105,7 @@ impl Repo {
         &self, input: &[u8], request: &Request, record: &str, (program, text): (&str, &str), limit: &str,
     ) -> String {
         let bin = tempfile::tempdir().unwrap();
-        fs::write(bin.path().join(program), format!("#!/bin/sh\n{text}\n")).unwrap();
-        fs::set_permissions(bin.path().join(program), fs::Permissions::from_mode(0o755)).unwrap();
+        crate::terminal_pty::tests::script(&bin.path().join(program), &format!("#!/bin/sh\n{text}\n"));
         let size = request.input.len().to_string();
         let mut child = Command::new("/bin/sh").args(["-c", SCRIPT, "easl"])
             .args(request.args(&self.scope, record, limit, &size))

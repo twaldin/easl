@@ -373,12 +373,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_copied_video_is_only_ever_the_file_that_its_host_has_now() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         // Stands for ssh, and runs here what it would run there.
         let ssh = dir.path().join("ssh");
-        fs::write(&ssh, "#!/bin/sh\nfor command; do :; done\nexec /bin/sh -c \"$command\"\n").unwrap();
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::terminal_pty::tests::script(&ssh, "#!/bin/sh\nfor command; do :; done\nexec /bin/sh -c \"$command\"\n");
         let host = |name: &str| Link::Relay(easl_desktop::Relay::ssh(ssh.to_str().unwrap(), name, None).unwrap());
         let root = dir.path().join("board");
         fs::create_dir(&root).unwrap();

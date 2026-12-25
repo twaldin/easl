@@ -1412,7 +1412,6 @@ mod tests {
     /// then runs `then`.
     #[cfg(unix)]
     fn fake_browser(dir: &Path, wait: &str, then: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let (browser, told) = (dir.join("browser"), dir.join("told"));
         let script = format!(
             "#!/bin/sh\nfor arg; do case $arg in --user-data-dir=*) profile=${{arg#*=}} ;; esac; done\n\
@@ -1420,8 +1419,7 @@ mod tests {
              {wait}\nprintf '{{\"id\":1,\"result\":{{}}}}\\0' >&4\n{then}\n",
             told = told.display(),
         );
-        std::fs::write(&browser, script).unwrap();
-        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::terminal_pty::tests::script(&browser, &script);
         browser
     }
 
@@ -1516,7 +1514,7 @@ mod tests {
     fn a_browser_that_dies_mid_session_fails_its_calls_and_leaves_nothing() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let browser = fake_browser(dir.path(), "", "head -c 1 <&3 >/dev/null\nsleep 0.2\nexit 1");
+        let browser = fake_browser(dir.path(), "", "head -c 1 <&3 >/dev/null\nsleep 1\nexit 1");
         smol::block_on(async {
             let client = Client::launch(&browser, 1., &Arc::default()).await.unwrap();
             let private = client.dir.clone();

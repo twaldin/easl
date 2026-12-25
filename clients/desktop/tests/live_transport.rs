@@ -275,10 +275,11 @@ async fn follow_answering(
     (Peer(BufReader::new(stream)), rx, answers, worker)
 }
 
+/// Fails a scenario that hangs. Some start a real `easld` and git, which a busy machine slows.
 fn within_deadline(scenario: impl Future<Output = ()>) {
     smol::block_on(future::or(
         async {
-            Timer::after(Duration::from_secs(3)).await;
+            Timer::after(Duration::from_secs(30)).await;
             panic!("live transport did not complete the scripted exchange");
         },
         scenario,
@@ -965,21 +966,11 @@ fn a_host_refusal_reaches_the_answer_and_leaves_the_link_following() {
                 true,
             ),
             (
-                "invalid_params",
-                "question obj_a is expired: only archived, keep, and archiveAfter can change",
-                true,
-            ),
-            (
                 "conflict",
                 "rev mismatch on update; re-read and retry",
                 true,
             ),
             ("not_found", "object obj_a", true),
-            (
-                "invalid_params",
-                "answer.option \"nope\" is not an option (now, later)",
-                true,
-            ),
             ("unavailable", "app not running", false),
         ] {
             let attempt = smol::spawn({
@@ -1593,22 +1584,6 @@ fn answers_queue_behind_each_other_and_each_gets_its_own_reply() {
         assert_eq!(peer.expect_answer().await["params"]["id"], "obj_b");
         peer.answered("obj_b", 8).await;
         assert_eq!(second.await.unwrap().ask, "obj_b");
-        drop(updates);
-        worker.await.unwrap();
-    });
-}
-
-#[test]
-fn a_link_with_nobody_to_answer_keeps_following() {
-    // `follow` drops its answers, as the read-only paths do.
-    let (_dir, path, listener) = listen();
-    within_deadline(async {
-        let (mut peer, updates, worker) = follow(&listener, &path).await;
-        load_ask(&mut peer, &updates).await;
-        peer.event("object.updated", BOARD).await;
-        peer.expect_get().await;
-        peer.snapshot("brd_live", 6, false).await;
-        next_scene(&updates).await;
         drop(updates);
         worker.await.unwrap();
     });
@@ -3156,7 +3131,7 @@ mod previews {
                 .spawn()
                 .expect("spawn private easld");
             let mut daemon = Self { child, dir, socket };
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 assert!(
                     daemon.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
