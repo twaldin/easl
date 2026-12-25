@@ -50,32 +50,33 @@ type Store struct {
 	loaded map[string]bool
 }
 
+// pendingSave is a board's save waiting for its timer, by the board's id, or its routing's, by
+// routesPath.
 type pendingSave struct {
-	timer    *time.Timer
-	snapshot func() *Snapshot
+	timer *time.Timer
+	write func()
 }
 
 // New opens (and creates) a store directory. lock is held while a debounced save takes its
 // snapshot: the lock the boards are changed under. Temporary files a crashed save left behind,
-// in the store (a board's) or in BackupFolder (a ledger staged or a pending run written there),
-// are removed, and no other file (isSaveTemp): one easld at a time uses a home (its instance
-// lock), so none is being written. BackupFolder is looked in only when it is a folder, not a
-// symbolic link to one (os.Lstat): easld removes nothing wherever such a link points.
+// in the store (a board's), in BackupFolder (a ledger staged or a pending run written there) or in
+// routesFolder (a routing's), are removed, and no other file (isSaveTemp): one easld at a time uses
+// a home (its instance lock), so none is being written. The two folders are looked in only when
+// they are folders, not symbolic links to one: easld removes nothing wherever such a link points.
 func New(dir string, debounce time.Duration, lock sync.Locker) *Store {
 	_ = os.MkdirAll(dir, 0o755)
-	backups := filepath.Join(dir, BackupFolder)
-	folders := []string{dir}
-	if info, err := os.Lstat(backups); err == nil && info.IsDir() {
-		folders = append(folders, backups)
-	}
-	for _, folder := range folders {
+	for _, name := range []string{"", BackupFolder, routesFolder} {
+		folder := filepath.Join(dir, name)
+		if name != "" && !isFolder(folder) {
+			continue
+		}
 		entries, err := os.ReadDir(folder)
 		if err != nil {
 			log.Printf("easld: can't list %s for startup temp cleanup: %v", folder, err)
 			continue
 		}
 		for _, e := range entries {
-			if e.Type().IsRegular() && isSaveTemp(e.Name(), folder == backups) {
+			if e.Type().IsRegular() && isSaveTemp(e.Name(), name) {
 				path := filepath.Join(folder, e.Name())
 				if err := remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 					log.Printf("easld: can't remove startup temp file %s: %v", path, err)
@@ -224,20 +225,25 @@ func (s *Store) ScheduleSave(id string, snapshot func() *Snapshot) {
 	if p, ok := s.pending[id]; ok {
 		p.timer.Stop()
 	}
-	p := &pendingSave{snapshot: snapshot}
-	p.timer = time.AfterFunc(s.debounce, func() {
+	s.schedule(id, s.debounce, func() { s.saveNow(snapshot) })
+}
+
+// schedule has write run once delay has passed, or as the store is flushed. mu must be held.
+func (s *Store) schedule(key string, delay time.Duration, write func()) {
+	p := &pendingSave{write: write}
+	p.timer = time.AfterFunc(delay, func() {
 		s.mu.Lock()
-		if s.pending[id] != p {
+		if s.pending[key] != p {
 			s.mu.Unlock()
 			return
 		}
-		delete(s.pending, id)
+		delete(s.pending, key)
 		s.inFlight++
 		s.mu.Unlock()
 		defer s.landed()
-		s.saveNow(p.snapshot)
+		p.write()
 	})
-	s.pending[id] = p
+	s.pending[key] = p
 }
 
 func (s *Store) landed() {
@@ -368,7 +374,7 @@ func (s *Store) Flush() {
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		s.saveNow(pending[id].snapshot)
+		pending[id].write()
 	}
 	s.mu.Lock()
 	for s.inFlight > 0 {
@@ -483,21 +489,24 @@ func stagedBase(name string) (base string, ok bool) {
 	return name[1:end], true
 }
 
-// isSaveTemp is whether name, a file in the store (backups false) or in BackupFolder (backups
-// true), is a temporary file a save makes there (stagedBase): of a board's file, `<id>.json`, in
-// the store; of LedgerFile or of a pending run, `<id>.pending.json`, in BackupFolder; id a board
-// id as easld gives one (isBoardID).
-func isSaveTemp(name string, backups bool) bool {
+// isSaveTemp is whether name, a file in the store (folder "") or in its folder BackupFolder or
+// routesFolder, is a temporary file a save makes there (stagedBase): of a board's file, `<id>.json`,
+// in the store; of LedgerFile or of a pending run, `<id>.pending.json`, in BackupFolder; of a
+// routing, `<id>`, in routesFolder; id a board id as easld gives one (isBoardID).
+func isSaveTemp(name, folder string) bool {
 	base, ok := stagedBase(name)
 	if !ok {
 		return false
 	}
-	if backups && base == LedgerFile {
-		return true
-	}
 	suffix := ".json"
-	if backups {
+	switch folder {
+	case BackupFolder:
+		if base == LedgerFile {
+			return true
+		}
 		suffix = pendingSuffix
+	case routesFolder:
+		suffix = ""
 	}
 	id, ok := strings.CutSuffix(base, suffix)
 	return ok && isBoardID(id)

@@ -81,6 +81,7 @@ func pathEqual(a, b []Point) bool {
 // Result is a routing: every arrow's path and label, and what it came from (so routing the board
 // again keeps what nothing touched; pass it back as Geometry.Settled).
 type Result struct {
+	origin
 	Paths  map[string][]Point
 	Labels map[string]Label
 	memo   memo

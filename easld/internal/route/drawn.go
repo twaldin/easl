@@ -157,7 +157,13 @@ func (g Geometry) DrawnRouting(rows map[string]CodeRows) *Result {
 	}
 	sort.SliceStable(obstacles, func(i, j int) bool { return obstacles[i].ID < obstacles[j].ID })
 	regions := Geometry{Objects: g.Objects}.RegionsShown(shown)
-	return Router{Connectors: connectors, Obstacles: obstacles, Regions: regions}.Route(g.Settled)
+	router := Router{Connectors: connectors, Obstacles: obstacles, Regions: regions}
+	if saved := router.asSaved(g.Settled); saved != nil {
+		return saved
+	}
+	drawn := router.Route(g.Settled)
+	drawn.from = router
+	return drawn
 }
 
 // diagramBodyRect is DiagramTile.rect(ofNode:): the node's box in the tile body's own points.

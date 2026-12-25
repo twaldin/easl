@@ -191,6 +191,8 @@ type Board struct {
 	OnNoticesDropped func(terminals []string)
 	// OnChange is called after any persisted change (the store debounces saves).
 	OnChange func()
+	// OnRouted hears of each new routing of the board's arrows (SavedRouting).
+	OnRouted func()
 	// Viewport is the canvas rect a window shows; easld has none (nil), so placement ignores it.
 	Viewport func() *model.Frame
 	// Texts measures arrow captions for routing (DrawingStyle.arrowLabel); nil: arrows route
@@ -1724,8 +1726,13 @@ func (b *Board) drawnRouting(labels map[string]route.Size, settle bool) *route.R
 		keepValue(b, &b.first)
 		b.first = nil
 		if drawn, ok := first.taken(labels); ok {
+			keepValue(b, &b.steady)
 			keepValue(b, &b.settled)
+			if drawn.Steady(first.geometry.Settled) {
+				b.steady = &routedFrom{edits: b.edits, labels: labels}
+			}
 			b.settled = drawn
+			b.routed()
 			return drawn
 		}
 	}
@@ -1738,8 +1745,35 @@ func (b *Board) drawnRouting(labels map[string]route.Size, settle bool) *route.R
 			b.steady = &routedFrom{edits: b.edits, labels: labels}
 		}
 		b.settled = drawn
+		b.routed()
 	}
 	return drawn
+}
+
+// routed tells OnRouted of a new routing.
+func (b *Board) routed() {
+	if b.OnRouted != nil {
+		b.OnRouted()
+	}
+}
+
+// SavedRouting is the encoding of the board's last routing, for restoreRoutes: made of what never
+// changes, so the caller lets the registry's lock go before it runs it. Nil without a routing.
+func (b *Board) SavedRouting() func() ([]byte, error) {
+	settled, steady := b.settled, b.steady != nil
+	if settled == nil || settled.Restored() {
+		return nil
+	}
+	return func() ([]byte, error) { return settled.Save(steady) }
+}
+
+// restoreRoutes starts the board from the routing an easld saved of it (SavedRouting): what routing
+// reads being the same, it is the board's; else the board is routed on from it, as from any last
+// routing. One that can't be read, or that another version of the routing made, is left out.
+func (b *Board) restoreRoutes(data []byte) {
+	if restored, err := route.Restore(data); err == nil {
+		b.settled = restored
+	}
 }
 
 // sameSizes: the same label sizes, bit for bit.
