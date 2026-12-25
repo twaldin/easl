@@ -29,7 +29,7 @@ use std::{
 };
 
 pub(super) const ROW: f64 = 16.;
-pub(super) const FONT: f32 = 11.;
+pub(super) const FONT: f32 = 12.;
 /// As many rows as leave a window room to scroll in.
 const MAX_ROWS: usize = 120;
 const PREFETCH: f64 = 24.;
@@ -1007,7 +1007,7 @@ pub(super) fn width(total: usize, columns: usize, window: &Window) -> f64 {
 }
 
 fn gutter(total: usize) -> f32 {
-    12. + f32::from(total.ilog10().max(3) as u8 + 1) * 7.
+    12. + f32::from(total.ilog10().max(3) as u8 + 1) * 7.2
 }
 
 fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, entry: &Entry, input: &CodeInput) -> Div {

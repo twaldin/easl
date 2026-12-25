@@ -334,7 +334,7 @@ impl Card<'_, '_> {
 
     fn option(&self, viewer: &Viewer, ask: &Ask, index: usize, option: &AskOption, draft: Option<&Draft>) -> Stateful<Div> {
         /// What the edge, the space at the sides and the key take of an option's width.
-        const BESIDE: f32 = 2. + 16. + 18. + 8.;
+        const BESIDE: f32 = 2. + 16. + 20. + 8.;
         let sizes = self.sizes;
         let picked = draft.is_some_and(|draft| draft.picked(ask) == Some(index));
         let live = viewer.can_answer() && !draft.is_some_and(Draft::busy);
@@ -348,17 +348,17 @@ impl Card<'_, '_> {
             .items_start()
             .gap(sizes.px(8.))
             .px(sizes.px(8.))
-            .py(sizes.px(6.))
+            .py(sizes.px(8.))
             .rounded(sizes.px(6.))
             .border_1()
             .border_color(rgb(if picked { INK } else { RAISED }))
             .bg(rgb(if picked { HIGHLIGHT } else { RAISED }))
             .child(
-                sizes.text(div(), 11., 18., if picked { BOARD } else { MUTED })
+                sizes.text(div(), 11., 20., if picked { BOARD } else { MUTED })
                     .flex_none()
                     .flex()
                     .justify_center()
-                    .size(sizes.px(18.))
+                    .size(sizes.px(20.))
                     .rounded(sizes.px(4.))
                     .bg(rgb(if picked { INK } else { PANEL }))
                     .font_weight(FontWeight::MEDIUM)
@@ -772,7 +772,7 @@ impl Viewer {
         items.extend(card.context(scene, ask).map(|context| (8., context.into_any_element())));
         let first = items.len();
         items.extend(ask.options.iter().enumerate().map(|(index, option)| {
-            (if index == 0 { 12. } else { 4. }, card.option(self, ask, index, option, draft).into_any_element())
+            (if index == 0 { 10. } else { 6. }, card.option(self, ask, index, option, draft).into_any_element())
         }));
         if ask.ask_confidence && self.can_answer() {
             items.push((8., card.confidence(ask, draft, live).into_any_element()));
