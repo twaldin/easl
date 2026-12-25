@@ -1387,6 +1387,8 @@ export type BoardGetParams = {
   viewer?: ViewerId;
   /** board revision cursor from a previous call */
   since?: number;
+  /** easld only, when events.subscribe answered `boardCursor`: the `cursor` of this reader's last reply, whose listing it still holds, or an empty string on its first read. The reply then holds only what differs (see `removed`), or the whole board when the cursor no longer applies. Ignored with `branch` or `since`. */
+  cursor?: string;
   /** only branch `branch`'s part of a repository board: the regions keyed `branch:<branch>` and what they hold, objects whose `ref` is the branch, terminals that started on it (`branch`), and arrows between those */
   branch?: string;
 };
@@ -1408,6 +1410,10 @@ export type BoardGetResult = {
   /** Newest retained composer outcomes for the requested viewer, in order; transient, omitted without viewer or when empty. Each board keeps at most 2000 outcomes across viewers. */
   composerReceipts?: ComposerReceipt[];
   changed?: Id[];
+  /** With `cursor`: opaque; names what the reader holds once it has applied this reply. Pass it to the next read. Omitted for a board of a few objects, which is always listed whole. */
+  cursor?: string;
+  /** With `cursor`: present when `objects` holds only the objects changed since that cursor, arrows routed anew included. Drop these ids, then replace or add `objects`. Absent: `objects` is the whole board. Every other field is always whole. */
+  removed?: Id[];
   /** with `branch`: the ids of the branch's regions (groups keyed `branch:<branch>`), `[]` when it has none */
   regions?: Id[];
 };
@@ -2474,7 +2480,10 @@ export type EventsSubscribeParams = {
   board?: Id;
   events?: string[];
 };
-export type EventsSubscribeResult = Record<string, unknown>;
+export type EventsSubscribeResult = {
+  /** easld only: board.get takes `cursor` and answers with what changed. Omitted by hosts that always send the whole board. */
+  boardCursor?: boolean;
+};
 
 export type ViewerActivityParams = {
   /** a board owned by this server; an app-local remote tab target is unsupported. Report on the board host's subscribed connection instead */

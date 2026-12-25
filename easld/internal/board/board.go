@@ -128,7 +128,13 @@ type Board struct {
 	createdTerminals []string
 	removedTerminals []model.Object
 
-	changedAt        map[string]int
+	changedAt map[string]int
+	// removedAt is the revision each deleted object went at, for the cursor reads that listed it;
+	// one an undo brought back stays, and doesn't count (ListSince).
+	removedAt map[string]int
+	// reads counts the cursor reads of this opening, and listedArrows is what they listed.
+	reads            int
+	listedArrows     map[string]listedArrow
 	keyHolders       map[string]map[string]bool
 	seenSinceWorking map[string]bool
 	lifecycleSeq     map[string]int
@@ -265,6 +271,7 @@ func New(id, root string) *Board {
 		groups: map[string]bool{}, memberGroups: map[string]map[string]bool{},
 		composerPrompts: map[string][]ComposerPrompt{},
 		finalAnswers:    map[string]string{}, turnErrors: map[string]string{}, changedAt: map[string]int{},
+		removedAt: map[string]int{}, listedArrows: map[string]listedArrow{},
 		keyHolders: map[string]map[string]bool{}, seenSinceWorking: map[string]bool{}, lifecycleSeq: map[string]int{},
 		aliases: map[string]string{}, messages: map[string][]Message{}, htmlMessages: map[string][]Message{}, htmlSendRate: map[string][]time.Time{},
 		pendingApprovals: map[string][]approval{}, relaunchedAgents: map[string]bool{}, restartingAgents: map[string]bool{}, exitedAgents: map[string]bool{}, agentSessions: map[string]int{}, droppedNotices: map[string]bool{}, revHighWater: map[string]int{}, history: newHistory(),
@@ -1173,6 +1180,8 @@ func (b *Board) delete(id, caller string, actor Actor) error {
 	b.reindexKey(id, removed.Props, nil)
 	b.forgetAliases(id)
 	b.bumpRevision()
+	b.removedAt[id] = b.revision
+	delete(b.listedArrows, id)
 	b.countWrite(caller, "")
 	var unstaged []placedMention
 	for i, m := range b.tray {

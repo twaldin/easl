@@ -336,6 +336,56 @@ fn refreshes_once_for_changes_before_the_initial_snapshot_reply() {
     });
 }
 
+/// A host that answers `boardCursor` lists what changed since the link's last read, and the scene
+/// still holds the whole board. A whole listing replaces what the link holds.
+#[test]
+fn a_host_that_takes_cursors_sends_only_what_changed() {
+    fn note(id: &str, z: u64, rev: u64) -> Value {
+        json!({"id": id, "type": "note", "z": z, "rev": rev, "props": {"markdown": id},
+            "frame": {"x": 0, "y": 0, "w": 10, "h": 10}})
+    }
+    async fn reply(peer: &mut Peer, holds: &str, revision: u64, next: &str, changes: Value) {
+        let request = peer.read().await;
+        assert_eq!(request["method"], "board.get");
+        assert_eq!(request["params"], json!({"board": BOARD, "cursor": holds}));
+        let mut result = json!({"board": BOARD, "root": "/fixture", "revision": revision, "cursor": next});
+        result.as_object_mut().unwrap().append(&mut changes.as_object().unwrap().clone());
+        peer.send(json!({"id": GET_ID, "ok": true, "result": result})).await;
+    }
+    async fn shown(updates: &Receiver<BoardUpdate>) -> Vec<(String, u64)> {
+        let scene = next_scene(updates).await;
+        scene.objects.iter().map(|object| (object.id.clone(), object.rev)).collect()
+    }
+    let holds = |objects: &[(&str, u64)]| -> Vec<(String, u64)> {
+        objects.iter().map(|(id, rev)| (id.to_string(), *rev)).collect()
+    };
+
+    with_peer(|mut peer, updates, worker| async move {
+        let id = peer.expect_subscribe().await;
+        peer.send(json!({"id": id, "ok": true, "result": {"boardCursor": true}})).await;
+        let objects = [note("obj_a", 1, 1), note("obj_b", 2, 1), note("obj_c", 3, 1)];
+        reply(&mut peer, "", 1, "one", json!({"objects": objects})).await;
+        assert_eq!(shown(&updates).await, holds(&[("obj_a", 1), ("obj_b", 1), ("obj_c", 1)]));
+
+        // One edited and moved to the front, one deleted, one made behind the rest.
+        peer.event("object.updated", BOARD).await;
+        let objects = [note("obj_a", 9, 2), note("obj_d", 0, 1)];
+        reply(&mut peer, "one", 2, "two", json!({"objects": objects, "removed": ["obj_b"]})).await;
+        assert_eq!(shown(&updates).await, holds(&[("obj_d", 1), ("obj_c", 1), ("obj_a", 2)]));
+
+        // The host no longer knows the cursor.
+        peer.event("object.updated", BOARD).await;
+        reply(&mut peer, "two", 3, "three", json!({"objects": [note("obj_c", 3, 2)]})).await;
+        assert_eq!(shown(&updates).await, holds(&[("obj_c", 2)]));
+
+        peer.event("object.deleted", BOARD).await;
+        reply(&mut peer, "three", 4, "four", json!({"objects": [], "removed": ["obj_c"]})).await;
+        assert_eq!(shown(&updates).await, holds(&[]));
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
 const FIRST_RAISE: &str = "2026-10-17T00:00:00.000000001Z";
 const SECOND_RAISE: &str = "2026-10-17T00:00:00.000000002Z";
 

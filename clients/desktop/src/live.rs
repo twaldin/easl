@@ -1,12 +1,14 @@
 use super::{
-    AnswerRequests, Answers, BoardTarget, BoardUpdate, ClipboardObject, Edit, EditAction, EditOutcome, Link, NOTE_ID,
-    NoteText, OpenBoard, READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString,
-    WriteReply, answer_channel, answer_request, check_line, decode_answered, decode_edit,
-    decode_clipboard_object, decode_note, decode_snapshot, decode_stack, edit_request, io_error,
+    AnswerRequests, Answers, BoardTarget, BoardUpdate, ClipboardObject, Edit, EditAction, EditOutcome, Link, Listing,
+    NOTE_ID, NoteText, OpenBoard, READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString,
+    WriteReply, answer_channel, answer_request, check_line, decode_answered, decode_changes, decode_edit,
+    decode_clipboard_object, decode_note, decode_stack, edit_request, io_error,
     note_request, seen_request, stack_request,
 };
 use crate::model::{BoardSnapshot, Scene, parse_object};
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+#[cfg(feature = "viewer")]
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use smol::{
     Timer,
@@ -774,7 +776,8 @@ async fn follow_stream(
     let mut follow = Follow {
         board: None,
         named: false,
-        get: Vec::new(),
+        cursors: false,
+        listing: None,
         updates,
         requests,
         edits,
@@ -796,27 +799,28 @@ async fn follow_stream(
         BoardTarget::HostOnly => false,
         BoardTarget::Explicit(board) => {
             follow.named = true;
-            follow.select(board)?;
+            follow.select(board);
             false
         }
         BoardTarget::Listed(board) => {
-            follow.select(board.id)?;
+            follow.select(board.id);
             false
         }
     };
     let subscribe = request(SUBSCRIBE_ID, "events.subscribe", scope, Some(EVENTS))?;
-    follow
+    let subscribed = follow
         .rpc(
             &mut wire,
             &subscribe,
             "events.subscribe",
             subscribe_timeout,
             |reply, _| {
-                parse_object::<IgnoredAny>(reply.rpc_result(SUBSCRIBE_ID)?.get().as_bytes())
+                parse_object::<Subscribed>(reply.rpc_result(SUBSCRIBE_ID)?.get().as_bytes())
                     .map_err(TransportError::Json)
             },
         )
         .await?;
+    follow.cursors = subscribed.board_cursor;
     // Subscribed first, so that no event of the board it picks goes unheard.
     if discover {
         follow.discover(&mut wire).await?;
@@ -1167,7 +1171,17 @@ fn rpc_request(id: &str, method: &str, params: impl Serialize) -> Result<Vec<u8>
     Ok(line)
 }
 
-fn board_get(board: &str, viewer: &str) -> Result<Vec<u8>, TransportError> {
+/// What the host's reply to `events.subscribe` says of the protocol it speaks.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Subscribed {
+    /// `board.get` takes a cursor, and lists only what changed since.
+    #[serde(default)]
+    board_cursor: bool,
+}
+
+/// `cursor` is None for a host that always lists the whole board: it refuses the field.
+fn board_get(board: &str, viewer: &str, cursor: Option<&str>) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
     struct Request<'a> {
         id: &'static str,
@@ -1180,12 +1194,14 @@ fn board_get(board: &str, viewer: &str) -> Result<Vec<u8>, TransportError> {
         board: &'a str,
         #[serde(skip_serializing_if = "str::is_empty")]
         viewer: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cursor: Option<&'a str>,
     }
 
     let mut line = serde_json::to_vec(&Request {
         id: REQUEST_ID,
         method: "board.get",
-        params: Params { board, viewer },
+        params: Params { board, viewer, cursor },
     })
     .map_err(TransportError::Json)?;
     line.push(b'\n');
@@ -1416,8 +1432,10 @@ struct Follow<'a> {
     /// `board` is one the user named, not one picked from the host's listing. A snapshot of it
     /// shows closed, and an answer goes to it even from a host that does not name its openings.
     named: bool,
-    /// `board`'s `board.get`, written once for each board followed.
-    get: Vec<u8>,
+    /// The host lists what changed since a cursor.
+    cursors: bool,
+    /// `board` as the last cursor read left it: none until the first, nor of another board.
+    listing: Option<Listing>,
     updates: &'a Sender<BoardUpdate>,
     /// The answers to `board` that wait their turn.
     requests: AnswerRequests,
@@ -1876,12 +1894,18 @@ impl Follow<'_> {
         *refresh = Refresh::InFlight;
         let attention_dirty = std::mem::take(&mut self.attention_dirty);
         let started = Instant::now();
-        // A switch waits its turn, so this request can be lent out to the exchange.
-        let get = std::mem::take(&mut self.get);
+        let cursor = self
+            .cursors
+            .then(|| self.listing.as_ref().map_or("", |listing| listing.cursor.as_str()));
+        let get = board_get(self.board.as_deref().unwrap_or_default(), &self.viewer, cursor)?;
+        // A switch waits its turn, so the listing can be lent out to the exchange.
+        let mut listing = self.listing.take();
         let mut snapshot = self
-            .rpc(wire, &get, "board.get", RPC_TIMEOUT, decode_snapshot)
+            .rpc(wire, &get, "board.get", RPC_TIMEOUT, |reply, board| {
+                decode_changes(reply, board, &mut listing)
+            })
             .await;
-        self.get = get;
+        self.listing = listing;
         let mut receipts = snapshot
             .as_mut()
             .ok()
@@ -1952,8 +1976,8 @@ impl Follow<'_> {
     }
 
     /// Follows `board` from a read that is due at once: the user waits on it.
-    fn select(&mut self, board: String) -> Result<(), TransportError> {
-        self.get = board_get(board.as_str(), &self.viewer)?;
+    fn select(&mut self, board: String) {
+        self.listing = None;
         self.board = Some(board);
         self.opening = None;
         self.attention_dirty = false;
@@ -1962,7 +1986,6 @@ impl Follow<'_> {
             refresh: Refresh::Now,
             conflicted: false,
         };
-        Ok(())
     }
 
     /// Follows `board` instead, as [`Host::switch`] asked, with the answers that go to it. Those
@@ -1977,7 +2000,7 @@ impl Follow<'_> {
         self.named = false;
         // An answer composed on the board left goes nowhere, even with the new answers.
         self.epoch += 1;
-        self.select(board.id.clone())?;
+        self.select(board.id.clone());
         let _ = self.updates.send(BoardUpdate::Selected(Some(board))).await;
         Ok(())
     }
@@ -1998,7 +2021,7 @@ impl Follow<'_> {
                 }
                 let first = listing.boards.into_iter().next();
                 if let Some(board) = &first {
-                    self.select(board.id.clone())?;
+                    self.select(board.id.clone());
                 }
                 BoardUpdate::Selected(first)
             }

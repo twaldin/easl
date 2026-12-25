@@ -375,6 +375,11 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 	// encoding then writes. Recording is also where a NaN or infinity is found, as the reply's
 	// encoding would have.
 	reported := b.Reported(ordered)
+	var removed []string
+	next := ""
+	if cursor, ok := optStr(p, "cursor"); ok && scope == nil && p["since"] == nil {
+		reported, removed, next = b.ListSince(cursor, reported)
+	}
 	objects := swiftjson.NewTape(len(reported)*tokensPerObject, len(reported)*stringsPerObject, len(reported)*numbersPerObject)
 	w := objects.Writer()
 	w.BeginArray()
@@ -389,6 +394,16 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 		return nil, err
 	}
 	result := map[string]any{"board": b.ID(), "root": b.Root(), "revision": float64(b.Revision()), "objects": objects}
+	if next != "" {
+		result["cursor"] = next
+	}
+	if removed != nil {
+		list := make([]any, len(removed))
+		for i, id := range removed {
+			list[i] = id
+		}
+		result["removed"] = list
+	}
 	if opening := b.Opening(); opening != "" {
 		result["opening"] = opening
 	}

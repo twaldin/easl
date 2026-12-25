@@ -1,4 +1,4 @@
-use crate::model::{BoardSnapshot, DrawingColor, DrawingStyle, Fill, Frame, Scene, parse_object};
+use crate::model::{BoardObject, BoardSnapshot, DrawingColor, DrawingStyle, Fill, Frame, Scene, parse_object};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Map, Value, value::RawValue};
 use smol::channel::{Receiver, Sender};
@@ -511,6 +511,52 @@ impl<'a> Reply<'a> {
             )),
         }
     }
+}
+
+/// The objects a link holds of its board, as the host's last reply to a cursor read left them: what
+/// the next one's changes apply to.
+struct Listing {
+    cursor: String,
+    objects: Vec<BoardObject>,
+}
+
+/// `decode_snapshot` of a reply to a cursor read. A reply that names what was `removed` lists only
+/// what changed since `listing`, which makes it whole; `listing` is then what this one leaves.
+fn decode_changes(
+    reply: Reply<'_>,
+    board: &str,
+    listing: &mut Option<Listing>,
+) -> Result<BoardSnapshot, TransportError> {
+    #[derive(Deserialize)]
+    struct Changes {
+        cursor: Option<String>,
+        removed: Option<Vec<String>>,
+    }
+
+    let Changes { cursor, removed } = match reply.result {
+        Some(result) => parse_object(result.get().as_bytes()).map_err(TransportError::Json)?,
+        None => Changes { cursor: None, removed: None },
+    };
+    let mut snapshot = decode_snapshot(reply, board)?;
+    if let Some(removed) = removed {
+        let mut objects = listing
+            .take()
+            .ok_or(TransportError::InvalidReply("changes to a board never listed"))?
+            .objects;
+        let stale: HashSet<&str> = removed
+            .iter()
+            .map(String::as_str)
+            .chain(snapshot.objects.iter().map(|object| object.id.as_str()))
+            .collect();
+        objects.retain(|object| !stale.contains(object.id.as_str()));
+        objects.append(&mut snapshot.objects);
+        // As the host orders the whole board.
+        objects.sort_by(|a, b| a.z.total_cmp(&b.z).then_with(|| a.id.cmp(&b.id)));
+        snapshot.objects = objects;
+    }
+    // The scene takes the snapshot's objects apart, and routes its arrows.
+    *listing = cursor.map(|cursor| Listing { cursor, objects: snapshot.objects.clone() });
+    Ok(snapshot)
 }
 
 fn decode_snapshot(reply: Reply<'_>, board: &str) -> Result<BoardSnapshot, TransportError> {

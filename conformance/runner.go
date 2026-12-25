@@ -379,6 +379,11 @@ func (r rawRecord) normalized(norm *normalizer, scenarioIgnore map[string]string
 			result, _ := resp["result"].(map[string]any)
 			delete(result, "opening")
 		}
+		if r.step.Call == "events.subscribe" {
+			// easld only: what of the protocol its subscribers may use.
+			result, _ := resp["result"].(map[string]any)
+			delete(result, "boardCursor")
+		}
 		rec.Response = resp
 	}
 	for _, e := range r.events {
