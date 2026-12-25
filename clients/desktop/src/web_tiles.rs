@@ -80,6 +80,12 @@ impl Place {
     fn is(&self, link: &Link, scene: &Scene) -> bool {
         self.epoch == scene.epoch && self.board == scene.board && self.opening == scene.opening && self.link == *link
     }
+
+    /// Whether the board has not been opened again since `before`, so that its revisions still count.
+    fn continues(&self, before: &Place) -> bool {
+        self == before
+            || self.opening.is_some() && self.opening == before.opening && self.board == before.board && self.link == before.link
+    }
 }
 
 struct Live {
@@ -181,7 +187,7 @@ impl WebTiles {
             if let Some(live) = self.live.as_ref().filter(|live| live.place == from)
                 && let Some(still) = entries.get_mut(&live.id).and_then(|entry| entry.still.as_mut())
             {
-                // The page that the user is in ends with this, and its still is of before they were.
+                // The page that the user is in ends with this. Until `rest` its still is of before they were.
                 still.scale.get_or_insert(0.);
             }
             self.left.push((from, entries));
@@ -190,7 +196,7 @@ impl WebTiles {
         let Some(at) = self.left.iter().position(|(left, _)| left.link == place.link && left.board == place.board) else { return };
         let (left, entries) = self.left.remove(at);
         self.entries = entries;
-        let reopened = left.opening.is_none() || left.opening != place.opening;
+        let reopened = !place.continues(&left);
         for entry in self.entries.values_mut() {
             if reopened {
                 // Its revisions count anew, and a tile may have another video.
@@ -371,6 +377,27 @@ impl WebTiles {
         if let Some(old) = entry.still.replace(still) {
             gone(old.image);
         }
+        self.trim(gone);
+    }
+
+    /// Keeps a page as the user left it, also if they left its board with it.
+    fn rest(&mut self, live: &Live, drawn: Drawn, mut gone: impl FnMut(Arc<RenderImage>)) {
+        if self.place.as_ref().is_some_and(|place| place.continues(&live.place)) {
+            self.entries.entry(live.id.clone()).or_default().seen = self.frame;
+            return self.keep(&live.id, live.size, None, drawn, gone);
+        }
+        let Some((_, entries)) = self.left.iter_mut().find(|(left, _)| left.continues(&live.place)) else { return };
+        let Some((entry, image)) = entries.get_mut(&live.id).zip(drawn.image) else { return };
+        (entry.size, entry.memory, entry.label) = (live.size, drawn.memory, drawn.label);
+        (entry.rev, entry.key) = (drawn.rev, Some(drawn.key));
+        if let Some(old) = entry.still.replace(Still { image, scale: None, size: drawn.size }) {
+            gone(old.image);
+        }
+        self.trim(gone);
+    }
+
+    /// Frees what is over the limit: the boards that the user left first, then what is out of view.
+    fn trim(&mut self, mut gone: impl FnMut(Arc<RenderImage>)) {
         let bytes = |entries: &Entries| -> usize { entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum() };
         let mut left: usize = self.left.iter().map(|(_, entries)| bytes(entries)).sum();
         let mut bytes = bytes(&self.entries);
@@ -575,15 +602,14 @@ impl Viewer {
             drop(finish);
         }).detach();
         self.browsers.watch(LOCAL, shown, move |viewer, window| {
-            let Some(live) = viewer.web.live.take().filter(|_| viewer.web.place == Some(place)) else { return };
-            let entry = viewer.web.entries.entry(id.clone()).or_default();
-            entry.seen = viewer.web.frame;
+            let Some(live) = viewer.web.live.take() else { return };
+            let here = viewer.web.place.as_ref() == Some(&live.place);
             match left.try_recv() {
-                Ok(Ok(Left::Page(drawn))) => {
-                    viewer.web.keep(&id, live.size, None, drawn, |image| drop(window.drop_image(image)));
-                }
+                Ok(Ok(Left::Page(drawn))) => viewer.web.rest(&live, drawn, |image| drop(window.drop_image(image))),
+                _ if !here => {}
                 Ok(Ok(Left::Changed(memory))) => {
-                    entry.memory = memory;
+                    let entry = viewer.web.entries.entry(id.clone()).or_default();
+                    (entry.seen, entry.memory) = (viewer.web.frame, memory);
                     viewer.edits.notice = Some("Page changed.".into());
                 }
                 Ok(Err(fault)) => viewer.web.fail(&id, live.rev, live.size, &fault),
@@ -733,11 +759,14 @@ mod tests {
         assert_eq!((gone, held(&tiles)), (3, CACHE_BYTES));
     }
 
+    #[cfg(unix)]
     fn link() -> Link {
         Link::Relay(easl_desktop::Relay::command("ssh host").unwrap())
     }
 
-    /// Goes to `board` in `opening`, and whether its page shows a picture there, and is still to be drawn.
+    /// Goes to `board` in `opening`, and whether its page shows a picture there, and is still to be
+    /// drawn. Where [`SUPPORTED`] is not set, no page ever is.
+    #[cfg(unix)]
     fn visit(tiles: &mut WebTiles, board: &str, opening: &str) -> (bool, bool) {
         let scene = json!({"board": board, "root": "/", "revision": 1, "opening": opening, "objects": [{"id": "obj_page",
             "type": "html", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "props": {"html": "<p>Hi"}}]});
@@ -749,6 +778,7 @@ mod tests {
         (matches!(art, Some(Art::Local(Some(_), _))), !tiles.wanted.is_empty())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_board_that_the_user_comes_back_to_shows_its_pages_until_they_are_drawn_again() {
         let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. });
@@ -771,10 +801,28 @@ mod tests {
         draw(&mut tiles, None);
         visit(&mut tiles, "b", "two");
         assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
-        // Unless they left the board from it.
-        tiles.live = Some(Live {
+
+        // One that they left the board from does too, whether its last picture comes before they are
+        // back or after. Without one it is drawn again.
+        let enter = |tiles: &mut WebTiles| tiles.live = Some(Live {
             id: "obj_page".into(), ticket: 1, place: tiles.place.clone().unwrap(), rev: 1, size, control: channel::bounded(1).0, label: None,
         });
+        let rest = |tiles: &mut WebTiles, time| {
+            let live = tiles.live.take().unwrap();
+            tiles.rest(&live, Drawn { memory: Memory { scroll: 0., time }, ..drawn(64, 1) }, |_| ());
+        };
+        enter(&mut tiles);
+        visit(&mut tiles, "b", "two");
+        rest(&mut tiles, Some(1.));
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
+        assert_eq!(tiles.entries["obj_page"].memory.time, Some(1.));
+        enter(&mut tiles);
+        visit(&mut tiles, "b", "two");
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, false), "it is drawn while its last picture is still to come");
+        rest(&mut tiles, Some(2.));
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
+        assert_eq!(tiles.entries["obj_page"].memory.time, Some(2.));
+        enter(&mut tiles);
         visit(&mut tiles, "b", "two");
         tiles.live = None;
         assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
@@ -786,6 +834,7 @@ mod tests {
         assert_eq!((gone, tiles.left.len()), (1, 1));
     }
 
+    #[cfg(unix)]
     #[test]
     fn pictures_of_boards_that_were_left_make_room_first() {
         let (mut tiles, mut gone) = (WebTiles::default(), 0);
@@ -794,7 +843,16 @@ mod tests {
             tiles.keep("obj_page", [2048.; 2], Some(1.), drawn(2048, 1), |_| gone += 1);
         }
         assert_eq!(gone, 2);
-        assert_eq!(tiles.left.iter().map(|(place, _)| &*place.board).collect::<Vec<_>>(), ["c", "d", "e"]);
+        let left = |tiles: &WebTiles| tiles.left.iter().map(|(place, _)| place.board.clone()).collect::<Vec<_>>();
+        assert_eq!(left(&tiles), ["c", "d", "e"]);
+
+        // The last picture of a page that the user left with its board counts too.
+        let size = [2048.; 2];
+        let live = Live {
+            id: "obj_page".into(), ticket: 1, place: tiles.left[2].0.clone(), rev: 1, size, control: channel::bounded(1).0, label: None,
+        };
+        tiles.rest(&live, drawn(2100, 2), |_| gone += 1);
+        assert_eq!((gone, left(&tiles)), (4, vec!["d".into(), "e".into()]));
     }
 
     #[test]
