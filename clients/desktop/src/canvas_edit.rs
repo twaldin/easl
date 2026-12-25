@@ -5,7 +5,7 @@ use super::close_tiles::Closed;
 use super::note_editor::{NoteEditor, Texts, Wrote};
 use easl_desktop::{
     Arrow, ArrowEndpoint, BatchEdit, BoardObject, Camera, Drawing, DrawingChange, DrawingStyle,
-    Edit, EditAction, EditOutcome, Frame, INK_POINTS, Kind, QuestionStep, Scene, ShapeKind, TransportError,
+    Edit, EditAction, EditOutcome, Frame, INK_POINTS, Kind, QuestionStep, ReviewChange, Scene, ShapeKind, TransportError,
 };
 use gpui::{Keystroke, SharedString};
 use std::{
@@ -1273,7 +1273,7 @@ enum QueuedEdit {
     Ink(SavedStroke),
     Style(Selection, DrawingChange),
     Zoom(Selection, ContentZoom),
-    Viewed { tile: String, viewed: Viewed },
+    Review { tile: String, change: ReviewChange },
     Replay(Replay),
 }
 
@@ -1353,7 +1353,7 @@ enum PendingAction {
     Close { rest: Vec<String>, begun: bool, after: Closed },
     FollowFiles { enabled: bool, terminal: String },
     FollowCleanup,
-    Viewed { tile: String, viewed: Viewed },
+    Review { tile: String, change: ReviewChange },
     Group,
     Paste { notice: String, group: Option<String> },
     Ungroup(Selection),
@@ -1767,20 +1767,21 @@ impl Edits {
         }
     }
 
-    /// Has the board keep which files of a changes tile are viewed.
-    pub fn queue_viewed(&mut self, tile: &str, viewed: Viewed) {
-        self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Viewed { tile: other, .. } if other == tile));
-        self.queued.push_back((QueuedEdit::Viewed { tile: tile.to_owned(), viewed }, self.stroke_failure));
+    /// Has the board keep what the user set of a changes tile, in place of what it does not have yet.
+    pub fn queue_review(&mut self, tile: &str, change: ReviewChange) {
+        self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Review { tile: other, change: old }
+            if other == tile && std::mem::discriminant(old) == std::mem::discriminant(&change)));
+        self.queued.push_back((QueuedEdit::Review { tile: tile.to_owned(), change }, self.stroke_failure));
     }
 
     /// The viewed files of a changes tile that the board does not have yet.
     pub fn viewed(&self, tile: &str) -> Option<&Viewed> {
         let queued = self.queued.iter().rev().find_map(|(edit, _)| match edit {
-            QueuedEdit::Viewed { tile: other, viewed } if other == tile => Some(viewed),
+            QueuedEdit::Review { tile: other, change: ReviewChange::Viewed(viewed) } if other == tile => Some(viewed),
             _ => None,
         });
         queued.or_else(|| match self.pending.as_ref()?.action {
-            PendingAction::Viewed { tile: ref other, ref viewed } if other == tile => Some(viewed),
+            PendingAction::Review { tile: ref other, change: ReviewChange::Viewed(ref viewed) } if other == tile => Some(viewed),
             _ => None,
         })
     }
@@ -1830,10 +1831,10 @@ impl Edits {
                     }).collect();
                     self.restyle(scene, targets)
                 }
-                QueuedEdit::Viewed { tile, viewed } => scene.object(&tile).map(|object| {
+                QueuedEdit::Review { tile, change } => scene.object(&tile).map(|object| {
                     self.next += 1;
-                    let action = EditAction::Viewed { id: tile.clone(), rev: object.rev, viewed: viewed.clone() };
-                    self.request(scene.epoch, self.next, action, PendingAction::Viewed { tile, viewed })
+                    let action = EditAction::Review { id: tile.clone(), rev: object.rev, change: change.clone() };
+                    self.request(scene.epoch, self.next, action, PendingAction::Review { tile, change })
                 }),
             };
             if let Some(pending) = &mut self.pending {
@@ -2103,7 +2104,7 @@ impl Edits {
                 if enabled { "Following files." } else { "Stopped following files." }
             }
             (PendingAction::FollowCleanup, Ok(EditOutcome::Deleted)) => "Stopped following files.",
-            (PendingAction::Viewed { .. }, Ok(EditOutcome::Updated)) => {
+            (PendingAction::Review { .. }, Ok(EditOutcome::Updated)) => {
                 self.landed(pending.step);
                 return Finished::Edit;
             }

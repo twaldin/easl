@@ -28,15 +28,17 @@ A tile that lacks what its kind shows says so in the error color at the top of i
 
 Live Code tiles highlight syntax and line ranges. A line longer than its tile goes on in the row below, set in under its start, with `↪` where its number would be. Of a line longer than 512 characters, the tile has only those and ends it with `…`, also in what you copy. One notch of the wheel scrolls three rows. Drag over text and press Ctrl+C (Cmd+C on macOS) to copy. With a Code tile selected, press Ctrl+F (Cmd+F on macOS) to search the previewed source, Enter or Shift+Enter for the next or previous match, and Esc to close. Use `/` to search the board instead. A vertical scroll stays with Code through momentum; a new gesture at the edge can pan the board. Binary and refused files show a notice or static metadata.
 
-A Changes tile lists the files that differ, each with a letter (**A**dded, **M**odified, **D**eleted, **R**enamed, **U**nmerged) and its counts, then shows each file's hunks. Both sides have their line numbers, the code has its colors, and the words that changed in a line are marked. Long lines wrap. The name of the file you read stays at the top. Click a file's name to fold it, or its name in the list to go to it; the arrow beside the title hides the list. While the tile is in view it follows the files, within seconds, and stays at the line you read. It shows up to 200 new files, and of a diff over 24 MB the first 1 MiB. If the host cannot read the diff, the tile says why.
+A Changes tile lists the files that differ, each with a letter (**A**dded, **M**odified, **D**eleted, **R**enamed, **U**nmerged) and its counts, then shows each file's hunks. Both sides have their line numbers, the code has its colors, and the words that changed in a line are marked. Long lines wrap. The name of the file you read stays at the top. Click a file's name to fold it, or its name in the list to go to it; the number of files over the list hides it. While the tile is in view it follows the files, within seconds, and stays at the line you read. It shows up to 200 new files, and of a diff over 24 MB the first 1 MiB. If the host cannot read the diff, the tile says why.
 
 Click a line's number to open a Code tile at that line. A removed line opens where it was. Drag over the text to select and copy it (Primary+C), or over the numbers to take whole lines.
+
+The tile's first line says what is compared. Click it, or choose **Compare With** in the tile's menu, for the uncommitted changes, all that the branch adds to the default one, or a commit, branch or tag that you type.
 
 **Viewed** marks a file as read and folds it, until its diff changes. The Mac app sees the same marks. In a wide tile with more than one file, **Filter files** keeps those whose name has what you type.
 
 On a writable board, choose **File ▸ Review Changes** to open or refresh the board folder's working-tree diff against `HEAD`. **File ▸ Review Branch** asks for a base ref. Leave it blank to compare from the merge base with the host's default branch. Enter a ref to compare directly against that ref. A missing ref or repository appears on the tile.
 
-Point at the header of a file or a hunk in a Changes tile to **Stage**, **Unstage**, or **Discard** it. Discard asks first: click **Discard?** or press Ctrl+Backspace (Cmd+Delete on macOS) to confirm, or do anything else to keep the change. Git runs on the board's host, also with `--ssh`. If a file changed since the tile was read, nothing is touched and the tile reloads. Committed hunks, conflicts, submodules, and comparisons of two commits are read-only.
+Point at the header of a file or a hunk in a Changes tile to **Stage**, **Unstage**, or **Discard** it. Discard asks first: click **Discard?** or press Ctrl+Backspace (Cmd+Delete on macOS) to confirm, or do anything else to keep the change. While lines of a hunk are selected, its buttons act only on the changed ones among them. Git runs on the board's host, also with `--ssh`. If a file changed since the tile was read, nothing is touched and the tile reloads. Committed hunks, conflicts, submodules, and comparisons of two commits are read-only.
 
 Click in a Changes tile, or select it and press Enter, to use its keys. A bar marks the hunk they act on:
 
@@ -44,10 +46,12 @@ Click in a Changes tile, or select it and press Enter, to use its keys. A bar ma
 |---|---|
 | `j` `k`, Down Up | Next and previous hunk |
 | `J` `K`, `]` `[` | Next and previous file |
-| `s` `u` `r` | Stage, Unstage, Discard the hunk; with Shift, the whole file |
+| Shift+Down Shift+Up | Select lines of the hunk |
+| `s` `u` `r` | Stage, Unstage, Discard the hunk or its selected lines; with Shift, the whole file |
 | `v` | Viewed, then on to the next file |
 | Left Right | Fold and unfold the file |
 | `/` | Filter the files; Esc shows all of them again |
+| `b` | Choose what to compare with |
 | Enter | Open the code |
 | Esc | Leave the tile |
 

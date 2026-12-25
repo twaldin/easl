@@ -11,7 +11,7 @@ use super::miniature::{Pen, Run, Small, Type, whole};
 use super::{Availability, Viewer, ZoomText, graph_body, holds, pixels, short_line, titled};
 use crate::palette::{
     ACCENT, ADDED_MARK, ADDED_SURFACE, BOARD, ERROR, FOCUS_RING, HAIRLINE, HEADER, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED,
-    REMOVED_MARK, REMOVED_SURFACE, SELECTED_TEXT, corners, rgb, tint,
+    REMOVED_MARK, REMOVED_SURFACE, SELECTED_TEXT, corners, light, rgb, tint,
 };
 use crate::settings;
 use easl_desktop::{
@@ -425,8 +425,8 @@ impl ChangesTiles {
             self.tiles.retain(|id, tile| {
                 let Some(object) = scene.object(id).filter(|object| object.kind == Kind::Changes) else { return false };
                 let key = object.code_source.unwrap_or_default();
-                if tile.key != key {
-                    *tile = Tile { key, view: View { unlisted: tile.view.unlisted, ..View::default() }, ..Tile::default() };
+                if std::mem::replace(&mut tile.key, key) != key {
+                    tile.job = None;
                 }
                 if std::mem::replace(&mut tile.rev, object.rev) != object.rev {
                     (tile.stale, tile.retry) = (true, None);
@@ -659,6 +659,21 @@ impl ChangesTiles {
             start + window.text_system().shape_line(text, px(FONT), &[run], None).closest_index_for_x(pixels(x - left))
         });
         Some(Aim { file, hunk, line, byte })
+    }
+
+    /// The branch that others go into, in the repository of `id`.
+    pub(super) fn default_branch(&self, id: &str) -> Option<&str> {
+        self.shown(id).map(|shown| shown.model.default_branch.as_str()).filter(|name| !name.is_empty())
+    }
+
+    /// Scrolls until a line of a hunk is in view.
+    pub(super) fn show_line(&mut self, id: &str, (file, hunk): (usize, usize), line: usize) {
+        let Some(tile) = self.tiles.get_mut(id) else { return };
+        let Some(laid) = &tile.laid else { return };
+        let Some(row) = laid.rows.find(file, Some(hunk)).map(|row| row + 1 + line) else { return };
+        // The file's name is over the rows.
+        let (top, bottom) = (laid.rows.top(row) - rows::FILE, laid.rows.top(row + 1) - laid.page);
+        tile.offset = tile.offset.max(bottom).min(top).clamp(0., tile.limit());
     }
 
     /// Whether the header of a file or its hunk is in view.
@@ -986,26 +1001,32 @@ impl Painter<'_> {
         let count = diff.files.len() + self.shown.model.more;
         let listed = diff.files.len() > 1;
         let quiet = |text: String| div().flex_none().text_color(rgb(MUTED)).child(self.text(text));
-        let lead = div().id(self.id("list")).min_w_0().h_full().flex().items_center().gap(self.px(4.))
-            .when(listed, |lead| {
-                let icon = if self.tile.view.unlisted { icons::RIGHT } else { icons::DOWN };
-                self.pressed(lead.cursor_pointer().hover(|lead| lead.text_color(rgb(INK)).opacity(0.8)), |viewer, id, _, cx| {
-                    viewer.changes.toggle_list(id);
-                    cx.notify();
-                }).child(icon.draw(self.px(12.), MUTED))
-            })
-            .child(div().min_w_0().truncate().child(self.text(diff.title.clone())));
+        let button = |part: &str| {
+            div().id(self.id(part)).h(self.px(20.)).px(self.px(5.)).flex().items_center().gap(self.px(3.)).rounded(self.corner(5.))
+                .cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))).active(|button| button.opacity(0.7))
+        };
+        let base = self.pressed(button("base").min_w_0(), |viewer, id, window, cx| viewer.choose_base(id, window, cx))
+            .tooltip(self.tip("Compare with   B"))
+            .child(div().min_w_0().truncate().child(self.text(diff.title.clone())))
+            .when(diff.uncommitted && self.layout.width() >= FILTERS, |base| base.child(quiet("vs HEAD".into())))
+            .child(icons::DOWN.draw(self.px(12.), MUTED));
+        let files = quiet(if count == 1 { "1 file".into() } else { format!("{count} files") });
+        let files = if listed {
+            let icon = if self.tile.view.unlisted { icons::RIGHT } else { icons::DOWN };
+            self.pressed(button("list").flex_none(), |viewer, id, _, cx| {
+                viewer.changes.toggle_list(id);
+                cx.notify();
+            }).child(files).child(icon.draw(self.px(12.), MUTED)).into_any_element()
+        } else {
+            files.into_any_element()
+        };
         let viewed = diff.files.iter().filter(|file| self.tile.viewed.get(&file.path) == Some(&file.print)).count();
         let filtering = self.look.keys && self.look.review.filtering();
         let room = self.layout.width() >= FILTERS && listed;
-        div().absolute().top_0().left_0().w_full().h(self.px(STRIP)).px(self.px(Grid::LEAD)).flex().items_center().gap(self.px(8.))
-            .border_b_1().border_color(rgb(HAIRLINE))
-            .child(lead)
-            .when(diff.uncommitted && self.layout.width() >= FILTERS, |strip| strip.child(quiet("vs HEAD".into())))
-            .when(count > 0, |strip| {
-                strip.child(quiet(if count == 1 { "1 file".into() } else { format!("{count} files") }))
-                    .child(self.counts(diff.added, diff.removed))
-            })
+        div().absolute().top_0().left_0().w_full().h(self.px(STRIP)).pl(self.px(Grid::LEAD - 5.)).pr(self.px(Grid::LEAD))
+            .flex().items_center().gap(self.px(6.)).border_b_1().border_color(rgb(HAIRLINE))
+            .child(base)
+            .when(count > 0, |strip| strip.child(files).child(self.counts(diff.added, diff.removed)))
             .when(viewed > 0, |strip| strip.child(quiet(format!("{viewed} viewed"))))
             .child(div().flex_1())
             .when(room || filtering, |strip| strip.child(self.filter(filtering)))
@@ -1089,14 +1110,23 @@ impl Painter<'_> {
     fn hunk(&self, place: Div, (file, hunk): (usize, usize), current: bool) -> Stateful<Div> {
         let found = &self.shown.diff.files[file].hunks[hunk];
         let group = self.id(format_args!("hunk {file} {hunk}"));
+        let lines = self.picked_lines(file, hunk).map(|count| if count == 1 { "1 line".into() } else { format!("{count} lines") });
         let header = place.id(group.clone()).group(group.clone()).pl(self.px(Grid::LEAD)).pr(self.px(10.)).flex().items_center()
             .gap(self.px(8.)).text_size(self.px(11.)).text_color(rgb(MUTED)).cursor_pointer();
         self.pressed(header, move |viewer, id, window, cx| viewer.enter_changes(id, Some((file, Some(hunk))), window, cx))
             .when(current, |header| header.child(self.bar()))
             .child(div().flex_none().when(current, |label| label.text_color(rgb(INK))).child(self.text(found.label.clone())))
             .children(found.state.map(|(text, color)| div().flex_none().text_color(rgb(color)).child(self.text(text))))
+            .children(lines.map(|text| div().flex_none().text_color(rgb(ACCENT)).child(self.text(text))))
             .child(div().flex_1().min_w_0().truncate().font_family(settings::mono()).text_size(self.px(10.5)).child(self.text(found.place.clone())))
             .children(self.buttons((file, Some(hunk)), 0, current, group))
+    }
+
+    /// How many changed lines of a hunk are selected.
+    fn picked_lines(&self, file: usize, hunk: usize) -> Option<usize> {
+        let lines = &self.shown.diff.files[file].hunks[hunk].lines;
+        let picked = self.look.review.picked_lines(&self.source, self.shown.number, (file, hunk), lines)?;
+        Some(lines[picked].iter().filter(|line| line.mark != b' ').count())
     }
 
     /// The bar at the left of what the keys act on.
@@ -1129,6 +1159,7 @@ impl Painter<'_> {
             };
             let what = match hunk {
                 _ if asked => format!("Discard   {key}"),
+                Some(hunk) if self.picked_lines(file, hunk).is_some() => format!("{label} selected lines   {key}"),
                 Some(_) => format!("{label} hunk   {key}"),
                 None => format!("{label} file   Shift+{key}"),
             };
@@ -1208,7 +1239,7 @@ fn left_out(model: &Model) -> String {
 /// The styles of the `part` of a line: the colors of its code, and what is under the words that
 /// changed or are selected.
 fn spans(line: &Line, part: Range<usize>, selected: Option<&Range<usize>>) -> Vec<(Range<usize>, HighlightStyle)> {
-    let changed = tint(if line.mark == b'+' { ADDED_MARK } else { REMOVED_MARK }, 0x40);
+    let changed = tint(if line.mark == b'+' { ADDED_MARK } else { REMOVED_MARK }, if light() { 0x30 } else { 0x40 });
     let mut cuts: Vec<_> = line.colors.iter().map(|(range, _)| range).chain(&line.words).chain(selected)
         .flat_map(|range| [range.start, range.end]).filter(|at| part.contains(at)).chain([part.start, part.end]).collect();
     cuts.sort_unstable();

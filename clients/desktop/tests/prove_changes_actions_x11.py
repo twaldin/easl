@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 
@@ -336,6 +337,48 @@ def prove_buttons(proof, repo, tile, others):
         proof.shot(f"undone-{name}-file", notice(proof, "Undone."))
 
 
+def prove_lines(proof, repo, tile):
+    """The second hunk takes `line 30` away and adds `thirty` and `and more`."""
+    second = tile.header("alpha.txt", 2)
+    tile.click(second)
+    proof.press("shift+Down", "shift+Down")
+    proof.shot("two-lines", tile.says(second, "2 lines"))
+    proof.press("s")
+    repo.check(proof, "stage_two_lines", index={"alpha.txt": numbered(extra=[(30, "thirty")])})
+    proof.shot("two-lines-staged", tile.says(second, "partly staged"))
+    proof.press("shift+Up")
+    proof.shot("last-line", tile.says(second, "1 line"))
+    proof.press("r")
+    proof.shot("discard-line-asked", tile.offers(second, asked=True))
+    tile.click(second, 0)
+    repo.check(proof, "discard_one_line", tree={"alpha.txt": numbered(5, 55, extra=[(30, "thirty")])})
+    proof.press("ctrl+z")
+    repo.check(proof, "undo_discard_one_line", tree={"alpha.txt": numbered(*EDITS)})
+    proof.press("ctrl+z")
+    repo.check(proof, "undo_stage_two_lines", index={"alpha.txt": numbered()})
+
+
+def prove_base(proof, tile):
+    def compares(base):
+        return proof.wait(f"the tile compares with {base}", lambda: require(
+            proof.objects()[tile.id]["props"]["base"] == base, proof.objects()[tile.id]["props"]))
+
+    tile.click(tile.header(ODD, 1))
+    proof.press("b")
+    proof.shot("base-menu")
+    proof.press("Down", "Down", "Return")
+    compares("merge-base")
+    proof.press("ctrl+z")
+    compares("HEAD")
+    proof.press("b", "Up", "Return")
+    proof.shot("base-field")
+    proof.press("m", "a", "i", "n", "Return")
+    compares("main")
+    proof.shot("base-main")
+    proof.press("ctrl+z")
+    compares("HEAD")
+
+
 def prove_reading(proof, repo, tile):
     """In a tile of three files: `gone.txt` with one line, the odd one, and an untracked one with one line."""
     new = "zed new.txt"
@@ -354,6 +397,8 @@ def prove_reading(proof, repo, tile):
     repo.write(repo.root, new, repo.tree[new])
     proof.shot("back-folds", tile.surface(added, TILE))
     proof.click(*tile.viewed_box(new))
+    # The box's tip has a shadow, which would lie on the line.
+    proof.move(tuple(map(round, tile.spot(last))))
     proof.wait("the mark is gone", lambda: require(tile.viewed() is None, tile.viewed()))
     proof.shot("unmarked-opens", tile.surface(added, ADDED))
 
@@ -417,6 +462,8 @@ def prove_stale(proof, repo, tile, label):
     repo.check(proof, f"{label}_stage_after_reload", index={"alpha.txt": both})
     proof.press("ctrl+z")
     repo.check(proof, f"{label}_undo_after_reload", index={"alpha.txt": numbered()})
+    # Git is done before the viewer is, which takes no other action until then.
+    proof.shot(f"{label}-undone-after-reload", notice(proof, "Undone."))
 
     # Staging is undone after the file has gone on.
     tile.click(first)
@@ -427,11 +474,13 @@ def prove_stale(proof, repo, tile, label):
     proof.shot(f"{label}-staged-before-edit", notice(proof, "Staged."))
     proof.press("ctrl+z")
     repo.check(proof, f"{label}_undo_stage_after_edit", index={"alpha.txt": numbered()}, tree={"alpha.txt": edited})
+    proof.shot(f"{label}-undone-after-edit", notice(proof, "Undone."))
 
     # The undo of a discard over newer work is refused, then gone past, and still there for later, after the
     # undo of an older stage in the same file.
     tile.click(tile.header("alpha.txt", 2), 1)
     repo.check(proof, f"{label}_stage_older", index={"alpha.txt": numbered(30)})
+    proof.shot(f"{label}-staged-older", notice(proof, "Staged."))
     tile.click(first)
     proof.press("r")
     proof.shot(f"{label}-asked-before-newer", tile.offers(first, asked=True))
@@ -530,11 +579,15 @@ exec {shlex.quote(shutil.which("git", path=env["PATH"]))} "$@"
         with launch("changes-local", "--socket", endpoint):
             prove_keys(proof, repo, tile)
             prove_buttons(proof, repo, tile, others)
+            prove_lines(proof, repo, tile)
+            prove_base(proof, others)
             prove_reading(proof, repo, others)
             prove_stale(proof, repo, tile, "local")
             proof.press("Escape", "Escape")
             proof.move((6, 125))
             proof.home()
+            # The last notice ends by itself, which draws once.
+            time.sleep(5)
             receipt["cases"]["idle"] = m14.idle(proof)
 
         remote, calls = box.scratch / "remote", box.scratch / "ssh-calls"

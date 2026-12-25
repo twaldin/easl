@@ -10,9 +10,9 @@ use super::changes_tiles::{Layout, Reveal, Shown};
 use super::content_links::resolved;
 use super::{CanvasHit, Keys, Tool, Viewer, xy};
 use crate::answering::typed_key;
-use easl_desktop::{BoardObject, CodeHost, Kind};
+use easl_desktop::{BoardObject, CodeHost, Kind, ReviewChange};
 use git::{Refused, Swap};
-use gpui::{Context, KeyDownEvent, MouseDownEvent, Pixels, Point, Window};
+use gpui::{Context, KeyDownEvent, MouseDownEvent, Pixels, Point, Window, point, px};
 use smol::channel::{self, Receiver};
 use std::{future::Future, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
@@ -36,6 +36,7 @@ struct Question {
     model: u64,
     file: usize,
     hunk: Option<usize>,
+    lines: Option<Range<usize>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +60,10 @@ struct Picked {
 }
 
 impl Picked {
+    fn is_in(&self, tile: &str, model: u64, hunk: (usize, usize)) -> bool {
+        self.moved && self.tile == tile && self.model == model && self.hunk == hunk
+    }
+
     fn bounds(&self) -> [(usize, usize); 2] {
         [self.from.min(self.to), self.from.max(self.to)]
     }
@@ -126,8 +131,7 @@ impl Review {
     pub(super) fn selected(
         &self, tile: &str, model: u64, (file, hunk, line): (usize, usize, usize), length: usize,
     ) -> Option<(Range<usize>, bool)> {
-        let picked = self.picked.as_ref()
-            .filter(|picked| picked.moved && picked.tile == tile && picked.model == model && picked.hunk == (file, hunk))?;
+        let picked = self.picked.as_ref().filter(|picked| picked.is_in(tile, model, (file, hunk)))?;
         let [(first, start), (last, end)] = picked.bounds();
         if !(first..=last).contains(&line) {
             return None;
@@ -136,6 +140,12 @@ impl Review {
             return Some((0..length, true));
         }
         Some((if line == first { start } else { 0 }..if line == last { end } else { length }, false))
+    }
+
+    /// The selected lines of a hunk, if any of them is a changed one: an action takes those alone.
+    pub(super) fn picked_lines(&self, tile: &str, model: u64, hunk: (usize, usize), lines: &[Line]) -> Option<Range<usize>> {
+        let [(first, _), (last, _)] = self.picked.as_ref().filter(|picked| picked.is_in(tile, model, hunk))?.bounds();
+        lines[first..=last].iter().any(|line| line.mark != b' ').then_some(first..last + 1)
     }
 }
 
@@ -193,9 +203,9 @@ impl Viewer {
         &mut self, id: &str, action: Action, (model, file, hunk): (u64, usize, Option<usize>),
         window: &mut Window, cx: &mut Context<Self>,
     ) {
-        let question = self.review.question.take();
+        let (question, picked) = (self.review.question.take(), self.review.picked.take());
         self.enter_changes(id, Some((file, hunk)), window, cx);
-        self.review.question = question;
+        (self.review.question, self.review.picked) = (question, picked);
         self.change(id, action, (model, file, hunk), Input::Click, window, cx);
     }
 
@@ -214,14 +224,37 @@ impl Viewer {
     /// Marks a file as viewed, which folds it, or no longer. Whether it is now.
     pub(super) fn toggle_viewed(&mut self, id: &str, file: usize, cx: &mut Context<Self>) -> bool {
         cx.notify();
-        if self.edit_scene().is_none() {
-            self.edits.notice = Some("Board editing is unavailable.".into());
+        if !self.can_review() {
             return false;
         }
         let Some((viewed, now)) = self.changes.toggle_viewed(id, file) else { return false };
-        self.edits.queue_viewed(id, viewed);
+        self.edits.queue_review(id, ReviewChange::Viewed(viewed));
         self.drain_edits();
         now
+    }
+
+    fn can_review(&mut self) -> bool {
+        let can = self.edit_scene().is_some();
+        if !can {
+            self.edits.notice = Some("Board editing is unavailable.".into());
+        }
+        can
+    }
+
+    /// Opens the menu of what the tile `id` can be compared with, under its title.
+    pub(super) fn choose_base(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_changes(id, None, window, cx);
+        if self.can_review() && let Some(layout) = self.changes_layout(id) {
+            let area = layout.rows();
+            self.open_compare_menu(id, point(px((area.x + 4. * layout.scale) as f32), px(area.y as f32)), window, cx);
+        }
+    }
+
+    pub(super) fn compare_with(&mut self, id: &str, base: &str) {
+        if self.can_review() {
+            self.edits.queue_review(id, ReviewChange::Base(base.to_owned()));
+            self.drain_edits();
+        }
     }
 
     pub(super) fn filter_changes(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -233,7 +266,9 @@ impl Viewer {
         &mut self, id: &str, action: Action, (number, file, hunk): (u64, usize, Option<usize>), input: Input,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
-        let target = Question { tile: id.to_owned(), model: number, file, hunk };
+        let lines = self.changes.shown(id).filter(|shown| shown.number == number).zip(hunk)
+            .and_then(|(shown, hunk)| self.review.picked_lines(id, number, (file, hunk), &shown.diff.files[file].hunks[hunk].lines));
+        let target = Question { tile: id.to_owned(), model: number, file, hunk, lines: lines.clone() };
         let asked = self.review.question.take() == Some(target.clone());
         cx.notify();
         if self.edits.reviewing() {
@@ -251,9 +286,12 @@ impl Viewer {
             self.edits.notice = Some(model.refusal(file, action).into());
             return;
         }
-        let Some(request) = model.request(file, hunk, action) else {
-            self.edits.notice = Some("Use the whole file.".into());
-            return;
+        let request = match model.request(file, hunk, lines, action) {
+            Ok(request) => request,
+            Err(refusal) => {
+                self.edits.notice = Some(refusal.into());
+                return;
+            }
         };
         if action == Action::Discard && !(asked && input == Input::Click) {
             self.review.question = Some(target);
@@ -320,6 +358,9 @@ impl Viewer {
         self.edits.notice = Some(done.as_ref().err().map_or(said, |refused| refused.notice(replay.is_some())).into());
         if self.scene.as_ref().is_some_and(|scene| scene.board == board) {
             self.review.question = None;
+            if done.is_ok() {
+                self.review.picked = None;
+            }
             self.review.redrawn = true;
             self.changes.refresh_worktree(&top, &tile);
         }
@@ -376,7 +417,7 @@ impl Viewer {
             return true;
         };
         cx.stop_propagation();
-        if held && !matches!(key, ChangesKey::Hunk(_) | ChangesKey::File(_)) {
+        if held && !matches!(key, ChangesKey::Hunk(_) | ChangesKey::File(_) | ChangesKey::Lines(_)) {
             return true;
         }
         cx.notify();
@@ -396,10 +437,19 @@ impl Viewer {
             self.review.filtering = shown.diff.files.len() > 1;
             return true;
         }
+        if key == ChangesKey::Base {
+            self.choose_base(&id, window, cx);
+            return true;
+        }
         let Some((file, hunk)) = self.changes.current(&id) else { return true };
         match key {
             ChangesKey::Hunk(forward) => self.changes.step(&id, forward, false),
             ChangesKey::File(forward) => self.changes.step(&id, forward, true),
+            ChangesKey::Lines(forward) => {
+                if let Some(hunk) = hunk {
+                    self.pick_changed_lines(id, &shown, (file, hunk), forward);
+                }
+            }
             ChangesKey::Fold(fold) => {
                 self.changes.fold(&id, file, fold);
                 self.changes.pick(&id, (file, hunk.filter(|_| !fold)), Reveal::Whole);
@@ -432,9 +482,27 @@ impl Viewer {
                     self.changes.pick(&id, (file, hunk), Reveal::Whole);
                 }
             }
-            ChangesKey::Leave | ChangesKey::Filter => unreachable!("handled above"),
+            ChangesKey::Leave | ChangesKey::Filter | ChangesKey::Base => unreachable!("handled above"),
         }
         true
+    }
+
+    /// Selects the first changed line of a hunk, or the last, and then one more or less.
+    fn pick_changed_lines(&mut self, id: String, shown: &Shown, (file, hunk): (usize, usize), forward: bool) {
+        let lines = &shown.diff.files[file].hunks[hunk].lines;
+        let picked = self.review.picked.take().filter(|picked| picked.is_in(&id, shown.number, (file, hunk)));
+        let (from, to) = match picked {
+            Some(Picked { from, to, .. }) => (from.0, if forward { (to.0 + 1).min(lines.len() - 1) } else { to.0.saturating_sub(1) }),
+            None => {
+                let mut changed = (0..lines.len()).filter(|&line| lines[line].mark != b' ');
+                let line = if forward { changed.next() } else { changed.next_back() }.unwrap_or(0);
+                (line, line)
+            }
+        };
+        self.changes.show_line(&id, (file, hunk), to);
+        self.review.picked = Some(Picked {
+            tile: id, model: shown.number, hunk: (file, hunk), from: (from, 0), to: (to, 0), lines: true, held: false, moved: true,
+        });
     }
 
     /// A key while the filter is typed.
@@ -559,10 +627,14 @@ enum ChangesKey {
     /// The next hunk, or with false the one before.
     Hunk(bool),
     File(bool),
+    /// Selects lines of the hunk down to the next one, or with false up to the one before.
+    Lines(bool),
     /// Folds the file, or with false unfolds it.
     Fold(bool),
     Viewed,
     Filter,
+    /// The menu of what to compare with.
+    Base,
     Open,
     /// On the hunk, or with true on the whole file.
     Act(Action, bool),
@@ -583,12 +655,15 @@ impl ChangesKey {
         Some(match (typed.key.as_str(), mods.shift) {
             ("j" | "down", false) => Self::Hunk(true),
             ("k" | "up", false) => Self::Hunk(false),
+            ("down", true) => Self::Lines(true),
+            ("up", true) => Self::Lines(false),
             ("j", true) | ("]", false) => Self::File(true),
             ("k", true) | ("[", false) => Self::File(false),
             ("left", false) => Self::Fold(true),
             ("right", false) => Self::Fold(false),
             ("v", false) => Self::Viewed,
             ("/", _) => Self::Filter,
+            ("b", false) => Self::Base,
             ("enter", false) => Self::Open,
             ("s", whole) => Self::Act(Action::Stage, whole),
             ("u", whole) => Self::Act(Action::Unstage, whole),
@@ -799,15 +874,15 @@ pub(super) mod tests {
         assert_eq!(scene.object("obj_c").unwrap().comparison.as_deref().unwrap().viewed, viewed(&["a"]));
         let mut edits = Edits::default();
         let sent = |edits: &mut Edits| match edits.next_queued_edit(&scene).unwrap().action {
-            EditAction::Viewed { rev: 7, viewed, .. } => viewed,
+            EditAction::Review { rev: 7, change: ReviewChange::Viewed(viewed), .. } => viewed,
             other => panic!("{other:?}"),
         };
-        edits.queue_viewed("obj_c", viewed(&["a", "b"]));
+        edits.queue_review("obj_c", ReviewChange::Viewed(viewed(&["a", "b"])));
         assert_eq!(sent(&mut edits), viewed(&["a", "b"]));
         assert_eq!(edits.viewed("obj_c"), Some(&viewed(&["a", "b"])));
         // Two more presses before the board has the first: it gets what the last one left.
-        edits.queue_viewed("obj_c", viewed(&["b"]));
-        edits.queue_viewed("obj_c", viewed(&[]));
+        edits.queue_review("obj_c", ReviewChange::Viewed(viewed(&["b"])));
+        edits.queue_review("obj_c", ReviewChange::Viewed(viewed(&[])));
         assert_eq!(edits.viewed("obj_c"), Some(&viewed(&[])));
         edits.finish(Ok(EditOutcome::Updated));
         assert_eq!(sent(&mut edits), viewed(&[]));

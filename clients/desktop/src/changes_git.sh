@@ -67,17 +67,17 @@ look() {
 }
 
 list() {
+  # The branch that others go into.
+  if main=$(g symbolic-ref -q refs/remotes/origin/HEAD); then
+    main=${main#refs/remotes/}
+  else
+    for main in main master ''; do
+      g show-ref -q --verify "refs/heads/$main" && break
+    done
+  fi
   case $base in
   HEAD | head) at=HEAD ;;
-  merge-base)
-    if at=$(g symbolic-ref -q refs/remotes/origin/HEAD); then
-      at=${at#refs/remotes/}
-    else
-      for at in main master ''; do
-        g show-ref -q --verify "refs/heads/$at" && break
-      done
-    fi
-    ;;
+  merge-base) at=$main ;;
   *) at=$base ;;
   esac
   from=$(g rev-parse -q --verify --end-of-options "$at^{commit}") || quit missing
@@ -102,7 +102,7 @@ list() {
   # Each section is led by the line $cut, which the caller makes up so that no file has it.
   verdict=ok
   [ -z "$tip" ] || verdict=commits
-  say $verdict "$cut" "$top" "$prefix" "$dir" "$to" "$from" "$named" "$at" "$seen" "$loose" "$cut"
+  say $verdict "$cut" "$top" "$prefix" "$dir" "$to" "$from" "$named" "$at" "$main" "$seen" "$loose" "$cut"
   if [ -n "$tip" ]; then
     g $args "$from" "$to" -- "$@" || return
     say "$cut" "$cut" "$cut" "$cut" "$cut" end

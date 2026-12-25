@@ -229,7 +229,7 @@ impl Viewer {
             Action::ReviewChanges if browse && self.drag.is_none() => {
                 self.review_changes("HEAD", window, cx);
             }
-            Action::ReviewBranch if browse && self.drag.is_none() => self.review_branch(window, cx),
+            Action::ReviewBranch if browse && self.drag.is_none() => self.review_branch(None, window, cx),
             Action::FollowFiles if browse && self.drag.is_none() => self.toggle_follow_files(),
             // Also while an answer is written in its own tile.
             Action::ZoomContentIn | Action::ZoomContentOut | Action::ResetContentZoom

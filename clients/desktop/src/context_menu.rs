@@ -40,6 +40,8 @@ enum Does {
     CopyText,
     PasteText,
     OpenPage,
+    /// What a changes tile compares with, or none to ask for it.
+    Compare(Option<String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -152,6 +154,8 @@ struct Facts<'a> {
     pictures: bool,
     entered: bool,
     attention: bool,
+    /// The branch that a changes tile's branch goes into.
+    default_branch: Option<&'a str>,
 }
 
 fn drawn_as(object: &BoardObject) -> (Option<&Shape>, Option<&Arrow>) {
@@ -287,6 +291,7 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
                 rows.run(Ungroup);
             }
         }
+        Kind::Changes if editable => rows.more("Compare With", compared(object, facts.default_branch)),
         Kind::Shape if editable && super::note_editor::holds_text(object) => {
             rows.add("Edit Text", Does::EditText);
         }
@@ -296,6 +301,27 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
         rows.rule();
         rows.run(LeaveTile);
     }
+}
+
+/// What a changes tile can be compared with.
+fn compared(object: &BoardObject, default_branch: Option<&str>) -> Rows {
+    let mut rows = Rows::default();
+    let Some(comparison) = object.comparison.as_deref() else { return rows };
+    let base = if comparison.base.eq_ignore_ascii_case("head") { "HEAD" } else { comparison.base.as_str() };
+    let mut add = |label: String, to: &str| {
+        rows.add(label, Does::Compare(Some(to.to_owned()))).mark = (base == to).then_some(Mark::Check);
+    };
+    // Two commits have nothing uncommitted.
+    if comparison.head.is_empty() {
+        add("Uncommitted Changes".into(), "HEAD");
+    }
+    add(format!("Branch vs {}", default_branch.unwrap_or("Default Branch")), "merge-base");
+    if !matches!(base, "HEAD" | "merge-base") {
+        add(format!("vs {base}"), base);
+    }
+    rows.rule();
+    rows.add("Commit or Ref…", Does::Compare(None));
+    rows
 }
 
 fn web(url: &str) -> bool {
@@ -486,6 +512,7 @@ impl Viewer {
             pictures: crate::offscreen::DRAWS,
             entered: self.entered_group.is_some(),
             attention: !scene.attention().is_empty(),
+            default_branch: one.and_then(|object| self.changes.default_branch(&object.id)),
             selected,
         };
         let mut rows = menu(&facts);
@@ -553,7 +580,7 @@ impl Viewer {
                 return Some(format!("{}{name}", if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+Shift+" }).into());
             }
             Does::CopyText => Action::Copy,
-            Does::Zoom(_) | Does::Style(_) | Does::PasteText | Does::OpenPage => return None,
+            Does::Zoom(_) | Does::Style(_) | Does::PasteText | Does::OpenPage | Does::Compare(_) => return None,
         };
         self.shortcuts.display(action).map(Into::into)
     }
@@ -695,7 +722,26 @@ impl Viewer {
                     cx.open_url(url);
                 }
             }
+            Does::Compare(base) => {
+                let Some(id) = object.map(|object| object.id.clone()) else { return };
+                match base {
+                    Some(base) => self.compare_with(&id, &base),
+                    None => self.review_branch(Some(id), window, cx),
+                }
+            }
         }
+    }
+
+    /// The menu of what the changes tile `id`, which is selected, can be compared with, at `at`.
+    pub(super) fn open_compare_menu(&mut self, id: &str, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(object) = self.edit_scene().and_then(|scene| scene.object(id)) else { return };
+        let mut rows = compared(object, self.changes.default_branch(id));
+        self.measure(&mut rows, false, window);
+        self.context_menu = Some(ContextMenu {
+            rows, at, world: self.camera.world(xy(at)), file: None, cursor: None, open: None, pointer: at,
+            dragged: false, crossing: None, typed: (String::new(), Instant::now()),
+        });
+        cx.notify();
     }
 
     pub(super) fn context_menu_layer(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
@@ -870,6 +916,16 @@ mod tests {
         let group = [object("group", json!({"title": "g", "members": ["obj_note"]}))];
         let rows = shown(&group, |_| {});
         assert!(has(&rows, "Enter Group") && has(&rows, "Rename") && has(&rows, "Ungroup") && !has(&rows, "Content Zoom"));
+
+        let compared = |props: Value| {
+            let changes = [object("changes", props)];
+            let rows = shown(&changes, |facts| facts.default_branch = Some("main"));
+            let row = rows.items.iter().position(|item| item.as_ref().is_some_and(|item| item.label == "Compare With")).unwrap();
+            rows.submenu(row).unwrap().items.iter().flatten()
+                .map(|item| format!("{}{}", if item.mark.is_some() { "✓ " } else { "" }, item.label)).collect::<Vec<_>>()
+        };
+        assert_eq!(compared(json!({})), ["✓ Uncommitted Changes", "Branch vs main", "Commit or Ref…"]);
+        assert_eq!(compared(json!({"base": "v1", "head": "v2"})), ["Branch vs main", "✓ vs v1", "Commit or Ref…"]);
 
         let page = [object("browser", json!({"url": "file:///etc/passwd"}))];
         assert!(!has(&shown(&page, |_| {}), "Open in Browser"));

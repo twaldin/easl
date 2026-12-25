@@ -13687,7 +13687,7 @@ def prove_changes_tiles(box, viewer, easld, receipt, save):
                 return created["object"]
 
             create("note", (0, 0, 32, 40))
-            create("note", (848, 440, 32, 40))
+            create("note", (848, 420, 32, 40))
             main = create("changes", CHANGES_FRAME, title="Diff", paths=["diffed.txt"])
             ids = dict(main=main["id"])
             proxy = box.scratch / f"changes-{mode}.sock"

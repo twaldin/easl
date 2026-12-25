@@ -40,7 +40,8 @@ struct Field {
 
 enum Destination {
     New(Frame, u64),
-    ReviewBranch(u64),
+    /// For a new changes tile, or for the one that then compares with it.
+    ReviewBranch(u64, Option<String>),
     Tile { id: String, popup: bool },
 }
 
@@ -266,7 +267,7 @@ fn render_address(field: &Field, keyboard: &gpui::FocusHandle, cx: &Context<View
             &input.text,
             input.composing.composing(),
             true,
-            if matches!(field.target, Destination::ReviewBranch(_)) {
+            if matches!(field.target, Destination::ReviewBranch(..)) {
                 "Default branch"
             } else {
                 "https://example.com"
@@ -340,7 +341,7 @@ impl Viewer {
             .field
             .as_ref()
             .is_some_and(|field| match &field.target {
-                Destination::New(_, epoch) | Destination::ReviewBranch(epoch) => *epoch != scene.epoch,
+                Destination::New(_, epoch) | Destination::ReviewBranch(epoch, _) => *epoch != scene.epoch,
                 Destination::Tile { id, .. } => !has_browser(id),
             })
         {
@@ -361,9 +362,10 @@ impl Viewer {
         self.open_browser_field(Destination::New(frame, epoch), String::new(), window, cx);
     }
 
-    pub(super) fn review_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks what to compare with, in a new changes tile or in `tile`.
+    pub(super) fn review_branch(&mut self, tile: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(epoch) = self.review_epoch() {
-            self.open_browser_field(Destination::ReviewBranch(epoch), String::new(), window, cx);
+            self.open_browser_field(Destination::ReviewBranch(epoch, tile), String::new(), window, cx);
         } else {
             cx.notify();
         }
@@ -483,14 +485,14 @@ impl Viewer {
                 return None;
             }
             let text = input.text.text();
-            if matches!(field.target, Destination::ReviewBranch(_)) {
+            if matches!(field.target, Destination::ReviewBranch(..)) {
                 Some(text.trim().to_owned())
             } else {
                 address(text, matches!(field.target, Destination::New(..)))
             }
         });
         let Some(value) = value else {
-            if !matches!(field.target, Destination::ReviewBranch(_)) {
+            if !matches!(field.target, Destination::ReviewBranch(..)) {
                 field.error = Some(INVALID_URL);
                 cx.notify();
             }
@@ -512,10 +514,13 @@ impl Viewer {
             Destination::Tile { id, .. } => {
                 self.run_browser_command(id, BrowserCommand::Navigate(value), cx)
             }
-            Destination::ReviewBranch(epoch) => {
+            Destination::ReviewBranch(epoch, tile) => {
                 if self.edit_scene().is_some_and(|scene| scene.epoch == epoch && !scene.closed) {
                     let base = if value.is_empty() { "merge-base" } else { &value };
-                    self.review_changes(base, window, cx);
+                    match tile {
+                        Some(tile) => self.compare_with(&tile, base),
+                        None => self.review_changes(base, window, cx),
+                    }
                 }
             }
         }
@@ -621,7 +626,7 @@ impl Viewer {
                 .came(&mut input.text, id, text, keep.as_mut_slice());
             input.composing.moved(&input.text, keep);
             if heard.is_some_and(|heard| heard.full) {
-                field.error = Some(if matches!(field.target, Destination::ReviewBranch(_)) {
+                field.error = Some(if matches!(field.target, Destination::ReviewBranch(..)) {
                     "The ref is too long."
                 } else {
                     "The URL is too long."
@@ -878,7 +883,8 @@ impl Viewer {
             Destination::Tile { popup: true, .. } => {
                 ("Browser Address", "Go", "Enter the page URL.")
             }
-            Destination::ReviewBranch(_) => ("Review Branch", "Review", ""),
+            Destination::ReviewBranch(_, None) => ("Review Branch", "Review", ""),
+            Destination::ReviewBranch(_, Some(_)) => ("Compare With", "Compare", "A commit, branch, or tag."),
             _ => return None,
         };
         Some(modal(

@@ -24,6 +24,8 @@ const ACT: Duration = Duration::from_secs(60);
 /// An action still not ready to publish by then gives up, well before the viewer gives up on it.
 const PREPARE: Duration = Duration::from_secs(40);
 const MAX_RECEIPT: usize = 4096;
+const WHOLE_FILE: &str = "Use the whole file.";
+const WHOLE_HUNK: &str = "Use the whole hunk.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -607,6 +609,8 @@ pub(in crate::viewer) struct Model {
     /// What the header calls both sides: the branch, or nothing without one, and the base.
     pub named: String,
     pub against: String,
+    /// The branch that others go into, or nothing if the repository has none.
+    pub default_branch: String,
     /// Neither side has a commit that the other does not.
     pub at_head: bool,
     /// Two commits, in a few digits each.
@@ -643,11 +647,11 @@ impl Model {
         }
         let part = |from: &Range<usize>, to: &Range<usize>| from.end..to.start;
         let meta = std::str::from_utf8(&raw[part(&meta, &shown)]).ok()?;
-        let [top, folder, place, head, base, named, against, looked, loose_files] =
+        let [top, folder, place, head, base, named, against, default_branch, looked, loose_files] =
             meta.lines().map(str::to_owned).collect::<Vec<_>>().try_into().ok()?;
         let at_head = head == base;
         let mut digest = DefaultHasher::new();
-        [&head, &base, &named, &against, &loose_files].hash(&mut digest);
+        [&head, &base, &named, &against, &default_branch, &loose_files].hash(&mut digest);
         for [from, to] in [[&shown, &others], [&others, &staged], [&staged, &unstaged], [&unstaged, &uncommitted], [&uncommitted, &end]] {
             raw[part(from, to)].hash(&mut digest);
         }
@@ -757,6 +761,7 @@ impl Model {
             place,
             named,
             against,
+            default_branch,
             at_head,
             commits: raw.starts_with(b"commits\n").then(|| [base, head].map(|commit| commit[..commit.len().min(7)].to_owned())),
             looked,
@@ -826,10 +831,13 @@ impl Model {
         }
     }
 
-    /// None where the action would reach past the hunk that shows.
-    pub(super) fn request(&self, file: usize, hunk: Option<usize>, action: Action) -> Option<Request> {
+    /// What git has to do for a file, its hunk, or only the changed ones of the `lines` of that. Or why
+    /// not, such as where the action would reach past the hunk that shows.
+    pub(super) fn request(
+        &self, file: usize, hunk: Option<usize>, lines: Option<Range<usize>>, action: Action,
+    ) -> Result<Request, &'static str> {
         let found = &self.files[file];
-        let (head, from) = found.start.clone()?;
+        let (head, from) = found.start.clone().ok_or_else(|| self.refusal(file, action))?;
         let section = match action {
             Action::Stage => found.unstaged.map(|at| &self.unstaged[at]),
             Action::Unstage => found.staged.map(|at| &self.staged[at]),
@@ -838,10 +846,17 @@ impl Model {
         let link = found.section.modes.iter().any(|mode| mode == "120000");
         let (edits, input) = match hunk {
             Some(at) if !found.untracked && !link && section.is_some_and(|section| section.change == Change::Modified) => {
-                self.edits(found, &found.section.hunks[at], section?, action)?
+                let edits = self.edits(found, &found.section.hunks[at], lines, section.unwrap(), action)?;
+                if edits.0.is_empty() {
+                    // Without lines the script would take the whole file.
+                    return Err(self.refusal(file, action));
+                }
+                edits
             }
             // The one hunk of a file that comes or goes, and that of a link, is the file.
-            Some(_) if found.hunks() != 1 || found.section.change == Change::Modified && !link => return None,
+            Some(_) if lines.is_some() || found.hunks() != 1 || found.section.change == Change::Modified && !link => {
+                return Err(WHOLE_FILE);
+            }
             _ => Default::default(),
         };
         // Git shows a change of the executable bit, or that of a file that is gone.
@@ -855,7 +870,7 @@ impl Model {
             }
             _ => "",
         };
-        Some(Request {
+        Ok(Request {
             op: match action {
                 Action::Stage => "stage",
                 Action::Unstage => "unstage",
@@ -872,62 +887,137 @@ impl Model {
     }
 
     /// The lines that `action` replaces for the hunk `shown`, in the file or index that it changes: where
-    /// they start, how many there are, and how many bytes they have and get, which follow in turn.
-    /// None if a change there reaches past what the hunk shows as changed.
-    fn edits(&self, found: &File, shown: &Hunk, section: &Section, action: Action) -> Option<(String, Vec<u8>)> {
+    /// they start, how many there are, and how many bytes they have and get, which follow in turn. With
+    /// `picks`, only the changed ones of those lines of the hunk. Nothing if there is nothing to replace,
+    /// and an error if a change there reaches past what the hunk shows as changed.
+    fn edits(
+        &self, found: &File, shown: &Hunk, picks: Option<Range<usize>>, section: &Section, action: Action,
+    ) -> Result<(String, Vec<u8>), &'static str> {
         if action == Action::Unstage && section.from.as_deref().unwrap_or_default() != found.old {
-            return None;
+            return Err(WHOLE_FILE);
         }
         let back = action != Action::Stage;
         let since_index: Vec<_> = found.unstaged.filter(|_| action == Action::Unstage).into_iter()
             .flat_map(|at| self.unstaged[at].hunks.iter().flat_map(Hunk::blocks))
             .collect();
         let changes: Vec<_> = shown.blocks().into_iter().map(|block| {
-            let lines = if action == Action::Unstage { index_span(&block.new, &since_index) } else { block.new };
-            (lines, block.old)
+            let lines = if action == Action::Unstage { index_span(&block.new, &since_index) } else { block.new.clone() };
+            (lines, block)
         }).collect();
         let (mut table, mut input) = (Vec::new(), Vec::new());
         for hunk in &section.hunks {
             let mut picked = Vec::new();
             for block in hunk.blocks() {
-                let mut met = changes.iter().filter(|(lines, _)| touches(lines, &block.new)).peekable();
-                if met.peek().is_none() {
+                let met: Vec<_> = changes.iter().filter(|(lines, _)| touches(lines, &block.new)).collect();
+                if met.is_empty() {
                     continue;
                 }
                 // Neither a line that the hunk shows as unchanged may go, nor one come back whose
                 // absence it does not show. The base's lines are not HEAD's if it is another commit.
                 let holds = |a: &Range<usize>, b: &Range<usize>| a.start <= b.start && b.end <= a.end;
-                let within = |(lines, old): &(Range<usize>, Range<usize>)| {
+                let within = |(lines, shown): &&(Range<usize>, Block)| {
                     holds(lines, &block.new) && (!back || match &self.uncommitted {
-                        None => holds(old, &block.old),
-                        Some(_) => block.old.len() <= block.new.len().max(old.len()),
+                        None => holds(&shown.old, &block.old),
+                        Some(_) => block.old.len() <= block.new.len().max(shown.old.len()),
                     })
                 };
-                if !met.any(within) {
-                    return None;
+                if !met.iter().any(within) {
+                    return Err(WHOLE_FILE);
                 }
-                picked.push(block);
+                let lines = match &picks {
+                    None => vec![true; block.lines.len()],
+                    Some(picks) => {
+                        let shown = met.iter().map(|(_, block)| (shown, block));
+                        let lines = self.picked(shown, picks, (hunk, &block), action != Action::Unstage).ok_or(WHOLE_HUNK)?;
+                        if !lines.contains(&true) {
+                            continue;
+                        }
+                        lines
+                    }
+                };
+                picked.push((block, lines));
             }
-            let (Some(first), Some(last)) = (picked.first(), picked.last()) else { continue };
-            let (mut there, mut then, mut count) = (Vec::new(), Vec::new(), 0);
-            for (at, (mark, text)) in hunk.lines.iter().enumerate().take(last.lines.end).skip(first.lines.start) {
-                let text = line_bytes(&self.raw[text.clone()]);
-                let changed = picked.iter().any(|block| block.lines.contains(&at));
-                let has = *mark == b' ' || (*mark == b'+') == back;
-                if has {
-                    there.extend_from_slice(text);
-                    count += 1;
-                }
-                if *mark == b' ' || has != changed {
-                    then.extend_from_slice(text);
-                }
-            }
+            let (Some((first, _)), Some((last, _))) = (picked.first(), picked.last()) else { continue };
             let start = if back { first.new.start } else { first.old.start };
+            let (mut there, mut then, mut count) = (Vec::new(), Vec::new(), 0);
+            let mut at = first.lines.start;
+            while at < last.lines.end {
+                let Some((block, lines)) = picked.iter().find(|(block, _)| block.lines.start == at) else {
+                    let (mark, text) = &hunk.lines[at];
+                    if *mark == b' ' || (*mark == b'+') == back {
+                        let text = line_bytes(&self.raw[text.clone()]);
+                        there.extend_from_slice(text);
+                        then.extend_from_slice(text);
+                        count += 1;
+                    }
+                    at += 1;
+                    continue;
+                };
+                // The first line that went makes way for the first that came, and so on.
+                let side = |mark| block.lines.clone().filter(|&at| hunk.lines[at].0 == mark).collect::<Vec<_>>();
+                let (old, new) = (side(b'-'), side(b'+'));
+                for n in 0..old.len().max(new.len()) {
+                    for (at, has) in [(old.get(n), !back), (new.get(n), back)] {
+                        let Some(&at) = at else { continue };
+                        let text = line_bytes(&self.raw[hunk.lines[at].1.clone()]);
+                        if lines.contains(&false) && !text.ends_with(b"\n") {
+                            // Another line may come to stand after it.
+                            return Err(WHOLE_HUNK);
+                        }
+                        if has {
+                            there.extend_from_slice(text);
+                            count += 1;
+                        }
+                        if has != lines[at - block.lines.start] {
+                            then.extend_from_slice(text);
+                        }
+                    }
+                }
+                at = block.lines.end;
+            }
             table.extend([start, count, there.len(), then.len()].map(|number| number.to_string()));
             input.append(&mut there);
             input.append(&mut then);
         }
-        (!table.is_empty()).then(|| (table.join(" "), input))
+        Ok((table.join(" "), input))
+    }
+
+    /// Which lines of a block of another diff are `picks` of the blocks of the hunk `shown` that are at the
+    /// same place. An added line is told by its number, if both count the same file, and any other by its
+    /// text. None if one cannot be told, as `shown` does not have it as often as the block does.
+    fn picked<'a>(
+        &'a self, shown: impl Iterator<Item = (&'a Hunk, &'a Block)>, picks: &Range<usize>, (hunk, block): (&'a Hunk, &'a Block),
+        numbered: bool,
+    ) -> Option<Vec<bool>> {
+        let lines = |hunk: &'a Hunk, block: &'a Block| {
+            let mut new = block.new.start;
+            block.lines.clone().map(move |at| {
+                let (mark, text) = &hunk.lines[at];
+                if *mark == b'+' && numbered {
+                    new += 1;
+                    (at, (*mark, new, &[][..]))
+                } else {
+                    (at, (*mark, 0, line_bytes(&self.raw[text.clone()])))
+                }
+            })
+        };
+        let mut known: HashMap<_, Vec<usize>> = HashMap::new();
+        for (at, line) in shown.flat_map(|(hunk, block)| lines(hunk, block)) {
+            known.entry(line).or_default().push(at);
+        }
+        let mut wanted: HashMap<_, usize> = HashMap::new();
+        for (_, line) in lines(hunk, block) {
+            *wanted.entry(line).or_default() += 1;
+        }
+        if wanted.iter().any(|(line, count)| known.get(line).is_none_or(|known| known.len() != *count)) {
+            return None;
+        }
+        let mut seen: HashMap<_, usize> = HashMap::new();
+        Some(lines(hunk, block).map(|(_, line)| {
+            let nth = seen.entry(line).or_default();
+            *nth += 1;
+            picks.contains(&known[&line][*nth - 1])
+        }).collect())
     }
 }
 

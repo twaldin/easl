@@ -80,7 +80,7 @@ impl Repo {
     fn request(&self, model: &Model, path: &str, hunk: Option<usize>, action: Action) -> Option<Request> {
         let file = model.files.iter().position(|file| file.path() == path).unwrap_or_else(|| panic!("no {path}"));
         assert!(model.offers(file, hunk, action), "{action:?} is not offered on {path} {hunk:?}");
-        model.request(file, hunk, action)
+        model.request(file, hunk, None, action).ok()
     }
 
     fn act(&self, model: &Model, path: &str, hunk: Option<usize>, action: Action) -> Result<Swap, Refused> {
@@ -170,6 +170,56 @@ fn one_hunk_of_three_is_staged_unstaged_and_discarded_alone() {
     assert_eq!(repo.read("a.txt"), numbered(&THREE));
     repo.undo(&redo).unwrap();
     assert_eq!(repo.read("a.txt"), numbered(&THREE[1..]));
+}
+
+#[test]
+fn selected_lines_of_a_hunk_are_staged_unstaged_and_discarded_alone() {
+    let repo = Repo::new(&[("a.txt", "a\nb\nc\nd\n")]);
+    repo.write("a.txt", "a\nB\nC\nmore\nd\n");
+    let lines = |model: &Model, lines: Range<usize>, action| repo.run(model.request(0, Some(0), Some(lines), action).unwrap()).unwrap();
+    let index = || repo.git(&["show", ":a.txt"]);
+    // The hunk is " a", "-b", "-c", "+B", "+C", "+more", " d".
+    let first = lines(&repo.model(), 5..6, Action::Stage);
+    assert_eq!(index(), "a\nb\nc\nmore\nd\n");
+    assert_eq!(repo.statuses("a.txt"), [Status::Partial]);
+    lines(&repo.model(), 3..4, Action::Stage);
+    assert_eq!(index(), "a\nb\nB\nc\nmore\nd\n", "beside the line that it is to take the place of");
+    assert_eq!(repo.undo(&first).unwrap_err(), Refused::Stale);
+    lines(&repo.model(), 4..7, Action::Unstage);
+    assert_eq!(index(), "a\nb\nB\nc\nd\n");
+    lines(&repo.model(), 1..5, Action::Stage);
+    assert_eq!(index(), "a\nB\nC\nd\n", "those that are staged stay so");
+    assert_eq!(repo.read("a.txt"), "a\nB\nC\nmore\nd\n");
+
+    let discarded = lines(&repo.model(), 5..6, Action::Discard);
+    assert_eq!(repo.read("a.txt"), "a\nB\nC\nd\n");
+    repo.undo(&discarded).unwrap();
+    lines(&repo.model(), 1..2, Action::Discard);
+    assert_eq!(repo.read("a.txt"), "a\nb\nB\nC\nmore\nd\n");
+    assert_eq!(index(), "a\nB\nC\nd\n", "Discard leaves the index");
+}
+
+#[test]
+fn lines_that_cannot_go_alone_say_so() {
+    let refusal = |repo: &Repo, hunk: usize, lines: Range<usize>, action| repo.model().request(0, Some(hunk), Some(lines), action).err();
+    let repo = Repo::new(&[("a.txt", "a\n}\n}\nb\n")]);
+    repo.write("a.txt", "a\n}\nb\n");
+    repo.git(&["add", "-A"]);
+    repo.write("a.txt", "a\nb\n");
+    // The hunk takes two such lines away, and git's own diff of what is not staged only one.
+    assert_eq!(refusal(&repo, 0, 1..2, Action::Stage), Some(WHOLE_HUNK));
+    repo.write("a.txt", "a\n}\nb\nc\n");
+    assert_eq!(repo.model().request(0, Some(0), Some(1..3), Action::Stage).err(), Some("Already staged."));
+    assert_eq!(refusal(&repo, 0, 3..5, Action::Unstage), Some("Not staged."));
+
+    let bare = Repo::new(&[("a.txt", "one\ntwo")]);
+    bare.write("a.txt", "ONE\nTWO");
+    assert_eq!(refusal(&bare, 0, 2..3, Action::Stage), Some(WHOLE_HUNK), "the old last line has no line break to go before another");
+    assert_eq!(refusal(&bare, 0, 0..4, Action::Stage), None);
+
+    let new = Repo::new(&[("b.txt", "b\n")]);
+    new.write("a.txt", "one\ntwo\n");
+    assert_eq!(refusal(&new, 0, 0..1, Action::Stage), Some(WHOLE_FILE));
 }
 
 #[test]
@@ -805,7 +855,7 @@ fn names_that_end_in_a_line_break_are_not_cut() {
         fs::write(both.path().join(name).join("a.txt"), "two\n").unwrap();
     }
     let scope = |name: &str| Scope { root: both.path().join(name).to_str().unwrap().into(), ..repo.scope.clone() };
-    let request = Repo { dir: tempfile::tempdir().unwrap(), scope: scope("r") }.model().request(0, None, Action::Discard);
+    let request = Repo { dir: tempfile::tempdir().unwrap(), scope: scope("r") }.model().request(0, None, None, Action::Discard);
     let odd = Repo { dir: tempfile::tempdir().unwrap(), scope: scope("r\n") };
     assert!(odd.read_model().is_none(), "no actions there");
     assert_eq!(odd.run(request.unwrap()).unwrap_err(), Refused::Failed);
@@ -939,7 +989,7 @@ fn a_file_taken_out_of_the_index_but_kept_can_go_back_in() {
     for (file, action) in [(0, Action::Unstage), (1, Action::Stage)] {
         assert!(!model.offers(file, None, Action::Discard));
         assert!(model.offers(file, None, action));
-        let swap = repo.run(model.request(file, None, action).unwrap()).unwrap();
+        let swap = repo.run(model.request(file, None, None, action).unwrap()).unwrap();
         assert_eq!(repo.status(), if file == 0 { " M a.txt\n" } else { "M  a.txt\n" });
         repo.undo(&swap).unwrap();
         assert_eq!(repo.status(), "D  a.txt\n?? a.txt\n");

@@ -167,6 +167,15 @@ pub struct CodeRef {
     pub sha: Option<String>,
 }
 
+/// What a user sets of a changes tile.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReviewChange {
+    /// The files marked as viewed, each with what its diff was then.
+    Viewed(BTreeMap<String, String>),
+    /// The commit, branch or tag to compare with.
+    Base(String),
+}
+
 #[derive(Debug, PartialEq)]
 pub enum EditAction {
     Frame {
@@ -234,11 +243,10 @@ pub enum EditAction {
         rev: u64,
         enabled: bool,
     },
-    /// The files of a changes tile that are marked as viewed.
-    Viewed {
+    Review {
         id: String,
         rev: u64,
-        viewed: BTreeMap<String, String>,
+        change: ReviewChange,
     },
     Delete {
         id: String,
@@ -1274,7 +1282,7 @@ fn edit_request(
     };
     let method = match edit.action {
         EditAction::Frame { .. } | EditAction::Note { .. } | EditAction::Label { .. }
-        | EditAction::FollowFiles { .. } | EditAction::Viewed { .. } => "object.update",
+        | EditAction::FollowFiles { .. } | EditAction::Review { .. } => "object.update",
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
         | EditAction::CreateBrowser { .. }
@@ -1480,7 +1488,7 @@ fn edit_request(
                 props: serde_json::json!({"follow": enabled}),
             },
         ),
-        EditAction::Viewed { id, rev, viewed } => encode(
+        EditAction::Review { id, rev, change } => encode(
             method,
             Write {
                 replay: params,
@@ -1488,8 +1496,11 @@ fn edit_request(
                 opening,
                 rev: *rev,
                 frame: None,
-                // Null takes the prop away.
-                props: serde_json::json!({"viewed": (!viewed.is_empty()).then_some(viewed)}),
+                props: match change {
+                    // Null takes the prop away.
+                    ReviewChange::Viewed(viewed) => serde_json::json!({"viewed": (!viewed.is_empty()).then_some(viewed)}),
+                    ReviewChange::Base(base) => serde_json::json!({"base": base}),
+                },
             },
         ),
         EditAction::Delete { id } => encode(
@@ -1683,7 +1694,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         | EditAction::Note { id, rev, .. }
         | EditAction::Label { id, rev, .. }
         | EditAction::FollowFiles { id, rev, .. }
-        | EditAction::Viewed { id, rev, .. } => {
+        | EditAction::Review { id, rev, .. } => {
             let object = written(result)?;
             if object.id.0 != id.as_str() || object.rev.get() < *rev {
                 return Err(TransportError::InvalidReply(
