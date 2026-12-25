@@ -834,7 +834,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_board_that_the_user_comes_back_to_shows_its_pages_until_they_are_drawn_again() {
-        let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. });
+        let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. }, 1.);
         let size = [body.w, body.h];
         let mut tiles = WebTiles::default();
         let draw = |tiles: &mut WebTiles, scale| tiles.keep("obj_page", size, scale, drawn(64, 1), |_| ());
