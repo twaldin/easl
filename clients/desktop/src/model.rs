@@ -10,7 +10,7 @@ use serde_json::{Map, Value, value::RawValue};
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     marker::PhantomData,
     sync::{Arc, OnceLock},
@@ -3009,7 +3009,7 @@ fn regions(objects: &[BoardObject]) -> Vec<avoid::Region<'_>> {
         .into_iter()
         .map(|(object, group)| {
             let mut seen = HashSet::from([object.id.as_str()]);
-            let mut members = HashSet::new();
+            let mut members = BTreeSet::new();
             let mut queue = vec![group];
             while let Some(group) = queue.pop() {
                 for id in &group.members {
@@ -3105,7 +3105,8 @@ fn route_arrows(objects: &mut [BoardObject]) {
                 rect: object.frame,
             })
             .collect();
-        let found = avoid::routes(&avoids, &links, &obstacles, || regions(objects));
+        static FOUND: avoid::Found = avoid::Found::new(Vec::new());
+        let found = avoid::routes(&FOUND, &avoids, &links, &obstacles, || regions(objects));
         for ((index, arrow), found) in avoiding.into_iter().zip(&avoids).zip(found) {
             let [from, to] = arrow.ends;
             // Where the host's search finds no way, it routes the arrow orthogonally.
@@ -4223,6 +4224,50 @@ mod tests {
             json!({"object": to}),
             json!({"route": "avoid"}),
         )
+    }
+
+    #[test]
+    fn a_board_is_searched_again_only_for_other_ends_tiles_or_groups() {
+        let tile = |x| Frame { x, y: 0., w: 100., h: 100. };
+        let known = avoid::Found::default();
+        // How many searches the routes of an arrow from `obj_a` to `obj_b`, past `obj_c`, take.
+        let route = |c: Frame, members: &[&'static str]| {
+            let before = avoid::SEARCHES.get();
+            let outline = |x| Target::Outline { rect: tile(x), ellipse: false };
+            let objects = [Some("obj_a"), Some("obj_b")];
+            let ends = [outline(0.), outline(300.)];
+            let found = avoid::routes(
+                &known,
+                &[avoid::Avoid { id: "obj_v", ends, objects, frame: Frame { x: 106., y: -58., w: 244., h: 108. } }],
+                &[avoid::Link { objects, aims: ends.map(Target::aim) }],
+                &[("obj_a", tile(0.)), ("obj_b", tile(300.)), ("obj_c", c)]
+                    .map(|(id, rect)| avoid::Obstacle { id, rect }),
+                || {
+                    vec![avoid::Region {
+                        id: "obj_g",
+                        frame: Frame { x: -24., y: -156., w: 448., h: 380. },
+                        members: members.iter().copied().collect(),
+                        flow: Some(1),
+                    }]
+                },
+            );
+            (found, avoid::SEARCHES.get() - before)
+        };
+        let between = Frame { x: 240., y: -40., w: 52., h: 200. };
+        let (over, searches) = route(between, &["obj_a", "obj_b"]);
+        assert!(searches > 0);
+        assert_eq!(route(between, &["obj_b", "obj_a"]), (over.clone(), 0));
+        // The tile between them moves away, or one of them leaves the group.
+        let (straight, searches) = route(Frame { y: 400., ..between }, &["obj_a", "obj_b"]);
+        assert!(searches > 0 && straight != over);
+        assert!(route(between, &["obj_a"]).1 > 0);
+        // The board seen before still is, until those of as many others as are kept push it out.
+        assert_eq!(route(between, &["obj_a", "obj_b"]), (over.clone(), 0));
+        for x in 0..8 {
+            assert!(route(tile(500. + f64::from(x)), &[]).1 > 0);
+        }
+        let (again, searches) = route(between, &["obj_a", "obj_b"]);
+        assert!(searches > 0 && again == over);
     }
 
     #[test]
