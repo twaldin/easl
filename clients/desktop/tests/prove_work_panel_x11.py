@@ -95,9 +95,12 @@ def feed(home, *, todo=True):
         dict(id="agents", title="Agents", total=1, items=[
             item("owner:atlas", "atlas", "working", object="obj_atlas", project="search",
                  detail="Copying shard 14 of 32", progress=dict(done=14, total=32), at=ago(42))]),
-        dict(id="review", title="To look at", total=1, items=[
+        dict(id="review", title="To look at", total=3, items=[
             item("card:latency", "Latency before and after", "ready", project="search",
-                 image=str(home / "pictures/chart.png"), at=ago(35))]),
+                 image=str(home / "pictures/chart.png"), at=ago(35)),
+            # From the board's folder, where the second is not.
+            item("card:shards", "Shard sizes", "ready", project="search", image="shots/shards.png", at=ago(36)),
+            item("card:gone", "Nightly benchmark", "ready", project="search", image="shots/gone.png", at=ago(37))]),
         dict(id="releases", title="Releases", total=2, items=release),
         dict(id="prs", title="Pull requests", total=3, items=[
             item("repo:search", "acme/search", "failed", items=[
@@ -239,10 +242,28 @@ class Proof:
         return time.monotonic()
 
     def picture(self):
-        [row] = self.reads("Latency before and after")
-        self.click(m10.center(row))
-        self.wait("the picture", lambda: require(
-            BAR in self.window.capture().crop(self.panel).getdata(), "not drawn"))
+        """A highlighted row shows its picture, by a whole path or by one from the board's folder. One that is not there
+        takes no room."""
+        def rows():
+            row, below = self.reads("Nightly benchmark", "Releases")
+            return m10.center(row), m10.center(below)[1] - m10.center(row)[1]
+
+        def drawn():
+            return BAR in self.window.capture().crop(self.panel).getdata()
+
+        _, shut = rows()
+        for name in ("Latency before and after", "Nightly benchmark", "Shard sizes"):
+            [row] = self.reads(name)
+            self.click(m10.center(row))
+            if name != "Nightly benchmark":
+                self.wait(f"the picture of {name}", lambda: require(drawn(), "not drawn"))
+                continue
+            self.wait("the last picture to go", lambda: require(not drawn(), "still drawn"))
+
+            def no_room():
+                _, room = rows()
+                require(abs(room - shut) <= 2, f"a picture that is not there takes {room - shut} px")
+            self.wait("no room for a picture that is not there", no_room, timeout=60)
 
     def shot(self, name):
         self.window.capture().save(self.box.out / f"{name}.png")
@@ -313,7 +334,8 @@ def journey(box, viewer, easld, receipt, save):
     os.environ.clear()
     os.environ.update(box.env)
     root = box.scratch / "board"
-    root.mkdir()
+    (root / "shots").mkdir(parents=True)
+    chart(root / "shots/shards.png")
     board = seed(box.home, root, tiles())
     endpoint = box.home / "s"
     lay_out(box.home, stall=False)

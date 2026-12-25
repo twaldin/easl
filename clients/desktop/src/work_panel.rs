@@ -5,7 +5,7 @@ use super::attention::{Item, Landing, Reason};
 use super::board_tabs::BoardKey;
 use super::drawing_toolbar::Tip;
 use super::{
-    Availability, ChromeTextSize, Viewer, ask_index, content_links::web, ellipse, image_tiles, nav_history, paint,
+    Availability, ChromeTextSize, Viewer, ask_index, content_links::{resolved, web}, ellipse, image_tiles, nav_history, paint,
     pixels, short_line, stroke, xy,
 };
 use crate::answering::Place;
@@ -1380,9 +1380,10 @@ impl Viewer {
                     .into_any_element(),
             );
         }
-        let media = item.video.as_ref().or(item.image.as_ref());
-        if let Some(media) = media {
-            let path = media.clone();
+        let picture = self.picture(item);
+        // Its place is kept while it is read. One that is not there leaves it.
+        let shows = item.image.is_some() && !picture.is_some_and(|picture| matches!(picture.image, Some(None)));
+        if let Some(path) = item.video.as_ref().or(item.image.as_ref().filter(|_| shows)).cloned() {
             let open = cx.listener(move |viewer: &mut Self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
                 if viewer.press_panel(event, window, cx) {
                     // The board takes no edit while the panel has the keys.
@@ -1390,12 +1391,10 @@ impl Viewer {
                     viewer.open_media(&path, window, cx);
                 }
             });
-            let picture = item.image.as_ref().and_then(|path| self.work.pictures.iter().find(|picture| picture.path == *path));
-            let image = picture.and_then(|picture| picture.image.as_ref()).cloned();
-            let shown = match (&item.image, image) {
-                // Its place is kept while it is read.
-                (Some(_), None | Some(Some(_))) => div().h(chrome.px(PICTURE_HEIGHT)).children(image_of(picture)),
-                _ => div().h(chrome.px(40.)),
+            let shown = if shows {
+                div().h(chrome.px(PICTURE_HEIGHT)).children(image_of(picture))
+            } else {
+                div().h(chrome.px(40.))
             };
             parts.push(
                 shown.mt(px(6.)).relative().w_full().rounded(px(6.)).bg(rgb(HIGHLIGHT)).overflow_hidden()
@@ -1412,14 +1411,22 @@ impl Viewer {
         parts
     }
 
+    /// What has been read of `item`'s picture. A path that is not whole counts from the folder of the board shown.
+    fn picture(&self, item: &WorkItem) -> Option<&Picture> {
+        let path = resolved(item.image.as_ref()?, &self.scene.as_ref()?.root);
+        let link = self.live.as_ref()?.link();
+        self.work.pictures.iter().find(|picture| picture.path == *path && picture.link == *link)
+    }
+
     /// Reads the picture of the highlighted row, if it has one that is not there yet.
     fn show_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.work.cursor.as_deref().and_then(|key| self.work.row(key)?.item.image.clone()) else { return };
-        let Some(live) = &self.live else { return };
-        let link = live.link().clone();
-        if self.work.pictures.iter().any(|picture| picture.path == path && picture.link == link) {
+        let (Some(live), Some(scene)) = (&self.live, &self.scene) else { return };
+        let Some(row) = self.work.cursor.as_deref().and_then(|key| self.work.row(key)) else { return };
+        let Some(path) = &row.item.image else { return };
+        if self.picture(&row.item).is_some() {
             return;
         }
+        let (path, link) = (SharedString::from(resolved(path, &scene.root).into_owned()), live.link().clone());
         if self.work.pictures.len() == PICTURES {
             let old = self.work.pictures.remove(0);
             if let Some(image) = old.image.flatten() {
