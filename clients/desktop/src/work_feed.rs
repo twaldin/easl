@@ -1057,7 +1057,16 @@ mod tests {
         }
     }
 
-    /// An `ssh` that runs its command here, as sshd does: in a session of its own, in `home`.
+    /// What `test` returns. It fails rather than wait forever for what never comes.
+    #[cfg(target_os = "linux")]
+    fn soon<T>(test: impl Future<Output = T>) -> T {
+        smol::block_on(future::or(test, async {
+            Timer::after(Duration::from_secs(60)).await;
+            panic!("not done in 60 s")
+        }))
+    }
+
+    /// An `ssh` that runs its command here, as sshd does: in a session of its own, in `home`. Only Linux has `setsid`.
     fn ssh(home: &Path) -> Link {
         let program = home.join("ssh");
         let script = r#"#!/bin/sh
@@ -1121,6 +1130,7 @@ wait
     }
 
     /// Its row would else offer to run it once more while it still runs.
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_action_that_outlasts_the_panel_still_tells_how_it_ended() {
         let home = tempfile::tempdir().unwrap();
@@ -1130,7 +1140,7 @@ wait
         let (send, acts) = channel::unbounded();
         let (updates, seen) = channel::unbounded();
         let work = smol::spawn(follow_work(&ssh(home.path()), acts, updates).unwrap());
-        smol::block_on(async {
+        soon(async {
             let command = ["sh", "-c", "touch runs; while ! [ -e go ]; do sleep 0.01; done; echo no >&2; exit 3"].map(str::to_owned).into();
             send.send(WorkAct { ticket: 7, feed: [].into(), command }).await.unwrap();
             while !at("runs").exists() {
@@ -1161,7 +1171,7 @@ wait
         let (send, acts) = channel::unbounded();
         let (updates, seen) = channel::unbounded();
         let work = smol::spawn(follow_work(&link, acts, updates).unwrap());
-        smol::block_on(async {
+        soon(async {
             let WorkUpdate::Feeds(Ok(feeds)) = seen.recv().await.unwrap() else { panic!() };
             let title = |update| match update {
                 WorkUpdate::Read { feed, sections: Ok(sections) } if feed == feeds[0].run => {
@@ -1185,17 +1195,10 @@ wait
             drop(send);
             work.await;
             let running = || fs::read(format!("/proc/{stuck}/cmdline")).is_ok_and(|line| !line.is_empty());
-            let gone = async {
-                while running() {
-                    Timer::after(Duration::from_millis(5)).await;
-                }
-                true
-            };
-            let late = async {
-                Timer::after(Duration::from_secs(10)).await;
-                false
-            };
-            assert!(future::or(gone, late).await, "the command outlived the panel");
+            // It must not outlive the panel.
+            while running() {
+                Timer::after(Duration::from_millis(5)).await;
+            }
         });
     }
 }

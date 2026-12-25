@@ -550,6 +550,46 @@ impl Work {
         }
     }
 
+    /// Takes what the commands on `link` told, and returns whether it changes what shows. `follower` is what its
+    /// [`Running`] has as `ended`.
+    fn take(&mut self, link: &Link, follower: &Receiver<()>, update: WorkUpdate) -> bool {
+        // One that was replaced ends later, and what it read is older. Its actions have only it to tell how they ended.
+        let current = self.running.as_ref().is_some_and(|running| running.ended.same_channel(follower));
+        if !current && !matches!(update, WorkUpdate::Acted { .. }) {
+            return false;
+        }
+        let host = self.hosts.entry(link.clone()).or_default();
+        match update {
+            WorkUpdate::Feeds(Ok(feeds)) => {
+                let same = host.problem.is_none() && host.feeds.iter().map(|feed| &feed.run).eq(feeds.iter().map(|feed: &WorkFeed| &feed.run));
+                let mut old = std::mem::take(&mut host.feeds);
+                host.feeds.extend(feeds.into_iter().map(|feed| match old.iter().position(|known| known.run == feed.run) {
+                    Some(index) => old.swap_remove(index),
+                    None => Feed { run: feed.run, sections: Vec::new(), error: None, read: None },
+                }));
+                host.problem = None;
+                !same
+            }
+            WorkUpdate::Feeds(Err(problem)) => {
+                host.problem = Some(problem.into());
+                true
+            }
+            WorkUpdate::Read { feed, sections } => {
+                let Some(feed) = host.feeds.iter_mut().find(|known| known.run == feed) else { return false };
+                match sections {
+                    Ok(sections) => {
+                        feed.read = Some(now());
+                        let changed = feed.error.take().is_some() || feed.sections != sections;
+                        feed.sections = sections;
+                        changed
+                    }
+                    Err(error) => feed.error.replace(error.clone().into()).is_none_or(|old| old != error),
+                }
+            }
+            WorkUpdate::Acted { ticket, outcome } => host.acted(ticket, outcome),
+        }
+    }
+
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
         self.pictures.clear();
         let ended = self.running.take().map(|running| running.ended);
@@ -736,10 +776,10 @@ impl Viewer {
                 drop(alive);
             })
             .detach();
-        let from = link.clone();
+        let (from, follower) = (link.clone(), ended.clone());
         cx.spawn(async move |this, cx| {
             while let Ok(update) = updates.recv().await {
-                if this.update(cx, |viewer, cx| viewer.work_update(&from, update, cx)).is_err() {
+                if this.update(cx, |viewer, cx| viewer.work_update(&from, &follower, update, cx)).is_err() {
                     return;
                 }
             }
@@ -748,38 +788,8 @@ impl Viewer {
         self.work.running = Some(Running { link, acts, ended });
     }
 
-    fn work_update(&mut self, link: &Link, update: WorkUpdate, cx: &mut Context<Self>) {
-        let host = self.work.hosts.entry(link.clone()).or_default();
-        let changed = match update {
-            WorkUpdate::Feeds(Ok(feeds)) => {
-                let same = host.problem.is_none() && host.feeds.iter().map(|feed| &feed.run).eq(feeds.iter().map(|feed: &WorkFeed| &feed.run));
-                let mut old = std::mem::take(&mut host.feeds);
-                host.feeds.extend(feeds.into_iter().map(|feed| match old.iter().position(|known| known.run == feed.run) {
-                    Some(index) => old.swap_remove(index),
-                    None => Feed { run: feed.run, sections: Vec::new(), error: None, read: None },
-                }));
-                host.problem = None;
-                !same
-            }
-            WorkUpdate::Feeds(Err(problem)) => {
-                host.problem = Some(problem.into());
-                true
-            }
-            WorkUpdate::Read { feed, sections } => {
-                let Some(feed) = host.feeds.iter_mut().find(|known| known.run == feed) else { return };
-                match sections {
-                    Ok(sections) => {
-                        feed.read = Some(now());
-                        let changed = feed.error.take().is_some() || feed.sections != sections;
-                        feed.sections = sections;
-                        changed
-                    }
-                    Err(error) => feed.error.replace(error.clone().into()).is_none_or(|old| old != error),
-                }
-            }
-            WorkUpdate::Acted { ticket, outcome } => host.acted(ticket, outcome),
-        };
-        if changed {
+    fn work_update(&mut self, link: &Link, follower: &Receiver<()>, update: WorkUpdate, cx: &mut Context<Self>) {
+        if self.work.take(link, follower, update) {
             self.work.changes += 1;
             cx.notify();
         }
@@ -1668,6 +1678,26 @@ mod tests {
         assert_eq!(work.hosts[&other].pending[&deploy.0].0, third);
         assert!(work.hosts[&other].refused.is_empty() && work.hosts.get_mut(&link).unwrap().acted(second, Ok(())));
         assert!(press(&mut work, deploy).is_ok(), "the row is stuck");
+    }
+
+    #[test]
+    fn what_a_replaced_follower_read_does_not_cover_what_the_new_one_read() {
+        let link = Link::Relay(easl_desktop::Relay::command("one").unwrap());
+        let mut work = Work::default();
+        let start = |work: &mut Work| {
+            let ended = channel::bounded(1).1;
+            work.running = Some(Running { link: link.clone(), acts: channel::unbounded().0, ended: ended.clone() });
+            ended
+        };
+        let old = start(&mut work);
+        assert!(work.take(&link, &old, WorkUpdate::Feeds(Err("old".into()))));
+        work.hosts.get_mut(&link).unwrap().pending.insert("row".into(), (7, "Deploy".into()));
+        let new = start(&mut work);
+        assert!(work.take(&link, &new, WorkUpdate::Feeds(Err("new".into()))));
+        assert!(!work.take(&link, &old, WorkUpdate::Feeds(Err("late".into()))));
+        assert_eq!(work.hosts[&link].problem.as_deref(), Some("new"));
+        assert!(work.take(&link, &old, WorkUpdate::Acted { ticket: 7, outcome: Ok(()) }));
+        assert!(work.hosts[&link].pending.is_empty(), "the row is stuck");
     }
 
     #[test]
