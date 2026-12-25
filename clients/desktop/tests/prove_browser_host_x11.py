@@ -379,6 +379,20 @@ def links(proof, tile, opened):
     proof.passed("app_links", opened=there)
 
 
+def changes_profile(proof, tile):
+    """A tile that names another profile has its sign-ins at once, and the first one's when it names that again."""
+    for name, signed_in in (("work", False), ("", True)):
+        known = len(Site.cookies)
+        proof.call("object.update", board=proof.board, id=tile, props=dict(profile=name))
+        sent = proof.wait(f"the page in the profile {name!r}", lambda: (
+            rows := [cookie for path, cookie in Site.cookies[known:] if path == "/"], require(rows, "no request"))[0], 20)
+        require(len(sent) == 1 and ("user=ada" in sent[0]) == signed_in, f"the profile {name!r} sent the cookies {sent}")
+        proof.wait("it draws", lambda: require(proof.eval(tile, "document.title") == "Orders", "not loaded"), 20)
+        quiet_enough(proof)
+        bright(proof, proof.spot(tile, "h1"))
+    proof.passed("another_profile")
+
+
 def behind(proof, tile, second):
     """An agent's wait ends with its tile, also on a board that is in a tab behind."""
     other = proof.call("board.open", root=str(second))["board"]
@@ -580,6 +594,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
             denied(proof, tile, site)
             looked_at(proof, site)
             proof.key("ctrl+9")
+            quiet_enough(proof)
             types(proof, tile)
             signs_in(proof, tile)
             files(proof, tile)
@@ -589,6 +604,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
             for url in (f"{site}login", site):
                 proof.browse("navigate", tile, "--url", url)
                 proof.wait("the board knows", lambda: require(proof.object(tile)["props"]["url"] == url, "another address"))
+            changes_profile(proof, tile)
             behind(proof, tile, second)
             left = leaves(proof, profiles)
         for path in (profiles, *profiles.iterdir()):

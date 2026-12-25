@@ -1674,7 +1674,7 @@ mod tests {
     #[test]
     fn every_page_at_once_can_fill_its_part_of_the_pipe() {
         let ((send, _outgoing), (end, _ending), (_alive, gone)) = (channel::bounded(OUTGOING), channel::bounded(1), channel::bounded(1));
-        let client = Client::new(PathBuf::new(), 1., send, end, gone);
+        let client = Client::new(PathBuf::new(), 1., false, send, end, gone);
         let pages: Vec<_> = (0..=DRAWN).map(|page| {
             let (events, told) = channel::bounded(1);
             client.pages.lock().unwrap().insert(page.to_string(), Inbox::new(events));

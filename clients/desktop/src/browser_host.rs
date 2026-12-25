@@ -317,10 +317,11 @@ impl BrowserHost {
     pub(super) fn go(&self, board: &BoardKey, tile: &str, go: Go) {
         let Some(tab) = self.tab(board, tile) else { return };
         tab.act_as(Actor::User);
+        let mut bound = lock(&tab.bound);
         if let Some(live) = tab.live() {
             live.go(go);
         } else if let Go::To(url) = go {
-            lock(&tab.tile).url = url;
+            *bound = Some((url, Actor::User));
         }
     }
 
@@ -455,6 +456,7 @@ impl Shared {
         let limit = Duration::from_millis(asked.timeout.unwrap_or(15_000).min(600_000));
         let tab = self.asked(&call.link, &asked.id).await?;
         let actor = asked.caller.map_or(Actor::System, Actor::Agent);
+        let _running = tab.running();
         tab.act_as(actor.clone());
         // A page that was not loaded is loaded now, which is all that there is to do.
         let cold = tab.live().is_none();
@@ -481,6 +483,11 @@ impl Shared {
         let data = self.data.as_ref().ok_or_else(|| Failure::unavailable("there is no place for a browser profile"))?;
         let dir = profile_dir(name);
         Ok(lock(&self.profiles).entry(dir).or_insert_with_key(|dir| Arc::new(Profile::new(data.join(dir)))).clone())
+    }
+
+    /// Whether `tile` has the sign-ins of `profile`.
+    fn signs_in(&self, tile: &Tile, profile: &Arc<Profile>) -> bool {
+        self.profile(tile.profile.as_deref()).is_ok_and(|named| Arc::ptr_eq(&named, profile))
     }
 
     fn page(&self, target: &str) -> Option<Arc<Live>> {
@@ -562,9 +569,10 @@ impl Shared {
         };
         let board = from.key.0.clone();
         let tab = self.put(&board, &id, tile);
-        *lock(&live.tab) = Arc::downgrade(&tab);
-        *lock(&tab.live) = Some(live.clone());
         tab.act_as(from.actor());
+        if !tab.hold(&live, false) {
+            return live.leave();
+        }
         // What it said of itself before it had a tile.
         lock(&tab.report).title = lock(&live.state).title.clone().map(Some);
         if live.is_over() {
@@ -994,6 +1002,9 @@ pub(super) struct Tab {
     /// Held while a page is made for it.
     opening: AsyncMutex<()>,
     live: Mutex<Option<Arc<Live>>>,
+    /// Where the page is to go once there is one, whatever the tile says of where it was. Held while
+    /// that is decided, and while a page comes or goes for it.
+    bound: Mutex<Option<(String, Actor)>>,
     show: Mutex<Show>,
     credit: Mutex<Option<(Actor, Instant)>>,
     report: Mutex<Report>,
@@ -1004,6 +1015,8 @@ pub(super) struct Tab {
 struct Show {
     local: Option<Local>,
     streams: Vec<Arc<Stream>>,
+    /// The agents' calls that run on it now.
+    calls: usize,
     /// An agent uses it until then.
     driven: Option<Instant>,
     /// Since when nobody does.
@@ -1046,6 +1059,20 @@ enum Asker {
     Stream(Arc<Stream>),
 }
 
+/// A call that runs on a page, which stays for as long.
+struct Running(Arc<Tab>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        {
+            let mut show = lock(&self.0.show);
+            show.calls -= 1;
+            show.driven = Some(Instant::now() + DRIVEN);
+        }
+        self.0.settle();
+    }
+}
+
 impl Tab {
     fn new(shared: &Arc<Shared>, key: Key, tile: Tile) -> Arc<Self> {
         Arc::new(Self {
@@ -1055,6 +1082,7 @@ impl Tab {
             synced: AtomicBool::new(false),
             opening: AsyncMutex::default(),
             live: Mutex::default(),
+            bound: Mutex::default(),
             show: Mutex::default(),
             credit: Mutex::default(),
             report: Mutex::default(),
@@ -1067,6 +1095,7 @@ impl Tab {
 
     /// The tile has changed on its board.
     fn update(self: &Arc<Self>, tile: Tile) {
+        let mut bound = lock(&self.bound);
         let mut known = lock(&self.tile);
         if *known == tile {
             return;
@@ -1075,8 +1104,18 @@ impl Tab {
         let resized = known.size != tile.size;
         *known = tile;
         drop(known);
+        if let Some((_, url, actor)) = intent {
+            *bound = Some((url, actor));
+        }
         let Some(live) = self.live() else { return };
-        if let Some((_, url, actor)) = intent
+        if !self.fits(&live) {
+            // Nothing that is done from now on may be done with the old sign-ins.
+            *lock(&self.live) = None;
+            live.leave();
+            self.cut();
+            return;
+        }
+        if let Some((url, actor)) = bound.take()
             && url != live.url()
         {
             self.act_as(actor);
@@ -1085,6 +1124,52 @@ impl Tab {
         if resized {
             self.lay(&live);
         }
+    }
+
+    /// Whether `live` is in the profile that the tile names.
+    fn fits(&self, live: &Live) -> bool {
+        self.shared.upgrade().is_some_and(|shared| shared.signs_in(&lock(&self.tile), &live.profile))
+    }
+
+    /// Makes `live` the tile's page and sends it where it is to go: one that comes `empty` else goes
+    /// to where the tile was. False if the tile is gone by now or names another profile.
+    fn hold(self: &Arc<Self>, live: &Arc<Live>, empty: bool) -> bool {
+        let mut bound = lock(&self.bound);
+        if !self.fits(live) {
+            return false;
+        }
+        *lock(&live.tab) = Arc::downgrade(self);
+        if lock(&self.live).replace(live.clone()).is_some() {
+            self.cut();
+        }
+        if self.is_closed() {
+            *lock(&self.live) = None;
+            return false;
+        }
+        self.lay(live);
+        if let Some((url, actor)) = bound.take() {
+            self.act_as(actor);
+            live.go(Go::To(url));
+        } else if empty {
+            let url = lock(&self.tile).url.clone();
+            live.go(Go::To(if url.is_empty() { "about:blank".into() } else { url }));
+        }
+        true
+    }
+
+    /// Ends what other viewers see: that is the page which went, not the tile.
+    fn cut(&self) {
+        let streams = std::mem::take(&mut lock(&self.show).streams);
+        for stream in streams {
+            stream.end(Some("the page ended"));
+        }
+    }
+
+    fn running(self: &Arc<Self>) -> Running {
+        let mut show = lock(&self.show);
+        show.calls += 1;
+        show.idle = None;
+        Running(self.clone())
     }
 
     fn close(&self) {
@@ -1132,24 +1217,27 @@ impl Tab {
         if let Some(live) = self.live() {
             return Ok(live);
         }
-        let tile = lock(&self.tile).clone();
-        let profile = shared.profile(tile.profile.as_deref())?;
-        let page = async { Page::browse(profile.lease(&shared).await?, setup()).await }.await.map_err(refusal)?;
-        let live = Live::start(&shared, &profile, page, None, false);
-        *lock(&live.tab) = Arc::downgrade(self);
-        if self.is_closed() {
+        loop {
+            let name = lock(&self.tile).profile.clone();
+            let profile = shared.profile(name.as_deref())?;
+            let page = async { Page::browse(profile.lease(&shared).await?, setup()).await }.await.map_err(refusal)?;
+            let live = Live::start(&shared, &profile, page, None, false);
+            if self.hold(&live, true) {
+                return Ok(live);
+            }
             live.leave();
-            return Err(self.gone());
+            if self.is_closed() {
+                return Err(self.gone());
+            }
         }
-        *lock(&self.live) = Some(live.clone());
-        self.lay(&live);
-        live.go(Go::To(if tile.url.is_empty() { "about:blank".into() } else { tile.url }));
-        Ok(live)
     }
 
     /// The page for an agent or another viewer: visible to its scripts for a while from now on.
     pub(super) async fn driven(self: &Arc<Self>) -> Result<Arc<Live>, Failure> {
-        let mark = || lock(&self.show).driven = Some(Instant::now() + DRIVEN);
+        let mark = || {
+            let mut show = lock(&self.show);
+            (show.driven, show.idle) = (Some(Instant::now() + DRIVEN), None);
+        };
         mark();
         let live = self.ensure().await?;
         // It may have taken a while to start the browser.
@@ -1161,6 +1249,8 @@ impl Tab {
     /// Runs an agent's command.
     async fn run(self: &Arc<Self>, command: Command, caller: Option<String>) -> Result<Value, Failure> {
         let deadline = Instant::now() + command.limit();
+        let _running = self.running();
+        let profile = lock(&self.tile).profile.clone();
         // What an agent does is for the document that is there now, unless one is on its way.
         let (hidden, seen) = self.live().map_or((false, None), |live| {
             let state = lock(&live.state);
@@ -1184,6 +1274,10 @@ impl Tab {
                 const FRAME: &str = "new Promise((done) => requestAnimationFrame(() => done(1)))";
                 within(FIRST_FRAME, live.eval(World::Ours, None, FRAME, Run::Copy { awaits: true }, deadline)).await;
             }
+        }
+        // Only a wait goes on in the page of another profile.
+        if !matches!(command, Command::Wait(..)) && lock(&self.tile).profile != profile {
+            return Err(Trouble::Changed.into());
         }
         let acts = command.acts();
         let done = self.carry_out(command, &live, document.filter(|_| acts), deadline).await;
@@ -1273,6 +1367,7 @@ impl Tab {
             clipboard: None,
         });
         let mut ends: Vec<Instant> = Vec::new();
+        let mut again = false;
         let result = loop {
             let live = match future::or(async { Some(self.ensure().await) }, async { sender.closed().await; None }).await {
                 None => break Ok(()),
@@ -1280,6 +1375,10 @@ impl Tab {
                 Some(Ok(live)) => live,
             };
             self.settle();
+            let mut held = Held::default();
+            if std::mem::replace(&mut again, true) {
+                self.skip(&live, &input, &output, &mut held);
+            }
             push(&output, Output::ScrollGestures(true));
             if let Some(local) = &mut lock(&self.show).local {
                 local.page = None;
@@ -1288,7 +1387,6 @@ impl Tab {
             if lock(&live.state).failed.is_some() {
                 self.retry(&live);
             }
-            let mut held = Held::default();
             let left = future::or(
                 future::or(async { self.drive(&live, &input, &output, &mut held).await; true }, async { live.paint(&output).await; true }),
                 async { live.over().await; false },
@@ -1299,12 +1397,15 @@ impl Tab {
             if left {
                 break Ok(());
             }
-            // Its process or its browser ended. It loads again, but one that ends each time does not.
-            let now = Instant::now();
-            ends.retain(|at| now - *at < CRASH_WINDOW);
-            ends.push(now);
-            if ends.len() >= CRASHES {
-                break Err(Failure::unavailable("The page crashed"));
+            // Its process or its browser ended, unless its profile did. It loads again, but one that
+            // ends each time does not.
+            if live.left.get().is_none() {
+                let now = Instant::now();
+                ends.retain(|at| now - *at < CRASH_WINDOW);
+                ends.push(now);
+                if ends.len() >= CRASHES {
+                    break Err(Failure::unavailable("The page crashed"));
+                }
             }
             if self.is_closed() {
                 break Ok(());
@@ -1353,14 +1454,7 @@ impl Tab {
                     }
                     let put = if let (Some(clip), Some(clipboard)) = (&clip, &ready) { clipboard.put(clip).await } else { false };
                     if live.document() != document {
-                        // The user meant this, and what they did since, for the page that they saw.
-                        while let Ok(late) = input.try_recv() {
-                            match late {
-                                Input::Event(event) if outlives(&event) => self.user(live, &event, held),
-                                Input::Answer(answer) => self.answer(live, answer, output),
-                                _ => {}
-                            }
-                        }
+                        self.skip(live, input, output, held);
                     } else if put {
                         self.chord(live, "v", held);
                     } else if let Some(Clip::Text(text)) = clip {
@@ -1368,6 +1462,17 @@ impl Tab {
                     }
                 }
                 Input::Answer(answer) => self.answer(live, answer, output),
+            }
+        }
+    }
+
+    /// Drops what the user did for the page that they saw, which `live` or its document replaced.
+    fn skip(self: &Arc<Self>, live: &Arc<Live>, input: &Receiver<Input>, output: &Sender<Output>, held: &mut Held) {
+        while let Ok(late) = input.try_recv() {
+            match late {
+                Input::Event(event) if outlives(&event) => self.user(live, &event, held),
+                Input::Answer(answer) => self.answer(live, answer, output),
+                _ => {}
             }
         }
     }
@@ -1457,7 +1562,7 @@ impl Tab {
         let now = Instant::now();
         let (visible, keep) = {
             let mut show = lock(&self.show);
-            let visible = show.seen() || show.driven.is_some_and(|until| until > now);
+            let visible = show.seen() || show.calls > 0 || show.driven.is_some_and(|until| until > now);
             if visible {
                 show.idle = None;
             } else if show.idle.is_none() {
@@ -1595,6 +1700,7 @@ impl Tab {
             }
             *held = None;
         }
+        self.cut();
         let (url, commits) = { let state = lock(&live.state); (state.url.clone(), state.commits) };
         if commits > 0 {
             lock(&self.tile).url = url;
@@ -1672,7 +1778,7 @@ impl Show {
 
     /// When what the page needs changes by itself.
     fn due(&self) -> Option<Instant> {
-        if self.seen() || self.closed {
+        if self.seen() || self.calls > 0 || self.closed {
             return None;
         }
         self.idle.map(|since| since + RELEASE).or(self.driven)
@@ -2059,11 +2165,6 @@ impl Live {
         }
         if let Some(tab) = self.tab() {
             tab.ended(&self);
-            // What another viewer sees is this page, not the tile.
-            let streams = std::mem::take(&mut lock(&tab.show).streams);
-            for stream in streams {
-                stream.end(Some("the page ended"));
-            }
         }
     }
 

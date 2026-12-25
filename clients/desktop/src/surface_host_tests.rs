@@ -52,6 +52,7 @@ fn input_that_was_taken_once_is_not_done_again() {
 #[test]
 fn input_that_waits_does_not_reach_another_page() {
     let (_host, _, live, _calls) = pages::open();
+    let (_other, _, next, _) = pages::open();
     pages::go_to(&live, "https://example.com/");
     let batch = Batch {
         events: vec![
@@ -59,7 +60,7 @@ fn input_that_waits_does_not_reach_another_page() {
             json!({"kind": "navigate", "url": "https://example.com/b"}),
         ],
         last: 4,
-        document: Some(live.document()),
+        seen: Some((Arc::downgrade(&live), live.document())),
         copy: None,
     };
     let mut meant = batch.meant(&live);
@@ -68,6 +69,7 @@ fn input_that_waits_does_not_reach_another_page() {
     assert_eq!(meant.next().unwrap()["action"], "up", "a key stays down, or the new page was typed into");
     assert_eq!(meant.next().unwrap()["kind"], "navigate", "an address is for whatever page is there");
     assert!(meant.next().is_none());
+    assert_eq!(batch.meant(&next).count(), 0, "it was done with the sign-ins of another profile");
 }
 
 #[test]

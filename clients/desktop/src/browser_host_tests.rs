@@ -59,13 +59,20 @@ pub(in crate::viewer) fn open() -> (BrowserHost, Arc<Tab>, Arc<Live>, Receiver<w
     let (host, _) = BrowserHost::new(Arc::default(), Some("/dev/null".into()));
     let board = BoardKey::new(easl_desktop::Link::Relay(easl_desktop::Relay::command("a").unwrap()), "brd_a".into());
     let tab = host.0.put(&board, "obj_a", tile());
+    let (live, queued) = page(&host, None);
+    *lock(&live.tab) = Arc::downgrade(&tab);
+    *lock(&tab.live) = Some(live.clone());
+    (host, tab, live, queued)
+}
+
+/// A new page of `profile`, in which no browser can start.
+fn page(host: &BrowserHost, profile: Option<&str>) -> (Arc<Live>, Receiver<web_engine::Queued>) {
     let (page, calls) = Page::fake();
     let live = Live {
         page,
         shared: Arc::downgrade(&host.0),
-        // No browser can start in it.
-        profile: Arc::new(Profile::new("/dev/null/default".into())),
-        tab: Mutex::new(Arc::downgrade(&tab)),
+        profile: host.0.profile(profile).unwrap_or_else(|_| panic!("it has a place")),
+        tab: Mutex::default(),
         opener: None,
         state: Mutex::new(State { visible: true, told_shown: true, ..State::default() }),
         changed: Signal::default(),
@@ -75,9 +82,12 @@ pub(in crate::viewer) fn open() -> (BrowserHost, Arc<Tab>, Arc<Live>, Receiver<w
         left: OnceLock::new(),
         over: channel::bounded(1),
     };
-    let live = Arc::new(live);
-    *lock(&tab.live) = Some(live.clone());
-    (host, tab, live, calls)
+    (Arc::new(live), calls)
+}
+
+/// Where the page was sent.
+fn went(queued: &Receiver<web_engine::Queued>) -> Vec<Value> {
+    calls(queued).into_iter().filter(|(method, _)| method == "Page.navigate").map(|(_, mut params)| params["url"].take()).collect()
 }
 
 fn local(tab: &Tab) -> Receiver<Output> {
@@ -154,6 +164,96 @@ fn what_waits_behind_a_paste_does_not_reach_another_page() {
     };
     assert_eq!(given(false), ["pasted", "typed", "mouseReleased"]);
     assert_eq!(given(true), ["mouseReleased"], "a button stays down, or the new page was typed into");
+}
+
+/// A tile that is another person's from now on must not go on with the sign-ins of the last one.
+#[test]
+fn a_tile_that_names_another_profile_gets_another_page() {
+    let (host, tab, live, queued) = open();
+    go_to(&live, "https://example.com/");
+    let shape = Shape { size: [718., 404.], density: 1., light: false };
+    let (sender, input) = channel::unbounded();
+    let (output, outputs) = channel::unbounded();
+    let ready = async || while !matches!(outputs.recv().await, Ok(Output::ScrollGestures(_))) {};
+    let typed = async |queued: &Receiver<web_engine::Queued>| loop {
+        let call = sent(&queued.recv().await.unwrap());
+        if call["method"] == "Input.insertText" {
+            return call["params"]["text"].clone();
+        }
+    };
+    let text = |text: &str| assert!(sender.try_send(Input::Event(json!({"kind": "text", "text": text}))).is_ok());
+    let click = tab.run(command("browser.click", json!({"selector": "a"})), None);
+    let shows = tab.show(shape, input, sender.clone(), output);
+    let ((shown, clicked), ()) = smol::block_on(future::zip(future::zip(shows, click), async {
+        ready().await;
+        text("before");
+        assert_eq!(typed(&queued).await, "before");
+        let kept = host.0.adopting.lock().await;
+        tab.update(Tile { profile: Some("work".into()), ..tile() });
+        assert!(live.is_over() && tab.live().is_none(), "the old sign-ins are still used");
+        // The tile waits for its next page by then.
+        future::yield_now().await;
+        text("for the old page");
+        // One that was on its way when the profile changed.
+        let (late, _) = page(&host, None);
+        assert!(!tab.hold(&late, true));
+        let (next, queued) = page(&host, Some("work"));
+        assert!(tab.hold(&next, true));
+        go_to(&next, "https://example.com/");
+        context(&next, "U");
+        hear(&next, "Page.domContentEventFired", json!({}));
+        drop(kept);
+        ready().await;
+        text("after");
+        assert_eq!(typed(&queued).await, "after");
+        assert!(tab.live().is_some_and(|live| Arc::ptr_eq(&live, &next)));
+        sender.close();
+    }));
+    assert!(shown.is_ok());
+    assert_eq!(clicked.unwrap_err().code, "js_error", "the click went on in the other profile");
+}
+
+/// An address that someone gave the tile meanwhile, rather than the one that the page was at.
+#[test]
+fn a_page_that_comes_back_goes_where_the_board_sent_it_once() {
+    let (host, tab, live, _calls) = open();
+    let sent = |rev: u64, url: &str| Tile { url: url.into(), intent: Some((rev, url.into(), Actor::User)), ..tile() };
+    go_to(&live, "https://example.com/");
+    live.leave();
+    tab.update(sent(4, "https://example.com/asked"));
+    // The board hears late of where the page was.
+    tab.ended(&live);
+    tab.update(Tile { url: "https://example.com/".into(), ..sent(4, "https://example.com/asked") });
+    let (next, queued) = page(&host, None);
+    assert!(tab.hold(&next, true));
+    assert_eq!(went(&queued), ["https://example.com/asked"]);
+
+    go_to(&next, "https://example.com/on");
+    next.leave();
+    tab.ended(&next);
+    let (last, queued) = page(&host, None);
+    assert!(tab.hold(&last, true));
+    assert_eq!(went(&queued), ["https://example.com/on"], "it was sent there again");
+}
+
+/// A wait can be longer than a page stays without anyone.
+#[test]
+fn a_page_stays_while_a_call_runs_on_it() {
+    let (_host, tab, live, queued) = open();
+    go_to(&live, "https://example.com/");
+    context(&live, "U");
+    let wait = tab.run(command("browser.wait", json!({"selector": "#later", "timeout_ms": 600_000})), None);
+    let (waited, ()) = smol::block_on(future::zip(wait, async {
+        let call = script(&queued).await;
+        // The time after its last use is up.
+        lock(&tab.show).driven = Some(Instant::now());
+        tab.settle();
+        assert!(lock(&live.state).visible, "the page is hidden, and may stand still");
+        assert_eq!(lock(&tab.show).due(), None, "the page goes though it is waited for");
+        live.page.reply(&call, json!({"result": {"type": "object", "value": {"value": true}}}));
+    }));
+    assert!(waited.is_ok());
+    assert!(lock(&tab.show).due().is_some(), "nothing ends the page any more");
 }
 
 /// The page may leave while the browser is waited for, or before its scripts can run.

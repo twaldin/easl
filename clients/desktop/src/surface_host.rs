@@ -99,17 +99,19 @@ impl Flow {
 struct Batch {
     events: Vec<Value>,
     last: u64,
-    /// The document that its viewer saw, if the page had one.
-    document: Option<u64>,
+    /// The page that its viewer saw and the document in it, if there was one.
+    seen: Option<(Weak<Live>, u64)>,
     /// Waits for what the page has selected.
     copy: Option<Reply>,
 }
 
 impl Batch {
     /// Those of its events that are for the document in `live`, as it is when each one's turn comes.
-    fn meant<'a>(&'a self, live: &'a Live) -> impl Iterator<Item = &'a Value> {
-        let document = self.document.unwrap_or_else(|| live.document());
-        self.events.iter().filter(move |event| live.document() == document || outlives(event))
+    fn meant<'a>(&'a self, live: &'a Arc<Live>) -> impl Iterator<Item = &'a Value> {
+        let (page, document) = self.seen.as_ref().map_or_else(|| (true, live.document()), |(page, document)| {
+            (std::ptr::eq(page.as_ptr(), Arc::as_ptr(live)), *document)
+        });
+        self.events.iter().filter(move |event| page && (live.document() == document || outlives(event)))
     }
 }
 
@@ -403,9 +405,9 @@ impl Stream {
         let accepted = events.len();
         let copies = events.iter().any(|event| event["kind"] == "command" && event["name"] == "copy");
         let (copy, reply) = if copies { (Some(reply), None) } else { (None, Some(reply)) };
-        let document = self.tab.upgrade().and_then(|tab| tab.live()).map(|live| live.document());
+        let seen = self.tab.upgrade().and_then(|tab| tab.live()).map(|live| (Arc::downgrade(&live), live.document()));
         // It has room, as only this connection fills it.
-        let _ = self.batches.try_send(Batch { events, last, document, copy });
+        let _ = self.batches.try_send(Batch { events, last, seen, copy });
         drop(flow);
         if let Some(reply) = reply {
             reply.ok(json!({"accepted": accepted}));
