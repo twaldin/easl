@@ -15,7 +15,7 @@ import (
 )
 
 // routingBits: all a routing gives and keeps, every float to the bit (-0 prints as such).
-func routingBits(r *Result) string { return fmt.Sprintf("%v", *r) }
+func routingBits(r *Result) string { return fmt.Sprint(r.Paths, r.Labels, r.memo) }
 
 // nudged: the board with its first arrow's source 40 points to the right.
 func nudged(objects map[string]model.Object) map[string]model.Object {

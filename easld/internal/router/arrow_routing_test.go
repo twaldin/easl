@@ -162,7 +162,7 @@ func (a *afresh) read(when string) {
 	}
 	labels, _ := a.b.LabelSizes(a.b.Texts)
 	want := route.Geometry{Objects: a.b.Objects(), LabelSizes: labels, Settled: a.last}.DrawnRouting(nil)
-	if got := a.b.Settled(labels); !exact(got, want) {
+	if got := a.b.Settled(labels); !exact(got.Paths, want.Paths) || !exact(got.Labels, want.Labels) || !got.Steady(want) {
 		a.t.Fatalf("%s: settled routing differs from routing afresh", when)
 	}
 	a.last = want

@@ -2891,7 +2891,7 @@ pub struct Shape {
 /// with at each zoom.
 #[derive(Clone, Debug, Default)]
 pub struct Stroke {
-    points: Box<[[f32; 2]]>,
+    points: Arc<[[f32; 2]]>,
     /// How far its farthest point lies from its first.
     reach: f32,
     /// The least and the most of its points' coordinates: the corners of the box round them.
@@ -2931,7 +2931,7 @@ impl Stroke {
         }
     }
 
-    pub fn points(&self) -> &[[f32; 2]] {
+    pub fn points(&self) -> &Arc<[[f32; 2]]> {
         &self.points
     }
 

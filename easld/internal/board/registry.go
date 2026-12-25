@@ -137,7 +137,7 @@ func (r *Registry) Open(root string) (*Board, error) {
 				if r.boards[b.id] != b {
 					return nil
 				}
-				return b.Snapshot()
+				return b.Saving()
 			})
 		}
 	}

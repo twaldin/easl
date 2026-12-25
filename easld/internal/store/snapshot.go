@@ -30,6 +30,9 @@ type Snapshot struct {
 	Root     string
 	Revision int
 	Objects  []model.Object
+	// Filed is each object's JSON as the file holds it (model.Object.WriteFile), in the file's order,
+	// in place of Objects: a snapshot taken only to be encoded, by a board that kept them.
+	Filed [][]byte
 	// Tray is nil when absent (older files); the board always writes it.
 	Tray         []model.Mention
 	HasTray      bool
@@ -351,6 +354,9 @@ func (s *Snapshot) Encode() ([]byte, error) {
 	// so they need not be copied again to be encoded. They sit among the other keys, sorted.
 	m["objects"] = nil
 	keys := slices.Sorted(maps.Keys(m))
+	if s.Filed != nil {
+		return s.encodeFiled(m, keys)
+	}
 	return swiftjson.EncodeCompact(func(w *swiftjson.Writer) {
 		w.BeginObject()
 		for _, k := range keys {
@@ -367,6 +373,40 @@ func (s *Snapshot) Encode() ([]byte, error) {
 		}
 		w.EndObject()
 	})
+}
+
+// encodeFiled is Encode of the document m, whose sorted keys are keys, its objects as Filed has them.
+func (s *Snapshot) encodeFiled(m map[string]any, keys []string) ([]byte, error) {
+	size := 4 << 10
+	for _, object := range s.Filed {
+		size += len(object) + 1
+	}
+	out := make([]byte, 0, size)
+	for i, k := range keys {
+		out = append(out, "{,"[min(i, 1)])
+		name, err := swiftjson.Encode(k, false, true)
+		if err != nil {
+			return nil, err
+		}
+		out = append(append(out, name...), ':')
+		if k != "objects" {
+			value, err := swiftjson.Encode(m[k], false, true)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, value...)
+			continue
+		}
+		out = append(out, '[')
+		for i, object := range s.Filed {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			out = append(out, object...)
+		}
+		out = append(out, ']')
+	}
+	return append(out, '}'), nil
 }
 
 // --- decoding ---

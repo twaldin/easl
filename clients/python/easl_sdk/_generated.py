@@ -734,9 +734,9 @@ class BoardApi:
     def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
         self._call = call
 
-    def get(self, *, board: "Id" | None = None, viewer: "ViewerId" | None = None, since: int | None = None, cursor: str | None = None, branch: str | None = None) -> dict[str, Any]:
+    def get(self, *, board: "Id" | None = None, viewer: "ViewerId" | None = None, since: int | None = None, cursor: str | None = None, routes: bool | None = None, branch: str | None = None) -> dict[str, Any]:
         """Board manifest: all objects plus a change cursor. Heavy props are summarized (use object.get for them whole): HTML `html` includes its byte count, state key count, and pending submission id; HTML `state` is omitted. A follow tile's `history` becomes a short string, note `markdown` past 400 characters is cut. Objects created or changed since `since` are flagged."""
-        params = {"board": board, "viewer": viewer, "since": since, "cursor": cursor, "branch": branch}
+        params = {"board": board, "viewer": viewer, "since": since, "cursor": cursor, "routes": routes, "branch": branch}
         return self._call("board.get", params, ["board"])
 
     def undo(self, *, viewer: "ViewerId", step: int, board: "Id" | None = None) -> dict[str, Any]:
