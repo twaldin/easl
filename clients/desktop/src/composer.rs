@@ -11,7 +11,7 @@ use super::{ChromeTextSize, field_frame, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use super::icons;
 use super::style::{control, INSET, floating};
-use crate::palette::{ACCENT, ERROR, HIGHLIGHT, INK, MUTED, RAISED, rgb};
+use crate::palette::{ACCENT, ERROR, HIGHLIGHT, INK, MUTED, RAISED, STALE, rgb};
 use crate::terminal::{
     BracketedPaste, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, PastePermit, PasteReceipt,
     PendingPaste,
@@ -54,6 +54,8 @@ pub(super) struct Item {
     pub agent: bool,
     /// A terminal whose agent takes mentions beside a prompt. Another one gets them as text.
     pub takes_mentions: bool,
+    /// What its agent waits for the user to say.
+    pub asks: Option<String>,
     pub x: f64,
     pub y: f64,
 }
@@ -78,6 +80,9 @@ impl Item {
             terminal: object.kind == Kind::Terminal,
             agent: object.runs_agent(),
             takes_mentions: object.takes_mentions(),
+            asks: (object.terminal_lifecycle() == Some("blocked")).then(|| {
+                object.terminal_lifecycle_message().map_or_else(|| "a question or approval".into(), |text| super::short_line(text.trim()))
+            }),
             x: object.frame.x,
             y: object.frame.y,
         }
@@ -94,6 +99,10 @@ impl Item {
         } else {
             format!("{} {name}", self.kind)
         }
+    }
+
+    fn name(&self) -> &str {
+        if self.title.is_empty() { &self.kind } else { &self.title }
     }
 
     fn location(&self) -> String {
@@ -1817,6 +1826,11 @@ impl Composer {
             self.notice = Some("Nothing to send.".into());
             return Err(());
         }
+        let answers = |id: &String| self.items.iter().any(|item| item.id == *id && item.asks.is_some());
+        if !self.tokens.is_empty() && self.targets.iter().all(answers) {
+            self.notice = Some("An answer takes no mentions. The draft was kept.".into());
+            return Err(());
+        }
         self.dismiss_picker();
         self.target_menu = false;
         let draft = self.take_draft();
@@ -1970,6 +1984,9 @@ impl Composer {
         if let Some(banner) = self.banner() {
             panel = panel.child(self.banner_row(banner, chrome, cx));
         }
+        if let Some(asking) = self.asking() {
+            panel = panel.child(self.asking_row(asking, chrome, cx));
+        }
         panel = panel.child(
             div().flex().flex_none().items_center().justify_between().gap_2()
                 .child(div()
@@ -2036,7 +2053,7 @@ impl Composer {
                 &self.input,
                 self.composition.composing(),
                 self.focused,
-                "Write a prompt",
+                &self.answers().map_or_else(|| "Write a prompt".to_owned(), |name| format!("Answer {name}")),
             ))
             .when(self.focused, |field| field.child(input_handler(cx)));
         panel = panel.child(field);
@@ -2106,6 +2123,40 @@ impl Composer {
             }));
         }
         row
+    }
+
+    /// The terminal whose agent waits for the user: one that the prompt goes to, or else the first on the board.
+    fn asking(&self) -> Option<&Item> {
+        self.targets.iter().find_map(|id| self.items.iter().find(|item| item.id == *id && item.asks.is_some())).or_else(|| {
+            self.items.iter().filter(|item| item.asks.is_some())
+                .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))
+        })
+    }
+
+    /// Whom the prompt answers, if it goes to nobody else.
+    fn answers(&self) -> Option<&str> {
+        let [target] = self.targets.as_slice() else { return None };
+        self.items.iter().find(|item| item.id == *target && item.asks.is_some()).map(Item::name)
+    }
+
+    fn asking_row(&self, item: &Item, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
+        let more = self.items.iter().filter(|item| item.asks.is_some()).count() - 1;
+        let id = item.id.clone();
+        div().flex().flex_none().items_center().gap(px(6.)).pl(px(INSET)).text_size(chrome.px(12.))
+            .child(icons::NEEDS_YOU.draw(chrome.px(16.), STALE))
+            .child(div().flex_none().max_w(gpui::relative(0.3)).truncate().font_weight(gpui::FontWeight::MEDIUM).text_color(rgb(STALE))
+                .child(format!("{} asks:", item.name())))
+            .child(div().min_w_0().truncate().child(item.asks.clone().unwrap_or_default()))
+            .children((more > 0).then(|| div().flex_none().text_color(rgb(MUTED)).child(format!("+{more}"))))
+            .child(div().flex_1())
+            .child(small_button("Go to", chrome).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
+                    if viewer.press_panel(event, window, cx) {
+                        viewer.go_to_tile(None, &id, window, cx);
+                    }
+                }),
+            ))
     }
 
     fn overflowing_chips(&self) -> bool {
@@ -2676,11 +2727,14 @@ impl Composer {
         for index in approved.targets {
             let target = &ledger.targets[index].0;
             let submission = epoch.map(|_| submission_id());
-            let writes = self.items.iter().any(|item| item.id == *target && !item.takes_mentions);
+            let item = self.items.iter().find(|item| item.id == *target);
+            // An agent that waits takes the text as its answer, alone.
+            let answers = item.is_some_and(|item| item.asks.is_some());
+            let writes = item.is_some_and(|item| !item.takes_mentions) && !answers;
             let staged = saved
                 .tokens
                 .iter()
-                .filter(|_| !writes)
+                .filter(|_| !writes && !answers)
                 .map(|token| {
                     let id = format!("men_{}", unique_tail());
                     (id, token.clone())
@@ -2696,6 +2750,9 @@ impl Composer {
                 &approved.created_at,
             );
             params["board"] = json!(saved.board.1);
+            if answers {
+                params["answer"] = json!(true);
+            }
             if !staged.is_empty() {
                 self.holds.push(Hold {
                     board: saved.board.clone(),
@@ -3558,12 +3615,7 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-fn action_button(
-    label: impl Into<gpui::SharedString>,
-    chrome: ChromeTextSize,
-    cx: &Context<super::Viewer>,
-    on: impl Fn(&mut super::Viewer, &mut Context<super::Viewer>) + 'static,
-) -> Div {
+fn small_button(label: impl Into<gpui::SharedString>, chrome: ChromeTextSize) -> Div {
     div()
         .flex_none()
         .px_2()
@@ -3575,6 +3627,15 @@ fn action_button(
         .text_color(rgb(INK))
         .cursor_pointer()
         .child(label.into())
+}
+
+fn action_button(
+    label: impl Into<gpui::SharedString>,
+    chrome: ChromeTextSize,
+    cx: &Context<super::Viewer>,
+    on: impl Fn(&mut super::Viewer, &mut Context<super::Viewer>) + 'static,
+) -> Div {
+    small_button(label, chrome)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {

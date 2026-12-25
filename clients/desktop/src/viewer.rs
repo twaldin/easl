@@ -24,6 +24,8 @@ mod attention;
 mod notifications;
 #[path = "browser_chrome.rs"]
 mod browser_chrome;
+#[path = "callouts.rs"]
+mod callouts;
 #[path = "settings_window.rs"]
 mod settings_window;
 #[path = "footer.rs"]
@@ -5440,6 +5442,7 @@ impl Viewer {
         } else {
             self.reveal = None;
         }
+        scene = scene.children(self.callouts(board, index, preview, viewport, window, cx));
         if let Some(frame) = handles {
             scene = scene.children(Handle::points(frame).map(|(_, [x, y])| {
                 div()

@@ -1,6 +1,7 @@
 use super::board_tabs::BoardKey;
 use super::{Availability, BODY_ZOOM, Browsers, CanvasHit, CardText, RestartButton, RestartConfirmation, TILE_HEADER, Viewer, bodied, center, graph_body, in_card, pixels, titled, xy};
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
+use super::icons;
 use super::miniature::Paper;
 use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
@@ -2048,28 +2049,23 @@ enum CardPhase<'a> {
 pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText, zoom: Option<AnyElement>) -> Div {
     let status = object.terminal_lifecycle();
     let failed = terminal.is_some_and(|card| card.reason().is_some());
-    let dot = match status {
-        Some("working") => Some(ACCENT),
-        Some("blocked") => Some(STALE),
-        Some("done") => Some(DONE),
-        Some(_) => Some(MUTED),
-        None => failed.then_some(ERROR),
-    };
-    let agent = match status {
-        Some("working") => Some("Working"),
-        Some("blocked") => Some("Blocked"),
-        Some("done") => Some("Done"),
-        Some("idle") => Some("Idle"),
-        Some(_) => Some("Unknown"),
-        None => None,
+    // In the marks, colors and words of the work panel.
+    let (mark, agent) = match status {
+        Some("working") => (Some((icons::WORKING, ACCENT)), Some("Working")),
+        Some("blocked") => (Some((icons::NEEDS_YOU, STALE)), Some("Needs you")),
+        Some("done") if object.terminal_needs_seen() => (Some((icons::CHECK, DONE)), Some("Done")),
+        Some("done" | "idle") => (Some((icons::IDLE, MUTED)), Some("Idle")),
+        Some(_) => (Some((icons::IDLE, MUTED)), Some("Unknown")),
+        None => (failed.then_some((icons::FAILED, ERROR)), None),
     };
     let restarting = terminal.is_some_and(|card| card.restarting);
     let px = |length: f32| px(length * text.zoom);
     div().flex().items_center().ml_auto().pl(px(8.)).gap(px(8.)).min_w_0()
         .children(terminal.is_some_and(|card| card.bell).then(|| bell(text.detail)))
-        .children(dot.map(|dot| div().size(px(6.)).flex_none().rounded_full().bg(rgb(dot))))
+        .children(mark.map(|(icon, color)| icon.draw(text.px(14.), color).mr(px(-3.))))
         .children(agent.filter(|_| !restarting).map(|label| {
-            div().truncate().max_w(text.px(120.)).text_color(rgb(MUTED)).text_size(text.detail)
+            let color = if status == Some("blocked") { STALE } else { MUTED };
+            div().truncate().max_w(text.px(120.)).text_color(rgb(color)).text_size(text.detail)
                 .child(text.text(object.model().map_or_else(|| label.to_owned(), |model| format!("{label} · {model}"))))
         }))
         .children(zoom)
@@ -2079,7 +2075,7 @@ pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &C
             div().size(side).flex_none().flex().items_center().justify_center().rounded(px(4.)).cursor_pointer()
                 .when(!failed, |restart| restart.invisible().group_hover("title-bar", |restart| restart.visible()))
                 .hover(|restart| restart.bg(rgb(crate::palette::HIGHLIGHT)))
-                .child(super::icons::RESTART.draw(side * 0.7, MUTED))
+                .child(icons::RESTART.draw(side * 0.7, MUTED))
         }))
 }
 

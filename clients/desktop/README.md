@@ -293,6 +293,8 @@ Live updates and retry keep your pan and zoom. Retry uses the host's current rev
 
 **View ▸ Go to Next Needs-You** (Ctrl+J, or Cmd+J on macOS; Ctrl+Shift+J in a typing terminal on Linux and Windows) visits blocked terminals, open asks, marked tiles, and unseen finished terminals, in that order. It continues through open tabs and wraps. The tab title counts items waiting for you. When the shortcut lands on an ask, press a number to pick an option and Enter to send it.
 
+The board shows who needs you at every zoom. A terminal whose agent waits for you has an orange ring, and a bubble with what it asks. A finished agent's terminal has a thin green ring until you have seen it. A tile marked for you has a pink ring and a bubble with the message, and an open question a blue ring. For what is out of view, a pill at the edge of the board points the way. An edge with more than four shows three and a number. Click a bubble or a pill to go to the tile and type in it. What the open work panel lists in view has no pill, and a terminal you type in has no bubble.
+
 Selecting a marked tile, typing in it, or keeping it in view at a readable zoom acknowledges the marker on the host. **View ▸ Clear Attention Markers** clears markers on the current board. It does not answer asks or change an agent's status. **Back** retraces a jump, including across tabs.
 
 Find, **Go to Next Needs-You**, and links to board objects give the destination a brief highlight.
@@ -348,7 +350,7 @@ Agents reach the app that shows their board through `easl`. This works for every
 - `easl text.measure` and `easl object.measure` give sizes as this app draws them. HTML needs Chrome, Chromium, or Edge.
 - `easl render` makes a picture of HTML and video tiles, also off screen or on a background tab. It needs the same browser. The reply says which other objects are not drawn. If a Mac app shows the board too, it makes the picture.
 
-The Prompt dock (Primary+I) sends to the agent you typed to last, or to the terminals you pick in it. An agent without easl's hooks gets the mentioned tiles as text before the prompt.
+The Prompt dock (Primary+I) sends to the agent you typed to last, or to the terminals you pick in it. An agent without easl's hooks gets the mentioned tiles as text before the prompt. While an agent on the board waits for you, the dock shows what it asks, and **Go to** takes you to its terminal. What you send to that agent is its answer, and carries no mentions.
 
 Four things need the Mac app: `easl render` of the other tiles, `view.snapshot`, `agent.read` with `block`, and call graphs in diagrams.
 

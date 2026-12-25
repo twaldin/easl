@@ -22,6 +22,7 @@ fn item(id: &str, kind: &str, title: &str, y: f64) -> Item {
         terminal: kind == "terminal",
         agent: kind == "terminal" && title.contains("omp"),
         takes_mentions: kind == "terminal",
+        asks: None,
         x: 0.,
         y,
     }
@@ -492,6 +493,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                asks: None,
                 x: 0.,
                 y: 80.,
             },
@@ -504,6 +506,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                asks: None,
                 x: 0.,
                 y: 40.,
             },
@@ -516,6 +519,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                asks: None,
                 x: 10.,
                 y: 5.,
             },
@@ -528,6 +532,7 @@ fn mention_rank_is_prefix_then_word_then_title_then_the_rest_in_reading_order() 
                 terminal: false,
                 agent: false,
                 takes_mentions: false,
+                asks: None,
                 x: 0.,
                 y: 1.,
             },
@@ -624,6 +629,33 @@ fn a_terminal_that_takes_no_mentions_gets_them_as_text_and_its_receipt_is_asked_
     assert_eq!(within.params["text"], format!("<canvas-mentions>\n{typed}"));
     let again = composer.land(ticket, within.kind.clone(), Err(Fault::Lost));
     assert_eq!(again[0].params["text"], within.params["text"], "another text would be another prompt");
+}
+
+#[test]
+fn a_prompt_to_an_agent_that_waits_is_its_answer_and_goes_alone() {
+    let mut composer = Composer::at(CLOCK);
+    let waiting = Item { asks: Some("May I delete build?".into()), ..item("obj_docs", "terminal", "docs", 40.) };
+    composer.sync_items("brd_desk", "/repo", vec![
+        item("obj_note", "note", "Audit log", 10.), item("obj_omp", "terminal", "omp", 30.), waiting,
+    ], None);
+    composer.open();
+    composer.set_targets(&["obj_omp"]);
+    assert_eq!(composer.asking().unwrap().id, "obj_docs", "the bar says who waits, whoever the prompt is for");
+    assert_eq!(composer.answers(), None);
+    composer.commit_text(None, "yes @au");
+    composer.press(&key("enter"));
+    composer.set_targets(&["obj_docs"]);
+    assert_eq!(composer.answers(), Some("docs"));
+    composer.press(&key("cmd-enter"));
+    assert!(composer.notice().unwrap().contains("no mentions"));
+    assert_eq!((composer.tokens().len(), composer.prompt_calls()), (1, 0), "the draft is kept whole");
+
+    composer.set_targets(&["obj_omp", "obj_docs"]);
+    let (_, calls) = send_ready(&mut composer);
+    let [prompt, answer] = &calls[..] else { panic!("one call for each target") };
+    assert_eq!((prompt.params.get("answer"), prompt.params["staged"].as_array().unwrap().len()), (None, 1));
+    assert_eq!((&answer.params["answer"], answer.params.get("staged")), (&json!(true), None));
+    assert!(answer.written.is_empty());
 }
 
 #[test]

@@ -22,7 +22,7 @@ use easl_desktop::{
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, ListAlignment, ListState, MouseButton, MouseDownEvent, RenderImage,
-    SharedString, Stateful, Task, Window, div, list, prelude::*, px,
+    SharedString, Stateful, Task, Window, canvas, div, list, prelude::*, px,
 };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender};
@@ -297,7 +297,10 @@ fn build(boards: &[Board<'_>], work: &HostWork, prefs: &WorkPanel, now: i64, ans
         .collect();
     let mut agents: Vec<_> = boards
         .iter()
-        .flat_map(|board| board.agents.iter().map(move |agent| own(board, agent, Spot::Tile, color(agent.state))))
+        .flat_map(|board| board.agents.iter().map(move |agent| {
+            // An agent is done until its person has seen what it did.
+            own(board, agent, Spot::Tile, if agent.state == WorkState::Done { DONE } else { color(agent.state) })
+        }))
         .collect();
     let (mut waiting, mut listed) = (needs.len(), agents.len());
 
@@ -457,6 +460,8 @@ pub(super) struct Work {
     /// it was drawn.
     reveal: Cell<u8>,
     list: ListState,
+    /// The tiles of the shown board that had a row in view when the list was last drawn.
+    in_view: Vec<SharedString>,
     hosts: HashMap<Link, HostWork>,
     running: Option<Running>,
     tickets: u64,
@@ -482,6 +487,7 @@ impl Default for Work {
             button: None,
             reveal: Cell::new(0),
             list: ListState::new(0, ListAlignment::Top, px(120.)),
+            in_view: Vec::new(),
             hosts: HashMap::new(),
             running: None,
             tickets: 0,
@@ -522,6 +528,22 @@ impl Work {
             Line::Row(row) => Some(row),
             _ => None,
         }
+    }
+
+    /// Whether the open panel has a row in view for the tile `id` of the shown board.
+    pub(super) fn shows(&self, id: &str) -> bool {
+        self.open && self.in_view.iter().any(|shown| shown == id)
+    }
+
+    /// The tiles of the shown board with a row in view, now that the list is laid out.
+    fn tiles_in_view(&self) -> Vec<SharedString> {
+        let bottom = self.list.viewport_bounds().bottom();
+        self.lines.iter().enumerate().filter_map(|(at, line)| match line {
+            Line::Row(Row { spot: Spot::Ask(None) | Spot::Tile(None), item, .. }) => {
+                item.object.clone().filter(|_| self.list.bounds_for_item(at).is_some_and(|row| row.bottom() <= bottom))
+            }
+            _ => None,
+        }).collect()
     }
 
     /// The highlight of the shown board's asks moved to `id`.
@@ -966,7 +988,7 @@ impl Viewer {
         cx.notify();
     }
 
-    fn go_to_tile(&mut self, board: Option<BoardKey>, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn go_to_tile(&mut self, board: Option<BoardKey>, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(board) = board {
             return self.land_on_tab(board, Landing::Tile(id.to_owned()), window, cx);
         }
@@ -1016,8 +1038,9 @@ impl Viewer {
         }
     }
 
-    /// A press in the panel puts the keyboard there. Says whether it was one that the panel takes.
-    fn press_panel(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// A press in the panel, or on what stands for one of its rows, takes the keyboard off the board. Says
+    /// whether it was one to act on.
+    pub(super) fn press_panel(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         cx.stop_propagation();
         cx.notify();
         let overlay = std::mem::take(&mut self.overlay_click);
@@ -1119,6 +1142,13 @@ impl Viewer {
                     viewer.work.sizing = Some((event.position.x.into(), viewer.work.prefs.width.clamp(MIN_WIDTH, MAX_WIDTH)));
                 }
             }));
+        let look = cx.listener(|viewer: &mut Viewer, _: &(), window, _| {
+            let shown = viewer.work.tiles_in_view();
+            if viewer.work.in_view != shown {
+                viewer.work.in_view = shown;
+                window.request_animation_frame();
+            }
+        });
         div()
             .absolute()
             .top_0()
@@ -1142,6 +1172,7 @@ impl Viewer {
                     .min_h_0()
                     .pb(px(12.)),
             )
+            .child(canvas(move |_, window, cx| look(&(), window, cx), |_, (), _, _| {}).absolute().size_0())
             .child(edge)
     }
 
