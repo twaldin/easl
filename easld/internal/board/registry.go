@@ -141,6 +141,7 @@ func (r *Registry) Open(root string) (*Board, error) {
 			})
 		}
 	}
+	b.OnRouted = func() { r.Store.ScheduleRoutes(b.id, b.SavedRouting) }
 	delete(r.closedComposerReceipts, id)
 	b.OnEvent = func(e model.Event) {
 		if r.Hook != nil {
@@ -207,6 +208,7 @@ func (r *Registry) load(root, id string, worktree *store.Worktree) (*Board, *sto
 		scrubbed = scrubSnapshotAnchors(snap)
 		rewritten = loaded.Adopted || snap.Format == nil || *snap.Format < store.Format
 		b = fromSnapshot(snap)
+		b.restoreRoutes(r.Store.Routes(id))
 	} else {
 		b = New(id, root)
 	}
@@ -307,7 +309,7 @@ func (r *Registry) Close(id string, persistClosed func() error, reply func(exact
 		r.closedComposerReceipts[id] = b.composerReceipts
 	}
 	delete(r.boards, id)
-	b.OnChange, b.OnEvent, b.OnMessagesBounced, b.OnTerminals, b.OnNoticesDropped = nil, nil, nil, nil, nil
+	b.OnChange, b.OnRouted, b.OnEvent, b.OnMessagesBounced, b.OnTerminals, b.OnNoticesDropped = nil, nil, nil, nil, nil, nil
 	b.Viewport, b.Texts = nil, nil
 	r.Store.Cancel(id)
 	r.Store.MarkClosed(id)

@@ -21,9 +21,10 @@ type FirstRouting struct {
 }
 
 // FirstRouting is the first routing for the caller to make before it reads any of the board's
-// arrows, the same one for every caller until it is kept; nil once the board is routed.
+// arrows, the same one for every caller until it is kept; nil once the board is routed. It starts
+// from the routing easld saved of the board, if it did (restoreRoutes).
 func (b *Board) FirstRouting() *FirstRouting {
-	if b.settled != nil {
+	if b.settled != nil && !b.settled.Restored() {
 		return nil
 	}
 	if b.routing != nil {
@@ -34,7 +35,7 @@ func (b *Board) FirstRouting() *FirstRouting {
 		objects[id] = o.Clone()
 	}
 	labels, _ := b.LabelSizes(b.Texts)
-	b.routing = &FirstRouting{board: b, geometry: route.Geometry{Objects: objects, LabelSizes: labels}, edits: b.edits}
+	b.routing = &FirstRouting{board: b, geometry: route.Geometry{Objects: objects, LabelSizes: labels, Settled: b.settled}, edits: b.edits}
 	return b.routing
 }
 
@@ -52,7 +53,7 @@ func (f *FirstRouting) Keep() {
 		return
 	}
 	b.routing = nil
-	if f.result != nil && b.settled == nil {
+	if f.result != nil && (b.settled == nil || b.settled.Restored()) {
 		b.settled, b.first = f.result, f
 	}
 }
