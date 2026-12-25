@@ -22,7 +22,15 @@ type labelCandidate struct {
 // then leaderReaches away with a leader. A spot keeps off tiles, title bands, other arrows' lines
 // and labels. Labels with the fewest clear spots go first; one left without takes a spot a single
 // other label is in the way of when that one can move, else the spot with the fewest collisions.
-func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, groups []Rect) map[string]Label {
+//
+// A label whose spots were found among last's things (nil for none), none of which has changed within
+// its reach since, has the same spots: they are not found again. What the labels were placed among now
+// is returned for the next time.
+func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, groups []Rect, last *labelField) (map[string]Label, *labelField) {
+	field := &labelField{obstacles: obstacles, groups: groups, routes: make(map[string][]Point, len(connectors)), spots: map[string]*labelSpots{}}
+	for i, c := range connectors {
+		field.routes[c.ID] = routes[i]
+	}
 	var labelled []int
 	for i, c := range connectors {
 		if c.Label != nil && len(routes[i]) >= 2 {
@@ -30,19 +38,18 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 		}
 	}
 	if len(labelled) == 0 {
-		return map[string]Label{}
+		return map[string]Label{}, field
 	}
 	segs := newLabelSegments(routes, obstacles, titles, groups)
 	var scratch labelScratch
 	candidates := map[int][]labelCandidate{}
 	clearCount := map[int]int{}
-	// Each label's collisions only look at what can reach its own spots.
-	local := map[int]*labelSegments{}
 	var scores []int
-	for _, index := range labelled {
+	// find gives label `index` its candidates and clearCount, and is their reach.
+	find := func(index int) edges {
 		all := labelCandidates(routes[index], index, *connectors[index].Label, segs, &scratch)
+		// The label's collisions only look at what can reach its own spots.
 		near := segs.near(all)
-		local[index] = near
 		// Acceptable spots, best first: clear beside or on the route, then beside it with another
 		// line close by, then a clear leader; equals as found. A score under underCost picks one of
 		// a few buckets, so the order is a counting sort.
@@ -58,6 +65,7 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 		for k := range underCost {
 			starts[k+1] += starts[k]
 		}
+		reach := reachOf(all, routes[index])
 		open := starts[underCost]
 		if open == 0 {
 			candidates[index] = keepSpots(all, &scratch)
@@ -72,6 +80,30 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 			candidates[index] = spots
 		}
 		clearCount[index] = open
+		return reach
+	}
+	// first says whose candidates are only their first few.
+	first := map[int]bool{}
+	changed := field.changedSince(last)
+	for _, index := range labelled {
+		c := connectors[index]
+		spots := last.spotsOf(c.ID)
+		if spots == nil || !spots.stand(routes[index], *c.Label, changed) {
+			reach := find(index)
+			spots = keptSpots(candidates[index], clearCount[index])
+			spots.route, spots.size, spots.reach = routes[index], *c.Label, reach
+		} else {
+			candidates[index], clearCount[index], first[index] = spots.best, spots.open, len(spots.best) < spots.open
+		}
+		field.spots[c.ID] = spots
+	}
+	// all is every candidate of label `index`, best first.
+	all := func(index int) []labelCandidate {
+		if first[index] {
+			find(index)
+			first[index] = false
+		}
+		return candidates[index]
 	}
 	// clash: two placed labels in each other's way: chips closer than 2 points, or a leader
 	// through the other chip.
@@ -99,22 +131,23 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 	var stuck []int
 	for _, index := range order {
 		if clearCount[index] > 0 {
-			placed := false
-			for _, spot := range candidates[index] {
-				free := true
-				for _, other := range chosen {
-					if clash(spot, other) {
-						free = false
-						break
+			place := func(spots []labelCandidate) bool {
+				for _, spot := range spots {
+					free := true
+					for _, other := range chosen {
+						if clash(spot, other) {
+							free = false
+							break
+						}
+					}
+					if free {
+						chosen[index] = spot
+						return true
 					}
 				}
-				if free {
-					chosen[index] = spot
-					placed = true
-					break
-				}
+				return false
 			}
-			if placed {
+			if tried := len(candidates[index]); place(candidates[index]) || place(all(index)[tried:]) {
 				continue
 			}
 		}
@@ -124,8 +157,9 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 			placed = append(placed, c.rect)
 		}
 		fewest := math.MaxInt
+		near := segs.near(candidates[index])
 		for _, candidate := range candidates[index] {
-			if count := local[index].collisions(candidate, index, placed, fewest); count < fewest {
+			if count := near.collisions(candidate, index, placed, fewest); count < fewest {
 				fewest = count
 				chosen[index] = candidate
 			}
@@ -149,7 +183,7 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 				continue
 			}
 			other := blocking[0]
-			for _, mv := range candidates[other] {
+			for _, mv := range all(other) {
 				if clash(mv, spot) {
 					continue
 				}
@@ -174,7 +208,7 @@ func placeLabels(connectors []Connector, routes [][]Point, obstacles, titles, gr
 		// Off the slab every spot's leader shares.
 		result[connectors[index].ID] = Label{Rect: spot.rect, Leader: slices.Clone(spot.leader)}
 	}
-	return result
+	return result, field
 }
 
 // labelSegments: every route's segments, tiles, title bands, and group frames (whose borders a

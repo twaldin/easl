@@ -409,7 +409,8 @@ func LabelAlong(path []Point, size Size, obstacles, titles []Rect) Label {
 		first, last = path[0], path[len(path)-1]
 	}
 	connector := Connector{ID: "", From: PointEnd(first), To: PointEnd(last), Label: &size, Path: path}
-	if label, ok := placeLabels([]Connector{connector}, [][]Point{path}, obstacles, titles, nil)[""]; ok {
+	labels, _ := placeLabels([]Connector{connector}, [][]Point{path}, obstacles, titles, nil, nil)
+	if label, ok := labels[""]; ok {
 		return label
 	}
 	return Label{Rect: Rect{first.X, first.Y, size.W, size.H}}

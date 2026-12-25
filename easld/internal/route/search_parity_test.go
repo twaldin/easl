@@ -162,7 +162,8 @@ func parityHashes(name string, g Geometry) []string {
 		}
 	}
 	hash := func(r *Result) string {
-		sum := sha256.Sum256(fmt.Appendf(nil, "%#v", *r)) // %#v: a nil and an empty leader differ
+		// As %#v prints a Result of only these fields: a nil and an empty leader differ.
+		sum := sha256.Sum256(fmt.Appendf(nil, "route.Result{Paths:%#v, Labels:%#v, memo:%#v}", r.Paths, r.Labels, r.memo))
 		return hex.EncodeToString(sum[:12])
 	}
 	fresh := g.Routing(nil)
