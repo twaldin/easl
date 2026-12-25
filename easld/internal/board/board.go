@@ -5,6 +5,7 @@
 package board
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math"
@@ -21,6 +22,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/question"
 	"github.com/twaldin/easl/easld/internal/route"
 	"github.com/twaldin/easl/easld/internal/store"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 	"github.com/twaldin/easl/easld/internal/textmeasure"
 )
 
@@ -250,6 +252,9 @@ type Board struct {
 	moving                    int
 	attentionSum, receiptsLen int
 	pendingReceiptsLen        int
+	// filed is each object's JSON as its board file holds it, kept from the last save until the
+	// object changes (indexed). Its bytes are never changed: a save writes them with no lock held.
+	filed map[string][]byte
 	// Clock is the time an object write stamps; nil is time.Now.
 	Clock func() time.Time
 }
@@ -279,19 +284,21 @@ func New(id, root string) *Board {
 		workingDirectories: map[string]string{}, promptTarget: store.PromptTargetState{FocusOrder: []string{}}, viewers: map[string]*viewerHistory{},
 		defaultQuestionArchiveAfter: question.DefaultArchiveAfter,
 		mentionIndex:                mention.NewIndex(), names: map[int]map[string]string{},
-		sized: map[string]jsonSizes{}, unlisted: map[string]bool{}, attentionSum: -1, receiptsLen: -1,
+		sized: map[string]jsonSizes{}, filed: map[string][]byte{}, unlisted: map[string]bool{}, attentionSum: -1, receiptsLen: -1,
 	}
 }
 
 // indexed keeps the board's indexes as an object changes from was (nil: new) to now (nil:
 // gone): the objects whose later slack the change may change are measured again
 // (unlistDependents), and the receipts its composer prompts may return counted again
-// (partialReturns).
+// (partialReturns). Its JSON is no longer what the last save wrote (filed).
 func (b *Board) indexed(was, now *model.Object) {
 	if now != nil {
 		b.unlist(now.ID, false)
+		delete(b.filed, now.ID)
 	} else if was != nil {
 		b.unlist(was.ID, true)
+		delete(b.filed, was.ID)
 	}
 	if was == nil && now != nil {
 		b.idsLen += valueLen(now.ID) + 1
@@ -664,12 +671,48 @@ func MigratedZoom(o model.Object) model.Object {
 
 // Snapshot is the board as saved (Board.snapshot).
 func (b *Board) Snapshot() *store.Snapshot {
-	format := store.Format
-	s := &store.Snapshot{Format: &format, ID: b.id, Root: b.root, Revision: b.revision, HasTray: true}
+	s := b.snapshotBesideObjects()
 	for _, o := range b.objects {
 		s.Objects = append(s.Objects, o.Clone())
 	}
 	store.SortObjects(s.Objects)
+	return s
+}
+
+// Saving is Snapshot for a save, which only encodes it: the objects are their JSON, encoded again
+// only for those that changed since the last one, and nothing of the rest is copied.
+func (b *Board) Saving() *store.Snapshot {
+	type filed struct {
+		z    float64
+		id   string
+		json []byte
+	}
+	list := make([]filed, 0, len(b.objects))
+	for id, o := range b.objects {
+		json, kept := b.filed[id]
+		if !kept {
+			var err error
+			if json, err = swiftjson.EncodeCompact(o.WriteFile); err != nil {
+				// NaN or infinity: encoding the snapshot fails on it too, and the file stays as it was.
+				return b.Snapshot()
+			}
+			b.filed[id] = json
+		}
+		list = append(list, filed{o.Z, id, json})
+	}
+	// As store.SortObjects orders them.
+	slices.SortFunc(list, func(x, y filed) int { return cmp.Or(cmp.Compare(x.z, y.z), cmp.Compare(x.id, y.id)) })
+	s := b.snapshotBesideObjects()
+	s.Filed = make([][]byte, len(list))
+	for i, o := range list {
+		s.Filed[i] = o.json
+	}
+	return s
+}
+
+func (b *Board) snapshotBesideObjects() *store.Snapshot {
+	format := store.Format
+	s := &store.Snapshot{Format: &format, ID: b.id, Root: b.root, Revision: b.revision, HasTray: true}
 	s.Tray = append([]model.Mention{}, b.tray...)
 	if len(b.attention) > 0 {
 		for _, a := range b.attention {
