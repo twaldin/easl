@@ -1234,8 +1234,9 @@ impl Viewer {
         if let Some(pointer) = &mut self.terminals.pointer
             && let Some(object) = self.scene.as_ref().and_then(|scene| scene.object(&pointer.id))
         {
+            let shown = self.edits.preview().map_or(object.frame, |moved| moved.shown(object, object.frame));
             let TerminalGrid { grid, dims } = pointer.grid;
-            pointer.grid = TerminalGrid::new(self.camera.screen_frame(object.frame), self.camera.zoom(), grid.cells, dims);
+            pointer.grid = TerminalGrid::new(self.camera.screen_frame(shown), self.camera.zoom(), grid.cells, dims);
         }
     }
 
