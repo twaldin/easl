@@ -130,7 +130,7 @@ impl Default for Terminal {
             ghostty: true,
             font: None,
             fallbacks: Vec::new(),
-            font_size: 13.,
+            font_size: 14.,
             cursor: Cursor::default(),
             copy_on_select: false,
             clipboard_write: true,
@@ -605,7 +605,7 @@ mod tests {
         assert_eq!((settings.terminal.cursor, settings.terminal.font_size), (Cursor::Bar, 15.));
         let file: Value = serde_json::from_slice(&fs::read(dir.path().join(FILE)).unwrap()).unwrap();
         assert_eq!(file, json!({"later": {"a": [1]}, "terminal": {"cursor": "bar", "fontSize": 15}}));
-        assert_eq!(write(dir.path(), vec![(&["terminal", "fontSize"], None)]).unwrap().terminal.font_size, 13.);
+        assert_eq!(write(dir.path(), vec![(&["terminal", "fontSize"], None)]).unwrap().terminal.font_size, 14.);
 
         fs::write(dir.path().join(FILE), r#"{"theme": "graphite","#).unwrap();
         assert!(write(dir.path(), vec![(&["theme"], Some(json!("black")))]).is_err());
@@ -692,7 +692,7 @@ mod tests {
         let all = settings("{}");
         let Terminal { font, fallbacks, font_size, cursor, copy_on_select, clipboard_write, .. } = &all.terminal;
         assert_eq!((font.as_deref(), fallbacks.as_slice()), (Some("Some Mono"), &["Some Icons".into()][..]));
-        assert_eq!((*font_size, *cursor, *copy_on_select, *clipboard_write), (13., Cursor::Bar, true, false));
+        assert_eq!((*font_size, *cursor, *copy_on_select, *clipboard_write), (14., Cursor::Bar, true, false));
         assert_eq!((color(&all, 1), color(&all, 2), color(&all, 3)), (0xff0000, 0x00ff00, palette::ANSI[3]));
         assert_eq!((all.terminal_colors.ink, all.terminal_colors.paper), (INK, 0x101010));
         assert_eq!(all.typed(&enter, true), Some(&b"\n"[..]));

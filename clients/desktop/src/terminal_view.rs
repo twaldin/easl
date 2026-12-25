@@ -2428,14 +2428,14 @@ pub(super) mod tests {
     fn a_terminal_has_the_same_cells_at_the_same_places_of_its_tile_at_every_zoom() {
         let frame = Frame { x: 100., y: 60., w: 640., h: 400. };
         let size = pty_size(frame, Cells::GUESS).unwrap();
-        assert_eq!((size.rows, size.cols), (21, 77));
+        assert_eq!((size.rows, size.cols), (19, 73));
         for zoom in [0.35, 0.5, 0.75, 1., 2.] {
             let shown = Frame { x: frame.x * zoom, y: frame.y * zoom, w: frame.w * zoom, h: frame.h * zoom };
             let grid = TerminalGrid::new(shown, zoom, Cells::GUESS, (size.rows, size.cols));
             for (row, col) in [(0, 0), (10, 40), (size.rows - 1, size.cols - 1)] {
                 let middle = [
-                    shown.x + 1. + (SIDE + (f64::from(col) + 0.5) * 8.) * zoom,
-                    shown.y + 1. + (TILE_HEADER + TOP + (f64::from(row) + 0.5) * 17.) * zoom,
+                    shown.x + 1. + (SIDE + (f64::from(col) + 0.5) * 8.5) * zoom,
+                    shown.y + 1. + (TILE_HEADER + TOP + (f64::from(row) + 0.5) * 18.5) * zoom,
                 ];
                 assert_eq!(grid.hit(middle), Some((row, col)), "{zoom}");
             }
@@ -2456,13 +2456,13 @@ pub(super) mod tests {
                 let grid = TerminalGrid::new(shown, zoom, cells, dims);
                 let start = [shown.x + 1. + SIDE * zoom, shown.y + 1. + (TILE_HEADER + TOP) * zoom];
                 let at = |right: f64, down: f64| grid.hit([start[0] + right, start[1] + down]);
-                assert_eq!(at(1., 1.), Some((0, 0)), "{dims:?} at {zoom}");
+                assert_eq!(at(0.5, 0.5), Some((0, 0)), "{dims:?} at {zoom}");
                 // One of the two sides has no room left, and neither has too little.
                 let (right, down) = (width * zoom, height * zoom);
                 assert_eq!(at(right + 1.5, 1.), None, "{dims:?} at {zoom}");
                 assert_eq!(at(1., down + 1.5), None, "{dims:?} at {zoom}");
                 assert!(
-                    at(right - 1.5, 1.) == Some((0, dims.1 - 1)) || at(1., down - 1.5) == Some((dims.0 - 1, 0)),
+                    at(right - 1.5, 0.5) == Some((0, dims.1 - 1)) || at(0.5, down - 1.5) == Some((dims.0 - 1, 0)),
                     "{dims:?} at {zoom}"
                 );
             }
@@ -2827,8 +2827,8 @@ pub(super) mod tests {
                 let cell = |viewer: &Viewer, col: f64| {
                     let (shown, zoom) = (viewer.camera.screen_frame(Frame { x: 0., y: 0., w: 320., h: 180. }), viewer.camera.zoom());
                     point(
-                        pixels(shown.x + 1. + (SIDE + (col + 0.5) * 8.) * zoom),
-                        pixels(shown.y + 1. + (TILE_HEADER + TOP + 0.5 * 17.) * zoom),
+                        pixels(shown.x + 1. + (SIDE + (col + 0.5) * 8.5) * zoom),
+                        pixels(shown.y + 1. + (TILE_HEADER + TOP + 0.5 * 18.5) * zoom),
                     )
                 };
                 let press = MouseDownEvent {

@@ -253,7 +253,7 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
   "monoFont": "JetBrains Mono",
   "terminal": {
     "font": "Iosevka",
-    "fontSize": 13,
+    "fontSize": 14,
     "cursor": "block",
     "copyOnSelect": false,
     "clipboardWrite": true,

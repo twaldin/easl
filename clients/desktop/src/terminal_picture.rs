@@ -76,12 +76,16 @@ impl Face {
     }
 
     /// The cells of text of `size` on a display of `scale`.
-    pub(super) fn cells(&self, size: f32, scale: f32) -> Cells {
+    pub(super) fn cells(&self, size: f32, display: f32) -> Cells {
+        // As on a display of twice the pixels, where the display has fewer: a terminal is so as many cells
+        // wide on every display, and as wide as text of its size is. Whole pixels would be up to a tenth off.
+        let scale = display.max(2.);
         let pixels = size * scale;
         let text = (self.ascent + self.descent) * pixels;
         let h = (pixels * LEADING).max(text).round().max(1.);
         Cells {
             size,
+            display,
             scale,
             drawn: 1.,
             w: (self.advance * pixels).round().max(1.),
@@ -104,15 +108,14 @@ fn nerd(names: &[String], narrow: bool) -> Option<String> {
     }).min().cloned()
 }
 
-/// The size of a terminal's cells at 100%: `size` in pixels of the window, and the rest in the
-/// display's.
+/// The size of a terminal's cells at 100%: `size` in pixels of the window, and the rest in those of a
+/// display of `scale`, which is finer than the `display` that shows it if that has few pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Cells {
     size: f32,
+    display: f32,
     scale: f32,
-    /// How many times larger they are drawn: with cells of its own size, a terminal would not be as
-    /// wide in a picture of another scale as on its tile, nor would one with the grid of another
-    /// viewer fill its tile.
+    /// How many times larger they are drawn: a terminal with the grid of another viewer fills its tile.
     drawn: f32,
     w: f32,
     h: f32,
@@ -123,11 +126,11 @@ pub(super) struct Cells {
 
 impl Cells {
     /// Before a window has measured its font.
-    pub(super) const GUESS: Self = Self { size: 13., scale: 1., drawn: 1., w: 8., h: 17., baseline: 13., line: 1. };
+    pub(super) const GUESS: Self = Self { size: 14., display: 1., scale: 2., drawn: 1., w: 17., h: 37., baseline: 29., line: 2. };
 
     #[cfg(test)]
     pub(super) fn of(w: f32, h: f32) -> Self {
-        Self { w, h, ..Self::GUESS }
+        Self { w, h, scale: 1., ..Self::GUESS }
     }
 
     pub(super) fn width(&self) -> f32 {
@@ -136,8 +139,7 @@ impl Cells {
 
     /// The same cells, for a picture with `scale` pixels to a point.
     pub(super) fn at(self, scale: f32) -> Self {
-        let times = scale / self.scale;
-        Self { size: self.size / times, scale, drawn: self.drawn * times, ..self }
+        Self { display: scale, ..self }
     }
 
     pub(super) fn height(&self) -> f32 {
@@ -167,6 +169,7 @@ impl Cells {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Grid {
     pub(super) cells: Cells,
+    /// The pixels of the display to one of the cells' own.
     zoom: f32,
     /// Its left top, in pixels of the display.
     origin: Point<f32>,
@@ -175,12 +178,17 @@ pub(super) struct Grid {
 impl Grid {
     /// The grid that begins at `at`.
     pub(super) fn new(at: Point<Pixels>, cells: Cells, zoom: f32) -> Self {
-        Self { cells, zoom: zoom * cells.drawn, origin: at.map(|at| (f32::from(at) * cells.scale).round()) }
+        Self { cells, zoom: zoom * cells.drawn * cells.display / cells.scale, origin: at.map(|at| (f32::from(at) * cells.display).round()) }
+    }
+
+    /// How large text of the cells is drawn, to its size at 100%.
+    fn scale(&self) -> f32 {
+        self.zoom * self.cells.scale / self.cells.display
     }
 
     /// `length` pixels of the display, in the window's.
     fn px(&self, length: f32) -> Pixels {
-        px(length / self.cells.scale)
+        px(length / self.cells.display)
     }
 
     /// The place that is `x` and `y` from the grid's left top at 100%, in pixels of the display.
@@ -191,7 +199,7 @@ impl Grid {
 
     /// The height of a row in the window.
     pub(super) fn row_height(&self) -> f32 {
-        self.cells.height() * self.zoom
+        self.cells.height() * self.scale()
     }
 
     /// How wide a line is that is `width` at 100%.
@@ -221,7 +229,7 @@ impl Grid {
         let cell = |at: Pixels, origin: f32, side: f32| {
             // That of the middle of the pixel under it, which is the one before where two meet there:
             // `place` rounds up.
-            (((f32::from(at) * self.cells.scale).floor() + 0.5 - origin) / (side * self.zoom)).ceil() - 1.
+            (((f32::from(at) * self.cells.display).floor() + 0.5 - origin) / (side * self.zoom)).ceil() - 1.
         };
         (cell(at.y, self.origin.y, self.cells.h), cell(at.x, self.origin.x, self.cells.w))
     }
@@ -507,7 +515,7 @@ impl Picture {
     ) {
         let cells = self.cells;
         let grid = Grid::new(at, cells, zoom);
-        let zoom = grid.zoom;
+        let zoom = grid.scale();
         let shown = window.content_mask().bounds;
         let row = |y: Pixels| (grid.cell(point(px(0.), y)).0.max(0.) as usize).min(self.rows.len());
         let rows = row(shown.top())..(row(shown.bottom()) + 1).min(self.rows.len());
@@ -619,7 +627,7 @@ impl Picture {
         };
         let text = window.text_system().layout_line(preedit, px(cells.size), &[run], None);
         let width = (f32::from(text.width) / cells.width()).ceil().max(1.) as u16;
-        let text = scaled(&text, grid.zoom);
+        let text = scaled(&text, grid.scale());
         let mark = DecorationRun {
             len: preedit.len() as u32,
             color: rgb(self.colors.ink).into(),
@@ -944,7 +952,7 @@ mod tests {
             iconic: false, foreign: RefCell::default(),
             advance: 0.602, ascent: 0.93, descent: 0.24,
         };
-        assert_eq!((face.cells(13., 1.).w, face.cells(13., 1.).h), (8., 17.));
+        assert_eq!((face.cells(14., 1.).width(), face.cells(14., 1.).height()), (8.5, 18.5));
         for scale in [1., 1.25, 1.5, 2.] {
             for size in [6., 11.5, 13., 14., 48.] {
                 let cells = face.cells(size, scale);
