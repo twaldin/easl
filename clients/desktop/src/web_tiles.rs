@@ -74,6 +74,8 @@ struct Place {
     board: String,
     opening: Option<String>,
     epoch: u64,
+    /// Which one of the user's visits it is: an epoch counts on one connection only.
+    visit: u64,
 }
 
 impl Place {
@@ -116,6 +118,7 @@ pub(super) struct WebTiles {
     entries: Entries,
     /// The boards that the user left, the last one last.
     left: Vec<(Place, Entries)>,
+    visits: u64,
     frame: u64,
     wanted: Vec<Wanted>,
     job: Option<Job>,
@@ -161,8 +164,9 @@ impl WebTiles {
         let now = self.link.as_ref().zip(scene);
         let same = now.zip(self.place.as_ref()).is_some_and(|((link, scene), place)| place.is(link, scene));
         if !same {
+            self.visits += 1;
             self.travel(now.map(|(link, scene)| Place {
-                link: link.clone(), board: scene.board.clone(), opening: scene.opening.clone(), epoch: scene.epoch,
+                link: link.clone(), board: scene.board.clone(), opening: scene.opening.clone(), epoch: scene.epoch, visit: self.visits,
             }));
             self.next = None;
         }
@@ -180,16 +184,10 @@ impl WebTiles {
 
     /// Keeps the stills of the board that the user leaves, and shows again those of the one they come to.
     fn travel(&mut self, to: Option<Place>) {
-        let mut entries = std::mem::take(&mut self.entries);
+        let entries = std::mem::take(&mut self.entries);
         if let Some(from) = std::mem::replace(&mut self.place, to)
             && !entries.is_empty()
         {
-            if let Some(live) = self.live.as_ref().filter(|live| live.place == from)
-                && let Some(still) = entries.get_mut(&live.id).and_then(|entry| entry.still.as_mut())
-            {
-                // The page that the user is in ends with this. Until `rest` its still is of before they were.
-                still.scale.get_or_insert(0.);
-            }
             self.left.push((from, entries));
         }
         let Some(place) = &self.place else { return };
@@ -201,9 +199,6 @@ impl WebTiles {
             if reopened {
                 // Its revisions count anew, and a tile may have another video.
                 (entry.rev, entry.memory) = (0, Memory::default());
-            } else if entry.still.as_ref().is_some_and(|still| still.scale.is_none()) {
-                // The page rests as the user left it.
-                continue;
             }
             (entry.key, entry.label, entry.again) = (None, None, true);
         }
@@ -348,7 +343,7 @@ impl WebTiles {
                 // Another host may have a tile of that name by now.
                 match drawn.filter(|_| viewer.web.place == Some(place)) {
                     Some(Ok(drawn)) => viewer.web.keep(&id, size, Some(scale), drawn, |image| drop(window.drop_image(image))),
-                    Some(Err(fault)) => viewer.web.fail(&id, rev, size, &fault),
+                    Some(Err(fault)) => viewer.web.fail(&id, rev, size, &fault, |image| drop(window.drop_image(image))),
                     // Its entry may still say how far it got.
                     None => if let Some(entry) = viewer.web.entries.get_mut(&id) {
                         entry.label = None;
@@ -384,7 +379,14 @@ impl WebTiles {
     fn rest(&mut self, live: &Live, drawn: Drawn, mut gone: impl FnMut(Arc<RenderImage>)) {
         if self.place.as_ref().is_some_and(|place| place.continues(&live.place)) {
             self.entries.entry(live.id.clone()).or_default().seen = self.frame;
-            return self.keep(&live.id, live.size, None, drawn, gone);
+            self.keep(&live.id, live.size, None, drawn, gone);
+            if self.place.as_ref() != Some(&live.place)
+                && let Some(entry) = self.entries.get_mut(&live.id)
+            {
+                // They left the board since, and are back already.
+                (entry.key, entry.again) = (None, true);
+            }
+            return;
         }
         let Some((_, entries)) = self.left.iter_mut().find(|(left, _)| left.continues(&live.place)) else { return };
         let Some((entry, image)) = entries.get_mut(&live.id).zip(drawn.image) else { return };
@@ -419,8 +421,12 @@ impl WebTiles {
         }
     }
 
-    /// Keeps the tile as it is, with what went wrong, until it changes or the user retries.
-    fn fail(&mut self, id: &str, rev: u64, size: [f64; 2], fault: &Fault) {
+    /// Keeps the tile as it is, with what went wrong, until it changes or the user retries. A still
+    /// from before the user left the board goes, as the tile may not show that any more.
+    fn fail(&mut self, id: &str, rev: u64, size: [f64; 2], fault: &Fault, gone: impl FnOnce(Arc<RenderImage>)) {
+        if let Some(still) = self.entries.get_mut(id).filter(|entry| entry.again).and_then(|entry| entry.still.take()) {
+            gone(still.image);
+        }
         if *fault == Fault::NoBrowser {
             self.absent = Some(trouble(fault));
         } else if let Some(entry) = self.entries.get_mut(id) {
@@ -612,7 +618,7 @@ impl Viewer {
                     (entry.seen, entry.memory) = (viewer.web.frame, memory);
                     viewer.edits.notice = Some("Page changed.".into());
                 }
-                Ok(Err(fault)) => viewer.web.fail(&id, live.rev, live.size, &fault),
+                Ok(Err(fault)) => viewer.web.fail(&id, live.rev, live.size, &fault, |image| drop(window.drop_image(image))),
                 Ok(Ok(Left::Unseen)) | Err(_) => {}
             }
         }, window, cx);
@@ -793,39 +799,43 @@ mod tests {
         assert_eq!(visit(&mut tiles, "a", "one"), (true, true));
         draw(&mut tiles, Some(1.));
         assert_eq!(visit(&mut tiles, "a", "one"), (true, false), "it is drawn over and over");
-        tiles.entries.get_mut("obj_page").unwrap().memory.time = Some(90.);
+        tiles.entries.get_mut("obj_page").unwrap().memory.time = Some((1, 90.));
         assert_eq!(visit(&mut tiles, "a", "three"), (true, true), "the board was opened again");
         assert_eq!(tiles.entries["obj_page"].memory, Memory::default(), "another video starts where the last one was");
 
-        // A page that the user was in stays as they left it.
+        // So does one that the user was in, as they left it, and then where they were in it. If they left
+        // the board from it, its last picture can come before they are back or after.
         draw(&mut tiles, None);
-        visit(&mut tiles, "b", "two");
         assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
-
-        // One that they left the board from does too, whether its last picture comes before they are
-        // back or after. Without one it is drawn again.
+        visit(&mut tiles, "b", "two");
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
         let enter = |tiles: &mut WebTiles| tiles.live = Some(Live {
             id: "obj_page".into(), ticket: 1, place: tiles.place.clone().unwrap(), rev: 1, size, control: channel::bounded(1).0, label: None,
         });
         let rest = |tiles: &mut WebTiles, time| {
             let live = tiles.live.take().unwrap();
-            tiles.rest(&live, Drawn { memory: Memory { scroll: 0., time }, ..drawn(64, 1) }, |_| ());
+            tiles.rest(&live, Drawn { memory: Memory { scroll: 0., time: Some((1, time)) }, ..drawn(64, 1) }, |_| ());
         };
         enter(&mut tiles);
         visit(&mut tiles, "b", "two");
-        rest(&mut tiles, Some(1.));
-        assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
-        assert_eq!(tiles.entries["obj_page"].memory.time, Some(1.));
+        rest(&mut tiles, 1.);
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
+        assert_eq!(tiles.entries["obj_page"].memory.time, Some((1, 1.)));
         enter(&mut tiles);
         visit(&mut tiles, "b", "two");
         assert_eq!(visit(&mut tiles, "a", "three"), (true, false), "it is drawn while its last picture is still to come");
-        rest(&mut tiles, Some(2.));
-        assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
-        assert_eq!(tiles.entries["obj_page"].memory.time, Some(2.));
-        enter(&mut tiles);
-        visit(&mut tiles, "b", "two");
-        tiles.live = None;
+        rest(&mut tiles, 2.);
         assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
+        assert_eq!(tiles.entries["obj_page"].memory.time, Some((1, 2.)));
+
+        // If it cannot be drawn again, what it was does not stay. A still of this visit does.
+        let mut gone = 0;
+        let mut fail = |tiles: &mut WebTiles| tiles.fail("obj_page", 1, size, &Fault::Refused("Video not found".into()), |_| gone += 1);
+        fail(&mut tiles);
+        assert_eq!(visit(&mut tiles, "a", "three"), (false, false));
+        draw(&mut tiles, Some(1.));
+        fail(&mut tiles);
+        assert_eq!((visit(&mut tiles, "a", "three"), gone), ((true, false), 1));
 
         // Without its tab a board's pictures go.
         visit(&mut tiles, "b", "two");
