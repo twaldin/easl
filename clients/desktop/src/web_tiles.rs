@@ -3,7 +3,7 @@
 
 use super::browser_tiles::{LOCAL, Opening};
 use super::file_open::{clear_spot, taken};
-use super::web_engine::{Engine, Fault, SUPPORTED};
+use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
 use super::web_message::Target;
 use super::web_page::{self, Act, Control, Drawn, Left, Memory, Source, Wires};
 use super::{
@@ -62,6 +62,10 @@ type Entries = HashMap<String, Entry>;
 
 struct Job {
     id: String,
+    /// What its picture may take beyond the one it replaces.
+    bytes: usize,
+    /// Videos are drawn one at a time: one from an SSH host is copied here first.
+    video: bool,
     /// The tile's revision when the job last had to look whether it still shows that page.
     rev: u64,
     look: Sender<()>,
@@ -127,7 +131,7 @@ pub(super) struct WebTiles {
     visits: u64,
     frame: u64,
     wanted: Vec<Wanted>,
-    job: Option<Job>,
+    jobs: Vec<Job>,
     live: Option<Live>,
     /// Clicked while the page before it was still closing.
     next: Option<String>,
@@ -212,7 +216,7 @@ impl WebTiles {
     }
 
     fn cancel(&mut self) {
-        if let Some(job) = &mut self.job {
+        for job in &mut self.jobs {
             job.cancel = None;
         }
     }
@@ -270,10 +274,11 @@ impl WebTiles {
 
     /// The next tile to draw: the topmost without a picture, else the topmost, as sharp as there is
     /// room for. If one that needs a picture has no room, it is the one in view whose still takes the
-    /// most for nothing.
-    fn choose(&mut self) -> Option<Wanted> {
+    /// most for nothing. `busy` is whether a tile has to wait.
+    fn choose(&mut self, busy: impl Fn(&str) -> bool) -> Option<Wanted> {
+        let drawing: usize = self.jobs.iter().map(|job| job.bytes).sum();
         let fitting = |wanted: &Wanted| {
-            let room = self.room(&wanted.id);
+            let room = self.room(&wanted.id).saturating_sub(drawing);
             let scale = [1., 0.5, 0.25].map(|part| wanted.scale * part).into_iter()
                 .find(|scale| cost(wanted.size, *scale) <= room)?;
             let drawn = self.entries.get(&wanted.id)?.still.as_ref().and_then(|still| still.scale);
@@ -283,9 +288,9 @@ impl WebTiles {
             Some(Wanted { scale, ..wanted.clone() })
         };
         let blank = |wanted: &&Wanted| self.entries.get(&wanted.id).is_none_or(|entry| entry.still.is_none());
-        let topmost = self.wanted.iter().rev();
+        let topmost = self.wanted.iter().rev().filter(|wanted| !busy(&wanted.id));
         let next = topmost.clone().filter(blank).chain(topmost.filter(|wanted| !blank(wanted))).find_map(fitting);
-        if next.is_some() || self.wanted.iter().all(|wanted| wanted.sharper) {
+        if next.is_some() || !self.jobs.is_empty() || self.wanted.iter().all(|wanted| wanted.sharper) {
             return next;
         }
         let (id, entry) = self.entries.iter_mut()
@@ -312,9 +317,9 @@ impl WebTiles {
         }
     }
 
-    /// Draws one of the tiles that need it.
+    /// Draws the tiles that need it, a few at a time.
     pub(super) fn draw(&mut self, scene: &Scene, window: &mut Window, cx: &mut Context<Viewer>) {
-        if let Some(job) = &mut self.job {
+        for job in &mut self.jobs {
             if self.entries.get(&job.id).is_none_or(|entry| entry.seen != self.frame) {
                 job.cancel = None;
             }
@@ -322,12 +327,21 @@ impl WebTiles {
                 job.rev = object.rev;
                 let _ = job.look.try_send(());
             }
-            return;
         }
-        let Some((link, place)) = self.link.clone().zip(self.place.clone()) else { return };
-        let Some(Wanted { id, size, scale, .. }) = self.choose() else { return };
-        let Some(rev) = scene.object(&id).map(|object| object.rev) else { return };
+        while self.jobs.len() < DRAWN && self.start(scene, window, cx) {}
+    }
+
+    /// Starts to draw one more tile, if one needs it.
+    fn start(&mut self, scene: &Scene, window: &mut Window, cx: &mut Context<Viewer>) -> bool {
+        let Some((link, place)) = self.link.clone().zip(self.place.clone()) else { return false };
+        let is_video = |id: &str| scene.object(id).is_some_and(|object| object.kind == Kind::Video);
+        let drawing: Vec<_> = self.jobs.iter().map(|job| job.id.clone()).collect();
+        let video = self.jobs.iter().any(|job| job.video);
+        let next = self.choose(|id| drawing.iter().any(|drawing| drawing == id) || video && is_video(id));
+        let Some(Wanted { id, size, scale, .. }) = next else { return false };
+        let Some(rev) = scene.object(&id).map(|object| object.rev) else { return false };
         let entry = &self.entries[&id];
+        let bytes = cost(size, scale).saturating_sub(entry.still.as_ref().map_or(0, Still::bytes));
         let known = entry.key.filter(|_| {
             entry.still.as_ref().is_some_and(|still| still.scale.is_none_or(|drawn| drawn >= scale - 0.01))
         });
@@ -339,7 +353,7 @@ impl WebTiles {
         let (finish, done) = channel::bounded::<()>(1);
         let (look, looks) = channel::bounded(1);
         let (say, said) = channel::unbounded::<SharedString>();
-        self.job = Some(Job { id: id.clone(), rev, look, cancel: Some(cancel), done });
+        self.jobs.push(Job { id: id.clone(), bytes, video: is_video(&id), rev, look, cancel: Some(cancel), done });
         let work = cx.background_executor().spawn(async move {
             let _finish = finish;
             future::or(
@@ -364,7 +378,7 @@ impl WebTiles {
             }
             let drawn = work.await;
             let _ = viewer.update_in(cx, |viewer, window, cx| {
-                viewer.web.job = None;
+                viewer.web.jobs.retain(|job| job.id != id);
                 // Another host may have a tile of that name by now.
                 match drawn.filter(|_| viewer.web.place == Some(place)) {
                     Some(Ok(drawn)) => viewer.web.keep(&id, size, Some(scale), drawn, |image| drop(window.drop_image(image))),
@@ -378,6 +392,7 @@ impl WebTiles {
             });
         })
         .detach();
+        true
     }
 
     /// Keeps what was drawn, and gives up what is out of view for it. Where even that is not room
@@ -482,11 +497,11 @@ impl WebTiles {
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
         self.link = None;
         self.cancel();
-        let job = self.job.as_ref().map(|job| job.done.clone());
+        let jobs: Vec<_> = self.jobs.iter().map(|job| job.done.clone()).collect();
         let engine = self.engine.stop();
         async move {
             engine.await;
-            if let Some(job) = job {
+            for job in jobs {
                 let _ = job.recv().await;
             }
         }
@@ -921,12 +936,12 @@ mod tests {
         let blank = Wanted { id: "new".into(), size: [1024.; 2], scale: 2., sharper: false };
         tiles.entries.insert("new".into(), entry(2.));
         tiles.wanted.push(blank.clone());
-        let next = tiles.choose().unwrap();
+        let next = tiles.choose(|_| false).unwrap();
         assert_eq!((&*next.id, next.scale), ("new", 1.));
         tiles.keep("new", next.size, Some(next.scale), drawn(1024, 1), |_| panic!("a picture in view went"));
         // It stays wanted at its full scale, for which there is still no room.
         tiles.wanted = vec![Wanted { sharper: true, ..blank.clone() }];
-        assert_eq!(tiles.choose(), None, "it is drawn over and over");
+        assert_eq!(tiles.choose(|_| false), None, "it is drawn over and over");
 
         // The user zooms out: four pictures are sharper than they show, and there is no room for a fifth.
         tiles.keep("new", [1024.; 2], None, drawn(2300, 2), |_| ());
@@ -939,9 +954,30 @@ mod tests {
         }
         tiles.entries.insert("last".into(), entry(2.));
         tiles.wanted = vec![Wanted { id: "last".into(), ..blank }];
-        let next = tiles.choose().unwrap();
+        let next = tiles.choose(|_| false).unwrap();
         assert!(next.id != "new" && next.id != "last" && next.scale == 0.25, "{next:?}");
         assert_eq!(tiles.entries[&next.id].key, None, "it would be kept as it is");
+    }
+
+    #[test]
+    fn pages_drawn_at_once_share_the_room_and_wait_for_one_that_is_drawn() {
+        let mut tiles = WebTiles::default();
+        tiles.begin();
+        for id in ["a", "b", "c"] {
+            tiles.entries.insert(id.into(), Entry { size: [2048.; 2], scale: 1., seen: 1, ..Entry::default() });
+            tiles.wanted.push(Wanted { id: id.into(), size: [2048.; 2], scale: 1., sharper: false });
+        }
+        let job = |id: &str, bytes| Job {
+            id: id.into(), bytes, video: false, rev: 1, look: channel::bounded(1).0, cancel: None, done: channel::bounded(1).1,
+        };
+        assert_eq!(tiles.choose(|_| false).unwrap().id, "c");
+        tiles.jobs.push(job("c", 40 << 20));
+        let next = tiles.choose(|id| id == "c").unwrap();
+        assert_eq!((&*next.id, next.scale), ("b", 1.));
+        tiles.jobs.push(job("b", 17 << 20));
+        let next = tiles.choose(|id| id != "a").unwrap();
+        assert_eq!((&*next.id, next.scale), ("a", 0.5), "all three at full size do not fit");
+        assert_eq!(tiles.choose(|_| true), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -953,14 +989,14 @@ mod tests {
                 let ((cancel, _canceled), (_finish, done), (look, looks)) = (channel::bounded(1), channel::bounded(1), channel::bounded(1));
                 viewer.web.begin();
                 viewer.web.entries.insert("obj_page".into(), Entry { seen: viewer.web.frame, ..Entry::default() });
-                viewer.web.job = Some(Job { id: "obj_page".into(), rev: 1, look, cancel: Some(cancel), done });
+                viewer.web.jobs = vec![Job { id: "obj_page".into(), bytes: 0, video: false, rev: 1, look, cancel: Some(cancel), done }];
                 let scene = viewer.scene.as_mut().unwrap();
                 for (rev, asks) in [(1, false), (2, true), (2, false), (3, true)] {
                     scene.objects.iter_mut().find(|object| object.id == "obj_page").unwrap().rev = rev;
                     viewer.web.draw(scene, window, cx);
                     assert_eq!(looks.try_recv().is_ok(), asks, "at revision {rev}");
                 }
-                assert!(viewer.web.job.as_ref().unwrap().cancel.is_some(), "a tile that only moved is never drawn");
+                assert!(viewer.web.jobs[0].cancel.is_some(), "a tile that only moved is never drawn");
             }).unwrap();
         });
     }

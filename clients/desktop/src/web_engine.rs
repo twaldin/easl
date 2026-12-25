@@ -61,9 +61,11 @@ const PIXELS: f64 = 3840. * 2160.;
 /// The most a page's events can wait here, and hold. A page that floods them is stopped.
 const EVENTS: usize = 4096;
 const EVENT_BYTES: usize = 2 * MAX_MESSAGE;
-/// The calls that wait for the browser to read them, at most, and those of one page. There are two
-/// pages at once, the one in use and the one being drawn, so neither fills the other's part.
-const OUTGOING: usize = 2048;
+/// Pages that are drawn at once. Most of the time that one takes, it waits for its page to settle.
+pub(super) const DRAWN: usize = 4;
+/// The calls that wait for the browser to read them, at most, and those of one page. The pages
+/// being drawn and the one in use all fit, so none fills another's part.
+const OUTGOING: usize = (DRAWN + 1) * PAGE_OUTGOING + 128;
 const PAGE_OUTGOING: usize = 960;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1667,6 +1669,21 @@ mod tests {
             client.post(None, "Target.getTargets", json!({}));
         }
         assert!(client.dead() && ending.is_closed(), "calls pile up for a browser that reads none");
+    }
+
+    #[test]
+    fn every_page_at_once_can_fill_its_part_of_the_pipe() {
+        let ((send, _outgoing), (end, _ending), (_alive, gone)) = (channel::bounded(OUTGOING), channel::bounded(1), channel::bounded(1));
+        let client = Client::new(PathBuf::new(), 1., send, end, gone);
+        let pages: Vec<_> = (0..=DRAWN).map(|page| {
+            let (events, told) = channel::bounded(1);
+            client.pages.lock().unwrap().insert(page.to_string(), Inbox::new(events));
+            for _ in 0..PAGE_OUTGOING {
+                client.post(Some(&page.to_string()), "Fetch.fulfillRequest", json!({}));
+            }
+            told
+        }).collect();
+        assert!(!client.dead() && pages.iter().all(|page| !page.is_closed()));
     }
 
     #[test]
