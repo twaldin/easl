@@ -174,10 +174,16 @@ impl WebTiles {
 
     /// Keeps the stills of the board that the user leaves, and shows again those of the one they come to.
     fn travel(&mut self, to: Option<Place>) {
-        let entries = std::mem::take(&mut self.entries);
+        let mut entries = std::mem::take(&mut self.entries);
         if let Some(from) = std::mem::replace(&mut self.place, to)
             && !entries.is_empty()
         {
+            if let Some(live) = self.live.as_ref().filter(|live| live.place == from)
+                && let Some(still) = entries.get_mut(&live.id).and_then(|entry| entry.still.as_mut())
+            {
+                // The page that the user is in ends with this, and its still is of before they were.
+                still.scale.get_or_insert(0.);
+            }
             self.left.push((from, entries));
         }
         let Some(place) = &self.place else { return };
@@ -187,8 +193,8 @@ impl WebTiles {
         let reopened = left.opening.is_none() || left.opening != place.opening;
         for entry in self.entries.values_mut() {
             if reopened {
-                // Its revisions count anew.
-                entry.rev = 0;
+                // Its revisions count anew, and a tile may have another video.
+                (entry.rev, entry.memory) = (0, Memory::default());
             } else if entry.still.as_ref().is_some_and(|still| still.scale.is_none()) {
                 // The page rests as the user left it.
                 continue;
@@ -727,12 +733,16 @@ mod tests {
         assert_eq!((gone, held(&tiles)), (3, CACHE_BYTES));
     }
 
+    fn link() -> Link {
+        Link::Relay(easl_desktop::Relay::command("ssh host").unwrap())
+    }
+
     /// Goes to `board` in `opening`, and whether its page shows a picture there, and is still to be drawn.
     fn visit(tiles: &mut WebTiles, board: &str, opening: &str) -> (bool, bool) {
         let scene = json!({"board": board, "root": "/", "revision": 1, "opening": opening, "objects": [{"id": "obj_page",
             "type": "html", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "props": {"html": "<p>Hi"}}]});
         let scene = Scene::from_snapshot(serde_json::from_str(&scene.to_string()).unwrap());
-        tiles.link = Some(Link::Socket("/easl.sock".into()));
+        tiles.link = Some(link());
         tiles.sync(Some(&scene), true, |_| true, |_| panic!("a picture went"));
         tiles.begin();
         let art = tiles.observe(scene.object("obj_page").unwrap(), 1., true);
@@ -753,12 +763,21 @@ mod tests {
         assert_eq!(visit(&mut tiles, "a", "one"), (true, true));
         draw(&mut tiles, Some(1.));
         assert_eq!(visit(&mut tiles, "a", "one"), (true, false), "it is drawn over and over");
+        tiles.entries.get_mut("obj_page").unwrap().memory.time = Some(90.);
         assert_eq!(visit(&mut tiles, "a", "three"), (true, true), "the board was opened again");
+        assert_eq!(tiles.entries["obj_page"].memory, Memory::default(), "another video starts where the last one was");
 
         // A page that the user was in stays as they left it.
         draw(&mut tiles, None);
         visit(&mut tiles, "b", "two");
         assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
+        // Unless they left the board from it.
+        tiles.live = Some(Live {
+            id: "obj_page".into(), ticket: 1, place: tiles.place.clone().unwrap(), rev: 1, size, control: channel::bounded(1).0, label: None,
+        });
+        visit(&mut tiles, "b", "two");
+        tiles.live = None;
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
 
         // Without its tab a board's pictures go.
         visit(&mut tiles, "b", "two");
