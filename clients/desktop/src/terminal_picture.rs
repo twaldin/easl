@@ -418,73 +418,79 @@ impl Picture {
         let glyph_zoom = step(zoom);
 
         let each = |from: usize| self.rows[rows.clone()].iter().enumerate().map(move |(n, row)| (from + n, row));
-        for (n, row) in each(rows.start) {
-            for band in &row.backgrounds {
-                window.paint_quad(fill(grid.bounds((n as u16, band.col), band.cols), rgb(band.color)));
-            }
-        }
-        for (n, columns) in selection.into_iter().flat_map(|selection| selection.rows(self.cols)) {
-            let mark = |columns: std::ops::Range<u16>| grid.bounds((n, columns.start), columns.end - columns.start);
-            window.paint_quad(fill(mark(columns.clone()), rgb(self.colors.selection)));
-            if self.colors.selected.is_some() {
-                continue;
-            }
-            // Text on a background of its own keeps half of it, as it need not show on the selection's.
-            for band in self.rows.get(usize::from(n)).into_iter().flat_map(|row| &row.backgrounds) {
-                let (start, end) = (band.col.max(columns.start), (band.col + band.cols).min(columns.end));
-                if start < end {
-                    window.paint_quad(fill(mark(start..end), tint(band.color, 0x80)));
+        // Each of the two in one layer, as GPUI else looks for each mark and glyph whether one before it
+        // is under it.
+        window.paint_layer(|window| {
+            for (n, row) in each(rows.start) {
+                for band in &row.backgrounds {
+                    window.paint_quad(fill(grid.bounds((n as u16, band.col), band.cols), rgb(band.color)));
                 }
             }
-        }
-        for (n, row) in each(rows.start) {
-            let top = n as f32 * cells.h;
-            for &(rect, color) in &row.rects {
-                window.paint_quad(fill(grid.rect(rect, top), rgb(color)));
+            for (n, columns) in selection.into_iter().flat_map(|selection| selection.rows(self.cols)) {
+                let mark = |columns: std::ops::Range<u16>| grid.bounds((n, columns.start), columns.end - columns.start);
+                window.paint_quad(fill(mark(columns.clone()), rgb(self.colors.selection)));
+                if self.colors.selected.is_some() {
+                    continue;
+                }
+                // Text on a background of its own keeps half of it, as it need not show on the selection's.
+                for band in self.rows.get(usize::from(n)).into_iter().flat_map(|row| &row.backgrounds) {
+                    let (start, end) = (band.col.max(columns.start), (band.col + band.cols).min(columns.end));
+                    if start < end {
+                        window.paint_quad(fill(mark(start..end), tint(band.color, 0x80)));
+                    }
+                }
             }
-            for &(col, ch, color) in &row.curved {
-                let left = f32::from(col) * cells.w;
-                let middle = |side: f32| ((side - cells.line) / 2.).floor();
-                let lines = grid.place(left + middle(cells.w), top + middle(cells.h));
-                glyphs::paint(ch, grid.bounds((n as u16, col), 1), lines, grid.line(cells.line), color, window);
+            for (n, row) in each(rows.start) {
+                let top = n as f32 * cells.h;
+                for &(rect, color) in &row.rects {
+                    window.paint_quad(fill(grid.rect(rect, top), rgb(color)));
+                }
+                for &(col, ch, color) in &row.curved {
+                    let left = f32::from(col) * cells.w;
+                    let middle = |side: f32| ((side - cells.line) / 2.).floor();
+                    let lines = grid.place(left + middle(cells.w), top + middle(cells.h));
+                    glyphs::paint(ch, grid.bounds((n as u16, col), 1), lines, grid.line(cells.line), color, window);
+                }
+                for band in &row.curly {
+                    let from = grid.place(f32::from(band.col) * cells.w, top + cells.baseline + cells.line);
+                    window.paint_underline(from, grid.bounds((n as u16, band.col), band.cols).size.width, &UnderlineStyle {
+                        color: Some(rgb(band.color).into()),
+                        thickness: grid.line(cells.line),
+                        wavy: true,
+                    });
+                }
             }
-            for band in &row.curly {
-                let from = grid.place(f32::from(band.col) * cells.w, top + cells.baseline + cells.line);
-                window.paint_underline(from, grid.bounds((n as u16, band.col), band.cols).size.width, &UnderlineStyle {
-                    color: Some(rgb(band.color).into()),
-                    thickness: grid.line(cells.line),
-                    wavy: true,
-                });
-            }
-        }
+        });
         if let Some(caret) = block {
             window.paint_quad(fill(grid.bounds(caret.at, caret.cols), rgb(self.colors.cursor)));
         }
-        for (n, row) in each(rows.start) {
-            let baseline = grid.place(0., n as f32 * cells.h + cells.baseline);
-            let covered = block.filter(|caret| usize::from(caret.at.0) == n);
-            let selected = self.colors.selected.zip(selection.and_then(|selection| {
-                selection.rows(self.cols).find(|(row, _)| usize::from(*row) == n)
-            }));
-            let mut start = 0;
-            for span in &row.spans {
-                let size = span.size * glyph_zoom;
-                for glyph in &row.glyphs[start..span.end] {
-                    let at = baseline + glyph.at.map(|at| at * zoom);
-                    let _ = if span.emoji {
-                        window.paint_emoji(at, span.font, glyph.id, size)
-                    } else {
-                        let color = match (covered, &selected) {
-                            (Some(caret), _) if caret.at.1 == glyph.col => rgb(caret.under).into(),
-                            (_, Some((color, (_, columns)))) if columns.contains(&glyph.col) => rgb(*color).into(),
-                            _ => span.color,
+        window.paint_layer(|window| {
+            for (n, row) in each(rows.start) {
+                let baseline = grid.place(0., n as f32 * cells.h + cells.baseline);
+                let covered = block.filter(|caret| usize::from(caret.at.0) == n);
+                let selected = self.colors.selected.zip(selection.and_then(|selection| {
+                    selection.rows(self.cols).find(|(row, _)| usize::from(*row) == n)
+                }));
+                let mut start = 0;
+                for span in &row.spans {
+                    let size = span.size * glyph_zoom;
+                    for glyph in &row.glyphs[start..span.end] {
+                        let at = baseline + glyph.at.map(|at| at * zoom);
+                        let _ = if span.emoji {
+                            window.paint_emoji(at, span.font, glyph.id, size)
+                        } else {
+                            let color = match (covered, &selected) {
+                                (Some(caret), _) if caret.at.1 == glyph.col => rgb(caret.under).into(),
+                                (_, Some((color, (_, columns)))) if columns.contains(&glyph.col) => rgb(*color).into(),
+                                _ => span.color,
+                            };
+                            window.paint_glyph(at, span.font, glyph.id, size, color)
                         };
-                        window.paint_glyph(at, span.font, glyph.id, size, color)
-                    };
+                    }
+                    start = span.end;
                 }
-                start = span.end;
             }
-        }
+        });
         if let Some(caret) = caret.filter(|_| block.is_none()) {
             let bounds = grid.bounds(caret.at, caret.cols);
             let color = rgb(self.colors.cursor);

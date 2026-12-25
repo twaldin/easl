@@ -167,7 +167,7 @@ actions! {
     Quit => ("terminate", "Quit easl", "Easl", Some(binding("q", PRIMARY)));
     NewBoard => ("newBoard", "New Board…", "File", Some(binding("n", PRIMARY)));
     OpenBoardFolder => ("openBoardFolder", "Open Board Folder…", "File", Some(binding("o", PRIMARY)));
-    CloseBoard => ("closeBoard", "Close Board", "File", Some(binding("w", PRIMARY)));
+    CloseBoard => ("closeBoard", "Close Board", "File", None);
     NewTerminal => ("newTerminal", "New Terminal", "File", Some(binding("t", PRIMARY)));
     NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY_SHIFT)));
     NewBrowser => ("newBrowserTile", "New Browser Tile…", "File", Some(binding("b", PRIMARY_SHIFT)));
@@ -489,7 +489,6 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
     for action in [
         Action::NewBoard,
         Action::OpenBoardFolder,
-        Action::CloseBoard,
         Action::NewNote,
         Action::NewHtml,
         Action::Close,

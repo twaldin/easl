@@ -317,7 +317,7 @@ pub(crate) fn ui_font() -> SharedString {
 
 /// The app's own fonts, as Linux has no one system font: each one's file, family, weight, style and bytes.
 #[cfg(target_os = "linux")]
-pub(crate) const FONTS: [(&str, &str, u16, &str, &[u8]); 7] = [
+pub(crate) const FONTS: [(&str, &str, u16, &str, &[u8]); 8] = [
     ("Inter-Regular.ttf", UI, 400, "normal", include_bytes!("../assets/fonts/Inter-Regular.ttf")),
     ("Inter-Medium.ttf", UI, 500, "normal", include_bytes!("../assets/fonts/Inter-Medium.ttf")),
     ("Inter-SemiBold.ttf", UI, 600, "normal", include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
@@ -325,6 +325,8 @@ pub(crate) const FONTS: [(&str, &str, u16, &str, &[u8]); 7] = [
     ("JetBrainsMono-Bold.ttf", MONO, 700, "normal", include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf")),
     ("JetBrainsMono-Italic.ttf", MONO, 400, "italic", include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf")),
     ("JetBrainsMono-BoldItalic.ttf", MONO, 700, "italic", include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf")),
+    // The icons of prompts, status lines and file lists, for the fonts that lack them.
+    ("SymbolsNerdFont-Regular.ttf", "Symbols Nerd Font", 400, "normal", include_bytes!("../assets/fonts/SymbolsNerdFont-Regular.ttf")),
 ];
 #[cfg(not(target_os = "linux"))]
 pub(crate) const FONTS: [(&str, &str, u16, &str, &[u8]); 0] = [];

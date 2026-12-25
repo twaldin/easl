@@ -380,7 +380,7 @@ def journey(box, viewer, easld, receipt, save, *, toolchain):
             proof.home()
             prove_shortcut(proof, call, describe)
             require(servers(root), "no server")
-            proof.press("ctrl+w")
+            rpc(endpoint, "board.close", board=board["id"])
             gone(root, 5)
             proof.evidence("board_closed", servers_left=0, viewer_runs=proof.window.process.poll() is None)
         rpc(endpoint, "board.open", root=str(root))
