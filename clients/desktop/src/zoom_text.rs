@@ -358,7 +358,8 @@ impl Element for ZoomText {
             window.set_cursor_style(CursorStyle::PointingHand, &*link);
         }
         let lines = spec.lines(Some(at_100(bounds.size.width, spec.zoom)), window, cx);
-        paint(&lines, spec, bounds, window, cx);
+        // In one layer, as GPUI else looks for each glyph whether one before it is under it.
+        window.paint_layer(|window| paint(&lines, spec, bounds, window, cx));
         // Something else asks where the text is.
         if Rc::strong_count(&self.shown.0) > 1 {
             self.shown.0.replace(Some(Laid { lines: lines.lines, origin: bounds.origin, line: spec.line, zoom: spec.zoom }));

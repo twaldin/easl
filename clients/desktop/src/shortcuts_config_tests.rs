@@ -166,7 +166,6 @@ fn board_lifecycle_defaults_do_not_shadow_note_window_or_switcher_commands() {
     for (key, modifiers, action) in [
         ("n", PRIMARY, Action::NewBoard),
         ("o", PRIMARY, Action::OpenBoardFolder),
-        ("w", PRIMARY, Action::CloseBoard),
         ("n", PRIMARY_SHIFT, Action::NewNote),
         ("w", PRIMARY_SHIFT, Action::Close),
         ("o", PRIMARY_SHIFT, Action::OpenBoard),
@@ -175,6 +174,8 @@ fn board_lifecycle_defaults_do_not_shadow_note_window_or_switcher_commands() {
     ] {
         assert_eq!(shortcuts.lookup(&stroke(key, modifiers)), Some(action));
     }
+    // Closing a board closes it for every viewer, which nobody means who would close a tile.
+    assert_eq!(shortcuts.lookup(&stroke("w", PRIMARY)), None);
 }
 
 #[test]

@@ -194,7 +194,7 @@ Use **+** in the board tab strip or press `b` to open the board picker. Click an
 
 - **New Board** (Ctrl+N) creates a folder and opens its board. Enter a name to create it under your home directory, or a new folder path with an existing parent. Inside Git, folders share the repository board.
 - **Open Board** (Ctrl+O) shows recent folders. Select one with ↑/↓ and Enter, type an absolute path or `~/folder`, or choose **Browse**. Choose a directory, not an exported JSON file. `board.open` creates a board if none exists.
-- **Close Board** (Ctrl+W) closes the current board on the host for all viewers. It keeps terminal sessions and the saved board. If the host refuses, the app shows the reason. On success, the app shows the next open board or the empty host.
+- **Close Board**, which has no key unless you give it one, closes the current board on the host for all viewers. It keeps terminal sessions and the saved board. If the host refuses, the app shows the reason. On success, the app shows the next open board or the empty host.
 
 The same commands are in **File**. **Close Window** (Ctrl+Shift+W) closes the app window without closing the board on the host.
 
