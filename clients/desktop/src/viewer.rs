@@ -1371,7 +1371,7 @@ fn drawing(kind: &Kind) -> bool {
 
 /// The size on screen of a tile's title that is `natural` at 100%.
 fn title_size(natural: Pixels, zoom: f32) -> Pixels {
-    (natural * zoom).max(px(LEAST_TITLE.min(TILE_HEADER as f32 * zoom)))
+    (natural * zoom).max(px(LEAST_TITLE.min(TILE_HEADER as f32 * zoom / 1.25)))
 }
 
 struct CardText {
