@@ -5,7 +5,7 @@
 enum ApiParams {
     /// The schema's `version` and the hash of the file this was generated from (`client.attach`).
     static let schemaVersion = 2
-    static let schemaHash = "a7457e12c89f6905"
+    static let schemaHash = "3f1dd8cf47443820"
 
     static let methods: [String: (accepted: [String], required: [String])] = [
         "image.preview": (["id", "maxPixels", "board", "opening", "rev"], ["id", "maxPixels"]),
@@ -21,7 +21,7 @@ enum ApiParams {
         "agent.prompt_epoch": ([], []),
         "app.metrics": (["reset", "watch"], []),
         "app.update": (["mode"], ["mode"]),
-        "board.get": (["board", "viewer", "since", "branch"], []),
+        "board.get": (["board", "viewer", "since", "cursor", "branch"], []),
         "board.undo": (["board", "viewer", "step"], ["viewer", "step"]),
         "board.redo": (["board", "viewer", "step"], ["viewer", "step"]),
         "board.history": (["board", "since", "limit", "kinds"], []),

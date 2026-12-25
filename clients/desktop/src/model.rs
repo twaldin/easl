@@ -109,7 +109,7 @@ pub struct Comparison {
     pub commits: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BoardObject {
     pub id: String,
     pub kind: Kind,
@@ -182,7 +182,7 @@ pub struct BoardObject {
     knowledge: Option<Result<Arc<KnowledgeGraph>, String>>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct TerminalAgent {
     model: Option<String>,
     session_id: Option<String>,
@@ -190,7 +190,7 @@ struct TerminalAgent {
 }
 
 /// A group's members and the way its diagram reads, as a heading: right, down, left, or up.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Group {
     members: Box<[String]>,
     flow: Option<usize>,
@@ -198,7 +198,7 @@ struct Group {
 
 /// Who asks a question, what it offers, and until when, as its props have them; for an open
 /// question, what Needs you shows of it beyond its text.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Waiting {
     /// Whether it still waits on the user.
     open: bool,
@@ -1671,7 +1671,7 @@ pub enum BodyFont {
 }
 
 /// What a tile shows under its header: lines from its props and, for a question, a hint after them.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Body {
     pub font: BodyFont,
     pub lines: Box<[Box<str>]>,
@@ -2007,7 +2007,7 @@ fn integer(value: Option<&Value>) -> Option<f64> {
 
 /// Where a code tile shows each line, for an arrow end bound to it: as the host places a line's
 /// row when it has not read the file, one row per line (`CodeLineY` in `easld/internal/route`).
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct CodeRows {
     /// The tile's content zoom, under its title bar's own size.
     zoom: f64,
@@ -2064,7 +2064,7 @@ pub enum RouteStyle {
 }
 
 /// One end of an arrow, as `ArrowProps` binds it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum End {
     Point([f64; 2]),
     /// An object, and on a code tile, the line whose row the end attaches to.
@@ -2109,7 +2109,7 @@ impl EndWire {
 /// An arrow's route and caption. The wire gives an arrow its ends, its route style, and the bounds
 /// of the route the host drew, not that route's points. The viewer routes between its ends, as
 /// `route` and `avoid` do, once the scene has the objects an arrow binds.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Arrow {
     from: Option<End>,
     to: Option<End>,
@@ -2668,7 +2668,7 @@ pub struct DrawingStyle {
     pub fill: Fill,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
     pub kind: ShapeKind,
     pub color: DrawingColor,
@@ -2686,7 +2686,7 @@ pub struct Shape {
 /// An ink stroke: its points in object-local coordinates, thinned to at most `INK_POINTS` (its
 /// ends and the points where it bends most stay, see `thin`), and the fewer of them it is drawn
 /// with at each zoom.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Stroke {
     points: Box<[[f32; 2]]>,
     /// How far its farthest point lies from its first.
@@ -3173,7 +3173,7 @@ fn validate_rfc3339(text: &str) -> Option<()> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(from = "String")]
 pub enum Kind {
     Terminal,

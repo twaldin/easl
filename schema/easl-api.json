@@ -1456,6 +1456,7 @@
           "board": { "$ref": "#/definitions/Id", "description": "an open local board id or the host board id of an open remote tab. The Mac app forwards remote board.get to its host. Open and stored local ids, including migrated ids, take precedence; a closed local target remains not_found. Several matching remote tabs are ambiguous" },
           "viewer": { "$ref": "#/definitions/ViewerId", "description": "Include only this remote window's retained composer outcome receipts; omitted otherwise." },
           "since": { "type": "integer", "description": "board revision cursor from a previous call" },
+          "cursor": { "type": "string", "description": "easld only, when events.subscribe answered `boardCursor`: the `cursor` of this reader's last reply, whose listing it still holds, or an empty string on its first read. The reply then holds only what differs (see `removed`), or the whole board when the cursor no longer applies. Ignored with `branch` or `since`." },
           "branch": { "type": "string", "description": "only branch `branch`'s part of a repository board: the regions keyed `branch:<branch>` and what they hold, objects whose `ref` is the branch, terminals that started on it (`branch`), and arrows between those" }
         },
         "additionalProperties": false
@@ -1475,6 +1476,8 @@
           "attention": { "type": "array", "items": { "$ref": "#/definitions/AttentionMarker" }, "description": "Unseen markers on the returned objects, sorted by id; omitted when none. A reread replaces the viewer's marker snapshot." },
           "composerReceipts": { "type": "array", "items": { "$ref": "#/definitions/ComposerReceipt" }, "description": "Newest retained composer outcomes for the requested viewer, in order; transient, omitted without viewer or when empty. Each board keeps at most 2000 outcomes across viewers." },
           "changed": { "type": "array", "items": { "$ref": "#/definitions/Id" } },
+          "cursor": { "type": "string", "description": "With `cursor`: opaque; names what the reader holds once it has applied this reply. Pass it to the next read. Omitted for a board of a few objects, which is always listed whole." },
+          "removed": { "type": "array", "items": { "$ref": "#/definitions/Id" }, "description": "With `cursor`: present when `objects` holds only the objects changed since that cursor, arrows routed anew included. Drop these ids, then replace or add `objects`. Absent: `objects` is the whole board. Every other field is always whole." },
           "regions": { "type": "array", "items": { "$ref": "#/definitions/Id" }, "description": "with `branch`: the ids of the branch's regions (groups keyed `branch:<branch>`), `[]` when it has none" }
         }
       }
@@ -2654,7 +2657,7 @@
         "properties": { "board": { "$ref": "#/definitions/Id", "description": "a board owned by this server; an app-local remote tab target is unsupported. Subscribe on the board host instead" }, "events": { "type": "array", "items": { "type": "string" } } },
         "additionalProperties": false
       },
-      "result": { "type": "object", "properties": {} }
+      "result": { "type": "object", "properties": { "boardCursor": { "type": "boolean", "description": "easld only: board.get takes `cursor` and answers with what changed. Omitted by hosts that always send the whole board." } } }
     },
     "viewer.activity": {
       "description": "Optional Mac app host report from a remote board viewer on its board event connection. Requires a subscription to object.updated on this open board. input false registers an attached viewer without resetting idle time; true reports actual user input, never background API requests, terminal output or refreshes. A terminal names the tile receiving real keyboard, paste or drop input through its SSH/zmx attachment. Sessions end when the connection, board or terminal ends. Viewers coalesce reports with a trailing report so the final input keeps its full idle-protection window. Unknown-method errors on older servers disable this optional reporting without affecting viewing or input. Not forwarded by easld.",
