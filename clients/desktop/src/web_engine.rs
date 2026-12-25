@@ -1114,6 +1114,9 @@ impl Page {
         if let Some([w, h]) = view.frame(self.lease.client.display) {
             (format["maxWidth"], format["maxHeight"]) = (w.into(), h.into());
         }
+        // Otherwise Chrome drops what it draws while three frames wait to be painted. If that is the last
+        // of a scroll, the tile stays at the one before.
+        format["sendLastFrame"] = true.into();
         self.post("Page.stopScreencast", json!({}));
         self.post("Page.startScreencast", format);
     }

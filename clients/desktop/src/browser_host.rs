@@ -2911,11 +2911,13 @@ impl Live {
         cast.fast = 0;
         cast.last = None;
         self.page.post("Page.stopScreencast", json!({}));
+        // Without `sendLastFrame`, Chrome drops what it draws while three frames wait to be painted, and the
+        // tile stays at the one before if that was the last.
         self.page.post("Page.startScreencast", match cast.now {
             None => return,
-            Some(Format::Still) => json!({"format": "png"}),
-            Some(Format::Moving) => json!({"format": "jpeg", "quality": 90}),
-            Some(Format::Streamed) => json!({"format": "jpeg", "quality": 80}),
+            Some(Format::Still) => json!({"format": "png", "sendLastFrame": true}),
+            Some(Format::Moving) => json!({"format": "jpeg", "quality": 90, "sendLastFrame": true}),
+            Some(Format::Streamed) => json!({"format": "jpeg", "quality": 80, "sendLastFrame": true}),
         });
     }
 
