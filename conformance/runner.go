@@ -383,6 +383,7 @@ func (r rawRecord) normalized(norm *normalizer, scenarioIgnore map[string]string
 			// easld only: what of the protocol its subscribers may use.
 			result, _ := resp["result"].(map[string]any)
 			delete(result, "boardCursor")
+			delete(result, "boardRoutes")
 		}
 		rec.Response = resp
 	}

@@ -2,6 +2,7 @@ package router
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/route"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
@@ -17,24 +19,29 @@ import (
 type cursorReader struct {
 	cursor  string
 	objects map[string]any
+	routes  map[string]any // arrows' lines, by id
 	partial int
 }
 
 func (c *cursorReader) read(t *testing.T, r *Router, board string) {
 	t.Helper()
-	reply := callOK(t, r, "board.get", map[string]any{"board": board, "cursor": c.cursor})
+	reply := callOK(t, r, "board.get", map[string]any{"board": board, "cursor": c.cursor, "routes": true})
 	c.cursor = reply["cursor"].(string)
 	if removed, ok := reply["removed"].([]any); ok {
 		c.partial++
 		for _, id := range removed {
 			delete(c.objects, id.(string))
+			delete(c.routes, id.(string))
 		}
 	} else {
-		c.objects = map[string]any{}
+		c.objects, c.routes = map[string]any{}, map[string]any{}
 	}
 	for _, o := range reply["objects"].([]any) {
-		c.objects[o.(map[string]any)["id"].(string)] = o
+		id := o.(map[string]any)["id"].(string)
+		c.objects[id] = o
+		delete(c.routes, id)
 	}
+	maps.Copy(c.routes, reply["routes"].(map[string]any))
 }
 
 // Readers that apply board.get's changes hold what a whole board.get lists, whatever was written
@@ -159,12 +166,17 @@ func TestCursorReadsAddUpToTheWholeBoard(t *testing.T) {
 				}
 				reader.read(t, r, b.ID())
 				whole := map[string]any{}
-				for _, o := range callOK(t, r, "board.get", map[string]any{"board": b.ID()})["objects"].([]any) {
+				reply := callOK(t, r, "board.get", map[string]any{"board": b.ID(), "routes": true})
+				for _, o := range reply["objects"].([]any) {
 					whole[o.(map[string]any)["id"].(string)] = o
 				}
 				if !model.Equal(reader.objects, whole) {
 					t.Fatalf("seed %d step %d (%s), reader %d: holds %d objects, the board %d: %v",
 						seed, step, did, i, len(reader.objects), len(whole), differing(reader.objects, whole))
+				}
+				if routes := reply["routes"].(map[string]any); !model.Equal(reader.routes, routes) {
+					t.Fatalf("seed %d step %d (%s), reader %d: holds %d lines, the board %d: %v",
+						seed, step, did, i, len(reader.routes), len(routes), differing(reader.routes, routes))
 				}
 			}
 		}
@@ -296,6 +308,62 @@ func TestACursorReadListsWhatChanged(t *testing.T) {
 	plain := callOK(t, r, "board.get", map[string]any{"board": b.ID()})
 	if plain["cursor"] != nil || plain["removed"] != nil || count(plain) != all {
 		t.Fatalf("a read without a cursor changed: %v", plain)
+	}
+}
+
+// board.get's `routes` are the listed `avoid` arrows' lines as the board draws them, whose bounds are
+// their frames: only when asked for, none for an arrow without a line, and left out whole when the
+// reply might pass the line limit, however long the rest of it is.
+func TestBoardGetRoutes(t *testing.T) {
+	r, b := openArrowBoard(t, arrowBoardObjects(2, 48, 21))
+	get := map[string]any{"board": b.ID()}
+	if reply := callOK(t, r, "board.get", get); reply["routes"] != nil {
+		t.Fatalf("routes nobody asked for: %v", reply["routes"])
+	}
+	get["routes"] = true
+	reply := callOK(t, r, "board.get", get)
+	routes := reply["routes"].(map[string]any)
+	avoid, lineless := 0, 0
+	for _, o := range reply["objects"].([]any) {
+		o := o.(map[string]any)
+		id := o["id"].(string)
+		line, routed := routes[id].([]any)
+		if o["type"] != "arrow" || o["props"].(map[string]any)["route"] != "avoid" {
+			if routed {
+				t.Errorf("%s, a %v, has a line", id, o["type"])
+			}
+			continue
+		}
+		avoid++
+		path := b.ArrowPaths([]string{id})[id]
+		if len(path) == 0 {
+			lineless++
+			if routed {
+				t.Errorf("%s isn't drawn, yet has the line %v", id, line)
+			}
+			continue
+		}
+		points := make([]any, len(path))
+		for i, p := range path {
+			points[i] = p.JSON()
+		}
+		if !model.Equal(line, points) {
+			t.Errorf("%s has the line %v, drawn %v", id, line, path)
+		}
+		if frame := route.Bounds(path).JSON(); !model.Equal(o["frame"], frame) {
+			t.Errorf("%s has the frame %v, its line %v", id, o["frame"], frame)
+		}
+	}
+	if avoid < 10 || lineless == 0 {
+		t.Fatalf("%d avoid arrows, %d without a line", avoid, lineless)
+	}
+	line, err := swiftjson.Encode(reply["objects"], false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.MaxLine = len(line) + 5000
+	if tight := callOK(t, r, "board.get", get); tight["routes"] != nil || !model.Equal(tight["objects"], reply["objects"]) {
+		t.Fatalf("a board at the line limit answers routes %v", tight["routes"])
 	}
 }
 
