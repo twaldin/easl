@@ -25,7 +25,10 @@ func (b *Board) cursor() string {
 	return fmt.Sprintf("%s.%014x.%014x", b.opening, b.revision, b.reads)
 }
 
-// readCursor is the revision and the read cursor names, false unless this opening gave it.
+// readCursor is the revision and the read cursor names, false for one of another opening or that names
+// a revision or a read this one hasn't had (ListSince counts reads from 1). A cursor is opaque and
+// names a random opening, so one that passes and wasn't given was made up by its reader, and misleads
+// only that reader: easld keeps no list of those it gave, which would grow with every read.
 func (b *Board) readCursor(cursor string) (revision, read int, ok bool) {
 	numbers, ok := strings.CutPrefix(cursor, b.opening+".")
 	if !ok || len(numbers) != cursorNumbers-1 || numbers[14] != '.' {
@@ -34,7 +37,7 @@ func (b *Board) readCursor(cursor string) (revision, read int, ok bool) {
 	first, err := strconv.ParseInt(numbers[:14], 16, 64)
 	second, err2 := strconv.ParseInt(numbers[15:], 16, 64)
 	revision, read = int(first), int(second)
-	return revision, read, err == nil && err2 == nil && revision <= b.revision && read <= b.reads
+	return revision, read, err == nil && err2 == nil && revision <= b.revision && 1 <= read && read <= b.reads
 }
 
 // ListSince is what a reader that holds what cursor named lacks of listed, every object of the

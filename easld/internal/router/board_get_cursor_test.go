@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
@@ -36,13 +39,16 @@ func (c *cursorReader) read(t *testing.T, r *Router, board string) {
 
 // Readers that apply board.get's changes hold what a whole board.get lists, whatever was written
 // between their reads and however many reads others made: arrows routed anew by a tile that moved,
-// deletes and the arrows they detach, undos that bring an object back, batches, and refused ones.
+// deletes and the arrows they detach, undos that bring an object back and redos, batches, and refused
+// ones, regrouped tiles, new arrows, tiles restacked, attention raised, and the board closed and
+// opened again, or easld restarted, after which every reader's cursor names nothing.
 func TestCursorReadsAddUpToTheWholeBoard(t *testing.T) {
 	const viewer = "vw_cursorreads"
-	for seed := range uint64(3) {
+	all, partial := map[string]int{}, make([]int, 3)
+	for seed := range uint64(6) {
 		r, b := openArrowBoard(t, arrowBoardObjects(seed, 24, 10))
 		rng := rand.New(rand.NewPCG(seed, 1))
-		readers := []*cursorReader{{}, {}}
+		readers := []*cursorReader{{}, {}, {}}
 		pick := func(types ...model.ObjectType) string {
 			var ids []string
 			for id, o := range b.Objects() {
@@ -56,6 +62,7 @@ func TestCursorReadsAddUpToTheWholeBoard(t *testing.T) {
 			}
 			return ids[rng.IntN(len(ids))]
 		}
+		var group string
 		tiles := []model.ObjectType{model.Note, model.HTML, model.Shape, model.Terminal, model.Code}
 		accepted := map[string]int{}
 		call := func(did, method string, params map[string]any) {
@@ -77,7 +84,8 @@ func TestCursorReadsAddUpToTheWholeBoard(t *testing.T) {
 		for step := range 60 {
 			note, tile := pick(model.Note), pick(tiles...)
 			var did string
-			switch did = []string{"text", "move", "delete", "create", "batch", "refused batch", "undo", "nothing"}[rng.IntN(8)]; did {
+			switch did = []string{"text", "move", "delete", "create", "batch", "refused batch", "undo", "nothing", "text", "move", "delete", "undo",
+				"redo", "regroup", "arrow", "restack", "resize", "arrow route", "attention", "reopen", "restart"}[rng.IntN(21)]; did {
 			case "text":
 				if note != "" {
 					call(did, "object.update", map[string]any{"id": note, "props": map[string]any{"markdown": fmt.Sprint("step ", step)}})
@@ -105,16 +113,49 @@ func TestCursorReadsAddUpToTheWholeBoard(t *testing.T) {
 					}
 					call(did, "object.batch", map[string]any{"board": b.ID(), "ops": ops})
 				}
-			case "undo":
-				call(did, "board.undo", map[string]any{"board": b.ID(), "viewer": viewer, "step": lastDelete})
+			case "undo", "redo":
+				call(did, "board."+did, map[string]any{"board": b.ID(), "viewer": viewer, "step": lastDelete})
+			case "regroup":
+				if group = pick(model.Group); group == "" {
+					call(did, "object.create", map[string]any{"board": b.ID(), "type": "group", "props": map[string]any{"title": "g", "members": []any{note, tile}}})
+				} else {
+					call(did, "object.update", map[string]any{"id": group, "props": map[string]any{"members": []any{note, tile}}})
+				}
+			case "arrow":
+				call(did, "object.create", map[string]any{"board": b.ID(), "type": "arrow", "props": map[string]any{
+					"from": map[string]any{"object": note}, "to": map[string]any{"object": tile}, "route": "avoid", "label": fmt.Sprint("step ", step)}})
+			case "restack":
+				call(did, "object.update", map[string]any{"id": tile, "z": float64(rng.IntN(100))})
+			case "resize":
+				params := move(tile)
+				params["frame"].(map[string]any)["w"] = float64(120 + rng.IntN(500))
+				call(did, "object.update", params)
+			case "arrow route":
+				if arrow := pick(model.Arrow); arrow != "" {
+					call(did, "object.update", map[string]any{"id": arrow, "props": map[string]any{"route": []string{"straight", "orthogonal", "avoid"}[rng.IntN(3)]}})
+				}
+			case "attention":
+				call(did, "view.attention", map[string]any{"id": tile, "message": fmt.Sprint("step ", step)})
+			case "reopen":
+				call(did, "board.close", map[string]any{"board": b.ID()})
+				callOK(t, r, "board.open", map[string]any{"root": b.Root()})
+				b, _ = r.reg.Board(b.ID())
+			case "restart":
+				accepted[did]++
+				r.reg.Flush()
+				reg := board.NewRegistry(r.reg.Store.Dir, time.Hour, "")
+				t.Cleanup(func() { reg.Store.Cancel(b.ID()) })
+				r = New(reg)
+				callOK(t, r, "board.open", map[string]any{"root": b.Root()})
+				b, _ = reg.Board(b.ID())
 			}
 			// Routing may take a few reads to come out steady: let it, then compare one routing.
 			for range 4 {
 				callOK(t, r, "board.get", map[string]any{"board": b.ID()})
 			}
 			for i, reader := range readers {
-				if i == 1 && rng.IntN(3) > 0 {
-					continue // this one falls behind
+				if i > 0 && rng.IntN(3*i*i) > 0 {
+					continue // these fall behind, the last by a dozen changes and more
 				}
 				reader.read(t, r, b.ID())
 				whole := map[string]any{}
@@ -127,16 +168,71 @@ func TestCursorReadsAddUpToTheWholeBoard(t *testing.T) {
 				}
 			}
 		}
-		for _, did := range []string{"text", "move", "delete", "create", "batch", "undo"} {
-			if accepted[did] == 0 {
-				t.Fatalf("seed %d: no %s was accepted: %v", seed, did, accepted)
-			}
-		}
 		if accepted["refused batch"] > 0 {
 			t.Fatalf("seed %d: a batch deleting an absent object was accepted", seed)
 		}
-		if readers[0].partial < 40 || readers[1].partial == 0 {
-			t.Fatalf("seed %d: only %d and %d reads were partial", seed, readers[0].partial, readers[1].partial)
+		for i, reader := range readers {
+			partial[i] += reader.partial
+		}
+		for did, n := range accepted {
+			all[did] += n
+		}
+	}
+	for _, did := range []string{"text", "move", "delete", "create", "batch", "undo", "redo", "regroup", "arrow", "restack", "resize", "arrow route",
+		"attention", "reopen", "restart"} {
+		if all[did] == 0 {
+			t.Fatalf("no %s was accepted: %v", did, all)
+		}
+	}
+	if partial[0] < 240 || partial[1] < 40 || partial[2] < 10 {
+		t.Fatalf("only %v reads were partial", partial)
+	}
+}
+
+// Readers and a writer at once: once the writer stops, each reader's next read leaves it the whole board.
+func TestCursorReadsWhileTheBoardIsWritten(t *testing.T) {
+	objects := arrowBoardObjects(4, 40, 12)
+	r, b := openArrowBoard(t, objects)
+	var wg sync.WaitGroup
+	written := make(chan struct{})
+	readers := []*cursorReader{{}, {}, {}, {}}
+	for _, reader := range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				reader.read(t, r, b.ID())
+				select {
+				case <-written:
+					return
+				default:
+				}
+			}
+		}()
+	}
+	for i, o := range objects[:40] {
+		switch i % 4 {
+		case 0:
+			callOK(t, r, "object.delete", map[string]any{"id": o.ID})
+		case 1:
+			callOK(t, r, "object.create", map[string]any{"board": b.ID(), "type": "note", "props": map[string]any{"markdown": fmt.Sprint("made ", i)}})
+		default:
+			callOK(t, r, "object.update", map[string]any{"id": o.ID, "frame": map[string]any{"x": o.Frame.X + 300, "y": o.Frame.Y - 200, "w": o.Frame.W, "h": o.Frame.H}})
+		}
+	}
+	close(written)
+	wg.Wait()
+	for range 4 { // routing settles
+		callOK(t, r, "board.get", map[string]any{"board": b.ID()})
+	}
+	whole := map[string]any{}
+	for _, o := range callOK(t, r, "board.get", map[string]any{"board": b.ID()})["objects"].([]any) {
+		whole[o.(map[string]any)["id"].(string)] = o
+	}
+	for i, reader := range readers {
+		reader.read(t, r, b.ID())
+		if !model.Equal(reader.objects, whole) {
+			t.Fatalf("reader %d: %v", i, differing(reader.objects, whole))
 		}
 	}
 }
@@ -191,7 +287,8 @@ func TestACursorReadListsWhatChanged(t *testing.T) {
 	if after := read(cursor); count(after) != 1 || after["objects"].([]any)[0].(map[string]any)["id"] != id {
 		t.Fatalf("one object changed, yet the read lists %v", after["objects"])
 	}
-	for _, stale := range []string{"x", "other" + cursor, cursor[:len(cursor)-1] + "f", cursor + "0"} {
+	readZero := b.Opening() + ".00000000000001.00000000000000" // reads count from 1
+	for _, stale := range []string{"x", "other" + cursor, cursor[:len(cursor)-1] + "f", cursor + "0", readZero} {
 		if reply := read(stale); reply["removed"] != nil || count(reply) != all {
 			t.Errorf("cursor %q lists %d of %d objects, removed %v", stale, count(reply), all, reply["removed"])
 		}
