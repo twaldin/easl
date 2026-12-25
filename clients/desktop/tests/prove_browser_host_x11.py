@@ -327,18 +327,20 @@ def files(proof, tile):
     proof.passed("files", up="order.txt", down=saved.name)
 
 
+def bright(proof, blank, wanted=True):
+    """Wait until the window shows the page, which is white at `blank` and which a dialog of the app dims."""
+    proof.wait("the page in view" if wanted else "a dialog over the page", lambda: require(
+        (min(proof.window.capture().getpixel(blank)) > 200) == wanted, "the window looks as it did"), 20)
+
+
 def asked(proof, tile, element):
-    """Press what makes the app ask, and wait for its dialog, which dims the white page. Returns the wait for its end."""
+    """Press what makes the app ask, and wait for its dialog. Returns where the page is white without one."""
+    # A page that asks answers nothing else meanwhile.
     blank = proof.spot(tile, "h1")
-
-    def dims(dark):
-        proof.wait("a dialog" if dark else "no dialog", lambda: require(
-            (max(proof.window.capture().getpixel(blank)) < 200) == dark, "the page looks as it did"))
-
-    dims(False)
+    bright(proof, blank)
     proof.press(tile, element)
-    dims(True)
-    return lambda: dims(False)
+    bright(proof, blank, False)
+    return blank
 
 
 def answers(proof, tile):
@@ -360,13 +362,13 @@ def links(proof, tile, opened):
         ("#chat", "slack:channel", "Return", ["mailto:ada@example.com", "slack:channel"]),
     ):
         before = opened.read_text().split()
-        closed = asked(proof, tile, link)
+        blank = asked(proof, tile, link)
         quiet_enough(proof)
         require(opened.read_text().split() == before, f"{url} opened before the user answered")
         if link == "#mail" and key == "Escape":
             proof.shot("link")
         proof.key(key)
-        closed()
+        bright(proof, blank)
         proof.wait(f"{url} after {key}", lambda: require(opened.read_text().split() == there, opened.read_text()))
     require(set(proof.browsers()) == {tile}, "a link of another app left a tile")
     proof.press(tile, "#name")
@@ -452,7 +454,7 @@ def moves(proof, tile, site):
 
 
 def watched(proof, tile, viewer, display, env, link, stack):
-    """Another viewer shows the page, as any browser tile of another machine, and its user can press in it."""
+    """Another viewer shows the page, as any browser tile of another machine, and its user can press and type in it."""
     config = proof.box.home / "second-config"
     config.mkdir()
     first, env = proof.window, dict(env, EASL_DESKTOP_CONFIG_DIR=str(config))
@@ -462,16 +464,24 @@ def watched(proof, tile, viewer, display, env, link, stack):
         until("board ready", guest, lambda: require("board.get loaded " in log.read_text(), "board not loaded"))
         proof.window.xdo("windowraise", proof.window.id, "windowfocus", proof.window.id)
 
-        def pressed():
-            proof.press(tile, "h1")
-            require(proof.eval(tile, "presses.textContent"), "the press did not arrive")
-
-        proof.wait("a press from the second viewer", pressed, 20)
+        # Two presses on a tile that shows nothing yet open its details.
+        blank = proof.spot(tile, "h1")
+        bright(proof, blank)
+        proof.press(tile, "h1")
+        proof.wait("a press from the second viewer", lambda: require(
+            proof.eval(tile, "presses.textContent"), "the press did not arrive"))
+        proof.press(tile, "#name")
+        proof.key("ctrl+a")
+        proof.type("from afar")
+        proof.wait("keys from the second viewer", lambda: require(
+            (now := proof.eval(tile, "document.querySelector('#name').value")) == "from afar", now))
+        quiet_enough(proof)
+        bright(proof, blank)
         proof.shot("second-viewer")
         proof.box.stop(guest)
     proof.window = first
     require(proof.eval(tile, "document.title") == "Orders", "the page went with the second viewer")
-    proof.passed("second_viewer", presses=True)
+    proof.passed("second_viewer", presses=True, types=True)
 
 
 def quiet_enough(proof):

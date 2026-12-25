@@ -1,5 +1,9 @@
 # Easl desktop
 
+![An easl board on Linux with made-up work: two agent terminals, a live web page, a question to answer, a chart, code and a note. The panel at the right lists what needs you, agents, pull requests, tickets and Slack.](../../docs/media/desktop.webp)
+
+To use it, [install it](#install-and-launch) and press H for the panel.
+
 This standalone Rust workspace opens API v2 boards in a native GPUI window. On Unix it can start a local `easld`, create boards, reopen recent folders, and close boards. The host saves the boards. The app shows board objects, live terminals, and live browser tiles, with static previews when live content is unavailable. On a connected `easld` board, you can move and resize previews, draw shapes and arrows, create terminals, create, edit, and delete notes, rename groups, edit a shape's text, delete other objects, undo or redo those edits, and answer open asks. Find and the inspector are read-only.
 
 The board uses neutral grays on near-black. Groups and tiles have a title and a quiet border. Zoomed out, tiles have a square outline with at least 3:1 contrast and their name inside, at a size you can read, where it fits; groups have theirs above. A selected tile, group, shape, or arrow has a 2 px accent ring. Tile bodies show up to 40 whole rows at once. Text is antialiased in grayscale on every platform. `src/palette.rs` holds the colors; its tests check contrast and keep the grays untinted.

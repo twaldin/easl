@@ -387,9 +387,8 @@ impl Stream {
         let mut flow = lock(&self.flow);
         let events = flow.fresh(events);
         let Some(last) = events.last().map(seq) else {
-            let accepted = flow.accepted;
             drop(flow);
-            return reply.ok(json!({"accepted": accepted}));
+            return reply.ok(json!({"accepted": 0}));
         };
         if self.batches.is_full() {
             drop(flow);
@@ -401,6 +400,7 @@ impl Stream {
         if events.iter().any(acts) {
             flow.acted = Some(Instant::now());
         }
+        let accepted = events.len();
         let copies = events.iter().any(|event| event["kind"] == "command" && event["name"] == "copy");
         let (copy, reply) = if copies { (Some(reply), None) } else { (None, Some(reply)) };
         let document = self.tab.upgrade().and_then(|tab| tab.live()).map(|live| live.document());
@@ -408,7 +408,7 @@ impl Stream {
         let _ = self.batches.try_send(Batch { events, last, document, copy });
         drop(flow);
         if let Some(reply) = reply {
-            reply.ok(json!({"accepted": last}));
+            reply.ok(json!({"accepted": accepted}));
         }
     }
 
@@ -446,7 +446,7 @@ impl Stream {
             lock(&self.flow).delivered = batch.last;
             if let Some(reply) = batch.copy {
                 match selected {
-                    Some(text) => reply.ok(json!({"accepted": batch.last, "text": text})),
+                    Some(text) => reply.ok(json!({"accepted": batch.events.len(), "text": text})),
                     None => reply.error("unavailable", "the page's selection couldn't be read; the batch's input was accepted"),
                 }
             }

@@ -314,7 +314,9 @@ impl Browsers {
         let count = self.failed.len();
         self.failed.retain(|_, drawer| !changed(drawer));
         let mut redraw = self.failed.len() != count;
-        for job in self.jobs.iter_mut().flatten() {
+        // The first list is no news to a page that streams already.
+        let known = self.drawers_known;
+        for job in self.jobs.iter_mut().flatten().filter(|_| known) {
             if changed(&job.drawer) && job.input.is_some() {
                 job.cancel();
                 job.clear_picture(window);
