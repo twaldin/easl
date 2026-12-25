@@ -77,6 +77,8 @@ Download your platform's archive from a [`desktop-v*` release](https://github.co
 
 Unzip `easl-desktop-macos-arm64.zip`, move `easl-desktop.app` to Applications, and open it in Finder. The release's notes say whether its app is notarized. macOS may block one that is not. If you have verified the archive and trust its source, try to open it, then use **Open Anyway** in **System Settings → Privacy & Security** if macOS offers it.
 
+The macOS archive has no `easld`. For boards on this Mac, open the Mac app too: Easl Desktop shows its boards while it runs. It never starts an `easld` on boards that the Mac app had last, because their agents would run twice.
+
 To use the CLI, run `/Applications/easl-desktop.app/Contents/MacOS/easl-desktop --help` in Terminal.
 
 ### Linux (x64)
