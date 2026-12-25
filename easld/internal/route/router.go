@@ -93,13 +93,7 @@ type Result struct {
 // been routed with `last` as Settled: all a routing takes from the last is its memo, and r's came
 // out as last's went in (routes bit for bit, what kept compares by value).
 func (r *Result) Steady(last *Result) bool {
-	if last == nil {
-		return false
-	}
-	a, b := r.memo, last.memo
-	return maps.Equal(a.obstacles, b.obstacles) && maps.Equal(a.regions, b.regions) && maps.Equal(a.ends, b.ends) &&
-		maps.Equal(a.flows, b.flows) && maps.EqualFunc(a.centerlines, b.centerlines, samePath) &&
-		maps.EqualFunc(a.sketches, b.sketches, samePath)
+	return last != nil && r.memo.equal(&last.memo)
 }
 
 // samePath: the same points bit for bit.
@@ -117,6 +111,12 @@ type memo struct {
 	flows       map[string]Flow
 	obstacles   map[string]Rect
 	regions     map[string]Rect
+}
+
+func (m *memo) equal(o *memo) bool {
+	return maps.Equal(m.obstacles, o.obstacles) && maps.Equal(m.regions, o.regions) && maps.Equal(m.ends, o.ends) &&
+		maps.Equal(m.flows, o.flows) && maps.EqualFunc(m.centerlines, o.centerlines, samePath) &&
+		maps.EqualFunc(m.sketches, o.sketches, samePath)
 }
 
 // Tuning.
@@ -151,7 +151,11 @@ var leaderReaches = []float64{24, 44, 72, 96, 120, 160}
 // Route routes and labels every connector. With `previous` (this board's last routing), an arrow
 // whose ends, flow, and surroundings haven't changed keeps its route; tracks and labels are
 // placed afresh.
-func (r Router) Route(previous *Result) *Result {
+func (r Router) Route(previous *Result) *Result { return r.route(previous, 1) }
+
+// route is Route, planned on from its own plan until that comes out as it went in, `plans` times at
+// most: the arrows moved to another side may move the ports of others there, which the next plan sees.
+func (r Router) route(previous *Result, plans int) *Result {
 	routes := make([][]Point, len(r.Connectors))
 	for i, c := range r.Connectors {
 		routes[i] = c.Path
@@ -167,6 +171,11 @@ func (r Router) Route(previous *Result) *Result {
 	flows := r.flows(pending)
 	m := memo{centerlines: map[string][]Point{}, sketches: map[string][]Point{}, ends: map[string][2]ArrowEnd{},
 		flows: map[string]Flow{}, obstacles: map[string]Rect{}, regions: map[string]Rect{}}
+	for _, index := range pending {
+		c := r.Connectors[index]
+		m.ends[c.ID] = [2]ArrowEnd{c.From, c.To}
+		m.flows[c.ID] = flows[index]
+	}
 	for _, o := range r.Obstacles {
 		m.obstacles[o.ID] = o.Rect
 	}
@@ -184,19 +193,27 @@ func (r Router) Route(previous *Result) *Result {
 			prev = &previous.memo
 		}
 		planner := newPlanner(r, around)
-		for index, path := range planner.solve(pending, flows, r.kept(pending, flows, prev)) {
-			c := r.Connectors[index]
+		var plan map[int]planned
+		for range plans {
+			plan = planner.solve(pending, flows, r.kept(pending, flows, prev))
+			m.centerlines, m.sketches = map[string][]Point{}, map[string][]Point{}
+			for index, path := range plan {
+				id := r.Connectors[index].ID
+				m.centerlines[id], m.sketches[id] = path.points, path.sketch
+				if path.sketch == nil {
+					m.sketches[id] = path.points
+				}
+			}
+			if prev != nil && m.equal(prev) {
+				break
+			}
+			last := m
+			prev = &last
+		}
+		for index, path := range plan {
 			// Nudging moves routes in place; the memo keeps them as planned.
 			routes[index] = append([]Point(nil), path.points...)
 			movable[index] = path.nudges
-			m.centerlines[c.ID] = path.points
-			if path.sketch != nil {
-				m.sketches[c.ID] = path.sketch
-			} else {
-				m.sketches[c.ID] = path.points
-			}
-			m.ends[c.ID] = [2]ArrowEnd{c.From, c.To}
-			m.flows[c.ID] = flows[index]
 		}
 	}
 	soft := r.softLines()
