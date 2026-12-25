@@ -27,7 +27,7 @@ use std::{
 /// The most events that one call brings, and the most calls that wait for the page.
 const BATCH: usize = 128;
 const QUEUE: usize = 32;
-/// What a stream may have to say before its viewer is there to hear it.
+/// What a stream may have to say before its viewer is there to hear it. One with more to say ends.
 const EARLY: usize = 32;
 const EARLY_BYTES: usize = 256 * 1024;
 /// How long the page has to take a batch, and to say what is selected in it.
@@ -256,10 +256,19 @@ impl Stream {
             self.link.event(event, self.link.board(), data);
             return;
         }
+        if self.batches.is_closed() {
+            return;
+        }
         flow.early_bytes += data.to_string().len();
         if flow.early.len() < EARLY && flow.early_bytes <= EARLY_BYTES {
             flow.early.push((event, data));
+            return;
         }
+        // The page would wait for good for the answer to a dialog that its viewer never saw. Its
+        // tile may be locked here, so `deliver` ends the stream.
+        let closed = json!({"stream": self.id, "kind": "closed", "reason": "the page said too much at once"});
+        flow.early = vec![("surface.notice", closed)];
+        self.batches.close();
     }
 
     pub(super) fn dialog(&self, dialog: &Dialog) {
@@ -387,6 +396,11 @@ impl Stream {
             Err(failure) => return reply.finish(Err::<Value, _>(failure)),
         };
         let mut flow = lock(&self.flow);
+        // It may have ended since the call found it.
+        if flow.closed || self.batches.is_closed() {
+            drop(flow);
+            return reply.error("not_found", format!("stream {} has ended; nothing in this batch was accepted", self.id));
+        }
         let events = flow.fresh(events);
         let Some(last) = events.last().map(seq) else {
             drop(flow);
@@ -406,7 +420,7 @@ impl Stream {
         let copies = events.iter().any(|event| event["kind"] == "command" && event["name"] == "copy");
         let (copy, reply) = if copies { (Some(reply), None) } else { (None, Some(reply)) };
         let seen = self.tab.upgrade().and_then(|tab| tab.live()).map(|live| (Arc::downgrade(&live), live.document()));
-        // It has room, as only this connection fills it.
+        // It has room, as only this connection fills it, and is open while this holds the flow.
         let _ = self.batches.try_send(Batch { events, last, seen, copy });
         drop(flow);
         if let Some(reply) = reply {

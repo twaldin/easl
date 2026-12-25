@@ -56,8 +56,14 @@ fn tile() -> Tile {
 
 /// A tile with a page that no browser has, and the calls that the page gets.
 pub(in crate::viewer) fn open() -> (BrowserHost, Arc<Tab>, Arc<Live>, Receiver<web_engine::Queued>) {
+    open_on(easl_desktop::Link::Relay(easl_desktop::Relay::command("a").unwrap()))
+}
+
+/// The same on a board of `link`, which the app shows.
+pub(in crate::viewer) fn open_on(link: easl_desktop::Link) -> (BrowserHost, Arc<Tab>, Arc<Live>, Receiver<web_engine::Queued>) {
     let (host, _) = BrowserHost::new(Arc::default(), Some("/dev/null".into()));
-    let board = BoardKey::new(easl_desktop::Link::Relay(easl_desktop::Relay::command("a").unwrap()), "brd_a".into());
+    let board = BoardKey::new(link, "brd_a".into());
+    *lock(&host.0.shown) = Some(board.clone());
     let tab = host.0.put(&board, "obj_a", tile());
     let (live, queued) = page(&host, None);
     *lock(&live.tab) = Arc::downgrade(&tab);
@@ -98,13 +104,13 @@ fn local(tab: &Tab) -> Receiver<Output> {
     outputs
 }
 
-fn hear(live: &Arc<Live>, method: &str, params: Value) {
+pub(in crate::viewer) fn hear(live: &Arc<Live>, method: &str, params: Value) {
     live.page.feed(method, params);
     let event = smol::block_on(live.page.event()).unwrap();
     live.hear(event);
 }
 
-fn calls(queued: &Receiver<web_engine::Queued>) -> Vec<(String, Value)> {
+pub(in crate::viewer) fn calls(queued: &Receiver<web_engine::Queued>) -> Vec<(String, Value)> {
     std::iter::from_fn(|| queued.try_recv().ok()).map(|call| {
         let mut call = sent(&call);
         (call["method"].as_str().unwrap().to_owned(), call["params"].take())
@@ -164,6 +170,24 @@ fn what_waits_behind_a_paste_does_not_reach_another_page() {
     };
     assert_eq!(given(false), ["pasted", "typed", "mouseReleased"]);
     assert_eq!(given(true), ["mouseReleased"], "a button stays down, or the new page was typed into");
+}
+
+/// Its tile goes with a window that closed itself, but not with one that failed.
+#[test]
+fn a_page_that_says_too_much_has_not_closed_its_window() {
+    for floods in [false, true] {
+        let (_host, _, live, _calls) = open();
+        go_to(&live, "https://example.com/");
+        if floods {
+            // One more than wait for the app to hear them.
+            for _ in 0..=4096 {
+                live.page.feed("Page.loadEventFired", json!({}));
+            }
+        }
+        live.page.destroy();
+        smol::block_on(live.clone().run(None));
+        assert_eq!((live.is_over(), live.closed_itself()), (true, !floods));
+    }
 }
 
 /// A tile that is another person's from now on must not go on with the sign-ins of the last one.

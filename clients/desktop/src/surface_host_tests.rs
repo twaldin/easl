@@ -72,6 +72,84 @@ fn input_that_waits_does_not_reach_another_page() {
     assert_eq!(batch.meant(&next).count(), 0, "it was done with the sign-ins of another profile");
 }
 
+/// A viewer that asked for the page, and has not said that it is ready for it.
+#[cfg(unix)]
+mod early {
+    use super::*;
+    use easl_desktop::{Link, client_link::{ClientLink, Identity, Service}};
+    use std::{io::{BufRead, BufReader, Write}, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}};
+
+    /// Leaves each call to the test.
+    struct Calls(Sender<(Call, Reply)>);
+
+    impl Service for Calls {
+        fn serves(&self) -> Vec<&'static str> {
+            Streams::SERVES.to_vec()
+        }
+
+        fn call(&self, call: Call, reply: Reply) {
+            let _ = self.0.try_send((call, reply));
+        }
+    }
+
+    struct Wire(BufReader<UnixStream>);
+
+    impl Wire {
+        fn read(&mut self) -> Value {
+            let mut line = String::new();
+            self.0.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        fn write(&mut self, line: Value) {
+            self.0.get_mut().write_all(format!("{line}\n").as_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stream_that_loses_what_its_page_said_ends_and_takes_no_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("easl.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = Link::Socket(socket);
+        let (host, tab, live, queued) = pages::open_on(link.clone());
+        let (send, asked) = channel::unbounded();
+        let (_client, worker) = ClientLink::new(link, "brd_a", Arc::new(Identity::claim(None)), vec![Arc::new(Calls(send))]);
+        let _worker = smol::spawn(worker);
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut wire = Wire(BufReader::new(stream));
+        let attach = wire.read();
+        wire.write(json!({"id": attach["id"], "ok": true, "result": {}}));
+
+        let events = ["surface.frame", "surface.dialog", "surface.notice"];
+        wire.write(json!({"id": "1", "method": "surface.stream", "params": {"id": "obj_a"}, "surfaceEvents": events}));
+        let (call, reply) = smol::block_on(asked.recv()).unwrap();
+        host.0.streams.call(&host.0, call, reply);
+        let id = wire.read()["result"]["stream"].as_str().unwrap().to_owned();
+        let stream = lock(&host.0.streams.0).get(&id).unwrap().clone();
+
+        wire.write(json!({"id": "2", "method": "surface.input", "params": {"stream": id, "events": [{"kind": "text", "seq": 1, "text": "a"}]}}));
+        let (input, reply) = smol::block_on(asked.recv()).unwrap();
+        pages::go_to(&live, "https://example.com/");
+        pages::calls(&queued);
+        let message = "x".repeat(EARLY_BYTES);
+        pages::hear(&live, "Page.javascriptDialogOpening", json!({"type": "confirm", "url": "https://example.com/", "message": message}));
+        // It ends at the same moment.
+        stream.input(&input, reply);
+        assert_eq!(wire.read()["error"]["code"], "not_found", "input was accepted that nobody takes");
+
+        let soon = Instant::now() + Duration::from_secs(10);
+        let answered = || pages::calls(&queued).iter().any(|(method, _)| method == "Page.handleJavaScriptDialog");
+        while !answered() {
+            assert!(Instant::now() < soon, "the page waits for a dialog that nobody was shown");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lock(&host.0.streams.0).is_empty() && tab.live().is_some(), "only the stream ends");
+    }
+}
+
 #[test]
 fn each_frame_waits_for_the_one_before_to_be_shown() {
     let mut flow = Flow::default();
