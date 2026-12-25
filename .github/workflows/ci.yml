@@ -1,9 +1,22 @@
 name: CI
 
+# Nothing here builds or reads these paths; desktop.yml covers clients/desktop.
 on:
   push:
     branches: [main]
+    paths-ignore: &unrelated
+      - "clients/desktop/**"
+      - ".github/workflows/desktop.yml"
+      - ".github/workflows/desktop-release.yml"
+      - "docs/**"
+      - "CHANGELOG.md"
   pull_request:
+    paths-ignore: *unrelated
+
+# A new push to a pull request stops the run it replaces. Every main commit keeps its own run.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 jobs:
   test:
