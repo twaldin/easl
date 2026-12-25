@@ -29,6 +29,8 @@ const COVER: f64 = 200.;
 const PEEK: f64 = 24.;
 /// The most pills at one edge. The others are a number.
 const PILLS: usize = 3;
+/// What it costs to hide a tile that the user has to read: more than any way to go or tile to hide.
+const READ: f64 = 1e5;
 /// How many times as much it costs to hide a tile's title as what the tile holds.
 const TITLE: f64 = 4.;
 
@@ -100,7 +102,7 @@ impl Room {
         let on = |taken: Frame| grown(taken, [GAP - 0.5; 2]).intersects(frame);
         let read = self.read(own).filter(|&tile| on(tile)).count() as f64;
         let placed = self.placed.iter().filter(|&&callout| on(callout)).count() as f64;
-        hidden / frame.h + read * 1e5 + placed * 1e7
+        hidden / frame.h + read * READ + placed * 100. * READ
     }
 
     fn read(&self, own: Option<usize>) -> impl Iterator<Item = Frame> {
@@ -200,7 +202,7 @@ impl Room {
     }
 
     /// The place of a pill at `edge`, as near to `at` as the others there let it be, and moved along the
-    /// edge where that hides less.
+    /// edge where that hides less. Where the edge has no free place, the pill is in the next row.
     fn pill(&self, edge: Edge, [x, y]: [f64; 2], [w, h]: [f64; 2]) -> Frame {
         let ideal = self.within(Frame { x: x - w / 2., y: y - h / 2., w, h });
         let ideal = match edge {
@@ -208,25 +210,36 @@ impl Room {
             Edge::Bottom => Frame { y: self.clear.y + self.clear.h - MARGIN - h, ..ideal },
             Edge::Left | Edge::Right => ideal,
         };
-        let sideways = matches!(edge, Edge::Top | Edge::Bottom);
-        let crosses = |one: &Frame| if sideways {
-            one.y < ideal.y + h && ideal.y < one.y + one.h
-        } else {
-            one.x < ideal.x + w && ideal.x < one.x + one.w
+        let (sideways, inward) = match edge {
+            Edge::Top => (true, h + GAP),
+            Edge::Bottom => (true, -h - GAP),
+            // A column of pills is low enough to find room in.
+            Edge::Left | Edge::Right => (false, 0.),
         };
-        let beside = self.tiles.iter().map(|tile| tile.frame).chain(self.taken(None)).filter(crosses).flat_map(|one| {
-            if sideways {
-                [Frame { x: one.x + one.w + GAP, ..ideal }, Frame { x: one.x - GAP - w, ..ideal }]
-            } else {
-                [Frame { y: one.y + one.h + GAP, ..ideal }, Frame { y: one.y - GAP - h, ..ideal }]
-            }
-        });
         let mut best = (f64::INFINITY, ideal);
-        for at in [ideal].into_iter().chain(beside) {
-            let at = self.within(at);
-            let cost = self.hides(at, None) + (at.x - ideal.x).hypot(at.y - ideal.y) / 2.;
-            if cost < best.0 {
-                best = (cost, at);
+        for row in 0..if sideways { PILLS } else { 1 } {
+            let line = Frame { y: ideal.y + inward * row as f64, ..ideal };
+            let crosses = |one: &Frame| if sideways {
+                one.y < line.y + h && line.y < one.y + one.h
+            } else {
+                one.x < line.x + w && line.x < one.x + one.w
+            };
+            let beside = self.tiles.iter().map(|tile| tile.frame).chain(self.taken(None)).filter(crosses).flat_map(|one| {
+                if sideways {
+                    [Frame { x: one.x + one.w + GAP, ..line }, Frame { x: one.x - GAP - w, ..line }]
+                } else {
+                    [Frame { y: one.y + one.h + GAP, ..line }, Frame { y: one.y - GAP - h, ..line }]
+                }
+            });
+            for at in [line].into_iter().chain(beside) {
+                let at = self.within(at);
+                let cost = self.hides(at, None) + (at.x - ideal.x).hypot(at.y - ideal.y) / 2.;
+                if cost < best.0 {
+                    best = (cost, at);
+                }
+            }
+            if best.0 < READ {
+                break;
             }
         }
         best.1
@@ -597,11 +610,13 @@ mod tests {
     }
 
     #[test]
-    fn a_pill_hides_a_tile_that_asks_rather_than_another_pill() {
+    fn where_the_edge_is_full_a_pill_is_in_the_next_row() {
+        let asks = Frame { x: 300., y: 100., w: 400., h: 650. };
         let mut room = room(&[]);
-        room.read.push((Some(0), Frame { x: 300., y: 100., w: 400., h: 650. }));
-        for x in [100., 500., 900.] {
+        room.read.push((Some(0), asks));
+        for x in [100., 500., 900., 510.] {
             let at = room.pill(Edge::Bottom, [x, 750.], SIZE);
+            assert!(inside(at) && !at.intersects(asks), "{at:?}");
             assert!(room.placed.iter().all(|other| !other.intersects(at)), "{at:?} {:?}", room.placed);
             room.placed.push(at);
         }
