@@ -1318,7 +1318,7 @@ impl Viewer {
             let at = editor.text().floor_char_boundary(spot_at.min(editor.text().len()));
             editor.waiting.select(&mut editor.doc, at, at);
             editor.scroll.want = Want::CaretAt(y);
-            editor.pressed = Some((spot_at, 1)).filter(|_| !editor.whole);
+            editor.pressed = (!editor.whole).then_some((spot_at, 1));
         }
         self.selection.select(&object.id);
         self.type_in(editor, window, cx);
@@ -2403,7 +2403,7 @@ mod tests {
                     assert!(viewer.edit_text(&object, spot, window, cx));
                     let session = viewer.edits.texts.open.as_ref().unwrap().session;
                     for key in keys {
-                        press(viewer, *key, window, cx);
+                        press(viewer, key, window, cx);
                     }
                     if leaves {
                         press(viewer, "escape", window, cx);
