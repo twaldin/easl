@@ -141,6 +141,8 @@ struct Entry {
     kept: Kept,
     /// What the tile showed, as far as that is known without building it.
     key: u64,
+    /// Whether that is all it showed.
+    whole: bool,
     /// The zoom that it was drawn at, and in which frame.
     zoom: f64,
     drawn: u64,
@@ -229,8 +231,9 @@ impl KeptTiles {
         }
         let rests = self.still_for(REST);
         let known = std::mem::take(&mut self.told) & !std::mem::take(&mut self.asked);
-        if std::mem::replace(&mut self.look, look) != look || !known {
-            self.entries.values_mut().for_each(|entry| entry.old = true);
+        let looks = std::mem::replace(&mut self.look, look) != look;
+        if looks || !known {
+            self.entries.values_mut().filter(|entry| looks || !entry.whole).for_each(|entry| entry.old = true);
         }
         let late = self.meter.late.take();
         if self.draws > 0 && self.meter.spent.get() >= self.meter.most {
@@ -317,9 +320,10 @@ impl KeptTiles {
         Some(entry.kept.clone())
     }
 
-    /// What this frame does with the tile `id`. `key` is what it shows as far as that is known, `used` whether
-    /// it has to be there itself, and `can_wait` whether what there was of it does for a few frames.
-    pub(super) fn plan(&mut self, id: &str, key: u64, used: bool, can_wait: bool, window: &Window) -> Plan {
+    /// What this frame does with the tile `id`. `key` is what it shows as far as that is known, `whole` whether that is
+    /// all of it, `used` whether it has to be there itself, and `can_wait` whether what there was of it does for a few
+    /// frames.
+    pub(super) fn plan(&mut self, id: &str, key: u64, whole: bool, used: bool, can_wait: bool, window: &Window) -> Plan {
         let (zoom, rests) = (self.camera[2], self.still_for(REST));
         if !self.entries.contains_key(id) {
             self.entries.insert(id.to_owned(), Entry::default());
@@ -328,6 +332,7 @@ impl KeptTiles {
         // What changed out of view can wait like the rest, and so can what the zoom has yet to draw.
         let changes = entry.key != key && entry.seen + 1 == self.frame && entry.zoom == zoom;
         entry.old |= entry.key != key;
+        entry.whole = whole;
         entry.seen = self.frame;
         let there = entry.kept.there(window);
         let turn = if there { self.draws < self.again && entry.drawn <= self.turn } else { self.draws < self.each };
@@ -436,10 +441,10 @@ impl Viewer {
 
     /// Another for each thing that a tile shows which can change in a frame that `redraw` asked for.
     pub(super) fn tile_key(
-        &self, object: &BoardObject, terminal: Option<&terminal_view::Card<'_>>, art: &Art, selected: bool,
+        &self, object: &BoardObject, terminal: Option<&terminal_view::Card<'_>>, art: &Art, selected: bool, closed: Option<u64>,
     ) -> u64 {
         let mut hasher = DefaultHasher::new();
-        (object.rev, object.frame.w.to_bits(), object.frame.h.to_bits(), object.content_zoom.to_bits(), selected).hash(&mut hasher);
+        (object.rev, object.frame.w.to_bits(), object.frame.h.to_bits(), object.content_zoom.to_bits(), selected, closed).hash(&mut hasher);
         if let Some(card) = terminal {
             card.key(&mut hasher);
         }
@@ -474,9 +479,27 @@ impl Viewer {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::super::tests::with_keyboard_board;
+    use super::super::tests::{keyboard_scene, with_keyboard_board};
     use super::*;
     use serde_json::json;
+
+    /// The tiles that the next frame draws, after `change` and as `all` may have changed or not.
+    fn draws(cx: &mut App, handle: gpui::WindowHandle<Viewer>, all: bool, change: impl FnOnce(&mut Viewer)) -> Vec<String> {
+        let before = handle.update(cx, |viewer, _, cx| {
+            change(viewer);
+            if all { cx.notify() } else { viewer.redraw(cx) }
+            viewer.kept.frame
+        }).unwrap();
+        let window: gpui::AnyWindowHandle = handle.into();
+        window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+        handle.update(cx, |viewer, _, _| {
+            viewer.kept.entries.iter().filter(|(_, entry)| entry.drawn > before).map(|(id, _)| id.clone()).collect()
+        }).unwrap()
+    }
+
+    fn object<'a>(viewer: &'a mut Viewer, id: &str) -> &'a mut BoardObject {
+        viewer.scene.as_mut().unwrap().objects.iter_mut().find(|object| object.id == id).unwrap()
+    }
 
     #[test]
     fn a_pan_draws_only_what_changed_and_every_tile_has_its_turn_if_all_did() {
@@ -485,28 +508,37 @@ mod tests {
             "frame": {"x": 100 + n % 5 * 140, "y": 100 + n / 5 * 110, "w": 120, "h": 90},
         })).collect();
         with_keyboard_board(json!(notes), |cx, handle| {
-            // Which tiles were drawn since.
-            let pan = |cx: &mut App, changed: Option<&str>, all: bool| {
-                let before = handle.update(cx, |viewer, _, cx| {
-                    viewer.camera.offset[0] += 1.;
-                    if let Some(id) = changed {
-                        viewer.scene.as_mut().unwrap().objects.iter_mut().find(|object| object.id == id).unwrap().rev += 1;
-                    }
-                    if all { cx.notify() } else { viewer.redraw(cx) }
-                    viewer.kept.frame
-                }).unwrap();
-                let window: gpui::AnyWindowHandle = handle.into();
-                window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
-                handle.update(cx, |viewer, _, _| {
-                    let drawn = viewer.kept.entries.iter().filter(|(_, entry)| entry.drawn > before);
-                    drawn.map(|(id, _)| id.clone()).collect::<Vec<_>>()
-                }).unwrap()
-            };
-            assert_eq!(pan(cx, None, false).len(), 20);
-            assert_eq!(pan(cx, None, false), [""; 0]);
-            assert_eq!(pan(cx, Some("obj_7"), false), ["obj_7"]);
-            let turns: std::collections::HashSet<String> = (0..60).flat_map(|_| pan(cx, None, true)).collect();
+            let pan = |viewer: &mut Viewer| viewer.camera.offset[0] += 1.;
+            assert_eq!(draws(cx, handle, false, pan).len(), 20);
+            assert_eq!(draws(cx, handle, false, pan), [""; 0]);
+            assert_eq!(draws(cx, handle, false, |viewer| {
+                pan(viewer);
+                object(viewer, "obj_7").rev += 1;
+            }), ["obj_7"]);
+            let turns: std::collections::HashSet<String> = (0..60).flat_map(|_| draws(cx, handle, true, pan)).collect();
             assert_eq!(turns.len(), 20);
+        });
+    }
+
+    #[test]
+    fn a_closed_question_is_drawn_again_only_for_what_it_shows() {
+        let question = |id: &str, x: u32, status: &str| json!({
+            "id": id, "type": "question", "rev": 1, "z": 1, "frame": {"x": x, "y": 100, "w": 300, "h": 200},
+            "props": {"question": "Ship it?", "status": status, "asker": {"tile": "obj_term"}},
+        });
+        let terminal = |title: &str| json!({
+            "id": "obj_term", "type": "terminal", "rev": 1, "z": 0, "frame": {"x": 90000, "y": 0, "w": 350, "h": 250}, "props": {"title": title},
+        });
+        with_keyboard_board(json!([
+            terminal("Ada"), question("obj_open", 100, "open"), question("obj_shut", 420, "cancelled"),
+        ]), move |cx, handle| {
+            assert_eq!(draws(cx, handle, true, |_| {}).len(), 2);
+            assert_eq!(draws(cx, handle, true, |_| {}), ["obj_open"]);
+            assert_eq!(draws(cx, handle, false, |viewer| {
+                *object(viewer, "obj_term") = keyboard_scene("brd_keyboard", None, json!([terminal("Grace")])).objects.remove(0);
+            }).len(), 2);
+            assert_eq!(draws(cx, handle, true, |viewer| viewer.link_notice = Some(("obj_shut".into(), "No such tile"))).len(), 2);
+            assert_eq!(draws(cx, handle, true, |viewer| viewer.selection.select("obj_shut")).len(), 2);
         });
     }
 }

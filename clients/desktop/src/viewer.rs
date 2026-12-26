@@ -1660,7 +1660,9 @@ fn graph_body(frame: Frame, zoom: f64) -> Frame {
 }
 
 fn short_line(text: &str) -> String {
-    text.lines()
+    // No more of it than 200 characters and a line's end can take.
+    text[..text.floor_char_boundary(802)]
+        .lines()
         .next()
         .unwrap_or_default()
         .chars()
@@ -5583,12 +5585,13 @@ impl Viewer {
             let mut kept = None;
             if keeps {
                 let alone = is_selected && selected_count == 1;
+                let closed = self.closed_question_key(board, object);
                 let used = is_ahead || self.types_in(&object.id) || !self.kept.zooms() && (
-                    alone || self.kept.pointed(&object.id) || object.kind == Kind::Question
+                    alone || self.kept.pointed(&object.id) || object.kind == Kind::Question && closed.is_none()
                         || changes_keys.as_deref() == Some(object.id.as_str())
                 );
-                let key = self.tile_key(object, terminal.as_ref(), &art, is_selected);
-                let plan = self.kept.plan(&object.id, key, used, !page, window);
+                let key = self.tile_key(object, terminal.as_ref(), &art, is_selected, closed);
+                let plan = self.kept.plan(&object.id, key, closed.is_some(), used, !page, window);
                 let instead = (plan.draws != Draws::Now).then(|| overview::Tile {
                     frame,
                     face: plan.kept.map(Face::Kept).or_else(|| self.miniatures.stand_in(object).map(Face::Small)).unwrap_or(Face::Blank),
@@ -5613,7 +5616,7 @@ impl Viewer {
                     }
                     let corner = instead.corner;
                     overview.push(instead);
-                    if is_selected {
+                    if is_selected || self.previewed() == Some(object.id.as_str()) {
                         overview.flush(&mut children);
                         children.push(tile_frame::ring(frame, corner, ACCENT).into_any_element());
                     }

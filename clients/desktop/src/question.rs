@@ -23,6 +23,7 @@ use gpui::{
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -957,6 +958,26 @@ impl Viewer {
                 ),
             heading,
         ))
+    }
+
+    /// Another for each thing that the tile of a closed question shows besides its own contents. None for an open one,
+    /// which changes with what the user picks and types.
+    pub(super) fn closed_question_key(&self, scene: &Scene, object: &BoardObject) -> Option<u64> {
+        let asked = scene.asked(object)?;
+        let outcome = asked.outcome?;
+        let now = now();
+        let until = outcome.at.map(|at| {
+            let (_, next) = ago(at, now);
+            self.questions.changes_in(next);
+            now + next
+        });
+        let by = outcome.by.as_deref().and_then(|tile| scene.terminal(tile));
+        let scrolled = self.questions.scrolls.borrow().get(&object.id).map_or(0., |scroll| f32::from(scroll.handle.offset().y));
+        let notice = self.link_notice.as_ref().filter(|(id, _)| id == &object.id).map(|(_, message)| message);
+        let mut hasher = DefaultHasher::new();
+        (asks(&asked), asked.model.map(short_line), by.map(|by| short_line(by.title())), object.author_name(scene)).hash(&mut hasher);
+        (until, scrolled.to_bits(), self.can_answer(), self.questions.archiving.get(&object.id), notice).hash(&mut hasher);
+        Some(hasher.finish())
     }
 
     /// How a question closed, and when.
