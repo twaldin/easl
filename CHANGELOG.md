@@ -7,6 +7,7 @@ Each version's section is its GitHub release's notes.
 - `easld` rejects unknown props from agents and scripts without changing the board. Use `props.markdown` for notes, `props.path` for images and videos, and `props.html` for HTML tiles. Create and upsert require that content; update can leave existing content alone. If one batch op fails, none are applied. Viewer edits and saved boards still accept legacy props.
 - Easl Desktop labels tiles that are missing content and images it cannot read, instead of leaving them blank.
 - Easl Desktop draws HTML and video tiles as soon as a board opens. On a board without image or code tiles they stayed blank until something else changed in the window.
+- The scroll bars of notes, questions, and reviews in Easl Desktop can be dragged, also in a tile that is not selected, and a drag over a note's text selects it instead of moving the note.
 - Easl Desktop on Linux needs no Mac beside it. Browser tiles run in a local Chrome or Chromium with a profile that lasts, `easl browser` works on them, and agents can prompt, read and measure through the app.
 - Easl Desktop has a Work panel (H) with your asks, agents, pull requests, and any list that the commands in `~/.config/easl/work.json` on the board's host print.
 - Easl Desktop puts a ring and a bubble with the question on a terminal whose agent waits for you, at every zoom, and a pill at the edge of the board when it is out of view. Click either one to go there and answer. The Prompt shows the question too, and can answer it.

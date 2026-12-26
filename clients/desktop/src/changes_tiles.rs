@@ -8,6 +8,7 @@ use super::code_tiles::FONT;
 use super::drawing_toolbar::Tip;
 use super::icons;
 use super::miniature::{Pen, Run, Small, Type, whole};
+use super::scroll_bars::Bar;
 use super::{Availability, Viewer, ZoomText, graph_body, holds, pixels, short_line, titled};
 use crate::palette::{
     ACCENT, ADDED_MARK, ADDED_SURFACE, BOARD, ERROR, FOCUS_RING, HAIRLINE, HEADER, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED,
@@ -592,6 +593,13 @@ impl ChangesTiles {
         let Some(laid) = &tile.laid else { return false };
         let to = (tile.offset + delta * rows::LINE / laid.scale).clamp(0., tile.limit());
         std::mem::replace(&mut tile.offset, to) != to
+    }
+
+    pub(super) fn bar(&self, id: &str, layout: Layout) -> Option<Bar> {
+        let tile = self.tiles.get(id)?;
+        let laid = tile.laid.as_ref()?;
+        let thumb = thumb(laid.rows.height(), laid.page, tile.offset)?;
+        Some(Bar::right_of(layout.rows(), layout.zoom, [thumb.0, thumb.1].map(|at| at * layout.scale), tile.limit() * laid.scale / rows::LINE))
     }
 
     /// How far it is scrolled, at 100%.

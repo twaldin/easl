@@ -4,6 +4,7 @@
 use super::content_links::{links, web};
 use super::file_open::media_link;
 use super::note_editor::input_handler;
+use super::scroll_bars::Bar;
 use super::{
     BODY_ZOOM, ChromeTextSize, PREVIEW_LINE, TILE_HEADER, Viewer, ZoomText, bodied, drawing_toolbar::Tip, ellipse, paint,
     pixels, short_line, stroke, title_size,
@@ -66,6 +67,21 @@ impl Questions {
         let to = (at.y - pixels(rows * PREVIEW_LINE)).clamp(-handle.max_offset().y, px(0.));
         handle.set_offset(point(at.x, to));
         to != at.y
+    }
+
+    /// The scroll bar of the tile of `id`, which has `frame` on screen and is drawn at `zoom`.
+    pub(super) fn bar(&self, id: &str, frame: Frame, zoom: f64) -> Option<Bar> {
+        let scrolls = self.scrolls.borrow();
+        let handle = &scrolls.get(id)?.handle;
+        let (body, more) = (handle.bounds(), handle.max_offset().y);
+        // It moves in all of its body but a little at each end.
+        let ends = 4. * zoom;
+        let [top, height] = [body.top(), body.size.height].map(|side| f64::from(f32::from(side)));
+        let area = Frame { y: top + ends, h: height - 2. * ends, ..frame };
+        (more >= px(2.) && area.h > 0.).then(|| {
+            let [at, long] = thumb(handle, zoom as f32).map(|side| f64::from(f32::from(side)));
+            Bar::right_of(area, zoom, [at - ends, long], f64::from(f32::from(more)) / PREVIEW_LINE)
+        })
     }
 
     /// Has the tile of `id` keep what is `y` pixels under its title where it is as its text gets another size.
@@ -687,6 +703,14 @@ fn stacked(items: Items, sizes: Sizes) -> impl Iterator<Item = Div> {
     items.into_iter().map(move |(space, item)| div().flex_none().w_full().pt(sizes.px(space)).child(item))
 }
 
+/// Where the bar of what `scroll` holds is, from the top of its body, and how long, on a tile drawn at `zoom`.
+fn thumb(scroll: &ScrollHandle, zoom: f32) -> [Pixels; 2] {
+    let (body, more) = (scroll.bounds(), scroll.max_offset().y);
+    let room = body.size.height - px(8. * zoom);
+    let long = (room * (body.size.height / (body.size.height + more))).max(px(16. * zoom)).min(room);
+    [px(4. * zoom) + (room - long) * (-scroll.offset().y / more), long]
+}
+
 /// Over a tile drawn at `zoom`: where its body has scrolled to, and a line where it goes on below, if
 /// it is taller than there is room for. It draws after the body, which this frame has laid out.
 fn overflow(scroll: ScrollHandle, zoom: f32) -> Canvas<()> {
@@ -700,11 +724,9 @@ fn overflow(scroll: ScrollHandle, zoom: f32) -> Canvas<()> {
             let line = Bounds::new(point(tile.left(), body.bottom()), size(tile.size.width, px(1.)));
             window.paint_quad(fill(line, rgb(HAIRLINE)));
         }
+        let [at, length] = thumb(&scroll, zoom);
         let px = |length: f32| px(length * zoom);
-        let room = body.size.height - px(8.);
-        let length = (room * (body.size.height / (body.size.height + more))).max(px(16.)).min(room);
-        let at = (room - length) * (-scroll.offset().y / more);
-        let thumb = Bounds::new(point(tile.right() - px(6.), body.top() + px(4.) + at), size(px(3.), length));
+        let thumb = Bounds::new(point(tile.right() - px(6.), body.top() + at), size(px(3.), length));
         window.paint_quad(fill(thumb, rgb(OUTLINE)).corner_radii(px(1.5)));
     })
     .absolute()

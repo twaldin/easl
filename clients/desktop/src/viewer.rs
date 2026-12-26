@@ -26,6 +26,8 @@ mod notifications;
 mod browser_chrome;
 #[path = "callouts.rs"]
 mod callouts;
+#[path = "scroll_bars.rs"]
+mod scroll_bars;
 #[path = "settings_window.rs"]
 mod settings_window;
 #[path = "footer.rs"]
@@ -348,6 +350,7 @@ pub(crate) struct Viewer {
     /// The tile whose title bar the pointer is in, or the tile itself where those are too small to read.
     hovered_title: Option<String>,
     wheel_zoom: Option<tile_zoom::WheelZoom>,
+    bar: Option<scroll_bars::Hand>,
     zoom_clamp: Option<(Instant, f64)>,
     glide: Option<nav_history::Glide>,
     chrome_text: Option<ChromeTextSize>,
@@ -744,6 +747,7 @@ impl Viewer {
             edits: Edits::default(),
             hovered_title: None,
             wheel_zoom: None,
+            bar: None,
             menu_cursor: None,
             zoom_clamp: None,
             glide: None,
@@ -4765,6 +4769,9 @@ impl Viewer {
         }
         self.review.leave();
         (self.edits.texts.fresh, self.tabbed) = (None, None);
+        if self.bar_press(event, cx) {
+            return;
+        }
         if self.text_press(event, window, cx) {
             self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
@@ -4864,6 +4871,9 @@ impl Viewer {
 
     fn release_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.size_work(event.position.x.into(), false, cx) {
+            return;
+        }
+        if self.bar_move(xy(event.position), false, cx) {
             return;
         }
         if self.terminal_release(event, window, cx) || self.code_drag(event.position, false, window, cx)
@@ -5011,6 +5021,12 @@ impl Viewer {
         if std::mem::take(&mut self.review.redrawn) || self.title_under_pointer(window) != self.hovered_title.as_deref() {
             cx.notify();
         }
+        if self.bar_move(xy(event.position), event.dragging(), cx) {
+            return;
+        }
+        if !event.dragging() {
+            self.bar_hover(xy(event.position), cx);
+        }
         if self.terminal_move(event, cx) || self.code_drag(event.position, event.dragging(), window, cx)
             || self.changes_drag(event.position, event.dragging(), window, cx)
             || self.browser_move(event, window, cx)
@@ -5035,6 +5051,7 @@ impl Viewer {
                 if !gesture.motion(end) {
                     return;
                 }
+                self.text_select(event.position, window, cx);
             }
             Some(Drag::Draw(gesture)) => {
                 if !gesture.pointer.motion(end) {
@@ -6207,6 +6224,7 @@ impl Render for Viewer {
             .children(self.terminal_input(cx))
             .children(self.browser_input(window, cx))
             .children(self.composer_visible().then(|| self.composer.render(footer_height, beside, pixels(viewport.h), chrome, cx)))
+            .children(self.lit_bar(cx))
             .children(self.drawing_overlay(viewport, cx))
             .children(self.way_back(viewport, footer_height, cx))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))

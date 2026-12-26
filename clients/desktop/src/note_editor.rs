@@ -10,6 +10,7 @@ use super::note_markdown::Hit;
 use super::note_style::{SIDE, Style};
 use super::note_text::{self, Part, Text};
 use super::note_tiles::{Layout as NoteLayout, NoteTiles, Scroll as NoteScroll};
+use super::scroll_bars::Bar;
 use super::shortcuts_config::Action;
 use super::text_page::{self, Go, Look, Page, Scroll, Shown, Want};
 use super::{
@@ -1034,8 +1035,9 @@ pub(super) struct Texts {
     pub(super) left: Vec<NoteEditor>,
     /// Those that lost to what someone else wrote, by the step whose undo brings each back.
     pub(super) let_go: HashMap<u64, NoteEditor>,
-    /// Where a press is on the text of the selected note, which edits it unless it becomes a drag.
-    pressed: Option<Spot>,
+    /// Where a press is on the text of a note, and whether that was selected already. A drag from there
+    /// selects text, and a click types there if it was.
+    pressed: Option<(Spot, bool)>,
     /// A drag is under way, which began with the board as it is: nothing is written until it ends.
     pub(super) held: bool,
     pub(super) fresh: Option<Fresh>,
@@ -1166,6 +1168,20 @@ pub(super) fn scroll(texts: &mut Texts, notes: &mut NoteTiles, id: &str, rev: u6
         Some(editor) => editor.scroll(delta),
         None => notes.scroll(id, rev, delta),
     }
+}
+
+/// The scroll bar of the note `id`, whose text shows in `rows` on a tile drawn at `zoom`.
+pub(super) fn bar(texts: &Texts, notes: &NoteTiles, id: &str, rev: u64, rows: Frame, zoom: f64) -> Option<Bar> {
+    let Some(editor) = texts.open.as_ref().filter(|editor| editor.id() == Some(id)) else {
+        let [first, visible, most] = notes.scrolled(id, rev)?;
+        let long = (rows.h * visible / (most + visible)).clamp(6., rows.h);
+        return Some(Bar::right_of(rows, zoom, [(rows.h - long) * first / most, long], most * rows.h / visible / PREVIEW_LINE));
+    };
+    let laid = editor.laid.as_ref()?;
+    let [at, long] = laid.page.thumb()?.map(f64::from);
+    let area = Frame { y: laid.area.y, h: laid.area.h, ..rows };
+    // How high all of it is shows only as far as it is laid out.
+    Some(Bar::right_of(area, zoom, [at * area.h, long * area.h], (area.h / long - area.h) / PREVIEW_LINE))
 }
 
 impl Viewer {
@@ -1629,8 +1645,10 @@ impl Viewer {
                     self.drag = Some(Drag::Text(position));
                     return true;
                 }
-                if clicks == 1 && self.selection.single() == Some(&object.id) {
-                    self.edits.texts.pressed = Some(spot);
+                // Several tiles move together, by any part of theirs.
+                let selected = self.selection.contains(&object.id);
+                if clicks == 1 && !(selected && self.selection.len() > 1) {
+                    self.edits.texts.pressed = Some((spot, selected));
                 }
                 false
             }
@@ -1640,10 +1658,27 @@ impl Viewer {
 
     /// The press on the text of the selected note was no drag: it is typed in there.
     pub(super) fn text_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(spot) = self.edits.texts.pressed.take()
+        if let Some((spot, true)) = self.edits.texts.pressed.take()
             && let Some(object) = self.edit_scene().and_then(|scene| scene.object(&spot.id)).cloned()
         {
             self.edit_text(&object, Some(spot), window, cx);
+        }
+    }
+
+    /// The press on the text of a note became a drag, now at `at`: it selects text there.
+    pub(super) fn text_select(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((spot, _)) = self.edits.texts.pressed.take() else { return };
+        let Some(object) = self.edit_scene().and_then(|scene| scene.object(&spot.id)).cloned() else { return };
+        self.drag = None;
+        let from = spot.at;
+        if self.edit_text(&object, Some(spot), window, cx) {
+            self.lay_out_texts(window);
+            if let Some(editor) = &mut self.edits.texts.open {
+                editor.press(from.min(editor.text().len()), 1, false);
+                editor.drag(at);
+            }
+            self.drag = Some(Drag::Text(xy(at)));
+            self.acknowledge_selection(false, cx);
         }
     }
 

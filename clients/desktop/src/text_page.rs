@@ -393,6 +393,11 @@ impl Page {
         page
     }
 
+    /// Where its scroll bar starts and how long that is, in parts of its height.
+    pub(super) fn thumb(&self) -> Option<[f32; 2]> {
+        self.thumb
+    }
+
     fn lead(&self, line: &Line, row: usize) -> f32 {
         if self.look.middle { (self.size[0] - line.width(row)) / 2. } else { -self.left }
     }

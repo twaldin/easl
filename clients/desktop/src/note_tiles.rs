@@ -681,6 +681,14 @@ impl NoteTiles {
             .map_or(Scroll::Edge, |entry| entry.scroll(delta))
     }
 
+    /// The first pixel of its text that shows, how many do, and the most that the first can be, if it
+    /// scrolls.
+    pub(super) fn scrolled(&self, id: &str, rev: u64) -> Option<[f64; 3]> {
+        let entry = self.entries.get(id).filter(|entry| entry.rev == rev)?;
+        let most = last_top(&entry.content.as_ref()?.rows, entry.visible) as f64;
+        (most > 0. && !self.whole.contains(id)).then(|| [entry.offset.min(most), entry.visible as f64, most])
+    }
+
     /// Has what is `y` pixels under the first row stay where it is as the note's text gets another size.
     pub(super) fn hold(&mut self, id: &str, y: f64) {
         if let Some(entry) = self.entries.get_mut(id) {
