@@ -43,9 +43,9 @@ pub(super) fn mark(object: &BoardObject, terminal: Option<&terminal_view::Card<'
     (icon, MUTED)
 }
 
-/// What the title bar of `object` calls it, `followed` for one that shows the file an agent is at.
-pub(super) fn name<'a>(object: &'a BoardObject, followed: Option<&str>) -> Cow<'a, str> {
-    match followed {
+/// What the title bar of `object` calls it, `shown` where its title says what it shows.
+pub(super) fn name<'a>(object: &'a BoardObject, shown: Option<&str>) -> Cow<'a, str> {
+    match shown {
         Some(title) => Cow::Owned(title.to_owned()),
         None => object.title().into(),
     }

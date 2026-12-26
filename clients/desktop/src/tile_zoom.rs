@@ -77,7 +77,7 @@ impl Viewer {
     pub(super) fn far_name(&self, scene: &Scene, viewport: Frame) -> Option<Div> {
         let object = self.hovered_title.as_deref().filter(|_| self.camera.zoom() < NAMED).and_then(|id| scene.object(id))?;
         let (icon, color) = tile_frame::mark(object, self.terminals.card(&object.id).as_ref());
-        let name = tile_frame::name(object, self.code.follow_title(object));
+        let name = tile_frame::name(object, self.code.follow_title(object).or_else(|| self.terminals.name(object)));
         let (chrome, frame) = (self.chrome_text(), self.shown_frame(object));
         let height = chrome.px(24.);
         Some(floating(div()).absolute()

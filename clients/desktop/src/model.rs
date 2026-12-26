@@ -311,9 +311,15 @@ impl BoardObject {
         self.runs_agent() && self.agent_report.as_ref().is_some_and(|report| !report.notifies)
     }
 
+    /// The name of the folder that this terminal starts in.
+    #[cfg(feature = "viewer")]
+    pub fn terminal_folder(&self) -> Option<&str> {
+        folder_name(self.terminal_cwd()?)
+    }
+
     #[cfg(feature = "viewer")]
     pub fn terminal_notice_name(&self) -> &str {
-        self.terminal_notice_name.as_deref().or(self.title.as_deref()).unwrap_or("Terminal")
+        self.terminal_notice_name.as_deref().or(self.title.as_deref()).or_else(|| self.terminal_folder()).unwrap_or("Terminal")
     }
 
     #[cfg(feature = "viewer")]
@@ -332,6 +338,10 @@ impl BoardObject {
     }
 
     pub fn title(&self) -> &str {
+        #[cfg(feature = "viewer")]
+        if self.title.is_none() && let Some(folder) = self.terminal_folder() {
+            return folder;
+        }
         self.title.as_deref().unwrap_or_else(|| self.kind.name())
     }
 
@@ -356,13 +366,15 @@ impl BoardObject {
         self.preview.as_deref()
     }
 
-    /// A group with `text` as its title, or a shape with it as its text, as it shows before the
-    /// host has it.
+    /// A group with `text` as its title, a shape with it as its text, or an arrow with it as its
+    /// caption, as it shows before the host has it.
     #[cfg(feature = "viewer")]
     pub fn showing(&self, text: &str) -> Self {
         let mut object = self.clone();
         if let Some(shape) = &mut object.shape {
             shape.text = text_lines(text, false, BODY_LINES, BODY_COLUMNS).into();
+        } else if let Some(arrow) = &mut object.arrow {
+            arrow.caption = text_lines(text, false, 1, BODY_COLUMNS).pop().filter(|line| !line.trim().is_empty());
         } else {
             object.title = Some(text.to_owned());
         }
@@ -565,16 +577,21 @@ impl BoardObject {
     /// `line` if it names one; an ellipse's curve; else the frame, as for a diagram's node, whose
     /// box the wire does not carry. `None` for an archived question, which the host hides.
     fn target(&self, line: Option<f64>) -> Option<Target> {
+        self.target_in(self.frame, line)
+    }
+
+    /// `target`, with this object at `rect`.
+    fn target_in(&self, rect: Frame, line: Option<f64>) -> Option<Target> {
         if self.archived {
             return None;
         }
         Some(match (line, self.rows.as_deref()) {
             (Some(line), Some(rows)) => Target::Row {
-                rect: self.frame,
-                y: rows.line_y(line, self.frame),
+                rect,
+                y: rows.line_y(line, rect),
             },
             _ => Target::Outline {
-                rect: self.frame,
+                rect,
                 ellipse: self
                     .shape
                     .as_deref()
@@ -2217,6 +2234,7 @@ impl Props<'_> {
             next_step,
             caption: shown,
             path: Box::default(),
+            offset: 0.,
         };
         (arrow, caption)
     }
@@ -2419,10 +2437,12 @@ pub enum RouteStyle {
 #[derive(Clone, Debug, PartialEq)]
 enum End {
     Point([f64; 2]),
-    /// An object, and on a code tile, the line whose row the end attaches to.
+    /// An object, and on a code tile, the line whose row the end attaches to. `inside`: it attaches
+    /// to a part of the object whose place only the host knows, as a node of a diagram.
     Object {
         id: String,
         line: Option<f64>,
+        inside: bool,
     },
 }
 
@@ -2431,6 +2451,7 @@ struct EndWire {
     object: Option<String>,
     point: Option<[f64; 2]>,
     lines: Option<Value>,
+    node: Option<Value>,
 }
 
 impl EndWire {
@@ -2439,6 +2460,7 @@ impl EndWire {
             Self {
                 object: Some(id),
                 lines,
+                node,
                 ..
             } if !id.is_empty() => {
                 // As on the host, a range without an integer start and end binds the whole tile.
@@ -2448,7 +2470,7 @@ impl EndWire {
                         integer(span.end.as_ref())?;
                         integer(span.start.as_ref())
                     });
-                Some(End::Object { id, line })
+                Some(End::Object { id, line, inside: node.is_some() })
             }
             Self {
                 point: Some(point), ..
@@ -2471,6 +2493,156 @@ pub struct Arrow {
     caption: Option<Box<str>>,
     next_step: bool,
     path: Box<[[f64; 2]]>,
+    /// How far to the left of its way it draws beside others between the same two objects.
+    offset: f64,
+}
+
+/// Where an object shows that a gesture moves, before the host has it there.
+#[cfg(feature = "viewer")]
+#[derive(Clone, Copy)]
+pub struct Shown<'a> {
+    pub object: &'a BoardObject,
+    pub frame: Frame,
+}
+
+/// An arrow whose objects a gesture moves: its ends where they are now.
+#[cfg(feature = "viewer")]
+pub struct Reroute<'a> {
+    pub object: &'a BoardObject,
+    arrow: &'a Arrow,
+    ends: [Target; 2],
+}
+
+/// The most `avoid` arrows that are searched a way around the tiles for in each frame of a gesture,
+/// and the most tiles they go around: more go straight to the other side of a jog until they land.
+#[cfg(feature = "viewer")]
+const LIVE_AVOIDS: usize = 4;
+#[cfg(feature = "viewer")]
+const LIVE_OBSTACLES: usize = 48;
+/// How far past an arrow's ends its live route looks for tiles in its way.
+#[cfg(feature = "viewer")]
+const LIVE_REACH: f64 = 300.;
+
+/// The routes of `arrows` around those of `tiles` that are near them. As the host's, but without
+/// what it knows of the rest of the board: they are drawn until it says where the arrows go.
+#[cfg(feature = "viewer")]
+pub fn reroute<'a>(arrows: &[Reroute<'_>], tiles: impl Iterator<Item = Shown<'a>>) -> Vec<Box<[[f64; 2]]>> {
+    let avoids: Vec<_> = arrows.iter().filter(|live| live.arrow.route == RouteStyle::Avoid).collect();
+    let mut found = Vec::new();
+    if !avoids.is_empty() && avoids.len() <= LIVE_AVOIDS {
+        let near: Vec<Frame> = avoids.iter().map(|live| {
+            let [a, b] = live.ends.map(Target::reach);
+            let (x, y) = (a.x.min(b.x) - LIVE_REACH, a.y.min(b.y) - LIVE_REACH);
+            Frame { x, y, w: (a.x + a.w).max(b.x + b.w) + LIVE_REACH - x, h: (a.y + a.h).max(b.y + b.h) + LIVE_REACH - y }
+        }).collect();
+        let obstacles: Vec<_> = tiles
+            .filter(|tile| tile.object.blocks_routes() && near.iter().any(|near| near.intersects(tile.frame)))
+            .map(|tile| avoid::Obstacle { id: &tile.object.id, rect: tile.frame })
+            .take(LIVE_OBSTACLES + 1).collect();
+        if obstacles.len() <= LIVE_OBSTACLES {
+            let searched: Vec<_> = avoids.iter().map(|live| avoid::Avoid {
+                id: &live.object.id,
+                ends: live.ends,
+                objects: live.arrow.bound(),
+                frame: live.object.frame,
+                live: true,
+            }).collect();
+            let links: Vec<_> = searched.iter().map(|live| avoid::Link { objects: live.objects, aims: live.ends.map(Target::aim) }).collect();
+            found = avoid::routes(&avoid::Found::default(), &searched, &links, &obstacles, Vec::new);
+        }
+    }
+    let mut found = found.into_iter();
+    arrows.iter().map(|live| {
+        let [from, to] = live.ends;
+        if live.arrow.route != RouteStyle::Avoid {
+            let (course, [start, end]) = course(live.arrow.route, from, to, live.arrow.offset);
+            return course.between(start, end).into();
+        }
+        found.next().flatten().unwrap_or_else(|| {
+            let (course, [start, end]) = course(RouteStyle::Orthogonal, from, to, 0.);
+            course.between(start, end).into()
+        })
+    }).collect()
+}
+
+impl Arrow {
+    /// The objects that its ends are bound to.
+    fn bound(&self) -> [Option<&str>; 2] {
+        ends(self).map(|end| match end? {
+            End::Object { id, .. } => Some(id.as_str()),
+            End::Point(_) => None,
+        })
+    }
+
+    /// Whether its `end`, 0 the tail and 1 the head, is bound to the object `id`.
+    #[cfg(feature = "viewer")]
+    pub fn binds(&self, end: usize, id: &str) -> bool {
+        self.bound()[end] == Some(id)
+    }
+
+    /// Whether an end is bound to an object that `moves`.
+    #[cfg(feature = "viewer")]
+    pub fn follows(&self, moves: impl Fn(&str) -> bool) -> bool {
+        self.bound().into_iter().flatten().any(moves)
+    }
+
+}
+
+/// The last part of the path of a folder.
+#[cfg(feature = "viewer")]
+pub fn folder_name(path: &str) -> Option<&str> {
+    path.trim_end_matches('/').rsplit('/').next().filter(|name| !name.is_empty())
+}
+
+#[cfg(feature = "viewer")]
+impl BoardObject {
+    /// This arrow with its `end`, 0 the tail and 1 the head, on `to`, an object or a point of the board.
+    pub fn aimed<'a>(
+        &'a self, end: usize, to: Result<&BoardObject, [f64; 2]>, find: impl Fn(&str) -> Option<&'a BoardObject>,
+    ) -> Option<Reroute<'a>> {
+        let arrow = self.arrow()?;
+        let stays = match ends(arrow)[1 - end]? {
+            End::Object { id, line, inside: false } => find(id)?.target(*line)?,
+            _ => Target::Point(if end == 0 { *arrow.path.last()? } else { *arrow.path.first()? }),
+        };
+        let aimed = match to {
+            Ok(object) => object.target(None)?,
+            Err(point) => Target::Point(point),
+        };
+        Some(Reroute { object: self, arrow, ends: if end == 0 { [aimed, stays] } else { [stays, aimed] } })
+    }
+
+    /// This arrow with its ends on the objects where they are `shown`, and its free ends moved by
+    /// `carried`. `row_y` tells where a code tile shows a line. `Err` has the path of one that moves whole.
+    pub fn shown_between<'a>(
+        &'a self, carried: [f64; 2], shown: impl Fn(&str) -> Option<Shown<'a>>,
+        mut row_y: impl FnMut(Shown<'a>, f64) -> Option<f64>,
+    ) -> Option<Result<Reroute<'a>, Box<[[f64; 2]]>>> {
+        let moved = |shown: Shown| [shown.frame.x - shown.object.frame.x, shown.frame.y - shown.object.frame.y];
+        let arrow = self.arrow()?;
+        let placed = [arrow.from.as_ref()?, arrow.to.as_ref()?].map(|end| match end {
+            End::Point(_) => Some((carried, None)),
+            End::Object { id, .. } => shown(id).map(|shown| (moved(shown), Some(shown))),
+        });
+        let [(a, from), (b, to)] = [placed[0]?, placed[1]?];
+        let resized = [from, to].into_iter().flatten().any(|shown| [shown.frame.w, shown.frame.h] != [shown.object.frame.w, shown.object.frame.h]);
+        if !resized && (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6 {
+            return Some(Err(arrow.path.iter().map(|[x, y]| [x + a[0], y + a[1]]).collect()));
+        }
+        let mut target = |end: &End, by: [f64; 2], shown: Option<Shown<'a>>, at: Option<&[f64; 2]>| match (end, shown) {
+            (End::Object { line, inside: false, .. }, Some(shown)) => {
+                let target = shown.object.target_in(shown.frame, *line)?;
+                Some(match (target, line) {
+                    (Target::Row { rect, y }, Some(line)) => Target::Row { rect, y: row_y(shown, *line).unwrap_or(y) },
+                    (target, _) => target,
+                })
+            }
+            _ => at.map(|[x, y]| Target::Point([x + by[0], y + by[1]])),
+        };
+        let start = target(arrow.from.as_ref()?, a, from, arrow.path.first())?;
+        let end = target(arrow.to.as_ref()?, b, to, arrow.path.last())?;
+        Some(Ok(Reroute { object: self, arrow, ends: [start, end] }))
+    }
 }
 
 impl Arrow {
@@ -2522,7 +2694,7 @@ impl Arrow {
     pub fn with_code_anchors(&self, mut row_y: impl FnMut(&str, f64) -> Option<f64>) -> Option<Vec<[f64; 2]>> {
         let last = self.path.len().checked_sub(1)?;
         let [start, end] = [self.from.as_ref(), self.to.as_ref()].map(|end| match end? {
-            End::Object { id, line: Some(line) } => row_y(id, *line),
+            End::Object { id, line: Some(line), .. } => row_y(id, *line),
             _ => None,
         });
         if start.is_none() && end.is_none() {
@@ -2790,32 +2962,15 @@ fn cornered(frame: Frame, ends: [[f64; 2]; 2], pinned: [bool; 2]) -> [[f64; 2]; 
         .unwrap_or(ends)
 }
 
-/// The route of an arrow whose bounds are `frame`, from the end at `from` to the one at `to`, and
-/// `offset` to the left of its way when it shares its two objects with other arrows.
-///
-/// Each end is placed as the host places it: a free point where it is, a code line's end on its
-/// tile's left or right edge at the line's row, and any other on the side of its object that faces
-/// the other end, `ARROW_GAP` off it, moved along its side by the offset. An orthogonal route then
-/// jogs halfway between them, moved the same way. Where that route does not fit the bounds, the
-/// host knew what the snapshot does not say, such as a line's row in a file the viewer does not
-/// read, or a diagram node's box. Then, as the host's straight and orthogonal routes end at
-/// opposite corners of their bounds unless an offset moves them, each end moves to the nearer of
-/// a pair of them and the route jogs halfway. A free point stays where it is, inside the bounds.
-fn route(
-    frame: Frame,
-    style: RouteStyle,
-    from: Target,
-    to: Target,
-    offset: f64,
-) -> Box<[[f64; 2]]> {
-    let (left, top) = (frame.x, frame.y);
-    let (right, bottom) = (frame.x + frame.w, frame.y + frame.h);
+/// The shape and the ends of the route that the host draws between `from` and `to`, `offset` to the
+/// left of its way.
+fn course(style: RouteStyle, from: Target, to: Target, offset: f64) -> (Course, [[f64; 2]; 2]) {
     let (a, b) = (from.reach(), to.reach());
     let gap_x = (b.x - (a.x + a.w)).max(a.x - (b.x + b.w));
     let gap_y = (b.y - (a.y + a.h)).max(a.y - (b.y + b.h));
     let rows = matches!(from, Target::Row { .. }) || matches!(to, Target::Row { .. });
     // Ends that overlap have no facing sides to jog between.
-    let (course, ends) = if style == RouteStyle::Straight || !(gap_x > 0. || gap_y > 0.) {
+    if style == RouteStyle::Straight || !(gap_x > 0. || gap_y > 0.) {
         let ([ax, ay], [bx, by]) = (from.aim().middle(), to.aim().middle());
         let (dx, dy) = (bx - ax, by - ay);
         let length = dx.hypot(dy);
@@ -2861,7 +3016,30 @@ fn route(
                 port(to, horizontal, !forward, across, from.aim()),
             ],
         )
-    };
+    }
+}
+
+/// The route of an arrow whose bounds are `frame`, from the end at `from` to the one at `to`, and
+/// `offset` to the left of its way when it shares its two objects with other arrows.
+///
+/// Each end is placed as the host places it: a free point where it is, a code line's end on its
+/// tile's left or right edge at the line's row, and any other on the side of its object that faces
+/// the other end, `ARROW_GAP` off it, moved along its side by the offset. An orthogonal route then
+/// jogs halfway between them, moved the same way. Where that route does not fit the bounds, the
+/// host knew what the snapshot does not say, such as a line's row in a file the viewer does not
+/// read, or a diagram node's box. Then, as the host's straight and orthogonal routes end at
+/// opposite corners of their bounds unless an offset moves them, each end moves to the nearer of
+/// a pair of them and the route jogs halfway. A free point stays where it is, inside the bounds.
+fn route(
+    frame: Frame,
+    style: RouteStyle,
+    from: Target,
+    to: Target,
+    offset: f64,
+) -> Box<[[f64; 2]]> {
+    let (left, top) = (frame.x, frame.y);
+    let (right, bottom) = (frame.x + frame.w, frame.y + frame.h);
+    let (course, ends) = course(style, from, to, offset);
     let host = course.between(ends[0], ends[1]);
     let reach = host.iter().fold(
         [f64::INFINITY, f64::INFINITY, -f64::INFINITY, -f64::INFINITY],
@@ -3121,20 +3299,20 @@ impl Stroke {
         let mut measured = 0;
         self.drawn[halvings].get_or_init(|| {
             let points;
-            (points, measured) = simplify(&self.points, tolerance(halvings));
+            (points, measured) = pen_line(&self.points, tolerance(halvings));
             points
         });
         measured
     }
 
-    /// The points to draw the stroke through at `zoom`, at most 1: of its own, those that keep
-    /// every other within a quarter of a screen pixel of the line, see `simplify`. They are made
+    /// The points to draw the stroke through at `zoom`, at most 1: those of its rounded line that keep
+    /// it within a quarter of a screen pixel, see `pen_line`. They are made
     /// once for each halving of the zoom, the first time the stroke is drawn there, so that a pan,
     /// or a zoom to another in the same half, draws them again as they are.
     pub fn drawn(&self, zoom: f64) -> Arc<[[f32; 2]]> {
         let halvings = halvings(zoom);
         self.drawn[halvings]
-            .get_or_init(|| simplify(&self.points, tolerance(halvings)).0)
+            .get_or_init(|| pen_line(&self.points, tolerance(halvings)).0)
             .clone()
     }
 }
@@ -3149,6 +3327,28 @@ fn halvings(zoom: f64) -> usize {
 /// a quarter of a screen pixel at the least of them.
 fn tolerance(halvings: usize) -> f32 {
     0.25 * f32::powi(2., halvings as i32)
+}
+
+/// The line of a pen through `points`, as on the Mac: it turns in curves from the middle between two
+/// points to the next, not at the points. Within `tolerance`, and how much `simplify` measured for it.
+fn pen_line(points: &[[f32; 2]], tolerance: f32) -> (Arc<[[f32; 2]]>, usize) {
+    let [first, .., last] = *points else { return (points.into(), 0) };
+    let mut line = Vec::with_capacity(points.len());
+    line.push(first);
+    let mut from = first;
+    for turn in points.windows(3) {
+        let (by, next) = (turn[1], turn[2]);
+        let to = [(by[0] + next[0]) / 2., (by[1] + next[1]) / 2.];
+        let bend = (from[0] - 2. * by[0] + to[0]).hypot(from[1] - 2. * by[1] + to[1]) / 4.;
+        let steps = (bend / tolerance).sqrt().ceil().clamp(1., 16.);
+        line.extend((1..=steps as usize).map(|step| {
+            let t = step as f32 / steps;
+            [0, 1].map(|axis| (1. - t).powi(2) * from[axis] + 2. * t * (1. - t) * by[axis] + t * t * to[axis])
+        }));
+        from = to;
+    }
+    line.push(last);
+    simplify(&line, tolerance)
 }
 
 /// How far `p` lies from the segment from `a` to `b`.
@@ -3415,7 +3615,7 @@ fn route_arrows(objects: &mut [BoardObject]) {
         .collect();
     let target = |end: Option<&End>| match end? {
         End::Point(point) => Some(Target::Point(*point)),
-        End::Object { id, line } => targets.get(id.as_str())?.target(*line),
+        End::Object { id, line, .. } => targets.get(id.as_str())?.target(*line),
     };
     let offsets = parallel_offsets(objects);
     let (mut paths, mut unrouted) = (Vec::new(), false);
@@ -3431,10 +3631,7 @@ fn route_arrows(objects: &mut [BoardObject]) {
             paths.push((index, Box::default()));
             continue;
         };
-        let binds = [from, to].map(|end| match end? {
-            End::Object { id, .. } => Some(id.as_str()),
-            End::Point(_) => None,
-        });
+        let binds = arrow.bound();
         links.push(avoid::Link {
             objects: binds,
             aims: [start.aim(), end.aim()],
@@ -3447,6 +3644,7 @@ fn route_arrows(objects: &mut [BoardObject]) {
                 ends: [start, end],
                 objects: binds,
                 frame: object.frame,
+                live: false,
             });
         } else {
             let offset = offsets.get(&index).copied().unwrap_or(0.);
@@ -3478,6 +3676,11 @@ fn route_arrows(objects: &mut [BoardObject]) {
     for (index, path) in paths {
         if let Some(arrow) = objects[index].arrow.as_deref_mut() {
             arrow.path = path;
+        }
+    }
+    for (index, offset) in offsets {
+        if let Some(arrow) = objects[index].arrow.as_deref_mut() {
+            arrow.offset = offset;
         }
     }
 }
@@ -4111,10 +4314,19 @@ impl Default for Camera {
 
 impl Camera {
     pub const ZOOM_PRESETS: [f64; 4] = [0.10, 0.25, 0.50, 1.0];
+    /// Where the zoom keys stop, as on the Mac.
+    const ZOOM_LEVELS: [f64; 16] = [0.1, 0.15, 0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 3., 4.];
 
     pub fn zoom(&self) -> f64 {
         self.scale
     }
+
+    /// The next level above the zoom, or below it, if there is one.
+    pub fn next_level(&self, larger: bool) -> Option<f64> {
+        let mut levels = Self::ZOOM_LEVELS.iter().copied();
+        if larger { levels.find(|level| *level > self.scale + 0.005) } else { levels.rfind(|level| *level < self.scale - 0.005) }
+    }
+
     pub fn expanded_zoom(&self) -> bool {
         self.expanded_zoom
     }
@@ -4689,7 +4901,7 @@ mod tests {
             let ends = [outline(0.), outline(300.)];
             let found = avoid::routes(
                 &known,
-                &[avoid::Avoid { id: "obj_v", ends, objects, frame: Frame { x: 106., y: -58., w: 244., h: 108. } }],
+                &[avoid::Avoid { id: "obj_v", ends, objects, frame: Frame { x: 106., y: -58., w: 244., h: 108. }, live: false }],
                 &[avoid::Link { objects, aims: ends.map(Target::aim) }],
                 &[("obj_a", tile(0.)), ("obj_b", tile(300.)), ("obj_c", c)]
                     .map(|(id, rect)| avoid::Obstacle { id, rect }),

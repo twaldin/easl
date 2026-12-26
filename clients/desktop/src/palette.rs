@@ -38,8 +38,8 @@ slots! {
     // Surfaces. In a dark theme each one sits a step above the one it is drawn on.
     /// The canvas behind everything on the board.
     BOARD = "board", 0x080808, 0x000000, 0xececec;
-    GRID_DOT = "gridDot", 0x272727, 0x202020, 0xc8c8c8;
-    /// Groups, the work panel, the footer, the wells that hold text, and the interior of a semi-filled
+    GRID_DOT = "gridDot", 0x3a3a3a, 0x343434, 0xb8b8b8;
+    /// The work panel, the footer, the wells that hold text, and the interior of a semi-filled
     /// shape.
     PANEL = "panel", 0x0f0f0f, 0x0a0a0a, 0xf5f5f5;
     /// Tiles, rows that wait for the user, notices on the canvas, a solid shape's interior, and an
@@ -219,7 +219,7 @@ pub(crate) fn tint(color: u32, alpha: u8) -> Rgba {
 
 pub(crate) const fn drawing_color(color: DrawingColor) -> u32 {
     match color {
-        DrawingColor::Default => OUTLINE,
+        DrawingColor::Default => INK,
         DrawingColor::Grey => 0x98989d,
         DrawingColor::Blue => 0x0a84ff,
         DrawingColor::Green => 0x32d74b,
@@ -331,7 +331,7 @@ pub(crate) mod tests {
     #[test]
     fn a_literal_color_draws_as_itself_and_a_slot_as_the_themes() {
         assert_eq!(resolve(0x0a84ff), 0x0a84ff);
-        assert_eq!(resolve(drawing_color(DrawingColor::Default)), GRAPHITE[index(OUTLINE)]);
+        assert_eq!(resolve(drawing_color(DrawingColor::Default)), GRAPHITE[index(INK)]);
         assert_eq!(tint(0x0a84ff, 0x24), gpui::rgba(0x0a84ff24));
     }
 }

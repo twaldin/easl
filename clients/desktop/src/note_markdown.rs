@@ -1429,7 +1429,7 @@ impl Row {
     /// Draws the row `inset` from the left of what holds it, and `width` wide or, if that is 0, to as far from
     /// the right, below the first `first` pixels of the text.
     fn paint(
-        &self, first: usize, last: usize, first_row: bool, [inset, width]: [f32; 2], zoom: f32, scope: Option<(&str, &Context<Viewer>)>,
+        &self, first: usize, last: usize, first_row: bool, [inset, width]: [f32; 2], zoom: f32, scope: Option<(&str, bool, &Context<Viewer>)>,
     ) -> Div {
         let px = |length: f32| px(length * zoom);
         let style = self.inset.style(self.kind);
@@ -1478,7 +1478,7 @@ impl Row {
                 let local_first = first.saturating_sub(self.slots.start);
                 let local_last = last.saturating_sub(self.slots.start);
                 let end = cells.last().map_or(0, |cell| cell.left + cell.width) + note_style::TABLE_INSET;
-                let table = content.id((SharedString::from(scope.map_or("", |(source, _)| source)), self.slots.start)).relative()
+                let table = content.id((SharedString::from(scope.map_or("", |(source, ..)| source)), self.slots.start)).relative()
                     .font_features(FIGURES.clone())
                     // In the space below the first row.
                     .children(header.then(|| {
@@ -1518,7 +1518,7 @@ impl Row {
             Art::Inline(parts) => parts.as_ref(),
             _ => &[],
         };
-        if let Some((source, cx)) = scope.filter(|_| !self.links.is_empty()) {
+        if let Some((source, selected, cx)) = scope.filter(|_| !self.links.is_empty()) {
             let source = SharedString::from(source);
             let mut content = content.id((source.clone(), self.slots.start)).flex().items_center();
             let mut end = 0;
@@ -1533,7 +1533,7 @@ impl Row {
                     || self.styles.get(first_style).is_some_and(|style| style.at.start < end))
                     .then(|| self.paint_inline(link.label.clone(), &mut parts, zoom));
                 let body = body.unwrap_or_else(|| div().child(ZoomText::new(label.clone(), zoom)));
-                content = content.child(paint_link(link, label, body, source.clone(), first_row || !link.continuation, cx));
+                content = content.child(paint_link(link, label, body, source.clone(), selected && (first_row || !link.continuation), cx));
             }
             if end < self.text.len() {
                 content = content.child(self.paint_inline(end..self.text.len(), &mut parts, zoom));
@@ -1799,7 +1799,7 @@ fn paint_link(
                 cx.stop_propagation();
                 let Some(held) = viewer.held(event) else { return };
                 let key = &event.keystroke;
-                if viewer.answering.held(key, held) || viewer.focus_note_tab(key, false, window, cx)
+                if viewer.answering.held(key, held) || viewer.board_tab(key, false, window, cx)
                     || key.modifiers.modified()
                 {
                     return;
@@ -1887,7 +1887,7 @@ pub(super) fn draw_small(rows: &[Row], first: usize, visible: usize, at: [f64; 2
 /// zoom `tile`, with text `zoom` times as large as at 100%.
 pub(super) fn paint(
     rows: &[Row], first: usize, visible: usize, height: f64, [tile, zoom]: [f32; 2], bar: bool,
-    scope: Option<(&str, &Context<Viewer>)>,
+    scope: Option<(&str, bool, &Context<Viewer>)>,
 ) -> Div {
     let most = last_top(rows, visible);
     let first = first.min(most);

@@ -447,6 +447,11 @@ impl Page {
         self.lines.last().map_or(0., |line| line.y + line.rows.len() as f32 * line.row)
     }
 
+    /// How wide its first row is.
+    pub(super) fn wide(&self) -> f32 {
+        self.lines.first().map_or(0., |line| line.width(0))
+    }
+
     /// Makes its box no higher than its text.
     pub(super) fn trim(&mut self) {
         self.size[1] = self.size[1].min(self.tall());

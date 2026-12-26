@@ -351,7 +351,7 @@ impl Viewer {
             return Vec::new();
         }
         if let Some(view) = Area::viewport(self.camera, viewport) {
-            room.tiles.extend(index.candidates(&board.objects, view, preview).into_iter().filter_map(|at| {
+            room.tiles.extend(index.candidates(&board.objects, view, preview, None).into_iter().filter_map(|at| {
                 let object = &board.objects[at];
                 let frame = on_screen(object).filter(|_| !drawing(&object.kind))?;
                 if object.kind == Kind::Group {

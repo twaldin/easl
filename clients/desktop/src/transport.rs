@@ -229,14 +229,21 @@ pub enum EditAction {
         title: Option<String>,
         markdown: Option<String>,
     },
-    /// A group's title or a shape's text, as `prop` names it, `title` or `text`: an empty one
-    /// removes it. A text's own box follows it to `frame`.
+    /// A group's title, a shape's text or an arrow's label, as `prop` names it, `title`, `text` or
+    /// `label`: an empty one removes it. A text's own box follows it to `frame`.
     Label {
         id: String,
         rev: u64,
         frame: Option<Frame>,
         prop: &'static str,
         text: String,
+    },
+    /// The binding of an arrow's `end`, `from` or `to`.
+    Aim {
+        id: String,
+        rev: u64,
+        end: &'static str,
+        to: ArrowEndpoint,
     },
     FollowFiles {
         id: String,
@@ -261,7 +268,7 @@ pub enum EditAction {
     Redo,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Drawing {
     Rect,
     Ellipse,
@@ -1282,7 +1289,7 @@ fn edit_request(
     };
     let method = match edit.action {
         EditAction::Frame { .. } | EditAction::Note { .. } | EditAction::Label { .. }
-        | EditAction::FollowFiles { .. } | EditAction::Review { .. } => "object.update",
+        | EditAction::Aim { .. } | EditAction::FollowFiles { .. } | EditAction::Review { .. } => "object.update",
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
         | EditAction::CreateBrowser { .. }
@@ -1474,7 +1481,19 @@ fn edit_request(
                 opening,
                 rev: *rev,
                 frame: *frame,
-                props: HashMap::from([(*prop, titled(text))]),
+                // Without a label, an arrow shows its relation: an empty one shows nothing.
+                props: HashMap::from([(*prop, if *prop == "label" { Some(&**text) } else { titled(text) })]),
+            },
+        ),
+        EditAction::Aim { id, rev, end, to } => encode(
+            method,
+            Write {
+                replay: params,
+                id,
+                opening,
+                rev: *rev,
+                frame: None,
+                props: HashMap::from([(*end, to)]),
             },
         ),
         EditAction::FollowFiles { id, rev, enabled } => encode(
@@ -1693,6 +1712,7 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         EditAction::Frame { id, rev, .. }
         | EditAction::Note { id, rev, .. }
         | EditAction::Label { id, rev, .. }
+        | EditAction::Aim { id, rev, .. }
         | EditAction::FollowFiles { id, rev, .. }
         | EditAction::Review { id, rev, .. } => {
             let object = written(result)?;

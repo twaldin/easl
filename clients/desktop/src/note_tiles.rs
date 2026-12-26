@@ -435,9 +435,10 @@ impl NoteTiles {
         Some(entry)
     }
 
-    /// `draft` is its text that the board does not have yet, and which version of it that is.
+    /// `draft` is its text that the board does not have yet, and which version of it that is. Tab goes to
+    /// its links if it is `selected`.
     pub(super) fn observe(
-        &mut self, object: &BoardObject, draft: Option<(&str, u64)>, layout: Layout, cx: &Context<Viewer>,
+        &mut self, object: &BoardObject, draft: Option<(&str, u64)>, layout: Layout, selected: bool, cx: &Context<Viewer>,
     ) -> (Option<Div>, bool) {
         let (zoom, bar) = (layout.scale / object.content_zoom, !self.whole.contains(&object.id));
         if let Some((markdown, version)) = draft
@@ -464,7 +465,7 @@ impl NoteTiles {
         let body = preview.map(|preview| {
             div().pt(pixels(TOP * zoom)).child(note_markdown::paint(
                 preview.rows, preview.first, layout.count, layout.rows.h, [zoom, layout.scale].map(|zoom| zoom as f32),
-                bar, Some((&object.id, cx)),
+                bar, Some((&object.id, selected, cx)),
             ))
         });
         (body, wanted)

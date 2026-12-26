@@ -415,11 +415,17 @@ fn present_frame(camera: Camera, frame: Frame, viewport: Frame, authored: bool) 
 
 /// `frame` at `max_zoom`, or as wide as there is room for: in the middle, or from its top if the
 /// rest does not fit.
-pub(super) fn close_up(mut camera: Camera, frame: Frame, viewport: Frame, max_zoom: f64) -> Camera {
-    camera.zoom_to((room(viewport.w) / frame.w).min(max_zoom), [viewport.x, viewport.y]);
+pub(super) fn close_up(camera: Camera, frame: Frame, viewport: Frame, max_zoom: f64) -> Camera {
+    show_at(camera, frame, viewport, (room(viewport.w) / frame.w).min(max_zoom))
+}
+
+/// `frame` at `zoom`: in the middle, or from its left top where the rest does not fit.
+pub(super) fn show_at(mut camera: Camera, frame: Frame, viewport: Frame, zoom: f64) -> Camera {
+    camera.zoom_to(zoom, [viewport.x, viewport.y]);
     camera.center_on(frame, viewport);
-    let top = viewport.y + (viewport.h - room(viewport.h)) / 2.;
-    camera.pan([0., (top - camera.screen_frame(frame).y).max(0.)]);
+    let shown = camera.screen_frame(frame);
+    let past = |start: f64, extent: f64, at: f64| (start + (extent - room(extent)) / 2. - at).max(0.);
+    camera.pan([past(viewport.x, viewport.w, shown.x), past(viewport.y, viewport.h, shown.y)]);
     camera
 }
 

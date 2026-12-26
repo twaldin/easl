@@ -1,7 +1,8 @@
-use super::{Action, ChromeTextSize, Frame, Tool, Viewer, app_menu, message_body, pixels};
+use super::{Action, ChromeTextSize, Frame, Tool, Viewer, app_menu, pixels};
+use super::app_menu::Asked;
 use super::icons::{self, Icon};
 use super::style::{control, INSET, floating, icon_button};
-use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, drawing_color, rgb};
+use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, TILE, drawing_color, rgb};
 use crate::settings;
 use easl_desktop::{DrawingChange, DrawingColor, Fill, Kind};
 use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, prelude::*, px, quad, size, transparent_black};
@@ -22,7 +23,6 @@ const STYLE: f32 = 24.;
 const GAP: f32 = 6.;
 /// Around the buttons of a bar: its edge, and the space to them.
 const AROUND: f32 = 2. * (1. + INSET);
-pub(super) const NOTICE_TOP: f64 = 24.;
 
 pub(super) const fn fill_icon(fill: Fill) -> Icon {
     match fill {
@@ -87,9 +87,6 @@ impl Layout {
         self.bounds.w.max(self.styles.map_or(0., |styles| styles.w)) <= space.w && self.bottom() + f64::from(GAP) <= space.h
     }
 
-    fn notice_top(shown: Option<Self>) -> f64 {
-        shown.map_or(NOTICE_TOP, |bar| bar.bottom() + f64::from(GAP))
-    }
 }
 
 impl Viewer {
@@ -136,6 +133,7 @@ impl Viewer {
             return None;
         }
         let viewer = cx.entity().downgrade();
+        let starts = empty.then(|| self.starts(chrome, cx));
         let toolbar = layout.map(|layout| (self.tools(layout.writable, chrome, cx), layout.styles.map(|_| self.styles(chrome, cx))));
         Some(canvas(move |_, window, cx| {
             // The Prompt measures itself in prepaint, before this sibling.
@@ -152,19 +150,17 @@ impl Viewer {
                 };
                 (Some(place(tools, layout.bounds)), styles.zip(layout.styles).map(|(styles, bounds)| place(styles, bounds)))
             });
-            let notice = empty.then(|| {
-                let width = chrome.px(560.).min((pixels(space.w) - px(48.)).max(px(0.)));
-                let mut notice = message_body(
-                    "Board is empty", "No objects to preview", false, width, chrome,
-                ).into_any_element();
+            let notice = starts.and_then(|starts| {
+                let mut notice = starts.into_any_element();
                 let measured = notice.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
-                let top = Layout::notice_top(shown);
-                if top + f64::from(measured.height) > space.h {
+                let [w, h] = [measured.width, measured.height].map(f64::from);
+                let top = ((space.h - h) / 2.).max(shown.map_or(0., |bar| bar.bottom() + f64::from(GAP)));
+                if top + h > space.h || w > space.w {
                     return None;
                 }
-                notice.prepaint_at(point(px(24.), pixels(top)), window, cx);
+                notice.prepaint_at(point(pixels(((space.w - w) / 2.).round()), pixels(top.round())), window, cx);
                 Some(notice)
-            }).flatten();
+            });
             [notice, tools, styles]
         }, |_, elements, window, cx| {
             for mut element in elements.into_iter().flatten() {
@@ -184,6 +180,22 @@ fn bar() -> Div {
 }
 
 impl Viewer {
+    /// What an empty board can begin with.
+    fn starts(&self, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
+        let writable = self.writable_scene().is_some();
+        let actions = [Action::NewTerminal, Action::NewNote, Action::OpenFileAsCode];
+        floating(div()).bg(rgb(TILE)).flex().flex_col().p(px(6.)).text_size(chrome.px(13.)).line_height(chrome.px(20.)).text_color(rgb(INK))
+            .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
+            .child(div().px(px(8.)).py(px(4.)).text_color(rgb(MUTED)).child("Board is empty"))
+            .children(actions.into_iter().filter(|_| writable).enumerate().map(|(i, action)| {
+                div().id(("start", i)).w(chrome.px(240.)).flex().justify_between().px(px(8.)).py(px(4.)).rounded(px(5.)).cursor_pointer()
+                    .hover(|row| row.bg(rgb(HIGHLIGHT))).active(|row| row.opacity(0.7))
+                    .child(action.label())
+                    .children(self.shortcuts.display(action).map(|key| div().text_color(rgb(MUTED)).child(key)))
+                    .on_click(cx.listener(move |viewer, _, window, cx| viewer.dispatch_action(action, Asked::Menu, window, cx)))
+            }))
+    }
+
     fn tools(&self, writable: bool, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
         let count = if writable { TOOLS.len() } else { 1 };
         bar().children(TOOLS.into_iter().take(count).enumerate().map(|(i, (action, icon))| {
@@ -249,7 +261,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notices_clear_each_toolbar_row_and_the_toolbar_clears_the_dock() {
+    fn the_toolbar_clears_the_dock() {
         for scale in [100, 115, 130, 150] {
             let chrome = ChromeTextSize::from_percent(scale).unwrap();
             for (w, styled) in [360., 480., 660., 960.].into_iter().flat_map(|w| [(w, false), (w, true)]) {
@@ -258,12 +270,10 @@ mod tests {
                 assert!(toolbar.fits(viewport));
                 let bottom = toolbar.bottom();
                 assert!(bottom > toolbar.bounds.y + toolbar.bounds.h || !styled);
-                assert!(Layout::notice_top(Some(toolbar)) >= bottom + 5.9);
                 assert!(!toolbar.fits(Frame { h: bottom + 5., ..viewport }));
                 assert!(toolbar.fits(Frame { h: bottom + 7., ..viewport }));
             }
         }
-        assert_eq!(Layout::notice_top(None), 24.);
     }
 
     #[cfg(target_os = "linux")]

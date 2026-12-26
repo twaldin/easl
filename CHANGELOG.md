@@ -29,6 +29,10 @@ Each version's section is its GitHub release's notes.
 - **Copy as Image** and **Save as PNG** in Easl Desktop draw the selection at twice its size, whatever the board's zoom, and no longer flash the window or ask the desktop for a screenshot.
 - Easl Desktop installs on Linux without root, updates itself after it checks the checksum, opens one window per desktop, and starts with your last boards.
 - Easl Desktop's Linux archive brings what boards on your machine need: `easld`, zmx, and the `easl` command. An `easld` or zmx of your own stays as it is.
+- Easl Desktop steps to the next tile with Ctrl+Alt+H, J, K and L as with the arrows (Cmd+Option on macOS), also from inside a terminal, a page or a note, and slides there.
+- In Easl Desktop, click an arrow to select it, drag its ends to aim it anew, and double-click it to write its label. Type right after you draw a shape or an arrow to write in it. Arrows and group frames follow a tile while you drag it, and lines are as thick as in the Mac app.
+- Tab in Easl Desktop goes through the tiles of the board in reading order, and gives a terminal or a page the keys. The zoom keys keep the selected tile in view, and a click on the percentage in the footer opens the zoom levels.
+- A terminal in Easl Desktop is called what its program calls it, or by its folder. An empty board offers a terminal, a note and a file.
 
 ## 0.3.14
 

@@ -1,6 +1,7 @@
 use super::canvas_edit::Gesture;
 use super::captions::{self, Captions};
-use super::{BODY_ZOOM, CAPTION_CLEARANCE, CAPTION_HEIGHT, chip_width};
+use super::following::Following;
+use super::{BODY_ZOOM, CAPTION_CLEARANCE, CAPTION_HEIGHT, arrow_reach, chip_width};
 use easl_desktop::{BoardObject, Camera, Frame};
 use std::{cell::{Ref, RefCell}, ops::Range};
 
@@ -22,7 +23,7 @@ impl Bounds {
             return None;
         }
         // Pad in screen pixels before inverting the camera to keep the margin at every zoom.
-        let pad = 8.;
+        let pad = arrow_reach(camera.zoom());
         Some(Self {
             low: camera.world([viewport.x - pad, viewport.y - pad]).map(f64::next_down),
             high: camera.world([viewport.x + viewport.w + pad, viewport.y + viewport.h + pad])
@@ -165,7 +166,9 @@ impl BoardView {
         found
     }
 
-    pub(super) fn candidates(&self, objects: &[BoardObject], view: Bounds, preview: Option<&Gesture>) -> Vec<usize> {
+    pub(super) fn candidates(
+        &self, objects: &[BoardObject], view: Bounds, preview: Option<&Gesture>, following: Option<&Following<'_>>,
+    ) -> Vec<usize> {
         let mut found = self.query(|bounds| view.overlaps(bounds));
         if let Some(gesture) = preview {
             found.extend(gesture.affected().filter_map(|id| {
@@ -175,6 +178,10 @@ impl BoardView {
                 let shown = gesture.shown(object, frame);
                 (shown != frame && view.overlaps(shown.into())).then_some(index)
             }));
+        }
+        if let Some(following) = following {
+            found.extend(following.frames().filter(|&(_, frame)| view.overlaps(frame.into()))
+                .filter_map(|(id, _)| index_of(objects, &self.by_id, id)));
         }
         found.sort_unstable();
         found.dedup();

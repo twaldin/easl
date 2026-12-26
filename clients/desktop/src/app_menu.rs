@@ -1,7 +1,7 @@
 use super::shortcuts_config::{Action, Shortcuts};
 use super::canvas_edit::{Arrange, ContentZoom, Edge};
 use super::{
-    Drag, GroupCommand, HIGHLIGHT, INK, Keys, MUTED, Replay, ShapeTool, Tool, Viewer, center, icons, lifecycle, pixels,
+    Drag, GroupCommand, HIGHLIGHT, INK, Keys, MUTED, Replay, ShapeTool, Tool, Viewer, icons, lifecycle, pixels,
     shortcut, style::{control, INSET, floating},
 };
 use crate::palette::{OUTLINE, rgb};
@@ -328,14 +328,10 @@ impl Viewer {
             Action::ActualSize
                 if self.zoom_clamp.is_none() && !self.drag.as_ref().is_some_and(Drag::canvas) =>
             {
-                self.camera.zoom_to(1., center(viewport));
+                self.zoom_level(1., viewport);
             }
             Action::ZoomIn | Action::ZoomOut if !self.drag.as_ref().is_some_and(Drag::canvas) => {
-                self.zoom_by(
-                    if action == Action::ZoomIn { 1.25 } else { 0.8 },
-                    center(viewport),
-                    cx,
-                );
+                self.zoom_step(action == Action::ZoomIn, viewport, cx);
             }
             Action::ZoomFit
                 if self.zoom_clamp.is_none() && !self.drag.as_ref().is_some_and(Drag::canvas) =>

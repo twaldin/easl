@@ -34,6 +34,8 @@ enum Does {
     /// What it creates goes where the menu was opened.
     Here(Action),
     Zoom(u32),
+    /// The board's zoom, in percent.
+    Board(u32),
     Style(DrawingChange),
     EditText,
     EditFile,
@@ -295,6 +297,9 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
         Kind::Shape if editable && super::note_editor::holds_text(object) => {
             rows.add("Edit Text", Does::EditText);
         }
+        Kind::Arrow if editable => {
+            rows.add("Edit Label", Does::EditText);
+        }
         _ => {}
     }
     if facts.inside {
@@ -439,7 +444,8 @@ impl Viewer {
         let Some(scene) = self.scene.as_ref() else { return };
         let members = self.active_group(scene).map(BoardObject::members);
         let shapes = CanvasHit::Select { shapes: true };
-        let hit = Self::object_at(scene, self.camera, shapes, None, at, members).map(|object| object.id.clone());
+        let hit = self.arrow_at(scene, at).or_else(|| Self::object_at(scene, self.camera, shapes, None, at, members))
+            .map(|object| object.id.clone());
         if !matches!(self.tool, Tool::Select | Tool::Move) {
             self.set_tool(Tool::Select);
         }
@@ -523,6 +529,28 @@ impl Viewer {
         if rows.items.is_empty() {
             return;
         }
+        self.show_menu(rows, at, file, terminal, window, cx);
+    }
+
+    /// The board's zooms, over the footer's number at `at`.
+    pub(super) fn open_zoom_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zoom_clamp.is_some() || self.open_menu.is_some() || self.dialogs().into_iter().any(|open| open) {
+            return;
+        }
+        let mut rows = Rows::default();
+        for percent in [50, 75, 100, 200].into_iter().take(if self.expanded_zoom() { 4 } else { 3 }) {
+            let shown = (self.camera.zoom() * 100. - f64::from(percent)).abs() < 0.5;
+            rows.add(format!("{percent}%"), Does::Board(percent)).mark = shown.then_some(Mark::Check);
+        }
+        rows.rule();
+        rows.run(Action::ZoomFit);
+        self.show_menu(rows, at, None, false, window, cx);
+        cx.notify();
+    }
+
+    fn show_menu(
+        &mut self, mut rows: Rows, at: Point<Pixels>, file: Option<EditTarget>, terminal: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) {
         self.measure(&mut rows, terminal, window);
         self.keyboard.focus(window, cx);
         self.here.take();
@@ -573,6 +601,8 @@ impl Viewer {
             Does::Run(Action::Inspect) if self.shortcuts.is_default(Action::Inspect) => return Some("I".into()),
             Does::Run(action) | Does::Here(action) => *action,
             Does::Zoom(1000) => Action::ResetContentZoom,
+            Does::Board(100) => Action::ActualSize,
+            Does::Board(50) => return Some("3".into()),
             Does::EditFile => Action::EditHere,
             Does::EditText => return Some("E".into()),
             Does::CopyText | Does::PasteText if terminal => {
@@ -580,7 +610,7 @@ impl Viewer {
                 return Some(format!("{}{name}", if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+Shift+" }).into());
             }
             Does::CopyText => Action::Copy,
-            Does::Zoom(_) | Does::Style(_) | Does::PasteText | Does::OpenPage | Does::Compare(_) => return None,
+            Does::Zoom(_) | Does::Board(_) | Does::Style(_) | Does::PasteText | Does::OpenPage | Does::Compare(_) => return None,
         };
         self.shortcuts.display(action).map(Into::into)
     }
@@ -704,6 +734,7 @@ impl Viewer {
                 self.dispatch_action(action, Asked::Context, window, cx);
             }
             Does::Zoom(level) => self.zoom_content(ContentZoom::To(level)),
+            Does::Board(percent) => self.zoom_level(f64::from(percent) / 100., self.viewport(window)),
             Does::Style(change) => self.choose_drawing_style(change, window, cx),
             Does::EditText => self.edit_selected(window, cx),
             Does::EditFile => {

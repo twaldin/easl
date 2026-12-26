@@ -1,6 +1,6 @@
 //! The one-row footer: the menu, the board tabs, a notice when there is one, the host, the zoom, and
 //! what waits in the work panel. `"footer": "full"` shows the two-row one with every menu.
-use super::{MENUS, READ_ONLY, Viewer, edit_hint, icons, pixels, short_line};
+use super::{READ_ONLY, Viewer, edit_hint, icons, pixels, short_line};
 use super::style::{control, icon_button};
 use crate::palette::{ACCENT, BOARD, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, STALE, rgb};
 use crate::settings::{self, Footer, Side};
@@ -66,10 +66,12 @@ impl Viewer {
             .children((!narrow && self.live.is_some() && self.connection.enabled).then(|| self.host_pill(cx)))
             .children((!zoom.is_empty()).then(|| {
                 button().min_w(chrome.px(48.)).justify_center().text_color(rgb(if self.expanded_zoom() { ACCENT } else { MUTED })).child(zoom)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, window, cx| {
+                    .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        let view = MENUS.iter().position(|&menu| menu == "View").unwrap_or(0);
-                        viewer.toggle_menu(view, window, cx);
+                        if viewer.context_menu.take().is_none() {
+                            viewer.open_zoom_menu(event.position, window, cx);
+                        }
+                        cx.notify();
                     }))
             }))
             .child(work)

@@ -340,6 +340,7 @@ impl Emulator {
             status: Status::Ready,
             screen: Arc::new(VisibleScreen::read(screen, host.modes(screen), &self.looks)),
             cwd: host.cwd.clone(),
+            title: host.title.clone(),
             bell: host.bell,
             scrollback,
             max_scrollback,
@@ -785,6 +786,7 @@ impl Flags {
 pub(super) struct Host {
     input: InputSender,
     pub(super) cwd: Option<Arc<str>>,
+    title: Option<Arc<str>>,
     bell: Option<Instant>,
     copied: Copied,
     kitty: [Flags; 2],
@@ -808,6 +810,7 @@ impl Host {
             commands: Commands::default(),
             history,
             cwd: None,
+            title: None,
             bell: None,
             copied: Copied::default(),
             kitty: Default::default(),
@@ -829,6 +832,7 @@ impl Host {
         let fresh = Self::new(self.input.clone(), self.history);
         *self = Self {
             cwd: self.cwd.take(),
+            title: self.title.take(),
             bell: self.bell,
             copied: std::mem::take(&mut self.copied),
             commands: std::mem::take(&mut self.commands),
@@ -889,9 +893,26 @@ impl Host {
     }
 }
 
+/// What a program's `title` says. A shell's, which says where it is, is the name of the folder.
+fn title_of(title: &str) -> Option<&str> {
+    let title = title.trim();
+    let place = title.split_once(':').filter(|(who, _)| who.contains('@') && !who.contains(char::is_whitespace));
+    let path = place.map_or(title, |(_, path)| path.trim_start());
+    let title = if path.starts_with(['/', '~']) { path.trim_end_matches('/').rsplit('/').next()? } else { title };
+    (!title.is_empty()).then_some(title)
+}
+
 impl vt100::Callbacks for Host {
     fn audible_bell(&mut self, _: &mut Screen) {
         self.bell = Some(Instant::now());
+    }
+
+    fn set_window_title(&mut self, _: &mut Screen, title: &[u8]) {
+        let title = String::from_utf8_lossy(title);
+        let title = title_of(&title);
+        if self.title.as_deref() != title {
+            self.title = title.map(Arc::from);
+        }
     }
 
     /// OSC 52. A program may only write: what the clipboard holds is not its own.
@@ -1326,5 +1347,11 @@ mod tests {
     fn the_bell_rings_and_a_title_that_ends_with_it_does_not() {
         assert!(after("\x1b]0;title\x07\x1b]2;other\x1b\\").snapshot().bell.is_none());
         assert!(after("\x07").snapshot().bell.is_some());
+        for (said, title) in [
+            ("easl: tests", Some("easl: tests")), ("ann@pc: ~/src/shop", Some("shop")), ("ann@pc:/srv/www/", Some("www")),
+            ("~/src/shop", Some("shop")), ("ann@pc: ~", Some("~")), ("vim notes.md", Some("vim notes.md")), (" ", None),
+        ] {
+            assert_eq!(after(&format!("\x1b]2;{said}\x07")).snapshot().title.as_deref(), title, "{said}");
+        }
     }
 }

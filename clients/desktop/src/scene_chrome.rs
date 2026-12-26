@@ -82,7 +82,7 @@ pub(super) fn flash(frame: Frame, zoom: f64, strength: f32) -> Canvas<()> {
     let pad = (3. * zoom).max(1.);
     let color = rgb(REVEAL);
     canvas(|_, _, _| {}, move |bounds, (), window, _| {
-        window.paint_quad(quad(bounds, pixels(4. * zoom), color.opacity(0.3 * strength),
+        window.paint_quad(quad(bounds, pixels(4. * zoom), gpui::transparent_black(),
             pixels(pad), color.opacity(strength), Default::default()));
     }).absolute().left(pixels(frame.x - pad)).top(pixels(frame.y - pad))
         .w(pixels(frame.w + 2. * pad)).h(pixels(frame.h + 2. * pad))

@@ -13,17 +13,17 @@ use super::note_tiles::{Layout as NoteLayout, NoteTiles, Scroll as NoteScroll};
 use super::shortcuts_config::Action;
 use super::text_page::{self, Go, Look, Page, Scroll, Shown, Want};
 use super::{
-    BODY_ZOOM, CanvasHit, CardText, ChromeTextSize, GROUP_HEADER, PREVIEW_GAP, PREVIEW_LINE, TILE_HEADER, Tool, Viewer, center,
+    BODY_ZOOM, CAPTION_HEIGHT, CanvasHit, CardText, ChromeTextSize, GROUP_HEADER, PREVIEW_GAP, PREVIEW_LINE, TILE_HEADER, Tool, Viewer, caption_middle, center,
     drawing_toolbar, editable, label_room, pixels, text_measure, titled, xy,
 };
 use crate::answering::{Keys, NOTE_BYTES, Pasted, byte_size, typed_key};
 use crate::clipboard;
-use crate::palette::{ACCENT, ERROR, HAIRLINE, HEADER, HIGHLIGHT, INK, RAISED, STALE, TILE, drawing_color, rgb};
+use crate::palette::{ACCENT, BOARD, ERROR, HAIRLINE, HEADER, HIGHLIGHT, INK, RAISED, STALE, TILE, drawing_color, rgb};
 use crate::text_input::{
     self, Commit, Composition, Doc, Edit, Heard, Kept, Key, LINE, LINES, TextInput, Waiting, utf16_bytes,
 };
 use easl_desktop::{
-    BoardObject, Drawing, DrawingColor, DrawingStyle, Edit as HostEdit, EditAction, EditOutcome, Frame, Kind, Link, NoteKind, NoteText,
+    BoardObject, Drawing, DrawingStyle, Edit as HostEdit, EditAction, EditOutcome, Frame, Kind, Link, NoteKind, NoteText,
     Scene, ShapeKind, TransportError, write_edits,
 };
 use gpui::{
@@ -48,6 +48,28 @@ enum Subject {
     Note,
     Group,
     Shape(ShapeKind),
+    Arrow,
+}
+
+/// A drawing that was just made, whose label begins with the next letter.
+pub(super) struct Fresh {
+    step: u64,
+    /// None until the host has it.
+    pub(super) id: Option<String>,
+    frame: Frame,
+    drawing: Drawing,
+    style: DrawingStyle,
+}
+
+impl Fresh {
+    pub(super) fn of(step: u64, action: &EditAction) -> Option<Self> {
+        match action {
+            EditAction::CreateDrawing { frame, drawing, style } if Subject::drawn(drawing).is_some() => {
+                Some(Self { step, id: None, frame: *frame, drawing: drawing.clone(), style: *style })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Whether `object` has a text to type.
@@ -62,8 +84,23 @@ impl Subject {
             Kind::Group => Some(Self::Group),
             Kind::Shape => Some(object.shape()?.kind)
                 .filter(|kind| matches!(kind, ShapeKind::Rect | ShapeKind::Ellipse | ShapeKind::Text)).map(Self::Shape),
+            Kind::Arrow => object.arrow().map(|_| Self::Arrow),
             _ => None,
         }
+    }
+
+    /// Whose label a letter begins right after it was drawn.
+    fn drawn(drawing: &Drawing) -> Option<Self> {
+        match drawing {
+            Drawing::Rect => Some(Self::Shape(ShapeKind::Rect)),
+            Drawing::Ellipse => Some(Self::Shape(ShapeKind::Ellipse)),
+            Drawing::Arrow { .. } => Some(Self::Arrow),
+            Drawing::Text(_) | Drawing::Stroke(_) => None,
+        }
+    }
+
+    fn one_line(self) -> bool {
+        matches!(self, Self::Group | Self::Arrow)
     }
 
     /// The text of `object` as the board lists it.
@@ -71,7 +108,7 @@ impl Subject {
         match self {
             Self::Note => object.preview(),
             Self::Group => object.own_title(),
-            Self::Shape(_) => object.full_text(),
+            Self::Shape(_) | Self::Arrow => object.full_text(),
         }.unwrap_or_default()
     }
 
@@ -80,6 +117,7 @@ impl Subject {
             Self::Note => "note",
             Self::Group => "group title",
             Self::Shape(_) => "shape's text",
+            Self::Arrow => "arrow's label",
         }
     }
 }
@@ -174,6 +212,8 @@ pub(super) struct NoteEditor {
     /// Where its object is, or goes.
     frame: Frame,
     fit: Option<Fit>,
+    /// What the host makes for it, if that is no text.
+    drawing: Option<Drawing>,
     style: DrawingStyle,
     doc: Text,
     waiting: Waiting<Text>,
@@ -227,7 +267,7 @@ impl NoteEditor {
     fn new(subject: Subject, base: Option<Base>, frame: Frame) -> Self {
         let text = base.as_ref().map_or_else(String::new, |base| base.text.clone());
         let end = text.len();
-        let mut doc = Text::new(text, if subject == Subject::Group { LINE } else { LINES }, NOTE_BYTES);
+        let mut doc = Text::new(text, if subject.one_line() { LINE } else { LINES }, NOTE_BYTES);
         doc.input_mut().select(end..end);
         Self {
             subject,
@@ -235,6 +275,7 @@ impl NoteEditor {
             base,
             frame,
             fit: None,
+            drawing: None,
             style: DrawingStyle::default(),
             doc,
             waiting: Waiting::default(),
@@ -324,7 +365,7 @@ impl NoteEditor {
             "enter" if chord && !m.alt => {
                 return if held || m.shift && self.theirs.is_none() { Typed::Kept } else { Typed::Keep { mine: !m.shift } };
             }
-            "enter" if plain && !note && (self.subject == Subject::Group || !m.shift) => {
+            "enter" if plain && !note && (self.subject.one_line() || !m.shift) => {
                 return if held { Typed::Kept } else { Typed::Leave };
             }
             _ if !self.whole => return if chord { Typed::Pass } else { Typed::Kept },
@@ -342,8 +383,8 @@ impl NoteEditor {
             }
             "home" if plain => return Typed::Go(Go::RowStart, m.shift),
             "end" if plain => return Typed::Go(Go::RowEnd, m.shift),
-            "up" if plain && self.subject != Subject::Group => return Typed::Go(Go::Up(1), m.shift),
-            "down" if plain && self.subject != Subject::Group => return Typed::Go(Go::Down(1), m.shift),
+            "up" if plain && !self.subject.one_line() => return Typed::Go(Go::Up(1), m.shift),
+            "down" if plain && !self.subject.one_line() => return Typed::Go(Go::Down(1), m.shift),
             "pageup" if plain => return Typed::Go(Go::Up(self.page_rows()), m.shift),
             "pagedown" if plain => return Typed::Go(Go::Down(self.page_rows()), m.shift),
             _ => {}
@@ -453,11 +494,11 @@ impl NoteEditor {
         if !self.waiting.awaits(id) {
             return None;
         }
-        if let Some(pasted) = pasted.as_ref().filter(|pasted| pasted.len() > NOTE_BYTES && self.subject != Subject::Group) {
+        if let Some(pasted) = pasted.as_ref().filter(|pasted| pasted.len() > NOTE_BYTES && !self.subject.one_line()) {
             let size = pasted.size();
             return self.settle(|doc, waiting, keep| waiting.too_long(doc, id, size, keep));
         }
-        let text = pasted.map(|pasted| if self.subject == Subject::Group { pasted.into_line() } else { pasted.into_text() })
+        let text = pasted.map(|pasted| if self.subject.one_line() { pasted.into_line() } else { pasted.into_text() })
             .filter(|text| !text.is_empty());
         self.settle(|doc, waiting, keep| waiting.came(doc, id, text, keep))
     }
@@ -605,8 +646,10 @@ impl NoteEditor {
     /// there, or it is too small.
     fn place(&self, object: Option<&BoardObject>, frame: Frame, zoom: f64, chrome: ChromeTextSize) -> Option<Place> {
         let prose = Style::of(NoteKind::Prose);
+        let color = object.and_then(|object| object.shape().map(|shape| shape.color).or_else(|| Some(object.arrow()?.color)));
         let look = Look {
-            size: prose.size, row: prose.line.into(), weight: FontWeight::NORMAL, color: INK, markdown: false, wraps: true, middle: false,
+            size: prose.size, row: prose.line.into(), weight: FontWeight::NORMAL, color: drawing_color(color.unwrap_or(self.style.color)),
+            markdown: false, wraps: true, middle: false,
         };
         match self.subject {
             Subject::Note => {
@@ -629,15 +672,8 @@ impl NoteEditor {
                 Place { area, look: Look { size: 15., row: 18., weight: FontWeight::SEMIBOLD, wraps: false, ..look }, scale }
             }),
             Subject::Shape(ShapeKind::Text) => {
-                let shape = object.and_then(BoardObject::shape);
-                let color = shape.map_or(self.style.color, |shape| shape.color);
-                let size = text_measure::SHAPE_TEXT * shape.map_or(1., |shape| shape.text_size);
-                let look = Look {
-                    size: size as f32,
-                    row: (size * text_measure::SHAPE_LINE) as f32,
-                    color: if color == DrawingColor::Default { INK } else { drawing_color(color) },
-                    ..look
-                };
+                let size = text_measure::SHAPE_TEXT * object.and_then(BoardObject::shape).map_or(1., |shape| shape.text_size);
+                let look = Look { size: size as f32, row: (size * text_measure::SHAPE_LINE) as f32, ..look };
                 let w = self.fit.as_ref().map_or(frame.w, |fit| fit.wrap() * zoom);
                 (size * zoom >= 4.).then_some(Place { area: Frame { w, h: TALL * zoom, ..frame }, look, scale: zoom })
             }
@@ -647,6 +683,13 @@ impl NoteEditor {
                 (zoom >= BODY_ZOOM && area.w >= 24. * zoom && area.h >= PREVIEW_LINE * zoom)
                     .then_some(Place { area, look: Look { row: PREVIEW_LINE as f32, middle: true, ..look }, scale: zoom })
             }
+            Subject::Arrow => (zoom >= BODY_ZOOM).then(|| {
+                let caption = self.base.as_ref().map_or("", |base| &base.text);
+                let [x, y] = object.and_then(|object| caption_middle(object.frame, object.arrow()?.path(), zoom, caption))
+                    .unwrap_or([frame.w / 2., frame.h / 2.]);
+                let area = Frame { x: frame.x + x - 14., y: frame.y + y - CAPTION_HEIGHT / 2., w: 28., h: CAPTION_HEIGHT };
+                Place { area, look: Look { size: 12., row: CAPTION_HEIGHT as f32, wraps: false, middle: true, ..look }, scale: 1. }
+            }),
         }
     }
 
@@ -673,8 +716,14 @@ impl NoteEditor {
         };
         let parts = self.take_parts();
         let mut scroll = std::mem::take(&mut self.scroll);
-        let size = [area.w, area.h].map(|length| (length / scale) as f32);
+        let mut size = [area.w, area.h].map(|length| (length / scale) as f32);
         let mut page = self.with_shown(&parts, |shown| Page::new(shown, look, &mut scroll, size, scale as f32, window));
+        if self.subject == Subject::Arrow && page.wide() + 4. > size[0] {
+            // As wide as its text, to both sides.
+            size[0] = page.wide() + 4.;
+            area = Frame { x: area.x - (f64::from(size[0]) - area.w) / 2., w: size[0].into(), ..area };
+            page = self.with_shown(&parts, |shown| Page::new(shown, look, &mut scroll, size, scale as f32, window));
+        }
         (self.parts, self.scroll) = (Some(parts), scroll);
         if self.subject != Subject::Note && !look.middle {
             area.h = area.h.min(f64::from(page.tall()) * scale);
@@ -692,6 +741,9 @@ impl NoteEditor {
         if let Some(laid) = self.laid.as_ref().filter(|_| typing || self.loose()) {
             if self.loose() && self.subject == Subject::Note {
                 parts.push(at(frame).bg(rgb(TILE)).border_1().border_color(rgb(HAIRLINE)).rounded(px(8.)));
+            } else if typing && self.subject == Subject::Arrow {
+                let area = Frame { x: laid.area.x - 6., w: laid.area.w + 12., ..laid.area };
+                parts.push(at(area).bg(rgb(BOARD)).border_1().border_color(rgb(ACCENT)).rounded(px(5.)));
             } else if typing && self.loose() {
                 // Clear of the caret.
                 let frame = Frame { x: frame.x - 4., y: frame.y - 2., w: frame.w + 8., h: frame.h + 4. };
@@ -845,6 +897,7 @@ impl NoteEditor {
             Subject::Shape(ShapeKind::Text) if self.blank() => EditAction::Delete { id },
             Subject::Note => EditAction::Note { id, rev, title: None, markdown: Some(text) },
             Subject::Group => EditAction::Label { id, rev, frame: None, prop: "title", text },
+            Subject::Arrow => EditAction::Label { id, rev, frame: None, prop: "label", text },
             Subject::Shape(_) => {
                 let frame = self.fit.is_some().then(|| self.boxed(self.frame));
                 EditAction::Label { id, rev, frame, prop: "text", text }
@@ -857,12 +910,16 @@ impl NoteEditor {
         let text = self.text().to_owned();
         match self.subject {
             Subject::Note => EditAction::CreateNote { frame: self.frame, title: String::new(), markdown: text },
-            _ => EditAction::CreateDrawing { frame: self.boxed(self.frame), drawing: Drawing::Text(text), style: self.style },
+            _ => EditAction::CreateDrawing {
+                frame: self.boxed(self.frame), drawing: self.drawing.clone().unwrap_or(Drawing::Text(text)), style: self.style,
+            },
         }
     }
 
     pub(super) fn sending(&mut self, step: u64) {
-        self.sent = Some(Sent { step, text: self.text().to_owned() });
+        // A label goes to its drawing once that is made.
+        let label = self.base.is_none() && self.drawing.is_some();
+        self.sent = Some(Sent { step, text: if label { String::new() } else { self.text().to_owned() } });
     }
 
     fn wrote(&mut self, result: Result<EditOutcome, TransportError>) -> Wrote {
@@ -953,6 +1010,7 @@ pub(super) struct Texts {
     pressed: Option<Spot>,
     /// A drag is under way, which began with the board as it is: nothing is written until it ends.
     pub(super) held: bool,
+    pub(super) fresh: Option<Fresh>,
     /// The selected tiles close once what was typed in them is saved, and whether the next one is
     /// selected then.
     pub(super) closing: Option<bool>,
@@ -1017,6 +1075,18 @@ impl Texts {
         self.left.iter_mut().find_map(|editor| editor.action().map(|action| (editor, action)))
     }
 
+    /// Whether what is typed belongs to what `step` makes.
+    pub(super) fn awaits(&mut self, step: u64) -> bool {
+        self.all().any(|editor| editor.sent.as_ref().is_some_and(|sent| sent.step == step))
+    }
+
+    /// The host made `id` in `step`.
+    pub(super) fn made(&mut self, step: u64, id: &str) {
+        if let Some(fresh) = self.fresh.as_mut().filter(|fresh| fresh.step == step) {
+            fresh.id = Some(id.to_owned());
+        }
+    }
+
     pub(super) fn wrote(&mut self, step: u64, result: Result<EditOutcome, TransportError>) -> Wrote {
         self.all().find(|editor| editor.sent.as_ref().is_some_and(|sent| sent.step == step))
             .map_or(Wrote::Text, |editor| editor.wrote(result))
@@ -1043,7 +1113,7 @@ impl Texts {
             editor.waiting.cancel(&mut editor.doc);
             editor.touched();
         }
-        (self.held, self.closing, self.pressed) = (false, None, None);
+        (self.held, self.closing, self.pressed, self.fresh) = (false, None, None, None);
         self.let_go.clear();
     }
 
@@ -1111,7 +1181,7 @@ impl Viewer {
         };
         let Some(object) = self.selection.single().and_then(|id| scene.object(id)) else { return };
         if !holds_text(object) {
-            self.edits.notice = Some("Only notes, groups, and rectangles, ellipses or text can be edited.".into());
+            self.edits.notice = Some("Only notes, groups, arrows, and rectangles, ellipses or text can be edited.".into());
             return;
         }
         let object = object.clone();
@@ -1126,10 +1196,47 @@ impl Viewer {
         }
     }
 
-    /// Enter on a selected note, or on a shape with a text.
+    /// Begins the label of what was just drawn with `stroke`. Returns whether that is a letter.
+    pub(super) fn label_fresh(&mut self, stroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(fresh) = self.edits.texts.fresh.take() else { return false };
+        let m = stroke.modifiers;
+        let letter = stroke.key_char.clone().filter(|text| {
+            !(m.control || m.alt || m.platform || m.function) && !text.is_empty() && text.chars().all(char::is_alphanumeric)
+        });
+        let (Some(letter), Some(scene)) = (letter, self.edit_scene()) else { return false };
+        if self.tool != Tool::Select || self.drag.is_some() || self.space_down || self.drawer {
+            return false;
+        }
+        let opened = if let Some(object) = fresh.id.as_ref().and_then(|id| scene.object(id)).cloned() {
+            self.edit_text(&object, None, window, cx)
+        } else if let Some(subject) = Subject::drawn(&fresh.drawing) {
+            let base = fresh.id.map(|id| Base { id, rev: 0, text: String::new() });
+            let mut editor = NoteEditor::new(subject, base, fresh.frame);
+            editor.behind = editor.base.is_some();
+            editor.sent = editor.base.is_none().then(|| Sent { step: fresh.step, text: String::new() });
+            (editor.drawing, editor.style, editor.selects) = (Some(fresh.drawing), fresh.style, true);
+            let room = self.make_room(&editor, None, window);
+            if room {
+                self.type_in(editor, window, cx);
+            }
+            room
+        } else {
+            false
+        };
+        if opened {
+            if let Some(editor) = &mut self.edits.texts.open {
+                editor.type_text(None, &letter);
+            }
+            self.show_text(window);
+            window.notify_text_input_changed(&self.keyboard);
+        }
+        opened
+    }
+
+    /// Enter on a selected note or arrow, or on a shape with a text.
     pub(super) fn text_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let typed = self.edit_scene().and_then(|scene| scene.object(self.selection.single()?))
-            .is_some_and(|object| matches!(Subject::of(object), Some(Subject::Note | Subject::Shape(_))));
+            .is_some_and(|object| matches!(Subject::of(object), Some(Subject::Note | Subject::Shape(_) | Subject::Arrow)));
         if typed {
             self.edit_selected(window, cx);
         }
@@ -1155,21 +1262,11 @@ impl Viewer {
             fit.wrap = grown.is_ok_and(|[w, _]| (w - object.frame.w).abs() > 2.).then_some(object.frame.w);
             editor.fit = Some(fit);
         }
-        let chrome = self.chrome_text();
-        let has_room = |camera: super::Camera| {
-            editor.place(Some(object), camera.screen_frame(object.frame), camera.zoom(), chrome).is_some()
-        };
-        if !has_room(self.camera) {
-            let mut camera = self.camera;
-            camera.zoom_to(1., center(self.viewport(window)));
-            if !has_room(camera) {
-                self.edits.notice = Some("There is no room to type here. Make it larger first.".into());
-                if !editor.settled() {
-                    self.edits.leave_text(editor);
-                }
-                return false;
+        if !self.make_room(&editor, Some(object), window) {
+            if !editor.settled() {
+                self.edits.leave_text(editor);
             }
-            self.camera = camera;
+            return false;
         }
         editor.scroll = Scroll::default();
         editor.scroll.want = Want::Caret;
@@ -1181,6 +1278,25 @@ impl Viewer {
         self.selection.select(&object.id);
         self.type_in(editor, window, cx);
         true
+    }
+
+    /// Zooms to where the text of `object` has room to type in, if it has none. Returns whether it has.
+    fn make_room(&mut self, editor: &NoteEditor, object: Option<&BoardObject>, window: &Window) -> bool {
+        let chrome = self.chrome_text();
+        let has_room = |camera: super::Camera| {
+            editor.place(object, camera.screen_frame(editor.frame), camera.zoom(), chrome).is_some()
+        };
+        if has_room(self.camera) {
+            return true;
+        }
+        let mut camera = self.camera;
+        camera.zoom_to(1., center(self.viewport(window)));
+        if has_room(camera) {
+            self.camera = camera;
+            return true;
+        }
+        self.edits.notice = Some("There is no room to type here. Make it larger first.".into());
+        false
     }
 
     fn type_in(&mut self, mut editor: NoteEditor, window: &mut Window, cx: &mut Context<Self>) {
@@ -1395,8 +1511,10 @@ impl Viewer {
         let Some(board) = self.scene.as_ref().filter(|_| !self.space_down) else { return false };
         let (position, clicks) = (xy(event.position), event.click_count);
         let members = self.active_group(board).map(BoardObject::members);
-        let hit = Self::object_at(board, self.camera, CanvasHit::Select { shapes: true }, self.edits.preview(), position, members).cloned();
         let selecting = self.tool == Tool::Select;
+        let hit = self.arrow_at(board, position).filter(|_| selecting).or_else(|| {
+            Self::object_at(board, self.camera, CanvasHit::Select { shapes: true }, self.edits.preview(), position, members)
+        }).cloned();
         if let Some(editor) = &mut self.edits.texts.open {
             let over = editor.loose() || hit.as_ref().map(|object| object.id.as_str()) == editor.id();
             if selecting && over && let Some(page) = editor.laid.as_ref().map(|laid| laid.page.clone())
@@ -1418,7 +1536,7 @@ impl Viewer {
             selecting && !event.modifiers.shift && matches!(self.answering.keys(), Keys::Browse) && self.edit_scene().is_some()
         }) else { return false };
         if object.kind != Kind::Note {
-            if clicks != 2 || !matches!(Subject::of(&object), Some(Subject::Shape(_))) || !self.edit_text(&object, None, window, cx) {
+            if clicks != 2 || !matches!(Subject::of(&object), Some(Subject::Shape(_) | Subject::Arrow)) || !self.edit_text(&object, None, window, cx) {
                 return false;
             }
             self.lay_out_texts(window);

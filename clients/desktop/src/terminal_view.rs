@@ -78,6 +78,8 @@ pub(super) struct Terminals {
     suspended: HashMap<String, Arc<Picture>>,
     /// The revision at which each terminal was last seen long enough for a picture of it.
     caught: HashMap<String, u64>,
+    /// What their programs call them, or else the folders they are in.
+    names: HashMap<String, Arc<str>>,
     /// How many pictures there have been of their screens.
     screens: u64,
     look: Option<Rc<Look>>,
@@ -951,6 +953,7 @@ impl Terminals {
         self.failed.retain(|id, _| board.terminal(id).is_some());
         self.suspended.retain(|id, _| board.terminal(id).is_some());
         self.caught.retain(|id, _| board.terminal(id).is_some());
+        self.names.retain(|id, _| board.terminal(id).is_some());
         if self.mention_paste.as_ref().is_some_and(|paste| {
             board.closed || board.epoch != paste.epoch || board.board != paste.board || board.terminal(&paste.id).is_none()
         }) {
@@ -1030,6 +1033,14 @@ impl Terminals {
 }
 
 impl Terminals {
+    /// What a terminal is called that the user gave no title: its agent, its program's title, or its folder.
+    pub(super) fn name<'a>(&'a self, object: &'a BoardObject) -> Option<&'a str> {
+        if object.own_title().is_some() {
+            return None;
+        }
+        object.agent_report.as_ref().map(|agent| &*agent.kind).or_else(|| self.names.get(&object.id).map(|name| &**name))
+    }
+
     /// Which of the terminal's screens there is a picture of.
     pub(super) fn screen_version(&self, id: &str) -> Option<u64> {
         match self.attached.get(id).and_then(|entry| entry.drawn) {
@@ -1257,6 +1268,11 @@ impl Viewer {
                         retry_at = Some(retry_at.map_or(until, |earliest| earliest.min(until)));
                     }
                     entry.bell = rang;
+                    if let Some(name) = snapshot.title.as_deref().or_else(|| easl_desktop::folder_name(snapshot.cwd.as_deref()?))
+                        && terms.names.get(&object.id).map(|name| &**name) != Some(name)
+                    {
+                        terms.names.insert(object.id.clone(), name.into());
+                    }
                     let cells = fitted(Look::cells(&look, object.content_zoom), &snapshot, drawn(object).unwrap_or(object.frame));
                     let mut shown = entry.picture.as_ref().is_some_and(|(screen, picture)| {
                         entry.fresh && picture.cells == cells && Arc::ptr_eq(screen, &snapshot.screen)

@@ -2,7 +2,7 @@
 //! middle button drags the board from anywhere, also from over a tile.
 
 use super::{
-    BODY_ZOOM, CanvasHit, TILE_HEADER, Tool, Viewer,
+    BODY_ZOOM, CanvasHit, TILE_HEADER, Tool, Viewer, drawing, in_group_scope,
     canvas_edit::{Handle, Pointer, resizable},
     nav_history, note_editor::holds_text, titled, xy,
 };
@@ -88,6 +88,35 @@ impl Viewer {
         self.navigation.jump(&mut self.camera, &mut self.selection, after, &id, record);
         self.attention.focus_tile = Some(id);
         true
+    }
+
+    /// Tab: selects the next tile in reading order, or the one before it, and gives it the keys as Enter does.
+    pub(super) fn step_tile(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scene) = &self.scene else { return };
+        let members = self.active_group(scene).map(BoardObject::members);
+        let mut tiles: Vec<_> = scene.on_board().filter(|object| {
+            !drawing(&object.kind) && object.kind != Kind::Group && !object.archived() && in_group_scope(members, &object.id) && object.drawable_frame().is_some()
+        }).collect();
+        tiles.sort_by(|a, b| {
+            a.frame.y.total_cmp(&b.frame.y).then(a.frame.x.total_cmp(&b.frame.x)).then_with(|| a.id.cmp(&b.id))
+        });
+        let Some(last) = tiles.len().checked_sub(1) else { return };
+        let at = self.selection.single().and_then(|id| tiles.iter().position(|tile| tile.id == id));
+        let next = tiles[match (at, back) {
+            (Some(at), false) if at < last => at + 1,
+            (Some(at), true) if at > 0 => at - 1,
+            (_, false) => 0,
+            (_, true) => last,
+        }];
+        let (id, frame) = (next.id.clone(), next.frame);
+        self.selection.select(&id);
+        self.acknowledge_selection(false, cx);
+        self.camera = nav_history::pan_to(self.camera, frame, self.clear_of_chrome(self.viewport(window)));
+        self.tabbed = Some(id);
+        if self.camera.zoom() >= BODY_ZOOM && !self.web_enter(window, cx) && !self.text_enter(window, cx) {
+            self.enter_tile(window);
+        }
+        cx.notify();
     }
 
     /// Whether the middle button at `at` is for the program or the page there, which has the keys.

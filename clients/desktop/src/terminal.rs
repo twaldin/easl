@@ -100,6 +100,8 @@ pub(crate) struct Snapshot {
     pub(crate) status: Status,
     pub(crate) screen: Arc<VisibleScreen>,
     pub(crate) cwd: Option<Arc<str>>,
+    /// What the program calls the terminal.
+    pub(crate) title: Option<Arc<str>>,
     /// When the program last rang the bell.
     pub(crate) bell: Option<Instant>,
     pub(crate) scrollback: usize,
@@ -119,7 +121,7 @@ pub(crate) enum ScrollMode {
 
 impl Snapshot {
     fn new(status: Status, screen: Arc<VisibleScreen>) -> Self {
-        Self { status, screen, cwd: None, bell: None, scrollback: 0, max_scrollback: 0, guest: false }
+        Self { status, screen, cwd: None, title: None, bell: None, scrollback: 0, max_scrollback: 0, guest: false }
     }
 
     #[cfg(test)]

@@ -1043,7 +1043,9 @@ impl Viewer {
                 self.answering.turn_to(ask);
                 false
             }
-            "tab" => {
+            // On one that Tab came to, it goes on.
+            "tab" if self.tabbed.as_ref() != Some(&ask.id) => {
+                self.tabbed = Some(ask.id.clone());
                 self.answering.click_note(ask);
                 true
             }
