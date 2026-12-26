@@ -211,6 +211,8 @@ pub struct SurfaceNotice {
     pub reason: Option<String>,
     pub name: Option<String>,
     pub state: Option<String>,
+    /// Only a local download can open this folder; it is never sent to a viewer.
+    pub folder: Option<std::path::PathBuf>,
 }
 
 impl SurfaceNotice {
@@ -1295,6 +1297,7 @@ impl<'a> Session<'a> {
                         reason: notice.reason.map(|reason| reason.0.into_owned()),
                         name: notice.name.map(|name| name.0.into_owned()),
                         state: notice.state.map(|state| state.0.into_owned()),
+                        folder: None,
                     }))?;
                 }
                 Ok(())

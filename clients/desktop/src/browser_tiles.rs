@@ -20,6 +20,7 @@ use gpui::{
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -106,6 +107,12 @@ pub(super) struct Opening {
     pub(super) finish: Sender<()>,
 }
 
+#[derive(PartialEq, Eq)]
+struct TileNotice {
+    line: SharedString,
+    folder: Option<PathBuf>,
+}
+
 struct Job {
     ticket: u64,
     board: u64,
@@ -116,7 +123,7 @@ struct Job {
     /// What the page shows while it loads, if its last picture is there to stay until it is done, and
     /// since when there is something in it.
     early: Option<(Picture, Option<Instant>)>,
-    notice: Option<SharedString>,
+    notice: Option<TileNotice>,
     page: PageState,
     scroll_gestures: bool,
     /// How large its tile shows a page that this app draws, and what the page was told.
@@ -877,13 +884,17 @@ impl Browsers {
     }
 
     pub(super) fn set_notice(&mut self, ticket: u64, line: String) -> bool {
+        self.set_tile_notice(ticket, TileNotice { line: line.into(), folder: None })
+    }
+
+    fn set_tile_notice(&mut self, ticket: u64, notice: TileNotice) -> bool {
         let Some(job) = self.jobs.iter_mut().flatten().find(|job| job.ticket == ticket && job.active()) else {
             return false;
         };
-        if job.notice.as_ref().is_some_and(|notice| &**notice == line.as_str()) {
+        if job.notice.as_ref() == Some(&notice) {
             return false;
         }
-        job.notice = Some(line.into());
+        job.notice = Some(notice);
         true
     }
 
@@ -892,7 +903,7 @@ impl Browsers {
             .is_some_and(|job| job.notice.take().is_some())
     }
 
-    fn notice(&self, object: &BoardObject) -> Option<(u64, &SharedString)> {
+    fn notice(&self, object: &BoardObject) -> Option<(u64, &TileNotice)> {
         let job = self.jobs.iter().flatten().find(|job| job.shows(object) && job.active())?;
         Some((job.ticket, job.notice.as_ref()?))
     }
@@ -1245,8 +1256,10 @@ impl Viewer {
             }
             Output::ScrollUnhandled(_) => {}
             Output::Notice(notice) => {
-                let line = notice.line((!self.browsers.is_own(ticket)).then(|| self.browsers.host_label()));
-                if self.browsers.set_notice(ticket, line) {
+                let own = self.browsers.is_own(ticket);
+                let line = notice.line((!own).then(|| self.browsers.host_label())).into();
+                let folder = notice.folder.filter(|_| own);
+                if self.browsers.set_tile_notice(ticket, TileNotice { line, folder }) {
                     cx.notify();
                 }
             }
@@ -1508,14 +1521,23 @@ impl Viewer {
     }
 
     pub(super) fn browser_notice(&self, object: &BoardObject, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
-        let (ticket, line) = self.browsers.notice(object)?;
+        let (ticket, notice) = self.browsers.notice(object)?;
         let zoom = zoom as f32;
         let px = |length: f32| px(length * zoom);
         Some(
             div().absolute().left(px(4.)).right(px(4.)).bottom(px(3.)).h(px(18.))
                 .flex().items_center().px(px(4.)).gap(px(4.)).rounded(px(3.)).bg(rgb(PANEL))
                 .text_size(px(11.)).line_height(px(16.))
-                .child(div().flex_1().min_w_0().truncate().child(ZoomText::new(line.clone(), zoom)))
+                .child(div().flex_1().min_w_0().truncate().child(ZoomText::new(notice.line.clone(), zoom)))
+                .children(notice.folder.as_ref().map(|_| {
+                    div().id(("open-download-folder", ticket)).flex_none().px(px(3.)).rounded(px(3.))
+                        .cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))).active(|button| button.bg(rgb(HIGHLIGHT)))
+                        .child(ZoomText::new("Open Folder", zoom))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            viewer.open_download_folder(ticket, cx);
+                        }))
+                }))
                 .child(
                     div().w(px(16.)).flex_none().text_center().text_color(rgb(MUTED))
                         .cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))).child(ZoomText::new("×", zoom))
@@ -1525,6 +1547,13 @@ impl Viewer {
                         })),
                 ),
         )
+    }
+
+    fn open_download_folder(&mut self, ticket: u64, cx: &mut Context<Self>) {
+        if let Some(folder) = self.browsers.active(ticket).and_then(|job| job.notice.as_ref()?.folder.as_ref()) {
+            cx.open_with_system(folder);
+            self.clear_browser_notice(ticket, cx);
+        }
     }
 
     fn clear_browser_notice(&mut self, ticket: u64, cx: &mut Context<Self>) {
@@ -1781,6 +1810,12 @@ impl Viewer {
             self.leave_page();
             self.latch_key();
             cx.notify();
+        } else if stroke.key == "enter" && stroke.modifiers == (Modifiers { alt: true, ..Modifiers::default() })
+            && self.browsers.active(ticket).is_some_and(|job| job.notice.as_ref().is_some_and(|notice| notice.folder.is_some()))
+        {
+            if !held {
+                self.open_download_folder(ticket, cx);
+            }
         } else if let Some(zoom) = page_zoom(&stroke).filter(|_| self.browsers.is_own(ticket)) {
             if !held {
                 self.zoom_content(zoom);
@@ -2563,7 +2598,7 @@ pub(crate) mod tests {
             handle.update(cx, |viewer, window, cx| {
                 let notice = |viewer: &Viewer| {
                     let tile = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
-                    viewer.browsers.notice(tile).map(|(_, line)| line.clone())
+                    viewer.browsers.notice(tile).map(|(_, notice)| notice.line.clone())
                 };
                 let line = "Saved on drawing.test: report.pdf";
                 let position = point(px(150.), px(100.));
@@ -2740,10 +2775,10 @@ pub(crate) mod tests {
                 viewer.browser_files_chosen(2, "dlg_file", Err("Choose one file."), window, cx);
                 assert!(matches!(new_events.try_recv(), Ok(Input::Answer(Answer { value: AnswerValue::Cancel, .. }))));
                 let page = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
-                assert_eq!(viewer.browsers.notice(page).unwrap().1.as_ref(), "Upload cancelled. Choose one file.");
+                assert_eq!(viewer.browsers.notice(page).unwrap().1.line.as_ref(), "Upload cancelled. Choose one file.");
                 viewer.browser_dialog_answered(2, "dlg_file", AnswerOutcome::Failed, window, cx);
                 let page = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
-                assert_eq!(viewer.browsers.notice(page).unwrap().1.as_ref(), "Upload was not completed. Check the page before trying again.");
+                assert_eq!(viewer.browsers.notice(page).unwrap().1.line.as_ref(), "Upload was not completed. Check the page before trying again.");
             }).unwrap();
         });
     }

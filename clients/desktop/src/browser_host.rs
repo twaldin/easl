@@ -758,7 +758,9 @@ impl Profile {
     }
 
     fn acted_in(&self) -> Option<Arc<Tab>> {
-        lock(&self.acted).as_ref()?.1.upgrade()
+        let acted = lock(&self.acted);
+        let (at, tab) = acted.as_ref()?;
+        (at.elapsed() < ACTED).then(|| tab.upgrade()).flatten()
     }
 
     fn download(self: &Arc<Self>, shared: &Shared, event: &Event) {
@@ -772,23 +774,25 @@ impl Profile {
             state: Option<String>,
         }
         let Some(said) = event.params::<Said>() else { return };
-        let notice = |name: String, state: &str, reason: Option<String>| SurfaceNotice {
-            kind: "download".into(), reason, name: Some(name), state: Some(state.into()),
+        let notice = |name: String, state: &str, reason: Option<String>, folder: Option<PathBuf>| SurfaceNotice {
+            kind: "download".into(), reason, name: Some(name), state: Some(state.into()), folder,
         };
         if event.method == "Browser.downloadWillBegin" {
             // A window that a page opened for the download has no tile, but what opened it does.
             let page = said.frame.and_then(|frame| shared.page(&frame));
             let tab = page.and_then(|live| live.tab().or_else(|| shared.page(live.opener.as_deref()?)?.tab()))
                 .or_else(|| self.acted_in());
-            let Some(tab) = tab else { return };
-            // Its page stays where it was.
-            if let Some(live) = tab.live() {
-                lock(&live.state).navigating = 0;
-                live.tell();
-            }
             let name = file_name(said.name.as_deref().unwrap_or_default());
-            tab.notice(&notice(name.clone(), "running", None));
-            lock(&self.downloads).insert(said.guid, Download { tab: Arc::downgrade(&tab), name });
+            if let Some(tab) = &tab {
+                // Its page stays where it was.
+                if let Some(live) = tab.live() {
+                    lock(&live.state).navigating = 0;
+                    live.tell();
+                }
+                tab.notice(&notice(name.clone(), "running", None, None));
+            }
+            let tab = tab.as_ref().map(Arc::downgrade).unwrap_or_default();
+            lock(&self.downloads).insert(said.guid, Download { tab, name });
             return;
         }
         let state = said.state.as_deref().unwrap_or_default();
@@ -801,14 +805,17 @@ impl Profile {
         smol::spawn(async move {
             let saved = if finished {
                 let wanted = name.clone();
-                smol::unblock(move || save(&staged, &downloads_dir(), &wanted)).await.map_err(|error| Some(error.to_string()))
+                smol::unblock(move || {
+                    let dir = downloads_dir();
+                    save(&staged, &dir, &wanted).map(|name| (name, dir))
+                }).await.map_err(|error| Some(error.to_string()))
             } else {
                 Err(None)
             };
             if let Some(tab) = tab.upgrade() {
                 tab.notice(&match saved {
-                    Ok(name) => notice(name, "finished", None),
-                    Err(reason) => notice(name, "failed", reason),
+                    Ok((name, dir)) => notice(name, "finished", None, Some(dir)),
+                    Err(reason) => notice(name, "failed", reason, None),
                 });
             }
         }).detach();
@@ -861,15 +868,27 @@ fn save(staged: &Path, dir: &Path, name: &str) -> io::Result<String> {
     loop {
         let name = numbered(name, number);
         let path = dir.join(&name);
-        // Claims the name first: another program may save there as well.
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match fs::hard_link(staged, &path) {
+            Ok(()) => {
+                let _ = fs::remove_file(staged);
+                return Ok(name);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                number += 1;
+                continue;
+            }
+            Err(_) => {}
+        }
+        // A different filesystem, or one without hard links.
+        match fs::File::create_new(&path) {
             Ok(mut file) => {
-                let moved = fs::rename(staged, &path).or_else(|_| {
-                    // Another file system.
-                    io::copy(&mut fs::File::open(staged)?, &mut file)?;
-                    fs::remove_file(staged)
-                });
-                return moved.map(|()| name).inspect_err(|_| drop(fs::remove_file(&path)));
+                let result = fs::File::open(staged).and_then(|mut staged| io::copy(&mut staged, &mut file));
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+                let _ = fs::remove_file(staged);
+                return Ok(name);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
             Err(error) => return Err(error),
