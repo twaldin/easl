@@ -1,4 +1,4 @@
-use super::file_open::{CODE, media_link};
+use super::file_open::{CODE, media_link, page};
 use super::{BODY_ZOOM, CanvasHit, Tool, Viewer, xy};
 use easl_desktop::{BoardObject, CodeRef, EditAction, Frame, Kind};
 use gpui::{Context, Pixels, Point, Window};
@@ -712,42 +712,64 @@ impl Viewer {
         &mut self,
         target: &str,
         root: Option<&str>,
+        elsewhere: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.follow_content_link(target, Origin::Directory(root), window, cx);
+        self.follow_content_link(target, Origin::Directory(root), elsewhere, window, cx);
     }
 
     pub(super) fn open_note_content_link(
         &mut self,
         source: &str,
         target: &str,
+        elsewhere: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.follow_content_link(target, Origin::Note(source), window, cx);
+        self.follow_content_link(target, Origin::Note(source), elsewhere, window, cx);
     }
 
+    /// Follows the web link `url` in the tile `source`: beside it, or in the user's own browser.
+    pub(super) fn open_link(&mut self, url: &str, source: &str, elsewhere: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if elsewhere {
+            cx.open_url(url);
+        } else {
+            self.open_web_page(url, None, Some(source), window, cx);
+        }
+    }
+
+    /// `elsewhere`: a web page in the user's own browser, and the text of a page's file.
     fn follow_content_link(
         &mut self,
         target: &str,
         origin: Origin<'_>,
+        elsewhere: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let beside = match origin {
+            Origin::Directory(_) => None,
+            Origin::Note(id) | Origin::Question(id) => Some(id),
+        };
         if web(target) {
-            cx.open_url(target);
+            if elsewhere { cx.open_url(target) } else { self.open_web_page(target, None, beside, window, cx) }
         } else if let Some((path, line)) = file_line(target) {
             self.jump_code(path, line, origin, window, cx);
         } else if media_link(target) && let Some(scene) = self.edit_scene() {
-            let path = match origin {
+            let (path, reference) = match origin {
                 Origin::Directory(root) => {
-                    resolved(target, root.filter(|root| !root.is_empty()).unwrap_or(&scene.root))
+                    (resolved(target, root.filter(|root| !root.is_empty()).unwrap_or(&scene.root)), None)
                 }
-                Origin::Note(id) => note_destination(scene.object(id), target, &scene.root).0,
-                Origin::Question(_) => resolved(target, &scene.root),
-            }.into_owned();
-            self.open_media(&path, window, cx);
+                Origin::Note(id) => note_destination(scene.object(id), target, &scene.root),
+                Origin::Question(_) => (resolved(target, &scene.root), None),
+            };
+            // A page as it was at a commit is not in a file.
+            if page(target) && (elsewhere || reference.is_some()) {
+                return self.jump_code(target, 1, origin, window, cx);
+            }
+            let path = path.into_owned();
+            self.open_media(&path, beside, window, cx);
         }
     }
 

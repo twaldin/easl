@@ -274,7 +274,8 @@ enum Write {
 pub(super) enum Act {
     /// The page left Esc to the board.
     Leave,
-    Link(String),
+    /// A web page, in the user's own browser if it is to open `elsewhere`.
+    Link { url: String, elsewhere: bool },
     GoTo(Target, Sender<Reply>),
     /// A file under `root`, at a line, or as it was at `reference`.
     Open { path: String, root: String, line: usize, reference: Option<CodeRef>, reply: Sender<Reply> },
@@ -867,10 +868,10 @@ impl Session {
 
     /// Opens the web link that the user just activated where the notes' links open. As in Swift, a
     /// page of another host opens none.
-    fn follow(&self, url: &str) {
+    fn follow(&self, url: &str, elsewhere: bool) {
         let web = ["http://", "https://"].iter().any(|scheme| url.starts_with(scheme)) && !url.starts_with(ORIGIN);
         if web && !matches!(self.source.link, Link::Relay(_)) && self.permitted(true) {
-            self.act(Act::Link(url.to_owned()));
+            self.act(Act::Link { url: url.to_owned(), elsewhere });
         }
     }
 
@@ -1164,7 +1165,7 @@ impl Session {
                     match kind.as_str() {
                         "wheel" => return Some(Told::Wheel { used }),
                         "escape" => return Some(Told::Escape { used }),
-                        _ => self.follow(value.as_str()?),
+                        kind => self.follow(value.as_str()?, kind == "elsewhere"),
                     }
                     return None;
                 }
@@ -2015,7 +2016,7 @@ mod session_tests {
             rig.session.page.feed("Runtime.bindingCalled", link(url));
             rig.turn(&tasks);
             let opened: Vec<_> = std::iter::from_fn(|| rig.acts.try_recv().ok())
-                .map(|act| if let Act::Link(url) = act { url } else { panic!("another act") }).collect();
+                .map(|act| if let Act::Link { url, elsewhere: false } = act { url } else { panic!("another act") }).collect();
             assert_eq!(opened, if opens { vec![url] } else { vec![] }, "{url}, clicked: {clicked}");
         }
         // Wherever a script sends the page or its windows right after a click, nothing opens.
@@ -2033,7 +2034,7 @@ mod session_tests {
         let rig = rig(local());
         rig.input.close();
         rig.click();
-        rig.session.follow("https://example.com/a");
+        rig.session.follow("https://example.com/a", false);
         rig.session.act(Act::Leave);
         assert!(rig.acts.is_empty());
     }

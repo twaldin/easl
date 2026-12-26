@@ -63,7 +63,7 @@ const PAGE_WIDTH: f64 = 640.;
 
 /// The calls the window answers, of `object.reload` a diagram's, and the two that take a renderer which can draw
 /// without a window.
-const SERVED: &[&str] = &["agent.prompt", "agent.read", "view.get", "object.reload"];
+const SERVED: &[&str] = &["agent.prompt", "agent.read", "view.get", "view.show", "object.reload"];
 const WITH_PICTURES: &[&str] = &["view.render", "view.snapshot"];
 /// The call that it answers with a browser.
 const WITH_PAGES: &[&str] = &["object.measure"];
@@ -290,6 +290,13 @@ struct MeasureParams {
 }
 
 #[derive(Deserialize)]
+struct ShowParams {
+    id: String,
+    /// The tile that it was opened from.
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct SnapshotParams {
     /// The picture goes into the reply, and the host writes the file.
     #[serde(default)]
@@ -424,6 +431,13 @@ impl Viewer {
         };
         match call.method.as_str() {
             "view.get" => reply.finish(self.view_state(&key, window)),
+            "view.show" => match call.parse::<ShowParams>() {
+                Ok(ShowParams { id, source }) => {
+                    self.reveal_opened(key, id, source, window, cx);
+                    reply.finish(Ok(json!({})));
+                }
+                Err(failure) => reply.error(failure.code, failure.message),
+            },
             "agent.prompt" => match call.parse::<PromptParams>() {
                 Ok(params) => {
                     let link = call.link.clone();

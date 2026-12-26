@@ -399,9 +399,9 @@ impl Card<'_, '_> {
             return words.into_any_element();
         }
         let words = words.links(ranges.clone());
-        let shown = words.shown();
+        let (shown, id) = (words.shown(), self.id.clone());
         told(div().id("question").role(Role::Label).aria_value(text.clone()).child(words))
-            .on_click(self.cx.listener(move |viewer, event: &ClickEvent, _, cx| {
+            .on_click(self.cx.listener(move |viewer, event: &ClickEvent, window, cx| {
                 let ClickEvent::Mouse(event) = event else { return };
                 let link = |at| {
                     let at = shown.index(at)?;
@@ -412,7 +412,7 @@ impl Card<'_, '_> {
                     && link(event.up.position) == Some(range)
                     && !viewer.moving_tile()
                 {
-                    cx.open_url(&text[range.clone()]);
+                    viewer.open_link(&text[range.clone()], &id, event.up.modifiers.alt, window, cx);
                 }
             }))
             .into_any_element()
@@ -1206,9 +1206,9 @@ impl Viewer {
                     self.acknowledge_selection(false, cx);
                 }
             }
-            AskContext::Url(url) if web(&url) => cx.open_url(&url),
+            AskContext::Url(url) if web(&url) => self.open_link(&url, id, window.modifiers().alt, window, cx),
             AskContext::Url(_) => {}
-            AskContext::Path(path, None) if media_link(&path) => self.open_media(&path, window, cx),
+            AskContext::Path(path, None) if media_link(&path) => self.open_media(&path, Some(id), window, cx),
             AskContext::Path(path, lines) => {
                 self.open_code_beside(id, &path, lines.map_or(1, |(first, _)| first), window, cx);
             }

@@ -1213,6 +1213,13 @@ impl Props<'_> {
             Kind::Note | Kind::Html | Kind::Changes | Kind::Diagram | Kind::Group => text(self.title),
             _ => None,
         };
+        // A page from a file goes by the file until it names itself, which a PDF never does.
+        #[cfg(feature = "viewer")]
+        let title = title.or_else(|| {
+            let url = text(self.url.filter(|_| *kind == Kind::Browser))?;
+            let file = crate::transport::media_file(url.starts_with("file://").then(|| url.split(['?', '#']).next())??)?;
+            Some(std::path::Path::new(&*file).file_name()?.to_str()?.into())
+        });
         let preview = match kind {
             Kind::Note => text(self.markdown),
             Kind::Question => text(self.question),
@@ -5644,6 +5651,20 @@ mod tests {
         );
         let many = "line\n".repeat(1000);
         assert_eq!(shape(json!({"kind": "rect", "text": many})).2, BODY_LINES);
+    }
+
+    #[test]
+    fn a_page_from_a_file_goes_by_the_file_until_it_names_itself() {
+        let title = |props: Value| {
+            let page: BoardObject = serde_json::from_str(&json!({
+                "id": "obj_page", "type": "browser", "rev": 1, "z": 0,
+                "frame": {"x": 0, "y": 0, "w": 100, "h": 100}, "props": props
+            }).to_string()).unwrap();
+            page.title().to_owned()
+        };
+        assert_eq!(title(json!({"url": "file:///work/Q3%20report.pdf#page=2"})), "Q3 report.pdf");
+        assert_eq!(title(json!({"url": "file:///work/index.html", "pageTitle": "Home"})), "Home");
+        assert_eq!(title(json!({"url": "https://example.test/a.pdf"})), "Browser");
     }
 
     #[test]

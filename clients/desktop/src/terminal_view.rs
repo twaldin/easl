@@ -1506,17 +1506,20 @@ impl Viewer {
                 let mouse_mode = screen.mouse_mode != MouseProtocolMode::None;
                 let resizing = left && !event.modifiers.shift && self.resizes_terminal(id, frame, position);
                 let pastes = cfg!(target_os = "linux") && event.button == MouseButton::Middle;
-                if resizing || (event.modifiers.shift && !mouse_mode && !pastes) { return None; }
+                if resizing { return None; }
                 let grid = TerminalGrid::new(frame, zoom, picture.cells, screen.size());
                 let hit = grid.hit(position);
                 let reporting = mouse_mode && picture.scrollback == 0 && !event.modifiers.shift && hit.is_some()
                     && !matches!(event.button, MouseButton::Navigate(_));
                 let modifiers = event.modifiers;
-                let link = (left && (modifiers.control || modifiers.platform) && modifiers.number_of_modifiers() == 1)
+                // Shift as well, or Option on macOS, opens it elsewhere.
+                let link = (left && (modifiers.control || modifiers.platform)
+                    && modifiers.number_of_modifiers() == 1 + u8::from(modifiers.alt || modifiers.shift))
                     .then(|| {
                         let anchor = hit?;
                         Some(PointerAction::Link { target: terminal_link(screen, anchor)?, anchor })
                     }).flatten();
+                if modifiers.shift && !mouse_mode && !pastes && link.is_none() { return None; }
                 (left || reporting || pastes).then(|| (id.to_owned(), grid, hit, reporting, link))
             });
         let Some((id, grid, hit, reporting, link)) = target else {
@@ -1663,7 +1666,7 @@ impl Viewer {
                         let root = entry.session.snapshot().cwd.or_else(|| self.scene.as_ref()
                             .and_then(|scene| scene.object(&pointer.id)).and_then(BoardObject::terminal_cwd)
                             .map(Arc::from));
-                        self.open_terminal_link(target, root.as_deref(), window, cx);
+                        self.open_terminal_link(target, root.as_deref(), event.modifiers.alt || event.modifiers.shift, window, cx);
                     }
                 }
             }
@@ -1671,16 +1674,16 @@ impl Viewer {
         true
     }
 
-    fn open_terminal_link(&mut self, target: &str, root: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_terminal_link(&mut self, target: &str, root: Option<&str>, elsewhere: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (file, line) = target.rsplit_once("#L").and_then(|(file, line)| Some((file, line.parse().ok()?)))
             .unwrap_or((target, 1));
         match terminal::url_path(file.as_bytes()) {
             Some(path) if super::file_open::media_link(&path) || super::content_links::file_line(&path).is_some() => {
-                self.open_content_link(&path, root, window, cx);
+                self.open_content_link(&path, root, elsewhere, window, cx);
             }
             Some(path) if !path.ends_with('/') => self.open_code_at(&path, line, root, window, cx),
             Some(_) => {}
-            None => self.open_content_link(target, root, window, cx),
+            None => self.open_content_link(target, root, elsewhere, window, cx),
         }
     }
 

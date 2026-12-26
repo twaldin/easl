@@ -1417,7 +1417,10 @@ impl Viewer {
                 live.drawn = true;
                 cx.notify();
             }
-            Act::Link(url) => cx.open_url(&url),
+            Act::Link { url, elsewhere } => {
+                let tile = live.id.clone();
+                self.open_link(&url, &tile, elsewhere, window, cx);
+            }
             Act::GoTo(target, reply) => {
                 let _ = reply.try_send(match self.page_target(&target) {
                     Ok((id, frame)) => {

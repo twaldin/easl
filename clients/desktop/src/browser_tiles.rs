@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[path = "browser_find.rs"]
 mod browser_find;
@@ -70,7 +70,7 @@ pub(super) struct Browsers {
     /// What an input method composes in the page that the user types into: how long it is.
     composing: usize,
     /// The tile to go to once the board has it.
-    revealing: Option<(BoardKey, String)>,
+    revealing: Option<Revealing>,
     /// The right press that the page has not said yet that it leaves to the tile's menu.
     pressed: Option<MouseDownEvent>,
     failed: HashMap<String, Option<String>>,
@@ -88,6 +88,13 @@ pub(super) struct Browsers {
     releases: HashMap<u8, (u64, Value)>,
     fallback_releases: HashMap<String, (u64, Value)>,
     dialogs: VecDeque<PageDialog>,
+}
+
+struct Revealing {
+    board: BoardKey,
+    tile: String,
+    /// An agent had it opened, from this tile if there is one: the user goes on with what they do.
+    agent: Option<Option<String>>,
 }
 
 /// A slot's ends for the worker that fills it.
@@ -793,6 +800,11 @@ impl Browsers {
         true
     }
 
+    /// Whether the page of a tile that this app draws has been there since before `saved`.
+    pub(super) fn loaded_before(&self, object: &BoardObject, saved: SystemTime) -> bool {
+        self.host.as_ref().zip(self.place.as_ref()).is_some_and(|(host, place)| host.loaded_before(place, &object.id, saved))
+    }
+
     /// Stops the page that `object` shows from loading, wherever it runs.
     pub(super) fn halt(&self, object: &BoardObject) {
         if let Some(job) = self.jobs.iter().flatten().find(|job| job.shows(object)) {
@@ -1355,26 +1367,44 @@ impl Viewer {
             Ask::Clip(Clip::Png(png)) => crate::clipboard::write_png(cx, png).detach(),
             Ask::Open(url) => cx.open_url(&url),
             // The board tells of the tile in its own time.
-            Ask::Reveal { board, tile } => self.browsers.revealing = Some((board, tile)),
+            Ask::Reveal { board, tile } => self.browsers.revealing = Some(Revealing { board, tile, agent: None }),
             Ask::Return { board, closed, opener } => {
                 if self.browsers.place.as_ref() == Some(&board) && self.selection.single() == Some(&closed) {
-                    self.browsers.revealing = Some((board, opener));
+                    self.browsers.revealing = Some(Revealing { board, tile: opener, agent: None });
                 }
             }
         }
         self.reveal_browser(window, cx);
     }
 
-    /// Goes to the tile that a page of the user's opened, once the board has it.
+    /// Brings `tile`, which an agent opened from `source`, into view.
+    pub(super) fn reveal_opened(
+        &mut self, board: BoardKey, tile: String, source: Option<String>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.browsers.revealing = Some(Revealing { board, tile, agent: Some(source) });
+        self.reveal_browser(window, cx);
+    }
+
+    /// Goes to the tile that a page of the user's opened, or shows the one that an agent did, once the board has it.
     pub(super) fn reveal_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((board, tile)) = &self.browsers.revealing else { return };
+        let Some(Revealing { board, tile, agent }) = &self.browsers.revealing else { return };
         let Some(scene) = self.scene.as_ref().filter(|_| self.browsers.place.as_ref() == Some(board)) else {
             self.browsers.revealing = None;
             return;
         };
         let Some(object) = scene.object(tile) else { return };
         let frame = object.frame;
-        let (_, tile) = self.browsers.revealing.take().unwrap();
+        if let Some(source) = agent {
+            let source = source.as_ref().and_then(|id| Some(scene.object(id)?.frame));
+            self.browsers.revealing = None;
+            let view = self.clear_of_chrome(self.viewport(window));
+            if let Some(camera) = super::nav_history::glimpse(self.camera, frame, source, view) {
+                self.camera = camera;
+                cx.notify();
+            }
+            return;
+        }
+        let Revealing { tile, .. } = self.browsers.revealing.take().unwrap();
         self.browsers.blur();
         self.selection.select(&tile);
         let viewport = self.viewport(window);

@@ -775,7 +775,8 @@ pub(crate) fn answer(question: &Question, result: Option<&RawValue>) -> Option<A
     }
 }
 
-fn uri(path: &str) -> String {
+/// The `file:` URL of `path`.
+pub fn file_url(path: &str) -> String {
     let mut uri = String::from("file://");
     for &byte in path.as_bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
@@ -852,7 +853,7 @@ impl Session {
     }
 
     fn initialize(&mut self, library: &str) {
-        let root = uri(&self.project);
+        let root = file_url(&self.project);
         let name = self.project.rsplit('/').next().unwrap_or_default();
         let params = json!({
             "processId": self.local.then(std::process::id),
@@ -879,7 +880,7 @@ impl Session {
 
     /// Gives the server the text that the question is about: what is on disk may have changed.
     fn sync(&mut self, path: &str, text: &str) -> String {
-        let uri = uri(path);
+        let uri = file_url(path);
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
         let hash = hasher.finish();
@@ -920,7 +921,7 @@ impl Session {
     fn changed(&mut self, paths: &[String]) {
         // One that has not started reads them as they are.
         if self.ready {
-            let changes: Vec<_> = paths.iter().map(|path| json!({"uri": uri(path), "type": 2})).collect();
+            let changes: Vec<_> = paths.iter().map(|path| json!({"uri": file_url(path), "type": 2})).collect();
             self.notify("workspace/didChangeWatchedFiles", json!({"changes": changes}));
         }
     }

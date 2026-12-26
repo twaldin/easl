@@ -38,7 +38,7 @@ use std::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// How long a page stays visible to its scripts after an agent's last command (docs/contracts.md).
@@ -305,6 +305,11 @@ impl BrowserHost {
     /// Whether the browser shows its own page about an address that did not load.
     pub(super) fn failed(&self, board: &BoardKey, tile: &str) -> bool {
         self.tab(board, tile).and_then(|tab| tab.live()).is_some_and(|live| lock(&live.state).failed.is_some())
+    }
+
+    /// Whether the page of `tile` has been there since before `saved`.
+    pub(super) fn loaded_before(&self, board: &BoardKey, tile: &str, saved: SystemTime) -> bool {
+        self.tab(board, tile).and_then(|tab| tab.live()).is_some_and(|live| lock(&live.state).came.is_some_and(|came| came < saved))
     }
 
     /// The tile is shown at another size.
@@ -1975,6 +1980,8 @@ struct State {
     next: u64,
     ready: Ready,
     commits: u64,
+    /// When it came to its last document.
+    came: Option<SystemTime>,
     document: u64,
     /// The browser shows its own page about an address that did not load; and why, once it is known.
     failed: Option<Option<String>>,
@@ -2352,6 +2359,7 @@ impl Live {
             let before = state.failed.take().flatten().filter(|_| failed == Some(&state.url));
             state.url = failed.map_or_else(|| format!("{}{}", text("url"), text("urlFragment")), str::to_owned);
             state.commits += 1;
+            state.came = Some(SystemTime::now());
             state.document = next_document();
             if state.commits == 1 && self.opener.is_none() {
                 // The blank page that it was made with is nowhere to go back to.

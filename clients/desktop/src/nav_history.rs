@@ -456,10 +456,39 @@ pub(super) fn pan_to(mut camera: Camera, frame: Frame, viewport: Frame) -> Camer
     camera
 }
 
+/// Moves no further than it takes to show `frame`, which an agent opened from the tile at `source`. None while half of it
+/// is in view already, unless the user looks at the source and still does then, and from where no tile can be read.
+pub(super) fn glimpse(camera: Camera, frame: Frame, source: Option<Frame>, view: Frame) -> Option<Camera> {
+    let seen = |camera: Camera, frame: Frame| {
+        let shown = camera.screen_frame(frame);
+        let along = |start: f64, side: f64, from: f64, room: f64| ((start + side).min(from + room) - start.max(from)).max(0.);
+        along(shown.x, shown.w, view.x, view.w) * along(shown.y, shown.h, view.y, view.h) / (shown.w * shown.h)
+    };
+    if camera.zoom() < super::BODY_ZOOM || seen(camera, frame) >= 0.5 {
+        return None;
+    }
+    let next = pan_to(camera, frame, view);
+    source.is_none_or(|source| seen(camera, source) > 0. && seen(next, source) > 0.).then_some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_tile_that_an_agent_opened_moves_the_view_only_for_one_who_looks_at_the_agent() {
+        let view = Frame { x: 0., y: 0., w: 1000., h: 800. };
+        let at = |x| Frame { x, y: 100., w: 600., h: 400. };
+        let camera = Camera::default();
+        let moved = glimpse(camera, at(750.), Some(at(0.)), view).unwrap();
+        let shown = moved.screen_frame(at(750.));
+        assert!(shown.x + shown.w <= 1000. && moved.screen_frame(at(0.)).right() > 0., "{shown:?}");
+        assert!(glimpse(camera, at(500.), Some(at(0.)), view).is_none(), "most of it is in view");
+        assert!(glimpse(camera, at(750.), Some(at(-5000.)), view).is_none(), "the user is elsewhere");
+        assert!(glimpse(camera, at(5000.), Some(at(0.)), view).is_none(), "the agent would go out of view");
+        assert!(glimpse(camera, at(5000.), None, view).is_some());
+    }
 
     #[test]
     fn a_step_slides_to_its_tile_and_leaves_the_view_to_whatever_else_moves_it() {

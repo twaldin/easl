@@ -609,12 +609,13 @@ impl Viewer {
         self.find_code(tile.id.clone(), goal, aim, window, cx);
     }
 
-    /// Ctrl or Command was held for a click on a code tile's text.
-    pub(super) fn code_click(&mut self, id: String, aim: Aim, new_tile: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ctrl or Command was held for a click on a code tile's text, and Shift or Option with it for `elsewhere`: a
+    /// definition in a tile of its own, a web page in the user's own browser.
+    pub(super) fn code_click(&mut self, id: String, aim: Aim, elsewhere: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(link) = link_at(&aim.text, aim.at).filter(|link| web(link)) {
-            self.open_content_link(link, None, window, cx);
+            self.open_content_link(link, None, elsewhere, window, cx);
         } else if code_search::word_at(&aim.text, aim.at).is_some() {
-            self.find_code(id, Goal::Definition { new_tile }, Some(aim), window, cx);
+            self.find_code(id, Goal::Definition { new_tile: elsewhere }, Some(aim), window, cx);
         }
     }
 

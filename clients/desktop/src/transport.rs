@@ -53,7 +53,7 @@ mod work_feed;
 pub use work_feed::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
 #[cfg(feature = "viewer")]
 pub use language_server::{
-    Answer as CodeAnswer, Callable, Calls, CodeHost, Declared, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol, Trouble,
+    file_url, Answer as CodeAnswer, Callable, Calls, CodeHost, Declared, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol, Trouble,
 };
 #[cfg(all(test, feature = "viewer"))]
 pub(crate) use language_server::answer as code_answer;

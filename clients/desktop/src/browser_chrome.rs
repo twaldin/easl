@@ -20,7 +20,7 @@ use std::{collections::HashMap, ops::Range};
 
 pub(super) const HEIGHT: f64 = 28.;
 /// A new page's size, as Swift has it.
-const NEW_BROWSER: [f64; 2] = [1000., 726.];
+pub(super) const NEW_BROWSER: [f64; 2] = [1000., 726.];
 const URL_BYTES: usize = 16 * 1024;
 const INVALID_URL: &str = "Not an address";
 

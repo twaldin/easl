@@ -942,7 +942,7 @@ const CHANNEL: &str = r#"(() => {
 })()"#;
 
 /// Runs in a world the page cannot reach: whether the page itself used a wheel or an Esc, and
-/// which web link the user activated. A script's own clicks are not trusted, and do not count.
+/// which web link the user activated, with Alt for their own browser. A script's own clicks are not trusted, and do not count.
 const WATCH: &str = r#"(() => {
   if (window !== top) return;
   const say = (kind, used) => easlWatch(JSON.stringify([kind, used]));
@@ -971,7 +971,7 @@ const WATCH: &str = r#"(() => {
       && el.matches('a[href], area[href], button, input, select, textarea, label, summary'));
     const href = link?.href;
     if (typeof href !== 'string' || href.length > 8192) return;
-    setTimeout(() => { if (!event.defaultPrevented) say('link', href); });
+    setTimeout(() => { if (!event.defaultPrevented) say(event.altKey ? 'elsewhere' : 'link', href); });
   }, true);
 })()"#;
 

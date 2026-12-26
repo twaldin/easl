@@ -1806,11 +1806,11 @@ fn over_note(viewer: &Viewer, source: &str, at: Point<Pixels>, window: &Window) 
     viewer.content_hit(source, at, window)
 }
 
-fn activate_link(viewer: &mut Viewer, source: &str, target: &str, window: &mut Window, cx: &mut Context<Viewer>) {
+fn activate_link(viewer: &mut Viewer, source: &str, target: &str, elsewhere: bool, window: &mut Window, cx: &mut Context<Viewer>) {
     if target.starts_with("easl:") {
         viewer.open_note_link(source, target, window, cx);
     } else {
-        viewer.open_note_content_link(source, target, window, cx);
+        viewer.open_note_content_link(source, target, elsewhere, window, cx);
     }
 }
 
@@ -1855,7 +1855,7 @@ fn paint_link(
                     && over_note(viewer, &source, event.up.position, window)
                 {
                     cx.stop_propagation();
-                    activate_link(viewer, &source, &url, window, cx);
+                    activate_link(viewer, &source, &url, event.down.modifiers.alt, window, cx);
                 }
             }
         }))
@@ -1881,7 +1881,7 @@ fn paint_link(
                         && matches!(viewer.answering.keys(), Keys::Browse) =>
                     {
                         viewer.latch_key();
-                        activate_link(viewer, &source, &url, window, cx);
+                        activate_link(viewer, &source, &url, false, window, cx);
                     }
                     _ => {}
                 }

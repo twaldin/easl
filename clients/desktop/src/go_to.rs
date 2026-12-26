@@ -1181,7 +1181,7 @@ impl Viewer {
             Target::File(path, None) if !beside && file_open::media(path).is_some() => {
                 self.find = None;
                 self.terminals.cancel_scroll_for_go_to(&self.browsers);
-                self.open_media(path, window, cx);
+                self.open_media(path, None, window, cx);
             }
             Target::File(path, lines) => {
                 go_to.wanted = Some(Wanted { path: path.clone(), lines: lines.clone(), beside });

@@ -30,7 +30,7 @@ pub use transport::{
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 #[cfg(feature = "viewer")]
-pub use transport::{CodeAnswer, CodeHost, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol, Trouble};
+pub use transport::{CodeAnswer, CodeHost, file_url, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol, Trouble};
 #[cfg(feature = "viewer")]
 pub use transport::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
 pub use transport::{ClipboardObject, PasteObject};
