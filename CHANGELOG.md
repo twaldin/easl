@@ -77,6 +77,7 @@ Each version's section is its GitHub release's notes.
 - A terminal that starts on a very busy machine shows what it printed first, and no longer says that it belongs to another board. `easld` starts it properly where zmx gave up halfway.
 - A copy of a tile in Easl Desktop, pasted or duplicated, goes into the next free place as a new tile does. It lay on top of the original.
 - The right-click menu of a Code tile in Easl Desktop has **Open Definition in New Tile**.
+- The Prompt in Easl Desktop shows the question of the agent that it writes to, and no other's.
 
 ## 0.3.14
 

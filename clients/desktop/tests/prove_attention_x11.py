@@ -405,10 +405,11 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         window.xdo(*away)
         shot("06d-pills-point-to-blocked-terminals", pills)
         press_callout(receipt["frames"]["06d-pills-point-to-blocked-terminals"]["pills"][0])
-        landed("06e-pill-gives-its-terminal-the-keys", left)
+        there = landed("06e-pill-gives-its-terminal-the-keys", left)
         pty_took(left, "answered-from-the-edge")
 
-        press("ctrl+Escape")
+        # The Prompt goes to the agent that was typed to last, and says what that one asks.
+        press("ctrl+Escape", "ctrl+i", "Escape")
         click(window.width // 2, 300)
         image = window.capture()
         top = prompt_dock_top(image, window.canvas_height)
@@ -421,7 +422,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         *_, (start, end) = runs([image.getpixel((x, middle - 7)) for x in range(row[0][2], window.width // 2 + 318)],
                               lambda rgb: match(rgb, "raised"), 24)
         click(row[0][2] + (start + end) / 2, middle)
-        landed("06f-prompt-goes-to-the-agent-that-waits", left)
+        # It is in view already, so that the board stays where it is.
+        landed("06f-prompt-goes-to-the-agent-that-waits", left, original=there)
         pty_took(left, "answered-from-the-prompt")
 
         report(left, "working")

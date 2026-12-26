@@ -643,16 +643,16 @@ fn a_prompt_to_an_agent_that_waits_is_its_answer_and_goes_alone() {
     let waits = scene(json!({"state": "blocked", "message": "May I delete build?"}));
     let mut composer = Composer::at(CLOCK);
     let says = |composer: &Composer| composer.first_asking().map(|one| format!("{} asks: {}", one.name, one.says));
+    composer.open();
     composer.sync_scene(&waits, None, None);
-    assert_eq!(says(&composer).as_deref(), Some("docs asks: May I delete build?"), "also before the Prompt has the keys");
+    composer.set_targets(&["obj_docs"]);
+    assert_eq!(says(&composer).as_deref(), Some("docs asks: May I delete build?"));
     composer.sync_scene(&scene(json!({"state": "working"})), None, None);
     assert_eq!(says(&composer), None);
 
-    composer.open();
     composer.sync_scene(&waits, None, None);
     composer.set_targets(&["obj_omp"]);
-    assert!(says(&composer).is_some(), "the bar says who waits, whoever the prompt is for");
-    assert_eq!(composer.answers(), None);
+    assert_eq!((says(&composer), composer.answers()), (None, None), "no question stands over a prompt that goes to another");
     composer.commit_text(None, "yes @au");
     composer.press(&key("enter"));
     composer.set_targets(&["obj_docs"]);

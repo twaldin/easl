@@ -1421,13 +1421,6 @@ impl Composer {
         self.remember_targets();
     }
 
-    /// What is typed goes to the terminal `id` alone.
-    fn target_only(&mut self, id: &str) {
-        self.edit_targets();
-        self.targets.clear();
-        self.toggle_target(id);
-    }
-
     #[cfg(test)]
     pub(super) fn set_targets(&mut self, ids: &[&str]) {
         self.edit_targets();
@@ -2009,7 +2002,13 @@ impl Composer {
     /// goes to on another board must not end up under what its agent asks.
     pub(super) fn height(&self, scene: Option<&Scene>, chrome: ChromeTextSize) -> f64 {
         let row = f64::from(f32::from(chrome.px(ASKING)) + ASKING_GAP);
-        let asks = scene.map_or(!self.asking.is_empty(), |scene| waiting(scene).next().is_some());
+        let asks = scene.map_or(self.first_asking().is_some(), |scene| {
+            // A bar that was never used there has no target yet. Another's becomes the tile that the user goes to.
+            let targets = if scene.board == self.board.1 { Some(&self.targets) } else {
+                self.boards.iter().find(|(scope, _)| scope.1 == scene.board).map(|(_, memory)| &memory.targets)
+            };
+            targets.is_some_and(|targets| !targets.is_empty()) && waiting(scene).next().is_some()
+        });
         // Until it is first drawn: its one line, the space round that, and the space below the bar.
         let drawn = self.dock_height.unwrap_or_else(|| f64::from(f32::from(chrome.px(LINE)) + 2. * (1. + INSET) + 12.));
         match (self.dock_asks, asks) {
@@ -2122,7 +2121,7 @@ impl Composer {
         panel = panel.child(div().flex().flex_shrink(1.).min_h(chrome.px(LINE)).items_start().child(target).child(field));
         let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
             viewer.composer.dock_height = Some(bounds.size.height.into());
-            viewer.composer.dock_asks = !viewer.composer.asking.is_empty();
+            viewer.composer.dock_asks = viewer.composer.first_asking().is_some();
         });
         div()
             .absolute()
@@ -2191,9 +2190,9 @@ impl Composer {
         self.asking.iter().find(|one| one.id == id)
     }
 
-    /// Who the Prompt says is waiting: one that the prompt goes to, or else the first on the board.
+    /// Whose question the Prompt shows: the first that the prompt goes to. What another agent asks shows at its tile.
     fn first_asking(&self) -> Option<&Asking> {
-        self.targets.iter().find_map(|id| self.asks(id)).or(self.asking.first())
+        self.targets.iter().find_map(|id| self.asks(id))
     }
 
     /// Whom the prompt answers, if it goes to nobody else.
@@ -2203,10 +2202,8 @@ impl Composer {
     }
 
     fn asking_row(&self, one: &Asking, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
-        let more = self.asking.len() - 1;
-        let (id, answers) = (one.id.clone(), one.id.clone());
-        // What is typed goes to someone else, until this is pressed.
-        let elsewhere = !self.targets.contains(&one.id);
+        let more = self.targets.iter().filter(|id| self.asks(id).is_some()).count() - 1;
+        let id = one.id.clone();
         div().flex().flex_none().h(chrome.px(ASKING)).items_center().gap(px(6.)).pl(px(INSET)).text_size(chrome.px(13.))
             .child(icons::NEEDS_YOU.draw(chrome.px(16.), STALE))
             .child(div().flex_none().max_w(gpui::relative(0.3)).truncate().font_weight(gpui::FontWeight::MEDIUM).text_color(rgb(STALE))
@@ -2214,15 +2211,6 @@ impl Composer {
             .child(div().min_w_0().truncate().child(one.says.clone()))
             .children((more > 0).then(|| div().flex_none().text_color(rgb(MUTED)).child(format!("+{more}"))))
             .child(div().flex_1())
-            .children(elsewhere.then(|| small_button("Answer", chrome).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
-                    if viewer.press_panel(event, window, cx) {
-                        viewer.focus_composer(window, cx);
-                        viewer.composer.target_only(&answers);
-                    }
-                }),
-            )))
             .child(small_button("Go to", chrome).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
