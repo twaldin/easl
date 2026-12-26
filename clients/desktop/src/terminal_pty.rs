@@ -63,6 +63,13 @@ esac
 // halfway. The loop holds no terminal open, so that nothing waits for it once the client has ended.
 // `zmx list` asks every session in its directory, one after the other, which takes a second on a busy
 // host with many: so it gets a directory with this one.
+//
+// zmx drops what is no typing from a viewer that did not type last, and has no call that just makes it that.
+// So where the viewer asks for it, by the width of its terminal in pixels (`terminal_size.rs`), `take` is one
+// more client of the session for a moment. It types more at once than zmx ever keeps for a program: zmx has
+// the session follow it, drops every byte, and has it follow nobody once that client has gone, or the next
+// that tells its size, which is this viewer's. The program sees no more of it than the size. A zmx before
+// 0.8 may pass the bytes on, and one after it has other messages: neither answers what `take` asks first.
 const GUARD: &str = guard_script!(
     r#"
 mode=$1 path=$2 session=$3 tile=$4 home=$5
@@ -70,6 +77,33 @@ shift 5
 tell() {
     size=$(stty size <"$tty") && printf '\033]7717;easl %s\007' "$size" >/dev/tty
 } 2>/dev/null
+take() {
+    asked=$(perl -e '
+        use Socket;
+        my ($asked, $session) = @ARGV;
+        ioctl(STDIN, $^O eq "linux" ? 0x5413 : 0x40087468, my $size = "\0" x 8) or exit 1;
+        my $asks = (unpack "S4", $size)[2] & 3;
+        print $asks;
+        exit 1 if $asks == $asked;
+        alarm 2;
+        socket(my $zmx, AF_UNIX, SOCK_STREAM, 0) or exit 1;
+        connect($zmx, sockaddr_un($session)) or exit 1;
+        sub say_to {
+            my $message = pack("CVx3", $_[0], length $_[1]) . $_[1];
+            syswrite($zmx, $message) == length $message or exit 1;
+        }
+        sub hear {
+            while (1) {
+                (read($zmx, my $head, 8) || 0) == 8 or exit 1;
+                my ($kind, $length) = unpack "CV", $head;
+                !$length || (read($zmx, my $rest, $length) || 0) == $length or exit 1;
+                return if $kind == $_[0];
+            }
+        }
+        say_to(19, ""); hear(21);
+        say_to(0, "a" x (256 * 1024 + 1)); hear(2);
+    ' "$asked" "$ZMX_DIR/$session" </dev/tty) && kill -WINCH $$ && printf '\033]7717;easl 0 2\007' >/dev/tty
+}
 tell_sizes() {
     set --
     one=$(mktemp -d) && ln -s "$ZMX_DIR/$session" "$one" && set -- $(
@@ -84,9 +118,14 @@ tell_sizes() {
     pause=3
     # Without viewers it gets the size of this one.
     [ "$viewers" = 0 ] || { tell; pause=.5; }
-    while sleep $pause && kill -0 $$ && tell; do
-        case $pause in .5) pause=1 ;; *) pause=3 ;; esac
-    done </dev/null >/dev/null &
+    {
+        asked=0
+        perl -MSocket -e 1 && trap take WINCH && printf '\033]7717;easl 0 1\007' >/dev/tty
+        # A signal ends `wait`, but not `sleep`.
+        while { sleep $pause & wait $! || kill $! || :; } && kill -0 $$ && tell; do
+            case $pause in .5) pause=1 ;; *) pause=3 ;; esac
+        done
+    } </dev/null >/dev/null &
 } 2>/dev/null
 case "$mode" in
     hosted)
@@ -1004,7 +1043,7 @@ case "$1" in
         if [ -f "$ZMX_DIR/warning" ]; then cat "$ZMX_DIR/warning" >&2; fi
         exec cat "$ZMX_DIR/$2.labels"
         ;;
-    list) exec cat "$ZMX_DIR"/canvas-* ;;
+    list) exec cat "$(readlink "$ZMX_DIR"/canvas-*).list" ;;
     attach)
         if [ -f "$HOME/keep-pty-open" ]; then
             sleep 60 &
@@ -1981,7 +2020,7 @@ while :; do printf '%1024s' x >&"$2"; done
         let list = [
             line("obj_terminal2", 1, 1), line(TILE, program.process_id().unwrap(), 1), line(TILE, 1, 1),
         ].concat();
-        fs::write(path.join(format!("zmx/canvas-{TILE}")), list).unwrap();
+        fs::write(path.join(format!("zmx/canvas-{TILE}.list")), list).unwrap();
 
         let (session, receive) = start(fixture.host("board").attach(BOARD, TILE, None, &[], path.to_str()).unwrap());
         let first = wait_for(&session, &receive, |s| s.screen.contents().contains("initial"));
@@ -1999,6 +2038,81 @@ while :; do printf '%1024s' x >&"$2"; done
         wait_for(&session, &receive, |_| session.is_finished());
         program.kill().unwrap();
         program.wait().unwrap();
+    }
+
+    /// What makes this viewer the one that typed last may only go to a zmx that is known to keep it from the
+    /// program.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_guard_script_takes_a_session_only_from_a_zmx_that_answers_as_it_should() {
+        use std::{io::{Read, Write}, net::Shutdown, os::unix::net::UnixListener, sync::mpsc};
+        const MORE_THAN_ZMX_KEEPS: usize = 256 * 1024 + 1;
+        let message = |kind: u8, body: &[u8]| [&[kind], &(body.len() as u32).to_le_bytes()[..], &[0; 3], body].concat();
+        for answers in [true, false] {
+            let fixture = Fixture::new();
+            let path = fixture.board_home();
+            fixture.labels("board", BOARD, &home_label(path.as_os_str().as_encoded_bytes()), TILE);
+            let size = |pixel_width| PtySize { rows: 24, cols: 80, pixel_width, pixel_height: 0 };
+            let theirs = portable_pty::native_pty_system().openpty(size(0)).unwrap();
+            let mut program = CommandBuilder::new("sleep");
+            program.arg("60");
+            let mut program = theirs.slave.spawn_command(program).unwrap();
+            let socket = path.join(format!("zmx/canvas-{TILE}"));
+            fs::write(socket.with_added_extension("list"),
+                format!("name=canvas-{TILE}\tpid={}\tclients=1\n", program.process_id().unwrap())).unwrap();
+            let listener = UnixListener::bind(&socket).unwrap();
+            let zmx = thread::spawn(move || {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut asks = [0; 8];
+                client.read_exact(&mut asks).unwrap();
+                assert_eq!(asks, message(19, b"")[..]);
+                let mut taken = Vec::new();
+                client.write_all(&message(1, b"screen")).unwrap();
+                if answers {
+                    client.write_all(&message(21, b"A=b")).unwrap();
+                    taken.resize(8 + MORE_THAN_ZMX_KEEPS, 0);
+                    client.read_exact(&mut taken).unwrap();
+                    client.write_all(&message(2, &[24, 0, 80, 0])).unwrap();
+                }
+                client.shutdown(Shutdown::Write).unwrap();
+                client.read_to_end(&mut taken).unwrap();
+                taken
+            });
+
+            let host = TerminalHost { board: BoardHost::Local, legacy_home: None };
+            let (_stop, stop) = channel::bounded(1);
+            let mut guard = smol::block_on(host.attach(BOARD, TILE, None, &[], path.to_str()).unwrap().command(&stop)).unwrap();
+            guard.env("HOME", fixture.0.join("board"));
+            guard.env("PATH", format!("{}:/usr/bin:/bin", fixture.0.join("board/.local/bin").display()));
+            let pty = portable_pty::native_pty_system().openpty(size(80)).unwrap();
+            let mut guard = pty.slave.spawn_command(guard).unwrap();
+            drop(pty.slave);
+            let mut output = pty.master.try_clone_reader().unwrap();
+            let (send, reads) = mpsc::channel();
+            thread::spawn(move || {
+                let mut bytes = [0; 4096];
+                while let Ok(n @ 1..) = output.read(&mut bytes) {
+                    let _ = send.send(bytes[..n].to_vec());
+                }
+            });
+            let mut told = Vec::new();
+            let mut tells = |mark: &[u8]| {
+                while !told.windows(mark.len()).any(|bytes| bytes == mark) {
+                    told.extend(reads.recv_timeout(Duration::from_secs(20)).expect("the script says nothing"));
+                }
+            };
+            tells(b"\x1b]7717;easl 0 1\x07");
+            pty.master.resize(size(81)).unwrap();
+            if answers {
+                tells(b"\x1b]7717;easl 0 2\x07");
+            }
+            let taken = zmx.join().unwrap();
+            assert_eq!(taken, if answers { message(0, &[b'a'; MORE_THAN_ZMX_KEEPS]) } else { Vec::new() });
+            for child in [&mut guard, &mut program] {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+        }
     }
 
     #[test]

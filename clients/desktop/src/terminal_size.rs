@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use super::KeyModes;
+use portable_pty::PtySize;
 
 /// Before the rows and the columns, as `stty size` prints them, and `BEL`.
 const MARK: &[u8] = b"\x1b]7717;easl ";
@@ -14,6 +15,9 @@ const MARK: &[u8] = b"\x1b]7717;easl ";
 const NUMBERS: usize = 11;
 /// No terminal is larger, and a screen of this size is still cheap to keep.
 const LARGEST: u16 = 1000;
+/// What stands there for a size: no screen has no rows.
+const TAKES: &[u8] = b"0 1";
+const TAKEN: &[u8] = b"0 2";
 /// How long the session can take to get this viewer's size: what is told until then may be older.
 const CLAIM: Duration = Duration::from_secs(1);
 /// How long after a key what the program says can be its answer.
@@ -22,11 +26,15 @@ const ANSWER: Duration = Duration::from_secs(2);
 pub(super) enum Piece<'a> {
     Output(&'a [u8]),
     Size((u16, u16)),
+    /// The script can have zmx take this viewer for the one that typed last.
+    Takes,
+    /// zmx does now, and has yet to see a key.
+    Taken,
 }
 
 enum Found {
-    /// A mark this long, and what it says if that is a size.
-    Mark(usize, Option<(u16, u16)>),
+    /// A mark this long, and what it says if that is anything.
+    Mark(usize, Option<Piece<'static>>),
     /// What may become one with the next bytes.
     Begun,
     Nothing,
@@ -52,14 +60,14 @@ impl Marks {
         while let Some(next) = bytes[at..].iter().position(|&byte| byte == 0x1b) {
             at += next;
             match find(&bytes[at..]) {
-                Found::Mark(length, size) => {
+                Found::Mark(length, says) => {
                     if from < at {
                         each(Piece::Output(&bytes[from..at]));
                     }
                     at += length;
                     from = at;
-                    if let Some(size) = size {
-                        each(Piece::Size(size));
+                    if let Some(says) = says {
+                        each(says);
                     }
                 }
                 Found::Begun => {
@@ -87,7 +95,11 @@ fn find(bytes: &[u8]) -> Found {
     }
     match rest.get(end) {
         None => Found::Begun,
-        Some(7) => Found::Mark(MARK.len() + end + 1, size(&rest[..end])),
+        Some(7) => Found::Mark(MARK.len() + end + 1, match &rest[..end] {
+            TAKES => Some(Piece::Takes),
+            TAKEN => Some(Piece::Taken),
+            numbers => size(numbers).map(Piece::Size),
+        }),
         Some(_) => Found::Nothing,
     }
 }
@@ -137,8 +149,9 @@ pub(super) fn claim(input: &mut Vec<u8>, keys: KeyModes, pastes: bool) -> &'stat
         // The long form that these protocols have for each key.
         [0x1b, b'[', arrow @ b'A'..=b'D'] if asks => *input = vec![0x1b, b'[', b'1', b';', b'1', arrow],
         [0x1b] if keys.modify_other => *input = b"\x1b[27;1;27~".to_vec(),
-        // A character that few programs know as a command, and that is taken back at once. An empty
-        // paste would be typing too, but has agents paste the clipboard of their host.
+        // Where the guard script cannot do it: a character that few programs know as a command, and that
+        // is taken back at once. An empty paste would be typing too, but has agents paste the clipboard
+        // of their host.
         _ => return b"\"\x7f",
     }
     b""
@@ -154,11 +167,21 @@ pub(super) struct Size {
     claimed: Option<Instant>,
     /// When the user last typed here, if no other viewer has typed since.
     leads: Option<Instant>,
+    /// Whether the guard script can have zmx take this viewer for the one that typed last, and how often it
+    /// was asked to.
+    pub(super) takes: bool,
+    pub(super) asked: u16,
 }
 
 impl Size {
     pub(super) fn new(own: (u16, u16)) -> Self {
-        Self { own, other: None, claimed: None, leads: None }
+        Self { own, other: None, claimed: None, leads: None, takes: false, asked: 0 }
+    }
+
+    /// `size` for the attach client's terminal. The guard script sees there that it is asked: the width in
+    /// pixels is all that can change of a terminal without another look for its program.
+    pub(super) fn asks(&self, size: PtySize) -> PtySize {
+        PtySize { pixel_width: size.pixel_width & !3 | self.asked & 3, ..size }
     }
 
     pub(super) fn now(&self) -> (u16, u16) {
@@ -214,6 +237,7 @@ mod tests {
             marks.split(read, |piece| match piece {
                 Piece::Output(bytes) => out.extend(bytes),
                 Piece::Size(size) => sizes.push((out.len(), size)),
+                Piece::Takes | Piece::Taken => {}
             });
         }
         (out, sizes)
@@ -278,6 +302,7 @@ mod tests {
                 marks.split(&read[..n], |piece| match piece {
                     Piece::Output(bytes) => out.extend(bytes),
                     Piece::Size(size) => sizes.push(size),
+                    Piece::Takes | Piece::Taken => {}
                 });
                 assert!(out.len() <= text.len(), "a mark was torn");
             }

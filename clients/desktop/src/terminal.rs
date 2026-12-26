@@ -67,6 +67,8 @@ const SUBMIT_DELAY: Duration = Duration::from_millis(80);
 /// How long after each key that is typed only so that zmx takes the next one: some programs know a
 /// key only if they read it alone.
 const CLAIM_DELAY: Duration = Duration::from_millis(40);
+/// How long the guard script gets to have zmx take the next key without that.
+const TAKE: Duration = Duration::from_secs(1);
 #[cfg(any(windows, test))]
 const CONPTY_WRITE_CHUNK: usize = 4096;
 const INPUT_TIMED_OUT: &str = "Terminal input timed out";
@@ -237,6 +239,8 @@ impl State {
 #[derive(Default)]
 struct Pending {
     size: Option<PtySize>,
+    /// The guard script is to have zmx take this viewer for the one that typed last.
+    take: bool,
     to_live: bool,
     scroll: i32,
     tails: Vec<tail::TailRequest>,
@@ -273,6 +277,8 @@ impl Shared {
 struct Worker<'a> {
     shared: &'a Shared,
     state: Mutex<State>,
+    /// The guard script did what [`Pending::take`] asked for.
+    taken: (Sender<()>, Receiver<()>),
     write_timeout: Duration,
 }
 
@@ -338,13 +344,33 @@ impl Worker<'_> {
         true
     }
 
-    fn apply_controls(&self, master: &dyn MasterPty) -> Result<(), String> {
-        let Pending { size, to_live, scroll, tails, screens, blocks } =
-            std::mem::take(&mut *self.shared.pending.lock().unwrap());
-        if let Some(size) = size {
-            master.resize(size).map_err(|err| format!("Resize terminal PTY: {err}"))?;
+    /// Has the session take the next key from this viewer, of which its program sees no more than a size.
+    /// Whether it does.
+    async fn takes<T: Future>(&self, at: impl Fn(Instant) -> T) -> bool {
+        if !self.state.lock().unwrap().size.takes {
+            return false;
         }
+        let _ = self.taken.1.try_recv();
+        self.shared.control(|pending| pending.take = true);
+        let taken = future::or(async { self.taken.1.recv().await.is_ok() }, async {
+            at(Instant::now() + TAKE).await;
+            false
+        }).await;
+        // The next key would wait as long.
+        self.state.lock().unwrap().size.takes = taken;
+        taken
+    }
+
+    fn apply_controls(&self, master: &dyn MasterPty) -> Result<(), String> {
+        let Pending { size, take, to_live, scroll, tails, screens, blocks } =
+            std::mem::take(&mut *self.shared.pending.lock().unwrap());
         let mut state = self.state.lock().unwrap();
+        if size.is_some() || take {
+            state.size.asked += u16::from(take);
+            size.map_or_else(|| master.get_size(), Ok)
+                .and_then(|size| master.resize(state.size.asks(size)))
+                .map_err(|err| format!("Resize terminal PTY: {err}"))?;
+        }
         let mut changed = false;
         if let Some(size) = size {
             state.size.resize((size.rows, size.cols), Instant::now());
@@ -1187,14 +1213,16 @@ fn run(
     }
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
-    let pair = native_pty_system().openpty(size).map_err(|err| format!("Open terminal PTY: {err}"))?;
+    let cells = size::Size::new((size.rows, size.cols));
+    let pair = native_pty_system().openpty(cells.asks(size)).map_err(|err| format!("Open terminal PTY: {err}"))?;
     let worker = Worker {
         shared,
         write_timeout,
+        taken: channel::bounded(1),
         state: Mutex::new(State {
             ready: false,
             parser: Emulator::new(size.rows, size.cols, scrollback_rows(), replies),
-            size: size::Size::new((size.rows, size.cols)),
+            size: cells,
             arrives: (role == Role::Next).then(|| Arrival { first: None, last: Instant::now() }),
         }),
     };
@@ -1403,7 +1431,14 @@ impl<'a> Output<'a> {
         marks.split(bytes, |piece| match piece {
             size::Piece::Output(bytes) => self.take(bytes),
             // ConPTY draws the screen for its own size, whatever the session's is.
-            size::Piece::Size(size) => if !self.conpty { self.worker.told_size(size) },
+            _ if self.conpty => {}
+            size::Piece::Size(size) => self.worker.told_size(size),
+            size::Piece::Takes => self.worker.state.lock().unwrap().size.takes = true,
+            size::Piece::Taken => {
+                // Also where it took too long for the key that asked.
+                self.worker.state.lock().unwrap().size.takes = true;
+                let _ = self.worker.taken.0.try_send(());
+            }
         });
         self.marks = marks;
     }
@@ -1628,6 +1663,11 @@ async fn write_nonblocking_pty<T: Future>(
         }
         if (item.paste.is_none() || !item.claim.is_empty()) && !watch.begin(&item) {
             break;
+        }
+        if !item.claim.is_empty() && worker.takes(&at).await {
+            item.claim = b"";
+            at(Instant::now() + CLAIM_DELAY).await;
+            watch.progress();
         }
         for (part, mut remaining) in item.parts() {
             if part == Part::Enter && !remaining.is_empty() {
@@ -2039,6 +2079,7 @@ mod tests {
         Worker {
             shared,
             write_timeout: INPUT_WRITE_TIMEOUT,
+            taken: channel::bounded(1),
             state: Mutex::new(State {
                 ready: false,
                 parser: Emulator::new(3, 24, DEFAULT_SCROLLBACK, input),
@@ -2488,6 +2529,32 @@ mod tests {
         assert_eq!(written.try_recv().unwrap(), b"next key");
         assert!(matches!(session.paste_hold(deadline + Duration::from_secs(2)), PasteHold::None));
         assert!(session.ready());
+    }
+
+    #[test]
+    fn the_first_key_in_a_session_of_another_size_goes_alone_once_the_guard_script_took_it() {
+        for (offers, takes, typed) in [(true, true, &b"\x1b"[..]), (true, false, b"\"\x7f\x1b"), (false, false, b"\"\x7f\x1b")] {
+            let (session, writes, _stopped) = record_input(Arc::clone(&BLANK));
+            let worker = output_worker(&session.shared, session.input.clone());
+            worker.state.lock().unwrap().size.takes = offers;
+            worker.told_size((40, 90));
+            session.write(b"\x1b".to_vec());
+            let watch = WriteWatch::new(&writes, INPUT_WRITE_TIMEOUT);
+            let written = std::cell::RefCell::new(Vec::new());
+            let mut writer = std::pin::pin!(write_nonblocking_pty(&worker, &watch, async |_, bytes| {
+                written.borrow_mut().extend_from_slice(bytes);
+                Ok(Some(bytes.len()))
+            }, |_| async {
+                if std::mem::take(&mut worker.shared.pending.lock().unwrap().take) && takes {
+                    worker.taken.0.try_send(()).unwrap();
+                    future::pending().await
+                }
+            }));
+            for _ in 0..4 {
+                assert!(smol::block_on(future::poll_once(writer.as_mut())).is_none());
+            }
+            assert_eq!(written.borrow().as_slice(), typed, "{offers} {takes}");
+        }
     }
 
     #[test]
