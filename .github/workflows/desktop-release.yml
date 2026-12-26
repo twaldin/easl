@@ -65,7 +65,7 @@ jobs:
   # Apart from the build, so that no crate's build script runs where the certificate is.
   sign-macos:
     needs: [validate, build]
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       SIGNED: ${{ secrets.EASL_CERT_P12 != '' && (secrets.EASL_NOTARY_KEY != '' || secrets.EASL_NOTARY_PASSWORD != '') }}
       ARCHIVE: easl-desktop-macos-arm64.zip
