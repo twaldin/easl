@@ -748,13 +748,15 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // What looks like a file in a note was told from other text when the note was laid out.
+        let place = if matches!(origin, Origin::Note(_)) { explicit_file_line } else { file_line };
         let beside = match origin {
             Origin::Directory(_) => None,
             Origin::Note(id) | Origin::Question(id) => Some(id),
         };
         if web(target) {
             if elsewhere { cx.open_url(target) } else { self.open_web_page(target, None, beside, window, cx) }
-        } else if let Some((path, line)) = file_line(target) {
+        } else if let Some((path, line)) = place(target) {
             self.jump_code(path, line, origin, window, cx);
         } else if media_link(target) && let Some(scene) = self.edit_scene() {
             let (path, reference) = match origin {

@@ -150,6 +150,9 @@ type Router struct {
 	changesPreviewSlots chan struct{}
 	readChangesPreview  func(context.Context, map[string]any, string, int, int) (api.ChangesPreview, error)
 
+	// noteTexts are what the fences of the notes that an app draws first showed (noteExcerpts).
+	noteTexts map[noteKey]noteText
+
 	pendingPrompts map[string]time.Time
 	promptEpoch    string
 	promptReceipts map[string]*promptReceipt
@@ -324,6 +327,9 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if read, ok := reply.(changesPreviewRead); ok {
 		return r.replyChangesPreview(c, read)
 	}
+	if read, ok := reply.(noteExcerptsRead); ok {
+		return r.replyNoteExcerpts(c, read)
+	}
 	if prep, ok := reply.(questionImagePrep); ok {
 		warnings := classifyQuestionImages(prep.root, prep.paths)
 		var wroteBefore, wroteAfter uint64
@@ -392,6 +398,10 @@ func (r *Router) handle(req any, c Conn, blankFrom bool, work *requestWork) any 
 		return read
 	}
 	if read, ok := result.(changesPreviewRead); ok {
+		read.requestID = id
+		return read
+	}
+	if read, ok := result.(noteExcerptsRead); ok {
 		read.requestID = id
 		return read
 	}
@@ -606,6 +616,9 @@ func checkParams(method string, raw any) error {
 	}
 	if method == "terminal.signals" {
 		spec, ok = api.ParamSpec{Accepted: []string{"watch", "reports"}}, true
+	}
+	if method == "note.excerpts" {
+		spec, ok = api.ParamSpec{Accepted: []string{"board", "opening", "id"}, Required: []string{"id"}}, true
 	}
 	given, isObject := raw.(map[string]any)
 	if !ok || !isObject {

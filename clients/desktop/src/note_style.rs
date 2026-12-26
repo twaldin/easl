@@ -16,6 +16,10 @@ pub(super) const QUOTE: u16 = 14;
 pub(super) const CODE_INSET: u16 = 10;
 /// The band behind code reaches this far above and below its lines.
 pub(super) const CODE_BAND: f32 = 4.;
+/// The line over the code of a file, which says where it is from, and how high it is with the space and the
+/// rule under it.
+pub(super) const CAPTION: Style = Style { size: 10.5, line: 14, weight: FontWeight::MEDIUM, before: 2, after: 0 };
+pub(super) const CAPTION_ROW: f32 = 20.;
 /// Between a list's mark and its text.
 pub(super) const MARK_GAP: u16 = 4;
 /// Between two columns of a table, before the first, and the least that a column is squeezed to.

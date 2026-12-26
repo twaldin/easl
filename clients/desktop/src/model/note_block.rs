@@ -2,7 +2,7 @@
 //! item with what is nested in it, a quote, a fence, a row of a table, a paragraph, or a heading with its
 //! section.
 
-use super::{Blocks, Container, MermaidLine, NoteKind, lines, plain};
+use super::{Blocks, Container, FenceLine, NoteKind, lines, plain};
 use std::ops::RangeInclusive;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,9 +62,9 @@ fn read(markdown: &str) -> Vec<Line<'_>> {
         // Indented code goes on after blank lines.
         let last = read.iter().rfind(|line| !line.blank);
         let goes_on = |leaf| last.filter(|last| last.leaf == leaf && last.around == around).map(|last| last.first);
-        let opens = shown.as_ref().is_some_and(|line| matches!(line.mermaid, Some(MermaidLine::Open)));
+        let opens = shown.as_ref().is_some_and(|line| matches!(line.fence, Some(FenceLine::Open(_))));
         let inside = fenced && !opens && match &shown {
-            Some(line) => line.kind == NoteKind::Code && (blocks.fence.is_some() || line.mermaid.is_some()),
+            Some(line) => line.kind == NoteKind::Code && (blocks.fence.is_some() || line.fence.is_some()),
             None => blocks.fence.is_none(),
         };
         let (leaf, first) = if inside {

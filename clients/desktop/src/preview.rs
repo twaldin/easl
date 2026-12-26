@@ -658,6 +658,83 @@ pub async fn note_preview(
     Ok(note)
 }
 
+/// The first and the last of some lines of a file, counted from 1.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
+pub struct FileLines {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// What a fence of a note shows of the file that it quotes.
+#[derive(Debug, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteExcerpt {
+    /// The info string of the fence, as the note has it.
+    pub info: String,
+    /// It proposes its own text in place of these lines.
+    pub propose: bool,
+    /// As the note names it, or as the symbol was found in it. None if it was not.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
+    state: String,
+    /// Where the lines are now. None if they are not found any more.
+    #[serde(default)]
+    pub range: Option<FileLines>,
+    /// Where the note has them, if they moved.
+    #[serde(default)]
+    pub written: Option<FileLines>,
+    /// Why they are not found.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The file on the host that shows here, if it can change.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// The lines, or those that it had when it last was found.
+    #[serde(default)]
+    pub lines: Vec<String>,
+    /// The proposal against the file: each line after a `+`, a `-` or a space.
+    #[serde(default)]
+    pub diff: Option<Vec<String>>,
+    /// How many lines there are after these.
+    #[serde(default)]
+    pub more: usize,
+}
+
+impl NoteExcerpt {
+    /// Whether the file has what the fence proposes.
+    pub fn applied(&self) -> bool {
+        self.state == "applied"
+    }
+}
+
+/// What the fences of a note that quote files show now, in the order of the note.
+pub async fn note_excerpts(link: &Link, board: &str, opening: Option<&str>, id: &str) -> Result<Vec<Arc<NoteExcerpt>>, TransportError> {
+    #[derive(Deserialize)]
+    struct Fences {
+        fences: Vec<NoteExcerpt>,
+    }
+    let mut params = serde_json::json!({"board": board, "id": id});
+    if let Some(opening) = opening {
+        params["opening"] = opening.into();
+    }
+    let reply = api_call(link, "note.excerpts", params).await?;
+    let Fences { fences } = serde_json::from_value(reply).map_err(TransportError::Json)?;
+    Ok(fences.into_iter().map(|mut fence| {
+        for line in &mut fence.lines {
+            *line = expand_tabs(std::mem::take(line));
+        }
+        for line in fence.diff.iter_mut().flatten().filter(|line| line.is_char_boundary(1)) {
+            let text = expand_tabs(line.split_off(1));
+            line.push_str(&text);
+        }
+        Arc::new(fence)
+    }).collect())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FollowPlace {
     pub path: gpui::SharedString,

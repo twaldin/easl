@@ -1,13 +1,13 @@
-//! Shows what an image or a code tile's file, or a call graph's files hold when they are saved again, and that they
-//! are gone, and loads a page of this machine again that is set so when what it is made of changes. The host does not
-//! say so: while such a tile is in view in a window that shows, the viewer looks at the files' times and sizes, all of
-//! them at once.
+//! Shows what an image or a code tile's file, or the files of a call graph or a note hold when they are saved again,
+//! and that they are gone, and loads a page of this machine again that is set so when what it is made of changes. The
+//! host does not say so: while such a tile is in view in a window that shows, the viewer looks at the files' times and
+//! sizes, all of them at once.
 
 use super::{Availability, Viewer, bodied, browser_verbs::is_served_here, content_links::resolved, graph_body};
 use crate::terminal::url_path;
 use easl_desktop::{CodeHost, Kind, Link, WebPage, media_file};
 use gpui::{Context, Task, Window};
-use std::{collections::{HashMap, VecDeque, hash_map::Entry}, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{collections::{BTreeSet, HashMap, VecDeque, hash_map::Entry}, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 const EVERY: Duration = Duration::from_secs(2);
 /// Over SSH a look is a process on both ends.
@@ -33,7 +33,11 @@ impl FileWatch {
     }
 
     /// The tiles whose file is not what it was, with their new stamps.
-    fn changed(&mut self, files: Vec<(String, String)>, stamps: Vec<String>, mut reread: impl FnMut(&str) -> bool) -> bool {
+    /// `first` is told of a tile whose file is looked at for the first time, and says whether it reads that again.
+    fn changed(
+        &mut self, files: Vec<(String, String)>, stamps: Vec<String>, mut reread: impl FnMut(&str) -> bool,
+        mut first: impl FnMut(&str) -> bool,
+    ) -> bool {
         let mut changed = false;
         for (file, stamp) in files.into_iter().zip(stamps) {
             match self.seen.entry(file) {
@@ -42,7 +46,10 @@ impl FileWatch {
                     seen.insert(stamp);
                     changed = true;
                 },
-                Entry::Vacant(seen) => drop(seen.insert(stamp)),
+                Entry::Vacant(seen) => {
+                    changed |= first(&seen.key().0);
+                    seen.insert(stamp);
+                }
             }
         }
         changed
@@ -105,7 +112,7 @@ fn behind(page: &WebPage, root: &str) -> Option<String> {
 }
 
 impl Viewer {
-    /// An image, a code tile or a call graph is in view.
+    /// An image, a code tile, a call graph or a note that quotes a file is in view.
     pub(super) fn watch_files(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.file_watch.running.is_some() || !window.is_visible() {
             return;
@@ -127,12 +134,16 @@ impl Viewer {
                     let _ = this.update(cx, |viewer, cx| {
                         let (images, code, graphs) = (&mut viewer.images, &mut viewer.code, &mut viewer.graphs.calls);
                         let (scene, browsers) = (&viewer.scene, &mut viewer.browsers);
+                        let notes = std::cell::RefCell::new(&mut viewer.notes);
                         let reread = |id: &str| {
                             graphs.again(id);
+                            notes.borrow_mut().reread(id);
                             let page = scene.as_ref().and_then(|scene| scene.object(id)).filter(|object| object.page.is_some());
                             images.reread(id) && code.reread(id) && page.is_none_or(|page| browsers.load_again(page))
                         };
-                        if viewer.file_watch.changed(files, stamps, reread) {
+                        // It can have changed since the note was read, as an agent goes on once it wrote that.
+                        let first = |id: &str| notes.borrow_mut().reread(id);
+                        if viewer.file_watch.changed(files, stamps, reread, first) {
                             cx.notify();
                         }
                     });
@@ -154,7 +165,7 @@ impl Viewer {
         let here = self.connection.local();
         let files: Vec<_> = scene.objects.iter()
             .filter(|object| object.kind == Kind::Image || object.live_code_source || object.calls().is_some()
-                || here && object.page.as_deref().is_some_and(|page| page.reloads))
+                || object.kind == Kind::Note || here && object.page.as_deref().is_some_and(|page| page.reloads))
             .filter(|object| object.drawable_frame().is_some_and(|frame| {
                 let frame = self.camera.screen_frame(frame);
                 bodied(frame, self.camera.zoom()) && graph_body(frame, self.camera.zoom()).intersects(viewport)
@@ -162,6 +173,7 @@ impl Viewer {
             .flat_map(|object| {
                 let paths: Vec<_> = match object.kind {
                     Kind::Diagram => object.calls().map_or_else(Vec::new, |calls| super::call_graphs::files(calls, &scene.root).collect()),
+                    Kind::Note => self.notes.files(&object.id).map(str::to_owned).collect::<BTreeSet<_>>().into_iter().collect(),
                     Kind::Code => vec![resolved(object.title(), &scene.root).into_owned()],
                     Kind::Browser => object.page.as_deref().and_then(|page| behind(page, &scene.root)).into_iter().collect(),
                     _ => object.media_path.as_deref().and_then(media_file)
@@ -187,7 +199,7 @@ mod tests {
             watch.changed(files(), stamps.map(str::to_owned).into(), |id| {
                 read.push(id.to_owned());
                 free
-            });
+            }, |_| false);
             read
         };
         assert!(look(&mut watch, ["1", ""], true).is_empty());
@@ -198,7 +210,7 @@ mod tests {
         assert!(look(&mut watch, ["2", "1"], true).is_empty());
         // Saved between a graph's read of it and the first look.
         watch.read("a", vec![("/new.rs".into(), "1".into())]);
-        assert!(watch.changed(vec![("a".into(), "/new.rs".into())], vec!["2".into()], |_| true));
+        assert!(watch.changed(vec![("a".into(), "/new.rs".into())], vec!["2".into()], |_| true, |_| false));
     }
 
     #[cfg(unix)]

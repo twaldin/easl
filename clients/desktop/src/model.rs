@@ -1495,9 +1495,10 @@ fn shown_lines(text: &str, markdown: bool) -> impl Iterator<Item = (usize, &str)
     })
 }
 
-/// The words of the first line of `markdown` that has some, as they show there.
+/// The words of the first line of `markdown` that has some, as they show there. Where code is from is no title.
 fn first_words(markdown: &str) -> Option<String> {
-    shown_lines(markdown, true).map(|(_, line)| words(line)).find(|words| !words.is_empty())
+    note_lines(markdown).filter(|line| !matches!(line.fence, Some(FenceLine::Open(_)))).filter_map(|line| line.legacy)
+        .map(words).find(|words| !words.is_empty())
 }
 
 /// As much of a line of Markdown as a title shows, without the marks of its list, its styles and its links.
@@ -1548,11 +1549,35 @@ pub enum NoteKind {
     Blank,
 }
 
+/// A line of a fence that shows something else than its text: a Mermaid diagram, or code of a file.
 #[derive(Clone, Copy)]
-pub enum MermaidLine {
-    Open,
+pub enum FenceLine<'a> {
+    /// Its info string.
+    Open(&'a str),
     Source,
     Close,
+}
+
+pub const MERMAID: &str = "mermaid";
+
+/// What the info string of a fence names whose code it shows, with `file=`, `path=` or `symbol=`, each of which
+/// can be in quotes.
+pub fn quoted_file(info: &str) -> Option<&str> {
+    let (mut quote, mut escaped) = (None, false);
+    info.split(|c: char| {
+        match quote {
+            _ if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None => return c.is_whitespace(),
+            Some(_) => {}
+        }
+        false
+    }).find_map(|token| {
+        let value = ["file=", "path=", "symbol="].iter().find_map(|key| token.strip_prefix(key))?;
+        Some(value.trim_matches(['"', '\''])).filter(|value| !value.is_empty())
+    })
 }
 
 #[cfg_attr(not(feature = "viewer"), allow(dead_code))]
@@ -1563,11 +1588,10 @@ pub struct NoteLine<'a> {
     pub quotes: usize,
     pub list_columns: usize,
     pub marker: Option<&'a str>,
-    pub mermaid: Option<MermaidLine>,
+    pub fence: Option<FenceLine<'a>>,
     legacy: Option<&'a str>,
 }
 
-#[cfg(feature = "viewer")]
 pub fn note_lines(text: &str) -> impl Iterator<Item = NoteLine<'_>> {
     let mut blocks = Blocks::default();
     lines(text).filter_map(move |line| plain(line, &mut blocks))
@@ -1721,7 +1745,8 @@ struct Fence<'a> {
     length: usize,
     indent: usize,
     marker: Option<&'a str>,
-    mermaid: bool,
+    /// It shows something else than its text.
+    drawn: bool,
 }
 
 /// What the lines of Markdown before a line leave open.
@@ -1795,7 +1820,7 @@ impl Blocks<'_> {
             list_columns: self.list_columns,
             marker,
             legacy,
-            mermaid: None,
+            fence: None,
         }
     }
 }
@@ -1932,18 +1957,18 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks<'a>) -> Option<NoteLine<'a>> {
                 && closing >= open.length
                 && text[closing..].trim_start_matches(BLANK).is_empty()
             {
-                let mermaid = open.mermaid;
+                let drawn = open.drawn;
                 blocks.fence = None;
-                return mermaid.then(|| {
+                return drawn.then(|| {
                     let mut line = blocks.line(NoteKind::Code, "", 0, None, None);
-                    line.mermaid = Some(MermaidLine::Close);
+                    line.fence = Some(FenceLine::Close);
                     line
                 });
             }
-            let (marker, mermaid) = (open.marker.take(), open.mermaid);
+            let (marker, drawn) = (open.marker.take(), open.drawn);
             let (spaces, text) = written(line, indented(bytes, place, indent.min(open.indent)));
             let mut line = blocks.line(NoteKind::Code, text, spaces, marker, Some(text));
-            line.mermaid = mermaid.then_some(MermaidLine::Source);
+            line.fence = drawn.then_some(FenceLine::Source);
             return Some(line);
         }
         blocks.fence = None;
@@ -2022,17 +2047,19 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks<'a>) -> Option<NoteLine<'a>> {
         return Some(blocks.line(NoteKind::Rule, "", 0, marker, None));
     }
     if let Some((mark, length)) = fence(text) {
-        let mermaid = text[length..].trim_matches(BLANK) == "mermaid";
+        let info = text[length..].trim_matches(BLANK);
+        let drawn = info == MERMAID || quoted_file(info).is_some();
         blocks.fence = Some(Fence {
             mark,
             length,
             indent,
-            marker: if mermaid { None } else { marker },
-            mermaid,
+            marker: if drawn { None } else { marker },
+            drawn,
         });
-        return mermaid.then(|| {
-            let mut line = blocks.line(NoteKind::Code, "", 0, marker, None);
-            line.mermaid = Some(MermaidLine::Open);
+        return drawn.then(|| {
+            // As plain text, code of a file starts with where it is from.
+            let mut line = blocks.line(NoteKind::Code, "", 0, marker, (info != MERMAID).then_some(info));
+            line.fence = Some(FenceLine::Open(info));
             line
         });
     }
@@ -5687,6 +5714,7 @@ mod tests {
             ("- [ ] Ask `Mia` about [the sale](https://a.b/c_d)", "Ask Mia about the sale"),
             ("Keep snake_case and 2 * 3, _not_ *this*", "Keep snake_case and 2 * 3, not this"),
             ("---\n\nAfter a rule", "After a rule"),
+            ("```rs file=a.rs#L1\n```\n\nThe cart", "The cart"),
             ("", "Note"),
         ] {
             assert_eq!(title(markdown), called);
@@ -5860,13 +5888,13 @@ mod tests {
             })
         };
         use BodyFont::*;
-        // A note reads as plain text: marks, fences, rules, and blank lines are dropped.
+        // A note reads as plain text: marks, fences, rules, and blank lines are dropped, but not where code is from.
         let note = "# Title\n\n> quoted\n```ts file=a.ts\nlet x;\n```\n---\n* item\n";
         assert_eq!(
             body("note", json!({"markdown": note})),
             Some((
                 Prose,
-                ["Title", "quoted", "let x;", "* item"]
+                ["Title", "quoted", "ts file=a.ts", "let x;", "* item"]
                     .map(String::from)
                     .to_vec(),
                 None

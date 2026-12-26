@@ -96,6 +96,8 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 		return r.imagePreview(p)
 	case "code.preview":
 		return r.codePreview(p)
+	case "note.excerpts":
+		return r.noteExcerpts(p)
 	case "changes.preview":
 		return r.changesPreview(p)
 	case "object.create":

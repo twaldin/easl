@@ -5410,6 +5410,7 @@ impl Viewer {
         let mut diffs = Vec::new();
         let mut notes = Vec::new();
         let mut diagrams = Vec::new();
+        let mut quotes = Vec::new();
         let can_read_notes = matches!(self.availability, Availability::Live) && !board.closed;
         let changes_keys = self.changes_keys().map(str::to_owned);
         let mut changes_in_view = false;
@@ -5605,6 +5606,9 @@ impl Viewer {
                             if !itself && object.kind == Kind::Note && self.notes.wants_diagram(object, can_read_notes) {
                                 diagrams.push(object);
                             }
+                            if !itself && object.kind == Kind::Note && can_read_notes && self.notes.wants_quotes(object) {
+                                quotes.push(object);
+                            }
                         }
                     }
                 }
@@ -5691,7 +5695,7 @@ impl Viewer {
                 if plan.draws != Draws::Not {
                     kept = self.kept.drawing(&object.id, instead);
                 } else if let Some(instead) = instead {
-                    files_in_view |= object.kind == Kind::Image || object.live_code_source;
+                    files_in_view |= object.kind == Kind::Image || object.live_code_source || self.notes.files(&object.id).next().is_some();
                     match object.kind {
                         Kind::Browser => if let Some(body) = browser_tiles::body(frame, zoom) {
                             browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
@@ -5780,6 +5784,10 @@ impl Viewer {
                 if self.notes.wants_diagram(object, can_read_notes) {
                     diagrams.push(object);
                 }
+                if can_read_notes && self.notes.wants_quotes(object) {
+                    quotes.push(object);
+                }
+                files_in_view |= self.notes.files(&object.id).next().is_some();
             }
             let mut asked = None;
             if object.kind == Kind::Question {
@@ -5918,6 +5926,12 @@ impl Viewer {
         }
         for object in diagrams.into_iter().rev() {
             if !self.notes.start_diagram(object, window, cx) {
+                break;
+            }
+        }
+        quotes.sort_by_key(|object| self.notes.quotes_asked(&object.id));
+        for object in quotes {
+            if !self.notes.start_quotes(board, object, window, cx) {
                 break;
             }
         }

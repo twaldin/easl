@@ -188,6 +188,7 @@ impl Contents<'_> {
             Kind::Terminal => self.terminals.screen_version(&object.id),
             Kind::Browser => self.browsers.still(object).map(|image| image.id.0 as u64),
             Kind::Changes => self.changes.version(&object.id),
+            Kind::Note => self.notes.version(&object.id),
             Kind::Image => self.images.snapshot(&object.id).map(|image| image.id.0 as u64),
             Kind::Html | Kind::Video => self.browsers.still(object).or_else(|| self.web.still(&object.id))
                 .or_else(|| self.images.snapshot(&object.id)).map(|image| image.id.0 as u64),

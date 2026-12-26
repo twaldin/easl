@@ -320,6 +320,7 @@ impl Viewer {
             self.changes.link = Some(link.clone());
             self.notes.link = Some(link);
         }
+        self.notes.reread_all();
         self.graphs.sync(self.link, Some(&scene));
         self.scene = Some(scene);
         self.board_view.take();

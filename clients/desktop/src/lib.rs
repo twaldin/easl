@@ -15,7 +15,7 @@ pub use model::{
     Outcome, RouteStyle, Scene, Shape, ShapeKind, Stroke, rfc3339,
 };
 #[cfg(feature = "viewer")]
-pub use model::{AgentReport, Comparison, MermaidLine, NoteBlock, NoteKind, NotePlace, PageIntent, Problem, Reroute, Shown, WebPage, folder_name, note_lines, note_place, reroute, source_lines};
+pub use model::{AgentReport, Comparison, FenceLine, MERMAID, NoteBlock, NoteKind, NotePlace, PageIntent, Problem, Reroute, Shown, WebPage, folder_name, note_lines, note_place, quoted_file, reroute, source_lines};
 #[cfg(unix)]
 pub use transport::{authenticate_peer, probe_local_socket};
 #[cfg(feature = "viewer")]
@@ -23,7 +23,7 @@ pub use transport::{AttentionLifecycle, BrowserCommand, browser_call, browser_su
 #[cfg(feature = "viewer")]
 pub use transport::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, Media, PreviewError,
-    changes_preview, code_preview, expand_tabs, image_original, image_preview, media, media_file, note_preview, tile_render_preview,
+    changes_preview, code_preview, expand_tabs, image_original, FileLines, NoteExcerpt, note_excerpts, image_preview, media, media_file, note_preview, tile_render_preview,
     is_tile_preview, HostFile, api_call, board_scene, copy_host_file,
     FollowPlace, follow_history, reaim_follow_file,
 };

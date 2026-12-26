@@ -18,6 +18,11 @@ const pathRefused = "path refused"
 // NoteExcerpt is a note fence read under the board file policy (HostNotes.noteFile).
 // Code tile display keeps ExcerptFor: its local reads are intentionally broader.
 func (r LinkReading) NoteExcerpt(fence Fence, body []string) Excerpt {
+	return r.TrackedExcerpt(fence, nil, body)
+}
+
+// TrackedExcerpt is NoteExcerpt for a fence whose range last read captured (nil: unknown).
+func (r LinkReading) TrackedExcerpt(fence Fence, captured, body []string) Excerpt {
 	fence = r.Fence(fence)
 	path, text, err := r.noteSource(fence)
 	if err != nil {
@@ -26,11 +31,23 @@ func (r LinkReading) NoteExcerpt(fence Fence, body []string) Excerpt {
 			if fence.Symbol != nil {
 				symbol = *fence.Symbol
 			}
-			return Excerpt{Lines: []string{}, Status: stale("symbol " + symbol + " not found in the workspace")}
+			return Excerpt{Lines: orEmpty(captured), Status: stale("symbol " + symbol + " not found in the workspace")}
 		}
-		return excerptFailure(path, fence.Commit, nil, err)
+		return excerptFailure(path, fence.Commit, captured, err)
 	}
-	return interpretExcerpt(fence, path, text, nil, body)
+	return interpretExcerpt(fence, path, text, captured, body)
+}
+
+// LiveFile is the file on disk that excerpt shows some of, there or not: "" for one read at a
+// commit, and for one the board file policy does not read.
+func (r LinkReading) LiveFile(fence Fence, excerpt Excerpt) string {
+	if excerpt.Path == "" || r.Fence(fence).Commit != nil || excerpt.Status.Reason == pathRefused {
+		return ""
+	}
+	if filepath.IsAbs(excerpt.Path) {
+		return excerpt.Path
+	}
+	return filepath.Join(r.Root, excerpt.Path)
 }
 
 // RefusesFence distinguishes policy refusal from missing files and other read failures.
