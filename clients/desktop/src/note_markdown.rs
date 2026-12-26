@@ -458,10 +458,10 @@ impl Document {
     /// The line of `markdown`, counted from 1, that shows `y` pixels under its top in `rows`, which are
     /// this document's. The space over a block is the block's.
     pub(super) fn line_at(&self, markdown: &str, rows: &[Row], y: f64) -> Option<usize> {
-        let row = rows.get(rows.partition_point(|row| row.slots.end as f64 <= y))?;
+        // The footer is of no block, and there is none if all that it follows shows nothing.
+        let row = rows.get(rows.partition_point(|row| row.slots.end as f64 <= y)).filter(|row| y >= 0. && !row.is_footer())?;
         let at = self.blocks[row.block].at;
-        (y >= 0. && !row.is_footer())
-            .then(|| source_lines(markdown).take_while(|line| offset_in(markdown, line).is_some_and(|start| start <= at)).count())
+        Some(source_lines(markdown).take_while(|line| offset_in(markdown, line).is_some_and(|start| start <= at)).count())
     }
 
     /// From where to where `lines` of `markdown` show in `rows`, which are this document's.
@@ -2557,5 +2557,14 @@ mod tests {
         let rows = document.wrap(200);
         assert_eq!(rows[0].text.as_ref(), "Short fallback");
         assert!(rows[1].is_footer());
+    }
+
+    #[test]
+    fn the_footer_of_a_note_that_starts_with_empty_headings_is_no_line_of_it() {
+        let markdown = "#\n".repeat(40_000);
+        let document = Document::new(&markdown);
+        let rows = document.wrap(200);
+        assert!(rows.len() == 1 && rows[0].is_footer());
+        assert_eq!(document.line_at(&markdown, &rows, rows[0].slots.start as f64 + 1.), None);
     }
 }
