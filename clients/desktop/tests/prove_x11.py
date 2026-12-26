@@ -7527,7 +7527,9 @@ def inspector_state(window, image):
     title = bright_pixels(image, (left + 13, top + 12, right - 100, top + 34))
     require(title >= 20, f"the inspector shows no title: {title} bright pixels")
     return dict(panel=list(panel), text=[left + 14, runs[0][0], right - 13, runs[0][1]], title_ink=title,
-                amber=sum(match(rgb, "stale") for rgb in image.crop(panel).getdata()), tinted=tinted(image, panel))
+                amber=sum(match(rgb, "stale") for rgb in image.crop(panel).getdata()), 
+                # Without its round corners.
+                tinted=tinted(image, (panel[0] + 4, panel[1] + 4, panel[2] - 4, panel[3] - 4)))
 
 
 def copy_button(window, image):

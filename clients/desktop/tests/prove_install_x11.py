@@ -304,7 +304,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         image = proof.shot("00-local", says("open", "boards", "New", box=card_box))
         require(running("easld", root / first), "not the easld that came with the app")
         proof.click(*next(at for text, at in words(image, card_box) if text == "New"))
-        proof.shot("00-new-board", says("Create"))
+        # The button alone: it is dark on white, which OCR does not read beside the rest.
+        proof.shot("00-new-board", says("Create", box=(652, 146, 712, 168)))
         proof.window.xdo("type", "--delay", 20, project.name)
         proof.window.xdo("key", "Return")
         until("the board", proof.proc, lambda: require(proof.session()["tabs"][0]["title"] == project.name, "not open"))
@@ -335,7 +336,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         # Boards on another host beside it, by keyboard.
         proof.launch(stack, "first", *command)
         proof.shot("00-terminal-back", prompt)
-        proof.click(*proof.footer(20, "Local"))
+        proof.click(*proof.footer(20, "This", "Computer"))
         image = proof.shot("00-connect", says("SSH"))
         proof.click(*next(at for text, at in words(image, (400, 90, 560, 160)) if text == "SSH"))
         proof.window.xdo("type", "--delay", 20, HOST)
