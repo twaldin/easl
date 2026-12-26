@@ -675,7 +675,7 @@ func TestOpeningAUrlShowsItBesideTheCallerAndReusesTheTile(t *testing.T) {
 func TestOpeningAFileShowsItRenderedWhereTheCallersTerminalMay(t *testing.T) {
 	f := newFixture(t)
 	root := f.board.Root()
-	for _, name := range []string{"report.html", "main.go", "clip.mp4"} {
+	for _, name := range []string{"report.html", "report.pdf", "main.go", "clip.mp4"} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -690,26 +690,36 @@ func TestOpeningAFileShowsItRenderedWhereTheCallersTerminalMay(t *testing.T) {
 	}
 	rendered := map[string]any{"rendered": true}
 
-	// No app shows the board yet: the first one that does draws the page.
-	page := f.result("view.open_file", open("report.html", caller, rendered))
-	o := f.board.Objects()[idOf(page)]
-	if o.Type != model.Browser || page["existing"] != false || o.CreatedBy != model.ActorFor(caller) {
-		t.Fatalf("page: %v", page)
-	}
 	host, err := os.Hostname()
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A page is this machine's: neither no app nor one elsewhere, over SSH, has it to draw.
+	undrawn := func(when string) {
+		t.Helper()
+		for name, params := range map[string]map[string]any{
+			"a page to render": open("report.html", caller, rendered),
+			"a PDF to render":  open("report.pdf", caller, rendered),
+			"a PDF":            open("report.pdf", caller, nil),
+		} {
+			if code, _ := errorOf(f.call("view.open_file", params)); code != "unavailable" {
+				t.Errorf("%s with %s: %q, want unavailable", name, when, code)
+			}
+		}
+		text := f.result("view.open_file", open("report.html", caller, nil))
+		if o := f.board.Objects()[idOf(text)]; o.Type != model.Code || o.Props["path"] != "report.html" || o.CreatedBy != model.ActorFor(caller) {
+			t.Errorf("a page with %s: %v, want its code", when, o)
+		}
+	}
+	undrawn("no app")
 	far := &scriptedClient{router: f.router}
 	attachDrawing(f, far, "mch_far", "not-"+host, true, "browser.call")
-	if code, _ := errorOf(f.call("view.open_file", open("report.html", caller, rendered))); code != "refused" {
-		t.Errorf("a page of this machine's opened rendered on another: %q", code)
-	}
+	undrawn("an app elsewhere")
 	near := &scriptedClient{router: f.router, replies: []map[string]any{{"ok": true, "result": map[string]any{}}}}
 	shown := make(chan struct{})
 	near.during = func() { close(shown) }
 	attachDrawing(f, near, "mch_near", host, true, "browser.call", "view.show")
-	page = f.result("view.open_file", open("report.html", caller, rendered))
+	page := f.result("view.open_file", open("report.html", caller, rendered))
 	if id, _ := drawingOfResult(t, page["object"].(map[string]any)); id != "mch_near" {
 		t.Errorf("drawn by %q, want the app on this machine", id)
 	}

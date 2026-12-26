@@ -19,7 +19,7 @@ use easl_desktop::browser_surface::{
     SurfaceNotice, Take,
 };
 use easl_desktop::{
-    BoardObject, Frame, Kind, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
+    BoardObject, CodeHost, Frame, Kind, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
 };
 use image::ImageFormat;
 use serde::Deserialize;
@@ -1179,6 +1179,11 @@ impl Tab {
         }
     }
 
+    /// Whether its board is on this machine.
+    fn here(&self) -> bool {
+        CodeHost::of(self.key.0.link()).is_some_and(|host| host.here())
+    }
+
     /// Whether `live` is in the profile that the tile names.
     fn fits(&self, live: &Live) -> bool {
         self.shared.upgrade().is_some_and(|shared| shared.signs_in(&lock(&self.tile), &live.profile))
@@ -1950,7 +1955,7 @@ fn setup() -> Vec<(&'static str, Value)> {
         ("Page.enable", json!({})),
         ("Runtime.enable", json!({})),
         ("Inspector.enable", json!({})),
-        // Only to answer for a site that wants a name and a password.
+        // To answer for a site that wants a name and a password, and to refuse another machine's file.
         ("Fetch.enable", json!({"patterns": [{"urlPattern": "*", "resourceType": "Document"}], "handleAuthRequests": true})),
         ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
         ("Runtime.addBinding", json!({"name": "easlPage", "executionContextName": WORLD})),
@@ -2663,7 +2668,15 @@ impl Live {
                 let live = self.clone();
                 smol::spawn(async move { live.choose_files(node, multiple).await }).detach();
             }
-            "Fetch.requestPaused" => self.page.post("Fetch.continueRequest", json!({"requestId": said["requestId"]})),
+            "Fetch.requestPaused" => {
+                let file = said["request"]["url"].as_str().is_some_and(|url| url.starts_with("file:"));
+                // A board names the files of its own machine, and the browser has those of this one.
+                if file && self.tab().is_some_and(|tab| !tab.here()) {
+                    self.page.post("Fetch.failRequest", json!({"requestId": said["requestId"], "errorReason": "BlockedByClient"}));
+                } else {
+                    self.page.post("Fetch.continueRequest", json!({"requestId": said["requestId"]}));
+                }
+            }
             "Fetch.authRequired" => {
                 let id = said["requestId"].as_str().unwrap_or_default().to_owned();
                 let place = said["authChallenge"]["origin"].as_str().unwrap_or_default().to_owned();
@@ -3708,6 +3721,9 @@ pub(super) fn server_of(url: &str) -> &str {
     place.rsplit('@').next().unwrap_or_default()
 }
 
+/// Why a file does not load that a board on another machine names.
+pub(super) const ELSEWHERE: &str = "the file is on another machine";
+
 /// The browser's name for why a page did not load, in a few words.
 fn failure_words(code: &str) -> String {
     let code = code.trim().trim_start_matches("net::").trim_start_matches("ERR_");
@@ -3719,6 +3735,8 @@ fn failure_words(code: &str) -> String {
         "NAME_NOT_RESOLVED" | "DNS_PROBE_FINISHED_NXDOMAIN" => "server not found".into(),
         "INTERNET_DISCONNECTED" => "offline".into(),
         "FILE_NOT_FOUND" => "file not found".into(),
+        // Only this app blocks a page, and only for this.
+        "BLOCKED_BY_CLIENT" => ELSEWHERE.into(),
         _ if code.starts_with("CERT_") || code.starts_with("SSL_") => "secure connection failed".into(),
         _ => code.replace('_', " ").to_lowercase(),
     }

@@ -219,8 +219,12 @@ impl Viewer {
         let local = self.connection.local();
         if page(path) {
             let path = super::content_links::resolved(path, &scene.root).into_owned();
-            // The browser here has none of the files of another machine.
-            return if local { self.open_page_file(path, beside, window, cx) } else { self.open_code_at(&path, 1, None, window, cx) };
+            // The browser here has none of the files of another machine: a page opens as its text, which a PDF has none of.
+            return match local {
+                true => self.open_page_file(path, beside, window, cx),
+                false if pdf(Path::new(&path)) => self.say("A PDF opens only on the board's own machine.", cx),
+                false => self.open_code_at(&path, 1, None, window, cx),
+            };
         }
         let Some(file) = inside(path, &scene.root) else {
             if local {
@@ -315,7 +319,9 @@ impl Viewer {
         });
         let wanted = address(url);
         let shown = scene.on_board().filter(|object| {
+            // Another machine's app has another file at that address.
             object.page.as_deref().is_some_and(|page| page.profile.is_none() && address(&page.url) == wanted)
+                && (saved.is_none() || self.browsers.draws(object))
         }).filter_map(|object| Some((object, object.drawable_frame()?))).min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
         if let Some((tile, _)) = shown {
             let stale = saved.is_some_and(|saved| self.browsers.loaded_before(tile, saved));

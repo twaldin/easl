@@ -1,7 +1,7 @@
 use super::board_picture::Lent;
 use super::board_tabs::BoardKey;
 use super::browser_dialog::PageDialog;
-use super::browser_host::{Ask, BrowserHost, FileDrag, Go, INSTALLED, Live, Shape, Tile, server_of};
+use super::browser_host::{Ask, BrowserHost, ELSEWHERE, FileDrag, Go, INSTALLED, Live, Shape, Tile, server_of};
 use super::canvas_edit::{ContentZoom, Replay};
 use super::tile_notice::{INSTALL, NEEDS_BROWSER, Notice, sentence};
 use super::web_engine::LIVE;
@@ -477,7 +477,7 @@ impl Browsers {
         let dialog = self.prune_dialogs();
         self.let_go();
         for &(object, look) in visible.iter().rev() {
-            let own = self.host.as_ref().is_some_and(|host| host.draws(object.drawing_machine.as_deref()));
+            let own = self.draws(object);
             let slots = if own { OWN..SLOTS } else { 0..STREAMS };
             let start = slots.start;
             let Some(slot) = self.jobs[slots].iter().position(Option::is_none).map(|slot| slot + start) else {
@@ -792,6 +792,11 @@ impl Browsers {
     pub(super) fn page(&self, object: &BoardObject) -> Option<&PageState> {
         let job = self.jobs.iter().flatten().find(|job| job.shows(object) && job.active())?;
         (job.shape.is_some() || job.picture.is_some()).then_some(&job.page)
+    }
+
+    /// Whether this app draws the page of the tile `object`.
+    pub(super) fn draws(&self, object: &BoardObject) -> bool {
+        self.host.as_ref().is_some_and(|host| host.draws(object.drawing_machine.as_deref()))
     }
 
     /// Has the page of a tile that this app draws go somewhere. False if another one draws it.
@@ -1465,7 +1470,8 @@ impl Viewer {
                 Some(path) => format!("Can't open {}", path.rsplit('/').next().unwrap_or_default()),
                 None => format!("Can't reach {}", server_of(url)),
             };
-            return Some(Notice::broken(says).about((!reason.is_empty()).then(|| sentence(reason))).retry());
+            let notice = Notice::broken(says).about((!reason.is_empty()).then(|| sentence(reason)));
+            return Some(if reason == ELSEWHERE { notice } else { notice.retry() });
         }
         if self.browsers.pictured.contains_key(&object.id) || self.browsers.picture(object).is_some()
             || !matches!(self.availability, super::Availability::Live)
@@ -1479,10 +1485,13 @@ impl Viewer {
             (Some(trouble), _) => Notice::broken(sentence(&trouble)).retry(),
             (None, Some(name)) => {
                 let says = name.map_or_else(|| "No machine draws this".into(), |name| format!("{name} offline"));
-                let help = self.browsers.machine().is_some();
+                // This app would keep the tile and never have its file.
+                let theirs = !self.connection.local() && object.page.as_deref().is_some_and(|page| page.url.starts_with("file:"));
+                let help = !theirs && self.browsers.machine().is_some();
+                let about = if theirs { Some(sentence(ELSEWHERE)) } else { (!help && !*INSTALLED).then(|| INSTALL.into()) };
                 Notice {
                     help: help.then_some(("Draw Here", |viewer, id, _, cx| viewer.draw_here(id.to_owned(), cx))),
-                    ..Notice::empty(says).about((!help && !*INSTALLED).then_some(INSTALL))
+                    ..Notice::empty(says).about(about)
                 }
             }
             (None, None) if self.browsers.gave_up(object) => Notice::broken("Page unavailable").retry(),

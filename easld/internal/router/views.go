@@ -448,8 +448,8 @@ func (r *Router) openURL(rid any, p map[string]any, from Conn) (any, error) {
 // openFile is view.open_file: a file shown beside the caller's terminal as a click on its path there
 // shows it (Board.OpenFile). A terminal on a host opens what it names as code, and so does a caller
 // that names no terminal on an open board, since its board may have had it on a host. A page is drawn
-// by an app, from the files of the machine that the app runs on: with none on this one, it is code too,
-// unless no app shows the board at all, whose first one draws it (fillMissingOwners).
+// by an app, from the files of the machine that the app runs on: with none on this one showing the board
+// it is code too, and a PDF, which has no text, is unavailable. So is a page that is to be rendered.
 func (r *Router) openFile(rid any, p map[string]any) (any, error) {
 	b, err := r.boardOf(p)
 	if err != nil {
@@ -496,15 +496,17 @@ func (r *Router) openFile(rid any, p map[string]any) (any, error) {
 	}
 	var props map[string]any
 	if kind == model.Browser {
-		here, _ := os.Hostname()
-		if owner, ok := r.clients.EarliestOn(here, b.ID()); ok {
+		pdf := strings.EqualFold(filepath.Ext(path), ".pdf")
+		if owner, ok := r.drawingOwner(b, "file:", nil); ok {
 			props = map[string]any{"drawingMachine": map[string]any{"id": owner.Identity, "host": owner.Host}}
-		} else if _, shown := r.clients.Earliest(b.ID()); shown {
+		} else if rendered || pdf {
+			return nil, fail(api.CodeUnavailable, "no app on this machine shows the board, and no other has %s to draw", raw)
+		} else {
 			kind = model.Code
 		}
 	}
 	if rendered && kind == model.Code {
-		return nil, fail(api.CodeRefused, "%s would show as code: only an image or a video inside the board, or a page or PDF inside it or a temp directory, opens rendered, a page only where an app on this machine shows the board, and never for a terminal on a host or one whose board isn't open", raw)
+		return nil, fail(api.CodeRefused, "%s would show as code: only an image or a video inside the board, or a page or PDF inside it or a temp directory, opens rendered, and never for a terminal on a host or one whose board isn't open", raw)
 	}
 	var id string
 	var result map[string]any

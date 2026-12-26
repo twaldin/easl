@@ -577,10 +577,25 @@ fn input_reaches_the_page_at_its_own_scale_and_is_let_go_of() {
 #[test]
 fn only_the_words_of_a_failure_are_said() {
     for (code, words) in [
-        ("net::ERR_CONNECTION_REFUSED", "connection refused"), ("ERR_NAME_NOT_RESOLVED", "server not found"),
+        ("net::ERR_BLOCKED_BY_CLIENT", ELSEWHERE), ("net::ERR_CONNECTION_REFUSED", "connection refused"), ("ERR_NAME_NOT_RESOLVED", "server not found"),
         ("DNS_PROBE_FINISHED_NXDOMAIN", "server not found"),
         ("ERR_CERT_DATE_INVALID", "secure connection failed"), ("ERR_TOO_MANY_REDIRECTS", "too many redirects"), ("", "failed to load"),
     ] {
         assert_eq!(failure_words(code), words);
     }
+}
+
+#[test]
+fn a_page_of_a_board_on_another_machine_gets_no_file_of_this_one() {
+    let asked = |link: easl_desktop::Link, url: &str| {
+        let (_host, _tab, live, queued) = open_on(link);
+        calls(&queued);
+        hear(&live, "Fetch.requestPaused", json!({"requestId": "1", "request": {"url": url}, "frameId": "T", "resourceType": "Document"}));
+        calls(&queued).into_iter().map(|(method, _)| method).find(|method| method.starts_with("Fetch.")).unwrap()
+    };
+    let relay = |target: &str| easl_desktop::Link::Relay(easl_desktop::Relay::command(target).unwrap());
+    assert_eq!(asked(relay("a"), "file:///home/ada/report.html"), "Fetch.failRequest");
+    assert_eq!(asked(relay("a"), "http://localhost:3000/"), "Fetch.continueRequest");
+    #[cfg(unix)]
+    assert_eq!(asked(easl_desktop::Link::Socket("/run/easl.sock".into()), "file:///home/ada/report.html"), "Fetch.continueRequest");
 }
