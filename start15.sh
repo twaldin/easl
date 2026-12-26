@@ -1,6 +1,6 @@
 set -x
 mkdir -p shots; sw_vers | tee shots/versions.txt
-gh run download 51968276589 -R twaldin/easl -n easl-desktop-macos-26 -D dl
+gh run download "$GITHUB_RUN_ID" -R twaldin/easl -n easl-desktop-xcode-27 -D dl
 clients/desktop/packaging/notarize-macos.sh --dry-run dl/easl-desktop-macos-arm64.zip signed.zip
 ditto -x -k signed.zip /Applications
 for f in easl-desktop easld zmx; do echo "$f $(vtool -show-build /Applications/easl-desktop.app/Contents/MacOS/$f | grep -E 'minos|sdk' | xargs)"; done | tee -a shots/versions.txt

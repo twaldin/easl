@@ -1,15 +1,55 @@
 name: desktop
-on: {workflow_dispatch: }
-permissions: {contents: read, actions: read}
+
+on:
+  pull_request:
+    paths:
+      - "clients/desktop/**"
+      - "scripts/fetch-zmx.sh"
+      - ".github/workflows/desktop.yml"
+      - ".github/workflows/desktop-release.yml"
+  # Pull requests can read main's Rust cache but not each other's, so build it here when its key changes.
+  push:
+    branches: [main]
+    paths:
+      - "clients/desktop/Cargo.toml"
+      - "clients/desktop/Cargo.lock"
+      - "clients/desktop/rust-toolchain.toml"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      commit:
+        description: Commit to build instead of the triggering ref
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: desktop-build-${{ github.workflow }}-${{ github.ref }}-${{ inputs.commit }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: clients/desktop
+
 jobs:
   sign:
-    runs-on: macos-26
+    strategy: {fail-fast: false, matrix: {runner: [xcode-27, macos-26]}}
+    name: sign ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    defaults: {run: {working-directory: .}}
     steps:
       - uses: actions/checkout@v5
       - run: bash sign26.sh
         env: {GH_TOKEN: "${{ github.token }}"}
   start:
+    needs: build
     runs-on: macos-15
+    defaults: {run: {working-directory: .}}
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -19,3 +59,183 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with: {name: shots15, path: shots}
+  build:
+    name: build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: xcode-27
+            extension: zip
+    env:
+      ARCHIVE: easl-desktop-${{ matrix.platform }}.${{ matrix.extension }}
+      # The Windows .exe runs without the Visual C++ redistributable.
+      RUSTFLAGS: ${{ matrix.platform == 'windows-x64' && '-C target-feature=+crt-static' || '' }}
+      # As in packaging/Info.plist.in.
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Install Linux build and package-check dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev desktop-file-utils
+      - name: Rust from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop
+      - uses: actions/setup-go@v6
+        if: runner.os != 'Windows'
+        with:
+          go-version-file: easld/go.mod
+          cache-dependency-path: easld/go.sum
+      # The X11 proofs run on demand: desktop-proofs.yml.
+      - name: Test
+        run: cargo test --locked --release -j 4
+      # The tests already built this binary. On macOS a test-only crate (tempfile) turns on a rustix
+      # default feature, so this step compiles the app again; pull requests package the first one.
+      - name: Build
+        if: runner.os != 'macOS' || github.event_name != 'pull_request'
+        run: cargo build --locked --release -j 4
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          CGO_ENABLED=0 go build -C ../../easld -trimpath -ldflags '-s -w' -o "$RUNNER_TEMP/easld" ./cmd/easld
+          zmx=$(../../scripts/fetch-zmx.sh "$RUNNER_TEMP")
+          packaging/package-macos.sh target/release/easl-desktop "$RUNNER_TEMP/easld" "$zmx" dist
+          ditto -x -k "dist/$ARCHIVE" package
+          app=package/easl-desktop.app
+          codesign --verify --deep --strict "$app"
+          for program in easl-desktop easld zmx; do
+            test "$(lipo -archs "$app/Contents/MacOS/$program")" = arm64
+            minimum=$(vtool -show-build "$app/Contents/MacOS/$program" | awk '$1 == "minos" { print $2 }')
+            test "$(printf '%s\n' "$minimum" "$MACOSX_DEPLOYMENT_TARGET" | sort -V | tail -1)" = "$MACOSX_DEPLOYMENT_TARGET"
+          done
+          test -x "$app/Contents/Resources/easl/bin/easl"
+          plist="$app/Contents/Info.plist"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version=${version%%[-+]*}
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version"
+          test "$(plutil -extract CFBundleVersion raw "$plist")" = "$version"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = sh.easl.desktop
+          test "$(plutil -extract CFBundleExecutable raw "$plist")" = easl-desktop
+          test "$(plutil -extract CFBundlePackageType raw "$plist")" = APPL
+          test "$(plutil -extract NSHighResolutionCapable raw "$plist")" = true
+          test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = "$MACOSX_DEPLOYMENT_TARGET"
+          # A release signs this archive. Here the same steps run without the certificate.
+          packaging/notarize-macos.sh --dry-run "dist/$ARCHIVE" "$RUNNER_TEMP/dry-run.zip"
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          CGO_ENABLED=0 go build -C ../../easld -trimpath -ldflags '-s -w' -o "$RUNNER_TEMP/easld" ./cmd/easld
+          zmx=$(../../scripts/fetch-zmx.sh "$RUNNER_TEMP")
+          packaging/package-linux.sh target/release/easl-desktop "$RUNNER_TEMP/easld" "$zmx" dist
+          mkdir package
+          tar -xzf "dist/$ARCHIVE" -C package
+          desktop-file-validate package/easl-desktop.desktop
+          cmp README.md package/README.md
+          # Wayland alone needs no libxkbcommon-x11, and Arch's glibc is newer than this runner's.
+          if readelf -d package/easl-desktop | grep -F libxkbcommon-x11; then exit 1; fi
+          export HOME="$RUNNER_TEMP/home"
+          mkdir "$HOME"
+          package/install-linux.sh
+          test "$("$HOME/.local/bin/easl-desktop" --version)" = "$(package/easl-desktop --version)"
+          XDG_STATE_HOME="$RUNNER_TEMP/state" "$HOME/.local/bin/zmx" version
+          test -x "$HOME/.local/bin/easld"
+          test -x "$HOME/.local/share/easl/bin/easl"
+          desktop-file-validate "$HOME/.local/share/applications/easl-desktop.desktop"
+          package/install-linux.sh --uninstall
+          test -z "$(find "$HOME" ! -type d)"
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./packaging/package-windows.ps1 -Binary target/release/easl-desktop.exe -OutputDirectory dist
+          Expand-Archive -LiteralPath "dist/$env:ARCHIVE" -DestinationPath package
+      - name: Smoke test the packaged Windows CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $subsystems = @{
+              'easl-desktop.exe' = 'CUI'
+              'easl-desktop-launcher.exe' = 'GUI'
+          }
+          foreach ($file in $subsystems.Keys) {
+              $headers = llvm-readobj --file-header ".\package\$file" | Out-String
+              if ($LASTEXITCODE -ne 0 -or $headers -notmatch 'Machine: IMAGE_FILE_MACHINE_AMD64\b' -or
+                  $headers -notmatch "Subsystem: IMAGE_SUBSYSTEM_WINDOWS_$($subsystems[$file])\b") {
+                  throw "Unexpected PE headers for ${file}:`n$headers"
+              }
+          }
+          if ((Get-FileHash README.md).Hash -ne (Get-FileHash package/README.md).Hash) {
+              throw 'Packaged README.md differs from the source'
+          }
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $version = python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the Cargo package version' }
+          $versionLine = '\Aeasl-desktop ' + [regex]::Escape($version) + '\r?\n\z'
+          $empty = '\A\z'
+          $cases = @(
+              @{ Flags = @('--invalid-smoke-option'); Status = 2; Out = $empty; Err = 'unknown option --invalid-smoke-option' }
+              @{ Flags = @('--reply', 'fixture.ndjson'); Status = 2; Out = $empty; Err = '--board is required with --reply' }
+              @{ Flags = @('--help'); Status = 0; Out = '(?s)\AUsage: easl-desktop\b.*--connect\b'; Err = $empty }
+              @{ Flags = @('--version'); Status = 0; Out = $versionLine; Err = $empty }
+              @{ Flags = @('-V'); Status = 0; Out = $versionLine; Err = $empty }
+          )
+          foreach ($case in $cases) {
+              $flags = $case.Flags
+              $global:LASTEXITCODE = 17
+              & .\package\easl-desktop.exe @flags
+              if ($LASTEXITCODE -ne $case.Status) {
+                  throw "Standalone easl-desktop $flags set LASTEXITCODE to $LASTEXITCODE, expected $($case.Status)"
+              }
+
+              $global:LASTEXITCODE = 17
+              & .\package\easl-desktop.exe @flags > smoke.stdout 2> smoke.stderr
+              if ($LASTEXITCODE -ne $case.Status) {
+                  throw "Redirected easl-desktop $flags set LASTEXITCODE to $LASTEXITCODE, expected $($case.Status)"
+              }
+              $stdout = [string](Get-Content -LiteralPath smoke.stdout -Raw)
+              $stderr = [string](Get-Content -LiteralPath smoke.stderr -Raw)
+              if ($stdout -cnotmatch $case.Out -or $stderr -cnotmatch $case.Err) {
+                  throw "Unexpected streams from easl-desktop $flags`nstdout: $stdout`nstderr: $stderr"
+              }
+          }
+      - name: Smoke test the packaged Unix CLI
+        if: runner.os != 'Windows'
+        env:
+          RUNNER_PLATFORM: ${{ runner.os }}
+        run: |
+          binary=package/easl-desktop
+          if [[ "$RUNNER_PLATFORM" == macOS ]]; then
+            binary=package/easl-desktop.app/Contents/MacOS/easl-desktop
+          fi
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          help=$("$binary" --help)
+          printf '%s\n' "$help"
+          grep -Fq 'Usage: easl-desktop' <<<"$help"
+          grep -Fq -- '--connect' <<<"$help"
+          for flag in --version -V; do
+            actual=$("$binary" "$flag" | tr -d '\r')
+            printf '%s\n' "$actual"
+            test "$actual" = "easl-desktop $version"
+          done
+          status=0
+          diagnostic=$("$binary" --invalid-smoke-option 2>&1) || status=$?
+          test "$status" -eq 2
+          grep -Fq 'unknown option --invalid-smoke-option' <<<"$diagnostic"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: easl-desktop-xcode-27
+          path: clients/desktop/dist/${{ env.ARCHIVE }}
+          compression-level: 0
+          if-no-files-found: error
