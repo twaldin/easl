@@ -252,7 +252,7 @@ class Replay(m7.Replay):
         off = zoom_menu("zoom-02-view-label-unchecked", close=False)
         on = zoom_menu("zoom-03-view-label-checked", close=True)
         require(not identical(off, on), "the View toggle did not acquire its checkmark")
-        self.press("ctrl+equal")
+        self.press("ctrl+equal", "ctrl+equal")
         self.shot("zoom-04-125-percent", lambda im: bounds(im, 1.25))
         self.press(*(["ctrl+equal"] * 8))
         self.shot("zoom-05-caps-at-400", lambda im: bounds(im, 4))

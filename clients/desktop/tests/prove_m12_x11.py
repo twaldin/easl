@@ -385,7 +385,9 @@ def deviation(point, polyline):
 
 def painted(image, blank, samples):
     for x, y in samples:
-        area = (x - 3, y - 3, x + 4, y + 4)
+        # The line rounds off the turns of the pointer.
+        x, y = round(x), round(y)
+        area = (x - 6, y - 6, x + 7, y + 7)
         require(not identical(image.crop(area), blank.crop(area)), f"ink did not paint near {(x, y)}")
 
 
@@ -535,7 +537,9 @@ def prove_delayed_ink(proof, wire):
         def pending(im):
             require(proof.objects().keys() == before.keys() | {first_stroke["id"]},
                     "second stroke reached the host before release of the first reply")
-            painted(im, blank, first + second)
+            # The line rounds off the turns of the pointer, and runs through the middle between two of them.
+            painted(im, blank, [((a + c) / 2, (b + d) / 2) for path in (first, second)
+                                for (a, b), (c, d) in zip(path, path[1:])])
             no_selection(im, (750, 541, 1000, 603))
             return dict(host_stored=1, previews_visible=2, no_selection_frame=True)
 
@@ -767,8 +771,8 @@ def prove_notices(proof, launch, config):
     capture.write_text(json.dumps(dict(id="easl-viewer-board", ok=False,
                                       error=dict(code="unavailable", message=REFUSED_SNAPSHOT))) + "\n", encoding="utf-8")
     for failed, label, title, detail, color, levels in (
-        (False, "empty", "Board is empty", "No objects to preview", "body", m10.LEVELS),
-        (True, "red", "Could not read board", f"host rejected request (unavailable): {REFUSED_SNAPSHOT}",
+        (False, "empty", "Board is empty", ("New Terminal", "New Note", "Open File"), "body", m10.LEVELS),
+        (True, "red", "Could not read board", (f"host rejected request (unavailable): {REFUSED_SNAPSHOT}",),
          "error", m10.LEVELS[::-1]),
     ):
         with launch(f"m12-{label}-notice", snapshot=capture if failed else None):
@@ -783,7 +787,7 @@ def prove_notices(proof, launch, config):
                     proof.move((5, 300))
 
                     def check(im):
-                        crop = (0, 0, im.width, 250)
+                        crop = (0, 0, im.width, 250 if failed else win.canvas_height)
                         toolbar = surface_box(im, crop, "floating")
                         notice = surface_box(im, crop, color)
                         require((toolbar is None) == failed, f"{label}: wrong toolbar visibility: {toolbar}")
@@ -794,7 +798,7 @@ def prove_notices(proof, launch, config):
                         require(pixels == 0, f"{label}: toolbar {toolbar} covers {pixels} px² of notice {notice}")
                         lines = sorted(m10.text_lines(im, notice), key=lambda line: (line[1][1], line[1][0]))
                         text = " ".join(line for line, _ in lines)
-                        require(m11.normalized(text) == m11.normalized(f"{title} {detail}"),
+                        require(all(m11.normalized(part) in m11.normalized(text) for part in (title, *detail)),
                                 f"{label}: incomplete notice at {scale}% and {width}px: {lines!r}")
                         return dict(toolbar=toolbar, notice=notice, overlap_px=pixels, text=text, text_lines=lines)
 

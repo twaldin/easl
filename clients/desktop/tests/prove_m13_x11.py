@@ -125,10 +125,10 @@ def prove_grid(proof):
         win.drag((50, 210), (87, 239))
         camera = viewport.after(win, proof.camera, (37, 29))
         cx, cy = width / 2, win.canvas_height / 2
-        for step in range(1, 7):
+        for step, level in enumerate((1.1, 1.25, 1.5, 1.75, 2, 3), 1):
             proof.press("equal")
             zoom, ox, oy = camera
-            camera = zoom * 1.25, cx + (ox - cx) * 1.25, cy + (oy - cy) * 1.25
+            camera = level, cx + (ox - cx) * level / zoom, cy + (oy - cy) * level / zoom
             lattice(f"expanded-{step}-{camera[0] * 100:.0f}")
 
         proof.home()
@@ -373,16 +373,14 @@ def prove_flash(proof, kind, target, rect, jump):
     deltas = [sum(sum(channels) for channels in ImageChops.difference(im, settled).getdata()) for _, im in pulses]
     inner = crop_at((x - area[0] + w * .2, y - area[1] + h * .3, w * .6, h * .5))
     normal, filled = settled.crop(inner), pulses[0][1].crop(inner)
-    fill_opacity = .30
-    fill_error = max(abs(a - (b * (1 - fill_opacity) + c * fill_opacity))
-                     for painted, base in zip(filled.getdata(), normal.getdata())
-                     for a, b, c in zip(painted, base, FLASH))
+    fill_error = max(abs(a - b) for painted, base in zip(filled.getdata(), normal.getdata())
+                     for a, b in zip(painted, base))
     ring = pulses[0][1].crop((0, 0, settled.width, round(y) - area[1]))
     ring_pixels = sum(r >= FLASH[0] - 20 and abs(g - FLASH[1]) <= 22 and b >= FLASH[2] - 20
                       for r, g, b in ring.getdata())
     proof.evidence(kind, target=target, area=area, highlight_pixels=pulse_pixels, active_damage_events=active_redraws,
                    ring_pixels_above_tile=ring_pixels,
-                   interior=dict(crop_relative_to_area=inner, opacity=fill_opacity, max_channel_error=fill_error),
+                   interior=dict(crop_relative_to_area=inner, max_channel_error=fill_error),
                    frames=[dict(seconds=when, changed_px=changed, rgb_delta=delta) for (when, _), changed, delta
                            in zip(pulses, (bright, fading, gone), deltas)],
                    idle=dict(window_seconds=IDLE_WINDOW_S, after_fade=after_fade, ordinary_selection=control,
@@ -395,7 +393,7 @@ def prove_flash(proof, kind, target, rect, jump):
             f"{kind} added idle work vs ordinary selection: {extra_cpu} ns and {extra_slices} scheduler slices")
     require(idle_pixels_same and selection_pixels_same, f"{kind} did not settle to ordinary selection pixels")
     require(ring_pixels >= 30 and fill_error <= 2,
-            f"{kind} lacked its reveal ring or 30% fill: {ring_pixels} ring pixels, fill channel error {fill_error:.2f}")
+            f"{kind} lacked its reveal ring or covered the tile: {ring_pixels} ring pixels, fill channel error {fill_error:.2f}")
     require(bright > 30 and fading > 0 and gone == 0 and 0 < deltas[1] < deltas[0],
             f"{kind} did not fade into the plain selection: {deltas}")
 
@@ -638,7 +636,7 @@ def prove_empty_prompt(proof, config):
         proof.press(m10.BIGGER)
         proof.preference(config, "chrome-text-size", str(scale))
     win.canvas_height = win.height - 66
-    proof.surface("empty-notice-roomy-control", (16, 45, 550, 200), "Board is empty")
+    proof.surface("empty-notice-roomy-control", (0, 60, win.width, win.canvas_height), "Board is empty")
     win.xdo("windowsize", "--sync", win.id, 960, 300)
     win.height, win.canvas_height = 300, 234
     proof.press("ctrl+i")
@@ -651,14 +649,14 @@ def prove_empty_prompt(proof, config):
         above = (0, 0, win.width, dock[1])
         toolbar_top = (200, 0, win.width - 200, min(90, dock[1]))
         bar = m12.surface_box(im, toolbar_top, "floating")
-        notice = m12.surface_box(im, (20, 12, 400, dock[1]), "body")
+        notice = m12.surface_box(im, (200, 12, win.width - 200, dock[1]), "body")
         lines = list(m10.text_lines(im, above))
         if notice:
             m11.words(im, above, "Board is empty", lines=lines)
-            m11.words(im, above, "No objects to preview", lines=lines)
+            m11.words(im, above, "Open File", lines=lines)
             require(notice[3] < dock[1], f"empty notice is clipped by the Prompt: {notice}, {dock}")
         else:
-            require(not any("board is" in m11.normalized(text) or "objects to preview" in m11.normalized(text)
+            require(not any("board is" in m11.normalized(text) or "open file" in m11.normalized(text)
                             for text, _ in lines), f"part of the empty notice is still visible: {lines}")
         overlap = m12.overlap(notice, dock) + m12.overlap(bar, dock) + m12.overlap(bar, notice)
         require(overlap == 0, f"short window overlays collide: notice {notice}, Prompt {dock}, toolbar {bar}")

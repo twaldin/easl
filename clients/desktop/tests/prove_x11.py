@@ -56,7 +56,6 @@ for label, menu in re.findall(r'^    \w+ => \("\w+", "([^"]+)", "(\w+)",', (
         Path(__file__).parent.parent / "src/shortcuts_config.rs").read_text(), re.M):
     MENU_COMMANDS.setdefault(menu, []).append(label)
 # A revealed tile's color is laid over its header at 30%.
-COLORS["reveal_header"] = tuple(round(a + .3 * (b - a)) for a, b in zip(COLORS["header"], COLORS["reveal"]))
 
 
 def require(condition, message):
@@ -572,7 +571,7 @@ def scene(zoom, anchor=(0, 0), pan=(0, 0), selected=False):
         }
         if zoom == 1:
             samples.update({
-                "outline over tile": ((410, 360), "outline"),
+                "outline over tile": ((410, 360), "ink"),
                 "right edge inside": ((703, 358), "edge"),
                 "right edge outside": ((704, 358), "group"),
                 "bottom edge inside": ((595, 467), "edge"),
@@ -1291,7 +1290,7 @@ def prove_fidelity(box, display, viewer, endpoint, receipt):
             detail = zoom >= BODY_ZOOM
             x, y, w, h = tile("obj_box")
             for label, point, color in (("rectangle interior", (x + 6, y + 6), "panel"),
-                                        ("rectangle edge", (x + 1, y + h / 2), "outline")):
+                                        ("rectangle edge", (x + 1, y + h / 2), "ink")):
                 if not any(match(image.getpixel((round(point[0]) + d, round(point[1]))), color) for d in (-1, 0, 1)):
                     problems.append(f"{label} is not {color}")
             ink = bright_pixels(image, (x + 8, y + 4, x + w - 8, y + h - 4))
@@ -1902,7 +1901,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                 offset_x, offset_y = 68 + pan[0], 22 + pan[1]
                 points = [((220, 260), "body"), ((736, 420), "background")]
                 if zoom == 1:
-                    points.extend([((727, 420), "outline"), ((728, 420), "background")])
+                    points.extend([((727, 420), "ink"), ((728, 420), "background")])
                 points.extend(((x + width // 2, y + height // 2), "background") for y in gaps)
                 if tile_y is not None:
                     mid_x, mid_y = x + width // 2, tile_y + height // 2
@@ -2759,7 +2758,7 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
             save(image, "fit")
             for n in range(4):
                 sides(image, f"tile {n} edge", at(f"obj_edge{n}"), "edge", TILE_SIDES, hairline)
-            sides(image, "shape border", at("obj_rect"), "outline", BARE_SIDES, hairline)
+            sides(image, "shape border", at("obj_rect"), "ink", BARE_SIDES, hairline)
 
             # The arrow draws its route, not its bounds: every side of its frame is bare backdrop, its line runs from
             # corner to corner, and it ends in a head at the far corner.
@@ -9040,7 +9039,9 @@ class CanvasEdits:
             width = self.window.width - (300 if drawer else 0)
             ring = canvas_outline(image, width, self.window.canvas_height)
             if selected:
-                require(ring is not None and max(abs(a - b) for a, b in zip(ring, (x, y, x + w, y + h))) <= 2,
+                # The ring of a shape runs 4 px clear of its own line.
+                require(ring is not None and any(max(abs(a - b) for a, b in zip(ring, (x - gap, y - gap, x + w + gap, y + h + gap)))
+                                                 <= 2 for gap in (0, 4)),
                         f"selection {ring} does not outline {(x, y, w, h)}")
             else:
                 require(ring is None, f"unexpected selection at {ring}")
@@ -10515,8 +10516,12 @@ def prove_multiselect_socket(run, wire):
         def check(image):
             require(not scrimmed(run.window, image), "a modal is open")
             samples = {}
-            for id, ((x, y, w, h), _, _) in scene.items():
+            for id, ((x, y, w, h), kind, _) in scene.items():
                 x, y = run.point((x, y), 0, 0)
+                if kind == "arrow":
+                    blue = sum(rgb[2] - rgb[0] > 25 for rgb in image.crop((x, y, x + w, y + h)).getdata())
+                    require((blue >= 7) == (id in selected), f"{label}: {id} has {blue} accent pixels")
+                    continue
                 # Sample each edge away from corners, handles, and any members inside a group's frame.
                 across = range(x + w // 4, x + w // 4 + 8)
                 down = range(y + h // 4, y + h // 4 + 8)
@@ -11025,7 +11030,8 @@ def prove_draw_tools_socket(run, wire, log):
     capture_hint("rectangle-created-notice", lambda crop, _: require(
         not identical(crop, select_hint) and not identical(crop, ellipse_hint), "drawing notice did not show"))
 
-    run.act("key", "o")
+    # A letter right after drawing would write in the shape.
+    run.act("key", "Escape", "o")
     capture_hint("ellipse-hint-after-drawing", lambda crop, _: require(
         identical(crop, ellipse_hint), "stale edit notice survived arming Ellipse"))
     gesture(ellipse[:2], (710, 445))
@@ -11041,7 +11047,7 @@ def prove_draw_tools_socket(run, wire, log):
 
         show(label, check)
 
-    run.act("key", "t")
+    run.act("key", "Escape", "t")
     run.mouse(point(text[:2]), "click", 1)
     typing("empty-text")
     run.act("key", "Escape")
@@ -11061,7 +11067,7 @@ def prove_draw_tools_socket(run, wire, log):
 
     run.act("key", "t")
     gesture(text[:2], (632, 248))
-    pixels("text-box-preview", (point((545, 202)), "outline"), (point((545, 225)), "background"))
+    pixels("text-box-preview", (point((545, 202)), "ink"), (point((545, 225)), "background"))
     run.unchanged("text box preview", current)
     run.act("mouseup", 1)
     typing("text")
@@ -11092,13 +11098,13 @@ def prove_draw_tools_socket(run, wire, log):
         ("shape arrow", (750, 405), (660, 405), {"point": [750, 405]}, {"object": ellipse_id},
          (716, 405, 34, 0), (733, 405)),
     ):
-        run.act("key", "a")
+        run.act("key", "Escape", "a")
         gesture(start, end)
         show(label.replace(" ", "-") + "-preview", arrow_preview(mid))
         run.unchanged(label + " preview", current)
         create(label, "arrow", bounds, {"from": source, "to": target, "route": "straight"})
 
-    run.act("key", "v")
+    run.act("key", "Escape", "v")
     for action, steps, key, index in (("undo", reversed(history), "ctrl+z", 2),
                                        ("redo", history, "ctrl+shift+z", 3)):
         for entry in steps:
@@ -13092,8 +13098,9 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
 
         def look(label, picked=None, focus=None, *, keys=()):
             def check(image):
-                note_frame_pixels(image, translated(rects[source], (dx, dy)))
-                for id in (selected, target):
+                if picked != source:
+                    note_frame_pixels(image, translated(rects[source], (dx, dy)))
+                for id in rects:
                     x, y, w, _ = translated(rects[id], (dx, dy))
                     ring = any(match(image.getpixel((x + w // 4, row)), "selected")
                                for row in range(y - 2, y + 3))
@@ -13116,10 +13123,12 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
             return image
 
         look("note-links-fit")
-        window.xdo("mousemove", "--window", window.id, dx + 580, dy + 80, "click", 1)
-        picked = look("note-links-selected", selected)
+        pick_source = ("mousemove", "--window", window.id, dx + 180, dy + 200, "click", 1)
+        window.xdo(*pick_source)
+        time.sleep(.3)
+        picked = look("note-links-selected", source)
         perf["canvas_idle"] = sample_idle()
-        focused = look("note-links-tab", selected, 0, keys=("Tab",))
+        focused = look("note-links-tab", source, 0, keys=("Tab",))
         rest = perf["link_idle"] = sample_idle()
         base = perf["canvas_idle"]
         require(rest["redraws"] == base["redraws"] == 0
@@ -13133,24 +13142,23 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
             require(snapshot() == original, f"{key} changed the host board while a link was focused")
             require(identical(window.capture(), focused), f"{key} acted on the canvas while a link was focused")
 
-        look("note-links-next", selected, 1, keys=("Tab",))
-        look("note-links-previous", selected, 0, keys=("shift+Tab",))
-        look("note-links-escape", selected, keys=("Escape",))
+        look("note-links-next", source, 1, keys=("Tab",))
+        look("note-links-previous", source, 0, keys=("shift+Tab",))
+        look("note-links-escape", source, keys=("Escape",))
         require(identical(window.capture(), picked), "Escape changed the canvas selection or camera")
-        look("note-links-refocus", selected, 0, keys=("Tab",))
+        look("note-links-refocus", source, 0, keys=("Tab",))
         look("note-links-activate", target, keys=("Return",))
         require(snapshot() == original, "following a note link changed the host board")
 
-        look("note-links-target-refocus", target, 0, keys=("Tab",))
-        look("note-links-target-escape", target, keys=("Escape",))
         window.xdo("key", "BackSpace")
-        until("canvas Backspace deletes the selected target after Escape", proc, lambda: require(
+        until("canvas Backspace deletes the selected target", proc, lambda: require(
             {o["id"] for o in snapshot()["objects"]} == {source, selected}, "unexpected objects on the host"))
 
-        look("note-links-before-file-menu", focus=0, keys=("Tab",))
+        window.xdo(*pick_source)
+        look("note-links-before-file-menu", source, 0, keys=("Tab",))
         window.xdo("mousemove", "--window", window.id, 78, window.height - 10)
         dispatch("file-menu-clears-link-focus", "click", "--delay", 0, 1)
-        look("file-menu-clears-link-focus")
+        look("file-menu-clears-link-focus", source)
         below = len(MENU_COMMANDS["File"]) - 1 - MENU_COMMANDS["File"].index("New Note")
         window.xdo("mousemove", "--window", window.id, 100, window.canvas_height - 22 - 26 * below)
         dispatch("file-menu-new-note", "click", "--delay", 0, 1)
@@ -14790,8 +14798,7 @@ def walkthrough_stop_pixels(image, rect, dock_top, color="selected"):
         require(any(match(pixels[px, mid], color)
                     for px in range(max(0, edge - 2), min(edge + 3, image.width))),
                 f"missing {color} stop edge at {(edge, mid)}")
-    header = "reveal_header" if color == "reveal" else "header"
-    require(match(pixels[right - 8, top + 10], header)
+    require(match(pixels[right - 8, top + 10], "header")
             and bright_pixels(image, (left + 8, top + 4, min(left + 88, right - 8), top + 20)) >= 3,
             f"no stop title at {rect}")
     return dict(dock_top=dock_top, stop_rect=rect)

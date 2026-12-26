@@ -471,7 +471,8 @@ class Replay(m10.Replay):
                 f"board.get points miss the freehand path: {painted_points}")
 
         def rendered(image):
-            for x, y in STROKE:
+            # The line rounds off the turns of the pointer, and runs through the middle between two of them.
+            for x, y in (((a + c) // 2, (b + d) // 2) for (a, b), (c, d) in zip(STROKE, STROKE[1:])):
                 point = (x - 6, y - 6, x + 7, y + 7)
                 old = blank.crop(tuple(v - area[i % 2] for i, v in enumerate(point)))
                 require(not identical(image.crop(point), old), f"no ink near stroke point {(x, y)}")
@@ -636,7 +637,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         proof.board = primary
         launch("m11-prompt-empty")
-        notice = (20, 18, 580, 150)
+        w, h = proof.window.width, proof.window.height
+        notice = (w // 2 - 200, h // 2 - 160, w // 2 + 200, h // 2 + 160)
         small = proof.surface("chrome-100-empty-board-notice", notice, "Board is empty")
         proof.empty_dock(config)
         large = proof.surface("chrome-150-empty-board-notice", notice, "Board is empty")

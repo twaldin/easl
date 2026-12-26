@@ -449,7 +449,7 @@ A new terminal, note, page, or file goes into the free space beside the selected
 
 ### Close tiles
 
-A title bar starts with a mark for the kind of tile. On an agent's terminal, the mark says that the agent works, needs you, or is done. Point at the title bar for the controls: the zoom, **Restart** on a terminal, and the cross.
+A terminal without a name of its own is called what its program calls it, else by its folder. A title bar starts with a mark for the kind of tile. On an agent's terminal, the mark says that the agent works, needs you, or is done. Point at the title bar for the controls: the zoom, **Restart** on a terminal, and the cross.
 
 Press Ctrl+W (Cmd+W on macOS) to close the selected tiles, or click the cross at the right end of a title bar. The key then selects the nearest tile left, so you can press it again. Undo brings them back in one step.
 
