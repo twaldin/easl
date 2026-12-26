@@ -3030,8 +3030,8 @@ def prove_drawer(box, viewer, easld, receipt, save):
         step("10-enter-selects", drawer(1, "obj_badge", outline=115), "Return")
         step("11-n-next", drawer(2, "obj_archive", outline=115), "n")
         step("12-shift-n-previous", drawer(1, "obj_badge", outline=115), "shift+n")
-        # Its ring has come in full before the canvas is compared.
-        quiet(proc)
+        # The mark of its jump is gone before the canvas is compared.
+        jump_faded(proc)
         shots["12-shift-n-previous"] = window.capture()
         # Down moves off the selected ask, so a chord that selects, moves, closes or quits shows.
         step("13-down-chords-ignored", drawer(2, "obj_archive", same_canvas_as="12-shift-n-previous"),
