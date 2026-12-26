@@ -145,16 +145,21 @@ esac
 [ -x "$z" ] || refuse ZMX
 export ZMX_DIR TERM=xterm-256color COLORTERM=truecolor
 unset ZMX_SESSION ZMX_SESSION_PREFIX
-labels=$(
-    {
-        message=$("$z" get "$session" 2>&1 >&3) || {
-            printf '\n%s\n' "${message:-Terminal session is unavailable}" |
-                LC_ALL=C tr -d '\000-\010\013-\037\177' |
-                LC_ALL=C sed 's/EASL-[O]WNED/EASL OWNED/g; s/EASL[!]/EASL /g; s/^/zmx get: /' >&2
-            exit 2
-        }
-    } 3>&1
-) || exit 2
+# A session that has only just started gets its labels in a moment.
+for nap in .1 .2 .4 .8 1 1 1 1 0; do
+    labels=$(
+        {
+            message=$("$z" get "$session" 2>&1 >&3) || {
+                printf '\n%s\n' "${message:-Terminal session is unavailable}" |
+                    LC_ALL=C tr -d '\000-\010\013-\037\177' |
+                    LC_ALL=C sed 's/EASL-[O]WNED/EASL OWNED/g; s/EASL[!]/EASL /g; s/^/zmx get: /' >&2
+                exit 2
+            }
+        } 3>&1
+    ) || exit 2
+    case "$labels" in *canvas.*) break ;; esac
+    sleep $nap
+done
 set -f
 have_home= have_tile= have_board=
 for field in $labels; do
@@ -1295,7 +1300,9 @@ exec "$ssh" -G -F "${0%/*}/ssh_config" "$@"
         let programs = fixture.0.join("board/.local/bin");
         script(&programs.join("zmx"), r#"#!/bin/sh
 case "$1" in
-    get) exec cat "$ZMX_DIR/$2.labels" ;;
+    get) # It has just started, and has its labels the next time.
+        if [ -e "$ZMX_DIR/asked" ]; then exec cat "$ZMX_DIR/$2.labels"; fi
+        : > "$ZMX_DIR/asked" ;;
     attach) printf '%s\n' "$ZMX_DIR" ;;
 esac
 "#);
