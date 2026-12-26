@@ -706,6 +706,8 @@ impl Browsers {
 
     /// Ends the viewer's own page of `ticket`. Its last picture stays until its still is there.
     pub(super) fn end_local(&mut self, ticket: u64) {
+        // It may have ended by itself, and only be told of here.
+        self.let_go();
         if self.typing == Some(ticket) {
             self.blur();
         }
@@ -2941,6 +2943,20 @@ pub(crate) mod tests {
         );
         tiles.jobs[0].as_mut().unwrap().cancel();
         assert_eq!(tiles.typing_ticket(Some("obj_page")), None);
+    }
+
+    #[test]
+    fn keys_for_a_page_that_ended_by_itself_never_reach_the_board() {
+        for by_itself in [true, false] {
+            let mut tiles = Browsers::default();
+            let (job, events) = job(1, "obj_page", 2);
+            tiles.jobs[LOCAL] = Some(job);
+            tiles.typing = Some(1);
+            // The page takes no more before the viewer hears that it ended, and a frame comes in between.
+            let _events = (!by_itself).then_some(events);
+            tiles.end_local(1);
+            assert_eq!(tiles.stray("a"), by_itself);
+        }
     }
 
     #[test]
