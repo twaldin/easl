@@ -1,5 +1,7 @@
 #[path = "code_interaction.rs"]
 mod interaction;
+#[path = "code_find.rs"]
+mod find;
 pub(super) use interaction::CodeInput;
 #[path = "follow_files.rs"]
 mod follow_files;
@@ -893,7 +895,8 @@ impl CodeTiles {
         let (shown, request) = self.visible_window(object, layout);
         let show_strip = cx.filter(|_| object.follow_history_present());
         let body = shown.map(|(entry, window)| {
-            paint(object, layout, window, entry, input)
+            let find = cx.zip(input.find_in(&object.id, entry.version.0));
+            paint(object, layout, window, entry, input).children(find.map(|(cx, find)| find.bar(layout, cx)))
         });
         let body = if let Some(cx) = show_strip {
             let range = shown.and_then(|(_, window)| window.highlight.map(|(a, b)| [a, b]));
@@ -1040,7 +1043,7 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, entry: &Ent
             let at = edits.partition_point(|&[start, _]| start <= line);
             at > 0 && line <= edits[at - 1][1]
         });
-        let marks = input.style(&object.id, rev, line, text);
+        let marks = input.marks(&object.id, rev, line, text);
         let (number, color): (SharedString, _) = if shown.bytes.start == 0 {
             (line.to_string().into(), rgb(MUTED))
         } else {
@@ -1059,7 +1062,7 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, entry: &Ent
             )
             .child(
                 div().flex_1().min_w_0().px(side).overflow_hidden().whitespace_nowrap().text_color(rgb(INK))
-                    .child(code_syntax::styled(text, &shown, language, marks, scale)),
+                    .child(code_syntax::styled(text, &shown, language, &marks, scale)),
             )
     };
     let mut rows: Vec<Div> = entry.rows_from(window, entry.shown).take(count).enumerate().map(row).collect();
@@ -1067,7 +1070,7 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, entry: &Ent
         rows.push(layout.place(rows.len(), above).px(side).truncate().text_color(rgb(MUTED))
             .child(ZoomText::new("Source cut at preview limit", scale)));
     }
-    code.child(layout.window().children(rows)).children(input.bar(&object.id, rev, layout))
+    code.child(layout.window().children(rows))
 }
 
 #[cfg(test)]
