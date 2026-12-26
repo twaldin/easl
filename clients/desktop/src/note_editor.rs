@@ -24,7 +24,7 @@ use crate::text_input::{
     self, Commit, Composition, Doc, Edit, Heard, Kept, Key, LINE, LINES, TextInput, Waiting, utf16_bytes,
 };
 use easl_desktop::{
-    BoardObject, Drawing, DrawingStyle, Edit as HostEdit, EditAction, EditOutcome, Frame, Kind, Link, NoteKind, NoteText,
+    BatchEdit, BoardObject, Drawing, DrawingStyle, Edit as HostEdit, EditAction, EditOutcome, Frame, Kind, Link, NoteKind, NoteText,
     Scene, ShapeKind, TransportError, write_edits,
 };
 use gpui::{
@@ -52,22 +52,21 @@ enum Subject {
     Arrow,
 }
 
-/// A drawing that was just made, whose label begins with the next letter.
+/// A drawing or a group that was just made, whose label begins with the next letter.
 pub(super) struct Fresh {
     step: u64,
     /// None until the host has it.
     pub(super) id: Option<String>,
-    frame: Frame,
-    drawing: Drawing,
-    style: DrawingStyle,
+    drawing: Option<(Frame, Drawing, DrawingStyle)>,
 }
 
 impl Fresh {
     pub(super) fn of(step: u64, action: &EditAction) -> Option<Self> {
         match action {
             EditAction::CreateDrawing { frame, drawing, style } if Subject::drawn(drawing).is_some() => {
-                Some(Self { step, id: None, frame: *frame, drawing: drawing.clone(), style: *style })
+                Some(Self { step, id: None, drawing: Some((*frame, drawing.clone(), *style)) })
             }
+            EditAction::Batch { edit: BatchEdit::Group { .. }, .. } => Some(Self { step, id: None, drawing: None }),
             _ => None,
         }
     }
@@ -1068,7 +1067,7 @@ impl Texts {
         self.left.iter().find(|editor| editor.id() == Some(id))
     }
 
-    fn typing(&self, id: &str) -> Option<&NoteEditor> {
+    pub(super) fn typing(&self, id: &str) -> Option<&NoteEditor> {
         self.open.as_ref().filter(|editor| editor.id() == Some(id))
     }
 
@@ -1253,12 +1252,12 @@ impl Viewer {
         }
         let opened = if let Some(object) = fresh.id.as_ref().and_then(|id| scene.object(id)).cloned() {
             self.edit_text(&object, None, window, cx)
-        } else if let Some(subject) = Subject::drawn(&fresh.drawing) {
+        } else if let Some((frame, drawing, style)) = fresh.drawing && let Some(subject) = Subject::drawn(&drawing) {
             let base = fresh.id.map(|id| Base { id, rev: 0, text: String::new() });
-            let mut editor = NoteEditor::new(subject, base, fresh.frame);
+            let mut editor = NoteEditor::new(subject, base, frame);
             editor.behind = editor.base.is_some();
             editor.sent = editor.base.is_none().then(|| Sent { step: fresh.step, text: String::new() });
-            (editor.drawing, editor.style, editor.selects) = (Some(fresh.drawing), fresh.style, true);
+            (editor.drawing, editor.style, editor.selects) = (Some(drawing), style, true);
             let room = self.make_room(&editor, None, window);
             if room {
                 self.type_in(editor, window, cx);
@@ -1269,6 +1268,8 @@ impl Viewer {
         };
         if opened {
             if let Some(editor) = &mut self.edits.texts.open {
+                // A group has a title from the start.
+                editor.apply(Edit::All);
                 editor.type_text(None, &letter);
             }
             self.show_text(window);
@@ -2150,6 +2151,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_note_or_a_title_shows_only_what_is_typed_from_the_first_letter() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+
+        with_keyboard_board(json!([
+            {"id": "obj_note", "type": "note", "rev": 1, "z": 0,
+             "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {"markdown": ""}},
+            {"id": "obj_group", "type": "group", "rev": 1, "z": 1,
+             "frame": {"x": 20, "y": 0, "w": 340, "h": 250}, "props": {"title": "Group", "members": ["obj_note"]}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let [note, group] = ["obj_note", "obj_group"].map(|id| viewer.scene.as_ref().unwrap().object(id).unwrap().clone());
+                assert!(viewer.tile_notice(&note, None).is_some());
+                assert!(viewer.edit_text(&note, None, window, cx));
+                assert!(viewer.tile_notice(&note, None).is_none());
+                press_viewer_key(viewer, window, cx, "escape");
+
+                let grouped = EditAction::Batch { rev: 1, edit: BatchEdit::Group { members: vec!["obj_note".into()] } };
+                viewer.edits.texts.fresh = Fresh::of(1, &grouped);
+                viewer.edits.texts.made(1, "obj_group");
+                assert!(viewer.label_fresh(&stroke("d"), window, cx));
+                assert_eq!(viewer.edits.texts.open.as_ref().unwrap().text(), "d");
+                assert_eq!(viewer.edits.texts.labeled(&group).unwrap().title(), " ");
+            }).unwrap();
+        });
     }
 
     /// The edits of a board that shows `scene`, with its only object typed in.

@@ -2247,6 +2247,7 @@ impl Edits {
             }
             (PendingAction::Group, Ok(EditOutcome::Created(id))) => {
                 self.landed(pending.step);
+                self.texts.made(pending.step, &id);
                 self.notice = Some("Grouped.".into());
                 return Finished::Grouped(id);
             }

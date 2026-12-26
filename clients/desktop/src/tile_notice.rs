@@ -154,7 +154,8 @@ fn button(
 impl Viewer {
     /// What the tile of `object` says in place of what it holds, if it cannot show that or it is nothing.
     pub(super) fn tile_notice(&self, object: &BoardObject, terminal: Option<&terminal_view::Card<'_>>) -> Option<Notice> {
-        if object.kind == Kind::Note && self.edits.texts.draft(&object.id).is_some() {
+        let texts = &self.edits.texts;
+        if object.kind == Kind::Note && (texts.typing(&object.id).is_some() || texts.draft(&object.id).is_some()) {
             return None;
         }
         if let Some(problem) = object.problem() {

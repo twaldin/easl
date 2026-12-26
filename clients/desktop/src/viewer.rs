@@ -5735,10 +5735,10 @@ impl Viewer {
                     .truncate().child(ZoomText::new(*message, zoom as f32)));
             }
             let mut ring = None;
+            let labeled = self.edits.texts.labeled(object);
+            let object = labeled.as_ref().unwrap_or(object);
             let tile = if drawing(&object.kind) {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
-                let labeled = self.edits.texts.labeled(object);
-                let object = labeled.as_ref().unwrap_or(object);
                 Some(match object.arrow() {
                     Some(arrow) => {
                         let path = live_path.as_deref().unwrap_or(arrow.path());

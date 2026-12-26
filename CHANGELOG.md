@@ -65,6 +65,7 @@ Each version's section is its GitHub release's notes.
 - **Commit or Ref…** in a Changes tile of Easl Desktop asks for the ref at once, also while the board still saves the edit before it. It did nothing then, and the ref that you typed ran as shortcuts.
 - **Find** (Ctrl+F) in Easl Desktop looks like **Go to**: one line for each tile, with its icon and the line that was found, over a board that stays bright.
 - A formula in a note of Easl Desktop shows its subscripts whole. Their lower ends were cut off.
+- Type right after Ctrl+G in Easl Desktop to name the group. A note or a title shows only what you type; "Empty note" or the old name stood behind it.
 - The color bar of Easl Desktop shows the color and the fill of the drawing that is selected.
 
 ## 0.3.14
