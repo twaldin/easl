@@ -169,6 +169,7 @@ struct Live {
     rev: u64,
     size: [f64; 2],
     zoom: f64,
+    density: f64,
     control: Sender<Control>,
     label: Option<SharedString>,
     video: bool,
@@ -1008,7 +1009,7 @@ impl Viewer {
     /// enough, and has those run that they can go to next.
     pub(super) fn follow_pages(&mut self, viewport: Frame, window: &mut Window, cx: &mut Context<Self>) {
         for ticket in self.web.live.iter().map(|live| live.ticket).collect::<Vec<_>>() {
-            if !self.follow_page(ticket, viewport, cx) {
+            if !self.follow_page(ticket, viewport, window.scale_factor().into(), cx) {
                 self.end_page(ticket);
             }
         }
@@ -1031,8 +1032,8 @@ impl Viewer {
         }
     }
 
-    /// Whether the page of `ticket` goes on.
-    fn follow_page(&mut self, ticket: u64, viewport: Frame, cx: &mut Context<Self>) -> bool {
+    /// Whether the page of `ticket` goes on, on a display with `display` pixels to a point.
+    fn follow_page(&mut self, ticket: u64, viewport: Frame, display: f64, cx: &mut Context<Self>) -> bool {
         let Some(at) = self.web.live.iter().position(|live| live.ticket == ticket) else { return false };
         let live = &self.web.live[at];
         let here = self.web.place.as_ref().is_some_and(|place| {
@@ -1042,6 +1043,8 @@ impl Viewer {
         let Some(object) = object.filter(|object| object.problem().is_none() && self.browsers.uses_local(ticket)) else { return false };
         let shown = self.page_body(object).is_some_and(|body| body.intersects(viewport));
         let (rev, size, zoom) = (object.rev, body_size(object), object.content_zoom);
+        // A film's frames would take too long.
+        let density = if live.video { display } else { tier(size, self.web.view.1 * display).max(display) };
         let selected = self.selection.single() == Some(live.id.as_str());
         let holds = self.browsers.holds_keys(ticket);
         let left = (live.last + if live.used { USED } else { LOOKED }).saturating_duration_since(Instant::now());
@@ -1060,9 +1063,9 @@ impl Viewer {
             live.rev = rev;
             let _ = live.control.try_send(Control::Changed);
         }
-        if (size, zoom) != (live.size, live.zoom) {
-            (live.size, live.zoom) = (size, zoom);
-            let _ = live.control.try_send(Control::Size(size, zoom));
+        if (size, zoom, density) != (live.size, live.zoom, live.density) {
+            (live.size, live.zoom, live.density) = (size, zoom, density);
+            let _ = live.control.try_send(Control::Size(size, zoom, density));
         }
         if shown != live.shown {
             live.shown = shown;
@@ -1329,7 +1332,7 @@ impl Viewer {
         let (start, starts) = channel::bounded(1);
         self.web.absent = None;
         self.web.live.push(Live {
-            id: id.clone(), ticket, place, rev, size, zoom, control, label: bare.then(|| "Loading…".into()),
+            id: id.clone(), ticket, place, rev, size, zoom, density: window.scale_factor().into(), control, label: bare.then(|| "Loading…".into()),
             video, loading: true, drawn: false, start: Some(start), used: false, pointed: false, shown: true, last: Instant::now(), rest: None,
         });
         let (engine, display) = (self.web.engine.clone(), window.scale_factor());
@@ -1505,7 +1508,7 @@ mod tests {
 
     fn live(ticket: u64, place: Place, size: [f64; 2]) -> Live {
         Live {
-            id: "obj_page".into(), ticket, place, rev: 1, size, zoom: 1., control: channel::bounded(1).0, label: Some("Loading…".into()),
+            id: "obj_page".into(), ticket, place, rev: 1, size, zoom: 1., density: 1., control: channel::bounded(1).0, label: Some("Loading…".into()),
             video: false, loading: true, drawn: false, start: None, used: true, pointed: false, shown: true, last: Instant::now(), rest: None,
         }
     }

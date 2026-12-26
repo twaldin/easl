@@ -273,8 +273,8 @@ pub(super) enum Control {
     Changed,
     /// Whether the tile is in view.
     Shown(bool),
-    /// How large the tile's body is at 100%, and what it holds.
-    Size([f64; 2], f64),
+    /// How large the tile's body is at 100%, what it holds, and how many pixels a point of it covers.
+    Size([f64; 2], f64, f64),
 }
 
 /// A part of a page that a wheel scrolls: its place in what shows, in the page's own pixels, and
@@ -570,6 +570,8 @@ struct Session {
     source: Source,
     /// The size of the tile's body now, at 100%.
     size: Mutex<[f64; 2]>,
+    /// How many pixels a point of the tile covers: more than the display has where the board is zoomed in.
+    density: Mutex<f64>,
     object: Mutex<Object>,
     video: Option<File>,
     /// None for a page that is only drawn, which may read but never act for the user.
@@ -650,6 +652,7 @@ impl Session {
         let (look, looks) = channel::bounded(1);
         let window = object.view(source.size, None).sides();
         let session = Self {
+            density: Mutex::new(page.display()),
             page,
             size: Mutex::new(source.size),
             source,
@@ -1058,7 +1061,7 @@ impl Session {
 
     /// Lays the page out for its tile's size and zoom, and has its pictures follow.
     fn reshape(&self, object: &Object) {
-        let view = object.view(*self.size.lock().unwrap(), Some(self.page.display()));
+        let view = object.view(*self.size.lock().unwrap(), Some(*self.density.lock().unwrap()));
         let fine = self.page.magnify(view);
         *self.fine.lock().unwrap() = fine;
         let window = view.sides().map(|side| (side * fine).round());
@@ -1662,8 +1665,9 @@ async fn run(
                 send(session, input, &mut wheel).await;
                 None
             }
-            Step::Control(Some(Control::Size(size, zoom))) => {
+            Step::Control(Some(Control::Size(size, zoom, density))) => {
                 *session.size.lock().unwrap() = size;
+                *session.density.lock().unwrap() = density;
                 let mut object = session.object.lock().unwrap();
                 object.zoom = zoom;
                 session.reshape(&object);

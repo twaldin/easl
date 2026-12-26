@@ -68,6 +68,7 @@ Each version's section is its GitHub release's notes.
 - Type right after Ctrl+G in Easl Desktop to name the group. A note or a title shows only what you type; "Empty note" or the old name stood behind it.
 - The color bar of Easl Desktop shows the color and the fill of the drawing that is selected.
 - A browser tile in Easl Desktop shows its page also on a board that is zoomed out from the start. It stayed empty until you zoomed in.
+- An HTML tile in Easl Desktop is sharp past 100% zoom.
 
 ## 0.3.14
 
