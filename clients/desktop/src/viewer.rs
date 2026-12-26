@@ -3559,6 +3559,11 @@ impl Viewer {
         let key = &event.keystroke;
         let dialog_open = dialogs.into_iter().any(|open| open);
         let composing = !dialog_open && self.composer.focused();
+        // A chord that is set anew is only that.
+        if dialog_open && !held && !self.shortcuts.is_open() && self.app_shortcut(key) == Some(Action::Quit) {
+            cx.stop_propagation();
+            return window.remove_window();
+        }
         // Before every shortcut that a character or the text's own chords could be.
         if !dialog_open && !composing && self.text_key(event, held, window, cx) {
             return;
@@ -3762,7 +3767,8 @@ impl Viewer {
             }
             if let Some(action) = action.filter(|_| heading.is_none())
                 && self.keyboard.is_focused(window)
-                && (matches!(self.answering.keys(), Keys::Browse) || zoom && self.answering.place == Place::Tile)
+                && (matches!(self.answering.keys(), Keys::Browse) || zoom && self.answering.place == Place::Tile
+                    || action == Action::Quit && self.answering.typing_note().is_none())
             {
                 cx.stop_propagation();
                 if !held && !self.answering.repeats(key) {
