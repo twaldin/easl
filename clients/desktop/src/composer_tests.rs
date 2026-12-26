@@ -654,7 +654,7 @@ fn a_closed_bar_names_where_a_mention_goes_also_after_a_look_at_another_board() 
         let object = |id, kind, title, y| json!({"id": id, "type": kind, "rev": 1, "z": 1,
             "frame": {"x": 0, "y": y, "w": 120, "h": 80}, "props": {"title": title, "agent": {"kind": "omp"}, "lifecycle": {"state": "idle"}}});
         let snapshot = json!({"board": board, "root": "/repo", "revision": 1, "objects": [
-            object("obj_note", "note", "Audit log", 0), object("obj_omp", "terminal", "omp", 100), object("obj_docs", "terminal", "docs", 200),
+            object("obj_note", "note", "Audit log", 0), object("obj_omp", "terminal", "omp", 100), object("obj_docs", "terminal", "", 200),
         ]});
         super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
     };
@@ -667,7 +667,7 @@ fn a_closed_bar_names_where_a_mention_goes_also_after_a_look_at_another_board() 
     composer.terminal_focused("obj_docs", true);
     composer.sync_scene(&scene("brd_other"), None, None);
     composer.sync_scene(&desk, None, None);
-    assert_eq!(composer.target_label(), "docs");
+    assert_eq!(composer.target_label(), "Terminal");
 }
 
 #[test]

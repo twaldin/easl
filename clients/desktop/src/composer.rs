@@ -95,6 +95,15 @@ impl Item {
         }
     }
 
+    /// What the board calls it, as its title bar does.
+    fn name(&self) -> &str {
+        match self.title.as_str() {
+            "" if self.terminal => Kind::Terminal.name(),
+            "" => &self.id,
+            title => title,
+        }
+    }
+
     fn label(&self) -> String {
         let name = if self.title.is_empty() {
             self.kind.clone()
@@ -2379,11 +2388,7 @@ impl Composer {
                             .child(
                                 div()
                                     .text_size(chrome.px(13.))
-                                    .child(if item.title.is_empty() {
-                                        item.id.clone()
-                                    } else {
-                                        item.title.clone()
-                                    }),
+                                    .child(item.name().to_owned()),
                             )
                             .child(
                                 div()
@@ -2453,8 +2458,7 @@ impl Composer {
     fn failures(&self, targets: &[(String, TargetState)]) -> String {
         targets.iter().filter_map(|(target, state)| match state {
             TargetState::Refused { detail } => {
-                let name = self.items.iter().find(|item| item.id == *target).map(|item| item.title.as_str())
-                    .filter(|title| !title.is_empty()).unwrap_or(target);
+                let name = self.items.iter().find(|item| item.id == *target).map_or(target.as_str(), Item::name);
                 Some(format!("{name}: {detail}"))
             }
             _ => None,
@@ -2468,8 +2472,8 @@ impl Composer {
                 .items
                 .iter()
                 .find(|item| item.id == *one)
-                .map(|item| item.title.clone())
-                .unwrap_or_else(|| one.clone()),
+                .map_or(one.as_str(), Item::name)
+                .to_owned(),
             many => format!("{} terminals", many.len()),
         }
     }
