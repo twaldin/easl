@@ -43,6 +43,7 @@ Each version's section is its GitHub release's notes.
 - Tab in Easl Desktop goes through the tiles of the board in reading order, and gives a terminal or a page the keys. The zoom keys keep the selected tile in view, and a click on the percentage in the footer opens the zoom levels.
 - A terminal in Easl Desktop is called what its program calls it, or by its folder. An empty board offers a terminal, a note and a file.
 - The label of an arrow in Easl Desktop keeps its place and its size on the board at every zoom, as in the Mac app. Before, it had one size on screen, moved as you zoomed, and was gone below 35%. A long label wraps instead of being cut off, and one between two tiles that are close together no longer goes missing.
+- A full board in Easl Desktop pans and zooms several times faster. It draws again only the tiles that changed and the one that you use, and shows the others as they were, sharp as soon as the zoom rests. Scrolling in one tile no longer draws all the others.
 
 ## 0.3.14
 

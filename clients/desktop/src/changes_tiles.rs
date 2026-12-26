@@ -442,6 +442,13 @@ impl ChangesTiles {
         self.frame += 1;
     }
 
+    /// The tile `id` is in view, though this frame does not draw it.
+    pub(super) fn keep(&mut self, id: &str) {
+        if let Some(entry) = self.tiles.get_mut(id) {
+            entry.seen = self.frame;
+        }
+    }
+
     pub(super) fn pause(&mut self) {
         for tile in self.tiles.values_mut() {
             tile.job = None;

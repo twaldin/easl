@@ -26,8 +26,8 @@ serde_json = { version = "1", features = ["raw_value"] }
 serde = { version = "1", features = ["derive"] }
 smol = "2.0.2"
 # Pinned GPUI with native key codes for Step capture and the opaque board lattice.
-gpui = { git = "https://github.com/twaldin/zed", rev = "c73bea9293780c5094df064b79d58c0d07f64038", default-features = false, optional = true }
-gpui_platform = { git = "https://github.com/twaldin/zed", rev = "c73bea9293780c5094df064b79d58c0d07f64038", default-features = false, optional = true }
+gpui = { git = "https://github.com/twaldin/zed", rev = "d5873c4f997eac8a5a06f8cd71785d60d49a16b7", default-features = false, optional = true }
+gpui_platform = { git = "https://github.com/twaldin/zed", rev = "d5873c4f997eac8a5a06f8cd71785d60d49a16b7", default-features = false, optional = true }
 base64 = { version = "0.23.1", optional = true }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"], optional = true }
 oxideav-h264 = { version = "=0.2.1", optional = true }
@@ -56,9 +56,9 @@ windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Noti
 windows-registry = { version = "0.6", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_platform = { git = "https://github.com/twaldin/zed", rev = "c73bea9293780c5094df064b79d58c0d07f64038", default-features = false, optional = true, features = ["wayland", "x11"] }
+gpui_platform = { git = "https://github.com/twaldin/zed", rev = "d5873c4f997eac8a5a06f8cd71785d60d49a16b7", default-features = false, optional = true, features = ["wayland", "x11"] }
 # Draws scenes for the pictures of a board, without a window; gpui's.
-gpui_wgpu = { git = "https://github.com/twaldin/zed", rev = "c73bea9293780c5094df064b79d58c0d07f64038", default-features = false, optional = true }
+gpui_wgpu = { git = "https://github.com/twaldin/zed", rev = "d5873c4f997eac8a5a06f8cd71785d60d49a16b7", default-features = false, optional = true }
 # What GPUI's platform answers with; gpui's.
 futures-channel = { version = "0.3", optional = true }
 # A paste's own X11 connection, which waits for the clipboard's owner off the UI thread; the
@@ -78,7 +78,7 @@ wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui_platform = { git = "https://github.com/twaldin/zed", rev = "c73bea9293780c5094df064b79d58c0d07f64038", default-features = false, optional = true, features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { git = "https://github.com/twaldin/zed", rev = "d5873c4f997eac8a5a06f8cd71785d60d49a16b7", default-features = false, optional = true, features = ["font-kit", "runtime_shaders"] }
 # Copy's and Cut's text on the pasteboard as plain text alone, which `pbcopy` would publish as RTF
 # or EPS when it starts as either does; gpui's.
 objc2 = { version = "0.6", default-features = false, features = ["std"], optional = true }

@@ -1166,7 +1166,7 @@ impl Viewer {
                 if (LOCAL..OWN).contains(&slot) {
                     job.clear_picture(window);
                     job.picture = Some(picture);
-                    return cx.notify();
+                    return self.redraw(cx);
                 }
                 let since = job.early.take().and_then(|(_, since)| since);
                 job.early = Some((picture, since));
@@ -1290,7 +1290,7 @@ impl Viewer {
             drop(window.drop_image(browsers.last.remove(at).2.image));
         }
         browsers.keep(slot);
-        cx.notify();
+        self.redraw(cx);
     }
 
     /// Starts to draw the pages of the tiles that name this app, and does what they ask of it.

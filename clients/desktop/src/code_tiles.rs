@@ -606,6 +606,13 @@ impl<K: Source> PreviewTiles<K> {
         self.waiting_for_slot = false;
     }
 
+    /// The tile `id` is in view, though this frame does not draw it.
+    pub(super) fn keep(&mut self, id: &str) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.seen = self.frame;
+        }
+    }
+
     pub(super) fn cancel_hidden(&mut self) {
         for entry in self.entries.values_mut() {
             if entry.seen != self.frame

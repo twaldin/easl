@@ -324,7 +324,10 @@ impl Viewer {
                 }
             }
         }));
-        cx.observe_self(Self::sync_agent_calls).detach();
+        cx.observe_self(|viewer, cx| {
+            viewer.kept.asked = true;
+            viewer.sync_agent_calls(cx);
+        }).detach();
         let slot = self.agent_calls.identity.clone();
         cx.spawn(async move |this, cx| {
             let (identity, browser) = smol::unblock(move || (Identity::claim(dir.as_deref()), find_browser().is_ok())).await;
