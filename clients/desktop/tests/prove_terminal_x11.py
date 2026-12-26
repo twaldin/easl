@@ -19,17 +19,21 @@ from prove_x11 import (config_dir, TERMINAL_PROMPT, Window, interrupts, isolate,
 PLAIN, DIM = (200, 120, 40), (110, 70, 30)
 # Prints what it is sent, and does what some of the keys say.
 PROGRAM = r'''
-import base64, os, signal, sys, termios, tty
+import base64, os, select, signal, sys, termios, tty
 kept = termios.tcgetattr(0)
 
-def sized(*_):
+def sized():
     size = os.get_terminal_size()
     with open("size.new", "w") as out:
         out.write(f"{size.columns} {size.lines}")
     os.replace("size.new", "size")
 
 sized()
-signal.signal(signal.SIGWINCH, sized)
+# The signal is something to read, as Python does nothing about one that comes just before it waits for a key.
+resized, wake = os.pipe()
+os.set_blocking(wake, False)
+signal.set_wakeup_fd(wake)
+signal.signal(signal.SIGWINCH, lambda *_: None)
 does = {
     b"b": "\x1b[6 q", b"u": "\x1b[4 q", b"o": "\x1b[0 q",
     b"k": "\x1b[>1u", b"p": "\x1b[<u", b"w": "\x1b[?2004h",
@@ -48,6 +52,12 @@ try:
     os.write(1, page.encode())
     with open("keys", "ab", 0) as log:
         while True:
+            ready, _, _ = select.select([0, resized], [], [])
+            if resized in ready:
+                os.read(resized, 64)
+                sized()
+            if 0 not in ready:
+                continue
             got = os.read(0, 4096)
             log.write(got.hex().encode() + b"\n")
             if got == b"q":
