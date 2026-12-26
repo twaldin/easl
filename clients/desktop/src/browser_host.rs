@@ -78,6 +78,7 @@ const DENIED: [&str; 15] = [
 ];
 const WORLD: &str = "easl";
 const SCRIPT: &str = include_str!("browser_page.js");
+const CLIPBOARD_FALLBACK: &str = include_str!("browser_clipboard_fallback.js");
 const CLIPBOARD: &str = "https://clipboard.easl.invalid";
 
 /// Whether there is a browser to draw pages with.
@@ -170,6 +171,7 @@ pub(super) enum Ask {
     Return { board: BoardKey, closed: String, opener: String },
     /// Puts this on the system's clipboard.
     Clip(Clip),
+    Primary(String),
     /// Opens a link that is another app's, or that the user wants in their own browser.
     Open(String),
 }
@@ -746,11 +748,6 @@ impl Profile {
         }
     }
 
-    /// Whether the user did something in one of its pages just now.
-    fn acts(&self) -> bool {
-        lock(&self.acted).as_ref().is_some_and(|(at, _)| at.elapsed() < ACTED)
-    }
-
     fn acted_in(&self) -> Option<Arc<Tab>> {
         lock(&self.acted).as_ref()?.1.upgrade()
     }
@@ -812,7 +809,7 @@ impl Profile {
     /// user copies in a page goes to theirs.
     async fn clipboard(self: &Arc<Self>, shared: &Arc<Shared>) -> Result<Arc<Clipboard>, Fault> {
         let mut slot = self.clipboard.lock().await;
-        if let Some(clipboard) = slot.upgrade().filter(|clipboard| !clipboard.over.1.is_closed()) {
+        if let Some(clipboard) = slot.upgrade().filter(|clipboard| !clipboard.page.browser().is_over()) {
             return Ok(clipboard);
         }
         let clipboard = Clipboard::open(self, shared).await?;
@@ -890,24 +887,26 @@ fn user_dir(dirs: &str, home: &Path) -> Option<PathBuf> {
 /// A blank page that may read and write the clipboard of its browser, as no web page may unasked.
 struct Clipboard {
     page: Page,
-    wrote: Mutex<Option<(Instant, String)>>,
-    /// Whether the browser tells when a page has written to it.
-    tells: OnceLock<bool>,
-    over: (Sender<()>, Receiver<()>),
+    /// A paste fills Chrome's private clipboard; that's not a new copy to the desktop.
+    imported: AsyncMutex<Option<Instant>>,
 }
 
 impl Clipboard {
     const READ: &str = r#"(async () => {
       const [item] = await navigator.clipboard.read();
-      const get = async (type) => item?.types.includes(type) ? await (await item.getType(type)).arrayBuffer() : null;
+      const get = async (type) => {
+        const blob = item?.types.includes(type) ? await item.getType(type) : null;
+        return blob?.size <= 16 * 1024 * 1024 ? blob : null;
+      };
       const text = await get('text/plain');
-      if (text) return { text: new TextDecoder().decode(text) };
+      const html = await get('text/html');
       const png = await get('image/png');
-      if (!png) return null;
       let bytes = '';
-      const all = new Uint8Array(png);
-      for (let at = 0; at < all.length; at += 32768) bytes += String.fromCharCode(...all.subarray(at, at + 32768));
-      return { png: btoa(bytes) };
+      if (png) {
+        const all = new Uint8Array(await png.arrayBuffer());
+        for (let at = 0; at < all.length; at += 32768) bytes += String.fromCharCode(...all.subarray(at, at + 32768));
+      }
+      return { text: await text?.text(), html: await html?.text(), png: bytes ? btoa(bytes) : null };
     })()"#;
 
     async fn open(profile: &Arc<Profile>, shared: &Arc<Shared>) -> Result<Arc<Self>, Fault> {
@@ -918,19 +917,22 @@ impl Clipboard {
             ("Runtime.enable", json!({})),
             ("Fetch.enable", json!({"patterns": [{"urlPattern": format!("{CLIPBOARD}/*")}]})),
             ("Emulation.setFocusEmulationEnabled", json!({"enabled": true})),
-            ("Runtime.addBinding", json!({"name": "easlPage"})),
         ]).await?;
-        let clipboard = Arc::new(Self { page, wrote: Mutex::default(), tells: OnceLock::new(), over: channel::bounded(1) });
-        clipboard.page.post("Page.navigate", json!({"url": format!("{CLIPBOARD}/")}));
+        let url = format!("{CLIPBOARD}/");
+        page.post("Page.navigate", json!({"url": url}));
         let loaded = async {
-            while let Some(event) = clipboard.page.event().await {
+            let mut committed = false;
+            while let Some(event) = page.event().await {
                 if event.method == "Fetch.requestPaused"
                     && let Some(Value::String(id)) = event.params::<Value>().map(|mut said| said["requestId"].take())
                 {
-                    let page = STANDARD.encode("<!doctype html><title>easl</title>");
-                    clipboard.page.post("Fetch.fulfillRequest", json!({"requestId": id, "responseCode": 200, "body": page}));
+                    let body = STANDARD.encode("<!doctype html><title>easl</title>");
+                    page.post("Fetch.fulfillRequest", json!({"requestId": id, "responseCode": 200, "body": body}));
                 }
-                if event.method == "Page.loadEventFired" {
+                if event.method == "Page.frameNavigated" {
+                    committed = event.params::<Value>().is_some_and(|said| said["frame"]["url"] == url);
+                }
+                if committed && event.method == "Page.loadEventFired" {
                     return true;
                 }
             }
@@ -939,69 +941,61 @@ impl Clipboard {
         if within(Duration::from_secs(5), loaded).await != Some(true) {
             return Err(Fault::Gone);
         }
-        let tells = clipboard.page.evaluate(
-            "'onclipboardchange' in navigator.clipboard && !!(navigator.clipboard.onclipboardchange = () => easlPage('changed'))",
-        ).await? == true;
-        let _ = clipboard.tells.set(tells);
-        smol::spawn(Self::watch(Arc::downgrade(&clipboard), clipboard.over.0.clone(), profile.clone(), shared.ask.clone())).detach();
-        Ok(clipboard)
+        page.post("Fetch.disable", json!({}));
+        Ok(Arc::new(Self { page, imported: AsyncMutex::default() }))
     }
 
-    async fn watch(clipboard: Weak<Self>, over: Sender<()>, profile: Arc<Profile>, ask: Sender<Ask>) {
-        loop {
-            let Some(held) = clipboard.upgrade() else { return };
-            // The page's end is what ends the wait, so it must not be held through it.
-            let events = held.page.events();
-            drop(held);
-            let Ok(event) = events.recv().await else { break };
-            drop(events);
-            if event.method != "Runtime.bindingCalled" {
-                continue;
-            }
-            if profile.acts() && let Some(clipboard) = clipboard.upgrade() {
-                clipboard.publish(&ask).await;
-            }
-        }
-        over.close();
-    }
-
-    /// Puts what a page wrote on the system's clipboard.
-    async fn publish(&self, ask: &Sender<Ask>) {
-        let Ok(read) = self.page.evaluate(Self::READ).await else { return };
-        let wrote = lock(&self.wrote).clone();
-        let clip = if let Some(text) = read["text"].as_str() {
-            if wrote.is_some_and(|(_, own)| own == text) {
-                return;
-            }
-            Clip::Text(text.to_owned())
-        } else if let Some(png) = read["png"].as_str() {
-            if wrote.is_some_and(|(at, own)| own.is_empty() && at.elapsed() < Duration::from_millis(500)) {
-                return;
-            }
-            let Ok(png) = STANDARD.decode(png) else { return };
-            Clip::Png(png)
-        } else {
+    /// Puts what a page wrote on the system's clipboard, never mirroring a paste back to it.
+    async fn publish(&self, ask: &Sender<Ask>, acted: Instant) {
+        let imported = self.imported.lock().await;
+        if acted.elapsed() >= ACTED || imported.is_some_and(|at| at >= acted) {
             return;
+        }
+        let Ok(mut read) = self.page.evaluate(Self::READ).await else { return };
+        let string = |item: Value| if let Value::String(text) = item { Some(text) } else { None };
+        let clip = Clip {
+            text: string(read["text"].take()),
+            html: string(read["html"].take()),
+            png: read["png"].as_str().and_then(|png| STANDARD.decode(png).ok()),
         };
-        *lock(&self.wrote) = None;
-        let _ = ask.try_send(Ask::Clip(clip));
+        if clip.text.is_some() || clip.html.is_some() || clip.png.is_some() {
+            let _ = ask.try_send(Ask::Clip(clip));
+        }
     }
 
     async fn put(&self, clip: &Clip) -> bool {
-        let script = match clip {
-            Clip::Text(text) => {
-                *lock(&self.wrote) = Some((Instant::now(), text.clone()));
-                format!("navigator.clipboard.writeText({}).then(() => true)", json!(text))
-            }
-            Clip::Png(png) => {
-                *lock(&self.wrote) = Some((Instant::now(), String::new()));
-                format!(
-                    "fetch('data:image/png;base64,{}').then((read) => read.blob())\
-                     .then((png) => navigator.clipboard.write([new ClipboardItem({{ 'image/png': png }})])).then(() => true)",
-                    STANDARD.encode(png)
-                )
-            }
+        let script = if clip.png.is_some() || clip.html.is_some() {
+            let data = clip.png.as_ref().map(|png| {
+                let png_type = png.starts_with(b"\x89PNG\r\n\x1a\n");
+                let mime = if png_type { "image/png" } else { "application/octet-stream" };
+                format!("data:{mime};base64,{}", STANDARD.encode(png))
+            });
+            let values = serde_json::to_string(&(&clip.text, &clip.html, data)).unwrap();
+            format!(r#"(async ([text, html, image]) => {{
+                const item = {{}};
+                if (text !== null) item['text/plain'] = new Blob([text], {{type:'text/plain'}});
+                if (html !== null) item['text/html'] = new Blob([html], {{type:'text/html'}});
+                if (image !== null) {{
+                  let blob = await (await fetch(image)).blob();
+                  if (blob.type !== 'image/png') {{
+                    const bitmap = await createImageBitmap(blob);
+                    if (bitmap.width * bitmap.height > 8_294_400) return false;
+                    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+                    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+                    blob = await canvas.convertToBlob();
+                  }}
+                  item['image/png'] = blob;
+                }}
+                await navigator.clipboard.write([new ClipboardItem(item)]);
+                return true;
+            }})({values})"#)
+        } else if let Some(text) = &clip.text {
+            format!("navigator.clipboard.writeText({}).then(() => true)", json!(text))
+        } else {
+            return false;
         };
+        let mut imported = self.imported.lock().await;
+        *imported = Some(Instant::now());
         self.page.evaluate(&script).await.is_ok_and(|done| done == true)
     }
 }
@@ -1051,6 +1045,8 @@ struct Local {
     acted: Option<Instant>,
     /// Holds the browser's clipboard to the system's.
     clipboard: Option<Arc<Clipboard>>,
+    /// Only this viewer's middle click can let the page paste its desktop selection.
+    primary_paste: Option<u64>,
 }
 
 #[derive(Default)]
@@ -1379,6 +1375,7 @@ impl Tab {
             wheel: Wheels::default(),
             acted: None,
             clipboard: None,
+            primary_paste: None,
         });
         let mut ends: Vec<Instant> = Vec::new();
         let mut again = false;
@@ -1458,10 +1455,21 @@ impl Tab {
             match next {
                 Input::Event(event) => self.user(live, &event, held),
                 Input::ScrollEnd(events) => events.iter().for_each(|event| self.user(live, event, held)),
-                Input::Copy(_) => self.copy(live, "c", held),
-                Input::Cut => self.copy(live, "x", held),
-                Input::Paste(read) => {
-                    let document = live.document();
+                Input::Copy(_) => {
+                    self.acted();
+                    self.chord(live, "c", held);
+                }
+                Input::Cut => {
+                    self.acted();
+                    self.chord(live, "x", held);
+                }
+                Input::Paste(_) | Input::PastePrimary { .. } => {
+                    let (document, read) = match next {
+                        Input::Paste(read) => (live.document(), read),
+                        Input::PastePrimary { document, read } if live.document() == document => (document, read),
+                        _ => continue,
+                    };
+                    self.acted();
                     let clip = within(Duration::from_secs(5), read).await.flatten();
                     if let Some(opening) = clipboard.take() {
                         ready = within(Duration::from_secs(5), opening).await.flatten();
@@ -1471,8 +1479,8 @@ impl Tab {
                         self.skip(live, input, output, held);
                     } else if put {
                         self.chord(live, "v", held);
-                    } else if let Some(Clip::Text(text)) = clip {
-                        self.user(live, &json!({"kind": "text", "text": text}), held);
+                    } else if let Some(text) = clip.and_then(|clip| clip.text) {
+                        live.act(&json!({"kind": "text", "text": text}));
                     }
                 }
                 Input::Answer(answer) => self.answer(live, answer, output),
@@ -1516,25 +1524,12 @@ impl Tab {
         }).detach();
     }
 
-    fn copy(self: &Arc<Self>, live: &Arc<Live>, letter: &str, held: &mut Held) {
-        self.chord(live, letter, held);
-        // Browsers that do not tell when their clipboard changed are asked once the page had time to
-        // answer the key.
-        let clipboard = lock(&self.show).local.as_ref().and_then(|local| local.clipboard.clone());
-        if let Some(clipboard) = clipboard.filter(|clipboard| clipboard.tells.get() == Some(&false))
-            && let Some(shared) = self.shared.upgrade()
-        {
-            smol::spawn(async move {
-                Timer::after(Duration::from_millis(150)).await;
-                clipboard.publish(&shared.ask).await;
-            }).detach();
-        }
-    }
-
     fn chord(self: &Arc<Self>, live: &Arc<Live>, letter: &str, held: &mut Held) {
         let mods: u64 = if cfg!(target_os = "macos") { 1 << 20 } else { 1 << 18 };
         for action in ["down", "up"] {
-            self.user(live, &json!({"kind": "key", "action": action, "code": 0, "chars": letter, "plain": letter, "mods": mods}), held);
+            let event = json!({"kind": "key", "action": action, "code": 0, "chars": letter, "plain": letter, "mods": mods});
+            held.note(&event);
+            live.act(&event);
         }
     }
 
@@ -1544,6 +1539,12 @@ impl Tab {
         }
         if event["kind"] == "scroll" && let Some(local) = &mut lock(&self.show).local {
             local.wheel.sent(event);
+        }
+        if event["kind"] == "mouse" && event["action"] == "up" && event["button"] == "middle" {
+            let document = live.document();
+            if let Some(local) = &mut lock(&self.show).local {
+                local.primary_paste = Some(document);
+            }
         }
         held.note(event);
         live.act(event);
@@ -1911,6 +1912,8 @@ fn setup() -> Vec<(&'static str, Value)> {
         ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
         ("Runtime.addBinding", json!({"name": "easlPage", "executionContextName": WORLD})),
         ("Page.addScriptToEvaluateOnNewDocument", json!({"source": SCRIPT, "worldName": WORLD})),
+        ("Runtime.addBinding", json!({"name": "easlClipboardChanged"})),
+        ("Page.addScriptToEvaluateOnNewDocument", json!({"source": CLIPBOARD_FALLBACK})),
     ]
 }
 
@@ -2446,6 +2449,9 @@ impl Live {
                 // One that was kept for Back has its worlds before it is told of.
                 state.document = next_document();
             }
+            "Runtime.bindingCalled" if said["name"] == "easlClipboardChanged" => {
+                self.told("clipboard", Value::Null, 0);
+            }
             "Runtime.bindingCalled" if said["name"] == "easlPage" => {
                 let told = said["payload"].as_str().and_then(|payload| serde_json::from_str::<(String, Value)>(payload).ok());
                 if let Some((kind, value)) = told {
@@ -2591,6 +2597,44 @@ impl Live {
         }
         let Some(tab) = self.tab() else { return };
         match kind {
+            "clipboard" if tab.actor() == Actor::User => {
+                let Some(shared) = self.shared.upgrade() else { return };
+                let show = lock(&tab.show);
+                if let Some(local) = &show.local
+                    && let Some(acted) = local.acted.filter(|at| at.elapsed() < ACTED)
+                {
+                    let clipboard = local.clipboard.clone();
+                    let profile = self.profile.clone();
+                    smol::spawn(async move {
+                        let clipboard = match clipboard {
+                            Some(clipboard) => clipboard,
+                            None => match profile.clipboard(&shared).await {
+                                Ok(clipboard) => clipboard,
+                                Err(_) => return,
+                            },
+                        };
+                        clipboard.publish(&shared.ask, acted).await;
+                    }).detach();
+                }
+            }
+            "primary-copy" => {
+                if let Some(shared) = self.shared.upgrade()
+                    && let Value::String(text) = value
+                    && text.len() <= crate::answering::NOTE_BYTES
+                    && lock(&tab.show).local.as_ref().and_then(|local| local.acted).is_some_and(|at| at.elapsed() < ACTED)
+                {
+                    let _ = shared.ask.try_send(Ask::Primary(text));
+                }
+            }
+            "primary-paste" => {
+                let document = self.document();
+                if let Some(local) = &mut lock(&tab.show).local
+                    && local.primary_paste.take() == Some(document)
+                    && local.acted.is_some_and(|at| at.elapsed() < ACTED)
+                {
+                    push(&local.output, Output::PastePrimary(document));
+                }
+            }
             "wheel" => {
                 let used = value == true;
                 let mut show = lock(&tab.show);

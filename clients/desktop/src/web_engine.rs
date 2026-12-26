@@ -1177,11 +1177,6 @@ impl Page {
         self.events.recv().await.ok()
     }
 
-    /// The page's events, for someone who must not keep the page itself.
-    pub(super) fn events(&self) -> Receiver<Event> {
-        self.events.clone()
-    }
-
     pub(super) async fn call(&self, method: &str, params: Value) -> Answer {
         let own = matches!(*self.context.lock().unwrap(), Some(Ends::Context(_)));
         settle_within(if own { PATIENT_CALL } else { CALL }, self.send(method, params)).await
@@ -1534,6 +1529,9 @@ fn key(event: &Value) -> Option<Value> {
     if down && cfg!(target_os = "macos") && mods & 4 != 0 {
         let command = match (plain, mods & 8 != 0) {
             ("a", false) => Some("selectAll"),
+            ("c", false) => Some("copy"),
+            ("v", false) => Some("paste"),
+            ("x", false) => Some("cut"),
             ("z", false) => Some("undo"),
             ("z", true) => Some("redo"),
             _ => None,
@@ -1701,6 +1699,8 @@ done"#;
             {
                 use std::io::Write;
                 use std::os::unix::fs::OpenOptionsExt;
+                // Middle clicks paste from the desktop, not from this browser's private selection.
+                command.arg("--blink-settings=middleClickPasteAllowed=false,selectionClipboardBufferAvailable=false");
                 let tools = dir.join("tools");
                 fs::create_dir(&tools)?;
                 for (name, script) in TOOLS {

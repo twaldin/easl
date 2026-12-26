@@ -71,6 +71,49 @@
     addEventListener('click', elsewhere);
   }, true);
 
+  const clipboard = navigator.clipboard;
+  if (clipboard && 'onclipboardchange' in clipboard) {
+    clipboard.addEventListener('clipboardchange', () => say('clipboard', null));
+  } else {
+    // Older Chrome does not tell on a write; copy and cut still have their editing events.
+    for (const type of ['copy', 'cut']) {
+      addEventListener(type, (event) => {
+        if (event.isTrusted) setTimeout(() => say('clipboard', null), 50);
+      }, true);
+    }
+  }
+
+  const selected = () => {
+    const at = deep(document);
+    if (at instanceof HTMLTextAreaElement || (at instanceof HTMLInputElement && at.type !== 'password' && at.selectionStart !== null)) {
+      return at.value.slice(at.selectionStart, at.selectionEnd);
+    }
+    return at instanceof HTMLInputElement ? '' : String(getSelection());
+  };
+  if (navigator.platform.startsWith('Linux')) {
+    const primary = () => {
+      const text = selected();
+      if (text && text.length <= 1024 * 1024) say('primary-copy', text);
+    };
+    addEventListener('keyup', (event) => {
+      if (event.isTrusted && (event.shiftKey || event.ctrlKey && event.key.toLowerCase() === 'a')) setTimeout(primary);
+    }, true);
+    addEventListener('mouseup', (event) => {
+      if (!event.isTrusted || (event.button !== 0 && event.button !== 1)) return;
+      const path = event.composedPath();
+      setTimeout(() => {
+        if (event.defaultPrevented) return;
+        if (event.button === 0) return primary();
+        const at = deep(document);
+        if (!path.some((el) => el === at || at?.isContentEditable && el instanceof Element && at.contains(el))) return;
+        if (path.some((el) => el instanceof Element && el.matches('a[href], area[href]'))) return;
+        if (at?.isContentEditable || at?.matches('textarea:not([readonly]), input:not([readonly]):is([type=password], [type=text], [type=search], [type=email], [type=url], [type=tel], :not([type]))')) {
+          say('primary-paste', null);
+        }
+      });
+    }, true);
+  }
+
   // A menu of the browser is a window of its own, which no frame shows.
   let select = null, token = 0;
   const choices = (el) => [...el.options].map((option) => {
@@ -156,13 +199,7 @@
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     },
-    selected: () => {
-      const at = deep(document);
-      if (at instanceof HTMLTextAreaElement || (at instanceof HTMLInputElement && at.type !== 'password' && at.selectionStart !== null)) {
-        return at.value.slice(at.selectionStart, at.selectionEnd);
-      }
-      return at instanceof HTMLInputElement ? '' : String(getSelection());
-    },
+    selected,
     // Where the caret is, for the window of an input method.
     caret: () => {
       const at = deep(document);

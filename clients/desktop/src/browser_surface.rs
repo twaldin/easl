@@ -43,11 +43,12 @@ const MAX_CONTROL_QUEUE: usize = 32;
 type Result<T, E = TransportError> = std::result::Result<T, E>;
 type PasteClip = Pin<Box<dyn Future<Output = Option<Clip>> + std::marker::Send>>;
 
-/// What the clipboard has for a page.
-pub enum Clip {
-    Text(String),
-    /// Only a page this app draws takes one.
-    Png(Vec<u8>),
+/// The formats of one clipboard item. A page drawn on another machine takes only its plain text.
+#[derive(Default)]
+pub struct Clip {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub png: Option<Vec<u8>>,
 }
 
 pub enum Input {
@@ -57,6 +58,8 @@ pub enum Input {
     /// Copies what the page has selected and takes it out. Only for a page this app draws.
     Cut,
     Paste(PasteClip),
+    /// A middle click in a page drawn here. Do not paste into a document other than the one clicked.
+    PastePrimary { document: u64, read: PasteClip },
     Answer(Answer),
     /// Asks what a page that this app draws has at a point of it, or what is selected or focused there, as
     /// `expression` finds it.
@@ -79,6 +82,7 @@ pub enum Output {
     DialogAnswered { id: String, outcome: AnswerOutcome },
     Notice(SurfaceNotice),
     Page(PageState),
+    PastePrimary(u64),
     /// Where the caret is while an input method composes: x, y, width and height.
     Caret([f64; 4]),
     /// What the page has the pointer look like: a CSS `cursor`.
@@ -378,7 +382,7 @@ impl<'a> Inputs<'a> {
                 self.copy = Some(reply);
                 self.batch.push(json!({"kind":"command", "name":"copy"}));
             }
-            Input::Cut | Input::Ask { .. } => {}
+            Input::Cut | Input::PastePrimary { .. } | Input::Ask { .. } => {}
             Input::Paste(read) => self.paste = Some(read),
             Input::Answer(answer) => return Some(answer),
         }
@@ -403,7 +407,7 @@ impl<'a> Inputs<'a> {
                 None
             }).await;
             self.paste = None;
-            if let Some(Clip::Text(text)) = text
+            if let Some(text) = text.and_then(|clip| clip.text)
                 && !text.is_empty()
             {
                 self.batch.push(json!({"kind":"command", "name":"paste", "text":text}));

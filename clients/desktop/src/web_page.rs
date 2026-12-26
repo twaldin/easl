@@ -13,7 +13,7 @@ use super::web_message::{
 };
 use crate::settings::FONTS;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use easl_desktop::browser_surface::{Clip, Input, Output, Picture};
+use easl_desktop::browser_surface::{Input, Output, Picture};
 use easl_desktop::{CodeRef, Link, TransportError, api_call, media_file};
 use gpui::{RenderImage, SharedString};
 use image::ImageFormat;
@@ -1843,7 +1843,7 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
         }
         // Keys after a paste wait for it.
         Input::Paste(read) => {
-            if let Some(Some(Clip::Text(text))) = within(Duration::from_secs(2), read).await
+            if let Some(text) = within(Duration::from_secs(2), read).await.flatten().and_then(|clip| clip.text)
                 && !text.is_empty() && !session.changed.0.is_closed()
             {
                 session.touched.store(true, Ordering::SeqCst);
@@ -1855,7 +1855,7 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
                 let _ = reply.try_send(said);
             }
         }
-        Input::Answer(_) | Input::Cut => {}
+        Input::Answer(_) | Input::Cut | Input::PastePrimary { .. } => {}
     }
 }
 
@@ -2154,7 +2154,9 @@ mod session_tests {
             assert_eq!(call("Input.dispatchKeyEvent").await["text"], "c");
             // A paste that is still being read when the page goes.
             let (text, read) = channel::bounded::<String>(1);
-            input.try_send(Input::Paste(Box::pin(async move { read.recv().await.ok().map(Clip::Text) }))).unwrap();
+            input.try_send(Input::Paste(Box::pin(async move {
+                Some(easl_desktop::browser_surface::Clip { text: read.recv().await.ok(), ..Default::default() })
+            }))).unwrap();
             while !input.is_empty() {
                 Timer::after(Duration::from_millis(1)).await;
             }

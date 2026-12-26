@@ -397,7 +397,7 @@ fn clipboard_commands_use_local_text_and_return_the_page_selection() {
         picture(&pictures).await.painted.send(true).await.unwrap();
         let ack = peer.ack(1).await;
         peer.reply(ack, json!({})).await;
-        read.try_send(Clip::Text("viewer clipboard\nsecond line".into())).unwrap();
+        assert!(read.try_send(Clip { text: Some("viewer clipboard\nsecond line".into()), ..Clip::default() }).is_ok());
         let paste = peer.call("surface.input").await;
         assert_eq!(paste["params"]["events"], json!([
             {"seq":1, "kind":"command", "name":"paste", "text":"viewer clipboard\nsecond line"}

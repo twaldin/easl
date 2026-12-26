@@ -101,6 +101,7 @@ fn local(tab: &Tab) -> Receiver<Output> {
     let (output, outputs) = channel::unbounded();
     lock(&tab.show).local = Some(Local {
         ticket: 1, output, shape: Shape { size: [718., 404.], density: 2., light: false }, page: None, wheel: Wheels::default(), acted: None, clipboard: None,
+        primary_paste: None,
     });
     outputs
 }
@@ -141,6 +142,20 @@ fn command(method: &str, params: Value) -> Command {
     Command::parse(method, &params).unwrap_or_else(|_| panic!("{method} is a command"))
 }
 
+#[test]
+fn only_a_local_middle_click_can_paste_the_desktops_selection() {
+    let (_host, tab, live, _queued) = open();
+    let outputs = local(&tab);
+    let told = || live.told("primary-paste", Value::Null, 0);
+    told();
+    assert!(outputs.is_empty(), "a browser click that was not the desktop user's asked for the selection");
+    tab.user(&live, &json!({"kind": "mouse", "action": "up", "button": "middle", "x": 1, "y": 1}), &mut Held::default());
+    told();
+    assert!(matches!(outputs.try_recv(), Ok(Output::PastePrimary(document)) if document == live.document()));
+    told();
+    assert!(outputs.is_empty(), "one click asked for the selection twice");
+}
+
 /// It may be a password.
 #[test]
 fn what_waits_behind_a_paste_does_not_reach_another_page() {
@@ -156,7 +171,7 @@ fn what_waits_behind_a_paste_does_not_reach_another_page() {
                 if leaves {
                     go_to(&page, "https://other.example/");
                 }
-                Some(Clip::Text("pasted".into()))
+                Some(Clip { text: Some("pasted".into()), ..Clip::default() })
             })),
             Input::Event(json!({"kind": "text", "text": "typed"})),
             Input::Event(json!({"kind": "mouse", "action": "up", "x": 1, "y": 1})),

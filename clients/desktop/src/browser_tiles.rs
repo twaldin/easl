@@ -1293,6 +1293,20 @@ impl Viewer {
                     cx.notify();
                 }
             }
+            Output::PastePrimary(document) => {
+                if self.browser_typing(window) == Some(ticket) {
+                    let text = crate::clipboard::primary(cx);
+                    let formats = crate::clipboard::page_formats(cx, true);
+                    self.browsers.enqueue(ticket, Input::PastePrimary {
+                        document,
+                        read: Box::pin(async move {
+                            let mut clip = formats.await;
+                            clip.text = text.await;
+                            Some(clip)
+                        }),
+                    });
+                }
+            }
             Output::Caret(caret) => {
                 job.caret = Some(caret);
                 window.invalidate_character_coordinates();
@@ -1371,8 +1385,8 @@ impl Viewer {
 
     fn browser_ask(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
-            Ask::Clip(Clip::Text(text)) => crate::clipboard::write(cx, text).detach(),
-            Ask::Clip(Clip::Png(png)) => crate::clipboard::write_png(cx, png).detach(),
+            Ask::Clip(clip) => crate::clipboard::write_page(cx, clip).detach(),
+            Ask::Primary(text) => crate::clipboard::write_primary(cx, text),
             Ask::Open(url) => cx.open_url(&url),
             // The board tells of the tile in its own time.
             Ask::Reveal { board, tile } => self.browsers.revealing = Some(Revealing { board, tile, agent: None }),
@@ -1772,15 +1786,15 @@ impl Viewer {
             match page_key_down(&stroke, held, cfg!(target_os = "macos")) {
                 Err(ClipboardChord::Paste) if !held => {
                     let read = crate::clipboard::text(cx, 0, crate::text_input::clipboard_request_id());
-                    let image = self.browsers.is_own(ticket).then(|| crate::clipboard::image(cx));
+                    let formats = self.browsers.is_own(ticket).then(|| crate::clipboard::page_formats(cx, false));
                     if self.browsers.enqueue(ticket, Input::Paste(Box::pin(async move {
-                        let Some(pasted) = read.await else { return image?.await.map(Clip::Png) };
-                        let len = pasted.len();
-                        let text = pasted.into_text();
-                        if text.is_empty() && let Some(image) = image {
-                            return image.await.map(Clip::Png);
-                        }
-                        (text.len() == len).then_some(Clip::Text(text))
+                        let mut clip = if let Some(formats) = formats { formats.await } else { Clip::default() };
+                        clip.text = read.await.and_then(|pasted| {
+                            let len = pasted.len();
+                            let text = pasted.into_text();
+                            (text.len() == len && len != 0).then_some(text)
+                        });
+                        Some(clip)
                     }))) {
                         self.clear_browser_notice(ticket, cx);
                     }
