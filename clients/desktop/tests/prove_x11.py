@@ -13021,7 +13021,8 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
     root.mkdir()
     endpoint = box.scratch / "note-links.sock"
     source, selected, target = "obj_links", "obj_selected", "obj_target"
-    rects = {source: (0, 0, 360, 240), selected: (480, 0, 400, 220), target: (480, 248, 400, 220)}
+    # The links are clear of the File menu, which covers the left of the board.
+    rects = {source: (520, 0, 360, 240), selected: (0, 0, 400, 220), target: (0, 248, 400, 220)}
     cards = [
         card(source, "note", rects[source], 1, 1, title="Links", markdown=(
             f"[Go to the target](easl:object/{target})\n[Go to the selected note](easl:object/{selected})")),
@@ -13042,6 +13043,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
             "note-link-keys", viewer, "--socket", endpoint, "--board", board, "--no-recent", env=env))
         window = Window(box, env, proc)
         dx, dy = (window.width - 880) // 2, sum(board_room(window)) // 2 - 234
+        links = dx + rects[source][0]
         perf = receipt["perf"] = dict(ui_ms={}, input_to_redraw_ms={}, stalls_ge_50ms=0)
         damage = stack.enter_context(terminal_damage(window))
 
@@ -13073,7 +13075,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
                     require(ring == (id == picked), f"{id}: unexpected selection ring ({ring})")
                 top = dy + TILE_HEADER + 10
                 focused = [row for row in range(2) if any(match(rgb, "focus") for rgb in image.crop(
-                    (dx + 9, top + row * 17 + 2, dx + 130, top + (row + 1) * 17 - 2)).getdata())]
+                    (links + 9, top + row * 17 + 2, links + 130, top + (row + 1) * 17 - 2)).getdata())]
                 require(focused == ([] if focus is None else [focus]), f"unexpected link focus {focused}")
                 return dict(selected=picked, focused_link=focus)
 
@@ -13089,7 +13091,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
             return image
 
         look("note-links-fit")
-        pick_source = ("mousemove", "--window", window.id, dx + 180, dy + 200, "click", 1)
+        pick_source = ("mousemove", "--window", window.id, links + 180, dy + 200, "click", 1)
         window.xdo(*pick_source)
         time.sleep(.3)
         picked = look("note-links-selected", source)
