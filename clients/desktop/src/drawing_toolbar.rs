@@ -116,6 +116,20 @@ impl Viewer {
         if self.hide_board_chrome || !bar.fits(viewport) { 0. } else { bar.bottom() }
     }
 
+    /// What is free in the row of the toolbar, `margin` from it and from the sides of `viewport`, in stretches of
+    /// `least` at least, and where in it something `height` high goes. Where there is none, below the toolbar.
+    pub(super) fn beside_toolbar(&self, viewport: Frame, margin: f64, height: f64, least: f64) -> (f64, Vec<[f64; 2]>) {
+        let ends = [viewport.x + margin, viewport.x + viewport.w - margin];
+        let bar = Layout::new(viewport, self.chrome_text(), true, false);
+        if self.hide_board_chrome || !bar.fits(viewport) {
+            return (viewport.y + margin, vec![ends]);
+        }
+        let bar = bar.bounds;
+        let free: Vec<_> = [[ends[0], bar.x - margin], [bar.x + bar.w + margin, ends[1]]].into_iter()
+            .filter(|[from, to]| to - from >= least).collect();
+        if free.is_empty() { (bar.y + bar.h + f64::from(GAP), vec![ends]) } else { (bar.y + (bar.h - height) / 2., free) }
+    }
+
     pub(super) fn view_below_toolbar(&self, viewport: Frame, shown: Frame) -> Option<Frame> {
         let toolbar = self.drawing_toolbar_layout(viewport).filter(|bar| bar.fits(viewport))?.bounds;
         if !toolbar.intersects(shown) {

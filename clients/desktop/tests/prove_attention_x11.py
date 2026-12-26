@@ -121,6 +121,10 @@ def one(boxes, what):
     return boxes
 
 
+# The part of the board that the toolbar and the pills beside it take.
+TOOLBAR_ROW = 50
+
+
 def callouts(boxes):
     """The bubbles and pills among `boxes` of one color, which are one line of text high."""
     return [box for box in boxes if 24 <= box[3] - box[1] <= 28 and box[2] - box[0] >= 60]
@@ -382,11 +386,11 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         shot("06-board-overview-rings-and-bubbles", overview)
 
         def bubble_of(image, target):
-            """The bubble of the one blocked terminal in view; none while it has the keys. A pill is at the edge."""
+            """The bubble of the one blocked terminal in view; none while it has the keys. The pills are beside the toolbar."""
             found = dots(image, (0, 0, window.width, prompt_dock_top(image, window.canvas_height)), BADGE_COLORS["blocked"])
             w = target["frame"]["w"]
             require(any(abs(box[2] - box[0] - w) <= 14 for box in found), f"no ring round {target['id']}: {found}")
-            return [box for box in callouts(found) if box[0] > 14 and box[2] < window.width - 14]
+            return [box for box in callouts(found) if box[1] >= TOOLBAR_ROW]
 
         def press_callout(box):
             click((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
@@ -399,10 +403,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         shot("06c-bubble-at-100", lambda image: dict(bubbles=one(bubble_of(image, left), "bubble at the terminal")))
 
         def pills(image):
-            require(all(box[1] >= 50 for box in dots(image, (0, 0, window.width, 50), BADGE_COLORS["blocked"])),
-                    "a blocked terminal is still in view")
-            asks = callouts(dots(image, (0, 50, window.width, 120), BADGE_COLORS["blocked"]))
-            require(len(asks) == 2, f"expected a pill for each blocked terminal at the upper edge: {asks}")
+            below = dots(image, (0, TOOLBAR_ROW, window.width, prompt_dock_top(image, window.canvas_height)), BADGE_COLORS["blocked"])
+            require(not below, f"a blocked terminal is still in view: {below}")
+            asks = callouts(dots(image, (0, 0, window.width, TOOLBAR_ROW), BADGE_COLORS["blocked"]))
+            require(len(asks) == 2, f"expected a pill for each blocked terminal beside the toolbar: {asks}")
             return dict(pills=asks)
         window.xdo("mousemove", "--window", window.id, window.width // 2, 300, "click", "--repeat", 12, 5)
         shot("06d-pills-point-to-blocked-terminals", pills)
@@ -419,7 +423,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         window.xdo("mousemove", "--window", window.id, window.width // 2, 300, "click", "--repeat", 12, 5)
         quiet(proc)
         middle = (row[0][1] + row[0][3]) // 2
-        [(start, end)] = runs([image.getpixel((x, middle - 7)) for x in range(row[0][2], window.width // 2 + 318)],
+        # Go to is the last of its buttons.
+        *_, (start, end) = runs([image.getpixel((x, middle - 7)) for x in range(row[0][2], window.width // 2 + 318)],
                               lambda rgb: match(rgb, "raised"), 24)
         click(row[0][2] + (start + end) / 2, middle)
         landed("06f-prompt-goes-to-the-agent-that-waits", left)
