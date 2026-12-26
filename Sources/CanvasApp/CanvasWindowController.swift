@@ -175,6 +175,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         window.delegate = self
         // The titlebar's Update button, shown while a newer easl is on offer (`Updater`).
         Updater.shared.attach(to: window)
+        DesktopNotice.place(in: window)
         // Terminal references by file name (`core.py:10`) resolve through the listing (a remote
         // board's files are its host's).
         if remote == nil { BoardFiles.of(board.root).refresh() }

@@ -60,7 +60,7 @@ struct KeyboardShortcutsTests {
         for (id, key, modifiers) in expected {
             #expect(shortcuts.binding(for: id) == ShortcutBinding(key: key, modifiers: modifiers), "\(id)")
         }
-        let unbound = ["checkForUpdates", "toggleAutomaticUpdates", "retryUpdateRestoration", "discardUpdateRecovery",
+        let unbound = ["checkForUpdates", "toggleAutomaticUpdates", "openDesktopApp", "retryUpdateRestoration", "discardUpdateRecovery",
                        "toggleBackgroundAttach", "clearBrowsingData", "saveHTMLTile", "openHTMLTileInBrowser",
                        "openPageInBrowser", "saveNoteAsMarkdown", "snapshotPage", "printPage", "copyNoteAsMarkdown",
                        "clearMentions", "enterGroup", "toggleFollowFiles", "copyObjectIDs", "clearAttentionMarkers",

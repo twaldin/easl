@@ -110,15 +110,19 @@ public struct UISettings: Equatable, Sendable {
     /// boards this Mac hosts (`BoardRegistry.defaultQuestionArchiveAfter`), read at launch.
     public var questionArchiveAfter: TimeInterval
     public var keyboardShortcuts: KeyboardShortcuts
+    /// The notice of Easl Desktop (`DesktopApp`) was closed on this Mac.
+    public var desktopNoticeClosed: Bool
 
     public init(chromeTextScale: Double = ChromeTextScale.normal, backgroundAttach: Bool = true,
                 questionArchiveAfter: TimeInterval = QuestionSpec.defaultArchiveAfter,
-                installUpdatesAutomatically: Bool = false, keyboardShortcuts: KeyboardShortcuts = .init()) {
+                installUpdatesAutomatically: Bool = false, keyboardShortcuts: KeyboardShortcuts = .init(),
+                desktopNoticeClosed: Bool = false) {
         self.chromeTextScale = chromeTextScale
         self.backgroundAttach = backgroundAttach
         self.questionArchiveAfter = questionArchiveAfter
         self.installUpdatesAutomatically = installUpdatesAutomatically
         self.keyboardShortcuts = keyboardShortcuts
+        self.desktopNoticeClosed = desktopNoticeClosed
     }
 
     /// On disk: a missing or damaged field is that setting's default, whatever the others hold.
@@ -128,6 +132,7 @@ public struct UISettings: Equatable, Sendable {
         var questionArchiveAfter: Double?
         var installUpdatesAutomatically: Bool?
         var keyboardShortcuts: KeyboardShortcuts?
+        var desktopNoticeClosed: Bool?
 
         init(_ settings: UISettings) {
             scale = settings.chromeTextScale
@@ -135,6 +140,7 @@ public struct UISettings: Equatable, Sendable {
             questionArchiveAfter = settings.questionArchiveAfter
             installUpdatesAutomatically = settings.installUpdatesAutomatically
             keyboardShortcuts = settings.keyboardShortcuts
+            desktopNoticeClosed = settings.desktopNoticeClosed
         }
 
         init(from decoder: Decoder) throws {
@@ -144,6 +150,7 @@ public struct UISettings: Equatable, Sendable {
             questionArchiveAfter = try? fields.decodeIfPresent(Double.self, forKey: .questionArchiveAfter)
             installUpdatesAutomatically = try? fields.decodeIfPresent(Bool.self, forKey: .installUpdatesAutomatically)
             keyboardShortcuts = try? fields.decodeIfPresent(KeyboardShortcuts.self, forKey: .keyboardShortcuts)
+            desktopNoticeClosed = try? fields.decodeIfPresent(Bool.self, forKey: .desktopNoticeClosed)
         }
     }
 
@@ -164,7 +171,8 @@ public struct UISettings: Equatable, Sendable {
                                   backgroundAttach: file.backgroundAttach ?? true,
                                   questionArchiveAfter: file.questionArchiveAfter.flatMap { QuestionSpec.archiveDelay(.number($0)) } ?? QuestionSpec.defaultArchiveAfter,
                                   installUpdatesAutomatically: file.installUpdatesAutomatically ?? false,
-                                  keyboardShortcuts: file.keyboardShortcuts ?? .init())
+                                  keyboardShortcuts: file.keyboardShortcuts ?? .init(),
+                                  desktopNoticeClosed: file.desktopNoticeClosed ?? false)
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
                 return UISettings()
             }
