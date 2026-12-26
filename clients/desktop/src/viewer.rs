@@ -78,6 +78,10 @@ mod code_syntax;
 mod content_links;
 #[path = "context_menu.rs"]
 mod context_menu;
+#[path = "menu.rs"]
+mod menu;
+#[path = "host_menu.rs"]
+mod host_menu;
 #[path = "edit_here.rs"]
 mod edit_here;
 #[path = "export.rs"]
@@ -200,7 +204,7 @@ use graph_tiles::GraphTiles;
 use gpui::{
     AnyElement, App, Bounds, Canvas, Context, Corners, Div, Edges, Entity, FocusHandle,
     MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render, RenderImage,
-    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, LineCap, LineJoin, PathStyle, StrokeOptions, };
+    SharedString, Subscription, Task, Window, div, prelude::*, px, LineCap, LineJoin, PathStyle, StrokeOptions, };
 use image_tiles::{Art as ImageArt, Images};
 use inspector::Inspection;
 use note_editor::input_handler;
@@ -329,8 +333,11 @@ pub(crate) struct Viewer {
     keyboard: FocusHandle,
     shortcuts: Shortcuts,
     step_keys: StepKeys,
-    open_menu: Option<usize>,
-    context_menu: Option<context_menu::ContextMenu>,
+    menu: Option<menu::Menu>,
+    /// How many menus have opened, which tells the pictures of one coming up from the next one's.
+    menus_shown: u64,
+    buttons: app_menu::Buttons,
+    boards: host_menu::Boards,
     /// Where on the board an item of a context menu creates its tile.
     here: std::cell::Cell<Option<[f64; 2]>>,
     file_watch: file_watch::FileWatch,
@@ -340,9 +347,6 @@ pub(crate) struct Viewer {
     saved_in: Option<PathBuf>,
     #[cfg(target_os = "macos")]
     menu_follow: bool,
-    menu_scroll: ScrollHandle,
-    /// The item of the open menu that the keys are on.
-    menu_cursor: Option<usize>,
     hide_board_chrome: bool,
     space_down: bool,
     tool: Tool,
@@ -571,7 +575,7 @@ fn open_with_config(
                 viewer.attention.focus_tile = None;
                 viewer.space_down = false;
                 viewer.shortcuts.cancel_recording();
-                if viewer.open_menu.take().is_some() | viewer.context_menu.take().is_some() || viewer.shortcuts.is_open() {
+                if viewer.close_menu() || viewer.shortcuts.is_open() {
                     cx.notify();
                 }
                 if viewer.drag.take().is_some_and(|drag| drag.canvas()) {
@@ -732,15 +736,16 @@ impl Viewer {
             keyboard,
             shortcuts: Shortcuts::load(config_dir.as_deref().map(connect::shortcuts_path), cx),
             step_keys: Default::default(),
-            open_menu: None,
-            context_menu: None,
+            menu: None,
+            menus_shown: 0,
+            buttons: Default::default(),
+            boards: Default::default(),
             here: Default::default(),
             file_watch: Default::default(),
             picture: None,
             saved_in: None,
             #[cfg(target_os = "macos")]
             menu_follow: false,
-            menu_scroll: ScrollHandle::new(),
             hide_board_chrome: false,
             space_down: false,
             tool: Tool::default(),
@@ -750,7 +755,6 @@ impl Viewer {
             hovered_title: None,
             wheel_zoom: None,
             bar: None,
-            menu_cursor: None,
             zoom_clamp: None,
             glide: None,
             chrome_text: None,
@@ -1088,26 +1092,21 @@ fn popup(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -
                 .max_h_full()
                 .flex()
                 .flex_col()
-                .map(style::floating)
+                .map(style::sheet)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
         )
 }
 
-/// A dialog's first line: its `title`, and how to dismiss it.
-fn chrome_heading(title: impl IntoElement, hint: &'static str, chrome: ChromeTextSize) -> Div {
+/// A dialog's first line: its `title`, and the key that dismisses it.
+fn chrome_heading(title: impl IntoElement, chrome: ChromeTextSize) -> Div {
     div()
+        .flex_none()
         .flex()
         .items_center()
         .justify_between()
         .gap_2()
-        .child(title)
-        .child(
-            div()
-                .min_w_0()
-                .text_size(chrome.px(11.))
-                .text_color(rgb(MUTED))
-                .child(hint),
-        )
+        .child(div().min_w_0().text_size(chrome.px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+        .child(style::key("Esc", chrome))
 }
 
 /// A dialog's filter, which has the keys: what is typed, with its caret, and what an input method
@@ -2614,6 +2613,7 @@ impl Viewer {
             && self.scene.as_ref().is_some_and(|old| old.board == scene.board && old.epoch == scene.epoch);
         if self.scene.as_ref().is_none_or(|old| old.board != scene.board) {
             self.connection.ready(Some(&scene.board), Some(&scene.root));
+            self.ask_machines(cx);
         }
         self.install(scene, self.viewport(window));
         self.observe_active_notifications(continued, window, cx);
@@ -3684,12 +3684,9 @@ impl Viewer {
         } else if self.settings_window.is_some() {
             cx.stop_propagation();
             self.settings_key(key, window, cx);
-        } else if self.open_menu.is_some() {
+        } else if self.menu.is_some() {
             cx.stop_propagation();
-            self.menu_key(&event.keystroke, window, cx);
-        } else if self.context_menu.is_some() {
-            cx.stop_propagation();
-            self.context_key(&event.keystroke, held, window, cx);
+            self.menu_key(&event.keystroke, held, window, cx);
         } else if self.browser_chrome.active() {
             let held = self.answering.held(&event.keystroke, held);
             self.browser_chrome_key(&typed_key(event), held, window, cx);
@@ -3698,6 +3695,9 @@ impl Viewer {
         } else if !held && self.context_menu_key(key, window) {
             cx.stop_propagation();
             self.context_menu_from_key(window, cx);
+        } else if !held && key.key == "f10" && !key.modifiers.modified() && !key.modifiers.shift && self.board_has_keys(window) {
+            cx.stop_propagation();
+            self.app_menu_from_key(window, cx);
         } else if (action.is_none() || !key.modifiers.modified()) && self.keep_early_key(event, held, window) {
             cx.stop_propagation();
         } else {
@@ -3943,7 +3943,7 @@ impl Viewer {
             self.browsers.dialog().is_some(),
             self.shortcuts.is_open(),
             self.browser_chrome.active(),
-            self.open_menu.is_some() || self.context_menu.is_some(),
+            self.menu.is_some(),
             self.confirmation.is_some(),
         ]
     }
@@ -4437,8 +4437,7 @@ impl Viewer {
             self.browsers.blur();
         }
         self.browser_chrome.reset();
-        self.open_menu = None;
-        self.context_menu = None;
+        self.menu = None;
         self.tool = Tool::Select;
         if self.drag.take().is_some_and(|drag| drag.canvas()) {
             self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
@@ -5955,6 +5954,7 @@ impl Render for Viewer {
             beside[usize::from(self.work.side() == Side::Right)] = panel_width as f32;
         }
         self.follow_question_times(cx);
+        self.renew_menu(window);
         let chrome = self.chrome_text();
         let slim = (!self.hide_board_chrome && self.slim_footer()).then(|| {
             let zoom = self.scene.as_ref().map(|_| zoom_text(self.camera.zoom())).unwrap_or_default();
@@ -6055,10 +6055,6 @@ impl Render for Viewer {
             .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
                 let overlay_click = std::mem::take(&mut viewer.overlay_click);
                 viewer.dismiss_browser_address(window, cx);
-                if viewer.open_menu.take().is_some() {
-                    cx.notify();
-                    return;
-                }
                 if viewer.dialogs().into_iter().any(|open| open)
                     || (overlay_click && event.click_count > 1)
                 {
@@ -6098,7 +6094,7 @@ impl Render for Viewer {
             .on_scroll(
                 cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
                     if event.touch_phase != gpui::TouchPhase::Cancelled
-                        && (viewer.open_menu.is_some() || viewer.dialogs().into_iter().any(|open| open)
+                        && (viewer.dialogs().into_iter().any(|open| open)
                             || viewer.drag.as_ref().is_some_and(Drag::canvas))
                     {
                         return;
@@ -6201,13 +6197,12 @@ impl Render for Viewer {
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
             .children(self.lifecycle.render(chrome, cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(chrome, cx)))
-            .children(self.menu_popup(window, cx))
-            .children(self.context_menu_layer(window, cx))
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
             .children(self.settings_window.as_ref().map(|settings| settings.render(self, cx)))
             .children(self.browsers.dialog().map(|dialog| dialog.render(chrome, cx)))
-            .children(self.confirmation.as_ref().map(|asked| asked.sheet(chrome, cx)));
+            .children(self.confirmation.as_ref().map(|asked| asked.sheet(chrome, cx)))
+            .children(self.menu_layer(window, cx));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
         root

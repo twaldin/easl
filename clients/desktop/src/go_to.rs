@@ -10,7 +10,7 @@ mod file_index;
 
 use super::Find;
 use super::super::{
-    Availability, ChromeTextSize, SavedInput, Selection, Viewer, attention::{self, Reason}, board_tabs::BoardKey,
+    Availability, ChromeTextSize, SavedInput, Selection, Viewer, app_menu, attention::{self, Reason}, board_tabs::BoardKey,
     canvas_edit::CodeCreation, code_nav::{self, Named}, code_search, content_links::{live_code_path, normalized, resolved},
     editable, file_open::{self, CODE}, icons::{self, Icon}, nav_history, popup, short_line, shortcuts_config::Action, style, tile_frame,
 };
@@ -750,12 +750,12 @@ impl Viewer {
     }
 
     fn command_places(&self) -> Vec<Place> {
-        Action::ALL.iter()
-            .filter(|&&action| action != Action::GoTo && self.menu_enabled(action))
-            .map(|&action| {
+        app_menu::commands()
+            .filter(|&(_, action)| action != Action::GoTo && self.offers(action))
+            .map(|(menu, action)| {
                 let keys = self.shortcuts.display(action).unwrap_or_default();
-                let row = Row::new(Target::Command(action), icons::RIGHT, action.label(), keys);
-                Place::new(Row { detail: action.group().into(), ..row })
+                let row = Row::new(Target::Command(action), app_menu::icon(action).unwrap_or(icons::RIGHT), action.label(), keys);
+                Place::new(Row { detail: menu.into(), ..row })
             })
             .collect()
     }

@@ -324,9 +324,6 @@ impl Switcher {
         let chrome = viewer.chrome_text();
         let empty = |message| no_rows(message).text_size(chrome.px(13.));
         let active = viewer.active_board();
-        let title = div()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child("Open board");
         let rows = match &self.list {
             List::Folder(folder) => {
                 return folder.render(
@@ -352,6 +349,7 @@ impl Switcher {
                 .map(|(row, &index)| {
                     let board = &boards[index];
                     let current = active == Some(board.id.as_str());
+                    let twin = boards.iter().any(|other| other.id != board.id && other.title == board.title);
                     list_row(row == self.cursor)
                         .h(chrome.px(LIST_ROW))
                         .child(
@@ -364,13 +362,13 @@ impl Switcher {
                                         .text_size(chrome.px(13.))
                                         .child(short_line(&board.title)),
                                 )
-                                .child(
+                                .children(twin.then(|| {
                                     div()
                                         .truncate()
                                         .text_size(chrome.px(11.))
                                         .text_color(rgb(MUTED))
-                                        .child(short_line(&board.id)),
-                                ),
+                                        .child(short_line(&board.id))
+                                })),
                         )
                         .children(board.objects.map(|count| {
                             div()
@@ -399,11 +397,11 @@ impl Switcher {
         let panel = div()
             .max_w(chrome.px(480.))
             .text_size(chrome.px(15.))
-            .child(chrome_heading(title, "Esc to dismiss", chrome))
+            .child(chrome_heading("Open Boards", chrome))
             .child(field(
                 &self.filter,
                 self.composition.composing(),
-                "Filter by title or ID",
+                "Find a board",
                 chrome,
                 cx,
             ))
@@ -424,19 +422,7 @@ impl Switcher {
                     .connection
                     .local()
                     .then(|| lifecycle::actions(viewer.can_close(), chrome, cx)),
-            )
-            .children(viewer.connection.enabled.then(|| {
-                super::connect::button("Another host…", false, false)
-                    .h(chrome.px(32.))
-                    .text_size(chrome.px(13.))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        if event.click_count == 1 {
-                            viewer.switcher = None;
-                            viewer.open_connect(window, cx);
-                        }
-                    }))
-            }));
+            );
         modal(panel, 56., cx, |viewer| viewer.switcher = None)
     }
 }

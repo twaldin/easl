@@ -1,10 +1,12 @@
 //! The work panel, docked beside the board: what waits on the user and the agents, over all open
 //! boards, and the sections that the shown board's host adds ([`easl_desktop::follow_work`]).
 
+use super::app_menu::Asked;
 use super::attention::{Item, Landing, Reason};
 use super::board_tabs::BoardKey;
 use super::drawing_toolbar::Tip;
 use super::icons::{self, Icon};
+use super::menu::{Anchor, Menu, Rows};
 use super::style::{control, icon_button};
 use super::{
     Availability, ChromeTextSize, Viewer, ask_index, content_links::{resolved, web}, image_tiles, nav_history, pixels,
@@ -1047,7 +1049,7 @@ impl Viewer {
         cx.notify();
         let overlay = std::mem::take(&mut self.overlay_click);
         self.dismiss_browser_address(window, cx);
-        if self.open_menu.take().is_some() || self.dialogs().into_iter().any(|open| open) || event.click_count > 1 && overlay {
+        if self.dialogs().into_iter().any(|open| open) || event.click_count > 1 && overlay {
             return false;
         }
         self.keyboard.focus(window, cx);
@@ -1221,15 +1223,16 @@ impl Viewer {
         let focused = self.work.cursor.as_ref() == Some(&head.id);
         let last = !self.work.lines[line + 1..].iter().any(|line| matches!(line, Line::Head(_)));
         let first = !self.work.lines[..line].iter().any(|line| matches!(line, Line::Head(_)));
-        let tool = |id: &'static str, icon, act: fn(&mut Viewer, &str, &mut Context<Viewer>)| {
+        let open = |button: MouseButton| {
             let section = head.id.clone();
-            icon_button((id, line), icon, false, 22., chrome)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
-                    if viewer.press_panel(event, window, cx) {
-                        act(viewer, &section, cx);
-                    }
-                }))
+            (button, cx.listener(move |viewer: &mut Self, event: &MouseDownEvent, window, cx| {
+                if viewer.press_panel(event, window, cx) {
+                    let rows = viewer.section_rows(&section, first, last);
+                    viewer.show_menu(Menu::new(rows, Anchor::Pointer(event.position), Asked::Menu), window, cx);
+                }
+            }))
         };
+        let [(left, open_here), (right, open_there)] = [open(MouseButton::Left), open(MouseButton::Right)];
         let key = head.id.clone();
         let needs = head.id == NEEDS && head.total > 0;
         div()
@@ -1269,18 +1272,66 @@ impl Viewer {
                 over(HIGHLIGHT)
                     .right_0()
                     .rounded_r(control())
-                    .gap_0()
                     .group_hover("work-head", |tools| tools.visible())
-                    .when(!first, |tools| tools.child(tool("work-up", icons::UP, |viewer, id, cx| viewer.move_section(id, true, cx))))
-                    .when(!last, |tools| tools.child(tool("work-down", icons::DOWN, |viewer, id, cx| viewer.move_section(id, false, cx))))
-                    .child(tool("work-hide", icons::CLOSE, |viewer, id, cx| viewer.toggle_in(Listed::Hidden, id, cx))),
+                    .child(icon_button(("work-more", line), icons::MORE, false, 24., chrome).on_mouse_down(left, open_here)),
             )
             .hover(|row| row.bg(rgb(HIGHLIGHT)))
+            .on_mouse_down(right, open_there)
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
                 if viewer.press_panel(event, window, cx) {
                     viewer.toggle_in(Listed::Folded, &key, cx);
                 }
             }))
+    }
+
+    /// What the section `id` offers: its place, and those that are hidden.
+    fn section_rows(&self, id: &str, first: bool, last: bool) -> Rows {
+        let mut rows = Rows::default();
+        for (label, icon, up, can) in [("Move Up", icons::UP, true, !first), ("Move Down", icons::DOWN, false, !last)] {
+            let id = id.to_owned();
+            rows.call(label, move |viewer, _, cx| viewer.move_section(&id, up, cx)).icon(icon).only(can);
+        }
+        rows.rule();
+        let hide = |id: &str| {
+            let id = id.to_owned();
+            move |viewer: &mut Viewer, _: &mut Window, cx: &mut Context<Viewer>| viewer.toggle_in(Listed::Hidden, &id, cx)
+        };
+        rows.call("Hide Section", hide(id)).icon(icons::CLOSE);
+        let hidden = self.work.lines.iter().find_map(|line| if let Line::Hidden(sections) = line { Some(sections) } else { None });
+        for (id, title) in hidden.into_iter().flatten() {
+            rows.call(format!("Show {title}"), hide(id)).icon(icons::PLUS);
+        }
+        rows
+    }
+
+    /// What the row `key` offers: what a press on it does, then its buttons.
+    fn row_rows(&self, key: &SharedString) -> Rows {
+        let mut rows = Rows::default();
+        let Some(row) = self.work.row(key) else { return rows };
+        let item = &row.item;
+        let (label, icon) = match row.spot {
+            Spot::Feed if !item.items.is_empty() => ("Show What Is in It", icons::RIGHT),
+            Spot::Feed if item.object.is_none() => ("Open in Browser", icons::EXTERNAL),
+            _ => ("Go to Tile", icons::ARROW),
+        };
+        let go = key.clone();
+        rows.call(label, move |viewer, window, cx| {
+            viewer.highlight_work(Some(go.clone()));
+            viewer.activate_work(window, cx);
+        }).icon(icon).only(label != "Open in Browser" || item.url.as_deref().is_some_and(web));
+        rows.rule();
+        for button in buttons(row) {
+            let key = key.clone();
+            let icon = matches!(button, Button::Copy(_)).then_some(icons::COPY);
+            let label = button.label();
+            let item = rows.call(label, move |viewer, _, cx| viewer.press_work(key.clone(), button.clone(), cx));
+            if let Some(icon) = icon {
+                item.icon(icon);
+            }
+        }
+        let title = item.title.clone();
+        rows.call("Copy Title", move |viewer, _, cx| viewer.press_work(Default::default(), Button::Copy(title.clone().into()), cx));
+        rows
     }
 
     fn work_row(&self, line: usize, row: &Row, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1292,7 +1343,7 @@ impl Viewer {
             Spot::Ask(None) if focused => super::Viewer::open_ask(&self.scene, item.object.as_deref().unwrap_or_default()),
             _ => None,
         };
-        let key = row.key.clone();
+        let (key, asked) = (row.key.clone(), row.key.clone());
         let frame = div()
             .id(("work-row", line))
             .group("work-row")
@@ -1304,6 +1355,12 @@ impl Viewer {
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
                 viewer.press_row(key.clone(), event, window, cx);
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                if viewer.press_panel(event, window, cx) {
+                    let rows = viewer.row_rows(&asked);
+                    viewer.show_menu(Menu::new(rows, Anchor::Pointer(event.position), Asked::Menu), window, cx);
+                }
             }));
         if let Some(ask) = ask {
             return frame

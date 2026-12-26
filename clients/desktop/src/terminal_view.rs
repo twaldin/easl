@@ -857,7 +857,7 @@ impl Terminals {
     }
 
     /// Whether `id` can have the keys, now or once it is attached, which nothing hinders.
-    fn takes_keys(&self, id: &str) -> bool {
+    pub(super) fn takes_keys(&self, id: &str) -> bool {
         !self.restarting.contains_key(id) && match self.attached.get(id) {
             Some(entry) => !matches!(entry.session.snapshot().status, Status::Unavailable(_)),
             None => !self.failed.contains_key(id) && self.link.as_ref().is_some_and(|link| link.host.is_some()),

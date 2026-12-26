@@ -2,7 +2,7 @@
 //! that others have open. Cancel is ready, so that Enter alone ends nothing.
 
 use super::{ChromeTextSize, SCRIM, Viewer, connect, style};
-use crate::palette::{MUTED, rgb, tint};
+use crate::palette::{ERROR, MUTED, rgb, tint};
 use gpui::{Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*};
 use smol::channel::{self, Receiver, Sender};
 
@@ -25,6 +25,7 @@ impl Confirmation {
         let choice = |label: SharedString, agree: bool| {
             connect::button(label, self.agreeing == agree, agree)
                 .text_size(chrome.px(13.))
+                .when(agree, |button| button.bg(rgb(ERROR)).when(!self.agreeing, |button| button.border_color(rgb(ERROR))))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     if event.click_count == 1 {
@@ -38,13 +39,14 @@ impl Confirmation {
             .flex().items_center().justify_center().px_3().bg(tint(0, SCRIM))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().w_full().max_w(chrome.px(420.)).flex().flex_col().gap_2().p_3()
-                .map(style::floating)
+                .map(style::sheet)
                 .text_size(chrome.px(13.))
-                .child(div().font_weight(gpui::FontWeight::MEDIUM).child(self.title.clone()))
+                .child(div().text_size(chrome.px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child(self.title.clone()))
                 .child(div().min_w_0().text_color(rgb(MUTED)).child(self.detail.clone()))
-                .child(div().flex().justify_end().gap_2()
+                .child(div().pt_2().flex().justify_end().gap_2()
                     .child(choice("Cancel".into(), false))
-                    .child(choice(format!("{}  {AGREE}", self.go).into(), true))))
+                    .child(choice(self.go.into(), true).gap_2()
+                        .child(div().text_size(chrome.px(11.)).opacity(0.7).child(AGREE)))))
     }
 }
 

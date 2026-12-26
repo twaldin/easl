@@ -169,7 +169,7 @@ pub(in crate::viewer) fn follow_deletion(scene: &Scene, terminal: &str) -> Optio
 
 impl Viewer {
     pub(in crate::viewer) fn follow_terminal(&self) -> Option<&BoardObject> {
-        if self.drawer || self.draining_current_board() || self.edits.busy() { return None; }
+        if self.drawer || self.draining_current_board() { return None; }
         self.follow_terminal_in(crate::viewer::editable(&self.availability, &self.scene)?)
     }
 

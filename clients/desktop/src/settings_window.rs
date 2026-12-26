@@ -1,6 +1,7 @@
 //! The Settings window: what `settings.json` holds, a row for each setting, over the board.
-use super::style::{control, icon_button};
-use super::{ChromeTextSize, Viewer, app_menu::scroll_cue, icons, modal};
+use super::icons::{self, Icon};
+use super::style::{choice, control, icon_button, well};
+use super::{ChromeTextSize, Viewer, app_menu::scroll_cue, modal};
 use crate::palette::{
     self, ACCENT, ANSI, BOARD, Colors, FLOATING, FOCUS_RING, HAIRLINE, HEADER, HIGHLIGHT, INK, MUTED, PANEL, RAISED, TILE, index, rgb,
 };
@@ -37,6 +38,16 @@ impl Tab {
         }
     }
 
+    const fn icon(self) -> Icon {
+        match self {
+            Self::Theme => icons::PALETTE,
+            Self::Text => icons::TEXT,
+            Self::Terminal => icons::TERMINAL,
+            Self::Board => icons::DIAGRAM,
+            Self::Shortcuts => icons::KEYS,
+        }
+    }
+
     fn rows(self) -> &'static [Row] {
         match self {
             Self::Theme if settings::get().theme() == settings::CUSTOM => &[
@@ -49,7 +60,7 @@ impl Tab {
             Self::Theme => &[Row::Theme, Row::Accent],
             Self::Text => &[Row::UiFont, Row::CodeFont, Row::TextSize],
             Self::Terminal => &[Row::TerminalFont, Row::TerminalSize, Row::Cursor, Row::CopyOnSelect, Row::ClipboardWrite],
-            Self::Board => &[Row::PanelSide, Row::PromptBar, Row::Footer, Row::ExpandedZoom, Row::Diagonal, Row::Lasso, Row::Updates],
+            Self::Board => &[Row::ExpandedZoom, Row::Diagonal, Row::Lasso, Row::PanelSide, Row::PromptBar, Row::Footer, Row::Updates],
             Self::Shortcuts => &[],
         }
     }
@@ -115,8 +126,8 @@ impl Row {
             Self::CopyOnSelect => "Copy on select",
             Self::ClipboardWrite => "Programs can copy",
             Self::PanelSide => "Work panel",
-            Self::PromptBar => "Prompt bar",
-            Self::Footer => "Footer",
+            Self::PromptBar => "Prompt",
+            Self::Footer => "Bottom bar",
             Self::ExpandedZoom => "Zoom past 100%",
             Self::Diagonal => "Diagonal scrolling",
             Self::Lasso => "Lasso selection",
@@ -183,12 +194,14 @@ pub(super) fn dialog(
     current: Tab, body: Div, chrome: ChromeTextSize, cx: &Context<Viewer>, dismiss: fn(&mut Viewer), close: fn(&mut Viewer),
 ) -> Div {
     let entry = |id: usize| {
-        div().id(("settings-page", id)).px_2().h(chrome.px(28.)).flex().flex_none().items_center().rounded(control()).cursor_pointer()
+        div().id(("settings-page", id)).px_2().h(chrome.px(30.)).flex().flex_none().items_center().gap_2().rounded(control()).cursor_pointer()
             .text_size(chrome.px(13.)).text_color(rgb(MUTED)).hover(|entry| entry.bg(rgb(HIGHLIGHT)).text_color(rgb(INK)))
     };
     let pages = div().flex().flex_col().flex_none().w(chrome.px(136.)).gap(px(2.))
         .children(Tab::ALL.into_iter().enumerate().map(|(at, tab)| {
-            entry(at).when(tab == current, |entry| entry.bg(rgb(RAISED)).text_color(rgb(INK)).font_weight(FontWeight::MEDIUM))
+            let on = tab == current;
+            entry(at).when(on, |entry| entry.bg(rgb(HIGHLIGHT)).text_color(rgb(INK)))
+                .child(tab.icon().draw(chrome.px(16.), if on { INK } else { MUTED }))
                 .child(tab.label())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
@@ -197,7 +210,7 @@ pub(super) fn dialog(
                 }))
         }))
         .child(div().flex_1())
-        .child(entry(Tab::ALL.len()).child("Open File").on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, _, cx| {
+        .child(entry(Tab::ALL.len()).child(icons::EXTERNAL.draw(chrome.px(16.), MUTED)).child("settings.json").on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, _, cx| {
             cx.stop_propagation();
             viewer.open_settings_file(cx);
         })));
@@ -212,8 +225,9 @@ pub(super) fn dialog(
             },
         )));
     let panel = div().max_w(chrome.px(720.)).child(
-        div().flex().gap_4().h(chrome.px(480.)).min_h_0().flex_shrink(1.).child(pages)
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_2().child(heading).child(body.flex_1().min_h_0())),
+        div().flex().h(chrome.px(480.)).min_h_0().flex_shrink(1.).child(pages)
+            .child(div().flex_none().w(px(1.)).mx_3().my(px(-12.)).bg(rgb(HAIRLINE)))
+            .child(div().flex_1().min_w_0().px_1().flex().flex_col().gap_2().child(heading).child(body.flex_1().min_h_0())),
     );
     modal(panel, 72., cx, dismiss)
 }
@@ -352,19 +366,8 @@ fn slider(row: Row, colors: Vec<u32>, at: f32, dragged: bool, chrome: ChromeText
 
 fn segments(labels: impl IntoIterator<Item = (SharedString, bool)>, chrome: ChromeTextSize, pick: impl Fn(usize) -> Pick, cx: &Context<Viewer>) -> Div {
     well().children(labels.into_iter().enumerate().map(|(at, (label, on))| {
-        let choice = pick(at);
-        div().id(("segment", at)).px_2().h(chrome.px(24.)).flex().items_center().rounded(px(4.)).cursor_pointer()
-            .text_size(chrome.px(12.)).text_color(rgb(if on { INK } else { MUTED }))
-            .when(on, |one| one.bg(rgb(HIGHLIGHT)))
-            .hover(|one| one.text_color(rgb(INK)))
-            .child(label)
-            .on_mouse_down(MouseButton::Left, choose(choice, cx))
+        choice(on, chrome).child(label).on_mouse_down(MouseButton::Left, choose(pick(at), cx))
     }))
-}
-
-/// What holds the choices of a setting.
-fn well() -> Div {
-    div().flex().items_center().p(px(1.)).gap(px(2.)).rounded(control()).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL))
 }
 
 fn switch(on: bool) -> Div {
@@ -406,12 +409,13 @@ impl SettingsWindow {
         let body = match &self.fonts {
             Some(fonts) => self.font_list(fonts, chrome, cx),
             None if self.tab == Tab::Theme => self.theme_page(viewer, chrome, cx),
-            None => div().flex().flex_col().gap(px(2.)).children(self.tab.rows().iter().enumerate().map(|(at, &row)| {
-                div().flex().items_center().justify_between().gap_4().px_2().py(px(6.)).min_h(chrome.px(40.)).rounded(control())
-                    .when(self.at_keys(at), |row| row.bg(rgb(RAISED)))
-                    .child(div().flex_none().text_size(chrome.px(13.)).child(row.label()))
-                    .child(viewer.setting(row, chrome, cx))
-            })),
+            None => div().flex().flex_col().children(self.tab.rows().iter().enumerate().map(|(at, &row)| {
+                div().py(px(2.)).when(at > 0, |line| line.border_t_1().border_color(rgb(HAIRLINE)))
+                    .child(div().flex().items_center().justify_between().gap_4().px_2().mx(px(-8.)).min_h(chrome.px(44.)).rounded(control())
+                        .when(self.at_keys(at), |row| row.bg(rgb(RAISED)))
+                        .child(div().flex_none().text_size(chrome.px(13.)).child(row.label()))
+                        .child(viewer.setting(row, chrome, cx)))
+            })).px_2(),
         };
         let body = div().flex().flex_col().gap_2()
             .child(div().id("settings-body").flex_1().min_h_0().overflow_y_scroll().child(body))

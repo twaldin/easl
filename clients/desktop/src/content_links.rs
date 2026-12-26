@@ -688,7 +688,6 @@ impl Viewer {
             && self.tool == Tool::Select
             && !self.space_down
             && self.drag.is_none()
-            && self.open_menu.is_none()
             && self.viewport(window).contains(at)
             && !self.dialogs().into_iter().any(|open| open)
             && self

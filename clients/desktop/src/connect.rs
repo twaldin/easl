@@ -1,17 +1,17 @@
 use super::icons;
-use super::style::control;
+use super::style::{self, control};
 use super::{ChromeTextSize, LIST_ROW, Viewer, chrome_heading, input_handler, list_row, modal, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::{BOARD, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, rgb};
+use crate::palette::{BOARD, DONE, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, rgb, tint};
 use super::board_tabs::Last;
 use crate::text_input::{self, Commit, Composition, Key, LINE, LINE_BYTES, TextInput, Waiting};
 #[cfg(unix)]
 use crate::{Launch, Source};
 use easl_desktop::{BoardTarget, Link, Relay};
 use gpui::{
-    Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Window, div, prelude::*,
-    px, };
+    BoxShadow, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Window, div, point, prelude::*, px,
+};
 use serde::{Deserialize, Serialize};
 use smol::channel::{Receiver, Sender};
 use std::{
@@ -56,11 +56,20 @@ impl HostKey {
         }
     }
 
-    fn label(&self) -> &str {
+    /// What to call this machine, if nothing better is known: neither who signs in there nor its port.
+    fn title(&self) -> &str {
         match self {
-            Self::Local { .. } => "Local easld",
-            Self::Ssh { target, .. } => target,
-            Self::Relay => "Custom relay",
+            Self::Local { .. } => Method::Local.label(),
+            Self::Ssh { target, .. } => machine(target),
+            Self::Relay => "Custom Connection",
+        }
+    }
+
+    /// Where it is, if that is more than its name says.
+    pub(super) fn address(&self) -> Option<&str> {
+        match self {
+            Self::Ssh { target, .. } => Some(target),
+            _ => None,
         }
     }
 
@@ -70,7 +79,7 @@ impl HostKey {
             #[cfg(unix)]
             Self::Local { socket } => Ok(Link::Socket(socket.clone())),
             #[cfg(not(unix))]
-            Self::Local { .. } => Err("Local easld needs a Unix socket on this platform.".into()),
+            Self::Local { .. } => Err("Boards on this computer need Linux or macOS.".into()),
             Self::Ssh { target, socket } => {
                 Relay::ssh("ssh", target, socket.as_deref()).map(Link::Relay)
             }
@@ -79,14 +88,36 @@ impl HostKey {
     }
 }
 
+/// The machine of an SSH `target`: `ssh://user@machine:22` or `user@machine`.
+fn machine(target: &str) -> &str {
+    let whole = target.strip_prefix("ssh://").unwrap_or(target);
+    let place = whole.rsplit_once('@').map_or(whole, |(_, place)| place);
+    if let Some((address, _)) = place.strip_prefix('[').and_then(|place| place.split_once(']')) {
+        return address;
+    }
+    match place.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && port.bytes().all(|byte| byte.is_ascii_digit()) => name,
+        _ => place,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Recent {
+pub(super) struct Recent {
     #[serde(flatten)]
-    host: HostKey,
+    pub(super) host: HostKey,
+    /// What a machine that is reached by a bare address calls itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     board: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     roots: Vec<String>,
+}
+
+impl Recent {
+    pub(super) fn title(&self) -> &str {
+        self.name.as_deref().unwrap_or(self.host.title())
+    }
 }
 
 fn absolute(var: &str) -> Option<PathBuf> {
@@ -187,6 +218,7 @@ fn record_recent(path: &Path, mut recent: Recent) -> io::Result<()> {
         if entries.first().is_some_and(|old| {
             old.host == recent.host
                 && old.board == recent.board
+                && (recent.name.is_none() || recent.name == old.name)
                 && (recent.roots.is_empty() || recent.roots.first() == old.roots.first())
         }) {
             return false;
@@ -200,7 +232,10 @@ fn record_recent(path: &Path, mut recent: Recent) -> io::Result<()> {
             recent.roots.append(&mut old.roots);
             recent.roots.truncate(RECENT_LIMIT);
         }
-        entries.retain(|row| row.host != recent.host);
+        if let Some(old) = entries.iter().position(|row| row.host == recent.host) {
+            let old = entries.remove(old);
+            recent.name = recent.name.take().or(old.name);
+        }
         entries.insert(0, recent);
         entries.truncate(RECENT_LIMIT);
         true
@@ -253,8 +288,17 @@ pub(crate) fn atomic_private_write(path: &Path, dir: &Path, bytes: &[u8]) -> io:
     result
 }
 
+fn forget_recent(path: &Path, host: &HostKey) -> io::Result<()> {
+    update_recents(path, |entries| {
+        let count = entries.len();
+        entries.retain(|row| row.host != *host);
+        entries.len() != count
+    })
+}
+
 enum RecentOp {
     Record(Recent),
+    Forget(HostKey),
     Refresh(Sender<Vec<Recent>>),
 }
 
@@ -270,6 +314,11 @@ impl Recents {
                     match op {
                         RecentOp::Record(recent) => {
                             if let Err(error) = record_recent(&path, recent) {
+                                eprintln!("Couldn't save recent hosts: {error}");
+                            }
+                        }
+                        RecentOp::Forget(host) => {
+                            if let Err(error) = forget_recent(&path, &host) {
                                 eprintln!("Couldn't save recent hosts: {error}");
                             }
                         }
@@ -366,7 +415,7 @@ fn reach_local(socket: &Path, daemon: &crate::daemon_spawn::Daemon) -> Result<()
     if Local::detect().path.as_deref() == Some(socket) {
         return daemon.start(socket);
     }
-    Err(format!("No easld answers at {}.", socket.display()))
+    Err(format!("Nothing answers at {}.", socket.display()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -381,9 +430,9 @@ impl Method {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Local => "Local easld",
-            Self::Ssh => "SSH host",
-            Self::Relay => "Custom relay",
+            Self::Local => "This Computer",
+            Self::Ssh => "Over SSH",
+            Self::Relay => "Command",
         }
     }
 
@@ -406,9 +455,9 @@ enum FieldName {
 impl FieldName {
     fn label(self) -> &'static str {
         match self {
-            Self::Target => "SSH target",
-            Self::Socket => "Host socket (optional)",
-            Self::Command => "Relay command",
+            Self::Target => "Machine",
+            Self::Socket => "Socket (optional)",
+            Self::Command => "Command",
         }
     }
 
@@ -495,6 +544,7 @@ impl Connect {
     pub(super) fn fixture_recent_socket(&mut self, socket: &str) {
         self.recents.push(Recent {
             host: HostKey::Local { socket: socket.into() },
+            name: None,
             board: Some("brd_keyboard".into()),
             roots: Vec::new(),
         });
@@ -663,12 +713,13 @@ impl Connect {
             }
             let text = |name: FieldName| self.fields[name as usize].input.text();
             let host = match self.method {
-                Method::Local => return Err("Local easld is unavailable on Windows.".into()),
+                Method::Local => return Err("Boards on this computer need Linux or macOS.".into()),
                 Method::Ssh => HostKey::ssh(text(FieldName::Target), text(FieldName::Socket)),
                 Method::Relay => HostKey::Relay,
             };
             Recent {
                 host,
+                name: None,
                 board: self.relay_board.clone(),
                 roots: Vec::new(),
             }
@@ -684,6 +735,9 @@ impl Connect {
         let focused = self.focused() == Some(name);
         div()
             .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
             .child(
                 div()
                     .text_size(chrome.px(12.))
@@ -727,25 +781,14 @@ impl Connect {
 
     pub(super) fn render(&self, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
         let linked = self.switching;
-        let title = if linked {
-            "Switch Host"
-        } else {
-            "Connect to Host"
-        };
-        let hint = if linked {
-            "Esc to dismiss"
-        } else {
-            "Esc to quit"
-        };
-        let buttons = Method::ALL.into_iter().map(|method| {
-            button(
-                method.label(),
-                self.focus == Focus::Method(method),
-                self.method == method,
-            )
-            .h(chrome.px(32.))
-            .text_size(chrome.px(13.))
+        let title = if linked { "Connect to a Machine" } else { "Choose a Machine" };
+        let methods = Method::ALL.into_iter().map(|method| {
+            style::choice(self.method == method, chrome)
             .flex_1()
+            .h(chrome.px(26.))
+            .border_1()
+            .border_color(tint(FOCUS_RING, if self.focus == Focus::Method(method) { 255 } else { 0 }))
+            .child(method.label())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |viewer, e: &MouseDownEvent, _, cx| {
@@ -760,32 +803,24 @@ impl Connect {
                 }),
             )
         });
-        let local = (self.method == Method::Local).then(|| {
-            #[cfg(unix)]
-            let status = if self.local.ready {
-                "Ready"
-            } else {
-                self.local.installed.needs().unwrap_or("Connect to start easld")
-            };
-            #[cfg(not(unix))]
-            let status = "Unavailable on Windows";
-            div()
-                .flex()
-                .gap_2()
-                .items_center()
-                .text_size(chrome.px(12.))
-                .child(div().flex_none().child(status))
-                .children(self.local.path.as_ref().map(|path| {
-                    div()
-                        .truncate()
-                        .text_color(rgb(MUTED))
-                        .child(path.display().to_string())
-                }))
-        });
-        let label = if cfg!(unix) && self.method == Method::Local && !self.local.ready {
-            "Start local host"
+        let local = self.method == Method::Local;
+        #[cfg(unix)]
+        let (ready, state) = (self.local.ready, if self.local.ready {
+            "Ready"
         } else {
-            "Connect"
+            self.local.installed.needs().unwrap_or("Not running")
+        });
+        #[cfg(not(unix))]
+        let (ready, state) = (false, "Unavailable on Windows");
+        let label = if cfg!(unix) && local && !ready { "Start" } else { "Connect" };
+        let says = if let Some(error) = &self.error {
+            Some(div().text_color(rgb(ERROR)).child(error.clone()))
+        } else if self.pending {
+            Some(div().child("Connecting…"))
+        } else {
+            local.then(|| div().flex().items_center().gap_2()
+                .child(div().size(px(6.)).rounded_full().bg(rgb(if ready { DONE } else { MUTED })))
+                .child(state))
         };
         let connect = button(label, self.focus == Focus::Submit, true)
             .h(chrome.px(32.))
@@ -809,8 +844,9 @@ impl Connect {
                 .child(
                     div()
                         .text_size(chrome.px(12.))
+                        .pt_1()
                         .text_color(rgb(MUTED))
-                        .child("Recent Hosts"),
+                        .child("Recent"),
                 )
                 .child(
                     div()
@@ -825,12 +861,13 @@ impl Connect {
                         .children(self.recents.iter().enumerate().map(|(row, entry)| {
                             let detail = match &entry.host {
                                 HostKey::Local { socket } => socket.display().to_string(),
-                                HostKey::Ssh { socket, .. } => socket
-                                    .clone()
-                                    .unwrap_or_else(|| "SSH · default socket".into()),
-                                HostKey::Relay => "Enter a command to reconnect".into(),
+                                HostKey::Ssh { target, socket: None } => target.clone(),
+                                HostKey::Ssh { target, socket: Some(socket) } => format!("{target} · {socket}"),
+                                HostKey::Relay => "Asks for its command".into(),
                             };
+                            let icon = if matches!(entry.host, HostKey::Local { .. }) { icons::HOST } else { icons::LINK };
                             list_row(self.focus == Focus::Recent(row))
+                                .child(icon.draw(chrome.px(16.), MUTED))
                                 .h(chrome.px(LIST_ROW))
                                 .child(
                                     div()
@@ -840,7 +877,7 @@ impl Connect {
                                             div()
                                                 .truncate()
                                                 .text_size(chrome.px(13.))
-                                                .child(short_line(entry.host.label())),
+                                                .child(short_line(entry.title())),
                                         )
                                         .child(
                                             div()
@@ -869,16 +906,8 @@ impl Connect {
         let panel = div()
             .max_w(chrome.px(480.))
             .min_h_0()
-            .child(chrome_heading(
-                div()
-                    .text_size(chrome.px(15.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title),
-                hint,
-                chrome,
-            ))
-            .child(div().flex().gap_2().children(buttons))
-            .children(local)
+            .child(chrome_heading(title, chrome))
+            .child(style::well().flex_none().children(methods))
             .children(
                 self.method
                     .fields()
@@ -886,21 +915,9 @@ impl Connect {
                     .map(|&name| self.render_field(name, chrome, cx)),
             )
             .child(
-                div().flex().items_center().gap_2().child(connect).child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .min_h(chrome.px(20.))
-                        .text_size(chrome.px(12.))
-                        .text_color(rgb(if self.error.is_some() { ERROR } else { MUTED }))
-                        .child(self.error.clone().unwrap_or_else(|| {
-                            if self.pending {
-                                "Connecting…".into()
-                            } else {
-                                String::new()
-                            }
-                        })),
-                ),
+                div().flex_none().flex().items_center().gap_3()
+                    .child(div().min_w_0().flex_1().text_size(chrome.px(12.)).text_color(rgb(MUTED)).children(says))
+                    .child(connect),
             )
             .children(recent);
         modal(panel, 56., cx, |viewer| {
@@ -917,7 +934,7 @@ impl Connect {
     }
 }
 
-/// A dialog's button, `lit` if it is the one to press or the choice that is on.
+/// A dialog's button, `lit` if it is the one to press.
 pub(super) fn button(label: impl Into<SharedString>, focused: bool, lit: bool) -> Div {
     div()
         .flex_none()
@@ -928,10 +945,14 @@ pub(super) fn button(label: impl Into<SharedString>, focused: bool, lit: bool) -
         .justify_center()
         .rounded(control())
         .border_1()
-        .border_color(rgb(if focused { FOCUS_RING } else if lit { HIGHLIGHT } else { RAISED }))
-        .bg(rgb(if lit { HIGHLIGHT } else { RAISED }))
-        .hover(|b| b.bg(rgb(HIGHLIGHT)))
-        .text_color(rgb(INK))
+        .border_color(rgb(if focused { FOCUS_RING } else if lit { INK } else { HAIRLINE }))
+        .when(focused, |b| b.shadow(vec![BoxShadow {
+            color: rgb(FOCUS_RING).into(), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false,
+        }]))
+        .bg(rgb(if lit { INK } else { RAISED }))
+        .hover(|b| if lit { b.opacity(0.9) } else { b.bg(rgb(HIGHLIGHT)) })
+        .text_color(rgb(if lit { BOARD } else { INK }))
+        .when(lit, |b| b.font_weight(gpui::FontWeight::MEDIUM))
         .text_size(px(13.))
         .cursor_pointer()
         .child(label.into())
@@ -940,6 +961,8 @@ pub(super) fn button(label: impl Into<SharedString>, focused: bool, lit: bool) -
 pub(super) struct Connection {
     pub(super) sheet: Option<Connect>,
     pub(super) enabled: bool,
+    /// The machines that were used last, as the file had them when the host menu last asked.
+    pub(super) machines: Vec<Recent>,
     recents: Option<Recents>,
     requested_board: Option<String>,
     pub(super) host: Option<HostKey>,
@@ -951,6 +974,7 @@ impl Connection {
     pub(super) fn new(enabled: bool, recent_dir: Option<&Path>) -> Self {
         Self {
             enabled,
+            machines: Vec::new(),
             recents: recent_dir.map(|dir| Recents::new(dir.join("recent.json"))),
             sheet: None,
             requested_board: None,
@@ -966,6 +990,38 @@ impl Connection {
 
     pub(super) fn local(&self) -> bool {
         matches!(self.host, Some(HostKey::Local { .. }))
+    }
+
+    /// What to call the machine that the window is on.
+    pub(super) fn title(&self) -> &str {
+        let Some(host) = &self.host else { return "No Machine" };
+        self.machines.iter().find(|row| row.host == *host).map_or(host.title(), Recent::title)
+    }
+
+    /// Whether only the machine itself can say what it is called.
+    pub(super) fn nameless(&self) -> bool {
+        self.host.as_ref().and_then(HostKey::address).is_some_and(|target| machine(target).parse::<std::net::IpAddr>().is_ok())
+            && self.machines.iter().all(|row| Some(&row.host) != self.host.as_ref() || row.name.is_none())
+    }
+
+    pub(super) fn call(&mut self, host: &HostKey, name: String) {
+        let Some(row) = self.machines.iter_mut().find(|row| row.host == *host) else { return };
+        row.name = Some(name);
+        if let Some(recents) = &self.recents {
+            recents.record(row.clone());
+        }
+    }
+
+    pub(super) fn forget(&mut self, host: HostKey) {
+        self.machines.retain(|row| row.host != host);
+        if let Some(recents) = &self.recents {
+            let _ = recents.0.try_send(RecentOp::Forget(host));
+        }
+    }
+
+    /// The machines that were used last, from the file.
+    pub(super) fn ask_machines(&self) -> Option<Receiver<Vec<Recent>>> {
+        self.recents.as_ref().map(Recents::refresh)
     }
 
     pub(super) fn connect_pending(&self) -> bool {
@@ -994,6 +1050,7 @@ impl Connection {
         if let (Some(recents), Some(host)) = (&self.recents, &self.host) {
             recents.record(Recent {
                 host: host.clone(),
+                name: None,
                 board: board.map(str::to_owned),
                 roots: root
                     .filter(|path| self.local() && Path::new(path).is_absolute())
@@ -1278,33 +1335,33 @@ impl Viewer {
         }
     }
 
-    pub(super) fn host_pill(&self, cx: &Context<Self>) -> Div {
-        let label = self.connection.host.as_ref().map_or("Host", HostKey::label);
-        let chrome = self.chrome_text();
-        div()
-            .flex_none()
-            .max_w(chrome.px(160.))
-            .px_2()
-            .h(chrome.px(24.))
-            .rounded(control())
-            .flex()
-            .gap(px(6.))
-            .items_center()
-            .hover(|pill| pill.bg(rgb(HIGHLIGHT)))
-            .cursor_pointer()
-            .text_size(chrome.px(13.))
-            .text_color(rgb(MUTED))
-            .child(icons::HOST.draw(chrome.px(16.), MUTED))
-            .child(div().min_w_0().truncate().child(short_line(label)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|viewer, e: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if e.click_count == 1 {
-                        viewer.open_connect(window, cx);
-                    }
-                }),
-            )
+    pub(super) fn add_machine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_connect(window, cx);
+        if let Some(sheet) = &mut self.connection.sheet {
+            sheet.select(Method::Ssh);
+        }
+    }
+
+    /// Goes to the machine `host`: to its board that has a tab, else over a new link.
+    pub(super) fn go_to_machine(&mut self, host: &HostKey, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(link) = host.build("") && self.activate_board(&link, None, window, cx) {
+            return cx.notify();
+        }
+        self.edit_machine(host, window, cx);
+        let Some(sheet) = &mut self.connection.sheet else { return };
+        sheet.recents.clone_from(&self.connection.machines);
+        // One on this computer that does not run yet is started.
+        let runs = !matches!(host, HostKey::Local { socket } if !socket.exists());
+        let row = sheet.recents.iter().position(|row| runs && row.host == *host);
+        self.submit_host(row, window, cx);
+    }
+
+    /// Opens the connection sheet, filled in with `host`.
+    pub(super) fn edit_machine(&mut self, host: &HostKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_connect(window, cx);
+        if let Some(sheet) = &mut self.connection.sheet {
+            sheet.fill(host);
+        }
     }
 
     fn submit_host(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1472,6 +1529,7 @@ mod tests {
                 target: format!("tim@host-{index}"),
                 socket: None,
             },
+            name: None,
             board: Some(format!("brd_{index}")),
             roots: Vec::new(),
         }
@@ -1491,6 +1549,7 @@ mod tests {
             &path,
             Recent {
                 host: HostKey::Relay,
+                name: None,
                 board: None,
                 roots: Vec::new(),
             },
@@ -1516,6 +1575,7 @@ mod tests {
             host: HostKey::Local {
                 socket: socket.into(),
             },
+            name: None,
             board: root.map(|_| "brd_test".into()),
             roots: root.map(str::to_owned).into_iter().collect(),
         };

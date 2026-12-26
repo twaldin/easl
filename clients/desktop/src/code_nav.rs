@@ -565,7 +565,7 @@ impl Listing {
         let panel = div()
             .max_w(chrome.px(640.))
             .text_size(chrome.px(15.))
-            .child(chrome_heading(title, "Esc to dismiss", chrome))
+            .child(chrome_heading(title, chrome))
             .child(field(filter, composition.composing(), "Filter", chrome, cx))
             .child(rows);
         modal(panel, 56., cx, |viewer| viewer.switcher = None)

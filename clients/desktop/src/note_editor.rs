@@ -1387,7 +1387,7 @@ impl Viewer {
     /// Leaves what is typed once something else has the keys, or another tile is selected.
     pub(super) fn settle_text(&mut self) {
         // A menu of the window acts on what is typed.
-        let dialogs = self.dialogs().into_iter().filter(|open| *open).count() > usize::from(self.open_menu.is_some());
+        let dialogs = self.dialogs().into_iter().filter(|open| *open).count() > usize::from(self.bar_menu_open());
         let Some(editor) = &mut self.edits.texts.open else { return };
         let mut elsewhere = dialogs || self.drawer || self.tool != Tool::Select && self.tool != Tool::Move
             || self.composer.focused() || self.terminals.typing().is_some() || !matches!(self.answering.keys(), Keys::Browse);

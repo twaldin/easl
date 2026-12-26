@@ -8,6 +8,8 @@ mod ink;
 mod instance;
 #[cfg(target_os = "linux")]
 mod keyboard;
+#[cfg(target_os = "linux")]
+mod motion;
 #[cfg_attr(not(target_os = "linux"), path = "offscreen_absent.rs")]
 mod offscreen;
 mod palette;
@@ -205,7 +207,10 @@ fn main() -> ExitCode {
         // Grayscale like macOS: subpixel text fringes light ink on the near-black board with color.
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
         #[cfg(target_os = "linux")]
-        settings::add_fonts(cx);
+        {
+            settings::add_fonts(cx);
+            motion::follow(cx);
+        }
         let bounds = Bounds::centered(None, size(px(960.), px(660.)), cx);
         let window = match cx.open_window(
             WindowOptions {

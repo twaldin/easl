@@ -162,7 +162,7 @@ To turn the daily look off, use **Look for updates** in **Easl ▸ Settings…**
 
 ### Connect to a host
 
-Without flags, the app goes back to the host you left, local or over SSH, and to its open board tabs in their order, with the board where you last had it. A board that was closed meanwhile is left out. If the host does not answer, **Connect to Host** opens with that host filled in, and closes by itself if the host answers before you touch it. A custom relay is not saved, since its command can hold a password. Enter it again.
+Without flags, the app goes back to the host you left, local or over SSH, and to its open board tabs in their order, with the board where you last had it. A board that was closed meanwhile is left out. If the host does not answer, **Choose a Machine** opens with that host filled in, and closes by itself if the host answers before you touch it. A custom relay is not saved, since its command can hold a password. Enter it again.
 
 On Linux and macOS there is one window per desktop. If you start the app again, the open window comes forward. With `--ssh`, `--socket`, `--relay`, `--connect`, or `--board`, that window opens what you asked for. `--reply` and `--no-recent` always open a window of their own, and `--no-recent` neither reads nor saves hosts, tabs, and views.
 
@@ -170,11 +170,13 @@ The first time, and whenever `$EASL_SOCKET` is set, the app opens the local host
 
 If neither socket answers, the desktop starts `easld --home <default home> --own-terminals` and waits up to five seconds for the socket. It stops only the child it started when you quit. It never manages a system service. It uses the `easld` that came with it, next to `easl-desktop`. An app without one, such as a build from source, looks in the absolute directories on `PATH` and in `~/.local/bin`. To use another, set `EASL_DAEMON_BIN` to the absolute path of the executable. From a source checkout you can build it with `cd easld && go build -o "$HOME/.local/bin/easld" ./cmd/easld`.
 
-Without `easld`, the app starts at **SSH host**, and **Local easld** says what is missing. If startup fails, **Connect to Host** shows the reason. Use **Start local host** to retry or choose another host. On Windows use SSH or a relay. `--connect` opens the launcher without starting a daemon.
+Without `easld`, the app starts at **Over SSH**, and **This Computer** says what is missing. If startup fails, **Choose a Machine** shows the reason. Use **Start** to retry or choose another host. On Windows use SSH or a relay. `--connect` opens the launcher without starting a daemon.
 
-Choose the detected local socket on Unix, enter an SSH target and optional host socket path, or enter a custom relay command. To switch hosts, click the host in the footer or choose **Board ▸ Open Remote…**. Pass `--connect` to show the launcher at startup even if a local host is ready.
+Choose the detected local socket on Unix, enter an SSH target and optional host socket path, or enter a custom relay command. Pass `--connect` to show the launcher at startup even if a local host is ready.
 
-Use Tab and Shift+Tab to move between controls, ↑/↓ to move through recent hosts, and Enter to activate or connect. Esc dismisses Switch Host or closes the unlinked launcher.
+Use Tab and Shift+Tab to move between controls, ↑/↓ to move through recent hosts, and Enter to activate or connect. Esc dismisses the sheet, or quits an app that is on no host yet.
+
+Click the machine's name at the right end of the footer for its menu. It says whether the app is connected, and lists the boards that are open there and the machines you used, each a click away. **Add Machine…** (also **File ▸ Open Remote…**) connects to a new one, **Connection Settings…** changes the way to the one that shows, and **Forget Machine** takes another one off the list. A machine that you entered by its IP address goes by its own name once the app has reached it.
 
 The launcher keeps up to 12 recent hosts and up to 12 recent board folders per local socket. It saves SSH targets and socket paths, but never saves a custom relay command or the contents of a board. Re-enter the command when you reopen a recent relay. The default file is `~/.config/easl-desktop/recent.json` on Linux (or under `$XDG_CONFIG_HOME`), `~/Library/Application Support/EaslDesktop/recent.json` on macOS, or `%APPDATA%\EaslDesktop\recent.json` on Windows. Set `EASL_DESKTOP_CONFIG_DIR` to an absolute directory to override it. Set it to an empty value or pass `--no-recent` to skip reading and saving recents.
 
@@ -242,7 +244,7 @@ If a board is unreadable or needs a newer format, `easld` refuses to open it. Th
 
 **Easl ▸ Settings…** (Primary+,) sets the theme, fonts, text size, terminal, and prompt bar. Tab moves between its pages, Up and Down between settings, Left and Right between choices. Changes apply at once.
 
-Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/Application Support/EaslDesktop` on macOS, `%APPDATA%\EaslDesktop` on Windows. **Open File** in the Settings window opens it. On Linux the app follows the file while it runs; elsewhere it reads the file at launch. A file with an error changes nothing, and the footer names the error. Every key is optional:
+Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/Application Support/EaslDesktop` on macOS, `%APPDATA%\EaslDesktop` on Windows. **settings.json** in the Settings window opens it. On Linux the app follows the file while it runs; elsewhere it reads the file at launch. A file with an error changes nothing, and the footer names the error. Every key is optional:
 
 ```json
 {
@@ -277,20 +279,22 @@ Tab goes to the next tile in reading order, and Shift+Tab to the one before it, 
 
 **View ▸ Allow Diagonal Board Scrolling** is off by default. Board scrolling follows the dominant axis unless you turn it on. Scrollable tiles get the gesture first and keep its momentum. Space-drag always pans freely in both directions. This choice carries across launches.
 
-**View ▸ Increase Chrome Text Size** steps through 100%, 115%, 130%, and 150%. **Decrease Chrome Text Size** steps back; **Reset Chrome Text Size** returns to 100%. The size carries across launches and does not change board zoom or tile content size.
+**View ▸ Text Size ▸ Increase Chrome Text Size** steps through 100%, 115%, 130%, and 150%. **Decrease Chrome Text Size** steps back; **Reset Chrome Text Size** returns to 100%. The size carries across launches and does not change board zoom or tile content size.
 
-Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actions want the same chord, swap the bindings or cancel. The menus show your current shortcuts. On Linux and Windows the menu strip is in the footer.
+On Linux and Windows the button at the left end of the footer, or F10 while no tile has the keys, opens the app's menu. Set **Bottom bar** to **Full** in Settings to have its **Easl**, **File**, **Edit**, **View**, **Object**, **Draw** and **Code** menus side by side. In any menu, use the arrows, Home, End, Enter and Esc, or type the start of an item's name. → opens a submenu and ← goes back.
+
+Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actions want the same chord, swap the bindings or cancel. The menus show your current shortcuts.
 
 | Menu | Action | Default |
 | --- | --- | --- |
-| Board | Bring to Front | Shift+Primary+] |
-| Board | Send to Back | Shift+Primary+[ |
-| Board | Draw | P |
+| Object | Bring to Front | Shift+Primary+] |
+| Object | Send to Back | Shift+Primary+[ |
+| Draw | Draw | P |
 | File | New Terminal, New Note | Primary+T, Primary+N; Shift added works too on Linux and Windows, also from a terminal |
 | File | Open File… | Primary+O |
 | File | Close Tile | Primary+W; Ctrl+Shift+W too on Linux and Windows, also from a terminal |
 | File | New Board…, Open Board Folder… | Ctrl+Alt+N, Ctrl+Alt+O; Ctrl+Option+Cmd+T, Option+Cmd+O on macOS |
-| Board | Open Board… | Shift+Primary+O |
+| File | Open Board… | Shift+Primary+O |
 | File | Close Board | Unbound |
 | File | Close Window | Shift+Cmd+W on macOS; unbound on Linux and Windows |
 | File | Review Changes | Shift+Primary+R |
@@ -314,15 +318,15 @@ Primary is Cmd on macOS and Ctrl on Linux and Windows. A binding of your own kee
 
 The **Bring to Front** and **Send to Back** menu items move the selection as one undo step, even while you type in a tile. Their keyboard shortcuts do not intercept tile input. **Hide Board Chrome** hides the author marks and extends the canvas into the tab bar, footer, and Prompt dock without moving the camera. The dot grid stays visible. Press the same shortcut or Esc on the canvas to restore the chrome.
 
-Choose **Board ▸ Draw** or press `P` on the canvas. Drag to draw a freehand stroke. In Select, click or drag the ink itself to select or move it. Strokes support copy, paste, delete, undo, and redo.
+Choose **Draw ▸ Draw** or press `P` on the canvas. Drag to draw a freehand stroke. In Select, click or drag the ink itself to select or move it. Strokes support copy, paste, delete, undo, and redo.
 
 **View ▸ Lasso Selection** is off by default and carries across launches. Turn it on to drag a freehand loop from empty canvas in Select mode. Release to select the objects the loop encloses or touches. Hold Shift when starting the loop to toggle those objects without clearing the rest. Esc cancels the loop. Turn the setting off to use a rectangular marquee again.
 
-**Board ▸ Enter Group** dims the canvas outside the group's padded frame. The title band and gaps between members stay bright. Clicks, marquee selection, and **Select All** are still limited to members. Use **View ▸ Exit Group** or Esc to return to the board. **Paste** and **Duplicate Selection** each take one undo step and skip terminals and questions. Duplicate does not change the clipboard. Use **Board ▸ Copy Object ID** for IDs, or **Edit ▸ Copy Note as Markdown** for a note's source.
+**Object ▸ Enter Group** dims the canvas outside the group's padded frame. The title band and gaps between members stay bright. Clicks, marquee selection, and **Select All** are still limited to members. Use **Object ▸ Exit Group** or Esc to return to the board. **Paste** and **Duplicate Selection** each take one undo step and skip terminals and questions. Duplicate does not change the clipboard. Use **Object ▸ Copy Object ID** for IDs, or **Edit ▸ Copy Note as Markdown** for a note's source.
 
 When you copy and paste in the same window on the same board, **Paste** keeps the same tile settings as **Duplicate Selection**. The viewer remembers the source board without writing it to the clipboard. For other clipboard content, **Paste** limits paths and leaves out settings such as HTML network access, browser profiles, and Git refs. The footer reports what Paste left out or skipped, using counts when the list is long. If Paste or Duplicate moves the camera, use **View ▸ Back** to return to the previous view.
 
-Use **Edit ▸ Align** commands with two or more movable objects. **Distribute Horizontally** and **Distribute Vertically** make gaps equal between three or more movable objects. Each command takes one undo step.
+Use the **Object ▸ Align** commands with two or more movable objects. **Distribute Horizontally** and **Distribute Vertically** make gaps equal between three or more movable objects. Each command takes one undo step.
 
 **Edit ▸ Mention** adds the selection to the Prompt dock. Click the overflow count to see, scroll, and remove chips beyond the first three. **Remove Last Mention** removes the newest chip. **Clear Mentions** removes all chips. **Paste Mentions into Terminal** pastes into the terminal you're typing in or the first Prompt target, at any board zoom and without submitting the input. If you haven't chosen a target and the dock has none, Paste Mentions falls back to a selected or available terminal.
 
@@ -401,7 +405,7 @@ Each installation has an ID in `client-id`, beside `settings.json`. A second cop
 
 ### Right-click menus
 
-Right-click the board, a tile, a drawing, a group or a selection for the commands that apply there. Each item shows its shortcut. The Menu key opens the same menu for the selection, and so does Shift+F10 while no tile has the keys. In a menu, use the arrows, Enter and Esc, or type the start of an item's name.
+Right-click the board, a tile, a drawing, a group or a selection for the commands that apply there. Each item shows its shortcut. The Menu key opens the same menu for the selection, and so does Shift+F10 while no tile has the keys.
 
 A terminal program that uses the mouse, and a web page, get the right button themselves. Hold Shift to get the menu instead.
 
@@ -459,7 +463,7 @@ In a terminal, Ctrl+W belongs to the shell on Linux and Windows. Press Ctrl+Shif
 
 An intervening host edit or deletion can cancel the drag or cause the host to refuse the release. The footer reports the outcome and the viewer shows the host's geometry. If the connection ends before the reply arrives, the viewer does not retry the write. Reconnect to see what the host saved.
 
-Use **+**, `b`, or **Board ▸ Open Board…** to list open boards on the connected host. Type to filter by title or ID. Move with ↑/↓ or Ctrl+P/Ctrl+N (`k`/`j` with an empty filter), then press Enter or click a board. Press Esc or click outside to dismiss. The first visit fits the board if no viewport was saved.
+Use **+**, `b`, or **File ▸ Open Board…** to list open boards on the connected host. Type to filter by title or ID. Right-click a tab to close it or the others, or to copy the path of its folder. A middle click closes a tab too. Move with ↑/↓ or Ctrl+P/Ctrl+N (`k`/`j` with an empty filter), then press Enter or click a board. Press Esc or click outside to dismiss. The first visit fits the board if no viewport was saved.
 
 Board picker shortcuts don't take keys away from the ask composer. An answer draft stays with its board; review it if the board or ask changed before sending.
 
@@ -505,7 +509,7 @@ Multi-object moves and deletes, grouping, and ungrouping each use one undoable `
 
 ### Step through a board
 
-Press Ctrl+Alt+Arrow, or Ctrl+Alt+H, J, K, or L for left, down, up, or right (Cmd+Option on macOS), from the board or from inside a tile, or choose **View ▸ Step Left**, **Step Right**, **Step Up**, or **Step Down**. Left and Right follow `next_step` arrows backward and forward. Step Right from a group starts its walkthrough. With nothing selected, it starts the walkthrough nearest the center of the view. At either end, the view stays put.
+Press Ctrl+Alt+Arrow, or Ctrl+Alt+H, J, K, or L for left, down, up, or right (Cmd+Option on macOS), from the board or from inside a tile, or choose **Step Left**, **Step Right**, **Step Up**, or **Step Down** in **View ▸ Step Through the Board**. Left and Right follow `next_step` arrows backward and forward. Step Right from a group starts its walkthrough. With nothing selected, it starts the walkthrough nearest the center of the view. At either end, the view stays put.
 
 Without a walkthrough in that direction, the step picks a tile by position and prefers tiles in the same row or column. The opposite arrow reverses a geometric step unless an authored edge or boundary takes priority. A step selects its destination and gives typing to a live terminal or browser that is ready. Back and Forward restore the selection without giving a tile typing.
 
@@ -529,7 +533,7 @@ Press `h`, or click **Work** in the footer, to open the work panel beside the bo
 - **Agents** lists every terminal with an agent: what it does, and for how long. Who has waited longest for you comes first. Idle agents come last.
 - **Pull requests** lists your open pull requests, if the board's host has `gh` and you are signed in.
 
-Click a row, or highlight it with ↑/↓ or `k`/`j` and press Enter, to go to its tile or open its page. ←/→ fold a section or a group. Tab moves through a row's buttons, and Enter presses one. Esc closes the panel. A click on the board gives it the keys back, and a click in the panel takes them again. Point at a section's title to move or hide the section. Drag the panel's edge to resize it, and double-click the edge for the default width.
+Click a row, or highlight it with ↑/↓ or `k`/`j` and press Enter, to go to its tile or open its page. ←/→ fold a section or a group. Tab moves through a row's buttons, and Enter presses one. Esc closes the panel. A click on the board gives it the keys back, and a click in the panel takes them again. Right-click a section's title, or click **…** in it, to move or hide the section, and right-click a row for what you can do with it. Drag the panel's edge to resize it, and double-click the edge for the default width.
 
 A highlighted question shows all that its tile does. See [Answer a question](#answer-a-question). A context chip for a tile that is gone says so. Press `n` or Shift+`n` to select the next or previous open question without the panel.
 

@@ -835,11 +835,7 @@ impl Find {
         let panel = div()
             .max_w(chrome.px(480.))
             .text_size(chrome.px(15.))
-            .child(chrome_heading(
-                div().font_weight(gpui::FontWeight::SEMIBOLD).child("Find on board"),
-                "Esc to dismiss",
-                chrome,
-            ))
+            .child(chrome_heading(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Find on Board"), chrome))
             .child(
                 field(&self.query, self.composition.composing(), "Title, kind, group, agent or text", chrome, cx)
                     .justify_between()

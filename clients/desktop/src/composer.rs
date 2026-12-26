@@ -3777,6 +3777,10 @@ impl super::Viewer {
         }
     }
 
+    pub(super) fn has_mentions(&self) -> bool {
+        !self.composer.tokens.is_empty()
+    }
+
     pub(super) fn clear_staged_mentions(&mut self, cx: &mut Context<Self>) {
         if self.composer.clear_mentions() {
             cx.notify();

@@ -433,7 +433,6 @@ impl Inspection {
                         .text_size(chrome.px(TITLE_SIZE))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(format!("{count} selected")),
-                    "Esc to close",
                     chrome,
                 ));
                 modal(panel, 40., cx, |viewer| viewer.inspector = None)
@@ -625,7 +624,6 @@ impl Inspector {
                     .text_ellipsis()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(shown.heading.clone()),
-                "Esc to close",
                 chrome,
             ))
             .child(

@@ -1,9 +1,8 @@
 use super::{Action, ChromeTextSize, Frame, Tool, Viewer, app_menu, pixels};
 use super::app_menu::Asked;
 use super::icons::{self, Icon};
-use super::style::{control, INSET, floating, icon_button};
+use super::style::{self, control, INSET, floating, icon_button};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, TILE, drawing_color, rgb};
-use crate::settings;
 use easl_desktop::{DrawingChange, DrawingColor, Fill, Kind};
 use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, prelude::*, px, quad, size, transparent_black};
 
@@ -51,9 +50,7 @@ pub(super) struct Tip(pub(super) SharedString, pub(super) Pixels);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let tip = floating(div()).font_family(settings::ui_font()).rounded(control()).px_2().py_1().text_size(self.1).max_w(px(480.)).child(self.0.clone());
-        // GPUI puts it at the pointer's tip: this is clear of the pointer, and of what is beside the button.
-        div().pt(px(22.)).pb(px(6.)).child(tip)
+        style::bubble(self.0.clone(), self.1)
     }
 }
 
@@ -91,14 +88,14 @@ impl Layout {
 
 impl Viewer {
     fn drawing_toolbar_layout(&self, viewport: Frame) -> Option<Layout> {
-        // A context menu is over the board, not instead of it.
+        // A menu is over the board, not instead of it.
         if self.hide_board_chrome
-            || self.context_menu.is_none() && self.dialogs().into_iter().any(|open| open)
+            || self.menu.is_none() && self.dialogs().into_iter().any(|open| open)
         {
             return None;
         }
         let writable = self.writable_scene().is_some()
-            || self.context_menu.is_some() && super::editable(&self.availability, &self.scene).is_some();
+            || self.menu.is_some() && super::editable(&self.availability, &self.scene).is_some();
         Some(Layout::new(viewport, self.chrome_text(), writable, self.styles_apply()))
     }
 
@@ -199,14 +196,15 @@ impl Viewer {
         let writable = self.writable_scene().is_some();
         let actions = [Action::NewTerminal, Action::NewNote, Action::OpenFileAsCode];
         let width = chrome.px(254.).min(pixels(room - 24.));
-        floating(div()).w(width).bg(rgb(TILE)).flex().flex_col().p(px(6.)).text_size(chrome.px(13.)).line_height(chrome.px(20.)).text_color(rgb(INK))
+        style::sheet(div()).w(width).bg(rgb(TILE)).flex().flex_col().p(px(style::ROOM)).text_size(chrome.px(13.)).line_height(chrome.px(20.)).text_color(rgb(INK))
             .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
-            .child(div().px(px(8.)).py(px(4.)).text_color(rgb(MUTED)).child("Board is empty"))
+            .child(div().px(px(8.)).py(px(4.)).text_size(chrome.px(12.)).text_color(rgb(MUTED)).child("Board is empty"))
             .children(actions.into_iter().filter(|_| writable).enumerate().map(|(i, action)| {
-                div().id(("start", i)).flex().justify_between().px(px(8.)).py(px(4.)).rounded(px(5.)).cursor_pointer()
+                div().id(("start", i)).h(chrome.px(28.)).flex().items_center().gap_2().px(px(8.)).rounded(control()).cursor_pointer()
                     .hover(|row| row.bg(rgb(HIGHLIGHT))).active(|row| row.opacity(0.7))
-                    .child(action.label())
-                    .children(self.shortcuts.display(action).map(|key| div().text_color(rgb(MUTED)).child(key)))
+                    .children(app_menu::icon(action).map(|icon| icon.draw(chrome.px(16.), MUTED)))
+                    .child(div().flex_1().child(action.label()))
+                    .children(self.shortcuts.display(action).map(|key| div().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(key)))
                     .on_click(cx.listener(move |viewer, _, window, cx| viewer.dispatch_action(action, Asked::Menu, window, cx)))
             }))
     }
@@ -219,9 +217,7 @@ impl Viewer {
             icon_button(("drawing-tool", i), icon, self.tool == tool, TOOL, chrome)
                 .tooltip(move |_, cx| {
                     let key = viewer.upgrade().and_then(|viewer| viewer.read(cx).shortcuts.display(action));
-                    let label = action.label();
-                    let label = key.map_or_else(|| label.into(), |key| format!("{label} ({key})").into());
-                    cx.new(|_| Tip(label, chrome.px(12.))).into()
+                    cx.new(|_| style::Tip { does: action.label().into(), key: key.map(Into::into), chrome }).into()
                 })
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -236,7 +232,7 @@ impl Viewer {
         let button = |id: usize, label: &'static str, change: fn(&Self, usize) -> DrawingChange| {
             div().id(("drawing-style", id)).size(chrome.px(STYLE)).flex_none().flex().items_center().justify_center()
                 .rounded(control()).cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT)))
-                .tooltip(move |_, cx| cx.new(|_| Tip(label.into(), chrome.px(12.))).into())
+                .tooltip(style::tip(label, None, chrome))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     let change = change(viewer, id);
