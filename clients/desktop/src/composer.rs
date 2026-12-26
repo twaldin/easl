@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 #[path = "composer_disk.rs"]
 mod composer_disk;
+#[path = "composer_old_host.rs"]
+mod old_host;
 
 const MARK: char = '\u{FFFC}';
 const HISTORY_LIMIT: usize = 100;
@@ -45,7 +47,7 @@ const VISIBLE_CHIPS: usize = 3;
 const MENTION_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MENTION_READ_TIMED_OUT: &str = "Reading what is mentioned timed out. Mentions were kept.";
 const MENTION_UNREADABLE: &str = "Couldn't read what is mentioned. Mentions were kept.";
-const MENTION_HOST_TOO_OLD: &str = "Update easl on the board's host to write mentions as text. Mentions were kept.";
+const MENTION_HOST_TOO_OLD: &str = "Update easl on the board's host to write mentions of parts of tiles as text. Mentions were kept.";
 const MENTION_CONTEXT_TOO_LARGE: &str = "Mention context is too large to paste. Mentions were kept.";
 const MENTION_PASTE_TIMEOUT: Duration = Duration::from_secs(10);
 const MENTION_PASTE_PENDING: &str = "Mentions are being pasted into the terminal.";
@@ -3664,7 +3666,7 @@ impl super::Viewer {
             .ok_or("No terminal to paste into. Focus a terminal or choose a prompt target.")?
             .to_owned();
         let (link, epoch) = (self.link, scene.epoch);
-        let text = self.mentions_text(epoch, &target, &self.composer.tokens);
+        let text = self.mentions_text(epoch, &target, &self.composer.tokens, cx);
         let (permit, receipt) = self.composer.track_mention_paste(&target);
         let (written, tab) = (permit.clone(), self.board_tabs.active_key().cloned());
         let pasted = target.clone();
@@ -3703,25 +3705,34 @@ impl super::Viewer {
         Ok(())
     }
 
-    /// What the agent in `target` reads of the things that `tokens` mention, as the host writes it.
-    fn mentions_text(
-        &self, epoch: u64, target: &str, tokens: &[Staged],
-    ) -> impl Future<Output = Result<String, &'static str>> + Send + use<> {
-        let (host, caller) = (self.host.clone(), target.to_owned());
+    /// What the agent in `target` reads of the things that `tokens` mention, as the host writes it, or as this
+    /// app does if they are whole tiles and the host is too old to.
+    fn mentions_text(&self, epoch: u64, target: &str, tokens: &[Staged], cx: &Context<Self>) -> Task<Result<String, &'static str>> {
+        let Some(host) = self.host.clone() else { return Task::ready(Err(MENTION_UNREADABLE)) };
+        let (caller, tiles) = (target.to_owned(), old_host::whole_tiles(tokens));
         let staged = Value::Array(tokens.iter().map(|token| token.wire(&token.id)).collect());
-        async move {
-            let host = host.ok_or(MENTION_UNREADABLE)?;
-            let read = async { Some(host.mentions(epoch, staged, caller).await) };
-            // A request dropped on its deadline before its turn came is never sent.
-            let timeout = async { smol::Timer::after(MENTION_READ_TIMEOUT).await; None };
-            match smol::future::or(read, timeout).await.ok_or(MENTION_READ_TIMED_OUT)? {
+        cx.spawn(async move |this, cx| {
+            let read = async {
+                let text = match host.mentions(epoch, staged, caller.clone()).await {
+                    Ok(text) => text,
+                    Err(TransportError::Server { message, .. }) if message == "unknown method tray.render" => {
+                        let tiles = tiles.ok_or(MENTION_HOST_TOO_OLD)?;
+                        let block = this.read_with(cx, |viewer, _| {
+                            let scene = viewer.scene.as_ref().filter(|scene| scene.epoch == epoch)?;
+                            Some(old_host::Block::new(&tiles, scene, &viewer.composer.root, &caller))
+                        }).ok().flatten().ok_or(MENTION_UNREADABLE)?;
+                        block.text(|id| async { Some(host.note(epoch, id).await.ok()?.markdown) }).await?
+                    }
+                    Err(TransportError::Server { code, .. }) if code == "refused" => return Err(MENTION_CONTEXT_TOO_LARGE),
+                    Err(_) => return Err(MENTION_UNREADABLE),
+                };
                 // What comes after it, of the prompt or of what the user types, starts on its own line.
-                Ok(text) => Ok(text + "\n"),
-                Err(TransportError::Server { message, .. }) if message == "unknown method tray.render" => Err(MENTION_HOST_TOO_OLD),
-                Err(TransportError::Server { code, .. }) if code == "refused" => Err(MENTION_CONTEXT_TOO_LARGE),
-                Err(_) => Err(MENTION_UNREADABLE),
-            }
-        }
+                Ok(text + "\n")
+            };
+            // A request dropped on its deadline before its turn came is never sent.
+            let timeout = async { smol::Timer::after(MENTION_READ_TIMEOUT).await; Err(MENTION_READ_TIMED_OUT) };
+            smol::future::or(read, timeout).await
+        })
     }
 
     /// The mentions to write into a prompt to a terminal that takes none beside it.
@@ -3732,7 +3743,7 @@ impl super::Viewer {
             return Task::ready(Err("The board changed. Nothing was sent."));
         };
         let target = call.params["target"].as_str().unwrap_or_default();
-        cx.background_executor().spawn(self.mentions_text(scene.epoch, target, &call.written))
+        self.mentions_text(scene.epoch, target, &call.written, cx)
     }
 
     pub(super) fn composer_key(
