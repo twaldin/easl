@@ -317,9 +317,9 @@ impl KeptTiles {
         Some(entry.kept.clone())
     }
 
-    /// What this frame does with the tile `id`. `key` is what it shows as far as that is known, and `used` whether
-    /// it has to be there itself.
-    pub(super) fn plan(&mut self, id: &str, key: u64, used: bool, window: &Window) -> Plan {
+    /// What this frame does with the tile `id`. `key` is what it shows as far as that is known, `used` whether
+    /// it has to be there itself, and `can_wait` whether what there was of it does for a few frames.
+    pub(super) fn plan(&mut self, id: &str, key: u64, used: bool, can_wait: bool, window: &Window) -> Plan {
         let (zoom, rests) = (self.camera[2], self.still_for(REST));
         if !self.entries.contains_key(id) {
             self.entries.insert(id.to_owned(), Entry::default());
@@ -332,7 +332,7 @@ impl KeptTiles {
         let there = entry.kept.there(window);
         let turn = if there { self.draws < self.again && entry.drawn <= self.turn } else { self.draws < self.each };
         let waits = entry.waits(zoom, rests, window);
-        let draws = if used || changes && there { Draws::Now } else if turn && waits { Draws::MayWait } else { Draws::Not };
+        let draws = if used || changes && there || waits && !can_wait { Draws::Now } else if turn && waits { Draws::MayWait } else { Draws::Not };
         let kept = there.then(|| entry.kept.clone());
         self.behind |= draws == Draws::Not && entry.waits(zoom, true, window);
         if draws == Draws::MayWait {

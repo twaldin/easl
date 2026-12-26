@@ -5451,6 +5451,8 @@ impl Viewer {
             }
             in_view += usize::from(viewport.intersects(frame));
             let is_tile = !drawing(&object.kind) && object.kind != Kind::Group;
+            // What was painted before a page came is not what there is of it now.
+            let page = matches!(object.kind, Kind::Browser | Kind::Html | Kind::Video);
             let terminal = (object.kind == Kind::Terminal)
                 .then(|| self.terminals.card(&object.id))
                 .flatten();
@@ -5480,7 +5482,7 @@ impl Viewer {
                 let mut face = Face::Blank;
                 let (itself, stale) = if far {
                     let shown = self.miniatures.show(object, spot, version, key);
-                    let kept = if shown.picture.is_none() { self.kept.stand_in(&object.id, window) } else { None };
+                    let kept = if shown.picture.is_none() && !page { self.kept.stand_in(&object.id, window) } else { None };
                     let itself = shown.itself && kept.is_none();
                     face = shown.picture.map(Face::Small).or(kept.map(Face::Kept)).unwrap_or(Face::Blank);
                     (itself, shown.stale)
@@ -5586,7 +5588,7 @@ impl Viewer {
                         || changes_keys.as_deref() == Some(object.id.as_str())
                 );
                 let key = self.tile_key(object, terminal.as_ref(), &art, is_selected);
-                let plan = self.kept.plan(&object.id, key, used, window);
+                let plan = self.kept.plan(&object.id, key, used, !page, window);
                 let instead = (plan.draws != Draws::Now).then(|| overview::Tile {
                     frame,
                     face: plan.kept.map(Face::Kept).or_else(|| self.miniatures.stand_in(object).map(Face::Small)).unwrap_or(Face::Blank),
