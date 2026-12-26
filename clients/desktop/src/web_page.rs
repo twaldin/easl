@@ -62,6 +62,12 @@ const REQUESTS: usize = 512;
 const IN_FLIGHT: usize = 64 * 1024 * 1024;
 /// Input that waits for a page to load.
 const EARLY: usize = 256;
+/// How long a page waits for each next picture while the user is not at it.
+const PACE: Duration = Duration::from_millis(500);
+/// A page that has this many pictures after each other wait never rests: until the user is at it, it
+/// shows only now and then whether it does by now.
+const RESTLESS: u32 = 6;
+const RELOOK: Duration = Duration::from_secs(10);
 
 macro_rules! kit {
     ($($path:literal)+) => {
@@ -258,11 +264,15 @@ pub(super) enum Act {
     /// A file under `root`, at a line, or as it was at `reference`.
     Open { path: String, root: String, line: usize, reference: Option<CodeRef>, reply: Sender<Reply> },
     Label(Option<SharedString>),
+    /// The tile shows the page itself now.
+    Drawn,
 }
 
 pub(super) enum Control {
     /// The board has the tile at another revision.
     Changed,
+    /// Whether the tile is in view.
+    Shown(bool),
     /// How large the tile's body is at 100%, and what it holds.
     Size([f64; 2], f64),
 }
@@ -563,6 +573,13 @@ struct Session {
     touched: AtomicBool,
     /// Whether the browser sends the page's pictures.
     casting: AtomicBool,
+    /// How near the user is, and what tells that they came to the page.
+    near: Mutex<Near>,
+    came: (Sender<()>, Receiver<()>),
+    /// Told once the page has been laid out.
+    laid_out: (Sender<()>, Receiver<()>),
+    /// The browser's window that the page is in, and whether that shows.
+    window: Mutex<(Option<i64>, bool)>,
     /// How many pixels of the page's window one of the page is. More than one draws text that a zoom
     /// enlarges as sharp as the display is.
     fine: Mutex<f64>,
@@ -579,6 +596,33 @@ struct Session {
     look: Sender<()>,
     /// Closed once the tile shows another page than this one.
     changed: (Sender<()>, Receiver<()>),
+}
+
+/// How near the user is to a page that runs.
+#[derive(Clone, Copy, Default)]
+struct Near {
+    /// Its tile is in view.
+    shown: bool,
+    /// The pointer is on it.
+    pointer: bool,
+    /// It has the keyboard.
+    keys: bool,
+}
+
+impl Near {
+    fn at(self) -> bool {
+        self.shown && (self.pointer || self.keys)
+    }
+
+    fn follow(&mut self, input: &Value) {
+        match input["kind"].as_str() {
+            Some("focus") => self.keys = input["on"] == true,
+            // The pointer leaves a page by a move to nowhere.
+            Some("mouse") => self.pointer = input["x"].as_f64().is_some_and(|x| x >= 0.),
+            Some("scroll") => self.pointer = true,
+            _ => {}
+        }
+    }
 }
 
 /// What a session's own tasks read.
@@ -607,6 +651,10 @@ impl Session {
             seen: AtomicBool::new(false),
             touched: AtomicBool::new(false),
             casting: AtomicBool::new(false),
+            near: Mutex::new(Near { shown: true, ..Near::default() }),
+            came: channel::bounded(1),
+            laid_out: channel::bounded(1),
+            window: Mutex::new((None, true)),
             fine: Mutex::new(1.),
             laid: Mutex::new((None, window)),
             messages: Budget::new(WAITING),
@@ -623,6 +671,57 @@ impl Session {
 
     fn is_live(&self) -> bool {
         self.acts.is_some()
+    }
+
+    /// Has the page draw as much as the user is near.
+    fn approach(&self, change: impl FnOnce(&mut Near)) {
+        let (before, now) = {
+            let mut near = self.near.lock().unwrap();
+            let before = *near;
+            change(&mut near);
+            (before, *near)
+        };
+        if now.at() && !before.at() {
+            let _ = self.came.0.try_send(());
+        }
+        if now.at() && !before.at() || now.shown != before.shown {
+            self.show(now.shown);
+        }
+    }
+
+    /// Whether it is a page in view that the user is not at.
+    fn is_alone(&self) -> bool {
+        let near = *self.near.lock().unwrap();
+        self.video.is_none() && near.shown && !near.at()
+    }
+
+    /// Waits as long as the page is alone, but no longer than `limit`.
+    async fn alone(&self, limit: Duration) {
+        within(limit, async {
+            while self.is_alone() {
+                let _ = self.came.1.recv().await;
+            }
+        }).await;
+    }
+
+    /// Shows the page to its browser, which draws nothing of one that is hidden.
+    fn show(&self, shown: bool) {
+        let mut window = self.window.lock().unwrap();
+        if std::mem::replace(&mut window.1, shown) != shown
+            && let Some(id) = window.0
+        {
+            self.page.show(id, shown);
+        }
+    }
+
+    /// Finds the window that [`Self::show`] is about.
+    async fn find_window(self: Arc<Self>) {
+        let Ok(id) = self.page.window().await else { return };
+        let mut window = self.window.lock().unwrap();
+        window.0 = Some(id);
+        if !window.1 {
+            self.page.show(id, false);
+        }
     }
 
     /// Nothing once the user has left.
@@ -964,6 +1063,17 @@ impl Session {
         }
     }
 
+    /// Tells once the page has been laid out with its fonts. What it draws after that may still change it.
+    async fn laid_out(&self) {
+        const LAID: &str = "(async () => { \
+            const frame = () => new Promise(requestAnimationFrame), wait = new Promise((done) => setTimeout(done, 500)); \
+            await Promise.race([document.fonts.ready, wait]); \
+            await Promise.race([frame().then(frame), wait]); })()";
+        if self.is_live() && self.page.call("Runtime.evaluate", json!({"expression": LAID, "awaitPromise": true})).await.is_ok() {
+            let _ = self.laid_out.0.try_send(());
+        }
+    }
+
     /// Goes on answering the page until it is gone.
     async fn serve<T>(self: &Arc<Self>, tasks: &Executor<'static>) -> Result<T, Fault> {
         while let Some(event) = self.page.event().await {
@@ -1039,6 +1149,8 @@ impl Session {
                 self.page.post("Page.handleJavaScriptDialog", json!({"accept": params["type"] == "beforeunload"}));
             }
             "Page.loadEventFired" => {
+                let laid = self.clone();
+                tasks.spawn(async move { laid.laid_out().await }).detach();
                 let scroll = self.memory.lock().unwrap().scroll;
                 if scroll > 0. && self.video.is_none() {
                     self.page.post("Runtime.evaluate", json!({"expression": format!("window.canvasKit?.restoreScroll({scroll})")}));
@@ -1085,7 +1197,7 @@ async fn open(
             Err(reason) => return Err(Fault::Refused(reason.to_string())),
         }
     }
-    let page = Page::open(lease, view, object.allow().to_vec()).await?;
+    let page = Page::open(lease, view, object.allow().to_vec(), acts.is_some()).await?;
     let (session, queues) = Session::new(page, source, object, video, memory, acts);
     session.page.load(&session.path());
     Ok(Opened { session, queues, label: problem })
@@ -1282,6 +1394,15 @@ struct Early {
 }
 
 impl Early {
+    /// Whether the user waits for what they did in the page, which scrolls to where it was `left` twice:
+    /// a turn of the wheel in between would be lost.
+    fn waits(&self, left: f64) -> bool {
+        let scrolls = |input: &Input| matches!(input, Input::ScrollEnd(_)) || matches!(input, Input::Event(event) if event["kind"] == "scroll");
+        let idle = |input: &Input| matches!(input, Input::Event(event)
+            if event["kind"] == "focus" || event["kind"] == "mouse" && event["action"] == "move");
+        self.inputs.iter().any(|input| !idle(input)) && (left <= 0. || !self.inputs.iter().any(scrolls))
+    }
+
     fn hold(&mut self, input: Input) {
         let moves = |input: &Input| matches!(input, Input::Event(event)
             if event["kind"] == "mouse" && matches!(event["action"].as_str(), Some("move" | "drag")));
@@ -1359,7 +1480,6 @@ pub(super) async fn live(
         Ok(None)
     };
     let Some((Opened { session, queues, .. }, video, shown)) = future::or(opening, left).await? else { return Ok(Left::Unseen) };
-    let _ = acts.try_send(Act::Label(None));
     used(session, queues, (inputs, early), output, control, (video, shown)).await
 }
 
@@ -1371,6 +1491,9 @@ async fn used(
 ) -> Result<Left, Fault> {
     let tasks: Executor<'static> = Executor::new();
     let writer = tasks.spawn(session.clone().write_all(queues.writes));
+    if session.video.is_none() {
+        tasks.spawn(session.clone().find_window()).detach();
+    }
     tasks.spawn(session.clone().follow_tile(queues.looks)).detach();
     let (frames, shown) = channel::unbounded();
     let run = run(&session, &tasks, (inputs, early), output.clone(), control, frames, (video, before));
@@ -1397,6 +1520,8 @@ async fn used(
 
 /// The page as the user left it, with a video paused where it was, and whether it opens like that again.
 async fn leave(session: &Session) -> Result<(Drawn, bool), Fault> {
+    // The browser draws no picture of a hidden page.
+    session.show(true);
     session.page.post("Page.stopScreencast", json!({}));
     let mut scrolled = Scrolled::default();
     if session.video.is_none() {
@@ -1448,11 +1573,13 @@ async fn run(
         Input(Option<Input>),
         Control(Option<Control>),
         Event(Option<Event>),
+        Laid,
         Settled,
     }
     let page = &session.page;
     // Until the page has drawn, the tile's still stays up and the user's input waits.
-    let mut ready = false;
+    let (mut ready, mut laid) = (false, false);
+    let left = session.memory.lock().unwrap().scroll;
     let mut wheel = Wheels::default();
     let settle = Instant::now() + LIVE_SETTLE;
     loop {
@@ -1462,10 +1589,15 @@ async fn run(
                 if ready {
                     future::pending::<()>().await;
                 }
+                if !laid {
+                    let laid = async { let _ = session.laid_out.1.recv().await; Step::Laid };
+                    return future::or(laid, async { Timer::at(settle).await; Step::Settled }).await;
+                }
                 Timer::at(settle).await;
                 Step::Settled
             }),
         ).await;
+        laid |= matches!(step, Step::Laid);
         let told = match step {
             Step::Input(None) | Step::Control(None) => return Ok(if ready { End::Left } else { End::Unseen }),
             Step::Input(Some(input)) if !ready => {
@@ -1483,18 +1615,27 @@ async fn run(
                 session.reshape(&object);
                 None
             }
+            Step::Control(Some(Control::Shown(shown))) => {
+                session.approach(|near| near.shown = shown);
+                None
+            }
             Step::Control(Some(Control::Changed)) => {
                 let _ = session.look.try_send(());
                 None
             }
             Step::Event(None) => return Err(Fault::Gone),
             Step::Event(Some(event)) => session.event(event, tasks),
+            Step::Laid => None,
             Step::Settled => Some(Told::Ready { failed: false }),
         };
+        // Someone who waits for the page gets it as soon as it is there, though it may not have settled.
+        let told = told.or_else(|| (!ready && laid && video.is_none() && early.waits(left)).then_some(Told::Ready { failed: false }));
         match told {
             Some(Told::Ready { failed: true }) => return Err(Fault::Refused(NO_VIDEO.into())),
             Some(Told::Ready { .. }) if !ready => {
                 ready = true;
+                session.act(Act::Label(None));
+                page.prepare();
                 if video.is_none() && !session.seen.load(Ordering::SeqCst)
                     && let Some((before, at)) = before.as_ref().zip(early.press())
                 {
@@ -1558,9 +1699,14 @@ impl Wheels {
 }
 
 async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
-    let focus = matches!(&event, Input::Event(event) if event["kind"] == "focus");
+    if let Input::Event(event) = &event {
+        session.approach(|near| near.follow(event));
+    }
+    // To scroll what is not quite what they saw does no harm.
+    let harmless = matches!(&event, Input::Event(event) if event["kind"] == "focus" || event["kind"] == "scroll")
+        || matches!(event, Input::ScrollEnd(_));
     // A page that its tile shows no more gets nothing either.
-    if session.changed.0.is_closed() || !focus && !session.seen.load(Ordering::SeqCst) {
+    if session.changed.0.is_closed() || !harmless && !session.seen.load(Ordering::SeqCst) {
         return;
     }
     let page = &session.page;
@@ -1614,8 +1760,9 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
 }
 
 /// Shows the page's frames. Each is acknowledged once the viewer has painted it, so a page that
-/// nobody sees draws nothing more, and one that is at rest sends nothing. Ends only with the page,
-/// or if one of its pictures is not one that can be shown: neither would the next ones be.
+/// nobody sees draws nothing more, and one that is at rest sends nothing. One that the user is not at
+/// goes slowly, and stops if it never rests. Ends only with the page, or if one of its pictures is not
+/// one that can be shown: neither would the next ones be.
 async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Output>) -> Fault {
     #[derive(Deserialize)]
     struct Sent {
@@ -1632,7 +1779,7 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
     }
     let format = if session.video.is_some() { ImageFormat::Jpeg } else { ImageFormat::Png };
     let acknowledge = |id: u64| session.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
-    let mut next = None;
+    let (mut next, mut hurried, mut drawn) = (None, 0, false);
     while let Some(mut frame) = match next.take() {
         Some(frame) => Some(frame),
         None => frames.recv().await.ok(),
@@ -1664,7 +1811,23 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
         if done.recv().await == Ok(true) {
             session.seen.store(true, Ordering::SeqCst);
         }
+        if !std::mem::replace(&mut drawn, true) {
+            session.act(Act::Drawn);
+        }
+        session.alone(PACE).await;
         acknowledge(id);
+        if !session.is_alone() {
+            hurried = 0;
+            continue;
+        }
+        next = within(PACE / 4, frames.recv()).await.and_then(Result::ok);
+        hurried = if next.is_some() { hurried + 1 } else { 0 };
+        if hurried == RESTLESS {
+            session.show(false);
+            session.alone(RELOOK).await;
+            session.show(session.near.lock().unwrap().shown);
+            hurried -= 2;
+        }
     }
     Fault::Gone
 }

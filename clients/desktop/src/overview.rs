@@ -173,8 +173,8 @@ impl Contents<'_> {
             Kind::Browser => self.browsers.still(object).map(|image| image.id.0 as u64),
             Kind::Changes => self.changes.version(&object.id),
             Kind::Image => self.images.snapshot(&object.id).map(|image| image.id.0 as u64),
-            Kind::Html | Kind::Video => self.web.still(&object.id).or_else(|| self.images.snapshot(&object.id))
-                .map(|image| image.id.0 as u64),
+            Kind::Html | Kind::Video => self.browsers.still(object).or_else(|| self.web.still(&object.id))
+                .or_else(|| self.images.snapshot(&object.id)).map(|image| image.id.0 as u64),
             _ => None,
         }
     }
@@ -248,6 +248,13 @@ impl Contents<'_> {
                 return Some(None);
             }
         }
+        // A page that runs out of view shows what it did there last.
+        let runs = if rendered { self.browsers.still(object) } else { None };
+        if let Some(image) = runs {
+            let label = if let Art::Local(_, label) = art { label } else { None };
+            art = Art::Local(Some(image.clone()), label);
+        }
+        let stretch = if runs.is_some() { self.browsers.stretch(object) } else { self.web.stretch(object) };
         *snapshot = match &art {
             Art::Local(_, label) => label.clone(),
             _ if !rendered => None,
@@ -267,7 +274,7 @@ impl Contents<'_> {
             }
             Art::Local(Some(image), _) => {
                 pen.fill(body, web_tiles::beside(&object.kind, &image));
-                pen.page(image, body, self.web.stretch(object));
+                pen.page(image, body, stretch);
                 None
             }
             Art::Local(None, _) if self.web.waits(&object.id) => Some(None),

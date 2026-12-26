@@ -4,6 +4,7 @@ use super::browser_dialog::PageDialog;
 use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile, server_of};
 use super::canvas_edit::{ContentZoom, Replay};
 use super::tile_notice::{INSTALL, NEEDS_BROWSER, Notice, sentence};
+use super::web_engine::LIVE;
 use super::web_pictures::{Kept, Store, Taken};
 use super::{
     BODY_ZOOM, CanvasHit, HIGHLIGHT, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
@@ -23,11 +24,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const STREAMS: usize = 4;
-/// The slots after the host's streams are for the one HTML tile that runs, for one before it that is
-/// still ending, and for one that the user went to in between.
+/// The slots after the host's streams are for the HTML tiles and the video that run, and for those before
+/// them that are still ending.
 pub(super) const LOCAL: usize = STREAMS;
 /// The rest is for the web pages that this app draws itself.
-const OWN: usize = LOCAL + 3;
+const OWN: usize = LOCAL + LIVE;
 const SLOTS: usize = OWN + 12;
 /// How long a tile keeps its size before its page is laid out for it: not at each step of a zoom.
 const RESHAPE: Duration = Duration::from_millis(150);
@@ -678,11 +679,6 @@ impl Browsers {
         (LOCAL..OWN).find(|slot| self.jobs[*slot].is_none())
     }
 
-    /// Whether every other page of the viewer's own is gone: one that ended still draws its last still.
-    pub(super) fn local_alone(&self, ticket: u64) -> bool {
-        self.jobs[LOCAL..OWN].iter().flatten().all(|job| job.ticket == ticket)
-    }
-
     /// Shows `picture` where the page of `slot` will be, so that a click there is already the page's.
     pub(super) fn show_early(&mut self, slot: usize, picture: Picture) {
         if let Some(job) = &mut self.jobs[slot] {
@@ -698,12 +694,12 @@ impl Browsers {
         job.picture.take()
     }
 
-    /// Ends the viewer's own page. Its last picture stays until its still is there.
-    pub(super) fn end_local(&mut self) {
-        if self.typing.is_some_and(|ticket| self.is_local(ticket)) {
+    /// Ends the viewer's own page of `ticket`. Its last picture stays until its still is there.
+    pub(super) fn end_local(&mut self, ticket: u64) {
+        if self.typing == Some(ticket) {
             self.blur();
         }
-        for input in self.jobs[LOCAL..OWN].iter().flatten().filter_map(|job| job.input.as_ref()) {
+        if let Some(input) = self.active(ticket).and_then(|job| job.input.as_ref()) {
             input.close();
         }
     }
@@ -1037,7 +1033,21 @@ impl Browsers {
         }
     }
 
+    /// The pointer is over the page of `over` now. Whether another one heard that it left.
+    fn point(&mut self, over: Option<u64>) -> bool {
+        let left = std::mem::replace(&mut self.over, over).filter(|left| over != Some(*left));
+        // What the pointer was on in the page is not under it any more.
+        left.is_some_and(|left| (self.is_local(left) || self.is_own(left))
+            && self.send(left, json!({"kind":"mouse", "action":"move", "x":-1, "y":-1, "clicks":1, "mods":0})))
+    }
+
+    /// Whether the pointer is over the page of `ticket`.
+    pub(super) fn is_over(&self, ticket: u64) -> bool {
+        self.over == Some(ticket)
+    }
+
     pub(super) fn begin_wheel(&mut self, target: Target, event: &ScrollEvent, started: bool) -> Wheel {
+        self.point(Some(target.ticket));
         let gesture = if self.active(target.ticket).is_some_and(|job| job.scroll_gestures) {
             self.next_gesture += 1;
             Some(self.next_gesture)
@@ -1574,13 +1584,8 @@ impl Viewer {
             && !self.drawer
             && self.viewport(window).contains(at);
         let target = if free { self.browser_at(at, true) } else { None };
-        let left = std::mem::replace(&mut self.browsers.over, target.map(|target| target.ticket));
-        if let Some(left) = left.filter(|left| self.browsers.over != Some(*left)) {
-            // What the pointer was on in the page is not under it any more.
-            if self.browsers.is_local(left) || self.browsers.is_own(left) {
-                self.browsers.send(left, json!({"kind":"mouse", "action":"move", "x":-1, "y":-1, "clicks":1, "mods":0}));
-                cx.notify();
-            }
+        if self.browsers.point(target.map(|target| target.ticket)) {
+            cx.notify();
         }
         if let Some(target) = target {
             self.browsers
@@ -1594,7 +1599,7 @@ impl Viewer {
     pub(super) fn browser_point(&mut self, ticket: u64, window: &Window) {
         let at = xy(window.mouse_position());
         if let Some(target) = self.browser_at(at, true).filter(|target| target.ticket == ticket) {
-            self.browsers.over = Some(ticket);
+            self.browsers.point(Some(ticket));
             self.browsers.send(ticket, target.mouse("move", at, 1, window.modifiers()));
         }
     }
@@ -2522,7 +2527,7 @@ pub(crate) mod tests {
                 viewer.browsers.blur();
                 // The user ends it, and goes on with the board.
                 let _events = enter(viewer);
-                viewer.browsers.end_local();
+                viewer.browsers.end_local(7);
                 assert!(!key(viewer, "q", window, cx));
             }).unwrap();
         });

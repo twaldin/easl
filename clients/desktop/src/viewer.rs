@@ -5958,7 +5958,7 @@ impl Render for Viewer {
             window.request_animation_frame();
         }
         self.replay_review(window, cx);
-        self.follow_page(viewport, window, cx);
+        self.follow_pages(viewport, window, cx);
         self.hovered_title = self.title_under_pointer(window).map(str::to_owned);
         self.lay_out_texts(window);
         let (mut board, details) = self.draw_board(viewport, shown.layers, window, cx);

@@ -68,9 +68,11 @@ const EVENT_BYTES: usize = 2 * MAX_MESSAGE;
 pub(super) const DRAWN: usize = 4;
 /// Pages beside those that are laid out or drawn at once for the hosts' calls.
 pub(super) const ASKED: usize = 2;
+/// Pages that run for the user, those that are ending included.
+pub(super) const LIVE: usize = 12;
 /// The calls that wait for the browser to read them, at most, and those of one page. The pages
-/// being drawn and the one in use all fit, so none fills another's part.
-const OUTGOING: usize = (DRAWN + ASKED + 1) * PAGE_OUTGOING + 128;
+/// being drawn and those that run all fit, so none fills another's part.
+const OUTGOING: usize = (DRAWN + ASKED + LIVE) * PAGE_OUTGOING + 128;
 const PAGE_OUTGOING: usize = 960;
 /// How far down a page is drawn: Swift's `RenderMath.maxContentExtent`.
 pub(super) const TALLEST: f64 = 20_000.;
@@ -457,6 +459,8 @@ struct Client {
     tabs: Mutex<Tabs>,
     /// None sends to it in a private browser.
     told: (Sender<Told>, Mutex<Option<Receiver<Told>>>),
+    /// A page that is set up and shows nothing yet, for the next one to begin with.
+    spare: Mutex<Spare>,
     lasting: bool,
     /// Closed to end the browser.
     end: Sender<()>,
@@ -533,6 +537,7 @@ impl Client {
             opening: Mutex::default(),
             tabs: Mutex::default(),
             told: (tell, Mutex::new(Some(told))),
+            spare: Mutex::default(),
             lasting,
             end,
             gone,
@@ -846,6 +851,16 @@ enum Ends {
     Target,
 }
 
+#[derive(Default)]
+enum Spare {
+    #[default]
+    None,
+    /// It is being made.
+    Coming,
+    /// It has no lease: it keeps no browser running.
+    There { session: String, context: Ends, frame: String, events: Receiver<Event> },
+}
+
 /// Runs before any script of the page, in the page's own world: the channel that Swift's web view
 /// gives it. `easlPost` is the only way out, and what comes over it is parsed.
 const CHANNEL: &str = r#"(() => {
@@ -905,12 +920,49 @@ const WATCH: &str = r#"(() => {
 })()"#;
 
 impl Page {
-    /// Opens a blank page, set up and ready for [`Page::load`]. It may reach the hosts in `allow`.
-    pub(super) async fn open(lease: Lease, view: View, allow: Vec<String>) -> Result<Self> {
-        owned(Self::opened(lease, view, allow)).await
+    /// Opens a blank page, set up and ready for [`Page::load`]. It may reach the hosts in `allow`. The
+    /// spare one is for the user, who waits for theirs.
+    pub(super) async fn open(lease: Lease, view: View, allow: Vec<String>, spare: bool) -> Result<Self> {
+        owned(Self::opened(lease, view, allow, spare)).await
     }
 
-    async fn opened(lease: Lease, view: View, allow: Vec<String>) -> Result<Self> {
+    async fn opened(lease: Lease, view: View, allow: Vec<String>, spare: bool) -> Result<Self> {
+        if spare && allow.is_empty() {
+            let mut spare = lease.client.spare.lock().unwrap();
+            if matches!(&*spare, Spare::There { session, .. } if lease.client.pages.lock().unwrap().contains_key(session))
+                && let Spare::There { session, context, frame, events } = std::mem::take(&mut *spare)
+            {
+                drop(spare);
+                let page = Self { session, context: Mutex::new(Some(context)), frame, events, lease };
+                page.dress(view).for_each(|(method, params)| page.post(method, params));
+                return Ok(page);
+            }
+        }
+        Self::made(lease, view, &allow).await
+    }
+
+    /// Has a page ready for the next one that opens.
+    pub(super) fn prepare(&self) {
+        let Some(lease) = self.lease.again() else { return };
+        {
+            let mut spare = lease.client.spare.lock().unwrap();
+            if !matches!(*spare, Spare::None) {
+                return;
+            }
+            *spare = Spare::Coming;
+        }
+        smol::spawn(async move {
+            let client = lease.client.clone();
+            let made = Self::made(lease, View::new([800., 600.], None), &[]).await;
+            *client.spare.lock().unwrap() = made.map_or(Spare::None, |mut page| {
+                let context = page.context.get_mut().unwrap().take().expect("nothing closed it");
+                let events = std::mem::replace(&mut page.events, channel::bounded(1).1);
+                Spare::There { session: std::mem::take(&mut page.session), context, frame: std::mem::take(&mut page.frame), events }
+            });
+        }).detach();
+    }
+
+    async fn made(lease: Lease, view: View, allow: &[String]) -> Result<Self> {
         #[derive(Deserialize)]
         struct Context {
             #[serde(rename = "browserContextId")]
@@ -920,7 +972,7 @@ impl Page {
         // Every address goes to a proxy that is not there, but for the hosts that bypass it: the
         // page's own requests, its workers', its sockets' and its redirects' alike.
         let mut bypass = "<-loopback>".to_owned();
-        for host in &allow {
+        for host in allow {
             let bare = host.strip_prefix("*.");
             for host in bare.into_iter().chain([host.as_str()]) {
                 bypass.push(';');
@@ -1025,9 +1077,6 @@ impl Page {
     async fn set_up(&self, view: View) -> Result<()> {
         let channel = CHANNEL.replace("/*most*/", &PAYLOAD_BYTES.to_string())
             .replace("/*refused*/", &refused(0).replace("(0 ", "(${payload.length} "));
-        let color = crate::palette::resolve(crate::palette::TILE);
-        let scheme = if crate::palette::light() { "light" } else { "dark" };
-        let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift) & 0xff);
         let calls = [
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
@@ -1036,21 +1085,30 @@ impl Page {
             ("Fetch.enable", json!({"patterns": [
                 {"urlPattern": format!("{ORIGIN}/*")}, {"urlPattern": "*", "resourceType": "Document"},
             ]})),
-            ("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display)),
-            ("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": scheme}]})),
-            ("Emulation.setDefaultBackgroundColorOverride", json!({"color": {"r": r, "g": g, "b": b, "a": 1}})),
             ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
             ("Runtime.addBinding", json!({"name": "easlPost"})),
             ("Runtime.addBinding", json!({"name": "easlWatch", "executionContextName": "easl"})),
             ("Page.addScriptToEvaluateOnNewDocument", json!({"source": channel})),
             ("Page.addScriptToEvaluateOnNewDocument", json!({"source": WATCH, "worldName": "easl"})),
-            ("Runtime.runIfWaitingForDebugger", json!({})),
         ];
-        let answers = calls.map(|(method, params)| self.lease.client.send(Some(&self.session), method, params));
+        let answers: Vec<_> = calls.into_iter().chain(self.dress(view)).chain([("Runtime.runIfWaitingForDebugger", json!({}))])
+            .map(|(method, params)| self.send(method, params)).collect();
         for answer in answers {
             settle(answer).await?;
         }
         Ok(())
+    }
+
+    /// Its size, and the colors that the app has now.
+    fn dress(&self, view: View) -> impl Iterator<Item = (&'static str, Value)> + use<> {
+        let color = crate::palette::resolve(crate::palette::TILE);
+        let scheme = if crate::palette::light() { "light" } else { "dark" };
+        let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift) & 0xff);
+        [
+            ("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display)),
+            ("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": scheme}]})),
+            ("Emulation.setDefaultBackgroundColorOverride", json!({"color": {"r": r, "g": g, "b": b, "a": 1}})),
+        ].into_iter()
     }
 
     /// Loads `path` of the page's origin.
@@ -1119,6 +1177,24 @@ impl Page {
         format["sendLastFrame"] = true.into();
         self.post("Page.stopScreencast", json!({}));
         self.post("Page.startScreencast", format);
+    }
+
+    /// The window that the page has for itself.
+    pub(super) async fn window(&self) -> Result<i64> {
+        #[derive(Deserialize)]
+        struct Window {
+            #[serde(rename = "windowId")]
+            id: i64,
+        }
+        let window = self.lease.call("Browser.getWindowForTarget", json!({"targetId": self.frame})).await?;
+        Ok(serde_json::from_str::<Window>(window.get()).map_err(|_| Fault::Gone)?.id)
+    }
+
+    /// Shows or hides `window`, the page's own. In a hidden one the page draws nothing, and its timers
+    /// hardly run.
+    pub(super) fn show(&self, window: i64, shown: bool) {
+        let state = if shown { "normal" } else { "minimized" };
+        self.lease.post("Browser.setWindowBounds", json!({"windowId": window, "bounds": {"windowState": state}}));
     }
 
     /// Ends the page at once, with all it could reach.
@@ -1398,7 +1474,8 @@ done"#;
         // Pages reach `http:` and local hosts only where the tile allows them, which the proxy
         // decides; the browser's own rules would refuse the ones that it does.
         "--allow-running-insecure-content",
-        "--disable-features=AutoupgradeMixedContent,LocalNetworkAccessChecks,MediaRouter,OptimizationHints,Translate",
+        "--disable-features=AutoupgradeMixedContent,LocalNetworkAccessChecks,MediaRouter,OptimizationHints,Translate,\
+         WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,WebUIOmniboxPopup",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     ];
 
@@ -1406,7 +1483,8 @@ done"#;
     /// answers that a browser with a window gives.
     const PROFILE_FLAGS: &[&str] = &[
         "--disable-blink-features=AutomationControlled",
-        "--disable-features=MediaRouter,OptimizationHints,Translate",
+        "--disable-features=MediaRouter,OptimizationHints,Translate,\
+         WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,WebUIOmniboxPopup",
         // No page gets the camera, the microphone or the screen. A denied permission alone leaves a
         // page that asks for the screen waiting for a picker that nobody sees.
         "--use-fake-ui-for-media-stream=deny",
@@ -1801,7 +1879,7 @@ mod tests {
         let client = lease.client.clone();
         smol::block_on(async {
             let view = View::new([100., 100.], None);
-            let open = smol::spawn(Page::open(lease, view, Vec::new()));
+            let open = smol::spawn(Page::open(lease, view, Vec::new(), false));
             let first = sent(&outgoing.recv().await.unwrap());
             assert_eq!(first["method"], "Target.createBrowserContext");
             open.cancel().await;
@@ -2040,7 +2118,7 @@ mod tests {
         smol::block_on(async {
             let view = View::new([200., 100.], Some(1.));
             let allow = vec![format!("127.0.0.1:{open}"), format!("127.0.0.1:{hop}")];
-            let page = Page::open(engine.lease(1.).await.unwrap(), view, allow).await.unwrap();
+            let page = Page::open(engine.lease(1.).await.unwrap(), view, allow, false).await.unwrap();
             serve(&page, "<p>page").await;
             for (port, reached) in [(open, true), (secret, false), (hop, false)] {
                 let fetched = page.evaluate(&format!("fetch('http://127.0.0.1:{port}/').then((r) => r.text(), () => 'refused')")).await.unwrap();
@@ -2083,7 +2161,7 @@ mod tests {
         smol::block_on(async {
             let open = async || {
                 let view = View::new([200., 100.], Some(1.));
-                let page = Page::open(engine.lease(1.).await.unwrap(), view, Vec::new()).await.unwrap();
+                let page = Page::open(engine.lease(1.).await.unwrap(), view, Vec::new(), false).await.unwrap();
                 serve(&page, "<p>page").await;
                 page
             };
@@ -2120,7 +2198,7 @@ mod tests {
         let engine = Engine::default();
         smol::block_on(async {
             let mut view = View::new([3000., 2200.], None);
-            let page = Page::open(engine.lease(2.).await.unwrap(), view, Vec::new()).await.unwrap();
+            let page = Page::open(engine.lease(2.).await.unwrap(), view, Vec::new(), false).await.unwrap();
             let html = "<body style='margin:0'><a id=out href='https://example.invalid/x' style='display:block;height:100px'>\
                 <button style='position:absolute;top:50px;width:90px;height:40px' onclick='pressed = 1'>x</button></a>";
             serve(&page, html).await;
