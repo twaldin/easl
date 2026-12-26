@@ -17,7 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const START_TIMEOUT: Duration = Duration::from_secs(5);
+/// macOS checks a program the first time it runs, and every open board is read first.
+const START_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const POLL: Duration = Duration::from_millis(25);
 /// Where easl's programs are, below the home directory. A desktop session need not have it on its
@@ -71,9 +72,11 @@ impl Installed {
     pub(crate) fn here() -> Self {
         let path = env::var_os("PATH").unwrap_or_default();
         let home = env::home_dir().map(|home| home.join(LOCAL_BIN));
+        let homebrew = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
+        let beside = env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
         Self {
             easld: command().is_ok(),
-            zmx: env::split_paths(&path).chain(home).any(|dir| dir.join("zmx").is_file()),
+            zmx: env::split_paths(&path).chain(home).chain(homebrew).chain(beside).any(|dir| dir.join("zmx").is_file()),
         }
     }
 
@@ -106,12 +109,55 @@ fn command() -> Result<Command, String> {
     Ok(command)
 }
 
-/// Whether the Mac app was the last to have the boards in `home`: it lists the open ones as plain
-/// folders. Their terminals run where easld does not look, so easld would start each of them, and
-/// the agent in it, a second time.
-fn mac_app_has(home: &Path) -> bool {
-    fs::read(home.join("open-boards.json"))
-        .is_ok_and(|list| serde_json::from_slice::<Vec<String>>(&list).is_ok_and(|roots| !roots.is_empty()))
+/// What `install-linux.sh` and a login shell do elsewhere: an app from the Finder has neither.
+#[cfg(target_os = "macos")]
+mod bundle {
+    use super::*;
+    use objc2_foundation::NSLocale;
+    use std::os::unix::fs::symlink;
+
+    pub(super) fn prepare(command: &mut Command) {
+        // Even if the app crashes: easl.app could not open while an easld has the boards.
+        command.arg("--with-parent");
+        if ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|name| env::var_os(name).is_none_or(|value| value.is_empty())) {
+            command.env("LANG", language());
+        }
+        if let Err(error) = link_files() {
+            eprintln!("Terminals have no easl command: can't link ~/{FILES}: {error}");
+        }
+    }
+
+    /// The user's language as programs in a terminal take it. Without one they take text for ASCII.
+    fn language() -> String {
+        // Such as en_US, zh-Hans_CN or en_US@rg=dezzzz.
+        let locale = NSLocale::currentLocale().localeIdentifier().to_string();
+        locale.split('@').next().and_then(|name| name.rsplit_once('_'))
+            .map(|(language, region)| format!("{}_{region}.UTF-8", language.split('-').next().unwrap_or(language)))
+            .filter(|name| Path::new("/usr/share/locale").join(name).is_dir())
+            .unwrap_or_else(|| "en_US.UTF-8".into())
+    }
+
+    /// Where easld finds the `easl` command and the files that agents use, on every machine.
+    const FILES: &str = ".local/share/easl";
+    const BUNDLED: &str = "Contents/Resources/easl";
+
+    /// Points `FILES` at this app, unless the user has their own there. Terminals outlive the app and
+    /// its place on the disk, and keep the path.
+    fn link_files() -> io::Result<()> {
+        let exe = env::current_exe()?;
+        let Some(files) = exe.ancestors().nth(3).map(|app| app.join(BUNDLED)).filter(|files| files.is_dir()) else {
+            return Ok(());
+        };
+        let link = env::home_dir().ok_or(io::ErrorKind::NotFound)?.join(FILES);
+        match fs::read_link(&link) {
+            Ok(old) if old != files && old.ends_with(BUNDLED) => fs::remove_file(&link)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(link.parent().expect("it is below the home directory"))?;
+            }
+            _ => return Ok(()),
+        }
+        symlink(files, link)
+    }
 }
 
 fn ready(socket: &Path, timeout: Duration) -> bool {
@@ -157,9 +203,6 @@ impl Daemon {
         }
 
         let home = socket.parent().expect("the default socket has a home");
-        if mac_app_has(home) {
-            return Err("The Mac app has these boards. Open it, then retry.".into());
-        }
         let mut command = command?;
         command
             .arg("--home")
@@ -175,6 +218,8 @@ impl Daemon {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .process_group(0);
+        #[cfg(target_os = "macos")]
+        bundle::prepare(&mut command);
         self.check_running()?;
         let mut child = smol::process::Command::from(command)
             .kill_on_drop(true)
@@ -386,21 +431,6 @@ mod tests {
         assert_eq!(fs::read(&socket).unwrap(), b"keep");
         fs::remove_file(&socket).unwrap();
         assert!(launch().unwrap_err().contains('7'));
-    }
-
-    #[test]
-    fn boards_the_mac_app_left_never_get_a_second_host() {
-        let home = Home::new();
-        let socket = home.0.join("easl.sock");
-        let launch = |list: &str| {
-            fs::write(home.0.join("open-boards.json"), list).unwrap();
-            Daemon::default().launch(&socket, Ok(shell(r#"echo started > "$2/started"; exit 7"#)), START_TIMEOUT)
-        };
-        assert!(launch(r#"["/Users/me/board"]"#).unwrap_err().contains("Mac app"));
-        assert!(!home.0.join("started").exists());
-        // The list as easld writes it.
-        assert!(launch(r#"[{"root":"/home/me/board","board":"brd_1"}]"#).unwrap_err().contains('7'));
-        assert!(home.0.join("started").exists());
     }
 
     fn wait_for_file(path: &Path) {

@@ -292,7 +292,7 @@ impl Action {
 
     /// Whether its keys also act while a page has the keyboard, which no browser hands to a page.
     pub(super) fn acts_from_tile(self) -> bool {
-        matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile)
+        matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile) || MAC && self == Self::Quit
     }
 
     /// A chord that works beside the default one: vim's keys for a step to another tile, the keys of a

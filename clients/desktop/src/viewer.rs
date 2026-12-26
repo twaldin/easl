@@ -2662,6 +2662,7 @@ impl Viewer {
         }
         self.install(scene, self.viewport(window));
         self.composer.read_archive(cx);
+        self.open_all(cx);
         self.observe_active_notifications(continued, window, cx);
         self.board_tabs.retry_succeeded();
         if closed { Availability::Closed } else { Availability::Live }

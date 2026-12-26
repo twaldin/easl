@@ -10,7 +10,7 @@ use crate::text_input::{self, Commit, Composition, Key, LINE, LINE_BYTES, TextIn
 use crate::{Launch, Source};
 use easl_desktop::{BoardTarget, Link, Relay};
 use gpui::{
-    BoxShadow, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Window, div, point, prelude::*, px,
+    BoxShadow, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Task, Window, div, point, prelude::*, px,
 };
 use serde::{Deserialize, Serialize};
 use smol::channel::{Receiver, Sender};
@@ -24,6 +24,8 @@ use std::{
 const RECENT_LIMIT: usize = 12;
 const RECENT_BYTES: u64 = 64 * 1024;
 const DEFAULT_SSH_SOCKET: &str = "~/.local/state/easl/easl.sock";
+#[cfg(target_os = "macos")]
+const MAC_APP_HOME: &str = "Library/Application Support/Easl";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -168,6 +170,11 @@ pub(super) fn write_preference(dir: &Path, name: &str, value: u16) -> io::Result
 fn load_recents(path: &Path) -> io::Result<Vec<Recent>> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
+        #[cfg(target_os = "macos")]
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(absolute("HOME").map(|home| mac_app_hosts(&home.join(MAC_APP_HOME))).unwrap_or_default());
+        }
+        #[cfg(not(target_os = "macos"))]
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
@@ -179,6 +186,34 @@ fn load_recents(path: &Path) -> io::Result<Vec<Recent>> {
     let mut entries: Vec<Recent> = serde_json::from_slice(&bytes).unwrap_or_default();
     entries.truncate(RECENT_LIMIT);
     Ok(entries)
+}
+
+/// The machines that the Mac app connected to, as it keeps them in `home`, newest first.
+#[cfg(any(target_os = "macos", test))]
+fn mac_app_hosts(home: &Path) -> Vec<Recent> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Host {
+        name: String,
+        ssh_target: String,
+        socket_path: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Board {
+        ssh_target: String,
+        board: String,
+    }
+    fn read<T: serde::de::DeserializeOwned>(path: PathBuf) -> Vec<T> {
+        fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+    let boards: Vec<Board> = read(home.join("remote-boards.json"));
+    read(home.join("remote-hosts.json")).into_iter().map(|Host { name, ssh_target, socket_path }| Recent {
+        host: HostKey::ssh(&ssh_target, &socket_path),
+        name: Some(name),
+        board: boards.iter().find(|board| board.ssh_target == ssh_target).map(|board| board.board.clone()),
+        roots: Vec::new(),
+    }).collect()
 }
 
 fn read_recents(path: &Path) -> Vec<Recent> {
@@ -364,7 +399,7 @@ impl Local {
             .or_else(|| {
                 #[cfg(target_os = "macos")]
                 let default = absolute("HOME")
-                    .map(|home| home.join("Library/Application Support/Easl/easl.sock"));
+                    .map(|home| home.join(MAC_APP_HOME).join("easl.sock"));
                 #[cfg(not(target_os = "macos"))]
                 let default = absolute("XDG_STATE_HOME")
                     .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
@@ -1134,7 +1169,11 @@ impl Viewer {
                 }
                 match read {
                     Some((last, reached)) => viewer.reopen(last, reached, window, cx),
-                    None => viewer.open_default_host(false, None, window, cx),
+                    None => {
+                        // The boards that the Mac app had open keep their tabs.
+                        viewer.board_tabs.opens_all = cfg!(target_os = "macos");
+                        viewer.open_default_host(false, None, window, cx);
+                    }
                 }
             });
         })
@@ -1143,23 +1182,23 @@ impl Viewer {
 
     /// Starts the default easld if the host is on it and does not answer: its tab may have come back
     /// behind another host's. The link tries again until it is there.
-    pub(super) fn wake_host(&self, cx: &mut Context<Self>) {
+    pub(super) fn wake_host(&self, cx: &mut Context<Self>) -> Task<()> {
         #[cfg(unix)]
         if let Some(HostKey::Local { socket }) = self.connection.host.clone() {
             let daemon = self.connection.daemon.clone();
             let reached = smol::unblock(move || reach_local(&socket, &daemon));
-            cx.spawn(async move |this, cx| {
+            return cx.spawn(async move |this, cx| {
                 if let Err(error) = reached.await {
                     let _ = this.update(cx, |viewer, cx| {
                         viewer.edits.notice = Some(error.into());
                         cx.notify();
                     });
                 }
-            })
-            .detach();
+            });
         }
         #[cfg(not(unix))]
         let _ = cx;
+        Task::ready(())
     }
 
     pub(super) fn reopen(
@@ -1535,6 +1574,30 @@ mod tests {
             board: Some(format!("brd_{index}")),
             roots: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_machines_of_the_mac_app_come_along() {
+        let dir = temp();
+        assert!(mac_app_hosts(&dir).is_empty());
+        fs::write(dir.join("remote-hosts.json"), r#"[
+            {"name":"studio","sshTarget":"studio.example","socketPath":"/Users/me/Library/Application Support/Easl/easl.sock",
+             "tmpdir":"/t","easlBin":"easl","zmxBin":"zmx","ncShutdown":false,"server":"app"},
+            {"name":"box","sshTarget":"me@box","socketPath":"/home/me/.local/state/easl/easl.sock",
+             "tmpdir":"/t","easlBin":"easl","zmxBin":"zmx","zmxDir":"/z","ncShutdown":true,"server":"easld"}]"#).unwrap();
+        fs::write(dir.join("remote-boards.json"),
+            r#"[{"host":"box","sshTarget":"me@box","home":"/home/me/.local/state/easl","board":"brd_1"}]"#).unwrap();
+        let row = |target: &str, socket: &str, name: &str, board: Option<&str>| Recent {
+            host: HostKey::Ssh { target: target.into(), socket: Some(socket.into()) },
+            name: Some(name.into()),
+            board: board.map(str::to_owned),
+            roots: Vec::new(),
+        };
+        assert_eq!(mac_app_hosts(&dir), [
+            row("studio.example", "/Users/me/Library/Application Support/Easl/easl.sock", "studio", None),
+            row("me@box", "/home/me/.local/state/easl/easl.sock", "box", Some("brd_1")),
+        ]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

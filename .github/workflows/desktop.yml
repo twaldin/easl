@@ -56,6 +56,8 @@ jobs:
       ARCHIVE: easl-desktop-${{ matrix.platform }}.${{ matrix.extension }}
       # The Windows .exe runs without the Visual C++ redistributable.
       RUSTFLAGS: ${{ matrix.platform == 'windows-x64' && '-C target-feature=+crt-static' || '' }}
+      # As in packaging/Info.plist.in.
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -89,11 +91,18 @@ jobs:
       - name: Package macOS
         if: runner.os == 'macOS'
         run: |
-          packaging/package-macos.sh target/release/easl-desktop dist
+          CGO_ENABLED=0 go build -C ../../easld -trimpath -ldflags '-s -w' -o "$RUNNER_TEMP/easld" ./cmd/easld
+          zmx=$(../../scripts/fetch-zmx.sh "$RUNNER_TEMP")
+          packaging/package-macos.sh target/release/easl-desktop "$RUNNER_TEMP/easld" "$zmx" dist
           ditto -x -k "dist/$ARCHIVE" package
           app=package/easl-desktop.app
-          codesign --verify --strict "$app"
-          test "$(lipo -archs "$app/Contents/MacOS/easl-desktop")" = arm64
+          codesign --verify --deep --strict "$app"
+          for program in easl-desktop easld zmx; do
+            test "$(lipo -archs "$app/Contents/MacOS/$program")" = arm64
+            minimum=$(vtool -show-build "$app/Contents/MacOS/$program" | awk '$1 == "minos" { print $2 }')
+            test "$(printf '%s\n' "$minimum" "$MACOSX_DEPLOYMENT_TARGET" | sort -V | tail -1)" = "$MACOSX_DEPLOYMENT_TARGET"
+          done
+          test -x "$app/Contents/Resources/easl/bin/easl"
           plist="$app/Contents/Info.plist"
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           version=${version%%[-+]*}
@@ -103,6 +112,7 @@ jobs:
           test "$(plutil -extract CFBundleExecutable raw "$plist")" = easl-desktop
           test "$(plutil -extract CFBundlePackageType raw "$plist")" = APPL
           test "$(plutil -extract NSHighResolutionCapable raw "$plist")" = true
+          test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = "$MACOSX_DEPLOYMENT_TARGET"
           # A release signs this archive. Here the same steps run without the certificate.
           packaging/notarize-macos.sh --dry-run "dist/$ARCHIVE" "$RUNNER_TEMP/dry-run.zip"
       - name: Package Linux

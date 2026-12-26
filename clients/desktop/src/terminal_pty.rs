@@ -127,6 +127,8 @@ tell_sizes() {
         done
     } </dev/null >/dev/null &
 } 2>/dev/null
+export ZMX_DIR TERM=xterm-256color COLORTERM=truecolor
+unset ZMX_SESSION ZMX_SESSION_PREFIX
 case "$mode" in
     hosted)
         ZMX_DIR=$HOME/.local/state/easl/zmx
@@ -134,17 +136,27 @@ case "$mode" in
         ;;
     board)
         ZMX_DIR=${path%/}/zmx
-        z=$(command -v zmx) || {
-            for z in "$HOME/.local/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx; do
-                [ ! -x "$z" ] || break
-            done
+        # The Mac app, and an easld on its boards, keep the sessions in zmx's own directory.
+        [ -S "$ZMX_DIR/$session" ] || ! mac=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) || {
+            mac=${mac%/}/zmx-$(id -u)
+            [ ! -S "$mac/$session" ] && [ -d "$ZMX_DIR" ] || ZMX_DIR=$mac
         }
+        # Versions of zmx may not understand each other's sessions: the one that this session answers.
+        # The last is the one in the app that the link leads into.
+        answers() { "$1" get "$session" >/dev/null 2>&1; }
+        z=
+        for other in "$(command -v zmx)" /opt/homebrew/bin/zmx /usr/local/bin/zmx \
+            "$HOME/.local/bin/zmx" "$HOME/.local/share/easl/../../MacOS/zmx"
+        do
+            [ -x "$other" ] && [ "$other" != "$z" ] || continue
+            [ -n "$z" ] || { z=$other; continue; }
+            ! answers "$z" || break
+            ! answers "$other" || z=$other
+        done
         ;;
 esac
 [ -d "$ZMX_DIR" ] || refuse DIR
 [ -x "$z" ] || refuse ZMX
-export ZMX_DIR TERM=xterm-256color COLORTERM=truecolor
-unset ZMX_SESSION ZMX_SESSION_PREFIX
 # A session that has only just started gets its labels in a moment.
 for nap in .1 .2 .4 .8 1 1 1 1 0; do
     labels=$(
@@ -585,7 +597,7 @@ impl TerminalHost {
         };
         Some(Self {
             board,
-            legacy_home: std::env::var_os(HOME_OVERRIDE),
+            legacy_home: std::env::var_os(HOME_OVERRIDE).or_else(|| mac_app_home(link)),
         })
     }
 
@@ -666,6 +678,16 @@ impl TerminalHost {
         }
         Err(format!("Terminal namespace: {HOME_OVERRIDE} must be an absolute POSIX path, or ~/path with an explicit SSH board link"))
     }
+}
+
+/// The Mac app does not report its home, but its socket is always there.
+fn mac_app_home(link: &Link) -> Option<OsString> {
+    let socket = match link {
+        #[cfg(unix)]
+        Link::Socket(socket) => socket.to_str()?,
+        Link::Relay(relay) => relay.ssh_endpoint()?.1,
+    };
+    socket.strip_suffix("/easl.sock").filter(|home| home.ends_with("/Library/Application Support/Easl")).map(Into::into)
 }
 
 impl ImageStage {
@@ -1327,6 +1349,56 @@ esac
                 format!("\nEASL-OWNED\n{}/zmx\n", path.display())
             );
         }
+    }
+
+    #[test]
+    fn a_terminal_of_the_mac_app_is_found_in_its_directory_with_the_zmx_that_it_answers() {
+        let fixture = Fixture::new();
+        // As short as a socket's path has to be.
+        let temp = tempfile::Builder::new().prefix("easl-mac-").tempdir_in("/tmp").unwrap();
+        // SAFETY: getuid has no preconditions.
+        let sessions = temp.path().join(format!("zmx-{}", unsafe { libc::getuid() }));
+        fs::create_dir(&sessions).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(sessions.join(format!("canvas-{TILE}"))).unwrap();
+        let path = fixture.board_home();
+        fixture.labels("board", BOARD, &home_label(path.as_os_str().as_encoded_bytes()), TILE);
+        let labels = format!("canvas-{TILE}.labels");
+        fs::copy(path.join("zmx").join(&labels), sessions.join(&labels)).unwrap();
+        fs::remove_file(path.join("zmx").join(labels)).unwrap();
+        let programs = fixture.0.join("programs");
+        fs::create_dir(&programs).unwrap();
+        script(&programs.join("getconf"), &format!("#!/bin/sh\n[ \"$1\" = DARWIN_USER_TEMP_DIR ] && echo {}/\n", temp.path().display()));
+        script(&programs.join("zmx"), "#!/bin/sh\necho 'another version' >&2\nexit 1\n");
+        let own = fixture.0.join("board/.local/bin/zmx");
+        script(&own, r#"#!/bin/sh
+case "$1" in
+    get) exec cat "$ZMX_DIR/$2.labels" ;;
+    attach) printf '%s\n' "$0 $ZMX_DIR" ;;
+esac
+"#);
+        let host = TerminalHost::from_link(&Link::Socket("/tmp/easl.sock".into())).unwrap();
+        let (_stop, receive) = channel::bounded(1);
+        let command = smol::block_on(host.attach(BOARD, TILE, None, &[], path.to_str()).unwrap().command(&receive)).unwrap();
+        let argv = command.get_argv();
+        let output = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("HOME", fixture.0.join("board"))
+            .env("PATH", format!("{}:/bin:/usr/bin", programs.display()))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("\nEASL-OWNED\n{} {}\n", own.display(), sessions.display()));
+    }
+
+    #[test]
+    fn only_the_mac_apps_socket_tells_the_home_of_a_host_that_does_not() {
+        let home = |socket: &str| {
+            let link = Link::Relay(Relay::ssh("ssh", "mac", Some(socket)).unwrap());
+            mac_app_home(&link)
+        };
+        let app = "/Users/me/Library/Application Support/Easl";
+        assert_eq!(home(&format!("{app}/easl.sock")), Some(app.into()));
+        assert_eq!(home(SOCKET), None);
+        assert_eq!(mac_app_home(&Link::Socket(format!("{app}/easl.sock").into())), Some(app.into()));
     }
 
     #[cfg(target_os = "linux")]

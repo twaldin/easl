@@ -100,13 +100,37 @@ A malformed response or one over 32 MiB stops updates rather than displaying a p
 
 Download your platform's archive from a [`desktop-v*` release](https://github.com/twaldin/easl/releases). Compare the archive's SHA-256 with its line in `SHA256SUMS.txt` before opening it. Use `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux, or `Get-FileHash FILE -Algorithm SHA256` in PowerShell.
 
-### macOS (Apple silicon)
+### macOS (Apple silicon, 14 or later)
 
 Unzip `easl-desktop-macos-arm64.zip`, move `easl-desktop.app` to Applications, and open it in Finder. The release's notes say whether its app is notarized. macOS may block one that is not. If you have verified the archive and trust its source, try to open it, then use **Open Anyway** in **System Settings → Privacy & Security** if macOS offers it.
 
-The macOS archive has no `easld`. For boards on this Mac, open the Mac app too: Easl Desktop shows its boards while it runs. It never starts an `easld` on boards that the Mac app had last, because their agents would run twice.
+The app has everything for boards on this Mac and their terminals: `easld`, which keeps the boards, [zmx](https://github.com/neurosnap/zmx) 0.8.1, which keeps terminals running when you quit, and the `easl` command with the files that agents use. If you have a zmx of your own from Homebrew, terminals run in that one. What the app does not bring:
+
+| Needs | For |
+| --- | --- |
+| Google Chrome, Chromium, or Edge | Web pages, HTML, and video in tiles. A tile without one says **Needs Chrome** |
+| [Bun](https://bun.sh) 1.4.3 or later | The `easl` command and agents' states. `easl` says so without it |
+| Git, from `xcode-select --install` | Changes, and boards of a repository |
+
+The app makes one link outside itself, `~/.local/share/easl`, to the files that agents use, unless you have your own there. In terminals on boards here, Claude Code, Codex, opencode, and Gemini CLI (before 0.60) report to the board with no setup. For [omp](https://github.com/can1357/oh-my-pi), link the extension once: `ln -sf ~/.local/share/easl/extensions/omp/easl.ts ~/.omp/agent/extensions/easl.ts`.
 
 To use the CLI, run `/Applications/easl-desktop.app/Contents/MacOS/easl-desktop --help` in Terminal.
+
+#### From easl.app
+
+Easl Desktop opens the boards of [easl.app](../../docs/install.md#easlapp), the Mac app before it. There is nothing to move:
+
+- While easl.app runs, Easl Desktop shows its boards, read only, with their terminals.
+- Quit easl.app, and Easl Desktop keeps the boards itself a few seconds later. Each board that was open in easl.app has a tab the first time. Terminals that still run go on where they are, and none starts twice. The machines you connected to are in the list.
+- To go back, quit Easl Desktop, then open easl.app. Its tabs are as you left them, with the terminals that you started since.
+
+Only one of the two keeps the boards at a time. easl.app opened while Easl Desktop keeps them quits again: up to 0.3.14 without a word, later ones bring Easl Desktop to the front.
+
+Views, drafts, settings, shortcuts, and logins of web pages stay in easl.app. Keep it until the terminals that it started have ended, because they use the `easl` command in it.
+
+#### Uninstall
+
+Delete the terminals on your boards first, because they keep running without the app. Then delete `easl-desktop.app` and the link `~/.local/share/easl`. Your settings are in `~/Library/Application Support/EaslDesktop`, and your boards in `~/Library/Application Support/Easl`.
 
 ### Linux (x64)
 
@@ -184,7 +208,7 @@ On Linux and macOS there is one window per desktop. If you start the app again, 
 
 The first time, and whenever `$EASL_SOCKET` is set, the app opens the local host instead. On Linux and macOS it tries `$EASL_SOCKET`, then the local `easl.sock`. The default home is `$EASL_HOME` if absolute, otherwise `~/Library/Application Support/Easl` on macOS or `${XDG_STATE_HOME:-$HOME/.local/state}/easl` on Linux.
 
-If neither socket answers, the desktop starts `easld --home <default home> --own-terminals` and waits up to five seconds for the socket. It stops only the child it started when you quit. It never manages a system service. It uses the `easld` that came with it, next to `easl-desktop`. An app without one, such as a build from source, looks in the absolute directories on `PATH` and in `~/.local/bin`. To use another, set `EASL_DAEMON_BIN` to the absolute path of the executable. From a source checkout you can build it with `cd easld && go build -o "$HOME/.local/bin/easld" ./cmd/easld`.
+If neither socket answers, the desktop starts `easld --home <default home> --own-terminals` and waits up to 15 seconds for the socket. It stops only the child it started when you quit. It never manages a system service. It uses the `easld` that came with it, next to `easl-desktop`. An app without one, such as a build from source, looks in the absolute directories on `PATH` and in `~/.local/bin`. To use another, set `EASL_DAEMON_BIN` to the absolute path of the executable. From a source checkout you can build it with `cd easld && go build -o "$HOME/.local/bin/easld" ./cmd/easld`.
 
 Without `easld`, the app starts at **Over SSH**, and **This Computer** says what is missing. If startup fails, **Choose a Machine** shows the reason. Use **Start** to retry or choose another host. On Windows use SSH or a relay. `--connect` opens the launcher without starting a daemon.
 
@@ -734,7 +758,7 @@ packaging/package-linux.sh "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-deskto
   target/easld "$(../../scripts/fetch-zmx.sh target)" target/dist
 ```
 
-On Apple silicon, pass `packaging/package-macos.sh` the executable and the directory. The script needs Python 3.11 or newer to read the version from `Cargo.toml`. On Windows, run `.\packaging\package-windows.ps1 -Binary .\target\release\easl-desktop.exe -OutputDirectory .\target\dist` in PowerShell. The script uses `rustc` to build the Explorer launcher.
+On Apple silicon, pass `packaging/package-macos.sh` the same four. The script needs Python 3.11 or newer to read the version from `Cargo.toml`. On Windows, run `.\packaging\package-windows.ps1 -Binary .\target\release\easl-desktop.exe -OutputDirectory .\target\dist` in PowerShell. The script uses `rustc` to build the Explorer launcher.
 
 The `desktop` workflow builds, tests, and packages the app on all three platforms. The `Desktop release` workflow uses the same builds. It publishes on a `desktop-v*` tag push when the tag matches the version in `clients/desktop/Cargo.toml`. To stage a draft manually, leave the tag input blank. The workflow builds the selected ref and derives `desktop-v<VERSION>` from its Cargo version. To build an existing desktop tag instead, enter that tag. Manual runs leave the release as a draft unless you set `draft` to false.
 

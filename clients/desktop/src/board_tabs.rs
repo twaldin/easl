@@ -86,6 +86,10 @@ struct Tab {
 }
 
 impl Tab {
+    fn new(key: BoardKey, host: Option<HostKey>, title: String, explicit: bool) -> Self {
+        Self { key, host, title, explicit, attention: TabAttention::default(), scope: Arc::default(), watch: None, last: None }
+    }
+
     fn listed(&self) -> BoardTarget {
         BoardTarget::Listed(OpenBoard { id: self.key.board.clone(), title: self.title.clone(), objects: None })
     }
@@ -554,6 +558,8 @@ pub(super) struct BoardTabs {
     saved: Option<Session>,
     /// The host of the last session has not answered yet, or has closed the boards tried so far.
     pub(super) reopening: bool,
+    /// Every board that the host has open gets a tab, once one shows.
+    pub(super) opens_all: bool,
     /// Where the board that opens next was.
     first_view: Option<(u64, SavedViewport)>,
     failures: u32,
@@ -577,6 +583,7 @@ impl BoardTabs {
             store: dir.map(|dir| ViewportStore::new(dir.to_owned())),
             saved: None,
             reopening: false,
+            opens_all: false,
             first_view: None,
             failures: 0,
             retry: None,
@@ -597,7 +604,7 @@ impl BoardTabs {
             tab.explicit = explicit;
             index
         } else {
-            self.tabs.push(Tab { key, host, title, explicit, attention: TabAttention::default(), scope: Arc::default(), watch: None, last: None });
+            self.tabs.push(Tab::new(key, host, title, explicit));
             self.tabs.len() - 1
         };
         self.active = Some(index);
@@ -607,10 +614,7 @@ impl BoardTabs {
 
     /// Puts back the tabs of the `last` session, and returns the board to open.
     pub(super) fn reopen(&mut self, last: Last) -> BoardTarget {
-        self.tabs = last.tabs.into_iter().map(|(key, host, title)| Tab {
-            key, host: Some(host), title, explicit: false, attention: TabAttention::default(),
-            scope: Arc::default(), watch: None, last: None,
-        }).collect();
+        self.tabs = last.tabs.into_iter().map(|(key, host, title)| Tab::new(key, Some(host), title, false)).collect();
         self.active = last.active;
         self.first_view = last.view;
         self.reopening = true;
@@ -1274,7 +1278,7 @@ impl Viewer {
             self.clear_active_tab();
             self.board_tabs.retry_succeeded();
             self.connection.host = host;
-            self.wake_host(cx);
+            self.wake_host(cx).detach();
             self.target = if explicit { BoardTarget::Explicit(board.id) } else { BoardTarget::Listed(board) };
             self.connect_link(link, window, cx);
         }
@@ -1501,6 +1505,30 @@ impl Viewer {
         self.board_tabs.viewport = viewport_id.map(|id| Viewport { id, last: SavedViewport::of(self.camera) });
     }
 
+    /// Gives the other boards of the host their tabs, if it is time for that.
+    pub(super) fn open_all(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.board_tabs.opens_all) {
+            return;
+        }
+        let (Some(host), Some(shown)) = (self.host.clone(), self.board_tabs.active_key()) else { return };
+        let (link, machine) = (shown.link.clone(), self.connection.host.clone());
+        cx.spawn(async move |this, cx| {
+            let Ok(boards) = host.list().await else { return };
+            let _ = this.update(cx, |viewer, cx| {
+                let tabs = &mut viewer.board_tabs;
+                for OpenBoard { id, title, .. } in boards {
+                    let key = BoardKey::new(link.clone(), id);
+                    if tabs.tabs.iter().all(|tab| tab.key != key) {
+                        tabs.tabs.push(Tab::new(key, machine.clone(), title, false));
+                    }
+                }
+                tabs.save_session(viewer.connection.host.as_ref(), tabs.active);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Zoom to Fit: the main cluster of work, and all of the board from there.
     pub(super) fn fit_board(&mut self, viewport: Frame) {
         let before = SavedViewport::of(self.camera);
@@ -1576,10 +1604,15 @@ impl Viewer {
 
     pub(super) fn schedule_board_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let delay = retry_delay(self.board_tabs.failures);
+        // The Mac app had the boards of this computer, and quit. It is back by now if it only restarts.
+        let gone = cfg!(target_os = "macos") && self.board_tabs.failures == 2;
         self.board_tabs.failures = (self.board_tabs.failures + 1).min(6);
         let timer = cx.background_executor().timer(delay);
         self.board_tabs.retry = Some(cx.spawn_in(window, async move |this, cx| {
             timer.await;
+            if gone && let Ok(woken) = this.update(cx, |viewer, cx| viewer.wake_host(cx)) {
+                woken.await;
+            }
             let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.connect(window, cx);
                 cx.notify();
@@ -1641,6 +1674,10 @@ mod tests {
                     "board.get" if !closed.contains(&board) => {
                         let key = BoardKey { link: Link::Socket(PathBuf::new()), board: board.into() };
                         json!({"ok": true, "result": landing_listing(&key, Some("open"), &["obj"])})
+                    }
+                    "board.list" => {
+                        let boards = ["a", "b", "c"].map(|name| json!({"board": format!("brd_{name}"), "title": name, "open": true}));
+                        json!({"ok": true, "result": {"boards": boards}})
                     }
                     _ => json!({"ok": false, "error": {"code": "not_found", "message": "Closed"}}),
                 };
@@ -1740,6 +1777,21 @@ mod tests {
             true
         }, |viewer| {
             assert_eq!(strip(viewer), (vec!["BRD_A", "BRD_B", "BRD_C", "BRD_D"], Some("brd_b")));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_first_start_can_open_a_tab_for_each_board_of_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        serve_boards(&socket, &[]);
+        with_tabs_of(dir.path(), move |viewer, window, cx| {
+            viewer.board_tabs.opens_all = true;
+            viewer.target = BoardTarget::Discover;
+            viewer.connect_link(Link::Socket(socket), window, cx);
+        }, |viewer, _, _| viewer.board_tabs.tabs.len() > 1, |viewer| {
+            assert_eq!(strip(viewer), (vec!["a", "b", "c"], Some("brd_a")));
         });
     }
 
