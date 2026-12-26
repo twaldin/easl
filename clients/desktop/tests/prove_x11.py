@@ -4760,6 +4760,10 @@ def idle(pid, seconds=.75):
             stats[task] = int(ns), int(slices)
         return stats
 
+    # An open work panel draws as each minute of the clock ends, when its times read otherwise.
+    left = 60 - time.time() % 60
+    if left < seconds + .1:
+        time.sleep(left + .5)
     start = sample()
     time.sleep(seconds)
     end = sample()
