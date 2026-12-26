@@ -16,7 +16,7 @@ import (
 )
 
 func TestBoardStaleRealZmxTaskCompletionIsNotShellExit(t *testing.T) {
-	zmx := session.Locate("")
+	zmx := session.Locate("", "")
 	if zmx == "" {
 		t.Skip("real zmx is not installed")
 	}

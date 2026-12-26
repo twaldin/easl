@@ -139,6 +139,8 @@ type Board struct {
 	listedArrows     map[string]listedArrow
 	keyHolders       map[string]map[string]bool
 	seenSinceWorking map[string]bool
+	// Whether a person wrote what an agent's tile says now (byHand).
+	contentByHand    map[string]bool
 	lifecycleSeq     map[string]int
 	pendingApprovals map[string][]approval
 	// relaunchedAgents are the terminals agent.restart relaunched (RestartedAgent) that no agent
@@ -292,7 +294,7 @@ func New(id, root string) *Board {
 		composerPrompts: map[string][]ComposerPrompt{},
 		finalAnswers:    map[string]string{}, turnErrors: map[string]string{}, changedAt: map[string]int{},
 		removedAt: map[string]int{}, listedArrows: map[string]listedArrow{},
-		keyHolders: map[string]map[string]bool{}, seenSinceWorking: map[string]bool{}, lifecycleSeq: map[string]int{},
+		keyHolders: map[string]map[string]bool{}, seenSinceWorking: map[string]bool{}, contentByHand: map[string]bool{}, lifecycleSeq: map[string]int{},
 		aliases: map[string]string{}, messages: map[string][]Message{}, htmlMessages: map[string][]Message{}, htmlSendRate: map[string][]time.Time{},
 		pendingApprovals: map[string][]approval{}, relaunchedAgents: map[string]bool{}, restartingAgents: map[string]bool{}, exitedAgents: map[string]bool{}, agentSessions: map[string]int{}, droppedNotices: map[string]bool{}, revHighWater: map[string]int{}, history: newHistory(),
 		Activity: NewActivityLog(DefaultActivityCapacity, nil), replayActor: UserActor, cascades: map[string]cascade{}, cascadeRev: -1,
@@ -974,7 +976,10 @@ func (b *Board) CreateWithID(id string, typ model.ObjectType, props map[string]a
 		b.wrote(o, b.measured(o))
 	}
 	b.countWrite(caller, "")
-	b.history.record(change{kind: changeCreated, object: o})
+	b.history.record(change{kind: changeCreated, object: o}, o.CreatedBy)
+	if !b.history.isOpen() {
+		b.fileStep()
+	}
 	if typ == model.Terminal {
 		keepValue(b, &b.createdTerminals)
 		b.createdTerminals = append(b.createdTerminals, o.ID)
@@ -1176,7 +1181,8 @@ func (b *Board) write(id string, rev *int, frame *model.Frame, z *float64, props
 	b.measuredWrite(before, o, prev, known, props, setsItself[o.Type]...)
 	b.countWrite(caller, cause)
 	b.history.record(change{kind: changeUpdated, before: before, object: o,
-		explicitGroupFrame: o.Type == model.Group && frame != nil && fitted.H == 0 && before.Frame != o.Frame})
+		explicitGroupFrame: o.Type == model.Group && frame != nil && fitted.H == 0 && before.Frame != o.Frame, byHand: b.byHand(before)}, updatedBy)
+	b.noteHand(before, o, credited)
 	if changes, ok := Changes(before, o); ok {
 		b.log(KindUpdated, o, credited, Describe(o)+": "+changes, cause, &before)
 	}
@@ -1248,9 +1254,9 @@ func (b *Board) delete(id, caller string, actor Actor) error {
 		}
 	}
 	if len(unstaged) > 0 {
-		b.history.record(change{kind: changeUnstaged, unstaged: unstaged})
+		b.history.record(change{kind: changeUnstaged, unstaged: unstaged}, model.ActorFor(caller))
 	}
-	b.history.record(change{kind: changeDeleted, object: removed})
+	b.history.record(change{kind: changeDeleted, object: removed}, model.ActorFor(caller))
 	if removed.Type == model.Terminal {
 		keepValue(b, &b.removedTerminals)
 		b.removedTerminals = append(b.removedTerminals, removed)
@@ -1459,7 +1465,10 @@ func spentRevision(b *Board) error {
 // endStep closes a step opened with history.begin; when the outermost one closes, the messages
 // it bounced are handed on (flushBounces) and its terminals reported (flushTerminals).
 func (b *Board) endStep() {
-	b.history.end()
+	b.history.depth--
+	if !b.history.isOpen() {
+		b.fileStep()
+	}
 	b.flushBounces()
 	b.flushComposerNotices()
 	b.flushTerminals()

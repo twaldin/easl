@@ -103,6 +103,7 @@ public struct ShortcutAction: Equatable, Sendable {
         .init("showSettings", "Settings…", "easl", ","),
         .init("checkForUpdates", "Check for Updates…", "easl"),
         .init("toggleAutomaticUpdates", "Install Updates Automatically", "easl"),
+        .init("openDesktopApp", "Get Easl Desktop…", "easl"),
         .init("retryUpdateRestoration", "Retry Reopening Update Boards", "easl"),
         .init("discardUpdateRecovery", "Discard Update Board Recovery", "easl"),
         .init("toggleBackgroundAttach", "Keep Remote Boards Attached", "easl"),

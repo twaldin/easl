@@ -1,11 +1,12 @@
 //! Text of a tile at the zoom that the tile is drawn at. It is shaped at the size that it has at
 //! 100%, so it breaks at the same places at every zoom, and a zoom gesture shapes nothing anew.
 
+use crate::palette::{SELECTED_TEXT, rgb};
 use gpui::{
     App, Bounds, CursorStyle, DecorationRun, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox,
     HitboxBehavior, InspectorElementId, LayoutId, LineLayout, Pixels, Point, ShapedGlyph, ShapedRun,
     SharedString, Size, Style, TextAlign, TextOverflow, TextRun, TruncateFrom, WhiteSpace, Window, WrapBoundary,
-    WrappedLine, WrappedLineLayout, point, px, size,
+    WrappedLine, WrappedLineLayout, fill, point, px, size,
 };
 use std::{cell::RefCell, iter, ops::Range, rc::Rc};
 
@@ -74,12 +75,13 @@ pub(crate) struct ZoomText {
     room: Option<Pixels>,
     most: usize,
     links: Vec<Range<usize>>,
+    selected: Option<Range<usize>>,
     shown: Shown,
 }
 
 impl ZoomText {
     pub(crate) fn new(text: impl Into<SharedString>, zoom: f32) -> Self {
-        Self { text: text.into(), highlights: Vec::new(), zoom, room: None, most: usize::MAX, links: Vec::new(), shown: Shown::default() }
+        Self { text: text.into(), highlights: Vec::new(), zoom, room: None, most: usize::MAX, links: Vec::new(), selected: None, shown: Shown::default() }
     }
 
     pub(crate) fn highlights(mut self, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Self {
@@ -103,6 +105,12 @@ impl ZoomText {
     /// The pointer shows that `links` can be clicked.
     pub(crate) fn links(mut self, links: Vec<Range<usize>>) -> Self {
         self.links = links;
+        self
+    }
+
+    /// The user selected `selected` of it.
+    pub(crate) fn selected(mut self, selected: Option<Range<usize>>) -> Self {
+        self.selected = selected;
         self
     }
 
@@ -200,7 +208,7 @@ impl Marks<'_> {
     }
 }
 
-fn paint(Lines { lines, runs, .. }: &Lines, spec: &Spec, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+fn paint(lines: &[WrappedLine], runs: &[TextRun], spec: &Spec, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let height = spec.line * spec.zoom;
     let mut origin = bounds.origin;
     if spec.zoom == 1. {
@@ -282,17 +290,60 @@ impl Shown {
         None
     }
 
+    /// Where all of it is.
+    pub(crate) fn bounds(&self) -> Option<Bounds<Pixels>> {
+        let laid = self.0.borrow();
+        let laid = laid.as_ref()?;
+        let sides = laid.lines.iter().map(|line| line.size(laid.line))
+            .fold(Size::default(), |all: Size<Pixels>, line| size(all.width.max(line.width), all.height + line.height));
+        Some(Bounds::new(laid.origin, sides.map(|side| side * laid.zoom)))
+    }
+
+    /// The byte of the character nearest to `at`, of a text of `len` bytes: the end of one that shows only in
+    /// part is at the end of that.
+    pub(crate) fn nearest(&self, at: Point<Pixels>, len: usize) -> Option<usize> {
+        let laid = self.0.borrow();
+        let laid = laid.as_ref()?;
+        let shown = laid.lines.iter().map(|line| line.len() + 1).sum::<usize>().saturating_sub(1);
+        let mut at = (at - laid.origin).map(|side| side / laid.zoom);
+        if at.y < px(0.) {
+            return Some(0);
+        }
+        let mut from = 0;
+        for line in &laid.lines {
+            let height = line.size(laid.line).height;
+            if at.y < height {
+                let (Ok(index) | Err(index)) = line.closest_index_for_position(at, laid.line);
+                return Some(if from + index == shown { len } else { from + index });
+            }
+            at.y -= height;
+            from += line.len() + 1;
+        }
+        Some(len)
+    }
+
+}
+
+impl Laid {
     /// The boxes around the characters of `range`, one for each row that has some.
     fn boxes(&self, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
-        let height = self.line_height();
-        let mut boxes: Vec<Bounds<Pixels>> = Vec::new();
-        for at in range.clone() {
-            let Some((from, to)) = self.position(at).zip(self.position(at + 1)) else { continue };
-            let end = point(if to.y == from.y { to.x } else { from.x + height / 2. }, from.y + height);
-            match boxes.last_mut().filter(|row| row.origin.y == from.y) {
-                Some(row) => row.size.width = row.size.width.max(end.x - row.origin.x),
-                None => boxes.push(Bounds::from_corners(from, end)),
+        let on_screen = |side: Pixels| side * self.zoom;
+        let (mut boxes, mut from, mut top) = (Vec::new(), 0, px(0.));
+        for line in &self.lines {
+            let layout = &line.unwrapped_layout;
+            let breaks = line.wrap_boundaries().iter().map(|at| layout.runs[at.run_ix].glyphs[at.glyph_ix].index);
+            let mut start = 0;
+            for end in breaks.chain([line.len()]) {
+                let part = range.start.max(from + start)..range.end.min(from + end);
+                if part.start < part.end {
+                    let [left, right] = [part.start, part.end].map(|at| layout.x_for_index(at - from) - layout.x_for_index(start));
+                    boxes.push(Bounds::new(
+                        self.origin + point(left, top).map(on_screen), size(right - left, self.line).map(on_screen),
+                    ));
+                }
+                (start, top) = (end, top + self.line);
             }
+            from += line.len() + 1;
         }
         boxes
     }
@@ -363,8 +414,8 @@ impl Element for ZoomText {
             return Vec::new();
         }
         let Lines { lines, .. } = spec.lines(Some(at_100(bounds.size.width, spec.zoom)), window, cx);
-        self.shown.0.replace(Some(Laid { lines, origin: bounds.origin, line: spec.line, zoom: spec.zoom }));
-        self.links.iter().flat_map(|link| self.shown.boxes(link))
+        let laid = Laid { lines, origin: bounds.origin, line: spec.line, zoom: spec.zoom };
+        self.links.iter().flat_map(|link| laid.boxes(link))
             .map(|link| window.insert_hitbox(link, HitboxBehavior::Normal)).collect()
     }
 
@@ -375,12 +426,16 @@ impl Element for ZoomText {
         for link in links {
             window.set_cursor_style(CursorStyle::PointingHand, &*link);
         }
-        let lines = spec.lines(Some(at_100(bounds.size.width, spec.zoom)), window, cx);
+        let Lines { lines, runs, .. } = spec.lines(Some(at_100(bounds.size.width, spec.zoom)), window, cx);
+        let laid = Laid { lines, origin: bounds.origin, line: spec.line, zoom: spec.zoom };
+        for row in self.selected.iter().flat_map(|selected| laid.boxes(selected)) {
+            window.paint_quad(fill(row, rgb(SELECTED_TEXT)));
+        }
         // In one layer, as GPUI else looks for each glyph whether one before it is under it.
-        window.paint_layer(|window| paint(&lines, spec, bounds, window, cx));
+        window.paint_layer(|window| paint(&laid.lines, &runs, spec, bounds, window, cx));
         // Something else asks where the text is.
         if Rc::strong_count(&self.shown.0) > 1 {
-            self.shown.0.replace(Some(Laid { lines: lines.lines, origin: bounds.origin, line: spec.line, zoom: spec.zoom }));
+            self.shown.0.replace(Some(laid));
         }
     }
 }

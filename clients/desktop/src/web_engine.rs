@@ -220,6 +220,17 @@ impl Engine {
         }).await
     }
 
+    /// Removes the browser's data after it has stopped, without removing its interprocess lock.
+    pub(super) async fn clear_profile(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let dir = self.0.profile.clone().ok_or(Fault::Gone)?;
+            smol::unblock(move || process::Profile::clear(&dir)).await.map_err(|error| Fault::Refused(error.to_string()))
+        }
+        #[cfg(not(unix))]
+        Err(Fault::Unsupported)
+    }
+
     /// Ends the browser for good, and resolves once its processes and files are gone.
     pub(super) fn stop(&self) -> impl Future<Output = ()> + use<> {
         let shared = self.0.clone();
@@ -455,6 +466,7 @@ struct Client {
     next: AtomicU64,
     calls: Mutex<HashMap<u64, Sender<Answer>>>,
     pages: Mutex<HashMap<String, Inbox>>,
+    frames: Mutex<Vec<Subframe>>,
     /// Browser contexts whose page has not attached yet.
     opening: Mutex<HashMap<String, Sender<Attached>>>,
     /// The same for the pages of a lasting profile, which are all in one context.
@@ -486,10 +498,19 @@ struct Attached {
     target: TargetInfo,
 }
 
+#[derive(Clone)]
+pub(super) struct Subframe {
+    parent: String,
+    session: String,
+    frame: String,
+}
+
 #[derive(Deserialize)]
 struct TargetInfo {
     #[serde(rename = "targetId")]
     id: String,
+    #[serde(rename = "type", default)]
+    kind: String,
     #[serde(rename = "openerId")]
     opener: Option<String>,
     #[serde(rename = "browserContextId")]
@@ -536,6 +557,7 @@ impl Client {
             next: AtomicU64::new(1),
             calls: Mutex::default(),
             pages: Mutex::default(),
+            frames: Mutex::default(),
             opening: Mutex::default(),
             tabs: Mutex::default(),
             told: (tell, Mutex::new(Some(told))),
@@ -653,6 +675,19 @@ impl Client {
         }
         let (Some(method), Some(params)) = (message.method, message.params) else { return };
         if let Some(session) = message.session {
+            if method == "Target.attachedToTarget"
+                && let Ok(attached) = serde_json::from_str::<Attached>(params.get())
+                && attached.target.kind == "iframe"
+            {
+                self.frames.lock().unwrap().push(Subframe { parent: session, session: attached.session, frame: attached.target.id });
+                return;
+            }
+            if method == "Target.detachedFromTarget"
+                && let Ok(detached) = serde_json::from_str::<Detached>(params.get())
+            {
+                self.drop_frames(&detached.session);
+                return;
+            }
             // A web page may log all day, and nobody here reads it.
             if self.lasting && matches!(&*method, "Runtime.consoleAPICalled" | "Runtime.exceptionThrown") {
                 return;
@@ -681,6 +716,7 @@ impl Client {
         } else if method == "Target.detachedFromTarget"
             && let Ok(detached) = serde_json::from_str::<Detached>(params.get())
         {
+            self.drop_frames(&detached.session);
             // Its last event says that the page itself is gone: one that says too much ends without.
             if let Some(page) = self.pages.lock().unwrap().remove(&detached.session) {
                 page.put(method, params);
@@ -688,6 +724,25 @@ impl Client {
         } else if self.lasting && method.starts_with("Browser.download") {
             let held = Budget::new(0).share();
             let _ = self.told.0.try_send(Told::Event(Event { method, params: params.to_owned(), _held: held }));
+        }
+    }
+
+    fn drop_frames(&self, session: &str) {
+        let frames = &mut *self.frames.lock().unwrap();
+        if frames.is_empty() { return; }
+        let mut removed = vec![session.to_owned()];
+        let mut at = 0;
+        while let Some(parent) = removed.get(at).cloned() {
+            let mut index = 0;
+            while index < frames.len() {
+                if frames[index].session == parent || frames[index].parent == parent {
+                    let frame = frames.remove(index);
+                    if frame.session != parent { removed.push(frame.session); }
+                } else {
+                    index += 1;
+                }
+            }
+            at += 1;
         }
     }
 
@@ -762,6 +817,12 @@ impl Client {
     async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Answer {
         settle(self.send(session, method, params)).await
     }
+}
+
+fn frame_tracking(enabled: bool) -> Value {
+    let mut params = json!({ "autoAttach": enabled, "waitForDebuggerOnStart": false, "flatten": true });
+    if enabled { params["filter"] = json!([{"type": "iframe"}]); }
+    params
 }
 
 async fn settle(answer: Receiver<Answer>) -> Answer {
@@ -892,7 +953,7 @@ const CHANNEL: &str = r#"(() => {
 })()"#;
 
 /// Runs in a world the page cannot reach: whether the page itself used a wheel or an Esc, and
-/// which web link the user activated. A script's own clicks are not trusted, and do not count.
+/// which web link the user activated, with Alt for their own browser. A script's own clicks are not trusted, and do not count.
 const WATCH: &str = r#"(() => {
   if (window !== top) return;
   const say = (kind, used) => easlWatch(JSON.stringify([kind, used]));
@@ -921,7 +982,7 @@ const WATCH: &str = r#"(() => {
       && el.matches('a[href], area[href], button, input, select, textarea, label, summary'));
     const href = link?.href;
     if (typeof href !== 'string' || href.length > 8192) return;
-    setTimeout(() => { if (!event.defaultPrevented) say('link', href); });
+    setTimeout(() => { if (!event.defaultPrevented) say(event.altKey ? 'elsewhere' : 'link', href); });
   }, true);
 })()"#;
 
@@ -1127,11 +1188,6 @@ impl Page {
         self.events.recv().await.ok()
     }
 
-    /// The page's events, for someone who must not keep the page itself.
-    pub(super) fn events(&self) -> Receiver<Event> {
-        self.events.clone()
-    }
-
     pub(super) async fn call(&self, method: &str, params: Value) -> Answer {
         let own = matches!(*self.context.lock().unwrap(), Some(Ends::Context(_)));
         settle_within(if own { PATIENT_CALL } else { CALL }, self.send(method, params)).await
@@ -1141,6 +1197,49 @@ impl Page {
     /// browser is gone.
     pub(super) fn send(&self, method: &str, params: Value) -> Receiver<Answer> {
         self.lease.client.send(Some(&self.session), method, params)
+    }
+
+    pub(super) async fn subframes(&self) -> Vec<Subframe> {
+        // The attach events for its current children precede the reply.
+        if self.call("Target.setAutoAttach", frame_tracking(true)).await.is_err() {
+            return Vec::new();
+        }
+        let children = |parent: &str, found: &mut Vec<Subframe>| {
+            found.extend(self.lease.client.frames.lock().unwrap().iter().filter(|frame| frame.parent == parent).cloned());
+        };
+        let mut found = Vec::new();
+        children(&self.session, &mut found);
+        let mut next = 0;
+        while let Some(frame) = found.get(next) {
+            // A cross-origin frame can itself contain another out-of-process frame.
+            self.call_frame(frame, "Target.setAutoAttach", frame_tracking(true)).await;
+            let session = frame.session.clone();
+            children(&session, &mut found);
+            next += 1;
+        }
+        found
+    }
+
+    pub(super) fn release_subframes(&self) {
+        self.post("Target.setAutoAttach", frame_tracking(false));
+    }
+
+    pub(super) async fn frame_world(&self, frame: &Subframe) -> Option<i64> {
+        let result = self.call_frame(frame, "Page.createIsolatedWorld",
+            json!({"frameId": frame.frame, "worldName": "easl-find"})).await?;
+        result["executionContextId"].as_i64()
+    }
+
+    pub(super) async fn eval_frame(&self, frame: &Subframe, context: i64, expression: &str) -> Option<Value> {
+        let mut result = self.call_frame(frame, "Runtime.evaluate",
+            json!({"contextId": context, "expression": expression, "returnByValue": true, "silent": true})).await?;
+        let value = result["result"]["value"].take();
+        value.is_object().then_some(value)
+    }
+
+    async fn call_frame(&self, frame: &Subframe, method: &str, params: Value) -> Option<Value> {
+        let reply = settle(self.lease.client.queue(Some(&frame.session), method, params, None)).await.ok()?;
+        serde_json::from_str(reply.get()).ok()
     }
 
     /// The browser that has it.
@@ -1220,6 +1319,23 @@ impl Page {
 
     /// The value of `expression`, as if the user had just clicked.
     pub(super) async fn evaluate(&self, expression: &str) -> Result<Value> {
+        self.evaluate_in(None, expression).await
+    }
+
+    /// What `expression` gives in a world of this app's own, which the page cannot reach.
+    pub(super) async fn ask(&self, expression: &str) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct World {
+            execution_context_id: i64,
+        }
+        // The browser has one of each name in a document, and gives that again.
+        let world = self.call("Page.createIsolatedWorld", json!({"frameId": self.frame, "worldName": "easl"})).await?;
+        let world: World = serde_json::from_str(world.get()).map_err(|_| Fault::Gone)?;
+        self.evaluate_in(Some(world.execution_context_id), expression).await
+    }
+
+    async fn evaluate_in(&self, context: Option<i64>, expression: &str) -> Result<Value> {
         #[derive(Deserialize)]
         struct Evaluated {
             result: Remote,
@@ -1229,9 +1345,11 @@ impl Page {
             #[serde(default)]
             value: Value,
         }
-        let answer = self.call("Runtime.evaluate", json!({
-            "expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true,
-        })).await?;
+        let mut params = json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": context.is_none()});
+        if let Some(context) = context {
+            params["contextId"] = context.into();
+        }
+        let answer = self.call("Runtime.evaluate", params).await?;
         serde_json::from_str::<Evaluated>(answer.get()).map(|answer| answer.result.value).map_err(|_| Fault::Gone)
     }
 
@@ -1379,6 +1497,7 @@ fn key(event: &Value) -> Option<Value> {
         "\u{f72b}" => ("End".into(), 35, "End"),
         "\u{f729}" => ("Home".into(), 36, "Home"),
         "\u{f746}" => ("Insert".into(), 45, "Insert"),
+        "\u{f735}" => ("ContextMenu".into(), 93, "ContextMenu"),
         _ if let Some(number) = plain.chars().next().and_then(|key| (key as u32).checked_sub(0xf704)).filter(|&key| key < 12) => {
             const NAMES: [&str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
             let name = NAMES[number as usize];
@@ -1422,6 +1541,9 @@ fn key(event: &Value) -> Option<Value> {
     if down && cfg!(target_os = "macos") && mods & 4 != 0 {
         let command = match (plain, mods & 8 != 0) {
             ("a", false) => Some("selectAll"),
+            ("c", false) => Some("copy"),
+            ("v", false) => Some("paste"),
+            ("x", false) => Some("cut"),
             ("z", false) => Some("undo"),
             ("z", true) => Some("redo"),
             _ => None,
@@ -1489,12 +1611,10 @@ done"#;
     /// The user signs in and works in these pages as in any browser of theirs, so they get the
     /// answers that a browser with a window gives.
     const PROFILE_FLAGS: &[&str] = &[
-        "--disable-blink-features=AutomationControlled",
+        // A screen picker would run in a window nobody can see.
+        "--disable-blink-features=AutomationControlled,GetDisplayMedia,GetAllScreensMedia",
         "--disable-features=MediaRouter,OptimizationHints,Translate,\
          WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,WebUIOmniboxPopup",
-        // No page gets the camera, the microphone or the screen. A denied permission alone leaves a
-        // page that asks for the screen waiting for a picker that nobody sees.
-        "--use-fake-ui-for-media-stream=deny",
     ];
 
     /// What the browser finds in place of the desktop's own tools. It hands the links of other apps
@@ -1513,6 +1633,34 @@ done"#;
     impl Profile {
         /// Waits for a browser that still closes there.
         pub(super) fn open(dir: &Path, browser: &Path) -> io::Result<Self> {
+            let lock = Self::lock(dir)?;
+            // Sites that sign a user in until the browser closes mean the user's closing it, not
+            // that a tile was out of sight: the profile keeps those cookies, as Chrome does for
+            // someone who continues where they left off.
+            let settings = dir.join("Default/Preferences");
+            if !settings.exists() {
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("Default"))?;
+                fs::write(settings, r#"{"session":{"restore_on_startup":1}}"#)?;
+            }
+            Ok(Self { dir: dir.to_owned(), lock, agent: agent(browser) })
+        }
+
+        pub(super) fn clear(dir: &Path) -> io::Result<()> {
+            let _lock = Self::lock(dir)?;
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_name() != "easl.lock" {
+                    if entry.file_type()?.is_dir() {
+                        fs::remove_dir_all(entry.path())?;
+                    } else {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn lock(dir: &Path) -> io::Result<fs::File> {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("easl.lock"))?;
@@ -1527,15 +1675,7 @@ done"#;
                     Err(fs::TryLockError::Error(error)) => return Err(error),
                 }
             }
-            // Sites that sign a user in until the browser closes mean the user's closing it, not
-            // that a tile was out of sight: the profile keeps those cookies, as Chrome does for
-            // someone who continues where they left off.
-            let settings = dir.join("Default/Preferences");
-            if !settings.exists() {
-                fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("Default"))?;
-                fs::write(settings, r#"{"session":{"restore_on_startup":1}}"#)?;
-            }
-            Ok(Self { dir: dir.to_owned(), lock, agent: agent(browser) })
+            Ok(lock)
         }
     }
 
@@ -1589,6 +1729,8 @@ done"#;
             {
                 use std::io::Write;
                 use std::os::unix::fs::OpenOptionsExt;
+                // Middle clicks paste from the desktop, not from this browser's private selection.
+                command.arg("--blink-settings=middleClickPasteAllowed=false,selectionClipboardBufferAvailable=false");
                 let tools = dir.join("tools");
                 fs::create_dir(&tools)?;
                 for (name, script) in TOOLS {
@@ -2071,6 +2213,26 @@ mod tests {
         client.tabs.lock().unwrap().making = 1;
         attached("MADE", None);
         assert!(told.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_one_profile_keeps_its_lock_and_the_other_profiles() {
+        use std::{fs, os::unix::fs::symlink};
+        let root = tempfile::tempdir().unwrap();
+        let own = root.path().join("own");
+        let other = root.path().join("other");
+        fs::create_dir_all(own.join("Default")).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(own.join("Default/Cookies"), "own cookie").unwrap();
+        fs::write(own.join("easl.lock"), "lock").unwrap();
+        fs::write(other.join("Cookies"), "other cookie").unwrap();
+        symlink(&other, own.join("link")).unwrap();
+        smol::block_on(Engine::profile(own.clone()).clear_profile()).unwrap();
+        assert_eq!(fs::read(own.join("easl.lock")).unwrap(), b"lock");
+        assert!(!own.join("Default").exists());
+        assert!(!own.join("link").is_symlink());
+        assert_eq!(fs::read(other.join("Cookies")).unwrap(), b"other cookie");
     }
 
     /// A browser that answers the first call and then dies fails what waits on it at once, and

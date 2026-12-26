@@ -131,7 +131,7 @@ impl Row {
             Self::ExpandedZoom => "Zoom past 100%",
             Self::Diagonal => "Diagonal scrolling",
             Self::Lasso => "Lasso selection",
-            Self::Updates => "Look for updates",
+            Self::Updates => "Update automatically",
         }
     }
 
@@ -733,6 +733,7 @@ impl Viewer {
         if let Ok(settings) = settings::with(changes.clone()) {
             window.drag = Some((row, changes));
             settings::install(settings, true);
+            settings::dress_window(cx);
             cx.refresh_windows();
         }
     }

@@ -9,8 +9,10 @@ use super::icons;
 use super::menu::{Anchor, Does, Mark, Menu, Rows};
 use super::shortcuts_config::Action;
 use super::{BODY_ZOOM, CanvasHit, TILE_HEADER, Tool, Viewer, center, pixels, xy};
-use easl_desktop::{Arrow, BoardObject, DrawingChange, Fill, Kind, Shape, ShapeKind};
+use super::browser_verbs::is_served_here;
+use easl_desktop::{Arrow, BoardObject, DrawingChange, Fill, Kind, Opens, ReviewChange, Shape, ShapeKind};
 use gpui::{Context, Keystroke, MouseDownEvent, Pixels, Point, Window, point};
+use std::collections::BTreeSet;
 
 /// What the items depend on.
 #[derive(Default)]
@@ -29,6 +31,11 @@ struct Facts<'a> {
     pastes: bool,
     /// Edit Here has a file and a line.
     file: bool,
+    /// What Mention adds to the prompt.
+    mention: Option<&'a super::point_at::Asked>,
+    /// A node of a call graph is picked, and what is behind it can be shown or hidden.
+    node: bool,
+    opens: Option<(Opens, bool)>,
     /// Some of the selection can be copied.
     copies: bool,
     /// It can be grouped.
@@ -41,6 +48,10 @@ struct Facts<'a> {
     attention: bool,
     /// The branch that a changes tile's branch goes into.
     default_branch: Option<&'a str>,
+    /// The profiles of the board's browser tiles.
+    profiles: BTreeSet<&'a str>,
+    /// The board's files are on this machine.
+    here: bool,
 }
 
 fn drawn_as(object: &BoardObject) -> (Option<&Shape>, Option<&Arrow>) {
@@ -104,8 +115,9 @@ fn all(facts: &Facts<'_>) -> Rows {
     if facts.copies && facts.live && editable {
         rows.add("Duplicate", Does::Run(Duplicate));
     }
-    if !facts.selected.iter().any(|object| object.archived()) {
-        rows.run(MentionCurrent);
+    if let Some(mention) = &facts.mention {
+        rows.add(mention.noun().map_or_else(|| MentionCurrent.label().into(), |noun| format!("Mention {noun}")), Does::Mention)
+            .icon(icons::AT);
     }
     rows.rule();
     if editable {
@@ -157,7 +169,7 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
     match object.kind {
         Kind::Code if editable => {
             rows.rule();
-            for action in [GoToDefinition, FindReferences, ShowOutline] {
+            for action in [GoToDefinition, OpenDefinitionInNewTile, FindReferences, ShowOutline] {
                 rows.run(action);
             }
         }
@@ -179,12 +191,43 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
             if object.full_text().is_some_and(web) {
                 rows.add("Open in Browser", Does::OpenPage).icon(icons::EXTERNAL);
             }
+            if editable && let Some(page) = object.page.as_deref() {
+                rows.rule();
+                let name = page.profile.as_deref().map_or_else(|| "Profile".into(), |name| format!("Profile ({name})"));
+                rows.more(name, profiles(facts, object, page.profile.as_deref()));
+                if page.reloads || facts.here && (page.url.starts_with("file:") || is_served_here(&page.url)) {
+                    let (id, on) = (object.id.clone(), !page.reloads);
+                    rows.call("Reload When Files Change", move |viewer, _, cx| viewer.set_page(&id, ReviewChange::Reload(on), cx))
+                        .check(page.reloads);
+                }
+            }
         }
         Kind::Group => {
             rows.run(EnterGroup);
             if editable {
                 rows.add("Rename", Does::EditText).icon(icons::DRAW);
                 rows.run(Ungroup);
+            }
+        }
+        Kind::Diagram if editable && object.calls().is_some() => {
+            if facts.node {
+                rows.call("Open Code", |viewer, window, cx| _ = viewer.open_node(window, cx)).icon(icons::CODE);
+            }
+            if let Some((opens, callers)) = facts.opens {
+                let (label, icon) = match (opens, callers) {
+                    (Opens::More, true) => ("Show Callers", icons::PLUS),
+                    (Opens::More, false) => ("Show Calls", icons::PLUS),
+                    (Opens::Less, true) => ("Hide Callers", icons::MINUS),
+                    (Opens::Less, false) => ("Hide Calls", icons::MINUS),
+                };
+                rows.call(label, |viewer, _, cx| viewer.turn_node(cx)).icon(icon);
+            }
+            if live {
+                let id = object.id.clone();
+                rows.call("Refresh", move |viewer, _, cx| {
+                    viewer.graphs.calls.again(&id);
+                    cx.notify();
+                }).icon(icons::RESTART);
             }
         }
         Kind::Changes if editable => {
@@ -203,6 +246,21 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
         rows.rule();
         rows.run(LeaveTile);
     }
+}
+
+/// Whose cookies and logins the page of `object` can have, which has those of `now`.
+fn profiles(facts: &Facts<'_>, object: &BoardObject, now: Option<&str>) -> Rows {
+    let mut rows = Rows::default();
+    for name in std::iter::once(None).chain(facts.profiles.iter().copied().map(Some)) {
+        let (id, to) = (object.id.clone(), name.map(str::to_owned));
+        rows.call(name.unwrap_or("Default").to_owned(), move |viewer, _, cx| {
+            viewer.set_page(&id, ReviewChange::Profile(to.clone()), cx);
+        }).check(name == now);
+    }
+    rows.rule();
+    let id = object.id.clone();
+    rows.call("New Profile…", move |viewer, window, cx| viewer.new_profile(id.clone(), window, cx));
+    rows
 }
 
 /// What a changes tile can be compared with.
@@ -313,8 +371,10 @@ impl Viewer {
             // Copy Text needs the text that is selected in the tile.
             let input = hit.as_deref().filter(|id| self.code_selected_text(id).is_some())
                 .map(|_| std::mem::take(&mut self.code_input));
+            let picked = hit.as_deref().filter(|id| self.question_selected_text(id).is_some())
+                .and_then(|_| self.questions.picked.take());
             self.leave_tile(window, cx);
-            self.code_input = input.unwrap_or_default();
+            (self.code_input, self.questions.picked) = (input.unwrap_or_default(), picked);
         }
         match &hit {
             Some(id) if !self.selection.contains(id) => {
@@ -323,6 +383,7 @@ impl Viewer {
             }
             _ => {}
         }
+        self.point_at_node(event.position, window);
         self.open_context_menu(event.position, hit.is_none(), Some(at), window, cx);
         cx.notify();
     }
@@ -332,7 +393,8 @@ impl Viewer {
         if !self.keyboard.is_focused(window) || key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
             return false;
         }
-        key.key == "menu" || key.key == "f10" && key.modifiers.shift && self.board_has_keys(window)
+        key.key == "menu" && !self.browsers.typing(self.selection.single())
+            || key.key == "f10" && key.modifiers.shift && self.board_has_keys(window)
     }
 
     pub(super) fn context_menu_from_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -359,7 +421,10 @@ impl Viewer {
         let selected: Vec<_> = if board { Vec::new() } else { self.selection.objects(scene).collect() };
         let one = if let [object] = selected[..] { Some(object) } else { None };
         let file = one.and_then(|object| self.edit_target(object, aim, window));
+        let mention = one.zip(aim).and_then(|(object, at)| self.asked_at(object, at))
+            .or_else(|| self.current_mention(scene, &selected));
         let facts = Facts {
+            mention: mention.as_ref(),
             objects: scene.objects.iter().any(|object| object.drawable_frame().is_some()),
             live: matches!(self.availability, super::Availability::Live),
             editable: self.edit_scene().is_some_and(|scene| !scene.closed),
@@ -369,6 +434,8 @@ impl Viewer {
             text: one.is_some_and(|object| self.selected_text(object).is_some()),
             pastes: one.is_some_and(|object| self.camera.zoom() >= BODY_ZOOM && self.terminals.takes_keys(&object.id)),
             file: file.is_some(),
+            node: self.node_place().is_some(),
+            opens: self.node_opens(),
             copies: !board && super::canvas_clipboard::copies(scene, &self.selection),
             groups: !board && GroupCommand::Group.action(&self.selection, scene).is_ok(),
             movable: self.arrange_count(),
@@ -376,10 +443,12 @@ impl Viewer {
             entered: self.entered_group.is_some(),
             attention: !scene.attention().is_empty(),
             default_branch: one.and_then(|object| self.changes.default_branch(&object.id)),
+            profiles: scene.objects.iter().filter_map(|object| object.page.as_deref()?.profile.as_deref()).collect(),
+            here: self.connection.local(),
             selected,
         };
         let mut menu = Menu::new(menu(&facts), Anchor::Pointer(at), Asked::Context);
-        menu.file = file;
+        (menu.file, menu.mention) = (file, mention);
         self.show_menu(menu, window, cx);
     }
 
@@ -388,6 +457,7 @@ impl Viewer {
             Kind::Terminal => self.terminal_selected_text(&object.id),
             Kind::Code => self.code_selected_text(&object.id),
             Kind::Changes => self.changes_selected_text(&object.id),
+            Kind::Question => self.question_selected_text(&object.id),
             _ => None,
         }
     }
@@ -447,7 +517,7 @@ mod tests {
     fn a_tile_has_the_items_of_its_kind() {
         let code = [object("code", json!({"path": "a.rs"}))];
         let rows = shown(&code, |facts| (facts.file, facts.copies) = (true, true));
-        for label in ["Edit Here", "Go to Definition", "Copy", "Duplicate", "Content Zoom", "Arrange", "Copy Object ID", "Delete"] {
+        for label in ["Edit Here", "Go to Definition", "Open Definition in New Tile", "Copy", "Duplicate", "Content Zoom", "Arrange", "Copy Object ID", "Delete"] {
             assert!(has(&rows, label), "{label}");
         }
         for label in ["Copy Text", "Color", "Fill", "Leave Tile"] {
@@ -479,6 +549,14 @@ mod tests {
         };
         assert_eq!(compared(json!({})), ["✓ Uncommitted Changes", "Branch vs main", "Commit or Ref…"]);
         assert_eq!(compared(json!({"base": "v1", "head": "v2"})), ["Branch vs main", "✓ vs v1", "Commit or Ref…"]);
+
+        let calls = [object("diagram", json!({"kind": "calls", "symbol": "pay"}))];
+        assert!(!has(&shown(&calls, |_| {}), "Open Code") && has(&shown(&calls, |_| {}), "Refresh"));
+        let node = |opens| shown(&calls, |facts| (facts.node, facts.opens) = (true, Some(opens)));
+        assert!(has(&node((Opens::More, true)), "Open Code") && has(&node((Opens::More, true)), "Show Callers"));
+        assert!(has(&node((Opens::Less, false)), "Hide Calls"));
+        let graph = [object("diagram", json!({"kind": "graph", "knowledge": {"nodes": [{"id": "a", "label": "A"}]}}))];
+        assert!(!has(&shown(&graph, |_| {}), "Refresh"));
 
         let page = [object("browser", json!({"url": "file:///etc/passwd"}))];
         assert!(!has(&shown(&page, |_| {}), "Open in Browser"));

@@ -5,17 +5,20 @@ use super::note_math::{self, Formula};
 use super::note_mermaid::{self, Diagram, Failure};
 use super::{content_links, file_open};
 use crate::settings;
-use crate::palette::{ACCENT, BOARD, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED, TILE, is_gray, resolve, rgb};
-use easl_desktop::{Frame, MermaidLine, NoteKind, note_lines};
+use crate::palette::{ACCENT, ADDED_SURFACE, BOARD, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED, REMOVED_SURFACE, TILE, is_gray, resolve, rgb};
+use easl_desktop::{FenceLine, Frame, MERMAID, NoteExcerpt, NoteKind, NoteLines, note_lines};
 use gpui::{
-    ClickEvent, Context, Div, FontFeatures, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
+    ClickEvent, Context, Div, FontFeatures, FontWeight, HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
     Point, Role, SharedString, Window, div, prelude::*, px, };
-use std::{borrow::Cow, iter::Peekable, ops::Range, sync::{Arc, LazyLock}};
+use std::{borrow::Cow, fmt::Write as _, iter::Peekable, ops::{Range, RangeInclusive}, sync::{Arc, LazyLock}};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[path = "note_rich.rs"]
 mod rich;
 use rich::{Align, StyleRun};
+#[path = "note_quote.rs"]
+mod quote;
+use quote::Quote;
 pub(super) use rich::{BOLD, CODE, ITALIC, LINK, MARK, STRIKE, written};
 
 const MAX_BYTES: usize = 64 * 1024;
@@ -47,9 +50,9 @@ struct MathRun {
 }
 
 #[derive(Clone, Debug)]
-struct Fence {
-    source: Arc<str>,
-    request: Result<usize, &'static str>,
+enum Fence {
+    Diagram { source: Arc<str>, request: Result<usize, &'static str> },
+    Quote(Quote),
 }
 
 #[derive(Clone, Debug)]
@@ -148,23 +151,27 @@ impl Document {
         let mut table_cells = 0;
         let mut remaining = MAX_BYTES;
         let mut shows = false;
-        let mut open: Option<(Block, String)> = None;
+        let mut open: Option<(Block, &str, String)> = None;
         let (mut occurrences, mut requests) = (0, 0);
         let mut at = 0;
         let mut lines = note_lines(markdown).peekable();
         'read: while let Some(mut line) = lines.next() {
-            if !matches!(line.mermaid, Some(MermaidLine::Source))
-                && let Some((mut block, source)) = open.take()
+            if !matches!(line.fence, Some(FenceLine::Source))
+                && let Some((mut block, info, source)) = open.take()
             {
-                let request = if !matches!(line.mermaid, Some(MermaidLine::Close)) {
-                    Err("Unclosed Mermaid fence")
-                } else if occurrences > MAX_FENCES || source.len() > note_mermaid::MAX_SOURCE_BYTES {
-                    Err("Mermaid diagram exceeds limits")
+                block.fence = Some(if info != MERMAID {
+                    Fence::Quote(Quote::new(info, source, &blocks))
                 } else {
-                    requests += 1;
-                    Ok(requests - 1)
-                };
-                block.fence = Some(Fence { source: Arc::from(source), request });
+                    let request = if !matches!(line.fence, Some(FenceLine::Close)) {
+                        Err("Unclosed Mermaid fence")
+                    } else if occurrences > MAX_FENCES || source.len() > note_mermaid::MAX_SOURCE_BYTES {
+                        Err("Mermaid diagram exceeds limits")
+                    } else {
+                        requests += 1;
+                        Ok(requests - 1)
+                    };
+                    Fence::Diagram { source: Arc::from(source), request }
+                });
                 blocks.push(block);
             }
             if blocks.len() + table_cells >= row_limit {
@@ -174,10 +181,14 @@ impl Document {
             let mut marker = Marker::new(line.marker);
             let quotes = line.quotes.min(3) as u8;
             let list_columns = line.list_columns.min(12) as u8;
-            match line.mermaid {
-                Some(MermaidLine::Open) => {
-                    occurrences += 1;
+            match line.fence {
+                Some(FenceLine::Open(info)) => {
+                    occurrences += usize::from(info == MERMAID);
                     shows = true;
+                    if info != MERMAID {
+                        // Its text is of the file, so what is typed there is where it is from.
+                        at = offset_in(markdown, info).unwrap_or(at);
+                    }
                     if may_link {
                         source.push(SourceLine { text: "", spaces: 0, limit: 0 });
                     }
@@ -185,10 +196,10 @@ impl Document {
                         at, text: "".into(), kind: NoteKind::Code, quotes, list_columns, marker,
                         links: Vec::new(), styles: Vec::new(), math: Vec::new(), fence: None, table: None,
                         continues: false,
-                    }, String::new()));
+                    }, info, String::new()));
                     continue;
                 }
-                Some(MermaidLine::Close) => continue,
+                Some(FenceLine::Close) => continue,
                 _ => {}
             }
             if rich && line.kind == NoteKind::Prose {
@@ -271,8 +282,8 @@ impl Document {
                 _ => {}
             }
             let (text, cut) = normalized(line.text.into(), line.spaces, line.kind, remaining, &mut []);
-            if let Some((block, source)) = &mut open {
-                if source.is_empty() {
+            if let Some((block, info, source)) = &mut open {
+                if source.is_empty() && *info == MERMAID {
                     block.at = at;
                 }
                 source.push_str(&text);
@@ -300,8 +311,12 @@ impl Document {
                 break;
             }
         }
-        if let Some((mut block, source)) = open {
-            block.fence = Some(Fence { source: Arc::from(source), request: Err("Unclosed Mermaid fence") });
+        if let Some((mut block, info, source)) = open {
+            block.fence = Some(if info == MERMAID {
+                Fence::Diagram { source: Arc::from(source), request: Err("Unclosed Mermaid fence") }
+            } else {
+                Fence::Quote(Quote::new(info, source, &blocks))
+            });
             blocks.push(block);
         }
         if !shows {
@@ -342,15 +357,28 @@ impl Document {
         self.truncated = true;
     }
 
+    /// Whether it has a fence that shows code of a file.
+    pub(super) fn quotes(&self) -> bool {
+        self.blocks.iter().any(|block| matches!(block.fence, Some(Fence::Quote(_))))
+    }
+
+    /// Has its fences show `excerpts`.
+    pub(super) fn quote(&mut self, excerpts: &[Arc<NoteExcerpt>]) {
+        for block in &mut self.blocks {
+            if let Some(Fence::Quote(quote)) = &mut block.fence {
+                quote.excerpt = excerpts.iter().filter(|excerpt| *excerpt.info == *quote.info).nth(quote.nth).cloned();
+            }
+        }
+    }
+
     pub(super) fn diagrams(&self, width: u16) -> impl Iterator<Item = (&Arc<str>, u16)> {
         let mut lists = Lists::default();
         self.blocks.iter().filter_map(move |block| {
             let list = lists.indent(block);
-            let fence = block.fence.as_ref()?;
-            fence.request.ok()?;
+            let Some(Fence::Diagram { source, request: Ok(_) }) = &block.fence else { return None };
             let inset = Inset::new(block, list, width);
             // In few widths, as each is drawn anew.
-            Some((&fence.source, (inset.room + 2 * inset.code) & !3))
+            Some((source, (inset.room + 2 * inset.code) & !3))
         })
     }
 
@@ -401,6 +429,9 @@ impl Document {
                 return Hit::Task(block.at);
             }
             let top = rows[at].slots.start as f32;
+            if matches!(block.fence, Some(Fence::Quote(_))) {
+                return Hit::Text(block.at, top);
+            }
             let end = self.blocks[index..].iter().map(|next| next.at).find(|&next| next > block.at).unwrap_or(markdown.len());
             let source = &markdown[block.at..end];
             let place = if let Art::Table { cells, .. } = &rows[at].art {
@@ -424,6 +455,26 @@ impl Document {
         Hit::Text(markdown.trim_end_matches('\n').len(), top as f32)
     }
 
+    /// The one of `lines`, counted from 1, that shows `y` pixels under the top of `rows`, which are both
+    /// this document's. The space over a block is the block's.
+    pub(super) fn line_at(&self, lines: &NoteLines, rows: &[Row], y: f64) -> Option<usize> {
+        // The footer is of no block, and there is none if all that it follows shows nothing.
+        let row = rows.get(rows.partition_point(|row| row.slots.end as f64 <= y)).filter(|row| y >= 0. && !row.is_footer())?;
+        Some(lines.holding(self.blocks[row.block].at))
+    }
+
+    /// From where to where those of `lines` in `shown` show in `rows`, which are both this document's.
+    pub(super) fn span(&self, lines: &NoteLines, rows: &[Row], shown: &RangeInclusive<usize>) -> Option<Range<usize>> {
+        let start = lines.start(*shown.start())?;
+        let end = lines.start(shown.end() + 1).unwrap_or(usize::MAX);
+        let [first, last] = [start, end].map(|at| {
+            let block = self.blocks.partition_point(|block| block.at < at);
+            rows.partition_point(|row| row.block < block && !row.is_footer())
+        });
+        let shown = rows.get(first..last)?;
+        Some(shown.first()?.slots.start..shown.last()?.slots.end)
+    }
+
     /// The first row of what the byte `at` of the Markdown is in.
     pub(super) fn row_of(&self, at: usize, width: u16, diagrams: &[DiagramState]) -> usize {
         let mut flow = Flow::new(self, width, diagrams);
@@ -437,6 +488,44 @@ impl Document {
         }
         row
     }
+}
+
+/// Whether `line` and the one `under` it are the head of a table.
+pub(super) fn heads_table(line: &str, under: &str) -> bool {
+    rich::cells(line).zip(rich::cells(under))
+        .is_some_and(|(head, dividers)| head.len() == dividers.len() && dividers.into_iter().all(|cell| rich::alignment(cell).is_some()))
+}
+
+/// The cells of a row of a table that hold something, as text.
+pub(super) fn cell_texts(row: &str) -> Vec<String> {
+    rich::cells(row).unwrap_or_default().into_iter().filter_map(plain_text).collect()
+}
+
+/// The first block of `markdown` as text on one line, if it has some: without its marks, but code keeps
+/// its backticks and a numbered item its number.
+pub(super) fn plain_text(markdown: &str) -> Option<String> {
+    let document = Document::excerpt(markdown);
+    let first = document.blocks.first().filter(|block| block.kind != NoteKind::Code)?;
+    let mut shown = String::new();
+    if first.marker.len > 1 {
+        shown.push_str(first.marker.text().trim_end_matches(['.', ')']));
+        shown.push_str(". ");
+    }
+    for (index, block) in document.blocks.iter().enumerate() {
+        if index > 0 {
+            if block.kind != first.kind || block.marker.len > 0 || block.table.is_some() {
+                break;
+            }
+            shown.push(' ');
+        }
+        let mut at = 0;
+        for run in block.styles.iter().filter(|run| run.style & CODE != 0) {
+            let _ = write!(shown, "{}`{}`", &block.text[at..run.at.start], &block.text[run.at.clone()]);
+            at = run.at.end;
+        }
+        shown.push_str(&block.text[at..]);
+    }
+    Some(shown.trim().to_owned()).filter(|shown| !shown.is_empty())
 }
 
 /// The byte of `source` that shows `x` from the left in the row `at` of `rows`, which are its text.
@@ -512,7 +601,7 @@ struct Flow<'a> {
 
 impl<'a> Flow<'a> {
     fn new(document: &'a Document, width: u16, diagrams: &'a [DiagramState]) -> Self {
-        let rows = Rows { items: Vec::new(), budget: document.row_limit, gap: 0, widths: note_style::widths() };
+        let rows = Rows { items: Vec::new(), block: 0, budget: document.row_limit, gap: 0, widths: note_style::widths() };
         Self { document, width, diagrams, lists: Lists::default(), columns: Vec::new(), rows }
     }
 
@@ -544,6 +633,7 @@ impl<'a> Flow<'a> {
         }
         let inset = Inset::new(block, list, self.width);
         self.rows.gap = self.gap(index);
+        self.rows.block = index;
         if let Some(table) = &block.table {
             if table.header {
                 let body = blocks[index + 1..].iter().map_while(|block| block.table.as_deref().filter(|row| !row.header));
@@ -558,8 +648,11 @@ impl<'a> Flow<'a> {
 /// Adds the rows of `block`, which is no row of a table. Returns whether all of them had room.
 fn wrap_block(rows: &mut Rows, block: &Block, inset: Inset, diagrams: &[DiagramState]) -> bool {
     let mut marker = block.marker;
-    if let Some(fence) = &block.fence {
-        let status = match fence.request.map(|index| diagrams.get(index)) {
+    if let Some(Fence::Quote(quote)) = &block.fence {
+        return quote.lay(rows, inset, marker);
+    }
+    if let Some(Fence::Diagram { source, request }) = &block.fence {
+        let status = match request.map(|index| diagrams.get(index)) {
             Ok(Some(DiagramState::Shown(Ok(diagram)) | DiagramState::Old(Ok(diagram)))) => {
                 return rows.push(block.kind, inset, marker, "".into(), Art::Diagram(diagram.clone()));
             }
@@ -573,7 +666,7 @@ fn wrap_block(rows: &mut Rows, block: &Block, inset: Inset, diagrams: &[DiagramS
             }
             marker = Marker::default();
         }
-        let source = fence.source.strip_suffix('\n').unwrap_or(&fence.source);
+        let source = source.strip_suffix('\n').unwrap_or(source);
         return wrap_text(rows, block.kind, inset, &mut marker, source, (&[], &[], &[]));
     }
     if let [run] = block.math.as_slice()
@@ -1089,7 +1182,7 @@ fn wrap_table(rows: &mut Rows, inset: Inset, table: &TableRow, columns: &[Column
     let mut cells = Vec::with_capacity(columns.len());
     for (index, column) in columns.iter().enumerate() {
         let inset = Inset { room: column.width, align: column.align, table: true, header: table.header, ..Inset::default() };
-        let mut wrapped = Rows { items: Vec::new(), budget: rows.budget, gap: 0, widths: Arc::clone(&rows.widths) };
+        let mut wrapped = Rows { items: Vec::new(), block: 0, budget: rows.budget, gap: 0, widths: Arc::clone(&rows.widths) };
         if let Some(cell) = table.cells.get(index)
             && !wrap_text(&mut wrapped, cell.kind, inset, &mut Marker::default(), &cell.text, (&cell.math, &cell.links, &cell.styles))
         {
@@ -1285,12 +1378,18 @@ enum Art {
     Display(Arc<Formula>),
     Diagram(Arc<Diagram>),
     Table { cells: Box<[WrappedCell]>, header: bool },
+    /// Where the code under it is from, or that there is more of it than the code over it. The parts of its
+    /// text have a color each.
+    Caption { colors: Box<[(Range<usize>, u32)]>, over: bool },
+    Line(quote::Line),
     Diagnostic,
     Footer,
 }
 
 struct Rows {
     items: Vec<Row>,
+    /// The block that the next rows are of.
+    block: usize,
     budget: usize,
     /// The space above the next row.
     gap: u16,
@@ -1313,15 +1412,17 @@ impl Rows {
         let line = f32::from(Style::of(kind).line);
         let height = match &art {
             Art::Inline(parts) => parts.iter().filter_map(|(_, formula)| formula.as_ref())
-                .map(|formula| formula.height() * formula.scale_to(inset.room))
+                .map(|formula| formula.line() * formula.scale_to(inset.room))
                 .fold(line, f32::max),
             Art::Display(formula) => formula.height() * formula.scale_to(inset.room) + 4.,
             Art::Diagram(diagram) => diagram.height() + 4.,
+            Art::Caption { over: true, .. } => note_style::CAPTION_ROW,
             Art::Table { cells, .. } => cells.iter().map(|cell| height(&cell.rows)).max().unwrap_or(0).max(line as usize) as f32,
             _ => line,
         };
         let first = self::height(&self.items) + usize::from(std::mem::take(&mut self.gap));
-        self.items.push(Row { text, links, styles, kind, inset, marker, slots: first..first + height.ceil() as usize, art });
+        let slots = first..first + height.ceil() as usize;
+        self.items.push(Row { text, links, styles, kind, inset, marker, slots, block: self.block, art });
         true
     }
 }
@@ -1365,12 +1466,18 @@ pub(super) struct Row {
     marker: Marker,
     /// Where it is from the top of the text, in pixels at 100%.
     slots: Range<usize>,
+    /// The block of the document that it shows some of.
+    block: usize,
     art: Art,
 }
 
 impl Row {
     pub(super) fn is_footer(&self) -> bool {
         matches!(self.art, Art::Footer)
+    }
+
+    fn style(&self) -> Style {
+        if matches!(self.art, Art::Caption { .. }) { note_style::CAPTION } else { self.inset.style(self.kind) }
     }
 
     /// How many letters it has, and one for a row without.
@@ -1432,7 +1539,7 @@ impl Row {
         &self, first: usize, last: usize, first_row: bool, [inset, width]: [f32; 2], zoom: f32, scope: Option<(&str, bool, &Context<Viewer>)>,
     ) -> Div {
         let px = |length: f32| px(length * zoom);
-        let style = self.inset.style(self.kind);
+        let style = self.style();
         let line = f32::from(style.line);
         let left = self.inset.quote + self.inset.list;
         let mut row = div().absolute().left(px(inset)).top(px(self.slots.start as f32 - first as f32)).h(px(self.slots.len() as f32))
@@ -1467,6 +1574,26 @@ impl Row {
             }
             Art::Diagram(diagram) => {
                 return row.child(content.flex().items_center().justify_center().child(diagram.paint(zoom)));
+            }
+            Art::Caption { colors, over } => {
+                let source = SharedString::from(scope.map_or("", |(source, ..)| source));
+                let content = content.id((source.clone(), self.slots.start)).px(px(f32::from(self.inset.code))).whitespace_nowrap().overflow_hidden();
+                return row.child(content.child(div().h(px(line)).flex().children(colors.iter().map(|(range, color)| {
+                    let text = SharedString::from(&self.text[range.clone()]);
+                    let part = div().flex_none().text_color(rgb(*color)).child(ZoomText::new(text.clone(), zoom));
+                    match (self.links.iter().find(|link| link.label == *range), scope) {
+                        (Some(link), Some((_, selected, cx))) => paint_link(link, text, part, source.clone(), selected, cx).into_any_element(),
+                        _ => part.into_any_element(),
+                    }
+                }))).when(*over, |content| content.child(
+                    div().absolute().left_0().right_0().bottom(px(2.)).h(gpui::px(1.)).bg(rgb(HAIRLINE)),
+                )));
+            }
+            Art::Line(look) => {
+                let highlights = look.colors(&self.text).into_iter()
+                    .map(|(range, color)| (range, HighlightStyle::color(rgb(color).into()))).collect();
+                return row.child(content.px(px(f32::from(self.inset.code))).whitespace_nowrap().overflow_hidden()
+                    .font_family(settings::mono()).child(ZoomText::new(self.text.clone(), zoom).highlights(highlights)));
             }
             Art::Diagnostic => {
                 return row.child(content.flex().items_center().child(
@@ -1553,7 +1680,7 @@ impl Row {
 
     fn draw_in(&self, [x, y]: [f64; 2], scale: f64, pen: &mut Pen<'_>) {
         let px = |length: u16| f64::from(length) * scale;
-        let set = self.inset.style(self.kind);
+        let set = self.style();
         let line = px(set.line);
         let height = self.slots.len() as f64 * scale;
         let left = self.inset.quote + self.inset.list;
@@ -1585,12 +1712,24 @@ impl Row {
         let room = px(self.inset.room + 2 * self.inset.code);
         let area = Frame { x, y, w: room, h: height };
         let point = pen.point();
+        let parts = |colors: &[(Range<usize>, u32)], mono: bool, pen: &mut Pen<'_>| {
+            let style = pen.style(mono, set.weight, [f64::from(set.size) * scale, line], INK);
+            let runs = colors.iter().map(|(range, color)| (range.len(), style.font, *color)).collect();
+            pen.runs(self.text.clone(), runs, style, [x + px(self.inset.code), y], px(self.inset.room) + 1., 1, 0.);
+        };
         match &self.art {
             Art::Display(formula) => {
                 let part = f64::from(formula.scale_to(self.inset.room)) * scale;
                 let [w, h] = [formula.width(), formula.height()].map(|side| f64::from(side) * part);
                 return formula.draw_small([x + (room - w) / 2., y + (height - h) / 2.], part, pen);
             }
+            Art::Caption { colors, over } => {
+                if *over {
+                    pen.fill(Frame { y: y + height - 2. * scale - point, h: point, ..area }, HAIRLINE);
+                }
+                return parts(colors, false, pen);
+            }
+            Art::Line(look) => return parts(&look.colors(&self.text), true, pen),
             Art::Diagnostic => {
                 pen.rounded(area, 4. * scale, PANEL, None);
                 let run = (self.text.len(), small.font, small.color);
@@ -1740,11 +1879,11 @@ fn over_note(viewer: &Viewer, source: &str, at: Point<Pixels>, window: &Window) 
     viewer.content_hit(source, at, window)
 }
 
-fn activate_link(viewer: &mut Viewer, source: &str, target: &str, window: &mut Window, cx: &mut Context<Viewer>) {
+fn activate_link(viewer: &mut Viewer, source: &str, target: &str, elsewhere: bool, window: &mut Window, cx: &mut Context<Viewer>) {
     if target.starts_with("easl:") {
         viewer.open_note_link(source, target, window, cx);
     } else {
-        viewer.open_note_content_link(source, target, window, cx);
+        viewer.open_note_content_link(source, target, elsewhere, window, cx);
     }
 }
 
@@ -1789,7 +1928,7 @@ fn paint_link(
                     && over_note(viewer, &source, event.up.position, window)
                 {
                     cx.stop_propagation();
-                    activate_link(viewer, &source, &url, window, cx);
+                    activate_link(viewer, &source, &url, event.down.modifiers.alt, window, cx);
                 }
             }
         }))
@@ -1815,7 +1954,7 @@ fn paint_link(
                         && matches!(viewer.answering.keys(), Keys::Browse) =>
                     {
                         viewer.latch_key();
-                        activate_link(viewer, &source, &url, window, cx);
+                        activate_link(viewer, &source, &url, false, window, cx);
                     }
                     _ => {}
                 }
@@ -1840,13 +1979,18 @@ fn bands(rows: &[Row]) -> Vec<(Frame, u32, f32)> {
             bands.push((Frame { x, y: top, w: 3., h: end - top }, OUTLINE, 1.5));
         }
     }
-    let code = |row: &Row| row.kind == NoteKind::Code && matches!(row.art, Art::Text);
+    let code = |row: &Row| row.kind == NoteKind::Code && matches!(row.art, Art::Text | Art::Caption { .. } | Art::Line(_));
     for run in rows.chunk_by(|a, b| code(a) && code(b) && a.slots.end == b.slots.start).filter(|run| code(&run[0])) {
         let inset = run[0].inset;
         let band = f64::from(note_style::CODE_BAND);
         let (top, end) = (run[0].slots.start as f64 - band, run[run.len() - 1].slots.end as f64 + band);
         let frame = Frame { x: f64::from(inset.quote + inset.list), y: top, w: f64::from(inset.room + 2 * inset.code), h: end - top };
         bands.push((frame, PANEL, 4.));
+        for (run, sign) in quote::signs(run) {
+            let (top, end) = (run[0].slots.start as f64, run[run.len() - 1].slots.end as f64);
+            let surface = if sign == b'+' { ADDED_SURFACE } else { REMOVED_SURFACE };
+            bands.push((Frame { y: top, h: end - top, ..frame }, surface, 0.));
+        }
     }
     bands
 }
@@ -1952,6 +2096,17 @@ mod tests {
         assert!(matches!(&broken.art, Art::Inline(parts) if parts.len() == 1
             && parts[0].1.is_none()
             && &broken.text[parts[0].0.clone()] == r"$\notarealcommand{x\$y}$"));
+    }
+
+    #[test]
+    fn a_row_holds_all_of_a_formula_with_subscripts() {
+        let rows = Document::new(r"The buyer pays $T=(1-d)\sum_i p_i q_i$ with").wrap(640);
+        let [row] = rows.as_slice() else { panic!("{rows:?}") };
+        let Art::Inline(parts) = &row.art else { panic!("{row:?}") };
+        let formula = parts[0].1.as_ref().unwrap();
+        let (height, tall) = (row.slots.len() as f32, formula.height());
+        let top = (height - tall) / 2. + formula.baseline();
+        assert!(top >= 0. && top + tall <= height, "{tall} at {top} in {height}");
     }
 
     #[test]
@@ -2400,5 +2555,14 @@ mod tests {
         let rows = document.wrap(200);
         assert_eq!(rows[0].text.as_ref(), "Short fallback");
         assert!(rows[1].is_footer());
+    }
+
+    #[test]
+    fn the_footer_of_a_note_that_starts_with_empty_headings_is_no_line_of_it() {
+        let markdown = "#\n".repeat(40_000);
+        let document = Document::new(&markdown);
+        let rows = document.wrap(200);
+        assert!(rows.len() == 1 && rows[0].is_footer());
+        assert_eq!(document.line_at(&NoteLines::new(&markdown, heads_table), &rows, rows[0].slots.start as f64 + 1.), None);
     }
 }

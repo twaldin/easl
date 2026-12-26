@@ -26,6 +26,9 @@ declare -A companions=(
 # Marks the desktop entry as this script's, to remove.
 mark=X-Easl-Installer=install-linux.sh
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# An app that was only unpacked became a link to the installed one with its first update, which left
+# the other files here as they were.
+[[ ! -L $here/easl-desktop ]] || here=$(dirname -- "$(readlink -f -- "$here/easl-desktop")")
 quiet=
 
 say() { [[ -n $quiet ]] || printf '%s\n' "$*"; }
@@ -206,7 +209,7 @@ link_companions() {
 }
 
 install_app() {
-  local previous new count=1 dir name from to exec
+  local previous new count=1 dir name from to exec running
   if ! version=$("$here/easl-desktop" --version); then
     report_missing >&2
     fail "easl-desktop does not run on this system. Nothing was installed."
@@ -225,6 +228,8 @@ install_app() {
   install -m 0644 -- "$here"/{easl-desktop.desktop,README.md,LICENSE,THIRD_PARTY_LICENSES.txt,THIRD_PARTY_NOTICES.md} "$stage"
   install -m 0644 -- "$here"/icons/easl-desktop* "$stage/icons"
   cp -R -- "$here"/{licenses,resources} "$stage"
+  # A power cut must not leave the link leading to files without contents.
+  find "$stage" -type f -exec sync -- {} +
   previous=$(readlink -- "$root/current" || true)
   # The app may run from the directory of this same version, so that one stays as it is, and
   # the link leads to a whole app at every moment.
@@ -258,10 +263,13 @@ install_app() {
   put "$stage.desktop" "$entry" 0644
   refresh_desktop
 
-  # The app that this one replaced stays: it may run, and is there to go back to.
-  for dir in "$root"/*/; do
+  # The app that this one replaced stays, to go back to, and so does each one that runs: an app
+  # open since several updates, or a zmx that keeps a terminal. It needs its files.
+  running=$(readlink -- /proc/[0-9]*/exe 2>/dev/null || true)
+  for dir in "$(cd -- "$root" && pwd -P)"/*/; do
     name=$(basename -- "$dir")
     [[ $name != current && $name != "$new" && $name != "$previous" && -f $dir/install-linux.sh ]] || continue
+    [[ $'\n'$running != *$'\n'"$dir"* ]] || continue
     rm -rf -- "${dir%/}"
   done
 
@@ -289,7 +297,7 @@ uninstall_app() {
   for dir in "$root"/*/; do
     [[ ! -f $dir/install-linux.sh ]] || rm -rf -- "${dir%/}"
   done
-  rm -rf -- "$root"/.install-*
+  rm -rf -- "$root"/.install-* "$root/.easl-update"
   rmdir -- "$root" 2>/dev/null || true
   refresh_desktop
   say "Removed easl-desktop. Its settings stay in ${XDG_CONFIG_HOME:-$HOME/.config}/easl-desktop, and boards in ${XDG_STATE_HOME:-$HOME/.local/state}/easl."

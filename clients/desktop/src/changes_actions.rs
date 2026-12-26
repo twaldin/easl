@@ -3,7 +3,7 @@
 
 #[path = "changes_git.rs"]
 mod git;
-pub(super) use git::{Action, Diff, Line, Model, Scope, look, read as read_git, wrap};
+pub(super) use git::{Action, Diff, DiffFile, DiffHunk, Line, Model, Scope, look, read as read_git, wrap};
 
 use super::canvas_edit::{Replay, ReviewReplay};
 use super::changes_tiles::{Layout, Reveal, Shown};
@@ -174,6 +174,13 @@ impl Review {
         Some((if line == first { start } else { 0 }..if line == last { end } else { length }, false))
     }
 
+    /// The hunk that holds the selected lines, and those lines.
+    pub(super) fn picked_in(&self, tile: &str, model: u64) -> Option<((usize, usize), Range<usize>)> {
+        let picked = self.picked.as_ref()?;
+        let [(first, _), (last, _)] = picked.bounds();
+        picked.is_in(tile, model, picked.hunk).then_some((picked.hunk, first..last + 1))
+    }
+
     /// The selected lines of a hunk, if any of them is a changed one: an action takes those alone.
     pub(super) fn picked_lines(&self, tile: &str, model: u64, hunk: (usize, usize), lines: &[Line]) -> Option<Range<usize>> {
         let [(first, _), (last, _)] = self.picked.as_ref().filter(|picked| picked.is_in(tile, model, hunk))?.bounds();
@@ -205,7 +212,7 @@ impl Viewer {
         self.review.filtering && self.changes_keys().is_some()
     }
 
-    fn changes_layout(&self, id: &str) -> Option<Layout> {
+    pub(super) fn changes_layout(&self, id: &str) -> Option<Layout> {
         let object = self.scene.as_ref()?.object(id).filter(|object| object.kind == Kind::Changes)?;
         let zoom = self.camera.zoom();
         Layout::new(object, self.camera.screen_frame(object.frame), zoom).filter(|_| zoom >= BODY_ZOOM)
@@ -270,7 +277,7 @@ impl Viewer {
         now
     }
 
-    fn can_review(&mut self) -> bool {
+    pub(super) fn can_review(&mut self) -> bool {
         let can = self.edit_scene().is_some();
         if !can {
             self.edits.notice = Some("Board editing is unavailable.".into());
@@ -667,7 +674,7 @@ impl Viewer {
 }
 
 /// The chord that copies text everywhere.
-fn copies(event: &KeyDownEvent) -> bool {
+pub(super) fn copies(event: &KeyDownEvent) -> bool {
     let typed = typed_key(event);
     let mods = typed.modifiers;
     typed.key == "c" && mods.control != mods.platform && !mods.alt && !mods.shift && !mods.function
@@ -841,7 +848,13 @@ pub(super) mod tests {
                     viewer.press_change("obj_a", Action::Stage, &seen, (0, Some(2)), window, cx);
                     assert_eq!(busy(viewer), [(0, Some(0)), (1, None), (2, None), (0, Some(2))]);
                 }).unwrap();
-                until(handle, cx, "git did not do them all", |viewer| !viewer.edits.reviewing() && busy(viewer).is_empty()).await;
+                let said = std::cell::RefCell::new(Vec::new());
+                until(handle, cx, "git did not do them all", |viewer| {
+                    said.borrow_mut().extend(viewer.edits.notice.clone());
+                    !viewer.edits.reviewing() && busy(viewer).is_empty()
+                }).await;
+                let refused = said.take().into_iter().find(|said| !matches!(said.as_ref(), "Staged." | "Undone."));
+                assert_eq!(refused, None);
                 assert_eq!(repo.status(), "MM a.txt\nM  b.txt\n M c.txt\n");
                 assert_eq!(repo.git(&["show", ":a.txt"]), numbered(&[THREE[0], THREE[2]]));
                 cx.update(|cx| cx.quit());
@@ -908,6 +921,52 @@ pub(super) mod tests {
         assert_eq!(replay(&mut edits, &one, Replay::Undo), None);
         assert_eq!(replay(&mut edits, &one, Replay::Redo).as_deref(), Some("first"));
         assert_eq!(replay(&mut edits, &two, Replay::Redo), None);
+    }
+
+    /// The host keeps everyone's changes, but not what git did: each is undone in its turn.
+    #[test]
+    fn what_git_did_keeps_its_place_among_the_changes_of_the_board() {
+        use easl_desktop::{LatestChange, LatestReplay};
+
+        let at = |revision| {
+            let mut one = board("brd_one");
+            (one.revision, one.shared_undo) = (revision, true);
+            one
+        };
+        let mut edits = Edits::default();
+        // An agent's change makes revision 4, git stages, and another change makes revision 6.
+        edits.install(&at(4));
+        edits.finish_review(None, Some(step("brd_one", "tile")));
+        edits.install(&at(6));
+        let asks = |edits: &mut Edits, direction, revision| {
+            edits.queue_replay(direction);
+            let edit = edits.next_queued_edit(&at(revision)).expect("the host is asked first");
+            let EditAction::Latest(LatestChange { redo, after, until, .. }) = edit.action else { panic!("{:?}", edit.action) };
+            assert_eq!(redo, direction == Replay::Redo);
+            (after, until)
+        };
+        let done = || Ok(EditOutcome::Latest(Some(LatestReplay { at: 1, did: "moved a note".into(), by: None, kept: 0, ends: Vec::new() })));
+        let git = |edits: &mut Edits| {
+            edits.finish(Ok(EditOutcome::Latest(None)));
+            assert!(edits.next_queued_edit(&at(7)).is_none());
+            let replay = edits.take_review_replay().expect("git is next");
+            edits.finish_review(Some(replay), Some(step("brd_one", "tile")));
+        };
+        assert_eq!(asks(&mut edits, Replay::Undo, 6), (4, None));
+        edits.finish(done());
+        edits.install(&at(7));
+        assert_eq!(asks(&mut edits, Replay::Undo, 7), (4, None));
+        git(&mut edits);
+        assert_eq!(asks(&mut edits, Replay::Undo, 7), (0, None));
+        edits.finish(done());
+
+        assert_eq!(asks(&mut edits, Replay::Redo, 8), (0, Some(4)));
+        edits.finish(done());
+        assert_eq!(asks(&mut edits, Replay::Redo, 9), (0, Some(4)));
+        git(&mut edits);
+        assert_eq!(asks(&mut edits, Replay::Redo, 9), (4, None));
+        edits.finish(done());
+        assert_eq!(asks(&mut edits, Replay::Undo, 10), (4, None));
     }
 
     #[test]

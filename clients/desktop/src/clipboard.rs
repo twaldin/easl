@@ -8,6 +8,7 @@
 //! on it either, on a thread of its own, and says whether the clipboard took its text ([`write`]).
 
 use crate::answering::Pasted;
+use easl_desktop::browser_surface::Clip;
 use gpui::{App, Task};
 use smol::channel::{Receiver, Sender};
 use std::{
@@ -88,6 +89,42 @@ pub(crate) fn image(cx: &App) -> Task<Option<Vec<u8>>> {
     return executor.spawn(smol::unblock(pasteboard::image));
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     executor.spawn(async { None })
+}
+
+/// The formats beyond plain text that a local browser editor can paste.
+pub(crate) fn page_formats(cx: &App, primary: bool) -> Task<Clip> {
+    #[cfg(target_os = "linux")]
+    {
+        let executor = cx.background_executor();
+        if cx.compositor_name() == "X11" {
+            let owner = if primary { None } else { x11::told() };
+            if !primary && owner.is_none() {
+                return Task::ready(Clip::default());
+            }
+            return executor.spawn(smol::unblock(move || x11::page_formats(Instant::now() + WAIT, primary, owner)));
+        }
+        if cx.compositor_name() == "Wayland" {
+            return executor.spawn(async move {
+                let paste = |kind| async move {
+                    let mut command = vec!["wl-paste", "--no-newline", "--type", kind];
+                    if primary {
+                        command.push("--primary");
+                    }
+                    helper_output(&command, IMAGE_BYTES).await.filter(|bytes| !bytes.is_empty())
+                };
+                let html = if primary { None } else { paste("text/html").await.and_then(|bytes| String::from_utf8(bytes).ok()) };
+                let png = paste("image/png").await;
+                Clip { text: None, html, png }
+            });
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if !primary {
+        let image = image(cx);
+        return cx.background_executor().spawn(async move { Clip { png: image.await, ..Clip::default() } });
+    }
+    let _ = (cx, primary);
+    Task::ready(Clip::default())
 }
 
 fn text_for(cx: &App, session: u64, paste: u64, canvas: bool) -> Task<Option<Pasted>> {
@@ -249,7 +286,7 @@ pub(crate) fn write_png(cx: &App, png: Vec<u8>) -> Task<bool> {
     {
         let deadline = Instant::now() + WAIT;
         let write = match sink(cx.compositor_name()) {
-            Some(Sink::X11) => smol::unblock(move || x11::put_png(&WRITER, &png, deadline)),
+            Some(Sink::X11) => smol::unblock(move || x11::put_clip(&WRITER, Clip { png: Some(png), ..Clip::default() }, deadline)),
             Some(_) => smol::unblock(move || helper::write(&WRITER, WL_COPY_PNG, &png, deadline)),
             None => return Task::ready(false),
         };
@@ -261,6 +298,34 @@ pub(crate) fn write_png(cx: &App, png: Vec<u8>) -> Task<bool> {
         cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
         Task::ready(true)
     }
+}
+
+/// Puts what a browser page copied on the desktop. X11 can offer several formats at once.
+pub(crate) fn write_page(cx: &App, clip: Clip) -> Task<bool> {
+    #[cfg(target_os = "linux")]
+    if clip.html.is_some() || clip.png.is_some() {
+        let deadline = Instant::now() + WRITE;
+        let write = match sink(cx.compositor_name()) {
+            Some(Sink::X11) => smol::unblock(move || x11::put_clip(&WRITER, clip, deadline)),
+            Some(_) => smol::unblock(move || {
+                // wl-copy offers one MIME type per selection.
+                if let Some(png) = clip.png {
+                    helper::write(&WRITER, WL_COPY_PNG, &png, deadline)
+                } else if let Some(html) = clip.html {
+                    helper::write(&WRITER, &["wl-copy", "--type", "text/html"], html.as_bytes(), deadline)
+                } else {
+                    false
+                }
+            }),
+            None => return Task::ready(false),
+        };
+        return cx.background_executor().spawn(write);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(png) = clip.png {
+        return write_png(cx, png);
+    }
+    clip.text.map_or_else(|| Task::ready(false), |text| write(cx, text))
 }
 
 /// The viewer is closing. The reads of the clipboard stop, as no paste can land any more, and no
@@ -1388,7 +1453,7 @@ impl Drop for Helping<'_> {
 
 #[cfg(target_os = "linux")]
 mod x11 {
-    use super::{CANVAS_BYTES, Owner, Pasted, READS, Reader, Stop, WAIT, WRITE, Writer, helper::O_NONBLOCK};
+    use super::{CANVAS_BYTES, Clip, Owner, Pasted, READS, Reader, Stop, WAIT, WRITE, Writer, helper::O_NONBLOCK};
     use crate::answering::NOTE_BYTES;
     use crate::text_input::{LINE_BYTES, line_head};
     use rustix::{
@@ -1522,9 +1587,9 @@ mod x11 {
             && holds(writer, text, deadline)
     }
 
-    /// Has the hold take the clipboard for the picture `png` by `deadline`: whether it did.
-    pub(super) fn put_png(writer: &Writer, png: &[u8], deadline: Instant) -> bool {
-        hold(writer, deadline).is_some_and(|hold| hold.take_bytes(png, true, deadline))
+    /// Has the hold take the clipboard for a browser page or picture by `deadline`.
+    pub(super) fn put_clip(writer: &Writer, clip: Clip, deadline: Instant) -> bool {
+        hold(writer, deadline).is_some_and(|hold| hold.take_clip(clip, deadline))
     }
 
     /// Whether the clipboard holds `text`, as its owner hands it back by `deadline` to a
@@ -1568,17 +1633,35 @@ mod x11 {
 
     /// The clipboard's image, in the first encoding of these that its owner has.
     pub(super) fn image(deadline: Instant) -> Option<Vec<u8>> {
-        [&b"image/png"[..], b"image/jpeg", b"image/webp", b"image/gif"].into_iter().find_map(|target| {
-            let mut bytes = Vec::new();
-            read(b"CLIPBOARD", target, deadline, bell()?, None, |page| {
-                let fits = bytes.len() + page.len() <= super::IMAGE_BYTES;
-                if fits {
-                    bytes.extend(page);
-                }
-                fits
-            })?;
-            (!bytes.is_empty()).then_some(bytes)
-        })
+        image_of(b"CLIPBOARD", deadline, None)
+    }
+
+    fn image_of(selection: &[u8], deadline: Instant, still: Option<&dyn Fn() -> bool>) -> Option<Vec<u8>> {
+        [&b"image/png"[..], b"image/jpeg", b"image/webp", b"image/gif"].into_iter()
+            .find_map(|target| bytes(selection, target, deadline, still))
+    }
+
+    fn bytes(selection: &[u8], target: &[u8], deadline: Instant, still: Option<&dyn Fn() -> bool>) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        read(selection, target, deadline, bell()?, still, |page| {
+            let fits = bytes.len() + page.len() <= super::IMAGE_BYTES;
+            if fits {
+                bytes.extend(page);
+            }
+            fits
+        })?;
+        (!bytes.is_empty()).then_some(bytes)
+    }
+
+    pub(super) fn page_formats(deadline: Instant, primary: bool, owner: Option<Owner>) -> Clip {
+        let stable = || look(deadline) == owner;
+        let still = owner.as_ref().map(|_| &stable as &dyn Fn() -> bool);
+        if primary {
+            return Clip { png: image_of(b"PRIMARY", deadline, None), ..Clip::default() };
+        }
+        let html = bytes(b"CLIPBOARD", b"text/html", deadline, still).and_then(|bytes| String::from_utf8(bytes).ok());
+        let png = image_of(b"CLIPBOARD", deadline, still);
+        Clip { text: None, html, png }
     }
 
     /// Reads what `selection` holds as `target`, such as the clipboard its UTF-8 text, over a connection of its own, a page at a time into `take`,
@@ -2913,9 +2996,8 @@ mod x11 {
     /// What the hold's thread is asked to do.
     #[derive(Default)]
     struct Asked {
-        /// A text, or a picture if it says so, to take the clipboard for while its time lasts, and
-        /// who hears whether it did.
-        text: Option<(Vec<u8>, bool, Instant, mpsc::SyncSender<bool>)>,
+        /// What to take the clipboard for while its time lasts, and who hears whether it did.
+        clip: Option<(Clip, Instant, mpsc::SyncSender<bool>)>,
         /// The viewer is closing: the hold hands its text over to the clipboard manager by then,
         /// and ends.
         closing: Option<Instant>,
@@ -2951,13 +3033,12 @@ mod x11 {
         /// Has the hold's thread take the clipboard for `text`, unless the time runs out first,
         /// whether it waits for the thread to see to it or not: whether it took it by `deadline`.
         pub(super) fn take(&self, text: &str, deadline: Instant) -> bool {
-            self.take_bytes(text.as_bytes(), false, deadline)
+            self.take_clip(Clip { text: Some(text.to_owned()), ..Clip::default() }, deadline)
         }
 
-        /// As [`Self::take`], for a text's bytes, or a picture's in PNG.
-        pub(super) fn take_bytes(&self, bytes: &[u8], png: bool, deadline: Instant) -> bool {
+        fn take_clip(&self, clip: Clip, deadline: Instant) -> bool {
             let (told, hears) = mpsc::sync_channel(1);
-            lock(&self.asked).text = Some((bytes.to_vec(), png, deadline, told));
+            lock(&self.asked).clip = Some((clip, deadline, told));
             self.ring()
                 && deadline
                     .checked_duration_since(Instant::now())
@@ -2980,9 +3061,8 @@ mod x11 {
         /// with as the viewer closes.
         multiple: Atom,
         timestamp: Atom,
-        /// `UTF8_STRING`, `text/plain;charset=utf-8`, which some clients ask for in its place, and
-        /// `image/png`.
-        bytes: [Atom; 3],
+        /// `UTF8_STRING`, `text/plain;charset=utf-8`, `text/html`, `image/png`.
+        formats: [Atom; 4],
         manager: Atom,
         save_targets: Atom,
         null: Atom,
@@ -2991,27 +3071,31 @@ mod x11 {
     }
 
     impl Atoms {
-        /// The targets that the hold offers for a text or a picture, as it names them when asked
-        /// for TARGETS.
-        fn offered(&self, png: bool) -> Vec<Atom> {
+        fn offered(&self, clip: &Clip) -> Vec<Atom> {
             let mut offered = vec![self.targets, self.multiple, self.timestamp];
-            offered.extend(self.bytes(png));
+            offered.extend(self.formats.into_iter().filter(|&target| self.bytes(target, clip).is_some()));
             offered.push(self.save_targets);
             offered
         }
 
-        /// The targets that ask for the text's own bytes, or the picture's.
-        fn bytes(&self, png: bool) -> &[Atom] {
-            if png { &self.bytes[2..] } else { &self.bytes[..2] }
+        fn bytes<'a>(&self, target: Atom, clip: &'a Clip) -> Option<&'a [u8]> {
+            let [utf8, mime, html, png] = self.formats;
+            if target == utf8 || target == mime {
+                clip.text.as_deref().map(str::as_bytes)
+            } else if target == html {
+                clip.html.as_deref().map(str::as_bytes)
+            } else if target == png {
+                clip.png.as_deref()
+            } else {
+                None
+            }
         }
     }
 
     /// The text and the server time and request sequence used to acquire the clipboard for it,
     /// and when the hold heard that time, by its own clock.
     struct Selection {
-        bytes: Vec<u8>,
-        /// The bytes are a picture's, not a text's.
-        png: bool,
+        clip: Clip,
         time: Timestamp,
         at: Instant,
         sequence: u64,
@@ -3061,6 +3145,7 @@ mod x11 {
                 b"TIMESTAMP",
                 b"UTF8_STRING",
                 b"text/plain;charset=utf-8",
+                b"text/html",
                 b"image/png",
                 b"CLIPBOARD_MANAGER",
                 b"SAVE_TARGETS",
@@ -3074,6 +3159,7 @@ mod x11 {
                 timestamp,
                 utf8,
                 utf8_mime,
+                html,
                 png,
                 manager,
                 save_targets,
@@ -3087,7 +3173,7 @@ mod x11 {
                 targets: targets?,
                 multiple: multiple?,
                 timestamp: timestamp?,
-                bytes: [utf8?, utf8_mime?, png?],
+                formats: [utf8?, utf8_mime?, html?, png?],
                 manager: manager?,
                 save_targets: save_targets?,
                 null: null?,
@@ -3235,12 +3321,12 @@ mod x11 {
                 }
                 // Quiets the ring: its count, read, starts again from nothing.
                 let _ = rustix::io::read(&hold.ring, &mut [0; 8]);
-                let (text, closing) = {
+                let (clip, closing) = {
                     let mut asked = lock(&hold.asked);
-                    (asked.text.take(), asked.closing)
+                    (asked.clip.take(), asked.closing)
                 };
-                if let Some((text, png, deadline, told)) = text {
-                    let taken = self.take(text, png, deadline);
+                if let Some((clip, deadline, told)) = clip {
+                    let taken = self.take(clip, deadline);
                     let _ = told.try_send(taken == Some(true));
                     taken?;
                 }
@@ -3259,12 +3345,14 @@ mod x11 {
         /// owns the clipboard, when the hold keeps the text, as it may own the clipboard once the
         /// server goes on, and the write's read back tells whether it does. None if the connection
         /// failed.
-        fn take(&mut self, text: Vec<u8>, png: bool, deadline: Instant) -> Option<bool> {
+        fn take(&mut self, clip: Clip, deadline: Instant) -> Option<bool> {
             if Instant::now() >= deadline {
                 return Some(false);
             }
             self.conn.stream().deadline.set(Some(deadline));
-            if !self.carries(text.len()) {
+            if [clip.text.as_deref().map(str::as_bytes), clip.html.as_deref().map(str::as_bytes), clip.png.as_deref()]
+                .into_iter().flatten().any(|bytes| !self.carries(bytes.len()))
+            {
                 return Some(false);
             }
             // A property change on our own window gives us the X server's clock.
@@ -3305,8 +3393,7 @@ mod x11 {
                 return Some(false);
             }
             self.selection = Some(Selection {
-                bytes: text,
-                png,
+                clip,
                 time,
                 at,
                 sequence,
@@ -3373,7 +3460,8 @@ mod x11 {
                 && property != NONE
                 && self.selection.as_ref().is_some_and(|selected| {
                     sequence >= selected.sequence
-                        && self.atoms.offered(selected.png).contains(&request.target)
+                        && (self.atoms.bytes(request.target, &selected.clip).is_some()
+                            || [self.atoms.targets, self.atoms.multiple, self.atoms.timestamp, self.atoms.save_targets].contains(&request.target))
                 });
             let given = if asked && self.owned(request.time)? {
                 // A SelectionClear that came meanwhile waits for its turn: the hold still has the
@@ -3432,7 +3520,7 @@ mod x11 {
             let atoms = &self.atoms;
             let replace = PropMode::REPLACE;
             Some(if target == atoms.targets {
-                let offered = atoms.offered(selected.png);
+                let offered = atoms.offered(&selected.clip);
                 self.conn
                     .change_property32(replace, requestor, property, AtomEnum::ATOM, &offered)
             } else if target == atoms.timestamp {
@@ -3446,11 +3534,9 @@ mod x11 {
             } else if target == atoms.save_targets {
                 self.conn
                     .change_property32(replace, requestor, property, atoms.null, &[])
-            } else if atoms.bytes(selected.png).contains(&target) {
-                self.conn
-                    .change_property8(replace, requestor, property, target, &selected.bytes)
             } else {
-                return None;
+                let bytes = atoms.bytes(target, &selected.clip)?;
+                self.conn.change_property8(replace, requestor, property, target, bytes)
             })
         }
 

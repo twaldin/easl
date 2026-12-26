@@ -43,11 +43,12 @@ const MAX_CONTROL_QUEUE: usize = 32;
 type Result<T, E = TransportError> = std::result::Result<T, E>;
 type PasteClip = Pin<Box<dyn Future<Output = Option<Clip>> + std::marker::Send>>;
 
-/// What the clipboard has for a page.
-pub enum Clip {
-    Text(String),
-    /// Only a page this app draws takes one.
-    Png(Vec<u8>),
+/// The formats of one clipboard item. A page drawn on another machine takes only its plain text.
+#[derive(Default)]
+pub struct Clip {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub png: Option<Vec<u8>>,
 }
 
 pub enum Input {
@@ -57,7 +58,12 @@ pub enum Input {
     /// Copies what the page has selected and takes it out. Only for a page this app draws.
     Cut,
     Paste(PasteClip),
+    /// A middle click in a page drawn here. Do not paste into a document other than the one clicked.
+    PastePrimary { document: u64, read: PasteClip },
     Answer(Answer),
+    /// Asks what a page that this app draws has at a point of it, or what is selected or focused there, as
+    /// `expression` finds it.
+    Ask { expression: String, reply: Sender<Value> },
 }
 
 pub struct Picture {
@@ -76,6 +82,7 @@ pub enum Output {
     DialogAnswered { id: String, outcome: AnswerOutcome },
     Notice(SurfaceNotice),
     Page(PageState),
+    PastePrimary(u64),
     /// Where the caret is while an input method composes: x, y, width and height.
     Caret([f64; 4]),
     /// What the page has the pointer look like: a CSS `cursor`.
@@ -110,10 +117,25 @@ pub struct Dialog {
 pub enum DialogKind {
     Alert,
     Confirm,
+    /// Only the person at the drawing machine can grant a permission.
+    Permission,
     Prompt(String),
     Login(String),
-    Select { choices: Vec<String>, selected: Option<usize> },
+    Select(SelectMenu),
     File { multiple: bool, accept: Vec<String>, take: Take },
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct SelectMenu {
+    pub choices: Vec<String>,
+    pub selected: Option<usize>,
+    /// The field's [x, y, width, height] in the page viewport.
+    pub anchor: Option<[i32; 4]>,
+    /// Start, end (exclusive) and label of each option group.
+    #[serde(default)]
+    pub groups: Vec<(usize, usize, String)>,
+    #[serde(default)]
+    pub disabled: Vec<usize>,
 }
 
 /// What a page takes of the files that the user picks for it.
@@ -202,6 +224,8 @@ pub struct SurfaceNotice {
     pub reason: Option<String>,
     pub name: Option<String>,
     pub state: Option<String>,
+    /// Only a local download can open this folder; it is never sent to a viewer.
+    pub folder: Option<std::path::PathBuf>,
 }
 
 impl SurfaceNotice {
@@ -375,7 +399,7 @@ impl<'a> Inputs<'a> {
                 self.copy = Some(reply);
                 self.batch.push(json!({"kind":"command", "name":"copy"}));
             }
-            Input::Cut => {}
+            Input::Cut | Input::PastePrimary { .. } | Input::Ask { .. } => {}
             Input::Paste(read) => self.paste = Some(read),
             Input::Answer(answer) => return Some(answer),
         }
@@ -400,7 +424,7 @@ impl<'a> Inputs<'a> {
                 None
             }).await;
             self.paste = None;
-            if let Some(Clip::Text(text)) = text
+            if let Some(text) = text.and_then(|clip| clip.text)
                 && !text.is_empty()
             {
                 self.batch.push(json!({"kind":"command", "name":"paste", "text":text}));
@@ -778,6 +802,11 @@ struct WireDialog<'a> {
     #[serde(borrow)]
     choices: Option<Vec<WireString<'a>>>,
     selected: Option<i64>,
+    anchor: Option<[i32; 4]>,
+    #[serde(default)]
+    groups: Vec<(usize, usize, String)>,
+    #[serde(default)]
+    disabled: Vec<usize>,
     multiple: Option<bool>,
     #[serde(borrow)]
     accept: Option<Vec<WireString<'a>>>,
@@ -1286,6 +1315,7 @@ impl<'a> Session<'a> {
                         reason: notice.reason.map(|reason| reason.0.into_owned()),
                         name: notice.name.map(|name| name.0.into_owned()),
                         state: notice.state.map(|state| state.0.into_owned()),
+                        folder: None,
                     }))?;
                 }
                 Ok(())
@@ -1304,10 +1334,13 @@ impl<'a> Session<'a> {
                     "confirm" => DialogKind::Confirm,
                     "prompt" => DialogKind::Prompt(string(dialog.text)),
                     "login" => DialogKind::Login(string(dialog.text)),
-                    "select" => DialogKind::Select {
+                    "select" => DialogKind::Select(SelectMenu {
                         choices: strings(dialog.choices),
                         selected: dialog.selected.and_then(|index| usize::try_from(index).ok()),
-                    },
+                        anchor: dialog.anchor,
+                        groups: dialog.groups,
+                        disabled: dialog.disabled,
+                    }),
                     "file" => DialogKind::File {
                         multiple: dialog.multiple.unwrap_or_default(), accept: strings(dialog.accept), take: Take::Contents,
                     },
@@ -1316,7 +1349,7 @@ impl<'a> Session<'a> {
                 if self.dialogs.len() == MAX_CONTROL_QUEUE {
                     return Err(invalid("too many open surface dialogs"));
                 }
-                self.dialogs.insert(id.clone(), matches!(kind, DialogKind::Login(_) | DialogKind::Select { .. } | DialogKind::File { .. }));
+                self.dialogs.insert(id.clone(), matches!(kind, DialogKind::Login(_) | DialogKind::Select(_) | DialogKind::File { .. }));
                 self.controls.push(output, Output::Dialog(Dialog {
                     id,
                     origin: dialog.origin.0.into_owned(),

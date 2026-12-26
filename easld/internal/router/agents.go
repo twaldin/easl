@@ -1075,7 +1075,23 @@ func (r *Router) promptSubmitted(b *board.Board, terminal model.Object) {
 	r.pendingPrompts[terminal.ID] = time.Now()
 }
 
+// stagedMentions are parseStaged's, each of objects b has.
 func stagedMentions(raw any, b *board.Board) ([]model.Mention, error) {
+	staged, err := parseStaged(raw)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range staged {
+		for _, id := range model.MentionObjects(m.Target) {
+			if _, exists := b.Objects()[id]; !exists {
+				return nil, board.NotFound("object %s", id)
+			}
+		}
+	}
+	return staged, nil
+}
+
+func parseStaged(raw any) ([]model.Mention, error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -1106,11 +1122,6 @@ func stagedMentions(raw any, b *board.Board) ([]model.Mention, error) {
 		target, err := mention.ValidateTarget(parsed.Target)
 		if err != nil {
 			return nil, invalid("%s", err.Error())
-		}
-		for _, id := range model.MentionObjects(target) {
-			if _, exists := b.Objects()[id]; !exists {
-				return nil, board.NotFound("object %s", id)
-			}
 		}
 		parsed.Target = target
 		out = append(out, parsed)

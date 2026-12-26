@@ -18,6 +18,11 @@ const pathRefused = "path refused"
 // NoteExcerpt is a note fence read under the board file policy (HostNotes.noteFile).
 // Code tile display keeps ExcerptFor: its local reads are intentionally broader.
 func (r LinkReading) NoteExcerpt(fence Fence, body []string) Excerpt {
+	return r.TrackedExcerpt(fence, nil, body)
+}
+
+// TrackedExcerpt is NoteExcerpt for a fence whose range last read captured (nil: unknown).
+func (r LinkReading) TrackedExcerpt(fence Fence, captured, body []string) Excerpt {
 	fence = r.Fence(fence)
 	path, text, err := r.noteSource(fence)
 	if err != nil {
@@ -26,11 +31,23 @@ func (r LinkReading) NoteExcerpt(fence Fence, body []string) Excerpt {
 			if fence.Symbol != nil {
 				symbol = *fence.Symbol
 			}
-			return Excerpt{Lines: []string{}, Status: stale("symbol " + symbol + " not found in the workspace")}
+			return Excerpt{Lines: orEmpty(captured), Status: stale("symbol " + symbol + " not found in the workspace")}
 		}
-		return excerptFailure(path, fence.Commit, nil, err)
+		return excerptFailure(path, fence.Commit, captured, err)
 	}
-	return interpretExcerpt(fence, path, text, nil, body)
+	return interpretExcerpt(fence, path, text, captured, body)
+}
+
+// LiveFile is the file on disk that excerpt shows some of, there or not: "" for one read at a
+// commit, and for one the board file policy does not read.
+func (r LinkReading) LiveFile(fence Fence, excerpt Excerpt) string {
+	if excerpt.Path == "" || r.Fence(fence).Commit != nil || excerpt.Status.Reason == pathRefused {
+		return ""
+	}
+	if filepath.IsAbs(excerpt.Path) {
+		return excerpt.Path
+	}
+	return filepath.Join(r.Root, excerpt.Path)
 }
 
 // RefusesFence distinguishes policy refusal from missing files and other read failures.
@@ -108,41 +125,36 @@ func (r LinkReading) notePath(fence Fence, areas []boardArea) (string, error) {
 	if fence.Symbol == nil {
 		return "", errSymbolMissing
 	}
-	path, refused, ok := noteLocate(*fence.Symbol, r.Root, areas)
-	if ok {
-		return path, nil
-	}
-	if refused {
-		return "", &SourceError{Kind: "refused"}
-	}
-	return "", errSymbolMissing
+	return noteLocate(*fence.Symbol, r.Root, areas)
 }
 
 // noteLocate is locateSymbol for a note: candidates are read only through the board policy.
-// refused is set when a hit was outside that policy and no allowed file declared the symbol.
-func noteLocate(symbol, root string, areas []boardArea) (path string, refused, found bool) {
+// Without a file that declares the symbol, the error says so, or that a hit was outside that policy
+// or else too large to read.
+func noteLocate(symbol, root string, areas []boardArea) (string, error) {
 	pattern, ok := symbolGrepPattern(symbol)
 	if !ok {
-		return "", false, false
+		return "", errSymbolMissing
 	}
 	data, err := RunGit([]string{"grep", "-l", "-I", "-E", "-e", pattern}, root, []int{0, 1}, sourceMaxOutput, sourceTimeout)
 	if err != nil || !utf8.Valid(data) {
-		return "", false, false
+		return "", errSymbolMissing
 	}
+	missing := errSymbolMissing
 	for _, candidate := range SplitLFOmittingEmpty(string(data)) {
 		text, err := readNoteFile(candidate, nil, root, areas)
 		if err != nil {
 			var se *SourceError
-			if errors.As(err, &se) && se.Kind == "refused" {
-				refused = true
+			if errors.As(err, &se) && (se.Kind == "refused" || se.Kind == "tooLarge" && missing == errSymbolMissing) {
+				missing = err
 			}
 			continue
 		}
 		if SymbolRange(symbol, NoteLines(text)) != nil {
-			return candidate, false, true
+			return candidate, nil
 		}
 	}
-	return "", refused, false
+	return "", missing
 }
 
 func readNoteFile(path string, commit *string, root string, areas []boardArea) (string, error) {
@@ -154,12 +166,18 @@ func readNoteFile(path string, commit *string, root string, areas []boardArea) (
 	if source.blob == "" {
 		// Opening the resolved path with no-follow also refuses a directory swapped
 		// for a symlink after authorization.
-		data, err = readRegular(source.path, 0)
+		data, err = readRegular(source.path, codePreviewByteLimit+1)
 	} else {
-		data, err = RunGit([]string{"show", "--end-of-options", source.blob}, source.path, nil, sourceMaxOutput, sourceTimeout)
+		data, err = RunGit([]string{"show", "--end-of-options", source.blob}, source.path, nil, codePreviewByteLimit, sourceTimeout)
+		if changesGitError(err, "outputTooLarge") {
+			return "", &SourceError{Kind: "tooLarge"}
+		}
 		if err != nil {
 			return "", &SourceError{Kind: "notAtCommit", Commit: *commit}
 		}
+	}
+	if len(data) > codePreviewByteLimit {
+		return "", &SourceError{Kind: "tooLarge"}
 	}
 	if err != nil {
 		return "", err

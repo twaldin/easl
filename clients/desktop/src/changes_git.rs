@@ -4,7 +4,7 @@
 
 #[path = "changes_diff.rs"]
 mod diff;
-pub(in crate::viewer) use diff::{Diff, Line, wrap};
+pub(in crate::viewer) use diff::{Diff, File as DiffFile, Hunk as DiffHunk, Line, wrap};
 
 use easl_desktop::{CodeHost, Comparison, TransportError};
 use std::{
@@ -635,6 +635,8 @@ pub(in crate::viewer) struct Model {
     pub default_branch: String,
     /// Neither side has a commit that the other does not.
     pub at_head: bool,
+    /// The commits compared, whole, or for the working tree the last one it has. None if only the host knows.
+    pub ends: Option<[String; 2]>,
     /// Two commits, in a few digits each.
     pub commits: Option<[String; 2]>,
     /// [`look`] at the time.
@@ -785,7 +787,8 @@ impl Model {
             against,
             default_branch,
             at_head,
-            commits: raw.starts_with(b"commits\n").then(|| [base, head].map(|commit| commit[..commit.len().min(7)].to_owned())),
+            commits: raw.starts_with(b"commits\n").then(|| [&base, &head].map(|commit| commit[..commit.len().min(7)].to_owned())),
+            ends: Some([base, head]),
             looked,
             digest: digest.finish(),
             more,

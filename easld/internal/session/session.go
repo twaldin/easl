@@ -70,9 +70,10 @@ type Manager struct {
 	Env []string
 	// Timeout bounds each zmx call.
 	Timeout time.Duration
-	// PathTimeout bounds the interactive login shell a command's PATH is asked of
-	// (interactivePath); 0 is 5 s.
+	// PathTimeout bounds how long a start waits for the interactive login shell that a command's
+	// PATH is asked of (interactivePath); 0 is 5 s.
 	PathTimeout time.Duration
+	paths       shellPaths
 
 	// mu serializes spawn and kill, so two spawns of one tile can't both create its session.
 	mu sync.Mutex
@@ -132,22 +133,65 @@ func secure(dir string, uid int) error {
 	return nil
 }
 
-// Locate finds zmx: `explicit` when given, else on PATH, else ~/.local/bin/zmx (where
-// scripts/offload-setup.sh installs it); "" when there is none.
-func Locate(explicit string) string {
+// Locate finds the zmx for the sessions in `dir`: `explicit` when given, else the first of
+// installed. Versions of zmx may not understand each other's sessions: where some don't answer
+// the first, the one that reaches the most of them. "" when there is none.
+func Locate(explicit, dir string) string {
 	if explicit != "" {
 		return explicit
 	}
-	if path, err := exec.LookPath("zmx"); err == nil {
-		return path
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		local := filepath.Join(home, ".local", "bin", "zmx")
-		if info, err := os.Stat(local); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return local
+	best, silent := "", 0
+	for _, zmx := range installed() {
+		if n := unanswered(zmx, dir); best == "" || n < silent {
+			best, silent = zmx, n
+		}
+		if silent == 0 {
+			break
 		}
 	}
-	return ""
+	return best
+}
+
+// installed are this machine's zmx programs: the user's own, on PATH or where Homebrew puts it
+// (an app opened in Finder has a PATH without it, and the Mac app looks there too), then
+// ~/.local/bin/zmx (scripts/offload-setup.sh, install-linux.sh), then the one that came with this
+// easld.
+func installed() []string {
+	var places []string
+	if path, err := exec.LookPath("zmx"); err == nil {
+		places = append(places, path)
+	}
+	places = append(places, "/opt/homebrew/bin/zmx", "/usr/local/bin/zmx")
+	if home, err := os.UserHomeDir(); err == nil {
+		places = append(places, filepath.Join(home, ".local", "bin", "zmx"))
+	}
+	if self, err := os.Executable(); err == nil {
+		places = append(places, filepath.Join(filepath.Dir(self), "zmx"))
+	}
+	return slices.DeleteFunc(places, func(path string) bool {
+		info, err := os.Stat(path)
+		return err != nil || info.IsDir() || info.Mode()&0o111 == 0
+	})
+}
+
+// unanswered is how many of the sessions in `dir` don't answer `zmx`. It takes a second for each,
+// so they all count when the listing takes longer than two.
+func unanswered(zmx, dir string) int {
+	running, _ := filepath.Glob(filepath.Join(dir, Prefix+"*"))
+	if len(running) == 0 {
+		return 0
+	}
+	list, err := New(zmx, dir).ListWithin(2 * time.Second)
+	if err != nil {
+		return len(running)
+	}
+	n := 0
+	for _, s := range list {
+		if s.Unreachable {
+			n++
+		}
+	}
+	return n
 }
 
 var (
@@ -256,9 +300,6 @@ func (m *Manager) Spawn(req SpawnRequest) (session string, created bool, err err
 	}
 	defer input.Close()
 	defer held.Close()
-	if _, err := held.Write([]byte{0x1c}); err != nil {
-		return "", false, failure("unavailable", "can't prepare zmx creator input: %v", err)
-	}
 	command := []string{"/usr/bin/env", "-u", "ZMX_TRACK_ENV"}
 	creatorEnv := env[:0]
 	for _, entry := range env {
@@ -276,8 +317,19 @@ func (m *Manager) Spawn(req SpawnRequest) (session string, created bool, err err
 		args = append(args, "--labels", labels)
 	}
 	args = append(append(args, name), command...)
-	if out, err := m.runInput(m.timeout(), cwd, env, input, args...); err != nil {
-		return "", false, failure("unavailable", "zmx couldn't start %s: %s", name, describe(err, out))
+	for try := 1; ; try++ {
+		if _, err := held.Write([]byte{0x1c}); err != nil {
+			return "", false, failure("unavailable", "can't prepare zmx creator input: %v", err)
+		}
+		out, err := m.runInput(m.timeout(), cwd, env, input, args...)
+		if err == nil {
+			break
+		}
+		// On a busy host the creator can give up on the daemon that it started. The session then has no
+		// labels, or had no first client, and zmx shows the next one nothing of what it printed before.
+		if found, unlisted := m.find(name); try == 3 || unlisted != nil || found == nil {
+			return "", false, failure("unavailable", "zmx couldn't start %s: %s", name, describe(err, out))
+		}
 	}
 	// The daemon lists the session once its socket is up.
 	deadline := time.Now().Add(2 * time.Second)
@@ -316,41 +368,6 @@ func shellWord(value, shell string) string {
 		return Quote([]string{value})
 	}
 	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value) + "'"
-}
-
-// interactivePath is the PATH `$SHELL -lic` prints in `env`, started in `cwd`: what a command
-// typed at the session's prompt is looked up on. Only what it prints between a marker and an end
-// marker counts, so a ~/.bash_logout or an EXIT trap that prints stays out. "" when the shell
-// failed or hadn't exited by PathTimeout. The shell runs in its own process group, ended at the
-// deadline or when what the rc files started holds the output open after the shell exited.
-func (m *Manager) interactivePath(env []string, cwd string) string {
-	timeout := m.PathTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	const marker, end = "__EASL_PATH__", "__EASL_END__"
-	cmd := exec.CommandContext(ctx, m.Shell, "-lic", `printf '\n`+marker+`%s`+end+`' "$PATH"`)
-	cmd.Env = env
-	cmd.Dir = cwd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 500 * time.Millisecond
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); errors.Is(err, exec.ErrWaitDelay) {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	if ctx.Err() != nil {
-		return ""
-	}
-	_, rest, found := strings.Cut(out.String(), "\n"+marker)
-	value, _, ended := strings.Cut(rest, end)
-	if !found || !ended {
-		return ""
-	}
-	return strings.TrimSpace(value)
 }
 
 // commandPath is `path` with `first`'s entries before it, each once: easl's bin first, where

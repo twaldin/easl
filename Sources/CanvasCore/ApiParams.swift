@@ -5,7 +5,7 @@
 enum ApiParams {
     /// The schema's `version` and the hash of the file this was generated from (`client.attach`).
     static let schemaVersion = 2
-    static let schemaHash = "90d23ab2e9c0746f"
+    static let schemaHash = "a1e2bfef24d069c6"
 
     static let methods: [String: (accepted: [String], required: [String])] = [
         "image.preview": (["id", "maxPixels", "board", "opening", "rev"], ["id", "maxPixels"]),
@@ -22,8 +22,8 @@ enum ApiParams {
         "app.metrics": (["reset", "watch"], []),
         "app.update": (["mode"], ["mode"]),
         "board.get": (["board", "viewer", "since", "cursor", "routes", "branch"], []),
-        "board.undo": (["board", "viewer", "step"], ["viewer", "step"]),
-        "board.redo": (["board", "viewer", "step"], ["viewer", "step"]),
+        "board.undo": (["board", "viewer", "step", "after", "until", "ends"], ["viewer"]),
+        "board.redo": (["board", "viewer", "step", "after", "until", "ends"], ["viewer"]),
         "board.history": (["board", "since", "limit", "kinds"], []),
         "board.list": ([], []),
         "board.stale": (["board", "olderThan", "createdBy"], []),
@@ -59,6 +59,7 @@ enum ApiParams {
         "agent.read": (["target", "caller", "lines", "since", "block", "final"], ["target"]),
         "agent.inbox": (["tile", "protocol", "wakeOnly", "ack", "noticeAck", "started", "waitMs"], ["tile"]),
         "agent.restart": (["target", "caller", "mode", "args", "force"], ["target", "mode"]),
+        "page.send": (["id", "board", "opening", "payload", "submit", "gesture"], ["id"]),
         "follow.report": (["tile", "path", "range", "changes", "action"], ["tile", "path", "action"]),
         "view.seen": (["id", "board", "opening", "rev", "marker"], ["id"]),
         "view.attention": (["id", "message", "clear", "caller"], ["id"]),

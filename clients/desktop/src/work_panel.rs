@@ -1515,7 +1515,7 @@ impl Viewer {
                 if viewer.press_panel(event, window, cx) {
                     // The board takes no edit while the panel has the keys.
                     viewer.set_drawer(false);
-                    viewer.open_media(&path, window, cx);
+                    viewer.open_media(&path, None, window, cx);
                 }
             });
             let shown = if shows {

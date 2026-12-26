@@ -1,0 +1,3 @@
+#!/bin/sh
+# easl's xdg-open: what programs on Linux open files and addresses with. See `open` beside it.
+exec "$(dirname "$0")/open" "$@"

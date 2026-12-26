@@ -44,16 +44,23 @@ ditto -x -k "$archive" "$work/signed"
 app=$work/signed/easl-desktop.app
 [[ -d $app ]] || fail "$archive holds no easl-desktop.app"
 
-# The app has one executable. Nested code would have to be signed before the app that seals it.
-nested=$(find "$app/Contents" \( -name '*.dylib' -o -name '*.framework' -o -name '*.xpc' -o -name '*.app' \) -print)
-[[ -z $nested ]] || fail "sign this first: $nested"
 timestamp=--timestamp
 [[ $identity != - ]] || timestamp=--timestamp=none
-codesign --force --options runtime "$timestamp" --entitlements "$entitlements" --sign "$identity" "$app"
+sign() { codesign --force --options runtime "$timestamp" --sign "$identity" "$@"; }
+main=$app/Contents/MacOS/easl-desktop
+code=$(find "$app/Contents" -type f -exec file -h {} + | sed -n 's/: *Mach-O.*//p')
+# The app seals the programs in it, so they are signed first.
+while IFS= read -r program; do
+  [[ ${program%/*} == "$app/Contents/MacOS" ]] || fail "$program is not in Contents/MacOS"
+  [[ $program == "$main" ]] || sign --prefix sh.easl.desktop. "$program"
+done <<<"$code"
+sign --entitlements "$entitlements" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
-details=$(codesign -dvv "$app" 2>&1)
-grep -q '^CodeDirectory .*flags=0x[0-9a-f]*([^)]*runtime' <<<"$details" || fail "the app has no hardened runtime"
-[[ $identity == - || $details == *"Timestamp="* ]] || fail "the signature has no secure timestamp"
+while IFS= read -r program; do
+  details=$(codesign -dvv "$program" 2>&1)
+  grep -q '^CodeDirectory .*flags=0x[0-9a-f]*([^)]*runtime' <<<"$details" || fail "$program has no hardened runtime"
+  [[ $identity == - || $details == *"Timestamp="* ]] || fail "the signature of $program has no secure timestamp"
+done <<<"$code"
 
 if [[ -n $dry ]]; then
   pack "$app" "$output"

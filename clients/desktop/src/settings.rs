@@ -50,7 +50,7 @@ pub(crate) struct Settings {
     pub(crate) prompt_bar: PromptBar,
     pub(crate) work_panel: WorkPanel,
     pub(crate) footer: Footer,
-    /// Looks for a new version once a day, unless `false`.
+    /// Puts new versions in this one's place by itself, unless `false`.
     pub(crate) updates: Option<bool>,
     /// Answers what agents ask of the app that shows their board, unless `false`.
     pub(crate) serve_agents: Option<bool>,
@@ -499,6 +499,12 @@ pub(crate) fn install(settings: Settings, passing: bool) -> bool {
         *current = Arc::new(settings);
     }
     new || colors
+}
+
+/// Has the title bar, and the menus and panels that macOS draws, go with the theme.
+pub(crate) fn dress_window(cx: &gpui::App) {
+    use gpui::WindowAppearance::{Dark, Light};
+    cx.set_window_appearance(Some(if palette::light() { Light } else { Dark }));
 }
 
 /// A path in the file, such as `["terminal", "fontSize"]`, and the value to set there, or none to

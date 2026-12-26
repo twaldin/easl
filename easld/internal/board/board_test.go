@@ -373,6 +373,56 @@ func lifecycle(b *Board, tile string) map[string]any {
 	return lc
 }
 
+func TestTerminalNoticeFollowsTheUnintegratedProgram(t *testing.T) {
+	b := New("brd", "/r")
+	term, err := b.Create(model.Terminal, nil, frame(0, 0, 1000, 620), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice := func(message, program string, watched, bell, key bool) {
+		t.Helper()
+		if err := b.TerminalNotice(term.ID, message, program, watched, bell, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lifecycle := func(want string) {
+		t.Helper()
+		if got := LifecycleState(b.Objects()[term.ID]); got != want {
+			t.Fatalf("lifecycle %q, want %q", got, want)
+		}
+	}
+	notice("vim rang", "vim", true, true, true)
+	lifecycle("")
+	notice("Waiting for you", "aider", true, false, false)
+	lifecycle("idle")
+	if err := b.NotifyingAgentSubmitted(term.ID); err != nil {
+		t.Fatal(err)
+	}
+	lifecycle("unknown")
+	notice("Tests pass", "aider", false, false, false)
+	lifecycle("done")
+	o := b.Objects()[term.ID]
+	if got := lifecycleOf(o)["message"]; got != "Tests pass" || !NotifyingReports(o) {
+		t.Fatalf("wrong notification lifecycle: %v", o.Props)
+	}
+	if !b.MarkSeen(term.ID) {
+		t.Fatal("the foreground program's result could not be seen")
+	}
+	lifecycle("idle")
+	if err := b.TerminalAtPrompt(term.ID); err != nil {
+		t.Fatal(err)
+	}
+	lifecycle("")
+	if err := b.ReportLifecycle(Report{Tile: term.ID, Kind: "omp", State: "working"}); err != nil {
+		t.Fatal(err)
+	}
+	notice("From an integrated agent", "omp", false, false, false)
+	lifecycle("working")
+	if got := b.AttentionMarkers(nil); len(got) != 0 {
+		t.Fatalf("the watched or integrated terminal raised attention: %v", got)
+	}
+}
+
 func TestLifecycleStalenessApprovalsAndDone(t *testing.T) {
 	b := New("brd", "/r")
 	term, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")

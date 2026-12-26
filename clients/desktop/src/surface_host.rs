@@ -279,6 +279,7 @@ impl Stream {
         data["kind"] = match &dialog.kind {
             DialogKind::Alert => "alert",
             DialogKind::Confirm => "confirm",
+            DialogKind::Permission => return,
             DialogKind::Prompt(text) => {
                 data["text"] = text.clone().into();
                 "prompt"
@@ -289,10 +290,19 @@ impl Stream {
                 }
                 "login"
             }
-            DialogKind::Select { choices, selected } => {
-                data["choices"] = choices.clone().into();
-                if let Some(selected) = selected {
-                    data["selected"] = (*selected).into();
+            DialogKind::Select(menu) => {
+                data["choices"] = json!(menu.choices);
+                if let Some(selected) = menu.selected {
+                    data["selected"] = selected.into();
+                }
+                if let Some(anchor) = menu.anchor {
+                    data["anchor"] = json!(anchor);
+                }
+                if !menu.groups.is_empty() {
+                    data["groups"] = json!(menu.groups);
+                }
+                if !menu.disabled.is_empty() {
+                    data["disabled"] = json!(menu.disabled);
                 }
                 "select"
             }

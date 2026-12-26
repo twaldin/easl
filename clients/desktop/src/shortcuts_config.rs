@@ -168,6 +168,7 @@ macro_rules! actions {
 actions! {
     Settings => ("showSettings", "Settings…", Some(binding(",", PRIMARY)));
     CheckForUpdates => ("checkForUpdates", "Check for Updates…", None);
+    ClearBrowsingData => ("clearBrowsingData", "Clear Browsing Data…", None);
     Quit => ("terminate", "Quit easl", Some(binding("q", PRIMARY)));
     NewBoard => ("newBoard", "New Board…", Some(if MAC { binding("t", THREE) } else { binding("n", PRIMARY_ALT) }));
     OpenBoardFolder => ("openBoardFolder", "Open Board Folder…", Some(binding("o", PRIMARY_ALT)));
@@ -180,6 +181,8 @@ actions! {
     ReviewBranch => ("reviewBranch", "Review Branch", Some(binding("r", THREE)));
     SaveAsPng => ("saveAsPNG", "Save as PNG…", Some(binding("e", PRIMARY_SHIFT)));
     SaveNoteMarkdown => ("saveNoteAsMarkdown", "Save Note as Markdown…", None);
+    OpenPageInBrowser => ("openPageInBrowser", "Open Page in Browser", None);
+    SavePagePdf => ("savePageAsPDF", "Save Page as PDF…", None);
     CloseTile => ("closeSelection", "Close Tile", Some(binding("w", PRIMARY)));
     CloseBoard => ("closeBoard", "Close Board", None);
     // Elsewhere that chord closes a tile, as in a terminal, and Quit closes the window.
@@ -292,7 +295,7 @@ impl Action {
 
     /// Whether its keys also act while a page has the keyboard, which no browser hands to a page.
     pub(super) fn acts_from_tile(self) -> bool {
-        matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile)
+        matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile) || MAC && self == Self::Quit
     }
 
     /// A chord that works beside the default one: vim's keys for a step to another tile, the keys of a

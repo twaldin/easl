@@ -9,7 +9,7 @@ use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::settings::{self, Settings};
 use crate::palette::{FOCUS_RING, DONE, ACCENT, ERROR, INK, MUTED, STALE, TILE, resolve, rgb};
-use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, Tail, TerminalSession, TextRange, Unit, VisibleScreen};
+use crate::terminal::{self, Block, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, Tail, TerminalSession, TextRange, Unit, VisibleScreen};
 use crate::terminal_pty::{Attach, AttachFailure, TerminalHost};
 use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link, Scene};
 use gpui::prelude::*;
@@ -22,6 +22,7 @@ use portable_pty::PtySize;
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
+    ops::Range,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -35,6 +36,8 @@ mod input;
 mod line;
 #[path = "terminal_picture.rs"]
 mod picture;
+#[path = "terminal_signals.rs"]
+mod signals;
 use line::Line;
 use picture::{Cells, Face, Grid, Picture};
 
@@ -153,6 +156,7 @@ struct LiveLink {
     host: Option<TerminalHost>,
     wake: smol::channel::Sender<()>,
     _updates: Task<()>,
+    signals: Option<signals::Signals>,
 }
 
 struct Attached {
@@ -168,6 +172,7 @@ struct Attached {
     fresh: bool,
     /// Whether its program thinks that it has the keys, if it asked to hear of that.
     told: Option<bool>,
+    ready: bool,
     /// Until when its title shows the bell.
     bell: Option<Instant>,
     /// When the user last typed into it.
@@ -176,7 +181,7 @@ struct Attached {
 
 impl Attached {
     fn new(session: TerminalSession, size: PtySize) -> Self {
-        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, bell: None, typed: None }
+        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, ready: false, bell: None, typed: None }
     }
     fn write(&mut self, bytes: Vec<u8>) {
         self.typed = Some(Instant::now());
@@ -566,8 +571,9 @@ enum ScrollRoute {
 impl Terminals {
     pub(super) fn set_link(&mut self, link: &Link, cx: &Context<Viewer>) {
         let host = TerminalHost::from_link(link);
-        if let Some(link) = &mut self.link {
-            link.host = host;
+        if let Some(current) = &mut self.link {
+            current.host = host;
+            current.signals = None;
             return;
         }
         let Some(host) = host else { return };
@@ -594,7 +600,14 @@ impl Terminals {
             host: Some(host),
             wake,
             _updates: updates,
+            signals: None,
         });
+    }
+
+    pub(super) fn set_signals_host(&mut self, host: easl_desktop::Host, cx: &Context<Viewer>) {
+        if let Some(link) = &mut self.link {
+            link.signals = Some(signals::Signals::new(host, cx));
+        }
     }
 
     fn stamp(&mut self) -> u64 {
@@ -926,6 +939,7 @@ impl Terminals {
     }
 
     fn detach(&mut self, browsers: &Browsers, remember: bool) {
+        if let Some(signals) = self.link.as_mut().and_then(|link| link.signals.as_mut()) { signals.clear(); }
         self.blur();
         self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
         self.failed.clear();
@@ -1281,7 +1295,8 @@ impl Viewer {
                     retry_at = Some(retry_at.map_or(again, |earliest| earliest.min(again)));
                 }
                 let snapshot = entry.session.snapshot();
-                if snapshot.status == Status::Ready {
+                entry.ready = snapshot.status == Status::Ready;
+                if entry.ready {
                     terms.failed.remove(&object.id);
                     terms.suspended.remove(&object.id);
                     let rang = snapshot.bell.map(|rang| rang + BELL).filter(|until| *until > now);
@@ -1368,7 +1383,12 @@ impl Viewer {
                 }
             }
         }
-        terms.tell_focus(window.is_window_active());
+        let active = window.is_window_active();
+        terms.tell_focus(active);
+        let watched = terms.typing.as_ref().filter(|_| active).map(|(id, _)| id.as_str());
+        if let Some(signals) = terms.link.as_mut().and_then(|link| link.signals.as_mut()) {
+            signals.sync(board, &terms.attached, watched);
+        }
         if retry_at != terms.attach_wake.as_ref().map(|(at, _)| *at) {
             terms.attach_wake = retry_at.map(|at| {
                 let timer = cx.background_executor().timer(at.saturating_duration_since(now));
@@ -1393,9 +1413,10 @@ impl Viewer {
         self.tool = super::Tool::Select;
         self.leave_tile(window, cx);
         self.terminals.early = Some((None, Vec::new()));
+        let cwd = self.board_tabs.worktree().map(|worktree| worktree.path.clone());
         let edit = self
             .edits
-            .author(epoch, EditAction::CreateTerminal { frame });
+            .author(epoch, EditAction::CreateTerminal { frame, cwd });
         self.send_edit(edit);
     }
 
@@ -1492,17 +1513,20 @@ impl Viewer {
                 let mouse_mode = screen.mouse_mode != MouseProtocolMode::None;
                 let resizing = left && !event.modifiers.shift && self.resizes_terminal(id, frame, position);
                 let pastes = cfg!(target_os = "linux") && event.button == MouseButton::Middle;
-                if resizing || (event.modifiers.shift && !mouse_mode && !pastes) { return None; }
+                if resizing { return None; }
                 let grid = TerminalGrid::new(frame, zoom, picture.cells, screen.size());
                 let hit = grid.hit(position);
                 let reporting = mouse_mode && picture.scrollback == 0 && !event.modifiers.shift && hit.is_some()
                     && !matches!(event.button, MouseButton::Navigate(_));
                 let modifiers = event.modifiers;
-                let link = (left && (modifiers.control || modifiers.platform) && modifiers.number_of_modifiers() == 1)
+                // Shift as well, or Option on macOS, opens it elsewhere.
+                let link = (left && (modifiers.control || modifiers.platform)
+                    && modifiers.number_of_modifiers() == 1 + u8::from(modifiers.alt || modifiers.shift))
                     .then(|| {
                         let anchor = hit?;
                         Some(PointerAction::Link { target: terminal_link(screen, anchor)?, anchor })
                     }).flatten();
+                if modifiers.shift && !mouse_mode && !pastes && link.is_none() { return None; }
                 (left || reporting || pastes).then(|| (id.to_owned(), grid, hit, reporting, link))
             });
         let Some((id, grid, hit, reporting, link)) = target else {
@@ -1649,7 +1673,7 @@ impl Viewer {
                         let root = entry.session.snapshot().cwd.or_else(|| self.scene.as_ref()
                             .and_then(|scene| scene.object(&pointer.id)).and_then(BoardObject::terminal_cwd)
                             .map(Arc::from));
-                        self.open_terminal_link(target, root.as_deref(), window, cx);
+                        self.open_terminal_link(target, root.as_deref(), event.modifiers.alt || event.modifiers.shift, window, cx);
                     }
                 }
             }
@@ -1657,16 +1681,16 @@ impl Viewer {
         true
     }
 
-    fn open_terminal_link(&mut self, target: &str, root: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_terminal_link(&mut self, target: &str, root: Option<&str>, elsewhere: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (file, line) = target.rsplit_once("#L").and_then(|(file, line)| Some((file, line.parse().ok()?)))
             .unwrap_or((target, 1));
         match terminal::url_path(file.as_bytes()) {
             Some(path) if super::file_open::media_link(&path) || super::content_links::file_line(&path).is_some() => {
-                self.open_content_link(&path, root, window, cx);
+                self.open_content_link(&path, root, elsewhere, window, cx);
             }
             Some(path) if !path.ends_with('/') => self.open_code_at(&path, line, root, window, cx),
             Some(_) => {}
-            None => self.open_content_link(target, root, window, cx),
+            None => self.open_content_link(target, root, elsewhere, window, cx),
         }
     }
 
@@ -1837,6 +1861,12 @@ impl Viewer {
         let Some(id) = self.terminals.typing().map(str::to_owned) else { return };
         self.note_line(&id, means);
         let Some(entry) = self.terminals.attached.get_mut(&id) else { return };
+        if means == "\r" && let Some(signals) = self.terminals.link.as_ref().and_then(|link| link.signals.as_ref())
+            && self.scene.as_ref().and_then(|board| board.terminal(&id))
+                .is_some_and(|terminal| terminal.runs_agent() && !terminal.takes_mentions())
+        {
+            signals.submit(&id);
+        }
         entry.write(bytes);
         if entry.selection.take().is_some() { cx.notify(); }
         self.acknowledge_selection(true, cx);
@@ -1848,6 +1878,49 @@ impl Viewer {
         let screen = entry.session.snapshot().screen;
         let waits = self.scene.as_ref().and_then(|scene| scene.terminal(id)?.terminal_lifecycle()) == Some("blocked");
         self.terminals.line(board, id).typed(means, &screen, waits);
+    }
+
+    /// What the terminal of `tile` shows, and where its cells are on screen.
+    fn terminal_cells(&self, tile: &BoardObject) -> Option<(&Attached, &VisibleScreen, TerminalGrid)> {
+        let entry = self.terminals.attached.get(&tile.id)?;
+        let (screen, picture) = entry.picture.as_ref()?;
+        let grid = TerminalGrid::new(self.camera.screen_frame(tile.frame), self.camera.zoom(), picture.cells, screen.size());
+        Some((entry, screen, grid))
+    }
+
+    /// The row of the terminal of `tile` that is at `at` on screen, and the first that shows, from the first
+    /// that the terminal keeps.
+    pub(super) fn terminal_row(&self, tile: &BoardObject, at: [f64; 2]) -> Option<(u16, usize)> {
+        let (entry, _, grid) = self.terminal_cells(tile)?;
+        Some((grid.hit(at)?.0, entry.session.snapshot().top()))
+    }
+
+    /// Where `rows` of the terminal of `tile` are on screen.
+    pub(super) fn terminal_area(&self, tile: &BoardObject, rows: &Range<u16>) -> Option<Frame> {
+        let (_, _, TerminalGrid { grid, dims }) = self.terminal_cells(tile)?;
+        let [top, bottom] = [rows.start, rows.end.checked_sub(1)?].map(|row| grid.bounds((row, 0), dims.1));
+        let ([x, y], [right, end]) = (xy(top.origin), xy(bottom.bottom_right()));
+        Some(Frame { x, y, w: right - x, h: end - y })
+    }
+
+    /// The rows of the terminal of `tile` that have selected text.
+    pub(super) fn terminal_selected_rows(&self, tile: &BoardObject) -> Option<Range<u16>> {
+        let (entry, screen, _) = self.terminal_cells(tile)?;
+        let mut rows = entry.selection.as_ref()?.rows(screen.size().1).map(|(row, _)| row);
+        let first = rows.next()?;
+        Some(first..rows.last().unwrap_or(first) + 1)
+    }
+
+    /// The text of the rows that the terminal of `tile` shows.
+    pub(super) fn terminal_rows(&self, tile: &BoardObject) -> Option<Vec<String>> {
+        let (_, screen, _) = self.terminal_cells(tile)?;
+        Some((0..screen.size().0).map(|row| screen.text(row)).collect())
+    }
+
+    /// Asks the terminal `id` which finished command the row `row` of what it shows is of, or, without a
+    /// row, which was the last, if none runs now.
+    pub(super) fn ask_terminal(&self, id: &str, row: Option<u16>) -> Option<smol::channel::Receiver<Option<Block>>> {
+        Some(self.terminals.attached.get(id)?.session.block_at(row))
     }
 
     pub(super) fn terminal_selected_text(&self, id: &str) -> Option<String> {
@@ -3006,6 +3079,13 @@ pub(super) mod tests {
                     press_viewer_key(viewer, window, cx, "ctrl-shift-p");
                 }
                 assert!(writes.try_recv().is_none(), "the app's chords also typed");
+
+                press_viewer_key(viewer, window, cx, "escape");
+                viewer.leave_tile(window, cx);
+                viewer.selection.clear();
+                assert_eq!(viewer.terminals.typing(), None);
+                press_viewer_key(viewer, window, cx, "ctrl-shift-i");
+                assert!(viewer.composer.focused(), "the same chord does nothing on the board");
             }).unwrap();
         });
     }

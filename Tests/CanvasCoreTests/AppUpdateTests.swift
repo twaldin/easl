@@ -850,6 +850,24 @@ struct UpdateInstallTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: applications.path) == ["easl.app"])
     }
 
+    /// Easl Desktop's archive (a `desktop-v*` release), signed by the same team and newer.
+    @Test func anEaslDesktopArchiveIsRefused() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        try TestBundle.make(installed, version: "0.2.2", executable: Data("old".utf8))
+        let original = try TestBundle.snapshot(installed)
+        let desktop = root.appendingPathComponent("new/easl-desktop.app", isDirectory: true)
+        try TestBundle.make(desktop, version: "0.2.3")
+        try await TestBundle.sign(desktop)
+        let (staging, release) = try await stage(desktop, keepParent: true)
+
+        let error = await #expect(throws: AppUpdate.InstallProblem.self) {
+            try await AppUpdate.prepareInstall(staging, release: release, replacing: installed, team: nil, gatekeeper: false)
+        }
+        #expect(error?.kind == "noApp")
+        #expect(try TestBundle.snapshot(installed) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: applications.path) == ["easl.app"])
+    }
+
     @Test func theVerifiedCopyBesideTheAppIsWhatTheHelperInstalls() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         try TestBundle.make(installed, version: "0.2.2", executable: Data("old".utf8))

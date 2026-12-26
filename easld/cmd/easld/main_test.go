@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -199,6 +200,32 @@ func TestHangupSavesPendingChanges(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(home, "boards", board+".json"))
 	if err != nil || !strings.Contains(string(data), id) {
 		t.Fatalf("the new shape isn't in the board file: %v\n%s", err, data)
+	}
+}
+
+// An app that crashed leaves no easld behind, which would keep others from the home.
+func TestEasldEndsWithTheProcessThatStartedIt(t *testing.T) {
+	const home = "EASLD_TEST_WITH_PARENT"
+	if dir := os.Getenv(home); dir != "" {
+		os.Exit(run([]string{"--with-parent", "--home", dir}, os.Stderr))
+	}
+	dir := shortDir(t)
+	parent := exec.Command("/bin/sh", "-c", `"$0" -test.run=TestEasldEndsWithTheProcessThatStartedIt & wait`, os.Args[0])
+	parent.Env = append(os.Environ(), home+"="+dir)
+	if err := parent.Start(); err != nil {
+		t.Fatal(err)
+	}
+	connect(t, filepath.Join(dir, "easl.sock"), &syncBuffer{}).Close()
+	parent.Process.Kill()
+	parent.Wait()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if lock, err := acquireInstanceLock(filepath.Join(dir, "instance.lock")); err == nil {
+			lock.release()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("easld runs on without the process that started it")
+		}
 	}
 }
 

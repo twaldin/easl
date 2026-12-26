@@ -134,7 +134,8 @@ jobs:
           scripts/release-notes.sh "$EASL_VERSION" > "$RUNNER_TEMP/notes.md"
           generate=()
           if [ "$(gh release list --exclude-drafts --limit 1 --json tagName --jq length)" != 0 ]; then generate=(--generate-notes); fi
-          gh release create "$GITHUB_REF_NAME" "$ZIP" gettext-0.24.tar.gz THIRD_PARTY_NOTICES.md --title "easl $EASL_VERSION" --notes-file "$RUNNER_TEMP/notes.md" "${generate[@]}"
+          # Easl Desktop's releases are the latest ones (desktop-release.yml).
+          gh release create "$GITHUB_REF_NAME" "$ZIP" gettext-0.24.tar.gz THIRD_PARTY_NOTICES.md --latest=false --title "easl $EASL_VERSION for Mac" --notes-file "$RUNNER_TEMP/notes.md" "${generate[@]}"
       - name: Update the Homebrew tap
         if: env.PUBLISH == 'true'
         # twaldin/homebrew-tap's cask follows the release's zip, whoever published it, once it's

@@ -57,21 +57,100 @@
     addEventListener('contextmenu', menuless);
   }, true);
 
+  // Alt opens a link in the user's own browser, where this one would download it.
+  const link = (event) => event.composedPath().find((el) => el instanceof Element && el.matches('a[href], area[href]'))?.href;
+  const elsewhere = (event) => {
+    const href = link(event);
+    if (!event.altKey || event.defaultPrevented || typeof href !== 'string' || !/^https?:/.test(href) || href.length > 8192) return;
+    event.preventDefault();
+    say('elsewhere', href);
+  };
+  addEventListener('click', (event) => {
+    if (!event.isTrusted || !event.altKey || event.ctrlKey || event.metaKey) return;
+    removeEventListener('click', elsewhere);
+    addEventListener('click', elsewhere);
+  }, true);
+
+  const clipboard = navigator.clipboard;
+  if (clipboard && 'onclipboardchange' in clipboard) {
+    clipboard.addEventListener('clipboardchange', () => say('clipboard', null));
+  } else {
+    // Older Chrome does not tell on a write; copy and cut still have their editing events.
+    for (const type of ['copy', 'cut']) {
+      addEventListener(type, (event) => {
+        if (event.isTrusted) setTimeout(() => say('clipboard', null), 50);
+      }, true);
+    }
+  }
+
+  const selected = () => {
+    const at = deep(document);
+    if (at instanceof HTMLTextAreaElement || (at instanceof HTMLInputElement && at.type !== 'password' && at.selectionStart !== null)) {
+      return at.value.slice(at.selectionStart, at.selectionEnd);
+    }
+    return at instanceof HTMLInputElement ? '' : String(getSelection());
+  };
+  if (navigator.platform.startsWith('Linux')) {
+    const primary = () => {
+      const text = selected();
+      if (text && text.length <= 1024 * 1024) say('primary-copy', text);
+    };
+    addEventListener('keyup', (event) => {
+      if (event.isTrusted && (event.shiftKey || event.ctrlKey && event.key.toLowerCase() === 'a')) setTimeout(primary);
+    }, true);
+    addEventListener('mouseup', (event) => {
+      if (!event.isTrusted || (event.button !== 0 && event.button !== 1)) return;
+      const path = event.composedPath();
+      setTimeout(() => {
+        if (event.defaultPrevented) return;
+        if (event.button === 0) return primary();
+        const at = deep(document);
+        if (!path.some((el) => el === at || at?.isContentEditable && el instanceof Element && at.contains(el))) return;
+        if (path.some((el) => el instanceof Element && el.matches('a[href], area[href]'))) return;
+        if (at?.isContentEditable || at?.matches('textarea:not([readonly]), input:not([readonly]):is([type=password], [type=text], [type=search], [type=email], [type=url], [type=tel], :not([type]))')) {
+          say('primary-paste', null);
+        }
+      });
+    }, true);
+  }
+
   // A menu of the browser is a window of its own, which no frame shows.
   let select = null, token = 0;
-  const choices = (el) => [...el.options].map((option) => {
-    const group = option.parentElement instanceof HTMLOptGroupElement ? option.parentElement : null;
-    const label = (option.label || option.text).trim();
-    return { label: group ? `${group.label}: ${label}` : label, disabled: option.disabled || group?.disabled === true };
-  });
+  const anchor = (el) => {
+    let { x, y, width, height } = el.getBoundingClientRect();
+    for (let win = window; win !== win.top; win = win.parent) {
+      const frame = win.frameElement;
+      if (!frame) return null;
+      const rect = frame.getBoundingClientRect();
+      const sx = rect.width / frame.offsetWidth, sy = rect.height / frame.offsetHeight;
+      x = rect.x + (x + frame.clientLeft) * sx;
+      y = rect.y + (y + frame.clientTop) * sy;
+      width *= sx;
+      height *= sy;
+    }
+    return [x, y, width, height].map(Math.round);
+  };
   const open = (el) => {
+    if (!el.options.length) return;
     select = el;
-    const list = choices(el);
-    say('select', { token: ++token, choices: list.map((choice) => choice.label), selected: el.selectedIndex, frame: main ? '' : location.origin });
+    const choices = [], groups = [], disabled = [];
+    let group = null;
+    for (const option of el.options) {
+      const parent = option.parentElement instanceof HTMLOptGroupElement ? option.parentElement : null;
+      if (parent && parent !== group) groups.push([choices.length, choices.length, parent.label]);
+      if (parent) groups.at(-1)[1]++;
+      group = parent;
+      if (option.matches(':disabled')) disabled.push(choices.length);
+      choices.push(option.label.trim());
+    }
+    say('select', {
+      token: ++token, choices, groups, disabled, anchor: anchor(el),
+      selected: el.selectedIndex < 0 ? null : el.selectedIndex,
+    });
   };
   const menu = (event) => {
     const el = event.composedPath().find((el) => el instanceof HTMLSelectElement);
-    return el && !el.multiple && el.size <= 1 && !el.disabled ? el : null;
+    return el && !el.multiple && el.size <= 1 && !el.matches(':disabled') ? el : null;
   };
   addEventListener('mousedown', (event) => {
     if (!event.isTrusted || event.button !== 0) return;
@@ -88,6 +167,25 @@
     event.preventDefault();
     open(el);
   });
+
+  let fileOver = null, fileDrop = null;
+  const fileEvent = event => event.isTrusted && event.dataTransfer?.types.includes('Files');
+  const fileField = event => event.composedPath().find(el => el instanceof HTMLInputElement && el.type === 'file');
+  const canTakeFiles = (field, count) => field && !field.matches(':disabled') && (field.multiple || count === 1);
+  const armedDrop = event => fileDrop && performance.now() < fileDrop.until && fileEvent(event);
+  addEventListener('dragover', event => {
+    if (!fileEvent(event)) return;
+    // CDP performs another dragover just before drop. Even if the target changed, don't let
+    // Chrome treat a file as a URL. Let its own file input receive files without an override.
+    const field = fileField(event);
+    if (armedDrop(event) && !canTakeFiles(field, fileDrop.count)) event.preventDefault();
+    fileOver = [event, field];
+    say('file-over', null);
+  }, true);
+  addEventListener('drop', event => {
+    if (armedDrop(event) && !canTakeFiles(fileField(event), fileDrop.count)) event.preventDefault();
+    fileOver = fileDrop = null;
+  }, true);
 
   if (main) {
     let title = null;
@@ -135,19 +233,23 @@
     // The choice of the last menu, as if the user had made it there.
     choose: (at, index) => {
       const el = select;
-      if (at !== token || !el?.isConnected || el.disabled || !choices(el)[index] || choices(el)[index].disabled) return false;
+      if (at !== token || !el?.isConnected || el.matches(':disabled') ||
+          !el.options[index] || el.options[index].matches(':disabled')) return false;
       if (el.selectedIndex === index) return true;
       el.selectedIndex = index;
       el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     },
-    selected: () => {
-      const at = deep(document);
-      if (at instanceof HTMLTextAreaElement || (at instanceof HTMLInputElement && at.type !== 'password' && at.selectionStart !== null)) {
-        return at.value.slice(at.selectionStart, at.selectionEnd);
-      }
-      return at instanceof HTMLInputElement ? '' : String(getSelection());
+    selected,
+    allowFileDrop: count => {
+      if (!fileOver) return false;
+      const [over, field] = fileOver;
+      fileOver = null;
+      if (over.dataTransfer.dropEffect !== 'copy' ||
+          !(over.defaultPrevented || canTakeFiles(field, count))) return false;
+      fileDrop = { count, until: performance.now() + 1500 };
+      return true;
     },
     // Where the caret is, for the window of an input method.
     caret: () => {

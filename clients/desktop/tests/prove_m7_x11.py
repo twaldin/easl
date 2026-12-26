@@ -30,6 +30,13 @@ LEAVE = "ctrl+shift+Escape"
 TRAY_WRITES = {"tray.stage", "tray.unstage", "tray.drain", "tray.commit"}
 
 
+def clear_of(tiles, others):
+    """Whether none of `tiles` lies on a tile or group of `others`."""
+    others = [o["frame"] for o in others if o["type"] not in ("arrow", "shape")]
+    return not any(a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"] and a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
+                   for a in (tile["frame"] for tile in tiles) for b in others)
+
+
 def fixtures(box):
     root = box.cwd
     tracked = root / "review.txt"
@@ -132,7 +139,11 @@ class Replay:
         return screen_rect(self.initial[id], self.camera)
 
     def click_tile(self, id, *, header=False):
+        """Click the title bar of a tile, or what it shows. A click in the text of a note would type there."""
         x, y, w, h = self.rect(id)
+        if self.initial[id]["type"] == "note":
+            # Left of the controls that come under the pointer.
+            return self.click(x + 40, y + 12)
         self.click(x + w / 2, y + (12 if header else h * .65))
 
     def marquee(self, *ids):
@@ -326,11 +337,15 @@ class Replay:
         self.expect_ids(pair)
         start = len(self.wire.records())
         self.menu("Edit", "Mention")
+        self.shot("10a-selection-is-one-mention", lambda im: self.chips(im, 1))
+        self.press("ctrl+shift+m")
+        self.shot("10b-second-mention-takes-it-out", lambda im: self.chips(im, 0))
+        for id in (self.west, self.cover):
+            self.press("Escape")
+            self.click_tile(id)
+            self.menu("Edit", "Mention")
         self.shot("11-staged-two-mentions", lambda im: self.chips(im, 2))
         staged = self.receipt["frames"]["11-staged-two-mentions"]["chips"]
-        self.press("ctrl+shift+m")
-        quiet(self.window.process)
-        require(self.chips(self.window.capture(), 2)["chips"] == staged, "repeated Mention changed the chips")
         self.press("ctrl+alt+shift+m")
         self.shot("11a-removed-last-mention", lambda im: self.chips(im, 1))
         left = self.receipt["frames"]["11a-removed-last-mention"]["chips"]
@@ -464,7 +479,8 @@ class Replay:
                 a, b = original["frame"], duplicate["frame"]
                 require((a["w"], a["h"]) == (b["w"], b["h"]), "paste resized a note")
                 offsets.add(tuple(round(b[k] - a[k], 3) for k in "xy"))
-            require(len(offsets) == 1 and all(v > 0 for v in next(iter(offsets))), f"paste did not offset the selection: {offsets}")
+            require(len(offsets) == 1, f"paste moved the notes apart: {offsets}")
+            require(clear_of(new.values(), before.values()), f"paste landed on a tile: {offsets}")
             return new, next(iter(offsets))
 
         pasted, offset = self.wait("paste made only offset notes", copies)
@@ -528,6 +544,7 @@ class Replay:
 
     def review_changes(self):
         win = self.window
+        self.press("Home")
         lengthen(win, 440)
         self.shot("25-short-viewport-before-review", lambda im: dict(dock_top=self.view(im), height=win.height))
         self.press("ctrl+shift+r")

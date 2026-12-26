@@ -422,7 +422,10 @@ impl Viewer {
             let _ = this.update(cx, |viewer, cx| {
                 viewer.lifecycle.0.pop_front();
                 match result {
-                    Ok(board) => viewer.select_board(board, cx),
+                    Ok(opened) => {
+                        viewer.board_tabs.visit = Some(opened.clone());
+                        viewer.select_board(opened.board, cx);
+                    }
                     Err(dialog) => viewer.lifecycle.0.push_front(dialog),
                 }
                 cx.notify();

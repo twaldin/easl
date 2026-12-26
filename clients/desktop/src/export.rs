@@ -42,7 +42,7 @@ fn file_name(object: Option<&BoardObject>, extension: &str) -> String {
         .map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '-' } else { c }).collect();
     if let Some(stem) = Path::new(&name).file_stem().and_then(|stem| stem.to_str())
         && let Some(known) = Path::new(&name).extension().and_then(|known| known.to_str())
-        && ["png", "jpg", "jpeg", "gif", "webp", "svg", "html", "md"].contains(&known.to_ascii_lowercase().as_str())
+        && ["png", "jpg", "jpeg", "gif", "webp", "svg", "html", "md", "pdf"].contains(&known.to_ascii_lowercase().as_str())
     {
         name = stem.to_owned();
     }
@@ -164,6 +164,18 @@ impl Viewer {
             let _ = this.update(cx, |viewer, cx| match read {
                 Ok(note) => viewer.save_file(note.markdown.into_bytes(), name, cx),
                 Err(err) => viewer.picture_said(format!("Could not read the note: {err}"), cx),
+            });
+        }).detach();
+    }
+
+    pub(super) fn save_browser_pdf(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = self.selected_browser_page() else { return };
+        let name = file_name(self.selected_browser(), "pdf");
+        cx.spawn(async move |this, cx| {
+            let result = live.pdf().await;
+            let _ = this.update(cx, |viewer, cx| match result {
+                Ok(bytes) => viewer.save_file(bytes, name, cx),
+                Err(error) => viewer.picture_said(format!("Could not save the page: {}", error.message), cx),
             });
         }).detach();
     }

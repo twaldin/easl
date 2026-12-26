@@ -33,14 +33,14 @@ Swift packages linked into easl, pinned in `Package.swift` / `Package.resolved`;
 | --- | --- | --- | --- |
 | [golang.org/x/image](https://pkg.go.dev/golang.org/x/image) (`easld` image resampling) | 0.41.0 | BSD-3-Clause | Copyright 2009 The Go Authors |
 
-### Easl Desktop's Linux archive
+### Easl Desktop's Linux and macOS archives
 
-The archive holds `easld` and [zmx](https://github.com/neurosnap/zmx)'s own release binary, unchanged (`scripts/fetch-zmx.sh`). `easld` links these besides the two above, and zmx links parts of Ghostty at commit 8af6897c0afc, which come from the projects in the next table.
+They hold `easld` and [zmx](https://github.com/neurosnap/zmx)'s own release binary (`scripts/fetch-zmx.sh`), on macOS with Easl Desktop's signature. `easld` links these besides the two above, and zmx links parts of Ghostty at commit 8af6897c0afc, which come from the projects in the next table.
 
 | Component | Version | License | Copyright |
 | --- | --- | --- | --- |
 | [zmx](https://github.com/neurosnap/zmx) | 0.8.1 | MIT | (c) 2025 Eric Bower |
-| [musl](https://musl.libc.org) (in zmx) | bundled with Zig 0.16 | MIT | (c) 2005-2020 Rich Felker, et al. |
+| [musl](https://musl.libc.org) (in zmx, on Linux) | bundled with Zig 0.16 | MIT | (c) 2005-2020 Rich Felker, et al. |
 | [regexp2](https://github.com/dlclark/regexp2) | 1.11.0 | MIT | (c) Doug Clark; parts ported from dotnet/corefx, (c) Microsoft Corporation, and from Go, (c) 2012 The Go Authors (BSD-3-Clause) |
 | [uniseg](https://github.com/rivo/uniseg) | 0.4.7 | MIT | (c) 2019 Oliver Kuederle |
 | [goldmark](https://github.com/yuin/goldmark) | 1.7.17 | MIT | (c) 2019 Yusuke Inuzuka |

@@ -43,6 +43,8 @@ pub(in crate::viewer) struct Hunk {
 pub(in crate::viewer) struct File {
     /// From the board's folder, or absolute outside of it.
     pub path: String,
+    /// The same of what it was before it was renamed.
+    pub old_path: Option<String>,
     pub name: SharedString,
     pub letter: (&'static str, u32),
     pub added: usize,
@@ -65,6 +67,17 @@ pub(in crate::viewer) struct Diff {
     pub removed: usize,
     /// How many the longest line number has.
     pub digits: usize,
+}
+
+impl Model {
+    /// How much of `hunk` is staged or committed, in words, if git told.
+    pub(in crate::viewer) fn state(&self, hunk: &Hunk) -> Option<&'static str> {
+        match hunk.state {
+            Some((name, _)) => Some(name),
+            None if self.commits.is_some() => Some("committed"),
+            None => (!self.place.is_empty()).then_some("unstaged"),
+        }
+    }
 }
 
 impl Diff {
@@ -181,6 +194,7 @@ impl File {
         let count = |mark| section.hunks.iter().flat_map(|hunk| &hunk.lines).filter(|(at, _)| *at == mark).count();
         Self {
             path,
+            old_path,
             name: shown.replace(char::is_control, "\u{fffd}").into(),
             letter,
             added: count(b'+'),

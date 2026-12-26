@@ -1,9 +1,9 @@
 use super::{Action, ChromeTextSize, Frame, Tool, Viewer, app_menu, pixels};
 use super::app_menu::Asked;
 use super::icons::{self, Icon};
-use super::style::{self, control, INSET, floating, icon_button};
+use super::style::{self, control, INSET, floating_bar, icon_button};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, TILE, drawing_color, rgb};
-use easl_desktop::{DrawingChange, DrawingColor, Fill, Kind};
+use easl_desktop::{DrawingChange, DrawingColor, DrawingStyle, Fill, Kind};
 use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, prelude::*, px, quad, size, transparent_black};
 
 const TOOLS: [(Action, Icon); 7] = [
@@ -144,7 +144,14 @@ impl Viewer {
             return None;
         }
         let viewer = cx.entity().downgrade();
-        let starts = empty.then(|| self.starts(viewport.w, chrome, cx));
+        let starts = empty.then(|| {
+            let actions: &[_] = if self.writable_scene().is_some() {
+                &[Action::NewTerminal, Action::NewNote, Action::OpenFileAsCode]
+            } else {
+                &[]
+            };
+            self.starts("Board is empty", actions, viewport.w, chrome, cx)
+        });
         let toolbar = layout.map(|layout| (self.tools(layout.writable, chrome, cx), layout.styles.map(|_| self.styles(chrome, cx))));
         Some(canvas(move |_, window, cx| {
             // The Prompt measures itself in prepaint, before this sibling.
@@ -183,7 +190,7 @@ impl Viewer {
 
 /// A bar of buttons that takes every press on it.
 fn bar() -> Div {
-    floating(div()).size_full().flex().items_center().p(px(INSET))
+    floating_bar(div()).size_full().flex().items_center().p(px(INSET))
         .block_mouse_except_scroll()
         .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
@@ -191,15 +198,13 @@ fn bar() -> Div {
 }
 
 impl Viewer {
-    /// What an empty board can begin with.
-    fn starts(&self, room: f64, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
-        let writable = self.writable_scene().is_some();
-        let actions = [Action::NewTerminal, Action::NewNote, Action::OpenFileAsCode];
+    /// What there is to do where there is nothing yet.
+    pub(super) fn starts(&self, title: &'static str, actions: &[Action], room: f64, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
         let width = chrome.px(254.).min(pixels(room - 24.));
         style::sheet(div()).w(width).bg(rgb(TILE)).flex().flex_col().p(px(style::ROOM)).text_size(chrome.px(13.)).line_height(chrome.px(20.)).text_color(rgb(INK))
             .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
-            .child(div().px(px(8.)).py(px(4.)).text_size(chrome.px(12.)).text_color(rgb(MUTED)).child("Board is empty"))
-            .children(actions.into_iter().filter(|_| writable).enumerate().map(|(i, action)| {
+            .child(div().px(px(8.)).py(px(4.)).text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(title))
+            .children(actions.iter().enumerate().map(|(i, &action)| {
                 div().id(("start", i)).h(chrome.px(28.)).flex().items_center().gap_2().px(px(8.)).rounded(control()).cursor_pointer()
                     .hover(|row| row.bg(rgb(HIGHLIGHT))).active(|row| row.opacity(0.7))
                     .children(app_menu::icon(action).map(|icon| icon.draw(chrome.px(16.), MUTED)))
@@ -228,6 +233,18 @@ impl Viewer {
         }))
     }
 
+    /// The style of the first drawing that is selected, or else that of the next one.
+    fn shown_style(&self) -> DrawingStyle {
+        let selected = self.scene.as_ref().filter(|_| self.tool == Tool::Select).and_then(|scene| {
+            self.selection.objects(scene).find_map(|object| match (object.shape(), object.arrow()) {
+                (Some(shape), _) => Some(DrawingStyle { color: shape.color, fill: shape.fill }),
+                (_, Some(arrow)) => Some(DrawingStyle { color: arrow.color, ..self.drawing_style }),
+                _ => None,
+            })
+        });
+        selected.unwrap_or(self.drawing_style)
+    }
+
     fn styles(&self, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
         let button = |id: usize, label: &'static str, change: fn(&Self, usize) -> DrawingChange| {
             div().id(("drawing-style", id)).size(chrome.px(STYLE)).flex_none().flex().items_center().justify_center()
@@ -239,15 +256,15 @@ impl Viewer {
                     viewer.choose_drawing_style(change, window, cx);
                 }))
         };
-        let fill = self.drawing_style.fill;
+        let DrawingStyle { color: shown, fill } = self.shown_style();
         let fill_label = match fill { Fill::None => "Fill: None", Fill::Semi => "Fill: Tint", Fill::Solid => "Fill: Solid" };
         bar()
             .children(SWATCHES.into_iter().enumerate().map(|(i, (color, label))| {
                 button(i, label, |_, i| DrawingChange::Color(SWATCHES[i].0))
-                    .child(swatch(color, self.drawing_style.color == color, chrome.px(16.)))
+                    .child(swatch(color, shown == color, chrome.px(16.)))
             }))
             .child(div().w(px(1.)).h(chrome.px(14.)).mx(px(INSET)).bg(rgb(HAIRLINE)))
-            .child(button(SWATCHES.len(), fill_label, |viewer, _| DrawingChange::Fill(viewer.drawing_style.fill.next()))
+            .child(button(SWATCHES.len(), fill_label, |viewer, _| DrawingChange::Fill(viewer.shown_style().fill.next()))
                 .child(fill_icon(fill).draw(chrome.px(16.), MUTED)))
     }
 

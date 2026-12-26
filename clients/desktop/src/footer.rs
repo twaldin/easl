@@ -43,6 +43,7 @@ impl Viewer {
             Some(said)
         } else {
             let label = match self.live {
+                Some(_) if label == READ_ONLY && self.on_mac_app() => "Read only while easl.app runs".into(),
                 Some(_) => SharedString::new_static(label),
                 None => format!("{}   {label}", short_line(self.board_title())).into(),
             };

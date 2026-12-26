@@ -63,6 +63,13 @@ esac
 // halfway. The loop holds no terminal open, so that nothing waits for it once the client has ended.
 // `zmx list` asks every session in its directory, one after the other, which takes a second on a busy
 // host with many: so it gets a directory with this one.
+//
+// zmx drops what is no typing from a viewer that did not type last, and has no call that just makes it that.
+// So where the viewer asks for it, by the width of its terminal in pixels (`terminal_size.rs`), `take` is one
+// more client of the session for a moment. It types more at once than zmx ever keeps for a program: zmx has
+// the session follow it, drops every byte, and has it follow nobody once that client has gone, or the next
+// that tells its size, which is this viewer's. The program sees no more of it than the size. A zmx before
+// 0.8 may pass the bytes on, and one after it has other messages: neither answers what `take` asks first.
 const GUARD: &str = guard_script!(
     r#"
 mode=$1 path=$2 session=$3 tile=$4 home=$5
@@ -70,6 +77,33 @@ shift 5
 tell() {
     size=$(stty size <"$tty") && printf '\033]7717;easl %s\007' "$size" >/dev/tty
 } 2>/dev/null
+take() {
+    asked=$(perl -e '
+        use Socket;
+        my ($asked, $session) = @ARGV;
+        ioctl(STDIN, $^O eq "linux" ? 0x5413 : 0x40087468, my $size = "\0" x 8) or exit 1;
+        my $asks = (unpack "S4", $size)[2] & 3;
+        print $asks;
+        exit 1 if $asks == $asked;
+        alarm 2;
+        socket(my $zmx, AF_UNIX, SOCK_STREAM, 0) or exit 1;
+        connect($zmx, sockaddr_un($session)) or exit 1;
+        sub say_to {
+            my $message = pack("CVx3", $_[0], length $_[1]) . $_[1];
+            syswrite($zmx, $message) == length $message or exit 1;
+        }
+        sub hear {
+            while (1) {
+                (read($zmx, my $head, 8) || 0) == 8 or exit 1;
+                my ($kind, $length) = unpack "CV", $head;
+                !$length || (read($zmx, my $rest, $length) || 0) == $length or exit 1;
+                return if $kind == $_[0];
+            }
+        }
+        say_to(19, ""); hear(21);
+        say_to(0, "a" x (256 * 1024 + 1)); hear(2);
+    ' "$asked" "$ZMX_DIR/$session" </dev/tty) && kill -WINCH $$ && printf '\033]7717;easl 0 2\007' >/dev/tty
+}
 tell_sizes() {
     set --
     one=$(mktemp -d) && ln -s "$ZMX_DIR/$session" "$one" && set -- $(
@@ -84,10 +118,17 @@ tell_sizes() {
     pause=3
     # Without viewers it gets the size of this one.
     [ "$viewers" = 0 ] || { tell; pause=.5; }
-    while sleep $pause && kill -0 $$ && tell; do
-        case $pause in .5) pause=1 ;; *) pause=3 ;; esac
-    done </dev/null >/dev/null &
+    {
+        asked=0
+        perl -MSocket -e 1 && trap take WINCH && printf '\033]7717;easl 0 1\007' >/dev/tty
+        # A signal ends `wait`, but not `sleep`.
+        while { sleep $pause & wait $! || kill $! || :; } && kill -0 $$ && tell; do
+            case $pause in .5) pause=1 ;; *) pause=3 ;; esac
+        done
+    } </dev/null >/dev/null &
 } 2>/dev/null
+export ZMX_DIR TERM=xterm-256color COLORTERM=truecolor
+unset ZMX_SESSION ZMX_SESSION_PREFIX
 case "$mode" in
     hosted)
         ZMX_DIR=$HOME/.local/state/easl/zmx
@@ -95,27 +136,42 @@ case "$mode" in
         ;;
     board)
         ZMX_DIR=${path%/}/zmx
-        z=$(command -v zmx) || {
-            for z in "$HOME/.local/bin/zmx" /opt/homebrew/bin/zmx /usr/local/bin/zmx; do
-                [ ! -x "$z" ] || break
-            done
+        # The Mac app, and an easld on its boards, keep the sessions in zmx's own directory.
+        [ -S "$ZMX_DIR/$session" ] || ! mac=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) || {
+            mac=${mac%/}/zmx-$(id -u)
+            [ ! -S "$mac/$session" ] && [ -d "$ZMX_DIR" ] || ZMX_DIR=$mac
         }
+        # Versions of zmx may not understand each other's sessions: the one that this session answers.
+        # The last is the one in the app that the link leads into.
+        answers() { "$1" get "$session" >/dev/null 2>&1; }
+        z=
+        for other in "$(command -v zmx)" /opt/homebrew/bin/zmx /usr/local/bin/zmx \
+            "$HOME/.local/bin/zmx" "$HOME/.local/share/easl/../../MacOS/zmx"
+        do
+            [ -x "$other" ] && [ "$other" != "$z" ] || continue
+            [ -n "$z" ] || { z=$other; continue; }
+            ! answers "$z" || break
+            ! answers "$other" || z=$other
+        done
         ;;
 esac
 [ -d "$ZMX_DIR" ] || refuse DIR
 [ -x "$z" ] || refuse ZMX
-export ZMX_DIR TERM=xterm-256color COLORTERM=truecolor
-unset ZMX_SESSION ZMX_SESSION_PREFIX
-labels=$(
-    {
-        message=$("$z" get "$session" 2>&1 >&3) || {
-            printf '\n%s\n' "${message:-Terminal session is unavailable}" |
-                LC_ALL=C tr -d '\000-\010\013-\037\177' |
-                LC_ALL=C sed 's/EASL-[O]WNED/EASL OWNED/g; s/EASL[!]/EASL /g; s/^/zmx get: /' >&2
-            exit 2
-        }
-    } 3>&1
-) || exit 2
+# A session that has only just started gets its labels in a moment.
+for nap in .1 .2 .4 .8 1 1 1 1 0; do
+    labels=$(
+        {
+            message=$("$z" get "$session" 2>&1 >&3) || {
+                printf '\n%s\n' "${message:-Terminal session is unavailable}" |
+                    LC_ALL=C tr -d '\000-\010\013-\037\177' |
+                    LC_ALL=C sed 's/EASL-[O]WNED/EASL OWNED/g; s/EASL[!]/EASL /g; s/^/zmx get: /' >&2
+                exit 2
+            }
+        } 3>&1
+    ) || exit 2
+    case "$labels" in *canvas.*) break ;; esac
+    sleep $nap
+done
 set -f
 have_home= have_tile= have_board=
 for field in $labels; do
@@ -541,7 +597,7 @@ impl TerminalHost {
         };
         Some(Self {
             board,
-            legacy_home: std::env::var_os(HOME_OVERRIDE),
+            legacy_home: std::env::var_os(HOME_OVERRIDE).or_else(|| mac_app_home(link)),
         })
     }
 
@@ -622,6 +678,16 @@ impl TerminalHost {
         }
         Err(format!("Terminal namespace: {HOME_OVERRIDE} must be an absolute POSIX path, or ~/path with an explicit SSH board link"))
     }
+}
+
+/// The Mac app does not report its home, but its socket is always there.
+fn mac_app_home(link: &Link) -> Option<OsString> {
+    let socket = match link {
+        #[cfg(unix)]
+        Link::Socket(socket) => socket.to_str()?,
+        Link::Relay(relay) => relay.ssh_endpoint()?.1,
+    };
+    socket.strip_suffix("/easl.sock").filter(|home| home.ends_with("/Library/Application Support/Easl")).map(Into::into)
 }
 
 impl ImageStage {
@@ -1004,7 +1070,7 @@ case "$1" in
         if [ -f "$ZMX_DIR/warning" ]; then cat "$ZMX_DIR/warning" >&2; fi
         exec cat "$ZMX_DIR/$2.labels"
         ;;
-    list) exec cat "$ZMX_DIR"/canvas-* ;;
+    list) exec cat "$(readlink "$ZMX_DIR"/canvas-*).list" ;;
     attach)
         if [ -f "$HOME/keep-pty-open" ]; then
             sleep 60 &
@@ -1256,7 +1322,9 @@ exec "$ssh" -G -F "${0%/*}/ssh_config" "$@"
         let programs = fixture.0.join("board/.local/bin");
         script(&programs.join("zmx"), r#"#!/bin/sh
 case "$1" in
-    get) exec cat "$ZMX_DIR/$2.labels" ;;
+    get) # It has just started, and has its labels the next time.
+        if [ -e "$ZMX_DIR/asked" ]; then exec cat "$ZMX_DIR/$2.labels"; fi
+        : > "$ZMX_DIR/asked" ;;
     attach) printf '%s\n' "$ZMX_DIR" ;;
 esac
 "#);
@@ -1281,6 +1349,56 @@ esac
                 format!("\nEASL-OWNED\n{}/zmx\n", path.display())
             );
         }
+    }
+
+    #[test]
+    fn a_terminal_of_the_mac_app_is_found_in_its_directory_with_the_zmx_that_it_answers() {
+        let fixture = Fixture::new();
+        // As short as a socket's path has to be.
+        let temp = tempfile::Builder::new().prefix("easl-mac-").tempdir_in("/tmp").unwrap();
+        // SAFETY: getuid has no preconditions.
+        let sessions = temp.path().join(format!("zmx-{}", unsafe { libc::getuid() }));
+        fs::create_dir(&sessions).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(sessions.join(format!("canvas-{TILE}"))).unwrap();
+        let path = fixture.board_home();
+        fixture.labels("board", BOARD, &home_label(path.as_os_str().as_encoded_bytes()), TILE);
+        let labels = format!("canvas-{TILE}.labels");
+        fs::copy(path.join("zmx").join(&labels), sessions.join(&labels)).unwrap();
+        fs::remove_file(path.join("zmx").join(labels)).unwrap();
+        let programs = fixture.0.join("programs");
+        fs::create_dir(&programs).unwrap();
+        script(&programs.join("getconf"), &format!("#!/bin/sh\n[ \"$1\" = DARWIN_USER_TEMP_DIR ] && echo {}/\n", temp.path().display()));
+        script(&programs.join("zmx"), "#!/bin/sh\necho 'another version' >&2\nexit 1\n");
+        let own = fixture.0.join("board/.local/bin/zmx");
+        script(&own, r#"#!/bin/sh
+case "$1" in
+    get) exec cat "$ZMX_DIR/$2.labels" ;;
+    attach) printf '%s\n' "$0 $ZMX_DIR" ;;
+esac
+"#);
+        let host = TerminalHost::from_link(&Link::Socket("/tmp/easl.sock".into())).unwrap();
+        let (_stop, receive) = channel::bounded(1);
+        let command = smol::block_on(host.attach(BOARD, TILE, None, &[], path.to_str()).unwrap().command(&receive)).unwrap();
+        let argv = command.get_argv();
+        let output = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("HOME", fixture.0.join("board"))
+            .env("PATH", format!("{}:/bin:/usr/bin", programs.display()))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("\nEASL-OWNED\n{} {}\n", own.display(), sessions.display()));
+    }
+
+    #[test]
+    fn only_the_mac_apps_socket_tells_the_home_of_a_host_that_does_not() {
+        let home = |socket: &str| {
+            let link = Link::Relay(Relay::ssh("ssh", "mac", Some(socket)).unwrap());
+            mac_app_home(&link)
+        };
+        let app = "/Users/me/Library/Application Support/Easl";
+        assert_eq!(home(&format!("{app}/easl.sock")), Some(app.into()));
+        assert_eq!(home(SOCKET), None);
+        assert_eq!(mac_app_home(&Link::Socket(format!("{app}/easl.sock").into())), Some(app.into()));
     }
 
     #[cfg(target_os = "linux")]
@@ -1981,7 +2099,7 @@ while :; do printf '%1024s' x >&"$2"; done
         let list = [
             line("obj_terminal2", 1, 1), line(TILE, program.process_id().unwrap(), 1), line(TILE, 1, 1),
         ].concat();
-        fs::write(path.join(format!("zmx/canvas-{TILE}")), list).unwrap();
+        fs::write(path.join(format!("zmx/canvas-{TILE}.list")), list).unwrap();
 
         let (session, receive) = start(fixture.host("board").attach(BOARD, TILE, None, &[], path.to_str()).unwrap());
         let first = wait_for(&session, &receive, |s| s.screen.contents().contains("initial"));
@@ -1999,6 +2117,81 @@ while :; do printf '%1024s' x >&"$2"; done
         wait_for(&session, &receive, |_| session.is_finished());
         program.kill().unwrap();
         program.wait().unwrap();
+    }
+
+    /// What makes this viewer the one that typed last may only go to a zmx that is known to keep it from the
+    /// program.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_guard_script_takes_a_session_only_from_a_zmx_that_answers_as_it_should() {
+        use std::{io::{Read, Write}, net::Shutdown, os::unix::net::UnixListener, sync::mpsc};
+        const MORE_THAN_ZMX_KEEPS: usize = 256 * 1024 + 1;
+        let message = |kind: u8, body: &[u8]| [&[kind], &(body.len() as u32).to_le_bytes()[..], &[0; 3], body].concat();
+        for answers in [true, false] {
+            let fixture = Fixture::new();
+            let path = fixture.board_home();
+            fixture.labels("board", BOARD, &home_label(path.as_os_str().as_encoded_bytes()), TILE);
+            let size = |pixel_width| PtySize { rows: 24, cols: 80, pixel_width, pixel_height: 0 };
+            let theirs = portable_pty::native_pty_system().openpty(size(0)).unwrap();
+            let mut program = CommandBuilder::new("sleep");
+            program.arg("60");
+            let mut program = theirs.slave.spawn_command(program).unwrap();
+            let socket = path.join(format!("zmx/canvas-{TILE}"));
+            fs::write(socket.with_added_extension("list"),
+                format!("name=canvas-{TILE}\tpid={}\tclients=1\n", program.process_id().unwrap())).unwrap();
+            let listener = UnixListener::bind(&socket).unwrap();
+            let zmx = thread::spawn(move || {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut asks = [0; 8];
+                client.read_exact(&mut asks).unwrap();
+                assert_eq!(asks, message(19, b"")[..]);
+                let mut taken = Vec::new();
+                client.write_all(&message(1, b"screen")).unwrap();
+                if answers {
+                    client.write_all(&message(21, b"A=b")).unwrap();
+                    taken.resize(8 + MORE_THAN_ZMX_KEEPS, 0);
+                    client.read_exact(&mut taken).unwrap();
+                    client.write_all(&message(2, &[24, 0, 80, 0])).unwrap();
+                }
+                client.shutdown(Shutdown::Write).unwrap();
+                client.read_to_end(&mut taken).unwrap();
+                taken
+            });
+
+            let host = TerminalHost { board: BoardHost::Local, legacy_home: None };
+            let (_stop, stop) = channel::bounded(1);
+            let mut guard = smol::block_on(host.attach(BOARD, TILE, None, &[], path.to_str()).unwrap().command(&stop)).unwrap();
+            guard.env("HOME", fixture.0.join("board"));
+            guard.env("PATH", format!("{}:/usr/bin:/bin", fixture.0.join("board/.local/bin").display()));
+            let pty = portable_pty::native_pty_system().openpty(size(80)).unwrap();
+            let mut guard = pty.slave.spawn_command(guard).unwrap();
+            drop(pty.slave);
+            let mut output = pty.master.try_clone_reader().unwrap();
+            let (send, reads) = mpsc::channel();
+            thread::spawn(move || {
+                let mut bytes = [0; 4096];
+                while let Ok(n @ 1..) = output.read(&mut bytes) {
+                    let _ = send.send(bytes[..n].to_vec());
+                }
+            });
+            let mut told = Vec::new();
+            let mut tells = |mark: &[u8]| {
+                while !told.windows(mark.len()).any(|bytes| bytes == mark) {
+                    told.extend(reads.recv_timeout(Duration::from_secs(20)).expect("the script says nothing"));
+                }
+            };
+            tells(b"\x1b]7717;easl 0 1\x07");
+            pty.master.resize(size(81)).unwrap();
+            if answers {
+                tells(b"\x1b]7717;easl 0 2\x07");
+            }
+            let taken = zmx.join().unwrap();
+            assert_eq!(taken, if answers { message(0, &[b'a'; MORE_THAN_ZMX_KEEPS]) } else { Vec::new() });
+            for child in [&mut guard, &mut program] {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+        }
     }
 
     #[test]

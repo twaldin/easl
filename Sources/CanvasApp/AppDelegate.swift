@@ -294,6 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         backgroundAttach = configured.backgroundAttach
         automaticUpdates = configured.installUpdatesAutomatically
         ChromeText.configure(configured.chromeTextScale)
+        DesktopNotice.start(closed: configured.desktopNoticeClosed)
         let saved = await Self.savedOpenBoards()
         let updateBoards = self.updateBoards
         var updateRecovery: UpdateBoardSnapshot.Store?
@@ -1725,6 +1726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func findInPage(_ sender: Any?) { keyController?.findInPage(sender) }
     /// easl › Check for Updates…: says what it found (`Updater`).
     @objc func checkForUpdates(_ sender: Any?) { Updater.shared.check(manual: true) }
+    @objc func openDesktopApp(_ sender: Any?) { DesktopNotice.openApp() }
     @objc func toggleAutomaticUpdates(_ sender: Any?) {
         do {
             let enabled = try ClientFiles.sync {
@@ -1851,6 +1853,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Install Updates Automatically", #selector(toggleAutomaticUpdates(_:))),
             item("Retry Reopening Update Boards", #selector(retryUpdateRestoration(_:))),
             item("Discard Update Board Recovery", #selector(discardUpdateRecovery(_:))),
+            .separator(),
+            // Its download in the browser, or the app once it's installed (`DesktopNotice`).
+            item("Get Easl Desktop…", #selector(openDesktopApp(_:))),
             .separator(),
             // Remote easld boards stay attached with their windows closed, for agents' renders
             // and measures (`toggleBackgroundAttach`).
@@ -2027,6 +2032,9 @@ extension AppDelegate: NSMenuItemValidation {
         case #selector(toggleAutomaticUpdates(_:)):
             item.state = automaticUpdates ? .on : .off
             return localRestore == nil
+        case #selector(openDesktopApp(_:)):
+            item.title = DesktopNotice.installed == nil ? "Get Easl Desktop…" : "Open Easl Desktop"
+            return true
         case #selector(retryUpdateRestoration(_:)), #selector(discardUpdateRecovery(_:)):
             return updateRestoreFailure != nil && localRestore == nil && updateRestoration == nil
         case #selector(openBoard(_:)), #selector(newWindowForTab(_:)), #selector(openRemote(_:)),

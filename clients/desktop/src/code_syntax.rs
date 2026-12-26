@@ -5,7 +5,7 @@ use crate::viewer::zoom_text::ZoomText;
 use gpui::{FontId, HighlightStyle, SharedString};
 use std::ops::Range;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Language {
     Plain,
     CLike,

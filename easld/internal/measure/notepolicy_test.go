@@ -209,3 +209,22 @@ func gitBoard(t *testing.T) (parent, repo, board string) {
 	git(t, repo, "init", "-q", "-b", "main")
 	return parent, repo, board
 }
+
+func TestANoteFenceSaysThatItsFileIsTooLarge(t *testing.T) {
+	board := t.TempDir()
+	git(t, board, "init", "-q")
+	write(t, board, "big.go", "package a\n\nfunc run() {}\n"+strings.Repeat("x", codePreviewByteLimit))
+	git(t, board, "add", ".")
+	git(t, board, "commit", "-q", "-m", "one")
+	for _, info := range []string{"go file=big.go#L3", "go file=big.go@HEAD#L3", "go symbol=run"} {
+		got := LinkReading{Root: board, Board: board}.NoteExcerpt(ParseFenceInfo(info), nil)
+		if got.Status.Reason != "code source exceeds the 1 MiB range limit" || len(got.Lines) != 0 {
+			t.Errorf("%s: %+v", info, got)
+		}
+	}
+	write(t, board, "small.go", "func run() {}")
+	git(t, board, "add", ".")
+	if got := (LinkReading{Root: board, Board: board}).NoteExcerpt(ParseFenceInfo("go symbol=run"), nil); got.Path != "small.go" {
+		t.Errorf("declared in another file too: %+v", got)
+	}
+}

@@ -70,21 +70,37 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 		if err != nil {
 			return nil, err
 		}
-		edit, err := board.ParseViewerEdit(p)
-		if err != nil {
-			return nil, err
-		}
-		if edit == nil {
-			return nil, invalid("missing viewer, step")
+		redo := method == "board.redo"
+		var replay func() (map[string]any, error)
+		if _, own := p["step"]; own {
+			edit, err := board.ParseViewerEdit(p)
+			if err != nil {
+				return nil, err
+			}
+			replay = func() (map[string]any, error) {
+				done, err := b.ReplayViewer(edit.Viewer, edit.Step, redo)
+				return done.JSON(b), err
+			}
+		} else {
+			viewer, _ := optStr(p, "viewer")
+			if !board.ValidViewer(viewer) {
+				return nil, invalid("viewer must match ^vw_[A-Za-z0-9_-]{8,64}$")
+			}
+			after, _ := intParam(p, "after")
+			until, bounded := intParam(p, "until")
+			if !bounded {
+				until = board.AnyRevision
+			}
+			replay = func() (map[string]any, error) {
+				done, err := b.ReplayLatest(redo, viewer, after, until, strings_(p["ends"]))
+				return done.JSON(b), err
+			}
 		}
 		var result map[string]any
 		err = b.Sending(func() error {
-			replay, err := b.ReplayViewer(edit.Viewer, edit.Step, method == "board.redo")
-			if err != nil {
-				return err
-			}
-			result = replay.JSON(b)
-			return nil
+			var err error
+			result, err = replay()
+			return err
 		}, replyLine(rid, &result))
 		if err != nil {
 			return nil, err
@@ -96,6 +112,8 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 		return r.imagePreview(p)
 	case "code.preview":
 		return r.codePreview(p)
+	case "note.excerpts":
+		return r.noteExcerpts(p)
 	case "changes.preview":
 		return r.changesPreview(p)
 	case "object.create":
@@ -271,6 +289,8 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 		return r.agentList(), nil
 	case "follow.report":
 		return r.followReport(rid, p)
+	case "page.send":
+		return r.pageSend(rid, p)
 	case "view.attention":
 		id, err := str(p, "id")
 		if err != nil {
@@ -314,8 +334,7 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 	case "view.open_url":
 		return r.openURL(rid, p, from)
 	case "view.open_file":
-		// File routing (video and page tiles, code previews) is the Mac app's (Board.openReference).
-		return nil, fail(api.CodeUnsupported, "view.open_file is the Mac app's; on an easld board create the code, video or browser tile with object.create")
+		return r.openFile(rid, p)
 	case "view.get":
 		b, err := r.boardOf(p)
 		if err != nil {

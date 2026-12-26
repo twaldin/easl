@@ -22,7 +22,7 @@ from prove_attention_x11 import AttentionWire
 from prove_x11 import (config_dir, 
     MenuBar, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, canvas_outline, go_to_state, identical, interrupts,
     isolate, owned_terminal_board, owned_terminal_pid, quiet, record, reply_to, require,
-    sha256, software_display, switcher_state, terminal_damage, terminal_glyphs,
+    sha256, software_display, terminal_damage, terminal_glyphs,
 )
 
 
@@ -131,6 +131,12 @@ class Replay(m7.Replay):
                             round(y + (12 if header else h * .65)), "keydown", "Shift_L", "click", 1,
                             "keyup", "Shift_L")
 
+    def mention(self, *ids, header=False):
+        """A chip for each: what is selected together makes one."""
+        for id in ids:
+            self.pick(id, header=header)
+            self.press("ctrl+shift+m")
+
     def state_is(self, expected, label):
         return self.wait(label, lambda: require(visible_state(self.objects()) == expected, label))
 
@@ -139,15 +145,15 @@ class Replay(m7.Replay):
         quiet(self.window.process)
         self.press("ctrl+z")
         self.state_is(before, f"{label}: one Undo restores the prior state")
-        self.wait(f"{label}: viewer settled Undo", lambda: self.footer_says(self.window.capture(), "Undone."))
+        self.wait(f"{label}: viewer settled Undo", lambda: self.footer_says(self.window.capture(), "Undid:", whole=False))
         self.press("ctrl+shift+z")
         self.state_is(after, f"{label}: one Redo restores all changes")
-        self.wait(f"{label}: viewer settled Redo", lambda: self.footer_says(self.window.capture(), "Redone."))
+        self.wait(f"{label}: viewer settled Redo", lambda: self.footer_says(self.window.capture(), "Redid:", whole=False))
         methods = [p["method"] for _, p in self.requests(start, {"board.undo", "board.redo"})]
         require(methods == ["board.undo", "board.redo"], f"{label}: wrong replay requests: {methods}")
         self.press("ctrl+z")
         self.state_is(before, f"{label}: restore fixture")
-        self.wait(f"{label}: viewer settled final Undo", lambda: self.footer_says(self.window.capture(), "Undone."))
+        self.wait(f"{label}: viewer settled final Undo", lambda: self.footer_says(self.window.capture(), "Undid:", whole=False))
         return methods
 
     def copies(self, before, sources):
@@ -170,7 +176,7 @@ class Replay(m7.Replay):
             return now, new, offsets.pop()
         return self.wait("whole selection arrived at the host", check)
 
-    def footer_says(self, image, expected):
+    def footer_says(self, image, expected, whole=True):
         strip = ImageOps.invert(self.footer(image).convert("L"))
         strip = ImageOps.expand(strip.resize((strip.width * 4, strip.height * 4)), border=16, fill=245)
         with BytesIO() as png:
@@ -178,7 +184,7 @@ class Replay(m7.Replay):
             read = subprocess.run(("tesseract", "stdin", "stdout", "--psm", "7"), input=png.getvalue(),
                                   env=dict(os.environ, OMP_THREAD_LIMIT="1"), capture_output=True, timeout=20, check=True)
         notice = read.stdout.decode().strip()
-        require(notice.split() == expected.split(),
+        require((notice.split() if whole else notice.split()[:len(expected.split())]) == expected.split(),
                 f"footer: expected {expected!r}, read {notice!r}")
         return dict(notice=notice)
 
@@ -272,7 +278,6 @@ class Replay(m7.Replay):
             self.click((left + right) // 2, (top + bottom) // 2)
             self.press("Escape", "Escape")
             self.did_not_write(start, baseline)
-            self.pick(*ids)
 
         cases = (
             ("Align Left", "x", 0, notes[:2]), ("Align Center", "x", .5, notes), ("Align Right", "x", 1, notes),
@@ -327,7 +332,7 @@ class Replay(m7.Replay):
         before = visible_state(self.objects())
         self.press("ctrl+d")
         after, new, offset = self.copies(before, notes)
-        require(all(n > 0 for n in offset), f"duplicate on top of its originals: {offset}")
+        require(m7.clear_of(new.values(), before.values()), f"the duplicate landed on a tile: {offset}")
         self.expect_text(sentinel)
         self.shot("duplicate-selected-copies", self.selected)
         methods = self.round_trip("Duplicate Selection", before, after)
@@ -403,11 +408,11 @@ class Replay(m7.Replay):
         base = visible_state(self.objects())
         self.press("ctrl+v")
         one, new1, first = self.copies(base, notes)
-        require(all(value > 0 for value in first), f"first paste did not offset: {first}")
+        require(m7.clear_of(new1.values(), base.values()), f"the first paste landed on a tile: {first}")
         self.shot("s01-only-notes-pasted", self.selected)
         self.press("ctrl+v")
         two, new2, second = self.copies(one, notes)
-        require(all(b > a for a, b in zip(first, second)), f"repeat paste overlaps its predecessor: {first}, {second}")
+        require(m7.clear_of(new2.values(), one.values()), f"the repeated paste landed on a tile: {first}, {second}")
         self.shot("s03-repeat-paste-offset", self.selected)
         move = (240, 28), (900, 28)
         self.window.drag(*move)
@@ -492,7 +497,7 @@ class Replay(m7.Replay):
                 self.type(self.initial[east]["props"]["title"])
 
                 def picker(image):
-                    state = (switcher_state if label == "find" else go_to_state)(win, image)
+                    state = go_to_state(win, image)
                     require(state and len(state["rows"]) == 1, f"{label} did not narrow to the outside note")
                     return dict(picker=state)
 
@@ -697,7 +702,9 @@ class Replay(m7.Replay):
             require(data.count(OPEN) == data.count(CLOSE) == 1, "large paste has extra framing")
             text = data[len(OPEN):-len(CLOSE)]
             require(b"\x1b" not in text and text.endswith(b"</canvas-mentions>\r"), "large paste is not inert and complete")
-            require(all(body.encode() + b"\r" in text for body in bodies), "large paste lost a ledger body")
+            require(f"[1] group of {len(ids)} objects\r".encode() in text, "the selection is not one mention")
+            require(b"- note obj_" in text and b" more members; read them with easl get " in text,
+                    "the text of a large selection has no notes, or does not say what it leaves out")
             return data
 
         data = self.wait("large selection arrived in the terminal", framed)
@@ -705,20 +712,9 @@ class Replay(m7.Replay):
         quiet(self.window.process)
         require(received.read_bytes()[held:] == data, "extra PTY bytes after the large paste")
         require(not self.requests(start, m7.TRAY_WRITES | {"agent.prompt"}), "large paste changed the host tray or sent a prompt")
-        pending, order, peak = set(), [], 0
-        for connection, kind, message in self.wire.records()[start:]:
-            key = connection, message.get("id")
-            if kind == "request" and message["method"] == "object.get":
-                order.append(message["params"]["id"])
-                pending.add(key)
-                peak = max(peak, len(pending))
-            elif kind == "reply":
-                pending.discard(key)
-        require(not pending and 1 < peak <= 8, f"note reads were not bounded and overlapping: peak={peak}")
-        headings = [line.split()[2].decode() for line in data[len(OPEN):-len(CLOSE)].splitlines() if b"] note obj_" in line]
-        require(headings == order and len(order) == len(ids) - 1, "large paste changed the fetched note order")
-        self.evidence("S2-note-fetch", staged=len(ids), note_bodies=len(order), peak_in_flight=peak,
-                      pty_frames=1, pty_bytes=len(data))
+        require(len(self.requests(start, {"tray.render"})) == 1 and not self.requests(start, {"object.get"}),
+                "the host did not write the text in one reply")
+        self.evidence("S2-mention-text", staged=len(ids), pty_frames=1, pty_bytes=len(data))
         self.press(m7.LEAVE)
 
     def scoped_protocol(self):

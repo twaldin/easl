@@ -41,6 +41,8 @@ const KEPT: usize = 8;
 /// How often the files of a tile in view are looked at. Over SSH a look is a process on both ends.
 const EVERY: Duration = Duration::from_secs(2);
 const EVERY_REMOTE: Duration = Duration::from_secs(4);
+/// How much less often in a window that shows, but that the user is not in.
+const ASIDE: u32 = 3;
 /// A look never takes more than this part of the time.
 const SHARE: u32 = 10;
 /// A tile narrower than this has no room for its headers' buttons, nor then for the question of a
@@ -51,10 +53,12 @@ const FILTERS: f64 = 400.;
 /// `props.viewed`: files marked as viewed, each with what its diff was then.
 pub(super) type Viewed = BTreeMap<String, String>;
 
-fn matching_review<'a>(scene: &'a Scene, base: &str) -> Option<(&'a str, Frame)> {
+fn matching_review<'a>(scene: &'a Scene, base: &str, checkout: Option<&str>) -> Option<(&'a str, Frame)> {
+    let checkout = checkout.unwrap_or(&scene.root);
     scene.on_board().find_map(|object| {
+        let root = object.file_root.as_deref().filter(|root| !matches!(*root, "" | ".")).unwrap_or(&scene.root);
         if object.review_base.as_deref() != Some(base)
-            || object.file_root.as_deref().is_some_and(|root| !matches!(root, "" | ".") && root != scene.root)
+            || root != checkout
             || object.archived()
         {
             return None;
@@ -65,9 +69,6 @@ fn matching_review<'a>(scene: &'a Scene, base: &str) -> Option<(&'a str, Frame)>
 
 impl Viewer {
     pub(super) fn review_epoch(&mut self) -> Option<u64> {
-        if self.edits.busy() {
-            return None;
-        }
         let epoch = self.edit_scene().filter(|scene| !scene.closed).map(|scene| scene.epoch);
         if epoch.is_none() {
             self.edits.notice = Some("Board editing is unavailable.".into());
@@ -76,10 +77,14 @@ impl Viewer {
     }
 
     pub(super) fn review_changes(&mut self, base: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edits.busy() {
+            return;
+        }
         let Some(epoch) = self.review_epoch() else { return };
         let base = if base == "head" { "HEAD" } else { base };
         self.leave_tile(window, cx);
-        if let Some((id, frame)) = matching_review(self.scene.as_ref().unwrap(), base) {
+        let root = self.board_tabs.worktree().map(|worktree| worktree.path.clone());
+        if let Some((id, frame)) = matching_review(self.scene.as_ref().unwrap(), base, root.as_deref()) {
             let id = id.to_owned();
             self.edits.notice = None;
             self.show_link_target_in(&id, frame, self.navigation_viewport(window));
@@ -87,7 +92,7 @@ impl Viewer {
             return;
         }
         let frame = self.new_tile_frame([600., 380.], window);
-        let edit = self.edits.author(epoch, EditAction::CreateChanges { frame, base: base.to_owned() });
+        let edit = self.edits.author(epoch, EditAction::CreateChanges { frame, base: base.to_owned(), root });
         self.send_edit(edit);
     }
 }
@@ -687,6 +692,33 @@ impl ChangesTiles {
         Some(Aim { file, hunk, line, byte })
     }
 
+    /// The hunk at `at` on screen, and its line there unless that is its head.
+    pub(super) fn hunk_at(&self, id: &str, layout: Layout, at: [f64; 2]) -> Option<((usize, usize), Option<usize>)> {
+        let tile = self.tiles.get(id)?;
+        let (rows, area) = (&tile.laid.as_ref()?.rows, layout.rows());
+        let y = (at[1] - area.y) / layout.scale;
+        if !area.contains(at) || rows.pinned(tile.offset).is_some_and(|(_, up)| y < rows::FILE + up) {
+            return None;
+        }
+        match rows.row(rows.at(y + tile.offset)?) {
+            Row::Line(file, hunk, line) => Some(((file, hunk), Some(line))),
+            Row::Hunk(file, hunk) => Some(((file, hunk), None)),
+            _ => None,
+        }
+    }
+
+    /// Where on screen a hunk shows, or with `line` that line of it.
+    pub(super) fn hunk_area(&self, id: &str, layout: Layout, (file, hunk): (usize, usize), line: Option<usize>) -> Option<Frame> {
+        let tile = self.tiles.get(id)?;
+        let (rows, area) = (&tile.laid.as_ref()?.rows, layout.rows());
+        let head = rows.find(file, Some(hunk))?;
+        let (top, bottom) = line.map_or_else(|| (rows.top(head), rows.end(head)), |line| (rows.top(head + 1 + line), rows.top(head + 2 + line)));
+        let shown = rows.pinned(tile.offset).map_or(0., |(_, up)| rows::FILE + up);
+        let on_screen = |y: f64| area.y + ((y - tile.offset).max(shown) * layout.scale).min(area.h);
+        let (top, bottom) = (on_screen(top), on_screen(bottom));
+        (top < bottom).then_some(Frame { y: top, h: bottom - top, ..area })
+    }
+
     /// The branch that others go into, in the repository of `id`.
     pub(super) fn default_branch(&self, id: &str) -> Option<&str> {
         self.shown(id).map(|shown| shown.model.default_branch.as_str()).filter(|name| !name.is_empty())
@@ -827,19 +859,24 @@ impl Shown {
 }
 
 impl ChangesTiles {
-    /// A changes tile is in view: its files are looked at while the window is active.
+    /// The user is back in the window: the next frame looks again, if one that shows a tile did before.
+    pub(super) fn look_now(&mut self) -> bool {
+        self.watch.take().is_some()
+    }
+
+    /// A changes tile is in view: its files are looked at while the window shows.
     pub(super) fn watch(&mut self, window: &Window, cx: &Context<Viewer>) {
-        if self.watch.is_some() || !window.is_window_active() {
+        if self.watch.is_some() || !window.is_visible() {
             return;
         }
         self.watch = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
-                let Ok(Some((host, tiles))) = this.update_in(cx, |viewer, window, _| {
+                let Ok((Some((host, tiles)), active)) = this.update_in(cx, |viewer, window, _| {
                     let watched = viewer.watched_changes(window);
                     if watched.is_none() {
                         viewer.changes.watch = None;
                     }
-                    watched
+                    (watched, window.is_window_active())
                 }) else { return };
                 let began = Instant::now();
                 for (id, scope) in tiles {
@@ -852,7 +889,7 @@ impl ChangesTiles {
                         });
                     }
                 }
-                let every = if host.here() { EVERY } else { EVERY_REMOTE };
+                let every = if host.here() { EVERY } else { EVERY_REMOTE } * if active { 1 } else { ASIDE };
                 cx.background_executor().timer(every.max(began.elapsed() * SHARE)).await;
             }
         }));
@@ -861,7 +898,7 @@ impl ChangesTiles {
 
 impl Viewer {
     fn watched_changes(&self, window: &Window) -> Option<(CodeHost, Vec<(String, Scope)>)> {
-        if !window.is_window_active() || !matches!(self.availability, Availability::Live) {
+        if !window.is_visible() || !matches!(self.availability, Availability::Live) {
             return None;
         }
         let scene = self.scene.as_ref().filter(|scene| !scene.closed)?;

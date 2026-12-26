@@ -22,11 +22,6 @@ install -m 0644 -- "$packaging/easl-desktop.desktop" "$packaging/../README.md" "
 mkdir -- "$stage/icons" "$stage/licenses"
 install -m 0644 -- "$packaging"/../assets/fonts/LICENSE-* "$stage/licenses"
 install -m 0644 -- "$packaging"/icons/easl-desktop{.svg,-16.png,-32.png,-48.png,-128.png,-256.png} "$stage/icons"
-# What terminals and the agents in them use, as scripts/bundle.sh puts it in the Mac app.
-mkdir -p -- "$stage"/resources/clients/{python,ts}
-cp -R -- "$repo"/{bin,cli,extensions,schema,skills} "$stage/resources"
-cp -R -- "$repo/clients/python/easl_sdk" "$stage/resources/clients/python"
-cp -R -- "$repo/clients/ts/src" "$stage/resources/clients/ts"
-find "$stage/resources" \( -name '*.test.ts' -o -name __pycache__ \) -prune -exec rm -rf -- {} +
+"$packaging/agent-files.sh" "$stage/resources"
 (cd -- "$stage" && tar -czf - --owner=0 --group=0 --mode=u=rwX,go=rX -- *) >"$archive"
 printf '%s\n' "$archive"

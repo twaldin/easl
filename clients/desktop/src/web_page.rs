@@ -13,7 +13,7 @@ use super::web_message::{
 };
 use crate::settings::FONTS;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use easl_desktop::browser_surface::{Clip, Input, Output, Picture};
+use easl_desktop::browser_surface::{Input, Output, Picture};
 use easl_desktop::{CodeRef, Link, TransportError, api_call, media_file};
 use gpui::{RenderImage, SharedString};
 use image::ImageFormat;
@@ -90,6 +90,11 @@ const KIT: &[(&str, &[u8])] = kit! {
     "vendor/katex/fonts/KaTeX_Size2-Regular.woff2" "vendor/katex/fonts/KaTeX_Size3-Regular.woff2"
     "vendor/katex/fonts/KaTeX_Size4-Regular.woff2" "vendor/katex/fonts/KaTeX_Typewriter-Regular.woff2"
 };
+
+/// A page may do what any page may but open windows, which it hears at once, as in Swift's web view. The
+/// viewer would have to close them, and until then the browser stops the page and dims it.
+const POLICY: &str = "sandbox allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock \
+    allow-presentation allow-same-origin allow-scripts allow-storage-access-by-user-activation";
 
 /// This browser's scroll bars take room and are light on some systems. A page's own rules win.
 const SCROLLBARS: &str = "<style>:where(html) { scrollbar-color: #8888 transparent } :where(*) { scrollbar-width: thin }</style>\n";
@@ -255,11 +260,22 @@ impl Memory {
     }
 }
 
+/// What a page tells the host of its board.
+enum Write {
+    /// Merges this into the tile's state.
+    State(Value),
+    /// The same for a Submit, of which the agent that made the page hears.
+    Submit(Value),
+    /// A message for that agent, and whether the user's own click or key sent it.
+    Send(Value, bool),
+}
+
 /// What a page needs of the viewer.
 pub(super) enum Act {
     /// The page left Esc to the board.
     Leave,
-    Link(String),
+    /// A web page, in the user's own browser if it is to open `elsewhere`.
+    Link { url: String, elsewhere: bool },
     GoTo(Target, Sender<Reply>),
     /// A file under `root`, at a line, or as it was at `reference`.
     Open { path: String, root: String, line: usize, reference: Option<CodeRef>, reply: Sender<Reply> },
@@ -273,8 +289,8 @@ pub(super) enum Control {
     Changed,
     /// Whether the tile is in view.
     Shown(bool),
-    /// How large the tile's body is at 100%, and what it holds.
-    Size([f64; 2], f64),
+    /// How large the tile's body is at 100%, what it holds, and how many pixels a point of it covers.
+    Size([f64; 2], f64, f64),
 }
 
 /// A part of a page that a wheel scrolls: its place in what shows, in the page's own pixels, and
@@ -337,6 +353,8 @@ pub(super) struct Drawn {
     pub(super) label: Option<SharedString>,
     pub(super) memory: Memory,
     pub(super) scrollers: Vec<Scroller>,
+    /// Whether the page can look otherwise later though its tile stays as it is.
+    pub(super) moves: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -454,6 +472,15 @@ impl Object {
         View::new(size.map(|side| side / self.zoom), scale.map(|scale| scale * self.zoom))
     }
 
+    /// Whether something in the page can change it later: a script that goes on, or a file that it reads.
+    fn moves(&self) -> bool {
+        const LATER: [&str; 11] = [
+            "setInterval", "setTimeout", "requestAnimationFrame", "fetch(", "XMLHttpRequest", "EventSource", "WebSocket",
+            "canvasKit.excerpt", "http-equiv", "src=", "<link",
+        ];
+        matches!(&self.body, Body::Html(page) if LATER.iter().any(|later| page.html.contains(later)))
+    }
+
     fn allow(&self) -> &[String] {
         match &self.body {
             Body::Html(html) => &html.allow,
@@ -559,6 +586,8 @@ struct Session {
     source: Source,
     /// The size of the tile's body now, at 100%.
     size: Mutex<[f64; 2]>,
+    /// How many pixels a point of the tile covers: more than the display has where the board is zoomed in.
+    density: Mutex<f64>,
     object: Mutex<Object>,
     video: Option<File>,
     /// None for a page that is only drawn, which may read but never act for the user.
@@ -589,8 +618,8 @@ struct Session {
     requests: Budget,
     bytes: Budget,
     running: Semaphore,
-    /// State writes, in the order the page made them, and how many the host has not answered.
-    writes: Sender<(Value, Sender<Reply>)>,
+    /// What the page tells the host, in the order it did, and how much of it the host has not answered.
+    writes: Sender<(Write, Sender<Reply>)>,
     writing: AtomicUsize,
     /// Asks for another look at the tile on the host.
     look: Sender<()>,
@@ -627,7 +656,7 @@ impl Near {
 
 /// What a session's own tasks read.
 struct Queues {
-    writes: Receiver<(Value, Sender<Reply>)>,
+    writes: Receiver<(Write, Sender<Reply>)>,
     looks: Receiver<()>,
 }
 
@@ -639,6 +668,7 @@ impl Session {
         let (look, looks) = channel::bounded(1);
         let window = object.view(source.size, None).sides();
         let session = Self {
+            density: Mutex::new(page.display()),
             page,
             size: Mutex::new(source.size),
             source,
@@ -826,8 +856,9 @@ impl Session {
     async fn fulfill(
         &self, id: &str, status: u16, kind: &str, body: impl AsRef<[u8]> + Send + 'static, headers: &[(&str, String)],
     ) {
-        let mut list = vec![json!({"name": "Content-Type", "value": kind}), json!({"name": "Cache-Control", "value": "no-store"})];
-        list.extend(headers.iter().map(|(name, value)| json!({"name": name, "value": value})));
+        let own = [("Content-Type", kind), ("Cache-Control", "no-store"), ("Content-Security-Policy", POLICY)];
+        let list: Vec<_> = own.into_iter().chain(headers.iter().map(|(name, value)| (*name, &**value)))
+            .map(|(name, value)| json!({"name": name, "value": value})).collect();
         let body = smol::unblock(move || STANDARD.encode(body)).await;
         // Waiting for each answer keeps a page's files from piling up on the pipe.
         let _ = self.page.call("Fetch.fulfillRequest", json!({
@@ -837,10 +868,10 @@ impl Session {
 
     /// Opens the web link that the user just activated where the notes' links open. As in Swift, a
     /// page of another host opens none.
-    fn follow(&self, url: &str) {
+    fn follow(&self, url: &str, elsewhere: bool) {
         let web = ["http://", "https://"].iter().any(|scheme| url.starts_with(scheme)) && !url.starts_with(ORIGIN);
         if web && !matches!(self.source.link, Link::Relay(_)) && self.permitted(true) {
-            self.act(Act::Link(url.to_owned()));
+            self.act(Act::Link { url: url.to_owned(), elsewhere });
         }
     }
 
@@ -868,7 +899,7 @@ impl Session {
     }
 
     async fn handle(&self, message: Message) -> Reply {
-        if !self.is_live() && matches!(message, Message::Open(_) | Message::Set(..) | Message::Submit(_) | Message::Send | Message::GoTo(_)) {
+        if !self.is_live() && matches!(message, Message::Open(_) | Message::Set(..) | Message::Submit(_) | Message::Send(_) | Message::GoTo(_)) {
             return Err("malformed message: not available while the page renders offscreen".into());
         }
         match message {
@@ -889,7 +920,7 @@ impl Session {
                 let written = {
                     let mut object = self.object.lock().unwrap();
                     object.state = set_state(&object.state, &key, &value)?;
-                    self.write(json!({key: value}))
+                    self.write(Write::State(json!({key: value})))
                 };
                 written.recv().await.unwrap_or_else(|_| Err("cancelled".into())).map(|_| json!({}))
             }
@@ -899,21 +930,19 @@ impl Session {
                 }
                 let id = submission_id();
                 let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |now| now.as_secs());
-                let (before, written) = {
-                    let mut object = self.object.lock().unwrap();
-                    let (next, patch) = submit(&object.state, &keys, &id, &rfc3339(now as i64))?;
-                    (std::mem::replace(&mut object.state, next), self.write(patch))
+                let written = {
+                    let object = self.object.lock().unwrap();
+                    self.write(Write::Submit(submit(&object.state, &keys, &id, &rfc3339(now as i64))?))
                 };
-                let written = written.recv().await.unwrap_or_else(|_| Err("cancelled".into()));
-                if let Err(error) = written {
-                    self.object.lock().unwrap().state = before;
-                    return Err(error);
-                }
-                Ok(json!({"id": id}))
+                let written = written.recv().await.unwrap_or_else(|_| Err("cancelled".into()))?;
+                let told = ["terminal", "message", "reason"].into_iter()
+                    .filter_map(|field| Some((field.to_owned(), written.get(field)?.clone())));
+                Ok(std::iter::once(("id".to_owned(), id.into())).chain(told).collect::<Map<_, _>>().into())
             }
-            // The board's API has no call for a page's message: `agent.prompt` would send it as
-            // the user's own words.
-            Message::Send => Err("canvasKit.send is unsupported on this host: use canvasKit.submit".into()),
+            Message::Send(payload) => {
+                let written = self.write(Write::Send(payload, self.permitted(false)));
+                written.recv().await.unwrap_or_else(|_| Err("cancelled".into()))
+            }
             Message::GoTo(target) => {
                 if !self.permitted(true) {
                     return Err("object.goTo requires a fresh native click or Enter".into());
@@ -974,39 +1003,61 @@ impl Session {
         blob(root, commit, path).await
     }
 
-    /// Queues a merge into the tile's state on the host.
-    fn write(&self, state: Value) -> Receiver<Reply> {
+    /// Queues something for the host.
+    fn write(&self, write: Write) -> Receiver<Reply> {
         let (reply, written) = channel::bounded(1);
         self.writing.fetch_add(1, Ordering::SeqCst);
-        let _ = self.writes.try_send((state, reply));
+        let _ = self.writes.try_send((write, reply));
         written
     }
 
-    async fn write_all(self: Arc<Self>, writes: Receiver<(Value, Sender<Reply>)>) {
-        while let Ok((state, reply)) = writes.recv().await {
-            let mut params = json!({"board": self.source.board, "id": self.source.id, "props": {"state": state}});
+    async fn write_all(self: Arc<Self>, writes: Receiver<(Write, Sender<Reply>)>) {
+        while let Ok((write, reply)) = writes.recv().await {
+            let written = self.tell(write).await;
+            self.writing.fetch_sub(1, Ordering::SeqCst);
+            match written.as_ref().ok().and_then(|answer| self.source.read(answer)) {
+                Some(next) => self.adopt(next),
+                // The page may show what the host does not have, or the reverse.
+                None => drop(self.look.try_send(())),
+            }
+            let _ = reply.try_send(written.map_err(|error| match error {
+                TransportError::Server { message, .. } => message,
+                error => error.to_string(),
+            }));
+        }
+    }
+
+    /// A host from before `page.send` records a submission, but wakes nobody.
+    async fn tell(&self, write: Write) -> Result<Value, TransportError> {
+        let call = |method, mut params: Value| {
+            params["board"] = self.source.board.as_str().into();
+            params["id"] = self.source.id.as_str().into();
             if let Some(opening) = &self.source.opening {
                 params["opening"] = opening.as_str().into();
             }
-            let written = api_call(&self.source.link, "object.update", params).await;
-            self.writing.fetch_sub(1, Ordering::SeqCst);
-            let _ = reply.try_send(match written {
-                Ok(answer) => {
-                    if let Some(next) = self.source.read(&answer) {
-                        self.adopt(next);
-                    }
-                    Ok(answer)
+            api_call(&self.source.link, method, params)
+        };
+        let older = |error: &TransportError| matches!(error,
+            TransportError::Server { message, .. } if message == "unknown method page.send");
+        let state = match write {
+            Write::State(state) => state,
+            Write::Submit(state) => {
+                let submit = json!({"id": state["submitted"]["id"], "fields": state["submitted"]["fields"]});
+                match call("page.send", json!({"submit": submit, "gesture": true})).await {
+                    Err(error) if older(&error) => state,
+                    sent => return sent,
                 }
-                Err(error) => {
-                    // The page may show what the host does not have.
-                    let _ = self.look.try_send(());
-                    Err(match error {
-                        TransportError::Server { message, .. } => message,
-                        error => error.to_string(),
-                    })
-                }
-            });
-        }
+            }
+            Write::Send(payload, gesture) => {
+                return call("page.send", json!({"payload": payload, "gesture": gesture})).await.map_err(|error| match error {
+                    TransportError::Server { code, .. } if older(&error) => TransportError::Server {
+                        code, message: "canvasKit.send is unsupported on this host: use canvasKit.submit".into(),
+                    },
+                    error => error,
+                });
+            }
+        };
+        call("object.update", json!({"props": {"state": state}})).await
     }
 
     /// Follows the tile on the host, one look at a time. A tile that it cannot see may be another
@@ -1047,7 +1098,7 @@ impl Session {
 
     /// Lays the page out for its tile's size and zoom, and has its pictures follow.
     fn reshape(&self, object: &Object) {
-        let view = object.view(*self.size.lock().unwrap(), Some(self.page.display()));
+        let view = object.view(*self.size.lock().unwrap(), Some(*self.density.lock().unwrap()));
         let fine = self.page.magnify(view);
         *self.fine.lock().unwrap() = fine;
         let window = view.sides().map(|side| (side * fine).round());
@@ -1114,7 +1165,7 @@ impl Session {
                     match kind.as_str() {
                         "wheel" => return Some(Told::Wheel { used }),
                         "escape" => return Some(Told::Escape { used }),
-                        _ => self.follow(value.as_str()?),
+                        kind => self.follow(value.as_str()?, kind == "elsewhere"),
                     }
                     return None;
                 }
@@ -1237,11 +1288,11 @@ pub(super) async fn still(
     looks: Receiver<()>, label: impl Fn(SharedString),
 ) -> Result<Option<Drawn>, Fault> {
     let object = Object::load(&source).await?;
-    let (rev, key) = (object.rev, object.key(source.size));
+    let (rev, key, moves) = (object.rev, object.key(source.size), object.moves());
     let view = object.view(source.size, Some(scale));
     let size = view.size;
     if known == Some(key) {
-        return Ok(Some(Drawn { rev, key, image: None, whole: true, size, label: None, memory, scrollers: Vec::new() }));
+        return Ok(Some(Drawn { rev, key, image: None, whole: true, size, label: None, memory, scrollers: Vec::new(), moves }));
     }
     let html = matches!(object.body, Body::Html(_));
     let opened = open(engine.lease(display).await?, source, object, view, memory, None, label).await?;
@@ -1276,7 +1327,7 @@ pub(super) async fn still(
     if html && !whole && empty(&image) {
         return Err(Fault::Slow);
     }
-    Ok(Some(Drawn { rev, key, image: Some(image), whole, size, label, memory, scrollers }))
+    Ok(Some(Drawn { rev, key, image: Some(image), whole, size, label, memory, scrollers, moves }))
 }
 
 /// A tile's page, for a picture of its board.
@@ -1593,6 +1644,7 @@ async fn leave(session: &Session) -> Result<(Drawn, bool), Fault> {
         label: None,
         memory,
         scrollers: scrolled.parts,
+        moves: object.moves(),
     };
     Ok((drawn, scrolled.only && !session.touched.load(Ordering::SeqCst)))
 }
@@ -1650,8 +1702,9 @@ async fn run(
                 send(session, input, &mut wheel).await;
                 None
             }
-            Step::Control(Some(Control::Size(size, zoom))) => {
+            Step::Control(Some(Control::Size(size, zoom, density))) => {
                 *session.size.lock().unwrap() = size;
+                *session.density.lock().unwrap() = density;
                 let mut object = session.object.lock().unwrap();
                 object.zoom = zoom;
                 session.reshape(&object);
@@ -1790,14 +1843,19 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
         }
         // Keys after a paste wait for it.
         Input::Paste(read) => {
-            if let Some(Some(Clip::Text(text))) = within(Duration::from_secs(2), read).await
+            if let Some(text) = within(Duration::from_secs(2), read).await.flatten().and_then(|clip| clip.text)
                 && !text.is_empty() && !session.changed.0.is_closed()
             {
                 session.touched.store(true, Ordering::SeqCst);
                 page.post("Input.insertText", json!({"text": text}));
             }
         }
-        Input::Answer(_) | Input::Cut => {}
+        Input::Ask { expression, reply } => {
+            if let Some(Ok(said)) = within(Duration::from_secs(1), page.ask(&expression)).await {
+                let _ = reply.try_send(said);
+            }
+        }
+        Input::Answer(_) | Input::Cut | Input::PastePrimary { .. } => {}
     }
 }
 
@@ -1958,7 +2016,7 @@ mod session_tests {
             rig.session.page.feed("Runtime.bindingCalled", link(url));
             rig.turn(&tasks);
             let opened: Vec<_> = std::iter::from_fn(|| rig.acts.try_recv().ok())
-                .map(|act| if let Act::Link(url) = act { url } else { panic!("another act") }).collect();
+                .map(|act| if let Act::Link { url, elsewhere: false } = act { url } else { panic!("another act") }).collect();
             assert_eq!(opened, if opens { vec![url] } else { vec![] }, "{url}, clicked: {clicked}");
         }
         // Wherever a script sends the page or its windows right after a click, nothing opens.
@@ -1976,7 +2034,7 @@ mod session_tests {
         let rig = rig(local());
         rig.input.close();
         rig.click();
-        rig.session.follow("https://example.com/a");
+        rig.session.follow("https://example.com/a", false);
         rig.session.act(Act::Leave);
         assert!(rig.acts.is_empty());
     }
@@ -2008,8 +2066,8 @@ mod session_tests {
         assert!(object.behind && object.body == html(5, props).body, "the page says it shows a commit that it does not");
     }
 
-    /// The host's answers to `object.get`, one after the other. Tells of each that it was asked for.
-    fn host(path: &std::path::Path, answers: Vec<Value>) -> Receiver<()> {
+    /// The host's answers, one after the other, of which one with an `error` refuses. Tells what it was asked.
+    fn host(path: &std::path::Path, answers: Vec<Value>) -> Receiver<Value> {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::fs::PermissionsExt;
         let host = std::os::unix::net::UnixListener::bind(path).unwrap();
@@ -2020,9 +2078,14 @@ mod session_tests {
             let (mut stream, _) = host.accept().unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
-            tell.try_send(()).unwrap();
-            let id = serde_json::from_str::<Value>(&line).unwrap()["id"].clone();
-            stream.write_all(format!("{}\n", json!({"id": id, "ok": true, "result": answer})).as_bytes()).unwrap();
+            let mut request: Value = serde_json::from_str(&line).unwrap();
+            let id = request["id"].take();
+            tell.try_send(request).unwrap();
+            let reply = match answer.get("error") {
+                Some(error) => json!({"id": id, "ok": false, "error": error}),
+                None => json!({"id": id, "ok": true, "result": answer}),
+            };
+            stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
         });
         asked
     }
@@ -2091,7 +2154,9 @@ mod session_tests {
             assert_eq!(call("Input.dispatchKeyEvent").await["text"], "c");
             // A paste that is still being read when the page goes.
             let (text, read) = channel::bounded::<String>(1);
-            input.try_send(Input::Paste(Box::pin(async move { read.recv().await.ok().map(Clip::Text) }))).unwrap();
+            input.try_send(Input::Paste(Box::pin(async move {
+                Some(easl_desktop::browser_surface::Clip { text: read.recv().await.ok(), ..Default::default() })
+            }))).unwrap();
             while !input.is_empty() {
                 Timer::after(Duration::from_millis(1)).await;
             }
@@ -2104,6 +2169,74 @@ mod session_tests {
             assert_eq!(rest, ["Target.disposeBrowserContext"], "the page went on");
             assert!(input.is_closed(), "the viewer still believes that the page takes keys");
         });
+    }
+
+    /// What the page hears of each of its messages, with a click before those that have one, and what the host
+    /// was asked, which answers with `answers`.
+    fn talk(messages: Vec<(bool, Value)>, answers: Vec<Value>) -> (Vec<Reply>, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let asked = host(&socket, answers);
+        let rig = rig(Link::Socket(socket));
+        *rig.session.object.lock().unwrap() = html(5, json!({"state": {"pick": "b"}}));
+        smol::block_on(async {
+            let writer = smol::spawn(rig.session.clone().write_all(rig.queues.writes.clone()));
+            let mut heard = vec![];
+            for (clicked, message) in messages {
+                if clicked {
+                    rig.click();
+                }
+                heard.push(rig.session.handle(Message::parse(&message).unwrap()).await);
+            }
+            rig.session.writes.close();
+            writer.await;
+            (heard, std::iter::from_fn(|| asked.try_recv().ok()).collect())
+        })
+    }
+
+    #[test]
+    fn a_page_reaches_its_agent_and_each_click_wakes_it_once() {
+        let (submit, send) = (json!({"type": "state.submit", "keys": ["pick", "note"]}), json!({"type": "send", "payload": {"a": 1}}));
+        let queued = json!({"terminal": "obj_t", "message": "msg_1"});
+        let taken = json!({"terminal": "obj_t", "message": "msg_2",
+            "object": {"type": "html", "rev": 6, "props": {"html": "<p>", "state": {"submitted": {"id": "sub_x"}}}}});
+        let (heard, asked) = talk(
+            vec![(true, submit.clone()), (false, submit.clone()), (true, send.clone()), (false, send), (true, submit)],
+            vec![taken, queued.clone(), queued.clone(), json!({"error": {"code": "unavailable", "message": "the agent exited"}})],
+        );
+        let id = heard[0].as_ref().unwrap()["id"].clone();
+        assert!(id.as_str().unwrap().starts_with("sub_"));
+        assert_eq!(heard[0], Ok(json!({"id": id, "terminal": "obj_t", "message": "msg_2"})));
+        assert_eq!(heard[1], Err("Submit requires a fresh native click or key".into()));
+        assert_eq!(heard[2..4], [Ok(queued.clone()), Ok(queued)]);
+        assert_eq!(heard[4], Err("the agent exited".into()));
+        let call = |rest: Value| {
+            let mut params = json!({"board": "brd", "opening": "o1", "id": "obj"});
+            params.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            json!({"id": null, "method": "page.send", "params": params})
+        };
+        assert_eq!(asked[..3], [
+            call(json!({"submit": {"id": id, "fields": {"pick": "b", "note": null}}, "gesture": true})),
+            call(json!({"payload": {"a": 1}, "gesture": true})),
+            call(json!({"payload": {"a": 1}, "gesture": false})),
+        ]);
+        // The host has the answer to the first: its draft is gone.
+        assert_eq!(asked[3]["params"]["submit"]["fields"], json!({"pick": null, "note": null}));
+        assert_eq!(asked.len(), 4, "a page without a click asked the host");
+    }
+
+    #[test]
+    fn an_older_host_records_a_submission_and_takes_no_message() {
+        let unknown = json!({"error": {"code": "invalid_params", "message": "unknown method page.send"}});
+        let (heard, asked) = talk(
+            vec![(true, json!({"type": "state.submit", "keys": ["pick"]})), (true, json!({"type": "send", "payload": 1}))],
+            vec![unknown.clone(), json!({}), unknown],
+        );
+        let id = heard[0].as_ref().unwrap()["id"].clone();
+        assert_eq!(heard, [Ok(json!({"id": id})), Err("canvasKit.send is unsupported on this host: use canvasKit.submit".into())]);
+        assert_eq!(asked[1]["method"], "object.update");
+        let state = &asked[1]["params"]["props"]["state"];
+        assert_eq!((&state["pick"], &state["submitted"]["id"], &state["submitted"]["fields"]), (&Value::Null, &id, &json!({"pick": "b"})));
     }
 
     #[test]

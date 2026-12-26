@@ -349,6 +349,7 @@ func (r *noteRenderer) fence(key, code string, c context) {
 	}
 	proposing := fence.Mode() == measure.FencePropose
 	r.caption(fence, excerpt, c)
+	first := len(r.out)
 	switch {
 	case excerpt.Range == nil:
 		shown := excerpt.Lines
@@ -371,6 +372,10 @@ func (r *noteRenderer) fence(key, code string, c context) {
 		}
 		r.rows(rowsOf(lines, false), c, true)
 	}
+	// Easl Desktop sets each a point higher than the Mac app does.
+	for i := range r.out[first:] {
+		r.out[first+i].before++
+	}
 }
 
 // caption is the strip above an excerpt: one line, cut in the middle when it doesn't fit.
@@ -380,7 +385,7 @@ func (r *noteRenderer) caption(fence measure.Fence, excerpt measure.Excerpt, c c
 	if path == "" && fence.Path != nil {
 		path = *fence.Path
 	}
-	r.out = append(r.out, paragraph{spans: []span{{text: path, face: face}}, base: face, indent: c.indent + blockInset + 4, multiple: proseLineMultiple, before: 2, oneLine: true})
+	r.out = append(r.out, paragraph{spans: []span{{text: path, face: face}}, base: face, indent: c.indent + blockInset + 4, multiple: proseLineMultiple, before: 2, after: 8, oneLine: true})
 }
 
 // rows is one paragraph per code row, truncated rather than wrapped; past maxRows a caption says

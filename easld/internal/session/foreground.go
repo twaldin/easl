@@ -13,6 +13,46 @@ import (
 // without a controlling terminal are unknown, not evidence that an agent exited.
 func ForegroundState(shell int) (pid int, known bool) { return foreground("/proc", shell) }
 
+// ForegroundProgram names the shell and the program holding its terminal when known.
+func ForegroundProgram(shell int) (shellName, program string, atPrompt bool) {
+	pid, known := ForegroundState(shell)
+	if !known {
+		return "", "", false
+	}
+	if pid == 0 {
+		return programName(readCmdline("/proc", shell)), "", true
+	}
+	return "", programName(readCmdline("/proc", pid)), false
+}
+
+func programName(argv []string) string {
+	if len(argv) == 0 || argv[0] == "" {
+		return ""
+	}
+	first := strings.TrimPrefix(filepath.Base(argv[0]), "-")
+	words := argv[1:]
+	switch strings.TrimRight(strings.ToLower(first), "0123456789.") {
+	case "node", "bun", "deno", "python", "ruby", "perl", "php", "sh", "bash", "zsh", "dash", "fish":
+		for len(words) > 0 && strings.HasPrefix(words[0], "-") {
+			switch words[0] {
+			case "-c", "-e", "-m", "-r", "--eval", "--command":
+				return first
+			}
+			words = words[1:]
+		}
+		if len(words) > 0 && strings.ContainsAny(words[0], "/.") && !strings.ContainsAny(words[0], " \t\n") {
+			first = filepath.Base(words[0])
+		}
+	}
+	// Operands can contain private text. The executable or script name is enough to identify it.
+	return strings.Map(func(ch rune) rune {
+		if ch < 32 || ch == 127 {
+			return -1
+		}
+		return ch
+	}, first)
+}
+
 func foreground(proc string, shell int) (pid int, known bool) {
 	st, ok := readStat(proc, shell)
 	if !ok || st.tpgid <= 0 {

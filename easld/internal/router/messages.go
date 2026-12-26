@@ -929,56 +929,147 @@ func (r *Router) messagesDelivered(tile string, b *board.Board, started bool) {
 	}
 }
 
-// pagePayload is a canvasKit.send payload as page data is queued: JSON, at most
-// board.HTMLPayloadBytes. The host encodes it before taking the registry's lock (htmlSend).
-func pagePayload(payload any) ([]byte, error) {
-	encoded, err := swiftjson.Encode(payload, false, true)
+// pageSend is page.send: what a page running in a viewer sends the agent that made it. Only the
+// viewer knows whether the user just clicked or typed in the page (`gesture`); the rest is decided
+// here.
+func (r *Router) pageSend(rid any, p map[string]any) (any, error) {
+	id, err := str(p, "id")
+	if err != nil {
+		return nil, err
+	}
+	b, err := r.heldBoard(p, id)
+	if err != nil {
+		return nil, err
+	}
+	page, err := b.Object(id)
+	if err != nil {
+		return nil, err
+	}
+	if page.Type != model.HTML {
+		return nil, invalid("page.send requires an HTML tile")
+	}
+	payload, sends := p["payload"]
+	submit, submits := p["submit"]
+	if sends == submits {
+		return nil, invalid("page.send takes either payload or submit")
+	}
+	gesture, now := boolParam(p, "gesture"), time.Now()
+	var state map[string]any
+	if submits {
+		if !gesture {
+			return nil, fail(api.CodeRefused, "Submit requires a fresh native click or key")
+		}
+		if payload, state, err = pageSubmission(page, asMap(submit), now); err != nil {
+			return nil, err
+		}
+	}
+	return r.htmlSend(rid, payload, page, b, state, gesture, now)
+}
+
+// pageSubmission is the message and the change of props.state of a page's Submit: the drafts it
+// names move to `submitted`. They must be saved as the page shows them: what another viewer
+// submitted or changed meanwhile is neither sent twice nor sent unseen.
+func pageSubmission(page model.Object, submit map[string]any, now time.Time) (payload, state map[string]any, err error) {
+	id, _ := submit["id"].(string)
+	fields, _ := submit["fields"].(map[string]any)
+	if !submissionIDPattern.MatchString(id) || len(fields) == 0 || len(fields) > 16 {
+		return nil, nil, invalid("submit takes an id matching %s and 1 to 16 fields", submissionIDPattern)
+	}
+	saved := asMap(page.Props["state"])
+	state = map[string]any{"submitted": map[string]any{"id": id, "at": model.FileTime(now), "fields": fields}}
+	for key, shown := range fields {
+		if key == "submitted" || key == "applied" {
+			return nil, nil, invalid("submitted and applied cannot be submitted")
+		}
+		if !model.Equal(saved[key], shown) {
+			return nil, nil, fail(api.CodeConflict, "%s has changed since the page showed it, so nothing was submitted", key)
+		}
+		state[key] = nil
+	}
+	return map[string]any{"submit": id, "fields": fields}, state, nil
+}
+
+// htmlSend is canvasKit.send (HtmlChannel.send), the host's native page-data writer: page's
+// payload is queued, escaped, as data for the agent terminal that created page. mayStartTurn is
+// true only when the viewer consumed a fresh native gesture for this send; false stores inert data
+// that wakes nothing. state, a submission's change of the page's state, is one write with the
+// message: a refusal leaves the drafts as they were, and an undo brings them back without
+// recalling the message. An agent that takes no page messages may still look for submissions, so
+// one is then recorded alone, and the reason is in the reply.
+func (r *Router) htmlSend(rid, payload any, page model.Object, b *board.Board, state map[string]any, mayStartTurn bool, now time.Time) (map[string]any, error) {
+	encoded, err := swiftjson.EncodeWithin(payload, false, true, board.HTMLPayloadBytes)
+	if errors.Is(err, swiftjson.ErrTooLarge) {
+		return nil, fail(api.CodeTooLarge, "message too large (limit %d bytes)", board.HTMLPayloadBytes)
+	}
 	if err != nil {
 		return nil, invalid("malformed message: the payload is not JSON")
 	}
-	if len(encoded) > board.HTMLPayloadBytes {
-		return nil, fail(api.CodeTooLarge, "message too large (%d bytes, limit %d)", len(encoded), board.HTMLPayloadBytes)
+	result := map[string]any{}
+	creator, err := r.pageAgent(page, b)
+	if err != nil {
+		if state == nil || asFailure(err).Code != api.CodeUnsupported {
+			return nil, err
+		}
+		result["reason"] = err.Error()
 	}
-	return encoded, nil
-}
-
-// htmlSend is canvasKit.send (HtmlChannel.send), the host's native page-data writer, under the
-// registry's lock: page's payload, encoded (pagePayload), is queued, escaped, as data for the
-// agent terminal that created page, which must still be a terminal whose integration takes
-// page messages. mayStartTurn is true only when the host consumed a fresh native gesture for
-// this send; false stores inert data that wakes nothing.
-func (r *Router) htmlSend(encoded []byte, page string, b *board.Board, mayStartTurn bool, now time.Time) (map[string]any, error) {
-	object, err := b.Object(page)
+	message := board.NewHTMLMessage(board.HTMLPayloadText(encoded), page.ID, mayStartTurn, now)
+	if !mayStartTurn {
+		// The page sends this in every viewer that shows it, and again whenever it loads.
+		for _, waiting := range b.HTMLMessages(creator) {
+			if waiting.HTML == page.ID && waiting.Text == message.Text {
+				return map[string]any{"terminal": creator, "message": waiting.ID}, nil
+			}
+		}
+	}
+	err = b.SendingOrRollback(func() error {
+		if creator != "" {
+			if err := b.QueueHTMLMessage(message, creator, now); err != nil {
+				return err
+			}
+			result["terminal"], result["message"] = creator, message.ID
+		}
+		if state == nil {
+			return nil
+		}
+		o, err := b.Update(page.ID, nil, nil, nil, map[string]any{"state": state}, "", "")
+		result["object"] = objectJSON(b.ReportedOne(o))
+		return err
+	}, replyLine(rid, &result))
 	if err != nil {
 		return nil, err
 	}
-	creator := object.CreatedBy.Tile
-	if object.CreatedBy.Kind != "agent" {
-		return nil, fail(api.CodeUnavailable, "this tile was made by the user, so canvasKit.send has no agent terminal to send to")
+	r.serveInbox(creator, b)
+	return result, nil
+}
+
+// pageAgent is the terminal whose agent made page and takes its messages. The error says why there
+// is none: unsupported, when it never takes any, or unavailable, when nobody is there now.
+func (r *Router) pageAgent(page model.Object, b *board.Board) (string, error) {
+	creator := page.CreatedBy.Tile
+	if page.CreatedBy.Kind != "agent" {
+		return "", fail(api.CodeUnsupported, "this tile was made by the user, so canvasKit.send has no agent terminal to send to")
 	}
 	r.noteIntegrationGone(b, creator)
 	terminal, ok := b.Objects()[creator]
+	_, elsewhere := r.reg.Containing(creator)
 	switch {
+	case !ok && elsewhere:
+		return "", fail(api.CodeUnsupported, "the terminal that created this page (%s) is on another board: a page reaches only an agent on its own", creator)
 	case !ok:
-		return nil, fail(api.CodeUnavailable, "the terminal that created this page (%s) is gone", creator)
+		return "", fail(api.CodeUnavailable, "the terminal that created this page (%s) is gone", creator)
 	case terminal.Type != model.Terminal:
-		return nil, fail(api.CodeUnavailable, "the tile that created this page (%s) is not a terminal", creator)
-	case b.AgentExited(creator):
-		return nil, fail(api.CodeUnavailable, "the agent in terminal %s that created this page exited: nothing takes its messages until an agent reports there again", creator)
+		return "", fail(api.CodeUnavailable, "the tile that created this page (%s) is not a terminal", creator)
+	case b.AgentExited(creator), !board.RunsAgent(terminal) && b.AgentSession(creator) > 0:
+		return "", fail(api.CodeUnavailable, "the agent in terminal %s that created this page exited: nothing takes its messages until an agent reports there again", creator)
 	case !board.TakesMessages(terminal):
-		return nil, fail(api.CodeUnavailable, "the agent in terminal %s that created this page takes no messages: it needs an integration that takes them (agent.report protocol ≥ 1)", creator)
+		return "", fail(api.CodeUnsupported, "the agent in terminal %s that created this page takes no messages: it needs an integration that takes them (agent.report protocol ≥ 1)", creator)
 	case !board.TakesPageMessages(terminal):
-		return nil, fail(api.CodeUnavailable, "the agent in terminal %s that created this page does not take page messages: it needs an integration at protocol ≥ %d", creator, board.PageNoticeProtocol)
+		return "", fail(api.CodeUnsupported, "the agent in terminal %s that created this page does not take page messages: it needs an integration at protocol ≥ %d", creator, board.PageNoticeProtocol)
 	}
 	if _, restarting := r.restarts[creator]; restarting {
-		return nil, restartingFailure(creator)
+		return "", restartingFailure(creator)
 	}
-	message := board.NewHTMLMessage(board.HTMLPayloadText(encoded), page, mayStartTurn, now)
-	if err := b.QueueHTMLMessage(message, creator, now); err != nil {
-		return nil, err
-	}
-	r.serveInbox(creator, b)
-	return map[string]any{"terminal": creator, "message": message.ID}, nil
+	return creator, nil
 }
 
 // bounce: messages whose receiver's agent session ended before its integration took them

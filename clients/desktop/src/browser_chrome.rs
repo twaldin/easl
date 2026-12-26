@@ -9,7 +9,7 @@ use crate::palette::{ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, 
 use crate::text_input::{self, Composition, Key, LINE, TextInput, Waiting, utf16_bytes};
 use easl_desktop::browser_surface::PageState;
 use easl_desktop::{
-    BoardObject, BrowserCommand, EditAction, Frame, Kind, TransportError, browser_call,
+    BoardObject, BrowserCommand, EditAction, Frame, Kind, ReviewChange, TransportError, browser_call,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, Entity,
@@ -20,7 +20,7 @@ use std::{collections::HashMap, ops::Range};
 
 pub(super) const HEIGHT: f64 = 28.;
 /// A new page's size, as Swift has it.
-const NEW_BROWSER: [f64; 2] = [1000., 726.];
+pub(super) const NEW_BROWSER: [f64; 2] = [1000., 726.];
 const URL_BYTES: usize = 16 * 1024;
 const INVALID_URL: &str = "Not an address";
 
@@ -43,6 +43,8 @@ enum Destination {
     New(Frame, u64),
     /// For a new changes tile, or for the one that then compares with it.
     ReviewBranch(u64, Option<String>),
+    /// The name of a new profile for the tile.
+    Profile(u64, String),
     Tile { id: String, popup: bool },
 }
 
@@ -261,6 +263,8 @@ fn render_address(field: &Field, keyboard: &gpui::FocusHandle, cx: &Context<View
     div()
         .relative()
         .size_full()
+        .flex()
+        .items_center()
         .min_w_0()
         .overflow_hidden()
         .cursor(CursorStyle::IBeam)
@@ -268,10 +272,10 @@ fn render_address(field: &Field, keyboard: &gpui::FocusHandle, cx: &Context<View
             &input.text,
             input.composing.composing(),
             true,
-            if matches!(field.target, Destination::ReviewBranch(..)) {
-                "Default branch"
-            } else {
-                "https://example.com"
+            match field.target {
+                Destination::ReviewBranch(..) => "Default branch",
+                Destination::Profile(..) => "Work",
+                Destination::New(..) | Destination::Tile { .. } => "https://example.com",
             },
         ))
         .child(
@@ -391,6 +395,7 @@ impl Viewer {
             .as_ref()
             .is_some_and(|field| match &field.target {
                 Destination::New(_, epoch) | Destination::ReviewBranch(epoch, _) => *epoch != scene.epoch,
+                Destination::Profile(epoch, id) => *epoch != scene.epoch || !has_browser(id),
                 Destination::Tile { id, .. } => !has_browser(id),
             })
         {
@@ -416,6 +421,22 @@ impl Viewer {
         if let Some(epoch) = self.review_epoch() {
             self.open_browser_field(Destination::ReviewBranch(epoch, tile), String::new(), window, cx);
         } else {
+            cx.notify();
+        }
+    }
+
+    /// Asks for the name of a profile that no tile has yet, and has the page of `tile` in it.
+    pub(super) fn new_profile(&mut self, tile: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {
+            self.open_browser_field(Destination::Profile(epoch, tile), String::new(), window, cx);
+        }
+    }
+
+    /// Has the board keep what the user set of the page of `tile`.
+    pub(super) fn set_page(&mut self, tile: &str, change: ReviewChange, cx: &mut Context<Self>) {
+        if self.edit_scene().is_some() {
+            self.edits.queue_review(tile, change);
+            self.drain_edits();
             cx.notify();
         }
     }
@@ -534,18 +555,20 @@ impl Viewer {
                 return None;
             }
             let text = input.text.text();
-            if matches!(field.target, Destination::ReviewBranch(..)) {
-                Some(text.trim().to_owned())
-            } else {
-                address(text, matches!(field.target, Destination::New(..)))
+            match field.target {
+                Destination::ReviewBranch(..) => Some(text.trim().to_owned()),
+                Destination::Profile(..) => Some(text.trim().to_owned()).filter(|name| !name.is_empty()),
+                Destination::New(..) => address(text, true),
+                Destination::Tile { .. } => address(text, false),
             }
         });
         let Some(value) = value else {
-            if !matches!(field.target, Destination::ReviewBranch(..)) {
-                field.error = Some(INVALID_URL);
-                cx.notify();
-            }
-            return;
+            field.error = match field.target {
+                Destination::ReviewBranch(..) => return,
+                Destination::Profile(..) => Some("Enter a name."),
+                Destination::New(..) | Destination::Tile { .. } => Some(INVALID_URL),
+            };
+            return cx.notify();
         };
         let field = self.browser_chrome.field.take().unwrap();
         window.notify_text_input_changed(&self.keyboard);
@@ -562,6 +585,11 @@ impl Viewer {
             }
             Destination::Tile { id, .. } => {
                 self.run_browser_command(id, BrowserCommand::Navigate(value), cx)
+            }
+            Destination::Profile(epoch, tile) => {
+                if self.edit_scene().is_some_and(|scene| scene.epoch == epoch && !scene.closed) {
+                    self.set_page(&tile, ReviewChange::Profile(Some(value)), cx);
+                }
             }
             Destination::ReviewBranch(epoch, tile) => {
                 if self.edit_scene().is_some_and(|scene| scene.epoch == epoch && !scene.closed) {
@@ -675,10 +703,10 @@ impl Viewer {
                 .came(&mut input.text, id, text, keep.as_mut_slice());
             input.composing.moved(&input.text, keep);
             if heard.is_some_and(|heard| heard.full) {
-                field.error = Some(if matches!(field.target, Destination::ReviewBranch(..)) {
-                    "The ref is too long."
-                } else {
-                    "The URL is too long."
+                field.error = Some(match field.target {
+                    Destination::ReviewBranch(..) => "The ref is too long.",
+                    Destination::Profile(..) => "The name is too long.",
+                    Destination::New(..) | Destination::Tile { .. } => "The URL is too long.",
                 });
             }
             input.waiting.is_empty()
@@ -919,8 +947,9 @@ impl Viewer {
                 "Leave empty to open a blank page.",
             ),
             Destination::Tile { popup: true, .. } => {
-                ("Browser Address", "Go", "Enter the page URL.")
+                ("Browser Address", "Go", "")
             }
+            Destination::Profile(..) => ("New Profile", "Use Profile", ""),
             Destination::ReviewBranch(_, None) => ("Review Branch", "Review", ""),
             Destination::ReviewBranch(_, Some(_)) => ("Compare With", "Compare", "A commit, branch, or tag."),
             _ => return None,
@@ -960,7 +989,7 @@ impl Viewer {
 mod tests {
     use super::super::browser_tiles::tests::{next_event, with_page};
     use super::*;
-    use easl_desktop::Scene;
+    use easl_desktop::{EditOutcome, Scene};
     use gpui::{Modifiers, point};
     use serde_json::json;
 
@@ -987,6 +1016,34 @@ mod tests {
                 "board":"brd_page", "opening":"open_page", "root":"/board", "revision":rev, "objects":objects
             }).to_string()).unwrap()
         )
+    }
+
+    /// What is typed next would run as shortcuts otherwise.
+    #[test]
+    fn a_ref_to_compare_with_is_asked_for_while_an_edit_is_saved_and_waits_for_it() {
+        with_page(|cx, handle, _events| {
+            handle
+                .update(cx, |viewer, window, cx| {
+                    let snapshot = json!({
+                        "board":"brd_page", "opening":"open_page", "root":"/board", "revision":1, "objects":[{
+                            "id":"obj_changes","type":"changes","rev":1,"z":0,
+                            "frame":{"x":0,"y":0,"w":300,"h":200},"props":{"base":"HEAD"}
+                        }]
+                    });
+                    let [scene, shown] = [(); 2].map(|()| Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap()));
+                    viewer.scene = Some(shown);
+                    let _ = viewer.edits.author(scene.epoch, EditAction::Delete { id: "obj_other".into() });
+                    viewer.review_branch(Some("obj_changes".into()), window, cx);
+                    let field = viewer.browser_chrome.field.as_ref().expect("no field");
+                    field.input.update(cx, |input, _| *input = AddressInput::new("main".into(), input.session));
+                    viewer.submit_browser_field(window, cx);
+                    assert!(viewer.edits.next_queued_edit(&scene).is_none(), "the edit before it is still being saved");
+                    viewer.edits.finish(Ok(EditOutcome::Updated));
+                    let sent = viewer.edits.next_queued_edit(&scene).expect("the ref was dropped");
+                    assert!(matches!(sent.action, EditAction::Review { change: ReviewChange::Base(base), .. } if base == "main"));
+                })
+                .unwrap();
+        });
     }
 
     #[test]

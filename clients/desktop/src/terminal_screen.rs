@@ -180,6 +180,10 @@ impl VisibleScreen {
         }
     }
 
+    pub(crate) fn text(&self, row: u16) -> String {
+        row_text((0..self.size().1).map_while(|col| self.cell(row, col)))
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn contents(&self) -> String {
         let range = TextRange((0, 0)..(self.size().0 - 1, self.cols));

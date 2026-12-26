@@ -70,7 +70,7 @@ impl Viewer {
     pub(super) fn far_name(&self, scene: &Scene, viewport: Frame) -> Option<Div> {
         let object = self.hovered_title.as_deref().filter(|_| self.camera.zoom() < NAMED).and_then(|id| scene.object(id))?;
         let (icon, color) = tile_frame::mark(object, self.terminals.card(&object.id).as_ref());
-        let name = tile_frame::name(object, self.code.follow_title(object).or_else(|| self.terminals.name(object)));
+        let name = tile_frame::name(object, self.file_titles.title(&self.code, object).or_else(|| self.terminals.name(object)));
         let (chrome, frame) = (self.chrome_text(), self.shown_frame(object));
         let height = chrome.px(24.);
         Some(floating(div()).absolute()
@@ -82,7 +82,7 @@ impl Viewer {
             .child(div().min_w_0().truncate().child(short_line(&name))))
     }
 
-    fn tile_at<'a>(&self, scene: &'a Scene, at: [f64; 2]) -> Option<&'a BoardObject> {
+    pub(super) fn tile_at<'a>(&self, scene: &'a Scene, at: [f64; 2]) -> Option<&'a BoardObject> {
         let members = self.active_group(scene).map(BoardObject::members);
         Self::object_at(scene, self.camera, CanvasHit::Select { shapes: true }, self.edits.preview(), at, members)
             .filter(|object| object.kind != Kind::Group)

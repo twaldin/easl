@@ -85,10 +85,23 @@ fn page(host: &BrowserHost, profile: Option<&str>) -> (Arc<Live>, Receiver<web_e
         cast: Mutex::default(),
         fresh: Signal::default(),
         questions: Mutex::default(),
+        search: AsyncMutex::default(),
+        file_drag: AsyncMutex::default(),
+        file_over: AtomicI64::new(0),
         left: OnceLock::new(),
         over: channel::bounded(1),
     };
     (Arc::new(live), calls)
+}
+
+#[test]
+fn a_file_drag_does_not_upload_to_the_document_that_replaced_its_page() {
+    let (_host, _tab, live, queued) = open();
+    let drag = FileDrag::new(live.clone(), &[PathBuf::from("/tmp/proof-file")]);
+    lock(&live.state).document = next_document();
+    let sent = smol::block_on(drag.drop_at([40., 40.]).recv());
+    assert_ne!(sent, Ok(true));
+    assert!(calls(&queued).into_iter().all(|(method, _)| method != "Input.dispatchDragEvent"));
 }
 
 /// Where the page was sent.
@@ -100,6 +113,7 @@ fn local(tab: &Tab) -> Receiver<Output> {
     let (output, outputs) = channel::unbounded();
     lock(&tab.show).local = Some(Local {
         ticket: 1, output, shape: Shape { size: [718., 404.], density: 2., light: false }, page: None, wheel: Wheels::default(), acted: None, clipboard: None,
+        primary_paste: None,
     });
     outputs
 }
@@ -140,6 +154,20 @@ fn command(method: &str, params: Value) -> Command {
     Command::parse(method, &params).unwrap_or_else(|_| panic!("{method} is a command"))
 }
 
+#[test]
+fn only_a_local_middle_click_can_paste_the_desktops_selection() {
+    let (_host, tab, live, _queued) = open();
+    let outputs = local(&tab);
+    let told = || live.told("primary-paste", Value::Null, 0);
+    told();
+    assert!(outputs.is_empty(), "a browser click that was not the desktop user's asked for the selection");
+    tab.user(&live, &json!({"kind": "mouse", "action": "up", "button": "middle", "x": 1, "y": 1}), &mut Held::default());
+    told();
+    assert!(matches!(outputs.try_recv(), Ok(Output::PastePrimary(document)) if document == live.document()));
+    told();
+    assert!(outputs.is_empty(), "one click asked for the selection twice");
+}
+
 /// It may be a password.
 #[test]
 fn what_waits_behind_a_paste_does_not_reach_another_page() {
@@ -155,7 +183,7 @@ fn what_waits_behind_a_paste_does_not_reach_another_page() {
                 if leaves {
                     go_to(&page, "https://other.example/");
                 }
-                Some(Clip::Text("pasted".into()))
+                Some(Clip { text: Some("pasted".into()), ..Clip::default() })
             })),
             Input::Event(json!({"kind": "text", "text": "typed"})),
             Input::Event(json!({"kind": "mouse", "action": "up", "x": 1, "y": 1})),
@@ -549,10 +577,73 @@ fn input_reaches_the_page_at_its_own_scale_and_is_let_go_of() {
 #[test]
 fn only_the_words_of_a_failure_are_said() {
     for (code, words) in [
-        ("net::ERR_CONNECTION_REFUSED", "connection refused"), ("ERR_NAME_NOT_RESOLVED", "server not found"),
+        ("net::ERR_BLOCKED_BY_CLIENT", ELSEWHERE), ("net::ERR_CONNECTION_REFUSED", "connection refused"), ("ERR_NAME_NOT_RESOLVED", "server not found"),
         ("DNS_PROBE_FINISHED_NXDOMAIN", "server not found"),
         ("ERR_CERT_DATE_INVALID", "secure connection failed"), ("ERR_TOO_MANY_REDIRECTS", "too many redirects"), ("", "failed to load"),
     ] {
         assert_eq!(failure_words(code), words);
     }
+}
+
+#[test]
+fn a_page_of_a_board_on_another_machine_gets_no_file_of_this_one() {
+    let asked = |link: easl_desktop::Link, url: &str| {
+        let (_host, _tab, live, queued) = open_on(link);
+        calls(&queued);
+        hear(&live, "Fetch.requestPaused", json!({"requestId": "1", "request": {"url": url}, "frameId": "T", "resourceType": "Document"}));
+        calls(&queued).into_iter().map(|(method, _)| method).find(|method| method.starts_with("Fetch.")).unwrap()
+    };
+    let relay = |target: &str| easl_desktop::Link::Relay(easl_desktop::Relay::command(target).unwrap());
+    assert_eq!(asked(relay("a"), "file:///home/ada/report.html"), "Fetch.failRequest");
+    assert_eq!(asked(relay("a"), "http://localhost:3000/"), "Fetch.continueRequest");
+    #[cfg(unix)]
+    assert_eq!(asked(easl_desktop::Link::Socket("/run/easl.sock".into()), "file:///home/ada/report.html"), "Fetch.continueRequest");
+}
+
+/// What a page of the web asks for must not become a port of the user's machine that leads to the host.
+#[test]
+fn only_a_tile_and_the_hosts_own_pages_reach_the_servers_of_a_board_over_ssh() {
+    let asked = |link: easl_desktop::Link, main: bool, url: &str, from: &str| {
+        let (host, tab, live, queued) = open_on(link);
+        tab.synced.store(true, Ordering::Relaxed);
+        hear(&live, "Fetch.requestPaused", json!({
+            "requestId": "r", "resourceType": if main { "Document" } else { "Fetch" }, "frameId": "T",
+            "request": {"url": url, "headers": {"Referer": from}},
+        }));
+        let at_once = calls(&queued);
+        smol::block_on(host.0.ports.stop());
+        let answer = smol::block_on(async {
+            match at_once.into_iter().next() {
+                Some(call) => call,
+                None => { let mut call = sent(&queued.recv().await.unwrap()); (call["method"].as_str().unwrap().to_owned(), call["params"].take()) }
+            }
+        });
+        (answer.0, live)
+    };
+    let ssh = || easl_desktop::Link::Relay(easl_desktop::Relay::ssh("false", "devbox", None).unwrap());
+    let own = || easl_desktop::Link::Relay(easl_desktop::Relay::command("a").unwrap());
+    let (waits, goes) = ("Fetch.failRequest", "Fetch.continueRequest");
+    for (link, main, url, from, answer) in [
+        (ssh(), true, "http://localhost:3000/", "", waits),
+        (ssh(), false, "http://localhost:8080/api", "http://localhost:3000/", waits),
+        (ssh(), false, "http://localhost:8080/api", "https://example.com/", goes),
+        (ssh(), false, "http://localhost:8080/api", "", goes),
+        (ssh(), true, "https://example.com/", "", goes),
+        (ssh(), true, "http://localhost/", "", goes),
+        (own(), true, "http://localhost:3000/", "", goes),
+    ] {
+        assert_eq!(asked(link, main, url, from).0, answer, "{url} from {from:?}");
+    }
+    let (_, live) = asked(ssh(), true, "http://localhost:3000/", "");
+    assert_eq!(live.why("http://localhost:3000/", "ERR_CONNECTION_REFUSED"), "the app quits");
+    assert_eq!(live.why("https://example.com/", "ERR_CONNECTION_REFUSED"), "connection refused");
+
+    // The host names a tile that is not on the board.
+    let (host, tab, live, _queued) = open_on(ssh());
+    smol::block_on(host.0.ports.stop());
+    let need = smol::spawn(async move { live.need(3000).await });
+    smol::block_on(Timer::after(Duration::from_millis(200)));
+    assert!(!need.is_finished(), "a tile that nobody sees gets a port");
+    tab.synced.store(true, Ordering::Relaxed);
+    assert_eq!(smol::block_on(need).unwrap_err(), "the app quits");
 }

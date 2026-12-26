@@ -747,6 +747,11 @@ impl Answering {
         matches!(&self.keys, Keys::Compose { ask: id, .. } if id == ask)
     }
 
+    /// Keys go to `ask`'s draft as `place` shows it.
+    pub fn composing_at(&self, ask: &str, place: Place) -> bool {
+        self.place == place && self.composing(ask)
+    }
+
     /// Keys type into `ask`'s note as `place` shows it.
     pub fn typing_at(&self, ask: &str, place: Place) -> bool {
         self.place == place && self.typing(ask)

@@ -13,7 +13,7 @@ use super::notifications;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{HIGHLIGHT, INK, MUTED, RAISED, rgb};
-use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Scene, TransportError, WorkItem, follow_board_attention};
+use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Opened, Scene, TransportError, WorkItem, Worktree, follow_board_attention};
 use gpui::{
     Bounds, Context, Div, Keystroke, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Size, Task, Window, div,
     prelude::*, px,
@@ -78,6 +78,8 @@ struct Tab {
     key: BoardKey,
     host: Option<HostKey>,
     title: String,
+    /// The worktree of its repository that the user opened the board from.
+    worktree: Option<Worktree>,
     explicit: bool,
     attention: TabAttention,
     scope: Arc<Mutex<TabScope>>,
@@ -86,6 +88,10 @@ struct Tab {
 }
 
 impl Tab {
+    fn new(key: BoardKey, host: Option<HostKey>, title: String, explicit: bool) -> Self {
+        Self { key, host, title, worktree: None, explicit, attention: TabAttention::default(), scope: Arc::default(), watch: None, last: None }
+    }
+
     fn listed(&self) -> BoardTarget {
         BoardTarget::Listed(OpenBoard { id: self.key.board.clone(), title: self.title.clone(), objects: None })
     }
@@ -298,7 +304,8 @@ async fn watch_board_attention(
 struct Fitted {
     shows: Shows,
     view: SavedViewport,
-    /// The size of the window that it was first drawn in.
+    /// Where the viewer chose it for, and the size of the window that it was first drawn in, which can be another.
+    viewport: Frame,
     room: Option<gpui::Size<gpui::Pixels>>,
 }
 
@@ -386,7 +393,6 @@ impl SavedViewport {
 struct Viewport {
     id: u64,
     last: SavedViewport,
-    loading: bool,
 }
 
 const SESSION: &str = "session.json";
@@ -405,12 +411,14 @@ struct SavedTab {
     host: HostKey,
     board: String,
     title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<Worktree>,
 }
 
 /// The host and the tabs of the last session, and where its board was.
 pub(super) struct Last {
     host: HostKey,
-    tabs: Vec<(BoardKey, HostKey, String)>,
+    tabs: Vec<(BoardKey, SavedTab)>,
     active: Option<usize>,
     view: Option<(u64, SavedViewport)>,
 }
@@ -422,12 +430,12 @@ impl Last {
         fs::File::open(dir.join(SESSION)).ok()?.take(SESSION_BYTES).read_to_end(&mut bytes).ok()?;
         let Session { host, tabs: saved, active: last } = serde_json::from_slice(&bytes).ok()?;
         let (mut tabs, mut active) = (Vec::with_capacity(saved.len()), None);
-        for (index, SavedTab { host, board, title }) in saved.into_iter().enumerate() {
-            let Ok(link) = host.build("") else { continue };
+        for (index, tab) in saved.into_iter().enumerate() {
+            let Ok(link) = tab.host.build("") else { continue };
             if last == Some(index) {
                 active = Some(tabs.len());
             }
-            tabs.push((BoardKey::new(link, board), host, title));
+            tabs.push((BoardKey::new(link, tab.board.clone()), tab));
         }
         let view = active.and_then(|index| {
             let id = tabs[index].0.viewport_id();
@@ -540,6 +548,8 @@ impl ViewportStore {
 pub(super) struct BoardTabs {
     tabs: Vec<Tab>,
     active: Option<usize>,
+    /// The tab that was asked for last while the view was on its way to another.
+    asked: Option<BoardKey>,
     scroll: ScrollHandle,
     compact_layout: Cell<Option<(Pixels, ChromeTextSize)>>,
     parked: HashMap<BoardKey, Parked>,
@@ -547,17 +557,20 @@ pub(super) struct BoardTabs {
     pub(super) connect_switch: bool,
     fitted: Option<Fitted>,
     viewport: Option<Viewport>,
-    read: Option<Task<()>>,
     store: Option<ViewportStore>,
     /// The session as last sent to `store`.
     saved: Option<Session>,
     /// The host of the last session has not answered yet, or has closed the boards tried so far.
     pub(super) reopening: bool,
-    /// Where the board that opens first was.
+    /// Every board that the host has open gets a tab, once one shows.
+    pub(super) opens_all: bool,
+    /// Where the board that opens next was.
     first_view: Option<(u64, SavedViewport)>,
     failures: u32,
     retry: Option<Task<()>>,
     pub(super) landing: Option<Task<()>>,
+    /// What the folder that the user opened is of the board that comes up next.
+    pub(super) visit: Option<Opened>,
 }
 
 impl BoardTabs {
@@ -565,6 +578,7 @@ impl BoardTabs {
         Self {
             tabs: Vec::new(),
             active: None,
+            asked: None,
             scroll: ScrollHandle::new(),
             compact_layout: Cell::default(),
             parked: HashMap::new(),
@@ -572,15 +586,26 @@ impl BoardTabs {
             connect_switch: false,
             fitted: None,
             viewport: None,
-            read: None,
             store: dir.map(|dir| ViewportStore::new(dir.to_owned())),
             saved: None,
             reopening: false,
+            opens_all: false,
             first_view: None,
             failures: 0,
             retry: None,
             landing: None,
+            visit: None,
         }
+    }
+
+    /// The worktree that the user opened the board from, where its new terminals start and what a
+    /// review shows, unless it is gone: a branch that is merged leaves its board behind.
+    pub(super) fn worktree(&mut self) -> Option<&Worktree> {
+        let tab = &mut self.tabs[self.active?];
+        if !matches!(tab.key.link, Link::Relay(_)) {
+            tab.worktree.take_if(|worktree| !Path::new(&worktree.path).is_dir());
+        }
+        tab.worktree.as_ref()
     }
 
     fn activate(&mut self, key: BoardKey, host: Option<HostKey>, title: String, explicit: bool) -> Option<Parked> {
@@ -596,7 +621,7 @@ impl BoardTabs {
             tab.explicit = explicit;
             index
         } else {
-            self.tabs.push(Tab { key, host, title, explicit, attention: TabAttention::default(), scope: Arc::default(), watch: None, last: None });
+            self.tabs.push(Tab::new(key, host, title, explicit));
             self.tabs.len() - 1
         };
         self.active = Some(index);
@@ -606,9 +631,8 @@ impl BoardTabs {
 
     /// Puts back the tabs of the `last` session, and returns the board to open.
     pub(super) fn reopen(&mut self, last: Last) -> BoardTarget {
-        self.tabs = last.tabs.into_iter().map(|(key, host, title)| Tab {
-            key, host: Some(host), title, explicit: false, attention: TabAttention::default(),
-            scope: Arc::default(), watch: None, last: None,
+        self.tabs = last.tabs.into_iter().map(|(key, SavedTab { host, title, worktree, .. })| Tab {
+            worktree, ..Tab::new(key, Some(host), title, false)
         }).collect();
         self.active = last.active;
         self.first_view = last.view;
@@ -637,7 +661,9 @@ impl BoardTabs {
             if shown == Some(index) {
                 active = Some(tabs.len());
             }
-            tabs.push(SavedTab { host: host.clone(), board: tab.key.board.clone(), title: tab.title.clone() });
+            tabs.push(SavedTab {
+                host: host.clone(), board: tab.key.board.clone(), title: tab.title.clone(), worktree: tab.worktree.clone(),
+            });
         }
         let session = Session { host: host.clone(), tabs, active };
         if self.saved.as_ref() != Some(&session) {
@@ -674,6 +700,15 @@ impl BoardTabs {
             live: tab.attention.status == AttentionStatus::Live,
             places: &tab.attention.places,
         })
+    }
+
+    /// Reads where the board `key`, which opens next, was the last time that the app ran, unless that is known.
+    fn read_view(&self, key: &BoardKey) -> Option<impl Future<Output = Option<(u64, SavedViewport)>> + use<>> {
+        let store = self.store.as_ref().filter(|_| self.parked_camera(key).is_none())?;
+        let id = key.viewport_id();
+        let path = viewport_path(&store.dir.join(VIEWPORTS), id);
+        self.first_view.is_none_or(|(known, _)| known != id)
+            .then(|| smol::unblock(move || Some((id, read_viewport(&path)?))))
     }
 
     /// Where the user left a board that is in the background.
@@ -795,10 +830,9 @@ impl BoardTabs {
         for tab in &mut self.tabs {
             tab.watch = None;
         }
-        self.read = None;
         let draining = std::mem::take(&mut self.draining);
         let stopped: Vec<_> = draining.into_values().map(|mut board| {
-            let texts = board.edits.texts.write_last(board.follower.link().clone(), &board.scene);
+            let texts = board.edits.write_last(board.follower.link().clone(), &board.scene);
             board.edits.reset("Window closed");
             if let Some(notice) = board.edits.footer_notice() {
                 eprintln!("{notice}");
@@ -855,14 +889,22 @@ impl Viewer {
                     let active = self.board_tabs.active == Some(index);
                     let needs = tab.attention.needs().filter(|items| !items.is_empty());
                     let key = (index < 9).then(|| if cfg!(target_os = "macos") { format!("⌘{}", index + 1) } else { format!("Ctrl+{}", index + 1) }.into());
-                    self.bar_tip(div().id(("board-tab", index)), tab.title.clone(), key).group("board-tab").relative()
-                        .flex_none().max_w(chrome.px(180.)).h(chrome.px(24.)).px_2().gap(px(6.)).rounded(control())
+                    let worktree = tab.worktree.as_ref();
+                    let tip = worktree.map_or_else(|| tab.title.clone(), |worktree| {
+                        format!("{} · {}", worktree.path, worktree.branch.as_deref().unwrap_or("detached HEAD"))
+                    });
+                    self.bar_tip(div().id(("board-tab", index)), tip, key).group("board-tab").relative()
+                        .flex_none().max_w(chrome.px(if worktree.is_some() { 260. } else { 180. })).h(chrome.px(24.)).px_2().gap(px(6.)).rounded(control())
                         .when(compact, |tab| tab.flex_1().min_w(chrome.px(54.)))
                         .flex().items_center().cursor_pointer().text_size(chrome.px(13.))
                         .text_color(rgb(if active { INK } else { MUTED }))
                         .when(active, |tab| tab.bg(rgb(RAISED)).font_weight(gpui::FontWeight::MEDIUM))
                         .hover(|tab| tab.bg(rgb(HIGHLIGHT)).text_color(rgb(INK)))
-                        .child(div().min_w_0().truncate().when(compact, |title| title.flex_1()).child(short_line(&tab.title)))
+                        .child(div().min_w_0().truncate().when(compact && worktree.is_none(), |title| title.flex_1()).child(short_line(&tab.title)))
+                        .children(worktree.map(|worktree| {
+                            div().min_w_0().truncate().when(compact, |name| name.flex_1())
+                                .text_color(rgb(MUTED)).font_weight(gpui::FontWeight::NORMAL).child(short_line(worktree.name()))
+                        }))
                         .children(needs.map(|items| {
                             div().flex_none().flex().items_center().gap_1().text_size(chrome.px(11.)).font_weight(gpui::FontWeight::NORMAL)
                                 .child(attention::dot(items[0].reason))
@@ -978,6 +1020,7 @@ impl Viewer {
         let (receive, host, answers, worker) = live.connect(target.clone());
         let pending = PendingLanding { from, key, generation, intent: landing, target, live, receive, host, answers };
         cx.background_executor().spawn(worker).detach();
+        let view = self.board_tabs.read_view(&pending.key);
         self.board_tabs.landing = Some(cx.spawn_in(window, async move |this, cx| {
             let sample = loop {
                 match pending.receive.recv().await {
@@ -988,7 +1031,14 @@ impl Viewer {
                     _ => {}
                 }
             };
+            let view = match view {
+                Some(view) => Some(view.await),
+                None => None,
+            };
             let _ = this.update_in(cx, |viewer, window, cx| {
+                if let Some(view) = view {
+                    viewer.board_tabs.first_view = view;
+                }
                 viewer.finish_tab_landing(pending, sample, window, cx);
             });
         }));
@@ -1219,11 +1269,26 @@ impl Viewer {
         true
     }
 
-    fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.board_tabs.active == Some(index) || !self.can_change_tab() {
+    /// Goes to the tab that was asked for on the way to the one that is there now.
+    pub(super) fn follow_asked_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_tab() {
             return;
         }
+        let Some(asked) = self.board_tabs.asked.take() else { return };
+        if let Some(index) = self.board_tabs.tabs.iter().position(|tab| tab.key == asked) {
+            self.activate_tab(index, window, cx);
+        }
+    }
+
+    fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.board_tabs.tabs.get(index) else { return };
+        if !self.can_change_tab() {
+            self.board_tabs.asked = Some(tab.key.clone());
+            return;
+        }
+        if self.board_tabs.active == Some(index) {
+            return;
+        }
         let link = tab.key.link.clone();
         let host = tab.host.clone();
         let board = OpenBoard { id: tab.key.board.clone(), title: tab.title.clone(), objects: None };
@@ -1242,7 +1307,7 @@ impl Viewer {
             self.clear_active_tab();
             self.board_tabs.retry_succeeded();
             self.connection.host = host;
-            self.wake_host(cx);
+            self.wake_host(cx).detach();
             self.target = if explicit { BoardTarget::Explicit(board.id) } else { BoardTarget::Listed(board) };
             self.connect_link(link, window, cx);
         }
@@ -1348,6 +1413,8 @@ impl Viewer {
 
     fn finish_draining_board(&mut self, link: u64) {
         let mut board = self.board_tabs.draining.remove(&link).unwrap();
+        // Both counted this window's steps, and no step may be another's.
+        self.edits.count_from(&board.edits);
         // What the host did not take is still there when its board is.
         board.edits.texts.lost();
         let left = std::mem::take(&mut board.edits.texts.left);
@@ -1401,11 +1468,8 @@ impl Viewer {
         }
         let scene = self.scene.take();
         if let Some(key) = self.board_tabs.active_key().cloned() {
-            let load_interrupted = self.board_tabs.viewport.as_ref().is_some_and(|viewport| {
-                viewport.loading && viewport.last == SavedViewport::of(self.camera)
-            });
             self.board_tabs.parked.insert(key, Parked {
-                camera: (scene.is_some() && !load_interrupted).then_some(self.camera),
+                camera: scene.is_some().then_some(self.camera),
                 fitted: self.board_tabs.fitted.filter(|_| scene.is_some()),
                 drafts: self.answering.take_drafts(),
                 texts,
@@ -1417,7 +1481,6 @@ impl Viewer {
         }
         // Removal of a visual tab uses the original index before clearing it.
         self.board_tabs.viewport = None;
-        self.board_tabs.read = None;
         self.selection.clear();
         self.find = None;
         self.inspector = None;
@@ -1435,6 +1498,7 @@ impl Viewer {
         let mut cached = None;
         let mut fitted = None;
         let mut viewport_id = None;
+        let visit = self.board_tabs.visit.take().filter(|visit| visit.board.id == scene.board);
         if let Some(live) = &self.live {
             let key = BoardKey::new(live.link().clone(), scene.board.clone());
             let title = if let BoardTarget::Listed(board) = &self.target {
@@ -1450,6 +1514,9 @@ impl Viewer {
                 (cached, fitted) = (parked.camera, parked.fitted);
                 self.answering.restore_drafts(parked.drafts);
                 self.edits.texts = parked.texts;
+            }
+            if let (Some(visit), Some(index)) = (&visit, self.board_tabs.active) {
+                self.board_tabs.tabs[index].worktree = visit.worktree.clone();
             }
             self.board_tabs.reopening = false;
             self.board_tabs.save_session(self.connection.host.as_ref(), self.board_tabs.active);
@@ -1468,13 +1535,36 @@ impl Viewer {
         self.camera.set_expanded_zoom(enabled, center(viewport));
         self.board_tabs.fitted = fitted.or_else(|| {
             (cached.is_none() && last.is_none())
-                .then(|| Fitted { shows: Shows::Work, view: SavedViewport::of(self.camera), room: None })
+                .then(|| Fitted { shows: Shows::Work, view: SavedViewport::of(self.camera), viewport, room: None })
         });
-        self.board_tabs.viewport = viewport_id.map(|id| Viewport {
-            id,
-            last: SavedViewport::of(self.camera),
-            loading: cached.is_none() && last.is_none(),
-        });
+        if let Some(region) = visit.and_then(|visit| scene.object(&visit.region?)?.drawable_frame()) {
+            self.camera = super::nav_history::reveal(self.camera, region, self.clear_of_chrome_on(Some(scene), viewport));
+        }
+        self.board_tabs.viewport = viewport_id.map(|id| Viewport { id, last: SavedViewport::of(self.camera) });
+    }
+
+    /// Gives the other boards of the host their tabs, if it is time for that.
+    pub(super) fn open_all(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.board_tabs.opens_all) {
+            return;
+        }
+        let (Some(host), Some(shown)) = (self.host.clone(), self.board_tabs.active_key()) else { return };
+        let (link, machine) = (shown.link.clone(), self.connection.host.clone());
+        cx.spawn(async move |this, cx| {
+            let Ok(boards) = host.list().await else { return };
+            let _ = this.update(cx, |viewer, cx| {
+                let tabs = &mut viewer.board_tabs;
+                for OpenBoard { id, title, .. } in boards {
+                    let key = BoardKey::new(link.clone(), id);
+                    if tabs.tabs.iter().all(|tab| tab.key != key) {
+                        tabs.tabs.push(Tab::new(key, machine.clone(), title, false));
+                    }
+                }
+                tabs.save_session(viewer.connection.host.as_ref(), tabs.active);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Zoom to Fit: the main cluster of work, and all of the board from there.
@@ -1487,19 +1577,21 @@ impl Viewer {
     }
 
     fn show_board(&mut self, shows: Shows, viewport: Frame) {
-        let viewport = self.clear_of_chrome(viewport);
+        let clear = self.clear_of_chrome(viewport);
         if let Some(scene) = &self.scene
-            && shows.aim(&mut self.camera, scene, viewport)
+            && shows.aim(&mut self.camera, scene, clear)
         {
-            self.board_tabs.fitted = Some(Fitted { shows, view: SavedViewport::of(self.camera), room: None });
+            self.board_tabs.fitted = Some(Fitted { shows, view: SavedViewport::of(self.camera), viewport, room: None });
         }
     }
 
     /// Shows the same again if the window has another size than when the viewer chose the view, and
     /// nobody has moved it since.
     pub(super) fn keep_board_fitted(&mut self, viewport: Frame, window: gpui::Size<gpui::Pixels>) {
-        let Some(Fitted { shows, view, room }) = &mut self.board_tabs.fitted else { return };
-        if *view != SavedViewport::of(self.camera) || room.get_or_insert(window) == &window {
+        let Some(Fitted { shows, view, viewport: chosen, room }) = &mut self.board_tabs.fitted else { return };
+        if *view != SavedViewport::of(self.camera)
+            || room.replace(window).map_or(*chosen == viewport, |room| room == window)
+        {
             return;
         }
         let shows = *shows;
@@ -1511,7 +1603,7 @@ impl Viewer {
     }
 
     pub(super) fn clear_active_tab(&mut self) {
-        self.board_tabs.active = None;
+        (self.board_tabs.active, self.board_tabs.asked) = (None, None);
     }
 
     pub(super) fn settle_board_answer(&mut self, key: Option<&BoardKey>, id: &str, outcome: Result<(), String>) -> bool {
@@ -1527,48 +1619,38 @@ impl Viewer {
         }
     }
 
-    pub(super) fn load_board_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(store), Some(viewport)) = (&self.board_tabs.store, &self.board_tabs.viewport) else { return };
-        if !viewport.loading || self.board_tabs.read.is_some() {
-            return;
-        }
-        let path = viewport_path(&store.dir.join(VIEWPORTS), viewport.id);
-        self.board_tabs.read = Some(cx.spawn_in(window, async move |this, cx| {
-            let saved = smol::unblock(move || read_viewport(&path)).await;
-            let _ = this.update_in(cx, |viewer, window, cx| {
-                let anchor = center(viewer.viewport(window));
-                let Some(viewport) = &mut viewer.board_tabs.viewport else { return };
-                viewport.loading = false;
-                if let Some(saved) = saved
-                    && viewport.last == SavedViewport::of(viewer.camera)
-                {
-                    saved.restore(&mut viewer.camera, anchor);
-                    viewport.last = SavedViewport::of(viewer.camera);
-                    cx.notify();
-                }
-                viewer.board_tabs.read = None;
-            });
-        }));
+    /// Has the board of `update` open where the user left it, which is read before anything of it shows: a
+    /// window that got another size after that kept the view that was there first.
+    pub(super) fn view_first(&self, update: &BoardUpdate, cx: &Context<Self>) -> Option<Task<()>> {
+        let BoardUpdate::Sample(scene) = update else { return None };
+        let live = self.live.as_ref().filter(|_| self.scene.is_none())?;
+        let reading = self.board_tabs.read_view(&BoardKey::new(live.link().clone(), scene.board.clone()))?;
+        Some(cx.spawn(async move |viewer, cx| {
+            let view = reading.await;
+            let _ = viewer.update(cx, |viewer, _| viewer.board_tabs.first_view = view);
+        }))
     }
 
     pub(super) fn save_board_viewport(&mut self) {
         let (Some(store), Some(viewport)) = (&self.board_tabs.store, &mut self.board_tabs.viewport) else { return };
         let saved = SavedViewport::of(self.glide.map_or(self.camera, |glide| glide.to));
         if saved != viewport.last && saved.valid() {
-            // A movement during the async read wins over the disk copy.
-            viewport.loading = false;
             viewport.last = saved;
-            self.board_tabs.read = None;
             let _ = store.send.try_send(Write::Viewport(viewport.id, saved));
         }
     }
 
     pub(super) fn schedule_board_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let delay = retry_delay(self.board_tabs.failures);
+        // The Mac app had the boards of this computer, and quit. It is back by now if it only restarts.
+        let gone = cfg!(target_os = "macos") && self.board_tabs.failures == 2;
         self.board_tabs.failures = (self.board_tabs.failures + 1).min(6);
         let timer = cx.background_executor().timer(delay);
         self.board_tabs.retry = Some(cx.spawn_in(window, async move |this, cx| {
             timer.await;
+            if gone && let Ok(woken) = this.update(cx, |viewer, cx| viewer.wake_host(cx)) {
+                woken.await;
+            }
             let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.connect(window, cx);
                 cx.notify();
@@ -1631,6 +1713,13 @@ mod tests {
                         let key = BoardKey { link: Link::Socket(PathBuf::new()), board: board.into() };
                         json!({"ok": true, "result": landing_listing(&key, Some("open"), &["obj"])})
                     }
+                    "board.list" => {
+                        let boards = ["a", "b", "c"].map(|name| json!({"board": format!("brd_{name}"), "title": name, "open": true}));
+                        json!({"ok": true, "result": {"boards": boards}})
+                    }
+                    "board.open" => json!({"ok": true, "result": {"board": "brd_c", "root": "/shop", "worktree": {
+                        "path": request["params"]["root"], "main": false, "branch": "feature/fees", "region": "obj",
+                    }}}),
                     _ => json!({"ok": false, "error": {"code": "not_found", "message": "Closed"}}),
                 };
                 reply["id"] = request["id"].clone();
@@ -1645,15 +1734,35 @@ mod tests {
         dir: &Path, socket: &Path,
         mut done: impl FnMut(&mut Viewer) -> bool + 'static, check: impl FnOnce(&mut Viewer) + 'static,
     ) {
-        use super::super::{Launch, Source, open};
+        with_reopened_in(dir, socket, move |viewer, _, _| done(viewer), check);
+    }
 
+    #[cfg(target_os = "linux")]
+    fn with_reopened_in(
+        dir: &Path, socket: &Path,
+        done: impl FnMut(&mut Viewer, &mut Window, &mut Context<Viewer>) -> bool + 'static,
+        check: impl FnOnce(&mut Viewer) + 'static,
+    ) {
         let host = HostKey::Local { socket: socket.to_owned() };
         let store = ViewportStore::new(dir.to_owned());
         let tabs = ["brd_a", "brd_b", "brd_c", "brd_d"].map(|board| SavedTab {
-            host: host.clone(), board: board.into(), title: board.to_uppercase(),
+            host: host.clone(), board: board.into(), title: board.to_uppercase(), worktree: None,
         });
         store.send.try_send(Write::Session(Session { host, tabs: tabs.into(), active: Some(1) })).unwrap();
         smol::block_on(store.stop());
+        let last = dir.to_owned();
+        with_tabs_of(dir, move |viewer, window, cx| viewer.reopen(Last::read(&last).unwrap(), Ok(()), window, cx), done, check);
+    }
+
+    /// Has a viewer that keeps its tabs in `dir` begin with `start`, and returns once `done`.
+    #[cfg(target_os = "linux")]
+    fn with_tabs_of(
+        dir: &Path, start: impl FnOnce(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
+        mut done: impl FnMut(&mut Viewer, &mut Window, &mut Context<Viewer>) -> bool + 'static,
+        check: impl FnOnce(&mut Viewer) + 'static,
+    ) {
+        use super::super::{Launch, Source, open};
+
         let dir = dir.to_owned();
         gpui_platform::headless().run(move |cx| {
             let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
@@ -1667,10 +1776,10 @@ mod tests {
                 viewer.updates = None;
                 viewer.board_tabs = BoardTabs::new(Some(&dir));
                 let this = cx.entity();
-                cx.observe(&this, move |viewer, _, _| if done(viewer) {
+                cx.observe_in(&this, window, move |viewer, _, window, cx| if done(viewer, window, cx) {
                     let _ = finished.try_send(());
                 }).detach();
-                viewer.reopen(Last::read(&dir).unwrap(), Ok(()), window, cx);
+                start(viewer, window, cx);
             }).unwrap();
             cx.spawn(async move |cx| {
                 let late = async { smol::Timer::after(Duration::from_secs(20)).await; false };
@@ -1710,6 +1819,98 @@ mod tests {
         }, |viewer| {
             assert_eq!(strip(viewer), (vec!["BRD_A", "BRD_B", "BRD_C", "BRD_D"], Some("brd_b")));
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_first_start_can_open_a_tab_for_each_board_of_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        serve_boards(&socket, &[]);
+        with_tabs_of(dir.path(), move |viewer, window, cx| {
+            viewer.board_tabs.opens_all = true;
+            viewer.target = BoardTarget::Discover;
+            viewer.connect_link(Link::Socket(socket), window, cx);
+        }, |viewer, _, _| viewer.board_tabs.tabs.len() > 1, |viewer| {
+            assert_eq!(strip(viewer), (vec!["a", "b", "c"], Some("brd_a")));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_of_a_worktree_opens_its_repositorys_board_at_its_region_and_names_it_while_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, folder) = (dir.path().join("s"), dir.path().join("fees"));
+        fs::create_dir(&folder).unwrap();
+        serve_boards(&socket, &[]);
+        let key = BoardKey { link: Link::Socket(socket.clone()), board: "brd_c".into() };
+        // The user left the board far from the region.
+        let view = SavedViewport { zoom: 0.5, offset: [-9000., 9000.] };
+        write_viewports(&dir.path().join(VIEWPORTS), HashMap::from([(key.viewport_id(), view)])).unwrap();
+        let worktree = Worktree { path: folder.to_str().unwrap().to_owned(), branch: Some("feature/fees".into()) };
+        let (mut asked, opened) = (false, worktree.clone());
+        with_reopened_in(dir.path(), &socket, move |viewer, window, cx| {
+            if viewer.scene.is_some() && !std::mem::replace(&mut asked, true) {
+                viewer.open_root(opened.path.clone(), false, cx);
+            }
+            viewer.scene.as_ref().is_some_and(|scene| scene.board == "brd_c") && {
+                let scene = viewer.scene.as_ref().unwrap();
+                let region = viewer.camera.screen_frame(scene.object("obj").unwrap().frame);
+                let view = viewer.viewport(window);
+                assert!(region.x >= view.x && region.x + region.w <= view.x + view.w, "{region:?} in {view:?}");
+                true
+            }
+        }, {
+            let worktree = worktree.clone();
+            move |viewer| {
+                assert_eq!(strip(viewer).0.len(), 4, "the board has one tab");
+                assert_eq!(viewer.board_tabs.worktree(), Some(&worktree));
+                viewer.board_tabs.active = Some(1);
+                assert_eq!(viewer.board_tabs.worktree(), None);
+                viewer.board_tabs.active = Some(2);
+                fs::remove_dir(&folder).unwrap();
+                assert_eq!(viewer.board_tabs.worktree(), None, "terminals can't start there any more");
+            }
+        });
+        let saved = Last::read(dir.path()).unwrap().tabs;
+        assert_eq!(saved.iter().map(|(_, tab)| tab.worktree.as_ref()).collect::<Vec<_>>(), [None, None, Some(&worktree), None]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_board_that_the_launch_names_shows_where_it_was_from_its_first_frame_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        serve_boards(&socket, &[]);
+        let key = BoardKey { link: Link::Socket(socket), board: "brd_b".into() };
+        let view = SavedViewport { zoom: 0.5, offset: [-320., 45.] };
+        write_viewports(&dir.path().join(VIEWPORTS), HashMap::from([(key.viewport_id(), view)])).unwrap();
+        with_tabs_of(dir.path(), move |viewer, window, cx| {
+            viewer.target = BoardTarget::Explicit(key.board);
+            viewer.connect_link(key.link, window, cx);
+        }, move |viewer, _, _| {
+            // A view that came later was lost if the window got its size in between.
+            viewer.scene.is_some() && { assert_eq!(SavedViewport::of(viewer.camera), view); true }
+        }, |_| {});
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn of_the_tabs_asked_for_during_a_switch_the_last_one_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        serve_boards(&socket, &[]);
+        let mut asked = false;
+        with_reopened_in(dir.path(), &socket, move |viewer, window, cx| {
+            let Some(board) = viewer.scene.as_ref().map(|scene| scene.board.clone()) else { return false };
+            if !asked {
+                asked = true;
+                for index in [0, 2, 3] {
+                    viewer.activate_tab(index, window, cx);
+                }
+            }
+            board == "brd_d" && viewer.can_change_tab()
+        }, |viewer| assert_eq!(strip(viewer).1, Some("brd_d")));
     }
 
     #[cfg(target_os = "linux")]

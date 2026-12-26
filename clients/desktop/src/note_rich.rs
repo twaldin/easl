@@ -128,7 +128,7 @@ fn edits(text: &str, links: &[InlineLink], math: &[MathRun]) -> Vec<Edit> {
         }
         let mark = text.as_bytes()[at];
         if mark == b'\\' {
-            if text.as_bytes().get(at + 1).is_some_and(|byte| matches!(byte, b'*' | b'_' | b'~' | b'`' | b'\\')) {
+            if text.as_bytes().get(at + 1).is_some_and(|byte| matches!(byte, b'*' | b'_' | b'~' | b'`' | b'\\' | b'|')) {
                 edits.push(Edit { at: at..at + 1, style: 0, opening: false, removed: 0 });
                 at += 2;
             } else {

@@ -1,4 +1,5 @@
-use crate::graph_model::KnowledgeGraph;
+use crate::call_graph::Spec;
+use crate::graph_model::{CallTile, KnowledgeGraph};
 use serde::{
     Deserialize, Deserializer,
     de::{
@@ -17,6 +18,10 @@ use std::{
 };
 
 mod avoid;
+#[cfg(feature = "viewer")]
+mod note_block;
+#[cfg(feature = "viewer")]
+pub use note_block::{NoteBlock, NoteLines, NotePlace};
 
 #[derive(Debug, Deserialize)]
 pub struct BoardSnapshot {
@@ -161,6 +166,9 @@ pub struct BoardObject {
     pub note_ref: Option<crate::CodeRef>,
     #[cfg(feature = "viewer")]
     pub live_code_source: bool,
+    /// The commit or the ref that a code tile shows its file at, if not the working tree.
+    #[cfg(feature = "viewer")]
+    pub code_commit: Option<String>,
     /// The agent that reports in this terminal.
     #[cfg(feature = "viewer")]
     pub agent_report: Option<Box<AgentReport>>,
@@ -198,6 +206,7 @@ pub struct BoardObject {
     /// A group's members and flow, for the routes of `avoid` arrows.
     group: Option<Box<Group>>,
     knowledge: Option<Result<Arc<KnowledgeGraph>, String>>,
+    calls: Option<Arc<CallTile>>,
 }
 
 /// A browser tile's page, as its props have it.
@@ -207,6 +216,8 @@ pub struct WebPage {
     pub url: String,
     /// The cookies and sign-ins that it has. None: the default ones.
     pub profile: Option<String>,
+    /// It is loaded again when the files behind it change.
+    pub reloads: bool,
     pub intent: Option<PageIntent>,
     /// The name of the machine that draws it.
     pub drawer: Option<String>,
@@ -464,6 +475,29 @@ impl BoardObject {
         self.knowledge.as_ref().map(|graph| graph.as_ref().map_err(String::as_str))
     }
 
+    /// The call graph of a diagram that has none of its author's.
+    pub fn calls(&self) -> Option<&CallTile> {
+        self.calls.as_deref()
+    }
+
+    /// The graph that a diagram draws.
+    pub fn graph(&self) -> Option<&Arc<KnowledgeGraph>> {
+        self.calls.as_ref().and_then(|calls| calls.graph.as_ref()).or_else(|| self.knowledge()?.ok())
+    }
+
+    /// The box of a diagram's node `id` on the board, with the tile at `frame`.
+    fn node(&self, frame: Frame, id: &str) -> Option<Frame> {
+        let graph = self.graph()?;
+        let node = graph.nodes.iter().find(|node| *node.id == *id)?.frame;
+        let body = Frame { x: frame.x + 1., y: frame.y + CodeRows::TITLE + 1., w: frame.w - 2., h: frame.h - CodeRows::TITLE - 2. };
+        #[cfg(feature = "viewer")]
+        let zoom = self.content_zoom;
+        #[cfg(not(feature = "viewer"))]
+        let zoom = 1.;
+        let (scale, bounds) = graph.placed(body, zoom);
+        (scale > 0.).then_some(Frame { x: bounds.x + node.x * scale, y: bounds.y + node.y * scale, w: node.w * scale, h: node.h * scale })
+    }
+
     /// A group's members, by ID, as its props list them.
     pub fn members(&self) -> &[String] {
         self.group
@@ -574,16 +608,19 @@ impl BoardObject {
     }
 
     /// What an arrow end bound to this object attaches to: on a code tile, the row of the end's
-    /// `line` if it names one; an ellipse's curve; else the frame, as for a diagram's node, whose
-    /// box the wire does not carry. `None` for an archived question, which the host hides.
-    fn target(&self, line: Option<f64>) -> Option<Target> {
-        self.target_in(self.frame, line)
+    /// `line` if it names one; the box of a diagram's `node`; an ellipse's curve; else the frame.
+    /// `None` for an archived question, which the host hides.
+    fn target(&self, line: Option<f64>, node: Option<&str>) -> Option<Target> {
+        self.target_in(self.frame, line, node)
     }
 
     /// `target`, with this object at `rect`.
-    fn target_in(&self, rect: Frame, line: Option<f64>) -> Option<Target> {
+    fn target_in(&self, rect: Frame, line: Option<f64>, node: Option<&str>) -> Option<Target> {
         if self.archived {
             return None;
+        }
+        if let Some(rect) = node.and_then(|node| self.node(rect, node)) {
+            return Some(Target::Outline { rect, ellipse: false });
         }
         Some(match (line, self.rows.as_deref()) {
             (Some(line), Some(rows)) => Target::Row {
@@ -646,9 +683,7 @@ impl<'de> Deserialize<'de> for BoardObject {
         }
         let props: Props<'_> =
             parse_object(props.get().as_bytes()).map_err(<D::Error as de::Error>::custom)?;
-        let (title, preview, archived, ink) = props
-            .display(&kind)
-            .map_err(<D::Error as de::Error>::custom)?;
+        let (title, preview, archived, ink) = props.display(&kind);
         #[cfg(feature = "viewer")]
         let problem = props.problem(&kind, preview.as_deref(), || {
             matches!(parse(created_by), Some(Creator::Agent { .. }))
@@ -657,7 +692,9 @@ impl<'de> Deserialize<'de> for BoardObject {
         let knowledge = (kind == Kind::Diagram
             && parse::<String>(props.kind).as_deref() == Some("graph"))
             .then(|| KnowledgeGraph::decode(props.knowledge).map(Arc::new));
-        let title = title.or_else(|| knowledge.is_some().then(|| "Graph".into()))
+        let (calls, called) = (kind == Kind::Diagram && knowledge.is_none())
+            .then(|| CallTile::new(props.calls(), props.graph)).unzip();
+        let title = title.or_else(|| knowledge.is_some().then(|| "Graph".into())).or(called)
             .or_else(|| preview.as_deref().filter(|_| kind == Kind::Note).and_then(first_words));
         let terminal_host = if kind == Kind::Terminal {
             props.host.map(|raw| text(Some(raw)).unwrap_or_default())
@@ -698,9 +735,12 @@ impl<'de> Deserialize<'de> for BoardObject {
         #[cfg(feature = "viewer")]
         let content_zoom = if matches!(kind, Kind::Image | Kind::Video) { 1. } else { props.content_zoom() };
         #[cfg(feature = "viewer")]
-        let live_code_source = kind == Kind::Code && code_source.is_some()
-            && text(props.git_ref).is_none_or(|value| value.is_empty())
-            && text(props.pinned_commit).is_none_or(|value| value.is_empty());
+        let code_commit = (kind == Kind::Code).then(|| {
+            let named = |value| text(value).filter(|value| !value.is_empty());
+            named(props.pinned_commit).or_else(|| named(props.git_ref).map(|name| named(props.ref_sha).unwrap_or(name)))
+        }).flatten();
+        #[cfg(feature = "viewer")]
+        let live_code_source = code_source.is_some() && kind == Kind::Code && code_commit.is_none();
         #[derive(Deserialize)]
         struct Lifecycle<'a> {
             #[serde(borrow)]
@@ -764,6 +804,7 @@ impl<'de> Deserialize<'de> for BoardObject {
         let page = (kind == Kind::Browser).then(|| Box::new(WebPage {
             url: text(props.url).unwrap_or_default(),
             profile: text(props.profile).filter(|name| !name.trim().is_empty()),
+            reloads: parse(props.reload_on_change).unwrap_or_default(),
             intent: parse::<Intent>(props.url_intent).map(|intent| PageIntent {
                 url: intent.url,
                 rev: intent.rev,
@@ -835,6 +876,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             #[cfg(feature = "viewer")]
             live_code_source,
             #[cfg(feature = "viewer")]
+            code_commit,
+            #[cfg(feature = "viewer")]
             agent_report,
             #[cfg(feature = "viewer")]
             updated,
@@ -858,6 +901,7 @@ impl<'de> Deserialize<'de> for BoardObject {
             rows,
             group,
             knowledge,
+            calls: calls.map(Arc::new),
         })
     }
 }
@@ -933,6 +977,16 @@ struct Props<'a> {
     #[serde(borrow)]
     knowledge: Option<&'a RawValue>,
     #[serde(borrow)]
+    graph: Option<&'a RawValue>,
+    #[serde(borrow)]
+    line: Option<&'a RawValue>,
+    #[serde(borrow)]
+    direction: Option<&'a RawValue>,
+    #[serde(borrow)]
+    depth: Option<&'a RawValue>,
+    #[serde(borrow)]
+    expanded: Option<&'a RawValue>,
+    #[serde(borrow)]
     status: Option<&'a RawValue>,
     #[serde(borrow)]
     asker: Option<&'a RawValue>,
@@ -950,6 +1004,9 @@ struct Props<'a> {
     #[cfg(feature = "viewer")]
     #[serde(borrow)]
     profile: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow, rename = "reloadOnChange")]
+    reload_on_change: Option<&'a RawValue>,
     #[cfg(feature = "viewer")]
     #[serde(borrow, rename = "urlIntent")]
     url_intent: Option<&'a RawValue>,
@@ -1035,6 +1092,20 @@ fn terminal_host_present<'de, D: Deserializer<'de>>(
 }
 
 impl Props<'_> {
+    /// What a diagram's call graph is of.
+    fn calls(&self) -> Spec {
+        Spec::of(|name| {
+            parse(match name {
+                "path" => self.path,
+                "symbol" => self.symbol,
+                "line" => self.line,
+                "direction" => self.direction,
+                "depth" => self.depth,
+                _ => self.expanded,
+            })
+        })
+    }
+
     #[cfg(feature = "viewer")]
     fn terminal_author(&self) -> Option<Box<str>> {
         #[derive(Deserialize)]
@@ -1137,45 +1208,33 @@ impl Props<'_> {
         }
     }
 
-    fn display(
-        &self,
-        kind: &Kind,
-    ) -> serde_json::Result<(Option<String>, Option<String>, bool, bool)> {
-        fn read<T: DeserializeOwned>(value: Option<&RawValue>) -> serde_json::Result<Option<T>> {
-            value
-                .map(|value| serde_json::from_str(value.get()))
-                .transpose()
-        }
-
-        let title: Option<String> = match kind {
-            Kind::Terminal => read(self.title.or(self.name))?,
-            Kind::Image | Kind::Video => read(self.title.or(self.path))?,
-            Kind::Code => read(self.path)?,
-            Kind::Browser => match read::<String>(self.title)?.filter(|title| !title.is_empty()) {
-                Some(title) => Some(title),
-                None => read(self.page_title)?,
-            },
-            Kind::Note
-            | Kind::Html
-            | Kind::Changes
-            | Kind::Diagram
-            | Kind::Group => read(self.title)?,
+    /// The title, the preview, whether it is archived, and whether it is ink. A malformed value is left out:
+    /// one tile of an agent never keeps the board from opening.
+    fn display(&self, kind: &Kind) -> (Option<String>, Option<String>, bool, bool) {
+        let title = match kind {
+            Kind::Terminal => text(self.title.or(self.name)),
+            Kind::Image | Kind::Video => text(self.title.or(self.path)),
+            Kind::Code => text(self.path),
+            Kind::Browser => text(self.title).filter(|title| !title.is_empty()).or_else(|| text(self.page_title)),
+            Kind::Note | Kind::Html | Kind::Changes | Kind::Diagram | Kind::Group => text(self.title),
             _ => None,
         };
-        let preview: Option<String> = match kind {
-            Kind::Note => read(self.markdown)?,
-            Kind::Question => read(self.question)?,
-            Kind::Terminal => read::<Vec<String>>(self.command)?.map(|args| args.join(" ")),
+        // A page from a file goes by the file until it names itself, which a PDF never does.
+        #[cfg(feature = "viewer")]
+        let title = title.or_else(|| {
+            let url = text(self.url.filter(|_| *kind == Kind::Browser))?;
+            let file = crate::transport::media_file(url.starts_with("file://").then(|| url.split(['?', '#']).next())??)?;
+            Some(std::path::Path::new(&*file).file_name()?.to_str()?.into())
+        });
+        let preview = match kind {
+            Kind::Note => text(self.markdown),
+            Kind::Question => text(self.question),
+            Kind::Terminal => parse::<Vec<String>>(self.command).map(|args| args.join(" ")).or_else(|| text(self.command)),
             _ => None,
         };
-        let archived = *kind == Kind::Question && read(self.archived)?.unwrap_or(false);
-        let ink = *kind == Kind::Shape && read::<String>(self.kind)?.as_deref() == Some("ink");
-        Ok((
-            title.filter(|s| !s.is_empty()),
-            preview.filter(|s| !s.is_empty()),
-            archived,
-            ink,
-        ))
+        let archived = *kind == Kind::Question && parse(self.archived).unwrap_or(false);
+        let ink = *kind == Kind::Shape && text(self.kind).as_deref() == Some("ink");
+        (title.filter(|s| !s.is_empty()), preview.filter(|s| !s.is_empty()), archived, ink)
     }
 
     /// A question's asker, options and expiry, open or not, or a terminal's agent identity.
@@ -1436,9 +1495,10 @@ fn shown_lines(text: &str, markdown: bool) -> impl Iterator<Item = (usize, &str)
     })
 }
 
-/// The words of the first line of `markdown` that has some, as they show there.
+/// The words of the first line of `markdown` that has some, as they show there. Where code is from is no title.
 fn first_words(markdown: &str) -> Option<String> {
-    shown_lines(markdown, true).map(|(_, line)| words(line)).find(|words| !words.is_empty())
+    note_lines(markdown).filter(|line| !matches!(line.fence, Some(FenceLine::Open(_)))).filter_map(|line| line.legacy)
+        .map(words).find(|words| !words.is_empty())
 }
 
 /// As much of a line of Markdown as a title shows, without the marks of its list, its styles and its links.
@@ -1489,11 +1549,35 @@ pub enum NoteKind {
     Blank,
 }
 
+/// A line of a fence that shows something else than its text: a Mermaid diagram, or code of a file.
 #[derive(Clone, Copy)]
-pub enum MermaidLine {
-    Open,
+pub enum FenceLine<'a> {
+    /// Its info string.
+    Open(&'a str),
     Source,
     Close,
+}
+
+pub const MERMAID: &str = "mermaid";
+
+/// What the info string of a fence names whose code it shows, with `file=`, `path=` or `symbol=`, each of which
+/// can be in quotes.
+pub fn quoted_file(info: &str) -> Option<&str> {
+    let (mut quote, mut escaped) = (None, false);
+    info.split(|c: char| {
+        match quote {
+            _ if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None => return c.is_whitespace(),
+            Some(_) => {}
+        }
+        false
+    }).find_map(|token| {
+        let value = ["file=", "path=", "symbol="].iter().find_map(|key| token.strip_prefix(key))?;
+        Some(value.trim_matches(['"', '\''])).filter(|value| !value.is_empty())
+    })
 }
 
 #[cfg_attr(not(feature = "viewer"), allow(dead_code))]
@@ -1504,11 +1588,10 @@ pub struct NoteLine<'a> {
     pub quotes: usize,
     pub list_columns: usize,
     pub marker: Option<&'a str>,
-    pub mermaid: Option<MermaidLine>,
+    pub fence: Option<FenceLine<'a>>,
     legacy: Option<&'a str>,
 }
 
-#[cfg(feature = "viewer")]
 pub fn note_lines(text: &str) -> impl Iterator<Item = NoteLine<'_>> {
     let mut blocks = Blocks::default();
     lines(text).filter_map(move |line| plain(line, &mut blocks))
@@ -1662,7 +1745,8 @@ struct Fence<'a> {
     length: usize,
     indent: usize,
     marker: Option<&'a str>,
-    mermaid: bool,
+    /// It shows something else than its text.
+    drawn: bool,
 }
 
 /// What the lines of Markdown before a line leave open.
@@ -1670,6 +1754,9 @@ struct Fence<'a> {
 struct Blocks<'a> {
     /// The containers, outermost first.
     containers: Vec<Container>,
+    /// The line that each began on, if `number` says which one is read.
+    starts: Vec<usize>,
+    number: usize,
     /// Where among them each quote is, outermost first.
     quotes: Vec<usize>,
     list_columns: usize,
@@ -1690,10 +1777,12 @@ impl Blocks<'_> {
             Container::Item(width) => self.list_columns += width,
         }
         self.containers.push(container);
+        self.starts.push(self.number);
     }
 
     /// Ends all but the first `keep` containers.
     fn close(&mut self, keep: usize) {
+        self.starts.truncate(keep);
         for container in self.containers.drain(keep..) {
             if let Container::Item(width) = container {
                 self.list_columns -= width;
@@ -1731,7 +1820,7 @@ impl Blocks<'_> {
             list_columns: self.list_columns,
             marker,
             legacy,
-            mermaid: None,
+            fence: None,
         }
     }
 }
@@ -1868,18 +1957,18 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks<'a>) -> Option<NoteLine<'a>> {
                 && closing >= open.length
                 && text[closing..].trim_start_matches(BLANK).is_empty()
             {
-                let mermaid = open.mermaid;
+                let drawn = open.drawn;
                 blocks.fence = None;
-                return mermaid.then(|| {
+                return drawn.then(|| {
                     let mut line = blocks.line(NoteKind::Code, "", 0, None, None);
-                    line.mermaid = Some(MermaidLine::Close);
+                    line.fence = Some(FenceLine::Close);
                     line
                 });
             }
-            let (marker, mermaid) = (open.marker.take(), open.mermaid);
+            let (marker, drawn) = (open.marker.take(), open.drawn);
             let (spaces, text) = written(line, indented(bytes, place, indent.min(open.indent)));
             let mut line = blocks.line(NoteKind::Code, text, spaces, marker, Some(text));
-            line.mermaid = mermaid.then_some(MermaidLine::Source);
+            line.fence = drawn.then_some(FenceLine::Source);
             return Some(line);
         }
         blocks.fence = None;
@@ -1958,17 +2047,19 @@ fn plain<'a>(line: &'a str, blocks: &mut Blocks<'a>) -> Option<NoteLine<'a>> {
         return Some(blocks.line(NoteKind::Rule, "", 0, marker, None));
     }
     if let Some((mark, length)) = fence(text) {
-        let mermaid = text[length..].trim_matches(BLANK) == "mermaid";
+        let info = text[length..].trim_matches(BLANK);
+        let drawn = info == MERMAID || quoted_file(info).is_some();
         blocks.fence = Some(Fence {
             mark,
             length,
             indent,
-            marker: if mermaid { None } else { marker },
-            mermaid,
+            marker: if drawn { None } else { marker },
+            drawn,
         });
-        return mermaid.then(|| {
-            let mut line = blocks.line(NoteKind::Code, "", 0, marker, None);
-            line.mermaid = Some(MermaidLine::Open);
+        return drawn.then(|| {
+            // As plain text, code of a file starts with where it is from.
+            let mut line = blocks.line(NoteKind::Code, "", 0, marker, (info != MERMAID).then_some(info));
+            line.fence = Some(FenceLine::Open(info));
             line
         });
     }
@@ -2441,12 +2532,11 @@ pub enum RouteStyle {
 #[derive(Clone, Debug, PartialEq)]
 enum End {
     Point([f64; 2]),
-    /// An object, and on a code tile, the line whose row the end attaches to. `inside`: it attaches
-    /// to a part of the object whose place only the host knows, as a node of a diagram.
+    /// An object, and on a code tile, the line whose row the end attaches to, or on a diagram its node.
     Object {
         id: String,
         line: Option<f64>,
-        inside: bool,
+        node: Option<String>,
     },
 }
 
@@ -2474,7 +2564,7 @@ impl EndWire {
                         integer(span.end.as_ref())?;
                         integer(span.start.as_ref())
                     });
-                Some(End::Object { id, line, inside: node.is_some() })
+                Some(End::Object { id, line, node: node.and_then(|node| Some(node.as_str()?.to_owned())) })
             }
             Self {
                 point: Some(point), ..
@@ -2606,11 +2696,11 @@ impl BoardObject {
     ) -> Option<Reroute<'a>> {
         let arrow = self.arrow()?;
         let stays = match ends(arrow)[1 - end]? {
-            End::Object { id, line, inside: false } => find(id)?.target(*line)?,
-            _ => Target::Point(if end == 0 { *arrow.path.last()? } else { *arrow.path.first()? }),
+            End::Object { id, line, node } => find(id)?.target(*line, node.as_deref())?,
+            End::Point(_) => Target::Point(if end == 0 { *arrow.path.last()? } else { *arrow.path.first()? }),
         };
         let aimed = match to {
-            Ok(object) => object.target(None)?,
+            Ok(object) => object.target(None, None)?,
             Err(point) => Target::Point(point),
         };
         Some(Reroute { object: self, arrow, ends: if end == 0 { [aimed, stays] } else { [stays, aimed] } })
@@ -2634,8 +2724,8 @@ impl BoardObject {
             return Some(Err(arrow.path.iter().map(|[x, y]| [x + a[0], y + a[1]]).collect()));
         }
         let mut target = |end: &End, by: [f64; 2], shown: Option<Shown<'a>>, at: Option<&[f64; 2]>| match (end, shown) {
-            (End::Object { line, inside: false, .. }, Some(shown)) => {
-                let target = shown.object.target_in(shown.frame, *line)?;
+            (End::Object { line, node, .. }, Some(shown)) => {
+                let target = shown.object.target_in(shown.frame, *line, node.as_deref())?;
                 Some(match (target, line) {
                     (Target::Row { rect, y }, Some(line)) => Target::Row { rect, y: row_y(shown, *line).unwrap_or(y) },
                     (target, _) => target,
@@ -2668,7 +2758,7 @@ impl Arrow {
     pub fn draft_path(points: [[f64; 2]; 2], objects: [Option<&BoardObject>; 2]) -> [[f64; 2]; 2] {
         let [from, to] = std::array::from_fn(|i| {
             objects[i]
-                .and_then(|object| object.target(None))
+                .and_then(|object| object.target(None, None))
                 .unwrap_or(Target::Point(points[i]))
         });
         [
@@ -3619,7 +3709,7 @@ fn route_arrows(objects: &mut [BoardObject]) {
         .collect();
     let target = |end: Option<&End>| match end? {
         End::Point(point) => Some(Target::Point(*point)),
-        End::Object { id, line, .. } => targets.get(id.as_str())?.target(*line),
+        End::Object { id, line, node } => targets.get(id.as_str())?.target(*line, node.as_deref()),
     };
     let offsets = parallel_offsets(objects);
     let (mut paths, mut unrouted) = (Vec::new(), false);
@@ -3895,6 +3985,9 @@ pub struct Scene {
     pub closed: bool,
     /// The host's opening token, absent on hosts that cannot guard a canvas edit.
     pub opening: Option<String>,
+    /// The host takes back the board's latest change, whoever made it. Without it, a window can
+    /// take back its own alone.
+    pub shared_undo: bool,
     /// The board host's terminal namespace, if it can report it.
     pub terminal_home: Option<String>,
     /// Which opening of the board the snapshot shows, as the live link that read it counts them:
@@ -4283,6 +4376,7 @@ impl Scene {
             opening,
             terminal_home,
             closed,
+            shared_undo: false,
             epoch: 0,
             objects,
             undrawn,
@@ -5597,6 +5691,20 @@ mod tests {
     }
 
     #[test]
+    fn a_page_from_a_file_goes_by_the_file_until_it_names_itself() {
+        let title = |props: Value| {
+            let page: BoardObject = serde_json::from_str(&json!({
+                "id": "obj_page", "type": "browser", "rev": 1, "z": 0,
+                "frame": {"x": 0, "y": 0, "w": 100, "h": 100}, "props": props
+            }).to_string()).unwrap();
+            page.title().to_owned()
+        };
+        assert_eq!(title(json!({"url": "file:///work/Q3%20report.pdf#page=2"})), "Q3 report.pdf");
+        assert_eq!(title(json!({"url": "file:///work/index.html", "pageTitle": "Home"})), "Home");
+        assert_eq!(title(json!({"url": "https://example.test/a.pdf"})), "Browser");
+    }
+
+    #[test]
     fn a_note_without_a_title_is_called_by_the_words_of_its_first_line() {
         let title = |markdown: &str| {
             let note: BoardObject = serde_json::from_str(&json!({
@@ -5610,6 +5718,7 @@ mod tests {
             ("- [ ] Ask `Mia` about [the sale](https://a.b/c_d)", "Ask Mia about the sale"),
             ("Keep snake_case and 2 * 3, _not_ *this*", "Keep snake_case and 2 * 3, not this"),
             ("---\n\nAfter a rule", "After a rule"),
+            ("```rs file=a.rs#L1\n```\n\nThe cart", "The cart"),
             ("", "Note"),
         ] {
             assert_eq!(title(markdown), called);
@@ -5783,13 +5892,13 @@ mod tests {
             })
         };
         use BodyFont::*;
-        // A note reads as plain text: marks, fences, rules, and blank lines are dropped.
+        // A note reads as plain text: marks, fences, rules, and blank lines are dropped, but not where code is from.
         let note = "# Title\n\n> quoted\n```ts file=a.ts\nlet x;\n```\n---\n* item\n";
         assert_eq!(
             body("note", json!({"markdown": note})),
             Some((
                 Prose,
-                ["Title", "quoted", "let x;", "* item"]
+                ["Title", "quoted", "ts file=a.ts", "let x;", "* item"]
                     .map(String::from)
                     .to_vec(),
                 None
@@ -6282,7 +6391,11 @@ mod tests {
                 [0., 0., 9., 9.],
                 json!({"from": "a", "to": [1]}),
             ),
+            object("obj_shell", "terminal", [0., 0., 99., 99.], json!({"command": "make test", "title": 7})),
+            object("obj_note", "note", [0., 0., 99., 99.], json!({"markdown": ["a"], "title": {}})),
         ]);
+        assert_eq!(find(&scene, "obj_shell").preview(), Some("make test"));
+        assert_eq!(find(&scene, "obj_note").own_title(), None);
         assert_eq!(find(&scene, "obj_code").body(), None);
         assert_eq!(
             find(&scene, "obj_changes").body().unwrap().lines.as_ref(),

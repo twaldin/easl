@@ -1759,7 +1759,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                     bottom_x = mid_x + 8 / zoom
                     step = 1 if zoom == 1 else 4
                     # At 100% the border samples land on the tile's 1 px edge, and at 50% inside it.
-                    border = "selected" if selected else "edge" if step == 1 else "body"
+                    border = selected or ("edge" if step == 1 else "body")
                     points.extend([
                         ((x + step - 1, side_y), border), ((x + 6, tile_y + 34), "body"),
                         ((x + width - step, side_y), border),
@@ -1771,7 +1771,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                     outline = 0
                     if zoom == 1:
                         edge = range(x + 12, x + width - 12)
-                        outline = max(sum(match(image.getpixel((px + offset_x, py + offset_y)), "selected") for px in edge)
+                        outline = max(sum(match(image.getpixel((px + offset_x, py + offset_y)), selected or "selected") for px in edge)
                                       for py in range(tile_y - 2, tile_y + 4))
                         require(outline >= len(edge) * .8 if selected else outline == 0,
                                 f"stable-ID selection outline: {outline}/{len(edge)} edge pixels")
@@ -1823,7 +1823,8 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         show("25-live-created", created, tile_y=original, gaps=(final,))
         started = time.monotonic()
         click_tile(original)
-        show("26-live-selected", created, tile_y=original, selected=True)
+        # The click picks an option of the question, which has the keys then.
+        show("26-live-selected", created, tile_y=original, selected="ring")
 
         def move(tile, y):
             moved = rpc(endpoint, "object.update", id=tile_id, rev=tile["rev"], frame={"y": y})["object"]
@@ -1857,7 +1858,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         until("live move events delivered", proc, final_event, timeout=2)
         race_reads = len(requests())
         wire.release()
-        show("27-live-race-caught-up-selected", moved, tile_y=final, selected=True, gaps=(original, intermediate))
+        show("27-live-race-caught-up-selected", moved, tile_y=final, selected="ring", gaps=(original, intermediate))
         quiet("coalesced burst", race_reads + 1)
         raced = wire.records()[race_start:]
         live["gated_burst"] = dict(host_events=5, reads=len(requests(raced)), sampled_revisions=[
@@ -1869,7 +1870,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         started = time.monotonic()
         # Use text without viewer shortcuts so the camera and selection stay put.
         window.xdo("type", "--clearmodifiers", "--delay", 4, "fuzzy ducks")
-        show("28-live-typing-read-only", moved, tile_y=final, selected=True)
+        show("28-live-typing-read-only", moved, tile_y=final, selected="ring")
         require(rpc(endpoint, "board.get", board=board) == moved, "typing changed a tile or board revision")
         live["typing_unchanged"] = True
 
@@ -1889,7 +1890,8 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         show("30-live-unarchive-selection-cleared", visible, tile_y=final)
         started = time.monotonic()
         click_tile(final)
-        show("31-live-reselected", visible, tile_y=final, selected=True)
+        # This one takes the pick back, and the question leaves the keys to the board.
+        show("31-live-reselected", visible, tile_y=final, selected="selected")
         started = time.monotonic()
         require(rpc(endpoint, "object.delete", id=tile_id) == {}, "wrong v2 delete result")
         rpc(endpoint, "object.get", id=tile_id, error="not_found")
@@ -2414,14 +2416,14 @@ def drawer_state(window, image):
                 question=list(question), options=options, note=note, context=chips)
 
 
-def canvas_outline(image, width, height, least=12):
-    """What the selection's ring bounds. An option's Recommended has its color too, but no stroke of `least` px down,
+def canvas_outline(image, width, height, least=12, color="selected"):
+    """What the selection's ring bounds, or in `color` "ring" that of the tile that is typed in. An option's Recommended has its color too, but no stroke of `least` px down,
     as a side has."""
     region = image.crop((0, 0, width, height))
     mask = Image.new("L", region.size)
-    # The shadow of the toolbar or the Prompt can darken a part of it.
-    for shade in range(100, 68, -3):
-        accent = Image.new("RGB", region.size, tuple(round(v * shade / 100) for v in COLORS["selected"]))
+    # The shadow of the toolbar or the Prompt can darken a part of it. Darker, the gray ring is another tile's edge.
+    for shade in range(100, 68, -3) if color == "selected" else (100,):
+        accent = Image.new("RGB", region.size, tuple(round(v * shade / 100) for v in COLORS[color]))
         near = ImageChops.difference(region, accent).convert("L").point(lambda v: 255 if v <= 4 else 0)
         mask = ImageChops.lighter(mask, near)
     sides = []
@@ -2797,8 +2799,9 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
             # Selecting a tile adds only the ring and handles. Its text and rounded corners stay in place.
             body = at("obj_body")
             x, y, w, h = body
+            # By its title: a click in the text of a note types there.
             window.xdo("mousemove", "--window", window.id, math.floor((x + w / 2) * scale),
-                       math.floor((y + h / 2) * scale), "click", 1)
+                       math.floor((y + 12) * scale), "click", 1)
             picked = shows("a click selects the body tile", lambda image: accent(image, body))
             window.xdo("key", "Escape")
             plain = shows("Escape clears the body tile", lambda image: not accent(image, body))
@@ -3030,8 +3033,8 @@ def prove_drawer(box, viewer, easld, receipt, save):
         step("10-enter-selects", drawer(1, "obj_badge", outline=115), "Return")
         step("11-n-next", drawer(2, "obj_archive", outline=115), "n")
         step("12-shift-n-previous", drawer(1, "obj_badge", outline=115), "shift+n")
-        # Its ring has come in full before the canvas is compared.
-        quiet(proc)
+        # The mark of its jump is gone before the canvas is compared.
+        jump_faded(proc)
         shots["12-shift-n-previous"] = window.capture()
         # Down moves off the selected ask, so a chord that selects, moves, closes or quits shows.
         step("13-down-chords-ignored", drawer(2, "obj_archive", same_canvas_as="12-shift-n-previous"),
@@ -3992,7 +3995,11 @@ def prove_answers_socket(box, viewer, easld, receipt):
         rows -= 1
         run.look("19-both-answers", rows)
 
-        # An ask the host cancelled first. The viewer is kept from the host's events, so it still shows it open.
+        # An ask the host cancelled first. The viewer is kept from the host's events, so it still shows it open. A read
+        # that an earlier event asked for would tell it, too.
+        until("the viewer has read the board", proc, lambda: require(
+            f"board.get loaded board={board} revision={rpc(endpoint, 'board.get', board=board)['revision']} "
+            in log.read_text(), "not yet"))
         wire.mute_events(True)
         rpc(endpoint, "object.update", id="obj_cancelled", props=dict(status="cancelled"))
         run.look("20-stale-view-still-shows-the-ask", rows)
@@ -4702,9 +4709,10 @@ def case_closed_six(s):
 
 CLIPBOARD_TEXT = "pasted words"
 # While the clipboard's owner stalls, a paste must leave the window's keys alone; GPUI's own X11 read holds them for 4 s.
-# Esc is timed to the first capture that shows it, and each capture and its check take a few hundred ms. Quit is timed
-# after xdotool returns until the viewer exits, with no capture in the way. A quit that waits for the owner takes
-# seconds; one that does not takes some 30 ms, and several times that on a busy machine.
+# Esc is timed to the first capture that shows it, against one with no paste waiting, as captures and their checks can
+# take a second on a slow machine. Quit is timed after xdotool returns until the viewer exits, with no capture in the
+# way. A quit that waits for the owner takes seconds; one that does not takes some 30 ms, and several times that on a
+# busy machine.
 STALLED_ESCAPE_MS = 1000
 STALLED_QUIT_MS = 500
 # How long the viewer's X11 read waits for the clipboard's owner, with some margin.
@@ -4712,9 +4720,10 @@ CLIPBOARD_WAIT_S = 4.3
 # How long the viewer takes to hear that the clipboard never took a Cut's text, from an owner that never answers its
 # read back: the 2 s that a write has, with some margin.
 CUT_REFUSED_S = 2.8
-# One data worker, its X connection and its cancellation bell. The ownership watcher is already in the idle baseline.
+# One data worker, its X connection and its cancellation bell, and a thread that reads or writes a file at the same time
+# and ends by itself. The ownership watcher is already in the idle baseline.
 RAPID_PASTES = 16
-PASTE_HANDLES = (1, 2)
+PASTE_HANDLES = (2, 2)
 # What an idle viewer may take over and above its calm idle, in CPU ms and scheduling slices, per sample.
 IDLE_SLACK_MS = 3
 IDLE_SLACK_SLICES = 20
@@ -4755,6 +4764,10 @@ def idle(pid, seconds=.75):
             stats[task] = int(ns), int(slices)
         return stats
 
+    # An open work panel draws as each minute of the clock ends, when its times read otherwise.
+    left = 60 - time.time() % 60
+    if left < seconds + .1:
+        time.sleep(left + .5)
     start = sample()
     time.sleep(seconds)
     end = sample()
@@ -5415,6 +5428,8 @@ def case_paste(s):
     run.look("03-pasted", ASKS, focused=2, picked=-1, note=True, typing=True, written=True)
     run.keys("Return")
     run.answered("obj_note", note=CLIPBOARD_TEXT)
+    # Kept, as this and the next answer are, so that the host does not archive it while the viewer's idle is measured.
+    rpc(s.endpoint, "object.update", id="obj_note", props=dict(keep=True))
     rows = ASKS - 1
     run.look("04-the-next-ask", rows, focused=2)
 
@@ -5430,7 +5445,7 @@ def case_paste(s):
     run.look("08-escape-while-the-owner-stalls", rows, focused=2, picked=-1, note=True, typing=False)
     calm, stalled = (frames[f"{s.name}-{name}"]["first_verified_capture_ms"]
                      for name in ("06-escape", "08-escape-while-the-owner-stalls"))
-    require(stalled < STALLED_ESCAPE_MS * load_factor(), f"Esc took {stalled} ms behind a stalled paste, against {calm} ms without")
+    require(stalled < calm + STALLED_ESCAPE_MS * load_factor(), f"Esc took {stalled} ms behind a stalled paste, against {calm} ms without")
     # Esc ended the stretch of typing that the paste was for, and its read with it. The owner goes on, and answers a
     # read whose window has gone, which xclip takes for an error and exits on: its text lands nowhere, and another owner
     # takes the clipboard. The note typed into again is the user's.
@@ -5443,6 +5458,7 @@ def case_paste(s):
     run.look("09-typed-without-the-late-paste", rows, focused=2, picked=-1, note=True, typing=True, written=True)
     run.keys("Return")
     run.answered("obj_both", note="typed")
+    rpc(s.endpoint, "object.update", id="obj_both", props=dict(keep=True))
     run.exact(run.await_updates(2)[1], "obj_both", 1, note="typed")
     run.look("10-the-next-ask", rows - 1, focused=2)
 
@@ -6641,6 +6657,11 @@ def go_to_state(window, image):
                 focused=focused[0] if focused else None)
 
 
+def dialog_open(window, image):
+    """Whether a dialog, or the field of Go to or Find, is over the board."""
+    return scrimmed(window, image) or go_to_state(window, image) is not None
+
+
 def switcher_state(window, image):
     """The open board switcher's panel, its filter, and its rows top to bottom as drawn, with the row the cursor is on
     and those that say Active; None when it is closed.
@@ -6948,8 +6969,18 @@ def prove_switcher(box, viewer, easld, receipt, save):
             return image.crop(observations["tab"])
 
         # An empty host: a neutral notice, and nothing read but the list of its boards.
-        first = frame(window, receipt, "switcher-01-empty-host", empty(), started)
+        frame(window, receipt, "switcher-01-empty-host", empty(), started)
         linked(1)
+
+        def unlit(image):
+            state = empty()(image)
+            left, top, _, bottom = state["notice"]
+            require(not any(match(image.getpixel((left + 10, y)), "focus") for y in range(top + 8, bottom - 8)), "a row is still lit")
+            return state
+
+        # The pointer rests on the notice as the window opens. What it lights goes dark once it leaves.
+        park()
+        first = frame(window, receipt, "switcher-01-pointer-away", unlit, started)
         quiet("idle on an empty host", 2)
         # R lists them again over a new link, which starts once the last one has ended.
         press("r")
@@ -7328,7 +7359,7 @@ OTHER_BOARD = "brd_07e40000000000000000"
 OTHER_CARDS = [card("obj_other", "note", (40, 40, 300, 160), 1, 1, title="Another window", markdown="It takes keys.")]
 # The inspector as src/inspector.rs draws it: a panel INSPECTOR_WIDTH wide, or the window's width less its 12 px margins
 # if that is less, centered, with its top edge INSPECTOR_TOP below the window's, over the scrim of the switcher and of
-# Find, which draws its panel as the switcher does.
+# Find, which draws its panel as Go to does.
 INSPECTOR_TOP = 40
 INSPECTOR_WIDTH = 640
 # All that the viewer may send while it finds, inspects, copies, and switches boards.
@@ -7414,14 +7445,14 @@ SAVED_CARDS = [
         "saffron", asker=dict(name="Astra")),
 ]
 # What the window's thread may take, in CPU ms, to inspect the 21.8 MB note and to copy it, and to inspect each ask,
-# the group, and the tabbed note, each with the frame it draws.
-INSPECT_UI_MS = 25
+# the group, and the tabbed note, each with the frame it draws. The dearest is the group, whose 2,340 lines that show are
+# all different: 25 ms on a GitHub runner. A sheet that laid out all of a text would take several times that for the log.
+INSPECT_UI_MS = 40
 # A group of 599 members whose title is 128 KiB, its last word the one Find matches its members by, as the review of
 # Find found it: Find copied the title into each member's entry, and the viewer's resident memory grew by 80 MiB as
 # Find opened. It may grow by FIND_RSS_KIB at most, from the board as the viewer draws it once it has taken a key. The
 # first key a viewer takes, which GPUI draws twice for as its input turns to the keyboard, grows the viewer's resident
-# memory by some 4.5 MiB even when it changes nothing on screen, as Home does: lavapipe pages in a third window-sized
-# buffer, 2,476 KiB of shared memory, and some 1.6 MiB of anonymous memory. Home takes that key and draws the board the
+# memory by some 1.6 MiB even when it changes nothing on screen, as Home does. Home takes that key and draws the board the
 # same. That frame draws the tiles a few at a time, as they have a new zoom, and the next ones all at once, as Find's do.
 CONVOY_BOARD = "brd_c0ffee00000000000000"
 CONVOY_TITLE = "W" * (128 * 1024) + " convoy"
@@ -7431,13 +7462,14 @@ CONVOY_CARDS = [
     *(card(id, "note", (n % 30 * 400, n // 30 * 300, 300, 200), n + 1, 1, title=f"member {n}", markdown="")
       for n, id in enumerate(CONVOY_MEMBERS)),
 ]
-FIND_RSS_KIB = 4 * 1024
+# Find draws ten rows with their icons, for which GPUI makes room in another texture.
+FIND_RSS_KIB = 5 * 1024
 # As the review of Find found it: 599 cancelled asks that name one terminal, whose name is 128 KiB, by `asker.tile`, and
 # no name of their own. Find copied the terminal's name into each ask's entry, and the viewer's resident memory grew by
 # 78 MiB as Find opened. Each ask is 10 px taller than the one before it, by tens, so that the selection ring's height
-# tells which one Enter selects once Page Down and Page Up have moved the cursor FIND_PAGE rows at a time, the rows that
-# Find's list shows whole, as src/find.rs has it: 336 px of 46 px rows. The viewer drew all the asks anew for each key,
-# which took the window's thread 98 to 161 ms; it may take VOYAGER_UI_MS.
+# tells which one Enter selects once Page Down and Page Up have moved the cursor FIND_PAGE rows at a time, one less than
+# Find's list shows, as src/find.rs has it. The viewer drew all the asks anew for each key, which took the window's
+# thread 98 to 161 ms; it may take VOYAGER_UI_MS.
 VOYAGER_BOARD = "brd_5a11ed00000000000000"
 VOYAGER_NAME = "W" * (128 * 1024) + " voyager"
 VOYAGER_CARDS = [
@@ -7447,7 +7479,7 @@ VOYAGER_CARDS = [
            question=f"Ask {n}?", status="cancelled", asker={"tile": "obj_voyager"})
       for n in range(599)),
 ]
-FIND_PAGE = 7
+FIND_PAGE = 9
 VOYAGER_UI_MS = 20
 # As the review of the inspector found it: once the host cancelled and archived an ask under the sheet, the sheet lost
 # who asked it, and Copy took only its question, though board.get still had its asker, option and reason. The sheet
@@ -7497,8 +7529,9 @@ def inked_columns(image, box):
 
 
 def rss_kib(pid):
-    """The process's resident memory, in KiB."""
-    return int(re.search(r"^VmRSS:\s+(\d+) kB$", Path(f"/proc/{pid}/status").read_text(), re.M)[1])
+    """The process's resident memory without what it shares, in KiB: lavapipe shares each of its window-sized buffers
+    with the display, and has a third one from some frame on."""
+    return int(re.search(r"^RssAnon:\s+(\d+) kB$", Path(f"/proc/{pid}/status").read_text(), re.M)[1])
 
 
 def least_rss_kib(proc, press, key):
@@ -7621,14 +7654,14 @@ def prove_request_limit(box, stack, viewer, saved, receipt):
         frame(window, receipt, name, check, started)
 
     def board(image):
-        require(not scrimmed(window, image), "a dialog is open")
+        require(not dialog_open(window, image), "a dialog is open")
         headers = sum(match(rgb, "header") for rgb in image.crop((0, 0, window.width, window.canvas_height))
                       .reduce(4).getdata())
         require(headers >= 200, f"the saved board shows {headers} sampled header pixels")
         return dict(header_samples=headers)
 
     def found(image):
-        state = switcher_state(window, image)
+        state = go_to_state(window, image)
         require(state is not None and len(state["rows"]) == 1, "Find does not show one row")
         return dict(rows=state["rows"])
 
@@ -7763,7 +7796,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             centered on the canvas, or `offset` px from its center, for "centered", one (w, h) px and so centered for a
             pair, or any for "any"."""
             def check(image):
-                require(not scrimmed(window, image), "a dialog is open")
+                require(not dialog_open(window, image), "a dialog is open")
                 if tile_pixel is not None:
                     require(match(image.getpixel(tile_pixel), "body"), "the fitted tile has not painted")
                 ring = canvas_outline(image, window.width, window.canvas_height)
@@ -7788,13 +7821,13 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             """Capture until Find shows `rows` rows, or any number for None, with the cursor on row `focused`, on a
             neutral panel, and with typed text in its filter if `filtered`, or none if it is False."""
             def check(image):
-                state = switcher_state(window, image)
+                state = go_to_state(window, image)
                 require(state is not None, "Find is closed")
                 require(rows is None or len(state["rows"]) == rows, f"{len(state['rows'])} rows, expected {rows}")
                 require(state["focused"] == focused, f"the cursor is on row {state['focused']}, expected {focused}")
-                left, top, right, bottom = panel = tuple(state["panel"])
-                # What is under it shows through its edge.
-                require(tinted(image, (left + 2, top + 2, right - 2, bottom - 2)) == 0, "Find's panel is tinted")
+                left, _, right, _ = state["panel"]
+                top, bottom = state["filter"]
+                require(tinted(image, (left + 2, top, right - 2, bottom)) == 0, "Find's field is tinted")
                 require(inspector_state(window, image) is None, "the inspector is open under Find")
                 ink = typed_ink(image, state)
                 require(filtered is None or (ink > 0) == filtered, f"Find's filter has {ink} pixels of typed text")
@@ -8049,17 +8082,19 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         finding("find-07w-slash-let-go-and-pressed-again-behind-the-keyboards-return-types-itself", rows=1,
                 filtered=True)
         press("Escape")
-        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
+        # On its title: on its text the keys would go into it.
+        title = window.width // 2, window.canvas_height // 2 - 87
+        act("mousemove", "--window", window.id, *title, "click", 1)
         board_view("find-07x-a-click-selects-the-far-note", selected=(300, 200))
         refocused("keydown", "space", "keyup", "space", "sleep", 0.02, "key", "g")
         act("mousemove", "--window", window.id, 20, 300, "click", 1)
         board_view("find-07y-space-let-go-before-g-behind-the-keyboards-return-a-click-selects-nothing")
-        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
+        act("mousemove", "--window", window.id, *title, "click", 1)
         board_view("find-07z-a-click-selects-the-far-note-again", selected=(300, 200))
         refocused("keydown", "space", "keydown", "x", "keyup", "space", "keyup", "x")
         act("mousemove", "--window", window.id, 20, 300, "click", 1)
         board_view("find-07za-space-let-go-before-x-behind-the-keyboards-return-a-click-selects-nothing")
-        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
+        act("mousemove", "--window", window.id, *title, "click", 1)
         board_view("find-07zb-a-click-selects-the-far-note-once-more", selected=(300, 200))
         refocused("keydown", "space", "keydown", "ctrl", "keyup", "space", "keyup", "ctrl")
         act("mousemove", "--window", window.id, 20, 300, "click", 1)
@@ -8113,8 +8148,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         # the click too now, and a release after it waits for it. Live, then queued, each drag pans the far note by
         # (85, 35) px, there and back.
         x, y = window.width // 2, window.canvas_height // 2
-        # On its title: on its text the keys would go into it.
-        act("mousemove", "--window", window.id, x, y - 87, "click", 1)
+        act("mousemove", "--window", window.id, *title, "click", 1)
         board_view("find-07zl-a-click-selects-the-far-note", selected=(300, 200))
 
         def drag(dx, dy):
@@ -8181,7 +8215,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             require(state is not None, "the drawer is closed")
             require(state["focused"] == 0, f"the ask is not highlighted: {state}")
             require(any(option["picked"] for option in state["options"]), "A did not pick an option")
-            require(not scrimmed(window, image), "a dialog is open")
+            require(not dialog_open(window, image), "a dialog is open")
             return dict(focused=state["focused"])
 
         shot("find-23-a-answers-in-the-drawer", drawer_answering)
@@ -8286,7 +8320,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         def switched():
             require(loads(perf_board) == 1, "the perf board has not loaded")
             image = layout.check(window, layout.opens(window))
-            require(not scrimmed(window, image), "a dialog is open")
+            require(not dialog_open(window, image), "a dialog is open")
             return image
 
         until("find-33-the-switch-closes-the-inspector", proc, switched).save(
@@ -8563,14 +8597,12 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             last = {}
 
             def check(image):
-                state = switcher_state(window, image)
+                state = go_to_state(window, image)
                 require(state is not None, "Find is closed")
                 left, _, right, _ = state["panel"]
                 top, bottom = state["filter"]
-                # The field's edge, the ring's color, then its 8 px padding, along its middle.
-                ring = [x for x in range(left, right) if match(image.getpixel((x, (top + bottom) // 2)), "ring")]
-                require(len(ring) >= 2, "Find's filter has no edge")
-                area = (ring[0] + 9, top, ring[-1] - 8, bottom)
+                # Past the magnifier, up to the padding at the panel's right.
+                area = (left + 37, top, right - 12, bottom)
                 crop = image.crop(area)
                 previous, last["crop"] = last.get("crop"), crop
                 require(previous is not None and identical(previous, crop), "the filter is still changing")
@@ -8736,7 +8768,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
 
         def every_member(image):
             """Find lists the group and, after it, the members that only its title matches."""
-            state = switcher_state(window, image)
+            state = go_to_state(window, image)
             require(state is not None and len(state["rows"]) >= 5 and typed_ink(image, state) > 0,
                     "Find does not list the group's members by its title")
             return dict(panel=state["panel"], rows=state["rows"], focused=state["focused"])
@@ -8790,7 +8822,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             """Find lists more rows than it shows, with typed text, and the cursor on the row in view of index `row`,
             -1 for the last."""
             def check(image):
-                state = switcher_state(window, image)
+                state = go_to_state(window, image)
                 require(state is not None and len(state["rows"]) >= FIND_PAGE and typed_ink(image, state) > 0,
                         "Find does not list the terminal's asks by its name")
                 focused = range(len(state["rows"]))[row]
@@ -8838,6 +8870,8 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         board_view("find-92-enter-selects-2-mango-go-go", selected=(round(320 * zoom), round(180 * zoom)))
         press("slash")
         finding("find-93-find-over-the-marks", rows=len(OVERLAP_CARDS), filtered=False)
+        # The mark of the jump behind Find would count for the first key.
+        jump_faded(proc)
         marks_ms = []
         for step in range(5):
             quiet(proc)
@@ -9006,8 +9040,9 @@ class CanvasEdits:
 
     def replay(self, action, step):
         req = self.sent(f"board.{action}")
-        require(req["params"] == dict(board=self.board, viewer=step["viewer"], step=step["step"]),
-                f"{action} did not replay the intended step: {req}")
+        require(req["params"].keys() - {"until"} == {"board", "viewer", "after"} and
+                (req["params"]["board"], req["params"]["viewer"]) == (self.board, step["viewer"]),
+                f"{action} did not ask for the board's last change: {req}")
 
     def act(self, *args):
         self.started = time.monotonic()
@@ -9024,14 +9059,14 @@ class CanvasEdits:
         x, y = self.origin
         return x + rect[0] + dx, y + rect[1] + dy
 
-    def look(self, label, rect, *, selected=True, knobs=None, drawer=False, stale=None, members=()):
+    def look(self, label, rect, *, selected=True, typed=False, knobs=None, drawer=False, stale=None, members=()):
         x, y = self.point(rect, 0, 0)
         w, h = rect[2:]
 
         def check(image):
             require(not scrimmed(self.window, image), "a modal is open")
             width = self.window.width - (300 if drawer else 0)
-            ring = canvas_outline(image, width, self.window.canvas_height)
+            ring = canvas_outline(image, width, self.window.canvas_height, color="ring" if typed else "selected")
             if selected:
                 # The ring of a shape runs 4 px clear of its own line.
                 require(ring is not None and any(max(abs(a - b) for a, b in zip(ring, (x - gap, y - gap, x + w + gap, y + h + gap)))
@@ -9083,7 +9118,7 @@ class CanvasEdits:
 
     def modal(self, label, kind):
         def check(image):
-            state = switcher_state(self.window, image) if kind == "Find" else inspector_state(self.window, image)
+            state = go_to_state(self.window, image) if kind == "Find" else inspector_state(self.window, image)
             require(state is not None, f"{kind} did not open")
             return dict(modal=kind)
 
@@ -9353,8 +9388,13 @@ def prove_edit(box, viewer, easld, receipt, save):
                               lambda: [row["request"] for row in relay_traffic()])
             current = run.snapshot()
             run.look("01-fit-from-persisted-socket-edits", original, selected=False, knobs=False)
-            run.act("key", "ctrl+z")
-            run.unchanged("new viewer cannot undo socket edit", current)
+            # The last change on the board was the other window's.
+            for chord, action, frame in (("ctrl+z", "undo", translated(original, (-18, -12))),
+                                         ("ctrl+shift+z", "redo", original)):
+                run.act("key", chord)
+                run.sent(f"board.{action}")
+                current = run.changed(f"{action} the socket window's edit", current, {EDIT_TILE: frame})
+                run.look(f"01-{action}-from-another-window", frame, selected=False, knobs=False)
             delta = (64, 54)
             moved = translated(original, delta)
             run.drag(run.point(original, 16, 12), *delta)
@@ -9384,13 +9424,16 @@ def prove_edit(box, viewer, easld, receipt, save):
             run.act("key", "r")
             run.look("07-reconnect-keeps-host-geometry", moved, stale=False, knobs=False)
             run.act("key", "ctrl+z")
-            run.unchanged("reconnect clears viewer history", current)
+            run.replay("undo", step)
+            current = run.changed("undo after a reconnect", current, {EDIT_TILE: original})
             run.window.quit()
             run.detail["writes"] = run.writes()
         relays = [json.loads(line) for line in calls.read_text().splitlines()]
         require([call["args"] for call in relays] == [SSH_ARGS + [SSH_SOCKET_WORDS[None]]] * 2, f"relay calls: {relays}")
-        write_pids = {row["pid"] for row in relay_traffic() if row["request"]["method"] not in (*READS, "board.list")}
-        require(write_pids == {relays[0]["pid"]}, "a retry sent edits or started an extra relay")
+        # Of what was pressed without a link nothing is sent later: only the undo after it.
+        later = [row["request"]["method"] for row in relay_traffic()
+                 if row["pid"] != relays[0]["pid"] and row["request"]["method"] not in (*READS, "board.list")]
+        require(later == ["board.undo"], f"a retry sent edits or started an extra relay: {later}")
         require(all(not Path(f"/proc/{relay['pid']}").exists() for relay in relays), "a relay outlived its viewer")
         run.detail["relay"] = dict(args=relays[0]["args"], writes=run.count, reaped=True, reconnects=1)
 
@@ -9575,7 +9618,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     # A new note is on the board at once and takes every key, also the board's own.
     create, made = run.create(current)
     rect = tuple(made["frame"][key] for key in "xywh")
-    run.look("02-new-note", rect)
+    run.look("02-new-note", rect, typed=True)
     letters = "q b e n h 1 /"
     before = ui_cpu_ms(pid)
     run.typed(letters)
@@ -9583,7 +9626,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     quiet(run.proc)
     perf["typing_ui_ms_per_key"] = round((ui_cpu_ms(pid) - before) / len(letters), 2)
     require(perf["typing_ui_ms_per_key"] < NOTES_UI_MS, f"typing took {perf['typing_ui_ms_per_key']} ms a key")
-    run.look("03-typed", rect)
+    run.look("03-typed", rect, typed=True)
     editing = perf["typing_idle"] = idle(pid)
     require(editing["cpu_ms"] <= calm["cpu_ms"] + IDLE_SLACK_MS * load_factor()
             and editing["slices"] <= 2 * calm["slices"] + IDLE_SLACK_SLICES * load_factor(),
@@ -9599,15 +9642,13 @@ def prove_notes_socket(run, wire, root, clipboard):
     _, empty = run.create(before)
     run.delete("a new note left empty goes again", "Escape", empty["id"], opening)
 
-    # A click in the text of the selected note types there, and a click elsewhere keeps it.
+    # A click in the text of a note types there, and a click elsewhere keeps it.
     spot, clear = run.point(NOTES_KEEP_FRAME, 9, 40), run.point(NOTES_CLEAR, 0, 0)
     before = run.snapshot()
     run.mouse(spot, "click", 1)
-    run.look("04-selected", NOTES_KEEP_FRAME)
-    time.sleep(.6)  # Two clicks close together are a double click, which selects a word.
-    run.mouse(spot, "click", 1)
+    run.look("04-a-click-types", NOTES_KEEP_FRAME, typed=True)
     run.typed("So ")
-    run.look("05-typed-where-it-was-clicked", NOTES_KEEP_FRAME)
+    run.look("05-typed-where-it-was-clicked", NOTES_KEEP_FRAME, typed=True)
     run.unchanged("typing in a note", before)
     note = run.note(NOTES_KEEP)
     run.mouse(clear, "click", 1)
@@ -9619,7 +9660,6 @@ def prove_notes_socket(run, wire, root, clipboard):
     # What is typed and taken back again writes nothing.
     before = run.snapshot()
     run.mouse(spot, "click", 1)
-    run.act("key", "Return")
     run.typed("xy")
     run.act("key", "--delay", 20, "BackSpace", "BackSpace", "Escape")
     run.unchanged("a text that is as it was", before)
@@ -9631,7 +9671,7 @@ def prove_notes_socket(run, wire, root, clipboard):
         agents = "agent 1" if label == "mine" else "agent 2"
         rpc(run.endpoint, "object.update", board=run.board, id=NOTES_KEEP, props=dict(markdown=agents))
         time.sleep(SETTLE_S)
-        run.look(f"07-changed-by-someone-else-{label}", NOTES_KEEP_FRAME)
+        run.look(f"07-changed-by-someone-else-{label}", NOTES_KEEP_FRAME, typed=True)
         before = run.snapshot()
         run.unchanged(f"two texts write nothing, {label}", before)
         if label == "mine":
@@ -9672,7 +9712,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     run.typed(" typed")
     until("the long note is read", run.proc, lambda: require(
         any(req["params"] == dict(board=run.board, id=NOTES_LONG) for req in reads()), "not yet"))
-    run.look("09-long-typed-at-its-end", NOTES_LONG_FRAME)
+    run.look("09-long-typed-at-its-end", NOTES_LONG_FRAME, typed=True)
     # What is typed after a paste stays after it, and leaving waits for the paste and then writes once.
     os.kill(owner.pid, signal.SIGSTOP)
     run.act("key", "ctrl+v")
@@ -9701,7 +9741,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     quiet(run.proc)
     perf["big_note_ui_ms_per_key"] = round((ui_cpu_ms(pid) - before) / 4, 1)
     require(perf["big_note_ui_ms_per_key"] < NOTES_UI_MS, f"a big note took {perf['big_note_ui_ms_per_key']} ms a key")
-    run.look("10-big-typed-at-its-end", NOTES_BIG_FRAME)
+    run.look("10-big-typed-at-its-end", NOTES_BIG_FRAME, typed=True)
     run.save_whole("big note edit", listed, opening, NOTES_BIG_TEXT + "!!!!!!")
 
     # A group's title and the text of a shape are typed in place too.
@@ -9709,7 +9749,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     run.act("key", "e")
     run.act("key", "ctrl+a")
     run.typed("Crew")
-    run.look("11-group-title", NOTES_CREW_FRAME)
+    run.look("11-group-title", NOTES_CREW_FRAME, typed=True)
     crew = run.save("rename the group", run.note(NOTES_CREW), opening, keys=("Return",), title="Crew")
     run.undo("undo the rename", "ctrl+z", "undo", crew, lambda: run.holds("undo the rename", NOTES_CREW, title="Team"))
     run.mouse(run.point(NOTES_BOX_FRAME, 70, 1), "click", 1)
@@ -9729,7 +9769,7 @@ def prove_notes_socket(run, wire, root, clipboard):
             and row["frame"]["h"] >= 50, f"the box of a text does not follow it: {params}")
 
     note = run.note(NOTES_KEEP)
-    run.mouse(spot, "click", 1)
+    run.mouse(run.point(NOTES_KEEP_FRAME, 60, 10), "click", 1)
     gone = run.delete("delete the note", "Delete", NOTES_KEEP, opening)
     run.undo("undo the delete", "ctrl+z", "undo", gone,
              lambda: run.holds("undo the delete", NOTES_KEEP, markdown=note["props"]["markdown"]))
@@ -9841,7 +9881,7 @@ def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
         run.act("key", "--delay", 20, "Up", "ctrl+Left")
         run.typed("big ")
         run.act("key", "--delay", 20, "Home", *["shift+Right"] * 5)
-        run.look("03-five-characters-selected", TEXT_NOTE_FRAME)
+        run.look("03-five-characters-selected", TEXT_NOTE_FRAME, typed=True)
         run.typed("x")
         run.act("key", "--delay", 20, "Delete", "Down", "End", "ctrl+BackSpace")
         run.unchanged("editing in the middle of the text", current)
@@ -10186,7 +10226,7 @@ def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
             """Types in `xyz`, with the caret at its end."""
             run.mouse(run.point(TEXT_REFUSALS_FRAME, 80, 10), "click", 1)
             run.act("key", "e")
-            run.look(label, TEXT_REFUSALS_FRAME)
+            run.look(label, TEXT_REFUSALS_FRAME, typed=True)
 
         def back_by(label, asked, by):
             """Ctrl+A and Ctrl+C `by` seconds after `asked`: the cut `z` must be back by then."""
@@ -10423,8 +10463,6 @@ def prove_notes(box, viewer, easld, receipt, save):
                             lambda: [row["request"] for row in relay_traffic()])
             current = run.snapshot()
             run.look("01-fit-after-the-socket-notes", NOTES_KEEP_FRAME, selected=False)
-            run.act("key", "ctrl+z")
-            run.unchanged("a new viewer cannot undo the socket's notes", current)
             create, note = run.create(current)
             require(create["viewer"] != socket_viewer, "the socket and ssh windows used the same viewer history")
             run.typed("via ssh")
@@ -11213,12 +11251,12 @@ def prove_draw_tools_socket(run, wire, log):
         run.unchanged("host kept the agent's position after refusing Move", agent_snapshot)
     finally:
         wire.mute_events(False)
-    run.mouse(run.point(agent_frame, 30, 50), "click", 1)
+    run.mouse(run.point(agent_frame, 60, 10), "click", 1)
     run.look("draw-refused-move-still-armed", DRAW_LEFT_FRAME)
     pixels("refused-move-refreshed", (rejected_spot, "background"),
            (run.point(agent_frame, w - 10, h - 12), "body"))
     move_notice("refused-move", "v")
-    run.mouse(run.point(agent_frame, 30, 50), "click", 1)
+    run.mouse(run.point(agent_frame, 60, 10), "click", 1)
     run.look("draw-refused-move-disarmed", agent_frame, knobs=True)
     run.detail["refused_move"]["notice_visible_while_armed"] = True
     run.unchanged("refusal notice survives disarming Move", current)
@@ -12452,7 +12490,7 @@ def prove_large_images(box, stack, viewer, endpoint, reads, receipt):
             frame(window, receipt, f"images-large-{step}-tile-{i}", painted, started)
 
         with terminal_damage(window) as damage:
-            quiet(proc)
+            jump_faded(proc)
             damage()
             sample = idle(proc.pid, seconds=1)
             detail["idle"] = dict(sample, redraws=damage())
@@ -13017,7 +13055,8 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
     root.mkdir()
     endpoint = box.scratch / "note-links.sock"
     source, selected, target = "obj_links", "obj_selected", "obj_target"
-    rects = {source: (0, 0, 360, 240), selected: (480, 0, 400, 220), target: (480, 248, 400, 220)}
+    # The links are clear of the File menu, which covers the left of the board.
+    rects = {source: (520, 0, 360, 240), selected: (0, 0, 400, 220), target: (0, 248, 400, 220)}
     cards = [
         card(source, "note", rects[source], 1, 1, title="Links", markdown=(
             f"[Go to the target](easl:object/{target})\n[Go to the selected note](easl:object/{selected})")),
@@ -13038,6 +13077,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
             "note-link-keys", viewer, "--socket", endpoint, "--board", board, "--no-recent", env=env))
         window = Window(box, env, proc)
         dx, dy = (window.width - 880) // 2, sum(board_room(window)) // 2 - 234
+        links = dx + rects[source][0]
         perf = receipt["perf"] = dict(ui_ms={}, input_to_redraw_ms={}, stalls_ge_50ms=0)
         damage = stack.enter_context(terminal_damage(window))
 
@@ -13069,7 +13109,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
                     require(ring == (id == picked), f"{id}: unexpected selection ring ({ring})")
                 top = dy + TILE_HEADER + 10
                 focused = [row for row in range(2) if any(match(rgb, "focus") for rgb in image.crop(
-                    (dx + 9, top + row * 17 + 2, dx + 130, top + (row + 1) * 17 - 2)).getdata())]
+                    (links + 9, top + row * 17 + 2, links + 130, top + (row + 1) * 17 - 2)).getdata())]
                 require(focused == ([] if focus is None else [focus]), f"unexpected link focus {focused}")
                 return dict(selected=picked, focused_link=focus)
 
@@ -13085,7 +13125,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
             return image
 
         look("note-links-fit")
-        pick_source = ("mousemove", "--window", window.id, dx + 180, dy + 200, "click", 1)
+        pick_source = ("mousemove", "--window", window.id, links + 180, dy + 12, "click", 1)
         window.xdo(*pick_source)
         time.sleep(.3)
         picked = look("note-links-selected", source)
@@ -14676,7 +14716,7 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
 
         def history_kept_canvas_keys(label, *, rect=None):
             press("slash")
-            until(label, proc, lambda: require(scrimmed(window, window.capture()), "the canvas did not open Find"))
+            until(label, proc, lambda: require(go_to_state(window, window.capture()), "the canvas did not open Find"))
             press("Escape")
             look(label, entry, rect=rect, ready=True)
             require(page_keys() == {"y", "u"}, f"history sent typing to the browser: {page_keys()}")
@@ -14837,9 +14877,9 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         def shot(label, check):
             return frame(window, receipt, f"go-to-{label}", check, time.monotonic())
 
-        def picker(label, rows, *, typed=None, changed_from=(), state_of=go_to_state):
+        def picker(label, rows, *, typed=None, changed_from=()):
             def check(image):
-                state = state_of(window, image)
+                state = go_to_state(window, image)
                 require(state is not None and len(state["rows"]) == rows
                         and state["focused"] == (0 if rows else None),
                         f"expected {rows} choices with the first focused, got {state}")
@@ -14858,8 +14898,7 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         def landed(label, w, h, *, original=None, typing=False, beside=False):
             """A stop at `original`, or in the middle of the view, or where a new tile found room `beside` another."""
             def check(image):
-                require(not scrimmed(window, image) and go_to_state(window, image) is None,
-                        "a dialog still covers the board")
+                require(not dialog_open(window, image), "a dialog still covers the board")
                 dock_top = prompt_dock_top(image, window.canvas_height)
                 rect = original or ((window.width - w) / 2, (dock_top - h) / 2, w, h)
                 if beside:
@@ -14978,9 +15017,9 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+bracketleft")
         landed("back-to-terminal-without-typing", w, h, original=terminal_rect)
         press("slash")
-        picker("slash-opens-find-after-back", 2, state_of=switcher_state)
+        picker("slash-opens-find-after-back", 2)
         type_text(location)
-        picker("slash-find-does-not-offer-a-file", 0, state_of=switcher_state)
+        picker("slash-find-does-not-offer-a-file", 0)
         press("Escape")
         press("ctrl+bracketright")
         landed("forward-to-note", 280, 140)

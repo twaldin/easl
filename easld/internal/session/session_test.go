@@ -275,6 +275,27 @@ func TestSpawnReplacesASessionZmxFoundDead(t *testing.T) {
 	}
 }
 
+// A creator that gave up on a session it did start, as on a busy host, attaches to it again: until then
+// it has no labels, so that no viewer may show it.
+func TestSpawnAttachesAgainWhereTheCreatorGaveUp(t *testing.T) {
+	m, state := fixture(t)
+	first := m.Zmx + "-first"
+	script := "#!/bin/sh\nif [ \"$1\" = attach ] && [ ! -e '" + first + "' ]; then touch '" + first +
+		"'; echo pid=4242424 > \"$ZMX_DIR/canvas-obj_b\"; echo 'does not support labels'; exit 1; fi\n" +
+		"[ \"$1\" != attach ] || rm -f \"$ZMX_DIR/canvas-obj_b\"\nexec '" + m.Zmx + "' \"$@\"\n"
+	slow := m.Zmx + "-slow"
+	if err := os.WriteFile(slow, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m.Zmx = slow
+	if _, created, err := m.Spawn(SpawnRequest{Tile: "obj_b", Labels: map[string]string{HomeLabel: "mac-1"}}); err != nil || !created {
+		t.Fatalf("spawn: created %v, %v", created, err)
+	}
+	if got := record(t, state, "canvas-obj_b"); got["labels"][0] != "canvas.home=mac-1" {
+		t.Errorf("the session: %v", got)
+	}
+}
+
 // Kill ends the session and deletes zmx's log of it; a session that isn't there is `false`.
 func TestKillEndsTheSessionAndItsLog(t *testing.T) {
 	m, state := fixture(t)
@@ -492,8 +513,7 @@ func TestThePathIsAskedInTheSessionsDirectoryAndFramed(t *testing.T) {
 }
 
 // An rc file that hangs (even after closing its output) or fails doesn't hold the spawn: the
-// shell's group is ended at the deadline, and the command runs with the login shell's own PATH,
-// as before.
+// command runs with the login shell's own PATH, as before.
 func TestAHangingOrFailingRcStillSpawns(t *testing.T) {
 	for _, rc := range []string{"sleep 60", "exec >/dev/null; sleep 60", "exit 3"} {
 		home, tools := rcHome(t, rc)
@@ -511,6 +531,51 @@ func TestAHangingOrFailingRcStillSpawns(t *testing.T) {
 		if out := runs(t, args, env); !strings.Contains(out, "spawned\n") || strings.Contains(out, tools) {
 			t.Errorf("%s: printed %q", rc, out)
 		}
+	}
+}
+
+// A slow shell is asked once: a start that waited in vain leaves the answer to the next one, which
+// has it at once, until a startup file changes.
+func TestTheShellIsAskedOncePerDirectoryAndStartupFiles(t *testing.T) {
+	home, tools := rcHome(t, `echo asked >>"$HOME/asked"; while [ -e "$HOME/slow" ]; do sleep .05; done`)
+	slow := filepath.Join(home, "slow")
+	if err := os.WriteFile(slow, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{Shell: "/bin/bash", PathTimeout: 2 * time.Second}
+	env := []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+	if path := m.interactivePath(env, home); path != "" {
+		t.Errorf("a shell that is not done gave %q", path)
+	}
+	if err := os.Remove(slow); err != nil {
+		t.Fatal(err)
+	}
+	asked := func(want int) {
+		t.Helper()
+		var path string
+		for deadline := time.Now().Add(20 * time.Second); path == "" && time.Now().Before(deadline); {
+			path = m.interactivePath(env, home)
+		}
+		if !strings.HasPrefix(path, tools+":") {
+			t.Errorf("PATH %q, want %s first", path, tools)
+		}
+		if lines, _ := os.ReadFile(filepath.Join(home, "asked")); strings.Count(string(lines), "asked") != want {
+			t.Errorf("the shell was asked %d times, want %d", strings.Count(string(lines), "asked"), want)
+		}
+	}
+	asked(1)
+	asked(1)
+	rc := filepath.Join(home, ".bashrc")
+	body, err := os.ReadFile(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rc, append(body, "export PATH=\"$PATH:/more\"\n"...), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	asked(2)
+	if path := m.interactivePath(env, home); !strings.HasSuffix(path, ":/more") {
+		t.Errorf("PATH %q lacks what ~/.bashrc adds now", path)
 	}
 }
 

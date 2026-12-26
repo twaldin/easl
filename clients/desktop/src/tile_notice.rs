@@ -6,7 +6,7 @@ use super::{
     image_tiles::Art, pixels, short_line, style::control, terminal_view,
 };
 use crate::palette::{HAIRLINE, HEADER, HIGHLIGHT, INK, MUTED, RAISED, TILE, rgb, tint};
-use easl_desktop::{BoardObject, Frame, Kind, Problem};
+use easl_desktop::{BoardObject, Direction, Frame, Kind, Problem};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, div, prelude::*, relative,
 };
@@ -49,6 +49,7 @@ pub(super) const RETRY: Help = ("Retry", |viewer, id, _, cx| {
         viewer.browsers.retry_tile(object);
     }
     viewer.terminals.retry(id);
+    viewer.graphs.calls.again(id);
     cx.notify();
 });
 
@@ -82,9 +83,15 @@ impl Notice {
         Self { over, ..self }
     }
 
+    /// How high the line is that it has over the top of what the tile holds.
+    pub(super) fn strip(&self, zoom: f64, chrome: ChromeTextSize) -> f64 {
+        if self.over { f64::from(f32::from(chrome.px(STRIP * zoom as f32))) } else { 0. }
+    }
+
     /// The notice of `object`, whose tile is at `frame` and drawn at `zoom`.
     pub(super) fn draw(self, object: &BoardObject, frame: Frame, zoom: f64, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Drawn {
         let scale = zoom as f32;
+        let over = self.strip(zoom, chrome);
         let px = |length: f32| chrome.px(length * scale);
         let mut body = if object.kind == Kind::Browser { browser_tiles::local_body(frame, zoom) } else { image_body(frame, zoom) };
         // What the agent did before stays over what it does now.
@@ -101,7 +108,6 @@ impl Notice {
         };
         let about = self.about.map(|about| line(12., MUTED).text_ellipsis_start().child(ZoomText::new(short_line(&about), scale)));
         let help = self.help.map(|help| button(object, help, scale, chrome, cx));
-        let over = if self.over { f64::from(f32::from(px(STRIP))) } else { 0. };
         let place = div().absolute().left(pixels(body.x)).top(pixels(body.y)).w(pixels(body.w)).h(pixels(body.h.max(0.))).overflow_hidden();
         let element = if self.over {
             place.bg(tint(TILE, 0x90)).rounded_b(body_corner(zoom)).child(
@@ -149,7 +155,8 @@ fn button(
 impl Viewer {
     /// What the tile of `object` says in place of what it holds, if it cannot show that or it is nothing.
     pub(super) fn tile_notice(&self, object: &BoardObject, terminal: Option<&terminal_view::Card<'_>>) -> Option<Notice> {
-        if object.kind == Kind::Note && self.edits.texts.draft(&object.id).is_some() {
+        let texts = &self.edits.texts;
+        if object.kind == Kind::Note && (texts.typing(&object.id).is_some() || texts.draft(&object.id).is_some()) {
             return None;
         }
         if let Some(problem) = object.problem() {
@@ -168,10 +175,9 @@ impl Viewer {
             Kind::Changes => self.changes.notice(&object.id),
             Kind::Note => object.preview().is_none_or(|text| text.trim().is_empty()).then(|| Notice::empty("Empty note")),
             Kind::Browser => self.browser_trouble(object),
-            Kind::Diagram => match (object.knowledge(), object.full_text().and_then(|text| text.split_once('\n'))) {
-                (Some(graph), _) => Some(Notice::broken("Graph cannot be drawn").about(Some(graph.err()?.to_owned()))),
-                (None, Some((symbol, path))) => Some(Notice::empty(format!("Calls of {symbol}")).about(Some(path.to_owned()))),
-                (None, None) => Some(Notice::empty("Empty diagram")),
+            Kind::Diagram => match object.calls() {
+                Some(calls) => self.graphs.calls.notice(&object.id, calls),
+                None => Some(Notice::broken("Graph cannot be drawn").about(Some(object.knowledge()?.err()?.to_owned()))),
             },
             Kind::Terminal => {
                 let card = terminal?;
@@ -195,6 +201,10 @@ impl Viewer {
             Kind::Changes => self.changes.waits(&object.id) && changes_tiles::Layout::new(object, frame, zoom).is_some(),
             Kind::Terminal if self.terminals.card(&object.id)?.connecting() => return Some("Connecting…".into()),
             Kind::Note => object.listed_start(),
+            Kind::Diagram => return object.calls().filter(|calls| calls.graph.is_none()).map(|calls| match calls.spec.aim.direction {
+                Direction::Incoming => "Finding callers…".into(),
+                Direction::Outgoing | Direction::Both => "Finding calls…".into(),
+            }),
             _ => false,
         };
         waits.then(|| self.web.progress(object).unwrap_or("Loading…".into()))

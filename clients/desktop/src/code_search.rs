@@ -3,7 +3,7 @@
 
 use easl_desktop::{Symbol, expand_tabs};
 use regex::Regex;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::LazyLock;
 
 /// The most matches a search for references lists, and takes from any one file.
@@ -222,6 +222,48 @@ pub(super) fn outline(text: &str, extension: &str) -> Vec<Symbol> {
     symbols
 }
 
+/// The innermost declaration of a file with this extension that `lines` are in, after the types that hold
+/// it, as `Outer.inner`: by what lines look to declare, and by their indents. `text` gives a line, counted
+/// from 1, if it is known.
+pub(super) fn enclosing<'a>(lines: RangeInclusive<usize>, extension: &str, text: impl Fn(usize) -> Option<&'a str>) -> Option<String> {
+    let blank = |line: &str| line.trim().is_empty();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    // What ends a block, or the head of one, is of the declaration above it at the same indent.
+    let level = |line: &str| {
+        let code = line.trim_start();
+        indent(line) + usize::from(code.starts_with(['}', ')', ']', '{']) || code.starts_with("where") || code.trim_end() == "end")
+    };
+    let (start, mut end) = lines.into_inner();
+    if start == end && blank(text(start)?) {
+        end = (start..).take_while(|line| text(*line).is_some_and(blank)).last()? + 1;
+    }
+    let mut within = (start + 1..=end).filter_map(&text).filter(|line| !blank(line)).map(level).min().unwrap_or(usize::MAX);
+    // The names around the lines, innermost first, and whether each holds members.
+    let mut around: Vec<(&str, bool)> = Vec::new();
+    for number in (1..=start).rev() {
+        let Some(line) = text(number).filter(|_| within > 0) else { break };
+        if blank(line) || indent(line) >= within {
+            continue;
+        }
+        let code = line.trim_start();
+        if extension == "rs" && (code.starts_with("impl ") || code.starts_with("impl<")) {
+            let named = code.split_once(" for ").map_or_else(|| {
+                code.strip_prefix("impl<").and_then(|rest| rest.split_once("> ")).map_or(&code[4..], |(_, rest)| rest)
+            }, |(_, rest)| rest);
+            around.extend(words(named).next().map(|name| (&named[name], true)));
+        } else if let Some((name, kind)) = declarations(line, extension).first() {
+            let holds = CONTAINERS.contains(kind);
+            if holds || number == start || !matches!(*kind, "constant" | "variable" | "static") {
+                around.push((name, holds));
+            }
+        }
+        within = within.min(level(line));
+    }
+    let inner = around.iter().rposition(|(_, holds)| !holds).unwrap_or(0);
+    let names: Vec<_> = around.get(inner..)?.iter().rev().map(|(name, _)| *name).collect();
+    (!names.is_empty()).then(|| names.join("."))
+}
+
 /// A line of a file, by its path from the folder searched, that holds the name searched for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Match {
@@ -359,6 +401,23 @@ mod tests {
         let python = "class Queue:\n    \"\"\"A\n    class of its own\n    \"\"\"\n    def push(self):\n        def later(): pass\nif X:\n    y = 1\nLIMIT = 3\n";
         let list: Vec<_> = outline(python, "py").into_iter().map(|s| (s.name, s.line, s.depth)).collect();
         assert_eq!(list, [("Queue".into(), 1, 0), ("push".into(), 5, 1), ("LIMIT".into(), 9, 0)]);
+    }
+
+    #[test]
+    fn lines_are_named_by_the_declaration_that_holds_all_of_them() {
+        let rust = "const LIMIT: u32 = 3;\n\nimpl<T> Area for Shape<T>\nwhere T: Copy,\n{\n    fn area(\n        &self,\n    ) -> u32 {\n        let side = self.side;\n        if side > LIMIT {\n            return 0;\n        }\n\n        side * side\n    }\n\n    fn next(&self) {}\n}\n";
+        let text: Vec<_> = rust.lines().collect();
+        let named = |lines| enclosing(lines, "rs", |line| text.get(line - 1).copied());
+        for (lines, name) in [
+            (1..=1, Some("LIMIT")), (2..=2, None), (3..=3, Some("Shape")), (5..=5, Some("Shape")), (6..=6, Some("Shape.area")),
+            (9..=9, Some("Shape.area")), (11..=11, Some("Shape.area")), (13..=13, Some("Shape.area")), (15..=15, Some("Shape.area")),
+            (6..=15, Some("Shape.area")), (14..=17, Some("Shape")), (16..=16, Some("Shape")), (1..=3, None),
+        ] {
+            assert_eq!(named(lines.clone()).as_deref(), name, "{lines:?}");
+        }
+        let python = "class Cart:\n    def total(self):\n        def price(line):\n            return line\n        return 0\n";
+        let text: Vec<_> = python.lines().collect();
+        assert_eq!(enclosing(4..=4, "py", |line| text.get(line - 1).copied()).as_deref(), Some("Cart.total"));
     }
 
     #[test]

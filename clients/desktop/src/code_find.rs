@@ -1,15 +1,13 @@
 //! Find in a Code tile: every place in its file that holds what is typed, how many there are, and the
 //! bar that goes through them.
 
-use super::super::style::floating;
+use super::super::style::TileFindBar;
 use super::super::tile_frame::control;
-use super::super::zoom_text::ZoomText;
-use super::{CodeTiles, Entry, FONT, Layout, ROW, Viewer};
-use crate::palette::{FOUND, FOUND_CURRENT, INK, MUTED, SELECTED_TEXT, rgb};
-use crate::settings;
+use super::{CodeTiles, Entry, Layout, Viewer};
+use crate::palette::{FOUND, FOUND_CURRENT};
 use crate::viewer::icons::{self, Icon};
 use easl_desktop::{CODE_WINDOW, CodeRequest, code_preview};
-use gpui::{Context, Div, MouseButton, MouseDownEvent, SharedString, Stateful, Task, div, prelude::*, px};
+use gpui::{Context, Div, MouseButton, MouseDownEvent, SharedString, Stateful, Task, prelude::*, px};
 use regex::{Regex, RegexBuilder};
 use std::{collections::BTreeMap, future::pending, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
@@ -18,12 +16,6 @@ use unicode_segmentation::UnicodeSegmentation;
 const MOST: usize = 10_000;
 /// The longest text it looks for, in bytes.
 const LONGEST: usize = 512;
-/// The size of the bar and how far it is from the edges of the text, at 100%.
-const WIDTH: f64 = 300.;
-const HEIGHT: f64 = 30.;
-const MARGIN: f64 = 8.;
-/// What the bar has beside its field.
-const BESIDE: f64 = 146.;
 
 /// A line, counted from 1, and a byte in it.
 type Spot = (usize, usize);
@@ -158,9 +150,7 @@ impl Find {
 
     /// The bar at the right over the first rows of the tile.
     pub(super) fn bar(&self, layout: Layout, cx: &Context<Viewer>) -> Stateful<Div> {
-        let zoom = layout.zoom as f32;
-        let px = |length: f64| px(length as f32 * zoom);
-        let wide = WIDTH.min(layout.rows.w / layout.zoom - 2. * MARGIN);
+        let bar = TileFindBar::new(layout.rows.w, layout.zoom);
         let id = self.id.clone();
         let press = |act: fn(&mut Viewer, &mut Context<Viewer>)| {
             let id = id.clone();
@@ -173,25 +163,12 @@ impl Find {
             })
         };
         let button = |name: &'static str, icon: Icon, text: &'static str, act: fn(&mut Viewer, &mut Context<Viewer>)| {
-            control(name.into(), icon, text.into(), zoom, gpui::px(11.)).on_mouse_down(MouseButton::Left, press(act))
+            control(name.into(), icon, text.into(), bar.zoom, px(11.)).on_mouse_down(MouseButton::Left, press(act))
         };
-        // The end of what is typed shows, with the caret.
-        let long = self.query.chars().count() as f64 * f64::from(FONT) * 0.6 > wide - BESIDE - 12.;
-        let field = div().flex_1().min_w_0().overflow_hidden().flex().items_center().when(long, |field| field.justify_end())
-            .font_family(settings::mono());
-        let field = if self.query.is_empty() {
-            field.child("▏").child(div().text_color(rgb(MUTED)).child(ZoomText::new("Find", zoom)))
-        } else {
-            field.child(div().flex_none().when(self.replace, |text| text.bg(rgb(SELECTED_TEXT)))
-                    .child(ZoomText::new(self.query.clone(), zoom)))
-                .when(!self.replace, |field| field.child("▏"))
-        };
-        floating(div()).id("code-find").occlude().absolute().top(px(0.)).right(px(MARGIN)).w(px(wide)).h(px(HEIGHT))
-            .rounded(px(6.)).pl(px(10.)).pr(px(4.)).flex().items_center()
-            .font_family(settings::ui_font()).text_size(px(f64::from(FONT))).line_height(px(ROW)).text_color(rgb(INK))
+        bar.surface().id("code-find").top(px(0.))
             .on_mouse_down(MouseButton::Left, press(|_, _| {}))
-            .child(field)
-            .child(div().flex_none().px(px(6.)).text_color(rgb(MUTED)).child(ZoomText::new(self.status(), zoom)))
+            .child(bar.field(&self.query, self.replace))
+            .child(bar.count(self.status()))
             .child(button("code-find-previous", icons::UP, "Previous Match   Shift+Enter", |viewer, cx| viewer.step_code_find(true, cx)))
             .child(button("code-find-next", icons::DOWN, "Next Match   Enter", |viewer, cx| viewer.step_code_find(false, cx)))
             .child(button("code-find-close", icons::CLOSE, "Close   Esc", |viewer, _| viewer.code_input.find = None))
@@ -222,7 +199,7 @@ impl CodeTiles {
         let row = entry.wraps.get(&(line - 1)).map_or(0, |(starts, _)| starts.partition_point(|start| *start <= byte));
         let place = (line - 1) as f64 + row as f64 / entry.rows_of(line - 1);
         let (row, count) = (entry.between(now, place), layout.count as f64);
-        let covered = (HEIGHT * layout.zoom / layout.row()).ceil().min(count - 1.);
+        let covered = (f64::from(TileFindBar::new(layout.rows.w, layout.zoom).height()) / layout.row()).ceil().min(count - 1.);
         if row < covered || row + 1. > count {
             entry.target = Some(entry.moved(place, -(count / 3.).floor().max(covered)).max(0.));
             entry.direction = if row < covered { -1. } else { 1. };

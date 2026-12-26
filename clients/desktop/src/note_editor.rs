@@ -24,8 +24,8 @@ use crate::text_input::{
     self, Commit, Composition, Doc, Edit, Heard, Kept, Key, LINE, LINES, TextInput, Waiting, utf16_bytes,
 };
 use easl_desktop::{
-    BoardObject, Drawing, DrawingStyle, Edit as HostEdit, EditAction, EditOutcome, Frame, Kind, Link, NoteKind, NoteText,
-    Scene, ShapeKind, TransportError, write_edits,
+    BatchEdit, BoardObject, Drawing, DrawingStyle, EditAction, EditOutcome, Frame, Kind, NoteKind, NoteText,
+    Scene, ShapeKind, TransportError,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, EntityInputHandler, FontWeight, KeyDownEvent, Keystroke,
@@ -52,22 +52,21 @@ enum Subject {
     Arrow,
 }
 
-/// A drawing that was just made, whose label begins with the next letter.
+/// A drawing or a group that was just made, whose label begins with the next letter.
 pub(super) struct Fresh {
     step: u64,
     /// None until the host has it.
     pub(super) id: Option<String>,
-    frame: Frame,
-    drawing: Drawing,
-    style: DrawingStyle,
+    drawing: Option<(Frame, Drawing, DrawingStyle)>,
 }
 
 impl Fresh {
     pub(super) fn of(step: u64, action: &EditAction) -> Option<Self> {
         match action {
             EditAction::CreateDrawing { frame, drawing, style } if Subject::drawn(drawing).is_some() => {
-                Some(Self { step, id: None, frame: *frame, drawing: drawing.clone(), style: *style })
+                Some(Self { step, id: None, drawing: Some((*frame, drawing.clone(), *style)) })
             }
+            EditAction::Batch { edit: BatchEdit::Group { .. }, .. } => Some(Self { step, id: None, drawing: None }),
             _ => None,
         }
     }
@@ -332,6 +331,11 @@ impl NoteEditor {
     /// The text with a number for it that no other text has.
     pub(super) fn draft(&self) -> (&str, u64) {
         (self.text(), self.session << 32 | self.version)
+    }
+
+    /// The line that the caret is on, counted from 1.
+    pub(super) fn line(&self) -> usize {
+        self.text()[..self.doc.input().caret()].matches('\n').count() + 1
     }
 
     fn blank(&self) -> bool {
@@ -1035,9 +1039,8 @@ pub(super) struct Texts {
     pub(super) left: Vec<NoteEditor>,
     /// Those that lost to what someone else wrote, by the step whose undo brings each back.
     pub(super) let_go: HashMap<u64, NoteEditor>,
-    /// Where a press is on the text of a note, and whether that was selected already. A drag from there
-    /// selects text, and a click types there if it was.
-    pressed: Option<(Spot, bool)>,
+    /// Where a press is on the text of a note. A drag from there selects text, and a click types there.
+    pressed: Option<Spot>,
     /// A drag is under way, which began with the board as it is: nothing is written until it ends.
     pub(super) held: bool,
     pub(super) fresh: Option<Fresh>,
@@ -1068,7 +1071,7 @@ impl Texts {
         self.left.iter().find(|editor| editor.id() == Some(id))
     }
 
-    fn typing(&self, id: &str) -> Option<&NoteEditor> {
+    pub(super) fn typing(&self, id: &str) -> Option<&NoteEditor> {
         self.open.as_ref().filter(|editor| editor.id() == Some(id))
     }
 
@@ -1147,18 +1150,16 @@ impl Texts {
         self.let_go.clear();
     }
 
-    /// Writes what was left on a link of its own, as the window or its tab is about to go.
-    pub(super) fn write_last(&mut self, link: Link, scene: &Scene) -> Option<impl Future<Output = ()> + Send + use<>> {
+    /// The writes of what was left, as the window or its tab is about to go.
+    pub(super) fn last(&mut self) -> Vec<EditAction> {
         self.park();
         self.lost();
-        let edits: Vec<_> = self.left.iter_mut().filter_map(|editor| {
+        self.left.iter_mut().filter_map(|editor| {
             // What was on its way is refused if it landed, but a second note would not be.
             editor.unsure = editor.unsure.take().filter(|_| editor.base.is_none());
             editor.behind = false;
             editor.action()
-        }).zip(1..).map(|(action, step)| HostEdit { epoch: scene.epoch, viewer: "vw_last_texts".into(), step, action }).collect();
-        let opening = scene.opening.clone()?;
-        (!edits.is_empty()).then(|| write_edits(link, scene.board.clone(), opening, edits))
+        }).collect()
     }
 }
 
@@ -1253,12 +1254,12 @@ impl Viewer {
         }
         let opened = if let Some(object) = fresh.id.as_ref().and_then(|id| scene.object(id)).cloned() {
             self.edit_text(&object, None, window, cx)
-        } else if let Some(subject) = Subject::drawn(&fresh.drawing) {
+        } else if let Some((frame, drawing, style)) = fresh.drawing && let Some(subject) = Subject::drawn(&drawing) {
             let base = fresh.id.map(|id| Base { id, rev: 0, text: String::new() });
-            let mut editor = NoteEditor::new(subject, base, fresh.frame);
+            let mut editor = NoteEditor::new(subject, base, frame);
             editor.behind = editor.base.is_some();
             editor.sent = editor.base.is_none().then(|| Sent { step: fresh.step, text: String::new() });
-            (editor.drawing, editor.style, editor.selects) = (Some(fresh.drawing), fresh.style, true);
+            (editor.drawing, editor.style, editor.selects) = (Some(drawing), style, true);
             let room = self.make_room(&editor, None, window);
             if room {
                 self.type_in(editor, window, cx);
@@ -1269,6 +1270,8 @@ impl Viewer {
         };
         if opened {
             if let Some(editor) = &mut self.edits.texts.open {
+                // A group has a title from the start.
+                editor.apply(Edit::All);
                 editor.type_text(None, &letter);
             }
             self.show_text(window);
@@ -1649,7 +1652,7 @@ impl Viewer {
                     return true;
                 }
                 if clicks == 1 {
-                    self.edits.texts.pressed = Some((spot, selected));
+                    self.edits.texts.pressed = Some(spot);
                 }
                 false
             }
@@ -1657,9 +1660,9 @@ impl Viewer {
         }
     }
 
-    /// The press on the text of the selected note was no drag: it is typed in there.
+    /// The press on the text of a note was no drag: it is typed in there.
     pub(super) fn text_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((spot, true)) = self.edits.texts.pressed.take()
+        if let Some(spot) = self.edits.texts.pressed.take()
             && let Some(object) = self.edit_scene().and_then(|scene| scene.object(&spot.id)).cloned()
         {
             self.edit_text(&object, Some(spot), window, cx);
@@ -1668,7 +1671,7 @@ impl Viewer {
 
     /// The press on the text of a note became a drag, now at `at`: it selects text there.
     pub(super) fn text_select(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((spot, _)) = self.edits.texts.pressed.take() else { return };
+        let Some(spot) = self.edits.texts.pressed.take() else { return };
         let Some(object) = self.edit_scene().and_then(|scene| scene.object(&spot.id)).cloned() else { return };
         self.drag = None;
         let from = spot.at;
@@ -1805,7 +1808,7 @@ impl Viewer {
     pub(super) fn write_last_texts(&mut self) -> Option<impl Future<Output = ()> + Send + use<>> {
         self.leave_text();
         let (scene, live) = (self.scene.as_ref()?, self.live.as_ref()?);
-        self.edits.texts.write_last(live.link().clone(), scene)
+        self.edits.write_last(live.link().clone(), scene)
     }
 
     /// Selection and editor effects of an edit's verdict.
@@ -1827,7 +1830,7 @@ impl Viewer {
                     self.selection.install(scene);
                 }
             }
-            Finished::Edit | Finished::Closed(_) => {}
+            Finished::Edit | Finished::Closed(_) | Finished::Ends { .. } => {}
             Finished::Typed(id) => self.selection.select(&id),
         }
         // The board can show what was made before the host says so.
@@ -2152,6 +2155,34 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_note_or_a_title_shows_only_what_is_typed_from_the_first_letter() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+
+        with_keyboard_board(json!([
+            {"id": "obj_note", "type": "note", "rev": 1, "z": 0,
+             "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {"markdown": ""}},
+            {"id": "obj_group", "type": "group", "rev": 1, "z": 1,
+             "frame": {"x": 20, "y": 0, "w": 340, "h": 250}, "props": {"title": "Group", "members": ["obj_note"]}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let [note, group] = ["obj_note", "obj_group"].map(|id| viewer.scene.as_ref().unwrap().object(id).unwrap().clone());
+                assert!(viewer.tile_notice(&note, None).is_some());
+                assert!(viewer.edit_text(&note, None, window, cx));
+                assert!(viewer.tile_notice(&note, None).is_none());
+                press_viewer_key(viewer, window, cx, "escape");
+
+                let grouped = EditAction::Batch { rev: 1, edit: BatchEdit::Group { members: vec!["obj_note".into()] } };
+                viewer.edits.texts.fresh = Fresh::of(1, &grouped);
+                viewer.edits.texts.made(1, "obj_group");
+                assert!(viewer.label_fresh(&stroke("d"), window, cx));
+                assert_eq!(viewer.edits.texts.open.as_ref().unwrap().text(), "d");
+                assert_eq!(viewer.edits.texts.labeled(&group).unwrap().title(), " ");
+            }).unwrap();
+        });
+    }
+
     /// The edits of a board that shows `scene`, with its only object typed in.
     fn typing(scene: &Scene) -> Edits {
         let mut edits = Edits::default();
@@ -2168,7 +2199,7 @@ mod tests {
         edits.leave_text(editor);
     }
 
-    fn markdown(edit: &HostEdit) -> (u64, &str) {
+    fn markdown(edit: &easl_desktop::Edit) -> (u64, &str) {
         match &edit.action {
             EditAction::Note { id, rev, title: None, markdown: Some(text) } if id == "obj_note" => (*rev, text),
             action => panic!("{action:?}"),
@@ -2197,6 +2228,25 @@ mod tests {
         edits.finish(Ok(EditOutcome::Replayed { step: Some(edit.step), pushed: true, retired: false, kept: false }));
         assert!(edits.next_queued_edit(&scene(7, &[note(5, "one two\nx\n")])).is_none());
         assert!(edits.texts.left.is_empty());
+    }
+
+    #[test]
+    fn the_last_texts_of_two_windows_are_steps_of_their_own() {
+        let board = scene(7, &[note(4, "one")]);
+        let last = |text: &'static str| {
+            let mut edits = typing(&board);
+            open(&mut edits).press_keys(&["x"]);
+            leave(&mut edits);
+            let sent = edits.next_queued_edit(&board).unwrap();
+            edits.finish(Ok(EditOutcome::Updated));
+            edits.texts.open = NoteEditor::edit(board.on_board().next().unwrap(), None);
+            open(&mut edits).press_keys(&[text]);
+            leave(&mut edits);
+            let [last] = <[_; 1]>::try_from(edits.last_texts(&board)).unwrap();
+            assert!(last.viewer == sent.viewer && last.step > sent.step, "{last:?} after {sent:?}");
+            last
+        };
+        assert_ne!(last("a").viewer, last("b").viewer);
     }
 
     #[test]
@@ -2512,7 +2562,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_click_on_the_selected_note_types_there_and_one_elsewhere_keeps_what_was_typed() {
+    fn a_click_on_a_note_types_there_and_one_elsewhere_keeps_what_was_typed() {
         use super::super::tests::{viewer_pointer, with_keyboard_board};
 
         with_keyboard_board(json!([
@@ -2520,8 +2570,6 @@ mod tests {
              "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {"markdown": "# Top\n\n- [ ] first\n- [ ] second"}},
         ]), |cx, handle| {
             let at = |down: f64| [100., 40. + TILE_HEADER + super::super::note_style::TOP + down];
-            viewer_pointer(handle, cx, at(10.), true);
-            handle.update(cx, |viewer, _, _| assert!(viewer.edits.texts.open.is_none(), "the first click selects")).unwrap();
             viewer_pointer(handle, cx, at(62.), true);
             handle.update(cx, |viewer, window, cx| {
                 assert_eq!(viewer.edits.texts.open.as_ref().map(NoteEditor::text), Some("# Top\n\n- [ ] first\n- [ ] second"));

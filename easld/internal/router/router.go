@@ -133,7 +133,8 @@ type Conn interface {
 type Router struct {
 	reg *board.Registry
 	// clients are the attached Mac clients, which serve the delegated methods and measure text.
-	clients *clients.Registry
+	clients         *clients.Registry
+	terminalViewers []*terminalViewer
 	// surfaces are the browser streams easld relays from a tile's drawing Mac to their viewers.
 	surfaces *surfaces.Registry
 
@@ -148,6 +149,9 @@ type Router struct {
 
 	changesPreviewSlots chan struct{}
 	readChangesPreview  func(context.Context, map[string]any, string, int, int) (api.ChangesPreview, error)
+
+	// noteTexts are what the fences of the notes that an app draws first showed (noteExcerpts).
+	noteTexts map[noteKey]noteText
 
 	pendingPrompts map[string]time.Time
 	promptEpoch    string
@@ -323,6 +327,9 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if read, ok := reply.(changesPreviewRead); ok {
 		return r.replyChangesPreview(c, read)
 	}
+	if read, ok := reply.(noteExcerptsRead); ok {
+		return r.replyNoteExcerpts(c, read)
+	}
 	if prep, ok := reply.(questionImagePrep); ok {
 		warnings := classifyQuestionImages(prep.root, prep.paths)
 		var wroteBefore, wroteAfter uint64
@@ -391,6 +398,10 @@ func (r *Router) handle(req any, c Conn, blankFrom bool, work *requestWork) any 
 		return read
 	}
 	if read, ok := result.(changesPreviewRead); ok {
+		read.requestID = id
+		return read
+	}
+	if read, ok := result.(noteExcerptsRead); ok {
 		read.requestID = id
 		return read
 	}
@@ -474,6 +485,10 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool, wo
 		return r.textMeasure(p)
 	case "code.validate_location":
 		return r.validateCodeLocation(p, c, work)
+	case "terminal.signals":
+		return r.terminalSignals(id, p, c)
+	case "tray.render":
+		return r.renderStaged(p, c, work)
 	case "events.subscribe":
 		boardID := ""
 		if s, ok := p["board"].(string); ok {
@@ -492,7 +507,7 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool, wo
 			}
 		}
 		r.reg.Subscribe(c, boardID, events)
-		c.Send(okReply(id, map[string]any{"boardCursor": true, "boardRoutes": true}))
+		c.Send(okReply(id, map[string]any{"boardCursor": true, "boardRoutes": true, "boardUndo": true}))
 		return nil, nil
 	case "agent.wait":
 		return r.wait(id, p, c)
@@ -586,12 +601,24 @@ func asFailure(err error) *Failure {
 // naming what the method takes.
 func checkParams(method string, raw any) error {
 	spec, ok := api.Methods[method]
-	// The desktop-only location check does not change the shared v2 schema.
-	if method == "code.validate_location" {
+	// Easl Desktop's own methods do not change the shared v2 schema.
+	switch method {
+	case "code.validate_location":
 		spec, ok = api.ParamSpec{
 			Accepted: []string{"board", "opening", "path", "line", "endLine"},
 			Required: []string{"board", "opening", "path"},
 		}, true
+	case "tray.render":
+		spec, ok = api.ParamSpec{
+			Accepted: []string{"board", "opening", "staged", "caller"},
+			Required: []string{"board", "staged"},
+		}, true
+	}
+	if method == "terminal.signals" {
+		spec, ok = api.ParamSpec{Accepted: []string{"watch", "reports"}}, true
+	}
+	if method == "note.excerpts" {
+		spec, ok = api.ParamSpec{Accepted: []string{"board", "opening", "id"}, Required: []string{"id"}}, true
 	}
 	given, isObject := raw.(map[string]any)
 	if !ok || !isObject {

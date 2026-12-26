@@ -80,6 +80,10 @@ mod content_links;
 mod context_menu;
 #[path = "menu.rs"]
 mod menu;
+#[path = "mentions.rs"]
+mod mentions;
+#[path = "worktrees.rs"]
+mod worktrees;
 #[path = "host_menu.rs"]
 mod host_menu;
 #[path = "edit_here.rs"]
@@ -129,6 +133,10 @@ mod overview;
 mod placement;
 #[path = "question.rs"]
 mod question;
+#[path = "point_at.rs"]
+mod point_at;
+#[path = "question_text.rs"]
+mod question_text;
 #[path = "view_render.rs"]
 mod view_render;
 #[path = "walkthrough.rs"]
@@ -155,6 +163,8 @@ mod surface_host;
 mod switcher;
 #[path = "code_nav.rs"]
 mod code_nav;
+#[path = "call_graphs.rs"]
+mod call_graphs;
 #[path = "code_search.rs"]
 mod code_search;
 #[path = "terminal_view.rs"]
@@ -294,6 +304,8 @@ pub(crate) struct Viewer {
     pictures: web_pictures::Pictures,
     browser_chrome: browser_chrome::Chrome,
     code: CodeTiles,
+    file_titles: worktrees::FileTitles,
+    point: point_at::PointAt,
     code_input: CodeInput,
     code_nav: code_nav::CodeNav,
     changes: ChangesTiles,
@@ -378,7 +390,7 @@ pub(crate) struct Viewer {
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
     generation: u64,
-    _activation: Subscription,
+    _window: Option<[Subscription; 2]>,
     /// The window's own record of its keys, on X11 with detectable auto-repeat: [`X11Keys`].
     #[cfg(target_os = "linux")]
     keys: Option<X11Keys>,
@@ -597,15 +609,19 @@ fn open_with_config(
                 }
                 viewer.answering.blur();
                 viewer.step_keys.captured.clear();
-            } else if viewer.terminals.return_to_window(viewer.selection.single()) {
+            } else if viewer.terminals.return_to_window(viewer.selection.single()) | viewer.changes.look_now() {
                 cx.notify();
             }
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
         });
+        // What is looked at only while the window shows goes on from the next frame.
+        let visibility = cx.observe_window_visibility(window, |_, visibility, _, cx| if visibility.is_visible() {
+            cx.notify();
+        });
         let served = !matches!(launch.source, Source::Reply(_));
         let mut viewer = Viewer::blank(served, config_dir, served && !launch.no_recent, window, cx);
-        viewer._activation = activation;
+        viewer._window = Some([activation, visibility]);
         #[cfg(target_os = "linux")]
         {
             viewer.keys = keys;
@@ -699,6 +715,7 @@ impl Viewer {
             scene: None,
             board_view: OnceCell::new(),
             miniatures: Miniatures::default(),
+            point: point_at::PointAt::default(),
             kept: KeptTiles::default(),
             availability: Availability::Connecting,
             live: None,
@@ -709,6 +726,7 @@ impl Viewer {
             pictures: Default::default(),
             browser_chrome: browser_chrome::Chrome::default(),
             code: CodeTiles::default(),
+            file_titles: Default::default(),
             code_input: CodeInput::default(),
             code_nav: Default::default(),
             changes: ChangesTiles::default(),
@@ -722,7 +740,7 @@ impl Viewer {
             switcher: None,
             find: None,
             board_files: Default::default(),
-            composer: composer::Composer::new(),
+            composer: composer::Composer::new(config_dir.as_deref()),
             inspector: None,
             overlay_click: false,
             answers: None,
@@ -781,7 +799,7 @@ impl Viewer {
             config_dir,
             ink: InkTiles::default(),
             generation: 0,
-            _activation: Subscription::new(|| {}),
+            _window: None,
             #[cfg(target_os = "linux")]
             keys: None,
             #[cfg(target_os = "linux")]
@@ -1623,13 +1641,15 @@ fn card(
                     });
                 card.child(image_tiles::paint(image, body, body_corner(zoom), span * zoom as f32)).children(caption)
             } else if let Some(preview) = preview {
-                card.child(if strip == 0. { preview } else {
-                    div().absolute().top(pixels(strip)).left_0().right_0().bottom_0().overflow_hidden().child(preview)
+                // A page is painted under the strip itself, as only it can follow the tile's corners.
+                let page = matches!(object.kind, Kind::Browser | Kind::Html | Kind::Video);
+                card.child(if strip == 0. || page { preview } else {
+                    div().absolute().top(pixels(strip)).left_0().right_0().bottom(px(1.)).overflow_hidden().child(preview)
                 })
             } else if let ImageArt::Local(Some(image), _) = image {
-                let body = below(image_body(frame, zoom));
-                card.child(web_tiles::backdrop(&object.kind, &image, body, body_corner(zoom)))
-                    .child(image_tiles::paint(image, body, body_corner(zoom), f32::INFINITY))
+                let body = image_body(frame, zoom);
+                card.child(web_tiles::backdrop(&object.kind, &image, below(body), body_corner(zoom)))
+                    .child(image_tiles::paint_stretched(image, body, strip, body_corner(zoom), 1.))
             } else if let Some(waits) = waits {
                 card.child(waits)
             } else {
@@ -2420,6 +2440,7 @@ impl Viewer {
         if let BoardTarget::Explicit(id) | BoardTarget::Listed(OpenBoard { id, .. }) = self.target.clone() {
             self.read_pictures(&id, window, cx);
         }
+        self.terminals.set_signals_host(host.clone(), cx);
         self.host = Some(host);
         self.link += 1;
         self.answers = Some(answers);
@@ -2441,9 +2462,16 @@ impl Viewer {
                 let _ = preferences.recv().await;
             }
             while let Ok(update) = receive.recv().await {
-                let pictures = this.update_in(cx, |viewer, window, cx| viewer.pictures_first(&update, window, cx));
-                if let Ok(Some(pictures)) = pictures {
-                    pictures.await;
+                let first = this.update_in(cx, |viewer, window, cx| {
+                    (viewer.view_first(&update, cx), viewer.pictures_first(&update, window, cx))
+                });
+                if let Ok((view, pictures)) = first {
+                    if let Some(view) = view {
+                        view.await;
+                    }
+                    if let Some(pictures) = pictures {
+                        pictures.await;
+                    }
                 }
                 if this
                     .update_in(cx, |viewer, window, cx| {
@@ -2601,6 +2629,9 @@ impl Viewer {
                                         Finished::Code(id) => viewer.code_opened(id, window),
                                         Finished::Editor(id) => viewer.editor_opened(id, window),
                                         Finished::Closed(after) => viewer.tiles_closed(after, window),
+                                        Finished::Ends { direction, at, terminals } => {
+                                            viewer.ask_to_end(*direction, *at, terminals.clone(), window, cx);
+                                        }
                                         _ => viewer.finish_edit(finished),
                                     }
                                     if disconnected {
@@ -2613,6 +2644,7 @@ impl Viewer {
                                 return;
                             }
                         };
+                        viewer.follow_asked_tab(window, cx);
                         viewer.sync_attention_tabs(window, cx);
                         viewer.sync_work(cx);
                         viewer.resume_prompts(cx);
@@ -2637,8 +2669,9 @@ impl Viewer {
             self.ask_machines(cx);
         }
         self.install(scene, self.viewport(window));
+        self.composer.read_archive(cx);
+        self.open_all(cx);
         self.observe_active_notifications(continued, window, cx);
-        self.load_board_viewport(window, cx);
         self.board_tabs.retry_succeeded();
         if closed { Availability::Closed } else { Availability::Live }
     }
@@ -2654,6 +2687,7 @@ impl Viewer {
         // The window has closed, so no key is its, and the application quits once this ends.
         self.save_board_viewport();
         let viewports = self.board_tabs.stop();
+        let prompts = self.composer.save_archives();
         let agent_calls = self.agent_calls.stop();
         let notifications = self.notifications.stop();
         let preferences = self.preference_write.take();
@@ -2704,6 +2738,7 @@ impl Viewer {
             notes.await;
             clipboard.await;
             viewports.await;
+            prompts.await;
             agent_calls.await;
             if let Some(notifications) = notifications {
                 notifications.await;
@@ -2894,6 +2929,8 @@ impl Viewer {
         if self.scene.is_none() {
             self.arrive_board(&scene, viewport);
         }
+        let local = self.live.as_ref().is_some_and(|live| !matches!(live.link(), Link::Relay(_)));
+        self.file_titles.install(&scene, local);
         self.board_tabs.install_attention(&scene);
         self.attention.install(&scene, self.scene.as_ref());
         self.selection.install(&scene);
@@ -3521,6 +3558,9 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.finish_glide();
+        if self.point_key(&event.keystroke.key, cx) {
+            return cx.stop_propagation();
+        }
         let Some(held) = self.held(event) else {
             if self.step_keys.contains(&StepKeyId::new(event.native_key_code, &event.keystroke.key))
                 || self.dialogs().into_iter().any(|open| open)
@@ -3559,6 +3599,14 @@ impl Viewer {
         let key = &event.keystroke;
         let dialog_open = dialogs.into_iter().any(|open| open);
         let composing = !dialog_open && self.composer.focused();
+        // A chord that is set anew is only that.
+        if dialog_open && !held && !self.shortcuts.is_open() && self.app_shortcut(key) == Some(Action::Quit) {
+            cx.stop_propagation();
+            return window.remove_window();
+        }
+        if !dialog_open && !composing && self.question_text_key(event, cx) {
+            return;
+        }
         // Before every shortcut that a character or the text's own chords could be.
         if !dialog_open && !composing && self.text_key(event, held, window, cx) {
             return;
@@ -3570,10 +3618,9 @@ impl Viewer {
         } else if in_terminal {
             self.shortcuts.lookup_from_terminal(key)
         } else {
-            // What needs the user can be an ask after a terminal: the chord that left the terminal goes on.
+            // The chords that a terminal leaves to the app mean the same on the board.
             self.app_shortcut(key).filter(|action| !action.is_drawing()).or_else(|| {
-                self.shortcuts.lookup_from_terminal(key)
-                    .filter(|&action| action == Action::GoToNextNeedsYou && self.browser_typing(window).is_none())
+                self.shortcuts.lookup_from_terminal(key).filter(|_| self.browser_typing(window).is_none())
             })
         };
         if !dialog_open
@@ -3749,6 +3796,9 @@ impl Viewer {
                 || action.is_some_and(Action::acts_from_tile)
                 || matches!(action, Some(Action::Address | Action::ReloadPage))
                     && self.browser_typing(window).is_some();
+            if self.browser_find_key(event, held, action == Some(Action::Find), window, cx) {
+                return;
+            }
             // The physical editing chords still belong to the tile after a canvas rebind.
             if (!tile_command || Replay::shortcut(key).is_some())
                 && (self.terminal_key(event, held, window, cx) || self.browser_key(event, held, window, cx))
@@ -3762,7 +3812,8 @@ impl Viewer {
             }
             if let Some(action) = action.filter(|_| heading.is_none())
                 && self.keyboard.is_focused(window)
-                && (matches!(self.answering.keys(), Keys::Browse) || zoom && self.answering.place == Place::Tile)
+                && (matches!(self.answering.keys(), Keys::Browse) || zoom && self.answering.place == Place::Tile
+                    || action == Action::Quit && self.answering.typing_note().is_none())
             {
                 cx.stop_propagation();
                 if !held && !self.answering.repeats(key) {
@@ -4135,7 +4186,7 @@ impl Viewer {
         if let Some(open) = opens(&event.keystroke, repeats, self.drawer) {
             cx.stop_propagation();
             if event.keystroke.key == "enter" && matches!(self.answering.keys(), Keys::Browse)
-                && (self.web_enter(window, cx) || self.text_enter(window, cx) || self.enter_tile(window))
+                && (self.web_enter(window, cx) || self.text_enter(window, cx) || self.enter_node(window, cx) || self.enter_tile(window))
             {
                 return cx.notify();
             }
@@ -4235,6 +4286,7 @@ impl Viewer {
             }
             "home" => self.fit_board(viewport),
             key @ ("left" | "right") if self.drawer && !repeats && self.work.highlighted() => self.fold_work(key == "left", cx),
+            "left" | "right" | "up" | "down" if !self.drawer && self.step_node(key) => {}
             "left" | "right" => {
                 self.camera.pan([if key == "left" { 64. } else { -64. }, 0.]);
                 return self.redraw(cx);
@@ -4262,6 +4314,7 @@ impl Viewer {
             "delete" | "backspace" if !blocked && self.drag.is_none() => {
                 self.close_tiles(false, window, cx);
             }
+            "escape" if !repeats && self.drop_node() => {}
             "escape" if self.entered_group.is_some() && !repeats => self.entered_group = None,
             "escape" if !repeats && self.selection.len() > 0 => {
                 self.selection.clear();
@@ -4279,6 +4332,7 @@ impl Viewer {
         self.attention.focus_ask = None;
         self.code_input = CodeInput::default();
         self.review.leave();
+        self.questions.picked = None;
         self.release_composer();
         self.answering.release();
         self.terminals.blur();
@@ -4345,6 +4399,14 @@ impl Viewer {
                 && in_group_scope(members, &object.id)
         }).map(|object| object.id.as_str()));
         self.edits.stroke_notice = None;
+    }
+
+    /// Whether a tile that is over `object` covers `at` on screen, and the handle of `object` there.
+    fn covered(&self, scene: &Scene, object: &BoardObject, at: [f64; 2]) -> bool {
+        scene.objects.iter().rev().take_while(|over| over.id != object.id).any(|over| {
+            !drawing(&over.kind) && over.kind != Kind::Group
+                && over.drawable_frame().is_some_and(|frame| in_card(self.camera.screen_frame(frame), false, self.camera.zoom(), at))
+        })
     }
 
     /// The object at `point` where the viewer draws it: moved by `preview`, a move commit's
@@ -4590,6 +4652,7 @@ impl Viewer {
             && !object.archived()
             && in_group_scope(members, &object.id)
             && let Some(handle) = Handle::at(self.camera.screen_frame(object.frame), position)
+            && !self.covered(scene, object, position)
         {
             return Some(Drag::Object(Gesture::new(
                 scene,
@@ -4691,7 +4754,12 @@ impl Viewer {
     /// The arrow at `at` on screen, by its line or its caption, unless a tile or a filled shape that is over
     /// it there covers it.
     fn arrow_at<'a>(&self, scene: &'a Scene, at: [f64; 2]) -> Option<&'a BoardObject> {
-        let (zoom, members) = (self.camera.zoom(), self.active_group(scene).map(BoardObject::members));
+        self.arrow_in(scene, at, self.active_group(scene).map(BoardObject::members))
+    }
+
+    /// The same, of only the arrows among `members`, if there are some.
+    fn arrow_in<'a>(&self, scene: &'a Scene, at: [f64; 2], members: Option<&[String]>) -> Option<&'a BoardObject> {
+        let zoom = self.camera.zoom();
         let captions = self.board_view.get().map(|index| index.captions(&scene.objects));
         for (index, object) in scene.objects.iter().enumerate().rev() {
             let Some(arrow) = object.arrow() else {
@@ -4757,7 +4825,7 @@ impl Viewer {
         if self.bar_press(event, cx) {
             return;
         }
-        if self.text_press(event, window, cx) {
+        if self.text_press(event, window, cx) || self.question_press(event, true, window, cx) {
             self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
             return;
@@ -4767,7 +4835,7 @@ impl Viewer {
             && self.scene.as_ref().is_some_and(|scene| self.aim_at(scene, position).is_some() || self.arrow_at(scene, position).is_some());
         if on_arrow {
             self.leave_tile(window, cx);
-        } else if self.code_press(event, window, cx) || self.changes_press(event, window, cx) {
+        } else if self.code_press(event, window, cx) || self.changes_press(event, window, cx) || self.node_press(event, window, cx) {
             self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
             return;
@@ -4855,6 +4923,9 @@ impl Viewer {
     }
 
     fn release_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.point_release(xy(event.position), window, cx) {
+            return;
+        }
         if self.size_work(event.position.x.into(), false, cx) {
             return;
         }
@@ -4863,6 +4934,7 @@ impl Viewer {
         }
         if self.terminal_release(event, window, cx) || self.code_drag(event.position, false, window, cx)
             || self.changes_drag(event.position, false, window, cx)
+            || self.question_drag(event.position, false, cx)
             || self.browser_release(event, cx)
         {
             return;
@@ -4997,6 +5069,9 @@ impl Viewer {
     }
 
     fn move_drag(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.point_move(event, window, cx) {
+            return;
+        }
         if self.size_work(event.position.x.into(), event.dragging(), cx) {
             return;
         }
@@ -5014,6 +5089,7 @@ impl Viewer {
         }
         if self.terminal_move(event, cx) || self.code_drag(event.position, event.dragging(), window, cx)
             || self.changes_drag(event.position, event.dragging(), window, cx)
+            || self.question_drag(event.position, event.dragging(), cx)
             || self.browser_move(event, window, cx)
         {
             return;
@@ -5120,16 +5196,18 @@ impl Viewer {
             }
             ready.take();
             #[cfg(target_os = "linux")]
-            if changes.recv().await.is_err() {
+            let changed = changes.recv().await.is_ok();
+            #[cfg(not(target_os = "linux"))]
+            let changed = false;
+            if !changed {
                 return;
             }
-            #[cfg(not(target_os = "linux"))]
-            return;
         }).detach();
     }
 
     fn show_settings(&mut self, settings: settings::Settings, cx: &mut Context<Self>) {
         if settings::install(settings, false) {
+            settings::dress_window(cx);
             cx.refresh_windows();
             cx.notify();
         }
@@ -5282,6 +5360,7 @@ impl Viewer {
     /// The board, with the layers of `ink` among its objects, and the footer's status.
     fn draw_board(&mut self, viewport: Frame, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
         let chrome = self.chrome_text();
+        self.point_again(window);
         let notice_width = chrome.px(560.).min((window.viewport_size().width - px(48.)).max(px(0.)));
         let message = |title: &'static str, detail: &str, failed| message(title, detail, failed, notice_width, chrome);
         let scene = div().relative().flex_1().overflow_hidden();
@@ -5295,12 +5374,12 @@ impl Viewer {
                     message("No board selected", "Choose + to open a board", false)
                 }
                 Availability::EmptyHost => {
-                    let notice = message("No open boards", "B: Browse boards   ·   R: Retry", false);
-                    if self.connection.local() {
-                        notice.child(lifecycle::actions(false, chrome, cx))
+                    let actions: &[_] = if self.connection.local() {
+                        &[Action::NewBoard, Action::OpenBoardFolder, Action::OpenRemote]
                     } else {
-                        notice
-                    }
+                        &[Action::OpenBoard, Action::OpenRemote]
+                    };
+                    self.starts("No open boards", actions, viewport.w, chrome, cx)
                 }
                 Availability::Connecting if matches!(self.target, BoardTarget::Discover) => {
                     message(
@@ -5339,12 +5418,14 @@ impl Viewer {
         let mut diffs = Vec::new();
         let mut notes = Vec::new();
         let mut diagrams = Vec::new();
+        let mut quotes = Vec::new();
         let can_read_notes = matches!(self.availability, Availability::Live) && !board.closed;
         let changes_keys = self.changes_keys().map(str::to_owned);
         let mut changes_in_view = false;
         let mut in_view = 0;
         let mut files_in_view = false;
-        let (mut handles, mut aims) = (None, None);
+        let mut graphs = Vec::new();
+        let mut aims = None;
         let marquee = match &self.drag {
             Some(Drag::Marquee(pointer)) => pointer.bounds(viewport),
             _ => None,
@@ -5361,6 +5442,7 @@ impl Viewer {
             && selected_count == 1
             && self.terminals.typing().is_none()
             && !browser_typing
+            && matches!(self.answering.keys(), Keys::Browse)
             && self.edits.texts.open.is_none()
             && self.edit_scene().is_some();
         let preview = match &self.drag {
@@ -5447,16 +5529,23 @@ impl Viewer {
             } else {
                 self.selection.contains(&object.id)
             };
-            if is_selected && resize && resizable(object) {
-                handles = Some(frame);
-            }
+            let handles = is_selected && resize && resizable(object);
             in_view += usize::from(viewport.intersects(frame));
+            if let Some(calls) = object.calls().filter(|_| self.picture.is_none() && viewport.intersects(frame)) {
+                files_in_view |= bodied(frame, zoom);
+                if self.graphs.calls.wants(object, calls, &board.board) {
+                    graphs.push(object.id.clone());
+                }
+            }
             let is_tile = !drawing(&object.kind) && object.kind != Kind::Group;
             // What was painted before a page came is not what there is of it now.
             let page = matches!(object.kind, Kind::Browser | Kind::Html | Kind::Video);
             let terminal = (object.kind == Kind::Terminal)
                 .then(|| self.terminals.card(&object.id))
                 .flatten();
+            let typing = is_selected && (browser_typing || terminal.as_ref().is_some_and(terminal_view::Card::typing)
+                || self.types_in(&object.id) || self.answering.composing_at(&object.id, Place::Tile));
+            let ring_color = if typing { FOCUS_RING } else { ACCENT };
             let notice = if is_tile { self.tile_notice(object, terminal.as_ref()) } else { None };
             // A question changes with what the user picks and types, and a board has few of them. Of what
             // a tile says in place of its contents there is no picture.
@@ -5464,7 +5553,7 @@ impl Viewer {
                 // As it is where it can be read, there from the start when the board is zoomed out.
                 let at = if far { zoom } else { BODY_ZOOM };
                 let bar = Bar {
-                    title: tile_frame::name(object, self.code.follow_title(object).or_else(|| self.terminals.name(object))),
+                    title: tile_frame::name(object, self.file_titles.title(&self.code, object).or_else(|| self.terminals.name(object))),
                     mark: tile_frame::mark(object, terminal.as_ref()),
                     says: (object.kind == Kind::Terminal).then(|| {
                         terminal_view::says(object, terminal.as_ref(), terminal.as_ref().and_then(terminal_view::Card::standing))
@@ -5477,6 +5566,9 @@ impl Viewer {
                     web: &mut self.web, browsers: &self.browsers, graphs: &self.graphs, terminals: &self.terminals, chrome,
                     zoom: at, density: scale, live: can_read_notes,
                 };
+                if page {
+                    contents.web.passes(&object.id);
+                }
                 let version = contents.version(object);
                 let key = bar.version();
                 let spot = Spot::new(object, at, scale);
@@ -5490,12 +5582,16 @@ impl Viewer {
                 } else {
                     (true, self.miniatures.shows_itself(object))
                 };
-                if !itself && object.kind == Kind::Browser && (stale || version.is_some())
-                    && self.miniatures.visits(object, version.is_some())
+                // One that never came has no picture to go by either.
+                let comes = || stale || version.is_some() || self.browsers.last(object).is_none();
+                if !itself && object.kind == Kind::Browser && comes()
+                    // The first picture is mostly of an empty page.
+                    && self.miniatures.visits(object, version.is_some() && !self.browsers.page(object).is_some_and(|page| page.loading))
                 {
                     let whole = Frame { w: object.frame.w * BODY_ZOOM, h: object.frame.h * BODY_ZOOM, ..frame };
                     let body = browser_tiles::local_body(whole, BODY_ZOOM);
                     browsers.push((object, browser_tiles::Look::of(object, [whole, body], BODY_ZOOM, scale)));
+                    self.browsers.draw_on(object);
                 }
                 // A page that is not open has nothing newer to show than the picture there is.
                 let closed = object.kind == Kind::Browser && matches!(face, Face::Small(_)) && version.is_none();
@@ -5518,6 +5614,9 @@ impl Viewer {
                             if !itself && object.kind == Kind::Note && self.notes.wants_diagram(object, can_read_notes) {
                                 diagrams.push(object);
                             }
+                            if !itself && object.kind == Kind::Note && can_read_notes && self.notes.wants_quotes(object) {
+                                quotes.push(object);
+                            }
                         }
                     }
                 }
@@ -5526,7 +5625,10 @@ impl Viewer {
                     overview.push(overview::Tile { frame, face, corner, edge: edge(false, titled(frame, zoom)) });
                     if is_selected {
                         overview.flush(&mut children);
-                        children.push(tile_frame::ring(frame, corner, ACCENT).into_any_element());
+                        children.push(tile_frame::ring(frame, corner, ring_color).into_any_element());
+                    }
+                    if handles {
+                        children.extend(tile_frame::handles(frame));
                     }
                     continue;
                 }
@@ -5540,6 +5642,7 @@ impl Viewer {
             let can_read_notes = can_read_notes && !is_ahead;
             // What is kept of it is all of it, wherever the board goes.
             let viewport = if keeps { frame } else { viewport };
+            let strip = notice.as_ref().map_or(0., |notice| notice.strip(zoom, chrome));
             let mut art = ImageArt::Static;
             let mut content = None;
             let rendered = image_tiles::rendered(&object.kind);
@@ -5565,7 +5668,7 @@ impl Viewer {
                             art = ImageArt::Local(None, Some("Loading…".into()));
                         }
                         let body = image_body(frame, zoom);
-                        content = self.browsers.paint(object, body, body_corner(zoom)).zip(self.browsers.still(object)).map(|(painted, image)| {
+                        content = self.browsers.paint(object, body, strip, body_corner(zoom)).zip(self.browsers.still(object)).map(|(painted, image)| {
                             div().absolute().top_0().left_0().size_full()
                                 .child(web_tiles::backdrop(&object.kind, image, body, body_corner(zoom))).child(painted)
                         });
@@ -5576,7 +5679,7 @@ impl Viewer {
                         {
                             content = Some(div().absolute().top_0().left_0().size_full()
                                 .child(web_tiles::backdrop(&object.kind, image, body, body_corner(zoom)))
-                                .child(image_tiles::paint_stretched(image.clone(), body, body_corner(zoom), stretch)));
+                                .child(image_tiles::paint_stretched(image.clone(), body, strip, body_corner(zoom), stretch)));
                         }
                     }
                 }
@@ -5600,7 +5703,7 @@ impl Viewer {
                 if plan.draws != Draws::Not {
                     kept = self.kept.drawing(&object.id, instead);
                 } else if let Some(instead) = instead {
-                    files_in_view |= object.kind == Kind::Image || object.live_code_source;
+                    files_in_view |= object.kind == Kind::Image || object.live_code_source || self.notes.files(&object.id).next().is_some();
                     match object.kind {
                         Kind::Browser => if let Some(body) = browser_tiles::body(frame, zoom) {
                             browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
@@ -5617,11 +5720,14 @@ impl Viewer {
                     overview.push(instead);
                     if is_selected || self.previewed() == Some(object.id.as_str()) {
                         overview.flush(&mut children);
-                        children.push(tile_frame::ring(frame, corner, ACCENT).into_any_element());
+                        children.push(tile_frame::ring(frame, corner, ring_color).into_any_element());
                     }
                     if let Some(text) = self.text_overlay(&object.id, frame, cx) {
                         overview.flush(&mut children);
                         children.push(text.into_any_element());
+                    }
+                    if handles {
+                        children.extend(tile_frame::handles(frame));
                     }
                     continue;
                 }
@@ -5634,11 +5740,11 @@ impl Viewer {
                 browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
                 let body = browser_tiles::local_body(frame, zoom);
                 if (!self.browsers.comes(object) || self.browsers.last(object).is_some())
-                    && let Some(painted) = self.browsers.paint(object, body, body_corner(zoom))
+                    && let Some(painted) = self.browsers.paint(object, body, strip, body_corner(zoom))
                 {
                     content = Some(div().absolute().top_0().left_0().size_full().cursor(self.browsers.cursor(object)).child(painted));
                 }
-                line = self.browser_notice(object, zoom, cx);
+                line = self.browser_prompt(object, zoom, cx).or_else(|| self.browser_notice(object, zoom, cx));
             }
             if object.kind == Kind::Code
                 && let Some(layout) = CodeLayout::new(object, frame, zoom)
@@ -5678,7 +5784,7 @@ impl Viewer {
                     Some(div())
                 } else {
                     body.map(|body| body.mt(pixels(self.text_bar(&object.id)))
-                        .when(is_selected && handles.is_some(), |body| body.cursor(gpui::CursorStyle::IBeam)))
+                        .when(handles, |body| body.cursor(gpui::CursorStyle::IBeam)))
                 };
                 if wanted && can_read_notes {
                     notes.push(object);
@@ -5686,6 +5792,10 @@ impl Viewer {
                 if self.notes.wants_diagram(object, can_read_notes) {
                     diagrams.push(object);
                 }
+                if can_read_notes && self.notes.wants_quotes(object) {
+                    quotes.push(object);
+                }
+                files_in_view |= self.notes.files(&object.id).next().is_some();
             }
             let mut asked = None;
             if object.kind == Kind::Question {
@@ -5694,7 +5804,7 @@ impl Viewer {
             if object.kind == Kind::Diagram && bodied(frame, zoom) {
                 let body = graph_body(frame, zoom);
                 if viewport.intersects(body) {
-                    content = self.graphs.paint(object, body, zoom * object.content_zoom, board, cx);
+                    content = self.graphs.paint(object, body, zoom * object.content_zoom, is_selected, cx);
                 }
             }
             if let Some((id, message)) = &self.link_notice && id == &object.id {
@@ -5704,10 +5814,10 @@ impl Viewer {
                     .truncate().child(ZoomText::new(*message, zoom as f32)));
             }
             let mut ring = None;
+            let labeled = self.edits.texts.labeled(object);
+            let object = labeled.as_ref().unwrap_or(object);
             let tile = if drawing(&object.kind) {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
-                let labeled = self.edits.texts.labeled(object);
-                let object = labeled.as_ref().unwrap_or(object);
                 Some(match object.arrow() {
                     Some(arrow) => {
                         let path = live_path.as_deref().unwrap_or(arrow.path());
@@ -5735,10 +5845,9 @@ impl Viewer {
                 } else {
                     Default::default()
                 };
-                let typing = is_selected && (browser_typing || terminal.as_ref().is_some_and(terminal_view::Card::typing));
                 ring = (is_selected || self.previewed() == Some(object.id.as_str())).then(|| {
                     let radius = radius(frame, object.kind == Kind::Group, zoom);
-                    tile_frame::ring(frame, radius, if typing { FOCUS_RING } else { ACCENT }).into_any_element()
+                    tile_frame::ring(frame, radius, ring_color).into_any_element()
                 });
                 let (asker, words) = asked.unzip();
                 let shows_body = is_tile && bodied(frame, zoom);
@@ -5750,11 +5859,12 @@ impl Viewer {
                     });
                 Some(card(object, frame, zoom, &card_text, CardContent {
                     terminal, image: art, preview: content, author,
-                    title: asker.as_deref().or_else(|| self.code.follow_title(object)).or_else(|| self.terminals.name(object)),
+                    title: asker.as_deref().or_else(|| self.file_titles.title(&self.code, object)).or_else(|| self.terminals.name(object)),
                     words: words.flatten(), controls, waits,
                     notice: notice.filter(|_| shows_body).map(|notice| notice.draw(object, frame, zoom, chrome, cx)),
                 }, window)
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
+                    .children(self.browser_find_bar(object, frame, zoom, cx))
                     .children(line)
                     .into_any_element())
             };
@@ -5768,6 +5878,9 @@ impl Viewer {
                 // Two versions of a text are to be chosen from, so no tile covers that.
                 let over = if self.edits.texts.split(&object.id) { &mut choices } else { &mut children };
                 over.extend(self.text_overlay(&object.id, frame, cx).map(IntoElement::into_any_element));
+                if handles {
+                    children.extend(tile_frame::handles(frame));
+                }
             }
         }
         overview.flush(&mut children);
@@ -5788,6 +5901,7 @@ impl Viewer {
         }
         self.miniatures.sleep(cx);
         self.kept.catch_up(window, cx);
+        files_in_view |= browsers.iter().any(|(object, _)| object.page.as_deref().is_some_and(|page| page.reloads));
         let watch_files = files_in_view && matches!(self.availability, Availability::Live) && self.picture.is_none();
         let browser_dialog = self.picture.is_none() && self.browsers.visible(&board.board, &browsers, window, cx);
         if matches!(self.availability, Availability::Live) && !board.closed {
@@ -5823,6 +5937,12 @@ impl Viewer {
                 break;
             }
         }
+        quotes.sort_by_key(|object| self.notes.quotes_asked(&object.id));
+        for object in quotes {
+            if !self.notes.start_quotes(board, object, window, cx) {
+                break;
+            }
+        }
         let mut scene = scene.children(children);
         if let Some(group) = group
             && let Some(frame) = group.drawable_frame()
@@ -5847,20 +5967,6 @@ impl Viewer {
         }
         scene = scene.children(self.callouts(board, index, preview, viewport, window, cx));
         scene = scene.children(self.far_name(board, viewport).filter(|_| self.picture.is_none()));
-        if let Some(frame) = handles {
-            // A side resizes as well, which the pointer says there.
-            scene = scene.children(Handle::points(frame).filter(|(handle, _)| handle.corner()).map(|(_, [x, y])| {
-                div()
-                    .absolute()
-                    .left(pixels(x.round() - 4.))
-                    .top(pixels(y.round() - 4.))
-                    .size(px(8.))
-                    .rounded(px(2.))
-                    .bg(gpui::white())
-                    .border_1()
-                    .border_color(rgb(ACCENT))
-            }));
-        }
         let bind = match &self.drag {
             Some(Drag::Aim(aim)) => self.aimed(board, aim, viewport).and_then(|(_, object)| object),
             Some(Drag::Draw(gesture)) => gesture.binds().and_then(|at| self.bind_at(board, at)),
@@ -5902,6 +6008,7 @@ impl Viewer {
             Some(Drag::Lasso(lasso)) => scene = scene.child(freehand_preview(lasso.path.points(), ACCENT, 1., true)),
             _ => {}
         }
+        scene = scene.children(self.draw_pointed());
         let mut status = format!(
             "Rev {}   ·   {}   ·   {} of {} in view",
             board.revision, zoom_text(zoom), in_view, board.objects.len(),
@@ -5921,6 +6028,9 @@ impl Viewer {
         }
         if watch_files {
             self.watch_files(window, cx);
+        }
+        if !graphs.is_empty() {
+            self.refresh_graphs(graphs, cx);
         }
         (scene, status)
     }
@@ -6141,6 +6251,8 @@ impl Render for Viewer {
             .text_color(rgb(INK))
             .track_focus(&self.keyboard)
             .on_action(cx.listener(Self::menu_invoke))
+            .on_drag_move::<gpui::ExternalPaths>(cx.listener(Self::browser_file_motion))
+            .on_file_drop_exit(cx.listener(|viewer, _, _, _| viewer.end_browser_file_drag()))
             .on_drop(cx.listener(Self::drop_files))
             .when(native_arrange >= 2, |root| root.on_action(cx.listener(
                 |viewer, command: &app_menu::InvokeAlign, window, cx| {
@@ -6156,12 +6268,13 @@ impl Render for Viewer {
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
                 viewer.settle_keys(cx);
+                viewer.point_keys(event.modifiers, cx);
                 if !event.modifiers.secondary(cx) || !event.modifiers.alt {
                     viewer.end_wheel_zoom();
                 }
             }))
             .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
-                if viewer.press_again(event, window, cx) {
+                if viewer.point_press(event, window, cx) || viewer.press_again(event, window, cx) {
                     return cx.stop_propagation();
                 }
                 viewer.glide = None;
@@ -6315,7 +6428,8 @@ impl Render for Viewer {
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
             .children(self.settings_window.as_ref().map(|settings| settings.render(self, cx)))
-            .children(self.browsers.dialog().map(|dialog| dialog.render(chrome, cx)))
+            .children(self.browsers.dialog().filter(|dialog| !dialog.in_tile()).map(|dialog| dialog.render(chrome, cx)))
+            .children(self.browser_select(window, cx))
             .children(self.confirmation.as_ref().map(|asked| asked.sheet(chrome, cx)))
             .children(self.menu_layer(window, cx));
         #[cfg(target_os = "linux")]
@@ -7013,6 +7127,9 @@ mod tests {
                 assert!(wide > 1.5 * narrow, "{narrow} -> {wide}");
                 viewer.camera.pan([8., 0.]);
                 assert_eq!(resize(viewer, 700.), wide, "the user's own view changed");
+                // The window gets its size after the board came and before it is drawn.
+                viewer.fit_board(Frame { x: 0., y: 0., w: 700., h: 900. });
+                assert_eq!(resize(viewer, 1400.), wide);
             }).unwrap();
         });
     }

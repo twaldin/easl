@@ -1,7 +1,7 @@
 use super::board_picture::Lent;
 use super::board_tabs::BoardKey;
 use super::browser_dialog::PageDialog;
-use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile, server_of};
+use super::browser_host::{Ask, BrowserHost, ELSEWHERE, FileDrag, Go, INSTALLED, Live, Shape, Tile, server_of};
 use super::canvas_edit::{ContentZoom, Replay};
 use super::tile_notice::{INSTALL, NEEDS_BROWSER, Notice, sentence};
 use super::web_engine::LIVE;
@@ -20,8 +20,12 @@ use gpui::{
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+#[path = "browser_find.rs"]
+mod browser_find;
 
 const STREAMS: usize = 4;
 /// The slots after the host's streams are for the HTML tiles and the video that run, and for those before
@@ -65,7 +69,7 @@ pub(super) struct Browsers {
     /// What an input method composes in the page that the user types into: how long it is.
     composing: usize,
     /// The tile to go to once the board has it.
-    revealing: Option<(BoardKey, String)>,
+    revealing: Option<Revealing>,
     /// The right press that the page has not said yet that it leaves to the tile's menu.
     pressed: Option<MouseDownEvent>,
     failed: HashMap<String, Option<String>>,
@@ -73,15 +77,24 @@ pub(super) struct Browsers {
     /// Which machines draw is known since the board opened.
     drawers_known: bool,
     typing: Option<u64>,
+    find: Option<browser_find::Find>,
     /// The page that the pointer is over.
     over: Option<u64>,
     /// The viewer's own page ended under the user's typing, and they have not clicked or pressed Esc since.
     stray: bool,
     drag: Option<Drag>,
+    file_drag: Option<(u64, FileDrag)>,
     #[cfg(target_os = "linux")]
     releases: HashMap<u8, (u64, Value)>,
     fallback_releases: HashMap<String, (u64, Value)>,
     dialogs: VecDeque<PageDialog>,
+}
+
+struct Revealing {
+    board: BoardKey,
+    tile: String,
+    /// An agent had it opened, from this tile if there is one: the user goes on with what they do.
+    agent: Option<Option<String>>,
 }
 
 /// A slot's ends for the worker that fills it.
@@ -95,6 +108,12 @@ pub(super) struct Opening {
     pub(super) finish: Sender<()>,
 }
 
+#[derive(PartialEq, Eq)]
+struct TileNotice {
+    line: SharedString,
+    folder: Option<PathBuf>,
+}
+
 struct Job {
     ticket: u64,
     board: u64,
@@ -105,7 +124,7 @@ struct Job {
     /// What the page shows while it loads, if its last picture is there to stay until it is done, and
     /// since when there is something in it.
     early: Option<(Picture, Option<Instant>)>,
-    notice: Option<SharedString>,
+    notice: Option<TileNotice>,
     page: PageState,
     scroll_gestures: bool,
     /// How large its tile shows a page that this app draws, and what the page was told.
@@ -231,6 +250,16 @@ impl Target {
             ((x - self.fit.x) / self.fit.w).clamp(0., 1.) * self.size[0],
             ((y - self.fit.y) / self.fit.h).clamp(0., 1.) * self.size[1],
         ]
+    }
+
+    /// Where on screen `area` of the page is, as far as the page shows.
+    fn shown(self, area: Frame) -> Option<Frame> {
+        let scale = [self.fit.w / self.size[0], self.fit.h / self.size[1]];
+        let [x, y] = [self.fit.x + area.x * scale[0], self.fit.y + area.y * scale[1]];
+        let (left, top) = (x.max(self.fit.x), y.max(self.fit.y));
+        let right = (x + area.w * scale[0]).min(self.fit.x + self.fit.w);
+        let bottom = (y + area.h * scale[1]).min(self.fit.y + self.fit.h);
+        (right > left && bottom > top).then_some(Frame { x: left, y: top, w: right - left, h: bottom - top })
     }
 
     fn mouse(self, action: &str, at: [f64; 2], clicks: usize, modifiers: Modifiers) -> Value {
@@ -448,7 +477,7 @@ impl Browsers {
         let dialog = self.prune_dialogs();
         self.let_go();
         for &(object, look) in visible.iter().rev() {
-            let own = self.host.as_ref().is_some_and(|host| host.draws(object.drawing_machine.as_deref()));
+            let own = self.draws(object);
             let slots = if own { OWN..SLOTS } else { 0..STREAMS };
             let start = slots.start;
             let Some(slot) = self.jobs[slots].iter().position(Option::is_none).map(|slot| slot + start) else {
@@ -666,6 +695,7 @@ impl Browsers {
     }
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        self.file_drag = None;
         let jobs = self.jobs.each_mut().map(|job| {
             job.as_mut().map(|job| {
                 job.cancel();
@@ -706,6 +736,8 @@ impl Browsers {
 
     /// Ends the viewer's own page of `ticket`. Its last picture stays until its still is there.
     pub(super) fn end_local(&mut self, ticket: u64) {
+        // It may have ended by itself, and only be told of here.
+        self.let_go();
         if self.typing == Some(ticket) {
             self.blur();
         }
@@ -762,6 +794,11 @@ impl Browsers {
         (job.shape.is_some() || job.picture.is_some()).then_some(&job.page)
     }
 
+    /// Whether this app draws the page of the tile `object`.
+    pub(super) fn draws(&self, object: &BoardObject) -> bool {
+        self.host.as_ref().is_some_and(|host| host.draws(object.drawing_machine.as_deref()))
+    }
+
     /// Has the page of a tile that this app draws go somewhere. False if another one draws it.
     pub(super) fn go(&mut self, object: &BoardObject, go: Go) -> bool {
         let (Some(host), Some(place)) = (&self.host, &self.place) else { return false };
@@ -773,6 +810,21 @@ impl Browsers {
         self.failed.remove(&object.id);
         self.troubles.remove(&object.id);
         true
+    }
+
+    /// Loads the page of `object` again if this app draws it. False while it still loads, as it may have read some of its
+    /// files before they changed.
+    pub(super) fn load_again(&mut self, object: &BoardObject) -> bool {
+        if self.page(object).is_some_and(|page| page.loading) {
+            return false;
+        }
+        self.go(object, Go::Reload);
+        true
+    }
+
+    /// Whether the page of a tile that this app draws has been there since before `saved`.
+    pub(super) fn loaded_before(&self, object: &BoardObject, saved: SystemTime) -> bool {
+        self.host.as_ref().zip(self.place.as_ref()).is_some_and(|(host, place)| host.loaded_before(place, &object.id, saved))
     }
 
     /// Stops the page that `object` shows from loading, wherever it runs.
@@ -839,13 +891,17 @@ impl Browsers {
     }
 
     pub(super) fn set_notice(&mut self, ticket: u64, line: String) -> bool {
+        self.set_tile_notice(ticket, TileNotice { line: line.into(), folder: None })
+    }
+
+    fn set_tile_notice(&mut self, ticket: u64, notice: TileNotice) -> bool {
         let Some(job) = self.jobs.iter_mut().flatten().find(|job| job.ticket == ticket && job.active()) else {
             return false;
         };
-        if job.notice.as_ref().is_some_and(|notice| &**notice == line.as_str()) {
+        if job.notice.as_ref() == Some(&notice) {
             return false;
         }
-        job.notice = Some(line.into());
+        job.notice = Some(notice);
         true
     }
 
@@ -854,7 +910,7 @@ impl Browsers {
             .is_some_and(|job| job.notice.take().is_some())
     }
 
-    fn notice(&self, object: &BoardObject) -> Option<(u64, &SharedString)> {
+    fn notice(&self, object: &BoardObject) -> Option<(u64, &TileNotice)> {
         let job = self.jobs.iter().flatten().find(|job| job.shows(object) && job.active())?;
         Some((job.ticket, job.notice.as_ref()?))
     }
@@ -878,6 +934,13 @@ impl Browsers {
         Some(&self.picture(object)?.1.image)
     }
 
+    /// Has the page of `object` go on past what it last looked like, which its tile does not paint.
+    pub(super) fn draw_on(&self, object: &BoardObject) {
+        if let Some((_, picture)) = self.picture(object) {
+            let _ = picture.painted.try_send(true);
+        }
+    }
+
     /// How many times the size of its tile what the page of `object` last looked like shows.
     pub(super) fn stretch(&self, object: &BoardObject) -> f32 {
         self.picture(object).map(|(_, picture)| picture).or_else(|| self.last(object)).map_or(1., |picture| stretch(object, picture))
@@ -891,21 +954,22 @@ impl Browsers {
         }
     }
 
-    pub(super) fn paint(&self, object: &BoardObject, body: Frame, corner: Pixels) -> Option<Canvas<()>> {
+    /// The page of `object` in `body`, under a strip as high as `strip`.
+    pub(super) fn paint(&self, object: &BoardObject, body: Frame, strip: f64, corner: Pixels) -> Option<Canvas<()>> {
         if let Some(image) = self.pictured.get(&object.id) {
             return Some(image_tiles::paint(image.clone(), body, corner, f32::INFINITY));
         }
         let Some((_, picture)) = self.picture(object) else {
             let picture = self.last(object)?;
-            return Some(image_tiles::paint_stretched(picture.image.clone(), body, corner, stretch(object, picture)));
+            return Some(image_tiles::paint_stretched(picture.image.clone(), body, strip, corner, stretch(object, picture)));
         };
         let painted = picture.painted.clone();
         Some(image_tiles::paint_presented(
             picture.image.clone(),
             body,
+            strip,
             corner,
-            f32::INFINITY,
-            stretch(object, picture),
+            (f32::INFINITY, stretch(object, picture)),
             move |ok| {
                 let _ = painted.try_send(ok);
                 painted.close();
@@ -979,6 +1043,11 @@ impl Browsers {
         }
     }
 
+    fn own_page(&self, ticket: u64) -> Option<Arc<super::browser_host::Live>> {
+        if !self.is_own(ticket) { return None; }
+        self.host.as_ref()?.live_page(self.place.as_ref()?, &self.active(ticket)?.id)
+    }
+
     pub(super) fn typing_ticket(&self, single: Option<&str>) -> Option<u64> {
         let ticket = self.typing?;
         (self.active(ticket).map(|job| job.id.as_str()) == single && single.is_some())
@@ -1015,6 +1084,7 @@ impl Browsers {
     }
 
     pub(super) fn blur(&mut self) -> bool {
+        self.find = None;
         self.stray = false;
         self.fallback_releases.clear();
         #[cfg(target_os = "linux")]
@@ -1193,8 +1263,10 @@ impl Viewer {
             }
             Output::ScrollUnhandled(_) => {}
             Output::Notice(notice) => {
-                let line = notice.line((!self.browsers.is_own(ticket)).then(|| self.browsers.host_label()));
-                if self.browsers.set_notice(ticket, line) {
+                let own = self.browsers.is_own(ticket);
+                let line = notice.line((!own).then(|| self.browsers.host_label())).into();
+                let folder = notice.folder.filter(|_| own);
+                if self.browsers.set_tile_notice(ticket, TileNotice { line, folder }) {
                     cx.notify();
                 }
             }
@@ -1239,6 +1311,20 @@ impl Viewer {
                     self.browser_arrives(slot, window, cx);
                     self.browsers.keep(slot);
                     cx.notify();
+                }
+            }
+            Output::PastePrimary(document) => {
+                if self.browser_typing(window) == Some(ticket) {
+                    let text = crate::clipboard::primary(cx);
+                    let formats = crate::clipboard::page_formats(cx, true);
+                    self.browsers.enqueue(ticket, Input::PastePrimary {
+                        document,
+                        read: Box::pin(async move {
+                            let mut clip = formats.await;
+                            clip.text = text.await;
+                            Some(clip)
+                        }),
+                    });
                 }
             }
             Output::Caret(caret) => {
@@ -1319,30 +1405,48 @@ impl Viewer {
 
     fn browser_ask(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
-            Ask::Clip(Clip::Text(text)) => crate::clipboard::write(cx, text).detach(),
-            Ask::Clip(Clip::Png(png)) => crate::clipboard::write_png(cx, png).detach(),
+            Ask::Clip(clip) => crate::clipboard::write_page(cx, clip).detach(),
+            Ask::Primary(text) => crate::clipboard::write_primary(cx, text),
             Ask::Open(url) => cx.open_url(&url),
             // The board tells of the tile in its own time.
-            Ask::Reveal { board, tile } => self.browsers.revealing = Some((board, tile)),
+            Ask::Reveal { board, tile } => self.browsers.revealing = Some(Revealing { board, tile, agent: None }),
             Ask::Return { board, closed, opener } => {
                 if self.browsers.place.as_ref() == Some(&board) && self.selection.single() == Some(&closed) {
-                    self.browsers.revealing = Some((board, opener));
+                    self.browsers.revealing = Some(Revealing { board, tile: opener, agent: None });
                 }
             }
         }
         self.reveal_browser(window, cx);
     }
 
-    /// Goes to the tile that a page of the user's opened, once the board has it.
+    /// Brings `tile`, which an agent opened from `source`, into view.
+    pub(super) fn reveal_opened(
+        &mut self, board: BoardKey, tile: String, source: Option<String>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.browsers.revealing = Some(Revealing { board, tile, agent: Some(source) });
+        self.reveal_browser(window, cx);
+    }
+
+    /// Goes to the tile that a page of the user's opened, or shows the one that an agent did, once the board has it.
     pub(super) fn reveal_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((board, tile)) = &self.browsers.revealing else { return };
+        let Some(Revealing { board, tile, agent }) = &self.browsers.revealing else { return };
         let Some(scene) = self.scene.as_ref().filter(|_| self.browsers.place.as_ref() == Some(board)) else {
             self.browsers.revealing = None;
             return;
         };
         let Some(object) = scene.object(tile) else { return };
         let frame = object.frame;
-        let (_, tile) = self.browsers.revealing.take().unwrap();
+        if let Some(source) = agent {
+            let source = source.as_ref().and_then(|id| Some(scene.object(id)?.frame));
+            self.browsers.revealing = None;
+            let view = self.clear_of_chrome(self.viewport(window));
+            if let Some(camera) = super::nav_history::glimpse(self.camera, frame, source, view) {
+                self.camera = camera;
+                cx.notify();
+            }
+            return;
+        }
+        let Revealing { tile, .. } = self.browsers.revealing.take().unwrap();
         self.browsers.blur();
         self.selection.select(&tile);
         let viewport = self.viewport(window);
@@ -1366,7 +1470,8 @@ impl Viewer {
                 Some(path) => format!("Can't open {}", path.rsplit('/').next().unwrap_or_default()),
                 None => format!("Can't reach {}", server_of(url)),
             };
-            return Some(Notice::broken(says).about((!reason.is_empty()).then(|| sentence(reason))).retry());
+            let notice = Notice::broken(says).about((!reason.is_empty()).then(|| sentence(reason)));
+            return Some(if reason == ELSEWHERE { notice } else { notice.retry() });
         }
         if self.browsers.pictured.contains_key(&object.id) || self.browsers.picture(object).is_some()
             || !matches!(self.availability, super::Availability::Live)
@@ -1380,10 +1485,13 @@ impl Viewer {
             (Some(trouble), _) => Notice::broken(sentence(&trouble)).retry(),
             (None, Some(name)) => {
                 let says = name.map_or_else(|| "No machine draws this".into(), |name| format!("{name} offline"));
-                let help = self.browsers.machine().is_some();
+                // This app would keep the tile and never have its file.
+                let theirs = !self.connection.local() && object.page.as_deref().is_some_and(|page| page.url.starts_with("file:"));
+                let help = !theirs && self.browsers.machine().is_some();
+                let about = if theirs { Some(sentence(ELSEWHERE)) } else { (!help && !*INSTALLED).then(|| INSTALL.into()) };
                 Notice {
                     help: help.then_some(("Draw Here", |viewer, id, _, cx| viewer.draw_here(id.to_owned(), cx))),
-                    ..Notice::empty(says).about((!help && !*INSTALLED).then_some(INSTALL))
+                    ..Notice::empty(says).about(about)
                 }
             }
             (None, None) if self.browsers.gave_up(object) => Notice::broken("Page unavailable").retry(),
@@ -1417,15 +1525,45 @@ impl Viewer {
         })
     }
 
+    pub(super) fn browser_prompt(&self, object: &BoardObject, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
+        let dialog = self.browsers.dialog().filter(|dialog| dialog.in_tile())?;
+        self.browsers.active(dialog.ticket).filter(|job| job.shows(object))?;
+        dialog.tile_prompt(zoom, cx)
+    }
+
+    pub(super) fn browser_select(&self, window: &Window, cx: &Context<Self>) -> Option<gpui::Div> {
+        let dialog = self.browsers.dialog()?;
+        let anchor = dialog.select_anchor()?;
+        let target = self.current_target(dialog.ticket)?;
+        let anchor = anchor.and_then(|sides| {
+            let [x, y, w, h] = sides.map(f64::from);
+            target.shown(Frame { x, y, w, h })
+        }).unwrap_or_else(|| {
+            let point = xy(window.mouse_position());
+            let [x, y] = if target.fit.contains(point) { point } else { [target.fit.x, target.fit.y] };
+            Frame { x, y, w: 0., h: 0. }
+        });
+        dialog.select_layer(anchor, self.camera.zoom(), self.chrome_text(), window, cx)
+    }
+
     pub(super) fn browser_notice(&self, object: &BoardObject, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
-        let (ticket, line) = self.browsers.notice(object)?;
+        let (ticket, notice) = self.browsers.notice(object)?;
         let zoom = zoom as f32;
         let px = |length: f32| px(length * zoom);
         Some(
             div().absolute().left(px(4.)).right(px(4.)).bottom(px(3.)).h(px(18.))
                 .flex().items_center().px(px(4.)).gap(px(4.)).rounded(px(3.)).bg(rgb(PANEL))
                 .text_size(px(11.)).line_height(px(16.))
-                .child(div().flex_1().min_w_0().truncate().child(ZoomText::new(line.clone(), zoom)))
+                .child(div().flex_1().min_w_0().truncate().child(ZoomText::new(notice.line.clone(), zoom)))
+                .children(notice.folder.as_ref().map(|_| {
+                    div().id(("open-download-folder", ticket)).flex_none().px(px(3.)).rounded(px(3.))
+                        .cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))).active(|button| button.bg(rgb(HIGHLIGHT)))
+                        .child(ZoomText::new("Open Folder", zoom))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            viewer.open_download_folder(ticket, cx);
+                        }))
+                }))
                 .child(
                     div().w(px(16.)).flex_none().text_center().text_color(rgb(MUTED))
                         .cursor_pointer().hover(|button| button.bg(rgb(HIGHLIGHT))).child(ZoomText::new("×", zoom))
@@ -1435,6 +1573,13 @@ impl Viewer {
                         })),
                 ),
         )
+    }
+
+    fn open_download_folder(&mut self, ticket: u64, cx: &mut Context<Self>) {
+        if let Some(folder) = self.browsers.active(ticket).and_then(|job| job.notice.as_ref()?.folder.as_ref()) {
+            cx.open_with_system(folder);
+            self.clear_browser_notice(ticket, cx);
+        }
     }
 
     fn clear_browser_notice(&mut self, ticket: u64, cx: &mut Context<Self>) {
@@ -1478,6 +1623,56 @@ impl Viewer {
         }
         let (body, target) = self.browser_target(job, picture, object, frame)?;
         (if in_image { target.fit } else { body }).contains(position).then_some(target)
+    }
+
+    // A desktop drag cannot start Chrome, or send local paths to another drawing machine.
+    fn file_drag_target(&self, position: [f64; 2], window: &Window) -> Option<Target> {
+        if self.drag.is_some() || self.dialogs().into_iter().any(|open| open)
+            || !self.viewport(window).contains(position) || self.over_panel(position, window)
+        {
+            return None;
+        }
+        self.browser_at(position, true).filter(|target| self.browsers.is_own(target.ticket))
+    }
+
+    fn file_drag_page(&self, ticket: u64) -> Option<Arc<Live>> {
+        let job = self.browsers.active(ticket)?;
+        self.browsers.host.as_ref()?.live_page(self.browsers.place.as_ref()?, &job.id)
+    }
+
+    pub(super) fn browser_file_motion(
+        &mut self, motion: &gpui::DragMoveEvent<gpui::ExternalPaths>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let position = xy(motion.event.position);
+        let Some(target) = self.file_drag_target(position, window) else {
+            self.browsers.file_drag = None;
+            return;
+        };
+        if !self.browsers.file_drag.as_ref().is_some_and(|(ticket, _)| *ticket == target.ticket) {
+            self.browsers.file_drag = self.file_drag_page(target.ticket).map(|live| {
+                (target.ticket, FileDrag::new(live, motion.drag(cx).paths()))
+            });
+        }
+        if let Some((_, drag)) = &self.browsers.file_drag {
+            drag.over(target.point(position));
+        }
+    }
+
+    pub(super) fn end_browser_file_drag(&mut self) {
+        self.browsers.file_drag = None;
+    }
+
+    pub(super) fn browser_file_drop(
+        &mut self, position: [f64; 2], paths: &[PathBuf], window: &Window,
+    ) -> Option<Receiver<bool>> {
+        let drag = self.browsers.file_drag.take();
+        let target = self.file_drag_target(position, window)?;
+        let drag = if let Some((ticket, drag)) = drag && ticket == target.ticket {
+            drag
+        } else {
+            FileDrag::new(self.file_drag_page(target.ticket)?, paths)
+        };
+        Some(drag.drop_at(target.point(position)))
     }
 
     fn browser_frame(&self, object: &BoardObject) -> Frame {
@@ -1602,6 +1797,28 @@ impl Viewer {
         false
     }
 
+    /// The page of `tile`, if it runs, and what is at `at` on screen in its own pixels.
+    fn page_of(&self, tile: &BoardObject) -> Option<Target> {
+        let (job, picture) = self.browsers.picture(tile).filter(|(job, _)| job.active())?;
+        Some(self.browser_target(job, picture, tile, self.browser_frame(tile))?.1)
+    }
+
+    /// Where in the page of `tile` the point `at` on screen is, if the page runs and shows there.
+    pub(super) fn page_point(&self, tile: &BoardObject, at: [f64; 2]) -> Option<[f64; 2]> {
+        self.page_of(tile).filter(|target| target.fit.contains(at)).map(|target| target.point(at))
+    }
+
+    /// Where on screen `area` of the page of `tile` is.
+    pub(super) fn page_area(&self, tile: &BoardObject, area: Frame) -> Option<Frame> {
+        self.page_of(tile)?.shown(area)
+    }
+
+    /// Asks the page of `tile` what `expression` gives there. Nothing comes if it does not answer.
+    pub(super) fn ask_page(&self, tile: &BoardObject, expression: String) -> Option<channel::Receiver<Value>> {
+        let (reply, said) = channel::bounded(1);
+        self.browsers.enqueue(self.page_of(tile)?.ticket, Input::Ask { expression, reply }).then_some(said)
+    }
+
     /// Tells the page of `ticket` where the pointer is, if that is on it.
     pub(super) fn browser_point(&mut self, ticket: u64, window: &Window) {
         let at = xy(window.mouse_position());
@@ -1669,6 +1886,12 @@ impl Viewer {
             self.leave_page();
             self.latch_key();
             cx.notify();
+        } else if stroke.key == "enter" && stroke.modifiers == (Modifiers { alt: true, ..Modifiers::default() })
+            && self.browsers.active(ticket).is_some_and(|job| job.notice.as_ref().is_some_and(|notice| notice.folder.is_some()))
+        {
+            if !held {
+                self.open_download_folder(ticket, cx);
+            }
         } else if let Some(zoom) = page_zoom(&stroke).filter(|_| self.browsers.is_own(ticket)) {
             if !held {
                 self.zoom_content(zoom);
@@ -1680,15 +1903,15 @@ impl Viewer {
             match page_key_down(&stroke, held, cfg!(target_os = "macos")) {
                 Err(ClipboardChord::Paste) if !held => {
                     let read = crate::clipboard::text(cx, 0, crate::text_input::clipboard_request_id());
-                    let image = self.browsers.is_own(ticket).then(|| crate::clipboard::image(cx));
+                    let formats = self.browsers.is_own(ticket).then(|| crate::clipboard::page_formats(cx, false));
                     if self.browsers.enqueue(ticket, Input::Paste(Box::pin(async move {
-                        let Some(pasted) = read.await else { return image?.await.map(Clip::Png) };
-                        let len = pasted.len();
-                        let text = pasted.into_text();
-                        if text.is_empty() && let Some(image) = image {
-                            return image.await.map(Clip::Png);
-                        }
-                        (text.len() == len).then_some(Clip::Text(text))
+                        let mut clip = if let Some(formats) = formats { formats.await } else { Clip::default() };
+                        clip.text = read.await.and_then(|pasted| {
+                            let len = pasted.len();
+                            let text = pasted.into_text();
+                            (text.len() == len && len != 0).then_some(text)
+                        });
+                        Some(clip)
                     }))) {
                         self.clear_browser_notice(ticket, cx);
                     }
@@ -1780,6 +2003,45 @@ impl Viewer {
     pub(super) fn browser_space_up(&mut self, _: &mut Context<Self>) {
         let typing = self.browsers.typing_ticket(self.selection.single());
         self.browsers.fallback_release(typing, "space");
+    }
+
+    pub(super) fn selected_browser(&self) -> Option<&BoardObject> {
+        self.scene.as_ref()?.object(self.selection.single()?).filter(|object| object.kind == Kind::Browser)
+    }
+
+    pub(super) fn selected_browser_url(&self) -> Option<&str> {
+        self.selected_browser()?.full_text().filter(|url| super::context_menu::web(url))
+    }
+
+    pub(super) fn selected_browser_host(&self) -> Option<&BrowserHost> {
+        let tile = self.selected_browser()?;
+        self.browsers.host.as_ref().filter(|host| host.draws(tile.drawing_machine.as_deref()))
+    }
+
+    pub(super) fn selected_browser_page(&self) -> Option<std::sync::Arc<super::browser_host::Live>> {
+        let host = self.selected_browser_host()?;
+        host.live_page(self.browsers.place.as_ref()?, self.selection.single()?).filter(|live| !live.is_over() && !live.url().is_empty())
+    }
+
+    pub(super) fn clear_browser_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.selected_browser_host().cloned() else { return };
+        let name = self.selected_browser().and_then(|object| object.page.as_deref()?.profile.clone());
+        let label = name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or("Default");
+        let answer = self.ask_first("Clear browsing data?",
+            format!("This signs you out and clears site data and permissions in the “{label}” profile."),
+            "Clear", window, cx);
+        cx.spawn(async move |viewer, cx| {
+            if answer.recv().await.is_ok() {
+                let result = host.clear_data(name.as_deref()).await;
+                let _ = viewer.update(cx, |viewer, cx| {
+                    viewer.edits.notice = Some(match result {
+                        Ok(()) => "Browsing data cleared.".into(),
+                        Err(error) => format!("Could not clear browsing data: {}", error.message).into(),
+                    });
+                    cx.notify();
+                });
+            }
+        }).detach();
     }
 
     pub(super) fn browser_typing(&self, window: &Window) -> Option<u64> {
@@ -1931,6 +2193,7 @@ fn key(stroke: &Keystroke, down: bool, repeat: bool) -> Option<Value> {
         "pageup" => (116, "\u{f72c}"),
         "pagedown" => (121, "\u{f72d}"),
         "insert" => (114, "\u{f746}"),
+        "menu" => (110, "\u{f735}"),
         "f1" => (122, "\u{f704}"),
         "f2" => (120, "\u{f705}"),
         "f3" => (99, "\u{f706}"),
@@ -2451,7 +2714,7 @@ pub(crate) mod tests {
             handle.update(cx, |viewer, window, cx| {
                 let notice = |viewer: &Viewer| {
                     let tile = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
-                    viewer.browsers.notice(tile).map(|(_, line)| line.clone())
+                    viewer.browsers.notice(tile).map(|(_, notice)| notice.line.clone())
                 };
                 let line = "Saved on drawing.test: report.pdf";
                 let position = point(px(150.), px(100.));
@@ -2628,10 +2891,10 @@ pub(crate) mod tests {
                 viewer.browser_files_chosen(2, "dlg_file", Err("Choose one file."), window, cx);
                 assert!(matches!(new_events.try_recv(), Ok(Input::Answer(Answer { value: AnswerValue::Cancel, .. }))));
                 let page = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
-                assert_eq!(viewer.browsers.notice(page).unwrap().1.as_ref(), "Upload cancelled. Choose one file.");
+                assert_eq!(viewer.browsers.notice(page).unwrap().1.line.as_ref(), "Upload cancelled. Choose one file.");
                 viewer.browser_dialog_answered(2, "dlg_file", AnswerOutcome::Failed, window, cx);
                 let page = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
-                assert_eq!(viewer.browsers.notice(page).unwrap().1.as_ref(), "Upload was not completed. Check the page before trying again.");
+                assert_eq!(viewer.browsers.notice(page).unwrap().1.line.as_ref(), "Upload was not completed. Check the page before trying again.");
             }).unwrap();
         });
     }
@@ -2933,6 +3196,20 @@ pub(crate) mod tests {
         );
         tiles.jobs[0].as_mut().unwrap().cancel();
         assert_eq!(tiles.typing_ticket(Some("obj_page")), None);
+    }
+
+    #[test]
+    fn keys_for_a_page_that_ended_by_itself_never_reach_the_board() {
+        for by_itself in [true, false] {
+            let mut tiles = Browsers::default();
+            let (job, events) = job(1, "obj_page", 2);
+            tiles.jobs[LOCAL] = Some(job);
+            tiles.typing = Some(1);
+            // The page takes no more before the viewer hears that it ended, and a frame comes in between.
+            let _events = (!by_itself).then_some(events);
+            tiles.end_local(1);
+            assert_eq!(tiles.stray("a"), by_itself);
+        }
     }
 
     #[test]

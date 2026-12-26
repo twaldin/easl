@@ -3,8 +3,8 @@
 //! Text is 11 px for what only qualifies something, 12 px in a control, 13 px to read and along the
 //! bottom of the window, and 15 px for a question or a dialog's title; medium or semibold is for a
 //! title alone. Spaces are 4, 8, 12, 16 and 24 px.
-use super::{ChromeTextSize, icons::Icon};
-use crate::palette::{self, FLOATING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, rgb};
+use super::{ChromeTextSize, ZoomText, icons::Icon};
+use crate::palette::{self, FLOATING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, SELECTED_TEXT, rgb};
 use crate::settings;
 use gpui::{
     AnyView, App, BoxShadow, Context, Div, ElementId, Pixels, SharedString, Stateful, Window, div, hsla, prelude::*, px,
@@ -23,17 +23,85 @@ fn float() -> Pixels {
     if control > px(0.) { control + px(INSET) } else { control }
 }
 
+fn near_shadow(light: bool) -> BoxShadow {
+    let alpha = if light { 0.08 } else { 0.4 };
+    BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., alpha)).blur_radius(px(4.))
+}
+
 /// Soft, from above, and deeper on a dark board, where a light one would not show.
 fn shadows() -> Vec<BoxShadow> {
-    let [far, near] = if palette::light() { [0.12, 0.08] } else { [0.5, 0.4] };
-    [(12., 20., far), (2., 4., near)].map(|(down, blur, alpha)| {
-        BoxShadow::new(px(0.), px(down), hsla(0., 0., 0., alpha)).blur_radius(px(blur))
-    }).into()
+    let light = palette::light();
+    let alpha = if light { 0.12 } else { 0.5 };
+    vec![BoxShadow::new(px(0.), px(12.), hsla(0., 0., 0., alpha)).blur_radius(px(20.)), near_shadow(light)]
+}
+
+fn floating_surface(item: Div) -> Div {
+    item.rounded(float()).border_1().border_color(rgb(HAIRLINE)).bg(rgb(FLOATING)).text_color(rgb(INK))
 }
 
 /// The surface of what floats over the board.
 pub(super) fn floating(item: Div) -> Div {
-    item.rounded(float()).border_1().border_color(rgb(HAIRLINE)).bg(rgb(FLOATING)).text_color(rgb(INK)).shadow(shadows())
+    floating_surface(item).shadow(shadows())
+}
+
+/// A toolbar sits close to what it controls, even over a white page on a dark board.
+pub(super) fn floating_bar(item: Div) -> Div {
+    floating_surface(item).shadow(vec![near_shadow(palette::light())])
+}
+
+/// The Find bars over single tiles keep their controls at 100% when there is room.
+pub(super) struct TileFindBar {
+    pub(super) zoom: f32,
+    width: f32,
+}
+
+impl TileFindBar {
+    const MARGIN: f32 = 8.;
+
+    pub(super) fn new(width: f64, zoom: f64) -> Self {
+        let width = width as f32;
+        let zoom = (zoom as f32).max(1.).min(width / (150. + 2. * Self::MARGIN));
+        Self { zoom, width: (width - 2. * Self::MARGIN * zoom).min(300. * zoom) }
+    }
+
+    pub(super) fn height(&self) -> Pixels {
+        px(30. * self.zoom)
+    }
+
+    pub(super) fn surface(&self) -> Div {
+        let size = |at| px(at * self.zoom);
+        floating_bar(div()).occlude().absolute().right(size(Self::MARGIN)).w(px(self.width)).h(self.height())
+            .rounded(size(6.)).pl(size(10.)).pr(size(4.)).flex().items_center()
+            .font_family(settings::ui_font()).text_size(size(12.)).line_height(size(16.))
+    }
+
+    pub(super) fn field(&self, query: &str, replace: bool) -> Div {
+        let long = (158. + query.chars().count() as f32 * 7.2) * self.zoom > self.width;
+        let field = div().flex_1().min_w_0().overflow_hidden().flex().items_center()
+            .when(long, |field| field.justify_end()).font_family(settings::mono());
+        if query.is_empty() {
+            field.child("▏").child(div().text_color(rgb(MUTED)).child(ZoomText::new("Find", self.zoom)))
+        } else {
+            field.child(div().flex_none().when(replace, |text| text.bg(rgb(SELECTED_TEXT)))
+                .child(ZoomText::new(query.to_owned(), self.zoom)))
+                .when(!replace, |field| field.child("▏"))
+        }
+    }
+
+    pub(super) fn count(&self, text: impl Into<SharedString>) -> Div {
+        div().flex_none().px(px(6. * self.zoom)).text_color(rgb(MUTED)).child(ZoomText::new(text, self.zoom))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tile_find_stays_full_size_until_its_tile_is_too_narrow() {
+    let at = |width| TileFindBar::new(width, 0.69);
+    assert_eq!(at(690.).height(), px(30.));
+    assert_eq!(at(240.).height(), px(30.));
+    let narrow = at(100.);
+    assert!(narrow.height() < px(30.));
+    assert!(narrow.width + 2. * TileFindBar::MARGIN * narrow.zoom <= 100. + f32::EPSILON);
 }
 
 /// Between the edge of a menu or a dialog, with its line, and what is in it.

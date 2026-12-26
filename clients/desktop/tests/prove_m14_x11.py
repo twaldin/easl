@@ -104,6 +104,16 @@ tell(b"XdndEnter", 5 << 24, uris, 0, 0)
 for step in range(4):
     tell(b"XdndPosition", 0, at[0] << 16 | at[1], 0, atom(b"XdndActionCopy"))
     serve(.05)
+gate = os.getenv("EASL_PROOF_DND_GATE")
+if gate:
+    end = time.monotonic() + 15
+    while not os.path.exists(gate) and time.monotonic() < end:
+        serve(.05)
+    if not os.path.exists(gate):
+        sys.exit("the test never released the drag")
+    if open(gate).read() == "leave":
+        tell(b"XdndLeave", 0, 0, 0, 0)
+        sys.exit()
 tell(b"XdndDrop", 0, 0, 0, 0)
 if not serve(3, atom(b"XdndFinished")):
     sys.exit("the window never finished the drop")

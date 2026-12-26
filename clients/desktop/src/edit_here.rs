@@ -52,6 +52,10 @@ impl Viewer {
             Kind::Changes => {
                 self.changed_line(object, at?, window)?
             }
+            Kind::Diagram => {
+                let (tile, path, line) = self.node_place()?;
+                (tile == object.id).then_some((path, line))?
+            }
             _ => return None,
         };
         Some(EditTarget { tile: object.id.clone(), path, line })

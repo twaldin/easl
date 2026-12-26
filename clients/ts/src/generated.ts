@@ -117,6 +117,14 @@ export type ViewerReplay = {
   deleted: Id[];
   /** Objects with fields left unchanged because another edit replaced them. */
   kept: Id[];
+  /** Without `step`: the revision the board had when the change was made; omitted when there was none to replay. */
+  at?: number;
+  /** With `at`: what the change did, e.g. `created 9 code tiles, 6 arrows; moved a note`. */
+  did?: string;
+  /** With `at`: who made it when it wasn't this viewer: the agent's terminal's name, else its agent's kind, else `an agent`, or `another window`. */
+  by?: string;
+  /** The terminals the replay would end that the request's `ends` leaves out: nothing was replayed. */
+  ends?: Id[];
 };
 
 /** A session owned only by the connection that opened it; never transferable between connections or reconnected clients. */
@@ -1426,7 +1434,13 @@ export type BoardUndoParams = {
   board?: Id;
   viewer: ViewerId;
   /** The latest local step the viewer intends to undo. A retry of an already-undone step does not undo another step. */
-  step: number;
+  step?: number;
+  /** Without `step`: only a change made after this board revision. A window with undo steps of its own, which the host does not know, gives the revision of its latest. */
+  after?: number;
+  /** Without `step`: only a change made by this board revision. */
+  until?: number;
+  /** Without `step`: the terminals that may end with it. A replay that would end another one does nothing, and names them all in `ends`. */
+  ends?: Id[];
 };
 export type BoardUndoResult = ViewerReplay;
 
@@ -1434,7 +1448,13 @@ export type BoardRedoParams = {
   board?: Id;
   viewer: ViewerId;
   /** The undone step to redo. A retry does not apply the step twice. */
-  step: number;
+  step?: number;
+  /** Without `step`: only a change made after this board revision. A window with undo steps of its own, which the host does not know, gives the revision of its latest. */
+  after?: number;
+  /** Without `step`: only a change made by this board revision. */
+  until?: number;
+  /** Without `step`: the terminals that may end with it. A replay that would end another one does nothing, and names them all in `ends`. */
+  ends?: Id[];
 };
 export type BoardRedoResult = ViewerReplay;
 
@@ -2255,6 +2275,33 @@ export type AgentRestartResult = {
   command: string[];
 };
 
+export type PageSendParams = {
+  /** the HTML tile */
+  id: Id;
+  board?: Id;
+  /** with `board`: the board.get `opening` the page is of. Once easld has closed the board and opened it again since, the call is `conflict` */
+  opening?: string;
+  /** what the page sends: any JSON value of at most 64 KiB. Without `gesture`, a payload that still waits is not queued again: every viewer's page sends what it sends as it loads */
+  payload?: unknown;
+  /** instead of `payload`: moves these drafts of props.state to `submitted: {id, at, fields}` and queues `{submit: id, fields}`, as one revision and undo step. Undo restores the drafts and does not recall the message. Needs `gesture` */
+  submit?: {
+    id: string;
+    /** 1 to 16 state keys, with the values the page shows (null for none). `conflict` if any is saved otherwise by now, such as after another viewer's Submit */
+    fields: Record<string, unknown>;
+  };
+  /** the viewer spent the user's own click or key in the page on this call */
+  gesture?: boolean;
+};
+export type PageSendResult = {
+  /** the agent terminal the message waits for */
+  terminal?: Id;
+  message?: MessageId;
+  /** `submit`: why nothing was sent, though the submission was recorded */
+  reason?: string;
+  /** `submit`: the tile as it is now */
+  object?: CanvasObject;
+};
+
 export type FollowReportParams = {
   tile: Id;
   /** absolute path or path relative to the board root */
@@ -2489,6 +2536,8 @@ export type EventsSubscribeResult = {
   boardCursor?: boolean;
   /** easld only: board.get takes `routes` and answers with the lines of `avoid` arrows. Omitted by hosts that send only their bounds. */
   boardRoutes?: boolean;
+  /** easld only: board.undo and board.redo take no `step`, and then replay the board's latest change, whoever made it. Omitted by hosts that keep each viewer's own steps alone. */
+  boardUndo?: boolean;
 };
 
 export type ViewerActivityParams = {
@@ -2656,9 +2705,9 @@ export interface CanvasApi {
   board: {
     /** Board manifest: all objects plus a change cursor. Heavy props are summarized (use object.get for them whole): HTML `html` includes its byte count, state key count, and pending submission id; HTML `state` is omitted. A follow tile's `history` becomes a short string, note `markdown` past 400 characters is cut. Objects created or changed since `since` are flagged. */
     get(params?: BoardGetParams): Promise<BoardGetResult>;
-    /** Undo this remote viewer's latest host-accepted step at or before step. Only fields still equal to the values that step wrote are reverted; concurrent edits remain and their objects appear in kept. The host retains up to 200 steps per viewer in memory. Nothing from another viewer or agent enters this viewer's history. */
+    /** Undo this remote viewer's latest host-accepted step at or before step. Only fields still equal to the values that step wrote are reverted; concurrent edits remain and their objects appear in kept. The host retains up to 200 steps per viewer in memory. Nothing from another viewer or agent enters this viewer's history. Without `step` (easld only, when events.subscribe answered `boardUndo`): undo the board's latest change, whoever made it, an agent or any window. An API write is one step, as are the writes of one viewer step unless another change came between them on the same objects; what no one chose (a terminal's lifecycle, a page's title, what a follow tile shows, what the host writes itself) is none. The host keeps the latest 200 in memory. */
     undo(params: BoardUndoParams): Promise<BoardUndoResult>;
-    /** Redo the fields this viewer's undo actually changed. Fields edited since that undo remain unchanged and their objects appear in kept. A new host-accepted step from this viewer clears its redo history. */
+    /** Redo the fields this viewer's undo actually changed. Fields edited since that undo remain unchanged and their objects appear in kept. A new host-accepted step from this viewer clears its redo history. Without `step` (easld only, when events.subscribe answered `boardUndo`): make the change that board.undo took back last again, unless anyone changed the board since. */
     redo(params: BoardRedoParams): Promise<BoardRedoResult>;
     /** Activity log: who created, changed, or deleted what (including objects that existed only for seconds), where the user's viewport settled, what they selected, follow-tile re-aims, app starts, and peer messages that bounced (`message`: its receiver's agent ended before taking it, and the sender was a script or takes no messages; the entry's `id` is the receiver). Plain request/response, cheap to poll: pass the returned `cursor` as `since` next time. In memory, newest 2000 entries per board; an app restart starts a new log with a `restart` entry. */
     history(params?: BoardHistoryParams): Promise<BoardHistoryResult>;
@@ -2718,6 +2767,10 @@ export interface CanvasApi {
     drain(params?: TrayDrainParams): Promise<TrayDrainResult>;
     /** Remove exactly these mentions from the tray after their context was delivered (second half of a `peek` drain). Unknown ids are ignored. On an app-local remote tab only this viewer's private tray changes. */
     commit(params: TrayCommitParams): Promise<TrayCommitResult>;
+  };
+  page: {
+    /** easld only, for a viewer that runs an HTML tile's page: hands what the page says to the agent terminal that made the tile, as `canvasKit.send` (`payload`) and `canvasKit.submit` (`submit`) do. The agent reads it from agent.inbox as untrusted page data, never as a prompt, and `gesture` wakes it with one notice of ids alone. Refused with nothing changed: a creator that is gone, exited or restarting (`unavailable`, `conflict`), one that takes no page messages (`unsupported`: it needs agent.report protocol 3 or later, on the page's own board), a payload over 64 KiB (`too_large`), and a full queue or more than 8 messages in 10 seconds (`refused`). A submission to an agent that takes no page messages is recorded all the same, for the agent to find, with the `reason` instead of a `message`. An older easld answers unknown method. */
+    send(params: PageSendParams): Promise<PageSendResult>;
   };
   follow: {
     /** Report a file location an agent just read, edited, or wrote; re-aims that terminal's follow tile, creating it in a free spot near the terminal (unless the user is working in it, which holds re-aims for ~10 s). Ignored while the terminal's `props.follow` is false, and for files outside the board root, the terminal's cwd, and the other worktrees of their repositories (a worktree file keeps its absolute path and its own gutter), scratch files in the temp directory, missing files, images, PDFs, archives, and other binaries: the tile keeps its last real file. */
@@ -2856,6 +2909,9 @@ export function bindMethods(call: (method: string, params: object, envKeys: stri
       drain: (params?: TrayDrainParams) => call("tray.drain", params ?? {}, ["board","caller"]) as Promise<TrayDrainResult>,
       commit: (params: TrayCommitParams) => call("tray.commit", params ?? {}, ["board"]) as Promise<TrayCommitResult>,
     },
+    page: {
+      send: (params: PageSendParams) => call("page.send", params ?? {}, []) as Promise<PageSendResult>,
+    },
     follow: {
       report: (params: FollowReportParams) => call("follow.report", params ?? {}, []) as Promise<FollowReportResult>,
     },
@@ -2896,7 +2952,7 @@ export function bindMethods(call: (method: string, params: object, envKeys: stri
   };
 }
 
-export const METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"] as const;
+export const METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","page.send","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"] as const;
 
 /** Reads the client re-sends when the connection drops after sending (the app restarted), with `timeoutMs` reduced by the time already spent. */
 export const RESEND_METHODS: readonly string[] = ["agent.wait"];

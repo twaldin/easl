@@ -153,6 +153,8 @@ def notification_service(log, ready):
     handle_events()
     GLib.io_add_watch(bind("ConnectionNumber", integer, ptr)(display), GLib.PRIORITY_DEFAULT,
                      GLib.IO_IN, handle_events)
+    # Xlib also reads events while it sends, as a card goes, and the watch does not tell of those.
+    GLib.timeout_add(50, handle_events)
     ready.write_text(str(aside))
     GLib.MainLoop().run()
 

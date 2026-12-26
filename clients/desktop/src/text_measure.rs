@@ -4,7 +4,7 @@
 
 use super::{CAPTION_HEIGHT, PREVIEW_LINE, chip_size, note_mermaid::Renderer, note_style, note_tiles};
 use crate::settings;
-use easl_desktop::client_link::{Call, Failure, Reply, Service};
+use easl_desktop::{FenceLine, MERMAID, client_link::{Call, Failure, Reply, Service}, note_lines};
 use gpui::{TextRun, TextSystem, WindowTextSystem, px};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -124,12 +124,8 @@ fn block(system: &WindowTextSystem, text: &str, size: f64, line: f64, width: Opt
 
 /// Whether the note shows a file of its board: an image, or a fence that quotes one.
 fn reads_files(markdown: &str) -> bool {
-    markdown.contains("![") || markdown.lines().any(|line| {
-        let line = line.trim_start_matches([' ', '\t', '>']);
-        ["```", "~~~"].iter().find_map(|fence| line.strip_prefix(fence)).is_some_and(|info| {
-            info.split_whitespace().any(|token| ["file=", "path=", "symbol="].iter().any(|key| token.starts_with(key)))
-        })
-    })
+    markdown.contains("![")
+        || note_lines(markdown).any(|line| matches!(line.fence, Some(FenceLine::Open(info)) if info != MERMAID))
 }
 
 #[cfg(test)]
@@ -144,6 +140,8 @@ mod tests {
             ("~~~ts symbol=run\n~~~", true),
             ("see ![shot](a.png)", true),
             ("[link](a.png)!", false),
+            ("```ts anchor=\"a file=b\"\n```", false),
+            ("```ts\n~~~ file=a.ts\n```", false),
         ] {
             assert_eq!(reads_files(markdown), files, "{markdown}");
         }

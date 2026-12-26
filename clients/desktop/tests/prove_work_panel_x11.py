@@ -419,8 +419,9 @@ def journey(box, viewer, easld, receipt, save):
         save_json(box.home / ".config/easl/work.json", dict(feeds=[
             dict(run=[str(commands / name)], every=10) for name in ("feed", "stall")]))
         with proof.launch("work-panel-ends", viewer, "--socket", endpoint):
-            # The panel was open when the viewer quit, so it is open again.
+            # The panel was open when the viewer quit, so it is open again. Its commands can start before it is drawn.
             proof.running(box.home)
+            proof.reads("Agents")
             closed = proof.ends("closing the panel", [box.home], proof.toggle("h"))
             proof.toggle("h")
             proof.running(box.home)

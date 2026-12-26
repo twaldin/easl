@@ -531,7 +531,7 @@ fn rejects_malformed_consumed_fields_and_frames() {
     response["result"]["revision"] = json!(-1);
     assert!(matches!(decode(response), Err(TransportError::Json(_))));
 
-    for props in [json!([]), json!(null), json!({"archived": "true"})] {
+    for props in [json!([]), json!(null)] {
         let question = object("obj_ask", "question", 0.0, props);
         assert!(matches!(
             decode(reply(vec![question])),

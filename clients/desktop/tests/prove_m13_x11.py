@@ -23,7 +23,7 @@ import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 import prove_m12_x11 as m12
 from prove_x11 import (
-    SIGNALS, TERMINAL_PROMPT, THEME, TILE_HEADER, LiveWire, PerfBoard, Window, cpu_ms, identical, interrupts,
+    SIGNALS, TERMINAL_PROMPT, THEME, TILE_HEADER, LiveWire, PerfBoard, Window, cpu_ms, go_to_state, identical, interrupts,
     isolate, load_factor, match, owned_terminal_board, owned_terminal_pid, record, require, rpc, sha256,
     software_display, terminal_damage, terminal_glyphs, until,
 )
@@ -36,7 +36,6 @@ BOARD, DOT = THEME["board"], THEME["gridDot"]
 GRID_WIDTHS = (1920, 2560)
 LONG_AUTHOR = "Extraordinarily long reviewer agent name that keeps going past the available title space"
 DROP = "Pending edit outcome unknown. · Queued strokes not saved."
-PARTIAL = "Undone. Skipped 1 changed on the host."
 
 
 def footer(win):
@@ -403,8 +402,12 @@ def prove_jumps(proof, source, target):
     proof.home()
     proof.press("slash")
     proof.type("Quartz")
-    proof.shot("find-result", lambda im: dict(
-        result=m11.words(im, (230, 64, win.width - 230, 195), "Quartz destination")))
+    def found(im):
+        state = go_to_state(win, im)
+        require(state and state["rows"], "Find shows no match")
+        return dict(find=state)
+
+    proof.shot("find-result", found)
     _, _, w, h = proof.rect(target)
     require(proof.camera[0] == 1, "jump fixture does not fit at 100%")
     landed = (win.width / 2 - w / 2, win.canvas_height / 2 - h / 2, w, h)
@@ -592,7 +595,7 @@ def prove_long_ink(proof, xinput):
     proof.shot("long-ink-teeth", painted)
 
 
-def prove_partial_undo(proof, rects):
+def prove_shared_undo(proof, rects):
     win = proof.window
     proof.home()
     original = m12.visible_state(proof.objects())
@@ -604,9 +607,9 @@ def prove_partial_undo(proof, rects):
         require(all(rows[id]["props"].get("color") == "blue" for id in rects), "restyle not saved")
 
     proof.wait("three blue drawings reached the host", all_blue)
-    conflict, *restored = rects
-    proof.call("object.update", id=conflict, props=dict(color="green"))
-    edited = proof.objects()[conflict]
+    ours = proof.objects()
+    theirs = rects[0]
+    proof.call("object.update", id=theirs, props=dict(color="green"))
     centers = {id: (round(x + w / 2), round(y + h / 2)) for id in rects for x, y, w, h in [proof.rect(id)]}
 
     def painted_colors(im, names):
@@ -617,18 +620,18 @@ def prove_partial_undo(proof, rects):
                 f"incorrect drawing colors: {colors}, expected {expected}")
         return colors
 
-    proof.shot("partial-undo-external-green", lambda im: dict(rgb=painted_colors(im, {conflict: "green"})))
-    proof.press("ctrl+z")
+    proof.shot("shared-undo-external-green", lambda im: dict(rgb=painted_colors(im, {theirs: "green"})))
+    # Undo takes back the last change on the board, whoever made it, and one before it with the next.
+    for label, state, notice in (("theirs", m12.visible_state(ours), "Undid: changed a shape"),
+                                 ("ours", original, "Undid: changed 3 shapes")):
+        proof.press("ctrl+z")
 
-    def undone(im):
-        now = proof.objects()
-        visible = m12.visible_state(now)
-        require(now[conflict] == edited and all(visible[id] == original[id] for id in restored),
-                "Undo either overwrote the external edit or did not restore the untouched shapes")
-        colors = painted_colors(im, {conflict: "green", **{id: original[id]["props"]["color"] for id in restored}})
-        return dict(unchanged=conflict, restored=restored, colors=colors, footer=m11.reading(im, footer(win), PARTIAL))
+        def undone(im):
+            require(m12.visible_state(proof.objects()) == state, "Undo did not take back exactly the last change")
+            colors = painted_colors(im, {id: state[id]["props"]["color"] for id in rects})
+            return dict(colors=colors, footer=m11.reading(im, footer(win), notice))
 
-    proof.shot("partial-undo-footer", undone)
+        proof.shot(f"shared-undo-{label}", undone)
 
 
 def prove_empty_prompt(proof, config):
@@ -831,8 +834,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         shapes = [proof.call("object.create", type="shape", frame=dict(x=165 * i, y=0, w=110, h=72),
                              props=dict(kind="rect", fill="solid", color=color))["object"]["id"]
                   for i, color in enumerate(("red", "orange", "violet"))]
-        with launch("m13-partial-undo"):
-            prove_partial_undo(proof, shapes)
+        with launch("m13-shared-undo"):
+            prove_shared_undo(proof, shapes)
 
         proof.board = board_named("Empty Prompt")
         with launch("m13-empty-prompt"):

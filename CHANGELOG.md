@@ -2,9 +2,67 @@
 
 Each version's section is its GitHub release's notes.
 
-## Unreleased
+## desktop-v0.3.3
 
-- `easld` rejects unknown props from agents and scripts without changing the board. Use `props.markdown` for notes, `props.path` for images and videos, and `props.html` for HTML tiles. Create and upsert require that content; update can leave existing content alone. If one batch op fails, none are applied. Viewer edits and saved boards still accept legacy props.
+Easl Desktop is now the main easl app. You download it once, and it keeps itself up to date.
+
+**New**
+- **Point at what you mean.** Hold Ctrl+Alt (Ctrl+Option+Cmd on macOS) and click a line of code, a paragraph, an element of a page, a command, a hunk or a drawing. It becomes part of your next prompt. Click it again to take it back. **Mention** in right-click menus and Ctrl+Shift+M (Cmd+Shift+M) do the same for what you are on, and several selected tiles make one mention.
+- **Updates by themselves**, on Linux, macOS and Windows: a new version is downloaded, checked and put in place while you work. It starts with the next launch, or at once with **Restart** in the footer. **Update automatically** in the settings turns it off.
+- **Undo what agents did.** Ctrl+Z takes back the last change to the board, also one that an agent or another window made, and the footer says whose it was. What agents write on pages of their own does not count.
+- **Worktrees on one board.** Agents that work in different worktrees of a repository share a board, and each terminal's files, changes and new terminals belong to its own worktree.
+- **Call graphs**, on every system and over SSH, from the language server on the board's machine. Double-click a function to open it, and click `+` for one level more.
+- **Code in notes stays true.** A note shows lines of a file as they are now, says when they have moved or are gone, and shows a proposed change as a diff.
+- **Links open on the board.** A web link opens in a browser tile beside it. With Alt it opens in your own browser (in terminals and code, with Ctrl+Shift). In a terminal, `open`, `xdg-open` and `easl open` show pages, PDFs, images and videos on the board.
+- **The host's web servers.** On a board opened over SSH, a browser tile at `http://localhost:3000` shows the server on the board's machine.
+- **Pages talk to agents.** Submit in a page that an agent made wakes that agent, and `canvasKit.send` reaches its inbox.
+- **Find in browser tiles** with Ctrl+F.
+- **Notifications of any program.** A terminal notification or a bell marks its terminal and shows in **Work**, also for agents without easl's hooks.
+- **Browser tiles do what a browser does.** Copy buttons, text, HTML and pictures share your clipboard. Dropdowns open at their field, and a page takes files that you drag onto it. Camera, microphone and location ask once per site. The menu has **Profile**, **Reload When Files Change**, **Save Page as PDF** and **Clear Browsing Data**.
+- **The Mac app is whole.** It brings `easld`, zmx and the `easl` command. It opens the boards of `easl.app` with their running terminals, tabs and machines, and you can go back. It needs macOS 14 or later on Apple silicon.
+
+What agents, pages, notes, worktrees and `open` do needs this version of `easld` on the board's machine.
+
+**Better**
+- One click types in a note. Double-click is no longer needed.
+- **Find** looks like **Go to**: one line for each tile, with the line that was found, over a board that stays bright.
+- Unsent prompts and the history of sent ones survive quitting.
+- Ctrl+Shift+P, Ctrl+Shift+I and Ctrl+Shift+J mean the same on the board as in a terminal.
+- Ctrl+Shift+click opens a definition in a new tile.
+- A Code tile's title is its path in the board's folder.
+- A copy lands in the next free place, not on its original.
+- The text of a question's tile can be selected and copied.
+- Dropped web pages and PDFs show as pages.
+- A page that changes by itself is drawn again now and then while it does not run.
+- Tiles that show files follow them also while you work in another window.
+- An HTML tile is sharp past 100% zoom.
+- A terminal with a command starts without waiting for your shell's startup files each time.
+- On macOS the title bar follows the theme, and Cmd+Q quits from a terminal too.
+- The notice of a download opens its folder.
+- A host without open boards offers New Board, Open Board Folder and Open Remote.
+- Linux keeps an old version for as long as it runs. On macOS, an app opened from Downloads updates the one in Applications.
+
+**Fixed**
+- A terminal that starts on a very busy machine shows what it printed first, and no longer says that it belongs to another board.
+- One tile with a value of the wrong kind no longer keeps its board from opening.
+- A browser tile shows its page also on a board that is zoomed out from the start.
+- A page in which a button opens a window no longer goes dim, with "Debugger paused in another tab".
+- A light page no longer has a bright line at its bottom while its tile says what went wrong.
+- Ctrl+Q closes the app also over an open dialog.
+- Ctrl+1–9 during a switch between boards opens the board you asked for last.
+- The board opens where you left it also when the window changes its size at that moment, and is never too small or off center.
+- What you type into a page never reaches the board as shortcuts when the page changes under you.
+- The first key in a terminal that another window sized reaches the program alone, where the host has Perl. `less` rang and `vi` took a quote mark before it.
+- **Commit or Ref…** in a Changes tile asks for the ref at once, also while the board still saves.
+- Type right after Ctrl+G to name the group. A note or a title shows only what you type.
+- The color bar shows the color and the fill of the drawing that is selected.
+- A formula shows its subscripts whole.
+- What lights up under the pointer goes dark once the pointer leaves.
+
+## desktop-v0.3.2
+
+Everything up to this version.
+
 - Easl Desktop labels tiles that are missing content and images it cannot read, instead of leaving them blank.
 - Easl Desktop draws HTML and video tiles as soon as a board opens. On a board without image or code tiles they stayed blank until something else changed in the window.
 - Easl Desktop shows the last picture of each page, video and browser tile at once when a board opens, in place of empty tiles until Chrome has drawn them all. The pictures stay on your machine, readable by you alone; `noPictures` in `settings.json` names the folders of boards that keep none.
@@ -54,6 +112,11 @@ Each version's section is its GitHub release's notes.
 - A board in Easl Desktop with hundreds of closed questions answers each key and each pan at once.
 - With large text, the sheet that connects Easl Desktop to a machine keeps its buttons and its list inside it in a small window.
 - **Stage**, **Unstage** and **Discard** in a Changes tile of Easl Desktop can be clicked in one file right after another. Git does them in turn, and a header says **Staging…** until its own is done. Before, a click while Git was busy did nothing.
+
+## 0.3.15
+
+- The new Easl Desktop, for macOS, Windows and Linux, takes the place of this app. A strip at the top of the window says so once, with **Download**, and **easl › Get Easl Desktop…** does the same. It opens the same boards with their running terminals. This app keeps working, but new work goes into the new one.
+- `easld` rejects unknown props from agents and scripts without changing the board. Use `props.markdown` for notes, `props.path` for images and videos, and `props.html` for HTML tiles. Create and upsert require that content; update can leave existing content alone. If one batch op fails, none are applied. Viewer edits and saved boards still accept legacy props.
 
 ## 0.3.14
 

@@ -2,6 +2,7 @@ package router
 
 import (
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -203,6 +204,35 @@ func TestFirstEligibleAttachmentFillsExistingTilesAndLegacyClientsDoNot(t *testi
 	}
 	if page["rev"] != 1.0 {
 		t.Fatalf("filling the owner bumped rev to %v", page["rev"])
+	}
+}
+
+func TestAFileIsNeverGivenToAnAppOnAnotherMachine(t *testing.T) {
+	f := newFixture(t)
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(from *scriptedClient, url string) string {
+		t.Helper()
+		reply := f.as(from, "object.create", map[string]any{"type": "browser", "props": map[string]any{"url": url}, "frame": browserFrame()})
+		return idOf(reply["result"].(map[string]any))
+	}
+	owner := func(id string) string {
+		id, _, _ = drawingOf(f.board.Objects()[id])
+		return id
+	}
+	early := create(&scriptedClient{router: f.router}, "File:///tmp/early.html")
+	far := &scriptedClient{router: f.router}
+	attachDrawing(f, far, "mch_far", "not-"+host, true, "browser.call")
+	late, web := create(far, "file:///tmp/late.html"), create(far, "http://localhost:3000/")
+	if owner(early) != "" || owner(late) != "" || owner(web) != "mch_far" {
+		t.Fatalf("an app elsewhere draws %q, %q and %q, want only the web page", owner(early), owner(late), owner(web))
+	}
+	near := &scriptedClient{router: f.router}
+	attachDrawing(f, near, "mch_near", host, false, "browser.call")
+	if owner(early) != "mch_near" || owner(late) != "mch_near" {
+		t.Errorf("the files went to %q and %q, want the app on this machine", owner(early), owner(late))
 	}
 }
 

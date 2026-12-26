@@ -210,7 +210,9 @@ impl Viewer {
                 Reason::Done => (2., 0.),
             };
             let ring = grown(frame, stroke + inset);
-            if ring.intersects(viewport) {
+            // A selected question has the ring of the selection alone.
+            let ringed = item.reason != Reason::Ask || !self.selection.contains(&object.id);
+            if ringed && ring.intersects(viewport) {
                 let color = if item.reason == Reason::Done { tint(DONE, 0xa8) } else { rgb(item.reason.color()) };
                 let corner = radius(frame, object.kind == Kind::Group, zoom) + stroke + inset;
                 marks.push(div().absolute().left(pixels(ring.x)).top(pixels(ring.y)).w(pixels(ring.w)).h(pixels(ring.h))

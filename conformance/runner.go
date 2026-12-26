@@ -384,6 +384,7 @@ func (r rawRecord) normalized(norm *normalizer, scenarioIgnore map[string]string
 			result, _ := resp["result"].(map[string]any)
 			delete(result, "boardCursor")
 			delete(result, "boardRoutes")
+			delete(result, "boardUndo")
 		}
 		rec.Response = resp
 	}

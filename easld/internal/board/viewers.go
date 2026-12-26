@@ -141,6 +141,7 @@ func (b *Board) AsViewerEdit(edit *ViewerEdit, body func() error) error {
 	}
 	b.history.begin()
 	defer b.endStep()
+	b.history.edit = *edit
 	if err := body(); err != nil {
 		return err
 	}
@@ -280,24 +281,11 @@ func (b *Board) ReplayViewer(viewer string, step int, redo bool) (ViewerReplay, 
 		return ViewerReplay{}, nil
 	}
 	t := stack[i]
-	plan := guardedInverse(t.changes, b)
-	var captured []change
-	if len(plan.recreates)+len(plan.patches)+len(plan.removes) > 0 {
-		b.replayVerb, b.replayActor = "undo", UserActor
-		if redo {
-			b.replayVerb = "redo"
-		}
-		err := b.Atomically(func() error {
-			if err := b.applyInverse(plan); err != nil {
-				return err
-			}
-			captured = b.history.openChanges()
-			return nil
-		})
-		b.replayVerb, b.replayActor = "", UserActor
-		if err != nil {
-			return ViewerReplay{}, err
-		}
+	plan := inverse(t.changes, b, true)
+	// In the board's history it is a change of this window, as any other.
+	captured, err := b.replay(plan, redo, ViewerEdit{Viewer: viewer}, false)
+	if err != nil {
+		return ViewerReplay{}, err
 	}
 	pushed := len(captured) > 0
 	r := viewerReceipt{redo: redo, step: t.id, kept: plan.kept, touched: touchedBy(captured), pushed: pushed}
@@ -329,6 +317,29 @@ func (b *Board) ReplayViewer(viewer string, step int, redo bool) (ViewerReplay, 
 	return out, nil
 }
 
+// replay applies plan as one step, a gesture of a window or one that is moving in the board's own
+// history, and is what that changed.
+func (b *Board) replay(plan inversePlan, redo bool, edit ViewerEdit, moving bool) ([]change, error) {
+	if plan.empty() {
+		return nil, nil
+	}
+	b.replayVerb, b.replayActor = "undo", UserActor
+	if redo {
+		b.replayVerb = "redo"
+	}
+	defer func() { b.replayVerb, b.replayActor = "", UserActor }()
+	var captured []change
+	err := b.Atomically(func() error {
+		b.history.edit, b.history.moving = edit, moving
+		if err := b.applyInverse(plan); err != nil {
+			return err
+		}
+		captured = b.history.openChanges()
+		return nil
+	})
+	return captured, err
+}
+
 func touchedBy(changes []change) []string {
 	var ids []string
 	for _, c := range changes {
@@ -347,6 +358,10 @@ type inversePlan struct {
 	kept      []string
 }
 
+func (p inversePlan) empty() bool {
+	return len(p.recreates)+len(p.patches)+len(p.removes) == 0
+}
+
 type fieldPatch struct {
 	id     string
 	frame  *model.Frame
@@ -359,19 +374,22 @@ func (p fieldPatch) empty() bool {
 	return p.frame == nil && p.z == nil && p.props == nil && len(p.expiry) == 0
 }
 
-func guardedInverse(step []change, b *Board) inversePlan {
-	type net struct {
-		before, after      *model.Object
-		explicitGroupFrame bool
-	}
-	var order []string
+// net is what a step came to for one object: before is nil for one it made, after for one it deleted.
+type net struct {
+	id                 string
+	before, after      *model.Object
+	explicitGroupFrame bool
+}
+
+// netted is what step came to, object by object in the order it touched them, without those that it
+// made and deleted again.
+func netted(step []change) []*net {
+	var order []*net
 	nets := map[string]*net{}
-	var unstaged []placedMention
 	for _, c := range step {
 		var before, after *model.Object
 		switch c.kind {
 		case changeUnstaged:
-			unstaged = append(unstaged, c.unstaged...)
 			continue
 		case changeCreated:
 			after = &c.object
@@ -384,9 +402,20 @@ func guardedInverse(step []change, b *Board) inversePlan {
 			n.after = after
 			n.explicitGroupFrame = n.explicitGroupFrame || c.explicitGroupFrame
 		} else {
-			order = append(order, c.object.ID)
-			nets[c.object.ID] = &net{before, after, c.explicitGroupFrame}
+			n := &net{c.object.ID, before, after, c.explicitGroupFrame}
+			order = append(order, n)
+			nets[c.object.ID] = n
 		}
+	}
+	return slices.DeleteFunc(order, func(n *net) bool { return n.before == nil && n.after == nil })
+}
+
+// inverse is what takes step back. Guarded, for a history that others' changes are not in, what
+// someone changed since stays.
+func inverse(step []change, b *Board, guarded bool) inversePlan {
+	var unstaged []placedMention
+	for _, c := range step {
+		unstaged = append(unstaged, c.unstaged...)
 	}
 	var plan inversePlan
 	keep := func(id string) {
@@ -394,11 +423,10 @@ func guardedInverse(step []change, b *Board) inversePlan {
 			plan.kept = append(plan.kept, id)
 		}
 	}
-	for _, id := range slices.Backward(order) {
-		n := nets[id]
+	for _, n := range slices.Backward(netted(step)) {
+		id := n.id
 		current, exists := b.objects[id]
 		switch {
-		case n.before == nil && n.after == nil:
 		case n.before == nil:
 			if !exists {
 				break
@@ -408,7 +436,7 @@ func guardedInverse(step []change, b *Board) inversePlan {
 			if fitted, _ := b.fittedFrame(current); fitted.H != 0 {
 				current.Frame = n.after.Frame
 			}
-			if sameContent(current, *n.after) {
+			if !guarded || sameContent(current, *n.after) {
 				plan.removes = append(plan.removes, id)
 			} else {
 				keep(id)
@@ -422,7 +450,7 @@ func guardedInverse(step []change, b *Board) inversePlan {
 		case !exists:
 			keep(id)
 		default:
-			patch, changedSince := fieldsBack(*n.before, *n.after, current, b, n.explicitGroupFrame)
+			patch, changedSince := fieldsBack(*n.before, *n.after, current, b, n.explicitGroupFrame, guarded)
 			if changedSince {
 				keep(id)
 			}
@@ -504,7 +532,7 @@ func guardedInverse(step []change, b *Board) inversePlan {
 	return plan
 }
 
-func fieldsBack(before, after, current model.Object, b *Board, explicitGroupFrame bool) (fieldPatch, bool) {
+func fieldsBack(before, after, current model.Object, b *Board, explicitGroupFrame, guarded bool) (fieldPatch, bool) {
 	patch := fieldPatch{id: current.ID}
 	changedSince := false
 	replayFrame := current.Type != model.Group
@@ -528,7 +556,7 @@ func fieldsBack(before, after, current model.Object, b *Board, explicitGroupFram
 			if side.before == side.after {
 				continue
 			}
-			if side.current != side.after {
+			if guarded && side.current != side.after {
 				changedSince = true
 				continue
 			}
@@ -539,7 +567,7 @@ func fieldsBack(before, after, current model.Object, b *Board, explicitGroupFram
 		}
 	}
 	if before.Z != after.Z {
-		if current.Z != after.Z {
+		if guarded && current.Z != after.Z {
 			changedSince = true
 		} else {
 			z := before.Z
@@ -547,7 +575,7 @@ func fieldsBack(before, after, current model.Object, b *Board, explicitGroupFram
 		}
 	}
 	if !sameExpiry(before.Expires, after.Expires) {
-		if !sameExpiry(current.Expires, after.Expires) {
+		if guarded && !sameExpiry(current.Expires, after.Expires) {
 			changedSince = true
 		} else {
 			patch.expiry = []Expiry{{At: before.Expires}}
@@ -566,7 +594,7 @@ func fieldsBack(before, after, current model.Object, b *Board, explicitGroupFram
 		if wasSet == nowSet && model.Equal(wasValue, nowValue) {
 			continue
 		}
-		if isValue, isSet := is[k]; isSet != nowSet || !model.Equal(isValue, nowValue) {
+		if isValue, isSet := is[k]; guarded && (isSet != nowSet || !model.Equal(isValue, nowValue)) {
 			changedSince = true
 			continue
 		}
@@ -652,7 +680,7 @@ func (b *Board) recreate(o model.Object) {
 	user := model.Actor{Kind: "user"}
 	o.UpdatedBy = &user
 	b.restore(o, intentActor)
-	b.history.record(change{kind: changeCreated, object: b.objects[o.ID]})
+	b.history.record(change{kind: changeCreated, object: b.objects[o.ID]}, user)
 	if o.Type == model.Terminal {
 		keepValue(b, &b.createdTerminals)
 		b.createdTerminals = append(b.createdTerminals, o.ID)

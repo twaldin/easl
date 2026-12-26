@@ -31,8 +31,9 @@ const PartialRender = "view.render.partial"
 // Delegated are the methods a client can serve (client.attach `serves`).
 // browser.call is the drawing Mac's page commands; without it, and without a
 // persistent identity, a client cannot own a browser tile. surface.stream is a browser tile's
-// stream for another viewer; the other surface methods name a stream it opened.
-var Delegated = []string{"view.get", "view.render", PartialRender, "view.snapshot", "agent.prompt", "agent.read", "agent.restart", "object.reload", "object.measure", "text.measure", "browser.call",
+// stream for another viewer; the other surface methods name a stream it opened. view.show, which
+// only easld calls, brings a tile that an agent opened into view (Router.show).
+var Delegated = []string{"view.get", "view.show", "view.render", PartialRender, "view.snapshot", "agent.prompt", "agent.read", "agent.restart", "object.reload", "object.measure", "text.measure", "browser.call",
 	"surface.stream", "surface.ack", "surface.progress", "surface.input", "surface.answer", "surface.stop"}
 
 const (
@@ -393,6 +394,21 @@ func (r *Registry) Reporter(conn Conn) (identity string, boards map[string]bool,
 // Earliest is the eligible client that attached first on board: a persistent identity, serving
 // browser.call. The zero Owner and false when none.
 func (r *Registry) Earliest(board string) (Owner, bool) {
+	return r.earliest(board, func(string) bool { return true })
+}
+
+// EarliestOn is Earliest of the clients on the machine named host.
+func (r *Registry) EarliestOn(host, board string) (Owner, bool) {
+	return r.earliest(board, func(on string) bool { return strings.EqualFold(short(on), short(host)) })
+}
+
+// short is a machine's name without its domain, as an app gives it.
+func short(host string) string {
+	name, _, _ := strings.Cut(host, ".")
+	return name
+}
+
+func (r *Registry) earliest(board string, on func(host string) bool) (Owner, bool) {
 	if board == "" {
 		return Owner{}, false
 	}
@@ -400,7 +416,7 @@ func (r *Registry) Earliest(board string) (Owner, bool) {
 	defer r.mu.Unlock()
 	var best *Client
 	for _, c := range r.clients {
-		if c.identity == "" || !c.serves["browser.call"] || !c.boards[board] {
+		if c.identity == "" || !c.serves["browser.call"] || !c.boards[board] || !on(c.host) {
 			continue
 		}
 		if best == nil || c.attachedAt < best.attachedAt {

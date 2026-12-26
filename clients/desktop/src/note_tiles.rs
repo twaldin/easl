@@ -6,19 +6,23 @@ use super::note_markdown::{self, DiagramResult, DiagramState, Document, Hit, Row
 use super::note_style::{self, SIDE, TOP};
 use super::miniature::{Pen, Small, whole};
 use super::note_mermaid::{Renderer, Theme};
-use easl_desktop::{BoardObject, Frame, Kind, Link, NoteKind, PreviewError, Scene, TransportError, note_preview};
+use easl_desktop::{BoardObject, Frame, Kind, Link, NoteExcerpt, NoteKind, NoteLines, NotePlace, PreviewError, Scene, TransportError, note_excerpts, note_preview};
 use gpui::{Context, Div, Window, div, prelude::*};
 use smol::channel::{self, Receiver};
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
+    ops::RangeInclusive,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 const PARALLEL: usize = 2;
+/// How many notes ask at once what they quote, so that those that quote the same file change together.
+const QUOTING: usize = 8;
 const CACHE_ENTRIES: usize = 32;
 /// How much of a note shows at the most, in pixels of its text at 100%: more than a tile of any sensible
 /// height has.
@@ -67,12 +71,18 @@ impl Layout {
 struct Content {
     /// The Markdown that the board does not list whole.
     whole: Option<Box<str>>,
+    /// The lines of its Markdown, from when one is first pointed at.
+    lines: OnceCell<NoteLines>,
     document: Arc<Document>,
     width: u16,
     /// The fonts that it is wrapped for.
     fonts: u32,
     rows: Vec<Row>,
     diagrams: Vec<DiagramState>,
+    /// Whether it has fences that show code of files.
+    quotes: bool,
+    /// Whether they show it, as far as the host said.
+    quoted: bool,
     /// The diagram that is drawn now, and the number of that render.
     rendering: Option<(usize, u64)>,
 }
@@ -86,7 +96,19 @@ impl Content {
         let rows = document.wrap(width);
         let diagrams = document.diagrams(width).map(|_| DiagramState::Source).collect();
         let fonts = note_style::widths().version;
-        Self { whole: None, document: Arc::new(document), width, fonts, rows, diagrams, rendering: None }
+        let quotes = document.quotes();
+        Self { whole: None, lines: OnceCell::new(), document: Arc::new(document), width, fonts, rows, diagrams, quotes, quoted: false, rendering: None }
+    }
+
+    /// The lines of `markdown`, which this shows.
+    fn lines(&self, markdown: &str) -> &NoteLines {
+        self.lines.get_or_init(|| NoteLines::new(markdown, note_markdown::heads_table))
+    }
+
+    fn quote(&mut self, excerpts: &[Arc<NoteExcerpt>]) {
+        Arc::make_mut(&mut self.document).quote(excerpts);
+        self.rendering = None;
+        self.reflow();
     }
 
     fn reflow(&mut self) {
@@ -99,6 +121,20 @@ impl Content {
         }
         self.diagrams.iter().position(|state| !matches!(state, DiagramState::Shown(_)))
     }
+}
+
+/// What the fences of a note show of the files that they quote.
+#[derive(Default)]
+struct Quoted {
+    /// None until the host said so. Empty if it does not say.
+    excerpts: Option<Vec<Arc<NoteExcerpt>>>,
+    /// Another for other excerpts.
+    version: u64,
+    /// Whether the excerpts are of what the note and the files were before.
+    old: bool,
+    /// The number of its latest read, and whether that is on its way.
+    asked: u64,
+    reading: bool,
 }
 
 /// The height of a tile `width` wide that shows all of the note at 100%, without a scroll.
@@ -152,6 +188,7 @@ struct Entry {
     /// Shows text that the board does not have yet: this version of it.
     draft: Option<u64>,
     read: Read,
+    quoted: Quoted,
 }
 
 fn text_key(text: Option<&str>) -> u64 {
@@ -191,7 +228,18 @@ impl Entry {
             top: None,
             draft: None,
             read: if object.listed_start() { Read::Ready(RETRY_INITIAL) } else { Read::Done },
+            quoted: Quoted { old: true, ..Quoted::default() },
         }
+    }
+
+    /// Whether to ask what its fences show, which the host knows of the text that it has.
+    fn wants_quotes(&self) -> bool {
+        self.quoted.old && self.draft.is_none() && matches!(self.read, Read::Done)
+            && self.content.as_ref().is_some_and(|content| content.quotes)
+    }
+
+    fn quotes_late(&self) -> bool {
+        self.quoted.reading || self.wants_quotes()
     }
 
     fn request(&mut self, retry_at: Option<Instant>) -> bool {
@@ -244,6 +292,10 @@ impl Entry {
                 Content::new(markdown, layout.width)
             }
         });
+        // The text changed, and what it quotes mostly did not.
+        if content.quotes && !std::mem::replace(&mut content.quoted, true) && let Some(excerpts) = &self.quoted.excerpts {
+            content.quote(excerpts);
+        }
         if let Some(top) = self.top.take() {
             self.offset = content.document.row_of(top, content.width, &content.diagrams) as f64;
         }
@@ -309,11 +361,14 @@ pub(super) struct NoteTiles {
     mermaid: Arc<Renderer>,
     renders: usize,
     render_serial: u64,
+    /// How many notes' excerpts are read now.
+    quoting: usize,
+    quote_serial: u64,
 }
 
 impl NoteTiles {
     pub(super) fn idle(&self) -> bool {
-        self.jobs.iter().all(Option::is_none)
+        self.jobs.iter().all(Option::is_none) && self.quoting == 0
     }
 
     pub(super) fn draws_diagrams(&self) -> bool {
@@ -324,6 +379,7 @@ impl NoteTiles {
     pub(super) fn pictured(&self, id: &str) -> (State, usize) {
         let Some(entry) = self.entries.get(id) else { return (State::LATE, 0) };
         let state = match entry.read {
+            Read::Done if entry.quotes_late() => State::LATE,
             Read::Done => State::Rendered,
             Read::Backoff { .. } => State::Failed("the note could not be read".into()),
             Read::Ready(_) | Read::Pending { .. } => State::LATE,
@@ -373,8 +429,9 @@ impl NoteTiles {
                         } else {
                             fresh.read
                         };
+                        let quoted = Quoted { old: true, ..std::mem::take(&mut entry.quoted) };
                         *entry = Entry {
-                            content, visible: entry.visible, scale: entry.scale, offset: entry.offset, held: entry.held,
+                            quoted, content, visible: entry.visible, scale: entry.scale, offset: entry.offset, held: entry.held,
                             top: entry.top, read, ..fresh
                         };
                     }
@@ -497,6 +554,7 @@ impl NoteTiles {
         match entry.read {
             Read::Ready(_) if loads => Small::Waits(Some(())),
             Read::Pending { .. } => Small::Waits(None),
+            _ if loads && entry.quotes_late() => Small::Waits(None),
             _ if entry.content.as_ref().is_some_and(|content| content.diagrams.iter().any(undrawn)) => Small::Waits(None),
             _ => Small::Drawn,
         }
@@ -564,6 +622,104 @@ impl NoteTiles {
             content.rows = rows;
         }
         self.scope.is_some()
+    }
+
+    pub(super) fn wants_quotes(&self, object: &BoardObject) -> bool {
+        self.entries.get(&object.id).is_some_and(|entry| {
+            entry.seen == self.frame && !entry.quoted.reading && entry.wants_quotes()
+        })
+    }
+
+    /// When the note `id` had its turn, for those that wait the longest to be first: a file that is written all
+    /// the time leaves the others none.
+    pub(super) fn quotes_asked(&self, id: &str) -> u64 {
+        self.entries.get(id).map_or(0, |entry| entry.quoted.asked)
+    }
+
+    /// Asks the host what the fences of a note show.
+    pub(super) fn start_quotes(&mut self, board: &Scene, object: &BoardObject, window: &mut Window, cx: &mut Context<Viewer>) -> bool {
+        if self.quoting == QUOTING {
+            return false;
+        }
+        let (link, id) = (self.link.as_ref().unwrap().clone(), object.id.clone());
+        let (board, opening) = (board.board.clone(), board.opening.clone());
+        self.quote_serial += 1;
+        self.quoting += 1;
+        let serial = self.quote_serial;
+        let quoted = &mut self.entries.get_mut(&id).unwrap().quoted;
+        (quoted.asked, quoted.reading, quoted.old) = (serial, true, false);
+        let read = cx.background_executor().spawn({
+            let id = id.clone();
+            async move { note_excerpts(&link, &board, opening.as_deref(), &id).await }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = read.await;
+            let again = !matches!(result, Ok(_) | Err(TransportError::Server { .. }));
+            let _ = this.update_in(cx, |viewer, _, cx| {
+                viewer.sync_note_previews();
+                if viewer.notes.finish_quotes(&id, serial, result) {
+                    cx.notify();
+                }
+            });
+            if again {
+                cx.background_executor().timer(RETRY_MAX).await;
+                let _ = this.update(cx, |viewer, cx| {
+                    if viewer.notes.reread(&id) {
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
+        true
+    }
+
+    fn finish_quotes(&mut self, id: &str, serial: u64, result: Result<Vec<Arc<NoteExcerpt>>, TransportError>) -> bool {
+        // Another note may wait for its turn.
+        let waited = self.quoting == QUOTING;
+        self.quoting -= 1;
+        let Some(entry) = self.entries.get_mut(id).filter(|entry| entry.quoted.reading && entry.quoted.asked == serial) else { return waited };
+        entry.quoted.reading = false;
+        let excerpts = match result {
+            Ok(excerpts) => excerpts,
+            // A host that cannot say leaves the fences with the text that the note has for them.
+            Err(TransportError::Server { .. }) if entry.quoted.excerpts.is_none() => Vec::new(),
+            Err(_) => return waited,
+        };
+        if entry.quoted.excerpts.as_ref() == Some(&excerpts) {
+            return waited || entry.quoted.old;
+        }
+        if let Some(content) = &mut entry.content {
+            let place = note_markdown::place(&content.rows, entry.offset);
+            content.quote(&excerpts);
+            content.quoted = true;
+            entry.offset = note_markdown::row_at(&content.rows, place);
+        }
+        let mut version = DefaultHasher::new();
+        excerpts.hash(&mut version);
+        (entry.quoted.version, entry.quoted.excerpts) = (version.finish(), Some(excerpts));
+        true
+    }
+
+    /// The files whose code the note `id` shows, on the board's host.
+    pub(super) fn files(&self, id: &str) -> impl Iterator<Item = &str> {
+        self.entries.get(id).and_then(|entry| entry.quoted.excerpts.as_ref()).into_iter().flatten()
+            .filter_map(|excerpt| excerpt.file.as_deref())
+    }
+
+    /// Another for each thing that a note shows of files.
+    pub(super) fn version(&self, id: &str) -> Option<u64> {
+        self.entries.get(id).filter(|entry| entry.quoted.excerpts.is_some()).map(|entry| entry.quoted.version)
+    }
+
+    /// A file that the note `id` quotes is not what it was. Returns whether there is something to read again.
+    pub(super) fn reread(&mut self, id: &str) -> bool {
+        self.entries.get_mut(id).filter(|entry| entry.content.as_ref().is_some_and(|content| content.quotes))
+            .map(|entry| entry.quoted.old = true).is_some()
+    }
+
+    /// The files may all be others by now, as no one watched them.
+    pub(super) fn reread_all(&mut self) {
+        self.entries.values_mut().for_each(|entry| entry.quoted.old = true);
     }
 
     pub(super) fn cancel_hidden(&mut self) {
@@ -656,6 +812,30 @@ impl NoteTiles {
         })
     }
 
+    /// The block of `object` at `at` on screen, where `layout` shows it, with the Markdown that it is in and
+    /// the lines of that.
+    pub(super) fn block_at<'a>(
+        &'a self, object: &'a BoardObject, layout: Layout, at: [f64; 2],
+    ) -> Option<(&'a str, &'a NoteLines, NotePlace)> {
+        let (content, markdown) = self.shown(object).filter(|_| layout.rows.contains(at))?;
+        let y = self.entries[&object.id].offset.floor() + (at[1] - layout.rows.y) / layout.scale;
+        let lines = content.lines(markdown);
+        let line = content.document.line_at(lines, &content.rows, y)?;
+        Some((markdown, lines, lines.place(line)?))
+    }
+
+    /// Where of `lines` of its Markdown those that show are on screen.
+    pub(super) fn frame_of(&self, object: &BoardObject, layout: Layout, lines: &RangeInclusive<usize>) -> Option<Frame> {
+        const EDGE: f64 = 6.;
+        let (content, markdown) = self.shown(object)?;
+        let span = content.document.span(content.lines(markdown), &content.rows, lines)?;
+        let first = self.entries[&object.id].offset.floor();
+        let [top, bottom] = [span.start as f64 - 2., span.end as f64 + 2.]
+            .map(|at| ((at - first) * layout.scale).clamp(0., layout.rows.h));
+        let side = (SIDE - EDGE) * layout.scale / object.content_zoom;
+        Some(Frame { x: layout.rows.x + side, y: layout.rows.y + top, w: layout.rows.w - 2. * side, h: bottom - top })
+    }
+
     /// The whole Markdown of `object`, if the board lists it or it was read.
     pub(super) fn markdown<'a>(&'a self, object: &'a BoardObject) -> Option<&'a str> {
         if object.listed_start() { Some(self.shown(object)?.1) } else { object.preview() }
@@ -727,6 +907,7 @@ impl NoteTiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use easl_desktop::NoteBlock;
     use serde_json::json;
 
     fn scene(markdown: &str, count: usize, rev: u64, opening: &str) -> Scene {
@@ -794,6 +975,47 @@ mod tests {
         tiles.begin(1, second.objects.iter(), |_| true);
         tiles.prepare(&second.objects[0], small);
         assert!((under(&tiles, 0., 1.) - before).abs() < 1e-6 && before > 0.);
+    }
+
+    #[test]
+    fn a_note_keeps_what_it_quotes_as_it_is_edited_and_asks_again() {
+        let fence = "```rs file=a.rs#L1\n```";
+        let excerpt = |line: &str| Ok(vec![Arc::new(serde_json::from_value::<NoteExcerpt>(json!({
+            "info": "rs file=a.rs#L1", "propose": false, "state": "live", "path": "a.rs", "file": "/test/a.rs",
+            "range": {"start": 1, "end": 1}, "lines": [line],
+        })).unwrap())]);
+        let mut tiles = NoteTiles::default();
+        let show = |tiles: &mut NoteTiles, markdown: &str, rev| {
+            let board = scene(markdown, 1, rev, "one");
+            tiles.sync(1, rev, Some(&board));
+            tiles.begin(1, board.objects.iter(), |_| true);
+            let rows = format!("{:?}", tiles.prepare(&board.objects[0], layout(300., 300.)).0.unwrap().rows);
+            (rows, tiles.wants_quotes(&board.objects[0]))
+        };
+        let read = |tiles: &mut NoteTiles, result| {
+            tiles.quoting += 1;
+            let quoted = &mut tiles.entries.get_mut("obj_000").unwrap().quoted;
+            (quoted.asked, quoted.reading, quoted.old) = (7, true, false);
+            tiles.finish_quotes("obj_000", 7, result)
+        };
+        assert!(!show(&mut tiles, "# no code", 1).1);
+        assert!(show(&mut tiles, fence, 2).1);
+        assert!(read(&mut tiles, excerpt("let first;")));
+        let (rows, wants) = show(&mut tiles, fence, 2);
+        assert!(rows.contains("let first;") && !wants, "{rows}");
+        assert_eq!(tiles.files("obj_000").collect::<Vec<_>>(), ["/test/a.rs"]);
+
+        // The text of the note changes, so what it quotes may.
+        let (rows, wants) = show(&mut tiles, &format!("More\n\n{fence}"), 3);
+        assert!(rows.contains("let first;") && wants, "{rows}");
+        // The same again is nothing to draw, and a host out of reach leaves what there is.
+        assert!(!read(&mut tiles, excerpt("let first;")));
+        assert!(!read(&mut tiles, Err(TransportError::InvalidBoard)));
+        // The file changes.
+        let before = tiles.version("obj_000");
+        assert!(tiles.reread("obj_000") && show(&mut tiles, &format!("More\n\n{fence}"), 3).1);
+        assert!(read(&mut tiles, excerpt("let second;")) && tiles.version("obj_000") != before);
+        assert!(show(&mut tiles, &format!("More\n\n{fence}"), 3).0.contains("let second;"));
     }
 
     #[test]
@@ -981,6 +1203,27 @@ mod tests {
         assert_eq!(rows(&tiles), before);
         tiles.prepare(note, layout(330., 80.));
         assert!(rows(&tiles).1 < before.1);
+    }
+
+    #[test]
+    fn the_lines_of_a_note_are_read_once_while_it_is_pointed_at_and_again_when_it_changed() {
+        let mut tiles = NoteTiles::default();
+        let bounds = layout(300., 300.);
+        let mut point = |markdown: &str, rev| {
+            let board = scene(markdown, 1, rev, "one");
+            let note = &board.objects[0];
+            tiles.sync(1, rev, Some(&board));
+            tiles.begin(1, board.objects.iter(), |_| true);
+            tiles.prepare(note, bounds);
+            let [first, again] = [30., 32.].map(|x| {
+                let (_, lines, place) = tiles.block_at(note, bounds, [bounds.rows.x + x, bounds.rows.y + 8.]).unwrap();
+                (std::ptr::from_ref(lines), place)
+            });
+            assert_eq!(first, again);
+            first.1.block
+        };
+        assert_eq!(point("One", 1), NoteBlock::Paragraph);
+        assert_eq!(point("# One", 2), NoteBlock::Heading);
     }
 
     #[test]

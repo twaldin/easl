@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Prove that agents see a board without the Mac app: `easl render` of each kind of tile, of several, of an area, of
 all that a tile holds and of a board on a background tab, and `easl view.snapshot`, while the user's window keeps every
-pixel. Each picture is compared with the tile in the window. On private X11, easld and zmx; requires bun, git and
-Chrome. Record PNGs, a sheet of pairs and receipt.json."""
+pixel. Each picture is compared with the tile in the window. A note that quotes a file follows it in both, and a click
+opens the code. On private X11, easld and zmx; requires bun, git, Tesseract and Chrome. Record PNGs, a sheet of pairs
+and receipt.json."""
 
 import argparse
 from contextlib import ExitStack
@@ -21,6 +22,8 @@ sys.dont_write_bytecode = True
 from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 from prove_client_link_x11 import Proof, no_browsers
+from prove_m10_x11 import text_lines
+from prove_m11_x11 import words
 from prove_x11 import (
     SIGNALS, Window, interrupts, isolate, owned_terminal_board, quiet, record, require, rpc, sha256, software_display,
     until,
@@ -204,6 +207,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
             require(proof.view(visible=True) == seen, "what the user sees changed")
             proof.passed("window_unchanged", pixels=before.width * before.height)
             export(proof, tiles["note"])
+            quoted(proof, repo / "cart.rs", tiles["code"])
             window.quit()
 
 
@@ -327,6 +331,51 @@ def export(proof, note):
     require(image.getpixel((0, 0))[3] == 0 and image.getpixel((W, H))[3] == 255, "its corners are not clear")
     require(colors(image.convert("RGB")) > 20, "the saved picture is empty")
     proof.passed("saved", file=saved.name, size=image.size)
+
+
+def quoted(proof, file, code):
+    """A note shows the code that it quotes, in the window and for an agent, as the file has it now."""
+    note = proof.create("note", dict(cell(0, 3), h=200), markdown="""\
+# Prices
+
+```rs file=cart.rs#L8-9 anchor="impl Cart {"
+```
+
+```rs file=cart.rs#L12 anchor="match &self.discount {" propose
+        match self.discounts.first() {
+```
+""")
+    before = proof.object(note)
+    proof.key("Escape", "Escape")
+    settled(proof)
+    proof.key("Home")
+    settled(proof)
+    area = proof.in_window(before["frame"])
+
+    def read(image, crop, phrases):
+        lines = list(text_lines(image, crop))
+        return [words(image, crop, phrase, lines=lines) for phrase in phrases]
+
+    def shows(label, *phrases):
+        """Returns where the window shows the first of them."""
+        found = proof.wait(label, lambda: read(proof.window.capture(), area, phrases), timeout=30)
+        reply, image = proof.render(label.replace(" ", "-"), note)
+        rendered(reply, [note])
+        read(image, (0, 0, *image.size), phrases)
+        return found[0]
+
+    shows("quoted code", "cart.rs:8-9", "the buyer pays", "Proposed change", "match self.discounts.first")
+    file.write_text("// Prices.\n\n" + CODE)
+    shows("quoted code that moved", "cart.rs:10-11 was L8-9", "the buyer pays", "cart.rs:14 was L12")
+    file.write_text("// Prices.\n")
+    shows("quoted code that is gone", "stale: lines 8-9 no longer contain", "the buyer pays")
+    file.write_text(CODE)
+    left, top, right, bottom = shows("quoted code again", "cart.rs:8-9", "the buyer pays")
+    require(proof.object(note)["rev"] == before["rev"], "to show the code changed the note")
+    proof.window.xdo("mousemove", "--window", proof.window.id, round((left + right) / 2), round((top + bottom) / 2), "click", 1)
+    # The board has a tile of that file.
+    proof.view(selection=[code])
+    proof.passed("quoted_code")
 
 
 def main():

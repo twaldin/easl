@@ -275,9 +275,8 @@ func ownedTerminals(b *board.Board) []model.Object {
 	return out
 }
 
-// SweepComposerExits returns undrained composer mentions when an owned terminal
-// is back at its shell prompt. Native calls run outside the registry lock. Each return is an API
-// write (Board.Sending): one easld couldn't send stays queued for a later sweep.
+// SweepComposerExits returns undrained composer mentions and clears a notification-only
+// agent when its shell returns to its prompt, even without shell integration.
 func (r *Router) SweepComposerExits() {
 	r.sweepComposerExits(session.ForegroundState)
 }
@@ -295,9 +294,11 @@ func (r *Router) sweepComposerExits(foreground func(int) (int, bool)) {
 	r.reg.Mu.Lock()
 	var pendingQueues []pending
 	for _, b := range r.reg.SortedBoards() {
-		for tile, token := range b.ComposerQueues() {
-			terminal, ok := b.Objects()[tile]
-			if !ok || board.TerminalHost(terminal) != "" || r.typing[tile] > 0 || b.AwaitsRelaunchedAgent(tile) {
+		queues := b.ComposerQueues()
+		for tile, terminal := range b.Objects() {
+			token := queues[tile]
+			if (token == "" && !board.NotifyingReports(terminal)) || board.TerminalHost(terminal) != "" ||
+				r.typing[tile] > 0 || b.AwaitsRelaunchedAgent(tile) {
 				continue
 			}
 			if _, restarting := r.restarts[tile]; restarting {
@@ -335,8 +336,12 @@ func (r *Router) sweepComposerExits(foreground func(int) (int, bool)) {
 			_, restarting := r.restarts[tile]
 			if exists && current.Rev == p.terminal.Rev && current.CreatedAt.Equal(p.terminal.CreatedAt) &&
 				model.Equal(current.Props["agent"], p.terminal.Props["agent"]) &&
-				b.HasComposerQueue(tile, p.token) && r.typing[tile] == 0 && !restarting && !b.AwaitsRelaunchedAgent(tile) {
+				(p.token == "" || b.HasComposerQueue(tile, p.token)) &&
+				r.typing[tile] == 0 && !restarting && !b.AwaitsRelaunchedAgent(tile) {
 				_ = b.Sending(func() error {
+					if board.NotifyingReports(current) {
+						return b.TerminalAtPrompt(tile)
+					}
 					b.DropComposerPrompts(tile)
 					return nil
 				}, nil)

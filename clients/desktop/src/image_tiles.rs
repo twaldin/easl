@@ -72,13 +72,13 @@ fn failure(error: &PreviewError) -> &'static str {
 }
 
 pub(super) fn paint(image: Arc<RenderImage>, body: Frame, corner: Pixels, span: f32) -> Canvas<()> {
-    paint_presented(image, body, corner, span, 1., |_| {})
+    paint_presented(image, body, 0., corner, (span, 1.), |_| {})
 }
 
 /// A page's picture that is still at another zoom: `stretch` times the size of its tile's `body`, from
-/// its left top, until the page draws again.
-pub(super) fn paint_stretched(image: Arc<RenderImage>, body: Frame, corner: Pixels, stretch: f32) -> Canvas<()> {
-    paint_presented(image, body, corner, f32::INFINITY, stretch, |_| {})
+/// its left top, until the page draws again. It is under a strip as high as `strip`.
+pub(super) fn paint_stretched(image: Arc<RenderImage>, body: Frame, strip: f64, corner: Pixels, stretch: f32) -> Canvas<()> {
+    paint_presented(image, body, strip, corner, (f32::INFINITY, stretch), |_| {})
 }
 
 /// How many times the size of its tile a page's picture shows, that has `drawn` in the page's own pixels where
@@ -88,12 +88,13 @@ pub(super) fn stretch(drawn: [f64; 2], now: [f64; 2]) -> f32 {
     if (across - 1.).abs() < 0.01 || (across / down - 1.).abs() > 0.02 { 1. } else { across as f32 }
 }
 
+/// `image` in `body`, which begins `strip` further down and is cut off at its end for that.
 pub(super) fn paint_presented(
     image: Arc<RenderImage>,
     body: Frame,
+    strip: f64,
     corner: Pixels,
-    span: f32,
-    stretch: f32,
+    (span, stretch): (f32, f32),
     presented: impl FnOnce(bool) + 'static,
 ) -> Canvas<()> {
     canvas(
@@ -101,7 +102,7 @@ pub(super) fn paint_presented(
         move |bounds, (), window, _| {
             let pixels = image.size(0);
             let (w, h) = (pixels.width.0 as f32, pixels.height.0 as f32);
-            let room = bounds.size.map(|side| side * stretch);
+            let room = size(bounds.size.width, bounds.size.height + px(strip as f32)).map(|side| side * stretch);
             let scale = (f32::from(room.width) / w).min(f32::from(room.height) / h).min(span);
             let image_size = size(px(w * scale), px(h * scale));
             let fit = Bounds::new(
@@ -122,9 +123,9 @@ pub(super) fn paint_presented(
     )
     .absolute()
     .left(px(body.x as f32))
-    .top(px(body.y as f32))
+    .top(px((body.y + strip) as f32))
     .w(px(body.w as f32))
-    .h(px(body.h as f32))
+    .h(px((body.h - strip).max(0.) as f32))
 }
 
 /// `fit`, on whole pixels of the display if the image has about as many as it covers there, so
@@ -504,6 +505,20 @@ impl Images {
 
     pub(super) fn hold_more(&mut self, bytes: usize) {
         self.cache.extra = bytes;
+    }
+
+    /// Where the picture of the image tile `id` is in its `body` on screen, at `zoom`, and which pixel of its file
+    /// is at `at`. A drawing has none.
+    pub(super) fn pixel_at(&self, id: &str, body: Frame, zoom: f64, at: [f64; 2]) -> Option<(Frame, [u32; 2])> {
+        let entry = self.cache.entries.get(id)?;
+        let size = entry.image.as_ref()?.1.size(0);
+        let span = f64::from(entry.span);
+        let (w, h) = (f64::from(size.width.0), f64::from(size.height.0));
+        let scale = (body.w / w).min(body.h / h).min(span * zoom);
+        let (width, height) = (w * scale, h * scale);
+        let frame = Frame { x: body.x + (body.w - width) / 2., y: body.y + (body.h - height) / 2., w: width, h: height };
+        let pixel = |from: f64, side: f64| (from / scale * span).clamp(0., (side * span).round() - 1.) as u32;
+        (span.is_finite() && frame.contains(at)).then(|| (frame, [pixel(at[0] - frame.x, w), pixel(at[1] - frame.y, h)]))
     }
 
     /// What a picture shows of the image tile `id`.

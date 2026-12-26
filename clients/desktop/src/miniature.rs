@@ -913,7 +913,7 @@ struct Visit {
     shows: bool,
 }
 
-/// How long a page has for its picture: to load on, once it shows something, and to start.
+/// How long a page has for its picture: to draw on, once it has loaded, and to load.
 const PAGE: Duration = Duration::from_secs(4);
 const START: Duration = Duration::from_secs(60);
 /// How often a picture is drawn again whose tile keeps changing.
@@ -1047,7 +1047,7 @@ impl Miniatures {
     }
 
     /// Whether the page of the browser tile `object` has to stay open for its picture. `shows` is
-    /// whether it has one.
+    /// whether it has loaded and has one.
     pub(super) fn visits(&mut self, object: &BoardObject, shows: bool) -> bool {
         let now = Instant::now();
         let entry = self.entries.entry(object.id.clone()).or_default();

@@ -115,6 +115,10 @@ func TestViewSeenConformance(t *testing.T) {
 	runEasldScenario(t, "view-seen-scope")
 }
 
+func TestPageSendConformance(t *testing.T) {
+	runEasldScenario(t, "page-send")
+}
+
 func TestScopedBatchReferencesConformance(t *testing.T) {
 	runEasldScenario(t, "batch-object-refs")
 }

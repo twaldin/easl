@@ -12,7 +12,7 @@ import (
 )
 
 func TestSpawnFirstAttachRestoresBracketedPaste(t *testing.T) {
-	zmx := Locate("")
+	zmx := Locate("", "")
 	if zmx == "" {
 		t.Skip("real zmx is not installed; the file-backed zmxtest fixture cannot retain terminal modes")
 	}

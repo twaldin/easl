@@ -2127,7 +2127,7 @@ impl Composition {
     }
 
     /// What is composed.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn text(&self) -> &str {
         &self.text
     }

@@ -397,7 +397,7 @@ fn clipboard_commands_use_local_text_and_return_the_page_selection() {
         picture(&pictures).await.painted.send(true).await.unwrap();
         let ack = peer.ack(1).await;
         peer.reply(ack, json!({})).await;
-        read.try_send(Clip::Text("viewer clipboard\nsecond line".into())).unwrap();
+        assert!(read.try_send(Clip { text: Some("viewer clipboard\nsecond line".into()), ..Clip::default() }).is_ok());
         let paste = peer.call("surface.input").await;
         assert_eq!(paste["params"]["events"], json!([
             {"seq":1, "kind":"command", "name":"paste", "text":"viewer clipboard\nsecond line"}
@@ -692,10 +692,14 @@ fn login_select_and_file_answers_use_exclusive_fields_and_retry_invalid_params()
         let mut select = dialog_data(STREAM, "dlg_select", "select");
         select["choices"] = json!(["First", "第二"]);
         select["selected"] = json!(1);
+        select["anchor"] = json!([30, 40, 160, 24]);
+        select["groups"] = json!([[0, 2, "Group"]]);
+        select["disabled"] = json!([0]);
         peer.event("surface.dialog", BOARD, select).await;
-        shown_dialog(&output, "dlg_select", DialogKind::Select {
-            choices: vec!["First".into(), "第二".into()], selected: Some(1),
-        }).await;
+        shown_dialog(&output, "dlg_select", DialogKind::Select(SelectMenu {
+            choices: vec!["First".into(), "第二".into()], selected: Some(1), anchor: Some([30, 40, 160, 24]),
+            groups: vec![(0, 2, "Group".into())], disabled: vec![0],
+        })).await;
         send_answer(&send, "dlg_select", AnswerValue::Choice(1));
         let pick = peer.call("surface.answer").await;
         assert_eq!(pick["params"], json!({"stream": STREAM, "dialog": "dlg_select", "accept":true, "choice":1}));

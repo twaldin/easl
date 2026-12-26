@@ -39,15 +39,11 @@ func (f *fixture) send(page string, payload any, mayStartTurn bool) (map[string]
 	return f.sendAt(page, payload, mayStartTurn, time.Now())
 }
 
-// sendAt is send at now: the payload encoded before the registry's lock, as the host does.
+// sendAt is send at now, which the page's rate counts from.
 func (f *fixture) sendAt(page string, payload any, mayStartTurn bool, now time.Time) (map[string]any, error) {
-	encoded, err := pagePayload(payload)
-	if err != nil {
-		return nil, err
-	}
 	f.router.reg.Mu.Lock()
 	defer f.router.reg.Mu.Unlock()
-	return f.router.htmlSend(encoded, page, f.board, mayStartTurn, now)
+	return f.router.htmlSend("1", payload, f.board.Objects()[page], f.board, nil, mayStartTurn, now)
 }
 
 func (f *fixture) sent(page string, payload any, mayStartTurn bool) string {
@@ -323,17 +319,17 @@ func TestPageSendRecipientMustBeItsCreatingTerminalTakingPageMessages(t *testing
 	f.result("object.delete", map[string]any{"id": gone})
 	noteID := idOf(f.result("object.create", note(0, map[string]any{"markdown": "not a terminal"})))
 	for _, tc := range []struct {
-		name, page, reason string
+		name, page, code, reason string
 	}{
-		{"user_made", created(""), "made by the user"},
-		{"creator_gone", goneFrom, "is gone"},
-		{"creator_not_terminal", created(noteID), "is not a terminal"},
-		{"no_message_integration", created(plain), "takes no messages"},
-		{"protocol_below_3", created(legacy), "does not take page messages"},
+		{"user_made", created(""), "unsupported", "made by the user"},
+		{"creator_gone", goneFrom, "unavailable", "is gone"},
+		{"creator_not_terminal", created(noteID), "unavailable", "is not a terminal"},
+		{"no_message_integration", created(plain), "unsupported", "takes no messages"},
+		{"protocol_below_3", created(legacy), "unsupported", "does not take page messages"},
 	} {
 		_, err := f.send(tc.page, map[string]any{"answer": "b"}, true)
 		failure, _ := err.(*Failure)
-		if failure == nil || failure.Code != "unavailable" || !strings.Contains(failure.Message, tc.reason) {
+		if failure == nil || failure.Code != tc.code || !strings.Contains(failure.Message, tc.reason) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}

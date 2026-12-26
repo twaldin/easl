@@ -1,6 +1,7 @@
 package mention
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 
@@ -61,27 +62,121 @@ func NoteFences(markdown string, reading measure.LinkReading) []any {
 		for i, l := range f.Lines {
 			lines[i] = float64(l)
 		}
-		entry := map[string]any{"info": f.Key, "markdownLines": lines, "propose": f.Fence.Mode() == measure.FencePropose}
-		if f.Fence.Symbol != nil {
-			entry["symbol"] = *f.Fence.Symbol
-		}
-		if f.Fence.Commit != nil {
-			entry["commit"] = *f.Fence.Commit
-		}
-		excerpt, resolved := excerpts[f.Key]
-		if resolved && excerpt.Path != "" {
-			entry["path"] = excerpt.Path
-		} else if f.Fence.Path != nil {
-			entry["path"] = *f.Fence.Path
-		}
-		if resolved {
-			for k, v := range excerpt.StatusJSON() {
-				entry[k] = v
-			}
-		}
+		entry := fenceStatus(f.Key, f.Fence, excerpts[f.Key])
+		entry["markdownLines"] = lines
 		out = append(out, entry)
 	}
 	return out
+}
+
+func fenceStatus(info string, fence measure.Fence, excerpt measure.Excerpt) map[string]any {
+	entry := excerpt.StatusJSON()
+	entry["info"], entry["propose"] = info, fence.Mode() == measure.FencePropose
+	if fence.Symbol != nil {
+		entry["symbol"] = *fence.Symbol
+	}
+	if fence.Commit != nil {
+		entry["commit"] = *fence.Commit
+	}
+	if excerpt.Path != "" {
+		entry["path"] = excerpt.Path
+	} else if fence.Path != nil {
+		entry["path"] = *fence.Path
+	}
+	return entry
+}
+
+const (
+	// excerptRows is how many lines of a file one fence shows (NoteRenderer.maxRows), and
+	// excerptColumns how much of a line: a tile cuts it long before.
+	excerptRows    = 400
+	excerptColumns = 512
+	// maxExcerpts is how many fences of a note are read. The others show the text they hold.
+	maxExcerpts = 100
+	// maxCaptured is how many bytes of code are kept for one note to find its fences' ranges by.
+	maxCaptured = 256 << 10
+)
+
+// NoteExcerpts is what the fences of a note that quote a file show now, for the app that draws
+// the note: each as NoteFences reports it, in the note's order, with its info string as written
+// there, the lines or the diff it shows, how many more there are, and the file to watch. captured
+// is what each showed when it first read exactly the range it names, by info string: more of it
+// than the first line in `anchor=` to find it by once it moved. The second result is that now, as
+// far as maxCaptured has room for it.
+func NoteExcerpts(markdown string, reading measure.LinkReading, captured map[string][]string) ([]any, map[string][]string) {
+	out := []any{}
+	kept, room := map[string][]string{}, maxCaptured
+	d := parseMarkdown(markdown)
+	for _, block := range d.codeBlocks() {
+		key := measure.TrimWS(block.info)
+		fence := measure.ParseFenceInfo(key)
+		if fence.Mode() == measure.FenceFree {
+			continue
+		}
+		if len(out) == maxExcerpts {
+			break
+		}
+		excerpt := reading.TrackedExcerpt(fence, captured[key], measure.NoteLines(block.code))
+		text, known := captured[key]
+		if !known && excerpt.State() == "live" && len(excerpt.Lines) <= excerptRows {
+			text = excerpt.Lines
+		}
+		size := 0
+		for _, line := range text {
+			size += len(line)
+		}
+		if _, ok := kept[key]; !ok && text != nil && size <= room {
+			room -= size
+			if !known {
+				// Its own copy: the lines are parts of the whole file.
+				text = slices.Clone(text)
+				for i, line := range text {
+					text[i] = strings.Clone(line)
+				}
+			}
+			kept[key] = text
+		}
+		entry := fenceStatus(measure.TrimWS(string(d.source[block.infoStart:block.infoEnd])), fence, excerpt)
+		if file := reading.LiveFile(fence, excerpt); file != "" {
+			entry["file"] = file
+		}
+		rows := make([]any, 0, min(max(len(excerpt.Lines), len(excerpt.Diff)), excerptRows))
+		total := len(excerpt.Lines)
+		if excerpt.HasDiff {
+			total = len(excerpt.Diff)
+			for _, line := range excerpt.Diff[:min(total, excerptRows)] {
+				mark := "+"
+				if line.Same() {
+					mark = " "
+				} else if line.Old >= 0 {
+					mark = "-"
+				}
+				rows = append(rows, mark+firstColumns(line.Text))
+			}
+			entry["diff"] = rows
+		} else {
+			for _, line := range excerpt.Lines[:min(total, excerptRows)] {
+				rows = append(rows, firstColumns(line))
+			}
+			entry["lines"] = rows
+		}
+		if total > excerptRows {
+			entry["more"] = float64(total - excerptRows)
+		}
+		out = append(out, entry)
+	}
+	return out, kept
+}
+
+func firstColumns(line string) string {
+	count := 0
+	for at := range line {
+		if count == excerptColumns {
+			return line[:at]
+		}
+		count++
+	}
+	return line
 }
 
 func needsAnchor(f AnchoredFence) bool {
