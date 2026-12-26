@@ -891,21 +891,22 @@ impl Browsers {
         }
     }
 
-    pub(super) fn paint(&self, object: &BoardObject, body: Frame, corner: Pixels) -> Option<Canvas<()>> {
+    /// The page of `object` in `body`, under a strip as high as `strip`.
+    pub(super) fn paint(&self, object: &BoardObject, body: Frame, strip: f64, corner: Pixels) -> Option<Canvas<()>> {
         if let Some(image) = self.pictured.get(&object.id) {
             return Some(image_tiles::paint(image.clone(), body, corner, f32::INFINITY));
         }
         let Some((_, picture)) = self.picture(object) else {
             let picture = self.last(object)?;
-            return Some(image_tiles::paint_stretched(picture.image.clone(), body, corner, stretch(object, picture)));
+            return Some(image_tiles::paint_stretched(picture.image.clone(), body, strip, corner, stretch(object, picture)));
         };
         let painted = picture.painted.clone();
         Some(image_tiles::paint_presented(
             picture.image.clone(),
             body,
+            strip,
             corner,
-            f32::INFINITY,
-            stretch(object, picture),
+            (f32::INFINITY, stretch(object, picture)),
             move |ok| {
                 let _ = painted.try_send(ok);
                 painted.close();

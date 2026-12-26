@@ -1623,13 +1623,15 @@ fn card(
                     });
                 card.child(image_tiles::paint(image, body, body_corner(zoom), span * zoom as f32)).children(caption)
             } else if let Some(preview) = preview {
-                card.child(if strip == 0. { preview } else {
-                    div().absolute().top(pixels(strip)).left_0().right_0().bottom_0().overflow_hidden().child(preview)
+                // A page is painted under the strip itself, as only it can follow the tile's corners.
+                let page = matches!(object.kind, Kind::Browser | Kind::Html | Kind::Video);
+                card.child(if strip == 0. || page { preview } else {
+                    div().absolute().top(pixels(strip)).left_0().right_0().bottom(px(1.)).overflow_hidden().child(preview)
                 })
             } else if let ImageArt::Local(Some(image), _) = image {
-                let body = below(image_body(frame, zoom));
-                card.child(web_tiles::backdrop(&object.kind, &image, body, body_corner(zoom)))
-                    .child(image_tiles::paint(image, body, body_corner(zoom), f32::INFINITY))
+                let body = image_body(frame, zoom);
+                card.child(web_tiles::backdrop(&object.kind, &image, below(body), body_corner(zoom)))
+                    .child(image_tiles::paint_stretched(image, body, strip, body_corner(zoom), 1.))
             } else if let Some(waits) = waits {
                 card.child(waits)
             } else {
@@ -5546,6 +5548,7 @@ impl Viewer {
             let can_read_notes = can_read_notes && !is_ahead;
             // What is kept of it is all of it, wherever the board goes.
             let viewport = if keeps { frame } else { viewport };
+            let strip = notice.as_ref().map_or(0., |notice| notice.strip(zoom, chrome));
             let mut art = ImageArt::Static;
             let mut content = None;
             let rendered = image_tiles::rendered(&object.kind);
@@ -5571,7 +5574,7 @@ impl Viewer {
                             art = ImageArt::Local(None, Some("Loading…".into()));
                         }
                         let body = image_body(frame, zoom);
-                        content = self.browsers.paint(object, body, body_corner(zoom)).zip(self.browsers.still(object)).map(|(painted, image)| {
+                        content = self.browsers.paint(object, body, strip, body_corner(zoom)).zip(self.browsers.still(object)).map(|(painted, image)| {
                             div().absolute().top_0().left_0().size_full()
                                 .child(web_tiles::backdrop(&object.kind, image, body, body_corner(zoom))).child(painted)
                         });
@@ -5582,7 +5585,7 @@ impl Viewer {
                         {
                             content = Some(div().absolute().top_0().left_0().size_full()
                                 .child(web_tiles::backdrop(&object.kind, image, body, body_corner(zoom)))
-                                .child(image_tiles::paint_stretched(image.clone(), body, body_corner(zoom), stretch)));
+                                .child(image_tiles::paint_stretched(image.clone(), body, strip, body_corner(zoom), stretch)));
                         }
                     }
                 }
@@ -5640,7 +5643,7 @@ impl Viewer {
                 browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
                 let body = browser_tiles::local_body(frame, zoom);
                 if (!self.browsers.comes(object) || self.browsers.last(object).is_some())
-                    && let Some(painted) = self.browsers.paint(object, body, body_corner(zoom))
+                    && let Some(painted) = self.browsers.paint(object, body, strip, body_corner(zoom))
                 {
                     content = Some(div().absolute().top_0().left_0().size_full().cursor(self.browsers.cursor(object)).child(painted));
                 }

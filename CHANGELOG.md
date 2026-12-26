@@ -8,6 +8,7 @@ Each version's section is its GitHub release's notes.
 - Easl Desktop labels tiles that are missing content and images it cannot read, instead of leaving them blank.
 - Easl Desktop draws HTML and video tiles as soon as a board opens. On a board without image or code tiles they stayed blank until something else changed in the window.
 - Easl Desktop shows the last picture of each page, video and browser tile at once when a board opens, in place of empty tiles until Chrome has drawn them all. The pictures stay on your machine, readable by you alone; `noPictures` in `settings.json` names the folders of boards that keep none.
+- A light page in Easl Desktop no longer has a bright line at its bottom while its tile says what went wrong.
 - An HTML tile in Easl Desktop is drawn once its fonts and images are there. On a busy machine text could be missing for good. A page that takes too long is tried again a few times before its tile says so.
 - Easl Desktop comes to rest with a browser tile zoomed out whose site cannot be reached. Its page started over and over there, and kept Chrome busy.
 - An HTML tile in Easl Desktop that waits for something that never comes no longer keeps Chrome busy. It runs once you click it.

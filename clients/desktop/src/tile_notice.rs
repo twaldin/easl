@@ -82,9 +82,15 @@ impl Notice {
         Self { over, ..self }
     }
 
+    /// How high the line is that it has over the top of what the tile holds.
+    pub(super) fn strip(&self, zoom: f64, chrome: ChromeTextSize) -> f64 {
+        if self.over { f64::from(f32::from(chrome.px(STRIP * zoom as f32))) } else { 0. }
+    }
+
     /// The notice of `object`, whose tile is at `frame` and drawn at `zoom`.
     pub(super) fn draw(self, object: &BoardObject, frame: Frame, zoom: f64, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Drawn {
         let scale = zoom as f32;
+        let over = self.strip(zoom, chrome);
         let px = |length: f32| chrome.px(length * scale);
         let mut body = if object.kind == Kind::Browser { browser_tiles::local_body(frame, zoom) } else { image_body(frame, zoom) };
         // What the agent did before stays over what it does now.
@@ -101,7 +107,6 @@ impl Notice {
         };
         let about = self.about.map(|about| line(12., MUTED).text_ellipsis_start().child(ZoomText::new(short_line(&about), scale)));
         let help = self.help.map(|help| button(object, help, scale, chrome, cx));
-        let over = if self.over { f64::from(f32::from(px(STRIP))) } else { 0. };
         let place = div().absolute().left(pixels(body.x)).top(pixels(body.y)).w(pixels(body.w)).h(pixels(body.h.max(0.))).overflow_hidden();
         let element = if self.over {
             place.bg(tint(TILE, 0x90)).rounded_b(body_corner(zoom)).child(
