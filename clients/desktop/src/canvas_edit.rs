@@ -1035,7 +1035,7 @@ pub(super) struct Gesture {
     // Shared descendants of nested groups translate once, as on the host.
     members: HashMap<String, u64>,
     moves_ink: bool,
-    followers: Followers,
+    followers: Box<Followers>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1129,7 +1129,7 @@ impl Gesture {
             members,
             batch,
             moves_ink,
-            followers,
+            followers: Box::new(followers),
         }
     }
 
