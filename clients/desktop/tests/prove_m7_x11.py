@@ -603,7 +603,7 @@ def main():
     for flag in ("viewer", "easld", "zmx", "out"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.set_defaults(scratch_parent=Path("/tmp"), terminal=False, terminal_regressions=False,
-                        notes_only=False, changes_only=False, browser_only=False, html_video=False)
+                        notes_only=False, changes_only=False, browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "zmx", "out"):
         if not getattr(args, flag).is_absolute():

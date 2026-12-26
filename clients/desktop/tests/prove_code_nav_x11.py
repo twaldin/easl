@@ -447,7 +447,7 @@ def main():
     parser.add_argument("--toolchain", type=Path, help="the Rust toolchain that holds rust-analyzer",
                         default=Path.home() / ".rustup/toolchains/stable-x86_64-unknown-linux-gnu")
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for name in ("viewer", "easld", "zmx", "out", "scratch_parent", "toolchain"):
         if not getattr(args, name).is_absolute():

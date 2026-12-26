@@ -1037,7 +1037,7 @@ def main():
     for flag in ("viewer", "easld", "zmx", "out", "scratch-parent"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "zmx", "out", "scratch_parent"):
         if not getattr(args, flag).is_absolute():

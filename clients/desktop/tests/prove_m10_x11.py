@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay M10 on private X11, easld and zmx. Dual-axis input requires sway, Xwayland and xinput in PATH."""
+"""Replay M10 on private X11, easld and zmx. Scrolling both ways at once is left out without sway, Xwayland and xinput."""
 
 import argparse
 from contextlib import ExitStack
@@ -22,8 +22,8 @@ import prove_m8_x11 as m8
 import prove_m9_x11 as m9
 from prove_x11 import (config_dir, 
     LiveWire, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, match,
-    owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, save_json, scrimmed, sha256, software_display,
-    terminal_glyphs, until,
+    owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, save_json, say, scrimmed, sha256,
+    software_display, terminal_glyphs, until,
 )
 
 INCREASE = "Increase Chrome Text Size"
@@ -32,6 +32,7 @@ DECREASE = "Decrease Chrome Text Size"
 BIGGER, SMALLER, USUAL = "ctrl+shift+F10", "ctrl+shift+F9", "ctrl+shift+F11"
 RESET = "Reset Chrome Text Size"
 DIAGONAL = "Allow Diagonal Board Scrolling"
+DIAGONAL_NEEDS = "sway", "Xwayland", "xinput"
 RESTART = "Stops the current session and starts a fresh one."
 LEVELS = (100, 115, 130, 150)
 GRID = [(270 * col, 224 * row, 256, 210) for row in range(3) for col in range(4)]
@@ -503,9 +504,16 @@ class Pointer:
         raise AssertionError(f"missing dual-axis XI2 RawMotion for {deltas}; see m10-xi2.log")
 
 
+def left_out():
+    """Whether this machine cannot scroll both ways at once, which it then says."""
+    absent = [name for name in DIAGONAL_NEEDS if not shutil.which(name)]
+    if absent:
+        say(f"SKIP scrolling both ways at once: this machine has no {', '.join(absent)}")
+    return bool(absent)
+
+
 def diagonal_display(box, stack, base):
-    paths = {name: shutil.which(name) for name in ("sway", "Xwayland", "xinput")}
-    require(all(paths.values()), f"dual-axis X11 proof needs sway, Xwayland and xinput, found {paths}")
+    paths = {name: shutil.which(name) for name in DIAGONAL_NEEDS}
     runtime = Path(box.env["XDG_RUNTIME_DIR"])
     config = box.scratch / "headless-sway.conf"
     config.write_text(f"xwayland disable\ndefault_border none\noutput HEADLESS-1 mode {SCREEN[0]}x{SCREEN[1]}\n",
@@ -631,6 +639,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.evidence("chrome", mac_levels=LEVELS, restart_title_pixels=[min_title, max_title], persisted_percent=150)
         replay.window.quit()
 
+        if left_out():
+            return
         new_board("scroll-board")
         anchor = replay.create("note", (50, 100, 180, 110), title="Scroll anchor", markdown="Fixed canvas marker")
         note = replay.create("note", (355, 100, 365, 210), title="Scrollable ledger",
@@ -670,7 +680,7 @@ def main():
     for flag in ("viewer", "easld", "zmx", "out"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.set_defaults(scratch_parent=Path("/tmp"), terminal=False, terminal_regressions=False,
-                        notes_only=False, changes_only=False, browser_only=False, html_video=False)
+                        notes_only=False, changes_only=False, browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "zmx", "out"):
         if not getattr(args, flag).is_absolute():

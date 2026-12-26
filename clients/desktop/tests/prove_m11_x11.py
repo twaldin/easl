@@ -697,6 +697,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         proof.lasso(config, inside, corner, enabled=True, reopen=True)
         proof.window.quit()
 
+        if m10.left_out():
+            return
         proof.board = new_board("Dual-axis burst")
         anchor = proof.create("note", (0, 0, 200, 130), title="Scroll anchor", markdown="A fixed canvas marker")
         xwayland, pointer = m10.diagonal_display(box, stack, x11)
@@ -719,7 +721,7 @@ def main():
     for flag in ("viewer", "easld", "zmx", "out", "scratch-parent"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "zmx", "out", "scratch_parent"):
         if not getattr(args, flag).is_absolute():

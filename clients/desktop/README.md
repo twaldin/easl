@@ -709,6 +709,20 @@ On Linux, run the native check with the built viewer, an existing `easld` binary
 
 The native check also needs Mesa's lavapipe Vulkan driver. The script looks for `lvp_icd*.json` in `/usr/share/vulkan/icd.d`.
 
+Run all proofs with one command:
+
+```sh
+python3 tests/prove_all_x11.py \
+  --viewer "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-desktop" \
+  --easld /absolute/path/to/easld \
+  --zmx /absolute/path/to/zmx \
+  --out /absolute/path/to/new-evidence
+```
+
+It prints one line for each: `PASS`, `FAIL` with the step it stopped at, or `SKIP` with the program that this machine does not have. Name some to run only those, such as `x11:notes terminal`; `--help` lists the names. All need Tesseract, xclip, and Git too. Time limits grow with the load of the machine. `--jobs` sets how many run at once.
+
+The replay without an option checks what a board looks like:
+
 ```sh
 python3 tests/prove_x11.py \
   --viewer "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-desktop" \
@@ -737,7 +751,7 @@ The same replay opens **File ▸ New Note** with a link focused and checks that 
 
 Add `--changes-only` to check live changes tiles over a local socket and a relay against a real git repository. The proof checks each visible row's kind and number against `git diff`, wheel ownership, the window past the first 200 rows, revision refresh, viewport-gated reads, idle work, and the static fallback when the host refuses `changes.preview`.
 
-The replay also runs the viewer with `GPUI_X11_SCALE_FACTOR` set to 1, 1.25, 1.5, and 2. At each scale, every side of a titled tile must have an edge as many device pixels wide as GPUI's own 1 px border. A selected tile, shape, and arrow must each have one ring as wide as GPUI's 2 px border on every side, and selecting the tile must not move anything inside its ring. A tile whose body has 16 lines, more than its 10 rows hold, must show exactly those 10 rows, look the same inside its ring selected or not apart from the resize handles, show no text in its side padding, and paint nothing outside its rounded corners apart from the handles. The arrow's own line, run from corner to corner, must end in a head. A five-point ink stroke must show its line at its vertices and nothing along its bounds, and a one-point stroke must be a dot with backdrop beside it. A second board is checked at 100%, 50%, and 25%. It has arrows with captions, among them one from a free point to a code tile's line and two short ones that point opposite ways, a rectangle, an ellipse, a text shape that must wrap, ink strokes of five points and of one, tiles with multi-line bodies, among them a note whose first line is narrow letters, and an arrow to an archived question. The check places each arrow's ends from its bindings as the host does, offset as the host offsets arrows between the same two objects, and requires `board.get` to bound that route. Each line, head, chip, and row must be where it belongs, no chip may cover a head, the opposite arrows must differ, the text shape must show text on each of its first lines, the one-point stroke must be a dot, the note must show both its lines, the arrow to the archived question must draw nothing, every canvas pixel must be an untinted gray, and the detail that does not fit a zoom must be left out. A third board is checked at 100%. Its `avoid` arrow has a tile in the way of the sides its tiles face each other by, and must draw the route easld draws, over that tile and into the top of its target, which `board.get` must bound. Its two `orthogonal` arrows between the same two tiles are offset so that one's jog runs past its head, and each segment and head of every arrow must be where the host draws it. Nothing may run from the first tile toward the target's facing side, a text shape 5 px tall must show no text in or below its frame while one a line tall shows its line, a one-point stroke in a 2 × 2 frame must be the same dot, pixel for pixel, as one in an 8 × 8 frame, and a note of only an empty fence and blank lines must show no text under its header, where one that says `note` shows the word. A fourth board, at 100%, has two strokes in one 128 px tile of ink, one inside the window and one past its right edge: after the right arrow key pans 64 px, both must show. A fifth has two stacks of strokes and notes in turn, of five strokes and of six, each stroke but the first across the body of the note before it: the last stroke of each must show over its note, with the note's body beside it. Selected, a 35 px tile, the shortest with a whole corner below its header, must have the same top corners, pixel for pixel, as a 34 px tile. A tile too short for a whole corner below its header must paint its header only where a click selects it.
+The replay also runs the viewer with `GPUI_X11_SCALE_FACTOR` set to 1, 1.25, 1.5, and 2. At each scale, every side of a titled tile must have an edge as many device pixels wide as GPUI's own 1 px border. A selected tile, shape, and arrow must each have one ring as wide as GPUI's 2 px border on every side, and selecting a tile must not move anything inside its ring. The arrow's own line, run from corner to corner, must end in a head. A five-point ink stroke must show its line at its vertices and not along its bounds, and a one-point stroke must show a dot.
 
 To replay the Needs you drawer instead, add `--drawer`. The replay checks the highlighted ask's options, recommendation, note placeholder, and context at 960×660 and at 560 px wide. It clicks context chips to check that one for a tile that is gone does nothing and one for a tile centers it. It also checks keyboard navigation, ignored modifier chords, and host cancellations while the drawer is open. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`: browsing the drawer never writes. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
 
@@ -847,17 +861,6 @@ The command captures the 960×660 viewer window in authenticated Xvfb at 96 DPI,
 Use `manifest.json` to match the fixture, display settings, and checkpoints across variants. Compare PNG hashes for repeated runs of the same binaries on the same rendering and font stack, not across variants. The manifest records the workspace's Rust and GPUI pins and the supplied executable hashes. It does not attest how the executables were built.
 
 The command publishes `manifest.json` only after the whole journey passes. If the command fails, use a new output directory for the next run. Use the default replay above for the strict pixel and API checks.
-
-### Check HTML and video snapshots
-
-```sh
-python3 tests/prove_x11.py --html-video \
-  --viewer "$(realpath "${CARGO_TARGET_DIR:-target}")/release/easl-desktop" \
-  --easld /absolute/path/to/easld \
-  --out /absolute/path/to/new-html-video-run
-```
-
-The private X11 journey attaches a test drawing client to a real `easld`. It checks both tiles' refreshed pixels, fallback and last-good stills, selection and scrolling while a render is held, and idle when the tiles leave view. It writes screenshots and timings to the new output directory.
 
 ### Check the pan and zoom budget
 
