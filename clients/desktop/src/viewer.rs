@@ -5197,6 +5197,7 @@ impl Viewer {
 
     fn show_settings(&mut self, settings: settings::Settings, cx: &mut Context<Self>) {
         if settings::install(settings, false) {
+            settings::dress_window(cx);
             cx.refresh_windows();
             cx.notify();
         }

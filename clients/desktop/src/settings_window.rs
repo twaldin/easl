@@ -733,6 +733,7 @@ impl Viewer {
         if let Ok(settings) = settings::with(changes.clone()) {
             window.drag = Some((row, changes));
             settings::install(settings, true);
+            settings::dress_window(cx);
             cx.refresh_windows();
         }
     }

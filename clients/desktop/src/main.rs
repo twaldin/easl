@@ -217,6 +217,7 @@ fn main() -> ExitCode {
             settings::add_fonts(cx);
             motion::follow(cx);
         }
+        settings::dress_window(cx);
         let bounds = Bounds::centered(None, size(px(960.), px(660.)), cx);
         let window = match cx.open_window(
             WindowOptions {
