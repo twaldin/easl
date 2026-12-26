@@ -878,6 +878,13 @@ impl Browsers {
         Some(&self.picture(object)?.1.image)
     }
 
+    /// Has the page of `object` go on past what it last looked like, which its tile does not paint.
+    pub(super) fn draw_on(&self, object: &BoardObject) {
+        if let Some((_, picture)) = self.picture(object) {
+            let _ = picture.painted.try_send(true);
+        }
+    }
+
     /// How many times the size of its tile what the page of `object` last looked like shows.
     pub(super) fn stretch(&self, object: &BoardObject) -> f32 {
         self.picture(object).map(|(_, picture)| picture).or_else(|| self.last(object)).map_or(1., |picture| stretch(object, picture))

@@ -5520,12 +5520,16 @@ impl Viewer {
                 } else {
                     (true, self.miniatures.shows_itself(object))
                 };
-                if !itself && object.kind == Kind::Browser && (stale || version.is_some())
-                    && self.miniatures.visits(object, version.is_some())
+                // One that never came has no picture to go by either.
+                let comes = || stale || version.is_some() || self.browsers.last(object).is_none();
+                if !itself && object.kind == Kind::Browser && comes()
+                    // The first picture is mostly of an empty page.
+                    && self.miniatures.visits(object, version.is_some() && !self.browsers.page(object).is_some_and(|page| page.loading))
                 {
                     let whole = Frame { w: object.frame.w * BODY_ZOOM, h: object.frame.h * BODY_ZOOM, ..frame };
                     let body = browser_tiles::local_body(whole, BODY_ZOOM);
                     browsers.push((object, browser_tiles::Look::of(object, [whole, body], BODY_ZOOM, scale)));
+                    self.browsers.draw_on(object);
                 }
                 // A page that is not open has nothing newer to show than the picture there is.
                 let closed = object.kind == Kind::Browser && matches!(face, Face::Small(_)) && version.is_none();
