@@ -751,7 +751,7 @@ impl Find {
     fn row(&self, viewer: &Viewer, scene: &Scene, at: usize) -> Option<Row> {
         let found = self.matches.get(at)?;
         let object = &scene.objects[found.index];
-        let title = go_to::named(object, viewer.code.follow_title(object));
+        let title = go_to::named(object, viewer.file_titles.title(&viewer.code, object));
         let detail = self.detail(scene, found, &title);
         let mark = tile_frame::mark(object, viewer.terminals.card(&object.id).as_ref());
         Some(Row::tile(object, mark, title, detail, self.query.text()))

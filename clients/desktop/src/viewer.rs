@@ -304,6 +304,7 @@ pub(crate) struct Viewer {
     pictures: web_pictures::Pictures,
     browser_chrome: browser_chrome::Chrome,
     code: CodeTiles,
+    file_titles: worktrees::FileTitles,
     point: point_at::PointAt,
     code_input: CodeInput,
     code_nav: code_nav::CodeNav,
@@ -725,6 +726,7 @@ impl Viewer {
             pictures: Default::default(),
             browser_chrome: browser_chrome::Chrome::default(),
             code: CodeTiles::default(),
+            file_titles: Default::default(),
             code_input: CodeInput::default(),
             code_nav: Default::default(),
             changes: ChangesTiles::default(),
@@ -2927,6 +2929,8 @@ impl Viewer {
         if self.scene.is_none() {
             self.arrive_board(&scene, viewport);
         }
+        let local = self.live.as_ref().is_some_and(|live| !matches!(live.link(), Link::Relay(_)));
+        self.file_titles.install(&scene, local);
         self.board_tabs.install_attention(&scene);
         self.attention.install(&scene, self.scene.as_ref());
         self.selection.install(&scene);
@@ -5550,7 +5554,7 @@ impl Viewer {
                 // As it is where it can be read, there from the start when the board is zoomed out.
                 let at = if far { zoom } else { BODY_ZOOM };
                 let bar = Bar {
-                    title: tile_frame::name(object, self.code.follow_title(object).or_else(|| self.terminals.name(object))),
+                    title: tile_frame::name(object, self.file_titles.title(&self.code, object).or_else(|| self.terminals.name(object))),
                     mark: tile_frame::mark(object, terminal.as_ref()),
                     says: (object.kind == Kind::Terminal).then(|| {
                         terminal_view::says(object, terminal.as_ref(), terminal.as_ref().and_then(terminal_view::Card::standing))
@@ -5856,7 +5860,7 @@ impl Viewer {
                     });
                 Some(card(object, frame, zoom, &card_text, CardContent {
                     terminal, image: art, preview: content, author,
-                    title: asker.as_deref().or_else(|| self.code.follow_title(object)).or_else(|| self.terminals.name(object)),
+                    title: asker.as_deref().or_else(|| self.file_titles.title(&self.code, object)).or_else(|| self.terminals.name(object)),
                     words: words.flatten(), controls, waits,
                     notice: notice.filter(|_| shows_body).map(|notice| notice.draw(object, frame, zoom, chrome, cx)),
                 }, window)

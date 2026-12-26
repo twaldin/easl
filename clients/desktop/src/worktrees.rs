@@ -1,16 +1,59 @@
-//! A repository has one board for all its worktrees, with agents in several of them: a mention goes to the one
-//! that works where the mentioned thing is.
+//! A repository has one board for all its worktrees: tiles name files of several of them, and a mention goes to
+//! the agent that works where the mentioned thing is.
 
 use super::Viewer;
+use super::code_tiles::CodeTiles;
 use super::content_links::resolved;
 use super::mentions::Mention;
 use easl_desktop::{BoardObject, Kind, Link, Scene};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The top folder of the Git checkout that `path` is in, also when the file itself is gone.
+fn top(path: &str) -> Option<&Path> {
+    Path::new(path).ancestors().find(|dir| dir.join(".git").exists())
+}
+
 fn checkout(path: &str) -> Option<PathBuf> {
-    fs::canonicalize(Path::new(path).ancestors().find(|dir| dir.join(".git").exists())?).ok()
+    fs::canonicalize(top(path)?).ok()
+}
+
+/// What a tile calls the file at the whole `path`: its path in the board's folder `root`, or in its checkout with
+/// that one's name before it.
+fn file_title<'a>(path: &'a str, root: &str, local: bool) -> &'a str {
+    let whole = Path::new(path);
+    whole.strip_prefix(root).ok()
+        .or_else(|| whole.strip_prefix(top(path).filter(|_| local)?.parent()?).ok())
+        .and_then(Path::to_str).filter(|name| !name.is_empty()).unwrap_or(path)
+}
+
+/// The titles of the files that tiles of the board have by their whole paths.
+#[derive(Default)]
+pub(super) struct FileTitles {
+    root: String,
+    of: HashMap<String, String>,
+}
+
+impl FileTitles {
+    /// `local`: the files are on this computer.
+    pub(super) fn install(&mut self, scene: &Scene, local: bool) {
+        if self.root != scene.root {
+            *self = Self { root: scene.root.clone(), of: HashMap::new() };
+        }
+        for tile in scene.on_board().filter(|tile| matches!(tile.kind, Kind::Code | Kind::Image | Kind::Video)) {
+            let path = tile.title();
+            if path.starts_with('/') && !self.of.contains_key(path) {
+                self.of.insert(path.to_owned(), file_title(path, &scene.root, local).to_owned());
+            }
+        }
+    }
+
+    /// What the tile of `object` calls the file that it shows, unless that is just its title.
+    pub(super) fn title<'a>(&'a self, code: &'a CodeTiles, object: &'a BoardObject) -> Option<&'a str> {
+        let followed = code.follow_title(object);
+        self.of.get(followed.unwrap_or(object.title())).map(String::as_str).or(followed)
+    }
 }
 
 /// The file that `mention` is about, or the folder whose files its tile shows.
@@ -58,6 +101,22 @@ impl Viewer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_tile_names_its_file_from_the_boards_folder_or_from_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path).to_str().unwrap().to_owned();
+        fs::create_dir_all(at("shop/.git")).unwrap();
+        fs::create_dir_all(at("shop-fees/src")).unwrap();
+        fs::write(at("shop-fees/.git"), "gitdir: elsewhere").unwrap();
+        let root = at("shop");
+        assert_eq!(file_title(&at("shop/src/main.rs"), &root, true), "src/main.rs");
+        assert_eq!(file_title(&at("shop-fees/src/gone.rs"), &root, true), "shop-fees/src/gone.rs");
+        let loose = at("notes.txt");
+        assert_eq!(file_title(&loose, &root, true), loose, "in no checkout");
+        let there = at("shop-fees/src/main.rs");
+        assert_eq!(file_title(&there, &root, false), there, "on another computer");
+    }
 
     #[test]
     fn a_mention_goes_to_the_only_agent_in_its_worktree() {

@@ -849,7 +849,7 @@ impl Viewer {
                 .then(a.frame.y.total_cmp(&b.frame.y))
                 .then(a.frame.x.total_cmp(&b.frame.x))
         });
-        let names: Vec<String> = listed.iter().map(|object| named(object, self.code.follow_title(object))).collect();
+        let names: Vec<String> = listed.iter().map(|object| named(object, self.file_titles.title(&self.code, object))).collect();
         let mut count: HashMap<&str, usize> = HashMap::new();
         for name in &names {
             *count.entry(name).or_default() += 1;
