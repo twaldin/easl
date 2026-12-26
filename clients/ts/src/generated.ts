@@ -2255,6 +2255,33 @@ export type AgentRestartResult = {
   command: string[];
 };
 
+export type PageSendParams = {
+  /** the HTML tile */
+  id: Id;
+  board?: Id;
+  /** with `board`: the board.get `opening` the page is of. Once easld has closed the board and opened it again since, the call is `conflict` */
+  opening?: string;
+  /** what the page sends: any JSON value of at most 64 KiB. Without `gesture`, a payload that still waits is not queued again: every viewer's page sends what it sends as it loads */
+  payload?: unknown;
+  /** instead of `payload`: moves these drafts of props.state to `submitted: {id, at, fields}` and queues `{submit: id, fields}`, as one revision and undo step. Undo restores the drafts and does not recall the message. Needs `gesture` */
+  submit?: {
+    id: string;
+    /** 1 to 16 state keys, with the values the page shows (null for none). `conflict` if any is saved otherwise by now, such as after another viewer's Submit */
+    fields: Record<string, unknown>;
+  };
+  /** the viewer spent the user's own click or key in the page on this call */
+  gesture?: boolean;
+};
+export type PageSendResult = {
+  /** the agent terminal the message waits for */
+  terminal?: Id;
+  message?: MessageId;
+  /** `submit`: why nothing was sent, though the submission was recorded */
+  reason?: string;
+  /** `submit`: the tile as it is now */
+  object?: CanvasObject;
+};
+
 export type FollowReportParams = {
   tile: Id;
   /** absolute path or path relative to the board root */
@@ -2719,6 +2746,10 @@ export interface CanvasApi {
     /** Remove exactly these mentions from the tray after their context was delivered (second half of a `peek` drain). Unknown ids are ignored. On an app-local remote tab only this viewer's private tray changes. */
     commit(params: TrayCommitParams): Promise<TrayCommitResult>;
   };
+  page: {
+    /** easld only, for a viewer that runs an HTML tile's page: hands what the page says to the agent terminal that made the tile, as `canvasKit.send` (`payload`) and `canvasKit.submit` (`submit`) do. The agent reads it from agent.inbox as untrusted page data, never as a prompt, and `gesture` wakes it with one notice of ids alone. Refused with nothing changed: a creator that is gone, exited or restarting (`unavailable`, `conflict`), one that takes no page messages (`unsupported`: it needs agent.report protocol 3 or later, on the page's own board), a payload over 64 KiB (`too_large`), and a full queue or more than 8 messages in 10 seconds (`refused`). A submission to an agent that takes no page messages is recorded all the same, for the agent to find, with the `reason` instead of a `message`. An older easld answers unknown method. */
+    send(params: PageSendParams): Promise<PageSendResult>;
+  };
   follow: {
     /** Report a file location an agent just read, edited, or wrote; re-aims that terminal's follow tile, creating it in a free spot near the terminal (unless the user is working in it, which holds re-aims for ~10 s). Ignored while the terminal's `props.follow` is false, and for files outside the board root, the terminal's cwd, and the other worktrees of their repositories (a worktree file keeps its absolute path and its own gutter), scratch files in the temp directory, missing files, images, PDFs, archives, and other binaries: the tile keeps its last real file. */
     report(params: FollowReportParams): Promise<FollowReportResult>;
@@ -2856,6 +2887,9 @@ export function bindMethods(call: (method: string, params: object, envKeys: stri
       drain: (params?: TrayDrainParams) => call("tray.drain", params ?? {}, ["board","caller"]) as Promise<TrayDrainResult>,
       commit: (params: TrayCommitParams) => call("tray.commit", params ?? {}, ["board"]) as Promise<TrayCommitResult>,
     },
+    page: {
+      send: (params: PageSendParams) => call("page.send", params ?? {}, []) as Promise<PageSendResult>,
+    },
     follow: {
       report: (params: FollowReportParams) => call("follow.report", params ?? {}, []) as Promise<FollowReportResult>,
     },
@@ -2896,7 +2930,7 @@ export function bindMethods(call: (method: string, params: object, envKeys: stri
   };
 }
 
-export const METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"] as const;
+export const METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","page.send","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"] as const;
 
 /** Reads the client re-sends when the connection drops after sending (the app restarted), with `timeoutMs` reduced by the time already spent. */
 export const RESEND_METHODS: readonly string[] = ["agent.wait"];

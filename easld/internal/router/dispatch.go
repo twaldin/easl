@@ -271,6 +271,8 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 		return r.agentList(), nil
 	case "follow.report":
 		return r.followReport(rid, p)
+	case "page.send":
+		return r.pageSend(rid, p)
 	case "view.attention":
 		id, err := str(p, "id")
 		if err != nil {

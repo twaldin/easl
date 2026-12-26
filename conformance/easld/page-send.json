@@ -1,0 +1,41 @@
+{
+  "description": "A viewer passes on what an HTML tile's page sends the agent that made it: a click wakes the agent with ids alone, it reads the data itself, and a submission is one write with its message.",
+  "steps": [
+    {
+      "call": "object.create",
+      "params": { "board": "{{board}}", "type": "terminal", "props": { "command": ["/bin/cat"], "name": "planner" }, "frame": { "x": 0, "y": 0, "w": 400, "h": 200 } },
+      "save": "agent", "expect": { "response.ok": true }
+    },
+    { "call": "agent.report", "params": { "tile": "{{agent.object.id}}", "kind": "omp", "state": "idle", "protocol": 4 }, "expect": { "response.ok": true } },
+    {
+      "call": "object.create",
+      "params": { "board": "{{board}}", "type": "html", "props": { "html": "<button>Submit</button>", "state": { "pick": "b" } }, "frame": { "x": 500, "y": 0, "w": 400, "h": 200 }, "caller": "{{agent.object.id}}" },
+      "save": "page", "expect": { "response.ok": true }
+    },
+    { "call": "agent.inbox", "params": { "tile": "{{agent.object.id}}", "protocol": 3, "wakeOnly": true, "waitMs": 20000 }, "conn": "hooks", "async": true, "save": "woken" },
+    {
+      "note": "without a click nothing is submitted",
+      "call": "page.send", "params": { "id": "{{page.object.id}}", "submit": { "id": "sub_first1", "fields": { "pick": "b" } } },
+      "expect": { "response.error.code": "refused", "eventCount": 0 }
+    },
+    {
+      "call": "page.send", "params": { "id": "{{page.object.id}}", "board": "{{board}}", "submit": { "id": "sub_first1", "fields": { "pick": "b" } }, "gesture": true },
+      "save": "sent",
+      "expect": { "response.result.terminal": "{{agent.object.id}}", "response.result.object.props.state.submitted.fields": { "pick": "b" }, "eventCount": 1 }
+    },
+    { "await": "woken", "expect": { "response.result.messages.0.id": "{{sent.message}}", "response.result.messages.0.kind": "html-submission-notice", "response.result.messages.0.text": "" } },
+    {
+      "call": "agent.inbox", "params": { "tile": "{{agent.object.id}}", "protocol": 2 }, "conn": "hooks",
+      "expect": { "response.result.messages.0.text": "{\"fields\":{\"pick\":\"b\"},\"submit\":\"sub_first1\"}", "response.result.messages.0.untrustedPageContent": true }
+    },
+    {
+      "note": "another viewer that still shows the draft",
+      "call": "page.send", "params": { "id": "{{page.object.id}}", "submit": { "id": "sub_second", "fields": { "pick": "b" } }, "gesture": true },
+      "expect": { "response.error.code": "conflict", "eventCount": 0 }
+    },
+    {
+      "call": "page.send", "params": { "id": "{{page.object.id}}", "payload": { "ask": "time" }, "gesture": true },
+      "expect": { "response.result.terminal": "{{agent.object.id}}", "eventCount": 0 }
+    }
+  ]
+}

@@ -895,6 +895,16 @@ class TrayApi:
         return self._call("tray.commit", params, ["board"])
 
 @_snake_case_hints
+class PageApi:
+    def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
+        self._call = call
+
+    def send(self, *, id: "Id", board: "Id" | None = None, opening: str | None = None, payload: Any | None = None, submit: dict[str, Any] | None = None, gesture: bool | None = None) -> dict[str, Any]:
+        """easld only, for a viewer that runs an HTML tile's page: hands what the page says to the agent terminal that made the tile, as `canvasKit.send` (`payload`) and `canvasKit.submit` (`submit`) do. The agent reads it from agent.inbox as untrusted page data, never as a prompt, and `gesture` wakes it with one notice of ids alone. Refused with nothing changed: a creator that is gone, exited or restarting (`unavailable`, `conflict`), one that takes no page messages (`unsupported`: it needs agent.report protocol 3 or later, on the page's own board), a payload over 64 KiB (`too_large`), and a full queue or more than 8 messages in 10 seconds (`refused`). A submission to an agent that takes no page messages is recorded all the same, for the agent to find, with the `reason` instead of a `message`. An older easld answers unknown method."""
+        params = {"id": id, "board": board, "opening": opening, "payload": payload, "submit": submit, "gesture": gesture}
+        return self._call("page.send", params, [])
+
+@_snake_case_hints
 class FollowApi:
     def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
         self._call = call
@@ -1047,6 +1057,7 @@ class GeneratedApi:
         self.object = ObjectApi(call)
         self.layout = LayoutApi(call)
         self.tray = TrayApi(call)
+        self.page = PageApi(call)
         self.follow = FollowApi(call)
         self.view = ViewApi(call)
         self.session = SessionApi(call)
@@ -1057,7 +1068,7 @@ class GeneratedApi:
         self.browser = BrowserApi(call)
         self.text = TextApi(call)
 
-METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"]
+METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","page.send","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"]
 
 # Reads the client re-sends when the connection drops after sending (the app restarted), with `timeoutMs` reduced by the time already spent.
 RESEND_METHODS = ["agent.wait"]
