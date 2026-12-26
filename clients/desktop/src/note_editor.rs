@@ -160,6 +160,8 @@ enum Typed {
     Pass,
     /// The platform types it.
     Input,
+    /// It waits for the rest of the text.
+    Early,
     Changed,
     Kept,
     Paste,
@@ -233,6 +235,10 @@ pub(super) struct NoteEditor {
     selects: bool,
     /// Whether it is all of the note, which nothing is typed into before.
     whole: bool,
+    /// Where a press put the caret before then, if not at the end, and with how many clicks.
+    pressed: Option<(usize, usize)>,
+    /// The keys since it was opened that wait for the whole of it, and whether each was held down.
+    early: Vec<(KeyDownEvent, bool)>,
     read: Read,
     sent: Option<Sent>,
     /// What was sent as the link went, which may have landed.
@@ -287,6 +293,8 @@ impl NoteEditor {
             new: false,
             selects: false,
             whole: true,
+            pressed: None,
+            early: Vec::new(),
             read: Read::Idle,
             sent: None,
             unsure: None,
@@ -368,7 +376,10 @@ impl NoteEditor {
             "enter" if plain && !note && (self.subject.one_line() || !m.shift) => {
                 return if held { Typed::Kept } else { Typed::Leave };
             }
-            _ if !self.whole => return if chord { Typed::Pass } else { Typed::Kept },
+            _ if !self.whole => {
+                let moves = plain && matches!(key, "enter" | "tab" | "home" | "end" | "up" | "down" | "pageup" | "pagedown");
+                return if moves || self.takes(stroke) { Typed::Early } else { Typed::Pass };
+            }
             "enter" if plain => {
                 self.unmark();
                 self.break_line(note && !m.shift);
@@ -409,9 +420,14 @@ impl NoteEditor {
                 Typed::Cut(text, id)
             }
             Some(Key::Paste) => Typed::Paste,
-            None if chord || m.alt && stroke.key_char.is_none() || function_key(key) => Typed::Pass,
+            None if types_nothing(stroke) => Typed::Pass,
             None => Typed::Input,
         }
+    }
+
+    /// Whether `stroke` edits a text, or is typed in one.
+    fn takes(&self, stroke: &Keystroke) -> bool {
+        Replay::shortcut(stroke).is_some() || self.doc.input().key(stroke).is_some() || !types_nothing(stroke)
     }
 
     fn page_rows(&self) -> usize {
@@ -852,10 +868,14 @@ impl NoteEditor {
                 self.theirs(note.rev, note.markdown);
             }
             Ok(note) => {
+                let end = note.markdown.len();
                 self.doc = Text::new(note.markdown.clone(), LINES, NOTE_BYTES);
-                self.doc.input_mut().select(0..0);
+                self.doc.input_mut().select(end..end);
                 self.touched();
                 self.whole = true;
+                if let Some((at, clicks)) = self.pressed.take() {
+                    self.press(self.text().floor_char_boundary(at.min(end)), clicks, false);
+                }
                 self.seen = self.seen.max(note.rev);
                 if let Some(base) = &mut self.base {
                     (base.rev, base.text) = (note.rev, note.markdown);
@@ -875,7 +895,7 @@ impl NoteEditor {
         }
         match &self.base {
             None => self.blank(),
-            Some(_) if !self.whole => true,
+            Some(_) if !self.whole => self.early.is_empty(),
             Some(base) => !self.behind && self.read == Read::Idle && self.theirs.is_none()
                 && base.text == self.text() && !(self.new && self.blank()),
         }
@@ -998,8 +1018,11 @@ fn versions(id: &str, width: f64, chrome: ChromeTextSize, cx: &Context<Viewer>) 
         .child(button("Keep mine", if mac { "⌘↩" } else { "Ctrl+Enter" }, true))
 }
 
-fn function_key(key: &str) -> bool {
-    key.strip_prefix('f').is_some_and(|number| !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit()))
+/// Whether `stroke` is a chord or a function key, which the app takes unless a text has a use for it.
+fn types_nothing(stroke: &Keystroke) -> bool {
+    let m = stroke.modifiers;
+    m.control || m.platform || m.alt && stroke.key_char.is_none()
+        || stroke.key.strip_prefix('f').is_some_and(|number| !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit()))
 }
 
 /// The texts of a board that the host does not have yet.
@@ -1049,7 +1072,7 @@ impl Texts {
 
     /// The text to draw the note `id` with in place of the board's.
     pub(super) fn draft(&self, id: &str) -> Option<(&str, u64)> {
-        self.left(id).map(NoteEditor::draft)
+        self.left(id).filter(|editor| editor.whole).map(NoteEditor::draft)
     }
 
     /// `object` with the label that it shows while that is typed, and until the board has it.
@@ -1275,10 +1298,11 @@ impl Viewer {
         }
         editor.scroll = Scroll::default();
         editor.scroll.want = Want::Caret;
-        if let Some(Spot { at, y, .. }) = spot {
-            let at = editor.text().floor_char_boundary(at.min(editor.text().len()));
+        if let Some(Spot { at: spot_at, y, .. }) = spot {
+            let at = editor.text().floor_char_boundary(spot_at.min(editor.text().len()));
             editor.waiting.select(&mut editor.doc, at, at);
             editor.scroll.want = Want::CaretAt(y);
+            editor.pressed = Some((spot_at, 1)).filter(|_| !editor.whole);
         }
         self.selection.select(&object.id);
         self.type_in(editor, window, cx);
@@ -1398,6 +1422,9 @@ impl Viewer {
         let Some(editor) = &mut self.edits.texts.open else { return false };
         let session = editor.session;
         let typed = editor.key(&stroke, held);
+        if matches!(typed, Typed::Early) {
+            editor.early.push((event.clone(), held));
+        }
         // The app takes a press that is not for the text as a new one.
         if !matches!(typed, Typed::Pass) {
             self.answering.held(&event.keystroke, held);
@@ -1405,16 +1432,48 @@ impl Viewer {
         match typed {
             Typed::Pass => return false,
             Typed::Input => return true,
-            Typed::Kept => {
+            Typed::Kept | Typed::Early => {
                 cx.stop_propagation();
                 return true;
             }
+            typed => self.act_on(session, typed, window, cx),
+        }
+        cx.stop_propagation();
+        window.notify_text_input_changed(&self.keyboard);
+        cx.notify();
+        true
+    }
+
+    /// Types what waited for the whole of the text `session`, which may have been left since.
+    fn type_early_text(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.edits.texts.by_session(session).filter(|editor| editor.whole) else { return };
+        for (event, held) in std::mem::take(&mut editor.early) {
+            let Some(editor) = self.edits.texts.by_session(session) else { return };
+            let stroke = typed_key(&event);
+            match editor.key(&stroke, held) {
+                Typed::Input => {
+                    if let Some(text) = &stroke.key_char {
+                        editor.commit(None, text);
+                    }
+                }
+                typed => self.act_on(session, typed, window, cx),
+            }
+        }
+        window.notify_text_input_changed(&self.keyboard);
+    }
+
+    /// Does what a key of the text `session` asks for beyond the text.
+    fn act_on(&mut self, session: u64, typed: Typed, window: &mut Window, cx: &mut Context<Self>) {
+        match typed {
+            Typed::Pass | Typed::Input | Typed::Kept | Typed::Early => {}
             Typed::Changed => self.show_text(window),
             Typed::Go(go, selects) => {
-                editor.go(go, selects, window);
+                if let Some(editor) = self.edits.texts.by_session(session) {
+                    editor.go(go, selects, window);
+                }
                 self.show_text(window);
             }
-            Typed::Paste => self.paste_text(cx),
+            Typed::Paste => self.paste_text(session, cx),
             Typed::Copy(text) => clipboard::write(cx, text).detach(),
             Typed::Cut(text, id) => Self::cut(window, cx, text, move |viewer, back, _, _| {
                 let Some(editor) = viewer.edits.texts.by_session(session) else { return false };
@@ -1423,18 +1482,14 @@ impl Viewer {
                 true
             }),
             Typed::Leave => self.leave_typed(true),
-            Typed::Keep { mine } => match editor.id().filter(|_| editor.theirs.is_some()).map(str::to_owned) {
-                Some(id) => {
+            Typed::Keep { mine } => {
+                let split = self.edits.texts.by_session(session).filter(|editor| editor.theirs.is_some());
+                if let Some(id) = split.and_then(|editor| editor.id()).map(str::to_owned) {
                     self.keep_text(&id, mine, window, cx);
-                    self.leave_typed(true);
                 }
-                None => self.leave_typed(true),
-            },
+                self.leave_typed(true);
+            }
         }
-        cx.stop_propagation();
-        window.notify_text_input_changed(&self.keyboard);
-        cx.notify();
-        true
     }
 
     /// Returns whether a command of the app's menu is for what is typed.
@@ -1453,7 +1508,10 @@ impl Viewer {
                     clipboard::write(cx, text).detach();
                 }
             }
-            Action::Paste => self.paste_text(cx),
+            Action::Paste => {
+                let session = editor.session;
+                self.paste_text(session, cx);
+            }
             _ => return false,
         }
         window.notify_text_input_changed(&self.keyboard);
@@ -1461,9 +1519,9 @@ impl Viewer {
         true
     }
 
-    fn paste_text(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &mut self.edits.texts.open else { return };
-        let (session, id) = (editor.session, editor.paste());
+    fn paste_text(&mut self, session: u64, cx: &mut Context<Self>) {
+        let Some(editor) = self.edits.texts.by_session(session) else { return };
+        let id = editor.paste();
         let pasted = clipboard::text(cx, session, id);
         cx.spawn(async move |this, cx| {
             let pasted = pasted.await;
@@ -1566,6 +1624,7 @@ impl Viewer {
                 if clicks == 2 && self.edit_text(&object, Some(spot.clone()), window, cx) {
                     if let Some(editor) = &mut self.edits.texts.open {
                         editor.press(at.min(editor.text().len()), 2, false);
+                        editor.pressed = editor.pressed.map(|(at, _)| (at, 2));
                     }
                     self.drag = Some(Drag::Text(position));
                     return true;
@@ -1676,16 +1735,16 @@ impl Viewer {
     }
 
     /// Reads the notes whole that the board lists only the start of.
-    pub(super) fn read_texts(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn read_texts(&mut self, window: &Window, cx: &mut Context<Self>) {
         let (Some(scene), Some(host)) = (editable(&self.availability, &self.scene), &self.host) else { return };
         let (link, epoch) = (self.link, scene.epoch);
         for editor in self.edits.texts.all().filter(|editor| editor.read == Read::Wanted) {
             let Some(id) = editor.id().map(str::to_owned) else { continue };
             editor.read = Read::Reading;
             let (session, host) = (editor.session, host.clone());
-            cx.spawn(async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let read = host.note(epoch, id).await;
-                let _ = this.update(cx, |viewer, cx| {
+                let _ = this.update_in(cx, |viewer, window, cx| {
                     if viewer.link != link || viewer.scene.as_ref().is_none_or(|scene| scene.epoch != epoch) {
                         return;
                     }
@@ -1695,6 +1754,7 @@ impl Viewer {
                         viewer.edits.texts.open = None;
                         viewer.edits.notice = Some("The note could not be read whole.".into());
                     }
+                    viewer.type_early_text(session, window, cx);
                     cx.notify();
                 });
             }).detach();
@@ -2262,7 +2322,10 @@ mod tests {
         let listed = |rev, text: &str| scene(7, &[note(rev, &format!("{}…", text.chars().take(400).collect::<String>()))]);
         let read = |rev, text: &str| Ok(NoteText { id: "obj_note".into(), rev, title: String::new(), markdown: text.into() });
         let mut edits = typing(&listed(4, &long));
-        assert_eq!(open(&mut edits).key(&stroke("x"), false), Typed::Kept, "the rest would be lost");
+        for key in ["x", "ctrl-end", "ctrl-v", "enter", "down"] {
+            assert_eq!(open(&mut edits).key(&stroke(key), false), Typed::Early, "{key}: the rest would be lost");
+        }
+        assert_eq!(open(&mut edits).key(&stroke("ctrl-w"), false), Typed::Pass);
         open(&mut edits).read(read(4, &long));
         open(&mut edits).types("new ");
         leave(&mut edits);
@@ -2270,7 +2333,7 @@ mod tests {
         assert!(edits.next_queued_edit(&changed).is_none());
         assert_eq!(edits.texts.left[0].read, Read::Wanted);
         edits.texts.left[0].read(read(5, &long));
-        assert_eq!(markdown(&edits.next_queued_edit(&changed).unwrap()), (5, format!("new {long}").as_str()));
+        assert_eq!(markdown(&edits.next_queued_edit(&changed).unwrap()), (5, format!("{long}new ").as_str()));
 
         let mut edits = typing(&listed(4, &long));
         open(&mut edits).read(read(4, &long));
@@ -2278,6 +2341,47 @@ mod tests {
         edits.install(&changed);
         open(&mut edits).read(read(5, &format!("{long}theirs")));
         assert!(open(&mut edits).theirs.is_some(), "a change past what the board lists is seen too");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_typed_while_a_long_note_is_read_goes_where_it_was_typed() {
+        use super::super::tests::with_keyboard_board;
+
+        let press = |viewer: &mut Viewer, key: &'static str, window: &mut Window, cx: &mut Context<Viewer>| {
+            let keystroke = Keystroke::parse(key).unwrap().with_simulated_ime();
+            let event = KeyDownEvent { native_key_code: None, keystroke, is_held: false, prefer_character_input: false };
+            assert!(viewer.text_key(&event, false, window, cx), "{key}");
+        };
+        let long = "word ".repeat(200);
+        let listed = format!("{}…", &long[..400]);
+        with_keyboard_board(json!([note(4, &listed)]), move |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                for (spot, keys, leaves, expected) in [
+                    (None, &["ctrl-home", "a", "ctrl-end", "b", "enter", "shift-c"][..], false, format!("a{long}b\nC")),
+                    (Some(5), &["x", "right", "backspace"][..], true, format!("word x{}", &long[6..])),
+                ] {
+                    viewer.edits.texts.left.clear();
+                    viewer.selection.select("obj_note");
+                    let object = viewer.scene.as_ref().unwrap().object("obj_note").unwrap().clone();
+                    let spot = spot.map(|at| Spot { id: object.id.clone(), at, y: 0. });
+                    assert!(viewer.edit_text(&object, spot, window, cx));
+                    let session = viewer.edits.texts.open.as_ref().unwrap().session;
+                    for key in keys {
+                        press(viewer, *key, window, cx);
+                    }
+                    if leaves {
+                        press(viewer, "escape", window, cx);
+                        assert!(viewer.edits.texts.open.is_none());
+                    }
+                    let whole = NoteText { id: object.id.clone(), rev: 4, title: String::new(), markdown: long.clone() };
+                    viewer.edits.texts.by_session(session).unwrap().read(Ok(whole));
+                    viewer.type_early_text(session, window, cx);
+                    assert_eq!(viewer.edits.texts.by_session(session).unwrap().text(), expected);
+                    viewer.edits.texts.open = None;
+                }
+            }).unwrap();
+        });
     }
 
     #[test]

@@ -87,6 +87,9 @@ impl Viewer {
         let record = self.availability.records_navigation();
         self.navigation.jump(&mut self.camera, &mut self.selection, after, &id, record);
         self.attention.focus_tile = Some(id);
+        self.finish_attention_focus(window);
+        // Enter held down runs nothing there.
+        self.latch_key();
         true
     }
 

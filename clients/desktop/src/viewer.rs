@@ -5902,7 +5902,7 @@ impl Render for Viewer {
         if !self.edits.busy() && !self.edits.texts.saving() && let Some(next) = self.edits.texts.closing.take() {
             self.close_tiles(next, window, cx);
         }
-        self.read_texts(cx);
+        self.read_texts(window, cx);
         self.feed_go_to(window, cx);
         let (label, status_color) = if self.board_tabs.reconnecting() {
             ("Reconnecting… · R: Retry now", STALE)
