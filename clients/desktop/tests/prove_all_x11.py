@@ -25,7 +25,8 @@ MODES = ("", "drawer", "ssh", "connect", "answer", "switcher", "find-inspect", "
 CHROME = "google-chrome|google-chrome-stable|chromium|chromium-browser"
 # The programs that a proof needs past those that all of them do; `|` is between ones of which either will do.
 NEEDS = {"x11:find-inspect": ["xdpyinfo"], "browser_host": ["bun", CHROME, "dbus-daemon"], "call_graphs": ["rust-analyzer"],
-         "client_link": ["bun"], "code_nav": ["rust-analyzer"], "install": ["bun", "readelf"], "live_web": [CHROME],
+         "client_link": ["bun"], "code_nav": ["rust-analyzer"], "host_ports": [CHROME, "sshd"], "install": ["bun", "readelf"],
+         "live_web": [CHROME],
          "scroll": [CHROME], "m13": ["xinput"], "notifications": ["dbus-daemon"], "pictures": ["bun", CHROME],
          "point_at": [CHROME]}
 COMMON = ("Xvfb", "xauth", "xdotool", "setxkbmap", "ffmpeg", "xclip", "tesseract", "git")

@@ -599,3 +599,51 @@ fn a_page_of_a_board_on_another_machine_gets_no_file_of_this_one() {
     #[cfg(unix)]
     assert_eq!(asked(easl_desktop::Link::Socket("/run/easl.sock".into()), "file:///home/ada/report.html"), "Fetch.continueRequest");
 }
+
+/// What a page of the web asks for must not become a port of the user's machine that leads to the host.
+#[test]
+fn only_a_tile_and_the_hosts_own_pages_reach_the_servers_of_a_board_over_ssh() {
+    let asked = |link: easl_desktop::Link, main: bool, url: &str, from: &str| {
+        let (host, tab, live, queued) = open_on(link);
+        tab.synced.store(true, Ordering::Relaxed);
+        hear(&live, "Fetch.requestPaused", json!({
+            "requestId": "r", "resourceType": if main { "Document" } else { "Fetch" }, "frameId": "T",
+            "request": {"url": url, "headers": {"Referer": from}},
+        }));
+        let at_once = calls(&queued);
+        smol::block_on(host.0.ports.stop());
+        let answer = smol::block_on(async {
+            match at_once.into_iter().next() {
+                Some(call) => call,
+                None => { let mut call = sent(&queued.recv().await.unwrap()); (call["method"].as_str().unwrap().to_owned(), call["params"].take()) }
+            }
+        });
+        (answer.0, live)
+    };
+    let ssh = || easl_desktop::Link::Relay(easl_desktop::Relay::ssh("false", "devbox", None).unwrap());
+    let own = || easl_desktop::Link::Relay(easl_desktop::Relay::command("a").unwrap());
+    let (waits, goes) = ("Fetch.failRequest", "Fetch.continueRequest");
+    for (link, main, url, from, answer) in [
+        (ssh(), true, "http://localhost:3000/", "", waits),
+        (ssh(), false, "http://localhost:8080/api", "http://localhost:3000/", waits),
+        (ssh(), false, "http://localhost:8080/api", "https://example.com/", goes),
+        (ssh(), false, "http://localhost:8080/api", "", goes),
+        (ssh(), true, "https://example.com/", "", goes),
+        (ssh(), true, "http://localhost/", "", goes),
+        (own(), true, "http://localhost:3000/", "", goes),
+    ] {
+        assert_eq!(asked(link, main, url, from).0, answer, "{url} from {from:?}");
+    }
+    let (_, live) = asked(ssh(), true, "http://localhost:3000/", "");
+    assert_eq!(live.why("http://localhost:3000/", "ERR_CONNECTION_REFUSED"), "the app quits");
+    assert_eq!(live.why("https://example.com/", "ERR_CONNECTION_REFUSED"), "connection refused");
+
+    // The host names a tile that is not on the board.
+    let (host, tab, live, _queued) = open_on(ssh());
+    smol::block_on(host.0.ports.stop());
+    let need = smol::spawn(async move { live.need(3000).await });
+    smol::block_on(Timer::after(Duration::from_millis(200)));
+    assert!(!need.is_finished(), "a tile that nobody sees gets a port");
+    tab.synced.store(true, Ordering::Relaxed);
+    assert_eq!(smol::block_on(need).unwrap_err(), "the app quits");
+}

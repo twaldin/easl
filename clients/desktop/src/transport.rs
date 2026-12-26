@@ -44,6 +44,9 @@ mod relay;
 #[path = "client_link.rs"]
 pub mod client_link;
 #[cfg(feature = "viewer")]
+#[path = "host_ports.rs"]
+pub mod host_ports;
+#[cfg(feature = "viewer")]
 #[path = "language_server.rs"]
 mod language_server;
 #[cfg(feature = "viewer")]

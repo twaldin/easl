@@ -20,6 +20,7 @@ use easl_desktop::browser_surface::{
 };
 use easl_desktop::{
     BoardObject, CodeHost, Frame, Kind, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
+    host_ports::{Hold, HostPorts, local_port},
 };
 use image::ImageFormat;
 use serde::Deserialize;
@@ -29,7 +30,9 @@ use smol::{
     Timer,
     channel::{self, Receiver, Sender, TrySendError},
     future,
+    io::AsyncReadExt,
     lock::Mutex as AsyncMutex,
+    net::TcpStream,
 };
 use std::{
     collections::HashMap,
@@ -77,6 +80,8 @@ const DENIED: [&str; 15] = [
     "window-management", "display-capture", "persistent-storage", "background-sync",
     "local-network-access", "local-network", "loopback-network",
 ];
+/// The hosts that every machine has for itself.
+const LOCAL: [&str; 5] = ["localhost", "*.localhost", "127.0.0.1", "[::1]", "0.0.0.0"];
 const WORLD: &str = "easl";
 const SCRIPT: &str = include_str!("browser_page.js");
 const CLIPBOARD_FALLBACK: &str = include_str!("browser_clipboard_fallback.js");
@@ -222,6 +227,7 @@ pub(super) struct Shared {
     /// the new tile.
     adopting: AsyncMutex<()>,
     pub(super) streams: Streams,
+    ports: HostPorts,
 }
 
 impl BrowserHost {
@@ -239,6 +245,7 @@ impl BrowserHost {
             pages: Mutex::default(),
             adopting: AsyncMutex::default(),
             streams: Streams::default(),
+            ports: HostPorts::default(),
         };
         (Self(Arc::new(shared)), asks)
     }
@@ -368,10 +375,12 @@ impl BrowserHost {
     /// Ends every browser, and resolves once they have written their profiles.
     pub(super) fn stop(&self) -> impl Future<Output = ()> + use<> {
         let profiles: Vec<_> = lock(&self.0.profiles).values().cloned().collect();
+        let ports = self.0.ports.stop();
         async move {
             for profile in profiles {
                 profile.engine.lock().await.stop().await;
             }
+            ports.await;
         }
     }
 }
@@ -397,6 +406,7 @@ impl Service for BrowserHost {
     }
 
     fn attached(&self, link: &Pusher) {
+        self.0.ports.attached(link);
         let board = board_of(link);
         let tabs: Vec<_> = lock(&self.0.tabs).iter().filter(|(key, _)| key.0 == board).map(|(_, tab)| tab.clone()).collect();
         lock(&self.0.links).insert(board, link.clone());
@@ -1205,6 +1215,10 @@ impl Tab {
             return false;
         }
         self.lay(live);
+        if HostPorts::follows(self.key.0.link()) {
+            live.page.post("Fetch.enable", asks(&LOCAL));
+            live.page.post("Log.enable", json!({}));
+        }
         if let Some((url, actor)) = bound.take() {
             self.act_as(actor);
             live.go(Go::To(url));
@@ -1752,7 +1766,17 @@ impl Tab {
                 let place = server_of(&url);
                 let port = if url.starts_with("https:") { 443 } else { 80 };
                 let place = if place.ends_with(']') || !place.contains(':') { format!("{place}:{port}") } else { place.to_owned() };
-                if within(Duration::from_secs(2), smol::net::TcpStream::connect(&place)).await.is_some_and(|open| open.is_ok()) {
+                let answers = async {
+                    let led = match local_port(&url) {
+                        Some(port) => live.need(port).await.ok()?,
+                        None => false,
+                    };
+                    let mut open = within(Duration::from_secs(2), TcpStream::connect(&place)).await?.ok()?;
+                    // The way to a board's host takes every connection, and ends one that its server does not take.
+                    let ended = led && matches!(within(Duration::from_millis(500), open.read(&mut [0])).await, Some(Ok(0) | Err(_)));
+                    (!ended).then_some(())
+                };
+                if answers.await.is_some() {
                     lock(&live.state).retrying = false;
                     live.go(Go::Reload);
                     return;
@@ -1949,14 +1973,21 @@ fn is_apps(url: &str) -> bool {
     !PAGES.contains(&&*scheme) && !scheme.starts_with("chrome") && (cfg!(target_os = "linux") || !HANDED.contains(&&*scheme))
 }
 
+/// Has the browser ask before it loads a document, or anything from `servers`. It then also asks for the name
+/// and the password that a site wants.
+fn asks(servers: &[&str]) -> Value {
+    let documents = json!({"urlPattern": "*", "resourceType": "Document"});
+    let servers = servers.iter().map(|server| json!({"urlPattern": format!("*://{server}:*")}));
+    json!({"patterns": std::iter::once(documents).chain(servers).collect::<Vec<_>>(), "handleAuthRequests": true})
+}
+
 /// What each page is told before it runs.
 fn setup() -> Vec<(&'static str, Value)> {
     vec![
         ("Page.enable", json!({})),
         ("Runtime.enable", json!({})),
         ("Inspector.enable", json!({})),
-        // To answer for a site that wants a name and a password, and to refuse another machine's file.
-        ("Fetch.enable", json!({"patterns": [{"urlPattern": "*", "resourceType": "Document"}], "handleAuthRequests": true})),
+        ("Fetch.enable", asks(&[])),
         ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
         ("Runtime.addBinding", json!({"name": "easlPage", "executionContextName": WORLD})),
         ("Page.addScriptToEvaluateOnNewDocument", json!({"source": SCRIPT, "worldName": WORLD})),
@@ -2040,6 +2071,10 @@ struct State {
     failed: Option<Option<String>>,
     /// Why the last address that it was sent to does not load, until the browser shows its page about that.
     refused: Option<String>,
+    /// Why the board's host was not asked for the last address that it was sent to.
+    barred: Option<String>,
+    /// The ports of the board's host that it uses.
+    ports: HashMap<u16, Hold>,
     retrying: bool,
     back: bool,
     forward: bool,
@@ -2370,6 +2405,7 @@ impl Live {
         self.changed.wake();
         self.fresh.wake();
         lock(&self.cast).latest = None;
+        lock(&self.state).ports.clear();
         self.forget(|_| true);
         if let Some(shared) = self.shared.upgrade() {
             lock(&shared.pages).remove(&self.page.frame);
@@ -2385,6 +2421,70 @@ impl Live {
 
     fn tab(&self) -> Option<Arc<Tab>> {
         lock(&self.tab).upgrade()
+    }
+
+    /// Has `port` lead to the board's host for as long as this document is there. False where there is no need
+    /// to: on a board of this machine.
+    async fn need(&self, port: u16) -> Result<bool, String> {
+        let Some(shared) = self.shared.upgrade() else { return Ok(false) };
+        // A window that a page opened has no tile yet.
+        let Some(tab) = self.tab().or_else(|| shared.page(self.opener.as_deref()?)?.tab()) else { return Ok(false) };
+        let board = &tab.key.0;
+        // A host can ask for the page of a tile that nobody sees, which is to get no port of this machine.
+        let shown = async {
+            while !tab.synced.load(Ordering::Relaxed) {
+                Timer::after(Duration::from_millis(50)).await;
+            }
+        };
+        if HostPorts::follows(board.link()) && within(HOST, shown).await.is_none() {
+            return Err("no board here has this tile".into());
+        }
+        let Some(hold) = shared.ports.open(board.link(), board.board(), port).await? else { return Ok(false) };
+        let mut state = lock(&self.state);
+        if !self.is_over() {
+            state.ports.insert(port, hold);
+        }
+        Ok(true)
+    }
+
+    /// Lets a request go out, once its port leads to the server that the board's agents mean by it.
+    fn pass(self: &Arc<Self>, said: &Value) {
+        let request = &said["request"];
+        let id = said["requestId"].clone();
+        // A board names the files of its own machine, and the browser has those of this one.
+        if request["url"].as_str().is_some_and(|url| url.starts_with("file:")) && self.tab().is_some_and(|tab| !tab.here()) {
+            return self.page.post("Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"}));
+        }
+        let port_of = |url: &Value| url.as_str().and_then(local_port);
+        let main = said["resourceType"] == "Document" && said["frameId"].as_str() == Some(&*self.page.frame);
+        let port = port_of(&request["url"]).filter(|port| {
+            // A page of the web gets no way to the servers of the host.
+            main || ["Referer", "Origin"].iter().any(|from| port_of(&request["headers"][from]).is_some())
+                && !lock(&self.state).ports.contains_key(port)
+        }).filter(|port| {
+            self.tab().zip(self.shared.upgrade()).is_none_or(|(tab, shared)| shared.ports.concerns(tab.key.0.link(), *port))
+        });
+        let Some(port) = port else { return self.page.post("Fetch.continueRequest", json!({"requestId": id})) };
+        let live = self.clone();
+        smol::spawn(async move {
+            let led = live.need(port).await;
+            if main {
+                lock(&live.state).barred = led.as_ref().err().cloned();
+            }
+            match led {
+                Ok(_) => live.page.post("Fetch.continueRequest", json!({"requestId": id})),
+                Err(_) => live.page.post("Fetch.failRequest", json!({"requestId": id, "errorReason": "ConnectionRefused"})),
+            }
+        }).detach();
+    }
+
+    /// Why `url` did not load: the browser's `code` for it, unless that is of the way to the board's host.
+    fn why(&self, url: &str, code: &str) -> String {
+        let led = local_port(url).and_then(|port| {
+            let state = lock(&self.state);
+            state.barred.clone().or_else(|| self.shared.upgrade()?.ports.refusal(port).filter(|_| state.ports.contains_key(&port)))
+        });
+        led.unwrap_or_else(|| failure_words(code))
     }
 
     pub(super) fn is_over(&self) -> bool {
@@ -2449,7 +2549,7 @@ impl Live {
             return Some(reason);
         }
         let said = self.host("failure()").await;
-        Some(failure_words(said.as_ref().and_then(Value::as_str).unwrap_or_default()))
+        Some(self.why(&self.url(), said.as_ref().and_then(Value::as_str).unwrap_or_default()))
     }
 
     /// Asks `browser_page.js` for something, which it has at once.
@@ -2502,7 +2602,7 @@ impl Live {
     fn navigated(self: &Arc<Self>, frame: &Value, ready: Ready) {
         let text = |key: &str| frame[key].as_str().unwrap_or_default();
         let failed = frame["unreachableUrl"].as_str();
-        {
+        let unled = {
             let mut state = lock(&self.state);
             let refused = state.refused.take();
             // One that is tried again keeps its reason until it has another.
@@ -2518,8 +2618,16 @@ impl Live {
             state.navigating = 0;
             state.ready = ready;
             state.failed = failed.map(|_| refused.or(before));
+            let port = local_port(&state.url);
+            state.ports.retain(|held, _| Some(*held) == port);
             state.title = None;
             state.composing.clear();
+            port.filter(|port| failed.is_none() && !state.ports.contains_key(port))
+        };
+        // One that was kept for Back asked for nothing.
+        if let Some(port) = unled {
+            let live = self.clone();
+            smol::spawn(async move { live.need(port).await.ok() }).detach();
         }
         self.forget(|pending| matches!(pending, Pending::Select { .. } | Pending::File { .. } | Pending::Permission(_)));
         self.moved();
@@ -2586,9 +2694,10 @@ impl Live {
                     smol::spawn(async move {
                         let said = live.host("failure()").await;
                         let code = said.as_ref().and_then(Value::as_str).unwrap_or_default();
+                        let why = live.why(&live.url(), code);
                         let mut state = lock(&live.state);
                         if state.document == document && (!code.is_empty() || state.failed == Some(None)) {
-                            state.failed = Some(Some(failure_words(code)));
+                            state.failed = Some(Some(why));
                             drop(state);
                             live.tell();
                         }
@@ -2668,13 +2777,14 @@ impl Live {
                 let live = self.clone();
                 smol::spawn(async move { live.choose_files(node, multiple).await }).detach();
             }
-            "Fetch.requestPaused" => {
-                let file = said["request"]["url"].as_str().is_some_and(|url| url.starts_with("file:"));
-                // A board names the files of its own machine, and the browser has those of this one.
-                if file && self.tab().is_some_and(|tab| !tab.here()) {
-                    self.page.post("Fetch.failRequest", json!({"requestId": said["requestId"], "errorReason": "BlockedByClient"}));
-                } else {
-                    self.page.post("Fetch.continueRequest", json!({"requestId": said["requestId"]}));
+            "Fetch.requestPaused" => self.pass(&said),
+            // A socket goes out unasked. The ones that fail are mostly tried again.
+            "Log.entryAdded" => {
+                let entry = &said["entry"];
+                let socket = entry["text"].as_str().and_then(|text| text.strip_prefix("WebSocket connection to '")?.split('\'').next());
+                if entry["url"].as_str().and_then(local_port).is_some() && let Some(port) = socket.and_then(local_port) {
+                    let live = self.clone();
+                    smol::spawn(async move { live.need(port).await.ok() }).detach();
                 }
             }
             "Fetch.authRequired" => {
@@ -3213,14 +3323,13 @@ impl Live {
                 Ok(Ok(answer)) => serde_json::from_str::<Value>(answer.get()).unwrap_or_default(),
                 _ => return live.arrived(went),
             };
-            if url.is_none() {
-                return;
-            }
+            let Some(url) = url else { return };
             if let Some(error) = said["errorText"].as_str().filter(|error| *error != "net::ERR_ABORTED") {
+                let why = live.why(&url, error);
                 let mut state = lock(&live.state);
                 match &mut state.failed {
-                    Some(failed) => *failed = Some(failure_words(error)),
-                    None => state.refused = Some(failure_words(error)),
+                    Some(failed) => *failed = Some(why),
+                    None => state.refused = Some(why),
                 }
                 drop(state);
                 live.tell();

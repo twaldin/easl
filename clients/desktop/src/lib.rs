@@ -19,7 +19,7 @@ pub use model::{AgentReport, Comparison, FenceLine, MERMAID, NoteBlock, NoteKind
 #[cfg(unix)]
 pub use transport::{authenticate_peer, probe_local_socket};
 #[cfg(feature = "viewer")]
-pub use transport::{AttentionLifecycle, BrowserCommand, browser_call, browser_surface, client_link, follow_board_attention};
+pub use transport::{AttentionLifecycle, BrowserCommand, browser_call, browser_surface, client_link, follow_board_attention, host_ports};
 #[cfg(feature = "viewer")]
 pub use transport::{
     CODE_WINDOW, ChangesRequest, CodePreview, CodeRequest, DiffNavigation, ImagePreview, Media, PreviewError,

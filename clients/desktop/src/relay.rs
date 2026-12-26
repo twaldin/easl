@@ -103,6 +103,9 @@ fi
 case $place in "${root%/}"/*) ;; *) exit 3 ;; esac
 { stat -L -c '%s %y %z %i' /proc/self/fd/0 || stat -f '%z %Fm %Fc %i'; } <&5 2>/dev/null || exit 3
 "#;
+/// Says in a line which machine it runs on, and in which of the networks there: a container has its own ports.
+#[cfg(feature = "viewer")]
+pub(super) const MACHINE: &str = r#"echo $({ cat /proc/sys/kernel/random/boot_id && readlink /proc/self/ns/net || sysctl -n kern.bootsessionuuid; } 2>/dev/null)"#;
 /// How long a relay that ended the link has to exit by itself, and then for its stderr to end.
 const GRACE: Duration = Duration::from_millis(500);
 #[cfg(not(target_os = "macos"))]
@@ -160,6 +163,26 @@ impl Relay {
         let mut args = self.args[..=target].to_vec();
         args.push(command);
         Some(Self { program: self.program.clone(), args, ssh_endpoint: None })
+    }
+
+    /// The same SSH link leading `port` of this machine's loopback to the host's. Its command says on which
+    /// [`MACHINE`] it runs once the port is there, and ends with its stdin, and so with this app however that
+    /// ends, which `ssh -N` would outlive.
+    #[cfg(feature = "viewer")]
+    pub(super) fn forwarding(&self, port: u16) -> Option<Self> {
+        let mut forwarding = self.running(Self::remote_command(&format!("{MACHINE}; exec cat"), &[]))?;
+        let options = [
+            // A connection that others share would keep the port.
+            "ControlPath=none", "ForwardAgent=no", "ForwardX11=no",
+            // There may be no `::1`.
+            "ExitOnForwardFailure=no",
+            // Says why a connection got no further.
+            "LogLevel=INFO",
+        ];
+        let options = options.iter().flat_map(|option| ["-o".to_owned(), (*option).to_owned()]);
+        let ways = ["127.0.0.1", "[::1]"].iter().flat_map(|here| ["-L".to_owned(), format!("{here}:{port}:localhost:{port}")]);
+        forwarding.args.splice(..0, options.chain(ways));
+        Some(forwarding)
     }
 
     /// The same SSH link, which compresses what it carries.
@@ -250,6 +273,18 @@ impl Relay {
     where
         F: Future<Output = Result<(), TransportError>>,
     {
+        self.run_heard(follow, |_| {}).await
+    }
+
+    /// The same, and `heard` gets what it writes to stderr as it comes.
+    pub(super) async fn run_heard<F>(
+        &self,
+        follow: impl FnOnce(Pipe) -> F,
+        mut heard: impl FnMut(&[u8]),
+    ) -> Result<(), TransportError>
+    where
+        F: Future<Output = Result<(), TransportError>>,
+    {
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args);
         let (child, scope) = Scope::spawn(command).map_err(io_error("start relay"))?;
@@ -289,7 +324,7 @@ impl Relay {
             Ok((result, status.filter(|_| exited)))
         };
         let stopped = future::or(stop, async {
-            drain(&mut stderr, &mut tail).await;
+            drain(&mut stderr, &mut tail, &mut heard).await;
             future::pending().await
         })
         .await;
@@ -298,7 +333,7 @@ impl Relay {
             return Ok(());
         };
         // A detached process can still hold stderr open even after the owned scope ended.
-        future::or(drain(&mut stderr, &mut tail), async {
+        future::or(drain(&mut stderr, &mut tail, &mut heard), async {
             Timer::after(GRACE).await;
         })
         .await;
@@ -464,9 +499,10 @@ impl AsyncWrite for Pipe {
 }
 
 /// Reads `stderr` to its end, keeping only its last `STDERR_TAIL` bytes in `tail`.
-async fn drain(stderr: &mut ChildStderr, tail: &mut Vec<u8>) {
+async fn drain(stderr: &mut ChildStderr, tail: &mut Vec<u8>, heard: &mut impl FnMut(&[u8])) {
     let mut chunk = [0; 1024];
     while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
+        heard(&chunk[..read]);
         tail.extend_from_slice(&chunk[..read]);
         tail.drain(..tail.len().saturating_sub(STDERR_TAIL));
     }

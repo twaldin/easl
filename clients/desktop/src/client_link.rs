@@ -233,6 +233,13 @@ impl Pusher {
         &self.0.board
     }
 
+    /// One that is open for as long as what it sends is kept.
+    #[cfg(test)]
+    pub(super) fn fake(host: Link, board: &str) -> (Self, Receiver<Vec<u8>>) {
+        let (out, lines) = smol::channel::unbounded();
+        (Self(Arc::new(Connection { host: Arc::new(host), board: board.into(), out, waiting: Mutex::default() })), lines)
+    }
+
     /// Pushes an event line, such as a stream's `surface.frame`. False once the connection is gone,
     /// or if the event is longer than a line may be.
     pub fn event(&self, name: &str, board: &str, data: impl Serialize) -> bool {
