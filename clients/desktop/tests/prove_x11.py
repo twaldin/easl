@@ -7417,8 +7417,9 @@ SAVED_CARDS = [
         "saffron", asker=dict(name="Astra")),
 ]
 # What the window's thread may take, in CPU ms, to inspect the 21.8 MB note and to copy it, and to inspect each ask,
-# the group, and the tabbed note, each with the frame it draws.
-INSPECT_UI_MS = 25
+# the group, and the tabbed note, each with the frame it draws. The dearest is the group, whose 2,340 lines that show are
+# all different: 25 ms on a GitHub runner. A sheet that laid out all of a text would take several times that for the log.
+INSPECT_UI_MS = 40
 # A group of 599 members whose title is 128 KiB, its last word the one Find matches its members by, as the review of
 # Find found it: Find copied the title into each member's entry, and the viewer's resident memory grew by 80 MiB as
 # Find opened. It may grow by FIND_RSS_KIB at most, from the board as the viewer draws it once it has taken a key. The
