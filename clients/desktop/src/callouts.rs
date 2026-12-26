@@ -190,6 +190,7 @@ impl Viewer {
                 Some(Tile { at, frame, title: if titled(frame, zoom) { 1. + TILE_HEADER * zoom } else { 0. } })
             }));
         }
+        let [height, pad, icon, space] = [HEIGHT, PAD, ICON, SPACE].map(|length| f64::from(f32::from(chrome.px(length))));
         let typing = self.terminals.typing();
         let mut marks = Vec::new();
         let mut bubbles = Vec::new();
@@ -225,8 +226,8 @@ impl Viewer {
             } else if blocked || item.reason == Reason::Marked && readable {
                 let tile = room.tiles.iter().find(|tile| std::ptr::eq(&board.objects[tile.at], object));
                 let tile = tile.map_or(Tile { at: usize::MAX, frame, title: 0. }, |tile| Tile { frame, ..*tile });
-                // Where its title is out of view, a pill says it.
-                if room.bubble(tile, ring, [0.; 2]).is_none() { away.push(one) } else { bubbles.push((one, tile, ring, readable)) }
+                // Where its title is out of view, a pill says it. How wide the bubble gets does not matter for that.
+                if room.bubble(tile, ring, [0., height]).is_none() { away.push(one) } else { bubbles.push((one, tile, ring, readable)) }
             }
         }
         let mut style = window.text_style();
@@ -236,7 +237,6 @@ impl Viewer {
             style.font_weight = weight;
             f64::from(f32::from(window.text_system().layout_line(text.clone(), size, &[style.to_run(text.len())], None).width.ceil()))
         };
-        let [height, pad, icon, space] = [HEIGHT, PAD, ICON, SPACE].map(|length| f64::from(f32::from(chrome.px(length))));
 
         for (Away { item, object, .. }, tile, ring, readable) in bubbles {
             let (name, says) = words(item);
