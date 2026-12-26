@@ -3459,6 +3459,7 @@ impl Viewer {
                 || self.dialogs().into_iter().any(|open| open)
                 || self.composer.focused()
                 || self.answering.typing_note().is_some()
+                || self.edits.texts.open.is_some()
                 || self.code_input.finding()
                 || self.filters_changes()
                 || self.terminals.typing().is_some()
