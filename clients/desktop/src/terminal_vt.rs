@@ -1064,7 +1064,9 @@ impl vt100::Callbacks for Host {
                 if finished {
                     let at = Instant::now();
                     self.last_command = Some(at);
-                    if let Some(command) = self.commands.last().filter(|command| command.took >= Duration::from_secs(30)) {
+                    if self.commands.at_prompt()
+                        && let Some(command) = self.commands.last().filter(|command| command.took >= Duration::from_secs(30))
+                    {
                         self.signals.push(at, Signal::Command(command.notice()));
                     }
                 }

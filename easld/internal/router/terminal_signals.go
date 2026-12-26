@@ -143,7 +143,7 @@ func (r *Router) terminalSignals(rid any, p map[string]any, c Conn) (any, error)
 	}
 	// zmx is queried outside the board lock. Recheck the opening and the reporter after it answers.
 	var sessions map[string]session.Session
-	if slices.ContainsFunc(signals, func(s terminalSignal) bool { return s.kind != "submit" && s.kind != "command" }) {
+	if slices.ContainsFunc(signals, func(s terminalSignal) bool { return s.kind != "submit" }) {
 		sessions = r.ownSessions()
 	}
 	if current, open := r.reg.Board(b.ID()); !open || current != b || viewer.board != b {
@@ -187,8 +187,8 @@ func (r *Router) terminalSignals(rid any, p map[string]any, c Conn) (any, error)
 				default:
 					s.message = "The shell rang the bell"
 				}
-			} else if s.kind == "command" {
-				program = ""
+			} else if s.kind == "command" && program != "" {
+				continue
 			} else if s.message == "" {
 				s.message = "Notification"
 			}
