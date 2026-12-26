@@ -1,6 +1,6 @@
 # What changes for a Mac app user
 
-Each row is something a user of the Mac app (0.3.14) would lose or have to do if Easl Desktop replaced it as it is today. It comes from reading both apps' code, not from a switch on a Mac. Missing features inside a board are the parity list's, not this one's. The gates are in [desktop-release-plan.md](desktop-release-plan.md).
+Each row is something a user of the Mac app (0.3.14) would lose or have to do if Easl Desktop replaced it as it is today. It comes from reading both apps' code, not from a switch on a Mac. Missing features inside a board are the parity list's, not this one's.
 
 | Area | Mac app | Easl Desktop today | The user would |
 | --- | --- | --- | --- |

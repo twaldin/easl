@@ -1,6 +1,18 @@
 # Releasing easl
 
-A release is `easl-<version>.zip` holding `easl.app`, plus `gettext-0.24.tar.gz` (the source of GNU libintl, which easl links statically inside libghostty; the LGPL requires it) and `THIRD_PARTY_NOTICES.md`. Signed with a Developer ID Application certificate and notarized, it opens with a double-click; without the certificate it's ad-hoc signed and users clear the quarantine flag (README, Install).
+easl has two apps. **Easl Desktop** (`clients/desktop`, tags `desktop-v*`) is the main one, and its newest release is the repository's latest. **easl.app** (`Sources/`, tags `v*`), the Mac app before it, gets fixes only and never becomes the latest release.
+
+## Easl Desktop
+
+1. Set the version in `clients/desktop/Cargo.toml` and `Cargo.lock`, and give it a section `## desktop-v<version>` in `CHANGELOG.md`: that section is the release's notes.
+2. Merge, tag the merge commit `desktop-v<version>`, and push the tag. The Desktop release workflow builds and tests on all three systems, signs and notarizes the macOS app, publishes the three archives with `SHA256SUMS.txt` as the latest release, and writes the cask `easl-desktop` in [twaldin/homebrew-tap](https://github.com/twaldin/homebrew-tap).
+3. Nothing else needs a change: the README, `https://easl.sh/install` and the site link to the latest release, and installed apps find the new version by themselves. A pushed tag therefore reaches everybody within a day. To look at a build first, run the workflow by hand: it leaves a draft.
+
+Going back: publish a higher version. Installed apps never take a lower one.
+
+## easl.app
+
+A release is `easl-<version>.zip` holding `easl.app`, plus `gettext-0.24.tar.gz` (the source of GNU libintl, which easl links statically inside libghostty; the LGPL requires it) and `THIRD_PARTY_NOTICES.md`. Signed with a Developer ID Application certificate and notarized, it opens with a double-click; without the certificate it's ad-hoc signed and users clear the quarantine flag.
 
 - `scripts/bundle.sh release` builds and assembles the app, signed ad hoc.
 - `scripts/notarize.sh <zip>` makes the distribution zip from it: builds the bundle into `.build/dist/easl.app`, signs it inside out with the Developer ID identity, the hardened runtime (`--options runtime`), `scripts/easl.entitlements` and a secure timestamp, checks it (`codesign --verify --deep --strict`, the runtime flag, no `get-task-allow`, the Developer ID authority and timestamp, a Python SDK import leaving the signature intact, `spctl`'s verdict before notarization), zips it with `ditto`, submits it with `notarytool submit --wait`, prints the notary log, staples the ticket, zips the stapled app, and checks that zip's copy with `codesign`, `stapler validate` and `spctl` (`source=Notarized Developer ID`). Credentials it checks before building (`notarytool history`). `scripts/notarize.sh --dry-run <zip>` does all of it that needs neither the certificate nor Apple: it signs ad hoc with the hardened runtime and stops before submitting.
@@ -10,7 +22,7 @@ The version lives in `VERSION`, and its notes in `CHANGELOG.md`: a release's not
 
 `bundle.sh` copies `LICENSE` and `THIRD_PARTY_NOTICES.md` into `Contents/Resources`. It also copies the app icon, `scripts/AppIcon.icns` (Info.plist `CFBundleIconFile`). The icon is drawn from the brand mark and rebuilt with the site's `bun scripts/app-icon.ts <out.icns>`, which renders each size of an `.iconset` and packs it with `iconutil`. When a package, `resources/` asset or the libghostty-spm xcframework changes, update the notices: the libghostty table follows the Ghostty commit the xcframework was built from (`ar -t` on its `libghostty.a` lists the C libraries; the fonts are the ones `src/font/embedded.zig` embeds), and the GNU libintl section's source links, checksum and relinking steps follow its gettext version, as do the tarball name and `GETTEXT_SHA256` in `release.yml`. The libintl section includes a written offer of its source, valid three years from each release.
 
-## Previous-release compatibility gate
+### Previous-release compatibility gate
 
 Require the `release-compatibility` CI job before releasing. Rolling app updates must keep working against the previous easld release.
 
@@ -23,11 +35,11 @@ CI prints Swift 6.4 and retains the selected commits, build logs, and journey ou
 
 To check the original 0.3.1 regression, run `python3 scripts/release-compatibility.py --client-ref 1e857a2`. This archives that candidate and adds only the new integration suite. Its old-host image preview must fail. Use `--output-dir <new-directory>` to retain a named evidence directory. The default retains evidence under `.build/release-compat-*`.
 
-## Note Mermaid guest timing gate
+### Note Mermaid guest timing gate
 
 At every release check, require [five exact-head note Mermaid churn runs in the queued GUI guest](../.agents/skills/verify-easl/features/note-mermaid.md#run-the-native-regressions). Default mode enforces 50 ms gaps, hostile active time below 2.25 s, and recovery excess at most 750 ms. CI keeps the functional assertions but only reports these upper bounds. The churn runner does not check WebContent PID termination or retained web views.
 
-## One-time setup
+### One-time setup
 
 Once, by the Account Holder, after enrolling in the Apple Developer Program:
 
@@ -57,7 +69,7 @@ Once, by the Account Holder, after enrolling in the Apple Developer Program:
    With an API key instead of the password, set `EASL_NOTARY_KEY` (`base64 -i AuthKey_<KEYID>.p8 | gh secret set EASL_NOTARY_KEY`), `EASL_NOTARY_KEY_ID` and `EASL_NOTARY_ISSUER` (the issuer id above the keys in App Store Connect). CI signs when `EASL_CERT_P12` and either `EASL_NOTARY_KEY` or `EASL_NOTARY_PASSWORD` exist, preferring the key; until then a tag publishes an ad-hoc zip.
 7. Check it all without releasing: `scripts/notarize.sh /tmp/easl-test.zip` notarizes a build from this Mac (the first `codesign` asks for the key: Always Allow), and `gh workflow run release.yml` does the same in CI, its zip kept as the run's artifact.
 
-## Release from this Mac
+### Release from this Mac
 
 Select Swift 6.4 with `xcode-select` or `DEVELOPER_DIR` before building. The package resolves swift-testing's paths for the selected toolchain; it does not require a fixed Command Line Tools installation.
 
@@ -67,14 +79,14 @@ Bump `VERSION` first (above). `notarize.sh` builds into `.build/dist`, never `.b
 scripts/notarize.sh easl-0.1.0.zip
 curl -fLO https://ftp.gnu.org/gnu/gettext/gettext-0.24.tar.gz
 echo "c918503d593d70daf4844d175a13d816afacb667c06fba1ec9dcd5002c1518b7  gettext-0.24.tar.gz" | shasum -a 256 -c -
-gh release create v0.1.0 easl-0.1.0.zip gettext-0.24.tar.gz THIRD_PARTY_NOTICES.md --title "easl 0.1.0" --notes-file <(scripts/release-notes.sh 0.1.0) --generate-notes
+gh release create v0.1.0 easl-0.1.0.zip gettext-0.24.tar.gz THIRD_PARTY_NOTICES.md --title "easl 0.1.0 for Mac" --latest=false --notes-file <(scripts/release-notes.sh 0.1.0) --generate-notes
 ```
 
 Drop `--generate-notes` while no earlier release is published (`gh release list --exclude-drafts --limit 1` lists none), as the Release workflow does.
 
 `notarize.sh` signs with the keychain's only Developer ID Application identity (`EASL_SIGN_IDENTITY` picks one) and notarizes with the `easl-notary` profile (`EASL_NOTARY_PROFILE` names another; `EASL_NOTARY_KEY`, `_KEY_ID`, `_ISSUER` or `EASL_NOTARY_APPLE_ID`, `_PASSWORD`, `_TEAM_ID` pass credentials directly, as CI does). Notarization usually takes a few minutes. An Invalid submission fails with the notary log that says why. It ends with `spctl` saying `accepted` and `source=Notarized Developer ID`.
 
-## Release from CI
+### Release from CI
 
 With the secrets set (One-time setup, step 6), bump `VERSION`, then push a `v*` tag.
 
@@ -82,12 +94,12 @@ The Desktop release workflow signs and notarizes Easl Desktop for macOS with the
 
 The macOS CI jobs and the Release workflow use the `xcode-27` runner with the Xcode app and build pinned in `scripts/select-ci-swift.sh`. The script checks that build and the Swift 6.4 minor version before any build, sets `SDKROOT` to that Xcode's macOS SDK for the later steps, and prints the runner image and SDK version. The full Xcode installation provides swift-testing, the macOS SDK, and the signing and notarization tools. The pinned app is listed in the [Xcode 27 runner inventory](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md); a missing or changed toolchain fails rather than falling back to the image's Command Line Tools.
 
-## After every release
+### After every release
 
 - **Homebrew.** The Release workflow's last step updates the cask `easl` in [twaldin/homebrew-tap](https://github.com/twaldin/homebrew-tap) (`brew install --cask twaldin/tap/easl`). It downloads the release's zip (whoever published it), checks with `spctl` that it's notarized, writes `Casks/easl.rb` from `scripts/homebrew-cask.sh <version> <sha256>` and pushes it with the tap's write deploy key (the `HOMEBREW_TAP_DEPLOY_KEY` secret). A zip that isn't notarized leaves the tap alone with a warning: Homebrew doesn't support casks that fail Gatekeeper, and the cask clears the quarantine flag Homebrew sets (its `postflight_steps`, easl#60), so this check is the Gatekeeper assessment a tap install gets. To redo it by hand, from this checkout with the tap cloned at `<tap>`: `mkdir -p <tap>/Casks && scripts/homebrew-cask.sh 0.2.2 <sha256> > <tap>/Casks/easl.rb`, then commit and push in `<tap>`.
-- **The installer's and updater's pins.** Every release, and every replaced zip (a notarized rebuild of the same version), also updates `curl -fsSL https://easl.sh/install | sh` and `https://easl.sh/latest.json`, the release easl's updater offers (easl › Check for Updates…, the titlebar Update button; docs/design.md "Updates"): `RELEASE` in canvas-site `src/brand/brand.ts`, `sha256` and `bytes` included (`curl -fsSL <zip url> | shasum -a 256`; `gh release view v<version> --json assets` gives the size), and `VERSION` in `src/brand/name.ts`, then republish easl.sh (`scripts/publish.sh` ships `dist/latest.json` beside `dist/install`). The installer and the updater download the pinned version's zip and refuse one whose SHA-256 (or, the updater, size) doesn't match, so until then the installer installs nothing and running apps aren't offered the release. The updater also refuses a zip whose app isn't signed with the running app's Team ID, isn't accepted by `spctl`, or has another version in its Info.plist: publish only a notarized zip there.
+- **The updater's pin.** Every release, and every replaced zip (a notarized rebuild of the same version), also updates `https://easl.sh/latest.json`, the release easl.app's updater offers (easl › Check for Updates…, the titlebar Update button; docs/design.md "Updates"): its version, `sha256` and size, in canvas-site, then republish easl.sh (`scripts/publish.sh`). The updater downloads the pinned version's zip and refuses one whose SHA-256 or size differs.
 
-## Hardened runtime
+### Hardened runtime
 
 Notarization requires the hardened runtime on every executable. easl's bundle has one, `Contents/MacOS/Easl`: libghostty (with libintl), tree-sitter and its grammars, swift-markdown and the rest are linked in statically, and `otool -L` lists only system libraries. zmx, bun, git, Python and language servers are the user's own, run as subprocesses; `bin/`, `cli/` and `extensions/` in `Contents/Resources` are scripts (sealed as resources, run by sh or bun). `notarize.sh` still signs any other Mach-O file it finds before the app, and stops on a nested framework, XPC service or app, which would need signing as a bundle.
 
