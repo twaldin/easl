@@ -1599,12 +1599,10 @@ done"#;
     /// The user signs in and works in these pages as in any browser of theirs, so they get the
     /// answers that a browser with a window gives.
     const PROFILE_FLAGS: &[&str] = &[
-        "--disable-blink-features=AutomationControlled",
+        // A screen picker would run in a window nobody can see.
+        "--disable-blink-features=AutomationControlled,GetDisplayMedia,GetAllScreensMedia",
         "--disable-features=MediaRouter,OptimizationHints,Translate,\
          WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,WebUIOmniboxPopup",
-        // No page gets the camera, the microphone or the screen. A denied permission alone leaves a
-        // page that asks for the screen waiting for a picker that nobody sees.
-        "--use-fake-ui-for-media-stream=deny",
     ];
 
     /// What the browser finds in place of the desktop's own tools. It hands the links of other apps

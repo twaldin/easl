@@ -1501,6 +1501,12 @@ impl Viewer {
         })
     }
 
+    pub(super) fn browser_prompt(&self, object: &BoardObject, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
+        let dialog = self.browsers.dialog().filter(|dialog| dialog.in_tile())?;
+        self.browsers.active(dialog.ticket).filter(|job| job.shows(object))?;
+        dialog.tile_prompt(zoom, self.chrome_text(), cx)
+    }
+
     pub(super) fn browser_notice(&self, object: &BoardObject, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
         let (ticket, line) = self.browsers.notice(object)?;
         let zoom = zoom as f32;

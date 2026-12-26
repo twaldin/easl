@@ -16,8 +16,13 @@ fn stroke(window: &mut Window, cx: &mut gpui::App, key: &'static str) {
 }
 
 fn click(window: &mut Window, cx: &mut gpui::App, x: f32, y: f32, count: usize) {
+    let position = point(window.viewport_size().width / 2. + px(x), px(y));
+    click_at(window, cx, position, count);
+}
+
+fn click_at(window: &mut Window, cx: &mut gpui::App, position: gpui::Point<gpui::Pixels>, count: usize) {
     window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
-        button: MouseButton::Left, position: point(window.viewport_size().width / 2. + px(x), px(y)),
+        button: MouseButton::Left, position,
         modifiers: Modifiers::default(), click_count: count, first_mouse: false,
     }), cx);
 }
@@ -142,18 +147,21 @@ fn select_navigates_pages_and_empty_choices_cannot_be_accepted() {
         }).unwrap();
         any.update(cx, |_, window, cx| stroke(window, cx, "escape")).unwrap();
         assert!(matches!(events.try_recv(), Ok(Input::Answer(Answer { value: AnswerValue::Cancel, .. }))));
-        handle.update(cx, |viewer, window, cx| {
+        let second = handle.update(cx, |viewer, window, cx| {
             viewer.browser_dialog_answered(1, "dlg_test", AnswerOutcome::Accepted, window, cx);
             open(viewer, DialogKind::Select { choices: vec!["Alpha".into(), "Beta".into(), "Gamma".into()], selected: Some(900) }, window, cx);
             assert_eq!(chosen(viewer), 0, "out-of-range selection did not fall back to the first option");
+            let tile = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
+            let frame = viewer.camera.screen_frame(tile.frame);
+            point(px((frame.x + frame.w / 2.) as f32), px((frame.y + 78.) as f32))
         }).unwrap();
         any.update(cx, |_, window, cx| {
             window.draw(cx).clear(cx);
-            click(window, cx, 0., 176., 1);
+            click_at(window, cx, second, 1);
             assert!(events.is_empty(), "a single click submitted the select");
         }).unwrap();
         handle.update(cx, |viewer, _, _| assert_eq!(chosen(viewer), 1)).unwrap();
-        any.update(cx, |_, window, cx| click(window, cx, 0., 176., 2)).unwrap();
+        any.update(cx, |_, window, cx| click_at(window, cx, second, 2)).unwrap();
         assert!(matches!(events.try_recv(), Ok(Input::Answer(Answer { value: AnswerValue::Choice(1), .. }))));
         handle.update(cx, |viewer, window, cx| {
             viewer.browser_dialog_answered(1, "dlg_test", AnswerOutcome::Accepted, window, cx);

@@ -110,7 +110,7 @@ WANTED = """(async () => {
   const media = navigator.mediaDevices
   return {
     camera: await tried(() => media.getUserMedia({video: true})), microphone: await tried(() => media.getUserMedia({audio: true})),
-    screen: await tried(() => media.getDisplayMedia({video: true})), clipboard: await tried(() => navigator.clipboard.readText()),
+    screen: typeof media.getDisplayMedia, clipboard: await tried(() => navigator.clipboard.readText()),
     place: await tried(() => new Promise((found, failed) => navigator.geolocation.getCurrentPosition(found, () => failed({})))),
     states: Object.fromEntries(await Promise.all(['camera', 'microphone', 'clipboard-read', 'geolocation', 'notifications'].map(
       async name => [name, (await navigator.permissions.query({name})).state]))),
@@ -259,8 +259,8 @@ def denied(proof, tile, site):
     got = proof.eval(tile, WANTED)
     states = got.pop("states")
     require(set(states.values()) == {"denied"}, f"the browser says {states}")
-    require(all(got[name] == "NotAllowedError" for name in ("camera", "microphone", "screen", "clipboard"))
-            and got["place"] == "denied", f"a page got {got}")
+    require(all(got[name] == "NotAllowedError" for name in ("camera", "microphone", "clipboard"))
+            and got["place"] == "denied" and got["screen"] == "undefined", f"a page got {got}")
     proof.browse("back", tile)
     proof.passed("denied", states=states, tried=got)
 

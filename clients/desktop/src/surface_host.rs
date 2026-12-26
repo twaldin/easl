@@ -279,6 +279,7 @@ impl Stream {
         data["kind"] = match &dialog.kind {
             DialogKind::Alert => "alert",
             DialogKind::Confirm => "confirm",
+            DialogKind::Permission => return,
             DialogKind::Prompt(text) => {
                 data["text"] = text.clone().into();
                 "prompt"

@@ -5736,7 +5736,7 @@ impl Viewer {
                 {
                     content = Some(div().absolute().top_0().left_0().size_full().cursor(self.browsers.cursor(object)).child(painted));
                 }
-                line = self.browser_notice(object, zoom, cx);
+                line = self.browser_prompt(object, zoom, cx).or_else(|| self.browser_notice(object, zoom, cx));
             }
             if object.kind == Kind::Code
                 && let Some(layout) = CodeLayout::new(object, frame, zoom)
@@ -6418,7 +6418,7 @@ impl Render for Viewer {
             .children(self.browser_chrome_overlay(cx))
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
             .children(self.settings_window.as_ref().map(|settings| settings.render(self, cx)))
-            .children(self.browsers.dialog().map(|dialog| dialog.render(chrome, cx)))
+            .children(self.browsers.dialog().filter(|dialog| !dialog.in_tile()).map(|dialog| dialog.render(chrome, cx)))
             .children(self.confirmation.as_ref().map(|asked| asked.sheet(chrome, cx)))
             .children(self.menu_layer(window, cx));
         #[cfg(target_os = "linux")]

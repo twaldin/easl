@@ -1,13 +1,14 @@
-use super::{ChromeTextSize, LIST_ROW, Viewer, browser_tiles::PROMPT_BYTES, browser_upload, connect::button, field_frame, input_handler, list_row, modal, short_line, shortcut};
+use super::{ChromeTextSize, HIGHLIGHT, PANEL, SCRIM, Viewer, browser_tiles::PROMPT_BYTES, browser_upload, connect::button, field_frame, input_handler, list_row, modal, short_line, shortcut, style};
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::{MUTED, rgb};
+use crate::palette::{MUTED, rgb, tint};
 use crate::text_input::{self, Composition, Edit, Key, LINE, TextInput, Waiting, clipboard_request_id};
 use easl_desktop::browser_surface::{Answer, AnswerOutcome, AnswerValue, Dialog, DialogKind, Input, Secret, Take};
-use gpui::{AnyElement, Context, CursorStyle, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, uniform_list};
+use gpui::{AnyElement, Context, CursorStyle, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list};
 use std::ops::Range;
 
 const SELECT_PAGE: usize = 5;
+const SELECT_ROW: f32 = 28.;
 
 pub(super) struct PageDialog {
     pub(super) ticket: u64,
@@ -22,6 +23,7 @@ pub(super) struct PageDialog {
 enum PageKind {
     Alert,
     Confirm,
+    Permission { allow_focused: bool },
     Prompt(Box<Prompt>),
     Login(Box<Login>),
     Select(Select),
@@ -204,6 +206,7 @@ impl PageDialog {
             kind: match kind {
                 DialogKind::Alert => PageKind::Alert,
                 DialogKind::Confirm => PageKind::Confirm,
+                DialogKind::Permission => PageKind::Permission { allow_focused: false },
                 DialogKind::Prompt(text) => PageKind::Prompt(Box::new(Prompt::new(text, session, false))),
                 DialogKind::Login(user) => PageKind::Login(Box::new(Login {
                     user: Prompt::new(user, session, false),
@@ -266,7 +269,7 @@ impl PageDialog {
             return Some(AnswerValue::Cancel);
         }
         match &mut self.kind {
-            PageKind::Alert | PageKind::Confirm => Some(AnswerValue::Accept),
+            PageKind::Alert | PageKind::Confirm | PageKind::Permission { .. } => Some(AnswerValue::Accept),
             PageKind::Prompt(prompt) => prompt.commit_for_answer().then(|| AnswerValue::Text(prompt.input.text().to_owned())),
             PageKind::Login(login) => {
                 if !login.user.commit_for_answer() || !login.password.commit_for_answer() {
@@ -287,7 +290,7 @@ impl PageDialog {
         range.filter_map(|index| {
             let text = select.choices.get(index)?;
             Some(list_row(index == select.chosen).w_full()
-                .h(chrome.px(LIST_ROW))
+                .h(chrome.px(SELECT_ROW))
                 .text_size(chrome.px(13.))
                 .child(div().flex_1().min_w_0().truncate().child(short_line(&text[..text.floor_char_boundary(800)])))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
@@ -304,6 +307,56 @@ impl PageDialog {
             PageKind::Login(login) if login.user.limit_hit || login.password.limit_hit => Some("User name and password are each limited to 16 KiB."),
             _ => None,
         }
+    }
+
+    pub(super) fn in_tile(&self) -> bool {
+        matches!(self.kind, PageKind::Permission { .. } | PageKind::Select(_))
+    }
+
+    pub(super) fn tile_prompt(&self, zoom: f64, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Option<Div> {
+        if let PageKind::Select(select) = &self.kind {
+            let end = div().flex_none().flex().justify_end().gap_1()
+                .child(dialog_button("Cancel", false, !self.submitting, chrome, cx))
+                .when(!select.choices.is_empty(), |end| end.child(dialog_button("OK", true, self.ready(), chrome, cx)));
+            let panel = div().w_full().max_w(chrome.px(440.)).max_h_full().flex().flex_col().gap_1().p_2()
+                .map(style::sheet)
+                .child(div().flex_none().truncate().text_size(chrome.px(12.)).child(self.origin.clone()))
+                .when(!select.choices.is_empty(), |panel| panel.child(
+                    uniform_list("browser-dialog-choices", select.choices.len(),
+                        cx.processor(move |viewer: &mut Viewer, range: Range<usize>, _, cx| {
+                            viewer.browsers.dialog().map_or_else(Vec::new, |dialog| dialog.select_rows(range, chrome, cx))
+                        }))
+                        .w_full().h(chrome.px(select.choices.len().min(SELECT_PAGE) as f32 * SELECT_ROW)).min_h_0()
+                        .track_scroll(&select.scroll),
+                ))
+                .when(self.rejected, |panel| panel.child(div().text_size(chrome.px(11.)).text_color(rgb(MUTED)).child("This option is unavailable.")))
+                .child(end);
+            return Some(div().absolute().inset_0().p_2().flex().justify_center().items_start()
+                .occlude().overflow_hidden().bg(tint(0, SCRIM))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(panel));
+        }
+        let PageKind::Permission { allow_focused } = self.kind else { return None };
+        let px = |length| px(length * zoom as f32);
+        let choice = |label, allow| {
+            button(label, allow_focused == allow, allow)
+                .id(("permission-choice", usize::from(allow)))
+                .h(px(24.)).px(px(8.)).text_size(px(11.))
+                .active(|button| button.bg(rgb(HIGHLIGHT)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    viewer.answer_browser_dialog(allow, window, cx);
+                    viewer.overlay_click = true;
+                }))
+        };
+        Some(div().absolute().left(px(6.)).right(px(6.)).bottom(px(6.)).h(px(36.))
+            .occlude().rounded(px(5.)).bg(rgb(PANEL)).flex().items_center().px(px(6.)).gap(px(5.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().flex_1().min_w_0().text_size(px(11.)).line_height(px(13.))
+                .child(div().truncate().child(self.message.clone()))
+                .child(div().truncate().text_color(rgb(MUTED)).child(self.origin.clone())))
+            .child(choice("Don't Allow", false))
+            .child(choice("Allow", true)))
     }
 
     pub(super) fn render(&self, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
@@ -337,16 +390,6 @@ impl PageDialog {
                             }))
                     ))
                 }),
-            PageKind::Select(select) if !select.choices.is_empty() => panel.child(
-                uniform_list("browser-dialog-choices", select.choices.len(),
-                    cx.processor(move |viewer: &mut Viewer, range: Range<usize>, _, cx| {
-                        viewer.browsers.dialog().map_or_else(Vec::new, |dialog| dialog.select_rows(range, chrome, cx))
-                    }))
-                    .w_full()
-                    .h(chrome.px(select.choices.len().min(SELECT_PAGE) as f32 * LIST_ROW))
-                    .min_h_0()
-                    .track_scroll(&select.scroll),
-            ),
             PageKind::File { take: Take::Contents, .. } if !self.submitting => panel.child(feedback("Choose files to upload to this page. Up to 8 MiB total.")),
             _ => panel,
         };
@@ -489,6 +532,26 @@ impl Viewer {
     }
 
     pub(super) fn browser_dialog_key(&mut self, key: &Keystroke, held: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.browsers.dialog_mut()
+            && let PageKind::Permission { allow_focused } = &mut dialog.kind
+        {
+            cx.stop_propagation();
+            if held || key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+                return;
+            }
+            match key.key.as_str() {
+                "tab" | "left" | "right" => {
+                    *allow_focused = !*allow_focused;
+                    cx.notify();
+                }
+                "escape" | "enter" | "space" => {
+                    let allow = *allow_focused && key.key != "escape";
+                    self.answer_browser_dialog(allow, window, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(key @ ("enter" | "escape")) = shortcut(key) {
             cx.stop_propagation();
             if !held {

@@ -70,7 +70,7 @@ const SETTLED: Duration = Duration::from_millis(400);
 /// The most pixels of a page that this machine shows, and of one that goes over a connection.
 const PIXELS: f64 = 3840. * 2160.;
 const STREAMED_PIXELS: f64 = 3_900_000.;
-/// What a page asks for that nobody here is asked about, as `navigator.permissions` names it.
+/// What a page gets no access to by default, as `navigator.permissions` names it.
 const DENIED: [&str; 15] = [
     "geolocation", "notifications", "camera", "microphone", "midi", "clipboard-read", "idle-detection", "local-fonts",
     "window-management", "display-capture", "persistent-storage", "background-sync",
@@ -79,6 +79,11 @@ const DENIED: [&str; 15] = [
 const WORLD: &str = "easl";
 const SCRIPT: &str = include_str!("browser_page.js");
 const CLIPBOARD_FALLBACK: &str = include_str!("browser_clipboard_fallback.js");
+const PERMISSIONS: &str = include_str!("browser_permissions.js");
+
+#[path = "browser_permissions.rs"]
+mod browser_permissions;
+use browser_permissions::{Permission as BrowserPermission, Permits};
 const CLIPBOARD: &str = "https://clipboard.easl.invalid";
 
 /// Whether there is a browser to draw pages with.
@@ -347,10 +352,10 @@ impl BrowserHost {
 
     /// Ends every browser, and resolves once they have written their profiles.
     pub(super) fn stop(&self) -> impl Future<Output = ()> + use<> {
-        let engines: Vec<_> = lock(&self.0.profiles).values().map(|profile| profile.engine.stop()).collect();
+        let profiles: Vec<_> = lock(&self.0.profiles).values().cloned().collect();
         async move {
-            for engine in engines {
-                engine.await;
+            for profile in profiles {
+                profile.engine.lock().await.stop().await;
             }
         }
     }
@@ -666,7 +671,8 @@ fn profile_dir(name: Option<&str>) -> String {
 /// One lasting profile and its browser, which every tile that names it shares.
 struct Profile {
     dir: PathBuf,
-    engine: Engine,
+    engine: AsyncMutex<Engine>,
+    permissions: Permits,
     clipboard: AsyncMutex<Weak<Clipboard>>,
     /// When the user last acted in one of its pages, and in which.
     acted: Mutex<Option<(Instant, Weak<Tab>)>>,
@@ -697,8 +703,9 @@ struct Download {
 impl Profile {
     fn new(dir: PathBuf) -> Self {
         Self {
-            engine: Engine::profile(dir.clone()),
+            engine: AsyncMutex::new(Engine::profile(dir.clone())),
             dir,
+            permissions: Permits::default(),
             clipboard: AsyncMutex::default(),
             acted: Mutex::default(),
             asides: channel::unbounded(),
@@ -724,12 +731,14 @@ impl Profile {
     }
 
     async fn lease(self: &Arc<Self>, shared: &Arc<Shared>) -> Result<Lease, Fault> {
-        let lease = self.engine.lease(1.).await?;
-        // Its first page sets the browser up.
+        let engine = self.engine.lock().await;
+        let lease = engine.lease(1.).await?;
+        // Its first page sets the browser up before other pages use it.
         if let Some(told) = lease.told() {
             for name in DENIED {
                 lease.post("Browser.setPermission", json!({"permission": {"name": name}, "setting": "denied"}));
             }
+            self.permissions.load(&self.dir, &lease).await;
             smol::spawn(self.clone().listen(shared.clone(), told)).detach();
             // What the last one left half done.
             let staging = self.staging();
@@ -1914,6 +1923,8 @@ fn setup() -> Vec<(&'static str, Value)> {
         ("Page.addScriptToEvaluateOnNewDocument", json!({"source": SCRIPT, "worldName": WORLD})),
         ("Runtime.addBinding", json!({"name": "easlClipboardChanged"})),
         ("Page.addScriptToEvaluateOnNewDocument", json!({"source": CLIPBOARD_FALLBACK})),
+        ("Runtime.addBinding", json!({"name": "easlPermission"})),
+        ("Page.addScriptToEvaluateOnNewDocument", json!({"source": PERMISSIONS})),
     ]
 }
 
@@ -1995,6 +2006,8 @@ struct State {
     forward: bool,
     ours: Option<String>,
     theirs: Option<String>,
+    /// Chromium's context ID and security origin for the top document's own scripts.
+    permission_context: Option<(i64, String)>,
     window: Option<i64>,
     visible: bool,
     focused: bool,
@@ -2089,6 +2102,14 @@ enum Pending {
     Select { context: i64, token: u64 },
     File { node: i64 },
     App(String),
+    Permission(PermissionRequest),
+}
+
+struct PermissionRequest {
+    world: String,
+    origin: String,
+    kinds: Vec<BrowserPermission>,
+    ids: Vec<u64>,
 }
 
 /// A dialog as whoever answers it must fit.
@@ -2344,7 +2365,7 @@ impl Live {
             state.title = None;
             state.composing.clear();
         }
-        self.forget(|pending| matches!(pending, Pending::Select { .. } | Pending::File { .. }));
+        self.forget(|pending| matches!(pending, Pending::Select { .. } | Pending::File { .. } | Pending::Permission(_)));
         self.moved();
         if failed.is_some() && let Some(tab) = self.tab() && lock(&tab.show).seen() {
             tab.retry(self);
@@ -2429,6 +2450,7 @@ impl Live {
                     state.ours = id;
                 } else if context["auxData"]["isDefault"] == true {
                     state.theirs = id;
+                    state.permission_context = context["id"].as_i64().zip(context["origin"].as_str().map(str::to_owned));
                 }
                 drop(state);
                 self.changed.wake();
@@ -2436,6 +2458,9 @@ impl Live {
             "Runtime.executionContextDestroyed" => {
                 let gone = said["executionContextUniqueId"].as_str();
                 let mut state = lock(&self.state);
+                if state.theirs.as_deref() == gone {
+                    state.permission_context = None;
+                }
                 let State { ours, theirs, .. } = &mut *state;
                 for world in [ours, theirs] {
                     if world.as_deref() == gone {
@@ -2445,10 +2470,11 @@ impl Live {
             }
             "Runtime.executionContextsCleared" => {
                 let mut state = lock(&self.state);
-                (state.ours, state.theirs) = (None, None);
+                (state.ours, state.theirs, state.permission_context) = (None, None, None);
                 // One that was kept for Back has its worlds before it is told of.
                 state.document = next_document();
             }
+            "Runtime.bindingCalled" if said["name"] == "easlPermission" => self.permission(said),
             "Runtime.bindingCalled" if said["name"] == "easlClipboardChanged" => {
                 self.told("clipboard", Value::Null, 0);
             }
@@ -2728,13 +2754,63 @@ impl Live {
         answer["exceptionDetails"].is_null().then(|| answer["result"]["value"].clone())
     }
 
+    fn permission(self: &Arc<Self>, said: Value) {
+        #[derive(Deserialize)]
+        struct Request {
+            id: u64,
+            kinds: Vec<BrowserPermission>,
+        }
+        let Some(context) = said["executionContextId"].as_i64() else { return };
+        let Some(Request { id, kinds }) = said["payload"].as_str().filter(|payload| payload.len() < 256)
+            .and_then(|payload| serde_json::from_str(payload).ok()) else { return };
+        let (world, origin, focused) = {
+            let state = lock(&self.state);
+            let Some(((at, origin), world)) = state.permission_context.as_ref().zip(state.theirs.as_ref()) else { return };
+            if *at != context {
+                return;
+            }
+            (world.clone(), origin.clone(), state.focused)
+        };
+        let kinds = self.profile.permissions.undecided(&origin, kinds);
+        let label = BrowserPermission::label(&kinds);
+        // Unfocused tiles and agent calls must not hang on a prompt that nobody is using.
+        if label.is_none() || !focused || !matches!(scheme_of(&origin).as_str(), "http" | "https")
+            || self.tab().is_none_or(|tab| tab.actor() != Actor::User)
+        {
+            self.permitted(&world, &[id]);
+            return;
+        }
+        let mut questions = lock(&self.questions);
+        if let Some(request) = questions.values_mut().find_map(|question| match &mut question.pending {
+            Pending::Permission(request) if request.world == world && request.kinds == kinds => Some(request),
+            _ => None,
+        }) {
+            if request.ids.len() < 32 {
+                request.ids.push(id);
+            } else {
+                self.permitted(&world, &[id]);
+            }
+            return;
+        }
+        drop(questions);
+        self.ask(Pending::Permission(PermissionRequest { world, origin: origin.clone(), kinds, ids: vec![id] }),
+            DialogKind::Permission, &origin, label.unwrap().to_owned());
+    }
+
+    fn permitted(&self, world: &str, ids: &[u64]) {
+        self.page.post("Runtime.evaluate", json!({
+            "expression": format!("{}.forEach(id => easlPermissionAnswered(id))", json!(ids)),
+            "uniqueContextId": world,
+        }));
+    }
+
     /// Asks whoever used the page last. With nobody there, the page has its answer at once.
     fn ask(self: &Arc<Self>, pending: Pending, kind: DialogKind, url: &str, message: String) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = format!("dlg_{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let origin = origin(url);
         let fits = match &kind {
-            DialogKind::Alert | DialogKind::Confirm => Fits::Yes,
+            DialogKind::Alert | DialogKind::Confirm | DialogKind::Permission => Fits::Yes,
             DialogKind::Prompt(_) => Fits::Text,
             DialogKind::Login(_) => Fits::Login,
             DialogKind::Select { choices, .. } => Fits::Choice(choices.len()),
@@ -2747,7 +2823,7 @@ impl Live {
                 push(&output, Output::Dialog(dialog));
             }
             // Another machine's viewer opens no app here.
-            Some(Asker::Stream(stream)) if stream.hears("surface.dialog") && !matches!(pending, Pending::App(_)) => {
+            Some(Asker::Stream(stream)) if stream.hears("surface.dialog") && !matches!(pending, Pending::App(_) | Pending::Permission(_)) => {
                 lock(&self.questions).insert(id, Question { asked: Asked::Stream(stream.id.clone()), pending, fits });
                 stream.dialog(&dialog);
             }
@@ -2791,6 +2867,7 @@ impl Live {
             Pending::Login(id) => self.page.post("Fetch.continueWithAuth", json!({
                 "requestId": id, "authChallengeResponse": {"response": "CancelAuth"},
             })),
+            Pending::Permission(request) => self.permitted(&request.world, &request.ids),
             Pending::File { .. } | Pending::Select { .. } | Pending::App(_) => {}
         }
     }
@@ -2872,6 +2949,19 @@ impl Live {
                 if yes && let Some(shared) = self.shared.upgrade() {
                     let _ = shared.ask.try_send(Ask::Open(url));
                 }
+            }
+            Pending::Permission(request) => {
+                let _engine = self.profile.engine.lock().await;
+                let current = lock(&self.state).theirs.as_deref() == Some(request.world.as_str());
+                if current && !self.page.browser().is_over()
+                    && let Err(fault) = self.profile.permissions.remember(
+                        &self.profile.dir, self.page.browser(), &request.origin, request.kinds, yes,
+                    ).await
+                    && let Some(tab) = self.tab()
+                {
+                    tab.notice(&SurfaceNotice { kind: "refused".into(), reason: Some(refusal(fault).message), ..Default::default() });
+                }
+                self.permitted(&request.world, &request.ids);
             }
         }
         Ok(())

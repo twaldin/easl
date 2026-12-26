@@ -117,6 +117,8 @@ pub struct Dialog {
 pub enum DialogKind {
     Alert,
     Confirm,
+    /// Only the person at the drawing machine can grant a permission.
+    Permission,
     Prompt(String),
     Login(String),
     Select { choices: Vec<String>, selected: Option<usize> },
