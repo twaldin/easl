@@ -112,10 +112,15 @@ guard let instanceLock = InstanceLock.acquire(at: AppPaths.instanceLock) else {
             NSLog("easl: could not hand %@ to the running instance (pid %@): %@", root.path, holder.map { "\($0)" } ?? "?", "\(error)")
         }
     }
-    // Only a running easl: the pid may be a previous holder's, reused since (`holder`).
-    if requestedRoot == nil, !CanvasApplication.neverActivate, let holder, let running = NSRunningApplication(processIdentifier: holder),
-       running.executableURL?.lastPathComponent == Bundle.main.executableURL?.lastPathComponent {
-        running.activate()
+    if !CanvasApplication.neverActivate {
+        // Only a running easl: the pid may be a previous holder's, reused since (`holder`).
+        if let running = holder.flatMap(NSRunningApplication.init(processIdentifier:)),
+           running.executableURL?.lastPathComponent == Bundle.main.executableURL?.lastPathComponent {
+            if requestedRoot == nil { running.activate() }
+        } else {
+            // Easl Desktop's easld has this home's boards, and no window to show them.
+            NSRunningApplication.runningApplications(withBundleIdentifier: DesktopApp.bundleID).first?.activate()
+        }
     }
     NSLog("easl: another instance is running on %@; handed over to it", AppPaths.support.path)
     exit(0)
