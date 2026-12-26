@@ -801,7 +801,7 @@ impl View {
         Self { size, scale, pixels: PIXELS }
     }
 
-    fn sides(self) -> [f64; 2] {
+    pub(super) fn sides(self) -> [f64; 2] {
         self.size.map(|side| side.round().clamp(1., TALLEST))
     }
 
@@ -1181,6 +1181,23 @@ impl<'a> Shot<'a> {
     fn of(json: &'a str) -> Option<Self> {
         serde_json::from_str(json).ok()
     }
+}
+
+/// How long a page that got another size can still be drawn at one between the two, and how long the next
+/// frame of it takes then at most.
+pub(super) const RESIZED: Duration = Duration::from_millis(600);
+pub(super) const REDRAWN: Duration = Duration::from_millis(200);
+
+/// Whether `image` has one color all along its right and its bottom side, as that of a page has whose
+/// window is larger already.
+pub(super) fn bordered(image: &RenderImage) -> bool {
+    let sides = image.size(0);
+    let [w, h] = [sides.width.0, sides.height.0].map(|side| side.max(0) as usize);
+    let Some((pixels, corner)) = image.as_bytes(0).and_then(|bytes| Some((bytes.as_chunks::<4>().0, bytes.last_chunk::<4>()?))) else {
+        return false;
+    };
+    let [right, bottom] = [w, h].map(|side| side - (side / 50).clamp(1, side.max(1)));
+    pixels.chunks_exact(w).enumerate().all(|(y, row)| row[if y < bottom { right } else { 0 }..].iter().all(|pixel| pixel == corner))
 }
 
 pub(super) fn picture(json: &str, format: ImageFormat) -> Option<Arc<RenderImage>> {

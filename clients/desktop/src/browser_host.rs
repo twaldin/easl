@@ -10,7 +10,7 @@ use super::{
     board_tabs::BoardKey,
     browser_verbs::{self as verbs, Command, Until, is_served_here},
     surface_host::{Stream, Streams},
-    web_engine::{self, Answer, Engine, Event, Fault, Lease, Page, Popup, Told, within},
+    web_engine::{self, Answer, Engine, Event, Fault, Lease, Page, Popup, REDRAWN, RESIZED, Told, within},
     web_page::Wheels,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1977,6 +1977,7 @@ struct State {
     size: [f64; 2],
     density: f64,
     pixels: [u32; 2],
+    laid: Option<Instant>,
     /// What the window that it opens next is for.
     opens: Option<Opens>,
     /// The text that an input method composes.
@@ -2904,7 +2905,7 @@ impl Live {
             if state.size == size && state.density == density {
                 return;
             }
-            (state.size, state.density) = (size, density);
+            (state.size, state.density, state.laid) = (size, density, Some(Instant::now()));
             state.pixels = pixels.map(|side| side as u32);
         }
         // The frames of a live page are as large as its view, whatever density it is told.
@@ -3045,11 +3046,28 @@ impl Live {
                 web_engine::picture(frame.event.json(), format)
             }).await;
             let Some(image) = image else { continue };
+            // The tile stretches what it has until the page is as large as its window.
+            if lock(&self.state).laid.is_some_and(|laid| laid.elapsed() < RESIZED) && web_engine::bordered(&image)
+                && within(REDRAWN, self.newer(seen)).await.is_some()
+            {
+                continue;
+            }
             let (painted, done) = channel::bounded(1);
             if output.send(Output::Picture(Picture { image, size, painted })).await.is_err() {
                 return;
             }
             let _ = done.recv().await;
+        }
+    }
+
+    /// Resolves once there is a frame after number `seen`.
+    async fn newer(&self, seen: u64) {
+        loop {
+            let fresh = self.fresh.listen();
+            if lock(&self.cast).latest.as_ref().is_some_and(|frame| frame.number > seen) {
+                return;
+            }
+            let _ = fresh.recv().await;
         }
     }
 

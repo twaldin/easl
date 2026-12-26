@@ -3,7 +3,8 @@
 
 use super::composer::{rfc3339, submission_id};
 use super::web_engine::{
-    Budget, Engine, Event, Fault, Lease, ORIGIN, Page, RENDERED, Share, TALLEST, View, input, picture, within,
+    Budget, Engine, Event, Fault, Lease, ORIGIN, Page, REDRAWN, RENDERED, RESIZED, Share, TALLEST, View, bordered, input, picture,
+    within,
 };
 use super::web_files::{File, Missing, PLAY_BYTES, STILL_BYTES, board_file, video_file};
 use super::web_message::{
@@ -562,6 +563,8 @@ struct Session {
     /// How many pixels of the page's window one of the page is. More than one draws text that a zoom
     /// enlarges as sharp as the display is.
     fine: Mutex<f64>,
+    /// When the page's window got another size, and how large it is.
+    laid: Mutex<(Option<Instant>, [f64; 2])>,
     messages: Budget,
     requests: Budget,
     bytes: Budget,
@@ -587,6 +590,7 @@ impl Session {
     ) -> (Arc<Self>, Queues) {
         let (send, writes) = channel::unbounded();
         let (look, looks) = channel::bounded(1);
+        let window = object.view(source.size, None).sides();
         let session = Self {
             page,
             size: Mutex::new(source.size),
@@ -601,6 +605,7 @@ impl Session {
             touched: AtomicBool::new(false),
             casting: AtomicBool::new(false),
             fine: Mutex::new(1.),
+            laid: Mutex::new((None, window)),
             messages: Budget::new(WAITING),
             requests: Budget::new(REQUESTS),
             bytes: Budget::new(IN_FLIGHT),
@@ -941,7 +946,14 @@ impl Session {
     /// Lays the page out for its tile's size and zoom, and has its pictures follow.
     fn reshape(&self, object: &Object) {
         let view = object.view(*self.size.lock().unwrap(), Some(self.page.display()));
-        *self.fine.lock().unwrap() = self.page.magnify(view);
+        let fine = self.page.magnify(view);
+        *self.fine.lock().unwrap() = fine;
+        let window = view.sides().map(|side| (side * fine).round());
+        let mut laid = self.laid.lock().unwrap();
+        if laid.1 != window {
+            *laid = (Some(Instant::now()), window);
+        }
+        drop(laid);
         if self.casting.load(Ordering::SeqCst) {
             // A film's frames are cheaper as JPEG; text keeps its edges only as PNG.
             let format = if self.video.is_some() { json!({"format": "jpeg", "quality": 90}) } else { json!({"format": "png"}) };
@@ -1615,7 +1627,11 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
     }
     let format = if session.video.is_some() { ImageFormat::Jpeg } else { ImageFormat::Png };
     let acknowledge = |id: u64| session.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
-    while let Ok(mut frame) = frames.recv().await {
+    let mut next = None;
+    while let Some(mut frame) = match next.take() {
+        Some(frame) => Some(frame),
+        None => frames.recv().await.ok(),
+    } {
         while let Ok(newer) = frames.try_recv() {
             if let Some(Sent { id, .. }) = frame.params() {
                 acknowledge(id);
@@ -1624,6 +1640,16 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
         }
         let Some(Sent { id, metadata }) = frame.params() else { break };
         let Some(image) = smol::unblock(move || picture(frame.json(), format)).await else { break };
+        let (laid, window) = *session.laid.lock().unwrap();
+        // Until the page is as large as its tile, that stretches what it has.
+        let old = (metadata.width - window[0]).abs() > 1. || (metadata.height - window[1]).abs() > 1.;
+        if laid.is_some_and(|laid| laid.elapsed() < RESIZED) && (old || bordered(&image))
+            && let Some(Ok(newer)) = within(REDRAWN, frames.recv()).await
+        {
+            acknowledge(id);
+            next = Some(newer);
+            continue;
+        }
         let (painted, done) = channel::bounded(1);
         let fine = *session.fine.lock().unwrap();
         let picture = Picture { image, size: [metadata.width, metadata.height].map(|side| side / fine), painted };
