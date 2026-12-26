@@ -50,7 +50,7 @@ pub(crate) struct Settings {
     pub(crate) prompt_bar: PromptBar,
     pub(crate) work_panel: WorkPanel,
     pub(crate) footer: Footer,
-    /// Looks for a new version once a day, unless `false`.
+    /// Puts new versions in this one's place by itself, unless `false`.
     pub(crate) updates: Option<bool>,
     /// Answers what agents ask of the app that shows their board, unless `false`.
     pub(crate) serve_agents: Option<bool>,

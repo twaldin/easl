@@ -15,6 +15,7 @@ mod offscreen;
 mod palette;
 #[cfg(target_os = "linux")]
 mod raise;
+mod replace;
 mod sessions;
 mod settings;
 mod themes;
@@ -175,6 +176,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let args: Vec<_> = args.collect();
+    #[cfg(target_os = "macos")]
+    if args.is_empty() && viewer::update::hand_over() {
+        return ExitCode::SUCCESS;
+    }
     let launch = match Launch::parse(args.iter().cloned()) {
         Ok(launch) => launch,
         Err(problem) => {
@@ -187,7 +192,6 @@ fn main() -> ExitCode {
         eprintln!("easl-desktop: {problem}");
         return ExitCode::FAILURE;
     }
-    #[cfg(unix)]
     let alone = launch.no_recent || matches!(launch.source, Source::Reply(_));
     #[cfg(unix)]
     let instance = match viewer::config_dir().filter(|_| !alone) {
@@ -200,6 +204,8 @@ fn main() -> ExitCode {
             }
         }
     };
+    // The next version finds the tabs again, unless this window kept nothing.
+    let next = if alone { args } else { Vec::new() };
     let platform = gpui_platform::current_platform(false);
     viewer::miniature::set_fonts(platform.text_system());
     offscreen::share(&*platform);
@@ -258,23 +264,27 @@ fn main() -> ExitCode {
             let stopped = viewer.update(cx, Viewer::stop);
             #[cfg(unix)]
             let instance = instance.take();
+            #[cfg(target_os = "macos")]
+            let next = next.clone();
             cx.spawn(async move |cx| {
                 stopped.await;
                 // Everything is saved, so a launch that waits can start.
                 #[cfg(unix)]
                 drop(instance);
+                // The app takes this process with it, so what comes next waits outside.
+                #[cfg(target_os = "macos")]
+                if let Err(error) = viewer::update::restart(&next) {
+                    eprintln!("Could not restart: {error}");
+                }
                 cx.update(|cx| cx.quit());
             })
             .detach();
         })
         .detach();
     });
-    #[cfg(unix)]
-    if let Some(exe) = viewer::update::restart() {
-        use std::os::unix::process::CommandExt;
-        // The new version finds the tabs again, unless this window kept nothing.
-        let args = if alone { &args[..] } else { &[] };
-        eprintln!("Could not restart: {}", std::process::Command::new(exe).args(args).exec());
+    #[cfg(not(target_os = "macos"))]
+    if let Err(error) = viewer::update::restart(&next) {
+        eprintln!("Could not restart: {error}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

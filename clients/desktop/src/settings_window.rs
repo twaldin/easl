@@ -131,7 +131,7 @@ impl Row {
             Self::ExpandedZoom => "Zoom past 100%",
             Self::Diagonal => "Diagonal scrolling",
             Self::Lasso => "Lasso selection",
-            Self::Updates => "Look for updates",
+            Self::Updates => "Update automatically",
         }
     }
 

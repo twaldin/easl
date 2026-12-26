@@ -115,11 +115,11 @@ mkdir easl-desktop && tar -xzf easl-desktop-linux-x64.tar.gz -C easl-desktop
 easl-desktop/install-linux.sh
 ```
 
-Open **Easl Desktop** from your app menu, or run `easl-desktop`. The archive has everything for boards on this machine and their terminals: `easld`, which keeps the boards, [zmx](https://github.com/neurosnap/zmx) 0.8.1, which keeps terminals running when you quit, and the `easl` command with the files that agents use. Run the installer of a newer archive to update them all.
+Open **Easl Desktop** from your app menu, or run `easl-desktop`. The archive has everything for boards on this machine and their terminals: `easld`, which keeps the boards, [zmx](https://github.com/neurosnap/zmx) 0.8.1, which keeps terminals running when you quit, and the `easl` command with the files that agents use. They [update](#updates) together.
 
 | Path | What |
 | --- | --- |
-| `~/.local/share/easl-desktop/<version>` | The app and all that comes with it. The one it replaced stays until the next install, and `current` links to the one in use |
+| `~/.local/share/easl-desktop/<version>` | The app and all that comes with it. `current` links to the one in use. The one before it stays, and so does each one that still runs |
 | `~/.local/bin/easl-desktop` | A link to the current version |
 | `~/.local/bin/easld`, `~/.local/bin/zmx`, `~/.local/bin/easl`, `~/.local/share/easl` | Links to the current version, each only if you had none |
 | `~/.local/share/applications`, `~/.local/share/icons/hicolor` | The app menu entry and its icon |
@@ -158,11 +158,21 @@ In PowerShell, run `easl-desktop.exe` directly. PowerShell waits for the command
 
 ### Updates
 
-An app from a release looks for a newer `desktop-v*` release once a day. When there is one, the footer shows **Update** with its version. **Easl ▸ Check for Updates…** looks at once.
+You download the app once. An app from a release looks for a newer `desktop-v*` release every six hours, downloads it in the background, compares it with the release's `SHA256SUMS.txt`, and puts it in its own place. Then the footer shows **Restart for** with the new version. A click opens it with the same tabs. Without a click, the next start does. Terminals keep running meanwhile. **Easl ▸ Check for Updates…** looks at once, and says what went wrong if something does. By itself the app says nothing about a failure and tries that version again a day later.
 
-On Linux, a click downloads the archive, compares it with the release's `SHA256SUMS.txt`, and installs it beside the version that runs. **Restart** then opens the new version with the same tabs. An archive that does not match its checksum is deleted, and nothing in it runs. This needs `curl` or `wget`, and an app that `install-linux.sh` installed. On macOS and Windows, and for an app unpacked by hand, a click opens the release's page.
+| | What an update replaces | Needs |
+| --- | --- | --- |
+| Linux | As `install-linux.sh` does: a new directory beside the others, and the link to it. An app that you only unpacked is installed that way with its first update, and `easl-desktop` in the folder becomes a link to it | `curl` or `wget` |
+| macOS | The whole app, in one step. The new one must be signed by the same developer as the one that runs, and notarized by Apple | An app from a release. One that you built and signed ad hoc cannot replace itself |
+| Windows | The files in the folder that you extracted. Your own files there stay | Windows 10 1803 or newer |
 
-To turn the daily look off, use **Look for updates** in **Easl ▸ Settings…**, or set `"updates": false` in `settings.json`. A build from source never looks by itself.
+An app that runs keeps the files it was started with until it ends, and so do its terminals. On macOS and Windows they are meanwhile in a hidden `.easl-update` beside the app, and the next start deletes them. An archive that does not match its checksum is deleted, and nothing in it runs. The app never installs an older version than the one that is there.
+
+On macOS you need not move the app first. If you open it from Downloads, Desktop or Documents, or from a folder that you may not change, its first update goes to Applications, and the app that you open starts that one from then on. You can then delete the first.
+
+An app on Linux or Windows that may not change its own folder shows **Update** with the version instead, and a click opens the release's page.
+
+To turn this off, use **Update automatically** in **Easl ▸ Settings…**, or set `"updates": false` in `settings.json`. **Check for Updates…** then only shows **Update**, and a click on that installs it. A build from source never looks by itself.
 
 ### Connect to a host
 

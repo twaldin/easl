@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Prove the Linux package in a private home that has no easld and no zmx: installing, a board there with a terminal that
 outlives the app, starting from the desktop entry, coming back to the last host and tabs over SSH, one window for every
-launch, updating from a stand-in for GitHub, and uninstalling. Then prove it in a home whose own easld runs."""
+launch, updating from a stand-in for GitHub, once when asked and once by itself, and uninstalling. Then prove it in a
+home whose own easld runs, and for an app that was only unpacked."""
 
 import argparse
 from contextlib import ExitStack
@@ -122,12 +123,13 @@ class Proof:
         self.save()
         return image
 
-    def footer(self, timeout, *expected):
+    def footer(self, timeout, *expected, slim=False):
         """Waits until the footer says `expected`, and returns where its last word is."""
         win = self.window
+        rows = (win.height - 32, win.height) if slim else (win.canvas_height, win.canvas_height + 24)
 
         def probe():
-            found = words(win.capture(), (win.width // 2, win.canvas_height, win.width, win.canvas_height + 24))
+            found = words(win.capture(), (win.width // 2, rows[0], win.width, rows[1]))
             texts = [text for text, _ in found]
             for start in range(len(texts)):
                 if texts[start:start + len(expected)] == list(expected):
@@ -201,7 +203,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             box.env[key] = os.environ[key]
     os.environ.update(box.env)
     version = subprocess.run([viewer, "--version"], capture_output=True, text=True, check=True).stdout.split()[1]
-    newer = "9" + version[1:]
+    newer, newest = "8" + version[1:], "9" + version[1:]
     require(version.encode() in viewer.read_bytes(), "the version is not in the binary")
 
     def package(name, binary):
@@ -218,8 +220,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     subprocess.run(["strip", "-o", stripped, viewer], check=True, timeout=120)
     binary = stripped.read_bytes()
     archive = package("release", binary)
-    # The next release: the same code, which calls itself newer.
-    update = package("next", binary.replace(version.encode(), newer.encode())).read_bytes()
+    # The next releases: the same code, which calls itself newer.
+    update, latest = (package(name, binary.replace(version.encode(), name.encode())).read_bytes() for name in (newer, newest))
     unpacked = box.scratch / "unpacked"
     with tarfile.open(archive) as tar:
         tar.extractall(unpacked, filter="data")
@@ -393,16 +395,13 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         good = hashlib.sha256(update).hexdigest()
         releases.publish(newer, update, "0" * 64)
-        # The app looks for itself only when a day has passed. Its menu asks now.
+        # The app found no server as it started, and looks again in an hour. Its menu asks now.
         menu = proof.window
         proof.click(30, menu.height - 10)
         place = until("the menu's item", proof.proc, lambda: next(
             (at for text, at in words(menu.capture(), (0, menu.canvas_height - 220, 420, menu.canvas_height))
              if text.startswith("Updates")), None) or require(False, "no Check for Updates… item"))
         proof.click(*place)
-        at = proof.footer(15, "Update", newer)
-        proof.shot("05-update-offered")
-        proof.click(*at)
         at = proof.footer(60, "Update", "failed")
         proof.shot("06-checksum-refused")
         require(f"/desktop-v{newer}/{ARCHIVE}" in releases.requests, "the archive was not even fetched")
@@ -429,6 +428,26 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         proof.window.xdo("key", "ctrl+shift+Escape")
         proof.quit()
         receipt["cases"]["update"] = dict(refused=True, installed=newer, requests=len(releases.requests), terminal="kept")
+        save()
+
+        # Six hours later, without a click. The terminal's zmx is from two versions ago.
+        releases.publish(newest, latest, hashlib.sha256(latest).hexdigest())
+        (proof.config / "update.json").unlink()
+        proof.launch(stack, "by-itself", *command)
+        proof.footer(60, "Restart", "for", newest)
+        proof.shot("10-by-itself")
+        require(os.readlink(f"/proc/{proof.proc.pid}/exe") == str(root / newer / "easl-desktop"), "it did not wait")
+        require(sorted(path.name for path in root.iterdir()) == sorted((first, newer, newest, "current")),
+                "a version that runs is gone, or one that does not is left")
+        proof.quit()
+        proof.launch(stack, "next-start", *command)
+        require(os.readlink(f"/proc/{proof.proc.pid}/exe") == str(root / newest / "easl-desktop"), "the next start is the old one")
+        proof.window.xdo("key", "ctrl+1")
+        proof.shot("11-terminal-after-two-updates", prompt)
+        require(enter("echo $$ >again", "again") == [shell], "the terminal is another one")
+        proof.window.xdo("key", "ctrl+shift+Escape")
+        proof.quit()
+        receipt["cases"]["by_itself"] = dict(installed=newest, kept=[first, newer], terminal="kept")
 
     before = tree(box.home)
     removed = subprocess.run([root / "current/install-linux.sh", "--uninstall"], capture_output=True, text=True, timeout=30)
@@ -441,7 +460,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     require(after == kept and not root.exists(), f"left or lost: {sorted(set(after) ^ set(kept))}")
     receipt["cases"]["uninstall"] = dict(kept=sorted(path for path in after if path.startswith(".local")))
     save()
-    own_easld(box, unpacked, box.scratch / "next" / ARCHIVE, easld, zmx, receipt, save)
+    own_easld(box, unpacked, box.scratch / newer / ARCHIVE, easld, zmx, receipt, save)
+    only_unpacked(box, unpacked, newest, latest, receipt, save)
 
 
 def own_easld(box, unpacked, update, easld, zmx, receipt, save):
@@ -482,7 +502,7 @@ def own_easld(box, unpacked, update, easld, zmx, receipt, save):
             require("open boards" in text, f"it says: {text}")
 
         proof.launch(stack, "own", home / ".local/bin/easl-desktop")
-        proof.shot("10-own-easld", connected)
+        proof.shot("12-own-easld", connected)
         require(running("easld", box.scratch) == [service.pid], "the app started another easld")
         proof.quit()
 
@@ -493,6 +513,35 @@ def own_easld(box, unpacked, update, easld, zmx, receipt, save):
         installer(newer, "--uninstall")
         require([path.name for path in daemon.parent.iterdir()] == ["easld"], "uninstalling left or took a command")
     receipt["cases"]["own_easld"] = dict(installed="kept", updated="kept", uninstalled="kept", used=True)
+
+
+def only_unpacked(box, unpacked, newest, latest, receipt, save):
+    """A home where the app was never installed, only started from the folder it was unpacked in: the first update
+    installs it, and that folder starts the new version."""
+    home = box.scratch / "bare"
+    home.mkdir()
+    app, installed = unpacked / "easl-desktop", home / f".local/share/easl-desktop/{newest}/easl-desktop"
+    with ExitStack() as stack:
+        stack.callback(end_left, box)
+        releases = Releases(stack)
+        releases.publish(newest, latest, hashlib.sha256(latest).hexdigest())
+        display, shown = software_display(box, stack, name="bare-xvfb")
+        proof = Proof(box, display, dict(shown, HOME=str(home), PATH="/usr/bin:/bin",
+                                         EASL_DESKTOP_RELEASES_URL=f"{releases.url}/releases"), receipt, save)
+        proof.launch(stack, "unpacked", app)
+        at = proof.footer(60, "Restart", "for", newest, slim=True)
+        proof.shot("13-only-unpacked")
+        require(app.is_symlink() and not (unpacked / ".easl-update").exists(), "its folder does not lead to the new version")
+        require(running("easld", unpacked), "the app's easld was taken from it")
+        proof.click(*at)
+        until("the new version runs", proof.proc, lambda: require(
+            os.readlink(f"/proc/{proof.proc.pid}/exe") == str(installed), "still the old one"), timeout=15)
+        proof.window = until("its window", proof.proc, lambda: Window(box, display, proof.proc))
+        proof.quit()
+        proof.launch(stack, "unpacked-again", app)
+        require(os.readlink(f"/proc/{proof.proc.pid}/exe") == str(installed), "the folder starts another version")
+        proof.quit()
+    receipt["cases"]["only_unpacked"] = dict(installed=newest)
 
 
 def main():
