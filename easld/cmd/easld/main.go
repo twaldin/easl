@@ -32,14 +32,20 @@ func defaultHome() string {
 	if home := os.Getenv("EASL_HOME"); home != "" {
 		return home
 	}
-	user, _ := os.UserHomeDir()
 	if runtime.GOOS == "darwin" {
-		return filepath.Join(user, "Library", "Application Support", "Easl")
+		return macAppHome()
 	}
+	user, _ := os.UserHomeDir()
 	if state := os.Getenv("XDG_STATE_HOME"); state != "" {
 		return filepath.Join(state, "easl")
 	}
 	return filepath.Join(user, ".local", "state", "easl")
+}
+
+// macAppHome is where the Mac app keeps its boards.
+func macAppHome() string {
+	user, _ := os.UserHomeDir()
+	return filepath.Join(user, "Library", "Application Support", "Easl")
 }
 
 // ParseFloat accepts NaN, which bounds comparisons alone do not reject.
@@ -63,9 +69,11 @@ func run(args []string, stderr io.Writer) int {
 	home := flags.String("home", defaultHome(), "state directory; boards live in <home>/boards")
 	// Not $EASL_SOCKET: every terminal tile of the app exports it, pointing at the app's socket.
 	socket := flags.String("socket", "", "unix socket to serve (default <home>/easl.sock)")
-	zmx := flags.String("zmx", "", "zmx binary for hosted terminals' sessions (default: zmx on PATH, else ~/.local/bin/zmx)")
+	zmx := flags.String("zmx", "", "zmx binary for hosted terminals' sessions (default: zmx on PATH, in Homebrew's directory, in ~/.local/bin, or beside easld)")
 	// Off by default: on a Mac the app runs its terminals, and an easld there must not compete.
 	own := flags.Bool("own-terminals", false, "start and end the sessions of the terminals on its boards that have no props.host (a machine whose boards run wholly here)")
+	// The process that started easld may crash, and nobody else would end what holds the home.
+	follow := flags.Bool("with-parent", false, "stop once the process that started easld has ended")
 	archiveAfter := question.DefaultArchiveAfter
 	flags.Func("question-archive-after", "seconds a new question with no archiveAfter waits after closing before it archives (default 10; finite, 0...86400)", func(s string) error {
 		n, err := parseQuestionArchiveAfter(s)
@@ -90,6 +98,14 @@ func run(args []string, stderr io.Writer) int {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(signals)
+	if parent := os.Getppid(); *follow {
+		go func() {
+			for os.Getppid() == parent && parent != 1 {
+				time.Sleep(time.Second)
+			}
+			signals <- syscall.SIGTERM
+		}()
+	}
 
 	if err := os.MkdirAll(*home, 0o700); err != nil {
 		return fail(err)
@@ -107,7 +123,18 @@ func run(args []string, stderr io.Writer) int {
 	r := router.New(reg)
 	// Hosted and owned terminals' sessions keep their zmx sockets and logs in `<home>/zmx`, the
 	// user's own.
-	r.Sessions = session.New(session.Locate(*zmx), filepath.Join(*home, "zmx"))
+	sessions := filepath.Join(*home, "zmx")
+	if runtime.GOOS == "darwin" && *own && filepath.Clean(*home) == macAppHome() {
+		dir, err := session.MacAppDir()
+		if err != nil {
+			return fail(err)
+		}
+		if err := session.Move(sessions, dir); err != nil {
+			return fail(fmt.Errorf("can't take over the terminals in %s: %w", sessions, err))
+		}
+		sessions = dir
+	}
+	r.Sessions = session.New(session.Locate(*zmx, sessions), sessions)
 	if r.Sessions.Zmx != "" {
 		if err := r.Sessions.Secure(); err != nil {
 			fmt.Fprintln(stderr, "easld: terminal sessions can't start:", err)
@@ -125,6 +152,13 @@ func run(args []string, stderr io.Writer) int {
 		}
 		r.Owns = &session.Owner{Socket: socketPath, Home: homePath, Resources: session.Resources(r.Sessions.Home)}
 		r.Reopens = filepath.Join(*home, "open-boards.json")
+		if runtime.GOOS == "darwin" {
+			app := r.Reopens
+			r.Reopens = filepath.Join(*home, "easld-boards.json")
+			if err := store.TakeInMacBoards(r.Reopens, app); err != nil {
+				fmt.Fprintf(stderr, "easld: can't read the boards open in the Mac app (%s): %v\n", app, err)
+			}
+		}
 		// Whether each session it starts resumes its terminal's agent goes to the journal.
 		r.Log = stderr
 	}

@@ -133,22 +133,65 @@ func secure(dir string, uid int) error {
 	return nil
 }
 
-// Locate finds zmx: `explicit` when given, else on PATH, else ~/.local/bin/zmx (where
-// scripts/offload-setup.sh installs it); "" when there is none.
-func Locate(explicit string) string {
+// Locate finds the zmx for the sessions in `dir`: `explicit` when given, else the first of
+// installed. Versions of zmx may not understand each other's sessions: where some don't answer
+// the first, the one that reaches the most of them. "" when there is none.
+func Locate(explicit, dir string) string {
 	if explicit != "" {
 		return explicit
 	}
-	if path, err := exec.LookPath("zmx"); err == nil {
-		return path
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		local := filepath.Join(home, ".local", "bin", "zmx")
-		if info, err := os.Stat(local); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return local
+	best, silent := "", 0
+	for _, zmx := range installed() {
+		if n := unanswered(zmx, dir); best == "" || n < silent {
+			best, silent = zmx, n
+		}
+		if silent == 0 {
+			break
 		}
 	}
-	return ""
+	return best
+}
+
+// installed are this machine's zmx programs: the user's own, on PATH or where Homebrew puts it
+// (an app opened in Finder has a PATH without it, and the Mac app looks there too), then
+// ~/.local/bin/zmx (scripts/offload-setup.sh, install-linux.sh), then the one that came with this
+// easld.
+func installed() []string {
+	var places []string
+	if path, err := exec.LookPath("zmx"); err == nil {
+		places = append(places, path)
+	}
+	places = append(places, "/opt/homebrew/bin/zmx", "/usr/local/bin/zmx")
+	if home, err := os.UserHomeDir(); err == nil {
+		places = append(places, filepath.Join(home, ".local", "bin", "zmx"))
+	}
+	if self, err := os.Executable(); err == nil {
+		places = append(places, filepath.Join(filepath.Dir(self), "zmx"))
+	}
+	return slices.DeleteFunc(places, func(path string) bool {
+		info, err := os.Stat(path)
+		return err != nil || info.IsDir() || info.Mode()&0o111 == 0
+	})
+}
+
+// unanswered is how many of the sessions in `dir` don't answer `zmx`. It takes a second for each,
+// so they all count when the listing takes longer than two.
+func unanswered(zmx, dir string) int {
+	running, _ := filepath.Glob(filepath.Join(dir, Prefix+"*"))
+	if len(running) == 0 {
+		return 0
+	}
+	list, err := New(zmx, dir).ListWithin(2 * time.Second)
+	if err != nil {
+		return len(running)
+	}
+	n := 0
+	for _, s := range list {
+		if s.Unreachable {
+			n++
+		}
+	}
+	return n
 }
 
 var (

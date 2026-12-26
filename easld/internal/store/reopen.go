@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"slices"
 )
 
 // Reopened is a board easld reopens at start (`<home>/open-boards.json`): Board, its id, is the
@@ -42,4 +43,44 @@ func WriteReopened(path string, boards []Reopened) error {
 		return err
 	}
 	return writeAtomic(path, data)
+}
+
+// TakeInMacBoards adds the boards open in the Mac app to the list at path. The Mac app lists their
+// folders alone, in `app`, which stays its own: it finds its tabs there again. They are taken in
+// once each time that it has written its list, so a board closed since doesn't come back.
+func TakeInMacBoards(path, app string) error {
+	theirs, err := os.Stat(app)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if ours, err := os.Stat(path); err == nil && !theirs.ModTime().After(ours.ModTime()) {
+		return nil
+	}
+	data, err := os.ReadFile(app)
+	if err != nil {
+		return err
+	}
+	var open []Reopened
+	var roots []string
+	if json.Unmarshal(data, &roots) == nil {
+		for _, root := range roots {
+			id, _ := Identify(root)
+			open = append(open, Reopened{Root: root, Board: id})
+		}
+	} else if err := json.Unmarshal(data, &open); err != nil { // An earlier easld wrote its own there.
+		return err
+	}
+	listed, err := ReadReopened(path)
+	if err != nil {
+		return err
+	}
+	for _, e := range open {
+		if !slices.ContainsFunc(listed, func(l Reopened) bool { return l.Board == e.Board }) {
+			listed = append(listed, e)
+		}
+	}
+	return WriteReopened(path, listed)
 }
