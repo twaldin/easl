@@ -105,10 +105,10 @@ FORM = """<title>Form</title>
   at('name').onfocus = () => { at('status').style.background = 'rgb(40,180,90)'; };
   at('name').oninput = (e) => { canvasKit.setState('typed', e.target.value).catch(() => {}); };
   at('go').onclick = () => {
-    window.open('https://evil.example/window');
+    const opened = window.open('https://evil.example/window');
     at('site').click();
     location.href = 'https://evil.example/page';
-    at('status').style.background = 'rgb(230,170,40)';
+    if (!opened) at('status').style.background = 'rgb(230,170,40)';
   };
 </script>
 """

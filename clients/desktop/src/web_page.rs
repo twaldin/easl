@@ -91,6 +91,11 @@ const KIT: &[(&str, &[u8])] = kit! {
     "vendor/katex/fonts/KaTeX_Size4-Regular.woff2" "vendor/katex/fonts/KaTeX_Typewriter-Regular.woff2"
 };
 
+/// A page may do what any page may but open windows, which it hears at once, as in Swift's web view. The
+/// viewer would have to close them, and until then the browser stops the page and dims it.
+const POLICY: &str = "sandbox allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock \
+    allow-presentation allow-same-origin allow-scripts allow-storage-access-by-user-activation";
+
 /// This browser's scroll bars take room and are light on some systems. A page's own rules win.
 const SCROLLBARS: &str = "<style>:where(html) { scrollbar-color: #8888 transparent } :where(*) { scrollbar-width: thin }</style>\n";
 
@@ -840,8 +845,9 @@ impl Session {
     async fn fulfill(
         &self, id: &str, status: u16, kind: &str, body: impl AsRef<[u8]> + Send + 'static, headers: &[(&str, String)],
     ) {
-        let mut list = vec![json!({"name": "Content-Type", "value": kind}), json!({"name": "Cache-Control", "value": "no-store"})];
-        list.extend(headers.iter().map(|(name, value)| json!({"name": name, "value": value})));
+        let own = [("Content-Type", kind), ("Cache-Control", "no-store"), ("Content-Security-Policy", POLICY)];
+        let list: Vec<_> = own.into_iter().chain(headers.iter().map(|(name, value)| (*name, &**value)))
+            .map(|(name, value)| json!({"name": name, "value": value})).collect();
         let body = smol::unblock(move || STANDARD.encode(body)).await;
         // Waiting for each answer keeps a page's files from piling up on the pipe.
         let _ = self.page.call("Fetch.fulfillRequest", json!({

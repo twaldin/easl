@@ -22,6 +22,7 @@ Each version's section is its GitHub release's notes.
 - What you type into a page in Easl Desktop no longer reaches the board as shortcuts when the page changes under you. That could happen for a moment.
 - A page in Easl Desktop on X11 hears at once that you let go of a key. On a busy machine it could take the last one for held until you pressed another.
 - A video tile in Easl Desktop always shows its picture. On a busy machine it could stay black.
+- A page in Easl Desktop whose button opens a window is no longer dimmed for a moment with "Debugger paused in another tab". It could stay like that, without what the click had changed. No window opens from a page, as before, and the page now hears so at once.
 - The wheel in Easl Desktop scrolls what is under the pointer from its first turn, also in a page that you never clicked, and the board only moves once you turn it again at the end. Up to eight pages in view run at once, so that they scroll and take a click without a wait.
 - The scroll bars of notes, questions, and reviews in Easl Desktop can be dragged, also in a tile that is not selected, and a drag over a note's text selects it instead of moving the note.
 - The text of a question's tile in Easl Desktop, open or answered, can be selected with the mouse and copied.
