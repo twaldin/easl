@@ -599,6 +599,28 @@ fn a_terminal_that_takes_no_mentions_gets_them_as_text_and_its_receipt_is_asked_
 }
 
 #[test]
+fn a_closed_bar_names_where_a_mention_goes_also_after_a_look_at_another_board() {
+    let scene = |board| {
+        let object = |id, kind, title, y| json!({"id": id, "type": kind, "rev": 1, "z": 1,
+            "frame": {"x": 0, "y": y, "w": 120, "h": 80}, "props": {"title": title, "agent": {"kind": "omp"}, "lifecycle": {"state": "idle"}}});
+        let snapshot = json!({"board": board, "root": "/repo", "revision": 1, "objects": [
+            object("obj_note", "note", "Audit log", 0), object("obj_omp", "terminal", "omp", 100), object("obj_docs", "terminal", "docs", 200),
+        ]});
+        super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    };
+    let desk = scene("brd_desk");
+    let mut composer = Composer::at(CLOCK);
+    composer.sync_scene(&desk, None, None);
+    assert_eq!(composer.toggle_mention(super::whole(desk.object("obj_note").unwrap())), Ok(true));
+    composer.name_targets(&desk, Some("obj_note"));
+    assert_eq!(composer.target_label(), "omp");
+    composer.terminal_focused("obj_docs", true);
+    composer.sync_scene(&scene("brd_other"), None, None);
+    composer.sync_scene(&desk, None, None);
+    assert_eq!(composer.target_label(), "docs");
+}
+
+#[test]
 fn a_prompt_to_an_agent_that_waits_is_its_answer_and_goes_alone() {
     let scene = |docs| {
         let object = |id, kind, title, y, lifecycle| json!({"id": id, "type": kind, "rev": 1, "z": 1,

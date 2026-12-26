@@ -451,7 +451,7 @@ Agents reach the app that shows their board through `easl`. This works for every
 
 If a Mac app shows the board too, the app that you used last on that board answers.
 
-The Prompt (Primary+I) is one line at the bottom of the board, and grows with what you type. It names where a prompt goes: to the agent you typed to or selected last, or to the terminals you pick there. Until you use one, that is the first agent on the board. An agent without easl's hooks gets the mentioned tiles as text before the prompt. The empty line says who that is, such as **Write to docs**. If that agent waits for you, the dock shows what it asks. **Go to** takes you to its terminal. What you send to it is its answer, and carries no mentions.
+The Prompt (Primary+I) is one line at the bottom of the board, and grows with what you type. It names where a prompt goes: to the agent you typed to or selected last, or to the terminals you pick there. Until you use one, that is the first agent on the board. If you mention something from another worktree of the repository, the prompt goes to the agent that works there, if there is exactly one and you didn't pick a target yourself. An agent without easl's hooks gets the mentioned tiles as text before the prompt. The empty line says who that is, such as **Write to docs**. If that agent waits for you, the dock shows what it asks. **Go to** takes you to its terminal. What you send to it is its answer, and carries no mentions.
 
 Your unsent Prompt and sent history are kept separately for each board, including mentions, when you quit. Press Up in an empty Prompt to recall what you sent to its target. These drafts and prompts stay on this computer in the `prompts` folder beside `settings.json`, readable by you alone.
 

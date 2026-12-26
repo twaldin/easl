@@ -82,6 +82,8 @@ mod context_menu;
 mod menu;
 #[path = "mentions.rs"]
 mod mentions;
+#[path = "worktrees.rs"]
+mod worktrees;
 #[path = "host_menu.rs"]
 mod host_menu;
 #[path = "edit_here.rs"]

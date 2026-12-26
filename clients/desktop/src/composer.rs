@@ -1355,6 +1355,18 @@ impl Composer {
             self.install_items(items(scene), selected);
         } else {
             self.drop_gone(scene);
+            if !self.targets.is_empty() {
+                self.name_targets(scene, selected);
+            }
+        }
+    }
+
+    /// The closed bar says where the next prompt goes once there is something for it, and knows only the
+    /// terminals that it has seen.
+    fn name_targets(&mut self, scene: &Scene, selected: Option<&str>) {
+        let named = |id: &String| self.items.iter().any(|item| item.id == *id);
+        if self.targets.is_empty() || !self.targets.iter().all(named) {
+            self.install_items(items(scene), selected);
         }
     }
 
@@ -3596,9 +3608,17 @@ impl super::Viewer {
 
     /// Adds `mention` to the prompt, or takes it out if it is there.
     pub(super) fn toggle_mention(&mut self, mention: Mention, cx: &mut Context<Self>) {
-        let name = mention.name.clone();
+        let (name, agent) = (mention.name.clone(), self.agent_for(&mention));
         self.edits.notice = match self.composer.toggle_mention(mention) {
-            Ok(true) => None,
+            Ok(true) => {
+                if let Some(agent) = agent {
+                    self.composer.terminal_focused(&agent, true);
+                }
+                if let Some(scene) = &self.scene {
+                    self.composer.name_targets(scene, self.selection.single());
+                }
+                None
+            }
             Ok(false) => Some(format!("Removed {name} from the prompt.").into()),
             Err(why) => Some(why.into()),
         };
