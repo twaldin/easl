@@ -559,7 +559,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 events = typing(stream)[before:]
                 chars = [e.get("text") or e.get("chars") or e.get("plain") for e in events
                          if e["kind"] == "text" or (e["kind"] == "key" and e["action"] == "down")]
-                require(chars == [key], f"{label}: browser did not type {key!r}: {events}")
+                require(chars == [key] and events[-1].get("action") == "up", f"{label}: browser did not type {key!r}: {events}")
                 return dict(stream=stream, chars=chars)
 
             browser_proof[label] = until(label, proc, check)

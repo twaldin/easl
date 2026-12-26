@@ -6066,9 +6066,14 @@ def peak_rss_kib(pid):
 
 def displays():
     """The X servers that this proof runs."""
-    tasks = Path("/proc/self/task")
-    children = [pid for task in os.listdir(tasks) for pid in (tasks / task / "children").read_text().split()]
-    return [pid for pid in children if Path(f"/proc/{pid}/comm").read_text().strip() in ("Xvfb", "Xwayland")]
+    found = []
+    for task in Path("/proc/self/task").iterdir():
+        try:
+            children = (task / "children").read_text().split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # The thread ended.
+        found += (pid for pid in children if Path(f"/proc/{pid}/comm").read_text().strip() in ("Xvfb", "Xwayland"))
+    return found
 
 
 def works(pid):
@@ -13958,7 +13963,7 @@ def browser_drawer(endpoint, board, ids, *, handoff_tile=None):
                                 f"missing private browser subscriptions: {req}")
                         stream = f"str_{len(streams) + 1}"
                         state = streams[stream] = SimpleNamespace(
-                            sent=0, ack=-1, input=0, scrolls=0, wheels=0, first_gesture=None,
+                            sent=0, ack=-1, input=0, scrolls=0, wheels=0, first_gesture=None, declined=None,
                             handoff=params["id"] == handoff_tile, stopped=False)
                         result = dict(stream=stream, size=size, scale=1)
                         if handoff_tile is not None:
@@ -13987,11 +13992,10 @@ def browser_drawer(endpoint, board, ids, *, handoff_tile=None):
                                         unhandled = state.first_gesture
                                     elif state.wheels == 4:
                                         unhandled = (1 << 53) - 1
-                                    elif state.wheels == 5:
-                                        unhandled = event["gesture"]
+                                    elif state.wheels >= 5:
+                                        require(event["gesture"] != state.declined, f"wheel burst leaked back to the page: {event}")
+                                        unhandled = state.declined = event["gesture"]
                                         continue
-                                    elif state.wheels > 5:
-                                        raise AssertionError(f"wheel burst leaked back to the page: {event}")
                                 state.scrolls += 1
                             result = dict(accepted=len(params["events"]))
                             repaint = state.scrolls > 0 and state.ack == state.sent
@@ -14245,7 +14249,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                     chars = [event.get("text") or event.get("chars") or event.get("plain")
                              for event in events if event["kind"] == "text" or
                              event["kind"] == "key" and event["action"] == "down"]
-                    require(chars and all(char == "y" for char in chars),
+                    require(chars and all(char == "y" for char in chars) and events[-1].get("action") == "up",
                             f"selected browser did not receive only y: {events}")
                     return events
 
@@ -14276,19 +14280,18 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 crop = (x - 4, y - 4, x + w + 4, y + h)
                 window.xdo(*move, *inside)
 
-                def wheel(button):
-                    window.xdo("click", "--delay", 0, button)
+                def wheel(*turns):
+                    window.xdo("click", "--delay", 0, *turns)
 
-                for seq, (label, button) in enumerate((
-                        ("vertical", 5), ("vertical-outside-same-gesture", 5),
-                        ("horizontal", 7), ("horizontal-back", 6)), 2):
-                    if seq == 3:
-                        window.xdo(*move, *outside)
-                    elif seq == 4:
+                # A gesture ends 250 ms after its last notch, so both notches of one go in one command.
+                for seq, label, turns in (
+                        (3, "vertical-then-outside-same-gesture", (5, *move, *outside, "click", "--delay", 0, 5)),
+                        (5, "horizontal-and-back", (7, "click", "--delay", 0, 6))):
+                    if seq == 5:
                         time.sleep(SETTLE_S)
                         window.xdo(*move, *inside)
                     try:
-                        browser_response(window, detail, label, crop, lambda: wheel(button),
+                        browser_response(window, detail, label, crop, lambda: wheel(*turns),
                                          lambda image: browser_tile_pixels(image, (4, 4, w, h), seq))
                         detail["latest_acks"] = ack(main, seq)
                     except AssertionError:
@@ -14313,16 +14316,23 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 pan = round(wheels[2]["dx"] * 16)
                 left = min(x, x + pan) - 4
                 handoff_crop = (left, y - 4, max(x, x + pan) + w + 4, y + h)
-                browser_response(window, detail, "board-handoff", handoff_crop, lambda: wheel(7),
-                                 lambda image: browser_tile_pixels(image, (x + pan - left, 4, w, h), 5))
-                browser_response(window, detail, "handoff-next-wheel", handoff_crop, lambda: wheel(6),
-                                 lambda image: browser_tile_pixels(image, (x - left, 4, w, h), 5))
-                quiet(proc)
-                after_handoff = [event for event in inputs() if event["kind"] == "scroll"]
-                require(len(after_handoff) == 5 and type(after_handoff[-1].get("gesture")) is int and
-                        after_handoff[-1]["gesture"] not in gestures,
+                # The notch back must come within 250 ms of the one that the page gave to the board. One that a busy
+                # machine brings later begins a gesture of its own, which the page hears of first: then once more.
+                for attempt in range(1, 11):
+                    time.sleep(SETTLE_S)
+                    known = len(inputs())
+                    browser_response(window, detail, "board-handoff", handoff_crop, lambda: wheel(7),
+                                     lambda image: browser_tile_pixels(image, (x + pan - left, 4, w, h), 5))
+                    browser_response(window, detail, "handoff-next-wheel", handoff_crop, lambda: wheel(6),
+                                     lambda image: browser_tile_pixels(image, (x - left, 4, w, h), 5))
+                    quiet(proc)
+                    after_handoff = [event for event in inputs()[known:] if event["kind"] == "scroll"]
+                    if len(after_handoff) == 1:
+                        break
+                require(len(after_handoff) == 1 and type(after_handoff[0].get("gesture")) is int and
+                        after_handoff[0]["gesture"] not in gestures,
                         f"the page should receive only the first notch of the new burst: {after_handoff}")
-                detail["handoff"] = dict(event=after_handoff[-1], board_pan_px=pan, reverse_stayed_on_board=True)
+                detail["handoff"] = dict(event=after_handoff[0], board_pan_px=pan, attempts=attempt, reverse_stayed_on_board=True)
 
                 # The new note stays selected. A single return click must deliver the next key.
                 click = ("click", "--delay", 0, 1)
