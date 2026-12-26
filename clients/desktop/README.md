@@ -421,6 +421,8 @@ Your unsent Prompt and sent history are kept separately for each board, includin
 
 Each installation has an ID in `client-id`, beside `settings.json`. A second copy of the app that runs at the same time gets an ID of its own until it quits. Set `serveAgents` to `false` in `settings.json` to serve no agents.
 
+In a terminal on the board, `open` and `xdg-open` show a web address, a web page, a PDF, an image or a video beside that terminal, whether you or an agent runs them: `open https://example.com`, `open report.pdf`. So does a program that opens a browser through `$BROWSER`. Anything else goes to your desktop, as does a web page or PDF outside the board's folder and the temporary ones, or one that no app on the board's machine would draw. `easl open <path>` also opens code, at a line with `easl open src/main.rs:42`. The board moves only if you are looking at that terminal, and only as far as it takes to show the tile. What you type still goes where it went.
+
 ### Point at things
 
 Show an agent what you mean. Hold Ctrl+Alt (Ctrl+Option+Cmd on macOS, with or without Shift) and move the pointer: the thing under it gets an outline. Click to add it to your next prompt, and click it again to take it out. The click does nothing to what is under it. Release the keys, or press Esc, to end it.

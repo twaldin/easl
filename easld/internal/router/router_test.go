@@ -632,8 +632,7 @@ func TestHistoryKindsAndCursors(t *testing.T) {
 	}
 }
 
-// Ported from ApiRouterTests.openingAUrlShowsItBesideTheCallerAndReusesTheTile (easld has no
-// window to show the tile in).
+// Ported from ApiRouterTests.openingAUrlShowsItBesideTheCallerAndReusesTheTile.
 func TestOpeningAUrlShowsItBesideTheCallerAndReusesTheTile(t *testing.T) {
 	f := newFixture(t)
 	caller := idOf(f.result("object.create", map[string]any{"type": "terminal", "props": map[string]any{}, "frame": map[string]any{"x": 0.0, "y": 0.0, "w": 600.0, "h": 400.0}}))
@@ -670,6 +669,77 @@ func TestOpeningAUrlShowsItBesideTheCallerAndReusesTheTile(t *testing.T) {
 	}
 	if browsers() != 1 {
 		t.Errorf("%d browser tiles after refusals, want 1", browsers())
+	}
+}
+
+func TestOpeningAFileShowsItRenderedWhereTheCallersTerminalMay(t *testing.T) {
+	f := newFixture(t)
+	root := f.board.Root()
+	for _, name := range []string{"report.html", "main.go", "clip.mp4"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	caller, remote := f.namedTerminal("here", ""), idOf(f.result("object.create", map[string]any{"type": "terminal", "props": map[string]any{"host": "box"}}))
+	open := func(name, caller string, more map[string]any) map[string]any {
+		params := map[string]any{"path": filepath.Join(root, name), "caller": caller}
+		for k, v := range more {
+			params[k] = v
+		}
+		return params
+	}
+	rendered := map[string]any{"rendered": true}
+
+	// No app shows the board yet: the first one that does draws the page.
+	page := f.result("view.open_file", open("report.html", caller, rendered))
+	o := f.board.Objects()[idOf(page)]
+	if o.Type != model.Browser || page["existing"] != false || o.CreatedBy != model.ActorFor(caller) {
+		t.Fatalf("page: %v", page)
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	far := &scriptedClient{router: f.router}
+	attachDrawing(f, far, "mch_far", "not-"+host, true, "browser.call")
+	if code, _ := errorOf(f.call("view.open_file", open("report.html", caller, rendered))); code != "refused" {
+		t.Errorf("a page of this machine's opened rendered on another: %q", code)
+	}
+	near := &scriptedClient{router: f.router, replies: []map[string]any{{"ok": true, "result": map[string]any{}}}}
+	shown := make(chan struct{})
+	near.during = func() { close(shown) }
+	attachDrawing(f, near, "mch_near", host, true, "browser.call", "view.show")
+	page = f.result("view.open_file", open("report.html", caller, rendered))
+	if id, _ := drawingOfResult(t, page["object"].(map[string]any)); id != "mch_near" {
+		t.Errorf("drawn by %q, want the app on this machine", id)
+	}
+	<-shown
+	if asked := near.asked[0]; asked["method"] != "view.show" || asked["params"].(map[string]any)["id"] != idOf(page) ||
+		asked["params"].(map[string]any)["source"] != caller {
+		t.Errorf("the app was asked %v", asked)
+	}
+	near.replies = []map[string]any{{"ok": true}, {"ok": true}, {"ok": true}}
+	near.during = nil
+
+	for name, refused := range map[string]map[string]any{
+		"code":                  open("main.go", caller, rendered),
+		"a page with lines":     open("report.html", caller, map[string]any{"rendered": true, "lines": map[string]any{"start": 1.0, "end": 1.0}}),
+		"a hosted terminal":     open("clip.mp4", remote, rendered),
+		"a caller without tile": open("clip.mp4", "obj_gone", rendered),
+	} {
+		if code, _ := errorOf(f.call("view.open_file", refused)); code != "refused" {
+			t.Errorf("%s: %q, want refused", name, code)
+		}
+	}
+	if code, message := errorOf(f.call("view.open_file", open("none.html", caller, nil))); code != "not_found" || message != "no file at "+root+"/none.html" {
+		t.Errorf("a missing file: %s %q", code, message)
+	}
+	code := f.result("view.open_file", open("clip.mp4", remote, nil))
+	if o := f.board.Objects()[idOf(code)]; o.Type != model.Code || o.Props["path"] != "clip.mp4" {
+		t.Errorf("a hosted terminal's file: %v", o)
+	}
+	if again := f.result("view.open_file", open("clip.mp4", remote, nil)); again["existing"] != true || idOf(again) != idOf(code) {
+		t.Errorf("the same code again: %v", again)
 	}
 }
 

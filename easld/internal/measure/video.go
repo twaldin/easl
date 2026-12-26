@@ -38,23 +38,34 @@ func VideoProblem(props map[string]any) string {
 	return ""
 }
 
-func VideoNaturalSize(path, root string) (float64, float64, error) {
-	if len(path) >= 5 && strings.EqualFold(path[:5], "file:") {
-		value, err := url.Parse(path)
-		if err != nil || value.Opaque != "" || (value.Host != "" && value.Host != "localhost") {
-			return 0, 0, &Failure{"invalid_params", "video path refused"}
+// BoardAssets says which file a path, or a `file:` URL, in an image or a video tile of the board at root
+// is, its symlinks resolved; false for one that the board does not serve (HostFileRequest's boardAsset:
+// only what is in the board root, or in that place in another worktree of its repository).
+func BoardAssets(root string) func(path string) (string, bool) {
+	areas := boardAreas(root)
+	return func(path string) (string, bool) {
+		if len(path) >= 5 && strings.EqualFold(path[:5], "file:") {
+			value, err := url.Parse(path)
+			if err != nil || value.Opaque != "" || (value.Host != "" && value.Host != "localhost") {
+				return "", false
+			}
+			path = value.Path
 		}
-		path = value.Path
+		source, err := authorizeNoteFile(context.Background(), path, nil, root, areas, true)
+		return source.path, err == nil
 	}
-	source, err := authorizeNoteFile(context.Background(), path, nil, root, boardAreas(root), true)
-	if err != nil {
+}
+
+func VideoNaturalSize(path, root string) (float64, float64, error) {
+	source, ok := BoardAssets(root)(path)
+	if !ok {
 		return 0, 0, &Failure{"invalid_params", "video path refused"}
 	}
-	fd, err := openNoFollow(source.path)
+	fd, err := openNoFollow(source)
 	if err != nil {
 		return 0, 0, &Failure{"not_found", "no readable video at " + path}
 	}
-	file := os.NewFile(uintptr(fd), source.path)
+	file := os.NewFile(uintptr(fd), source)
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {

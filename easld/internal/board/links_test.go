@@ -2,6 +2,8 @@ package board
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/twaldin/easl/easld/internal/model"
@@ -133,5 +135,110 @@ func TestTheNearestOfSeveralTilesShowingTheAddressIsReused(t *testing.T) {
 	want := min(near.ID, mirror.ID)
 	if o, _ := link(t, b, "https://example.com", terminal.ID, ""); o.ID != want {
 		t.Errorf("of two as near, reused %s, want the lower id %s", o.ID, want)
+	}
+}
+
+func file(t *testing.T, path string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Ported from TerminalReferenceTests' referencePage and referenceVideo cases.
+func TestAFileOpensRenderedOnlyFromWhereThatIsSafe(t *testing.T) {
+	// The test's own directory is no temp directory of the board's.
+	base := t.TempDir()
+	t.Setenv("TMPDIR", filepath.Join(base, "tmp"))
+	root, home := filepath.Join(base, "root"), filepath.Join(base, "home")
+	t.Setenv("HOME", home)
+	b := New("brd_links", root)
+	outside := file(t, filepath.Join(home, "Downloads/page.html"))
+	inTemp := file(t, filepath.Join(base, "tmp/page.html"))
+	for path, want := range map[string]model.ObjectType{
+		"site/Index.HTML": model.Browser, "a b.pdf": model.Browser, "demo.mp4": model.Video, "shot.png": model.Image,
+		"main.go": model.Code, "node_modules/x/page.html": model.Code,
+	} {
+		if got := b.OpensAs(file(t, filepath.Join(root, path)), nil); got != want {
+			t.Errorf("%s opens as %s, want %s", path, got, want)
+		}
+		if got := b.OpensAs(filepath.Join(root, path), &model.LineRange{Start: 1, End: 1}); got != model.Code {
+			t.Errorf("%s with a line opens as %s", path, got)
+		}
+	}
+	for link, target := range map[string]string{"out.html": outside, "report.pdf": filepath.Join(root, "site/Index.HTML")} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.OpensAs(filepath.Join(root, link), nil); got != model.Code {
+			t.Errorf("%s -> %s opens as %s", link, target, got)
+		}
+	}
+	// The temp directories include /tmp, where the test runs on most machines.
+	if base := RealPath(base); !insideAny(base, "/tmp", "/var/tmp") {
+		if got := b.OpensAs(outside, nil); got != model.Code {
+			t.Errorf("a page outside the board opens as %s", got)
+		}
+		if got := New("brd_home", home).OpensAs(outside, nil); got != model.Code {
+			t.Errorf("a page of a home-rooted board opens as %s", got)
+		}
+	}
+	if got := b.OpensAs(inTemp, nil); got != model.Browser {
+		t.Errorf("a page in the temp directory opens as %s", got)
+	}
+	if got := b.OpensAs(file(t, filepath.Join(home, "clip.mov")), nil); got != model.Code {
+		t.Errorf("a video outside the board opens as %s", got)
+	}
+}
+
+func insideAny(path string, dirs ...string) bool {
+	for _, dir := range dirs {
+		if rel, err := filepath.Rel(RealPath(dir), path); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAFileThatATileShowsIsNotOpenedTwice(t *testing.T) {
+	root := t.TempDir()
+	b := New("brd_links", root)
+	page, clip, code := file(t, filepath.Join(root, "a b.html")), file(t, filepath.Join(root, "demo.mp4")), file(t, filepath.Join(root, "main.go"))
+	open := func(path string, lines *model.LineRange, props map[string]any) (model.Object, bool) {
+		return b.OpenFile(b.OpensAs(path, lines), path, lines, "", "", props)
+	}
+	here := map[string]any{"drawingMachine": map[string]any{"id": "mch_here", "host": "here"}}
+	first, existing := open(page, nil, here)
+	if existing || first.Type != model.Browser || first.Props["url"] != "file://"+RealPath(root)+"/a%20b.html" {
+		t.Fatalf("page: %v (existing %v)", first, existing)
+	}
+	if _, err := b.Update(first.ID, nil, nil, nil, map[string]any{"url": first.Props["url"].(string) + "#top"}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if again, existing := open(page, nil, here); !existing || again.ID != first.ID {
+		t.Errorf("the page at an anchor was opened again as %s", again.ID)
+	}
+	if _, existing := open(page, nil, map[string]any{"drawingMachine": map[string]any{"id": "mch_there", "host": "there"}}); existing {
+		t.Error("another machine's page was taken for this one's")
+	}
+	video, _ := open(clip, nil, nil)
+	if video.Type != model.Video || video.Props["path"] != "demo.mp4" {
+		t.Fatalf("video: %v", video)
+	}
+	if again, existing := open(clip, nil, nil); !existing || again.ID != video.ID {
+		t.Error("the video was opened twice")
+	}
+	whole, _ := open(code, nil, nil)
+	lines := &model.LineRange{Start: 2, End: 3}
+	part, existing := open(code, lines, nil)
+	if existing || part.ID == whole.ID || part.Props["path"] != "main.go" {
+		t.Errorf("lines of a file: %v (existing %v)", part, existing)
+	}
+	if again, existing := open(code, lines, nil); !existing || again.ID != part.ID {
+		t.Error("the same lines were opened twice")
 	}
 }

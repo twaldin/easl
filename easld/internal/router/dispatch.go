@@ -316,8 +316,7 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 	case "view.open_url":
 		return r.openURL(rid, p, from)
 	case "view.open_file":
-		// File routing (video and page tiles, code previews) is the Mac app's (Board.openReference).
-		return nil, fail(api.CodeUnsupported, "view.open_file is the Mac app's; on an easld board create the code, video or browser tile with object.create")
+		return r.openFile(rid, p)
 	case "view.get":
 		b, err := r.boardOf(p)
 		if err != nil {

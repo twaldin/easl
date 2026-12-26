@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"image"
@@ -17,6 +18,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/clients"
+	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/server"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
@@ -403,8 +405,7 @@ func (r *Router) snapshot(p map[string]any) (any, error) {
 
 // openURL is view.open_url: an http(s) address shown in a browser tile beside the caller's
 // terminal (Board.OpenLink), or the tile already showing it, an API write on its own
-// (Board.Sending) measured with its reply to request rid. Revealing the tile is the window's
-// (ApiRouter.showOpenedLink), and easld has none.
+// (Board.Sending) measured with its reply to request rid.
 func (r *Router) openURL(rid any, p map[string]any, from Conn) (any, error) {
 	b, err := r.boardOf(p)
 	if err != nil {
@@ -430,15 +431,107 @@ func (r *Router) openURL(rid any, p map[string]any, from Conn) (any, error) {
 	if _, ok := extra["drawingMachine"]; !ok {
 		extra = nil
 	}
+	var id string
 	var result map[string]any
 	if err := b.Sending(func() error {
 		o, existing := b.OpenLink(url, source, caller, extra)
 		result = map[string]any{"object": objectJSON(b.ReportedOne(o)), "existing": existing}
+		id = o.ID
 		return nil
 	}, replyLine(rid, &result)); err != nil {
 		return nil, err
 	}
+	r.show(b, id, source)
 	return result, nil
+}
+
+// openFile is view.open_file: a file shown beside the caller's terminal as a click on its path there
+// shows it (Board.OpenFile). A terminal on a host opens what it names as code, and so does a caller
+// that names no terminal on an open board, since its board may have had it on a host. A page is drawn
+// by an app, from the files of the machine that the app runs on: with none on this one, it is code too,
+// unless no app shows the board at all, whose first one draws it (fillMissingOwners).
+func (r *Router) openFile(rid any, p map[string]any) (any, error) {
+	b, err := r.boardOf(p)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := str(p, "path")
+	if err != nil {
+		return nil, err
+	}
+	var lines *model.LineRange
+	if v, present := p["lines"]; present {
+		span, err := mention.DecodeLineRange(v)
+		if err != nil {
+			return nil, err
+		}
+		if span.Start < 1 || span.End < span.Start {
+			return nil, invalid("lines are 1-based with start ≤ end, not %d-%d", span.Start, span.End)
+		}
+		lines = &span
+	}
+	rendered, isBool := p["rendered"].(bool)
+	if _, present := p["rendered"]; present && !isBool {
+		return nil, invalid("rendered must be a boolean")
+	}
+	path := b.AbsolutePath(raw)
+	if info, err := os.Stat(path); err != nil || info.IsDir() {
+		return nil, fail(api.CodeNotFound, "no file at %s", raw)
+	}
+	caller, source := r.callerOf(p), ""
+	hosted := false
+	if _, named := optStr(p, "caller"); named {
+		hosted = true
+		if from, ok := r.reg.Containing(caller); ok {
+			host, _ := from.Objects()[caller].Props["host"].(string)
+			hosted = host != ""
+		}
+	}
+	if _, ok := b.Objects()[caller]; ok {
+		source = caller
+	}
+	kind := model.Code
+	if !hosted {
+		kind = b.OpensAs(path, lines)
+	}
+	var props map[string]any
+	if kind == model.Browser {
+		here, _ := os.Hostname()
+		if owner, ok := r.clients.EarliestOn(here, b.ID()); ok {
+			props = map[string]any{"drawingMachine": map[string]any{"id": owner.Identity, "host": owner.Host}}
+		} else if _, shown := r.clients.Earliest(b.ID()); shown {
+			kind = model.Code
+		}
+	}
+	if rendered && kind == model.Code {
+		return nil, fail(api.CodeRefused, "%s would show as code: only an image or a video inside the board, or a page or PDF inside it or a temp directory, opens rendered, a page only where an app on this machine shows the board, and never for a terminal on a host or one whose board isn't open", raw)
+	}
+	var id string
+	var result map[string]any
+	if err := b.Sending(func() error {
+		o, existing := b.OpenFile(kind, path, lines, source, caller, props)
+		result = map[string]any{"object": objectJSON(b.ReportedOne(o)), "existing": existing}
+		id = o.ID
+		return nil
+	}, replyLine(rid, &result)); err != nil {
+		return nil, err
+	}
+	r.show(b, id, source)
+	return result, nil
+}
+
+// show has the app whose user looks at b bring the tile id, opened from source, into view, as the Mac
+// app's window does (ApiRouter.showOpenedLink). Nobody waits for it, and an app that can't is not asked.
+func (r *Router) show(b *board.Board, id, source string) {
+	c := r.clients.Choose("view.show", b.ID())
+	if c == nil {
+		return
+	}
+	params := map[string]any{"board": b.ID(), "id": id}
+	if source != "" {
+		params["source"] = source
+	}
+	go r.clients.Call(context.Background(), c, b.ID(), "view.show", params, clients.ViewGetDeadline)
 }
 
 const reloadTimeoutMs = 15_000
