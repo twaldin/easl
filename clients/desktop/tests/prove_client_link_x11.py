@@ -3,7 +3,7 @@
 sizes as it draws them, and the Prompt dock. On private X11, easld and zmx; requires bun. Record PNGs and receipt.json."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import json
 import os
 from pathlib import Path
@@ -377,13 +377,20 @@ def dock(proof, note, claude, toy):
 
 
 def idle(proof):
-    """What the link costs while nothing happens: easld sends nothing, so neither thread of it wakes."""
+    """What the link costs while nothing happens: easld sends nothing, so no thread that works for it wakes."""
     quiet(proof.window.process)
     tasks = Path(f"/proc/{proof.window.process.pid}/task")
 
     def switches():
-        return {task.name: int((task / "status").read_text().split("voluntary_ctxt_switches:")[1].split()[0])
-                for task in tasks.iterdir()}
+        """How often each thread has waited but the terminals', which hear the size of their sessions every few seconds,
+        and the one that waits for their files and all others."""
+        counts = {}
+        for task in tasks.iterdir():
+            # One can end meanwhile.
+            with suppress(FileNotFoundError, ProcessLookupError):
+                if (task / "comm").read_text().strip() not in ("easl-terminal", "async-io"):
+                    counts[task.name] = int((task / "status").read_text().split("voluntary_ctxt_switches:")[1].split()[0])
+        return counts
 
     def sample():
         before = switches()
