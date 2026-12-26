@@ -703,8 +703,8 @@ class Replay(m7.Replay):
             text = data[len(OPEN):-len(CLOSE)]
             require(b"\x1b" not in text and text.endswith(b"</canvas-mentions>\r"), "large paste is not inert and complete")
             require(f"[1] group of {len(ids)} objects\r".encode() in text, "the selection is not one mention")
-            require(all(f"- note {id} ".encode() in text for id in ids if self.initial[id]["type"] == "note"),
-                    "large paste lost a note")
+            require(b"- note obj_" in text and b" more members; read them with easl get " in text,
+                    "the text of a large selection has no notes, or does not say what it leaves out")
             return data
 
         data = self.wait("large selection arrived in the terminal", framed)
