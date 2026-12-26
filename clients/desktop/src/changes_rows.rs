@@ -142,6 +142,14 @@ impl Rows {
         (at < self.rows.len()).then_some(at)
     }
 
+    /// The row at `y`, or with `near` that of the line of the hunk `near` that is nearest to it, and where in it.
+    pub(super) fn aimed(&self, diff: &Diff, y: f64, near: Option<(usize, usize)>) -> Option<(usize, f64)> {
+        let Some((file, hunk)) = near else { return Some((self.at(y)?, y)) };
+        let first = self.find(file, Some(hunk))? + 1;
+        let row = self.at(y.clamp(0., self.height() - 0.01))?.clamp(first, first + diff.files[file].hunks[hunk].lines.len() - 1);
+        Some((row, y.clamp(self.top(row), self.top(row + 1) - 0.01)))
+    }
+
     pub(super) fn visible(&self, from: f64, to: f64) -> Range<usize> {
         let first = self.at(from.max(0.)).unwrap_or(0);
         first..self.tops[..self.rows.len()].partition_point(|&top| top < to).max(first)

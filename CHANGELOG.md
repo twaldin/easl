@@ -38,6 +38,7 @@ Each version's section is its GitHub release's notes.
 - Undo in Easl Desktop also takes back an answer to a question.
 - Easl Desktop keeps every key that you type while a terminal attaches again or a long note is still read, and types them there once it is ready. A long text that a tool types into a busy window arrives whole.
 - A Changes tile in Easl Desktop is now a review: a list of the files, line numbers, code colors, the words that changed in a line, files that fold, **Viewed** marks that the Mac app shares, and a filter. It follows the files as they change. Click a line's number to open the code there, select lines to stage or discard only those, and click the first line to compare with another branch or commit.
+- A click below the last line of a short review in Easl Desktop no longer ends the app.
 - `easl render`, `easl view.snapshot` and `easl agent.read --block` work with only Easl Desktop open. A render draws every tile but call graphs as the app does, also on a background tab. Pictures are made on Linux only, and `view.snapshot` needs this version of `easld` on the board's machine too.
 - **Copy as Image** and **Save as PNG** in Easl Desktop draw the selection at twice its size, whatever the board's zoom, and no longer flash the window or ask the desktop for a screenshot.
 - Easl Desktop installs on Linux without root, updates itself after it checks the checksum, opens one window per desktop, and starts with your last boards.

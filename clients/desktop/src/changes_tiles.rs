@@ -661,17 +661,11 @@ impl ChangesTiles {
         let (shown, laid) = (tile.shown.as_ref()?, tile.laid.as_ref()?);
         let area = layout.rows();
         let grid = Grid::new(&shown.diff, window.text_system());
-        let mut y = (at[1] - area.y) / layout.scale;
+        let y = (at[1] - area.y) / layout.scale;
         if near.is_none() && (!area.contains(at) || laid.rows.pinned(tile.offset).is_some_and(|(_, up)| y < rows::FILE + up)) {
             return None;
         }
-        y += tile.offset;
-        let mut row = laid.rows.at(y.clamp(0., laid.rows.height() - 0.01))?;
-        if let Some((file, hunk)) = near {
-            let first = laid.rows.find(file, Some(hunk))? + 1;
-            row = row.clamp(first, first + shown.diff.files[file].hunks[hunk].lines.len() - 1);
-            y = y.clamp(laid.rows.top(row), laid.rows.top(row + 1) - 0.01);
-        }
+        let (row, y) = laid.rows.aimed(&shown.diff, y + tile.offset, near)?;
         let Row::Line(file, hunk, line) = laid.rows.row(row) else { return None };
         let x = (at[0] - area.x) / layout.scale;
         let text = &shown.diff.files[file].hunks[hunk].lines[line].text;
@@ -1513,6 +1507,20 @@ mod tests {
         let tile = &tiles.tiles["obj"];
         let rows = &tile.laid.as_ref().unwrap().rows;
         rows.row(rows.at(tile.offset).unwrap())
+    }
+
+    #[test]
+    fn a_press_below_the_last_line_is_on_none_and_a_drag_there_stays_on_it() {
+        let mut tiles = ChangesTiles::default();
+        read(&mut tiles, &patch(1, ""));
+        let tile = &tiles.tiles["obj"];
+        let (rows, diff) = (&tile.laid.as_ref().unwrap().rows, &tile.shown.as_ref().unwrap().diff);
+        let aimed = |y: f64, near| rows.aimed(diff, y, near).map(|(row, y)| (rows.row(row), y < rows.height()));
+        let last = Some((Row::Line(1, 0, 0), true));
+        assert_eq!(aimed(rows.height() - 2., None), last);
+        for below in [0., 90., 300.] {
+            assert_eq!((aimed(rows.height() + below, None), aimed(rows.height() + below, Some((1, 0)))), (None, last), "{below}");
+        }
     }
 
     #[test]
