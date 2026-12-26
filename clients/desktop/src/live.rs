@@ -798,6 +798,7 @@ async fn follow_stream(
         named: false,
         cursors: false,
         routes: false,
+        shared_undo: false,
         listing: None,
         updates,
         requests,
@@ -841,7 +842,8 @@ async fn follow_stream(
             },
         )
         .await?;
-    (follow.cursors, follow.routes) = (subscribed.board_cursor, subscribed.board_routes);
+    (follow.cursors, follow.routes, follow.shared_undo) =
+        (subscribed.board_cursor, subscribed.board_routes, subscribed.board_undo);
     // Subscribed first, so that no event of the board it picks goes unheard.
     if discover {
         follow.discover(&mut wire).await?;
@@ -1216,6 +1218,9 @@ struct Subscribed {
     /// `board.get` answers with the lines of `avoid` arrows where asked to.
     #[serde(default)]
     board_routes: bool,
+    /// `board.undo` takes back anyone's latest change.
+    #[serde(default)]
+    board_undo: bool,
 }
 
 /// `cursor` is None for a host that always lists the whole board, and `routes` false for one that
@@ -1477,6 +1482,8 @@ struct Follow<'a> {
     cursors: bool,
     /// The host lists the lines of `avoid` arrows.
     routes: bool,
+    /// The host takes back anyone's latest change ([`Scene::shared_undo`]).
+    shared_undo: bool,
     /// `board` as the last cursor read left it: none until the first, nor of another board.
     listing: Option<Listing>,
     updates: &'a Sender<BoardUpdate>,
@@ -1814,6 +1821,7 @@ impl Follow<'_> {
                     ..
                 },
             ) => true,
+            Ok(EditOutcome::Latest(replay)) => replay.as_ref().is_some_and(|replay| replay.ends.is_empty()),
             Ok(EditOutcome::Replayed { .. }) => false,
             Ok(EditOutcome::Restacked { .. }) => unreachable!("restacking has its own exchange"),
             Err(TransportError::Server { code, .. }) => {
@@ -2440,7 +2448,7 @@ impl Follow<'_> {
                     true => BoardUpdate::AttentionSample(snapshot),
                     _ => {
                         let mut scene = Scene::from_snapshot(snapshot);
-                        scene.epoch = self.epoch;
+                        (scene.epoch, scene.shared_undo) = (self.epoch, self.shared_undo);
                         BoardUpdate::Sample(scene)
                     }
                 }

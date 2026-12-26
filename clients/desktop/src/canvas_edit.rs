@@ -6,7 +6,7 @@ use super::following::Followers;
 use super::note_editor::{Fresh, NoteEditor, Texts, Wrote};
 use easl_desktop::{
     Arrow, ArrowEndpoint, BatchEdit, BoardObject, Camera, Drawing, DrawingChange, DrawingStyle,
-    Edit, EditAction, EditOutcome, Frame, INK_POINTS, Kind, QuestionStep, ReviewChange, Scene, ShapeKind, TransportError,
+    Edit, EditAction, EditOutcome, Frame, INK_POINTS, Kind, LatestChange, LatestReplay, QuestionStep, ReviewChange, Scene, ShapeKind, TransportError,
 };
 use gpui::{Keystroke, SharedString};
 use std::{
@@ -1268,8 +1268,18 @@ impl Replay {
 pub(super) struct Edits {
     viewer: String,
     next: u64,
+    /// Only what the host does not know of, git's and a text let go, if it keeps the board's history.
     undo: VecDeque<u64>,
     redo: Vec<u64>,
+    /// The host keeps the board's history: its latest change is undone, whoever made it.
+    shared: bool,
+    /// The board's revision, and what it was as each step of `undo` and `redo` was made.
+    revision: u64,
+    made_at: HashMap<u64, u64>,
+    /// The host has no change to replay before this window's own step.
+    own_next: bool,
+    /// The terminals that the next replay may end.
+    ends: Vec<String>,
     /// Keep the confirmed part of an interrupted restack until the next snapshot names its opening.
     resume_restack: Option<(String, String)>,
     pending: Option<Pending>,
@@ -1407,6 +1417,7 @@ enum PendingAction {
     Ungroup(Selection),
     Restack { board: String, opening: String, front: bool },
     Replay(Replay),
+    Latest(Replay),
 }
 
 /// Selection and editor effects of an edit's verdict.
@@ -1427,6 +1438,8 @@ pub(super) enum Finished {
     Closed(Closed),
     /// What was typed made this object.
     Typed(String),
+    /// Nothing yet: the change to replay ends these terminals.
+    Ends { direction: Replay, terminals: Vec<String> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1477,15 +1490,20 @@ impl Edits {
         self.queued.retain(|(edit, _)| matches!(edit, QueuedEdit::Change(_)));
         self.changed.clear();
         self.passed.clear();
+        self.own_next = false;
+        self.ends.clear();
         if self.resume_restack.is_some() {
             return;
         }
-        self.viewer.clear();
+        // A host with the board's history knows this window's changes by its name, also later.
+        if !self.shared {
+            self.viewer.clear();
+        }
         self.undo.retain(|step| self.reviews.contains_key(step) || self.texts.let_go.contains_key(step));
         self.redo.retain(|step| self.reviews.contains_key(step));
         self.styles.clear();
         // A redo that git still runs keeps its number.
-        if self.reviews.is_empty() && !self.reviewing && self.texts.let_go.is_empty() {
+        if !self.shared && self.reviews.is_empty() && !self.reviewing && self.texts.let_go.is_empty() {
             self.next = 0;
         }
     }
@@ -1568,8 +1586,8 @@ impl Edits {
         let Some(ReviewReplay { step, mut passed, direction, .. }) = replay else {
             if let Some(review) = done {
                 self.next += 1;
-                self.landed(self.next);
                 self.reviews.insert(self.next, review);
+                self.landed(self.next);
             }
             return;
         };
@@ -1600,12 +1618,21 @@ impl Edits {
         self.undo = parked.undo.iter().copied().filter(kept).collect();
         self.redo = parked.redo.iter().copied().filter(kept).collect();
         self.reviews = std::mem::take(&mut parked.reviews);
+        self.made_at = std::mem::take(&mut parked.made_at);
+        if parked.shared {
+            (self.shared, self.viewer) = (true, parked.viewer.clone());
+        }
         self.reviewing = std::mem::take(&mut parked.reviewing);
         self.review_replay = parked.review_replay.take();
         self.change = parked.change.take();
         let queued = std::mem::take(&mut parked.queued).into_iter();
         (self.queued, parked.queued) = queued.partition(|(edit, _)| matches!(edit, QueuedEdit::Change(_)));
         self.next = parked.next;
+    }
+
+    /// Has the steps go on after those of `other`, which this window made too.
+    pub fn count_from(&mut self, other: &Self) {
+        self.next = self.next.max(other.next);
     }
 
     pub fn preview(&self) -> Option<&Gesture> {
@@ -1616,6 +1643,7 @@ impl Edits {
     }
 
     pub fn install(&mut self, scene: &Scene) {
+        (self.shared, self.revision) = (scene.shared_undo, scene.revision);
         if let Some((board, opening)) = self.resume_restack.take()
             && (scene.closed || scene.board != board || scene.opening.as_deref() != Some(opening.as_str()))
         {
@@ -2006,10 +2034,11 @@ impl Edits {
             self.queue_replay(direction);
             return None;
         }
+        if self.shared && !std::mem::take(&mut self.own_next) {
+            return Some(self.replay_latest(epoch, direction, scene));
+        }
         let passed = std::mem::take(&mut self.passed);
-        // Another board's reviews wait for that board.
-        let here = |step: &&u64| !passed.contains(step) && self.reviews.get(step)
-            .is_none_or(|review| scene.is_some_and(|scene| scene.board == review.step.board));
+        let here = |step: &&u64| self.here(**step, &passed, scene);
         let (step, action, empty) = match direction {
             Replay::Undo => (self.undo.iter().rev().find(here), EditAction::Undo, "Nothing to undo."),
             Replay::Redo => (self.redo.iter().rev().find(here), EditAction::Redo, "Nothing to redo."),
@@ -2047,6 +2076,34 @@ impl Edits {
         Some(self.request(epoch, step, action, PendingAction::Replay(direction)))
     }
 
+    /// Whether `step` can be replayed on the board of `scene`: another board's reviews wait for that
+    /// board, and `passed` are refused.
+    fn here(&self, step: u64, passed: &[u64], scene: Option<&Scene>) -> bool {
+        !passed.contains(&step) && self.reviews.get(&step)
+            .is_none_or(|review| scene.is_some_and(|scene| scene.board == review.step.board))
+    }
+
+    /// Asks the host for the board's latest change after this window's own latest step, and to redo,
+    /// for one from before the step that it would redo.
+    fn replay_latest(&mut self, epoch: u64, direction: Replay, scene: Option<&Scene>) -> Edit {
+        let made_at = |step: Option<&u64>| self.made_at.get(step?).copied();
+        let here = |step: &&u64| self.here(**step, &self.passed, scene);
+        let change = LatestChange {
+            redo: direction == Replay::Redo,
+            after: made_at(self.undo.iter().rev().find(here)).unwrap_or(0),
+            until: made_at(self.redo.iter().rev().find(here)).filter(|_| direction == Replay::Redo),
+            ends: std::mem::take(&mut self.ends),
+        };
+        self.next += 1;
+        self.request(epoch, self.next, EditAction::Latest(change), PendingAction::Latest(direction))
+    }
+
+    /// Replays the change that ends `terminals`, which the user agreed to.
+    pub fn replay_ending(&mut self, direction: Replay, terminals: Vec<String>) {
+        self.ends = terminals;
+        self.queued.push_front((QueuedEdit::Replay(direction), self.stroke_failure));
+    }
+
     fn push_undo(&mut self, step: u64) {
         if self.undo.len() == HISTORY_LIMIT
             && let Some(step) = self.undo.pop_front()
@@ -2054,7 +2111,9 @@ impl Edits {
             self.styles.remove(&step);
             self.reviews.remove(&step);
             self.texts.let_go.remove(&step);
+            self.made_at.remove(&step);
         }
+        self.made_at.entry(step).or_insert(self.revision);
         self.undo.push_back(step);
     }
 
@@ -2066,10 +2125,14 @@ impl Edits {
             if !keep {
                 self.styles.remove(local);
                 self.reviews.remove(local);
+                self.made_at.remove(local);
             }
             keep
         });
-        self.push_undo(step);
+        // The host's history has the others.
+        if !self.shared || self.reviews.contains_key(&step) || self.texts.let_go.contains_key(&step) {
+            self.push_undo(step);
+        }
     }
 
     pub fn finish(&mut self, result: Result<EditOutcome, TransportError>) -> Finished {
@@ -2089,7 +2152,9 @@ impl Edits {
             self.landed(pending.step);
         }
         if matches!(pending.action, PendingAction::Text) {
-            if result.is_ok() {
+            if result.is_ok() && self.shared {
+                self.landed(pending.step);
+            } else if result.is_ok() {
                 self.undo.retain(|&step| step != pending.step);
                 self.landed(pending.step);
                 // It can land after a move that came later, as on the host.
@@ -2192,7 +2257,9 @@ impl Edits {
                         "Content zoomed.".into()
                     }
                 });
-                self.styles.insert(pending.step, targets);
+                if !self.shared {
+                    self.styles.insert(pending.step, targets);
+                }
                 if zoomed.is_some() {
                     self.notice = zoomed;
                     return Finished::Edit;
@@ -2336,6 +2403,26 @@ impl Edits {
                         Replay::Redo => "Nothing to redo.",
                     }
                 }
+            }
+            (PendingAction::Latest(direction), Ok(EditOutcome::Latest(None))) => {
+                self.own_next = true;
+                self.queued.push_front((QueuedEdit::Replay(direction), self.stroke_failure));
+                return Finished::Edit;
+            }
+            (PendingAction::Latest(direction), Ok(EditOutcome::Latest(Some(LatestReplay { did, by, kept, ends })))) => {
+                if !ends.is_empty() {
+                    self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Replay(_)));
+                    return Finished::Ends { direction, terminals: ends };
+                }
+                self.passed.clear();
+                let done = match direction {
+                    Replay::Undo => "Undid",
+                    Replay::Redo => "Redid",
+                };
+                let by = by.map(|by| super::short_line(&by) + " ").unwrap_or_default();
+                let kept = if kept == 0 { String::new() } else { format!(" · {kept} not restored") };
+                self.notice = Some(format!("{done}: {by}{did}{kept}").into());
+                return Finished::Edit;
             }
             (_, Err(TransportError::Unsent)) => "Edit not sent. The board is no longer current.",
             (_, Err(TransportError::Unscoped)) => {
@@ -2819,6 +2906,60 @@ mod tests {
         edits.queue_replay(Replay::Redo);
         edits.reset("Board switched");
         assert!(edits.next_queued_edit(&board).is_none());
+    }
+
+    /// The host's reply to an undo or redo of the board's latest change.
+    fn replayed(did: &str, by: Option<&str>, ends: &[&str]) -> Result<EditOutcome, TransportError> {
+        Ok(EditOutcome::Latest(Some(LatestReplay {
+            did: did.into(), by: by.map(Into::into), kept: 0, ends: ends.iter().map(|&id| id.into()).collect(),
+        })))
+    }
+
+    #[test]
+    fn a_host_with_the_boards_history_takes_back_anyones_latest_change_and_the_window_says_whose() {
+        let mut board = scene(3, true);
+        board.shared_undo = true;
+        let mut edits = Edits::default();
+        edits.install(&board);
+        let latest = |redo, ends: &[&str]| EditAction::Latest(LatestChange {
+            redo, after: 0, until: None, ends: ends.iter().map(|&id| id.into()).collect(),
+        });
+
+        let edit = edits.author(board.epoch, EditAction::Delete { id: "obj_note".into() });
+        // Pressed while the window's own edit is still on its way.
+        edits.queue_replay(Replay::Undo);
+        edits.queue_replay(Replay::Undo);
+        edits.finish(Ok(EditOutcome::Updated));
+        let undo = edits.next_queued_edit(&board).unwrap();
+        assert_eq!((&undo.action, &undo.viewer), (&latest(false, &[]), &edit.viewer));
+        edits.finish(replayed("moved 3 tiles", Some("api"), &[]));
+        assert_eq!(edits.notice.as_deref(), Some("Undid: api moved 3 tiles"));
+        assert_eq!(edits.next_queued_edit(&board).unwrap().action, latest(false, &[]));
+        edits.finish(replayed("deleted a note", None, &[]));
+        assert_eq!(edits.notice.as_deref(), Some("Undid: deleted a note"));
+        edits.queue_replay(Replay::Redo);
+        assert_eq!(edits.next_queued_edit(&board).unwrap().action, latest(true, &[]));
+        edits.finish(replayed("deleted a note", None, &[]));
+        assert_eq!(edits.notice.as_deref(), Some("Redid: deleted a note"));
+
+        // Nobody has asked yet whether a terminal may end, so nothing more is undone either.
+        edits.queue_replay(Replay::Undo);
+        edits.queue_replay(Replay::Undo);
+        edits.next_queued_edit(&board).unwrap();
+        let ends = edits.finish(replayed("created a terminal", Some("api"), &["obj_worker"]));
+        assert_eq!(ends, Finished::Ends { direction: Replay::Undo, terminals: vec!["obj_worker".into()] });
+        assert!(edits.notice.is_none() && edits.next_queued_edit(&board).is_none());
+        edits.replay_ending(Replay::Undo, vec!["obj_worker".into()]);
+        assert_eq!(edits.next_queued_edit(&board).unwrap().action, latest(false, &["obj_worker"]));
+        edits.finish(Ok(EditOutcome::Latest(None)));
+        assert!(edits.next_queued_edit(&board).is_none());
+        assert_eq!(edits.notice.as_deref(), Some("Nothing to undo."));
+
+        // After a reconnect the changes from before are still this window's.
+        edits.reset("Disconnected");
+        let later = edits.author(board.epoch, EditAction::Delete { id: "obj_note".into() });
+        assert_eq!(later.viewer, edit.viewer);
+        assert!(later.step > undo.step);
     }
 
     #[test]

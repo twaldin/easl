@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "b78d4ff3c47dfd3d"
+const SchemaHash = "0689be5c0ab6c6cf"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -101,12 +101,12 @@ var Methods = map[string]ParamSpec{
 		Required: nil,
 	},
 	"board.undo": {
-		Accepted: []string{"board", "viewer", "step"},
-		Required: []string{"viewer", "step"},
+		Accepted: []string{"board", "viewer", "step", "after", "ends"},
+		Required: []string{"viewer"},
 	},
 	"board.redo": {
-		Accepted: []string{"board", "viewer", "step"},
-		Required: []string{"viewer", "step"},
+		Accepted: []string{"board", "viewer", "step", "after", "until", "ends"},
+		Required: []string{"viewer"},
 	},
 	"board.history": {
 		Accepted: []string{"board", "since", "limit", "kinds"},
@@ -436,6 +436,14 @@ type ViewerReplay struct {
 	Deleted []Id           `json:"deleted"`
 	// Objects with fields left unchanged because another edit replaced them.
 	Kept []Id `json:"kept"`
+	// Without `step`: the revision the board had when the change was made; omitted when there was none to replay.
+	At *int `json:"at,omitempty"`
+	// With `at`: what the change did, e.g. `created 9 code tiles, 6 arrows; moved a note`.
+	Did *string `json:"did,omitempty"`
+	// With `at`: who made it when it wasn't this viewer: the agent's terminal's name, else its agent's kind, else `an agent`, or `another window`.
+	By *string `json:"by,omitempty"`
+	// The terminals the replay would end that the request's `ends` leaves out: nothing was replayed.
+	Ends []Id `json:"ends,omitempty"`
 }
 
 // SurfaceStream: A session owned only by the connection that opened it; never transferable between connections or reconnected clients.

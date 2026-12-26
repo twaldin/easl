@@ -1832,7 +1832,7 @@ impl Viewer {
                     self.selection.install(scene);
                 }
             }
-            Finished::Edit | Finished::Closed(_) => {}
+            Finished::Edit | Finished::Closed(_) | Finished::Ends { .. } => {}
             Finished::Typed(id) => self.selection.select(&id),
         }
         // The board can show what was made before the host says so.

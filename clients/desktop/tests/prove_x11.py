@@ -9040,8 +9040,9 @@ class CanvasEdits:
 
     def replay(self, action, step):
         req = self.sent(f"board.{action}")
-        require(req["params"] == dict(board=self.board, viewer=step["viewer"], step=step["step"]),
-                f"{action} did not replay the intended step: {req}")
+        require(req["params"].keys() - {"until"} == {"board", "viewer", "after"} and
+                (req["params"]["board"], req["params"]["viewer"]) == (self.board, step["viewer"]),
+                f"{action} did not ask for the board's last change: {req}")
 
     def act(self, *args):
         self.started = time.monotonic()
@@ -9387,8 +9388,13 @@ def prove_edit(box, viewer, easld, receipt, save):
                               lambda: [row["request"] for row in relay_traffic()])
             current = run.snapshot()
             run.look("01-fit-from-persisted-socket-edits", original, selected=False, knobs=False)
-            run.act("key", "ctrl+z")
-            run.unchanged("new viewer cannot undo socket edit", current)
+            # The last change on the board was the other window's.
+            for chord, action, frame in (("ctrl+z", "undo", translated(original, (-18, -12))),
+                                         ("ctrl+shift+z", "redo", original)):
+                run.act("key", chord)
+                run.sent(f"board.{action}")
+                current = run.changed(f"{action} the socket window's edit", current, {EDIT_TILE: frame})
+                run.look(f"01-{action}-from-another-window", frame, selected=False, knobs=False)
             delta = (64, 54)
             moved = translated(original, delta)
             run.drag(run.point(original, 16, 12), *delta)
@@ -9418,13 +9424,16 @@ def prove_edit(box, viewer, easld, receipt, save):
             run.act("key", "r")
             run.look("07-reconnect-keeps-host-geometry", moved, stale=False, knobs=False)
             run.act("key", "ctrl+z")
-            run.unchanged("reconnect clears viewer history", current)
+            run.replay("undo", step)
+            current = run.changed("undo after a reconnect", current, {EDIT_TILE: original})
             run.window.quit()
             run.detail["writes"] = run.writes()
         relays = [json.loads(line) for line in calls.read_text().splitlines()]
         require([call["args"] for call in relays] == [SSH_ARGS + [SSH_SOCKET_WORDS[None]]] * 2, f"relay calls: {relays}")
-        write_pids = {row["pid"] for row in relay_traffic() if row["request"]["method"] not in (*READS, "board.list")}
-        require(write_pids == {relays[0]["pid"]}, "a retry sent edits or started an extra relay")
+        # Of what was pressed without a link nothing is sent later: only the undo after it.
+        later = [row["request"]["method"] for row in relay_traffic()
+                 if row["pid"] != relays[0]["pid"] and row["request"]["method"] not in (*READS, "board.list")]
+        require(later == ["board.undo"], f"a retry sent edits or started an extra relay: {later}")
         require(all(not Path(f"/proc/{relay['pid']}").exists() for relay in relays), "a relay outlived its viewer")
         run.detail["relay"] = dict(args=relays[0]["args"], writes=run.count, reaped=True, reconnects=1)
 
@@ -10454,8 +10463,6 @@ def prove_notes(box, viewer, easld, receipt, save):
                             lambda: [row["request"] for row in relay_traffic()])
             current = run.snapshot()
             run.look("01-fit-after-the-socket-notes", NOTES_KEEP_FRAME, selected=False)
-            run.act("key", "ctrl+z")
-            run.unchanged("a new viewer cannot undo the socket's notes", current)
             create, note = run.create(current)
             require(create["viewer"] != socket_viewer, "the socket and ssh windows used the same viewer history")
             run.typed("via ssh")

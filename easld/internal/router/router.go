@@ -507,7 +507,7 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool, wo
 			}
 		}
 		r.reg.Subscribe(c, boardID, events)
-		c.Send(okReply(id, map[string]any{"boardCursor": true, "boardRoutes": true}))
+		c.Send(okReply(id, map[string]any{"boardCursor": true, "boardRoutes": true, "boardUndo": true}))
 		return nil, nil
 	case "agent.wait":
 		return r.wait(id, p, c)

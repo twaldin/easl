@@ -299,6 +299,23 @@ pub enum ArrowEndpoint {
 
 /// A gesture at one board revision, including any group members the host moves or refits.
 #[derive(Debug, PartialEq)]
+    /// The board's latest change, whoever made it, on a host that keeps them ([`Scene::shared_undo`]).
+    Latest(LatestChange),
+}
+
+/// Which change of the board to take back, or with `redo` to make again.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct LatestChange {
+    #[serde(skip)]
+    pub redo: bool,
+    /// One made after this board revision.
+    pub after: u64,
+    /// One made by this board revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// The terminals that may end with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<String>,
 pub enum BatchEdit {
     Move { ids: Vec<String>, dx: f64, dy: f64 },
     Arrange { moves: Vec<(String, [f64; 2])> },
@@ -356,6 +373,19 @@ pub enum BoardUpdate {
     Closed,
     Unavailable(TransportError),
     #[cfg(feature = "viewer")]
+    /// What [`EditAction::Latest`] did, or None without such a change.
+    Latest(Option<LatestReplay>),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct LatestReplay {
+    /// What the change did, `moved 3 notes`, and who made it, if not this window.
+    pub did: String,
+    pub by: Option<String>,
+    /// How many of its objects stay as they are.
+    pub kept: usize,
+    /// The terminals that it would end, which nobody agreed to: nothing was replayed.
+    pub ends: Vec<String>,
     BrowserDrawers {
         board: String,
         drawers: Vec<(String, String)>,
@@ -1154,6 +1184,14 @@ fn edit_request(
         #[serde(rename = "requireLocation", skip_serializing_if = "Option::is_none")]
         require_location: Option<bool>,
     }
+    #[derive(Serialize)]
+    struct Latest<'a> {
+        board: &'a str,
+        viewer: &'a str,
+        #[serde(flatten)]
+        change: &'a LatestChange,
+    }
+
 
     #[derive(Serialize)]
     #[serde(untagged)]
@@ -1310,8 +1348,8 @@ fn edit_request(
         EditAction::Delete { .. } => "object.delete",
         EditAction::Batch { .. } => "object.batch",
         EditAction::Restack(_) => unreachable!("restacking writes each layer separately"),
-        EditAction::Undo => "board.undo",
-        EditAction::Redo => "board.redo",
+        EditAction::Undo | EditAction::Latest(LatestChange { redo: false, .. }) => "board.undo",
+        EditAction::Redo | EditAction::Latest(LatestChange { redo: true, .. }) => "board.redo",
     };
     let mut line = match &edit.action {
         EditAction::Frame { id, rev, frame } => encode(
@@ -1633,6 +1671,7 @@ fn stack_request(
     (id, rev, z): &(String, u64, i64),
 ) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
+        EditAction::Latest(change) => encode(method, Latest { board, viewer: &edit.viewer, change }),
     struct Stack<'a> {
         board: &'a str,
         opening: &'a str,
@@ -1880,6 +1919,27 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         retired: bool,
         #[serde(borrow)]
         changed: Vec<&'a RawValue>,
+        EditAction::Latest(change) => {
+            #[derive(Deserialize)]
+            struct Replayed<'a> {
+                at: Option<NonZeroU64>,
+                #[serde(default)]
+                did: String,
+                by: Option<String>,
+                #[serde(borrow)]
+                kept: Vec<WireString<'a>>,
+                #[serde(borrow, default)]
+                ends: Vec<WireString<'a>>,
+            }
+            let Replayed { at, did, by, kept, ends } = parse_object(result).map_err(TransportError::Json)?;
+            let within = |at: &NonZeroU64| at.get() > change.after && change.until.is_none_or(|until| at.get() <= until);
+            if at.as_ref().is_some_and(|at| !within(at)) {
+                return Err(TransportError::InvalidReply("the host replayed another change than was asked for"));
+            }
+            return Ok(EditOutcome::Latest(at.map(|_| LatestReplay {
+                did, by, kept: kept.len(), ends: ends.into_iter().map(|id| id.0.into_owned()).collect(),
+            })));
+        }
         #[serde(borrow)]
         deleted: Vec<WireString<'a>>,
         #[serde(borrow)]
@@ -2071,6 +2131,37 @@ mod drawing_tests {
             },
         };
         let (_, line) = edit_request(&edit, "brd_drawing", "open_current").unwrap();
+    #[test]
+    fn the_latest_change_of_the_board_is_asked_for_within_revisions_and_named_by_its_maker() {
+        let ask = |change| {
+            let edit = Edit { epoch: 2, viewer: "vw_window".into(), step: 3, action: EditAction::Latest(change) };
+            let (method, line) = edit_request(&edit, "brd_one", "open_current").unwrap();
+            let request: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(request["method"], method);
+            (edit, method, request["params"].clone())
+        };
+        let (undo, method, params) = ask(LatestChange { redo: false, after: 4, until: None, ends: vec!["obj_term".into()] });
+        assert_eq!((method, params), ("board.undo", json!({"board": "brd_one", "viewer": "vw_window", "after": 4, "ends": ["obj_term"]})));
+        let (redo, method, params) = ask(LatestChange { redo: true, after: 0, until: Some(9), ends: Vec::new() });
+        assert_eq!((method, params), ("board.redo", json!({"board": "brd_one", "viewer": "vw_window", "after": 0, "until": 9})));
+
+        let decode = |edit: &Edit, result: Value| {
+            let raw = json!({"id": EDIT_ID, "ok": true, "result": result}).to_string();
+            decode_edit(parse_object(raw.as_bytes()).unwrap(), edit)
+        };
+        let reply = |more: Value| {
+            let mut reply = json!({"changed": [], "deleted": [], "kept": ["obj_a"], "pushed": true});
+            reply.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            reply
+        };
+        assert_eq!(decode(&undo, reply(json!({"at": 6, "did": "moved 3 notes", "by": "api"}))).unwrap(),
+            EditOutcome::Latest(Some(LatestReplay { did: "moved 3 notes".into(), by: Some("api".into()), kept: 1, ends: Vec::new() })));
+        assert_eq!(decode(&redo, reply(json!({}))).unwrap(), EditOutcome::Latest(None));
+        for (edit, at) in [(&undo, 4), (&redo, 10)] {
+            assert!(decode(edit, reply(json!({"at": at, "did": "moved a note"}))).is_err(), "revision {at} was not asked for");
+        }
+    }
+
         let request: Value = serde_json::from_slice(&line).unwrap();
         let op = |id, rev, props| json!({
             "method": "object.update",

@@ -130,13 +130,23 @@ type history struct {
 	mergeFloor  int
 	replaying   bool
 	muted       int
+	// Who makes the open step (an agent once one made any of it), and as which gesture of a window.
+	by   model.Actor
+	edit ViewerEdit
+	// The open step is board.undo's or board.redo's own, which moves the step it replays.
+	moving bool
+	// What anyone did to the board, oldest first (undo.go).
+	undo, redo []step
 }
 
 func newHistory() *history { return &history{openUpdates: map[string]int{}} }
 
-func (h *history) record(c change) {
+func (h *history) record(c change, by model.Actor) {
 	if h.replaying || h.muted > 0 {
 		return
+	}
+	if by.Kind == "agent" {
+		h.by = by
 	}
 	switch c.kind {
 	case changeUpdated:
@@ -152,9 +162,6 @@ func (h *history) record(c change) {
 		delete(h.openUpdates, c.object.ID)
 	}
 	h.open = append(h.open, c)
-	if h.depth == 0 {
-		h.close()
-	}
 }
 
 func (h *history) begin()       { h.depth++ }
@@ -178,18 +185,13 @@ func (h *history) discard(from int) []change {
 	return dropped
 }
 
-func (h *history) end() {
-	h.depth--
-	if h.depth == 0 {
-		h.close()
-	}
-}
-
-// close ends the step: with no undo, what it recorded is done with.
-func (h *history) close() {
+// close ends the step, and is what it recorded.
+func (h *history) close() step {
+	s := step{changes: h.open, by: h.by, edit: h.edit}
 	h.openUpdates = map[string]int{}
 	h.mergeFloor = 0
-	h.open = nil
+	h.open, h.by, h.edit, h.moving = nil, model.Actor{}, ViewerEdit{}, false
+	return s
 }
 
 // unrecorded makes changes no one chose (follow tiles, the app's write-backs).

@@ -145,15 +145,15 @@ class Replay(m7.Replay):
         quiet(self.window.process)
         self.press("ctrl+z")
         self.state_is(before, f"{label}: one Undo restores the prior state")
-        self.wait(f"{label}: viewer settled Undo", lambda: self.footer_says(self.window.capture(), "Undone."))
+        self.wait(f"{label}: viewer settled Undo", lambda: self.footer_says(self.window.capture(), "Undid:", whole=False))
         self.press("ctrl+shift+z")
         self.state_is(after, f"{label}: one Redo restores all changes")
-        self.wait(f"{label}: viewer settled Redo", lambda: self.footer_says(self.window.capture(), "Redone."))
+        self.wait(f"{label}: viewer settled Redo", lambda: self.footer_says(self.window.capture(), "Redid:", whole=False))
         methods = [p["method"] for _, p in self.requests(start, {"board.undo", "board.redo"})]
         require(methods == ["board.undo", "board.redo"], f"{label}: wrong replay requests: {methods}")
         self.press("ctrl+z")
         self.state_is(before, f"{label}: restore fixture")
-        self.wait(f"{label}: viewer settled final Undo", lambda: self.footer_says(self.window.capture(), "Undone."))
+        self.wait(f"{label}: viewer settled final Undo", lambda: self.footer_says(self.window.capture(), "Undid:", whole=False))
         return methods
 
     def copies(self, before, sources):
@@ -176,7 +176,7 @@ class Replay(m7.Replay):
             return now, new, offsets.pop()
         return self.wait("whole selection arrived at the host", check)
 
-    def footer_says(self, image, expected):
+    def footer_says(self, image, expected, whole=True):
         strip = ImageOps.invert(self.footer(image).convert("L"))
         strip = ImageOps.expand(strip.resize((strip.width * 4, strip.height * 4)), border=16, fill=245)
         with BytesIO() as png:
@@ -184,7 +184,7 @@ class Replay(m7.Replay):
             read = subprocess.run(("tesseract", "stdin", "stdout", "--psm", "7"), input=png.getvalue(),
                                   env=dict(os.environ, OMP_THREAD_LIMIT="1"), capture_output=True, timeout=20, check=True)
         notice = read.stdout.decode().strip()
-        require(notice.split() == expected.split(),
+        require((notice.split() if whole else notice.split()[:len(expected.split())]) == expected.split(),
                 f"footer: expected {expected!r}, read {notice!r}")
         return dict(notice=notice)
 

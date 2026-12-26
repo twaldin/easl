@@ -1,9 +1,10 @@
 //! Closing tiles, as Ctrl+W, Delete and a title's cross do: at once, and undone at once, except
-//! that a terminal ends what runs in it, so it asks first and names that.
+//! that a terminal ends what runs in it, so it asks first and names that. So does an undo that
+//! takes a terminal away.
 
-use super::{Viewer, icons, nav_history, shortcuts_config::Action, tile_frame, walkthrough};
+use super::{Viewer, canvas_edit::Replay, icons, nav_history, shortcuts_config::Action, tile_frame, walkthrough};
 use crate::sessions::{self, Session};
-use easl_desktop::{Frame, Kind};
+use easl_desktop::{BoardObject, Frame, Kind};
 use gpui::{Context, Div, MouseButton, MouseDownEvent, Stateful, Window, prelude::*};
 
 /// What a close leaves behind, for what comes next.
@@ -13,6 +14,12 @@ pub(super) struct Closed {
     pub(super) next_to: Option<Frame>,
     /// A terminal or a page among them had the keys, which the next one gets.
     pub(super) typing: bool,
+}
+
+/// An agent on another machine is known by what it reports.
+fn reported(terminal: &BoardObject) -> Option<Session> {
+    let report = terminal.agent_report.as_ref().filter(|_| terminal.runs_agent())?;
+    Some(Session { program: Some(report.kind.to_string()), background: Vec::new() })
 }
 
 impl Viewer {
@@ -59,9 +66,7 @@ impl Viewer {
             area = Some(area.map_or(object.frame, |area| walkthrough::union(area, object.frame)));
             if object.kind == Kind::Terminal {
                 terminals.push(object.id.clone());
-                // An agent on another machine is known by what it reports.
-                agents.push(object.agent_report.as_ref().filter(|_| object.runs_agent())
-                    .map(|report| Session { program: Some(report.kind.to_string()), background: Vec::new() }));
+                agents.push(reported(object));
             }
         }
         let typing = self.terminals.typing().is_some() || self.browsers.typing(self.selection.single());
@@ -95,6 +100,40 @@ impl Viewer {
                     }
                 });
             }
+        }).detach();
+    }
+
+    /// An undo, or a redo, ends `terminals`: it goes on by itself only if nothing runs in them.
+    pub(super) fn ask_to_end(&mut self, direction: Replay, terminals: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scene) = self.edit_scene() else { return };
+        let agents: Vec<_> = terminals.iter().map(|id| scene.object(id).and_then(reported)).collect();
+        // They need not be in view, nor be what the user meant.
+        let what = match terminals.as_slice() {
+            [one] => super::short_line(scene.object(one).map_or("a terminal", BoardObject::terminal_notice_name)),
+            many => format!("{} terminals", many.len()),
+        };
+        let title = if direction == Replay::Undo { format!("Undo and close {what}?") } else { format!("Redo and close {what}?") };
+        let (scope, board, tiles) = ((self.link, scene.epoch), scene.board.clone(), terminals.clone());
+        let found = cx.background_executor().spawn(async move { sessions::sessions(&board, &tiles) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found: Vec<_> = found.await.into_iter().zip(agents).map(|(found, agent)| found.or(agent)).collect();
+            let still = |viewer: &Self| viewer.edit_scene().is_some_and(|scene| (viewer.link, scene.epoch) == scope);
+            if found.iter().any(|session| *session != Some(Session::default())) {
+                let answer = this.update_in(cx, |viewer, window, cx| {
+                    still(viewer).then(|| viewer.ask_first(title, sessions::closing(&found), "Close", window, cx))
+                });
+                let Ok(Some(answer)) = answer else { return };
+                if answer.recv().await.is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |viewer, cx| {
+                if still(viewer) {
+                    viewer.edits.replay_ending(direction, terminals);
+                    viewer.drain_edits();
+                    cx.notify();
+                }
+            });
         }).detach();
     }
 

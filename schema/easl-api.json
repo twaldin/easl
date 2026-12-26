@@ -143,7 +143,11 @@
         "retired": { "type": "boolean", "description": "True when this non-live request's outcome receipt was retired. No changes are replayed; older live history is retained. Omitted otherwise." },
         "changed": { "type": "array", "items": { "$ref": "#/definitions/CanvasObject" } },
         "deleted": { "type": "array", "items": { "$ref": "#/definitions/Id" } },
-        "kept": { "type": "array", "items": { "$ref": "#/definitions/Id" }, "description": "Objects with fields left unchanged because another edit replaced them." }
+        "kept": { "type": "array", "items": { "$ref": "#/definitions/Id" }, "description": "Objects with fields left unchanged because another edit replaced them." },
+        "at": { "type": "integer", "minimum": 1, "description": "Without `step`: the revision the board had when the change was made; omitted when there was none to replay." },
+        "did": { "type": "string", "description": "With `at`: what the change did, e.g. `created 9 code tiles, 6 arrows; moved a note`." },
+        "by": { "type": "string", "description": "With `at`: who made it when it wasn't this viewer: the agent's terminal's name, else its agent's kind, else `an agent`, or `another window`." },
+        "ends": { "type": "array", "items": { "$ref": "#/definitions/Id" }, "description": "The terminals the replay would end that the request's `ends` leaves out: nothing was replayed." }
       },
       "additionalProperties": false
     },
@@ -1485,28 +1489,33 @@
       }
     },
     "board.undo": {
-      "description": "Undo this remote viewer's latest host-accepted step at or before step. Only fields still equal to the values that step wrote are reverted; concurrent edits remain and their objects appear in kept. The host retains up to 200 steps per viewer in memory. Nothing from another viewer or agent enters this viewer's history.",
+      "description": "Undo this remote viewer's latest host-accepted step at or before step. Only fields still equal to the values that step wrote are reverted; concurrent edits remain and their objects appear in kept. The host retains up to 200 steps per viewer in memory. Nothing from another viewer or agent enters this viewer's history. Without `step` (easld only, when events.subscribe answered `boardUndo`): undo the board's latest change, whoever made it, an agent or any window. An API write is one step, as are the writes of one viewer step unless another change came between them on the same objects; what no one chose (a terminal's lifecycle, a page's title, what a follow tile shows, what the host writes itself) is none. The host keeps the latest 200 in memory.",
       "params": {
         "type": "object",
-        "required": ["viewer", "step"],
+        "required": ["viewer"],
         "properties": {
           "board": { "$ref": "#/definitions/Id" },
           "viewer": { "$ref": "#/definitions/ViewerId" },
-          "step": { "type": "integer", "minimum": 1, "description": "The latest local step the viewer intends to undo. A retry of an already-undone step does not undo another step." }
+          "step": { "type": "integer", "minimum": 1, "description": "The latest local step the viewer intends to undo. A retry of an already-undone step does not undo another step." },
+          "after": { "type": "integer", "minimum": 0, "description": "Without `step`: only a change made after this board revision. A window with undo steps of its own, which the host does not know, gives the revision of its latest." },
+          "ends": { "type": "array", "items": { "$ref": "#/definitions/Id" }, "description": "Without `step`: the terminals that may end with it. A replay that would end another one does nothing, and names them all in `ends`." }
         },
         "additionalProperties": false
       },
       "result": { "$ref": "#/definitions/ViewerReplay" }
     },
     "board.redo": {
-      "description": "Redo the fields this viewer's undo actually changed. Fields edited since that undo remain unchanged and their objects appear in kept. A new host-accepted step from this viewer clears its redo history.",
+      "description": "Redo the fields this viewer's undo actually changed. Fields edited since that undo remain unchanged and their objects appear in kept. A new host-accepted step from this viewer clears its redo history. Without `step` (easld only, when events.subscribe answered `boardUndo`): make the change that board.undo took back last again, unless anyone changed the board since.",
       "params": {
         "type": "object",
-        "required": ["viewer", "step"],
+        "required": ["viewer"],
         "properties": {
           "board": { "$ref": "#/definitions/Id" },
           "viewer": { "$ref": "#/definitions/ViewerId" },
-          "step": { "type": "integer", "minimum": 1, "description": "The undone step to redo. A retry does not apply the step twice." }
+          "step": { "type": "integer", "minimum": 1, "description": "The undone step to redo. A retry does not apply the step twice." },
+          "after": { "type": "integer", "minimum": 0, "description": "Without `step`: only a change made after this board revision. A window with undo steps of its own, which the host does not know, gives the revision of its latest." },
+          "until": { "type": "integer", "minimum": 0, "description": "Without `step`: only a change made by this board revision." },
+          "ends": { "type": "array", "items": { "$ref": "#/definitions/Id" }, "description": "Without `step`: the terminals that may end with it. A replay that would end another one does nothing, and names them all in `ends`." }
         },
         "additionalProperties": false
       },
@@ -2694,7 +2703,7 @@
         "properties": { "board": { "$ref": "#/definitions/Id", "description": "a board owned by this server; an app-local remote tab target is unsupported. Subscribe on the board host instead" }, "events": { "type": "array", "items": { "type": "string" } } },
         "additionalProperties": false
       },
-      "result": { "type": "object", "properties": { "boardCursor": { "type": "boolean", "description": "easld only: board.get takes `cursor` and answers with what changed. Omitted by hosts that always send the whole board." }, "boardRoutes": { "type": "boolean", "description": "easld only: board.get takes `routes` and answers with the lines of `avoid` arrows. Omitted by hosts that send only their bounds." } } }
+      "result": { "type": "object", "properties": { "boardCursor": { "type": "boolean", "description": "easld only: board.get takes `cursor` and answers with what changed. Omitted by hosts that always send the whole board." }, "boardRoutes": { "type": "boolean", "description": "easld only: board.get takes `routes` and answers with the lines of `avoid` arrows. Omitted by hosts that send only their bounds." }, "boardUndo": { "type": "boolean", "description": "easld only: board.undo and board.redo take no `step`, and then replay the board's latest change, whoever made it. Omitted by hosts that keep each viewer's own steps alone." } } }
     },
     "viewer.activity": {
       "description": "Optional Mac app host report from a remote board viewer on its board event connection. Requires a subscription to object.updated on this open board. input false registers an attached viewer without resetting idle time; true reports actual user input, never background API requests, terminal output or refreshes. A terminal names the tile receiving real keyboard, paste or drop input through its SSH/zmx attachment. Sessions end when the connection, board or terminal ends. Viewers coalesce reports with a trailing report so the final input keeps its full idle-protection window. Unknown-method errors on older servers disable this optional reporting without affecting viewing or input. Not forwarded by easld.",

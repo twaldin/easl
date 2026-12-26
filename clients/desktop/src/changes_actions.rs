@@ -923,6 +923,52 @@ pub(super) mod tests {
         assert_eq!(replay(&mut edits, &two, Replay::Redo), None);
     }
 
+    /// The host keeps everyone's changes, but not what git did: each is undone in its turn.
+    #[test]
+    fn what_git_did_keeps_its_place_among_the_changes_of_the_board() {
+        use easl_desktop::{LatestChange, LatestReplay};
+
+        let at = |revision| {
+            let mut one = board("brd_one");
+            (one.revision, one.shared_undo) = (revision, true);
+            one
+        };
+        let mut edits = Edits::default();
+        // An agent's change makes revision 4, git stages, and another change makes revision 6.
+        edits.install(&at(4));
+        edits.finish_review(None, Some(step("brd_one", "tile")));
+        edits.install(&at(6));
+        let asks = |edits: &mut Edits, direction, revision| {
+            edits.queue_replay(direction);
+            let edit = edits.next_queued_edit(&at(revision)).expect("the host is asked first");
+            let EditAction::Latest(LatestChange { redo, after, until, .. }) = edit.action else { panic!("{:?}", edit.action) };
+            assert_eq!(redo, direction == Replay::Redo);
+            (after, until)
+        };
+        let done = || Ok(EditOutcome::Latest(Some(LatestReplay { did: "moved a note".into(), by: None, kept: 0, ends: Vec::new() })));
+        let git = |edits: &mut Edits| {
+            edits.finish(Ok(EditOutcome::Latest(None)));
+            assert!(edits.next_queued_edit(&at(7)).is_none());
+            let replay = edits.take_review_replay().expect("git is next");
+            edits.finish_review(Some(replay), Some(step("brd_one", "tile")));
+        };
+        assert_eq!(asks(&mut edits, Replay::Undo, 6), (4, None));
+        edits.finish(done());
+        edits.install(&at(7));
+        assert_eq!(asks(&mut edits, Replay::Undo, 7), (4, None));
+        git(&mut edits);
+        assert_eq!(asks(&mut edits, Replay::Undo, 7), (0, None));
+        edits.finish(done());
+
+        assert_eq!(asks(&mut edits, Replay::Redo, 8), (0, Some(4)));
+        edits.finish(done());
+        assert_eq!(asks(&mut edits, Replay::Redo, 9), (0, Some(4)));
+        git(&mut edits);
+        assert_eq!(asks(&mut edits, Replay::Redo, 9), (4, None));
+        edits.finish(done());
+        assert_eq!(asks(&mut edits, Replay::Undo, 10), (4, None));
+    }
+
     #[test]
     fn an_undo_waits_for_the_action_before_it_and_a_refused_one_can_be_tried_again() {
         let one = board("brd_one");

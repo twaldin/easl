@@ -3228,7 +3228,7 @@ mod previews {
 
     mod stacking {
         use super::*;
-        use easl_desktop::{Edit, EditAction, EditOutcome};
+        use easl_desktop::{Edit, EditAction, EditOutcome, LatestChange};
 
         const VIEWER: &str = "vw_stacking";
 
@@ -3385,6 +3385,16 @@ mod previews {
                     send(&host, epoch, 2, action);
                     assert!(matches!(verdict(&updates, epoch).await.unwrap(),
                         EditOutcome::Replayed { step: Some(2), pushed: true, kept: false, .. }));
+                    assert_eq!(layers(&daemon, board, &ids).await.map(|(_, z)| z), zs);
+                }
+
+                // The board's own history has what others did too: a note's title, then the restack,
+                // then the undo and redo of that as this window's changes.
+                daemon.rpc("object.update", json!({"board": board, "id": ids[2], "z": 30})).await;
+                for (redo, zs) in [(false, [10, 2, 3]), (false, [8, 2, 3]), (true, [10, 2, 3]), (true, [10, 2, 30])] {
+                    send(&host, epoch, 3, EditAction::Latest(LatestChange { redo, ..Default::default() }));
+                    let EditOutcome::Latest(Some(replay)) = verdict(&updates, epoch).await.unwrap() else { panic!("nothing to replay") };
+                    assert_eq!((replay.did.as_str(), replay.by, replay.kept), ("restacked a note", None, 0));
                     assert_eq!(layers(&daemon, board, &ids).await.map(|(_, z)| z), zs);
                 }
                 drop(updates);

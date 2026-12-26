@@ -138,7 +138,7 @@ class Replay(m8.Replay):
             require(results[0]["result"]["deleted"] == results[2]["result"]["deleted"] == [copy]
                     and [o["id"] for o in results[1]["result"]["changed"]] == [copy],
                     f"Undo/Redo replayed the wrong edit: {results}")
-            return [p["result"]["step"] for p in results]
+            return [p["result"]["at"] for p in results]
 
         steps = self.wait("rapid Undo/Redo/Undo all commit in order", deliveries)
         self.state_is(before, "rapid replay restores the fixture")

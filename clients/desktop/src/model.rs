@@ -3985,6 +3985,9 @@ pub struct Scene {
     pub closed: bool,
     /// The host's opening token, absent on hosts that cannot guard a canvas edit.
     pub opening: Option<String>,
+    /// The host takes back the board's latest change, whoever made it. Without it, a window can
+    /// take back its own alone.
+    pub shared_undo: bool,
     /// The board host's terminal namespace, if it can report it.
     pub terminal_home: Option<String>,
     /// Which opening of the board the snapshot shows, as the live link that read it counts them:
@@ -4373,6 +4376,7 @@ impl Scene {
             opening,
             terminal_home,
             closed,
+            shared_undo: false,
             epoch: 0,
             objects,
             undrawn,

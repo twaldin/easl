@@ -974,7 +974,10 @@ func (b *Board) CreateWithID(id string, typ model.ObjectType, props map[string]a
 		b.wrote(o, b.measured(o))
 	}
 	b.countWrite(caller, "")
-	b.history.record(change{kind: changeCreated, object: o})
+	b.history.record(change{kind: changeCreated, object: o}, o.CreatedBy)
+	if !b.history.isOpen() {
+		b.fileStep()
+	}
 	if typ == model.Terminal {
 		keepValue(b, &b.createdTerminals)
 		b.createdTerminals = append(b.createdTerminals, o.ID)
@@ -1176,7 +1179,7 @@ func (b *Board) write(id string, rev *int, frame *model.Frame, z *float64, props
 	b.measuredWrite(before, o, prev, known, props, setsItself[o.Type]...)
 	b.countWrite(caller, cause)
 	b.history.record(change{kind: changeUpdated, before: before, object: o,
-		explicitGroupFrame: o.Type == model.Group && frame != nil && fitted.H == 0 && before.Frame != o.Frame})
+		explicitGroupFrame: o.Type == model.Group && frame != nil && fitted.H == 0 && before.Frame != o.Frame}, updatedBy)
 	if changes, ok := Changes(before, o); ok {
 		b.log(KindUpdated, o, credited, Describe(o)+": "+changes, cause, &before)
 	}
@@ -1248,9 +1251,9 @@ func (b *Board) delete(id, caller string, actor Actor) error {
 		}
 	}
 	if len(unstaged) > 0 {
-		b.history.record(change{kind: changeUnstaged, unstaged: unstaged})
+		b.history.record(change{kind: changeUnstaged, unstaged: unstaged}, model.ActorFor(caller))
 	}
-	b.history.record(change{kind: changeDeleted, object: removed})
+	b.history.record(change{kind: changeDeleted, object: removed}, model.ActorFor(caller))
 	if removed.Type == model.Terminal {
 		keepValue(b, &b.removedTerminals)
 		b.removedTerminals = append(b.removedTerminals, removed)
@@ -1459,7 +1462,10 @@ func spentRevision(b *Board) error {
 // endStep closes a step opened with history.begin; when the outermost one closes, the messages
 // it bounced are handed on (flushBounces) and its terminals reported (flushTerminals).
 func (b *Board) endStep() {
-	b.history.end()
+	b.history.depth--
+	if !b.history.isOpen() {
+		b.fileStep()
+	}
 	b.flushBounces()
 	b.flushComposerNotices()
 	b.flushTerminals()

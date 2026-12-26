@@ -148,3 +148,19 @@ func TestASubmitToAnAgentThatEndedIsRefusedAndToOneThatPollsIsRecorded(t *testin
 		}
 	}
 }
+
+func TestUndoingASubmitBringsBackTheDraftAndRecallsNoMessage(t *testing.T) {
+	f := newFixture(t)
+	draft := map[string]any{"choice": "b"}
+	host, page := f.pageHost(3, map[string]any{"html": "<p>quiz</p>", "state": draft})
+	f.result("page.send", clicked(page, "sub_first1", draft))
+	window := map[string]any{"board": f.board.ID(), "viewer": "vw_window01"}
+	f.result("board.undo", window)
+	if state := f.state(page); !reflect.DeepEqual(state, draft) || len(f.board.HTMLMessages(host)) != 1 {
+		t.Fatalf("undone: %v, %d messages", state, len(f.board.HTMLMessages(host)))
+	}
+	f.result("board.redo", window)
+	if state := f.state(page); state["choice"] != nil || asMap(state["submitted"])["id"] != "sub_first1" || len(f.board.HTMLMessages(host)) != 1 {
+		t.Fatalf("redone: %v, %d messages", state, len(f.board.HTMLMessages(host)))
+	}
+}

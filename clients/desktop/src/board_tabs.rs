@@ -1405,6 +1405,8 @@ impl Viewer {
             } else {
                 notice
             };
+        // Both counted this window's steps, and no step may be another's.
+        self.edits.count_from(&board.edits);
             self.edits.warn_stroke(notice);
         }
         drop(board.updates);

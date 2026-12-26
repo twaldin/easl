@@ -70,21 +70,37 @@ func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (
 		if err != nil {
 			return nil, err
 		}
-		edit, err := board.ParseViewerEdit(p)
-		if err != nil {
-			return nil, err
-		}
-		if edit == nil {
-			return nil, invalid("missing viewer, step")
+		redo := method == "board.redo"
+		var replay func() (map[string]any, error)
+		if _, own := p["step"]; own {
+			edit, err := board.ParseViewerEdit(p)
+			if err != nil {
+				return nil, err
+			}
+			replay = func() (map[string]any, error) {
+				done, err := b.ReplayViewer(edit.Viewer, edit.Step, redo)
+				return done.JSON(b), err
+			}
+		} else {
+			viewer, _ := optStr(p, "viewer")
+			if !board.ValidViewer(viewer) {
+				return nil, invalid("viewer must match ^vw_[A-Za-z0-9_-]{8,64}$")
+			}
+			after, _ := intParam(p, "after")
+			until, bounded := intParam(p, "until")
+			if !bounded {
+				until = board.AnyRevision
+			}
+			replay = func() (map[string]any, error) {
+				done, err := b.ReplayLatest(redo, viewer, after, until, strings_(p["ends"]))
+				return done.JSON(b), err
+			}
 		}
 		var result map[string]any
 		err = b.Sending(func() error {
-			replay, err := b.ReplayViewer(edit.Viewer, edit.Step, method == "board.redo")
-			if err != nil {
-				return err
-			}
-			result = replay.JSON(b)
-			return nil
+			var err error
+			result, err = replay()
+			return err
 		}, replyLine(rid, &result))
 		if err != nil {
 			return nil, err

@@ -591,7 +591,7 @@ def prove_stroke_notice(proof, wire, note):
     proof.press("ctrl+z")
     proof.wait("undo succeeds after stroke refusal", lambda: require(
         proof.objects()[note]["frame"] == before[note]["frame"], "undo did not restore note position"))
-    proof.shot("sf3-undo-hint-after-refusal", lambda im: outcome(im, "Move Esc Undone"))
+    proof.shot("sf3-undo-hint-after-refusal", lambda im: outcome(im, "Move Esc Undid: moved a note"))
 
 
 def prove_stroke_notice_order(proof, wire, note, rect):

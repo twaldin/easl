@@ -117,6 +117,14 @@ export type ViewerReplay = {
   deleted: Id[];
   /** Objects with fields left unchanged because another edit replaced them. */
   kept: Id[];
+  /** Without `step`: the revision the board had when the change was made; omitted when there was none to replay. */
+  at?: number;
+  /** With `at`: what the change did, e.g. `created 9 code tiles, 6 arrows; moved a note`. */
+  did?: string;
+  /** With `at`: who made it when it wasn't this viewer: the agent's terminal's name, else its agent's kind, else `an agent`, or `another window`. */
+  by?: string;
+  /** The terminals the replay would end that the request's `ends` leaves out: nothing was replayed. */
+  ends?: Id[];
 };
 
 /** A session owned only by the connection that opened it; never transferable between connections or reconnected clients. */
@@ -1426,7 +1434,11 @@ export type BoardUndoParams = {
   board?: Id;
   viewer: ViewerId;
   /** The latest local step the viewer intends to undo. A retry of an already-undone step does not undo another step. */
-  step: number;
+  step?: number;
+  /** Without `step`: only a change made after this board revision. A window with undo steps of its own, which the host does not know, gives the revision of its latest. */
+  after?: number;
+  /** Without `step`: the terminals that may end with it. A replay that would end another one does nothing, and names them all in `ends`. */
+  ends?: Id[];
 };
 export type BoardUndoResult = ViewerReplay;
 
@@ -1434,7 +1446,13 @@ export type BoardRedoParams = {
   board?: Id;
   viewer: ViewerId;
   /** The undone step to redo. A retry does not apply the step twice. */
-  step: number;
+  step?: number;
+  /** Without `step`: only a change made after this board revision. A window with undo steps of its own, which the host does not know, gives the revision of its latest. */
+  after?: number;
+  /** Without `step`: only a change made by this board revision. */
+  until?: number;
+  /** Without `step`: the terminals that may end with it. A replay that would end another one does nothing, and names them all in `ends`. */
+  ends?: Id[];
 };
 export type BoardRedoResult = ViewerReplay;
 
@@ -2516,6 +2534,8 @@ export type EventsSubscribeResult = {
   boardCursor?: boolean;
   /** easld only: board.get takes `routes` and answers with the lines of `avoid` arrows. Omitted by hosts that send only their bounds. */
   boardRoutes?: boolean;
+  /** easld only: board.undo and board.redo take no `step`, and then replay the board's latest change, whoever made it. Omitted by hosts that keep each viewer's own steps alone. */
+  boardUndo?: boolean;
 };
 
 export type ViewerActivityParams = {
@@ -2683,9 +2703,9 @@ export interface CanvasApi {
   board: {
     /** Board manifest: all objects plus a change cursor. Heavy props are summarized (use object.get for them whole): HTML `html` includes its byte count, state key count, and pending submission id; HTML `state` is omitted. A follow tile's `history` becomes a short string, note `markdown` past 400 characters is cut. Objects created or changed since `since` are flagged. */
     get(params?: BoardGetParams): Promise<BoardGetResult>;
-    /** Undo this remote viewer's latest host-accepted step at or before step. Only fields still equal to the values that step wrote are reverted; concurrent edits remain and their objects appear in kept. The host retains up to 200 steps per viewer in memory. Nothing from another viewer or agent enters this viewer's history. */
+    /** Undo this remote viewer's latest host-accepted step at or before step. Only fields still equal to the values that step wrote are reverted; concurrent edits remain and their objects appear in kept. The host retains up to 200 steps per viewer in memory. Nothing from another viewer or agent enters this viewer's history. Without `step` (easld only, when events.subscribe answered `boardUndo`): undo the board's latest change, whoever made it, an agent or any window. An API write is one step, as are the writes of one viewer step unless another change came between them on the same objects; what no one chose (a terminal's lifecycle, a page's title, what a follow tile shows, what the host writes itself) is none. The host keeps the latest 200 in memory. */
     undo(params: BoardUndoParams): Promise<BoardUndoResult>;
-    /** Redo the fields this viewer's undo actually changed. Fields edited since that undo remain unchanged and their objects appear in kept. A new host-accepted step from this viewer clears its redo history. */
+    /** Redo the fields this viewer's undo actually changed. Fields edited since that undo remain unchanged and their objects appear in kept. A new host-accepted step from this viewer clears its redo history. Without `step` (easld only, when events.subscribe answered `boardUndo`): make the change that board.undo took back last again, unless anyone changed the board since. */
     redo(params: BoardRedoParams): Promise<BoardRedoResult>;
     /** Activity log: who created, changed, or deleted what (including objects that existed only for seconds), where the user's viewport settled, what they selected, follow-tile re-aims, app starts, and peer messages that bounced (`message`: its receiver's agent ended before taking it, and the sender was a script or takes no messages; the entry's `id` is the receiver). Plain request/response, cheap to poll: pass the returned `cursor` as `since` next time. In memory, newest 2000 entries per board; an app restart starts a new log with a `restart` entry. */
     history(params?: BoardHistoryParams): Promise<BoardHistoryResult>;

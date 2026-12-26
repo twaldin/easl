@@ -500,7 +500,11 @@ func (b *Board) RestartedAgent(tile string, command []string, agent any) error {
 	b.relaunchedAgents[tile] = true
 	forget(b, b.restartingAgents, tile)
 	record := b.relaunchRecord(terminal, command, agent)
-	if _, err := b.Update(tile, nil, nil, nil, record, tile, ""); err != nil {
+	// No one's step to undo: a reboot would run what the agent ran before.
+	if err := b.unrecorded(func() error {
+		_, err := b.Update(tile, nil, nil, nil, record, tile, "")
+		return err
+	}); err != nil {
 		return err
 	}
 	b.emit(EventAgentLifecycle, map[string]any{"tile": tile, "lifecycle": model.Clone(record["lifecycle"])})
