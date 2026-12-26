@@ -1132,7 +1132,6 @@ impl Viewer {
 
     /// Shows a tab of `link`'s: `board`'s, or without one the current or first of them. Returns
     /// whether there is one to show.
-    #[cfg(unix)]
     pub(super) fn activate_board(
         &mut self, link: &Link, board: Option<&str>, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {

@@ -144,6 +144,12 @@ impl Viewer {
         self.dispatch_action(command.0, Asked::Menu, window, cx);
     }
 
+    /// A command that was chosen by its name, for the selection.
+    pub(super) fn menu_command(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.here.take();
+        self.dispatch_action(action, Asked::Context, window, cx);
+    }
+
     pub(super) fn app_action(
         &mut self,
         action: Action,
@@ -406,7 +412,7 @@ impl Viewer {
         self.menu_scroll.set_offset(point(px(0.), px(0.)));
     }
 
-    fn menu_enabled(&self, action: Action) -> bool {
+    pub(super) fn menu_enabled(&self, action: Action) -> bool {
         arrangement(action).is_none_or(|command| self.arrange_count() >= command.minimum())
             && (action != Action::FollowFiles || self.follow_terminal().is_some())
     }

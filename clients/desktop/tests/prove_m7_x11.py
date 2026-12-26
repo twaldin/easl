@@ -18,8 +18,8 @@ from prove_attention_x11 import AttentionWire
 from prove_m6_x11 import screen_rect, selection_at
 from prove_x11 import (
     COLORS, DOCK_INSET, MENU_COMMANDS, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, bright_pixels, canvas_outline,
-    changes_git, dock_span, frame, identical, interrupts, isolate, lengthen, match, owned_terminal_board,
-    owned_terminal_pid, quiet, record, require, rpc, runs, setup_scope, sha256, software_display, switcher_state, tab_chips,
+    changes_git, dock_span, frame, go_to_state, identical, interrupts, isolate, lengthen, match, owned_terminal_board,
+    owned_terminal_pid, quiet, record, require, rpc, runs, setup_scope, sha256, software_display, tab_chips,
     terminal_glyphs, until, prompt_dock_top, walkthrough_stop_pixels,
 )
 
@@ -296,7 +296,7 @@ class Replay:
 
         def chrome(image, *, hidden, modal):
             if modal:
-                require(switcher_state(win, image) is not None, "Code picker did not open")
+                require(go_to_state(win, image) is not None, "Code picker did not open")
             else:
                 require(match(image.getpixel((win.width // 2 - 185, 67)), "background"),
                         "Code picker still covers the board")
@@ -523,7 +523,7 @@ class Replay:
         baseline = self.objects()
         details = {}
         for label, query, code, text, min_width in (
-            ("23-code-not-found", "missing.txt:1", "not_found", "code source not found", 94),
+            ("23-code-not-found", "missing.txt:1", "not_found", "code source not found", 70),
             ("24-code-unreadable", "oversize.txt:1", "unreadable", "code source exceeds the 1 MiB range limit", 180),
         ):
             self.press("ctrl+o")
@@ -537,12 +537,11 @@ class Replay:
                     f"{query} did not get its own refusal: {reply}")
 
             def refused(image):
-                state = switcher_state(self.window, image)
-                require(state and len(state["rows"]) == 1 and state["focused"] == 0, "Code picker lost the rejected row")
-                left, _, right, _ = state["panel"]
-                top, bottom = state["rows"][0]
-                detail = image.crop((left + 15, (top + bottom) // 2 + 2, right - 18, bottom - 2))
-                diff = ImageChops.difference(detail, Image.new("RGB", detail.size, COLORS["focus"]))
+                state = go_to_state(self.window, image)
+                require(state and len(state["rows"]) == 1 and state["says"], f"Code picker lost the rejected row: {state}")
+                left, _, right, bottom = state["panel"]
+                detail = image.crop((left + 12, bottom - 28, right - 12, bottom - 6))
+                diff = ImageChops.difference(detail, Image.new("RGB", detail.size, COLORS["floating"]))
                 ink = diff.convert("L").point(lambda value: 255 if value > 35 else 0).getbbox()
                 require(ink and ink[2] - ink[0] >= min_width, f"Code detail is still generic or missing: {ink}")
                 return dict(picker=state, host_code=code, host_message=text, detail_width=ink[2] - ink[0])

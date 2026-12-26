@@ -6657,6 +6657,7 @@ def prove_perf(box, viewer, easld, manifest, save):
 # SWITCHER_TOP below the window's, over a scrim that darkens the rest of the window, the footer included.
 SWITCHER_TOP = 56
 SWITCHER_WIDTH = 480
+GO_TO_TOP, GO_TO_WIDTH, GO_TO_FIELD, GO_TO_ROW = 56, 600, 40, 28
 # Two boards with the same ask, obj_ship, at the same revision, each recommending another option. Their layouts differ,
 # so that a capture shows which board the viewer draws, and under which camera.
 SWITCHER_CARDS = {
@@ -6685,6 +6686,41 @@ NOTICE = (24, 24, 600, 116)
 def scrimmed(window, image):
     """Whether the switcher's scrim darkens the window: the footer's lower left corner, otherwise its panel color."""
     return max(image.getpixel((4, window.height - 4))) <= COLORS["panel"][0] - 4
+
+
+def go_to_state(window, image):
+    """The open field of Go to or Open File: its panel, the box of its text, its rows as drawn top to bottom with the
+    one the cursor is on, and whether a line under them says what it waits for or that nothing is there; None when it is
+    closed. A row's name is as bright as typed text, or in the accent where it matches, and that line muted."""
+    def edge(x, y, dx, dy):
+        while 0 < x < window.width - 1 and 0 < y < window.height - 1 and match(image.getpixel((x, y)), "floating"):
+            x, y = x + dx, y + dy
+        return x, y
+
+    # Over the caret, where the corners still round a pixel or two.
+    center, y = window.width // 2, GO_TO_TOP + 6
+    if not match(image.getpixel((center, y)), "floating"):
+        return None
+    left, right, top = edge(center, y, -1, 0)[0], edge(center, y, 1, 0)[0], edge(center, y, 0, -1)[1]
+    line = top + 1 + GO_TO_FIELD
+    if abs(right + 1 - left - min(GO_TO_WIDTH, window.width - 24)) > 4 or abs(top - GO_TO_TOP) > 1:
+        return None
+    # Left of the rows, which are 4 px in from the edge.
+    listed = match(image.getpixel((left + 2, line)), "edge")
+    bottom = edge(left + 2, line + 1, 0, 1)[1] if listed else line
+    rows, says, focused = [], False, []
+    for row in range(line + 1 + 4, bottom - GO_TO_ROW, GO_TO_ROW):
+        text = image.crop((left + 32, row + 4, right - 12, row + GO_TO_ROW - 4))
+        if sum(min(rgb) >= 0xc0 or match(rgb, "selected") for rgb in text.getdata()) >= 4:
+            if match(image.getpixel((left + 7, row + GO_TO_ROW // 2)), "focus"):
+                focused.append(len(rows))
+            rows.append((row, row + GO_TO_ROW))
+        else:
+            require(row + GO_TO_ROW * 2 > bottom, f"a row of Go to at {row} has no name")
+            says = True
+    require(len(focused) == bool(rows), f"the cursor of Go to is on the rows {focused} of {len(rows)}")
+    return dict(panel=(left, top, right, bottom), filter=(top + 4, line - 4), rows=rows, says=says,
+                focused=focused[0] if focused else None)
 
 
 def switcher_state(window, image):
@@ -15022,6 +15058,8 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
     location = f"{source.name}:{line}"
     delayed_source = box.cwd / "delayed.txt"
     delayed_source.write_text("delayed:\n", encoding="utf-8")
+    contested_source = box.cwd / "contested.txt"
+    contested_source.write_text("contested:\n", encoding="utf-8")
     reuse_source = box.cwd / "justfile"
     reuse_source.write_text("default:\n", encoding="utf-8")
     input_log = box.scratch / "pty-input"
@@ -15074,9 +15112,9 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         def shot(label, check):
             return frame(window, receipt, f"go-to-{label}", check, time.monotonic())
 
-        def picker(label, rows, *, typed=None, changed_from=()):
+        def picker(label, rows, *, typed=None, changed_from=(), state_of=go_to_state):
             def check(image):
-                state = switcher_state(window, image)
+                state = state_of(window, image)
                 require(state is not None and len(state["rows"]) == rows
                         and state["focused"] == (0 if rows else None),
                         f"expected {rows} choices with the first focused, got {state}")
@@ -15084,18 +15122,19 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
                     state["typed_ink"] = typed_ink(image, state)
                     require((state["typed_ink"] > 0) == typed, "unexpected query text")
                 if changed_from:
-                    left, _, right, _ = state["panel"]
-                    top, bottom = state["rows"][0]
-                    subtitle = (left + 14, (top + bottom) // 2, right - 14, bottom - 3)
-                    require(all(not identical(image.crop(subtitle), prior.crop(subtitle)) for prior in changed_from),
-                            "the source row's status did not change")
+                    left, _, right, bottom = state["panel"]
+                    status = (left + 14, bottom - 28, right - 14, bottom - 6)
+                    require(state["says"] and all(not identical(image.crop(status), prior.crop(status))
+                                                  for prior in changed_from),
+                            "the field does not say what became of the file")
                 return state
             return shot(label, check)
 
         def landed(label, w, h, *, original=None, typing=False, beside=False):
             """A stop at `original`, or in the middle of the view, or where a new tile found room `beside` another."""
             def check(image):
-                require(not scrimmed(window, image), "a dialog still covers the board")
+                require(not scrimmed(window, image) and go_to_state(window, image) is None,
+                        "a dialog still covers the board")
                 dock_top = prompt_dock_top(image, window.canvas_height)
                 rect = original or ((window.width - w) / 2, (dock_top - h) / 2, w, h)
                 if beside:
@@ -15120,7 +15159,7 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
 
         def held_letter_handoff(marker, *, commit, keys="ctrl+p"):
             press(keys)
-            picker(f"{marker}-opened", 2, typed=False)
+            picker(f"{marker}-opened", 3, typed=False)
             press("g")
             picker(f"{marker}-single-letter", 2, typed=True)
             press("BackSpace")
@@ -15194,7 +15233,8 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
 
         # A typing terminal keeps Ctrl+P; Shift gives it to the board.
         press("ctrl+shift+p")
-        picker("escape-restored-opened", 2)
+        # All content, and the two tiles.
+        picker("escape-restored-opened", 3)
         type_text("landing")
         picker("escape-restored-filtered", 1)
         press("Escape")
@@ -15202,7 +15242,7 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         held_letter_handoff("held-letter-click-away", commit=False, keys="ctrl+shift+p")
 
         press("ctrl+shift+p")
-        picker("open-from-terminal", 2)
+        picker("open-from-terminal", 3)
         type_text("unmatched")
         picker("unmatched-query", 0)
         press("ctrl+shift+p")
@@ -15213,9 +15253,9 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+bracketleft")
         landed("back-to-terminal-without-typing", w, h, original=terminal_rect)
         press("slash")
-        picker("slash-opens-find-after-back", 2)
+        picker("slash-opens-find-after-back", 2, state_of=switcher_state)
         type_text(location)
-        picker("slash-find-does-not-offer-a-file", 0)
+        picker("slash-find-does-not-offer-a-file", 0, state_of=switcher_state)
         press("Escape")
         press("ctrl+bracketright")
         landed("forward-to-note", 280, 140)
@@ -15228,8 +15268,9 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         rows = until("View menu", proc, lambda: view_menu_rows(window, window.capture()))
         require(rows, "View menu has no commands")
         click(185, rows[0])  # View's first command is Go to.
-        picker("menu-opens-go-to", 2)
-        type_text("terminal")
+        picker("menu-opens-go-to", 3)
+        # Without the second word, the commands that make a terminal match too.
+        type_text("terminal gg")
         picker("find-ready-terminal", 1)
         window.xdo("keydown", "Return", "sleep", HOLD_S, "keyup", "Return")
         pty_took("held-return-did-not-type")
@@ -15281,7 +15322,7 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
                 and delayed_code["props"]["range"] == dict(start=1, end=1), "created the wrong delayed Code destination")
         press("Escape")
         press("ctrl+p")
-        type_text("terminal")
+        type_text("terminal gg")
         picker("find-terminal-while-code-reply-held", 1)
         press("Return")
         terminal_landing = "newer-terminal-before-late-reply"
@@ -15351,16 +15392,25 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
                 press("ctrl+bracketleft")
                 landed("back-from-ordinary-code-to-terminal", w, h, original=moved_terminal_rect)
 
-        code_choice("concurrent-code-destination", f"{source.name}:1")
+        # Another line of a file that a tile shows goes to that tile.
+        code_choice("other-line-destination", f"{source.name}:1")
+        start = len(wire.records())
+        press("Return")
+        landed("other-line-of-shown-code", code_w, code_h, beside=True)
+        require(code_ids() == existing and not any(kind == "request" and msg["method"] == "object.create"
+                                                   for _, kind, msg in wire.records()[start:]),
+                "another line of a shown file made a second tile")
+
+        code_choice("concurrent-code-destination", f"{contested_source.name}:1")
         start = len(wire.records())
         wire.gate_next_reply("code.validate_location")
         press("Return")
         _, empty = until("held empty Code verdict", proc,
                          lambda: exchange(start, "code.validate_location", "held"))
-        require(empty["result"]["matches"] == {}, "another line must not match the first tile")
+        require(empty["result"]["matches"] == {}, "no tile shows the file yet")
         winner = rpc(endpoint, "object.create", board=board, type="code", overlap="allow",
                      frame=dict(x=3300, y=800, w=360, h=220),
-                     props=dict(path=source.name, range=dict(start=1, end=1)))["object"]
+                     props=dict(path=contested_source.name, range=dict(start=1, end=1)))["object"]
         wire.release()
         _, conflict = until("strict Code create conflict", proc, lambda: exchange(start, "object.create"))
         require(conflict.get("error", {}).get("code") == "conflict", f"strict create reply: {conflict}")

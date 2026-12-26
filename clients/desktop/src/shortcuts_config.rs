@@ -279,7 +279,7 @@ impl Action {
     }
 
     /// Whether its keys act while a terminal has the keyboard. Those of every other action type there.
-    fn acts_from_terminal(self) -> bool {
+    pub(super) fn acts_from_terminal(self) -> bool {
         self.walk_heading().is_some() || matches!(
             self,
             Self::GoTo | Self::WritePrompt | Self::LeaveTile

@@ -254,6 +254,16 @@ impl History {
         Some((jump.id, match dest.step { Step::Back => jump.before?, Step::Forward => jump.after }))
     }
 
+    /// The tiles that the jumps on `board` went to, the last one first, and the line in each.
+    pub(super) fn landings<'a>(&'a self, board: &'a BoardKey) -> impl Iterator<Item = (&'a str, Option<usize>)> {
+        self.jumps.iter().rev()
+            .filter(move |jump| jump.boards.as_ref().is_some_and(|(_, after)| after == board))
+            .filter_map(|jump| {
+                let LandingSelection::Target(id) = &jump.target else { return None };
+                Some((id.as_str(), jump.code.as_ref().and_then(|code| code.after.1)))
+            })
+    }
+
     #[cfg(test)]
     pub(super) fn can_step(&self, step: Step) -> bool {
         self.destination(step, |_| true).is_some()

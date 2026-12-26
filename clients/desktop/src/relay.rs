@@ -162,6 +162,13 @@ impl Relay {
         Some(Self { program: self.program.clone(), args, ssh_endpoint: None })
     }
 
+    /// The same SSH link, which compresses what it carries.
+    #[cfg(feature = "viewer")]
+    pub(super) fn compressed(mut self) -> Self {
+        self.args.insert(0, "-C".into());
+        self
+    }
+
     /// `script` with `args` in a shell on this machine.
     #[cfg(all(unix, feature = "viewer"))]
     pub(super) fn local_script(script: &str, args: &[&str]) -> Self {

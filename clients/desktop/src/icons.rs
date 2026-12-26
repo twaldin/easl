@@ -37,6 +37,9 @@ icons! {
     PANEL_RIGHT = r#"<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M9.5 3.5v9"/>"#;
     PANEL_LEFT = r#"<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M6.5 3.5v9"/>"#;
     HOST = r#"<rect x="2.5" y="3.5" width="11" height="7" rx="1.5"/><path d="M5.5 13.5h5"/>"#;
+    SEARCH = r#"<circle cx="7" cy="7" r="4"/><path d="M10 10l3.25 3.25"/>"#;
+    FIT = r#"<path d="M3 6V4.5A1.5 1.5 0 0 1 4.5 3H6M10 3h1.5A1.5 1.5 0 0 1 13 4.5V6M13 10v1.5a1.5 1.5 0 0 1-1.5 1.5H10M6 13H4.5A1.5 1.5 0 0 1 3 11.5V10"/>"#;
+    RECENT = r#"<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.25l2.25 1.25"/>"#;
     RESTART = r#"<path d="M13 8a5 5 0 1 1-1.6-3.65L13 5.8M13 2.8v3h-3"/>"#;
     PLAY = r##"<path d="M5.5 3.75v8.5L12 8z" fill="#000"/>"##;
 
@@ -62,6 +65,12 @@ icons! {
     VIDEO = r##"<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M6.75 6v4L10 8z" fill="#000"/>"##;
     DIAGRAM = r#"<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/><path d="M4.75 7v2.75a1.5 1.5 0 0 0 1.5 1.5H9"/>"#;
     QUESTION = r#"<circle cx="8" cy="8" r="5.5"/><path d="M6.4 6.4a1.65 1.65 0 1 1 2.4 1.5c-.6.3-.8.6-.8 1.1M8 11.1v.05"/>"#;
+    GROUP = r#"<rect x="2.5" y="2.5" width="8" height="8" rx="1.5"/><path d="M13.5 6v6a1.5 1.5 0 0 1-1.5 1.5H6"/>"#;
+
+    // What else Go to finds.
+    BOARD = r#"<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M2.5 6.5h11M6.5 6.5v7"/>"#;
+    FOLDER = r#"<path d="M2.5 5A1.5 1.5 0 0 1 4 3.5h2.5L8 5h4a1.5 1.5 0 0 1 1.5 1.5V11a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 11z"/>"#;
+    SYMBOL = r#"<path d="M6.5 3.25c-1.6 0-2 .6-2 1.75v1.25C4.5 7.25 4 8 3 8c1 0 1.5.75 1.5 1.75V11c0 1.15.4 1.75 2 1.75M9.5 3.25c1.6 0 2 .6 2 1.75v1.25C11.5 7.25 12 8 13 8c-1 0-1.5.75-1.5 1.75V11c0 1.15-.4 1.75-2 1.75"/>"#;
 
     // How a row of the work panel is doing, each told apart by its shape as well.
     NEEDS_YOU = r##"<circle cx="8" cy="8" r="3.5" fill="#000"/>"##;

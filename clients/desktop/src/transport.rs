@@ -52,7 +52,9 @@ mod work_feed;
 #[cfg(feature = "viewer")]
 pub use work_feed::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
 #[cfg(feature = "viewer")]
-pub use language_server::{Answer as CodeAnswer, CodeHost, LanguageServer, Place, Position, Question, ServerConfig, Symbol};
+pub use language_server::{
+    Answer as CodeAnswer, CodeHost, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol,
+};
 #[cfg(unix)]
 pub use live::{authenticate_peer, probe_local_socket};
 pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt, write_edits};

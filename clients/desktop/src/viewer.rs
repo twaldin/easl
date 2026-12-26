@@ -289,6 +289,7 @@ pub(crate) struct Viewer {
     host: Option<Host>,
     switcher: Option<Switcher>,
     find: Option<Find>,
+    board_files: find::BoardFiles,
     composer: composer::Composer,
     inspector: Option<Inspection>,
     /// A press dismissed a dialog or chose from it: the second press of its double click, which
@@ -697,6 +698,7 @@ impl Viewer {
             host: None,
             switcher: None,
             find: None,
+            board_files: Default::default(),
             composer: composer::Composer::new(),
             inspector: None,
             overlay_click: false,
@@ -1047,6 +1049,11 @@ const SCRIM: u8 = 0x66;
 /// A dialog over the dimmed window, as the board switcher is: `panel`, from `top` px down. A press
 /// outside it calls `dismiss`.
 fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -> Div {
+    popup(panel.gap_2().p_3(), top, cx, dismiss).bg(tint(0, SCRIM))
+}
+
+/// The same over a board that stays as it is.
+fn popup(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -> Div {
     div()
         .absolute()
         .inset_0()
@@ -1057,7 +1064,6 @@ fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -
         .px_3()
         .pt(px(top))
         .pb_3()
-        .bg(tint(0, SCRIM))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
@@ -1075,8 +1081,6 @@ fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -
                 .max_h_full()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .p_3()
                 .map(style::floating)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
         )
@@ -2932,6 +2936,7 @@ impl Viewer {
                 self.focus_drawer(focus);
             }
         }
+        self.refresh_go_to();
     }
 
     fn open_asks(&self) -> &[Ask] {
@@ -4011,14 +4016,12 @@ impl Viewer {
         }
         if self.find.is_some() {
             let go_to = self.find.as_ref().is_some_and(find::Find::is_go_to);
-            if go_to
-                && matches!(typed, std::borrow::Cow::Borrowed(_))
-                && [self.app_shortcut(&event.keystroke), self.shortcuts.lookup_from_terminal(&event.keystroke)]
-                    .contains(&Some(Action::GoTo))
-            {
+            let asked = [self.app_shortcut(&event.keystroke), self.shortcuts.lookup_from_terminal(&event.keystroke)];
+            let field = asked.into_iter().flatten().find(|action| matches!(action, Action::GoTo | Action::OpenFileAsCode));
+            if go_to && matches!(typed, std::borrow::Cow::Borrowed(_)) && let Some(field) = field {
                 cx.stop_propagation();
                 if !held {
-                    self.open_go_to(window, cx);
+                    if field == Action::GoTo { self.open_go_to(window, cx) } else { self.open_code_picker(window, cx) };
                     self.capture_navigation_key(event);
                 }
             } else {
@@ -5625,7 +5628,7 @@ impl Viewer {
                 let controls = (titled(frame, zoom) && object.kind != Kind::Group)
                     .then(|| self.tile_controls(object, terminal.as_ref(), frame, zoom, cx)).flatten();
                 let typing = is_selected && (browser_typing || terminal.as_ref().is_some_and(terminal_view::Card::typing));
-                ring = is_selected.then(|| {
+                ring = (is_selected || self.previewed() == Some(object.id.as_str())).then(|| {
                     let radius = radius(frame, object.kind == Kind::Group, zoom);
                     tile_frame::ring(frame, radius, if typing { FOCUS_RING } else { ACCENT }).into_any_element()
                 });
@@ -5877,6 +5880,7 @@ impl Render for Viewer {
             self.close_tiles(next, window, cx);
         }
         self.read_texts(cx);
+        self.feed_go_to(window, cx);
         let (label, status_color) = if self.board_tabs.reconnecting() {
             ("Reconnecting… · R: Retry now", STALE)
         } else {

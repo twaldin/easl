@@ -303,6 +303,8 @@ pub(super) struct NoteTiles {
     completion_frame: u64,
     waiting_for_slot: bool,
     entries: HashMap<String, Entry>,
+    /// The place that a note goes to once it is in view.
+    pending_top: Option<(String, usize)>,
     jobs: [Option<Job>; PARALLEL],
     mermaid: Arc<Renderer>,
     renders: usize,
@@ -429,6 +431,7 @@ impl NoteTiles {
             if self.scope.is_none() {
                 entry.read = Read::Done;
             }
+            entry.top = self.pending_top.take_if(|(id, _)| *id == object.id).map(|(_, top)| top);
             entry
         });
         entry.seen = self.frame;
@@ -664,10 +667,12 @@ impl NoteTiles {
         })
     }
 
-    /// Shows the note from the byte `top` of its Markdown on.
+    /// Shows the note from the byte `top` of its Markdown on, also one that was not in view yet.
     pub(super) fn show_from(&mut self, id: &str, top: usize) {
         if let Some(entry) = self.entries.get_mut(id) {
             entry.top = Some(top);
+        } else {
+            self.pending_top = Some((id.to_owned(), top));
         }
     }
 

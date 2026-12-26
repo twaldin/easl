@@ -20,7 +20,7 @@ sys.dont_write_bytecode = True
 import prove_m7_x11 as m7
 from prove_attention_x11 import AttentionWire
 from prove_x11 import (config_dir, 
-    PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, canvas_outline, identical, interrupts,
+    PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, canvas_outline, go_to_state, identical, interrupts,
     isolate, match, owned_terminal_board, owned_terminal_pid, quiet, record, reply_to, require,
     sha256, software_display, switcher_state, terminal_damage, terminal_glyphs, view_menu_rows,
 )
@@ -520,7 +520,7 @@ class Replay(m7.Replay):
                 self.type(self.initial[east]["props"]["title"])
 
                 def picker(image):
-                    state = switcher_state(win, image)
+                    state = (switcher_state if label == "find" else go_to_state)(win, image)
                     require(state and len(state["rows"]) == 1, f"{label} did not narrow to the outside note")
                     return dict(picker=state)
 

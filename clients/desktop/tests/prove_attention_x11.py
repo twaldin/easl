@@ -14,7 +14,7 @@ from pathlib import Path
 from prove_x11 import (
     BROWSER_DRAWER, COLORS, LiveWire, SIGNALS, THEME, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab,
     bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline, cpu_ms,
-    drawer_left, drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
+    drawer_left, drawer_state, footer, frame, go_to_state, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
     require, rpc, runs, scrimmed, setup_scope, software_display, switcher_state, tab_chips, terminal_glyphs, until,
     view_menu_rows, prompt_dock_top, walkthrough_stop_pixels,
 )
@@ -324,8 +324,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+shift+o")
         type_text("Review")
 
-        def chooser(image):
-            state = switcher_state(window, image)
+        def chooser(image, state_of=switcher_state):
+            state = state_of(window, image)
             require(state and len(state["rows"]) == 1 and state["focused"] == 0, f"expected one focused match: {state}")
             return state
         shot("02-open-review-tab", chooser)
@@ -438,7 +438,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         press("ctrl+p")
         type_text("Origin shell")
-        shot("07-find-typing-origin", chooser)
+        shot("07-find-typing-origin", lambda image: chooser(image, go_to_state))
         press("Return")
         original = landed("07b-origin-shell-ready", origin, typing=None)
         x, y, w, h = original
@@ -580,7 +580,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         press("ctrl+p")
         type_text("History browser")
-        shot("28-go-to-browser", chooser)
+        shot("28-go-to-browser", lambda image: chooser(image, go_to_state))
         press("Return")
         browser_rect = landed("29-browser-stream-ready", browser, typing=None, count=3)
         click(40, 100)
