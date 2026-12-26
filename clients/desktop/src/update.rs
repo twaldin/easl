@@ -7,8 +7,7 @@
 
 use super::{HIGHLIGHT, MouseDownEvent, Viewer, atomic_private_write};
 use crate::palette::{ERROR, INK, rgb};
-use crate::replace::{self, WORK};
-use crate::settings;
+use crate::{replace, settings};
 use gpui::{Context, MouseButton, SharedString, Stateful, Div, Task, Window, div, prelude::*, px};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -50,10 +49,10 @@ const ARCHIVE: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x8
 };
 const PROGRAM: &str = if cfg!(windows) { "easl-desktop.exe" } else { "easl-desktop" };
 /// Beside the program on Windows, and only in an app from a release.
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 const LAUNCHER: &str = "easl-desktop-launcher.exe";
 /// The same on Linux.
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(target_os = "linux", all(test, windows)))]
 const INSTALLER: &str = "install-linux.sh";
 
 const FILE: &str = "update.json";
@@ -273,15 +272,15 @@ fn current() -> Version {
 }
 
 /// Where the app is, if it came from a release.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Place {
-    /// The folder that its updates work in: the one it was unpacked in, or the installer's, which
-    /// has a directory for each version and a link to the current one.
+    /// The folder of `app`, which everyone who replaces it locks. The installer's on Linux has a
+    /// directory for each version and a link to the current one.
     dir: PathBuf,
-    /// What starts it: the program, or the bundle on macOS.
+    /// What updates replace: the program, or the bundle on macOS.
     app: PathBuf,
-    /// The bundle that runs. It is another one than `app` where it cannot be replaced.
-    #[cfg(target_os = "macos")]
+    /// What runs. It is another one than `app` where macOS lets no update replace it, and on Linux
+    /// where it was only unpacked: its updates are installed, and it becomes a link to that app.
     runs: PathBuf,
 }
 
@@ -297,15 +296,31 @@ impl Place {
         Some(Self { dir: app.parent()?.to_owned(), app, runs: runs.to_owned() })
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     fn of(exe: &Path) -> Option<Self> {
-        let dir = exe.parent()?;
-        if !dir.join(if cfg!(windows) { LAUNCHER } else { INSTALLER }).is_file() {
-            return None;
+        let dir = exe.parent().filter(|dir| dir.join(LAUNCHER).is_file())?;
+        let app = dir.join(PROGRAM);
+        Some(Self { dir: dir.to_owned(), app: app.clone(), runs: app })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn of(exe: &Path) -> Option<Self> {
+        let unpacked = exe.parent().filter(|dir| dir.join(INSTALLER).is_file())?;
+        let app = |root: &Path| root.join("current").join(PROGRAM);
+        if let Some(root) = unpacked.parent().filter(|root| root.join("current").join(INSTALLER).is_file()) {
+            return Some(Self { dir: root.to_owned(), app: app(root), runs: app(root) });
         }
-        let root = dir.parent().filter(|root| root.join("current").join(INSTALLER).is_file());
-        let (dir, app) = root.map_or_else(|| (dir, dir.join(PROGRAM)), |root| (root, root.join("current").join(PROGRAM)));
-        Some(Self { dir: dir.to_owned(), app })
+        let data = super::connect::absolute("XDG_DATA_HOME").or_else(|| Some(env::home_dir()?.join(".local/share")))?;
+        let root = data.join("easl-desktop");
+        Some(Self { app: app(&root), dir: root, runs: unpacked.join(PROGRAM) })
+    }
+
+    /// The folder that its updates are made in, on the disk of what they replace.
+    fn work(&self) -> &Path {
+        match self.runs.parent() {
+            Some(unpacked) if cfg!(target_os = "linux") && self.runs != self.app => unpacked,
+            _ => &self.dir,
+        }
     }
 }
 
@@ -425,9 +440,8 @@ async fn install(place: &Place, release: &Release) -> Result<Version, Problem> {
     if place.app.exists() && verify_signature(&place.app, &rule).await.is_err() {
         return Err(Problem::Blocked);
     }
-    // A new user has no Applications folder of their own.
-    #[cfg(target_os = "macos")]
-    {
+    // A new user has no Applications folder of their own, and nothing installed.
+    if place.runs != place.app {
         let dir = place.dir.clone();
         smol::unblock(move || fs::create_dir_all(dir)).await?;
     }
@@ -438,16 +452,21 @@ async fn install(place: &Place, release: &Release) -> Result<Version, Problem> {
         }
         smol::Timer::after(Duration::from_secs(1)).await;
     };
-    let dir = place.dir.clone();
+    let dir = place.work().to_owned();
     smol::unblock(move || tidy(&dir)).await?;
-    if !cfg!(target_os = "macos") && !place.app.exists() {
+    if !cfg!(target_os = "macos") && !place.runs.exists() {
         return Err(Problem::Failed("The app was removed".into()));
     }
     // The other one, or the user, may have been faster.
     if let Ok(version) = version_of(&place.app).await && version >= release.version {
+        #[cfg(target_os = "linux")]
+        {
+            let place = place.clone();
+            smol::unblock(move || lead_to_installed(&place)).await?;
+        }
         return Ok(version);
     }
-    let scratch = place.dir.join(WORK).join(now().to_string());
+    let scratch = replace::work(place.work())?.join(now().to_string());
     let made = scratch.clone();
     smol::unblock(move || fs::create_dir_all(made)).await?;
     let result = async {
@@ -461,7 +480,7 @@ async fn install(place: &Place, release: &Release) -> Result<Version, Problem> {
         put(place, new).await?;
         Ok(version)
     }.await;
-    let dir = place.dir.clone();
+    let dir = place.work().to_owned();
     smol::unblock(move || replace::clean(&dir)).await;
     result.map_err(Problem::Failed)
 }
@@ -489,27 +508,30 @@ async fn download_app(release: &Release, name: &'static str, scratch: &Path) -> 
     Ok(files.join(if cfg!(target_os = "macos") { "easl-desktop.app" } else { PROGRAM }))
 }
 
-/// Runs the installer beside `new`, which leaves every version that runs. An app that was only
-/// unpacked is installed with that, and its own place then leads to the installed one.
+/// Runs the installer beside `new`, which leaves every version that runs.
 #[cfg(target_os = "linux")]
 async fn put(place: &Place, new: PathBuf) -> Result<(), String> {
-    let installed = place.app.parent() != Some(&place.dir);
-    let data = if installed {
-        place.dir.parent().map(Path::to_owned)
-    } else {
-        super::connect::absolute("XDG_DATA_HOME").or_else(|| Some(env::home_dir()?.join(".local/share")))
-    }.ok_or("There is no home directory")?;
+    let data = place.dir.parent().expect("it is in the data directory");
     run("bash", |bash| {
-        bash.arg(new.with_file_name(INSTALLER)).arg("--quiet").env("XDG_DATA_HOME", &data);
+        bash.arg(new.with_file_name(INSTALLER)).arg("--quiet").env("XDG_DATA_HOME", data);
     }).await?;
-    if installed {
+    let place = place.clone();
+    smol::unblock(move || lead_to_installed(&place)).await.map_err(|error| error.to_string())
+}
+
+/// Makes an app that was only unpacked a link to the installed one, in one step.
+#[cfg(target_os = "linux")]
+fn lead_to_installed(place: &Place) -> io::Result<()> {
+    if place.runs == place.app {
         return Ok(());
     }
-    let (link, app) = (new.with_extension("link"), place.app.clone());
-    smol::unblock(move || {
-        std::os::unix::fs::symlink(data.join("easl-desktop/current").join(PROGRAM), &link)?;
-        fs::rename(link, app)
-    }).await.map_err(|error| error.to_string())
+    let work = replace::work(place.work())?;
+    fs::create_dir_all(&work)?;
+    let link = work.join("link");
+    std::os::unix::fs::symlink(&place.app, &link)?;
+    fs::rename(link, &place.runs)?;
+    replace::clean(place.work());
+    Ok(())
 }
 
 /// Moves what is beside `new` to the app's folder.
@@ -519,7 +541,7 @@ async fn put(place: &Place, new: PathBuf) -> Result<(), String> {
     smol::unblock(move || {
         let files = new.parent().expect("it was unpacked in a folder");
         replace::flush(files)?;
-        fs::rename(files, dir.join(WORK).join(replace::READY))?;
+        fs::rename(files, replace::work(&dir)?.join(replace::READY))?;
         replace::finish(&dir)
     }).await.map_err(|error| error.to_string())
 }
@@ -648,7 +670,7 @@ impl Viewer {
             smol::unblock(|| {
                 // Another one is at it, and cleans up as well.
                 let Ok(Some(_lock)) = replace::lock(&place.dir) else { return };
-                if let Err(error) = tidy(&place.dir) {
+                if let Err(error) = tidy(place.work()) {
                     eprintln!("Couldn't finish an update: {error}");
                 }
             }).await;
@@ -800,6 +822,7 @@ impl Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replace::WORK;
     use serde_json::json;
     use std::{io::{BufRead, BufReader, Write}, net::TcpListener, sync::{Arc, Mutex}};
 
@@ -958,7 +981,7 @@ mod tests {
         stand_in(&files.join(PROGRAM), version);
         fs::write(files.join("README.md"), version).unwrap();
         // Of the real one's work, what an update here depends on.
-        let installer = format!("set -e\nroot=$XDG_DATA_HOME/easl-desktop\n[ -L \"$root/current\" ] || exit 0\n\
+        let installer = format!("set -e\nroot=$XDG_DATA_HOME/easl-desktop\n\
                                  cp -R \"$(dirname \"$0\")\" \"$root/{version}\"\nln -sfn {version} \"$root/current\"\n");
         fs::write(files.join(INSTALLER), installer).unwrap();
         #[cfg(windows)]
@@ -974,7 +997,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     fn app(dir: &Path, version: &str, installed: bool) -> Place {
         let root = dir.join("easl-desktop");
-        let folder = if installed { root.join(version) } else { root.clone() };
+        let folder = if installed { root.join(version) } else { dir.join(format!("unpacked {version}")) };
         fs::create_dir_all(&folder).unwrap();
         stand_in(&folder.join(PROGRAM), version);
         for name in [LAUNCHER, INSTALLER, "README.md", "mine.txt"] {
@@ -984,8 +1007,16 @@ mod tests {
         if installed {
             std::os::unix::fs::symlink(version, root.join("current")).unwrap();
         }
-        let place = Place::of(&folder.join(PROGRAM)).unwrap();
-        assert_eq!(place.dir, root);
+        let mut place = Place::of(&folder.join(PROGRAM)).unwrap();
+        if cfg!(target_os = "linux") && !installed {
+            assert_eq!(place.runs, folder.join(PROGRAM));
+            assert!(place.app.ends_with("easl-desktop/current/easl-desktop"), "{place:?}");
+            // Not in the home of who runs this test.
+            place.app = root.join("current").join(PROGRAM);
+            place.dir = root;
+        } else {
+            assert_eq!((&place.dir, &place.runs), (if installed { &root } else { &folder }, &place.app));
+        }
         place
     }
 
@@ -1018,11 +1049,57 @@ mod tests {
     fn an_app_that_was_only_unpacked_is_installed_and_its_place_leads_there() {
         let dir = tempfile::tempdir().unwrap();
         let place = app(dir.path(), "1.0.0", false);
+        let before = names(place.work());
         let server = Server::new(&Version::new(9, 0, 0), pack("9.0.0"), None);
         assert_eq!(smol::block_on(install(&place, &server.release)), Ok(Version::new(9, 0, 0)));
-        let link = fs::read_link(&place.app).unwrap();
-        assert!(link.is_absolute() && link.ends_with("easl-desktop/current/easl-desktop"), "{link:?}");
-        assert_eq!(names(&place.dir), names(&app(&dir.path().join("other"), "1.0.0", false).dir));
+        assert_eq!(fs::read_link(&place.runs).unwrap(), place.app);
+        assert_eq!(smol::block_on(version_of(&place.runs)), Ok(Version::new(9, 0, 0)));
+        assert_eq!((names(place.work()), names(&place.dir)), (before, vec!["9.0.0".into(), "current".into()]));
+    }
+
+    /// Each knows only its own folder, and an old one what was the newest release long ago.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unpacked_apps_wait_for_each_other_and_none_brings_an_older_version_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, late] = ["1.0.0", "1.1.0", "0.9.0"].map(|version| app(dir.path(), version, false));
+        let new = Server::new(&Version::new(9, 0, 0), pack("9.0.0"), None);
+        fs::create_dir(&first.dir).unwrap();
+        let held = replace::lock(&first.dir).unwrap().unwrap();
+        let both = smol::block_on(async {
+            let both = smol::future::zip(install(&first, &new.release), install(&second, &new.release));
+            let release = async {
+                smol::Timer::after(Duration::from_millis(300)).await;
+                assert_eq!((new.downloads(), names(&first.dir)), (0, Vec::new()), "it did not wait");
+                drop(held);
+            };
+            smol::future::zip(both, release).await.0
+        });
+        assert_eq!(both, (Ok(Version::new(9, 0, 0)), Ok(Version::new(9, 0, 0))));
+        assert_eq!(new.downloads(), 1);
+        let old = Server::new(&Version::new(8, 0, 0), pack("8.0.0"), None);
+        assert_eq!(smol::block_on(install(&late, &old.release)), Ok(Version::new(9, 0, 0)));
+        assert_eq!((old.downloads(), names(&late.dir)), (0, vec!["9.0.0".into(), "current".into()]));
+        for place in [first, second, late] {
+            assert_eq!(fs::read_link(&place.runs).unwrap(), place.app);
+            assert!(!place.work().join(WORK).exists(), "left files");
+        }
+    }
+
+    /// What is behind the link is somebody's, and so is what an update would put there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_in_the_place_of_the_folder_for_updates_is_not_followed() {
+        let server = Server::new(&Version::new(9, 0, 0), Vec::new(), None);
+        for installed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let place = app(dir.path(), "1.0.0", installed);
+            let mine = dir.path().join("mine");
+            fs::create_dir_all(mine.join("photos")).unwrap();
+            std::os::unix::fs::symlink(&mine, place.work().join(WORK)).unwrap();
+            assert!(matches!(smol::block_on(install(&place, &server.release)), Err(Problem::Failed(_))));
+            assert_eq!((names(&mine), server.downloads()), (vec!["photos".into()], 0));
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1042,11 +1119,12 @@ mod tests {
             for installed in if cfg!(windows) { &[false][..] } else { &[false, true] } {
                 let dir = tempfile::tempdir().unwrap();
                 let place = app(dir.path(), "1.0.0", *installed);
-                let before = names(&place.dir);
+                let before = names(place.work());
                 let result = smol::block_on(install(&place, &server.release));
                 assert!(matches!(result, Err(Problem::Failed(_))), "{what}: {result:?}");
-                assert_eq!(names(&place.dir), before, "{what}");
-                assert_eq!(smol::block_on(version_of(&place.app)), Ok(Version::new(1, 0, 0)), "{what}");
+                assert_eq!(names(place.work()), before, "{what}");
+                assert_eq!(smol::block_on(version_of(&place.runs)), Ok(Version::new(1, 0, 0)), "{what}");
+                assert!(place.runs == place.app || names(&place.dir).is_empty(), "{what}");
             }
         }
     }
@@ -1071,9 +1149,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let place = app(dir.path(), "1.0.0", false);
         let server = Server::new(&Version::new(9, 0, 0), Vec::new(), None);
-        fs::set_permissions(&place.dir, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(place.work(), fs::Permissions::from_mode(0o555)).unwrap();
         let result = smol::block_on(install(&place, &server.release));
-        fs::set_permissions(&place.dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(place.work(), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!((result, server.downloads()), (Err(Problem::Blocked), 0));
     }
 
@@ -1118,6 +1196,19 @@ mod tests {
             fs::read_to_string(place.dir.join("started")).ok().filter(|started| !started.is_empty())
         });
         assert_eq!(started.as_deref(), Some("2.0.0 --no-recent"));
+        assert!(!ready.exists());
+        // Cut off again, and then the user unpacked a newer one over it.
+        fs::create_dir_all(&ready).unwrap();
+        stand_in(&ready.join(PROGRAM), "2.1.0");
+        let unpacked = dir.path().join("3.exe");
+        stand_in(&unpacked, "3.0.0");
+        // The one that was started may still be about to end.
+        (0..100).find(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            fs::copy(&unpacked, &place.app).is_ok()
+        }).expect("it ended");
+        assert!(std::process::Command::new(&launcher).arg("--version").status().unwrap().success());
+        assert_eq!(smol::block_on(version_of(&place.app)), Ok(Version::new(3, 0, 0)));
         assert!(!ready.exists());
     }
 

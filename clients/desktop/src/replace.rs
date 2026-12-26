@@ -1,13 +1,24 @@
 //! What an update does to the files of an app that runs, where a crash or a power cut may come at
 //! any moment. The Windows launcher is built from this file too, so it needs nothing but `std`.
 
-use std::{fs, io, path::Path};
+use std::{fs, io, path::{Path, PathBuf}};
 
 /// In the app's folder while an update is made, and for as long as the app it replaced runs.
 pub const WORK: &str = ".easl-update";
 /// In [`WORK`]: a whole new version, which only has to be moved into place.
 #[cfg(any(windows, test))]
 pub const READY: &str = "ready";
+
+/// [`WORK`] in `dir`, whether it is there or not. A link by that name is not from an update, and
+/// what it leads to is somebody's.
+pub fn work(dir: &Path) -> io::Result<PathBuf> {
+    let work = dir.join(WORK);
+    match fs::symlink_metadata(&work) {
+        Ok(found) if !found.is_dir() => Err(io::Error::other(format!("{} is not a folder", work.display()))),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(work),
+    }
+}
 
 /// Keeps every other app and launcher from updating the app in `dir`, until it is dropped or the
 /// process ends. None while another one does.
@@ -57,6 +68,11 @@ pub fn flush(dir: &Path) -> io::Result<()> {
 /// and in between at most one name is missing, so either the app or its launcher can make that call.
 #[cfg(any(windows, test))]
 pub fn finish(dir: &Path) -> io::Result<()> {
+    let ready = work(dir)?.join(READY);
+    // The user may have unpacked a newer release over an update that was cut off.
+    if let (Some(new), Some(here)) = (version(&ready), version(dir)) && here > new {
+        return fs::remove_dir_all(ready);
+    }
     finish_with(dir, |from, to| {
         // A virus scanner can hold a new file for a moment.
         for _ in 0..20 {
@@ -70,9 +86,19 @@ pub fn finish(dir: &Path) -> io::Result<()> {
     })
 }
 
+/// The numbers of the version that the app in `dir` says it is.
+#[cfg(any(windows, test))]
+fn version(dir: &Path) -> Option<Vec<u32>> {
+    let mut app = std::process::Command::new(dir.join("easl-desktop.exe"));
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut app, 0x0800_0000); // CREATE_NO_WINDOW
+    let said = String::from_utf8(app.arg("--version").output().ok()?.stdout).ok()?;
+    said.trim().strip_prefix("easl-desktop ")?.split(['.', '-', '+']).take(3).map(|part| part.parse().ok()).collect()
+}
+
 #[cfg(any(windows, test))]
 fn finish_with(dir: &Path, mut rename: impl FnMut(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
-    let work = dir.join(WORK);
+    let work = work(dir)?;
     let ready = work.join(READY);
     let entries = match fs::read_dir(&ready) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -102,7 +128,7 @@ fn finish_with(dir: &Path, mut rename: impl FnMut(&Path, &Path) -> io::Result<()
 /// Deletes what updates left in `dir`, but not an app that still runs from there, nor one that is
 /// ready to be moved into place.
 pub fn clean(dir: &Path) {
-    let work = dir.join(WORK);
+    let Ok(work) = work(dir) else { return };
     let Ok(entries) = fs::read_dir(&work) else { return };
     for entry in entries.flatten() {
         #[cfg(any(windows, test))]
@@ -221,6 +247,46 @@ mod tests {
         assert_eq!(read(dir.path(), "easl-desktop.exe").as_deref(), Some("new"), "a document held up the program");
         finish(dir.path()).unwrap();
         is_new(dir.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_folder_of_updates_is_emptied_or_moved_into_place() {
+        let (dir, mine) = (tempfile::tempdir().unwrap(), folder());
+        fs::remove_dir_all(mine.path().join("licenses")).unwrap();
+        let elsewhere = mine.path().join(WORK);
+        fs::create_dir(elsewhere.join("photos")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join(WORK)).unwrap();
+        clean(dir.path());
+        assert!(finish(dir.path()).is_err() && work(dir.path()).is_err());
+        assert!(elsewhere.join("photos").is_dir() && elsewhere.join(READY).join(NAMES[0]).is_file());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        // Nor what a link in that folder leads to.
+        fs::remove_file(dir.path().join(WORK)).unwrap();
+        fs::create_dir(dir.path().join(WORK)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join(WORK).join("1")).unwrap();
+        clean(dir.path());
+        assert!(elsewhere.join("photos").is_dir() && !dir.path().join(WORK).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_that_was_cut_off_gives_way_to_a_newer_app_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (here, new, wins) in [("0.10.0", "0.9.1", "0.10.0"), ("0.9.1", "0.10.0", "0.10.0"), ("broken", "0.9.1", "0.9.1")] {
+            let dir = folder();
+            let ready = dir.path().join(WORK).join(READY);
+            for (at, version) in [(dir.path(), here), (&*ready, new)] {
+                let app = at.join(NAMES[0]);
+                fs::write(&app, format!("#!/bin/sh\necho easl-desktop {version}\n")).unwrap();
+                fs::set_permissions(app, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            finish(dir.path()).unwrap();
+            assert!(read(dir.path(), NAMES[0]).unwrap().ends_with(&format!(" {wins}\n")), "{here} {new}");
+            assert_eq!(read(dir.path(), "README.md").as_deref(), Some(if here == wins { "old" } else { "new" }));
+            assert!(!ready.exists());
+        }
     }
 
     #[test]
