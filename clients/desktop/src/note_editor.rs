@@ -1034,9 +1034,8 @@ pub(super) struct Texts {
     pub(super) left: Vec<NoteEditor>,
     /// Those that lost to what someone else wrote, by the step whose undo brings each back.
     pub(super) let_go: HashMap<u64, NoteEditor>,
-    /// Where a press is on the text of a note, and whether that was selected already. A drag from there
-    /// selects text, and a click types there if it was.
-    pressed: Option<(Spot, bool)>,
+    /// Where a press is on the text of a note. A drag from there selects text, and a click types there.
+    pressed: Option<Spot>,
     /// A drag is under way, which began with the board as it is: nothing is written until it ends.
     pub(super) held: bool,
     pub(super) fresh: Option<Fresh>,
@@ -1650,7 +1649,7 @@ impl Viewer {
                     return true;
                 }
                 if clicks == 1 {
-                    self.edits.texts.pressed = Some((spot, selected));
+                    self.edits.texts.pressed = Some(spot);
                 }
                 false
             }
@@ -1658,9 +1657,9 @@ impl Viewer {
         }
     }
 
-    /// The press on the text of the selected note was no drag: it is typed in there.
+    /// The press on the text of a note was no drag: it is typed in there.
     pub(super) fn text_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((spot, true)) = self.edits.texts.pressed.take()
+        if let Some(spot) = self.edits.texts.pressed.take()
             && let Some(object) = self.edit_scene().and_then(|scene| scene.object(&spot.id)).cloned()
         {
             self.edit_text(&object, Some(spot), window, cx);
@@ -1669,7 +1668,7 @@ impl Viewer {
 
     /// The press on the text of a note became a drag, now at `at`: it selects text there.
     pub(super) fn text_select(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((spot, _)) = self.edits.texts.pressed.take() else { return };
+        let Some(spot) = self.edits.texts.pressed.take() else { return };
         let Some(object) = self.edit_scene().and_then(|scene| scene.object(&spot.id)).cloned() else { return };
         self.drag = None;
         let from = spot.at;
@@ -2541,7 +2540,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_click_on_the_selected_note_types_there_and_one_elsewhere_keeps_what_was_typed() {
+    fn a_click_on_a_note_types_there_and_one_elsewhere_keeps_what_was_typed() {
         use super::super::tests::{viewer_pointer, with_keyboard_board};
 
         with_keyboard_board(json!([
@@ -2549,8 +2548,6 @@ mod tests {
              "frame": {"x": 40, "y": 40, "w": 300, "h": 190}, "props": {"markdown": "# Top\n\n- [ ] first\n- [ ] second"}},
         ]), |cx, handle| {
             let at = |down: f64| [100., 40. + TILE_HEADER + super::super::note_style::TOP + down];
-            viewer_pointer(handle, cx, at(10.), true);
-            handle.update(cx, |viewer, _, _| assert!(viewer.edits.texts.open.is_none(), "the first click selects")).unwrap();
             viewer_pointer(handle, cx, at(62.), true);
             handle.update(cx, |viewer, window, cx| {
                 assert_eq!(viewer.edits.texts.open.as_ref().map(NoteEditor::text), Some("# Top\n\n- [ ] first\n- [ ] second"));

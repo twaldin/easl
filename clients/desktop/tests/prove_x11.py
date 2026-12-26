@@ -1759,7 +1759,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                     bottom_x = mid_x + 8 / zoom
                     step = 1 if zoom == 1 else 4
                     # At 100% the border samples land on the tile's 1 px edge, and at 50% inside it.
-                    border = "selected" if selected else "edge" if step == 1 else "body"
+                    border = selected or ("edge" if step == 1 else "body")
                     points.extend([
                         ((x + step - 1, side_y), border), ((x + 6, tile_y + 34), "body"),
                         ((x + width - step, side_y), border),
@@ -1771,7 +1771,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                     outline = 0
                     if zoom == 1:
                         edge = range(x + 12, x + width - 12)
-                        outline = max(sum(match(image.getpixel((px + offset_x, py + offset_y)), "selected") for px in edge)
+                        outline = max(sum(match(image.getpixel((px + offset_x, py + offset_y)), selected or "selected") for px in edge)
                                       for py in range(tile_y - 2, tile_y + 4))
                         require(outline >= len(edge) * .8 if selected else outline == 0,
                                 f"stable-ID selection outline: {outline}/{len(edge)} edge pixels")
@@ -1823,7 +1823,8 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         show("25-live-created", created, tile_y=original, gaps=(final,))
         started = time.monotonic()
         click_tile(original)
-        show("26-live-selected", created, tile_y=original, selected=True)
+        # The click picks an option of the question, which has the keys then.
+        show("26-live-selected", created, tile_y=original, selected="ring")
 
         def move(tile, y):
             moved = rpc(endpoint, "object.update", id=tile_id, rev=tile["rev"], frame={"y": y})["object"]
@@ -1857,7 +1858,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         until("live move events delivered", proc, final_event, timeout=2)
         race_reads = len(requests())
         wire.release()
-        show("27-live-race-caught-up-selected", moved, tile_y=final, selected=True, gaps=(original, intermediate))
+        show("27-live-race-caught-up-selected", moved, tile_y=final, selected="ring", gaps=(original, intermediate))
         quiet("coalesced burst", race_reads + 1)
         raced = wire.records()[race_start:]
         live["gated_burst"] = dict(host_events=5, reads=len(requests(raced)), sampled_revisions=[
@@ -1869,7 +1870,7 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         started = time.monotonic()
         # Use text without viewer shortcuts so the camera and selection stay put.
         window.xdo("type", "--clearmodifiers", "--delay", 4, "fuzzy ducks")
-        show("28-live-typing-read-only", moved, tile_y=final, selected=True)
+        show("28-live-typing-read-only", moved, tile_y=final, selected="ring")
         require(rpc(endpoint, "board.get", board=board) == moved, "typing changed a tile or board revision")
         live["typing_unchanged"] = True
 
@@ -1889,7 +1890,8 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
         show("30-live-unarchive-selection-cleared", visible, tile_y=final)
         started = time.monotonic()
         click_tile(final)
-        show("31-live-reselected", visible, tile_y=final, selected=True)
+        # This one takes the pick back, and the question leaves the keys to the board.
+        show("31-live-reselected", visible, tile_y=final, selected="selected")
         started = time.monotonic()
         require(rpc(endpoint, "object.delete", id=tile_id) == {}, "wrong v2 delete result")
         rpc(endpoint, "object.get", id=tile_id, error="not_found")
@@ -2414,14 +2416,14 @@ def drawer_state(window, image):
                 question=list(question), options=options, note=note, context=chips)
 
 
-def canvas_outline(image, width, height, least=12):
-    """What the selection's ring bounds. An option's Recommended has its color too, but no stroke of `least` px down,
+def canvas_outline(image, width, height, least=12, color="selected"):
+    """What the selection's ring bounds, or in `color` "ring" that of the tile that is typed in. An option's Recommended has its color too, but no stroke of `least` px down,
     as a side has."""
     region = image.crop((0, 0, width, height))
     mask = Image.new("L", region.size)
-    # The shadow of the toolbar or the Prompt can darken a part of it.
-    for shade in range(100, 68, -3):
-        accent = Image.new("RGB", region.size, tuple(round(v * shade / 100) for v in COLORS["selected"]))
+    # The shadow of the toolbar or the Prompt can darken a part of it. Darker, the gray ring is another tile's edge.
+    for shade in range(100, 68, -3) if color == "selected" else (100,):
+        accent = Image.new("RGB", region.size, tuple(round(v * shade / 100) for v in COLORS[color]))
         near = ImageChops.difference(region, accent).convert("L").point(lambda v: 255 if v <= 4 else 0)
         mask = ImageChops.lighter(mask, near)
     sides = []
@@ -2797,8 +2799,9 @@ def prove_device_pixels(box, display, viewer, endpoint, receipt):
             # Selecting a tile adds only the ring and handles. Its text and rounded corners stay in place.
             body = at("obj_body")
             x, y, w, h = body
+            # By its title: a click in the text of a note types there.
             window.xdo("mousemove", "--window", window.id, math.floor((x + w / 2) * scale),
-                       math.floor((y + h / 2) * scale), "click", 1)
+                       math.floor((y + 12) * scale), "click", 1)
             picked = shows("a click selects the body tile", lambda image: accent(image, body))
             window.xdo("key", "Escape")
             plain = shows("Escape clears the body tile", lambda image: not accent(image, body))
@@ -8069,17 +8072,19 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         finding("find-07w-slash-let-go-and-pressed-again-behind-the-keyboards-return-types-itself", rows=1,
                 filtered=True)
         press("Escape")
-        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
+        # On its title: on its text the keys would go into it.
+        title = window.width // 2, window.canvas_height // 2 - 87
+        act("mousemove", "--window", window.id, *title, "click", 1)
         board_view("find-07x-a-click-selects-the-far-note", selected=(300, 200))
         refocused("keydown", "space", "keyup", "space", "sleep", 0.02, "key", "g")
         act("mousemove", "--window", window.id, 20, 300, "click", 1)
         board_view("find-07y-space-let-go-before-g-behind-the-keyboards-return-a-click-selects-nothing")
-        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
+        act("mousemove", "--window", window.id, *title, "click", 1)
         board_view("find-07z-a-click-selects-the-far-note-again", selected=(300, 200))
         refocused("keydown", "space", "keydown", "x", "keyup", "space", "keyup", "x")
         act("mousemove", "--window", window.id, 20, 300, "click", 1)
         board_view("find-07za-space-let-go-before-x-behind-the-keyboards-return-a-click-selects-nothing")
-        act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
+        act("mousemove", "--window", window.id, *title, "click", 1)
         board_view("find-07zb-a-click-selects-the-far-note-once-more", selected=(300, 200))
         refocused("keydown", "space", "keydown", "ctrl", "keyup", "space", "keyup", "ctrl")
         act("mousemove", "--window", window.id, 20, 300, "click", 1)
@@ -8133,8 +8138,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         # the click too now, and a release after it waits for it. Live, then queued, each drag pans the far note by
         # (85, 35) px, there and back.
         x, y = window.width // 2, window.canvas_height // 2
-        # On its title: on its text the keys would go into it.
-        act("mousemove", "--window", window.id, x, y - 87, "click", 1)
+        act("mousemove", "--window", window.id, *title, "click", 1)
         board_view("find-07zl-a-click-selects-the-far-note", selected=(300, 200))
 
         def drag(dx, dy):
@@ -9044,14 +9048,14 @@ class CanvasEdits:
         x, y = self.origin
         return x + rect[0] + dx, y + rect[1] + dy
 
-    def look(self, label, rect, *, selected=True, knobs=None, drawer=False, stale=None, members=()):
+    def look(self, label, rect, *, selected=True, typed=False, knobs=None, drawer=False, stale=None, members=()):
         x, y = self.point(rect, 0, 0)
         w, h = rect[2:]
 
         def check(image):
             require(not scrimmed(self.window, image), "a modal is open")
             width = self.window.width - (300 if drawer else 0)
-            ring = canvas_outline(image, width, self.window.canvas_height)
+            ring = canvas_outline(image, width, self.window.canvas_height, color="ring" if typed else "selected")
             if selected:
                 # The ring of a shape runs 4 px clear of its own line.
                 require(ring is not None and any(max(abs(a - b) for a, b in zip(ring, (x - gap, y - gap, x + w + gap, y + h + gap)))
@@ -9595,7 +9599,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     # A new note is on the board at once and takes every key, also the board's own.
     create, made = run.create(current)
     rect = tuple(made["frame"][key] for key in "xywh")
-    run.look("02-new-note", rect)
+    run.look("02-new-note", rect, typed=True)
     letters = "q b e n h 1 /"
     before = ui_cpu_ms(pid)
     run.typed(letters)
@@ -9603,7 +9607,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     quiet(run.proc)
     perf["typing_ui_ms_per_key"] = round((ui_cpu_ms(pid) - before) / len(letters), 2)
     require(perf["typing_ui_ms_per_key"] < NOTES_UI_MS, f"typing took {perf['typing_ui_ms_per_key']} ms a key")
-    run.look("03-typed", rect)
+    run.look("03-typed", rect, typed=True)
     editing = perf["typing_idle"] = idle(pid)
     require(editing["cpu_ms"] <= calm["cpu_ms"] + IDLE_SLACK_MS * load_factor()
             and editing["slices"] <= 2 * calm["slices"] + IDLE_SLACK_SLICES * load_factor(),
@@ -9619,15 +9623,13 @@ def prove_notes_socket(run, wire, root, clipboard):
     _, empty = run.create(before)
     run.delete("a new note left empty goes again", "Escape", empty["id"], opening)
 
-    # A click in the text of the selected note types there, and a click elsewhere keeps it.
+    # A click in the text of a note types there, and a click elsewhere keeps it.
     spot, clear = run.point(NOTES_KEEP_FRAME, 9, 40), run.point(NOTES_CLEAR, 0, 0)
     before = run.snapshot()
     run.mouse(spot, "click", 1)
-    run.look("04-selected", NOTES_KEEP_FRAME)
-    time.sleep(.6)  # Two clicks close together are a double click, which selects a word.
-    run.mouse(spot, "click", 1)
+    run.look("04-a-click-types", NOTES_KEEP_FRAME, typed=True)
     run.typed("So ")
-    run.look("05-typed-where-it-was-clicked", NOTES_KEEP_FRAME)
+    run.look("05-typed-where-it-was-clicked", NOTES_KEEP_FRAME, typed=True)
     run.unchanged("typing in a note", before)
     note = run.note(NOTES_KEEP)
     run.mouse(clear, "click", 1)
@@ -9639,7 +9641,6 @@ def prove_notes_socket(run, wire, root, clipboard):
     # What is typed and taken back again writes nothing.
     before = run.snapshot()
     run.mouse(spot, "click", 1)
-    run.act("key", "Return")
     run.typed("xy")
     run.act("key", "--delay", 20, "BackSpace", "BackSpace", "Escape")
     run.unchanged("a text that is as it was", before)
@@ -9651,7 +9652,7 @@ def prove_notes_socket(run, wire, root, clipboard):
         agents = "agent 1" if label == "mine" else "agent 2"
         rpc(run.endpoint, "object.update", board=run.board, id=NOTES_KEEP, props=dict(markdown=agents))
         time.sleep(SETTLE_S)
-        run.look(f"07-changed-by-someone-else-{label}", NOTES_KEEP_FRAME)
+        run.look(f"07-changed-by-someone-else-{label}", NOTES_KEEP_FRAME, typed=True)
         before = run.snapshot()
         run.unchanged(f"two texts write nothing, {label}", before)
         if label == "mine":
@@ -9692,7 +9693,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     run.typed(" typed")
     until("the long note is read", run.proc, lambda: require(
         any(req["params"] == dict(board=run.board, id=NOTES_LONG) for req in reads()), "not yet"))
-    run.look("09-long-typed-at-its-end", NOTES_LONG_FRAME)
+    run.look("09-long-typed-at-its-end", NOTES_LONG_FRAME, typed=True)
     # What is typed after a paste stays after it, and leaving waits for the paste and then writes once.
     os.kill(owner.pid, signal.SIGSTOP)
     run.act("key", "ctrl+v")
@@ -9721,7 +9722,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     quiet(run.proc)
     perf["big_note_ui_ms_per_key"] = round((ui_cpu_ms(pid) - before) / 4, 1)
     require(perf["big_note_ui_ms_per_key"] < NOTES_UI_MS, f"a big note took {perf['big_note_ui_ms_per_key']} ms a key")
-    run.look("10-big-typed-at-its-end", NOTES_BIG_FRAME)
+    run.look("10-big-typed-at-its-end", NOTES_BIG_FRAME, typed=True)
     run.save_whole("big note edit", listed, opening, NOTES_BIG_TEXT + "!!!!!!")
 
     # A group's title and the text of a shape are typed in place too.
@@ -9729,7 +9730,7 @@ def prove_notes_socket(run, wire, root, clipboard):
     run.act("key", "e")
     run.act("key", "ctrl+a")
     run.typed("Crew")
-    run.look("11-group-title", NOTES_CREW_FRAME)
+    run.look("11-group-title", NOTES_CREW_FRAME, typed=True)
     crew = run.save("rename the group", run.note(NOTES_CREW), opening, keys=("Return",), title="Crew")
     run.undo("undo the rename", "ctrl+z", "undo", crew, lambda: run.holds("undo the rename", NOTES_CREW, title="Team"))
     run.mouse(run.point(NOTES_BOX_FRAME, 70, 1), "click", 1)
@@ -9749,7 +9750,7 @@ def prove_notes_socket(run, wire, root, clipboard):
             and row["frame"]["h"] >= 50, f"the box of a text does not follow it: {params}")
 
     note = run.note(NOTES_KEEP)
-    run.mouse(spot, "click", 1)
+    run.mouse(run.point(NOTES_KEEP_FRAME, 60, 10), "click", 1)
     gone = run.delete("delete the note", "Delete", NOTES_KEEP, opening)
     run.undo("undo the delete", "ctrl+z", "undo", gone,
              lambda: run.holds("undo the delete", NOTES_KEEP, markdown=note["props"]["markdown"]))
@@ -9861,7 +9862,7 @@ def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
         run.act("key", "--delay", 20, "Up", "ctrl+Left")
         run.typed("big ")
         run.act("key", "--delay", 20, "Home", *["shift+Right"] * 5)
-        run.look("03-five-characters-selected", TEXT_NOTE_FRAME)
+        run.look("03-five-characters-selected", TEXT_NOTE_FRAME, typed=True)
         run.typed("x")
         run.act("key", "--delay", 20, "Delete", "Down", "End", "ctrl+BackSpace")
         run.unchanged("editing in the middle of the text", current)
@@ -10206,7 +10207,7 @@ def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
             """Types in `xyz`, with the caret at its end."""
             run.mouse(run.point(TEXT_REFUSALS_FRAME, 80, 10), "click", 1)
             run.act("key", "e")
-            run.look(label, TEXT_REFUSALS_FRAME)
+            run.look(label, TEXT_REFUSALS_FRAME, typed=True)
 
         def back_by(label, asked, by):
             """Ctrl+A and Ctrl+C `by` seconds after `asked`: the cut `z` must be back by then."""
@@ -11233,12 +11234,12 @@ def prove_draw_tools_socket(run, wire, log):
         run.unchanged("host kept the agent's position after refusing Move", agent_snapshot)
     finally:
         wire.mute_events(False)
-    run.mouse(run.point(agent_frame, 30, 50), "click", 1)
+    run.mouse(run.point(agent_frame, 60, 10), "click", 1)
     run.look("draw-refused-move-still-armed", DRAW_LEFT_FRAME)
     pixels("refused-move-refreshed", (rejected_spot, "background"),
            (run.point(agent_frame, w - 10, h - 12), "body"))
     move_notice("refused-move", "v")
-    run.mouse(run.point(agent_frame, 30, 50), "click", 1)
+    run.mouse(run.point(agent_frame, 60, 10), "click", 1)
     run.look("draw-refused-move-disarmed", agent_frame, knobs=True)
     run.detail["refused_move"]["notice_visible_while_armed"] = True
     run.unchanged("refusal notice survives disarming Move", current)
@@ -13107,7 +13108,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
             return image
 
         look("note-links-fit")
-        pick_source = ("mousemove", "--window", window.id, links + 180, dy + 200, "click", 1)
+        pick_source = ("mousemove", "--window", window.id, links + 180, dy + 12, "click", 1)
         window.xdo(*pick_source)
         time.sleep(.3)
         picked = look("note-links-selected", source)

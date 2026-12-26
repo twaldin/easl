@@ -80,6 +80,7 @@ Each version's section is its GitHub release's notes.
 - The Prompt in Easl Desktop shows the question of the agent that it writes to, and no other's.
 - The handles of a selected tile in Easl Desktop do not show over a tile that covers it, and a press there goes to that tile.
 - One gray ring in Easl Desktop says where you type: the same for a note, a terminal, a page and a question. A selected question has one ring, not two.
+- One click in the text of a note in Easl Desktop types there, as in the Mac app. Esc leaves the text and keeps the note selected.
 
 ## 0.3.14
 

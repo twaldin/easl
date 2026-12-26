@@ -123,6 +123,11 @@ class Replay:
     def click(self, point):
         self.window.xdo("mousemove", "--window", self.window.id, *point, "click", 1)
 
+    def pick(self, point):
+        """Select the note at `point`: a click in its text types there, which Esc leaves."""
+        self.click(point)
+        self.press("Escape")
+
     def drag(self, start, end):
         move = ("mousemove", "--window", self.window.id)
         self.window.xdo(*move, *start, "mousedown", 1, "sleep", ".08", *move, *end, "sleep", ".08", "mouseup", 1)
@@ -185,13 +190,13 @@ class Replay:
         self.shot("01-stacking-before", self.note_pixels)
         overlap = (b[0] + b[2] // 4, b[1] + 40)
         self.shot("02-overlap-picks-front", lambda im: self.note_pixels(im, selected=(FRONT,)),
-                  lambda: self.click(overlap))
+                  lambda: self.pick(overlap))
         before = self.snapshot()
         trace = len(self.wire.records())
         self.press("Escape", "ctrl+shift+bracketleft", "ctrl+shift+bracketright")
         self.receipt["unselected_reorder_requests"] = self.no_writes(trace, before)
         self.shot("03-back-selected", lambda im: self.note_pixels(im, selected=(BACK,)),
-                  lambda: self.click((a[0] + 25, a[1] + 55)))
+                  lambda: self.pick((a[0] + 25, a[1] + 55)))
         original = self.notes()
 
         steps = (("04-bring-to-front", "ctrl+shift+bracketright", BACK),
@@ -203,7 +208,7 @@ class Replay:
         for label, key, top in steps:
             stacking = key.endswith(("bracketright", "bracketleft"))
             if stacking and top == FRONT:
-                self.click((a[0] + 25, a[1] + 55))
+                self.pick((a[0] + 25, a[1] + 55))
             prior = self.snapshot() if stacking else None
             trace = len(self.wire.records())
             self.press(key)
@@ -250,7 +255,7 @@ class Replay:
         click = (bx + bw // 2, by + bh - 9)
         require(click[1] > win.canvas_height, "hidden hit did not exercise the reclaimed footer")
         self.shot("14-hidden-pick-in-former-footer", lambda im: coach(im, True, selected=(FRONT,)),
-                  lambda: self.click(click))
+                  lambda: self.pick(click))
         self.receipt["chrome_and_selection_requests"] = self.no_writes(start, before)
 
         self.resize_note("15-hidden-resize-in-former-footer", hidden=True)
@@ -259,7 +264,7 @@ class Replay:
         self.camera = original
         self.shot("18-restored-home", lambda im: coach(im, False), lambda: self.press("Home"))
         self.shot("18a-restored-select", lambda im: coach(im, False, selected=(FRONT,)),
-                  lambda: self.click((b[0] + b[2] // 2, b[1] + b[3] - 9)))
+                  lambda: self.pick((b[0] + b[2] // 2, b[1] + b[3] - 9)))
         self.resize_note("18b-restored-resize", hidden=False)
         self.zoom_note("18c-restored-pointer-zoom", (win.width - 170, 220), hidden=False)
         self.camera = original

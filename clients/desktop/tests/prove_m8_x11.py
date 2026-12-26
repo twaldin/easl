@@ -272,7 +272,6 @@ class Replay(m7.Replay):
             self.click((left + right) // 2, (top + bottom) // 2)
             self.press("Escape", "Escape")
             self.did_not_write(start, baseline)
-            self.pick(*ids)
 
         cases = (
             ("Align Left", "x", 0, notes[:2]), ("Align Center", "x", .5, notes), ("Align Right", "x", 1, notes),
