@@ -1261,10 +1261,7 @@ impl Viewer {
         let Some((picture, since)) = &mut job.early else { return };
         let last = browsers.last.iter().position(|(board, id, _)| job.picture.is_none() && *board == job.board && *id == job.id);
         if last.is_some() {
-            let empty = picture.image.as_bytes(0).is_none_or(|bytes| {
-                let pixels = bytes.as_chunks::<4>().0;
-                pixels.iter().all(|pixel| *pixel == pixels[0])
-            });
+            let empty = super::web_page::empty(&picture.image);
             // The page draws on meanwhile.
             let _ = picture.painted.try_send(true);
             if empty && job.page.loading {

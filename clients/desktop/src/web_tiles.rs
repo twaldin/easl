@@ -43,6 +43,10 @@ const USED: Duration = Duration::from_secs(120);
 /// is open before the tiles say so that show what they looked like before.
 const PATIENCE: Duration = Duration::from_millis(700);
 const QUIET: Duration = Duration::from_secs(3);
+/// How often a page is drawn anew that was not done in time, and how long after the first time. Each
+/// further time comes after twice as long.
+const TRIES: u32 = 5;
+const PAUSE: Duration = Duration::from_secs(2);
 /// The heading of Swift's `HtmlKit.emptyTemplate`.
 const EMPTY: &str = "<h1 class=\"text-xl font-semibold\">Untitled</h1>";
 
@@ -73,6 +77,9 @@ struct Entry {
     label: Option<SharedString>,
     /// `label` is why it could not be drawn.
     failed: bool,
+    /// How often it was not done in time, and when it is drawn again.
+    tries: u32,
+    rests: Option<Instant>,
     memory: Memory,
     /// What a wheel can scroll in the page as `still` shows it. None: nobody asked the page.
     scrollers: Option<Vec<Scroller>>,
@@ -80,6 +87,15 @@ struct Entry {
     /// The user left the board since `still` was drawn: it shows until it has been drawn again, as a
     /// page can show more than its tile holds.
     again: bool,
+}
+
+impl Entry {
+    /// Has it wait for its next try, unless it had them all.
+    fn rests(&mut self) -> bool {
+        let again = self.tries < TRIES;
+        (self.tries, self.rests) = if again { (self.tries + 1, Some(Instant::now() + PAUSE * (1 << self.tries))) } else { (0, None) };
+        again
+    }
 }
 
 type Entries = HashMap<String, Entry>;
@@ -177,6 +193,8 @@ pub(super) struct WebTiles {
     /// What `entries` are of, and since when.
     place: Option<Place>,
     since: Option<Instant>,
+    /// When a tile that rests is drawn again.
+    wakes: Option<Instant>,
     entries: Entries,
     /// The boards that the user left, the last one last.
     left: Vec<(Place, Entries)>,
@@ -380,7 +398,8 @@ impl WebTiles {
         let changed = entry.rev < object.rev || entry.size != size || entry.again;
         let stale = changed
             || entry.still.as_ref().is_some_and(|still| still.scale.is_some_and(|drawn| drawn < scale - 0.01));
-        if undrawn && stale && self.absent.is_none() {
+        let rests = entry.rests.is_some_and(|until| Instant::now() < until);
+        if undrawn && stale && !rests && self.absent.is_none() {
             self.wanted.push(Wanted { id: object.id.clone(), size, scale, sharper: !changed, away });
         }
         let image = entry.still.as_ref().map(|still| still.image.clone());
@@ -388,7 +407,7 @@ impl WebTiles {
         let label = self.absent.clone().filter(|_| image.is_none() || entry.again)
             .or_else(|| entry.label.clone())
             .or_else(|| {
-                let old = entry.rev == 0 && self.since.is_some_and(|since| since.elapsed() > QUIET);
+                let old = (entry.rev == 0 || entry.tries > 0) && self.since.is_some_and(|since| since.elapsed() > QUIET);
                 (stale && (image.is_none() || old)).then(|| "Loading…".into())
             });
         Some(Art::Local(image, label))
@@ -459,7 +478,7 @@ impl WebTiles {
         let held: usize = self.entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum();
         let bare = |object: &&BoardObject| {
             super::image_tiles::rendered(&object.kind) && object.problem().is_none()
-                && self.entries.get(&object.id).is_none_or(|entry| entry.still.is_none() && entry.rev < object.rev)
+                && self.entries.get(&object.id).is_none_or(|entry| entry.still.is_none() && entry.rev < object.rev && entry.rests.is_none())
                 && !self.pictured.contains_key(&object.id) && !self.store.has(place.kept, &object.id)
         };
         let next = scene.on_board().filter(|object| object.drawable_frame().is_some()).filter(bare)
@@ -516,6 +535,7 @@ impl WebTiles {
             }
         }
         self.recall(window, cx);
+        self.wake(cx);
         // A tile's picture from afar can want it at another scale than the tile itself.
         self.wanted.sort_unstable_by(|one, other| one.away.total_cmp(&other.away).then(other.scale.total_cmp(&one.scale)));
         while self.jobs.len() < DRAWN && self.start(scene, window, cx) {}
@@ -602,6 +622,21 @@ impl WebTiles {
         true
     }
 
+    /// Has the next tile that rests drawn again when it has rested.
+    fn wake(&mut self, cx: &mut Context<Viewer>) {
+        let now = Instant::now();
+        let next = self.entries.values().filter_map(|entry| entry.rests).filter(|until| *until > now).min();
+        if next.is_none() || next == self.wakes {
+            return;
+        }
+        self.wakes = next;
+        let timer = cx.background_executor().timer(next.unwrap_or(now) - now);
+        cx.spawn(async move |viewer, cx| {
+            timer.await;
+            let _ = viewer.update(cx, |_, cx| cx.notify());
+        }).detach();
+    }
+
     /// Keeps what was drawn, and gives up what is out of view for it. Where even that is not room
     /// enough the tile keeps what it had, and is drawn again as small as it has to be.
     fn keep(&mut self, id: &str, size: [f64; 2], scale: Option<f64>, drawn: Drawn, mut gone: impl FnMut(Arc<RenderImage>)) {
@@ -609,9 +644,19 @@ impl WebTiles {
         let Some(entry) = self.entries.get_mut(id) else { return };
         (entry.size, entry.memory, entry.label, entry.again) = (size, drawn.memory, drawn.label, false);
         entry.failed = false;
+        if drawn.whole {
+            (entry.tries, entry.rests) = (0, None);
+        }
         (entry.rev, entry.key) = (drawn.rev, Some(drawn.key));
         let Some(image) = drawn.image else { return };
         let whole = drawn.whole;
+        // One that was not done in time is drawn again, and shows as it is where there is nothing better.
+        if !whole && entry.label.is_none() && entry.rests() {
+            (entry.key, entry.again) = (None, true);
+            if entry.still.is_some() {
+                return;
+            }
+        }
         entry.scrollers = Some(drawn.scrollers);
         let still = Still { image, scale, size: drawn.size };
         if still.bytes() > room {
@@ -619,17 +664,10 @@ impl WebTiles {
             return;
         }
         entry.seen = self.frame;
-        // One that was not done in time shows as it is, and gets more time now that there is something to see.
-        let slow = !whole && entry.label.is_none();
-        if slow && entry.still.is_none() {
-            (entry.key, entry.again) = (None, true);
-        }
         if let Some(old) = entry.still.replace(still) {
             gone(old.image);
         }
-        if let Some((place, entry)) = self.place.as_ref().zip(self.entries.get(id))
-            && (whole || slow && !self.store.has(place.kept, id))
-        {
+        if let Some((place, entry)) = self.place.as_ref().zip(self.entries.get(id)).filter(|_| whole) {
             self.put(place.kept, id, entry);
         }
         self.trim(gone);
@@ -694,6 +732,10 @@ impl WebTiles {
         if *fault == Fault::NoBrowser {
             self.absent = Some(trouble(fault));
         } else if let Some(entry) = self.entries.get_mut(id) {
+            if *fault == Fault::Slow && entry.rests() {
+                (entry.key, entry.label, entry.again) = (None, None, true);
+                return;
+            }
             (entry.rev, entry.size, entry.key, entry.again) = (rev, size, None, false);
             (entry.label, entry.failed) = (Some(trouble(fault)), true);
         }
@@ -759,7 +801,7 @@ impl WebTiles {
     pub(super) fn retry(&mut self) -> bool {
         let mut retry = self.absent.take().is_some();
         for entry in self.entries.values_mut().filter(|entry| entry.label.is_some()) {
-            (entry.rev, entry.label, entry.failed) = (0, None, false);
+            (entry.rev, entry.label, entry.failed, entry.rests) = (0, None, false, None);
             retry = true;
         }
         retry
@@ -770,7 +812,7 @@ impl WebTiles {
         if self.absent.is_some() {
             self.retry();
         } else if let Some(entry) = self.entries.get_mut(id) {
-            (entry.rev, entry.label, entry.failed) = (0, None, false);
+            (entry.rev, entry.label, entry.failed, entry.rests) = (0, None, false, None);
         }
     }
 
@@ -1476,16 +1518,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_page_that_is_not_done_in_time_shows_and_is_drawn_with_more_time_once() {
+    fn a_page_that_is_not_done_in_time_is_drawn_again_some_times_before_it_says_so() {
         let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. }, 1.);
+        let size = [body.w, body.h];
         let mut tiles = WebTiles::default();
-        assert_eq!(visit(&mut tiles, "a", "one"), (false, true));
-        let half = |tiles: &mut WebTiles| tiles.keep("obj_page", [body.w, body.h], Some(1.), Drawn { whole: false, ..drawn(64, 1) }, |_| ());
-        half(&mut tiles);
-        assert_eq!(visit(&mut tiles, "a", "one"), (true, true), "half a page stays");
-        assert!(tiles.entries["obj_page"].key.is_none(), "the same half is taken for the page");
-        half(&mut tiles);
-        assert_eq!(visit(&mut tiles, "a", "one"), (true, false), "a page that never is done is drawn over and over");
+        visit(&mut tiles, "a", "one");
+        tiles.keep("obj_page", size, Some(1.), drawn(64, 1), |_| ());
+        assert_eq!(visit(&mut tiles, "a", "two"), (true, true), "the board was opened again");
+        tiles.keep("obj_page", size, Some(1.), Drawn { whole: false, ..drawn(64, 2) }, |_| panic!("half a page is in the place of a whole one"));
+        let half = |tiles: &mut WebTiles| tiles.keep("obj_page", size, Some(1.), Drawn { whole: false, ..drawn(64, 1) }, |_| ());
+        let slow = |tiles: &mut WebTiles| tiles.fail("obj_page", 1, size, &Fault::Slow);
+        for (late, shows) in [(&half as &dyn Fn(&mut WebTiles), true), (&slow, false)] {
+            let mut tiles = WebTiles::default();
+            assert_eq!(visit(&mut tiles, "a", "one"), (false, true));
+            for _ in 0..TRIES {
+                late(&mut tiles);
+                assert_eq!(visit(&mut tiles, "a", "one"), (shows, false), "a busy machine gets no rest");
+                assert!(!tiles.entries["obj_page"].failed, "it gives up too soon");
+                tiles.entries.get_mut("obj_page").unwrap().rests = None;
+                assert_eq!(visit(&mut tiles, "a", "one"), (shows, true));
+            }
+            late(&mut tiles);
+            assert_eq!(visit(&mut tiles, "a", "one"), (shows, false), "it is drawn over and over");
+            assert_eq!(tiles.entries["obj_page"].failed, !shows);
+        }
     }
 
     #[cfg(unix)]

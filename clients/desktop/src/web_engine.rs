@@ -47,6 +47,8 @@ const BROWSER: &str = "EASL_BROWSER";
 const IDLE: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(60) };
 const LAUNCH: Duration = Duration::from_secs(20);
 const CALL: Duration = Duration::from_secs(10);
+/// The same for a tile's own page, which nobody waits for: a busy machine takes its time.
+const PATIENT_CALL: Duration = Duration::from_secs(40);
 #[cfg(unix)]
 const CLOSE: Duration = Duration::from_secs(2);
 /// A lasting profile is written as its browser closes: a browser that is killed loses the last
@@ -763,7 +765,11 @@ impl Client {
 }
 
 async fn settle(answer: Receiver<Answer>) -> Answer {
-    within(CALL, answer.recv()).await.ok_or(Fault::Slow)?.map_err(|_| Fault::Gone)?
+    settle_within(CALL, answer).await
+}
+
+async fn settle_within(limit: Duration, answer: Receiver<Answer>) -> Answer {
+    within(limit, answer.recv()).await.ok_or(Fault::Slow)?.map_err(|_| Fault::Gone)?
 }
 
 /// A browser that does not answer yet. It ends unless it becomes [`Started::ready`].
@@ -1000,7 +1006,7 @@ impl Page {
             target.as_object_mut().unwrap().remove(key);
         }
         client.post(None, "Target.createTarget", target);
-        let attached = within(CALL, attached.recv()).await;
+        let attached = within(PATIENT_CALL, attached.recv()).await;
         client.opening.lock().unwrap().remove(&context);
         let (send, events) = channel::bounded(EVENTS);
         let context = Mutex::new(Some(Ends::Context(context)));
@@ -1094,7 +1100,7 @@ impl Page {
         let answers: Vec<_> = calls.into_iter().chain(self.dress(view)).chain([("Runtime.runIfWaitingForDebugger", json!({}))])
             .map(|(method, params)| self.send(method, params)).collect();
         for answer in answers {
-            settle(answer).await?;
+            settle_within(PATIENT_CALL, answer).await?;
         }
         Ok(())
     }
@@ -1127,7 +1133,8 @@ impl Page {
     }
 
     pub(super) async fn call(&self, method: &str, params: Value) -> Answer {
-        self.lease.client.call(Some(&self.session), method, params).await
+        let own = matches!(*self.context.lock().unwrap(), Some(Ends::Context(_)));
+        settle_within(if own { PATIENT_CALL } else { CALL }, self.send(method, params)).await
     }
 
     /// A call that may take as long as it wants to. Its reply never comes, with an error, once the

@@ -97,7 +97,7 @@ const SCROLLBARS: &str = "<style>:where(html) { scrollbar-color: #8888 transpare
 /// The app's own fonts, which the browser finds nowhere else.
 static FACES: LazyLock<String> = LazyLock::new(|| {
     FONTS.iter().map(|(file, family, weight, style, _)| format!(
-        "@font-face{{font-family:\"{family}\";font-weight:{weight};font-style:{style};src:url(/kit/fonts/{file})}}"
+        "@font-face{{font-family:\"{family}\";font-weight:{weight};font-style:{style};font-display:swap;src:url(/kit/fonts/{file})}}"
     )).collect()
 });
 
@@ -1179,6 +1179,31 @@ struct Opened {
     label: Option<SharedString>,
 }
 
+/// Has a page draw all that it has, if told to wait for that, and says what that is: its fonts, its images
+/// and how it starts to move are there only some time after it says that it has drawn.
+const DRAWN_ALL: &str = r#"(async (wait) => {
+  const page = document.documentElement;
+  const soon = (work, ms) => Promise.race([Promise.allSettled(work), new Promise((done) => setTimeout(done, ms))]);
+  if (wait) {
+    page.getBoundingClientRect();
+    await soon([document.fonts.ready], 20000);
+    await soon([...document.images].filter((image) => image.complete || image.loading !== 'lazy').map((image) => image.decode()), 5000);
+    await soon(document.getAnimations().filter((one) => Number.isFinite(one.effect?.getComputedTiming().endTime)).map((one) => one.finished), 2000);
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+  }
+  page.getBoundingClientRect();
+  const images = [...document.images].filter((image) => image.complete).length;
+  return [document.fonts.status, images, page.innerHTML.length, page.scrollHeight].join();
+})"#;
+
+/// Whether a picture has one color all over.
+pub(super) fn empty(image: &RenderImage) -> bool {
+    image.as_bytes(0).is_none_or(|bytes| {
+        let pixels = bytes.as_chunks::<4>().0;
+        pixels.iter().all(|pixel| *pixel == pixels[0])
+    })
+}
+
 /// Opens the tile's page and starts loading it.
 async fn open(
     lease: Lease, source: Source, object: Object, view: View, memory: Memory, acts: Option<Acts>,
@@ -1222,11 +1247,24 @@ pub(super) async fn still(
     let opened = open(engine.lease(display).await?, source, object, view, memory, None, label).await?;
     let Opened { session, label, .. } = opened;
     let take = async |page: &Page| {
-        let image = page.capture().await?;
-        Ok((image, if html { Scrolled::read(page).await?.parts } else { Vec::new() }))
+        if !html {
+            return Ok((page.capture().await?, Vec::new(), true));
+        }
+        let mut turn = 0;
+        loop {
+            turn += 1;
+            let before = page.evaluate(&format!("{DRAWN_ALL}(true)")).await?;
+            let image = page.capture().await?;
+            let after = page.evaluate(&format!("{DRAWN_ALL}(false)")).await?;
+            // One that changed under the camera is taken again. A page that never rests is as it is.
+            if before == after || turn == 3 {
+                let whole = after.as_str().is_none_or(|all| all.starts_with("loaded"));
+                return Ok((image, Scrolled::read(page).await?.parts, whole));
+            }
+        }
     };
     let settle = if shown || !html { PATIENT_SETTLE } else { SETTLE };
-    let Some(((image, scrollers), ready)) = shot(&session, settle, looks, take).await? else { return Ok(None) };
+    let Some(((image, scrollers, all), ready)) = shot(&session, settle, looks, take).await? else { return Ok(None) };
     if ready.is_some_and(|ready| ready.failed) {
         return Err(Fault::Refused(NO_VIDEO.into()));
     }
@@ -1234,7 +1272,11 @@ pub(super) async fn still(
         // There is no more than its black ground.
         return Err(Fault::Slow);
     }
-    Ok(Some(Drawn { rev, key, image: Some(image), whole: ready.is_some() && label.is_none(), size, label, memory, scrollers }))
+    let whole = all && ready.is_some() && label.is_none();
+    if html && !whole && empty(&image) {
+        return Err(Fault::Slow);
+    }
+    Ok(Some(Drawn { rev, key, image: Some(image), whole, size, label, memory, scrollers }))
 }
 
 /// A tile's page, for a picture of its board.
