@@ -227,12 +227,36 @@ class Tile:
             return dict(texts=texts)
         return check
 
+    def unstaged(self, row):
+        """The row no longer says that it is staged, which it does until the tile was read again."""
+        def check(im):
+            x, y, w, _ = self.proof.rect(self.id)
+            _, at = self.spot(row)
+            lines = list(m11.m10.text_lines(im, tuple(map(round, (x + 8, at - 9, x + w - 2, at + 9)))))
+            text = " ".join(line for line, _ in lines).lower()
+            require("stage" in text and "staged" not in text and "unstage" not in text, f"row {row} says {lines}")
+            return dict(unstaged=row)
+        return check
+
     def viewed(self):
         return self.proof.objects()[self.id]["props"].get("viewed")
 
 
 def notice(proof, text):
-    return lambda im: m11.reading(im, m13.footer(proof.window), text)
+    """The footer says it for some seconds only, so it is looked at before git and before the tile, which is read again.
+    Reading takes the longest, so each picture is read once, and all that it said is told if `text` never came."""
+    said = {}
+
+    def check(im):
+        crop = m13.footer(proof.window)
+        shown = im.crop(crop).tobytes()
+        if shown not in said:
+            said[shown] = list(m11.m10.text_lines(im, crop))
+        try:
+            return dict(text=text, bounds=m11.words(im, crop, text, lines=said[shown]))
+        except AssertionError as error:
+            raise AssertionError(f"{error}, of all that it said: {[line for lines in said.values() for line, _ in lines]}")
+    return check
 
 
 def unchanged_objects(proof, before):
@@ -246,15 +270,16 @@ def prove_keys(proof, repo, tile):
     tile.click(first)
     proof.shot("current-hunk", lambda im: {**tile.offers(first)(im), **tile.current(first)(im)})
     proof.press("s")
+    proof.shot("said-staged", notice(proof, "Staged."))
     repo.check(proof, "key_stage", index={"alpha.txt": numbered(5)})
-    proof.shot("staged", lambda im: {**tile.offers(first)(im), **tile.says(first, "staged", "Unstage")(im),
-                                     **notice(proof, "Staged.")(im)})
+    proof.shot("staged", lambda im: {**tile.offers(first)(im), **tile.says(first, "staged", "Unstage")(im)})
     proof.press("s")
     proof.shot("already-staged", notice(proof, "Already staged."))
     repo.check(proof, "key_stage_twice")
     proof.press("u")
+    proof.shot("said-unstaged", notice(proof, "Unstaged."))
     repo.check(proof, "key_unstage", index={"alpha.txt": numbered()})
-    proof.shot("unstaged", lambda im: {**tile.says(first, "Stage")(im), **notice(proof, "Unstaged.")(im)})
+    proof.shot("unstaged", tile.unstaged(first))
     proof.press("j")
     proof.shot("next-hunk", tile.offers(second))
     proof.press("s")
@@ -277,12 +302,13 @@ def prove_keys(proof, repo, tile):
     proof.press("r")
     proof.shot("asked-again", tile.offers(third, asked=True))
     proof.press("ctrl+BackSpace")
+    proof.shot("said-discarded", notice(proof, "Discarded."))
     repo.check(proof, "key_discard", tree={"alpha.txt": numbered(5, 30)})
     # The hunk before it is current now, and the tile did not scroll.
-    proof.shot("discarded", lambda im: {**tile.offers(second)(im), **notice(proof, "Discarded.")(im)})
+    proof.shot("discarded", tile.offers(second))
     proof.press("ctrl+z")
-    repo.check(proof, "undo_discard", tree={"alpha.txt": numbered(*EDITS)})
     proof.shot("undone", notice(proof, "Undone."))
+    repo.check(proof, "undo_discard", tree={"alpha.txt": numbered(*EDITS)})
     proof.press("ctrl+shift+z")
     repo.check(proof, "redo_discard", tree={"alpha.txt": numbered(5, 30)})
     proof.press("ctrl+z")
@@ -333,8 +359,8 @@ def prove_buttons(proof, repo, tile, others):
         held = repo.tree[path]
         repo.check(proof, f"discard_{name}_file", tree={path: wanted})
         proof.press("ctrl+z")
-        repo.check(proof, f"undo_discard_{name}_file", tree={path: held})
         proof.shot(f"undone-{name}-file", notice(proof, "Undone."))
+        repo.check(proof, f"undo_discard_{name}_file", tree={path: held})
 
 
 def prove_quick(proof, repo, others):
@@ -348,6 +374,7 @@ def prove_quick(proof, repo, others):
     proof.shot("both-say-staged", lambda im: {**others.says(others.header(ODD, 1), "staged")(im),
                                              **others.says(others.header("zed new.txt", 1), "staged", "Unstage")(im)})
     proof.press("ctrl+z", "ctrl+z")
+    proof.shot("both-undone", notice(proof, "Undone."))
     repo.check(proof, "undo_both", index={ODD: BASE[ODD], "zed new.txt": None})
 
 
@@ -477,40 +504,41 @@ def prove_stale(proof, repo, tile, label):
     both = numbered(5, extra=[(12, "an agent's line")])
     repo.check(proof, f"{label}_stage_after_reload", index={"alpha.txt": both})
     proof.press("ctrl+z")
+    proof.shot(f"{label}-said-undone", notice(proof, "Undone."))
     repo.check(proof, f"{label}_undo_after_reload", index={"alpha.txt": numbered()})
-    proof.shot(f"{label}-undone-after-reload", notice(proof, "Undone."))
+    proof.shot(f"{label}-undone-after-reload", tile.unstaged(first))
 
     # Staging is undone after the file has gone on.
     tile.click(first)
     proof.press("s")
+    proof.shot(f"{label}-staged-before-edit", notice(proof, "Staged."))
     repo.check(proof, f"{label}_stage_before_edit", index={"alpha.txt": both})
     edited = changed + "edited on\n"
     repo.write(repo.root, "alpha.txt", edited)
-    proof.shot(f"{label}-staged-before-edit", notice(proof, "Staged."))
     proof.press("ctrl+z")
-    repo.check(proof, f"{label}_undo_stage_after_edit", index={"alpha.txt": numbered()}, tree={"alpha.txt": edited})
     proof.shot(f"{label}-undone-after-edit", notice(proof, "Undone."))
+    repo.check(proof, f"{label}_undo_stage_after_edit", index={"alpha.txt": numbered()}, tree={"alpha.txt": edited})
 
     # The undo of a discard over newer work is refused, then gone past, and still there for later, after the
     # undo of an older stage in the same file.
     tile.click(tile.header("alpha.txt", 2), 1)
-    repo.check(proof, f"{label}_stage_older", index={"alpha.txt": numbered(30)})
     proof.shot(f"{label}-staged-older", notice(proof, "Staged."))
+    repo.check(proof, f"{label}_stage_older", index={"alpha.txt": numbered(30)})
     tile.click(first)
     proof.press("r")
     proof.shot(f"{label}-asked-before-newer", tile.offers(first, asked=True))
     proof.press("ctrl+BackSpace")
+    proof.shot(f"{label}-discarded-before-newer", notice(proof, "Discarded."))
     left = numbered(30, 55) + "edited on\n"
     repo.check(proof, f"{label}_discard_before_newer", tree={"alpha.txt": left})
     newer = left + "newer\n"
     repo.write(repo.root, "alpha.txt", newer)
-    proof.shot(f"{label}-discarded-before-newer", notice(proof, "Discarded."))
     proof.press("ctrl+z")
     proof.shot(f"{label}-undo-refused", notice(proof, "File changed."))
     repo.check(proof, f"{label}_undo_refused", tree={"alpha.txt": newer})
     proof.press("ctrl+z")
-    repo.check(proof, f"{label}_undo_goes_past", index={"alpha.txt": numbered()})
     proof.shot(f"{label}-undo-went-past", notice(proof, "Undone."))
+    repo.check(proof, f"{label}_undo_goes_past", index={"alpha.txt": numbered()})
     repo.write(repo.root, "alpha.txt", left)
     proof.press("ctrl+z")
     repo.check(proof, f"{label}_undo_tried_later", tree={"alpha.txt": edited})
@@ -531,11 +559,11 @@ def prove_ssh(proof, repo, tile, others, calls):
     proof.press("r")
     proof.shot("ssh-asked", tile.offers(first, asked=True))
     proof.press("ctrl+BackSpace")
-    repo.check(proof, "ssh_discard", tree={"alpha.txt": numbered(30, 55)})
     proof.shot("ssh-discarded", notice(proof, "Discarded."))
+    repo.check(proof, "ssh_discard", tree={"alpha.txt": numbered(30, 55)})
     proof.press("ctrl+z")
-    repo.check(proof, "ssh_undo", tree={"alpha.txt": numbered(*EDITS)})
     proof.shot("ssh-undone", notice(proof, "Undone."))
+    repo.check(proof, "ssh_undo", tree={"alpha.txt": numbered(*EDITS)})
     others.hover(new, "ssh-hover-file")
     others.click(new, 1)
     repo.check(proof, "ssh_stage_untracked", index={"zed new.txt": TREE["zed new.txt"]})
