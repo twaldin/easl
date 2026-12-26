@@ -1,6 +1,6 @@
-use super::{Viewer, board_tabs::BoardKey, canvas_edit::Selection};
+use super::{Viewer, board_tabs::BoardKey, canvas_edit::Selection, placement::{Near, free_slot, taken}};
 use crate::{clipboard, text_input::clipboard_request_id};
-use easl_desktop::{BatchEdit, Camera, ClipboardObject, EditAction, Frame, Host, Kind, PasteObject, Scene, TransportError};
+use easl_desktop::{BatchEdit, BoardObject, ClipboardObject, EditAction, Frame, Host, Kind, PasteObject, Scene, TransportError};
 use gpui::{Context, SharedString, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,7 +18,6 @@ use std::{
 
 const FORMAT: &str = "easl-canvas:1\n";
 const NATIVE_FORMAT: &str = if cfg!(windows) { "easl-canvas:1\r\n" } else { FORMAT };
-const OFFSET: f64 = 28.;
 const UNAVAILABLE: &str = "Board editing is unavailable.";
 const NOT_OBJECTS: &str = "The clipboard does not contain easl objects.";
 const PASTE_SUPERSEDED: &str = "Paste cancelled by a newer copy. Paste again.";
@@ -753,23 +752,9 @@ struct CanvasCopy {
     digest: ClipboardDigest,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PastePayload {
-    digest: ClipboardDigest,
-    source: Option<u64>,
-}
-
-#[derive(Clone, Copy)]
-struct Cascade {
-    scope: (u64, u64),
-    payload: PastePayload,
-    delta: [f64; 2],
-}
-
 #[derive(Default)]
 pub(super) struct CanvasPaste {
     request: u64,
-    last: Option<Cascade>,
     copy: Option<CanvasCopy>,
     copy_notice: Option<(u64, SharedString)>,
     cancelled: Option<PasteCancellation>,
@@ -788,7 +773,7 @@ enum PasteProblem {
     Superseded(u64),
 }
 
-type PreparedPaste = Result<(PastePlan, Option<Cascade>), PasteProblem>;
+type PreparedPaste = Result<PastePlan, PasteProblem>;
 
 enum PasteCompletion {
     Edit(EditAction),
@@ -805,10 +790,7 @@ impl CanvasPaste {
         }
         let duplicate = context.copy_sequence.is_none();
         Some(match context.check_copy(latest).and(prepared) {
-            Ok((plan, cascade)) if !plan.objects.is_empty() => {
-                if !duplicate {
-                    self.last = cascade;
-                }
+            Ok(plan) if !plan.objects.is_empty() => {
                 PasteCompletion::Edit(EditAction::Batch {
                     rev: revision,
                     edit: BatchEdit::Paste {
@@ -818,20 +800,14 @@ impl CanvasPaste {
                     },
                 })
             }
-            Ok((plan, _)) => {
-                if !duplicate {
-                    self.last = None;
-                }
+            Ok(plan) => {
                 let message = if duplicate { "No objects to duplicate." } else { "No objects to paste." };
                 PasteCompletion::Notice(plan.skipped.notice(message).into())
             }
             Err(PasteProblem::Failed(problem)) if duplicate => {
                 PasteCompletion::Notice(format!("Duplicate failed: {problem}").into())
             }
-            Err(PasteProblem::Failed(problem)) => {
-                self.last = None;
-                PasteCompletion::Notice(problem.into())
-            }
+            Err(PasteProblem::Failed(problem)) => PasteCompletion::Notice(problem.into()),
             Err(PasteProblem::Superseded(sequence)) => PasteCompletion::Superseded(sequence),
         })
     }
@@ -886,11 +862,13 @@ struct PasteContext {
     board: String,
     board_key: Option<BoardKey>,
     group: Option<String>,
-    camera: Camera,
-    viewport: Frame,
+    /// What the window shows of the board.
+    view: Frame,
+    /// What a new tile keeps clear of, and everything that is drawn.
+    taken: Vec<Frame>,
+    drawn: Vec<Frame>,
     /// Where a context menu asked for the paste.
     here: Option<[f64; 2]>,
-    last: Option<Cascade>,
     copy: Option<CanvasCopy>,
     copy_sequence: Option<u64>,
 }
@@ -914,42 +892,34 @@ impl PasteContext {
 
     fn prepare_clipboard(
         &self, text: &str, root: &ClipboardRoot<'_>, current_copy: u64,
-    ) -> Result<(PastePlan, Option<Cascade>), &'static str> {
+    ) -> Result<PastePlan, &'static str> {
         let clipboard = decode(text)?;
-        let digest = clipboard_digest(text);
-        let source = self.copy.as_ref().filter(|copy| {
-            Some(&copy.board) == self.board_key.as_ref() && copy.sequence == current_copy && copy.digest == digest
-        }).map(|copy| copy.sequence);
-        let mut plan = PastePlan::from_clipboard(clipboard, self.group.as_deref(), root, source.is_some())?;
-        let payload = PastePayload { digest, source };
-        let (delta, cascade) = self.placement(&plan, Some(payload));
-        plan.translate(delta)?;
-        Ok((plan, cascade))
+        let here = self.copy.as_ref().is_some_and(|copy| {
+            Some(&copy.board) == self.board_key.as_ref() && copy.sequence == current_copy && copy.digest == clipboard_digest(text)
+        });
+        let mut plan = PastePlan::from_clipboard(clipboard, self.group.as_deref(), root, here)?;
+        plan.translate(self.placement(&plan, here))?;
+        Ok(plan)
     }
 
-    fn placement(&self, plan: &PastePlan, payload: Option<PastePayload>) -> ([f64; 2], Option<Cascade>) {
-        let Some(bounds) = plan.bounds else { return ([0.; 2], None) };
-        let same_board = payload.as_ref().is_none_or(|payload| payload.source.is_some());
-        let visible = |delta| plan.objects.iter().any(|object| {
-            object.kind != "group"
-                && self.camera.screen_frame(translated(object.frame, delta)).intersects(self.viewport)
+    /// How far to move what `plan` pastes: to where a menu asked for it, or else into a free slot as a new tile,
+    /// beside the originals where they are `here` on the board and in view.
+    fn placement(&self, plan: &PastePlan, here: bool) -> [f64; 2] {
+        let Some(bounds) = plan.bounds else { return [0.; 2] };
+        let [x, y] = self.here.unwrap_or_else(|| {
+            let (size, view) = ([bounds.w, bounds.h], self.view);
+            let near = if here && plan.objects.iter().any(|object| object.frame.intersects(view)) {
+                Near::Tile(bounds)
+            } else {
+                Near::Corner([view.x + (view.w - size[0]) / 2., view.y + (view.h - size[1]) / 2.])
+            };
+            // A tile may cover a drawing, but a copy of a drawing must not lie on its original.
+            let drawings = plan.objects.iter().all(|object| matches!(object.kind.as_str(), "arrow" | "shape"));
+            let taken = if drawings { &self.drawn } else { &self.taken };
+            let slot = free_slot(size, near, taken, Some(view));
+            [slot.x, slot.y]
         });
-        let prior = payload.and_then(|payload| {
-            self.last.as_ref().filter(|last| last.scope == self.scope && last.payload == payload)
-        });
-        let delta = if let Some([x, y]) = self.here {
-            [x - bounds.x, y - bounds.y]
-        } else if let Some(prior) = prior.filter(|prior| visible(prior.delta)) {
-            prior.delta.map(|d| d + OFFSET)
-        } else if prior.is_none() && same_board && visible([0.; 2]) {
-            [OFFSET; 2]
-        } else {
-            let center = self.camera.world([
-                self.viewport.x + self.viewport.w / 2., self.viewport.y + self.viewport.h / 2.,
-            ]);
-            [center[0] - (bounds.x + bounds.w / 2.), center[1] - (bounds.y + bounds.h / 2.)]
-        };
-        (delta, payload.map(|payload| Cascade { scope: self.scope, payload, delta }))
+        [x - bounds.x, y - bounds.y]
     }
 }
 
@@ -1079,6 +1049,8 @@ impl Viewer {
             return None;
         };
         let (epoch, board) = (scene.epoch, scene.board.clone());
+        let taken = taken(scene, self.entered_group.as_deref(), None);
+        let drawn = scene.on_board().filter(|object| object.kind != Kind::Group).filter_map(BoardObject::drawable_frame).collect();
         self.canvas_paste.request += 1;
         Some(PasteContext {
             request: self.canvas_paste.request,
@@ -1086,10 +1058,10 @@ impl Viewer {
             board,
             board_key: self.board_tabs.active_key().cloned(),
             group: self.entered_group.clone(),
-            camera: self.camera,
-            viewport: self.navigation_viewport(window),
+            view: self.board_view(window),
+            taken,
+            drawn,
             here: self.here.take(),
-            last: self.canvas_paste.last,
             copy: self.canvas_paste.copy.clone(),
             copy_sequence,
         })
@@ -1188,9 +1160,8 @@ impl Viewer {
                 let live = read_sources(host, context.scope.1, sources, true, || true).await?;
                 let mut plan = PastePlan::duplicate(live, skipped, context.group.as_deref())
                     .map_err(str::to_owned)?;
-                let (delta, _) = context.placement(&plan, None);
-                plan.translate(delta).map_err(str::to_owned)?;
-                Ok((plan, None))
+                plan.translate(context.placement(&plan, true)).map_err(str::to_owned)?;
+                Ok(plan)
             }.await;
             (context, prepared.map_err(PasteProblem::Failed))
         });
@@ -1265,8 +1236,8 @@ mod tests {
     fn paste_context(request: u64, sequence: u64) -> PasteContext {
         PasteContext {
             request, scope: (1, 1), board: "brd_same".into(), board_key: None,
-            group: None, camera: Camera::default(), viewport: Frame { x: 0., y: 0., w: 500., h: 250. },
-            here: None, last: None, copy: None, copy_sequence: Some(sequence),
+            group: None, view: Frame { x: 0., y: 0., w: 500., h: 250. }, taken: Vec::new(), drawn: Vec::new(),
+            here: None, copy: None, copy_sequence: Some(sequence),
         }
     }
 
@@ -1386,8 +1357,8 @@ mod tests {
         let root = ClipboardRoot::new("/board", false);
         let mut context = PasteContext {
             request: 1, scope: (1, 1), board: "brd_same".into(), board_key: Some(board.clone()),
-            group: None, camera: Camera::default(), viewport: Frame { x: 0., y: 0., w: 500., h: 250. },
-            here: None, last: None, copy: None, copy_sequence: Some(7),
+            group: None, view: Frame { x: 0., y: 0., w: 500., h: 250. }, taken: Vec::new(), drawn: Vec::new(),
+            here: None, copy: None, copy_sequence: Some(7),
         };
         let assert_foreign = |plan: PastePlan, header| {
             let [html, browser, code] = plan.objects.as_slice() else { panic!("expected three foreign tiles") };
@@ -1399,9 +1370,10 @@ mod tests {
             assert_eq!(html.frame.x, 210.);
         };
 
-        assert_foreign(context.prepare_clipboard(&text, &root, 7).unwrap().0, "<p>Draft</p>");
+        assert_foreign(context.prepare_clipboard(&text, &root, 7).unwrap(), "<p>Draft</p>");
         context.copy = Some(CanvasCopy { sequence: 7, board, digest: clipboard_digest(&text) });
-        let (plan, _) = context.prepare_clipboard(&text, &root, 7).unwrap();
+        context.taken = vec![Frame { x: 12., y: 14., w: 80., h: 50. }];
+        let plan = context.prepare_clipboard(&text, &root, 7).unwrap();
         let [html, pasted_browser, pasted_code, pasted_image] = plan.objects.as_slice() else {
             panic!("expected four same-board tiles");
         };
@@ -1410,15 +1382,15 @@ mod tests {
         assert_eq!(Value::Object(pasted_browser.props.clone()), browser);
         assert_eq!(Value::Object(pasted_code.props.clone()), code);
         assert_eq!(Value::Object(pasted_image.props.clone()), image);
-        assert_eq!(html.frame.x, 40.);
+        assert_eq!(html.frame.x, 116., "beside the originals");
         assert_eq!(plan.skipped.notice("Pasted objects."), "Pasted objects.");
 
-        assert_foreign(context.prepare_clipboard(&text.replace("Draft", "Changed"), &root, 7).unwrap().0, "<p>Changed</p>");
-        assert_foreign(context.prepare_clipboard(&text, &root, 8).unwrap().0, "<p>Draft</p>");
+        assert_foreign(context.prepare_clipboard(&text.replace("Draft", "Changed"), &root, 7).unwrap(), "<p>Changed</p>");
+        assert_foreign(context.prepare_clipboard(&text, &root, 8).unwrap(), "<p>Draft</p>");
         context.board_key = Some(board_key("host-a", "brd_other"));
-        assert_foreign(context.prepare_clipboard(&text, &root, 7).unwrap().0, "<p>Draft</p>");
+        assert_foreign(context.prepare_clipboard(&text, &root, 7).unwrap(), "<p>Draft</p>");
         context.board_key = Some(board_key("host-b", "brd_same"));
-        assert_foreign(context.prepare_clipboard(&text, &root, 7).unwrap().0, "<p>Draft</p>");
+        assert_foreign(context.prepare_clipboard(&text, &root, 7).unwrap(), "<p>Draft</p>");
     }
 
     #[test]
@@ -1601,35 +1573,27 @@ mod tests {
     }
 
     #[test]
-    fn placement_cascades_and_resets_for_fresh_clipboard_text_and_board_openings() {
-        let raw = format!("{FORMAT}{}", json!({"objects": [object("obj_note", "note", json!({"markdown": "Example"}))]}));
-        let payload = |text: &str, source| Some(PastePayload { digest: clipboard_digest(text), source });
-        let plan = external(&raw, None);
-        let viewport = Frame { x: 4., y: 18., w: 500., h: 250. };
-        let mut context = PasteContext {
-            request: 1, scope: (1, 1), board: "brd_same".into(), board_key: None, group: None,
-            camera: Camera::default(), viewport, here: None, last: None, copy: None, copy_sequence: Some(1),
+    fn a_copy_lands_in_a_free_place_as_a_new_tile_and_never_on_its_original() {
+        let plan = |kind: &str, props: Value| {
+            external(&format!("{FORMAT}{}", json!({"objects": [object("obj_one", kind, props)]})), None)
         };
-        let (first, last) = context.placement(&plan, payload(&raw, Some(1)));
-        assert_eq!(first, [28., 28.]);
-        context.last = last;
-        assert_eq!(context.placement(&plan, payload(&raw, Some(1))).0, [56., 56.]);
-        assert_eq!(context.placement(&plan, None).0, [28., 28.]);
+        let note = plan("note", json!({"markdown": "Example"}));
+        let original = Frame { x: 12., y: 14., w: 80., h: 50. };
+        let mut context = paste_context(1, 1);
+        context.view = Frame { x: -100., y: -100., w: 1000., h: 600. };
+        (context.taken, context.drawn) = (vec![original], vec![original]);
+        assert_eq!(context.placement(&note, true), [104., 0.], "beside it");
+        context.taken.push(translated(original, [104., 0.]));
+        assert_eq!(context.placement(&note, true), [0., 74.], "and the next copy below it");
+        assert_eq!(context.placement(&note, false), [348., 161.], "in the middle of another board");
+        context.view.x = 5000.;
+        assert_eq!(context.placement(&note, true), [5448., 161.], "and of a view that is elsewhere");
+        context.here = Some([500., 60.]);
+        assert_eq!(context.placement(&note, true), [488., 46.], "or where the menu was opened");
 
-        let changed = raw.replace("Example", "Another");
-        assert_eq!(context.placement(&external(&changed, None), payload(&changed, Some(1))).0, first);
-        context.scope = (1, 2);
-        assert_eq!(context.placement(&plan, payload(&raw, Some(1))).0, first);
-
-        let (cross_board, last) = context.placement(&plan, payload(&raw, None));
-        assert_eq!(cross_board, [202., 104.]);
-        context.last = last;
-        assert_eq!(context.placement(&plan, payload(&raw, None)).0, [230., 132.]);
-
-        context.last = None;
-        context.camera.pan([-850., -400.]);
-        let (offscreen, _) = context.placement(&plan, payload(&raw, Some(1)));
-        assert_eq!(offscreen, [1052., 504.]);
+        // An outline takes no room of a new tile, but a copy of one would not show there.
+        (context.here, context.view.x, context.taken) = (None, -100., Vec::new());
+        assert_eq!(context.placement(&plan("shape", json!({"kind": "rect"})), true), [104., 0.]);
     }
 
     #[test]

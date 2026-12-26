@@ -30,6 +30,13 @@ LEAVE = "ctrl+shift+Escape"
 TRAY_WRITES = {"tray.stage", "tray.unstage", "tray.drain", "tray.commit"}
 
 
+def clear_of(tiles, others):
+    """Whether none of `tiles` lies on a tile or group of `others`."""
+    others = [o["frame"] for o in others if o["type"] not in ("arrow", "shape")]
+    return not any(a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"] and a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
+                   for a in (tile["frame"] for tile in tiles) for b in others)
+
+
 def fixtures(box):
     root = box.cwd
     tracked = root / "review.txt"
@@ -464,7 +471,8 @@ class Replay:
                 a, b = original["frame"], duplicate["frame"]
                 require((a["w"], a["h"]) == (b["w"], b["h"]), "paste resized a note")
                 offsets.add(tuple(round(b[k] - a[k], 3) for k in "xy"))
-            require(len(offsets) == 1 and all(v > 0 for v in next(iter(offsets))), f"paste did not offset the selection: {offsets}")
+            require(len(offsets) == 1, f"paste moved the notes apart: {offsets}")
+            require(clear_of(new.values(), before.values()), f"paste landed on a tile: {offsets}")
             return new, next(iter(offsets))
 
         pasted, offset = self.wait("paste made only offset notes", copies)
