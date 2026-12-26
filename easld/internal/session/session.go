@@ -70,9 +70,10 @@ type Manager struct {
 	Env []string
 	// Timeout bounds each zmx call.
 	Timeout time.Duration
-	// PathTimeout bounds the interactive login shell a command's PATH is asked of
-	// (interactivePath); 0 is 5 s.
+	// PathTimeout bounds how long a start waits for the interactive login shell that a command's
+	// PATH is asked of (interactivePath); 0 is 5 s.
 	PathTimeout time.Duration
+	paths       shellPaths
 
 	// mu serializes spawn and kill, so two spawns of one tile can't both create its session.
 	mu sync.Mutex
@@ -324,41 +325,6 @@ func shellWord(value, shell string) string {
 		return Quote([]string{value})
 	}
 	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value) + "'"
-}
-
-// interactivePath is the PATH `$SHELL -lic` prints in `env`, started in `cwd`: what a command
-// typed at the session's prompt is looked up on. Only what it prints between a marker and an end
-// marker counts, so a ~/.bash_logout or an EXIT trap that prints stays out. "" when the shell
-// failed or hadn't exited by PathTimeout. The shell runs in its own process group, ended at the
-// deadline or when what the rc files started holds the output open after the shell exited.
-func (m *Manager) interactivePath(env []string, cwd string) string {
-	timeout := m.PathTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	const marker, end = "__EASL_PATH__", "__EASL_END__"
-	cmd := exec.CommandContext(ctx, m.Shell, "-lic", `printf '\n`+marker+`%s`+end+`' "$PATH"`)
-	cmd.Env = env
-	cmd.Dir = cwd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 500 * time.Millisecond
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); errors.Is(err, exec.ErrWaitDelay) {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	if ctx.Err() != nil {
-		return ""
-	}
-	_, rest, found := strings.Cut(out.String(), "\n"+marker)
-	value, _, ended := strings.Cut(rest, end)
-	if !found || !ended {
-		return ""
-	}
-	return strings.TrimSpace(value)
 }
 
 // commandPath is `path` with `first`'s entries before it, each once: easl's bin first, where
