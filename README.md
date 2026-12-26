@@ -6,7 +6,7 @@ hold ctrl+alt (⌃⌥⌘ on a mac) and click a box in a diagram, an element on a
 
 The diagram, the page and the note are each in another window. The answer scrolls away.
 
-![An easl board with made-up work: agent terminals, a live web page, a question to answer, a call graph, code and a note.](docs/media/desktop.webp)
+![An easl board with made-up work: agent terminals, a call graph, a live web page with one of its rows outlined, code, a question to answer and a note. The prompt at the bottom names a line of code, a row of the page and a function.](docs/media/desktop.webp)
 
 Why I built easl, and a video of Claude Code explaining it on the board: [the launch post](https://tim.waldin.net/blog/2026-10-04-easl).
 

@@ -1,6 +1,6 @@
 # Easl desktop
 
-![An easl board on Linux with made-up work: two agent terminals, a live web page, a question to answer, a chart, code and a note. The panel at the right lists what needs you, agents, pull requests, tickets and Slack.](../../docs/media/desktop.webp)
+![An easl board on Linux with made-up work: two agent terminals, a call graph, a live web page with one of its rows outlined, code, a question to answer and a note. The Prompt at the bottom names a line of code, a row of the page and a function. The panel at the right lists what needs you, agents, pull requests and tickets.](../../docs/media/desktop.webp)
 
 To use it, [install it](#install-and-launch) and press H for the panel.
 
