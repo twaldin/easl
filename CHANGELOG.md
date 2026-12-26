@@ -12,6 +12,7 @@ Each version's section is its GitHub release's notes.
 - An HTML tile in Easl Desktop is drawn once its fonts and images are there. On a busy machine text could be missing for good. A page that takes too long is tried again a few times before its tile says so.
 - Easl Desktop comes to rest with a browser tile zoomed out whose site cannot be reached. Its page started over and over there, and kept Chrome busy.
 - The picture of an HTML tile in Easl Desktop follows a page that changes by itself, such as one that reads a file, also while the page does not run. It is drawn again after a minute, and less often the longer it stays the same.
+- A page in Easl Desktop outside the eight that run is there sooner when you point at it. Another page took its place first.
 - An HTML tile in Easl Desktop that waits for something that never comes no longer keeps Chrome busy. It runs once you click it.
 - Easl Desktop no longer quits when a tile that needs you goes out of view at the top of the board.
 - Tiles that show files in Easl Desktop follow them also while you work in another window.
