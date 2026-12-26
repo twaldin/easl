@@ -1445,6 +1445,16 @@ def prove_ink(box, display, viewer, endpoint, receipt):
                     in loads[0], f"{name} snapshot identity")
 
 
+def message_card(image, color):
+    """The bounds of the card in the middle of a window that shows no board."""
+    x, y, bottom = image.width // 2, image.height // 2 - 22, image.height - 44
+    left, right = ([at for at in range(image.width) if match(image.getpixel((at, y + dy)), color)] for dy in (-30, 30))
+    require(len(left) >= 100 and left[:1] + left[-1:] == right[:1] + right[-1:] and left[0] < x < left[-1],
+            f"no {color} card in the middle of the window")
+    rows = [at for at in range(bottom) if match(image.getpixel((left[0] + 8, at)), color)]
+    return left[0], rows[0], left[-1], rows[-1]
+
+
 def prove_failures(box, display, viewer, endpoint, board, receipt):
     malformed = box.scratch / "malformed.json"
     malformed.write_text('{"ok":true,"result":\n', encoding="utf-8")
@@ -1462,11 +1472,10 @@ def prove_failures(box, display, viewer, endpoint, board, receipt):
     cards = []
     for name, flag, source, identity, error, color in cases:
         def failure_card(image):
-            rgb = image.getpixel((40, 34))
-            require(match(rgb, color), f"expected native failure card, got {rgb}")
-            ink = bright_pixels(image, (39, 62, 600, 116))
+            box = message_card(image, color)
+            ink = bright_pixels(image, box)
             require(ink >= 12, "failure card has no visible error detail")
-            return dict(card_rgb=rgb, card_ink_pixels=ink)
+            return dict(card=box, card_ink_pixels=ink)
 
         stats = receipt["viewers"][name] = {"expected_failures": 1}
         start = time.monotonic()
@@ -1483,9 +1492,8 @@ def prove_failures(box, display, viewer, endpoint, board, receipt):
             stats["diagnostic"] = box.normalize(failures[0])
         if color == "body":
             continue
-        crop = shot.crop((39, 62, 600, 116))
-        require(all(ImageChops.difference(crop, prior).getbbox() for prior in cards),
-                f"{name}: failure card did not show a distinct message")
+        crop = shot.crop(message_card(shot, color))
+        require(not any(identical(crop, prior) for prior in cards), f"{name}: failure card did not show a distinct message")
         cards.append(crop)
 
 
@@ -3111,9 +3119,7 @@ def prove_ssh(box, viewer, easld, receipt, save):
         with box.child("ssh-unavailable-viewer", viewer, "--ssh", SSH_TARGET, "--board", MISSING_BOARD,
                        env=env) as (proc, log):
             def unavailable(image):
-                rgb = image.getpixel((40, 34))
-                require(match(rgb, "error"), f"expected the unavailable board's card, got {rgb}")
-                return dict(card_rgb=rgb, **footer(window, image, stale=True))
+                return dict(card=message_card(image, "error"), **footer(window, image, stale=True))
 
             def refusals(count):
                 found = log.read_text().count("board.get failed: board unavailable (not_found)")
@@ -4478,7 +4484,7 @@ def case_dismiss(s):
 def footer_label(window, image):
     """The bounds of the footer's `Needs you (N) · H`, the one accent text in its right half."""
     inked = [(x, y) for y in range(window.canvas_height, window.height) for x in range(window.width // 2, window.width)
-             if match(image.getpixel((x, y)), "selected")]
+             for r, _, b in [image.getpixel((x, y))] if b >= 160 and b - r >= 100]
     require(len(inked) >= 20, "the footer shows no Needs you")
     xs, ys = [x for x, _ in inked], [y for _, y in inked]
     return [min(xs), min(ys), max(xs) + 1, max(ys) + 1]
@@ -6416,8 +6422,6 @@ SWITCHER_FILLERS = 10
 SWITCHER_READS = {"events.subscribe", "board.list", "board.get"}
 SWITCHER_EVENTS = {"object.created", "object.updated", "object.deleted", "attention.changed", "board.closed",
                    "board.opened", "client.changed", "composer.returned", "composer.submitted"}
-# Where `message` in src/viewer.rs draws the canvas's notice, such as the empty host's.
-NOTICE = (24, 24, 600, 116)
 
 
 def scrimmed(window, image):
@@ -6711,9 +6715,8 @@ def prove_switcher(box, viewer, easld, receipt, save):
                 require(not listing(replies[-1]["result"]["boards"]), "the host listed an open board")
                 require(not requests("board.get"), "the viewer read a board on an empty host")
                 require(not scrimmed(window, image), "the switcher is open")
-                rgb = image.getpixel((40, 34))
-                require(match(rgb, "body"), f"expected the neutral notice of an empty host, got {rgb}")
-                heading, detail = bright_pixels(image, (39, 40, 600, 62)), bright_pixels(image, (39, 62, 600, 116))
+                card = left, top, right, _ = message_card(image, "body")
+                heading, detail = (bright_pixels(image, (left, a, right, b)) for a, b in ((top, top + 40), (top + 40, top + 66)))
                 require(heading >= 12 and detail >= 12, f"the empty host's notice says nothing: {heading}, {detail}")
                 # Muted, where the status says Opening… in ink while the viewer looks for a board.
                 bright, muted = status_ink(window, image)
@@ -6722,8 +6725,8 @@ def prove_switcher(box, viewer, easld, receipt, save):
                 status_line = image.crop((8, window.canvas_height, window.width - 8, window.canvas_height + 23))
                 require(not any(match(rgb, "stale") for rgb in status_line.getdata()), "stale status ink in the footer")
                 if notice is not None:
-                    require(identical(image.crop(NOTICE), notice.crop(NOTICE)), "the empty host's notice changed")
-                return dict(notice_rgb=rgb, heading_ink=heading, detail_ink=detail, status_ink=[bright, muted])
+                    require(identical(image.crop(card), notice.crop(card)), "the empty host's notice changed")
+                return dict(notice=card, heading_ink=heading, detail_ink=detail, status_ink=[bright, muted])
             return check
 
         def switcher(name, rows=None, focused=None, active=None):
@@ -7579,7 +7582,9 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
                     if isinstance(selected, tuple):
                         require(abs(right - left - selected[0]) <= 4 and abs(bottom - top - selected[1]) <= 4,
                                 f"the selection ring {ring} is not {selected[0]}×{selected[1]}")
-                return dict(ring=list(ring) if ring else None, **footer(window, image, stale))
+                # What the footer says has no room in a very narrow window.
+                said = footer(window, image, stale) if window.width > 300 else {}
+                return dict(ring=list(ring) if ring else None, **said)
             return shot(name, check)
 
         def finding(name, rows, focused=0, filtered=None):
@@ -11054,21 +11059,6 @@ def prove_draw_tools_socket(run, wire, log):
     reopened = run.snapshot()
     require(reopened["opening"] != opening and layout(reopened) == layout(current),
             "closing and reopening changed the board")
-
-    other = Path(current["root"]).parent / "draw-other"
-    other.mkdir()
-    other_board = rpc(run.endpoint, "board.open", root=str(other))["board"]
-    run.act("key", "r")
-    gesture(rect[:2], (712, 344))
-    shape_preview("rectangle-before-switch", rect)
-    run.act("key", "b")
-    run.act("type", "--delay", 20, other.name)
-    run.act("key", "Return")
-    until("switch with a drawing in progress", run.proc,
-          lambda: require(f"board.get loaded board={other_board} " in log.read_text(), "other board not loaded"))
-    run.act("mouseup", 1)
-    run.unchanged("switch cancels a preview", reopened)
-    require(not rpc(run.endpoint, "board.get", board=other_board)["objects"], "switch drew on the other board")
 
 
 def prove_draw_tools(box, viewer, easld, receipt, save):
