@@ -20,6 +20,7 @@ Each version's section is its GitHub release's notes.
 - A video tile in Easl Desktop always shows its picture. On a busy machine it could stay black.
 - The wheel in Easl Desktop scrolls what is under the pointer from its first turn, also in a page that you never clicked, and the board only moves once you turn it again at the end. Up to eight pages in view run at once, so that they scroll and take a click without a wait.
 - The scroll bars of notes, questions, and reviews in Easl Desktop can be dragged, also in a tile that is not selected, and a drag over a note's text selects it instead of moving the note.
+- The text of a question's tile in Easl Desktop, open or answered, can be selected with the mouse and copied.
 - Easl Desktop on Linux needs no Mac beside it. Browser tiles run in a local Chrome or Chromium with a profile that lasts, `easl browser` works on them, and agents can prompt, read and measure through the app.
 - Easl Desktop has a Work panel (H) with your asks, agents, pull requests, and any list that the commands in `~/.config/easl/work.json` on the board's host print.
 - Easl Desktop has new menus. The button at the left end of the footer opens one short menu, with the rest a step away. Right-click menus have icons and submenus. The machine's name at the right end lists the boards that are open there and your other machines. Use the arrows, the start of a name, Enter and Esc in all of them; F10 opens the app's menu.

@@ -313,8 +313,10 @@ impl Viewer {
             // Copy Text needs the text that is selected in the tile.
             let input = hit.as_deref().filter(|id| self.code_selected_text(id).is_some())
                 .map(|_| std::mem::take(&mut self.code_input));
+            let picked = hit.as_deref().filter(|id| self.question_selected_text(id).is_some())
+                .and_then(|_| self.questions.picked.take());
             self.leave_tile(window, cx);
-            self.code_input = input.unwrap_or_default();
+            (self.code_input, self.questions.picked) = (input.unwrap_or_default(), picked);
         }
         match &hit {
             Some(id) if !self.selection.contains(id) => {
@@ -388,6 +390,7 @@ impl Viewer {
             Kind::Terminal => self.terminal_selected_text(&object.id),
             Kind::Code => self.code_selected_text(&object.id),
             Kind::Changes => self.changes_selected_text(&object.id),
+            Kind::Question => self.question_selected_text(&object.id),
             _ => None,
         }
     }

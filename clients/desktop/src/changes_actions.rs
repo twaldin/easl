@@ -667,7 +667,7 @@ impl Viewer {
 }
 
 /// The chord that copies text everywhere.
-fn copies(event: &KeyDownEvent) -> bool {
+pub(super) fn copies(event: &KeyDownEvent) -> bool {
     let typed = typed_key(event);
     let mods = typed.modifiers;
     typed.key == "c" && mods.control != mods.platform && !mods.alt && !mods.shift && !mods.function

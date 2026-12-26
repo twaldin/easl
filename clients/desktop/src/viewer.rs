@@ -129,6 +129,8 @@ mod overview;
 mod placement;
 #[path = "question.rs"]
 mod question;
+#[path = "question_text.rs"]
+mod question_text;
 #[path = "view_render.rs"]
 mod view_render;
 #[path = "walkthrough.rs"]
@@ -3577,6 +3579,9 @@ impl Viewer {
             cx.stop_propagation();
             return window.remove_window();
         }
+        if !dialog_open && !composing && self.question_text_key(event, cx) {
+            return;
+        }
         // Before every shortcut that a character or the text's own chords could be.
         if !dialog_open && !composing && self.text_key(event, held, window, cx) {
             return;
@@ -4298,6 +4303,7 @@ impl Viewer {
         self.attention.focus_ask = None;
         self.code_input = CodeInput::default();
         self.review.leave();
+        self.questions.picked = None;
         self.release_composer();
         self.answering.release();
         self.terminals.blur();
@@ -4776,7 +4782,7 @@ impl Viewer {
         if self.bar_press(event, cx) {
             return;
         }
-        if self.text_press(event, window, cx) {
+        if self.text_press(event, window, cx) || self.question_press(event, true, window, cx) {
             self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
             return;
@@ -4882,6 +4888,7 @@ impl Viewer {
         }
         if self.terminal_release(event, window, cx) || self.code_drag(event.position, false, window, cx)
             || self.changes_drag(event.position, false, window, cx)
+            || self.question_drag(event.position, false, cx)
             || self.browser_release(event, cx)
         {
             return;
@@ -5033,6 +5040,7 @@ impl Viewer {
         }
         if self.terminal_move(event, cx) || self.code_drag(event.position, event.dragging(), window, cx)
             || self.changes_drag(event.position, event.dragging(), window, cx)
+            || self.question_drag(event.position, event.dragging(), cx)
             || self.browser_move(event, window, cx)
         {
             return;

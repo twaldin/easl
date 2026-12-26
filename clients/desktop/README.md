@@ -599,6 +599,8 @@ A tile shows the whole question at 35% zoom and more, and scrolls when the quest
 
 Click an option to pick it, and click it again to unpick it. Add a note if you want to, and drag the **Confidence** slider if the question has one. The cross clears the confidence. Then click **Answer**. **Dismiss** takes the question back without an answer.
 
+Drag over the text of a question to select it, open or closed, and copy it with Ctrl+C (Cmd+C on macOS). A double-click on what is no button selects a word, a third click all of that text. The title bar moves the tile.
+
 With the keyboard, select the tile, or highlight the question in the panel:
 
 | Key | On a selected tile | In the panel |

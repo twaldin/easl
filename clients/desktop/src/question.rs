@@ -4,6 +4,7 @@
 use super::content_links::{links, web};
 use super::file_open::media_link;
 use super::note_editor::input_handler;
+use super::question_text::{Drawn, Picked};
 use super::scroll_bars::Bar;
 use super::{
     BODY_ZOOM, ChromeTextSize, PREVIEW_LINE, TILE_HEADER, Viewer, ZoomText, bodied, drawing_toolbar::Tip, ellipse, paint,
@@ -16,7 +17,7 @@ use crate::palette::{
 use crate::text_input::{self, LINES, TextInput};
 use easl_desktop::{Ask, AskContext, AskOption, Asked, BoardObject, Closing, Ending, Frame, Outcome, Scene, rfc3339};
 use gpui::{
-    AnyElement, Bounds, Canvas, ClickEvent, Context, Div, FontWeight, HighlightStyle, MouseButton,
+    AnyElement, Bounds, Canvas, ClickEvent, Context, CursorStyle, Div, FontWeight, HighlightStyle, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollHandle, SharedString, Stateful, Task,
     UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, size,
 };
@@ -48,6 +49,9 @@ pub(super) struct Questions {
     /// When a time that this frame shows reads otherwise.
     changes: Cell<Option<Instant>>,
     tick: Option<(Instant, Task<()>)>,
+    /// The texts of each tile, for the pointer to select, and what it selected.
+    pub(super) texts: RefCell<HashMap<String, Vec<Drawn>>>,
+    pub(super) picked: Option<Picked>,
 }
 
 #[derive(Clone, Default)]
@@ -99,6 +103,11 @@ impl Questions {
         self.scrolls.borrow().get(id).map_or(0., |scroll| {
             f64::from(f32::from(scroll.handle.max_offset().y)) / f64::from(scroll.zoom.max(f32::EPSILON))
         })
+    }
+
+    /// Whether `at` is on what shows of the tile `id`'s contents, and not on its title or its buttons.
+    pub(super) fn shows(&self, id: &str, at: Point<Pixels>) -> bool {
+        self.scrolls.borrow().get(id).is_some_and(|scroll| scroll.handle.bounds().contains(&at))
     }
 
     fn slides(&self, id: &str, place: Place) -> bool {
@@ -261,17 +270,30 @@ struct Card<'a, 'c> {
     sizes: Sizes,
     /// How wide its parts are at 100%, on a tile.
     room: Option<Pixels>,
+    /// The texts so far, and what is selected of them. None: the pointer selects nothing.
+    texts: Option<RefCell<Vec<Drawn>>>,
+    picked: Option<&'a Picked>,
     cx: &'a Context<'c, Viewer>,
 }
 
 impl Card<'_, '_> {
     /// Text that has the width of a part but for `less` of it.
     fn words(&self, text: impl Into<SharedString>, less: f32) -> ZoomText {
-        let words = self.sizes.words(text);
-        match self.room(less) {
-            Some(room) => words.room(room),
-            None => words,
+        let text = text.into();
+        let mut words = self.sizes.words(text.clone());
+        if let Some(room) = self.room(less) {
+            words = words.room(room);
         }
+        let Some(texts) = &self.texts else { return words };
+        let mut texts = texts.borrow_mut();
+        let selected = self.picked.and_then(|picked| picked.part(texts.len(), text.len()));
+        texts.push((text, words.shown()));
+        words.selected(selected)
+    }
+
+    /// `item` with text that is there to be read, and so to be selected.
+    fn text(&self, item: Div, base: f32, line: f32, color: u32) -> Div {
+        self.sizes.text(item, base, line, color).when(self.texts.is_some(), |item| item.cursor(CursorStyle::IBeam))
     }
 
     fn room(&self, less: f32) -> Option<f32> {
@@ -289,6 +311,9 @@ impl Card<'_, '_> {
         item.on_mouse_down(MouseButton::Left, self.cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
             if viewer.over_question(&pressed, place, event.position, window) {
                 cx.stop_propagation();
+                if place == Place::Tile {
+                    viewer.question_press(event, false, window, cx);
+                }
             }
         }))
         .on_click(self.cx.listener(move |viewer, event: &ClickEvent, window, cx| {
@@ -297,6 +322,7 @@ impl Card<'_, '_> {
                 && event.down.click_count == 1
                 && viewer.over_question(&clicked, place, event.down.position, window)
                 && viewer.over_question(&clicked, place, event.up.position, window)
+                && !viewer.selects_words()
             {
                 cx.stop_propagation();
                 viewer.enter_question(&clicked, place, window, cx);
@@ -349,7 +375,8 @@ impl Card<'_, '_> {
         let words = self.words(text.clone(), 0.).rows(rows);
         // What is cut here is whole under the pointer.
         let (whole, size) = (text.clone(), self.sizes.chrome.px(12.));
-        let told = move |question: Stateful<Div>| question.when(rows != usize::MAX, |question| {
+        let tells = rows != usize::MAX && !viewer.selects_words();
+        let told = move |question: Stateful<Div>| question.when(tells, |question| {
             question.tooltip(move |_, cx| cx.new(|_| Tip(whole.clone(), size)).into())
         });
         if !text.contains("://") {
@@ -804,7 +831,7 @@ impl Viewer {
     /// fills its parent's width, and has no padding or edge of its own.
     pub(super) fn question_card(&self, ask: &Ask, place: Place, cx: &mut Context<Self>) -> Div {
         let sizes = Sizes { chrome: self.chrome_text(), zoom: 1. };
-        let card = Card { id: ask.id.clone().into(), place, sizes, room: None, cx };
+        let card = Card { id: ask.id.clone().into(), place, sizes, room: None, texts: None, picked: None, cx };
         let Some(scene) = &self.scene else { return div() };
         let id = SharedString::from(format!("question {}", ask.id));
         let can_answer = self.can_answer();
@@ -825,14 +852,13 @@ impl Viewer {
     /// The parts of an open question from its text to its note, and which of them is its first
     /// option.
     fn question_items(&self, card: &Card<'_, '_>, scene: &Scene, ask: &Ask, fit: Fit) -> (Items, usize) {
-        let sizes = card.sizes;
         let draft = self.answering.draft(&ask.id);
         let live = self.can_answer() && !draft.is_some_and(Draft::busy);
         let mut items = Vec::with_capacity(ask.options.len() + 4);
         if fit.rows > 0 {
             items.push((
                 0.,
-                sizes.text(div(), 15., 20., INK)
+                card.text(div(), 15., 20., INK)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(card.question(&ask.question, fit.rows, self))
                     .into_any_element(),
@@ -886,7 +912,10 @@ impl Viewer {
         let sizes = Sizes { zoom: (zoom * object.content_zoom) as f32, ..title };
         let natural_pad = if frame.w / zoom < 300. - 1e-6 { 12. } else { 16. };
         let room = pixels((frame.w / zoom - 2.) / object.content_zoom) - sizes.chrome.px(2. * natural_pad);
-        let card = Card { id: object.id.clone().into(), place: Place::Tile, sizes, room: Some(room), cx };
+        let card = Card {
+            id: object.id.clone().into(), place: Place::Tile, sizes, room: Some(room),
+            texts: (self.tool == super::Tool::Select).then(RefCell::default), picked: self.picked_on(&object.id, object.rev), cx,
+        };
         let ask = scene.asks.iter().find(|ask| ask.id == object.id);
         // The buttons stay in view while there is room for some of the question above them.
         let pins = pixels(frame.h) >= sizes.px(144.);
@@ -924,6 +953,9 @@ impl Viewer {
             }
             scroll.handle.clone()
         };
+        if let Some(texts) = card.texts {
+            self.questions.texts.borrow_mut().insert(object.id.clone(), texts.into_inner());
+        }
         let pad = sizes.px(natural_pad);
         let (pinned, last) = if pins { (footer, None) } else { (None, footer) };
         Some((
@@ -977,6 +1009,7 @@ impl Viewer {
         let mut hasher = DefaultHasher::new();
         (asks(&asked), asked.model.map(short_line), by.map(|by| short_line(by.title())), object.author_name(scene)).hash(&mut hasher);
         (until, scrolled.to_bits(), self.can_answer(), self.questions.archiving.get(&object.id), notice).hash(&mut hasher);
+        self.picked_on(&object.id, object.rev).map(Picked::key).hash(&mut hasher);
         Some(hasher.finish())
     }
 
@@ -999,7 +1032,7 @@ impl Viewer {
         let answered = outcome.ending == Ending::Answered;
         let mut items = vec![(
             0.,
-            sizes.text(div(), 13., 18., if answered { MUTED } else { INK })
+            card.text(div(), 13., 18., if answered { MUTED } else { INK })
                 .child(card.question(object.preview().unwrap_or_default(), usize::MAX, self))
                 .into_any_element(),
         )];
@@ -1012,10 +1045,10 @@ impl Viewer {
             let why = pick.and_then(|option| option.why.as_deref()).filter(|why| graded == Some(true) && !why.is_empty());
             let answer = div()
                 .child(
-                    sizes.text(div(), 15., 20., INK).font_weight(FontWeight::SEMIBOLD)
+                    card.text(div(), 15., 20., INK).font_weight(FontWeight::SEMIBOLD)
                         .child(card.words(cut(label, OPTION_BYTES), 0.)),
                 )
-                .children(why.map(|why| sizes.text(div(), 12., 16., MUTED).child(card.words(cut(why, OPTION_BYTES), 0.))));
+                .children(why.map(|why| card.text(div(), 12., 16., MUTED).child(card.words(cut(why, OPTION_BYTES), 0.))));
             (8., answer.into_any_element())
         }));
         items.extend(right.filter(|_| graded == Some(false)).map(|right| {
@@ -1035,18 +1068,18 @@ impl Viewer {
                         .flex_1()
                         .min_w_0()
                         .child(
-                            sizes.text(div(), 13., 18., INK)
+                            card.text(div(), 13., 18., INK)
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(card.words(cut(&right.label, OPTION_BYTES), BESIDE)),
                         )
                         .children(right.why.as_deref().filter(|why| !why.is_empty()).map(|why| {
-                            sizes.text(div(), 12., 16., MUTED).child(card.words(cut(why, OPTION_BYTES), BESIDE))
+                            card.text(div(), 12., 16., MUTED).child(card.words(cut(why, OPTION_BYTES), BESIDE))
                         })),
                 );
             (8., row.into_any_element())
         }));
         items.extend(outcome.note.as_deref().map(|note| {
-            let note = sizes.text(div(), 13., 18., INK)
+            let note = card.text(div(), 13., 18., INK)
                 .pl(sizes.px(8.))
                 .border_l_2()
                 .border_color(rgb(HAIRLINE))
@@ -1099,9 +1132,9 @@ impl Viewer {
         }
     }
 
-    /// Whether the press that goes on has moved what it took hold of.
+    /// Whether the press that goes on has moved what it took hold of, or selected text.
     fn moving_tile(&self) -> bool {
-        match &self.drag {
+        self.selects_words() || match &self.drag {
             Some(super::Drag::Object(gesture)) => gesture.preview().is_some(),
             Some(super::Drag::Click(..)) | None => false,
             Some(_) => true,
