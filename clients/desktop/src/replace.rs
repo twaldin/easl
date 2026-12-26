@@ -277,10 +277,14 @@ mod tests {
         for (here, new, wins) in [("0.10.0", "0.9.1", "0.10.0"), ("0.9.1", "0.10.0", "0.10.0"), ("broken", "0.9.1", "0.9.1")] {
             let dir = folder();
             let ready = dir.path().join(WORK).join(READY);
-            for (at, version) in [(dir.path(), here), (&*ready, new)] {
+            for (at, says) in [(dir.path(), here), (&*ready, new)] {
                 let app = at.join(NAMES[0]);
-                fs::write(&app, format!("#!/bin/sh\necho easl-desktop {version}\n")).unwrap();
+                fs::write(&app, format!("#!/bin/sh\necho easl-desktop {says}\n")).unwrap();
                 fs::set_permissions(app, fs::Permissions::from_mode(0o755)).unwrap();
+                // It is still open for writing in a process that another test started meanwhile.
+                while says != "broken" && version(at).is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
             }
             finish(dir.path()).unwrap();
             assert!(read(dir.path(), NAMES[0]).unwrap().ends_with(&format!(" {wins}\n")), "{here} {new}");
@@ -295,7 +299,13 @@ mod tests {
         let first = lock(dir.path()).unwrap().expect("nobody has it");
         assert!(lock(dir.path()).unwrap().is_none(), "two at once");
         drop(first);
-        assert!(lock(dir.path()).unwrap().is_some());
+        // A process that another test starts right then has a copy of the lock until its program runs.
+        let again = (0..500).find_map(|_| lock(dir.path()).unwrap().or_else(|| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            None
+        }));
+        assert!(again.is_some());
+        drop(again);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "the lock left a file");
     }
 
