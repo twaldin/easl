@@ -24,8 +24,8 @@ use crate::text_input::{
     self, Commit, Composition, Doc, Edit, Heard, Kept, Key, LINE, LINES, TextInput, Waiting, utf16_bytes,
 };
 use easl_desktop::{
-    BatchEdit, BoardObject, Drawing, DrawingStyle, Edit as HostEdit, EditAction, EditOutcome, Frame, Kind, Link, NoteKind, NoteText,
-    Scene, ShapeKind, TransportError, write_edits,
+    BatchEdit, BoardObject, Drawing, DrawingStyle, EditAction, EditOutcome, Frame, Kind, NoteKind, NoteText,
+    Scene, ShapeKind, TransportError,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, EntityInputHandler, FontWeight, KeyDownEvent, Keystroke,
@@ -1150,18 +1150,16 @@ impl Texts {
         self.let_go.clear();
     }
 
-    /// Writes what was left on a link of its own, as the window or its tab is about to go.
-    pub(super) fn write_last(&mut self, link: Link, scene: &Scene) -> Option<impl Future<Output = ()> + Send + use<>> {
+    /// The writes of what was left, as the window or its tab is about to go.
+    pub(super) fn last(&mut self) -> Vec<EditAction> {
         self.park();
         self.lost();
-        let edits: Vec<_> = self.left.iter_mut().filter_map(|editor| {
+        self.left.iter_mut().filter_map(|editor| {
             // What was on its way is refused if it landed, but a second note would not be.
             editor.unsure = editor.unsure.take().filter(|_| editor.base.is_none());
             editor.behind = false;
             editor.action()
-        }).zip(1..).map(|(action, step)| HostEdit { epoch: scene.epoch, viewer: "vw_last_texts".into(), step, action }).collect();
-        let opening = scene.opening.clone()?;
-        (!edits.is_empty()).then(|| write_edits(link, scene.board.clone(), opening, edits))
+        }).collect()
     }
 }
 
@@ -1810,7 +1808,7 @@ impl Viewer {
     pub(super) fn write_last_texts(&mut self) -> Option<impl Future<Output = ()> + Send + use<>> {
         self.leave_text();
         let (scene, live) = (self.scene.as_ref()?, self.live.as_ref()?);
-        self.edits.texts.write_last(live.link().clone(), scene)
+        self.edits.write_last(live.link().clone(), scene)
     }
 
     /// Selection and editor effects of an edit's verdict.
@@ -2201,7 +2199,7 @@ mod tests {
         edits.leave_text(editor);
     }
 
-    fn markdown(edit: &HostEdit) -> (u64, &str) {
+    fn markdown(edit: &easl_desktop::Edit) -> (u64, &str) {
         match &edit.action {
             EditAction::Note { id, rev, title: None, markdown: Some(text) } if id == "obj_note" => (*rev, text),
             action => panic!("{action:?}"),
@@ -2230,6 +2228,25 @@ mod tests {
         edits.finish(Ok(EditOutcome::Replayed { step: Some(edit.step), pushed: true, retired: false, kept: false }));
         assert!(edits.next_queued_edit(&scene(7, &[note(5, "one two\nx\n")])).is_none());
         assert!(edits.texts.left.is_empty());
+    }
+
+    #[test]
+    fn the_last_texts_of_two_windows_are_steps_of_their_own() {
+        let board = scene(7, &[note(4, "one")]);
+        let last = |text: &'static str| {
+            let mut edits = typing(&board);
+            open(&mut edits).press_keys(&["x"]);
+            leave(&mut edits);
+            let sent = edits.next_queued_edit(&board).unwrap();
+            edits.finish(Ok(EditOutcome::Updated));
+            edits.texts.open = NoteEditor::edit(board.on_board().next().unwrap(), None);
+            open(&mut edits).press_keys(&[text]);
+            leave(&mut edits);
+            let [last] = <[_; 1]>::try_from(edits.last_texts(&board)).unwrap();
+            assert!(last.viewer == sent.viewer && last.step > sent.step, "{last:?} after {sent:?}");
+            last
+        };
+        assert_ne!(last("a").viewer, last("b").viewer);
     }
 
     #[test]
