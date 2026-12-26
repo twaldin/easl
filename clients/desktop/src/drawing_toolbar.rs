@@ -144,7 +144,14 @@ impl Viewer {
             return None;
         }
         let viewer = cx.entity().downgrade();
-        let starts = empty.then(|| self.starts(viewport.w, chrome, cx));
+        let starts = empty.then(|| {
+            let actions: &[_] = if self.writable_scene().is_some() {
+                &[Action::NewTerminal, Action::NewNote, Action::OpenFileAsCode]
+            } else {
+                &[]
+            };
+            self.starts("Board is empty", actions, viewport.w, chrome, cx)
+        });
         let toolbar = layout.map(|layout| (self.tools(layout.writable, chrome, cx), layout.styles.map(|_| self.styles(chrome, cx))));
         Some(canvas(move |_, window, cx| {
             // The Prompt measures itself in prepaint, before this sibling.
@@ -191,15 +198,13 @@ fn bar() -> Div {
 }
 
 impl Viewer {
-    /// What an empty board can begin with.
-    fn starts(&self, room: f64, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
-        let writable = self.writable_scene().is_some();
-        let actions = [Action::NewTerminal, Action::NewNote, Action::OpenFileAsCode];
+    /// What there is to do where there is nothing yet.
+    pub(super) fn starts(&self, title: &'static str, actions: &[Action], room: f64, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
         let width = chrome.px(254.).min(pixels(room - 24.));
         style::sheet(div()).w(width).bg(rgb(TILE)).flex().flex_col().p(px(style::ROOM)).text_size(chrome.px(13.)).line_height(chrome.px(20.)).text_color(rgb(INK))
             .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
-            .child(div().px(px(8.)).py(px(4.)).text_size(chrome.px(12.)).text_color(rgb(MUTED)).child("Board is empty"))
-            .children(actions.into_iter().filter(|_| writable).enumerate().map(|(i, action)| {
+            .child(div().px(px(8.)).py(px(4.)).text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(title))
+            .children(actions.iter().enumerate().map(|(i, &action)| {
                 div().id(("start", i)).h(chrome.px(28.)).flex().items_center().gap_2().px(px(8.)).rounded(control()).cursor_pointer()
                     .hover(|row| row.bg(rgb(HIGHLIGHT))).active(|row| row.opacity(0.7))
                     .children(app_menu::icon(action).map(|icon| icon.draw(chrome.px(16.), MUTED)))

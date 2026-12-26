@@ -5326,12 +5326,12 @@ impl Viewer {
                     message("No board selected", "Choose + to open a board", false)
                 }
                 Availability::EmptyHost => {
-                    let notice = message("No open boards", "B: Browse boards   ·   R: Retry", false);
-                    if self.connection.local() {
-                        notice.child(lifecycle::actions(false, chrome, cx))
+                    let actions: &[_] = if self.connection.local() {
+                        &[Action::NewBoard, Action::OpenBoardFolder, Action::OpenRemote]
                     } else {
-                        notice
-                    }
+                        &[Action::OpenBoard, Action::OpenRemote]
+                    };
+                    self.starts("No open boards", actions, viewport.w, chrome, cx)
                 }
                 Availability::Connecting if matches!(self.target, BoardTarget::Discover) => {
                     message(
