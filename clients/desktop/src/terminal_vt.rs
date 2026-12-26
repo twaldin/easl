@@ -292,6 +292,11 @@ impl Emulator {
         self.parser.callbacks()
     }
 
+    /// What the program asks of its keys now.
+    pub(super) fn keys(&self) -> KeyModes {
+        self.callbacks().modes(self.screen()).keys
+    }
+
     /// The text that the program put on the clipboard since the last call.
     pub(super) fn take_copied(&mut self) -> Copied {
         std::mem::take(&mut self.parser.callbacks_mut().copied)

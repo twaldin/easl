@@ -1748,7 +1748,10 @@ impl Viewer {
             && let Some((screen, _)) = &entry.picture
             && let Some(bytes) = terminal::key(key, window.modifiers().shift, Press::Up, screen.modes.keys)
         {
-            entry.write(bytes);
+            match &mut entry.held {
+                Some((_, held)) => held.extend(bytes),
+                None => entry.session.report(&bytes),
+            }
         }
     }
 

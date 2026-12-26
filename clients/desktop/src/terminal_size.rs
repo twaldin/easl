@@ -6,6 +6,8 @@
 
 use std::time::{Duration, Instant};
 
+use super::KeyModes;
+
 /// Before the rows and the columns, as `stty size` prints them, and `BEL`.
 const MARK: &[u8] = b"\x1b]7717;easl ";
 /// The longest that comes after it: two numbers of five digits.
@@ -14,6 +16,8 @@ const NUMBERS: usize = 11;
 const LARGEST: u16 = 1000;
 /// How long the session can take to get this viewer's size: what is told until then may be older.
 const CLAIM: Duration = Duration::from_secs(1);
+/// How long after a key what the program says can be its answer.
+const ANSWER: Duration = Duration::from_secs(2);
 
 pub(super) enum Piece<'a> {
     Output(&'a [u8]),
@@ -96,7 +100,6 @@ fn size(numbers: &[u8]) -> Option<(u16, u16)> {
 
 /// Whether zmx takes `input` for typing, after which the session has the size of the viewer that sent
 /// it. zmx 0.8.1 does not for Escape, Ctrl+C, a plain arrow or a letter outside ASCII.
-#[cfg(any(unix, test))]
 pub(super) fn types(mut input: &[u8]) -> bool {
     while let Some((&byte, rest)) = input.split_first() {
         input = rest;
@@ -122,6 +125,25 @@ pub(super) fn types(mut input: &[u8]) -> bool {
     false
 }
 
+/// Has zmx take `input`, a key or text of the user's, from a viewer that another one may have typed
+/// after: zmx drops what is no typing from such a viewer. Puts a key in a form that is typing, or
+/// says what to type before it. `pastes` says that the program knows pastes from typing.
+pub(super) fn claim(input: &mut Vec<u8>, keys: KeyModes, pastes: bool) -> &'static [u8] {
+    let asks = keys.kitty != 0 || keys.modify_other;
+    match input[..] {
+        // zmx sets the size of a session along with the first key from another viewer, and `less`
+        // forgets a key that it reads just then.
+        _ if types(input) && (asks || pastes || !keys.cursor) => {}
+        // The long form that these protocols have for each key.
+        [0x1b, b'[', arrow @ b'A'..=b'D'] if asks => *input = vec![0x1b, b'[', b'1', b';', b'1', arrow],
+        [0x1b] if keys.modify_other => *input = b"\x1b[27;1;27~".to_vec(),
+        // A character that few programs know as a command, and that is taken back at once. An empty
+        // paste would be typing too, but has agents paste the clipboard of their host.
+        _ => return b"\"\x7f",
+    }
+    b""
+}
+
 /// The size that the session has, as far as this viewer can tell.
 pub(super) struct Size {
     /// The one of the tile, and of the attach client's terminal.
@@ -130,11 +152,13 @@ pub(super) struct Size {
     other: Option<(u16, u16)>,
     /// When this viewer last did what can give the session its own size.
     claimed: Option<Instant>,
+    /// When the user last typed here, if no other viewer has typed since.
+    leads: Option<Instant>,
 }
 
 impl Size {
     pub(super) fn new(own: (u16, u16)) -> Self {
-        Self { own, other: None, claimed: None }
+        Self { own, other: None, claimed: None, leads: None }
     }
 
     pub(super) fn now(&self) -> (u16, u16) {
@@ -152,15 +176,26 @@ impl Size {
         self.claimed = Some(now);
     }
 
-    #[cfg(any(unix, test))]
     pub(super) fn typed(&mut self, now: Instant) {
         self.other = None;
         self.claimed = Some(now);
+        self.leads = Some(now);
+    }
+
+    /// The program said something. That can be how it answers what was typed into another viewer.
+    pub(super) fn heard(&mut self, now: Instant) {
+        self.leads = self.leads.filter(|typed| now <= *typed + ANSWER);
+    }
+
+    /// Whether zmx surely takes all input from this viewer.
+    pub(super) fn leads(&self) -> bool {
+        self.leads.is_some()
     }
 
     pub(super) fn told(&mut self, size: (u16, u16), now: Instant) {
         if self.claimed.is_none_or(|claimed| now >= claimed + CLAIM) {
             self.other = (size != self.own).then_some(size);
+            self.leads = self.leads.filter(|_| self.other.is_none());
         }
     }
 }
@@ -304,5 +339,59 @@ mod tests {
         assert_eq!((size.now(), size.is_other()), (other, false));
         size.resize(own, after(9100));
         assert_eq!(size.now(), own);
+    }
+
+    #[test]
+    fn a_key_that_zmx_drops_goes_in_a_form_that_it_takes_or_after_a_key_that_is_taken_back() {
+        let (plain, kitty, other) = (
+            KeyModes::default(), KeyModes { kitty: 1, ..KeyModes::default() }, KeyModes { modify_other: true, ..KeyModes::default() },
+        );
+        for (key, keys, before, sent) in [
+            ("\x1b", plain, "\"\x7f", "\x1b"),
+            ("\x03", plain, "\"\x7f", "\x03"),
+            ("\x1b[A", plain, "\"\x7f", "\x1b[A"),
+            ("é", plain, "\"\x7f", "é"),
+            ("\x1bb", plain, "\"\x7f", "\x1bb"),
+            ("a", plain, "", "a"),
+            ("\x1b[15~", plain, "", "\x1b[15~"),
+            ("\x1bOA", plain, "", "\x1bOA"),
+            ("\x1b[27u", kitty, "", "\x1b[27u"),
+            ("\x1b[A", kitty, "", "\x1b[1;1A"),
+            ("\x1b[H", kitty, "\"\x7f", "\x1b[H"),
+            ("é", kitty, "\"\x7f", "é"),
+            ("\x1b", other, "", "\x1b[27;1;27~"),
+            ("\x1b[D", other, "", "\x1b[1;1D"),
+            ("\x1bOA", KeyModes { cursor: true, ..plain }, "\"\x7f", "\x1bOA"),
+            ("\x1bOA", KeyModes { cursor: true, ..other }, "", "\x1bOA"),
+        ] {
+            let mut input = key.as_bytes().to_vec();
+            assert_eq!(claim(&mut input, keys, false), before.as_bytes(), "{key:?}");
+            assert_eq!(input, sent.as_bytes(), "{key:?}");
+            assert!(types(if before.is_empty() { &input } else { &before.as_bytes()[..1] }), "{key:?}");
+        }
+        assert_eq!(claim(&mut b"\x1bOA".to_vec(), KeyModes { cursor: true, ..plain }, true), b"", "a shell");
+    }
+
+    #[test]
+    fn this_viewer_leads_until_the_program_answers_what_was_not_typed_here() {
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+        let (own, other) = ((71, 142), (64, 128));
+        let mut size = Size::new(own);
+        assert!(!size.leads());
+        size.typed(start);
+        size.heard(after(300));
+        size.told(own, after(3000));
+        assert!(size.leads());
+        // Hours of silence: nobody typed.
+        size.typed(after(9_000_000));
+        size.heard(after(9_001_900));
+        assert!(size.leads());
+        size.heard(after(9_002_100));
+        assert!(!size.leads());
+
+        size.typed(after(9_010_000));
+        size.told(other, after(9_013_000));
+        assert!(!size.leads());
     }
 }
