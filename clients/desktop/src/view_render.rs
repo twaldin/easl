@@ -172,7 +172,7 @@ fn outline(object: &BoardObject) -> Option<Frame> {
         _ => return Some(frame),
     };
     let frame = Frame { x: frame.x - room, y: frame.y - room, w: frame.w + 2. * room, h: frame.h + 2. * room };
-    union([frame].into_iter().chain(chip_bounds(object, 1.)))
+    union([frame].into_iter().chain(chip_bounds(object)))
 }
 
 /// A terminal that a picture shows.

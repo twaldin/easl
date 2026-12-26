@@ -13,7 +13,7 @@ use super::note_tiles::{Layout as NoteLayout, NoteTiles, Scroll as NoteScroll};
 use super::shortcuts_config::Action;
 use super::text_page::{self, Go, Look, Page, Scroll, Shown, Want};
 use super::{
-    BODY_ZOOM, CAPTION_HEIGHT, CanvasHit, CardText, ChromeTextSize, GROUP_HEADER, PREVIEW_GAP, PREVIEW_LINE, TILE_HEADER, Tool, Viewer, caption_middle, center,
+    BODY_ZOOM, CAPTION_HEIGHT, CAPTION_TEXT, CanvasHit, CardText, ChromeTextSize, GROUP_HEADER, PREVIEW_GAP, PREVIEW_LINE, TILE_HEADER, Tool, Viewer, caption_middle, center,
     drawing_toolbar, editable, label_room, pixels, text_measure, titled, xy,
 };
 use crate::answering::{Keys, NOTE_BYTES, Pasted, byte_size, typed_key};
@@ -685,10 +685,15 @@ impl NoteEditor {
             }
             Subject::Arrow => (zoom >= BODY_ZOOM).then(|| {
                 let caption = self.base.as_ref().map_or("", |base| &base.text);
-                let [x, y] = object.and_then(|object| caption_middle(object.frame, object.arrow()?.path(), zoom, caption))
-                    .unwrap_or([frame.w / 2., frame.h / 2.]);
-                let area = Frame { x: frame.x + x - 14., y: frame.y + y - CAPTION_HEIGHT / 2., w: 28., h: CAPTION_HEIGHT };
-                Place { area, look: Look { size: 12., row: CAPTION_HEIGHT as f32, wraps: false, middle: true, ..look }, scale: 1. }
+                let [x, y] = object.and_then(|object| caption_middle(object.frame, object.arrow()?.path(), caption))
+                    .unwrap_or([frame.w / zoom / 2., frame.h / zoom / 2.]);
+                let area = Frame {
+                    x: frame.x + (x - 14.) * zoom,
+                    y: frame.y + (y - CAPTION_HEIGHT / 2.) * zoom,
+                    w: 28. * zoom,
+                    h: CAPTION_HEIGHT * zoom,
+                };
+                Place { area, look: Look { size: CAPTION_TEXT, row: CAPTION_HEIGHT as f32, wraps: false, middle: true, ..look }, scale: zoom }
             }),
         }
     }

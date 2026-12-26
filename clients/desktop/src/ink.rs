@@ -166,7 +166,7 @@ fn painted(object: &BoardObject, frame: Frame, zoom: f64) -> Frame {
         w: frame.w + reach * 2.,
         h: frame.h + reach * 2.,
     };
-    chip_bounds(object, zoom).map_or(line, |chip| union(line, chip))
+    chip_bounds(object).map_or(line, |chip| union(line, chip))
 }
 
 fn union(a: Frame, b: Frame) -> Frame {
