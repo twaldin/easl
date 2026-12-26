@@ -256,9 +256,6 @@ func (m *Manager) Spawn(req SpawnRequest) (session string, created bool, err err
 	}
 	defer input.Close()
 	defer held.Close()
-	if _, err := held.Write([]byte{0x1c}); err != nil {
-		return "", false, failure("unavailable", "can't prepare zmx creator input: %v", err)
-	}
 	command := []string{"/usr/bin/env", "-u", "ZMX_TRACK_ENV"}
 	creatorEnv := env[:0]
 	for _, entry := range env {
@@ -276,8 +273,19 @@ func (m *Manager) Spawn(req SpawnRequest) (session string, created bool, err err
 		args = append(args, "--labels", labels)
 	}
 	args = append(append(args, name), command...)
-	if out, err := m.runInput(m.timeout(), cwd, env, input, args...); err != nil {
-		return "", false, failure("unavailable", "zmx couldn't start %s: %s", name, describe(err, out))
+	for try := 1; ; try++ {
+		if _, err := held.Write([]byte{0x1c}); err != nil {
+			return "", false, failure("unavailable", "can't prepare zmx creator input: %v", err)
+		}
+		out, err := m.runInput(m.timeout(), cwd, env, input, args...)
+		if err == nil {
+			break
+		}
+		// On a busy host the creator can give up on the daemon that it started. The session then has no
+		// labels, or had no first client, and zmx shows the next one nothing of what it printed before.
+		if found, unlisted := m.find(name); try == 3 || unlisted != nil || found == nil {
+			return "", false, failure("unavailable", "zmx couldn't start %s: %s", name, describe(err, out))
+		}
 	}
 	// The daemon lists the session once its socket is up.
 	deadline := time.Now().Add(2 * time.Second)

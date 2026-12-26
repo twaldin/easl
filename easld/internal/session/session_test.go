@@ -275,6 +275,27 @@ func TestSpawnReplacesASessionZmxFoundDead(t *testing.T) {
 	}
 }
 
+// A creator that gave up on a session it did start, as on a busy host, attaches to it again: until then
+// it has no labels, so that no viewer may show it.
+func TestSpawnAttachesAgainWhereTheCreatorGaveUp(t *testing.T) {
+	m, state := fixture(t)
+	first := m.Zmx + "-first"
+	script := "#!/bin/sh\nif [ \"$1\" = attach ] && [ ! -e '" + first + "' ]; then touch '" + first +
+		"'; echo pid=4242424 > \"$ZMX_DIR/canvas-obj_b\"; echo 'does not support labels'; exit 1; fi\n" +
+		"[ \"$1\" != attach ] || rm -f \"$ZMX_DIR/canvas-obj_b\"\nexec '" + m.Zmx + "' \"$@\"\n"
+	slow := m.Zmx + "-slow"
+	if err := os.WriteFile(slow, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m.Zmx = slow
+	if _, created, err := m.Spawn(SpawnRequest{Tile: "obj_b", Labels: map[string]string{HomeLabel: "mac-1"}}); err != nil || !created {
+		t.Fatalf("spawn: created %v, %v", created, err)
+	}
+	if got := record(t, state, "canvas-obj_b"); got["labels"][0] != "canvas.home=mac-1" {
+		t.Errorf("the session: %v", got)
+	}
+}
+
 // Kill ends the session and deletes zmx's log of it; a session that isn't there is `false`.
 func TestKillEndsTheSessionAndItsLog(t *testing.T) {
 	m, state := fixture(t)
