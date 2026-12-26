@@ -19,9 +19,8 @@ from PIL import ImageOps
 sys.dont_write_bytecode = True
 
 import prove_m8_x11 as m8
-from prove_m7_x11 import MENU
 from prove_attention_x11 import AttentionWire
-from prove_x11 import (config_dir, 
+from prove_x11 import (config_dir, MenuBar,
     LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab, identical, interrupts, isolate,
     match, owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, sha256,
     software_display, switcher_state, tab_chips, terminal_glyphs, until,
@@ -67,39 +66,20 @@ class Replay(m8.Replay):
         return dict(bounds=bounds, zoom_percent=percent)
 
     def long_menu(self, name, action, chord, label):
-        win = self.window
-        index, count, rows = MENU[name]
-        left, row = 8 + 44 * index, rows[action]
-        self.click(left + 22, win.height - 10)
+        menus = MenuBar(self.window)
+        menus.go(name, action)
 
         def check(image):
-            bottom = win.canvas_height - 5
-            top = bottom - 8
-            pixels = image.load()
-            require(match(pixels[left + 3, top], "floating"), f"{name} menu is closed")
-            right = next((x for x in range(left + 190, win.width) if match(pixels[x, top], "edge")), None)
-            require(right is not None, f"{name} menu has no right border")
-            while top and match(pixels[left + 3, top - 1], "floating"):
-                top -= 1
-            bands = []
-            for y in range(top, bottom):
-                if sum(min(pixels[x, y]) >= 65 for x in range(left + 12, left + 170)) >= 3:
-                    if not bands or y - bands[-1][1] > 4:
-                        bands.append([y, y])
-                    else:
-                        bands[-1][1] = y
-            require(len(bands) == count, f"{name} rows: {bands}")
-            first, last = bands[row]
-            y = (first + last) // 2
-            # Clear of the scroll bar at the right. OCR takes an 8 for an s, and can see a stroke in the space between.
-            text = read_ink(image.crop((left + 7, y - 9, right - 4, y + 10)))
+            left, top, right, bottom = row = menus.lit(image)
+            # OCR takes an 8 for an s, and can see a stroke in the space between.
+            text = read_ink(image.crop((left + 4, top + 4, right - 4, bottom - 4)))
             plain = lambda text: re.sub(r"[^\w+%.]", "", text)
             actual, expected = plain(text.replace("|", "l").replace("Fs", "F8")), plain(action + chord)
             require(actual == expected, f"{name} row must show the full {action!r} and {chord!r}; OCR read {text!r}")
-            return dict(label=action, chord=chord, ocr=text, row=y, menu_width=right - left)
+            return dict(label=action, chord=chord, ocr=text, row=row)
 
         self.shot(label, check)
-        self.click(left + 50, self.receipt["frames"][label]["row"])
+        self.press("Return")
 
     def viewer_at(self, snapshot):
         prefix = f"board.get loaded board={snapshot['board']} revision={snapshot['revision']} "

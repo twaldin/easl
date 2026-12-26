@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove the right-click menus, Edit Here, content zoom, pictures and image reloads against private X11 and easld."""
+"""Prove the menus, Edit Here, content zoom, pictures and image reloads against private X11 and easld."""
 
 import argparse
 from contextlib import ExitStack
@@ -18,8 +18,8 @@ from PIL import Image
 from prove_m10_x11 import text_lines
 from prove_m12_x11 import Replay
 from prove_m14_x11 import FAKE_SSH, TARGET
-from prove_x11 import (config_dir, Window, identical, interrupts, isolate, match, owned_terminal_board, record, require,
-                       software_display, until)
+from prove_x11 import (config_dir, Window, identical, interrupts, isolate, match, menu_bounds, owned_terminal_board, record,
+                       require, software_display, until)
 
 SOURCE = "".join(f"let row_{n} = {n};\n" for n in range(1, 61))
 NOTE = "# Plan\n\n- [x] First\n- [ ] Second\n"
@@ -27,13 +27,15 @@ RED, BLUE = (200, 40, 40), (40, 60, 200)
 # What each kind of selection must offer, and what it must not.
 MENUS = {
     "canvas": (("New Terminal Here", "New Note Here", "Paste", "Select All", "Zoom to Fit"), ("Delete", "Duplicate")),
-    "code": (("Edit Here", "Go to Definition", "Duplicate", "Content Zoom", "Copy as Image", "Delete"), ("Color", "Align")),
-    "terminal": (("Follow Files", "Mention", "Content Zoom", "Delete"), ("Duplicate", "Color")),
+    "code": (("Edit Here", "Go to Definition", "Duplicate", "Arrange", "Content Zoom", "Copy as Image", "Delete"), ("Color", "Align")),
+    "terminal": (("Paste", "Follow Files", "Mention", "Content Zoom", "Delete"), ("Duplicate", "Color")),
     "note": (("Edit", "Copy as Markdown", "Save as Markdown", "Duplicate"), ("Align", "Fill")),
-    "shape": (("Edit Text", "Color", "Fill", "Bring to Front"), ("Content Zoom", "Align")),
+    "shape": (("Edit Text", "Color", "Fill", "Arrange"), ("Content Zoom", "Align")),
     "group": (("Enter Group", "Rename", "Ungroup"), ("Content Zoom", "Edit Here")),
-    "several": (("Align", "Content Zoom", "Copy Object IDs", "Delete"), ("Edit Here", "Enter Group")),
+    "several": (("Arrange", "Content Zoom", "Copy Object IDs", "Delete"), ("Edit Here", "Enter Group")),
 }
+# From a menu's edge to where its labels start, after their icons.
+LABELS = 36
 
 
 class Menus(Replay):
@@ -76,7 +78,7 @@ class Menus(Replay):
         def check(image):
             left, top, right, bottom = self.panel(image, at)
             require(left >= 0 and top >= 0 and right <= image.width and bottom <= image.height, "the menu leaves the window")
-            rows = [text for text, _ in text_lines(image, (left + 4, top + 4, right - 2, bottom - 2))]
+            rows = [text for text, _ in text_lines(image, (left + LABELS, top + 4, right - 2, bottom - 2))]
             for name in wanted:
                 require(any(name in row for row in rows), f"{kind}: {name!r} is missing from {rows}")
             for name in refused:
@@ -90,6 +92,22 @@ class Menus(Replay):
         """What was under the pointer before the last right press shows again."""
         box, before = self.under
         self.wait("the menu closed", lambda: require(identical(before, self.window.capture().crop(box)), "a menu is open"))
+
+    def bar(self, label, at, wanted):
+        """The menu over the slim bottom bar from its button at `at`, all of it inside the window. Returns its rows, each with
+        where it is."""
+        win = self.window
+
+        def check(image):
+            left, top, right, bottom = bounds = menu_bounds(image, at, win.canvas_height - 8)
+            require(left >= 0 and top >= 0 and right <= image.width and bottom <= win.canvas_height, "the menu leaves the board")
+            rows = dict(text_lines(image, (left + 10, top + 4, right - 2, bottom - 2)))
+            for name in wanted:
+                require(any(name in row for row in rows), f"{label}: {name!r} is missing from {list(rows)}")
+            return dict(bounds=bounds, rows=rows)
+
+        self.shot(label, check)
+        return self.receipt["frames"][label]["rows"]
 
     def props(self, id):
         return self.objects()[id]["props"]
@@ -220,6 +238,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
             require(abs(frame["x"] - wanted[0]) < 3 and frame["y"] > wanted[1] - 3 and not meets(frame["y"]) and
                     (frame["y"] < wanted[1] + 3 or meets(wanted[1])), f"{frame} is not as close to {wanted} as there is room")
+            # The new terminal takes the keys once it runs.
+            proof.quiet()
             proof.press("ctrl+Escape", "ctrl+z")
             proof.wait("undo removes it", lambda: require(made not in proof.objects(), "still there"))
             # The viewer logs a board before it shows it, and Home fits what it shows.
@@ -260,7 +280,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.right(spots["shape"])
             info = proof.context("shape", spots["shape"], "09-shape-again")
             left, top, right, bottom = info["bounds"]
-            rows = dict(text_lines(proof.window.capture(), (left + 4, top + 4, right - 2, bottom - 2)))
+            rows = dict(text_lines(proof.window.capture(), (left + LABELS, top + 4, right - 2, bottom - 2)))
             row = next(box for text, box in rows.items() if text.startswith("Color"))
             proof.move((left + 30, round((row[1] + row[3]) / 2)))
 
@@ -325,10 +345,12 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         (ssh_bin / "ssh").chmod(0o700)
         env["PATH"] = f"{ssh_bin}{os.pathsep}{env['PATH']}"
         edited.unlink()
+        settings = config / "settings.json"
+        settings.write_text(json.dumps(json.loads(settings.read_text()) | dict(footer="slim")))
         with box.child("menus-ssh", viewer, "--ssh", TARGET, "--board", board, "--no-recent", env=env) as (proc, proof.log):
-            proof.window = Window(box, display, proc)
+            win = proof.window = Window(box, display, proc)
             proof.resize_for_drawing()
-            proof.window.canvas_height = canvas_height
+            win.canvas_height = win.height - 32
             until("the board over SSH", proc, lambda: require("board.get loaded " in proof.log.read_text(), "board not loaded"))
             proof.home()
 
@@ -351,7 +373,66 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.wait("Edit Here over SSH", created)
             proof.wait("the editor runs on the host", lambda: require(edited.exists() and edited.read_text(), "no editor"))
             proof.evidence("ssh", image_reloaded=True, edit_here=True)
-            proof.press("ctrl+Escape")
+            proof.press("ctrl+Escape", "ctrl+Escape")
+
+            # The app's menu, by its key: a submenu and back, a command by what it is called, and no menu after Esc.
+            beside = (6, 600, 280, 760)
+            still = win.capture().crop(beside)
+            proof.press("F10")
+            # OCR misses the row that the cursor lights, which is the first one.
+            proof.bar("15-app-menu", 20, ("New Note", "Go to", "File", "Edit", "View", "Draw", "Settings", "Quit"))
+            proof.type("view")
+            proof.press("Right")
+            proof.shot("16-app-menu-view", lambda image: require(any("Zoom to Fit" in text for text, _ in text_lines(
+                image, (280, 60, 700, win.canvas_height))), "no View menu beside it") or {})
+            proof.press("Left", "Escape")
+            proof.wait("Esc closed the app's menu", lambda: require(
+                identical(still, win.capture().crop(beside)), "a menu is open"))
+            proof.press("F10")
+            proof.type("view")
+            proof.press("Right")
+            proof.type("las")
+            proof.press("Return")
+            proof.wait("Lasso Selection is on", lambda: require((config / "lasso-selection").read_text() == "1"
+                                                                if (config / "lasso-selection").exists() else False, "off"))
+
+            # The machine's menu stays while it lists its boards again, and says where the window is.
+            host = win.width - 196
+            proof.click(host, win.height - 16)
+            proof.bar("17-machine", host, ("remote-host", "Connected", "Machines", "Add Machine", "Connection Settings"))
+            proof.quiet()
+            rows = proof.bar("18-machine-still-open", host, ("Boards", "Open Board"))
+            _, y0, _, y1 = next(at for text, at in rows.items() if "Add Machine" in text)
+            proof.click(host, (y0 + y1) / 2)
+            proof.wait("Add Machine", lambda: require(any("Connect to a Machine" in text for text, _ in text_lines(
+                win.capture(), (win.width // 2 - 240, 56, win.width // 2 + 240, 110))), "no sheet"))
+            proof.press("Escape")
+
+            # A click elsewhere only closes the menu of the zoom, and the one of a tab says what goes with it.
+            zoom = win.width - 106
+            proof.click(zoom, win.height - 16)
+            proof.bar("19-zoom", zoom, ("Zoom In", "Zoom to Fit", "100%"))
+            proof.click(empty[0], empty[1])
+            proof.quiet()
+            win.xdo("mousemove", "--window", win.id, 53, win.height - 16, "click", 3)
+            proof.shot("20-tab", lambda image: require(any("Close Tab" in text for text, _ in text_lines(
+                image, (60, win.canvas_height - 200, 420, win.canvas_height))), "no menu of the tab") or {})
+            proof.press("Escape")
+
+            # In a small window the menus and their submenus stay inside, and scroll.
+            width, height = win.width, win.height
+            win.xdo("windowsize", "--sync", win.id, 420, 330)
+            win.width, win.height, win.canvas_height = 420, 330, 330 - 32
+            proof.quiet()
+            proof.press("F10")
+            proof.bar("21-small-app-menu", 20, ("New Note",))
+            proof.type("draw")
+            proof.press("Right")
+            proof.shot("22-small-submenu", lambda image: require(any("Rectangle" in text for text, _ in text_lines(
+                image, (0, 0, 420, win.canvas_height))), "no Draw menu") or {})
+            proof.press("Escape", "Escape")
+            win.xdo("windowsize", "--sync", win.id, width, height)
+            proof.evidence("bar", app_menu=True, machine=True, zoom=True, tab=True, small_window=True)
             proof.window.quit()
 
 

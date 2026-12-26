@@ -17,7 +17,7 @@ sys.dont_write_bytecode = True
 from prove_attention_x11 import AttentionWire
 from prove_m6_x11 import screen_rect, selection_at
 from prove_x11 import (
-    COLORS, DOCK_INSET, MENU_COMMANDS, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, bright_pixels, canvas_outline,
+    COLORS, DOCK_INSET, MenuBar, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, canvas_outline,
     changes_git, dock_span, frame, go_to_state, identical, interrupts, isolate, lengthen, match, owned_terminal_board,
     owned_terminal_pid, quiet, record, require, rpc, runs, setup_scope, sha256, software_display, tab_chips,
     terminal_glyphs, until, prompt_dock_top, walkthrough_stop_pixels,
@@ -28,9 +28,6 @@ MARKDOWN = "# West ledger\n\n- **Alpha**\n- `beta`\n"
 HIDE = "ctrl+alt+y"
 LEAVE = "ctrl+shift+Escape"
 TRAY_WRITES = {"tray.stage", "tray.unstage", "tray.drain", "tray.commit"}
-# Each menu in the footer: its place, how many of its commands fit over the footer at once, and the row of each command.
-MENU = {name: (index, min(len(MENU_COMMANDS[name]), 23), {label: row for row, label in enumerate(MENU_COMMANDS[name])})
-        for index, name in enumerate(("Easl", "File", "Edit", "View", "Board"))}
 
 
 def fixtures(box):
@@ -173,7 +170,7 @@ class Replay:
     def footer(self, image):
         y = self.window.canvas_height
         # Right of the menus.
-        return image.crop((368, y + 24, self.window.width - 8, self.window.height - 1))
+        return image.crop((322, y + 24, self.window.width - 8, self.window.height - 1))
 
     def notice(self, label, action):
         baseline = self.footer(self.window.capture())
@@ -186,41 +183,11 @@ class Replay:
         self.shot(label, check)
 
     def menu(self, name, action, label=None):
-        index, count, row = MENU[name]
-        win = self.window
-        left = 8 + 44 * index
-        self.click(left + 22, win.height - 10)
-
-        def rows(image):
-            bottom = win.canvas_height - 5
-            top = bottom - 8
-            require(match(image.getpixel((left + 3, top)), "floating"), f"{name} menu is closed")
-            while top > 0 and match(image.getpixel((left + 3, top - 1)), "floating"):
-                top -= 1
-            bands = []
-            for y in range(top, bottom):
-                if bright_pixels(image, (left + 12, y, left + 170, y + 1)) >= 3:
-                    if not bands or y - bands[-1][1] > 4:
-                        bands.append([y, y])
-                    else:
-                        bands[-1][1] = y
-            found = [(a + b) // 2 for a, b in bands]
-            require(len(found) == count, f"expected {count} commands in {name}, found {found}")
-            return dict(rows=found, command=action)
-
-        if name == "View":
-            self.wait("View menu opened", lambda: rows(win.capture()))
-            win.xdo("mousemove", "--window", win.id, left + 50, win.canvas_height - 20,
-                    "click", "--repeat", 8, 5)
-            quiet(win.process)
-
+        menus = MenuBar(self.window)
+        _, sub = menus.go(name, action)
         if label:
-            self.shot(label, rows)
-            opened = self.receipt["frames"][label]
-        else:
-            opened = self.wait(f"{name} menu", lambda: rows(win.capture()))
-        # View is at its end by now.
-        self.click(left + 50, opened["rows"][row[action] - (len(row) if name == "View" else 0)])
+            self.shot(label, lambda image: dict(row=menus.lit(image, sub), command=action))
+        self.press("Return")
 
     def clip(self):
         result = self.box.run("xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out", env=self.window.env)
@@ -234,7 +201,7 @@ class Replay:
         self.wait("system clipboard text", check)
 
     def expect_ids(self, ids):
-        self.menu("Board", "Copy Object ID")
+        self.menu("Object", "Copy Object ID")
 
         def check():
             got = self.clip().splitlines()
@@ -275,7 +242,7 @@ class Replay:
         whole = self.expect_ids(self.notes)
         self.click_tile(self.outer, header=True)
         parent = self.expect_ids({self.outer})
-        self.menu("Board", "Enter Group")
+        self.menu("Object", "Enter Group")
         self.press("ctrl+a")
         self.shot("03-entered-select-all", self.selected)
         active = self.expect_ids({self.direct})
@@ -290,13 +257,13 @@ class Replay:
         self.marquee(self.outer)
         self.shot("04-entered-marquee", self.selected)
         enclosed = self.expect_ids({self.direct, self.inner})
-        self.menu("View", "Exit Group")
+        self.menu("Object", "Exit Group")
         self.press("ctrl+a")
         self.expect_ids(self.notes)
         self.press("Home")
         self.camera = home
         self.click_tile(self.outer, header=True)
-        self.menu("Board", "Enter Group")
+        self.menu("Object", "Enter Group")
         self.press("ctrl+a", HIDE, "ctrl+o")
 
         def chrome(image, *, hidden, modal):
@@ -417,7 +384,7 @@ class Replay:
         cx, cy, cw, _ = self.rect(self.cover)
         overlap = (cx + cw - 40, cy + 15)
         self.shot("14-typing-chord-keeps-terminal-behind", lambda im: self.overlap(im, overlap, "header"))
-        self.menu("Board", "Bring to Front", "15-board-menu-while-typing")
+        self.menu("Object", "Bring to Front", "15-object-menu-while-typing")
 
         def raised():
             after = self.objects()

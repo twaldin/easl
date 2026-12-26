@@ -16,7 +16,7 @@ from prove_x11 import (
     bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline, cpu_ms,
     drawer_left, drawer_state, footer, frame, go_to_state, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
     require, rpc, runs, scrimmed, setup_scope, software_display, switcher_state, tab_chips, terminal_glyphs, until,
-    view_menu_rows, prompt_dock_top, walkthrough_stop_pixels,
+    MenuBar, prompt_dock_top, walkthrough_stop_pixels,
 )
 
 BADGE_COLORS = {
@@ -294,20 +294,12 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 raise AssertionError(f"no accepted view.seen for {target}, with {guard}: {wanted}")
             detail.setdefault("seen", {})[target] = until("host accepted guarded view.seen", proc, check)
 
-        def view_menu(label, *, at_bottom=False):
-            click(166, window.height - 10)
-            if at_bottom:
-                until("View menu opened", proc, lambda: view_menu_rows(window, window.capture()))
-                window.xdo("mousemove", "--window", window.id, 185, window.canvas_height - 20,
-                           "click", "--repeat", 8, 5)
-                quiet(proc)
-
-            def check(image):
-                rows = view_menu_rows(window, image)
-                require(len(rows) >= 7, f"the View menu shows too few commands: {rows}")
-                return dict(rows=rows)
-            shot(label, check)
-            return receipt["frames"][label]["rows"]
+        def view_menu(label, command):
+            menus = MenuBar(window)
+            menus.go("View", command)
+            shot(label, lambda image: dict(row=menus.lit(image)))
+            left, top, right, bottom = receipt["frames"][label]["row"]
+            click((left + right) // 2, (top + bottom) // 2)
 
         until("initial board load", proc, lambda: require(f"board.get loaded board={primary} " in log.read_text(),
                                                           "primary board not loaded"))
@@ -488,9 +480,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         landed("14-j-visits-first-marker-before-done", review_note, typing=False, flash=True)
         ack(review_note["id"], "cleared", dict(marker=marker_identity(raised[review_note["id"]])), start)
         require(set(markers()) == {note["id"] for note in clear_notes}, "visiting one marker cleared other markers")
-        rows = view_menu("15-view-menu-clear-attention-markers", at_bottom=True)
         start = len(wire.records())
-        click(185, rows[-3])
+        view_menu("15-view-menu-clear-attention-markers", "Clear Attention Markers")
         for note in clear_notes:
             ack(note["id"], "cleared", dict(marker=marker_identity(raised[note["id"]])), start)
         require(not markers(), "View menu did not clear every marker on the primary board")
@@ -498,9 +489,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         shot("15b-cleared-tab-shows-done", lambda image: dict(
              **tab(image, 0), primary_dot=tab_badge(image, 0, "done")))
 
-        rows = view_menu("16-view-menu-go-to-next-needs-you")
         start = len(wire.records())
-        click(185, rows[1])
+        view_menu("16-view-menu-go-to-next-needs-you", "Go to Next Needs-You")
         done_rect = landed("17-menu-goes-to-done-terminal", done)
         ack(done["id"], "seen", dict(rev=unseen["rev"]), start)
         lifecycle = tile(done["id"])["props"]["lifecycle"]

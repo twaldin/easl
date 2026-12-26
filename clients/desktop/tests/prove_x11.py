@@ -50,11 +50,6 @@ COLORS = {name: THEME[slot] for name, slot in dict(
     raised="raised", focus="highlight", ring="focusRing", reveal="reveal", diff_added="addedSurface",
     diff_removed="removedSurface",
 ).items()}
-# The commands of each menu, in their order in src/shortcuts_config.rs.
-MENU_COMMANDS = {}
-for label, menu in re.findall(r'^    \w+ => \("\w+", "([^"]+)", "(\w+)",', (
-        Path(__file__).parent.parent / "src/shortcuts_config.rs").read_text(), re.M):
-    MENU_COMMANDS.setdefault(menu, []).append(label)
 # A revealed tile's color is laid over its header at 30%.
 
 
@@ -2442,21 +2437,148 @@ def canvas_outline(image, width, height, least=12):
     return tuple(fn(side[i] for side in sides) for i, fn in enumerate((min, min, max, max)))
 
 
-def view_menu_rows(window, image):
-    left = min(140, max(8, window.width - 384 - 8))
-    bottom = window.canvas_height - 5
-    top = bottom - 4
-    require(match(image.getpixel((left + 3, top)), "floating"), "the View menu is closed")
-    while top > 0 and match(image.getpixel((left + 3, top - 1)), "floating"):
-        top -= 1
-    bands = []
-    for y in range(top, bottom):
-        if bright_pixels(image, (left + 12, y, left + 128, y + 1)) >= 3:
-            if not bands or y - bands[-1][1] > 4:
-                bands.append([y, y])
-            else:
-                bands[-1][1] = y
-    return [round((start + end) / 2) for start, end in bands]
+# The menus of the full footer, as src/app_menu.rs fills them and src/menu.rs draws them: the height of a row and of a line
+# between two, and what is around them.
+MENU_ROW, MENU_RULE, MENU_PAD = 28, 11, 7
+
+
+def menu_tables():
+    """What each table of src/app_menu.rs holds: a command, None for a line, or a submenu's name with its commands."""
+    source = (Path(__file__).parent.parent / "src/app_menu.rs").read_text()
+    labels = dict(re.findall(r'^    (\w+) => \("\w+", "([^"]+)"', (Path(__file__).parent.parent / "src/shortcuts_config.rs").read_text(), re.M))
+    names = dict(re.findall(r'pub const (\w+): &str = "([^"]+)"', source))
+    tables = {}
+    for table, body in re.findall(r"pub const (\w+): &\[Section\] =\s*&\[(.*?)\];", source, re.S):
+        rows = tables[table] = []
+        for within, actions in re.findall(r'\(("[^"]*"|\w+), &\[(.*?)\]\)', body, re.S):
+            commands = [labels[action] for action in re.findall(r"\w+", actions)]
+            within = names.get(within, within.strip('"'))
+            if within == "Align":
+                commands.insert(commands.index("Distribute Horizontally"), None)
+            rows += ([None] if rows else []) + ([(within, commands)] if within else commands)
+    return tables
+
+
+TABLES = menu_tables()
+MENUS = {"Easl": TABLES["APP"], "File": TABLES["NEW"] + [None] + TABLES["FILE"], "Edit": TABLES["EDIT"],
+         "View": TABLES["GO"] + [None] + TABLES["VIEW"], "Object": TABLES["OBJECT"], "Draw": TABLES["DRAW"],
+         "Code": TABLES["CODE"]}
+
+
+def menu_path(menu, command):
+    """What to choose one after the other for `command`."""
+    for row in MENUS[menu]:
+        if row == command or isinstance(row, tuple) and row[0] == command:
+            return [command]
+        if isinstance(row, tuple) and command in row[1]:
+            return [row[0], command]
+    raise AssertionError(f"{menu} has no {command!r}")
+
+
+def menu_bounds(image, x, y):
+    """The menu around (x, y), which is on its padding or a line between two rows."""
+    require(match(image.getpixel((x, y)), "floating"), f"no menu at {(x, y)}")
+
+    def reach(x, y, dx, dy):
+        while 0 <= x + dx < image.width and 0 <= y + dy < image.height and match(image.getpixel((x + dx, y + dy)), "floating"):
+            x, y = x + dx, y + dy
+        return x, y
+
+    # Round the corners, along the padding: a little way in from one edge, and on to the next.
+    left, right = reach(x, y, -1, 0)[0], reach(x, y, 1, 0)[0]
+    left, right = min(left, reach(left, y - 14, -1, 0)[0]), max(right, reach(right, y - 14, 1, 0)[0])
+    top, bottom = (reach(left + 20, reach(left + 4, y, 0, by)[1], 0, by)[1] for by in (-1, 1))
+    require(right - left > 100 and bottom - top > MENU_ROW, f"no menu at {(x, y)}, only {(left, top, right, bottom)}")
+    return left - 1, top - 1, right + 2, bottom + 2
+
+
+class MenuBar:
+    def __init__(self, window, scale=100):
+        self.window, self.scale = window, scale / 100
+
+    def open(self, menu):
+        """Opens `menu` from its name. In a narrow window the names are close together, and the arrows go on to it."""
+        window, scale, index = self.window, self.scale, list(MENUS).index(menu)
+        compact = window.width <= 660
+        window.xdo("mousemove", "--window", window.id, 18 if compact else round(8 + 44 * scale * (index + .5)),
+                   window.height - round(10 * scale), "click", 1, *(("key", "--delay", 45, *["Right"] * index) if compact and index else ()))
+        self.left = min(window.width // 2, round(8 + 44 * scale * index) + 20)
+        return until(f"the {menu} menu", window.process, lambda: self.panel(window.capture()))
+
+    def panel(self, image):
+        return menu_bounds(image, self.left, self.window.canvas_height - 8)
+
+    def lit(self, image, sub=False):
+        """The row with the cursor, of the open menu or of its submenu: its left, top, right and bottom."""
+        left, top, right, bottom = self.submenu(image) if sub else self.panel(image)
+        rows = [y for y in range(top + 2, bottom - 2) if match(image.getpixel((left + MENU_PAD + 4, y)), "focus")]
+        require(rows and MENU_ROW * self.scale - 2 <= rows[-1] - rows[0] + 1 == len(rows), f"no row has the cursor: {rows}")
+        return left + MENU_PAD, rows[0], right - MENU_PAD, rows[-1] + 1
+
+    def submenu(self, image):
+        left, top, right, bottom = self.panel(image)
+        if image.width < 480:
+            # In a narrow window it lies over its menu.
+            return left, top, right, bottom
+        _, top, _, bottom = self.lit(image)
+        middle = (top + bottom) // 2
+        # It lies over the last 3 px of its menu, or at the other side over the first ones: past its edge is its padding,
+        # which leads down to that below its last row.
+        for edge, way in [(x, 1) for x in range(right - 8, right + 9)] + [(x, -1) for x in range(left + 8, left - 9, -1)]:
+            if 0 < edge < image.width - 1 and match(image.getpixel((edge, middle)), "edge") and \
+                    match(image.getpixel((edge + way, middle)), "floating"):
+                x, y = edge + 5 * way, middle
+                while match(image.getpixel((x, y + 1)), "floating"):
+                    y += 1
+                return menu_bounds(image, x, y - 1)
+        raise AssertionError("no submenu beside its row")
+
+    def row(self, image, menu, command):
+        """Where `command` is in its open menu, also if it cannot run and so no key goes to it. None in one that scrolls."""
+        *within, command = menu_path(menu, command)
+        rows = dict(row for row in MENUS[menu] if isinstance(row, tuple))[within[0]] if within else MENUS[menu]
+        names = [row[0] if isinstance(row, tuple) else row for row in rows]
+        left, top, right, bottom = self.submenu(image) if within else self.panel(image)
+        ends = [MENU_PAD]
+        for name in names:
+            ends.append(ends[-1] + (MENU_RULE if name is None else MENU_ROW * self.scale))
+        if abs(bottom - top - ends[-1] - MENU_PAD) > 3:
+            return None
+        at = names.index(command)
+        return left + MENU_PAD, round(top + ends[at]), right - MENU_PAD, round(top + ends[at + 1])
+
+    def checked(self, image, row):
+        """Whether the row has a check mark, which is before its label."""
+        left, top, right, bottom = row
+        gap = image.crop((left + round(24 * self.scale) + 1, top + 4, left + round(30 * self.scale), bottom - 4))
+        return bright_pixels(image, (left + 8, top, left + round(24 * self.scale), bottom)) >= 8 and \
+            max(min(rgb) for rgb in gap.getdata()) < 125
+
+    def go(self, menu, command):
+        """Opens `menu` and moves to `command`, where only the keys may go to it. Returns its row and whether that is in a
+        submenu."""
+        window = self.window
+        self.open(menu)
+        steps = menu_path(menu, command)
+        for at, label in enumerate(steps):
+            if at:
+                window.xdo("key", "Right")
+                until(f"the {steps[0]} menu", window.process, lambda: self.lit(window.capture(), True))
+            window.xdo("type", "--delay", 25, label.rstrip("…"))
+        sub = len(steps) > 1
+
+        def there():
+            image = window.capture()
+            found, wanted = self.lit(image, sub), self.row(image, menu, command)
+            require(wanted or not sub, "the submenu is not all there")
+            require(wanted is None or abs(found[1] - wanted[1]) <= 2, f"the cursor is at {found}, not on {command!r} at {wanted}")
+            return found
+
+        return until(f"{menu} ▸ {' ▸ '.join(steps)}", window.process, there), sub
+
+    def run(self, menu, command):
+        self.go(menu, command)
+        self.window.xdo("key", "Return")
 
 
 # The display scales of the device-pixel replay: whole ones, and fractional ones, at which GPUI rounds each edge of a
@@ -7726,35 +7848,29 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         width, height, canvas_height = window.width, window.height, window.canvas_height
         act("windowsize", "--sync", window.id, 220, 310)
         window.width, window.height, window.canvas_height = 220, 310, canvas_height + 310 - height
-        # The names of the menus are close together in a narrow footer. View is the fourth.
-        view = 117
-        act("mousemove", "--window", window.id, view, window.height - 10, "click", 1)
+        menus = MenuBar(window)
+        menus.open("View")
 
         def view_menu_top(image):
-            require(match(image.getpixel((20, 24)), "floating"), "the View menu is not fitted vertically")
-            require(bright_pixels(image, (20, 26, 120, 44)) >= 15, "Go to is not visible")
+            require(match(image.getpixel((20, 8)), "floating"), "the View menu is not fitted vertically")
+            require(bright_pixels(image, (20, 12, 120, 40)) >= 15, "Go to is not visible")
             return {}
 
         shot("find-05b-short-view-menu-keeps-go-to-visible", view_menu_top)
-        act("mousemove", "--window", window.id, 50, 35, "click", 1)
+        act("mousemove", "--window", window.id, 50, 25, "click", 1)
         shot("find-05c-short-menu-opens-go-to", lambda image: require(
             match(image.getpixel((40, 66)), "floating") and bright_pixels(image, (45, 105, 200, 290)) >= 200,
             "Go to is closed") or {})
         press("Escape")
         board_view("find-05d-close-short-go-to")
-        act("mousemove", "--window", window.id, view, window.height - 10, "click", 1)
+        menus.open("View")
         shot("find-05e-reopen-short-view-menu", view_menu_top)
-        act("mousemove", "--window", window.id, 50, 100, "click", "--repeat", 20, "5")
-
-        def view_menu(image):
-            rows = view_menu_rows(window, image)
-            # Below it are the four Steps, Clear, Hide Board Chrome, and Exit Group.
-            require(len(rows) >= 8, "Forward is not visible above the last commands")
-            return dict(forward_row=rows[-8])
-
-        shot("find-05f-scroll-short-menu-to-forward", view_menu)
+        press("Escape")
+        # Typing its name scrolls the menu to it.
+        menus.go("View", "Forward")
+        shot("find-05f-scroll-short-menu-to-forward", lambda image: dict(forward_row=menus.lit(image)))
         forward = receipt["frames"]["find-05f-scroll-short-menu-to-forward"]["forward_row"]
-        act("mousemove", "--window", window.id, 50, forward, "click", 1)
+        act("mousemove", "--window", window.id, 50, (forward[1] + forward[3]) // 2, "click", 1)
         act("windowsize", "--sync", window.id, width, height)
         window.width, window.height, window.canvas_height = width, height, canvas_height
         board_view("find-05g-view-menu-forward-selects-the-far-note", selected=(300, 200))
@@ -12921,7 +13037,7 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
                     note_frame_pixels(image, translated(rects[source], (dx, dy)))
                 for id in rects:
                     x, y, w, _ = translated(rects[id], (dx, dy))
-                    ring = any(match(image.getpixel((x + w // 4, row)), "selected")
+                    ring = any(shaded(image.getpixel((x + w - 16, row)), "selected")
                                for row in range(y - 2, y + 3))
                     require(ring == (id == picked), f"{id}: unexpected selection ring ({ring})")
                 top = dy + TILE_HEADER + 10
@@ -12978,8 +13094,10 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
         window.xdo("mousemove", "--window", window.id, 78, window.height - 10)
         dispatch("file-menu-clears-link-focus", "click", "--delay", 0, 1)
         look("file-menu-clears-link-focus", source)
-        below = len(MENU_COMMANDS["File"]) - 1 - MENU_COMMANDS["File"].index("New Note")
-        window.xdo("mousemove", "--window", window.id, 100, window.canvas_height - 22 - 26 * below)
+        menu = MenuBar(window)
+        menu.left = 72
+        left, top, right, bottom = menu.row(window.capture(), "File", "New Note")
+        window.xdo("mousemove", "--window", window.id, (left + right) // 2, (top + bottom) // 2)
         dispatch("file-menu-new-note", "click", "--delay", 0, 1)
         dispatch("new-note-first-key", "key", "--delay", 0, "n")
         window.xdo("type", "--delay", 0, "ote from File")
@@ -14205,10 +14323,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 click = ("click", "--delay", 0, 1)
                 window.xdo(*move, *inside, *click)
                 before_note, before_input = len(typing()), len(inputs())
-                window.xdo(*move, 78, window.height - 10, *click)
-                quiet(proc)
-                below = len(MENU_COMMANDS["File"]) - 1 - MENU_COMMANDS["File"].index("New Note")
-                window.xdo(*move, 100, window.canvas_height - 24 - 26 * below, *click)
+                MenuBar(window).run("File", "New Note")
                 until("New Note blurs the page", proc, lambda: require(
                     any(event["kind"] == "focus" and not event["on"] for event in inputs()[before_input:]),
                     "page still focused"))
@@ -14534,10 +14649,7 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
             look(label, entry, rect=rect, ready=True)
             require(page_keys() == {"y", "u"}, f"history sent typing to the browser: {page_keys()}")
 
-        def menu_items(image):
-            rows = view_menu_rows(window, image)
-            require(len(rows) >= 8, f"View is missing its history and Step rows: {rows}")
-            return dict(step_rows=dict(zip(("Left", "Right", "Up", "Down"), rows[-6:-2])))
+        menus = MenuBar(window)
 
         until("walkthrough board load", proc,
               lambda: require("board.get loaded " in log.read_text(), "the board is still loading"))
@@ -14604,15 +14716,11 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
             for key, (_, tile) in zip(keys, moves):
                 press(f"ctrl+alt+{key}")
                 look(f"key-{key.lower()}-{tile}", tile, typing=None if tile == entry else False)
-        for index, (direction, tile) in enumerate(moves):
-            act(*move, 166, window.height - 10, "click", 1)
-            if index == 0:
-                name = "walkthrough-view-menu"
-                frame(window, receipt, name, menu_items, started)
-                menu = receipt["frames"][name]
-            else:
-                menu = until("View menu Step commands", proc, lambda: menu_items(window.capture()))
-            act(*move, 185, menu["step_rows"][direction], "click", 1)
+        for direction, tile in moves:
+            menus.go("View", f"Step {direction}")
+            frame(window, receipt, f"walkthrough-view-menu-{direction.lower()}",
+                  lambda image: dict(row=menus.lit(image, True)), started)
+            press("Return")
             look(f"menu-{direction.lower()}-{tile}", tile, typing=None if tile == entry else False)
 
         # Before the browser gets the mouse-up, the arrow still belongs to the page.
@@ -14849,10 +14957,7 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+bracketleft")
         landed("back-from-click-commit-to-note", 280, 140)
 
-        click(166, window.height - 10)
-        rows = until("View menu", proc, lambda: view_menu_rows(window, window.capture()))
-        require(rows, "View menu has no commands")
-        click(185, rows[0])  # View's first command is Go to.
+        MenuBar(window).run("View", "Go to…")
         picker("menu-opens-go-to", 3)
         # Without the second word, the commands that make a terminal match too.
         type_text("terminal gg")

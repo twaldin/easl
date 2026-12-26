@@ -40,7 +40,7 @@ PARTIAL = "Undone. Skipped 1 changed on the host."
 
 
 def footer(win):
-    return (368, win.canvas_height + 23, win.width - 8, win.height)
+    return (322, win.canvas_height + 23, win.width - 8, win.height)
 
 
 def crop_at(rect, pad=0):
@@ -265,7 +265,7 @@ def prove_group(proof, group, members, other):
                     board=crop_at((x + w + 16, oy + 4, ox - x - w - 20, oh - 8)))
     plain = proof.shot("group-before-enter", lambda im: dict(title=m11.words(im, title, "Working area")))
     proof.click_tile(group, header=True)
-    proof.menu_command("Board", "Enter Group", 100)
+    proof.menu_command("Object", "Enter Group", 100)
     proof.move((4, 115))
     proof.home()
 

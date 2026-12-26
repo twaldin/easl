@@ -20,7 +20,7 @@ sys.dont_write_bytecode = True
 
 import prove_m8_x11 as m8
 import prove_m9_x11 as m9
-from prove_x11 import (config_dir, 
+from prove_x11 import (config_dir, MenuBar,
     LiveWire, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, load_factor, match,
     owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, save_json, say, scrimmed, sha256,
     software_display, terminal_glyphs, until,
@@ -249,36 +249,20 @@ class Replay(m9.Replay):
         return dict(chrome_percent=level, footer_pixels=footer, dock_top=None if menu else self.view(image))
 
     def view_command(self, label, scale, *, capture=None, click=True):
-        win = self.window
-        left = round(8 + 3 * 44 * scale / 100)
-        width = round(384 * scale / 100)
-        bottom = win.canvas_height - 5
-        self.click(left + 22 * scale / 100, win.canvas_height + 32 * scale / 100)
+        menus = MenuBar(self.window, scale)
+        _, sub = menus.go("View", label)
 
         def read(image):
-            require(match(image.getpixel((left + 3, bottom - 8)), "floating"), "View menu is not open")
-            top = bottom - 8
-            while top and match(image.getpixel((left + 3, top - 1)), "floating"):
-                top -= 1
-            crop = (left + 4, top, left + width - 5, bottom)
-            visible = list(text_lines(image, crop))
-            hits = [(text, box) for text, box in visible if label.lower() in text.lower()]
-            require(len(hits) == 1, f"View menu did not show {label!r}: {visible}")
-            text, box = hits[0]
-            return self.chrome(image, scale, menu=True) | dict(label=label, ocr=text, click=center(box))
+            text = " ".join(text for text, _ in text_lines(image, menus.lit(image, sub)))
+            require(label.lower() in text.lower(), f"the View menu shows {text!r} for {label!r}")
+            return self.chrome(image, scale, menu=True) | dict(label=label, ocr=text)
 
-        quiet(win.process)
-        try:
-            info = read(win.capture())
-        except AssertionError:
-            win.xdo("mousemove", "--window", win.id, left + 95, bottom - 28, "click", "--repeat", 12, 5)
-            quiet(win.process)
-            info = self.wait(f"find {label!r} in the scrolled View menu", lambda: read(win.capture()))
         if capture:
             self.shot(capture, read)
+        else:
+            self.wait(f"{label!r} in the View menu", lambda: read(self.window.capture()))
         if click:
-            self.click(*info["click"])
-        return info
+            self.press("Return")
 
     def change_chrome(self, config, action, old, new, *, changed=True, key=None):
         quiet(self.window.process)
@@ -614,8 +598,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.pick(anchor, header=True)
         replay.press("ctrl+shift+m")
         replay.shot("chrome-min-dock", lambda im: replay.chrome(im, 100))
-        replay.view_command("Exit Group", 100, capture="chrome-min-view-menu", click=False)
-        replay.press("Escape")
+        replay.view_command(INCREASE, 100, capture="chrome-min-view-menu", click=False)
+        replay.press("Escape", "Escape")
         min_title = replay.restart_sheet(tile, 100, sessions)
         replay.change_chrome(config, DECREASE, 100, 100, changed=False)
         replay.change_chrome(config, INCREASE, 100, 115, key=BIGGER)
@@ -629,8 +613,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.shot("chrome-max-dock", lambda im: replay.chrome(im, 150))
         replay.view_command(DIAGONAL, 150, capture="chrome-max-view-menu", click=False)
         replay.press("Escape")
-        replay.view_command("Exit Group", 150, capture="chrome-max-view-menu-end", click=False)
-        replay.press("Escape")
+        replay.view_command(RESET, 150, capture="chrome-max-view-menu-end", click=False)
+        replay.press("Escape", "Escape")
         replay.home()
         max_title = replay.restart_sheet(tile, 150, sessions)
         require(max_title > min_title, f"restart title did not grow: {min_title} -> {max_title} pixels")

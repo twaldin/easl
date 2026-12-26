@@ -150,7 +150,7 @@ class Replay(m11.Replay):
 
     def copy_ids(self, expected):
         self.set_clip("Waiting for selected object IDs")
-        self.menu_command("Board", "Copy Object ID", 100)
+        self.menu_command("Object", "Copy Object ID", 100)
 
         def check():
             got = self.clip().splitlines()
@@ -739,7 +739,7 @@ def prove_scroll_cue(proof):
     win.xdo("mousemove", "--window", win.id, left + 45, bottom - 15, "click", "--repeat", 24, 5)
 
     def at_bottom(im):
-        bounds = m11.words(im, (left + 5, top, right - 5, bottom - 2), "Exit Group")
+        bounds = m11.words(im, (left + 5, top, right - 5, bottom - 2), "Text Size")
         before, after = thumbs(first), thumbs(im)
         require(any(x in after and after[x][0] > y1 + 8 for x, (y1, _) in before.items()),
                 f"scrollbar did not move as the final command appeared: {before}, {after}")
@@ -892,7 +892,8 @@ def prove_chrome(proof, launch, config):
 
 def footer_status_pixels(im, scale, state):
     prefix = {"never-loaded": "board", "stale": "sta", "reconnecting": "rec"}[state]
-    strip = im.crop((0, im.height - round(64 * scale / 100), im.width, im.height))
+    # Below the tabs, where the machine's button has a dot of the same color.
+    strip = im.crop((0, im.height - round(40 * scale / 100), im.width, im.height))
     red, _, blue = strip.split()
     amber_box = ImageChops.subtract(red, blue).point(lambda v: 255 if v >= 55 else 0).getbbox()
     require(amber_box is not None, f"no amber status text for {state}")
