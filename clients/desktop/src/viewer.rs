@@ -5402,6 +5402,7 @@ impl Viewer {
             && selected_count == 1
             && self.terminals.typing().is_none()
             && !browser_typing
+            && matches!(self.answering.keys(), Keys::Browse)
             && self.edits.texts.open.is_none()
             && self.edit_scene().is_some();
         let preview = match &self.drag {
@@ -5502,6 +5503,9 @@ impl Viewer {
             let terminal = (object.kind == Kind::Terminal)
                 .then(|| self.terminals.card(&object.id))
                 .flatten();
+            let typing = is_selected && (browser_typing || terminal.as_ref().is_some_and(terminal_view::Card::typing)
+                || self.types_in(&object.id) || self.answering.composing_at(&object.id, Place::Tile));
+            let ring_color = if typing { FOCUS_RING } else { ACCENT };
             let notice = if is_tile { self.tile_notice(object, terminal.as_ref()) } else { None };
             // A question changes with what the user picks and types, and a board has few of them. Of what
             // a tile says in place of its contents there is no picture.
@@ -5578,7 +5582,7 @@ impl Viewer {
                     overview.push(overview::Tile { frame, face, corner, edge: edge(false, titled(frame, zoom)) });
                     if is_selected {
                         overview.flush(&mut children);
-                        children.push(tile_frame::ring(frame, corner, ACCENT).into_any_element());
+                        children.push(tile_frame::ring(frame, corner, ring_color).into_any_element());
                     }
                     if handles {
                         children.extend(tile_frame::handles(frame));
@@ -5673,7 +5677,7 @@ impl Viewer {
                     overview.push(instead);
                     if is_selected || self.previewed() == Some(object.id.as_str()) {
                         overview.flush(&mut children);
-                        children.push(tile_frame::ring(frame, corner, ACCENT).into_any_element());
+                        children.push(tile_frame::ring(frame, corner, ring_color).into_any_element());
                     }
                     if let Some(text) = self.text_overlay(&object.id, frame, cx) {
                         overview.flush(&mut children);
@@ -5794,10 +5798,9 @@ impl Viewer {
                 } else {
                     Default::default()
                 };
-                let typing = is_selected && (browser_typing || terminal.as_ref().is_some_and(terminal_view::Card::typing));
                 ring = (is_selected || self.previewed() == Some(object.id.as_str())).then(|| {
                     let radius = radius(frame, object.kind == Kind::Group, zoom);
-                    tile_frame::ring(frame, radius, if typing { FOCUS_RING } else { ACCENT }).into_any_element()
+                    tile_frame::ring(frame, radius, ring_color).into_any_element()
                 });
                 let (asker, words) = asked.unzip();
                 let shows_body = is_tile && bodied(frame, zoom);
