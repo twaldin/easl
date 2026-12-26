@@ -389,11 +389,11 @@ fn the_keys_of_vim_step_beside_the_arrows_unless_the_user_gave_them_away() {
     }
 
     fs::write(config.path(), serde_json::to_vec(&serde_json::json!({
-        "overrides": { "moveTool": binding("h", PRIMARY_ALT), "stepDown": binding("f9", PRIMARY) }
+        "overrides": { "moveTool": binding("l", PRIMARY_ALT), "stepDown": binding("f9", PRIMARY) }
     })).unwrap()).unwrap();
     let shortcuts = config.open();
-    assert_eq!(shortcuts.lookup(&stroke("h", PRIMARY_ALT)), Some(Action::Move));
-    assert_eq!(shortcuts.display(Action::StepLeft).as_deref(), Some(if MAC { "⌥⌘←" } else { "Ctrl+Alt+←" }));
+    assert_eq!(shortcuts.lookup(&stroke("l", PRIMARY_ALT)), Some(Action::Move));
+    assert_eq!(shortcuts.display(Action::StepRight).as_deref(), Some(if MAC { "⌥⌘→" } else { "Ctrl+Alt+→" }));
     assert_eq!(shortcuts.lookup(&stroke("j", PRIMARY_ALT)), None);
 }
 
