@@ -1,6 +1,7 @@
 package board
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -36,11 +37,101 @@ type step struct {
 func (b *Board) fileStep() {
 	moving := b.history.moving
 	s := b.history.close()
+	if s.by.Kind == "agent" {
+		s.changes = boardChanges(s.changes)
+	}
 	if len(s.changes) == 0 || moving {
 		return
 	}
 	s.at = b.revision
 	b.afterSent(func() { b.history.keep(s) })
+}
+
+// boardChanges is what of an agent's changes a person would call one to the board: not what the agent
+// writes on its own tiles, which some do all day, nor anything about a question. What only moved along
+// with that, as a group's frame does, is none by itself.
+func boardChanges(changes []change) []change {
+	var out []change
+	some := false
+	for _, c := range changes {
+		if c, is := c.toBoard(); is {
+			out = append(out, c)
+			some = some || !c.follows()
+		}
+	}
+	if !some {
+		return nil
+	}
+	return out
+}
+
+// toBoard is an agent's change c without what it wrote on a tile whose content is an agent's, and the
+// size that this gave the tile; false when nothing is left.
+func (c change) toBoard() (change, bool) {
+	switch {
+	case c.kind == changeUnstaged:
+		return c, true
+	case c.object.Type == model.Question:
+		return c, false
+	case c.kind != changeUpdated || c.byHand:
+		return c, true
+	}
+	if !model.Equal(anyMap(contentProps(c.before)), anyMap(contentProps(c.object))) {
+		c.before.Frame.W, c.before.Frame.H = c.object.Frame.W, c.object.Frame.H
+	}
+	props := maps.Clone(c.object.Props)
+	for _, k := range joins[c.object.Type] {
+		props[k] = c.before.Props[k]
+	}
+	c.before.Props, c.before.Expires = props, c.object.Expires
+	return c, !sameContent(c.before, c.object)
+}
+
+// joins is what says which objects an arrow connects and which a group holds.
+var joins = map[model.ObjectType][]string{model.Arrow: {"from", "to"}, model.Group: {"members"}}
+
+// follows: c only goes with another change, as a group's frame with its members' and an arrow's with its ends'.
+func (c change) follows() bool {
+	if c.kind == changeUnstaged {
+		return true
+	}
+	if c.kind != changeUpdated || c.explicitGroupFrame || c.object.Type != model.Group && c.object.Type != model.Arrow {
+		return false
+	}
+	c.before.Frame = c.object.Frame
+	return sameContent(c.before, c.object)
+}
+
+// byHand: a person wrote what o says, or made it. For what was written before the board opened, the
+// object tells who wrote to it last.
+func (b *Board) byHand(o model.Object) bool {
+	if o.CreatedBy.Kind != "agent" {
+		return true
+	}
+	if by, known := b.contentByHand[o.ID]; known {
+		return by
+	}
+	return o.UpdatedBy != nil && o.UpdatedBy.Kind != "agent" && o.ContentUpdatedAt.Equal(o.UpdatedAt)
+}
+
+// What a person sets of an object by using or joining it, which is no edit of what it says.
+var usedProps = map[string]bool{"state": true, "zoom": true, "viewed": true, "members": true, "from": true, "to": true}
+
+// noteHand keeps who wrote what the agent's tile o says, now that actor's write made it of before.
+func (b *Board) noteHand(before, o model.Object, actor Actor) {
+	if o.CreatedBy.Kind != "agent" {
+		return
+	}
+	by := b.byHand(before)
+	if actor != SystemActor && !model.Equal(anyMap(propsWithout(contentProps(before), usedProps)), anyMap(propsWithout(contentProps(o), usedProps))) {
+		by = actor == UserActor
+	}
+	b.setByHand(o.ID, by)
+}
+
+func (b *Board) setByHand(id string, by bool) {
+	keep(b, b.contentByHand, id)
+	b.contentByHand[id] = by
 }
 
 // keep files s as the latest step. A later write of a window's gesture joins that gesture, and what
@@ -168,8 +259,8 @@ func (r BoardReplay) JSON(b *Board) map[string]any {
 
 // ReplayLatest takes back the latest change of the board, whoever made it, or with redo makes the one taken
 // back last again, for the window viewer. Only a change made after revision after, and by revision
-// until, counts: a window has steps of its own that the host does not know. All later changes are
-// taken back by then, so nothing anyone wrote since is in its way. It ends no terminal but those of
+// until, counts: a window has steps of its own that the host does not know. All later steps are
+// taken back by then, and it restores only what the change changed. It ends no terminal but those of
 // ends.
 func (b *Board) ReplayLatest(redo bool, viewer string, after, until int, ends []string) (BoardReplay, error) {
 	if b.history.isOpen() {
@@ -204,6 +295,11 @@ func (b *Board) ReplayLatest(redo bool, viewer string, after, until int, ends []
 		captured, err := b.replay(plan, redo, ViewerEdit{}, true)
 		if err != nil {
 			return BoardReplay{}, err
+		}
+		for _, c := range slices.Backward(s.changes) {
+			if c.kind == changeUpdated && c.object.CreatedBy.Kind == "agent" {
+				b.setByHand(c.object.ID, c.byHand)
+			}
 		}
 		b.afterSent(func() {
 			*from = (*from)[:n]

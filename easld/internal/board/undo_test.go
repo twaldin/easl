@@ -123,7 +123,7 @@ func TestUndoNeverTakesBackWhatWasWrittenSinceWithIt(t *testing.T) {
 // The host's own writes are no steps, and an undo of what came before goes past them.
 func TestUndoGoesPastWhatTheHostWroteItself(t *testing.T) {
 	b := New("brd", "/r")
-	note, _ := b.Create(model.Note, map[string]any{"markdown": "one"}, frame(0, 0, 200, 100), "", agentTile)
+	note, _ := b.Create(model.Note, map[string]any{"markdown": "one"}, frame(0, 0, 200, 100), "", "")
 	agentWrite(t, b, note.ID, nil, map[string]any{"markdown": "two"})
 	if _, err := b.Update(note.ID, nil, nil, nil, map[string]any{"markdown": "two, anchored"}, "", SystemActor); err != nil {
 		t.Fatal(err)
@@ -289,7 +289,7 @@ func TestUndoHoldsLittleOfWhatLargeTilesSaidBefore(t *testing.T) {
 	b := New("brd", "/r")
 	agent, _ := b.CreateWithID(agentTile, model.Terminal, map[string]any{"name": "api"}, frame(0, 0, 400, 300), "", "")
 	large := func(s string) string { return strings.Repeat(s, 3<<20) }
-	page, _ := b.Create(model.HTML, map[string]any{"html": large("a")}, frame(500, 0, 300, 200), "", agent.ID)
+	page, _ := b.Create(model.HTML, map[string]any{"html": large("a")}, frame(500, 0, 300, 200), "", "")
 	agentWrite(t, b, page.ID, nil, map[string]any{"html": large("b")})
 	agentWrite(t, b, page.ID, nil, map[string]any{"html": large("c")})
 	// A page that only moves is held once.
@@ -316,5 +316,84 @@ func TestUndoHoldsLittleOfWhatLargeTilesSaidBefore(t *testing.T) {
 	}
 	if r := replayBoard(t, b, false); r.At != 0 {
 		t.Fatalf("still holds the first page: %q", said(r))
+	}
+}
+
+// Agents rewrite their own pages and ask questions all day. A person who moved a tile gets that back.
+func TestWhatAnAgentWritesOnItsOwnTilesIsNoStep(t *testing.T) {
+	b := New("brd", "/r")
+	b.CreateWithID(agentTile, model.Terminal, map[string]any{"name": "api"}, frame(0, 0, 400, 300), "", "")
+	home, _ := b.Create(model.HTML, map[string]any{"html": "1"}, frame(500, 0, 300, 200), "", agentTile)
+	plan, _ := b.Create(model.Note, map[string]any{"markdown": "plan"}, frame(500, 900, 300, 200), "", agentTile)
+	status, _ := b.Create(model.Group, map[string]any{"title": "Status", "members": []any{home.ID}}, nil, "", agentTile)
+	mine, _ := b.Create(model.Note, map[string]any{"markdown": "mine"}, frame(2000, 0, 200, 100), "", "")
+	says := func(id, prop string) any { return b.Objects()[id].Props[prop] }
+	busy := func(html string, h float64) {
+		t.Helper()
+		agentWrite(t, b, home.ID, frame(b.Objects()[home.ID].Frame.X, 0, 300, h), map[string]any{"html": html, "title": "Home " + html})
+		q, err := b.Create(model.Question, map[string]any{"question": "Ship?"}, frame(500, 1500, 300, 200), "", agentTile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentWrite(t, b, q.ID, nil, map[string]any{"status": "cancelled"})
+		if err := b.Delete(q.ID, agentTile); err != nil {
+			t.Fatal(err)
+		}
+	}
+	undo := func(want string, redo bool) {
+		t.Helper()
+		if got := said(replayBoard(t, b, redo)); got != want {
+			t.Fatalf("replayed %q, want %q", got, want)
+		}
+	}
+
+	viewerMove(t, b, viewerA, 1, mine.ID, frame(2000, 300, 200, 100))
+	busy("2", 260)
+	undo("moved a note", false)
+	busy("3", 320)
+	undo("moved a note", true)
+	if b.Objects()[mine.ID].Frame.Y != 300 {
+		t.Fatal("the redo is gone")
+	}
+
+	// The agent's page that a person moves or uses is still the agent's, and goes back as it reads now.
+	viewerMove(t, b, viewerA, 2, home.ID, frame(700, 0, 300, 320))
+	viewerWrite(t, b, viewerA, 3, func() error {
+		_, err := b.Update(home.ID, nil, nil, nil, map[string]any{"zoom": 1.5}, "", "")
+		return err
+	})
+	busy("4", 200)
+	undo("changed an HTML tile", false)
+	busy("5", 280)
+	undo("moved an HTML tile", false)
+	if o := b.Objects()[home.ID]; o.Frame != *frame(500, 0, 300, 280) || says(home.ID, "html") != "5" {
+		t.Fatalf("undone to %v %v", o.Frame, o.Props)
+	}
+
+	// What a person wrote there comes back, once an agent wrote over it.
+	viewerWrite(t, b, viewerA, 4, func() error {
+		_, err := b.Update(plan.ID, nil, nil, nil, map[string]any{"markdown": "plan, checked"}, "", "")
+		return err
+	})
+	agentWrite(t, b, plan.ID, nil, map[string]any{"markdown": "plan 2"})
+	agentWrite(t, b, plan.ID, nil, map[string]any{"markdown": "plan 3"})
+	undo("api changed a note", false)
+	if says(plan.ID, "markdown") != "plan, checked" {
+		t.Fatalf("undone to %v", says(plan.ID, "markdown"))
+	}
+	undo("changed a note", false)
+	agentWrite(t, b, plan.ID, nil, map[string]any{"markdown": "plan 4"})
+	undo("changed a note", true)
+
+	// A move is a change to the board, also with a new text, which stays.
+	agentWrite(t, b, home.ID, frame(500, 600, 300, 280), map[string]any{"html": "6"})
+	undo("api moved an HTML tile", false)
+	if o := b.Objects()[home.ID]; o.Frame.Y != 0 || says(home.ID, "html") != "6" {
+		t.Fatalf("undone to %v %v", o.Frame, o.Props)
+	}
+	agentWrite(t, b, status.ID, nil, map[string]any{"title": "Now", "members": []any{home.ID, plan.ID}})
+	undo("api changed a group", false)
+	if says(status.ID, "title") != "Now" || len(says(status.ID, "members").([]any)) != 1 {
+		t.Fatalf("undone to %v", b.Objects()[status.ID].Props)
 	}
 }
