@@ -195,6 +195,11 @@ impl Formula {
         SIZE * 0.3 - (self.metrics.above - self.metrics.below) / 2.
     }
 
+    /// How high its line is at least, which has it in the middle and then moves it to the baseline.
+    pub(super) fn line(&self) -> f32 {
+        self.height() + 2. * self.baseline().abs()
+    }
+
     pub(super) fn scale_to(&self, width: u16) -> f32 {
         (f32::from(width.max(1)) / self.width()).min(1.)
     }

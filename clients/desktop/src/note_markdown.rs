@@ -1313,7 +1313,7 @@ impl Rows {
         let line = f32::from(Style::of(kind).line);
         let height = match &art {
             Art::Inline(parts) => parts.iter().filter_map(|(_, formula)| formula.as_ref())
-                .map(|formula| formula.height() * formula.scale_to(inset.room))
+                .map(|formula| formula.line() * formula.scale_to(inset.room))
                 .fold(line, f32::max),
             Art::Display(formula) => formula.height() * formula.scale_to(inset.room) + 4.,
             Art::Diagram(diagram) => diagram.height() + 4.,
@@ -1952,6 +1952,17 @@ mod tests {
         assert!(matches!(&broken.art, Art::Inline(parts) if parts.len() == 1
             && parts[0].1.is_none()
             && &broken.text[parts[0].0.clone()] == r"$\notarealcommand{x\$y}$"));
+    }
+
+    #[test]
+    fn a_row_holds_all_of_a_formula_with_subscripts() {
+        let rows = Document::new(r"The buyer pays $T=(1-d)\sum_i p_i q_i$ with").wrap(640);
+        let [row] = rows.as_slice() else { panic!("{rows:?}") };
+        let Art::Inline(parts) = &row.art else { panic!("{row:?}") };
+        let formula = parts[0].1.as_ref().unwrap();
+        let (height, tall) = (row.slots.len() as f32, formula.height());
+        let top = (height - tall) / 2. + formula.baseline();
+        assert!(top >= 0. && top + tall <= height, "{tall} at {top} in {height}");
     }
 
     #[test]
