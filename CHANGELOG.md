@@ -13,6 +13,7 @@ Each version's section is its GitHub release's notes.
 - Easl Desktop comes to rest with a browser tile zoomed out whose site cannot be reached. Its page started over and over there, and kept Chrome busy.
 - An HTML tile in Easl Desktop that waits for something that never comes no longer keeps Chrome busy. It runs once you click it.
 - Easl Desktop no longer quits when a tile that needs you goes out of view at the top of the board.
+- Tiles that show files in Easl Desktop follow them also while you work in another window.
 - Ctrl+1–9 (Cmd+1–9 on macOS) in Easl Desktop during a switch between boards opens the board you asked for last. The key was lost before.
 - Easl Desktop opens the board that `--board` names where you left it from its first frame on. A window resized at that moment could lose the view.
 - A page in Easl Desktop on X11 hears at once that you let go of a key. On a busy machine it could take the last one for held until you pressed another.

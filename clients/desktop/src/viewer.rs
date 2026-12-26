@@ -378,7 +378,7 @@ pub(crate) struct Viewer {
     ink: InkTiles<Arc<RenderImage>>,
     /// How many scenes the viewer has shown: the ink's tiles are each scene's own.
     generation: u64,
-    _activation: Subscription,
+    _window: Option<[Subscription; 2]>,
     /// The window's own record of its keys, on X11 with detectable auto-repeat: [`X11Keys`].
     #[cfg(target_os = "linux")]
     keys: Option<X11Keys>,
@@ -597,15 +597,19 @@ fn open_with_config(
                 }
                 viewer.answering.blur();
                 viewer.step_keys.captured.clear();
-            } else if viewer.terminals.return_to_window(viewer.selection.single()) {
+            } else if viewer.terminals.return_to_window(viewer.selection.single()) | viewer.changes.look_now() {
                 cx.notify();
             }
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
         });
+        // What is looked at only while the window shows goes on from the next frame.
+        let visibility = cx.observe_window_visibility(window, |_, visibility, _, cx| if visibility.is_visible() {
+            cx.notify();
+        });
         let served = !matches!(launch.source, Source::Reply(_));
         let mut viewer = Viewer::blank(served, config_dir, served && !launch.no_recent, window, cx);
-        viewer._activation = activation;
+        viewer._window = Some([activation, visibility]);
         #[cfg(target_os = "linux")]
         {
             viewer.keys = keys;
@@ -781,7 +785,7 @@ impl Viewer {
             config_dir,
             ink: InkTiles::default(),
             generation: 0,
-            _activation: Subscription::new(|| {}),
+            _window: None,
             #[cfg(target_os = "linux")]
             keys: None,
             #[cfg(target_os = "linux")]

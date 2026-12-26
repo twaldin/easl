@@ -41,6 +41,8 @@ const KEPT: usize = 8;
 /// How often the files of a tile in view are looked at. Over SSH a look is a process on both ends.
 const EVERY: Duration = Duration::from_secs(2);
 const EVERY_REMOTE: Duration = Duration::from_secs(4);
+/// How much less often in a window that shows, but that the user is not in.
+const ASIDE: u32 = 3;
 /// A look never takes more than this part of the time.
 const SHARE: u32 = 10;
 /// A tile narrower than this has no room for its headers' buttons, nor then for the question of a
@@ -827,19 +829,24 @@ impl Shown {
 }
 
 impl ChangesTiles {
-    /// A changes tile is in view: its files are looked at while the window is active.
+    /// The user is back in the window: the next frame looks again, if one that shows a tile did before.
+    pub(super) fn look_now(&mut self) -> bool {
+        self.watch.take().is_some()
+    }
+
+    /// A changes tile is in view: its files are looked at while the window shows.
     pub(super) fn watch(&mut self, window: &Window, cx: &Context<Viewer>) {
-        if self.watch.is_some() || !window.is_window_active() {
+        if self.watch.is_some() || !window.is_visible() {
             return;
         }
         self.watch = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
-                let Ok(Some((host, tiles))) = this.update_in(cx, |viewer, window, _| {
+                let Ok((Some((host, tiles)), active)) = this.update_in(cx, |viewer, window, _| {
                     let watched = viewer.watched_changes(window);
                     if watched.is_none() {
                         viewer.changes.watch = None;
                     }
-                    watched
+                    (watched, window.is_window_active())
                 }) else { return };
                 let began = Instant::now();
                 for (id, scope) in tiles {
@@ -852,7 +859,7 @@ impl ChangesTiles {
                         });
                     }
                 }
-                let every = if host.here() { EVERY } else { EVERY_REMOTE };
+                let every = if host.here() { EVERY } else { EVERY_REMOTE } * if active { 1 } else { ASIDE };
                 cx.background_executor().timer(every.max(began.elapsed() * SHARE)).await;
             }
         }));
@@ -861,7 +868,7 @@ impl ChangesTiles {
 
 impl Viewer {
     fn watched_changes(&self, window: &Window) -> Option<(CodeHost, Vec<(String, Scope)>)> {
-        if !window.is_window_active() || !matches!(self.availability, Availability::Live) {
+        if !window.is_visible() || !matches!(self.availability, Availability::Live) {
             return None;
         }
         let scene = self.scene.as_ref().filter(|scene| !scene.closed)?;

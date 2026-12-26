@@ -1,6 +1,6 @@
 //! Shows what an image or a code tile's file holds when it is saved again, and that it is gone. The
-//! host does not say so: while such a tile is in view and the window is active, the viewer looks at
-//! the files' times and sizes, all of them at once.
+//! host does not say so: while such a tile is in view in a window that shows, the viewer looks at the
+//! files' times and sizes, all of them at once.
 
 use super::{Availability, Viewer, bodied, graph_body};
 use easl_desktop::{CodeHost, Kind, Link, media_file};
@@ -69,7 +69,7 @@ async fn stamps(link: Link, paths: Vec<String>) -> Option<Vec<String>> {
 impl Viewer {
     /// An image or a code tile is in view.
     pub(super) fn watch_files(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.file_watch.running.is_some() || !window.is_window_active() {
+        if self.file_watch.running.is_some() || !window.is_visible() {
             return;
         }
         self.file_watch.running = Some(cx.spawn_in(window, async move |this, cx| {
@@ -99,7 +99,7 @@ impl Viewer {
     /// The image and code tiles in view, with their files on the board's host. None ends the watch, which
     /// the next frame that shows one starts again.
     fn watched_files(&mut self, window: &Window) -> Option<(Link, Vec<(String, String)>)> {
-        if !window.is_window_active() || !matches!(self.availability, Availability::Live) {
+        if !window.is_visible() || !matches!(self.availability, Availability::Live) {
             return None;
         }
         if self.file_watch.link != self.link {
