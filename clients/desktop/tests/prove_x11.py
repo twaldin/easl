@@ -7438,8 +7438,7 @@ INSPECT_UI_MS = 40
 # Find found it: Find copied the title into each member's entry, and the viewer's resident memory grew by 80 MiB as
 # Find opened. It may grow by FIND_RSS_KIB at most, from the board as the viewer draws it once it has taken a key. The
 # first key a viewer takes, which GPUI draws twice for as its input turns to the keyboard, grows the viewer's resident
-# memory by some 4.5 MiB even when it changes nothing on screen, as Home does: lavapipe pages in a third window-sized
-# buffer, 2,476 KiB of shared memory, and some 1.6 MiB of anonymous memory. Home takes that key and draws the board the
+# memory by some 1.6 MiB even when it changes nothing on screen, as Home does. Home takes that key and draws the board the
 # same. That frame draws the tiles a few at a time, as they have a new zoom, and the next ones all at once, as Find's do.
 CONVOY_BOARD = "brd_c0ffee00000000000000"
 CONVOY_TITLE = "W" * (128 * 1024) + " convoy"
@@ -7516,8 +7515,9 @@ def inked_columns(image, box):
 
 
 def rss_kib(pid):
-    """The process's resident memory, in KiB."""
-    return int(re.search(r"^VmRSS:\s+(\d+) kB$", Path(f"/proc/{pid}/status").read_text(), re.M)[1])
+    """The process's resident memory without what it shares, in KiB: lavapipe shares each of its window-sized buffers
+    with the display, and has a third one from some frame on."""
+    return int(re.search(r"^RssAnon:\s+(\d+) kB$", Path(f"/proc/{pid}/status").read_text(), re.M)[1])
 
 
 def least_rss_kib(proc, press, key):
