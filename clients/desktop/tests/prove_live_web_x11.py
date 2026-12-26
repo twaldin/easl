@@ -2,11 +2,12 @@
 """Prove live HTML and video tiles on private X11 and easld, without a Mac app: stills, the first click on a page at 100%,
 at 50% and where the wheel moved it, typing, page messages, links, scrolling and its handover, a page that goes on after
 it was left, playing, pausing and seeking, a new HTML tile, a page that an agent replaces while the
-user types, SSH, and that no browser or file of it is left, even of one that was still starting."""
+user types, a page that answers the agent that made it, SSH, and that no browser or file of it is left, even of one that was still starting."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+import json
 import os
 from pathlib import Path
 import shlex
@@ -64,6 +65,7 @@ PAGE = """<title>Release</title>
   at('code').onclick = () => say(canvasKit.openCode('src/main.rs', { line: 2 }));
   at('demo').onclick = () => say(canvasKit.goTo({ id: 'VIDEO' }));
   at('send').onclick = () => say(canvasKit.send({ text: 'Ship it' }));
+  canvasKit.onState((s) => { if (s.applied && s.applied === s.submitted?.id) at('typed').style.background = 'rgb(40,180,90)'; });
 </script>
 """
 
@@ -302,8 +304,50 @@ def prove_page(proof, page):
     require(submitted["fields"] == {"name": "easl 15"}, f"submitted {submitted}")
     proof.shot("html-live", says(proof, page, "Done submitted"))
     click_in(proof, page, SEND)
-    proof.shot("html-send-refused", says(proof, page, "canvasKit.send is unsupported"))
+    proof.shot("html-send-refused", says(proof, page, "made by the user"))
     return dict(opened_ms=opened_ms, state=state, submitted=submitted)
+
+
+def prove_answer(proof):
+    """A click in a page wakes the agent that made it, which the proof stands in for, over SSH. The agent answers in the
+    page, and once it has left, the page hears so."""
+    for id in proof.objects():
+        proof.call("object.delete", id=id)
+    agent = proof.create("terminal", (480, 0, 420, 330), title="Agent", command=["/bin/cat"])
+
+    def report(**state):
+        rpc(proof.host, "agent.report", tile=agent, kind="fixture", protocol=4, **state)
+
+    def inbox(**ask):
+        return rpc(proof.host, "agent.inbox", tile=agent, **ask)["messages"]
+
+    def woken(**ack):
+        took, = need(inbox(protocol=3, wakeOnly=True, waitMs=8000, **ack), "the click woke nobody")
+        require((took["kind"], took["text"]) == ("html-submission-notice", ""), f"notice {took}")
+        said = inbox(protocol=2)[-1]
+        require(said["id"] == took["id"] and said["untrustedPageContent"], f"page data {said}")
+        return took["id"], json.loads(said["text"])
+
+    report(state="idle")
+    page = proof.call("object.create", type="html", overlap="allow", frame=dict(x=0, y=0, w=460, h=330), caller=agent,
+                      props=dict(title="Release check", html=PAGE, state=dict(name="easl 15")))["object"]["id"]
+    proof.home()
+    pressed_once(proof, page, RUN, STATUS, "the agent's page")
+    require(not inbox(protocol=2), "the page sent something by itself")
+    click_in(proof, page, SUBMIT)
+    first, answer = woken()
+    require(answer["fields"] == {"name": "easl 15"}, f"submitted {answer}")
+    proof.shot("answer-submitted", says(proof, page, "Done submitted"))
+    proof.call("object.update", id=page, caller=agent, props=dict(state=dict(applied=answer["submit"])))
+    shows(proof, page, TYPED, GREEN, "the page shows the agent's answer")
+    click_in(proof, page, SEND)
+    second, sent = woken(noticeAck=[first])
+    require(sent == {"text": "Ship it"}, f"sent {sent}")
+    rpc(proof.host, "agent.release", tile=agent, kind="fixture")
+    click_in(proof, page, SUBMIT)
+    proof.shot("answer-refused", says(proof, page, "exited"))
+    require(state_of(proof, page)["submitted"]["id"] == answer["submit"], "a refused submission was recorded")
+    return dict(messages=[first, second], answer=answer, sent=sent)
 
 
 def prove_links(proof, page, video):
@@ -658,6 +702,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             shows(proof, video, (209, 60), BLUE, "a video plays over SSH")
             proof.shot("ssh-video-playing")
             proof.press("Escape")
+            proof.evidence("answer", **prove_answer(proof))
             quit_with(lambda: close_window(proof.window))
         latency = receipt["cases"]["latency_while_playing"]
         require(latency["main_thread_ran_max_ms"] < STALL_MS, f"the main thread was busy for {STALL_MS} ms or more: {latency}")

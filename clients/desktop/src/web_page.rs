@@ -260,6 +260,16 @@ impl Memory {
     }
 }
 
+/// What a page tells the host of its board.
+enum Write {
+    /// Merges this into the tile's state.
+    State(Value),
+    /// The same for a Submit, of which the agent that made the page hears.
+    Submit(Value),
+    /// A message for that agent, and whether the user's own click or key sent it.
+    Send(Value, bool),
+}
+
 /// What a page needs of the viewer.
 pub(super) enum Act {
     /// The page left Esc to the board.
@@ -607,8 +617,8 @@ struct Session {
     requests: Budget,
     bytes: Budget,
     running: Semaphore,
-    /// State writes, in the order the page made them, and how many the host has not answered.
-    writes: Sender<(Value, Sender<Reply>)>,
+    /// What the page tells the host, in the order it did, and how much of it the host has not answered.
+    writes: Sender<(Write, Sender<Reply>)>,
     writing: AtomicUsize,
     /// Asks for another look at the tile on the host.
     look: Sender<()>,
@@ -645,7 +655,7 @@ impl Near {
 
 /// What a session's own tasks read.
 struct Queues {
-    writes: Receiver<(Value, Sender<Reply>)>,
+    writes: Receiver<(Write, Sender<Reply>)>,
     looks: Receiver<()>,
 }
 
@@ -888,7 +898,7 @@ impl Session {
     }
 
     async fn handle(&self, message: Message) -> Reply {
-        if !self.is_live() && matches!(message, Message::Open(_) | Message::Set(..) | Message::Submit(_) | Message::Send | Message::GoTo(_)) {
+        if !self.is_live() && matches!(message, Message::Open(_) | Message::Set(..) | Message::Submit(_) | Message::Send(_) | Message::GoTo(_)) {
             return Err("malformed message: not available while the page renders offscreen".into());
         }
         match message {
@@ -909,7 +919,7 @@ impl Session {
                 let written = {
                     let mut object = self.object.lock().unwrap();
                     object.state = set_state(&object.state, &key, &value)?;
-                    self.write(json!({key: value}))
+                    self.write(Write::State(json!({key: value})))
                 };
                 written.recv().await.unwrap_or_else(|_| Err("cancelled".into())).map(|_| json!({}))
             }
@@ -919,21 +929,19 @@ impl Session {
                 }
                 let id = submission_id();
                 let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |now| now.as_secs());
-                let (before, written) = {
-                    let mut object = self.object.lock().unwrap();
-                    let (next, patch) = submit(&object.state, &keys, &id, &rfc3339(now as i64))?;
-                    (std::mem::replace(&mut object.state, next), self.write(patch))
+                let written = {
+                    let object = self.object.lock().unwrap();
+                    self.write(Write::Submit(submit(&object.state, &keys, &id, &rfc3339(now as i64))?))
                 };
-                let written = written.recv().await.unwrap_or_else(|_| Err("cancelled".into()));
-                if let Err(error) = written {
-                    self.object.lock().unwrap().state = before;
-                    return Err(error);
-                }
-                Ok(json!({"id": id}))
+                let written = written.recv().await.unwrap_or_else(|_| Err("cancelled".into()))?;
+                let told = ["terminal", "message", "reason"].into_iter()
+                    .filter_map(|field| Some((field.to_owned(), written.get(field)?.clone())));
+                Ok(std::iter::once(("id".to_owned(), id.into())).chain(told).collect::<Map<_, _>>().into())
             }
-            // The board's API has no call for a page's message: `agent.prompt` would send it as
-            // the user's own words.
-            Message::Send => Err("canvasKit.send is unsupported on this host: use canvasKit.submit".into()),
+            Message::Send(payload) => {
+                let written = self.write(Write::Send(payload, self.permitted(false)));
+                written.recv().await.unwrap_or_else(|_| Err("cancelled".into()))
+            }
             Message::GoTo(target) => {
                 if !self.permitted(true) {
                     return Err("object.goTo requires a fresh native click or Enter".into());
@@ -994,39 +1002,61 @@ impl Session {
         blob(root, commit, path).await
     }
 
-    /// Queues a merge into the tile's state on the host.
-    fn write(&self, state: Value) -> Receiver<Reply> {
+    /// Queues something for the host.
+    fn write(&self, write: Write) -> Receiver<Reply> {
         let (reply, written) = channel::bounded(1);
         self.writing.fetch_add(1, Ordering::SeqCst);
-        let _ = self.writes.try_send((state, reply));
+        let _ = self.writes.try_send((write, reply));
         written
     }
 
-    async fn write_all(self: Arc<Self>, writes: Receiver<(Value, Sender<Reply>)>) {
-        while let Ok((state, reply)) = writes.recv().await {
-            let mut params = json!({"board": self.source.board, "id": self.source.id, "props": {"state": state}});
+    async fn write_all(self: Arc<Self>, writes: Receiver<(Write, Sender<Reply>)>) {
+        while let Ok((write, reply)) = writes.recv().await {
+            let written = self.tell(write).await;
+            self.writing.fetch_sub(1, Ordering::SeqCst);
+            match written.as_ref().ok().and_then(|answer| self.source.read(answer)) {
+                Some(next) => self.adopt(next),
+                // The page may show what the host does not have, or the reverse.
+                None => drop(self.look.try_send(())),
+            }
+            let _ = reply.try_send(written.map_err(|error| match error {
+                TransportError::Server { message, .. } => message,
+                error => error.to_string(),
+            }));
+        }
+    }
+
+    /// A host from before `page.send` records a submission, but wakes nobody.
+    async fn tell(&self, write: Write) -> Result<Value, TransportError> {
+        let call = |method, mut params: Value| {
+            params["board"] = self.source.board.as_str().into();
+            params["id"] = self.source.id.as_str().into();
             if let Some(opening) = &self.source.opening {
                 params["opening"] = opening.as_str().into();
             }
-            let written = api_call(&self.source.link, "object.update", params).await;
-            self.writing.fetch_sub(1, Ordering::SeqCst);
-            let _ = reply.try_send(match written {
-                Ok(answer) => {
-                    if let Some(next) = self.source.read(&answer) {
-                        self.adopt(next);
-                    }
-                    Ok(answer)
+            api_call(&self.source.link, method, params)
+        };
+        let older = |error: &TransportError| matches!(error,
+            TransportError::Server { message, .. } if message == "unknown method page.send");
+        let state = match write {
+            Write::State(state) => state,
+            Write::Submit(state) => {
+                let submit = json!({"id": state["submitted"]["id"], "fields": state["submitted"]["fields"]});
+                match call("page.send", json!({"submit": submit, "gesture": true})).await {
+                    Err(error) if older(&error) => state,
+                    sent => return sent,
                 }
-                Err(error) => {
-                    // The page may show what the host does not have.
-                    let _ = self.look.try_send(());
-                    Err(match error {
-                        TransportError::Server { message, .. } => message,
-                        error => error.to_string(),
-                    })
-                }
-            });
-        }
+            }
+            Write::Send(payload, gesture) => {
+                return call("page.send", json!({"payload": payload, "gesture": gesture})).await.map_err(|error| match error {
+                    TransportError::Server { code, .. } if older(&error) => TransportError::Server {
+                        code, message: "canvasKit.send is unsupported on this host: use canvasKit.submit".into(),
+                    },
+                    error => error,
+                });
+            }
+        };
+        call("object.update", json!({"props": {"state": state}})).await
     }
 
     /// Follows the tile on the host, one look at a time. A tile that it cannot see may be another
@@ -2035,8 +2065,8 @@ mod session_tests {
         assert!(object.behind && object.body == html(5, props).body, "the page says it shows a commit that it does not");
     }
 
-    /// The host's answers to `object.get`, one after the other. Tells of each that it was asked for.
-    fn host(path: &std::path::Path, answers: Vec<Value>) -> Receiver<()> {
+    /// The host's answers, one after the other, of which one with an `error` refuses. Tells what it was asked.
+    fn host(path: &std::path::Path, answers: Vec<Value>) -> Receiver<Value> {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::fs::PermissionsExt;
         let host = std::os::unix::net::UnixListener::bind(path).unwrap();
@@ -2047,9 +2077,14 @@ mod session_tests {
             let (mut stream, _) = host.accept().unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
-            tell.try_send(()).unwrap();
-            let id = serde_json::from_str::<Value>(&line).unwrap()["id"].clone();
-            stream.write_all(format!("{}\n", json!({"id": id, "ok": true, "result": answer})).as_bytes()).unwrap();
+            let mut request: Value = serde_json::from_str(&line).unwrap();
+            let id = request["id"].take();
+            tell.try_send(request).unwrap();
+            let reply = match answer.get("error") {
+                Some(error) => json!({"id": id, "ok": false, "error": error}),
+                None => json!({"id": id, "ok": true, "result": answer}),
+            };
+            stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
         });
         asked
     }
@@ -2131,6 +2166,74 @@ mod session_tests {
             assert_eq!(rest, ["Target.disposeBrowserContext"], "the page went on");
             assert!(input.is_closed(), "the viewer still believes that the page takes keys");
         });
+    }
+
+    /// What the page hears of each of its messages, with a click before those that have one, and what the host
+    /// was asked, which answers with `answers`.
+    fn talk(messages: Vec<(bool, Value)>, answers: Vec<Value>) -> (Vec<Reply>, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let asked = host(&socket, answers);
+        let rig = rig(Link::Socket(socket));
+        *rig.session.object.lock().unwrap() = html(5, json!({"state": {"pick": "b"}}));
+        smol::block_on(async {
+            let writer = smol::spawn(rig.session.clone().write_all(rig.queues.writes.clone()));
+            let mut heard = vec![];
+            for (clicked, message) in messages {
+                if clicked {
+                    rig.click();
+                }
+                heard.push(rig.session.handle(Message::parse(&message).unwrap()).await);
+            }
+            rig.session.writes.close();
+            writer.await;
+            (heard, std::iter::from_fn(|| asked.try_recv().ok()).collect())
+        })
+    }
+
+    #[test]
+    fn a_page_reaches_its_agent_and_each_click_wakes_it_once() {
+        let (submit, send) = (json!({"type": "state.submit", "keys": ["pick", "note"]}), json!({"type": "send", "payload": {"a": 1}}));
+        let queued = json!({"terminal": "obj_t", "message": "msg_1"});
+        let taken = json!({"terminal": "obj_t", "message": "msg_2",
+            "object": {"type": "html", "rev": 6, "props": {"html": "<p>", "state": {"submitted": {"id": "sub_x"}}}}});
+        let (heard, asked) = talk(
+            vec![(true, submit.clone()), (false, submit.clone()), (true, send.clone()), (false, send), (true, submit)],
+            vec![taken, queued.clone(), queued.clone(), json!({"error": {"code": "unavailable", "message": "the agent exited"}})],
+        );
+        let id = heard[0].as_ref().unwrap()["id"].clone();
+        assert!(id.as_str().unwrap().starts_with("sub_"));
+        assert_eq!(heard[0], Ok(json!({"id": id, "terminal": "obj_t", "message": "msg_2"})));
+        assert_eq!(heard[1], Err("Submit requires a fresh native click or key".into()));
+        assert_eq!(heard[2..4], [Ok(queued.clone()), Ok(queued)]);
+        assert_eq!(heard[4], Err("the agent exited".into()));
+        let call = |rest: Value| {
+            let mut params = json!({"board": "brd", "opening": "o1", "id": "obj"});
+            params.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            json!({"id": null, "method": "page.send", "params": params})
+        };
+        assert_eq!(asked[..3], [
+            call(json!({"submit": {"id": id, "fields": {"pick": "b", "note": null}}, "gesture": true})),
+            call(json!({"payload": {"a": 1}, "gesture": true})),
+            call(json!({"payload": {"a": 1}, "gesture": false})),
+        ]);
+        // The host has the answer to the first: its draft is gone.
+        assert_eq!(asked[3]["params"]["submit"]["fields"], json!({"pick": null, "note": null}));
+        assert_eq!(asked.len(), 4, "a page without a click asked the host");
+    }
+
+    #[test]
+    fn an_older_host_records_a_submission_and_takes_no_message() {
+        let unknown = json!({"error": {"code": "invalid_params", "message": "unknown method page.send"}});
+        let (heard, asked) = talk(
+            vec![(true, json!({"type": "state.submit", "keys": ["pick"]})), (true, json!({"type": "send", "payload": 1}))],
+            vec![unknown.clone(), json!({}), unknown],
+        );
+        let id = heard[0].as_ref().unwrap()["id"].clone();
+        assert_eq!(heard, [Ok(json!({"id": id})), Err("canvasKit.send is unsupported on this host: use canvasKit.submit".into())]);
+        assert_eq!(asked[1]["method"], "object.update");
+        let state = &asked[1]["params"]["props"]["state"];
+        assert_eq!((&state["pick"], &state["submitted"]["id"], &state["submitted"]["fields"]), (&Value::Null, &id, &json!({"pick": "b"})));
     }
 
     #[test]

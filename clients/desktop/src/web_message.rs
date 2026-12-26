@@ -39,7 +39,7 @@ pub(super) enum Message {
     Set(String, Value),
     Submit(Vec<String>),
     Rendered(Option<f64>),
-    Send,
+    Send(Value),
     GoTo(Target),
 }
 
@@ -103,10 +103,7 @@ impl Message {
                 Some(y) => Some(y.as_f64().filter(|y| (0. ..=10_000_000.).contains(y))
                     .ok_or_else(|| invalid("scrollY", "must be a number between 0 and 10000000"))?),
             }),
-            "send" => {
-                object.get("payload").ok_or_else(|| invalid("payload", "required"))?;
-                Self::Send
-            }
+            "send" => Self::Send(object.get("payload").ok_or_else(|| invalid("payload", "required"))?.clone()),
             _ => Self::GoTo(Target::parse(object)?),
         })
     }
@@ -231,11 +228,8 @@ pub(super) fn set_state(state: &Map<String, Value>, key: &str, value: &Value) ->
     bounded(next)
 }
 
-/// The state after submitting `keys` as `id`: their values move to `submitted`. Also the patch
-/// that writes it, in which null removes a key.
-pub(super) fn submit(
-    state: &Map<String, Value>, keys: &[String], id: &str, at: &str,
-) -> Reply<(Map<String, Value>, Value)> {
+/// What submits `keys` of `state` as `id`: their values move to `submitted`, and null removes a key.
+pub(super) fn submit(state: &Map<String, Value>, keys: &[String], id: &str, at: &str) -> Reply {
     let mut next = state.clone();
     let fields: Map<String, Value> = keys.iter()
         .map(|key| (key.clone(), next.remove(key).unwrap_or(Value::Null)))
@@ -248,7 +242,8 @@ pub(super) fn submit(
     let mut patch: Map<String, Value> = keys.iter().map(|key| (key.clone(), Value::Null)).collect();
     patch.insert("submitted".into(), submitted.clone());
     next.insert("submitted".into(), submitted);
-    Ok((bounded(next)?, Value::Object(patch)))
+    bounded(next)?;
+    Ok(Value::Object(patch))
 }
 
 fn bounded(state: Map<String, Value>) -> Reply<Map<String, Value>> {
@@ -480,7 +475,7 @@ mod tests {
     fn messages_keep_their_limits_and_fields() {
         let text = |bytes: usize| "x".repeat(bytes);
         assert!(refused(json!({"type": "send", "payload": text(MESSAGE_BYTES)})).starts_with("message too large ("));
-        assert_eq!(Message::parse(&json!({"type": "send", "payload": text(MESSAGE_BYTES - 100)})), Ok(Message::Send));
+        assert_eq!(Message::parse(&json!({"type": "send", "payload": text(MESSAGE_BYTES - 100)})), Ok(Message::Send(text(MESSAGE_BYTES - 100).into())));
         assert_eq!(refused(json!({"type": "state.set", "key": "a", "value": text(VALUE_BYTES)})),
             format!("message too large ({} bytes, limit 16384)", VALUE_BYTES + 2));
         assert_eq!(refused(json!({"type": "state.set", "key": "submitted", "value": 1})),
@@ -525,9 +520,8 @@ mod tests {
     #[test]
     fn submit_moves_the_drafts_and_state_stays_bounded() {
         let state = json!({"draft": "yes", "cards": [1]}).as_object().unwrap().clone();
-        let (next, patch) = submit(&state, &["draft".into(), "gone".into()], "sub_1", "now").unwrap();
+        let patch = submit(&state, &["draft".into(), "gone".into()], "sub_1", "now").unwrap();
         let submitted = json!({"id": "sub_1", "at": "now", "fields": {"draft": "yes", "gone": null}});
-        assert_eq!(Value::Object(next), json!({"cards": [1], "submitted": submitted}));
         assert_eq!(patch, json!({"draft": null, "gone": null, "submitted": submitted}));
         let big = json!({"a": "x".repeat(STATE_BYTES)}).as_object().unwrap().clone();
         assert!(set_state(&big, "b", &json!(1)).is_err());
