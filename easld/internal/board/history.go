@@ -26,6 +26,7 @@ type change struct {
 	before             model.Object // updated
 	unstaged           []placedMention
 	explicitGroupFrame bool
+	byHand             bool // updated: a person had written what before says, or made it
 }
 
 var terminalBookkeeping = map[string]bool{"lifecycle": true, "agent": true, "title": true}
