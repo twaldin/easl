@@ -841,7 +841,13 @@ pub(super) mod tests {
                     viewer.press_change("obj_a", Action::Stage, &seen, (0, Some(2)), window, cx);
                     assert_eq!(busy(viewer), [(0, Some(0)), (1, None), (2, None), (0, Some(2))]);
                 }).unwrap();
-                until(handle, cx, "git did not do them all", |viewer| !viewer.edits.reviewing() && busy(viewer).is_empty()).await;
+                let said = std::cell::RefCell::new(Vec::new());
+                until(handle, cx, "git did not do them all", |viewer| {
+                    said.borrow_mut().extend(viewer.edits.notice.clone());
+                    !viewer.edits.reviewing() && busy(viewer).is_empty()
+                }).await;
+                let refused = said.take().into_iter().find(|said| !matches!(said.as_ref(), "Staged." | "Undone."));
+                assert_eq!(refused, None);
                 assert_eq!(repo.status(), "MM a.txt\nM  b.txt\n M c.txt\n");
                 assert_eq!(repo.git(&["show", ":a.txt"]), numbered(&[THREE[0], THREE[2]]));
                 cx.update(|cx| cx.quit());
