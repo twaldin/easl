@@ -47,6 +47,8 @@ const WHOLE: u64 = 32 * 1024 * 1024;
 /// How long a page gets to say that it has drawn, before it is shown as it is.
 const SETTLE: Duration = Duration::from_secs(10);
 const LIVE_SETTLE: Duration = Duration::from_secs(3);
+/// The same for a video, which is black without its frame.
+const PATIENT_SETTLE: Duration = Duration::from_secs(30);
 const NO_VIDEO: &str = "Can't play video";
 /// How long a page that the user left may take over its last picture.
 const LEAVE: Duration = Duration::from_secs(3);
@@ -111,6 +113,7 @@ const PLAYER: &str = r#"<!doctype html>
 html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 video { display: block; width: 100%; height: 100%; outline: none; }
 video::-webkit-media-controls-fullscreen-button { display: none; }
+#frame { position: fixed; inset: 0; width: 100%; height: 100%; }
 #play { position: fixed; inset: 0; margin: auto; width: 56px; height: 56px; border-radius: 50%;
   background: rgba(16, 16, 16, 0.72); }
 #play path { fill: #ededed; }
@@ -123,15 +126,35 @@ const tile = /*tile*/;
 const video = document.getElementById('video');
 const play = document.getElementById('play');
 const badge = (on) => { play.style.display = on ? 'block' : 'none'; };
+// What the video shows before anyone plays it.
+const poster = tile.poster && Object.assign(new Image(), { src: '/poster' }).decode().catch(() => {});
+// A screenshot can miss the layer that a video is in, and be black. A still paints the frame itself.
+const paint = () => {
+  if (tile.live || tile.poster && !(tile.at > 0) || !video.videoWidth) return;
+  const [w, h] = [innerWidth, innerHeight].map((side) => Math.round(side * devicePixelRatio));
+  const fit = Math.min(w / video.videoWidth, h / video.videoHeight);
+  const [width, height] = [video.videoWidth * fit, video.videoHeight * fit];
+  const frame = Object.assign(document.createElement('canvas'), { id: 'frame', width: w, height: h });
+  const context = frame.getContext('2d');
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(video, (w - width) / 2, (h - height) / 2, width, height);
+  play.before(frame);
+};
 let said = false;
-const ready = (failed) => {
+const ready = async (failed) => {
   if (said) return;
   said = true;
+  if (!tile.live) await poster;
+  if (!failed) paint();
   badge(!tile.live && !failed);
   requestAnimationFrame(() => requestAnimationFrame(() => {
     webkit.messageHandlers.canvas.postMessage({ type: 'video.ready', failed });
   }));
 };
+// The frame of before a seek can come after it.
+const presented = () => video.requestVideoFrameCallback(() => video.seeking ? presented() : ready(false));
+// A file without a picture has no frame to wait for.
+const late = () => setTimeout(() => ready(false), 500);
 video.loop = tile.loop;
 video.muted = tile.muted;
 video.controls = tile.live;
@@ -139,9 +162,9 @@ if (tile.poster) video.poster = '/poster';
 video.addEventListener('error', () => ready(true));
 video.addEventListener('loadeddata', () => {
   const at = Math.min(tile.at, Math.max(0, (video.duration || 0) - 1 / 600));
-  if (!(at > 0)) return ready(false);
-  video.requestVideoFrameCallback(() => ready(false));
-  video.addEventListener('seeked', () => setTimeout(() => ready(false), 500), { once: true });
+  if (!(at > 0)) return tile.live || tile.poster ? ready(false) : late();
+  presented();
+  video.addEventListener('seeked', late, { once: true });
   video.currentTime = at;
 }, { once: true });
 addEventListener('dblclick', (event) => event.preventDefault(), true);
@@ -166,6 +189,7 @@ const leave = () => {
   badge(true);
   return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(video.currentTime))));
 };
+if (!(tile.at > 0)) presented();
 video.src = '/media';
 </script>
 "#;
@@ -1073,7 +1097,8 @@ pub(super) async fn still(
         let image = page.capture().await?;
         Ok((image, if html { Scrolled::read(page).await?.parts } else { Vec::new() }))
     };
-    let Some(((image, scrollers), ready)) = shot(&session, SETTLE, looks, take).await? else { return Ok(None) };
+    let settle = if html { SETTLE } else { PATIENT_SETTLE };
+    let Some(((image, scrollers), ready)) = shot(&session, settle, looks, take).await? else { return Ok(None) };
     if ready.is_some_and(|ready| ready.failed) {
         return Err(Fault::Refused(NO_VIDEO.into()));
     }
