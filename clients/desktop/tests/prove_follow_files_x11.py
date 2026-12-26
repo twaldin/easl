@@ -74,9 +74,9 @@ def expect(proof, tile, name, label=None, *, edit=False, stable=None, held=False
     content = (x + 42, y + 52, x + w - 5, y + min(h - 4, 170))
     at, body, ordinary = FIXTURES[name]
     # Each reported line has a distinct width at the preview's 11 px monospace size.
-    signatures = [len(f"{body} {at}") * 6.62]
+    signatures = [len(f"{body} {at}") * 7.22]
     if held:
-        signatures.append(len(f"{ordinary} {at}") * 6.62)
+        signatures.append(len(f"{ordinary} {at}") * 7.22)
 
     def check(image):
         require(ink_box(image, title), "follow title is not visible")

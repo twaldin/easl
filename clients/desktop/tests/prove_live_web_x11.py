@@ -14,6 +14,7 @@ import signal
 from statistics import median
 import subprocess
 import sys
+from threading import Event
 import time
 
 sys.dont_write_bytecode = True
@@ -22,7 +23,7 @@ import prove_m11_x11 as m11
 import prove_m12_x11 as m12
 import prove_m14_x11 as m14
 from prove_m14_x11 import BLUE, FAKE_SSH, GOLD, GREEN, RED, STALL_MS, TARGET, idle, near, tile_body
-from prove_x11 import (config_dir, 
+from prove_x11 import (config_dir,
     SIGNALS, THEME, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, record, require, rpc, sha256,
     software_display, terminal_damage, until,
 )
@@ -270,7 +271,7 @@ def prove_first_click(proof, other):
             button, bar = (60, h - 36), (60, h - 80)
             # The page can start after the first turns of the wheel. Past its end the board would take them.
             for _ in range(8):
-                time.sleep(.5)
+                until("the page rests", win.process, lambda: require(not frames_differ(proof, page, .5), "it scrolls"))
                 if near(pixel(proof, page, bar), RED, 18):
                     break
                 win.xdo("click", "--repeat", 4, "--delay", 40, 5)
@@ -472,13 +473,23 @@ def prove_replaced(proof, opened):
     click_in(proof, form, (100, 72))
     shows(proof, form, STATUS, GREEN, "the field has the keyboard")
     before = proof.objects()
-    text = "aq" * 70
+    text, replaced = "", Event()
+
+    def type_on():
+        nonlocal text
+        while not replaced.is_set():
+            text += "aq" * 10
+            win.xdo("type", "--delay", 25, "aq" * 10)
+
     with ThreadPoolExecutor(1) as hands:
-        typing = hands.submit(win.xdo, "type", "--delay", 25, text)
-        time.sleep(1)
-        proof.call("object.update", id=form, props={"html": TRAP})
-        shows(proof, form, STATUS, BLUE, "the new page is drawn")
-        require(not typing.done(), "the typing ended before the page was replaced")
+        typing = hands.submit(type_on)
+        try:
+            time.sleep(1)
+            proof.call("object.update", id=form, props={"html": TRAP})
+            shows(proof, form, STATUS, BLUE, "the new page is drawn")
+            time.sleep(.5)
+        finally:
+            replaced.set()
         typing.result()
     require(win.process.poll() is None, "a key for the page quit the viewer")
     proof.shot("page-changed")
@@ -604,7 +615,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.evidence("killed", browser_processes=len(running), gone_after_ms=took)
 
         slow_browser = box.scratch / "slow-browser"
-        slow_browser.write_text('#!/bin/sh\nsleep 1.5\nexec google-chrome "$@"\n')
+        slow_browser.write_text('#!/bin/sh\nsleep 4\nexec google-chrome "$@"\n')
         slow_browser.chmod(0o700)
         slow = dict(env, EASL_BROWSER=str(slow_browser))
 

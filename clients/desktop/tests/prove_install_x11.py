@@ -24,7 +24,7 @@ import threading
 
 sys.dont_write_bytecode = True
 
-from PIL import Image, ImageChops, ImageOps
+from PIL import ImageChops, ImageOps
 
 from prove_x11 import (SIGNALS, Window, board_id, card, interrupts, isolate, record, require, rpc, seed,
                        software_display, until)

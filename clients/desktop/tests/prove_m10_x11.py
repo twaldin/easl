@@ -295,14 +295,18 @@ class Replay(m9.Replay):
             require(file.exists() and file.read_text() == value, f"expected {name} to persist {value!r}")
         self.wait(f"save {name}", saved)
 
+    def press_restart(self, right, top):
+        """The control in the title bar of the terminal with this corner, which is there once the pointer is."""
+        at = round(right - 34), round(top + TILE_HEADER / 2)
+        self.window.xdo("mousemove", "--window", self.window.id, *at)
+        quiet(self.window.process)
+        self.click(*at)
+
     def restart_sheet(self, tile, scale, sessions):
         x, y, w, _ = self.rect(tile)
         before = self.wait("restart fixture owns a live PTY", lambda: owned_terminal_pid(
             sessions(), self.box.home, self.board, tile, 1))
-        # The controls are there once the pointer is.
-        self.window.xdo("mousemove", "--window", self.window.id, round(x + w - 34), round(y + TILE_HEADER / 2))
-        quiet(self.window.process)
-        self.click(x + w - 34, y + TILE_HEADER / 2)
+        self.press_restart(x + w, y)
         win = self.window
 
         def check(image):

@@ -25,7 +25,7 @@ from prove_x11 import (config_dir,
     SIGNALS, TILE_HEADER, Window, interrupts, isolate, record, require, rpc, scrimmed, sha256, software_display, until,
 )
 
-ROW, GUTTER, COLUMN = 16, 48, 6.62
+ROW, GUTTER, COLUMN = 16, 48, 7.22
 FILLER = "".join(f"\nfn step_{n}(value: u32) -> u32 {{\n    value + {n}\n}}\n" for n in range(24))
 MAIN = """mod shape;
 
@@ -291,7 +291,7 @@ def prove_wrapped(proof, wide):
     proof.quiet()
     proof.shot("wrapped-line")
     proof.set_clip("nothing copied")
-    proof.drag_path([tuple(map(round, proof.text_point(wide, row, column - .4))) for row, column in ((1, 7), (2, 2), (2, 10))])
+    proof.drag_path([tuple(map(round, proof.text_point(wide, row, column - .4))) for row, column in ((1, 7), (2, 2), (2, 11))])
     proof.shot("wrapped-selection")
     proof.press("ctrl+c")
     proof.expect_text(CALL[7:CALL.index("(names")])

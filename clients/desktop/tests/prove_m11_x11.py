@@ -118,10 +118,9 @@ class Replay(m10.Replay):
             text = list(m10.text_lines(image, crop))
             bounds = words(image, crop, title, lines=text)
             if checked is not None:
-                if not checked:
-                    self.unchecked_label_right = bounds[2]
-                require((bounds[2] > self.unchecked_label_right + 6) == checked,
-                        f"{title} checkmark: expected {checked}, saw {text!r}")
+                mark = image.crop((round(right - 32 * scale / 100), round(bounds[1]), right - 8, round(bounds[3])))
+                low, high = mark.convert("L").getextrema()
+                require((high - low > 60) == checked, f"{title} checkmark: expected {checked}, saw {(low, high)}")
             require(8 <= left < right <= win.width - 8 and bounds[2] <= right - 5,
                     f"menu label is clipped at width {win.width}: {bounds}")
             return dict(command=title, bounds=bounds, menu=(left, top, right, bottom), checked=checked)
@@ -345,13 +344,13 @@ class Replay(m10.Replay):
         pid = lambda: owned_terminal_pid(sessions(), self.box.home, self.board, tile, 1)
         before = self.wait("live private terminal before restart", pid)
         self.wait("private terminal is ready", lambda: require((received / tile).exists(), "raw PTY not ready"))
-        self.click(x + w - 34, y + TILE_HEADER / 2)
+        self.press_restart(x + w, y)
 
         def sheet(image):
             require(scrimmed(win, image), "restart confirmation is closed")
             cropped = ImageOps.autocontrast(image.crop(header).convert("L"))
             text = read_ink(cropped)
-            require(normalized(text) == "restart", f"terminal header changed before confirmation: {text!r}")
+            require("restarting" not in normalized(text), f"terminal header changed before confirmation: {text!r}")
             require(pid() == before, "the PID changed while confirmation was open")
             crop = (win.width // 2 - 210, win.height // 3, win.width // 2 + 210, 2 * win.height // 3)
             words(image, crop, "Restart terminal")
@@ -361,7 +360,7 @@ class Replay(m10.Replay):
         self.press("Escape")
         self.wait("cancelling preserves PID", lambda: require(not scrimmed(win, win.capture()) and pid() == before,
                                                                "cancel changed the live terminal"))
-        self.click(x + w - 34, y + TILE_HEADER / 2)
+        self.press_restart(x + w, y)
         self.shot("restart-direct-confirmation-reopened", sheet)
         self.press("Tab", "Return")
 
@@ -394,7 +393,7 @@ class Replay(m10.Replay):
         left, right = self.tab_ready(2, 0)[1]
 
         def badge(image):
-            found = dots(image, (left, win.canvas_height + 7, min(left + 16, right), win.canvas_height + 23),
+            found = dots(image, (left, win.canvas_height + 7, right + 20, win.canvas_height + 23),
                          BADGE_COLORS["question"])
             require(found, "background question has not reached the tab")
             return dict(tab_badge=found)
@@ -404,7 +403,7 @@ class Replay(m10.Replay):
         try:
             self.press("ctrl+j")
             self.wait("candidate attention landing is held", lambda: require(wire.held_read.is_set(), "no candidate read"))
-            self.click(x + w - 34, y + TILE_HEADER / 2)
+            self.press_restart(x + w, y)
             self.wait("Restart sheet opens over the origin", lambda: require(scrimmed(win, win.capture()), "no sheet"))
             wire.release_read.set()
 

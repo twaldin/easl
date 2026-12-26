@@ -147,9 +147,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 require(row is not None, "the program's blocks do not show")
                 run = [col for col in range(x + 2, x + 200) if image.getpixel((col, row)) == PLAIN]
                 down = [r for r in range(row, row + 60) if image.getpixel((x + 12, r)) == PLAIN]
-                require(len(run) % 6 == 0 and run[-1] - run[0] == len(run) - 1, f"gaps between blocks: {run}")
-                require(len(down) % 2 == 0 and down[-1] - down[0] == len(down) - 1, f"gaps between rows: {down}")
-                return run[0], row, len(run) // 6, len(down) // 2
+                require(run[-1] - run[0] == len(run) - 1, f"gaps between blocks: {run}")
+                require(down[-1] - down[0] == len(down) - 1, f"gaps between rows: {down}")
+                # A cell can have half a pixel.
+                return run[0], row, len(run) / 6, len(down) / 2
 
             left, top, cw, ch = proof.wait("blocks meet on whole pixels", cells)
 

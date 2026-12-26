@@ -69,7 +69,7 @@ from PIL import Image
 from prove_client_link_x11 import Proof
 from prove_install_x11 import loopback
 from prove_x11 import (
-    SIGNALS, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, quiet, record, require, rpc, sha256,
+    SIGNALS, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, quiet, record, require, sha256,
     software_display, until,
 )
 

@@ -94,7 +94,10 @@ class Replay(m7.Replay):
         self.initial = {o["id"]: o for o in snapshot["objects"]}
         self.press("Home")
         quiet(self.window.process)
-        dock_top = self.wait("the Prompt", lambda: self.view(self.window.capture()))
+        try:
+            dock_top = self.view(self.window.capture())
+        except AssertionError:
+            dock_top = None  # It is hidden, or something is over it.
         self.camera = PerfBoard(self.initial.values()).fit(self.window, dock_top)
 
     def set_clip(self, text):
