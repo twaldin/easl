@@ -2679,7 +2679,7 @@ impl Viewer {
         let code = self.code.stop();
         let code_nav = self.code_nav.stop();
         let changes = self.changes.stop();
-        let review = self.review.stop();
+        let review = self.review.stop(self.edits.take_changes());
         let notes = self.notes.stop();
         let stopped = self.live.take().map(|live| live.stopped());
         let clipboard = clipboard::stop(cx);
@@ -5659,7 +5659,7 @@ impl Viewer {
                 let look = changes_tiles::Look {
                     review: &self.review,
                     keys: changes_keys.as_deref() == Some(object.id.as_str()),
-                    busy: self.edits.reviewing(),
+                    edits: &self.edits,
                     viewed: self.edits.viewed(&object.id),
                 };
                 content = self.changes.paint(object, layout, look, window, cx);
@@ -6050,7 +6050,7 @@ impl Render for Viewer {
         if shown.pending {
             window.request_animation_frame();
         }
-        self.replay_review(window, cx);
+        self.run_review(cx);
         self.follow_pages(viewport, window, cx);
         self.hovered_title = self.title_under_pointer(window).map(str::to_owned);
         self.lay_out_texts(window);

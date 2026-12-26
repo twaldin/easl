@@ -14,7 +14,7 @@ use easl_desktop::{BoardObject, CodeHost, Kind, ReviewChange};
 use git::{Refused, Swap};
 use gpui::{Context, KeyDownEvent, MouseDownEvent, Pixels, Point, Window, point, px};
 use smol::channel::{self, Receiver};
-use std::{future::Future, ops::Range};
+use std::{future::Future, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The longest filter.
@@ -29,14 +29,42 @@ pub(super) struct ReviewStep {
     swap: Swap,
 }
 
-/// The Discard button that reads `Discard?`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Question {
+/// A file of a diff, its hunk or some lines of that, as the user saw it.
+struct Target {
     tile: String,
-    model: u64,
-    file: usize,
-    hunk: Option<usize>,
+    seen: Arc<Shown>,
+    at: (usize, Option<usize>),
     lines: Option<Range<usize>>,
+}
+
+impl Target {
+    /// Where `tile` has it in what it shows now, if it still does.
+    fn place(&self, tile: &str, shown: &Shown) -> Option<(usize, Option<usize>)> {
+        if self.tile == tile { shown.place(&self.seen, self.at) } else { None }
+    }
+}
+
+/// A Stage, Unstage or Discard that git does, or is yet to.
+pub(super) struct Change {
+    origin: Origin,
+    host: CodeHost,
+    target: Target,
+    pub action: Action,
+}
+
+impl Change {
+    pub fn tile(&self) -> &str {
+        &self.target.tile
+    }
+
+    pub fn place(&self, tile: &str, shown: &Shown) -> Option<(usize, Option<usize>)> {
+        self.target.place(tile, shown)
+    }
+
+    async fn act(&self) -> Result<Swap, Refused> {
+        let Target { seen, at, lines, .. } = &self.target;
+        git::act_on(&self.host, &self.origin.scope, &seen.model, *at, lines.clone(), self.action).await
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,9 +114,12 @@ pub(super) struct Review {
     keys: Option<String>,
     /// That tile's filter takes what is typed.
     filtering: bool,
-    question: Option<Question>,
+    /// The Discard button that reads `Discard?`.
+    question: Option<Target>,
     picked: Option<Picked>,
     running: Option<Receiver<()>>,
+    /// Git refused one of the changes that it does one after the other.
+    refused: bool,
     /// Buttons came back, maybe under the pointer. GPUI draws them hovered then without noting it, so it
     /// does not draw them again when the pointer leaves: its next move does.
     pub(super) redrawn: bool,
@@ -106,12 +137,15 @@ impl Review {
         self.question.take().is_some()
     }
 
-    /// The action under way ends before the viewer does.
-    pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+    /// The action under way and those that wait end before the viewer does.
+    pub(super) fn stop(&mut self, waiting: Vec<Arc<Change>>) -> impl Future<Output = ()> + use<> {
         let running = self.running.take();
         async move {
             if let Some(running) = running {
                 let _ = running.recv().await;
+            }
+            for change in waiting {
+                let _ = change.act().await;
             }
         }
     }
@@ -120,11 +154,9 @@ impl Review {
         self.filtering
     }
 
-    /// Whether the Discard of a file or its hunk waits for a yes.
-    pub(super) fn asks(&self, tile: &str, model: u64, file: usize, hunk: Option<usize>) -> bool {
-        self.question.as_ref().is_some_and(|question| {
-            question.tile == tile && (question.model, question.file, question.hunk) == (model, file, hunk)
-        })
+    /// The file or hunk whose Discard waits for a yes.
+    pub(super) fn asks(&self, tile: &str, shown: &Shown) -> Option<(usize, Option<usize>)> {
+        self.question.as_ref()?.place(tile, shown)
     }
 
     /// The part of a line that is selected, of a text of `length`, and whether all of the line is.
@@ -150,6 +182,7 @@ impl Review {
 }
 
 /// Which tile asked git for something, and what the notice says once it is done.
+#[derive(Clone)]
 struct Origin {
     board: String,
     tile: String,
@@ -199,15 +232,18 @@ impl Viewer {
         cx.notify();
     }
 
-    /// A press of a header's button. `model` is the number of the diff that drew it.
+    /// A press of the button of a header that is `at` of the diff `seen`.
     pub(super) fn press_change(
-        &mut self, id: &str, action: Action, (model, file, hunk): (u64, usize, Option<usize>),
-        window: &mut Window, cx: &mut Context<Self>,
+        &mut self, id: &str, action: Action, seen: &Shown, at: (usize, Option<usize>), window: &mut Window, cx: &mut Context<Self>,
     ) {
+        let Some(at) = self.changes.shown(id).and_then(|shown| shown.place(seen, at)) else {
+            self.edits.notice = Some(Refused::Stale.notice(false).into());
+            return cx.notify();
+        };
         let (question, picked) = (self.review.question.take(), self.review.picked.take());
-        self.enter_changes(id, Some((file, hunk)), window, cx);
+        self.enter_changes(id, Some(at), window, cx);
         (self.review.question, self.review.picked) = (question, picked);
-        self.change(id, action, (model, file, hunk), Input::Click, window, cx);
+        self.change(id, action, at, Input::Click, cx);
     }
 
     pub(super) fn go_to_changed_file(&mut self, id: &str, file: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -263,16 +299,13 @@ impl Viewer {
         self.review.filtering = self.review.keys.is_some();
     }
 
-    fn change(
-        &mut self, id: &str, action: Action, (number, file, hunk): (u64, usize, Option<usize>), input: Input,
-        window: &mut Window, cx: &mut Context<Self>,
-    ) {
-        let lines = self.changes.shown(id).filter(|shown| shown.number == number).zip(hunk)
-            .and_then(|(shown, hunk)| self.review.picked_lines(id, number, (file, hunk), &shown.diff.files[file].hunks[hunk].lines));
-        let target = Question { tile: id.to_owned(), model: number, file, hunk, lines: lines.clone() };
-        let asked = self.review.question.take() == Some(target.clone());
+    /// Asks git for `action` on a file or hunk that the tile shows, once it has done what it was asked before.
+    fn change(&mut self, id: &str, action: Action, at: (usize, Option<usize>), input: Input, cx: &mut Context<Self>) {
+        let question = self.review.question.take();
         cx.notify();
-        if self.edits.reviewing() {
+        let Some(shown) = self.changes.shown(id).cloned() else { return };
+        // Its row says that git is at it.
+        if self.edits.changing(id, &shown).any(|(busy, _)| busy == at) {
             return;
         }
         let Some(scene) = self.edit_scene() else {
@@ -281,35 +314,50 @@ impl Viewer {
         };
         let Some(comparison) = scene.object(id).and_then(|object| object.comparison.as_deref()) else { return };
         let (board, scope) = (scene.board.clone(), Scope::new(&scene.root, comparison));
-        let Some(shown) = self.changes.shown(id).filter(|shown| shown.number == number) else { return };
-        let model = &shown.model;
+        let ((file, hunk), model) = (at, &shown.model);
         if !model.offers(file, hunk, action) {
             self.edits.notice = Some(model.refusal(file, action).into());
             return;
         }
-        let request = match model.request(file, hunk, lines, action) {
-            Ok(request) => request,
-            Err(refusal) => {
-                self.edits.notice = Some(refusal.into());
-                return;
-            }
-        };
-        if action == Action::Discard && !(asked && input == Input::Click) {
-            self.review.question = Some(target);
+        let lines = hunk.and_then(|hunk| {
+            self.review.picked_lines(id, shown.number, (file, hunk), &shown.diff.files[file].hunks[hunk].lines)
+        });
+        if let Err(refusal) = model.request(file, hunk, lines.clone(), action) {
+            self.edits.notice = Some(refusal.into());
             return;
         }
+        let asked = input == Input::Click
+            && question.is_some_and(|question| question.place(id, &shown) == Some(at) && question.lines == lines);
         let origin = Origin { board, tile: id.to_owned(), scope, top: model.top.clone(), done: match action {
             Action::Stage => "Staged.",
             Action::Unstage => "Unstaged.",
             Action::Discard => "Discarded.",
         } };
-        self.edits.begin_review();
-        self.run_change(origin, request, None, window, cx);
+        let target = Target { tile: id.to_owned(), seen: shown, at, lines };
+        if action == Action::Discard && !asked {
+            self.review.question = Some(target);
+            return;
+        }
+        let Some(host) = self.changes.link.as_ref().and_then(CodeHost::of) else { return };
+        if !self.edits.reviewing() {
+            self.edits.notice = None;
+        }
+        self.edits.queue_change(Change { origin, host, target, action });
+        self.run_review(cx);
+    }
+
+    /// Has git do the change whose turn it is, or the undo or redo.
+    pub(super) fn run_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(replay) = self.edits.take_review_replay() {
+            self.replay_review(replay, cx);
+        }
+        if let Some(change) = self.edits.next_change() {
+            self.run_git(change.origin.clone(), None, async move { change.act().await }, cx);
+        }
     }
 
     /// Starts the undo or redo that the history came to.
-    pub(super) fn replay_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(replay) = self.edits.take_review_replay() else { return };
+    fn replay_review(&mut self, replay: ReviewReplay, cx: &mut Context<Self>) {
         let review = &replay.review;
         if self.scene.as_ref().is_none_or(|scene| scene.board != review.board) {
             self.edits.cancel_review();
@@ -322,28 +370,27 @@ impl Viewer {
             top: review.top.clone(),
             done: if replay.direction == Replay::Undo { "Undone." } else { "Redone." },
         };
-        let request = review.swap.request();
-        self.run_change(origin, request, Some(replay), window, cx);
-    }
-
-    fn run_change(
-        &mut self, origin: Origin, request: git::Request, replay: Option<ReviewReplay>,
-        window: &mut Window, cx: &mut Context<Self>,
-    ) {
         let Some(host) = self.changes.link.as_ref().and_then(CodeHost::of) else {
             self.edits.cancel_review();
             return;
         };
+        let (scope, request) = (review.scope.clone(), review.swap.request());
+        self.run_git(origin, Some(replay), async move { git::act(&host, &scope, request).await }, cx);
+    }
+
+    fn run_git(
+        &mut self, origin: Origin, replay: Option<ReviewReplay>, act: impl Future<Output = Result<Swap, Refused>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let (send, receive) = channel::bounded(1);
         let (ended, running) = channel::bounded(1);
         self.review.running = Some(running);
-        let scope = origin.scope.clone();
         // On its own, so that closing the board does not stop git halfway.
         cx.background_executor().spawn(async move {
-            let _ = send.try_send(git::act(&host, &scope, request).await);
+            let _ = send.try_send(act.await);
             drop::<channel::Sender<()>>(ended);
         }).detach();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let Ok(done) = receive.recv().await else { return };
             let _ = this.update(cx, |viewer, cx| viewer.finish_change(origin, replay, done, cx));
         })
@@ -356,9 +403,13 @@ impl Viewer {
     ) {
         let Origin { board, tile, scope, top, done: said } = origin;
         self.review.running = None;
-        self.edits.notice = Some(done.as_ref().err().map_or(said, |refused| refused.notice(replay.is_some())).into());
+        let refused = done.as_ref().err().map(|refused| refused.notice(replay.is_some()));
+        // What git refused stays said while it does the rest.
+        if refused.is_some() || !self.review.refused {
+            self.edits.notice = Some(refused.unwrap_or(said).into());
+        }
+        self.review.refused = (self.review.refused || refused.is_some()) && self.edits.changes_wait();
         if self.scene.as_ref().is_some_and(|scene| scene.board == board) {
-            self.review.question = None;
             if done.is_ok() {
                 self.review.picked = None;
             }
@@ -368,6 +419,7 @@ impl Viewer {
         let step = done.ok().map(|swap| ReviewStep { board, tile, scope, top, swap });
         self.edits.finish_review(replay, step);
         self.drain_edits();
+        self.run_review(cx);
         cx.notify();
     }
 
@@ -471,14 +523,13 @@ impl Viewer {
             }
             ChangesKey::Act(action, whole) => {
                 self.changes.pick(&id, (file, hunk), Reveal::Whole);
-                self.change(&id, action, (shown.number, file, hunk.filter(|_| !whole)), Input::Key, window, cx);
+                self.change(&id, action, (file, hunk.filter(|_| !whole)), Input::Key, cx);
             }
             ChangesKey::Confirm => {
                 // Discard only what the user can see asked about.
-                let Some(Question { file, hunk, .. }) = self.review.question.clone()
-                    .filter(|question| question.tile == id && question.model == shown.number) else { return true };
+                let Some((file, hunk)) = self.review.asks(&id, &shown) else { return true };
                 if self.changes.sees(&id, file, hunk) {
-                    self.change(&id, Action::Discard, (shown.number, file, hunk), Input::Click, window, cx);
+                    self.change(&id, Action::Discard, (file, hunk), Input::Click, cx);
                 } else {
                     self.changes.pick(&id, (file, hunk), Reveal::Whole);
                 }
@@ -728,6 +779,74 @@ pub(super) mod tests {
         edits.queue_style(&selection, DrawingChange::Color(DrawingColor::Blue));
         edits.next_queued_edit(&shapes("red", "red")).unwrap();
         edits.finish(Ok(EditOutcome::Updated));
+    }
+
+    /// Every press comes while git still does the first, and the undo between them takes back the one before it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn quick_presses_are_all_done_in_their_order() {
+        use super::super::{Availability, Launch, Source, open};
+        use super::git::tests::{Repo, THREE, numbered};
+        use easl_desktop::Link;
+        use std::time::{Duration, Instant};
+
+        async fn until(
+            handle: gpui::WindowHandle<Viewer>, cx: &mut gpui::AsyncApp, what: &str, done: impl Fn(&Viewer) -> bool,
+        ) {
+            // Each of them is some thirty programs, which a busy machine takes its time for.
+            let late = Instant::now() + Duration::from_secs(120);
+            loop {
+                let window: gpui::AnyWindowHandle = handle.into();
+                window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+                if handle.update(cx, |viewer, _, _| done(viewer)).unwrap() {
+                    return;
+                }
+                assert!(Instant::now() < late, "{what}");
+                smol::Timer::after(Duration::from_millis(5)).await;
+            }
+        }
+
+        let repo = Repo::new(&[("a.txt", &numbered(&[])), ("b.txt", "one\n"), ("c.txt", "one\n")]);
+        repo.write("a.txt", &numbered(&THREE));
+        repo.write("b.txt", "two\n");
+        repo.write("c.txt", "two\n");
+        gpui_platform::headless().run(move |cx| {
+            let handle = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                open(Launch { source: Source::Reply(Default::default()), board: Some("brd_a".into()), no_recent: true }, window, cx)
+            }).unwrap();
+            handle.update(cx, |viewer, window, _| {
+                viewer.updates = None;
+                let snapshot = json!({"board": "brd_a", "root": repo.path(""), "opening": "one", "revision": 1, "objects": [{
+                    "id": "obj_a", "type": "changes", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 600, "h": 400},
+                    "props": {"base": "HEAD"},
+                }]});
+                let viewport = viewer.viewport(window);
+                viewer.install(Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap()), viewport);
+                viewer.availability = Availability::Live;
+                viewer.camera = easl_desktop::Camera::default();
+                viewer.changes.link = Some(Link::Socket("/unused".into()));
+            }).unwrap();
+            cx.spawn(async move |cx| {
+                let busy = |viewer: &Viewer| {
+                    let shown = viewer.changes.shown("obj_a").unwrap();
+                    viewer.edits.changing("obj_a", shown).map(|(at, _)| at).collect::<Vec<_>>()
+                };
+                until(handle, cx, "the diff was not read", |viewer| viewer.changes.shown("obj_a").is_some()).await;
+                handle.update(cx, |viewer, window, cx| {
+                    let seen = viewer.changes.shown("obj_a").unwrap().clone();
+                    for at in [(0, Some(0)), (1, None), (1, None), (2, None)] {
+                        viewer.press_change("obj_a", Action::Stage, &seen, at, window, cx);
+                    }
+                    viewer.replay_board_edit(Replay::Undo);
+                    viewer.press_change("obj_a", Action::Stage, &seen, (0, Some(2)), window, cx);
+                    assert_eq!(busy(viewer), [(0, Some(0)), (1, None), (2, None), (0, Some(2))]);
+                }).unwrap();
+                until(handle, cx, "git did not do them all", |viewer| !viewer.edits.reviewing() && busy(viewer).is_empty()).await;
+                assert_eq!(repo.status(), "MM a.txt\nM  b.txt\n M c.txt\n");
+                assert_eq!(repo.git(&["show", ":a.txt"]), numbered(&[THREE[0], THREE[2]]));
+                cx.update(|cx| cx.quit());
+            }).detach();
+        });
     }
 
     #[test]

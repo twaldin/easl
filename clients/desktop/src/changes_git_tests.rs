@@ -8,12 +8,12 @@ use std::{
     process::{Command, Stdio},
 };
 
-struct Repo {
+pub(in crate::viewer) struct Repo {
     dir: tempfile::TempDir,
     scope: Scope,
 }
 
-fn numbered(edits: &[(usize, &str)]) -> String {
+pub(in crate::viewer) fn numbered(edits: &[(usize, &str)]) -> String {
     (1..=60).map(|n| {
         let line = edits.iter().find(|(at, _)| *at == n).map_or_else(|| format!("line {n}"), |(_, text)| (*text).to_owned());
         line + "\n"
@@ -21,7 +21,7 @@ fn numbered(edits: &[(usize, &str)]) -> String {
 }
 
 impl Repo {
-    fn new(files: &[(&str, &str)]) -> Self {
+    pub fn new(files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let comparison = Comparison { base: "HEAD".into(), ..Comparison::default() };
         let repo = Self { scope: Scope::new(dir.path().to_str().unwrap(), &comparison), dir };
@@ -33,11 +33,11 @@ impl Repo {
         repo
     }
 
-    fn path(&self, path: &str) -> PathBuf {
+    pub fn path(&self, path: &str) -> PathBuf {
         self.dir.path().join(path)
     }
 
-    fn write(&self, path: &str, text: &str) {
+    pub fn write(&self, path: &str, text: &str) {
         fs::create_dir_all(self.path(path).parent().unwrap()).unwrap();
         fs::write(self.path(path), text).unwrap();
     }
@@ -46,7 +46,7 @@ impl Repo {
         fs::read_to_string(self.path(path)).unwrap()
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub fn git(&self, args: &[&str]) -> String {
         let done = Command::new("git").current_dir(self.dir.path())
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "core.quotePath=false"])
             .args(args).output().unwrap();
@@ -59,7 +59,7 @@ impl Repo {
         self.git(&["commit", "-q", "-m", message]);
     }
 
-    fn status(&self) -> String {
+    pub fn status(&self) -> String {
         self.git(&["status", "--porcelain", "-uall"])
     }
 
@@ -142,7 +142,7 @@ impl Repo {
     }
 }
 
-const THREE: [(usize, &str); 3] = [(5, "five"), (30, "thirty\nand more"), (55, "fifty-five")];
+pub(in crate::viewer) const THREE: [(usize, &str); 3] = [(5, "five"), (30, "thirty\nand more"), (55, "fifty-five")];
 
 #[test]
 fn one_hunk_of_three_is_staged_unstaged_and_discarded_alone() {
@@ -170,6 +170,34 @@ fn one_hunk_of_three_is_staged_unstaged_and_discarded_alone() {
     assert_eq!(repo.read("a.txt"), numbered(&THREE));
     repo.undo(&redo).unwrap();
     assert_eq!(repo.read("a.txt"), numbered(&THREE[1..]));
+}
+
+/// All of them on the diff from before the first.
+#[test]
+fn actions_on_one_file_follow_each_other_on_the_diff_that_the_user_saw() {
+    let repo = Repo::new(&[("a.txt", &numbered(&[]))]);
+    repo.write("a.txt", &numbered(&THREE));
+    let seen = repo.model();
+    let host = CodeHost::of(&Link::Socket("/unused".into())).unwrap();
+    let act = |hunk, action| smol::block_on(act_on(&host, &repo.scope, &seen, (0, hunk), None, action));
+    let index = || repo.git(&["show", ":a.txt"]);
+    act(Some(0), Action::Stage).unwrap();
+    act(Some(1), Action::Stage).unwrap();
+    assert_eq!(index(), numbered(&THREE[..2]));
+    assert_eq!(act(Some(1), Action::Stage).unwrap_err(), Refused::Not("Already staged."));
+    act(Some(1), Action::Discard).unwrap();
+    assert_eq!(repo.read("a.txt"), numbered(&[THREE[0], THREE[2]]));
+    act(Some(2), Action::Stage).unwrap();
+    assert_eq!(act(Some(1), Action::Discard).unwrap_err(), Refused::Stale, "it is gone");
+    // What nobody saw is not staged along with the file, nor with the hunk that it is in now.
+    repo.write("a.txt", &numbered(&[THREE[0], (7, "unseen"), THREE[2]]));
+    let staged = index();
+    assert_eq!(act(None, Action::Stage).unwrap_err(), Refused::Stale);
+    assert_eq!(act(Some(0), Action::Stage).unwrap_err(), Refused::Stale);
+    assert_eq!(index(), staged);
+    repo.write("a.txt", &numbered(&[THREE[0], THREE[2]]));
+    act(None, Action::Stage).unwrap();
+    assert_eq!(repo.status(), "M  a.txt\n");
 }
 
 #[test]

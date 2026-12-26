@@ -52,6 +52,7 @@ Each version's section is its GitHub release's notes.
 - In Easl Desktop a drag right after the Shift+click that adds a note or a shape to the selection moves all that is selected. It opened the note's text before.
 - A board in Easl Desktop with hundreds of closed questions answers each key and each pan at once.
 - With large text, the sheet that connects Easl Desktop to a machine keeps its buttons and its list inside it in a small window.
+- **Stage**, **Unstage** and **Discard** in a Changes tile of Easl Desktop can be clicked in one file right after another. Git does them in turn, and a header says **Staging…** until its own is done. Before, a click while Git was busy did nothing.
 
 ## 0.3.14
 

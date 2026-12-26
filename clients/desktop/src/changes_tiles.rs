@@ -2,6 +2,7 @@
 //! index have changed, and drawn row by row where the tile shows them.
 
 use super::board_picture::State;
+use super::canvas_edit::Edits;
 use super::changes_actions::{Action, Diff, Line, Model, Review, Scope, look, read_git};
 use super::changes_rows::{self as rows, Place, Row, Rows, View};
 use super::code_tiles::FONT;
@@ -513,7 +514,9 @@ impl ChangesTiles {
             let Some(result) = work.await else { return };
             let _ = this.update_in(cx, |viewer, window, cx| {
                 viewer.sync_previews(window);
-                viewer.changes.complete(&id, number, result);
+                if viewer.changes.complete(&id, number, result) && viewer.edits.shows_changes(&id) {
+                    viewer.review.redrawn = true;
+                }
                 // Tiles whose turn waits for this one read next.
                 cx.notify();
             });
@@ -535,8 +538,9 @@ impl ChangesTiles {
         }
     }
 
-    fn complete(&mut self, id: &str, number: u64, result: Result<(Model, Diff), PreviewError>) {
-        let Some(tile) = self.tiles.get_mut(id).filter(|tile| tile.job.as_ref().is_some_and(|job| job.number == number)) else { return };
+    /// Takes what the read `number` of a tile found, if that is still its read.
+    fn complete(&mut self, id: &str, number: u64, result: Result<(Model, Diff), PreviewError>) -> bool {
+        let Some(tile) = self.tiles.get_mut(id).filter(|tile| tile.job.as_ref().is_some_and(|job| job.number == number)) else { return false };
         tile.job = None;
         match result {
             Ok((model, diff)) => {
@@ -561,6 +565,7 @@ impl ChangesTiles {
                 }
             }
         }
+        true
     }
 
     /// Takes a look at the files of a tile, and says whether they have changed since they were read.
@@ -801,6 +806,11 @@ impl ChangesTiles {
 }
 
 impl Shown {
+    /// Where it has a file or hunk that the tile showed before as `at` of `seen`, if it still does.
+    pub(super) fn place(&self, seen: &Self, at: (usize, Option<usize>)) -> Option<(usize, Option<usize>)> {
+        if self.number == seen.number { Some(at) } else { self.model.find(&seen.model, at) }
+    }
+
     /// Where a line is in the working tree, or the first that a hunk changes: the file from the
     /// repository's top folder, and the number. A removed line was before the one that is there now.
     pub(super) fn target(&self, file: usize, hunk: usize, line: Option<usize>) -> Option<(String, usize)> {
@@ -870,8 +880,7 @@ pub(super) struct Look<'a> {
     pub(super) review: &'a Review,
     /// The tile has the keyboard.
     pub(super) keys: bool,
-    /// Git changes something.
-    pub(super) busy: bool,
+    pub(super) edits: &'a Edits,
     /// The marks of an edit that the host has yet to take.
     pub(super) viewed: Option<&'a Viewed>,
 }
@@ -891,16 +900,22 @@ impl ChangesTiles {
         let grid = Grid::new(&shown.diff, window.text_system());
         tile.lay(layout, grid.columns(layout.width()));
         let source = SharedString::from(object.id.clone());
-        Some(Painter { tile, shown: &shown, layout, grid, look, source, cx }.paint())
+        let busy = look.edits.changing(&object.id, &shown).collect();
+        let asked = look.review.asks(&object.id, &shown);
+        Some(Painter { tile, shown: &shown, layout, grid, look, busy, asked, source, cx }.paint())
     }
 }
 
 struct Painter<'a> {
     tile: &'a Tile,
-    shown: &'a Shown,
+    shown: &'a Arc<Shown>,
     layout: Layout,
     grid: Grid,
     look: Look<'a>,
+    /// The files and hunks that git changes or is yet to, and how.
+    busy: Vec<((usize, Option<usize>), Action)>,
+    /// The one whose Discard waits for a yes.
+    asked: Option<(usize, Option<usize>)>,
     source: SharedString,
     cx: &'a Context<'a, Viewer>,
 }
@@ -1165,7 +1180,15 @@ impl Painter<'_> {
         if !self.layout.has_buttons() || index.is_none() && !discard {
             return None;
         }
-        let asked = self.look.review.asks(&self.source, self.shown.number, file, hunk);
+        if let Some((_, action)) = self.busy.iter().find(|(at, _)| *at == (file, hunk)) {
+            let what = match action {
+                Action::Stage => "Staging…",
+                Action::Unstage => "Unstaging…",
+                Action::Discard => "Discarding…",
+            };
+            return Some(div().flex_none().px(self.px(6.)).text_size(self.px(11.)).text_color(rgb(MUTED)).child(self.text(what)));
+        }
+        let asked = self.asked == Some((file, hunk));
         let button = |action: Action| {
             let asked = asked && action == Action::Discard;
             let (label, key) = match action {
@@ -1183,16 +1206,14 @@ impl Painter<'_> {
             let [surface, edge] = if asked { [ERROR; 2] } else { [RAISED, HAIRLINE] };
             let button = div().id(self.id(format_args!("{label} {file} {hunk:?} {row}"))).w(self.px(56.)).h(self.px(18.)).flex_none()
                 .flex().items_center().justify_center().rounded(self.corner(5.)).bg(rgb(surface)).border_1().border_color(rgb(edge))
-                .text_size(self.px(11.)).text_color(rgb(if asked { BOARD } else if self.look.busy { MUTED } else { INK }))
+                .text_size(self.px(11.)).text_color(rgb(if asked { BOARD } else { INK }))
                 .when(asked, |button| button.font_weight(FontWeight::MEDIUM))
-                .when(!self.look.busy, |button| {
-                    button.cursor_pointer().active(|button| button.opacity(0.7))
-                        .when(!asked, |button| button.hover(|button| button.bg(rgb(HIGHLIGHT))))
-                })
+                .cursor_pointer().active(|button| button.opacity(0.7))
+                .when(!asked, |button| button.hover(|button| button.bg(rgb(HIGHLIGHT))))
                 .tooltip(self.tip(what))
                 .child(self.text(label));
-            let number = self.shown.number;
-            self.pressed(button, move |viewer, id, window, cx| viewer.press_change(id, action, (number, file, hunk), window, cx))
+            let seen = self.shown.clone();
+            self.pressed(button, move |viewer, id, window, cx| viewer.press_change(id, action, &seen, (file, hunk), window, cx))
                 .when(asked, |button| {
                     button.on_mouse_down_out(self.cx.listener(|viewer, _: &MouseDownEvent, _, cx| {
                         if viewer.review.drop_question() {

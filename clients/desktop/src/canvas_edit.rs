@@ -1,6 +1,6 @@
 use super::Viewer;
-use super::changes_actions::ReviewStep;
-use super::changes_tiles::Viewed;
+use super::changes_actions::{Action, Change, ReviewStep};
+use super::changes_tiles::{Shown, Viewed};
 use super::close_tiles::Closed;
 use super::following::Followers;
 use super::note_editor::{Fresh, NoteEditor, Texts, Wrote};
@@ -1279,6 +1279,9 @@ pub(super) struct Edits {
     // Git's, not the host's, so they outlive the connection and the board's opening.
     reviews: HashMap<u64, Reviewed>,
     reviewing: bool,
+    /// What git changes now, and what it has changed that its tile does not show yet.
+    change: Option<Arc<Change>>,
+    changed: Vec<Arc<Change>>,
     review_replay: Option<ReviewReplay>,
     /// The reviews that the undo or redo first in the queue goes past, refused in the same press.
     passed: Vec<u64>,
@@ -1316,6 +1319,8 @@ enum QueuedEdit {
     Style(Selection, DrawingChange),
     Zoom(Selection, ContentZoom),
     Review { tile: String, change: ReviewChange },
+    /// Git's, which does one at a time.
+    Change(Arc<Change>),
     Replay(Replay),
 }
 
@@ -1469,7 +1474,8 @@ impl Edits {
         if pending.is_some_and(|pending| !matches!(pending.action, PendingAction::Ink(_) | PendingAction::Text)) {
             self.notice = Some(format!("{reason}. {UNKNOWN_EDIT}").into());
         }
-        self.queued.clear();
+        self.queued.retain(|(edit, _)| matches!(edit, QueuedEdit::Change(_)));
+        self.changed.clear();
         self.passed.clear();
         if self.resume_restack.is_some() {
             return;
@@ -1494,6 +1500,56 @@ impl Edits {
         self.notice = None;
     }
 
+    /// Has git do `change` once it has done those before it.
+    pub fn queue_change(&mut self, change: Change) {
+        self.queued.push_back((QueuedEdit::Change(Arc::new(change)), self.stroke_failure));
+    }
+
+    /// The change that git does now, if it is free and no undo or redo is before that.
+    pub fn next_change(&mut self) -> Option<Arc<Change>> {
+        if self.reviewing {
+            return None;
+        }
+        let at = self.queued.iter().position(|(edit, _)| matches!(edit, QueuedEdit::Change(_) | QueuedEdit::Replay(_)))?;
+        let QueuedEdit::Change(change) = &self.queued[at].0 else { return None };
+        let change = change.clone();
+        self.queued.remove(at);
+        self.reviewing = true;
+        self.change = Some(change.clone());
+        Some(change)
+    }
+
+    fn queued_changes(&self) -> impl Iterator<Item = &Arc<Change>> {
+        self.queued.iter().filter_map(|(edit, _)| match edit {
+            QueuedEdit::Change(change) => Some(change),
+            _ => None,
+        })
+    }
+
+    pub fn changes_wait(&self) -> bool {
+        self.queued_changes().next().is_some()
+    }
+
+    /// The changes that wait, for a viewer that ends.
+    pub fn take_changes(&mut self) -> Vec<Arc<Change>> {
+        let changes = self.queued_changes().cloned().collect();
+        self.queued.clear();
+        changes
+    }
+
+    /// The files and hunks of the diff `shown` of `tile` that git changes or is yet to, and how.
+    pub fn changing(&self, tile: &str, shown: &Shown) -> impl Iterator<Item = ((usize, Option<usize>), Action)> {
+        self.changed.iter().chain(&self.change).chain(self.queued_changes())
+            .filter_map(move |change| Some((change.place(tile, shown)?, change.action)))
+    }
+
+    /// The tile was read again, and shows what git has changed. Whether it had yet to.
+    pub fn shows_changes(&mut self, tile: &str) -> bool {
+        let before = self.changed.len();
+        self.changed.retain(|change| change.tile() != tile);
+        self.changed.len() < before
+    }
+
     pub fn take_review_replay(&mut self) -> Option<ReviewReplay> {
         self.review_replay.take()
     }
@@ -1507,6 +1563,7 @@ impl Edits {
     /// same press go on to the next step.
     pub fn finish_review(&mut self, replay: Option<ReviewReplay>, done: Option<ReviewStep>) {
         self.reviewing = false;
+        self.changed.extend(self.change.take().filter(|_| done.is_some()));
         let done = done.map(|step| Reviewed { step: Arc::new(step), refused: false });
         let Some(ReviewReplay { step, mut passed, direction, .. }) = replay else {
             if let Some(review) = done {
@@ -1545,6 +1602,9 @@ impl Edits {
         self.reviews = std::mem::take(&mut parked.reviews);
         self.reviewing = std::mem::take(&mut parked.reviewing);
         self.review_replay = parked.review_replay.take();
+        self.change = parked.change.take();
+        let queued = std::mem::take(&mut parked.queued).into_iter();
+        (self.queued, parked.queued) = queued.partition(|(edit, _)| matches!(edit, QueuedEdit::Change(_)));
         self.next = parked.next;
     }
 
@@ -1858,10 +1918,12 @@ impl Edits {
             return Some(edit);
         }
         while !self.busy() {
-            if self.reviewing && matches!(self.queued.front(), Some((QueuedEdit::Replay(_), _))) {
+            // The board's edits do not wait for git, but an undo does for the changes before it.
+            let at = self.queued.iter().position(|(edit, _)| !matches!(edit, QueuedEdit::Change(_)))?;
+            if (self.reviewing || at > 0) && matches!(self.queued[at].0, QueuedEdit::Replay(_)) {
                 return None;
             }
-            let (queued, stroke_failure) = self.queued.pop_front()?;
+            let (queued, stroke_failure) = self.queued.remove(at)?;
             let next = match queued {
                 QueuedEdit::Replay(direction) => self.replay(scene.epoch, direction, Some(scene)),
                 QueuedEdit::Ink(stroke) => {
@@ -1887,6 +1949,7 @@ impl Edits {
                     let action = EditAction::Review { id: tile.clone(), rev: object.rev, change: change.clone() };
                     self.request(scene.epoch, self.next, action, PendingAction::Review { tile, change })
                 }),
+                QueuedEdit::Change(_) => unreachable!("passed over above"),
             };
             if let Some(pending) = &mut self.pending {
                 pending.stroke_failure = stroke_failure;

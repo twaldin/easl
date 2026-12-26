@@ -40,7 +40,7 @@ The tile's first line says what is compared. Click it, or choose **Compare With*
 
 On a writable board, choose **File ▸ Review Changes** to open or refresh the board folder's working-tree diff against `HEAD`. **File ▸ Review Branch** asks for a base ref. Leave it blank to compare from the merge base with the host's default branch. Enter a ref to compare directly against that ref. A missing ref or repository appears on the tile.
 
-Point at the header of a file or a hunk in a Changes tile to **Stage**, **Unstage**, or **Discard** it. Discard asks first: click **Discard?** or press Ctrl+Backspace (Cmd+Delete on macOS) to confirm, or do anything else to keep the change. While lines of a hunk are selected, its buttons act only on the changed ones among them. Git runs on the board's host, also with `--ssh`. If a file changed since the tile was read, nothing is touched and the tile reloads. Committed hunks, conflicts, submodules, and comparisons of two commits are read-only.
+Point at the header of a file or a hunk in a Changes tile to **Stage**, **Unstage**, or **Discard** it. Discard asks first: click **Discard?** or press Ctrl+Backspace (Cmd+Delete on macOS) to confirm, or do anything else to keep the change. While lines of a hunk are selected, its buttons act only on the changed ones among them. Git runs on the board's host, also with `--ssh`, and does one change after the other: you can ask for the next at once, and a header says **Staging…** until its turn is over. If a file or hunk is no longer what the tile showed, nothing is touched and the tile reloads. Committed hunks, conflicts, submodules, and comparisons of two commits are read-only.
 
 Click in a Changes tile, or select it and press Enter, to use its keys. A bar marks the hunk they act on:
 

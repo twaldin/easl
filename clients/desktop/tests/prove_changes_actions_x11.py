@@ -326,8 +326,6 @@ def prove_buttons(proof, repo, tile, others):
         proof.shot(f"staged-{name}-file", tile.says(row, "Unstage"))
         tile.click(row, 1)
         repo.check(proof, f"unstage_{name}_file", index={path: before})
-        # The tile can show it before git has ended, and takes no other change until then.
-        proof.shot(f"unstaged-{name}-file-said", notice(proof, "Unstaged."))
         proof.shot(f"unstaged-{name}-file", tile.says(row, "Stage"))
         tile.click(row, 0)
         proof.shot(f"discard-{name}-file-asked", tile.offers(row, asked=True))
@@ -337,6 +335,20 @@ def prove_buttons(proof, repo, tile, others):
         proof.press("ctrl+z")
         repo.check(proof, f"undo_discard_{name}_file", tree={path: held})
         proof.shot(f"undone-{name}-file", notice(proof, "Undone."))
+
+
+def prove_quick(proof, repo, others):
+    """A click on Stage in a second file while git still does the first."""
+    odd, new = others.header(ODD), others.header("zed new.txt")
+    with held(proof, "update-index", lambda: others.click(odd, 1)):
+        others.click(new, 1)
+        proof.shot("one-stages-one-waits", lambda im: {**others.says(odd, "Staging")(im), **others.says(new, "Staging")(im)})
+        repo.check(proof, "nothing_staged_yet")
+    repo.check(proof, "both_staged", index={path: repo.tree[path] for path in (ODD, "zed new.txt")})
+    proof.shot("both-say-staged", lambda im: {**others.says(others.header(ODD, 1), "staged")(im),
+                                             **others.says(others.header("zed new.txt", 1), "staged", "Unstage")(im)})
+    proof.press("ctrl+z", "ctrl+z")
+    repo.check(proof, "undo_both", index={ODD: BASE[ODD], "zed new.txt": None})
 
 
 def prove_lines(proof, repo, tile):
@@ -435,13 +447,14 @@ def prove_reading(proof, repo, tile):
 
 
 @contextmanager
-def unwatched(proof):
-    """Keeps the viewer from seeing that files changed until it has done what follows."""
-    hold, held = proof.box.scratch / "hold-looks", proof.box.scratch / "a-look-waits"
-    held.unlink(missing_ok=True)
+def held(proof, command, begin=lambda: None):
+    """Has the viewer's git wait with `command`, which `begin` may bring about, until what follows is done."""
+    hold, waits = (proof.box.scratch / f"{word}-{command}" for word in ("hold", "waits"))
+    waits.unlink(missing_ok=True)
     hold.touch()
     try:
-        proof.wait("a look at the files waits", lambda: require(held.exists(), "none yet"))
+        begin()
+        proof.wait(f"git waits with {command}", lambda: require(waits.exists(), "not yet"))
         yield
     finally:
         hold.unlink()
@@ -452,7 +465,8 @@ def prove_stale(proof, repo, tile, label):
     tile.click(first)
     proof.shot(f"{label}-before-stale", lambda im: {**tile.offers(first)(im), **tile.current(first)(im)})
     changed = numbered(*EDITS, extra=[(12, "an agent's line")])
-    with unwatched(proof):
+    # The viewer does not see that the file changed.
+    with held(proof, "for-each-ref"):
         repo.write(repo.root, "alpha.txt", changed)
         proof.press("s")
         proof.shot(f"{label}-stale-refused", notice(proof, "File changed. Reloaded."))
@@ -464,7 +478,6 @@ def prove_stale(proof, repo, tile, label):
     repo.check(proof, f"{label}_stage_after_reload", index={"alpha.txt": both})
     proof.press("ctrl+z")
     repo.check(proof, f"{label}_undo_after_reload", index={"alpha.txt": numbered()})
-    # Git is done before the viewer is, which takes no other action until then.
     proof.shot(f"{label}-undone-after-reload", notice(proof, "Undone."))
 
     # Staging is undone after the file has gone on.
@@ -549,12 +562,14 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         _, endpoint, board, namespace, _ = host
         display, env = software_display(box, stack, screen=(1280, 880))
-        # Only a look at whether files changed lists the refs.
+        # Only a look at whether files changed lists the refs, and only a Stage or Unstage updates the index.
         shims = box.scratch / "shims"
         shims.mkdir()
-        hold, held = box.scratch / "hold-looks", box.scratch / "a-look-waits"
         (shims / "git").write_text(f"""#!/bin/sh
-case " $* " in *" for-each-ref "*) while [ -e {shlex.quote(str(hold))} ]; do : > {shlex.quote(str(held))}; sleep .05; done;; esac
+at={shlex.quote(str(box.scratch))}
+for word in for-each-ref update-index; do
+  case " $* " in *" $word "*) while [ -e "$at/hold-$word" ]; do : > "$at/waits-$word"; sleep .05; done;; esac
+done
 exec {shlex.quote(shutil.which("git", path=env["PATH"]))} "$@"
 """)
         (shims / "git").chmod(0o700)
@@ -581,6 +596,7 @@ exec {shlex.quote(shutil.which("git", path=env["PATH"]))} "$@"
         with launch("changes-local", "--socket", endpoint):
             prove_keys(proof, repo, tile)
             prove_buttons(proof, repo, tile, others)
+            prove_quick(proof, repo, others)
             prove_lines(proof, repo, tile)
             prove_base(proof, others)
             prove_reading(proof, repo, others)
