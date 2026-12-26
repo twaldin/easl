@@ -5415,6 +5415,8 @@ def case_paste(s):
     run.look("03-pasted", ASKS, focused=2, picked=-1, note=True, typing=True, written=True)
     run.keys("Return")
     run.answered("obj_note", note=CLIPBOARD_TEXT)
+    # Kept, as this and the next answer are, so that the host does not archive it while the viewer's idle is measured.
+    rpc(s.endpoint, "object.update", id="obj_note", props=dict(keep=True))
     rows = ASKS - 1
     run.look("04-the-next-ask", rows, focused=2)
 
@@ -5443,6 +5445,7 @@ def case_paste(s):
     run.look("09-typed-without-the-late-paste", rows, focused=2, picked=-1, note=True, typing=True, written=True)
     run.keys("Return")
     run.answered("obj_both", note="typed")
+    rpc(s.endpoint, "object.update", id="obj_both", props=dict(keep=True))
     run.exact(run.await_updates(2)[1], "obj_both", 1, note="typed")
     run.look("10-the-next-ask", rows - 1, focused=2)
 
