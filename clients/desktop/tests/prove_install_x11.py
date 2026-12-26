@@ -290,7 +290,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         proof = Proof(box, display, env, receipt, save)
         remote = ("--ssh", HOST, "--host-socket", str(endpoint))
 
-        def says(*expected, box=(245, 60, 725, 280)):
+        def says(*expected, box):
             def check(image):
                 text = " ".join(word for word, _ in words(image, box))
                 require(all(part in text for part in expected), f"it says: {text}")
@@ -333,12 +333,18 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         receipt["cases"]["local"] = dict(easld="own", terminal="kept", easl=found.replace(str(box.scratch), "<scratch>"))
         save()
 
-        # Boards on another host beside it, by keyboard.
+        # Boards on another host beside it, from the menu of this one and by keyboard.
         proof.launch(stack, "first", *command)
         proof.shot("00-terminal-back", prompt)
         proof.click(*proof.footer(20, "This", "Computer"))
-        image = proof.shot("00-connect", says("SSH"))
-        proof.click(*next(at for text, at in words(image, (400, 90, 560, 160)) if text == "SSH"))
+        menu_box = (372, 342, 654, 608)
+        image = proof.shot("00-machine", says("This Computer", "Connected", "Boards", project.name, "Open Board", "New Board",
+                                              "Machines", "Add Machine", box=menu_box))
+        proof.click(*next(at for text, at in words(image, menu_box) if text == "Add"))
+        # It asks for the way there at once, with the keys in the first field.
+        proof.shot("00-connect", says("Connect to a Machine", "Over SSH Command Machine Socket (optional)", box=(245, 60, 715, 264)))
+        # As above, dark on white.
+        proof.shot("00-connect-button", says("Connect", box=(632, 268, 702, 298)))
         proof.window.xdo("type", "--delay", 20, HOST)
         proof.window.xdo("key", "Tab")
         proof.window.xdo("type", "--delay", 20, str(endpoint))
@@ -379,7 +385,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         (box.home / "ssh-down").touch()
         proof.launch(stack, "unreachable", *command)
 
-        proof.shot("03-unreachable", says(HOST, "No route to host"), timeout=25)
+        proof.shot("03-unreachable", says(f"connect to host {HOST}", "No route to host", box=(245, 60, 620, 298)), timeout=25)
         (box.home / "ssh-down").unlink()
         proof.shot("04-host-back", same_board(left, proof.window), timeout=40)
         receipt["cases"]["unreachable"] = dict(offered=True, came_back=True)
