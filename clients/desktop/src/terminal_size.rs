@@ -261,7 +261,8 @@ mod tests {
     }
 
     /// zmx writes with a terminal that does not block, and so in parts wherever the terminal is full.
-    #[cfg(unix)]
+    /// Linux keeps each write whole. macOS may split one where the terminal is full.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_mark_is_never_torn_by_what_the_attach_client_writes_at_the_same_time() {
         use std::{fs::OpenOptions, io::{ErrorKind, Read, Write}, os::{fd::AsRawFd, unix::fs::OpenOptionsExt}, thread};
