@@ -1,4 +1,6 @@
 //! What runs in terminals of this machine, so that closing one can name what it ends.
+// Only on Linux can it tell, so far.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 /// The program in front of a terminal, if it is not at its shell's prompt, and what runs behind it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

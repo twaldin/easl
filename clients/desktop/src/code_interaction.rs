@@ -443,11 +443,10 @@ impl Viewer {
 
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn view_history_leaves_code_find_open_and_typing() {
         use crate::viewer::{app_menu::Invoke, shortcuts_config::Action, tests::{press_viewer_key, with_keyboard_board}};
@@ -500,7 +499,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn forward_leaves_a_code_text_drag_in_place_until_release() {
         use crate::viewer::tests::{press_viewer_key, with_keyboard_board};

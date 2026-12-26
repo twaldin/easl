@@ -1509,6 +1509,7 @@ mod tests {
         Drawn { rev: 1, key, image: Some(image), whole: true, size: [1., 1.], label: None, memory: Memory::default(), scrollers: Vec::new(), moves: false }
     }
 
+    #[cfg(unix)]
     fn live(ticket: u64, place: Place, size: [f64; 2]) -> Live {
         Live {
             id: "obj_page".into(), ticket, place, rev: 1, size, zoom: 1., density: 1., control: channel::bounded(1).0, label: Some("Loading…".into()),

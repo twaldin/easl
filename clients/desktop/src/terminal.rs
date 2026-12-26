@@ -68,6 +68,7 @@ const SUBMIT_DELAY: Duration = Duration::from_millis(80);
 /// key only if they read it alone.
 const CLAIM_DELAY: Duration = Duration::from_millis(40);
 /// How long the guard script gets to have zmx take the next key without that.
+#[cfg(any(unix, test))]
 const TAKE: Duration = Duration::from_secs(1);
 #[cfg(any(windows, test))]
 const CONPTY_WRITE_CHUNK: usize = 4096;
@@ -362,6 +363,7 @@ impl Worker<'_> {
 
     /// Has the session take the next key from this viewer, of which its program sees no more than a size.
     /// Whether it does.
+    #[cfg(any(unix, test))]
     async fn takes<T: Future>(&self, at: impl Fn(Instant) -> T) -> bool {
         if !self.state.lock().unwrap().size.takes {
             return false;

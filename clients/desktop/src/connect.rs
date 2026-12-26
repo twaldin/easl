@@ -382,6 +382,7 @@ impl Recents {
 }
 
 #[derive(Default)]
+#[cfg_attr(windows, allow(dead_code))]
 struct Local {
     path: Option<PathBuf>,
     ready: bool,
@@ -550,6 +551,7 @@ enum Focus {
     Recent(usize),
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub(super) struct Connect {
     local: Local,
     recents: Vec<Recent>,

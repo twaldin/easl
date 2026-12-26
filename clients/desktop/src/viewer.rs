@@ -5187,11 +5187,12 @@ impl Viewer {
             }
             ready.take();
             #[cfg(target_os = "linux")]
-            if changes.recv().await.is_err() {
+            let changed = changes.recv().await.is_ok();
+            #[cfg(not(target_os = "linux"))]
+            let changed = false;
+            if !changed {
                 return;
             }
-            #[cfg(not(target_os = "linux"))]
-            return;
         }).detach();
     }
 
