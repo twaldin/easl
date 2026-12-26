@@ -86,10 +86,22 @@ fn page(host: &BrowserHost, profile: Option<&str>) -> (Arc<Live>, Receiver<web_e
         fresh: Signal::default(),
         questions: Mutex::default(),
         search: AsyncMutex::default(),
+        file_drag: AsyncMutex::default(),
+        file_over: AtomicI64::new(0),
         left: OnceLock::new(),
         over: channel::bounded(1),
     };
     (Arc::new(live), calls)
+}
+
+#[test]
+fn a_file_drag_does_not_upload_to_the_document_that_replaced_its_page() {
+    let (_host, _tab, live, queued) = open();
+    let drag = FileDrag::new(live.clone(), &[PathBuf::from("/tmp/proof-file")]);
+    lock(&live.state).document = next_document();
+    let sent = smol::block_on(drag.drop_at([40., 40.]).recv());
+    assert_ne!(sent, Ok(true));
+    assert!(calls(&queued).into_iter().all(|(method, _)| method != "Input.dispatchDragEvent"));
 }
 
 /// Where the page was sent.

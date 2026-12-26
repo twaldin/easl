@@ -135,17 +135,43 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Files dropped from another program: images go to the live terminal under the pointer, and
-    /// anything else opens where it lands.
+    /// Files dropped from another program belong to the page if it takes them. Images go to a live
+    /// terminal; the rest open on the board where they land.
     pub(super) fn drop_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         let position = xy(window.mouse_position());
         let paths = paths.paths();
         if paths.is_empty() || self.drag.is_some() || !self.viewport(window).contains(position)
             || self.dialogs().into_iter().any(|open| open)
-            || self.drop_on_terminal(position, paths, window, cx)
         {
+            self.end_browser_file_drag();
             return;
         }
+        let page = self.browser_file_drop(position, paths, window);
+        if page.is_none() && self.drop_on_terminal(position, paths, window, cx) {
+            return;
+        }
+        let (at, view, group) = (self.camera.world(position), self.board_view(window), self.entered_group.clone());
+        let paths = paths.to_vec();
+        if let Some(page) = page {
+            let scope = (self.link, self.edit_scene().map(|scene| scene.epoch));
+            cx.spawn(async move |this, cx| {
+                if page.recv().await == Ok(true) {
+                    return;
+                }
+                let _ = this.update(cx, |viewer, cx| {
+                    if (viewer.link, viewer.edit_scene().map(|scene| scene.epoch)) == scope {
+                        viewer.drop_board_files(at, view, group, paths, cx);
+                    }
+                });
+            }).detach();
+        } else {
+            self.drop_board_files(at, view, group, paths, cx);
+        }
+    }
+
+    fn drop_board_files(
+        &mut self, at: [f64; 2], view: Frame, group: Option<String>, paths: Vec<PathBuf>, cx: &mut Context<Self>,
+    ) {
         let Some(scene) = self.edit_scene().filter(|scene| !scene.closed) else {
             return self.say("Board editing is unavailable.", cx);
         };
@@ -153,11 +179,9 @@ impl Viewer {
             return self.say("Can't drop files on a remote board.", cx);
         }
         let scope = (self.link, scene.epoch);
-        let (at, group) = (self.camera.world(position), self.entered_group.clone());
         let (root, mut taken) = (scene.root.clone(), taken(scene, group.as_deref(), Some(at)));
-        let view = self.board_view(window);
         let into = group.clone();
-        let (paths, machine) = (paths.to_vec(), self.browsers.machine());
+        let machine = self.browsers.machine();
         let found = cx.background_executor().spawn(async move {
             dropped(&root, &paths).into_iter()
                 .map(|path| {

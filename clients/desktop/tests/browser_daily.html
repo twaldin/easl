@@ -5,6 +5,8 @@
   #editor { border: 1px solid #999; min-height: 26px; padding: 3px }
   #stage { background: #274a70; padding: 14px }
   #stage:fullscreen { display: grid; place-items: center }
+  #drop, #refuse { display:inline-block; width:150px; padding:8px; border:1px dashed #555; font-size:14px }
+  #drop.over { background: #237a40; color: white }
 </style>
 <h2>Daily browser</h2>
 <p><button id=text>Copy text</button> <button id=html>Copy HTML</button>
@@ -23,6 +25,7 @@
 <p><select id=multi multiple size=2 aria-label="Multiple">
   <option>One</option><option id=multi-two>Two</option>
 </select></p>
+<p><span id=drop>Drop files here</span> <span id=refuse>No files here</span> <input id=dropinput type=file></p>
 <output id=status></output>
 <script>
   const $ = id => document.getElementById(id);
@@ -57,4 +60,19 @@
   window.pastes = [];
   addEventListener('paste', event => pastes.push({trusted: event.isTrusted, types: [...event.clipboardData.types]}));
   addEventListener('keydown', event => { if (event.key === 'ContextMenu') window.menuKey = event.isTrusted; });
+  const zone = $('drop');
+  zone.ondragover = event => {
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    zone.classList.add('over');
+    result.hiddenOnHover = event.dataTransfer.files.length === 0;
+  };
+  zone.ondragleave = () => zone.classList.remove('over');
+  // Deliberately omit preventDefault here. The application must not open the file as a page.
+  zone.ondrop = async event => {
+    zone.classList.remove('over');
+    result.dropped = await Promise.all([...event.dataTransfer.files].map(async f => [f.name, await f.text()]));
+  };
+  $('refuse').ondragover = event => { event.preventDefault(); event.dataTransfer.dropEffect = 'none'; };
+  $('dropinput').onchange = async ({target}) => { result.fieldDrop = await target.files[0]?.text(); };
 </script>

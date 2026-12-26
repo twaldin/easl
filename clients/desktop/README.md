@@ -79,7 +79,7 @@ A site that needs your camera, microphone, or location can ask at the bottom of 
 
 Page dropdowns open next to the field. Click an option or press Enter to pick it; use the arrow keys or type its first letter to move. Press Esc or click outside to close without picking.
 
-Files upload through your desktop's file picker. Downloads go to your Downloads folder, with a number added if the name is taken. Choose **Open Folder** in the download notice, or press Alt+Enter while the page has the keyboard.
+Use the desktop file picker or drop a file into a page that accepts it. If the page doesn't accept the drop, Easl handles it as a board drop. Downloads go to your Downloads folder, with a number added if the name is taken. Choose **Open Folder** in the download notice, or press Alt+Enter while the page has the keyboard.
 
 Select a browser tile and use **File ▸ Open Page in Browser** to open its address in your usual browser, or **File ▸ Save Page as PDF…** to save a page drawn by this app. **Easl ▸ Clear Browsing Data…** asks before signing you out and clearing site data and permissions for the selected tile's profile. It doesn't clear your usual browser or remove saved downloads.
 

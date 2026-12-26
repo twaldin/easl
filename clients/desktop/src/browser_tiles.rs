@@ -1,7 +1,7 @@
 use super::board_picture::Lent;
 use super::board_tabs::BoardKey;
 use super::browser_dialog::PageDialog;
-use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile, server_of};
+use super::browser_host::{Ask, BrowserHost, FileDrag, Go, INSTALLED, Live, Shape, Tile, server_of};
 use super::canvas_edit::{ContentZoom, Replay};
 use super::tile_notice::{INSTALL, NEEDS_BROWSER, Notice, sentence};
 use super::web_engine::LIVE;
@@ -83,6 +83,7 @@ pub(super) struct Browsers {
     /// The viewer's own page ended under the user's typing, and they have not clicked or pressed Esc since.
     stray: bool,
     drag: Option<Drag>,
+    file_drag: Option<(u64, FileDrag)>,
     #[cfg(target_os = "linux")]
     releases: HashMap<u8, (u64, Value)>,
     fallback_releases: HashMap<String, (u64, Value)>,
@@ -694,6 +695,7 @@ impl Browsers {
     }
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        self.file_drag = None;
         let jobs = self.jobs.each_mut().map(|job| {
             job.as_mut().map(|job| {
                 job.cancel();
@@ -1612,6 +1614,56 @@ impl Viewer {
         }
         let (body, target) = self.browser_target(job, picture, object, frame)?;
         (if in_image { target.fit } else { body }).contains(position).then_some(target)
+    }
+
+    // A desktop drag cannot start Chrome, or send local paths to another drawing machine.
+    fn file_drag_target(&self, position: [f64; 2], window: &Window) -> Option<Target> {
+        if self.drag.is_some() || self.dialogs().into_iter().any(|open| open)
+            || !self.viewport(window).contains(position) || self.over_panel(position, window)
+        {
+            return None;
+        }
+        self.browser_at(position, true).filter(|target| self.browsers.is_own(target.ticket))
+    }
+
+    fn file_drag_page(&self, ticket: u64) -> Option<Arc<Live>> {
+        let job = self.browsers.active(ticket)?;
+        self.browsers.host.as_ref()?.live_page(self.browsers.place.as_ref()?, &job.id)
+    }
+
+    pub(super) fn browser_file_motion(
+        &mut self, motion: &gpui::DragMoveEvent<gpui::ExternalPaths>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let position = xy(motion.event.position);
+        let Some(target) = self.file_drag_target(position, window) else {
+            self.browsers.file_drag = None;
+            return;
+        };
+        if !self.browsers.file_drag.as_ref().is_some_and(|(ticket, _)| *ticket == target.ticket) {
+            self.browsers.file_drag = self.file_drag_page(target.ticket).map(|live| {
+                (target.ticket, FileDrag::new(live, motion.drag(cx).paths()))
+            });
+        }
+        if let Some((_, drag)) = &self.browsers.file_drag {
+            drag.over(target.point(position));
+        }
+    }
+
+    pub(super) fn end_browser_file_drag(&mut self) {
+        self.browsers.file_drag = None;
+    }
+
+    pub(super) fn browser_file_drop(
+        &mut self, position: [f64; 2], paths: &[PathBuf], window: &Window,
+    ) -> Option<Receiver<bool>> {
+        let drag = self.browsers.file_drag.take();
+        let target = self.file_drag_target(position, window)?;
+        let drag = if let Some((ticket, drag)) = drag && ticket == target.ticket {
+            drag
+        } else {
+            FileDrag::new(self.file_drag_page(target.ticket)?, paths)
+        };
+        Some(drag.drop_at(target.point(position)))
     }
 
     fn browser_frame(&self, object: &BoardObject) -> Frame {

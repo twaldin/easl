@@ -168,6 +168,25 @@
     open(el);
   });
 
+  let fileOver = null, fileDrop = null;
+  const fileEvent = event => event.isTrusted && event.dataTransfer?.types.includes('Files');
+  const fileField = event => event.composedPath().find(el => el instanceof HTMLInputElement && el.type === 'file');
+  const canTakeFiles = (field, count) => field && !field.matches(':disabled') && (field.multiple || count === 1);
+  const armedDrop = event => fileDrop && performance.now() < fileDrop.until && fileEvent(event);
+  addEventListener('dragover', event => {
+    if (!fileEvent(event)) return;
+    // CDP performs another dragover just before drop. Even if the target changed, don't let
+    // Chrome treat a file as a URL. Let its own file input receive files without an override.
+    const field = fileField(event);
+    if (armedDrop(event) && !canTakeFiles(field, fileDrop.count)) event.preventDefault();
+    fileOver = [event, field];
+    say('file-over', null);
+  }, true);
+  addEventListener('drop', event => {
+    if (armedDrop(event) && !canTakeFiles(fileField(event), fileDrop.count)) event.preventDefault();
+    fileOver = fileDrop = null;
+  }, true);
+
   if (main) {
     let title = null;
     const told = () => {
@@ -223,6 +242,15 @@
       return true;
     },
     selected,
+    allowFileDrop: count => {
+      if (!fileOver) return false;
+      const [over, field] = fileOver;
+      fileOver = null;
+      if (over.dataTransfer.dropEffect !== 'copy' ||
+          !(over.defaultPrevented || canTakeFiles(field, count))) return false;
+      fileDrop = { count, until: performance.now() + 1500 };
+      return true;
+    },
     // Where the caret is, for the window of an input method.
     caret: () => {
       const at = deep(document);

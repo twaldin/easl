@@ -37,7 +37,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -2180,9 +2180,124 @@ pub(super) struct Live {
     fresh: Signal,
     questions: Mutex<HashMap<String, Question>>,
     search: AsyncMutex<browser_find_host::Search>,
+    file_drag: AsyncMutex<()>,
+    file_over: AtomicI64,
     /// Whether this app let go of it.
     left: OnceLock<()>,
     over: (Sender<()>, Receiver<()>),
+}
+
+/// One desktop file drag over a page. Only the latest motion matters while Chrome is painting.
+pub(super) struct FileDrag(Sender<FileDragEvent>);
+
+enum FileDragEvent {
+    Over([f64; 2]),
+    Drop([f64; 2], Sender<bool>),
+}
+
+impl FileDrag {
+    pub(super) fn new(live: Arc<Live>, files: &[PathBuf]) -> Self {
+        let (events, receive) = channel::bounded(1);
+        let files = files.to_vec();
+        let document = live.document();
+        smol::spawn(async move {
+            let _one_at_a_time = live.file_drag.lock().await;
+            live.drive_file_drag(document, files, receive).await;
+        }).detach();
+        Self(events)
+    }
+
+    pub(super) fn over(&self, at: [f64; 2]) {
+        let _ = self.0.force_send(FileDragEvent::Over(at));
+    }
+
+    pub(super) fn drop_at(self, at: [f64; 2]) -> Receiver<bool> {
+        let (done, result) = channel::bounded(1);
+        let _ = self.0.force_send(FileDragEvent::Drop(at, done));
+        result
+    }
+}
+
+impl Live {
+    async fn drive_file_drag(&self, document: u64, files: Vec<PathBuf>, messages: Receiver<FileDragEvent>) {
+        if !files.iter().all(|file| file.is_absolute()) {
+            return;
+        }
+        let count = files.len();
+        let Ok(files) = serde_json::to_value(files) else { return };
+        let motion = |kind, [x, y]: [f64; 2]| json!({
+            "type": kind, "x": x, "y": y, "data": {"items": [], "dragOperationsMask": 1},
+        });
+        let payload = |kind, at, files| {
+            let mut event = motion(kind, at);
+            event["data"]["files"] = files;
+            event
+        };
+        let drag = |params| async {
+            within(Duration::from_millis(350), self.page.call("Input.dispatchDragEvent", params))
+                .await.is_some_and(|answer| answer.is_ok())
+        };
+
+        let mut entered = false;
+        while let Ok(event) = messages.recv().await {
+            if self.document() != document || self.is_over() {
+                break;
+            }
+            let (at, dropped) = match event {
+                FileDragEvent::Over(at) => (at, None),
+                FileDragEvent::Drop(at, answer) => (at, Some(answer)),
+            };
+            if !entered {
+                entered = drag(payload("dragEnter", at, files.clone())).await;
+                if !entered {
+                    break;
+                }
+            }
+            // Chrome doesn't return the operation from dispatchDragEvent. Read the completed
+            // event in the isolated world that received it, not in the site's script world.
+            self.file_over.store(0, Ordering::Relaxed);
+            let over = drag(motion("dragOver", at)).await;
+            if let Some(answer) = dropped {
+                if over && self.allow_file_drop(count).await && self.document() == document {
+                    if let Some(tab) = self.tab() {
+                        tab.acted();
+                    }
+                    // Once we dispatch the drop, don't also make tiles if Chrome goes away.
+                    drag(payload("drop", at, files)).await;
+                    let _ = answer.try_send(true);
+                    return;
+                }
+                let _ = answer.try_send(false);
+                break;
+            }
+        }
+        if entered && self.document() == document {
+            // dragCancel alone doesn't send dragleave to the last target.
+            drag(motion("dragOver", [-1., -1.])).await;
+            self.page.post("Input.dispatchDragEvent", motion("dragCancel", [-1., -1.]));
+        }
+    }
+
+    async fn allow_file_drop(&self, count: usize) -> bool {
+        let context = within(Duration::from_millis(100), async {
+            loop {
+                let heard = self.changed.listen();
+                let context = self.file_over.load(Ordering::Relaxed);
+                if context > 0 {
+                    return Some(context);
+                }
+                heard.recv().await.ok()?;
+            }
+        }).await.flatten();
+        let Some(context) = context else { return false };
+        let answer = self.page.call("Runtime.evaluate", json!({
+            "contextId": context, "expression": format!("easlHost.allowFileDrop({count})"),
+            "returnByValue": true, "silent": true,
+        }));
+        within(Duration::from_millis(250), answer).await
+            .and_then(Result::ok).and_then(|value| serde_json::from_str::<Value>(value.get()).ok())
+            .is_some_and(|result| result["result"]["value"] == true)
+    }
 }
 
 impl Live {
@@ -2200,6 +2315,8 @@ impl Live {
             fresh: Signal::default(),
             questions: Mutex::default(),
             search: AsyncMutex::default(),
+            file_drag: AsyncMutex::default(),
+            file_over: AtomicI64::new(0),
             left: OnceLock::new(),
             over: channel::bounded(1),
         });
@@ -2740,6 +2857,10 @@ impl Live {
                 report.title = (report.told_title != title).then_some(title);
                 drop(report);
                 tab.report();
+            }
+            "file-over" => {
+                self.file_over.store(context, Ordering::Relaxed);
+                self.changed.wake();
             }
             "select" => {
                 #[derive(Deserialize)]

@@ -6251,6 +6251,8 @@ impl Render for Viewer {
             .text_color(rgb(INK))
             .track_focus(&self.keyboard)
             .on_action(cx.listener(Self::menu_invoke))
+            .on_drag_move::<gpui::ExternalPaths>(cx.listener(Self::browser_file_motion))
+            .on_file_drop_exit(cx.listener(|viewer, _, _, _| viewer.end_browser_file_drag()))
             .on_drop(cx.listener(Self::drop_files))
             .when(native_arrange >= 2, |root| root.on_action(cx.listener(
                 |viewer, command: &app_menu::InvokeAlign, window, cx| {
