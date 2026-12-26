@@ -140,6 +140,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: easl-desktop-*
@@ -174,7 +178,33 @@ jobs:
           fi
           archives=(easl-desktop-linux-x64.tar.gz easl-desktop-macos-arm64.zip easl-desktop-windows-x64.zip)
           sha256sum "${archives[@]}" > SHA256SUMS.txt
-          if [[ "$DRAFT" == true ]]; then flags+=(--draft); fi
+          # The latest release is what easl.sh, the README and the old Mac app link to.
+          if [[ "$DRAFT" == true ]]; then flags+=(--draft); else flags+=(--latest); fi
+          {
+            printf 'Easl Desktop for macOS (Apple silicon, %s), Windows (x64) and Linux (x64). It updates itself from here on.\n\n' "$MACOS"
+            printf -- '- **macOS**: unzip `easl-desktop-macos-arm64.zip` and move the app to Applications.\n'
+            printf -- '- **Windows**: unzip `easl-desktop-windows-x64.zip` and open `easl-desktop-launcher.exe`.\n'
+            printf -- '- **Linux**: unpack `easl-desktop-linux-x64.tar.gz` and run `install-linux.sh`.\n\n'
+            ../scripts/release-notes.sh "$TAG"
+          } > notes.md
           gh release create "$TAG" "${archives[@]}" SHA256SUMS.txt "${flags[@]}" \
-            --latest=false --title "Easl desktop ${TAG#desktop-v}" \
-            --notes "Easl Desktop for Linux, macOS, and Windows. Compare your archive's SHA-256 with SHA256SUMS.txt before installing. On Linux, run install-linux.sh from the archive. The macOS app is $MACOS."
+            --title "Easl Desktop ${TAG#desktop-v}" --notes-file notes.md
+      - name: Update the Homebrew tap
+        if: github.event_name == 'push' && needs.sign-macos.outputs.signed == 'true'
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          if [[ -z "$TAP_KEY" ]]; then echo "::warning::No HOMEBREW_TAP_DEPLOY_KEY secret: the Homebrew tap stays at its last version."; exit 0; fi
+          sha=$(awk '$2 == "easl-desktop-macos-arm64.zip" { print $1 }' dist/SHA256SUMS.txt)
+          key="$RUNNER_TEMP/tap-key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$TAP_KEY" > "$key")
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone --depth 1 git@github.com:twaldin/homebrew-tap.git "$RUNNER_TEMP/tap"
+          clients/desktop/packaging/homebrew-cask.sh "${TAG#desktop-v}" "$sha" > "$RUNNER_TEMP/tap/Casks/easl-desktop.rb"
+          cd "$RUNNER_TEMP/tap"
+          git add Casks/easl-desktop.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "easl-desktop ${TAG#desktop-v}"
+          git push origin HEAD

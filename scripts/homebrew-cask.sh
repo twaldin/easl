@@ -23,8 +23,10 @@ cask "easl" do
   homepage "https://easl.sh/"
 
   livecheck do
-    url :url
-    strategy :github_latest
+    url "https://easl.sh/latest.json"
+    strategy :json do |json|
+      json["version"]
+    end
   end
 
   depends_on arch: :arm64
@@ -57,6 +59,9 @@ cask "easl" do
   ]
 
   caveats <<~CAVEATS
+    Easl Desktop, for macOS, Windows and Linux, is easl's new app:
+      brew install --cask twaldin/tap/easl-desktop
+
     Terminal tiles need zmx; the easl CLI, agent integrations, and host-file helpers need Bun 1.4.3 or later:
       brew install neurosnap/tap/zmx oven-sh/bun/bun
 
