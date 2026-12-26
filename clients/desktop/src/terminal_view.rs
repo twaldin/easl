@@ -156,7 +156,7 @@ struct LiveLink {
     host: Option<TerminalHost>,
     wake: smol::channel::Sender<()>,
     _updates: Task<()>,
-    signals: signals::Signals,
+    signals: Option<signals::Signals>,
 }
 
 struct Attached {
@@ -573,7 +573,7 @@ impl Terminals {
         let host = TerminalHost::from_link(link);
         if let Some(current) = &mut self.link {
             current.host = host;
-            current.signals = signals::Signals::new(link.clone(), cx);
+            current.signals = None;
             return;
         }
         let Some(host) = host else { return };
@@ -600,8 +600,14 @@ impl Terminals {
             host: Some(host),
             wake,
             _updates: updates,
-            signals: signals::Signals::new(link.clone(), cx),
+            signals: None,
         });
+    }
+
+    pub(super) fn set_signals_host(&mut self, host: easl_desktop::Host, cx: &Context<Viewer>) {
+        if let Some(link) = &mut self.link {
+            link.signals = Some(signals::Signals::new(host, cx));
+        }
     }
 
     fn stamp(&mut self) -> u64 {
@@ -933,7 +939,7 @@ impl Terminals {
     }
 
     fn detach(&mut self, browsers: &Browsers, remember: bool) {
-        if let Some(link) = &mut self.link { link.signals.clear(); }
+        if let Some(signals) = self.link.as_mut().and_then(|link| link.signals.as_mut()) { signals.clear(); }
         self.blur();
         self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
         self.failed.clear();
@@ -1380,8 +1386,8 @@ impl Viewer {
         let active = window.is_window_active();
         terms.tell_focus(active);
         let watched = terms.typing.as_ref().filter(|_| active).map(|(id, _)| id.as_str());
-        if let Some(link) = &mut terms.link {
-            link.signals.sync(board, &terms.attached, watched);
+        if let Some(signals) = terms.link.as_mut().and_then(|link| link.signals.as_mut()) {
+            signals.sync(board, &terms.attached, watched);
         }
         if retry_at != terms.attach_wake.as_ref().map(|(at, _)| *at) {
             terms.attach_wake = retry_at.map(|at| {
@@ -1854,11 +1860,11 @@ impl Viewer {
         let Some(id) = self.terminals.typing().map(str::to_owned) else { return };
         self.note_line(&id, means);
         let Some(entry) = self.terminals.attached.get_mut(&id) else { return };
-        if means == "\r" && let Some(link) = &self.terminals.link
+        if means == "\r" && let Some(signals) = self.terminals.link.as_ref().and_then(|link| link.signals.as_ref())
             && self.scene.as_ref().and_then(|board| board.terminal(&id))
                 .is_some_and(|terminal| terminal.runs_agent() && !terminal.takes_mentions())
         {
-            link.signals.submit(&id);
+            signals.submit(&id);
         }
         entry.write(bytes);
         if entry.selection.take().is_some() { cx.notify(); }

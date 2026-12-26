@@ -415,9 +415,17 @@ enum Command {
     ClipboardObject(u64, String, u64, Sender<Result<ClipboardObject, TransportError>>),
     CodeLocation { epoch: u64, request: u64, path: String, range: Option<RangeInclusive<usize>>, refresh: bool },
     Seen(u64, Seen, WriteReply<SeenReply>),
+    TerminalSignals(u64, serde_json::Value, Sender<bool>),
 }
 
 impl Host {
+    /// Reports attention on this connection. `false` means that the link has ended or is too old.
+    pub async fn terminal_signals(&self, epoch: u64, params: serde_json::Value) -> bool {
+        let (reply, received) = smol::channel::bounded(1);
+        self.commands.try_send(Command::TerminalSignals(epoch, params, reply)).is_ok()
+            && received.recv().await.unwrap_or(false)
+    }
+
     /// The boards open on the host, in its order. A refusal is a [`TransportError::Server`], and
     /// leaves the link as it was.
     pub async fn list(&self) -> Result<Vec<OpenBoard>, TransportError> {
@@ -1000,6 +1008,21 @@ async fn follow_stream(
             }
             Next::Command(Command::Seen(epoch, seen, reply)) => {
                 follow.seen(&mut wire, epoch, seen, reply).await?;
+            }
+            Next::Command(Command::TerminalSignals(epoch, params, reply)) => {
+                let mut supported = true;
+                // A report from a board the window has left must not reach the new one.
+                // A clear still releases the preceding watch after a switch.
+                if epoch == follow.epoch || params.get("watch").is_some_and(serde_json::Value::is_null) {
+                    const ID: &str = "easl-viewer-terminal-signals";
+                    let request = rpc_request(ID, "terminal.signals", params)?;
+                    match follow.rpc(&mut wire, &request, "terminal.signals", RPC_TIMEOUT, |got, _| got.rpc_result(ID).map(drop)).await {
+                        Ok(()) => {}
+                        Err(TransportError::Server { message, .. }) => supported = !message.starts_with("unknown method "),
+                        Err(error) => return Err(error),
+                    }
+                }
+                let _ = reply.try_send(supported);
             }
         }
     }

@@ -2436,6 +2436,7 @@ impl Viewer {
         if let BoardTarget::Explicit(id) | BoardTarget::Listed(OpenBoard { id, .. }) = self.target.clone() {
             self.read_pictures(&id, window, cx);
         }
+        self.terminals.set_signals_host(host.clone(), cx);
         self.host = Some(host);
         self.link += 1;
         self.answers = Some(answers);
