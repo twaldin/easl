@@ -386,7 +386,6 @@ impl SavedViewport {
 struct Viewport {
     id: u64,
     last: SavedViewport,
-    loading: bool,
 }
 
 const SESSION: &str = "session.json";
@@ -547,13 +546,12 @@ pub(super) struct BoardTabs {
     pub(super) connect_switch: bool,
     fitted: Option<Fitted>,
     viewport: Option<Viewport>,
-    read: Option<Task<()>>,
     store: Option<ViewportStore>,
     /// The session as last sent to `store`.
     saved: Option<Session>,
     /// The host of the last session has not answered yet, or has closed the boards tried so far.
     pub(super) reopening: bool,
-    /// Where the board that opens first was.
+    /// Where the board that opens next was.
     first_view: Option<(u64, SavedViewport)>,
     failures: u32,
     retry: Option<Task<()>>,
@@ -572,7 +570,6 @@ impl BoardTabs {
             connect_switch: false,
             fitted: None,
             viewport: None,
-            read: None,
             store: dir.map(|dir| ViewportStore::new(dir.to_owned())),
             saved: None,
             reopening: false,
@@ -674,6 +671,15 @@ impl BoardTabs {
             live: tab.attention.status == AttentionStatus::Live,
             places: &tab.attention.places,
         })
+    }
+
+    /// Reads where the board `key`, which opens next, was the last time that the app ran, unless that is known.
+    fn read_view(&self, key: &BoardKey) -> Option<impl Future<Output = Option<(u64, SavedViewport)>> + use<>> {
+        let store = self.store.as_ref().filter(|_| self.parked_camera(key).is_none())?;
+        let id = key.viewport_id();
+        let path = viewport_path(&store.dir.join(VIEWPORTS), id);
+        self.first_view.is_none_or(|(known, _)| known != id)
+            .then(|| smol::unblock(move || Some((id, read_viewport(&path)?))))
     }
 
     /// Where the user left a board that is in the background.
@@ -795,7 +801,6 @@ impl BoardTabs {
         for tab in &mut self.tabs {
             tab.watch = None;
         }
-        self.read = None;
         let draining = std::mem::take(&mut self.draining);
         let stopped: Vec<_> = draining.into_values().map(|mut board| {
             let texts = board.edits.texts.write_last(board.follower.link().clone(), &board.scene);
@@ -978,6 +983,7 @@ impl Viewer {
         let (receive, host, answers, worker) = live.connect(target.clone());
         let pending = PendingLanding { from, key, generation, intent: landing, target, live, receive, host, answers };
         cx.background_executor().spawn(worker).detach();
+        let view = self.board_tabs.read_view(&pending.key);
         self.board_tabs.landing = Some(cx.spawn_in(window, async move |this, cx| {
             let sample = loop {
                 match pending.receive.recv().await {
@@ -988,7 +994,14 @@ impl Viewer {
                     _ => {}
                 }
             };
+            let view = match view {
+                Some(view) => Some(view.await),
+                None => None,
+            };
             let _ = this.update_in(cx, |viewer, window, cx| {
+                if let Some(view) = view {
+                    viewer.board_tabs.first_view = view;
+                }
                 viewer.finish_tab_landing(pending, sample, window, cx);
             });
         }));
@@ -1401,11 +1414,8 @@ impl Viewer {
         }
         let scene = self.scene.take();
         if let Some(key) = self.board_tabs.active_key().cloned() {
-            let load_interrupted = self.board_tabs.viewport.as_ref().is_some_and(|viewport| {
-                viewport.loading && viewport.last == SavedViewport::of(self.camera)
-            });
             self.board_tabs.parked.insert(key, Parked {
-                camera: (scene.is_some() && !load_interrupted).then_some(self.camera),
+                camera: scene.is_some().then_some(self.camera),
                 fitted: self.board_tabs.fitted.filter(|_| scene.is_some()),
                 drafts: self.answering.take_drafts(),
                 texts,
@@ -1417,7 +1427,6 @@ impl Viewer {
         }
         // Removal of a visual tab uses the original index before clearing it.
         self.board_tabs.viewport = None;
-        self.board_tabs.read = None;
         self.selection.clear();
         self.find = None;
         self.inspector = None;
@@ -1470,11 +1479,7 @@ impl Viewer {
             (cached.is_none() && last.is_none())
                 .then(|| Fitted { shows: Shows::Work, view: SavedViewport::of(self.camera), room: None })
         });
-        self.board_tabs.viewport = viewport_id.map(|id| Viewport {
-            id,
-            last: SavedViewport::of(self.camera),
-            loading: cached.is_none() && last.is_none(),
-        });
+        self.board_tabs.viewport = viewport_id.map(|id| Viewport { id, last: SavedViewport::of(self.camera) });
     }
 
     /// Zoom to Fit: the main cluster of work, and all of the board from there.
@@ -1527,38 +1532,23 @@ impl Viewer {
         }
     }
 
-    pub(super) fn load_board_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(store), Some(viewport)) = (&self.board_tabs.store, &self.board_tabs.viewport) else { return };
-        if !viewport.loading || self.board_tabs.read.is_some() {
-            return;
-        }
-        let path = viewport_path(&store.dir.join(VIEWPORTS), viewport.id);
-        self.board_tabs.read = Some(cx.spawn_in(window, async move |this, cx| {
-            let saved = smol::unblock(move || read_viewport(&path)).await;
-            let _ = this.update_in(cx, |viewer, window, cx| {
-                let anchor = center(viewer.viewport(window));
-                let Some(viewport) = &mut viewer.board_tabs.viewport else { return };
-                viewport.loading = false;
-                if let Some(saved) = saved
-                    && viewport.last == SavedViewport::of(viewer.camera)
-                {
-                    saved.restore(&mut viewer.camera, anchor);
-                    viewport.last = SavedViewport::of(viewer.camera);
-                    cx.notify();
-                }
-                viewer.board_tabs.read = None;
-            });
-        }));
+    /// Has the board of `update` open where the user left it, which is read before anything of it shows: a
+    /// window that got another size after that kept the view that was there first.
+    pub(super) fn view_first(&self, update: &BoardUpdate, cx: &Context<Self>) -> Option<Task<()>> {
+        let BoardUpdate::Sample(scene) = update else { return None };
+        let live = self.live.as_ref().filter(|_| self.scene.is_none())?;
+        let reading = self.board_tabs.read_view(&BoardKey::new(live.link().clone(), scene.board.clone()))?;
+        Some(cx.spawn(async move |viewer, cx| {
+            let view = reading.await;
+            let _ = viewer.update(cx, |viewer, _| viewer.board_tabs.first_view = view);
+        }))
     }
 
     pub(super) fn save_board_viewport(&mut self) {
         let (Some(store), Some(viewport)) = (&self.board_tabs.store, &mut self.board_tabs.viewport) else { return };
         let saved = SavedViewport::of(self.glide.map_or(self.camera, |glide| glide.to));
         if saved != viewport.last && saved.valid() {
-            // A movement during the async read wins over the disk copy.
-            viewport.loading = false;
             viewport.last = saved;
-            self.board_tabs.read = None;
             let _ = store.send.try_send(Write::Viewport(viewport.id, saved));
         }
     }
@@ -1645,8 +1635,15 @@ mod tests {
         dir: &Path, socket: &Path,
         mut done: impl FnMut(&mut Viewer) -> bool + 'static, check: impl FnOnce(&mut Viewer) + 'static,
     ) {
-        use super::super::{Launch, Source, open};
+        with_reopened_in(dir, socket, move |viewer, _, _| done(viewer), check);
+    }
 
+    #[cfg(target_os = "linux")]
+    fn with_reopened_in(
+        dir: &Path, socket: &Path,
+        done: impl FnMut(&mut Viewer, &mut Window, &mut Context<Viewer>) -> bool + 'static,
+        check: impl FnOnce(&mut Viewer) + 'static,
+    ) {
         let host = HostKey::Local { socket: socket.to_owned() };
         let store = ViewportStore::new(dir.to_owned());
         let tabs = ["brd_a", "brd_b", "brd_c", "brd_d"].map(|board| SavedTab {
@@ -1654,6 +1651,19 @@ mod tests {
         });
         store.send.try_send(Write::Session(Session { host, tabs: tabs.into(), active: Some(1) })).unwrap();
         smol::block_on(store.stop());
+        let last = dir.to_owned();
+        with_tabs_of(dir, move |viewer, window, cx| viewer.reopen(Last::read(&last).unwrap(), Ok(()), window, cx), done, check);
+    }
+
+    /// Has a viewer that keeps its tabs in `dir` begin with `start`, and returns once `done`.
+    #[cfg(target_os = "linux")]
+    fn with_tabs_of(
+        dir: &Path, start: impl FnOnce(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
+        mut done: impl FnMut(&mut Viewer, &mut Window, &mut Context<Viewer>) -> bool + 'static,
+        check: impl FnOnce(&mut Viewer) + 'static,
+    ) {
+        use super::super::{Launch, Source, open};
+
         let dir = dir.to_owned();
         gpui_platform::headless().run(move |cx| {
             let window = cx.open_window(gpui::WindowOptions::default(), |window, cx| {
@@ -1667,10 +1677,10 @@ mod tests {
                 viewer.updates = None;
                 viewer.board_tabs = BoardTabs::new(Some(&dir));
                 let this = cx.entity();
-                cx.observe(&this, move |viewer, _, _| if done(viewer) {
+                cx.observe_in(&this, window, move |viewer, _, window, cx| if done(viewer, window, cx) {
                     let _ = finished.try_send(());
                 }).detach();
-                viewer.reopen(Last::read(&dir).unwrap(), Ok(()), window, cx);
+                start(viewer, window, cx);
             }).unwrap();
             cx.spawn(async move |cx| {
                 let late = async { smol::Timer::after(Duration::from_secs(20)).await; false };
@@ -1710,6 +1720,24 @@ mod tests {
         }, |viewer| {
             assert_eq!(strip(viewer), (vec!["BRD_A", "BRD_B", "BRD_C", "BRD_D"], Some("brd_b")));
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_board_that_the_launch_names_shows_where_it_was_from_its_first_frame_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        serve_boards(&socket, &[]);
+        let key = BoardKey { link: Link::Socket(socket), board: "brd_b".into() };
+        let view = SavedViewport { zoom: 0.5, offset: [-320., 45.] };
+        write_viewports(&dir.path().join(VIEWPORTS), HashMap::from([(key.viewport_id(), view)])).unwrap();
+        with_tabs_of(dir.path(), move |viewer, window, cx| {
+            viewer.target = BoardTarget::Explicit(key.board);
+            viewer.connect_link(key.link, window, cx);
+        }, move |viewer, _, _| {
+            // A view that came later was lost if the window got its size in between.
+            viewer.scene.is_some() && { assert_eq!(SavedViewport::of(viewer.camera), view); true }
+        }, |_| {});
     }
 
     #[cfg(target_os = "linux")]

@@ -2443,9 +2443,16 @@ impl Viewer {
                 let _ = preferences.recv().await;
             }
             while let Ok(update) = receive.recv().await {
-                let pictures = this.update_in(cx, |viewer, window, cx| viewer.pictures_first(&update, window, cx));
-                if let Ok(Some(pictures)) = pictures {
-                    pictures.await;
+                let first = this.update_in(cx, |viewer, window, cx| {
+                    (viewer.view_first(&update, cx), viewer.pictures_first(&update, window, cx))
+                });
+                if let Ok((view, pictures)) = first {
+                    if let Some(view) = view {
+                        view.await;
+                    }
+                    if let Some(pictures) = pictures {
+                        pictures.await;
+                    }
                 }
                 if this
                     .update_in(cx, |viewer, window, cx| {
@@ -2640,7 +2647,6 @@ impl Viewer {
         }
         self.install(scene, self.viewport(window));
         self.observe_active_notifications(continued, window, cx);
-        self.load_board_viewport(window, cx);
         self.board_tabs.retry_succeeded();
         if closed { Availability::Closed } else { Availability::Live }
     }
