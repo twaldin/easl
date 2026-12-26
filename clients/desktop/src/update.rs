@@ -1487,7 +1487,8 @@ mod tests {
         // Its zmx keeps a terminal.
         let zmx = installer.root.join("1.0.0/zmx");
         fs::remove_file(&zmx).unwrap();
-        fs::copy("/bin/sh", &zmx).unwrap();
+        // Not written by this process: one that another test starts meanwhile would keep it open, and so from running.
+        assert!(std::process::Command::new("cp").arg("/bin/sh").arg(&zmx).status().unwrap().success());
         let mut running = std::process::Command::new(&zmx).args(["-c", "read line"]).stdin(Stdio::piped()).spawn().unwrap();
         for _ in 0..3 {
             assert!(installer.run(0));
