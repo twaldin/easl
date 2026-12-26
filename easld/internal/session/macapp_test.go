@@ -7,51 +7,73 @@ import (
 	"testing"
 )
 
-// Terminals of an easld that kept them in its home run on where the Mac app looks for them, and one
-// that is there already is left alone.
-func TestMovedSessionsStillAnswer(t *testing.T) {
-	// A socket's path is short.
-	home, err := os.MkdirTemp("/tmp", "easl-move-")
+// Terminals of an easld that kept them in its home run on where the Mac app looks for them, and an
+// app from before still finds them, and those that start later, where they were.
+func TestMovedSessionsAnswerInBothPlaces(t *testing.T) {
+	home, listen, answers := sessionsIn(t)
+	from, to := filepath.Join(home, "from"), filepath.Join(home, "to")
+	listen("from/canvas-obj_1")
+	if err := os.MkdirAll(filepath.Join(from, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // easld starts, and starts again.
+		if err := Move(from, to); err != nil {
+			t.Fatal(err)
+		}
+		answers("to/canvas-obj_1", "from/canvas-obj_1")
+	}
+	listen("to/canvas-obj_later")
+	answers("from/canvas-obj_later")
+
+	// The home moves to another Mac.
+	other := filepath.Join(home, "other")
+	if err := Move(from, other); err != nil {
+		t.Fatal(err)
+	}
+	listen("other/canvas-obj_there")
+	answers("from/canvas-obj_there")
+}
+
+func TestASessionWhoseNameIsTakenStaysWhereItRuns(t *testing.T) {
+	home, listen, answers := sessionsIn(t)
+	for _, path := range []string{"from/canvas-obj_1", "from/canvas-obj_2", "to/canvas-obj_2"} {
+		listen(path)
+	}
+	if err := Move(filepath.Join(home, "from"), filepath.Join(home, "to")); err != nil {
+		t.Fatal(err)
+	}
+	answers("to/canvas-obj_1", "to/canvas-obj_2", "from/canvas-obj_2")
+}
+
+// sessionsIn is a directory, what makes a session's socket in it, and what checks that some answer.
+func sessionsIn(t *testing.T) (home string, listen func(string), answers func(...string)) {
+	home, err := os.MkdirTemp("/tmp", "easl-move-") // A socket's path is short.
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(home) })
-	from, to := filepath.Join(home, "from"), filepath.Join(home, "to")
-	if err := Move(from, to); err != nil {
-		t.Fatalf("nothing to move: %v", err)
-	}
-	listen := func(dir, name string) {
+	listen = func(path string) {
 		t.Helper()
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(home, path)), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		l, err := net.Listen("unix", filepath.Join(dir, name))
+		l, err := net.Listen("unix", filepath.Join(home, path))
 		if err != nil {
 			t.Fatal(err)
 		}
 		l.(*net.UnixListener).SetUnlinkOnClose(false)
 		t.Cleanup(func() { l.Close() })
 	}
-	for _, name := range []string{"canvas-obj_1", "canvas-obj_2", "mine"} {
-		listen(from, name)
-	}
-	listen(to, "canvas-obj_2")
-	if err := os.MkdirAll(filepath.Join(from, "logs"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := Move(from, to); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{"to/canvas-obj_1", "to/canvas-obj_2", "from/canvas-obj_2", "from/mine"} {
-		c, err := net.Dial("unix", filepath.Join(home, path))
-		if err != nil {
-			t.Errorf("%s: %v", path, err)
-			continue
+	return home, listen, func(paths ...string) {
+		t.Helper()
+		for _, path := range paths {
+			c, err := net.Dial("unix", filepath.Join(home, path))
+			if err != nil {
+				t.Errorf("%s: %v", path, err)
+				continue
+			}
+			c.Close()
 		}
-		c.Close()
-	}
-	if _, err := os.Lstat(filepath.Join(from, "canvas-obj_1")); !os.IsNotExist(err) {
-		t.Errorf("a moved session is still in the old place: %v", err)
 	}
 }
 

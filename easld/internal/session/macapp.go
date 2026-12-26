@@ -24,22 +24,56 @@ func MacAppDir() (string, error) {
 
 // Move takes the sessions of `from`, where an earlier easld kept them, to `to`. They keep running:
 // a socket answers wherever its file goes. One whose name `to` has already stays.
+//
+// `from` becomes a link to `to`: apps from before that show this Mac's boards from another machine
+// (Easl Desktop to 0.3.2, easl.app) look for every session there, also for those that start later.
+// What else was in it, zmx's logs, goes along.
 func Move(from, to string) error {
-	entries, err := os.ReadDir(from)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+	if err := os.MkdirAll(filepath.Join(to, "logs"), 0o700); err != nil {
+		return err
 	}
+	info, err := os.Lstat(from)
+	if errors.Is(err, fs.ErrNotExist) {
+		return os.Symlink(to, from)
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode().Type() == fs.ModeSymlink {
+		if old, err := os.Readlink(from); err != nil || old == to {
+			return err
+		}
+		// The home came from another Mac, whose temporary directory was another one.
+		if err := os.Remove(from); err != nil {
+			return err
+		}
+		return os.Symlink(to, from)
+	}
+	entries, err := os.ReadDir(from)
+	if err != nil {
+		return err
+	}
+	stays := false
 	for _, entry := range entries {
-		if entry.Type() != fs.ModeSocket || !strings.HasPrefix(entry.Name(), Prefix) {
+		if entry.Type() != fs.ModeSocket {
 			continue
 		}
-		if err = os.MkdirAll(to, 0o700); err != nil {
-			break
-		}
 		target := filepath.Join(to, entry.Name())
-		if _, taken := os.Lstat(target); errors.Is(taken, fs.ErrNotExist) {
-			err = errors.Join(err, os.Rename(filepath.Join(from, entry.Name()), target))
+		if _, err := os.Lstat(target); !strings.HasPrefix(entry.Name(), Prefix) || !errors.Is(err, fs.ErrNotExist) {
+			stays = true
+		} else if err := os.Rename(filepath.Join(from, entry.Name()), target); err != nil {
+			return err
 		}
 	}
-	return err
+	if stays {
+		return nil
+	}
+	rest, err := os.MkdirTemp(filepath.Join(to, "logs"), "before-")
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(from, filepath.Join(rest, "zmx")); err != nil {
+		return err
+	}
+	return os.Symlink(to, from)
 }
