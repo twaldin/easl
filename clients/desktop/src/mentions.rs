@@ -16,7 +16,7 @@ use unicode_segmentation::UnicodeSegmentation;
 /// What the mention of a hunk says that it is in the diff.
 const WHOLE_HUNK: &str = "whole hunk";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct Mention {
     /// What the host reads of it: a `MentionTarget` of the API.
     pub(super) target: Value,

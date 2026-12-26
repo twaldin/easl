@@ -495,6 +495,64 @@ fn history_is_per_target_and_up_down_walk_it() {
     assert_eq!(composer.text(), "second");
 }
 
+#[cfg(unix)]
+#[test]
+fn drafts_and_sent_mentions_survive_quit_without_overwriting_another_window() {
+    use super::composer_disk::{Archive, Disk};
+    use easl_desktop::Link;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let link = Link::Socket(dir.path().join("daemon.sock"));
+    let items = board().items.clone();
+    let open = |stored: bool| {
+        let mut c = Composer::at(CLOCK);
+        c.disk = Disk::new(Some(dir.path()));
+        c.switch_scope("brd_desk", "/repo", Some(&link));
+        if stored {
+            let archive = Archive::read(&c.disk.file(&c.board).unwrap()).unwrap();
+            let baseline = archive.baseline().unwrap();
+            c.restore_archive(c.board.clone(), archive, baseline);
+        }
+        c.install_items(items.clone(), None);
+        c.open();
+        c
+    };
+
+    let mut first = open(false);
+    first.commit_text(None, "Sent prompt for @au");
+    first.press(&key("enter"));
+    let (ticket, calls) = send_ready(&mut first);
+    deliver(&mut first, ticket, &calls);
+    first.commit_text(None, "Unsent prompt for @app");
+    first.press(&key("enter"));
+    let path = first.disk.file(&first.board).unwrap();
+    smol::block_on(first.save_archives());
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+
+    let mut unchanged = open(true);
+    let mut other = open(true);
+    assert!(other.text().starts_with("Unsent prompt"));
+    assert_eq!(other.tokens()[0].mention.tile(), "obj_code");
+    other.commit_text(None, " — revised");
+    smol::block_on(other.save_archives());
+    smol::block_on(unchanged.save_archives());
+
+    let mut restored = open(true);
+    assert!(restored.text().ends_with(" — revised"));
+    assert_eq!(restored.tokens()[0].mention.tile(), "obj_code");
+    let (ticket, calls) = send_ready(&mut restored);
+    assert_eq!(calls[0].params["staged"][0]["target"]["object"], "obj_code");
+    deliver(&mut restored, ticket, &calls);
+    restored.press(&key("up"));
+    restored.press(&key("up"));
+    assert!(restored.text().starts_with("Sent prompt"));
+    assert_eq!(restored.tokens()[0].mention.tile(), "obj_note");
+    restored.switch_scope("brd_other", "/other", Some(&link));
+    restored.press(&key("up"));
+    assert!(restored.text().is_empty() && restored.tokens().is_empty());
+}
+
 #[test]
 fn return_inserts_a_newline_and_ime_stays_out_until_it_commits() {
     let mut composer = board();

@@ -22,12 +22,15 @@ use crate::text_input::{
 };
 use easl_desktop::{BoardObject, Kind, Link, Scene, TransportError};
 use gpui::{Context, Div, Keystroke, MouseButton, Pixels, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
-use std::rc::Rc;
+use std::{ops::Range, path::Path, rc::Rc, sync::Arc};
 use std::time::{Duration, Instant};
+
+#[path = "composer_disk.rs"]
+mod composer_disk;
 
 const MARK: char = '\u{FFFC}';
 const HISTORY_LIMIT: usize = 100;
@@ -171,7 +174,7 @@ fn asking(scene: &Scene) -> Vec<Asking> {
 }
 
 /// A staged mention. `staged_at` is RFC 3339, which easld accepts beside API seconds.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct Staged {
     pub id: String,
     order: u64,
@@ -204,7 +207,7 @@ struct HistoryEntry {
     saved: Saved,
 }
 
-type History = HashMap<String, Vec<Rc<HistoryEntry>>>;
+type History = HashMap<String, Vec<Arc<HistoryEntry>>>;
 
 type BoardScope = (Option<Link>, String);
 
@@ -1137,7 +1140,8 @@ pub(super) struct Composer {
     last_terminal: Option<String>,
     history: History,
     boards: HashMap<BoardScope, BoardMemory>,
-    recall: Option<Rc<HistoryEntry>>,
+    disk: composer_disk::Disk,
+    recall: Option<Arc<HistoryEntry>>,
     live: Option<Draft>,
     picker: Picker,
     picker_at: usize,
@@ -1179,17 +1183,17 @@ pub(super) enum Pressed {
 }
 
 impl Composer {
-    pub(super) fn new() -> Self {
-        Self::with_clock(None)
+    pub(super) fn new(config: Option<&Path>) -> Self {
+        Self::with_clock(None, config)
     }
 
     /// `clock` pins every stamp. Production uses [`Self::new`], which reads the wall clock.
     #[cfg(test)]
     pub(super) fn at(clock: i64) -> Self {
-        Self::with_clock(Some(clock))
+        Self::with_clock(Some(clock), None)
     }
 
-    fn with_clock(clock: Option<i64>) -> Self {
+    fn with_clock(clock: Option<i64>, config: Option<&Path>) -> Self {
         Self {
             // Of a prompt with nothing in it, until the first one measures itself.
             dock_height: None,
@@ -1217,6 +1221,7 @@ impl Composer {
             last_terminal: None,
             history: HashMap::new(),
             boards: HashMap::new(),
+            disk: composer_disk::Disk::new(config),
             recall: None,
             live: None,
             picker: Picker::Closed,
@@ -2656,7 +2661,7 @@ impl Composer {
         }
     }
 
-    fn show_recall(&mut self, entry: Rc<HistoryEntry>) {
+    fn show_recall(&mut self, entry: Arc<HistoryEntry>) {
         self.apply_saved(&entry.saved);
         self.recall = Some(entry);
     }
@@ -2739,7 +2744,7 @@ impl Composer {
         self.anchors.clear();
     }
 
-    fn primary_history(&self) -> &[Rc<HistoryEntry>] {
+    fn primary_history(&self) -> &[Arc<HistoryEntry>] {
         self.history
             .get(self.targets.first().map(String::as_str).unwrap_or(""))
             .map(Vec::as_slice)
@@ -2763,7 +2768,8 @@ impl Composer {
                 history.remove(0);
             }
             self.seq += 1;
-            history.push(Rc::new(HistoryEntry { id: self.seq, saved: saved.clone() }));
+            // The first HISTORY_LIMIT ordinals belong to history read from disk.
+            history.push(Arc::new(HistoryEntry { id: HISTORY_LIMIT as u64 + self.seq, saved: saved.clone() }));
         }
     }
 

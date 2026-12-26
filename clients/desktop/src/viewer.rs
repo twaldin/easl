@@ -736,7 +736,7 @@ impl Viewer {
             switcher: None,
             find: None,
             board_files: Default::default(),
-            composer: composer::Composer::new(),
+            composer: composer::Composer::new(config_dir.as_deref()),
             inspector: None,
             overlay_click: false,
             answers: None,
@@ -2661,6 +2661,7 @@ impl Viewer {
             self.ask_machines(cx);
         }
         self.install(scene, self.viewport(window));
+        self.composer.read_archive(cx);
         self.observe_active_notifications(continued, window, cx);
         self.board_tabs.retry_succeeded();
         if closed { Availability::Closed } else { Availability::Live }
@@ -2677,6 +2678,7 @@ impl Viewer {
         // The window has closed, so no key is its, and the application quits once this ends.
         self.save_board_viewport();
         let viewports = self.board_tabs.stop();
+        let prompts = self.composer.save_archives();
         let agent_calls = self.agent_calls.stop();
         let notifications = self.notifications.stop();
         let preferences = self.preference_write.take();
@@ -2727,6 +2729,7 @@ impl Viewer {
             notes.await;
             clipboard.await;
             viewports.await;
+            prompts.await;
             agent_calls.await;
             if let Some(notifications) = notifications {
                 notifications.await;
