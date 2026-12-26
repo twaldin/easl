@@ -6,7 +6,7 @@ use super::following::Followers;
 use super::note_editor::{Fresh, NoteEditor, Texts, Wrote};
 use easl_desktop::{
     Arrow, ArrowEndpoint, BatchEdit, BoardObject, Camera, Drawing, DrawingChange, DrawingStyle,
-    Edit, EditAction, EditOutcome, Frame, INK_POINTS, Kind, LatestChange, LatestReplay, QuestionStep, ReviewChange, Scene, ShapeKind, TransportError,
+    Edit, EditAction, EditOutcome, Frame, INK_POINTS, Kind, LatestChange, LatestReplay, Link, QuestionStep, ReviewChange, Scene, ShapeKind, TransportError, write_edits,
 };
 use gpui::{Keystroke, SharedString};
 use std::{
@@ -1701,6 +1701,22 @@ impl Edits {
         });
         editor.sending(step);
         Some(self.request(scene.epoch, step, action, PendingAction::Text))
+    }
+
+    /// The writes of what was left, each a step of this window's, as it or its tab is about to go.
+    pub fn last_texts(&mut self, scene: &Scene) -> Vec<Edit> {
+        self.name_viewer();
+        self.texts.last().into_iter().map(|action| {
+            self.next += 1;
+            Edit { epoch: scene.epoch, viewer: self.viewer.clone(), step: self.next, action }
+        }).collect()
+    }
+
+    /// Writes them on a link of its own.
+    pub fn write_last(&mut self, link: Link, scene: &Scene) -> Option<impl Future<Output = ()> + Send + use<>> {
+        let edits = self.last_texts(scene);
+        let opening = scene.opening.clone()?;
+        (!edits.is_empty()).then(|| write_edits(link, scene.board.clone(), opening, edits))
     }
 
     fn name_viewer(&mut self) {

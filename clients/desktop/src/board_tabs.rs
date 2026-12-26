@@ -832,7 +832,7 @@ impl BoardTabs {
         }
         let draining = std::mem::take(&mut self.draining);
         let stopped: Vec<_> = draining.into_values().map(|mut board| {
-            let texts = board.edits.texts.write_last(board.follower.link().clone(), &board.scene);
+            let texts = board.edits.write_last(board.follower.link().clone(), &board.scene);
             board.edits.reset("Window closed");
             if let Some(notice) = board.edits.footer_notice() {
                 eprintln!("{notice}");
