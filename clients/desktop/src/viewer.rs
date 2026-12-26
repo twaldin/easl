@@ -177,6 +177,8 @@ mod web_files;
 mod web_message;
 #[path = "web_page.rs"]
 mod web_page;
+#[path = "web_pictures.rs"]
+mod web_pictures;
 #[path = "web_tiles.rs"]
 mod web_tiles;
 #[path = "work_panel.rs"]
@@ -196,7 +198,8 @@ use code_tiles::{CodeInput, CodeTiles, Layout as CodeLayout};
 use connect::Connection;
 use easl_desktop::{
     Answers, Ask, BoardObject, BoardTarget, BoardUpdate, Body, BodyFont, Camera, DrawingStyle, Edit,
-    Fill, Follower, Frame, Host, Kind, Link, Reroute, Scene, ShapeKind, TransportError, read_reply,
+    Fill, Follower, Frame, Host, Kind, Link, OpenBoard, Reroute, Scene, ShapeKind, TransportError,
+    read_reply,
 };
 use find::Find;
 use following::Following;
@@ -284,6 +287,7 @@ pub(crate) struct Viewer {
     images: Images,
     browsers: Browsers,
     web: web_tiles::WebTiles,
+    pictures: web_pictures::Pictures,
     browser_chrome: browser_chrome::Chrome,
     code: CodeTiles,
     code_input: CodeInput,
@@ -637,6 +641,9 @@ fn open_with_config(
         if !cfg!(test) && served {
             viewer.start_browser_host(window, cx);
             viewer.start_agent_calls(viewer.config_dir.clone(), window, cx);
+            if let Some(dir) = web_pictures::cache_dir().filter(|_| !launch.no_recent) {
+                viewer.keep_pictures(dir);
+            }
         }
         #[cfg(unix)]
         {
@@ -694,6 +701,7 @@ impl Viewer {
             images: Images::default(),
             browsers: Browsers::default(),
             web: web_tiles::WebTiles::default(),
+            pictures: Default::default(),
             browser_chrome: browser_chrome::Chrome::default(),
             code: CodeTiles::default(),
             code_input: CodeInput::default(),
@@ -2403,6 +2411,9 @@ impl Viewer {
         // Closes the last link's updates, which ends its worker; the next link waits for that.
         self.updates = None;
         let (receive, host, answers, worker) = live.connect(self.target.clone());
+        if let BoardTarget::Explicit(id) | BoardTarget::Listed(OpenBoard { id, .. }) = self.target.clone() {
+            self.read_pictures(&id, window, cx);
+        }
         self.host = Some(host);
         self.link += 1;
         self.answers = Some(answers);
@@ -2424,6 +2435,10 @@ impl Viewer {
                 let _ = preferences.recv().await;
             }
             while let Ok(update) = receive.recv().await {
+                let pictures = this.update_in(cx, |viewer, window, cx| viewer.pictures_first(&update, window, cx));
+                if let Ok(Some(pictures)) = pictures {
+                    pictures.await;
+                }
                 if this
                     .update_in(cx, |viewer, window, cx| {
                         if viewer.link != link || viewer.draining_link(link) {
@@ -2842,6 +2857,9 @@ impl Viewer {
         });
         if self.browsers.sync(scene.map(|scene| (self.link, scene.epoch)), window) {
             self.sync_browser_dialog(window, cx);
+        }
+        if let Some(scene) = &self.scene {
+            self.browsers.forget(scene, window);
         }
         self.sync_web(window);
     }
@@ -5300,7 +5318,7 @@ impl Viewer {
         let index = self.board_view.get_or_init(|| BoardView::new(&board.objects));
         let can_fetch = self.images.begin();
         let captions = index.captions(&board.objects);
-        self.web.begin();
+        self.web.begin(self.camera.world(center(viewport)));
         self.code.begin();
         self.code.measure(window.text_system());
         self.changes.begin();
@@ -5528,7 +5546,9 @@ impl Viewer {
             {
                 browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
                 let body = browser_tiles::local_body(frame, zoom);
-                if !self.browsers.comes(object) && let Some(painted) = self.browsers.paint(object, body, body_corner(zoom)) {
+                if (!self.browsers.comes(object) || self.browsers.last(object).is_some())
+                    && let Some(painted) = self.browsers.paint(object, body, body_corner(zoom))
+                {
                     content = Some(div().absolute().top_0().left_0().size_full().cursor(self.browsers.cursor(object)).child(painted));
                 }
                 line = self.browser_notice(object, zoom, cx);

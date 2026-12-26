@@ -57,7 +57,7 @@ const CLOSE_PROFILE: Duration = Duration::from_secs(10);
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const TAIL: usize = 256;
 /// The most pixels that a page is drawn with, live or still: a 4K display's.
-const PIXELS: f64 = 3840. * 2160.;
+pub(super) const PIXELS: f64 = 3840. * 2160.;
 /// The same of a picture that `view.render` gives, and the longest side that the browser draws whole.
 pub(super) const RENDERED: f64 = 32_000_000.;
 pub(super) const LONGEST: f64 = 16_384.;
@@ -1206,13 +1206,17 @@ pub(super) fn picture(json: &str, format: ImageFormat) -> Option<Arc<RenderImage
 
 /// The image in `data`, a file in base64, if it has no more than `most` pixels.
 pub(super) fn image(data: &str, format: ImageFormat, most: f64) -> Option<Arc<RenderImage>> {
-    let bytes = STANDARD.decode(data).ok()?;
-    let (w, h) = image::ImageReader::with_format(Cursor::new(&bytes), format).into_dimensions().ok()?;
+    decoded(&STANDARD.decode(data).ok()?, format, most)
+}
+
+/// The same of the file itself.
+pub(super) fn decoded(bytes: &[u8], format: ImageFormat, most: f64) -> Option<Arc<RenderImage>> {
+    let (w, h) = image::ImageReader::with_format(Cursor::new(bytes), format).into_dimensions().ok()?;
     // The browser rounds a page's sides up.
     if w == 0 || h == 0 || f64::from(w) * f64::from(h) > most * 1.02 {
         return None;
     }
-    let mut pixels = image::load_from_memory_with_format(&bytes, format).ok()?.into_rgba8();
+    let mut pixels = image::load_from_memory_with_format(bytes, format).ok()?.into_rgba8();
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }

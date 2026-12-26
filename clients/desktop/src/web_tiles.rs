@@ -2,11 +2,13 @@
 //! video that the user is in, or is about to be in.
 
 use super::board_picture::Lent;
+use super::board_tabs::BoardKey;
 use super::browser_tiles::{Browsers, Opening};
 use super::file_open::CODE;
 use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
 use super::web_message::Target;
 use super::web_page::{self, Act, Control, Drawn, Left, Memory, Scroller, Source, Start, Wires};
+use super::web_pictures::{Kept, Store, Taken};
 use super::{
     Availability, BODY_ZOOM, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, graph_body, image_tiles::{Art, rendered}, tile_notice::{INSTALL, NEEDS_BROWSER, Notice}, xy,
 };
@@ -20,7 +22,7 @@ use smol::future;
 use std::{collections::HashMap, future::Future, sync::Arc, time::{Duration, Instant}};
 
 /// The most that all stills take together, those of the boards that the user left included.
-const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_BYTES: usize = if cfg!(test) { 64 * 1024 * 1024 } else { 128 * 1024 * 1024 };
 const SIDE: f64 = 2048.;
 /// The tallest tile that a page's size asks for: Swift's `ObjectMeasure.maxHtmlFitHeight`.
 const MAX_FIT: f64 = 4000.;
@@ -30,8 +32,10 @@ const HOVER: Duration = Duration::from_millis(150);
 /// used, whose state goes with it.
 const LOOKED: Duration = Duration::from_secs(5);
 const USED: Duration = Duration::from_secs(120);
-/// How long a page that the user is in takes before the tile says that it loads.
+/// How long a page that the user is in takes before the tile says that it loads, and how long a board
+/// is open before the tiles say so that show what they looked like before.
 const PATIENCE: Duration = Duration::from_millis(700);
+const QUIET: Duration = Duration::from_secs(3);
 /// The heading of Swift's `HtmlKit.emptyTemplate`.
 const EMPTY: &str = "<h1 class=\"text-xl font-semibold\">Untitled</h1>";
 
@@ -79,6 +83,8 @@ struct Job {
     bytes: usize,
     /// Videos are drawn one at a time: one from an SSH host is copied here first.
     video: bool,
+    /// Its tile was out of view as it began.
+    ahead: bool,
     /// The tile's revision when the job last had to look whether it still shows that page.
     rev: u64,
     look: Sender<()>,
@@ -92,6 +98,8 @@ struct Job {
 struct Place {
     link: Link,
     board: String,
+    /// What the pictures of the board are kept under.
+    kept: u64,
     opening: Option<String>,
     epoch: u64,
     /// The colors and fonts that the pages are drawn in.
@@ -141,20 +149,31 @@ struct Wanted {
     scale: f64,
     /// Its still is right as it is, but for its scale.
     sharper: bool,
+    /// How far it is from the middle of the view.
+    away: f64,
 }
 
 #[derive(Default)]
 pub(super) struct WebTiles {
     pub(super) link: Option<Link>,
     engine: Engine,
-    /// What `entries` are of.
+    /// What `entries` are of, and since when.
     place: Option<Place>,
+    since: Option<Instant>,
     entries: Entries,
     /// The boards that the user left, the last one last.
     left: Vec<(Place, Entries)>,
+    /// Has the stills of the last time that the app ran, and those of the board that is about to open.
+    pub(super) store: Store,
+    early: Option<(u64, Vec<(String, Kept)>)>,
     visits: u64,
     frame: u64,
+    /// The middle of the view, on the board, and how many pixels a point of it covers.
+    middle: [f64; 2],
+    sharp: f64,
     wanted: Vec<Wanted>,
+    /// The revision of the board at which every tile out of view had a picture too.
+    drawn_ahead: Option<u64>,
     jobs: Vec<Job>,
     live: Option<Live>,
     /// Those before it that have not gone yet.
@@ -204,8 +223,8 @@ impl WebTiles {
         if !same {
             self.visits += 1;
             self.travel(now.map(|(link, scene)| Place {
-                link: link.clone(), board: scene.board.clone(), opening: scene.opening.clone(), epoch: scene.epoch,
-                look: look(), visit: self.visits,
+                link: link.clone(), board: scene.board.clone(), kept: BoardKey::new(link.clone(), scene.board.clone()).viewport_id(),
+                opening: scene.opening.clone(), epoch: scene.epoch, look: look(), visit: self.visits,
             }));
         }
         self.left.retain_mut(|(place, entries)| {
@@ -228,17 +247,62 @@ impl WebTiles {
         {
             self.left.push((from, entries));
         }
+        (self.drawn_ahead, self.since) = (None, Some(Instant::now()));
         let Some(place) = &self.place else { return };
-        let Some(at) = self.left.iter().position(|(left, _)| left.link == place.link && left.board == place.board) else { return };
-        let (left, entries) = self.left.remove(at);
-        self.entries = entries;
-        let reopened = !place.continues(&left);
-        for entry in self.entries.values_mut() {
-            if reopened {
-                // Its revisions count anew, and a tile may have another video.
-                (entry.rev, entry.memory) = (0, Memory::default());
+        if let Some(at) = self.left.iter().position(|(left, _)| left.link == place.link && left.board == place.board) {
+            let (left, entries) = self.left.remove(at);
+            self.entries = entries;
+            let reopened = !place.continues(&left);
+            for entry in self.entries.values_mut() {
+                if reopened {
+                    // Its revisions count anew, and a tile may have another video.
+                    (entry.rev, entry.memory) = (0, Memory::default());
+                }
+                (entry.key, entry.label, entry.again) = (None, None, true);
             }
-            (entry.key, entry.label, entry.again) = (None, None, true);
+        }
+        if let Some((board, pictures)) = self.early.take() && board == place.kept {
+            self.show_again(pictures);
+        }
+    }
+
+    /// What the pictures of the board are kept under.
+    pub(super) fn board(&self) -> Option<u64> {
+        self.place.as_ref().map(|place| place.kept)
+    }
+
+    /// The tiles of `board` that have a still, if the user left it.
+    pub(super) fn pictures_of(&self, board: u64) -> impl Iterator<Item = &str> {
+        self.left.iter().filter(move |(place, _)| place.kept == board)
+            .flat_map(|(_, entries)| entries.iter().filter(|(_, entry)| entry.still.is_some()).map(|(id, _)| id.as_str()))
+    }
+
+    /// Shows the `pictures` that were kept of `board`, or has them ready for when it opens.
+    pub(super) fn restore(&mut self, board: u64, pictures: Vec<(String, Kept)>, window: &mut Window) {
+        if self.board() == Some(board) {
+            self.show_again(pictures);
+            self.trim(|image| drop(window.drop_image(image)));
+        } else {
+            self.early = Some((board, pictures));
+        }
+    }
+
+    /// Shows `pictures` in the tiles that have none, until their pages draw.
+    fn show_again(&mut self, pictures: Vec<(String, Kept)>) {
+        for (id, Kept { image, taken }) in pictures {
+            let entry = self.entries.entry(id).or_default();
+            if entry.still.is_none() {
+                entry.still = Some(Still { image, scale: taken.scale, size: taken.size });
+                (entry.rev, entry.key, entry.size, entry.again) = (0, None, taken.body, true);
+            }
+        }
+    }
+
+    /// Keeps the still of `id` for the next time that the board `kept` opens.
+    fn put(&self, kept: u64, id: &str, entry: &Entry) {
+        if let Some(Still { image, scale, size }) = &entry.still {
+            let taken = Taken { browser: false, size: *size, body: entry.size, scale: *scale };
+            self.store.put(kept, id, Kept { image: image.clone(), taken });
         }
     }
 
@@ -248,9 +312,15 @@ impl WebTiles {
         }
     }
 
-    pub(super) fn begin(&mut self) {
+    /// Begins a frame, which has `middle` of the board in its middle.
+    pub(super) fn begin(&mut self, middle: [f64; 2]) {
         self.frame += 1;
+        self.middle = middle;
         self.wanted.clear();
+    }
+
+    fn away(&self, frame: Frame) -> f64 {
+        (frame.x + frame.w / 2. - self.middle[0]).hypot(frame.y + frame.h / 2. - self.middle[1])
     }
 
     /// Whether this viewer draws pages and videos itself, sharp at every zoom. It asks a Mac app
@@ -280,6 +350,8 @@ impl WebTiles {
         if !undrawn && self.entries.get(&object.id).is_none_or(|entry| entry.rev < object.rev) {
             return None;
         }
+        self.sharp = scale;
+        let away = self.away(object.frame);
         let entry = self.entries.entry(object.id.clone()).or_default();
         let size = body_size(object);
         let scale = tier(size, scale);
@@ -288,16 +360,16 @@ impl WebTiles {
         let stale = changed
             || entry.still.as_ref().is_some_and(|still| still.scale.is_some_and(|drawn| drawn < scale - 0.01));
         if undrawn && stale && self.absent.is_none() {
-            self.wanted.push(Wanted { id: object.id.clone(), size, scale, sharper: !changed });
+            self.wanted.push(Wanted { id: object.id.clone(), size, scale, sharper: !changed, away });
         }
-        // Without a browser, one from before the user left the board could stay for good.
-        let old = entry.again && self.absent.is_some();
-        let image = entry.still.as_ref().filter(|_| !old).map(|still| still.image.clone());
-        let label = if image.is_none() {
-            self.absent.clone().or_else(|| entry.label.clone()).or_else(|| stale.then(|| "Loading…".into()))
-        } else {
-            entry.label.clone()
-        };
+        let image = entry.still.as_ref().map(|still| still.image.clone());
+        // An old picture stays until there is another, and the tile says why there is none.
+        let label = self.absent.clone().filter(|_| image.is_none() || entry.again)
+            .or_else(|| entry.label.clone())
+            .or_else(|| {
+                let old = entry.rev == 0 && self.since.is_some_and(|since| since.elapsed() > QUIET);
+                (stale && (image.is_none() || old)).then(|| "Loading…".into())
+            });
         Some(Art::Local(image, label))
     }
 
@@ -324,7 +396,7 @@ impl WebTiles {
         CACHE_BYTES.saturating_sub(others)
     }
 
-    /// The next tile to draw: the topmost without a picture, else the topmost, as sharp as there is
+    /// The next tile to draw: the first of `wanted` without a picture, else the first, as sharp as there is
     /// room for. If one that needs a picture has no room, it is the one in view whose still takes the
     /// most for nothing. `busy` is whether a tile has to wait.
     fn choose(&mut self, busy: impl Fn(&str) -> bool) -> Option<Wanted> {
@@ -340,8 +412,8 @@ impl WebTiles {
             Some(Wanted { scale, ..wanted.clone() })
         };
         let blank = |wanted: &&Wanted| self.entries.get(&wanted.id).is_none_or(|entry| entry.still.is_none());
-        let topmost = self.wanted.iter().rev().filter(|wanted| !busy(&wanted.id));
-        let next = topmost.clone().filter(blank).chain(topmost.filter(|wanted| !blank(wanted))).find_map(fitting);
+        let free = self.wanted.iter().filter(|wanted| !busy(&wanted.id));
+        let next = free.clone().filter(blank).chain(free.filter(|wanted| !blank(wanted))).find_map(fitting);
         if next.is_some() || !self.jobs.is_empty() || self.wanted.iter().all(|wanted| wanted.sharper) {
             return next;
         }
@@ -350,7 +422,35 @@ impl WebTiles {
             .filter(|(_, entry)| entry.still.as_ref().is_some_and(|still| still.bytes() > 2 * cost(entry.size, entry.scale)))
             .max_by_key(|(_, entry)| entry.still.as_ref().map(Still::bytes))?;
         entry.key = None;
-        Some(Wanted { id: id.clone(), size: entry.size, scale: entry.scale, sharper: false })
+        Some(Wanted { id: id.clone(), size: entry.size, scale: entry.scale, sharper: false, away: 0. })
+    }
+
+    /// The nearest tile out of view that has no picture, once those in view need none, if there is room for it.
+    fn ahead(&mut self, scene: &Scene) -> Option<Wanted> {
+        let place = self.place.as_ref()?;
+        if !self.wanted.is_empty() || !self.jobs.is_empty() || !self.draws() || self.sharp == 0.
+            || self.drawn_ahead == Some(scene.revision)
+        {
+            return None;
+        }
+        let held: usize = self.entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum();
+        let bare = |object: &&BoardObject| {
+            super::image_tiles::rendered(&object.kind) && object.problem().is_none()
+                && self.entries.get(&object.id).is_none_or(|entry| entry.still.is_none() && entry.rev < object.rev)
+                && !self.pictured.contains_key(&object.id) && !self.store.has(place.kept, &object.id)
+        };
+        let next = scene.on_board().filter(|object| object.drawable_frame().is_some()).filter(bare)
+            .map(|object| {
+                let size = body_size(object);
+                Wanted { id: object.id.clone(), size, scale: tier(size, self.sharp), sharper: false, away: self.away(object.frame) }
+            })
+            .filter(|wanted| held + cost(wanted.size, wanted.scale) <= CACHE_BYTES)
+            .min_by(|one, other| one.away.total_cmp(&other.away));
+        match &next {
+            Some(wanted) => drop(self.entries.entry(wanted.id.clone()).or_default()),
+            None => self.drawn_ahead = Some(scene.revision),
+        }
+        next
     }
 
     /// How large an HTML tile `width` wide is with all of its page in view: `object.measure`, as
@@ -384,7 +484,7 @@ impl WebTiles {
     /// Draws the tiles that need it, a few at a time.
     pub(super) fn draw(&mut self, scene: &Scene, window: &mut Window, cx: &mut Context<Viewer>) {
         for job in &mut self.jobs {
-            if self.entries.get(&job.id).is_none_or(|entry| entry.seen != self.frame) {
+            if !job.ahead && self.entries.get(&job.id).is_none_or(|entry| entry.seen != self.frame) {
                 job.cancel = None;
             }
             if let Some(object) = scene.object(&job.id).filter(|object| object.rev != job.rev) {
@@ -392,7 +492,26 @@ impl WebTiles {
                 let _ = job.look.try_send(());
             }
         }
+        self.recall(window, cx);
+        // A tile's picture from afar can want it at another scale than the tile itself.
+        self.wanted.sort_unstable_by(|one, other| one.away.total_cmp(&other.away).then(other.scale.total_cmp(&one.scale)));
         while self.jobs.len() < DRAWN && self.start(scene, window, cx) {}
+    }
+
+    /// Has the pictures read that were kept of the tiles in view that show none.
+    fn recall(&self, window: &mut Window, cx: &mut Context<Viewer>) {
+        let Some(board) = self.board() else { return };
+        for Wanted { id, .. } in self.wanted.iter().filter(|wanted| self.entries.get(&wanted.id).is_none_or(|entry| entry.still.is_none())) {
+            let Some(reading) = self.store.recall(board, id) else { continue };
+            let id = id.clone();
+            cx.spawn_in(window, async move |viewer, cx| {
+                let Some(kept) = reading.await else { return };
+                let _ = viewer.update_in(cx, |viewer, window, cx| {
+                    viewer.web.restore(board, vec![(id, kept)], window);
+                    cx.notify();
+                });
+            }).detach();
+        }
     }
 
     /// Starts to draw one more tile, if one needs it.
@@ -402,14 +521,15 @@ impl WebTiles {
         let drawing: Vec<_> = self.jobs.iter().map(|job| job.id.clone()).collect();
         let video = self.jobs.iter().any(|job| job.video);
         let next = self.choose(|id| drawing.iter().any(|drawing| drawing == id) || video && is_video(id));
-        let Some(Wanted { id, size, scale, .. }) = next else { return false };
+        let ahead = next.is_none();
+        let Some(Wanted { id, size, scale, .. }) = next.or_else(|| self.ahead(scene)) else { return false };
         let Some(rev) = scene.object(&id).map(|object| object.rev) else { return false };
         let entry = &self.entries[&id];
         let bytes = cost(size, scale).saturating_sub(entry.still.as_ref().map_or(0, Still::bytes));
         let known = entry.key.filter(|_| {
             entry.still.as_ref().is_some_and(|still| still.scale.is_none_or(|drawn| drawn >= scale - 0.01))
         });
-        let memory = entry.memory;
+        let (memory, shown) = (entry.memory, entry.still.is_some());
         let source = source(scene, &id, link, size);
         let display = window.scale_factor();
         let engine = self.engine.clone();
@@ -417,13 +537,13 @@ impl WebTiles {
         let (finish, done) = channel::bounded::<()>(1);
         let (look, looks) = channel::bounded(1);
         let (say, said) = channel::unbounded::<SharedString>();
-        self.jobs.push(Job { id: id.clone(), bytes, video: is_video(&id), rev, look, cancel: Some(cancel), done });
+        self.jobs.push(Job { id: id.clone(), bytes, video: is_video(&id), ahead, rev, look, cancel: Some(cancel), done });
         let work = cx.background_executor().spawn(async move {
             let _finish = finish;
             future::or(
                 async {
                     let label = |label| drop(say.try_send(label));
-                    web_page::still(&engine, source, (scale, display), memory, known, looks, label).await.transpose()
+                    web_page::still(&engine, source, (scale, display), memory, (known, shown), looks, label).await.transpose()
                 },
                 async {
                     let _ = canceled.recv().await;
@@ -446,7 +566,7 @@ impl WebTiles {
                 // Another host may have a tile of that name by now.
                 match drawn.filter(|_| viewer.web.place == Some(place)) {
                     Some(Ok(drawn)) => viewer.web.keep(&id, size, Some(scale), drawn, |image| drop(window.drop_image(image))),
-                    Some(Err(fault)) => viewer.web.fail(&id, rev, size, &fault, |image| drop(window.drop_image(image))),
+                    Some(Err(fault)) => viewer.web.fail(&id, rev, size, &fault),
                     // Its entry may still say how far it got.
                     None => if let Some(entry) = viewer.web.entries.get_mut(&id) {
                         entry.label = None;
@@ -468,6 +588,7 @@ impl WebTiles {
         entry.failed = false;
         (entry.rev, entry.key) = (drawn.rev, Some(drawn.key));
         let Some(image) = drawn.image else { return };
+        let whole = drawn.whole;
         entry.scrollers = drawn.scrollers;
         let still = Still { image, scale, size: drawn.size };
         if still.bytes() > room {
@@ -475,8 +596,18 @@ impl WebTiles {
             return;
         }
         entry.seen = self.frame;
+        // One that was not done in time shows as it is, and gets more time now that there is something to see.
+        let slow = !whole && entry.label.is_none();
+        if slow && entry.still.is_none() {
+            (entry.key, entry.again) = (None, true);
+        }
         if let Some(old) = entry.still.replace(still) {
             gone(old.image);
+        }
+        if let Some((place, entry)) = self.place.as_ref().zip(self.entries.get(id))
+            && (whole || slow && !self.store.has(place.kept, id))
+        {
+            self.put(place.kept, id, entry);
         }
         self.trim(gone);
     }
@@ -495,12 +626,16 @@ impl WebTiles {
             }
             return;
         }
-        let Some((_, entries)) = self.left.iter_mut().find(|(left, _)| left.continues(&live.place)) else { return };
+        let Some((place, entries)) = self.left.iter_mut().find(|(left, _)| left.continues(&live.place)) else { return };
+        let kept = place.kept;
         let Some((entry, image)) = entries.get_mut(&live.id).zip(drawn.image) else { return };
         (entry.size, entry.memory, entry.label) = (live.size, drawn.memory, drawn.label);
         (entry.rev, entry.key, entry.scrollers) = (drawn.rev, Some(drawn.key), drawn.scrollers);
         if let Some(old) = entry.still.replace(Still { image, scale: None, size: drawn.size }) {
             gone(old.image);
+        }
+        if let Some(entry) = self.left.iter().find(|(left, _)| left.kept == kept).and_then(|(_, entries)| entries.get(&live.id)) {
+            self.put(kept, &live.id, entry);
         }
         self.trim(gone);
     }
@@ -531,12 +666,8 @@ impl WebTiles {
         }
     }
 
-    /// Keeps the tile as it is, with what went wrong, until it changes or the user retries. A still
-    /// from before the user left the board goes, as the tile may not show that any more.
-    fn fail(&mut self, id: &str, rev: u64, size: [f64; 2], fault: &Fault, gone: impl FnOnce(Arc<RenderImage>)) {
-        if let Some(still) = self.entries.get_mut(id).filter(|entry| entry.again).and_then(|entry| entry.still.take()) {
-            gone(still.image);
-        }
+    /// Keeps the tile as it is, with what went wrong, until it changes or the user retries.
+    fn fail(&mut self, id: &str, rev: u64, size: [f64; 2], fault: &Fault) {
         if *fault == Fault::NoBrowser {
             self.absent = Some(trouble(fault));
         } else if let Some(entry) = self.entries.get_mut(id) {
@@ -613,8 +744,9 @@ impl WebTiles {
         self.link = None;
         self.cancel();
         let jobs: Vec<_> = self.jobs.iter().map(|job| job.done.clone()).collect();
-        let engine = self.engine.stop();
+        let (engine, store) = (self.engine.stop(), self.store.stop());
         async move {
+            store.await;
             engine.await;
             for job in jobs {
                 let _ = job.recv().await;
@@ -653,6 +785,9 @@ impl Viewer {
         let live = matches!(self.availability, Availability::Live) && self.scene.as_ref().is_some_and(|scene| !scene.closed);
         let tabs = &self.board_tabs;
         self.web.sync(self.scene.as_ref(), live, |place| tabs.holds(&place.link, &place.board), |image| drop(window.drop_image(image)));
+        if live {
+            self.follow_pictures();
+        }
     }
 
     /// Where the page of the HTML or video tile `object` shows, if there is room for it.
@@ -908,7 +1043,7 @@ impl Viewer {
                     (entry.seen, entry.memory) = (viewer.web.frame, memory);
                     viewer.edits.notice = Some("Page changed.".into());
                 }
-                Ok(Err(fault)) => viewer.web.fail(&id, live.rev, live.size, &fault, |image| drop(window.drop_image(image))),
+                Ok(Err(fault)) => viewer.web.fail(&id, live.rev, live.size, &fault),
                 Ok(Ok(Left::Unseen)) | Err(_) => {}
             }
         }, window, cx);
@@ -1047,7 +1182,7 @@ mod tests {
 
     fn drawn(side: u32, key: u64) -> Drawn {
         let image = Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(side, side))]));
-        Drawn { rev: 1, key, image: Some(image), size: [1., 1.], label: None, memory: Memory::default(), scrollers: Vec::new() }
+        Drawn { rev: 1, key, image: Some(image), whole: true, size: [1., 1.], label: None, memory: Memory::default(), scrollers: Vec::new() }
     }
 
     fn live(ticket: u64, place: Place, size: [f64; 2]) -> Live {
@@ -1070,7 +1205,7 @@ mod tests {
     fn pictures_of_pages_that_were_left_stay_within_the_cache() {
         let (mut tiles, mut gone) = (WebTiles::default(), 0);
         for (at, id) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
-            tiles.begin();
+            tiles.begin([0.; 2]);
             tiles.entries.entry(id.into()).or_default().seen = tiles.frame;
             tiles.keep(id, [2048.; 2], None, drawn(2048, at as u64), |_| gone += 1);
             assert!(held(&tiles) <= CACHE_BYTES);
@@ -1097,7 +1232,7 @@ mod tests {
         let scene = Scene::from_snapshot(serde_json::from_str(&scene.to_string()).unwrap());
         tiles.link = Some(link());
         tiles.sync(Some(&scene), true, |_| true, |_| panic!("a picture went"));
-        tiles.begin();
+        tiles.begin([0.; 2]);
         let art = tiles.observe(scene.object("obj_page").unwrap(), 1., true);
         (matches!(art, Some(Art::Local(Some(_), _))), !tiles.wanted.is_empty())
     }
@@ -1144,19 +1279,19 @@ mod tests {
         assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
         assert_eq!(tiles.entries["obj_page"].memory.time, Some((1, 2.)));
 
-        // If it cannot be drawn again, what it was does not stay. A still of this visit does.
-        let mut gone = 0;
-        let mut fail = |tiles: &mut WebTiles| tiles.fail("obj_page", 1, size, &Fault::Refused("Video not found".into()), |_| gone += 1);
-        fail(&mut tiles);
-        assert_eq!(visit(&mut tiles, "a", "three"), (false, false));
-        draw(&mut tiles, Some(1.));
-        fail(&mut tiles);
-        assert_eq!((visit(&mut tiles, "a", "three"), gone), ((true, false), 1));
-
-        // Nor does any without a browser to draw it again.
+        // If it cannot be drawn again, what it was stays, and the tile says why.
+        let says = |tiles: &mut WebTiles| {
+            let scene = tiles.place.clone().map(|place| (place.board, place.opening.unwrap())).unwrap();
+            let shown = visit(tiles, &scene.0, &scene.1);
+            let entry = &tiles.entries["obj_page"];
+            (shown.0, tiles.absent.clone().or_else(|| entry.label.clone()))
+        };
+        tiles.fail("obj_page", 1, size, &Fault::Refused("Video not found".into()));
+        assert_eq!(says(&mut tiles), (true, Some("Video not found".into())));
         visit(&mut tiles, "b", "two");
         tiles.absent = Some("Needs Chrome".into());
-        assert_eq!(visit(&mut tiles, "a", "three"), (false, false));
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
+        assert_eq!(says(&mut tiles), (true, Some("Needs Chrome".into())));
         assert!(tiles.retry());
         assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
 
@@ -1165,6 +1300,50 @@ mod tests {
         let mut gone = 0;
         tiles.sync(None, true, |place| place.board != "a", |_| gone += 1);
         assert_eq!((gone, tiles.left.len()), (1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_board_opens_with_the_pictures_of_the_last_time_until_its_pages_draw() {
+        let [here, there] = ["a", "b"].map(|board| BoardKey::new(link(), board.into()).viewport_id());
+        let kept = || {
+            let taken = Taken { browser: false, size: [398., 270.], body: [398., 270.], scale: Some(1.) };
+            vec![("obj_page".to_owned(), Kept { image: drawn(64, 1).image.unwrap(), taken })]
+        };
+        let mut tiles = WebTiles { early: Some((here, kept())), ..WebTiles::default() };
+        assert_eq!(visit(&mut tiles, "a", "one"), (true, true));
+        let object = r#"{"id": "obj_page", "type": "html", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "props": {"html": "Hi"}}"#;
+        let object: BoardObject = serde_json::from_str(object).unwrap();
+        let label = |tiles: &mut WebTiles| {
+            let Some(Art::Local(image, label)) = tiles.observe(&object, 1., true) else { panic!("it is left to a Mac") };
+            (image, label)
+        };
+        let (old, says) = label(&mut tiles);
+        assert_eq!(says, None, "every tile of the board says for a moment that it loads");
+        tiles.since = Instant::now().checked_sub(QUIET * 2);
+        assert_eq!(label(&mut tiles).1, Some("Loading…".into()));
+        // A picture that is read late is not in the way of what the page looks like now.
+        tiles.keep("obj_page", body_size(&object), Some(1.), drawn(64, 1), |_| ());
+        tiles.show_again(kept());
+        let (new, says) = label(&mut tiles);
+        assert!(!Arc::ptr_eq(&old.unwrap(), &new.unwrap()) && says.is_none());
+
+        let mut tiles = WebTiles { early: Some((there, kept())), ..WebTiles::default() };
+        assert_eq!(visit(&mut tiles, "a", "one"), (false, true), "the page of another board");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_that_is_not_done_in_time_shows_and_is_drawn_with_more_time_once() {
+        let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. }, 1.);
+        let mut tiles = WebTiles::default();
+        assert_eq!(visit(&mut tiles, "a", "one"), (false, true));
+        let half = |tiles: &mut WebTiles| tiles.keep("obj_page", [body.w, body.h], Some(1.), Drawn { whole: false, ..drawn(64, 1) }, |_| ());
+        half(&mut tiles);
+        assert_eq!(visit(&mut tiles, "a", "one"), (true, true), "half a page stays");
+        assert!(tiles.entries["obj_page"].key.is_none(), "the same half is taken for the page");
+        half(&mut tiles);
+        assert_eq!(visit(&mut tiles, "a", "one"), (true, false), "a page that never is done is drawn over and over");
     }
 
     #[cfg(unix)]
@@ -1194,13 +1373,13 @@ mod tests {
     #[test]
     fn a_tile_without_room_is_drawn_smaller_and_makes_what_is_too_sharp_smaller() {
         let mut tiles = WebTiles::default();
-        tiles.begin();
+        tiles.begin([0.; 2]);
         let entry = |scale: f64| Entry { size: [1024.; 2], scale, seen: 1, ..Entry::default() };
         for id in ["a", "b", "c"] {
             tiles.entries.insert(id.into(), entry(2.));
             tiles.keep(id, [1024.; 2], Some(2.), drawn(2048, 1), |_| panic!("a picture in view went"));
         }
-        let blank = Wanted { id: "new".into(), size: [1024.; 2], scale: 2., sharper: false };
+        let blank = Wanted { id: "new".into(), size: [1024.; 2], scale: 2., sharper: false, away: 0. };
         tiles.entries.insert("new".into(), entry(2.));
         tiles.wanted.push(blank.clone());
         let next = tiles.choose(|_| false).unwrap();
@@ -1229,13 +1408,13 @@ mod tests {
     #[test]
     fn pages_drawn_at_once_share_the_room_and_wait_for_one_that_is_drawn() {
         let mut tiles = WebTiles::default();
-        tiles.begin();
-        for id in ["a", "b", "c"] {
+        tiles.begin([0.; 2]);
+        for id in ["c", "b", "a"] {
             tiles.entries.insert(id.into(), Entry { size: [2048.; 2], scale: 1., seen: 1, ..Entry::default() });
-            tiles.wanted.push(Wanted { id: id.into(), size: [2048.; 2], scale: 1., sharper: false });
+            tiles.wanted.push(Wanted { id: id.into(), size: [2048.; 2], scale: 1., sharper: false, away: 0. });
         }
         let job = |id: &str, bytes| Job {
-            id: id.into(), bytes, video: false, rev: 1, look: channel::bounded(1).0, cancel: None, done: channel::bounded(1).1,
+            id: id.into(), bytes, video: false, ahead: false, rev: 1, look: channel::bounded(1).0, cancel: None, done: channel::bounded(1).1,
         };
         assert_eq!(tiles.choose(|_| false).unwrap().id, "c");
         tiles.jobs.push(job("c", 40 << 20));
@@ -1254,9 +1433,9 @@ mod tests {
         with_page(|cx, handle, _events| {
             handle.update(cx, |viewer, window, cx| {
                 let ((cancel, _canceled), (_finish, done), (look, looks)) = (channel::bounded(1), channel::bounded(1), channel::bounded(1));
-                viewer.web.begin();
+                viewer.web.begin([0.; 2]);
                 viewer.web.entries.insert("obj_page".into(), Entry { seen: viewer.web.frame, ..Entry::default() });
-                viewer.web.jobs = vec![Job { id: "obj_page".into(), bytes: 0, video: false, rev: 1, look, cancel: Some(cancel), done }];
+                viewer.web.jobs = vec![Job { id: "obj_page".into(), bytes: 0, video: false, ahead: false, rev: 1, look, cancel: Some(cancel), done }];
                 let scene = viewer.scene.as_mut().unwrap();
                 for (rev, asks) in [(1, false), (2, true), (2, false), (3, true)] {
                     scene.objects.iter_mut().find(|object| object.id == "obj_page").unwrap().rev = rev;

@@ -48,7 +48,8 @@ const WHOLE: u64 = 32 * 1024 * 1024;
 /// How long a page gets to say that it has drawn, before it is shown as it is.
 const SETTLE: Duration = Duration::from_secs(10);
 const LIVE_SETTLE: Duration = Duration::from_secs(3);
-/// The same for a video, which is black without its frame.
+/// The same while its tile shows what it looked like before, which is better than half a page, and for a
+/// video, which is black without its frame.
 const PATIENT_SETTLE: Duration = Duration::from_secs(30);
 const NO_VIDEO: &str = "Can't play video";
 /// How long a page that the user left may take over its last picture.
@@ -319,6 +320,8 @@ pub(super) struct Drawn {
     /// What it was drawn from: a tile at another revision with the same `key` looks the same.
     pub(super) key: u64,
     pub(super) image: Option<Arc<RenderImage>>,
+    /// Whether the picture has all of the page.
+    pub(super) whole: bool,
     /// What the page is laid out at, in its own pixels.
     pub(super) size: [f64; 2],
     pub(super) label: Option<SharedString>,
@@ -1090,9 +1093,10 @@ async fn open(
 
 /// Draws the tile's page once, without anyone using it: at `scale` pixels to a point, for a display
 /// that has the second. With `known`, the key of what the viewer has already, it draws nothing if the
-/// page still looks like that. `looks` asks whether the tile shows that page still: None if not.
+/// page still looks like that. `shown` is whether the tile shows a picture meanwhile. `looks` asks whether
+/// the tile shows that page still: None if not.
 pub(super) async fn still(
-    engine: &Engine, source: Source, (scale, display): (f64, f32), memory: Memory, known: Option<u64>,
+    engine: &Engine, source: Source, (scale, display): (f64, f32), memory: Memory, (known, shown): (Option<u64>, bool),
     looks: Receiver<()>, label: impl Fn(SharedString),
 ) -> Result<Option<Drawn>, Fault> {
     let object = Object::load(&source).await?;
@@ -1100,7 +1104,7 @@ pub(super) async fn still(
     let view = object.view(source.size, Some(scale));
     let size = view.size;
     if known == Some(key) {
-        return Ok(Some(Drawn { rev, key, image: None, size, label: None, memory, scrollers: Vec::new() }));
+        return Ok(Some(Drawn { rev, key, image: None, whole: true, size, label: None, memory, scrollers: Vec::new() }));
     }
     let html = matches!(object.body, Body::Html(_));
     let opened = open(engine.lease(display).await?, source, object, view, memory, None, label).await?;
@@ -1109,7 +1113,7 @@ pub(super) async fn still(
         let image = page.capture().await?;
         Ok((image, if html { Scrolled::read(page).await?.parts } else { Vec::new() }))
     };
-    let settle = if html { SETTLE } else { PATIENT_SETTLE };
+    let settle = if shown || !html { PATIENT_SETTLE } else { SETTLE };
     let Some(((image, scrollers), ready)) = shot(&session, settle, looks, take).await? else { return Ok(None) };
     if ready.is_some_and(|ready| ready.failed) {
         return Err(Fault::Refused(NO_VIDEO.into()));
@@ -1118,7 +1122,7 @@ pub(super) async fn still(
         // There is no more than its black ground.
         return Err(Fault::Slow);
     }
-    Ok(Some(Drawn { rev, key, image: Some(image), size, label, memory, scrollers }))
+    Ok(Some(Drawn { rev, key, image: Some(image), whole: ready.is_some() && label.is_none(), size, label, memory, scrollers }))
 }
 
 /// A tile's page, for a picture of its board.
@@ -1417,6 +1421,7 @@ async fn leave(session: &Session) -> Result<(Drawn, bool), Fault> {
         rev: if object.behind { 0 } else { object.rev },
         key: object.key(size),
         image: Some(image),
+        whole: true,
         size: object.view(size, None).size,
         label: None,
         memory,

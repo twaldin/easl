@@ -302,6 +302,11 @@ impl BrowserHost {
         self.0.put(&board, &id, tile).show(shape, input, sender, output).await
     }
 
+    /// Whether the browser shows its own page about an address that did not load.
+    pub(super) fn failed(&self, board: &BoardKey, tile: &str) -> bool {
+        self.tab(board, tile).and_then(|tab| tab.live()).is_some_and(|live| lock(&live.state).failed.is_some())
+    }
+
     /// The tile is shown at another size.
     pub(super) fn reshape(&self, board: &BoardKey, tile: &str, shape: Shape) {
         let Some(tab) = self.tab(board, tile) else { return };

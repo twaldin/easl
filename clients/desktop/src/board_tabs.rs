@@ -42,7 +42,7 @@ impl BoardKey {
 
     // A stable filename, not Rust's version-dependent Hash. Never serialize relay arguments:
     // a custom relay can carry credentials in its command line.
-    fn viewport_id(&self) -> u64 {
+    pub(super) fn viewport_id(&self) -> u64 {
         let mut hash = 0xcbf29ce484222325_u64;
         let mut add = |bytes: &[u8]| {
             for byte in (bytes.len() as u64).to_le_bytes().into_iter().chain(bytes.iter().copied()) {

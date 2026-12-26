@@ -291,7 +291,7 @@ impl Contents<'_> {
         if browser_chrome::fits(whole(object), 1.) {
             browser_chrome::draw_small(object, self.browsers.page(object), self.live, self.chrome, pen);
         }
-        if let Some(image) = self.browsers.still(object) {
+        if let Some(image) = self.browsers.still(object).or_else(|| Some(&self.browsers.last(object)?.image)) {
             pen.page(image.clone(), body, self.browsers.stretch(object));
         }
     }

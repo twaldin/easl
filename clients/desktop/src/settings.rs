@@ -54,6 +54,8 @@ pub(crate) struct Settings {
     pub(crate) updates: Option<bool>,
     /// Answers what agents ask of the app that shows their board, unless `false`.
     pub(crate) serve_agents: Option<bool>,
+    /// The folders whose boards keep no pictures of pages on this machine.
+    pub(crate) no_pictures: Vec<PathBuf>,
     /// The file these came from, with the keys that this version does not know.
     #[serde(skip)]
     file: Map<String, Value>,

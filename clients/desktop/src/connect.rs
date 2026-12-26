@@ -120,7 +120,7 @@ impl Recent {
     }
 }
 
-fn absolute(var: &str) -> Option<PathBuf> {
+pub(super) fn absolute(var: &str) -> Option<PathBuf> {
     env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -193,7 +193,7 @@ fn read_recents(path: &Path) -> Vec<Recent> {
     load_recents(path).unwrap_or_default()
 }
 
-fn private_write_options() -> fs::OpenOptions {
+pub(super) fn private_write_options() -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
     options.write(true);
     #[cfg(unix)]

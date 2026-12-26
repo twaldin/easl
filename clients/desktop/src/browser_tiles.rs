@@ -4,6 +4,7 @@ use super::browser_dialog::PageDialog;
 use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile, server_of};
 use super::canvas_edit::{ContentZoom, Replay};
 use super::tile_notice::{INSTALL, NEEDS_BROWSER, Notice, sentence};
+use super::web_pictures::{Kept, Store, Taken};
 use super::{
     BODY_ZOOM, CanvasHit, HIGHLIGHT, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
 };
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const STREAMS: usize = 4;
 /// The slots after the host's streams are for the one HTML tile that runs, for one before it that is
@@ -33,6 +34,10 @@ const RESHAPE: Duration = Duration::from_millis(150);
 const INPUTS: usize = 256;
 const DISPLAY_EDGE: f64 = 1280.;
 const DIALOGS: usize = 16;
+/// The most that the last pictures of pages take that show none now.
+const LAST_BYTES: usize = 96 * 1024 * 1024;
+/// How long the last picture of a page stays over one that has something to show but still loads.
+const LATE: Duration = Duration::from_secs(3);
 pub(super) const PROMPT_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
@@ -44,8 +49,13 @@ pub(super) struct Browsers {
     jobs: [Option<Job>; SLOTS],
     /// Draws the pages of the tiles that name this app.
     host: Option<BrowserHost>,
-    /// The board that the app shows.
+    /// The board that the app shows, and what its pictures are kept under.
     place: Option<BoardKey>,
+    board: u64,
+    /// Has the pictures of the last time that the app ran.
+    pub(super) store: Store,
+    /// The last picture of each page that shows none now, by its board and tile, the latest last.
+    last: Vec<(u64, String, Picture)>,
     /// Why a page that this app draws is not there, by its tile.
     troubles: HashMap<String, SharedString>,
     /// Pages that this viewer only shows a picture of.
@@ -86,10 +96,14 @@ pub(super) struct Opening {
 
 struct Job {
     ticket: u64,
+    board: u64,
     id: String,
     drawer: Option<String>,
     input: Option<Sender<Input>>,
     picture: Option<Picture>,
+    /// What the page shows while it loads, if its last picture is there to stay until it is done, and
+    /// since when there is something in it.
+    early: Option<(Picture, Option<Instant>)>,
     notice: Option<SharedString>,
     page: PageState,
     scroll_gestures: bool,
@@ -114,6 +128,22 @@ impl Job {
     fn clear_picture(&mut self, window: &mut Window) -> bool {
         self.picture.take().is_some_and(|picture| {
             let _ = window.drop_image(picture.image);
+            true
+        })
+    }
+
+    /// Takes the picture for the tile to show until there is another.
+    fn set_aside(&mut self, last: &mut Vec<(u64, String, Picture)>, window: &mut Window) -> bool {
+        self.early = None;
+        self.picture.take().is_some_and(|picture| {
+            last.push((self.board, self.id.clone(), picture));
+            let bytes = |picture: &Picture| picture.image.as_bytes(0).map_or(0, <[u8]>::len);
+            let mut held: usize = last.iter().map(|(.., picture)| bytes(picture)).sum();
+            while held > LAST_BYTES && last.len() > 1 {
+                let (.., oldest) = last.remove(0);
+                held -= bytes(&oldest);
+                drop(window.drop_image(oldest.image));
+            }
             true
         })
     }
@@ -290,14 +320,26 @@ impl Browsers {
             self.drawers_known = false;
             let dialog = !self.dialogs.is_empty();
             self.dialogs.clear();
-            for job in self.jobs.iter_mut().flatten() {
+            for (slot, job) in self.jobs.iter_mut().enumerate() {
+                let Some(job) = job else { continue };
                 job.cancel();
-                job.clear_picture(window);
+                if (LOCAL..OWN).contains(&slot) { job.clear_picture(window) } else { job.set_aside(&mut self.last, window) };
             }
             self.let_go();
             return dialog;
         }
         false
+    }
+
+    /// Keeps what the page of `slot` looks like for the next time that its board opens.
+    fn keep(&self, slot: usize) {
+        if let Some(job) = self.jobs[slot].as_ref().filter(|job| !job.page.loading && !(LOCAL..OWN).contains(&slot))
+            && let Some(Picture { image, size, .. }) = &job.picture
+            && !self.host.as_ref().zip(self.place.as_ref()).is_some_and(|(host, place)| host.failed(place, &job.id))
+        {
+            let taken = Taken { browser: true, size: *size, body: *size, scale: None };
+            self.store.put(job.board, &job.id, Kept { image: image.clone(), taken });
+        }
     }
 
     pub(super) fn host(&self) -> Option<&BrowserHost> {
@@ -307,6 +349,7 @@ impl Browsers {
     pub(super) fn prune(&mut self, scene: &Scene) {
         if self.place.as_ref().is_none_or(|place| place.board() != scene.board || Some(place.link()) != self.link.as_ref()) {
             self.place = self.link.clone().map(|link| BoardKey::new(link, scene.board.clone()));
+            self.board = self.place.as_ref().map_or(0, BoardKey::viewport_id);
         }
         if let (Some(host), Some(place)) = (&self.host, &self.place) {
             host.sync(place, &scene.objects, true);
@@ -337,7 +380,7 @@ impl Browsers {
         for job in self.jobs.iter_mut().flatten().filter(|_| known) {
             if changed(&job.drawer) && job.input.is_some() {
                 job.cancel();
-                job.clear_picture(window);
+                job.set_aside(&mut self.last, window);
                 redraw = true;
             }
         }
@@ -389,7 +432,7 @@ impl Browsers {
                 }
             } else {
                 job.cancel();
-                job.clear_picture(window);
+                job.set_aside(&mut self.last, window);
             }
         }
         if reshaped {
@@ -415,7 +458,51 @@ impl Browsers {
                 self.start(slot, board, object, look.scale, window, cx);
             }
         }
+        for (object, _) in visible.iter().filter(|(object, _)| self.still(object).is_none() && self.last(object).is_none()) {
+            let Some(reading) = self.store.recall(self.board, &object.id) else { continue };
+            let (board, id) = (self.board, object.id.clone());
+            cx.spawn_in(window, async move |viewer, cx| {
+                let Some(kept) = reading.await else { return };
+                let _ = viewer.update_in(cx, |viewer, _, cx| {
+                    viewer.browsers.restore(board, vec![(id, kept)]);
+                    cx.notify();
+                });
+            }).detach();
+        }
         dialog
+    }
+
+    /// The last picture of the page of `object`, while there is none of now.
+    pub(super) fn last(&self, object: &BoardObject) -> Option<&Picture> {
+        self.last.iter().rfind(|(board, id, _)| object.kind == Kind::Browser && *board == self.board && *id == object.id)
+            .map(|(.., picture)| picture)
+    }
+
+    /// The tiles of `board` whose last picture is here.
+    pub(super) fn pictures_of(&self, board: u64) -> impl Iterator<Item = &str> {
+        self.last.iter().filter(move |(of, ..)| *of == board).map(|(_, id, _)| id.as_str())
+    }
+
+    /// Shows the `pictures` that were kept of `board`, the newest first, in the tiles that have none.
+    pub(super) fn restore(&mut self, board: u64, pictures: Vec<(String, Kept)>) {
+        for (id, Kept { image, taken }) in pictures {
+            if !self.last.iter().any(|(of, tile, _)| *of == board && *tile == id)
+                && !self.jobs.iter().flatten().any(|job| job.board == board && job.id == id && job.picture.is_some())
+            {
+                self.last.insert(0, (board, id, Picture { image, size: taken.size, painted: channel::bounded(1).0 }));
+            }
+        }
+    }
+
+    /// Forgets the pictures of tiles that the board has no more.
+    pub(super) fn forget(&mut self, scene: &Scene, window: &mut Window) {
+        self.last.retain(|(board, id, picture)| {
+            let kept = *board != self.board || scene.object(id).is_some();
+            if !kept {
+                drop(window.drop_image(picture.image.clone()));
+            }
+            kept
+        });
     }
 
     /// Tells the pages how large their tiles are, once those stay as they are.
@@ -494,10 +581,12 @@ impl Browsers {
         self.next += 1;
         self.jobs[slot] = Some(Job {
             ticket: self.next,
+            board: self.board,
             id: object.id.clone(),
             drawer: object.drawing_machine.clone(),
             input: Some(sender.clone()),
             picture: None,
+            early: None,
             notice: None,
             page: PageState::default(),
             scroll_gestures: (LOCAL..OWN).contains(&slot),
@@ -535,7 +624,9 @@ impl Browsers {
                 ended(viewer, window);
                 let browsers = &mut viewer.browsers;
                 let job = browsers.jobs[slot].as_mut().unwrap();
-                if !(LOCAL..OWN).contains(&slot) && job.input.is_some() {
+                let own = (LOCAL..OWN).contains(&slot);
+                let shown = if own { job.clear_picture(window) } else { job.set_aside(&mut browsers.last, window) };
+                if !own && job.input.is_some() {
                     browsers
                         .failed
                         .insert(std::mem::take(&mut job.id), job.drawer.take());
@@ -543,7 +634,6 @@ impl Browsers {
                 let ticket = job.ticket;
                 let notice = job.notice.is_some();
                 job.cancel();
-                let shown = job.clear_picture(window);
                 browsers.let_go();
                 let dialog = browsers.close_dialogs(ticket, None);
                 if dialog {
@@ -784,7 +874,7 @@ impl Browsers {
 
     /// How many times the size of its tile what the page of `object` last looked like shows.
     pub(super) fn stretch(&self, object: &BoardObject) -> f32 {
-        self.picture(object).map_or(1., |(_, picture)| stretch(object, picture))
+        self.picture(object).map(|(_, picture)| picture).or_else(|| self.last(object)).map_or(1., |picture| stretch(object, picture))
     }
 
     pub(super) fn show_pictures(&mut self, pictures: HashMap<String, Lent>) {
@@ -799,7 +889,10 @@ impl Browsers {
         if let Some(image) = self.pictured.get(&object.id) {
             return Some(image_tiles::paint(image.clone(), body, corner, f32::INFINITY));
         }
-        let (_, picture) = self.picture(object)?;
+        let Some((_, picture)) = self.picture(object) else {
+            let picture = self.last(object)?;
+            return Some(image_tiles::paint_stretched(picture.image.clone(), body, corner, stretch(object, picture)));
+        };
         let painted = picture.painted.clone();
         Some(image_tiles::paint_presented(
             picture.image.clone(),
@@ -1060,9 +1153,14 @@ impl Viewer {
         let ticket = job.ticket;
         match output {
             Output::Picture(picture) if !picture.painted.is_closed() => {
-                job.clear_picture(window);
-                job.picture = Some(picture);
-                cx.notify();
+                if (LOCAL..OWN).contains(&slot) {
+                    job.clear_picture(window);
+                    job.picture = Some(picture);
+                    return cx.notify();
+                }
+                let since = job.early.take().and_then(|(_, since)| since);
+                job.early = Some((picture, since));
+                self.browser_arrives(slot, window, cx);
             }
             Output::Picture(_) => {}
             Output::ScrollGestures(supported) => job.scroll_gestures = supported,
@@ -1118,6 +1216,8 @@ impl Viewer {
             Output::Page(page) => {
                 if job.page != page {
                     job.page = page;
+                    self.browser_arrives(slot, window, cx);
+                    self.browsers.keep(slot);
                     cx.notify();
                 }
             }
@@ -1141,6 +1241,49 @@ impl Viewer {
                 }
             }
         }
+    }
+
+    /// Shows what the page of `slot` looks like now, but its last picture until it has more to show
+    /// than that: an empty page while it loads would be a flash.
+    fn browser_arrives(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let browsers = &mut self.browsers;
+        let Some(job) = &mut browsers.jobs[slot] else { return };
+        let Some((picture, since)) = &mut job.early else { return };
+        let last = browsers.last.iter().position(|(board, id, _)| job.picture.is_none() && *board == job.board && *id == job.id);
+        if last.is_some() {
+            let empty = picture.image.as_bytes(0).is_none_or(|bytes| {
+                let pixels = bytes.as_chunks::<4>().0;
+                pixels.iter().all(|pixel| *pixel == pixels[0])
+            });
+            // The page draws on meanwhile.
+            let _ = picture.painted.try_send(true);
+            if empty && job.page.loading {
+                return;
+            }
+            let ticket = job.ticket;
+            let new = since.is_none();
+            if (empty || job.page.loading) && since.get_or_insert_with(Instant::now).elapsed() < LATE {
+                if new {
+                    cx.spawn_in(window, async move |viewer, cx| {
+                        cx.background_executor().timer(LATE).await;
+                        let _ = viewer.update_in(cx, |viewer, window, cx| {
+                            if viewer.browsers.jobs[slot].as_ref().is_some_and(|job| job.ticket == ticket) {
+                                viewer.browser_arrives(slot, window, cx);
+                            }
+                        });
+                    }).detach();
+                }
+                return;
+            }
+        }
+        let picture = job.early.take().map(|(picture, _)| picture);
+        job.clear_picture(window);
+        job.picture = picture;
+        if let Some(at) = last {
+            drop(window.drop_image(browsers.last.remove(at).2.image));
+        }
+        browsers.keep(slot);
+        cx.notify();
     }
 
     /// Starts to draw the pages of the tiles that name this app, and does what they ask of it.
@@ -1215,7 +1358,7 @@ impl Viewer {
         }
         let away = self.browsers.away(object);
         let trouble = self.browsers.troubles.get(&object.id).cloned();
-        Some(match (trouble, away) {
+        let notice = match (trouble, away) {
             (Some(_), _) | (None, Some(None)) if !*INSTALLED => Notice::broken(NEEDS_BROWSER).about(Some(INSTALL)),
             (Some(trouble), _) => Notice::broken(sentence(&trouble)).retry(),
             (None, Some(name)) => {
@@ -1228,7 +1371,8 @@ impl Viewer {
             }
             (None, None) if self.browsers.failed.contains_key(&object.id) => Notice::broken("Page unavailable").retry(),
             (None, None) => return None,
-        })
+        };
+        Some(notice.over(self.browsers.last(object).is_some()))
     }
 
     fn draw_here(&mut self, id: String, cx: &mut Context<Self>) {
@@ -1825,7 +1969,7 @@ pub(crate) mod tests {
         let (_, done) = channel::bounded(1);
         let page = PageState::default();
         (Job {
-            ticket, id: id.into(), drawer: None, input: Some(input), picture: None, notice: None, page, scroll_gestures: false,
+            ticket, board: 0, id: id.into(), drawer: None, input: Some(input), picture: None, early: None, notice: None, page, scroll_gestures: false,
             shape: None, told: None, caret: None, cursor: CursorStyle::Arrow, done,
         }, events)
     }
@@ -1866,10 +2010,12 @@ pub(crate) mod tests {
                             browsers.next += 1;
                             *slot = Some(Job {
                                 ticket: browsers.next,
+                                board: 0,
                                 id: id.into(),
                                 drawer: None,
                                 input: Some(input),
                                 picture: None,
+                                early: None,
                                 notice: None,
                                 page: PageState::default(),
                                 scroll_gestures: false,
@@ -2007,6 +2153,39 @@ pub(crate) mod tests {
             }).unwrap();
             test(cx, window, events);
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_last_picture_of_a_page_stays_until_it_has_loaded_something_to_see() {
+        with_page(|cx, handle, _events| {
+            handle.update(cx, |viewer, window, cx| {
+                let object = viewer.scene.as_ref().unwrap().object("obj_page").unwrap().clone();
+                let shown = |viewer: &Viewer| {
+                    viewer.browsers.still(&object).or_else(|| Some(&viewer.browsers.last(&object)?.image)).expect("the tile is empty").clone()
+                };
+                let mut draws = |viewer: &mut Viewer, words: bool| {
+                    let pixels = image::RgbaImage::from_fn(8, 8, |x, _| image::Rgba([if words && x == 1 { 0 } else { 255 }; 4]));
+                    let image = Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]));
+                    let (painted, seen) = channel::bounded(1);
+                    viewer.browser_output(0, Output::Picture(Picture { image: image.clone(), size: [8.; 2], painted }), window, cx);
+                    (image, seen)
+                };
+                let last = shown(viewer);
+                // The tile was out of view.
+                let Browsers { jobs, last: aside, .. } = &mut viewer.browsers;
+                let job = jobs[0].as_mut().unwrap();
+                aside.push((job.board, job.id.clone(), job.picture.take().unwrap()));
+                job.page.loading = true;
+                let (_, seen) = draws(viewer, false);
+                assert!(Arc::ptr_eq(&shown(viewer), &last), "an empty page is a flash");
+                assert_eq!(seen.try_recv(), Ok(true), "the page would draw no more");
+                let (page, _) = draws(viewer, true);
+                assert!(Arc::ptr_eq(&shown(viewer), &last));
+                viewer.browser_output(0, Output::Page(PageState::default()), window, cx);
+                assert!(Arc::ptr_eq(&shown(viewer), &page) && viewer.browsers.last.is_empty());
+            }).unwrap();
         });
     }
 
