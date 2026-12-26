@@ -7062,6 +7062,9 @@ mod tests {
                 assert!(wide > 1.5 * narrow, "{narrow} -> {wide}");
                 viewer.camera.pan([8., 0.]);
                 assert_eq!(resize(viewer, 700.), wide, "the user's own view changed");
+                // The window gets its size after the board came and before it is drawn.
+                viewer.fit_board(Frame { x: 0., y: 0., w: 700., h: 900. });
+                assert_eq!(resize(viewer, 1400.), wide);
             }).unwrap();
         });
     }

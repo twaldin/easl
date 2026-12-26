@@ -298,7 +298,8 @@ async fn watch_board_attention(
 struct Fitted {
     shows: Shows,
     view: SavedViewport,
-    /// The size of the window that it was first drawn in.
+    /// Where the viewer chose it for, and the size of the window that it was first drawn in, which can be another.
+    viewport: Frame,
     room: Option<gpui::Size<gpui::Pixels>>,
 }
 
@@ -1495,7 +1496,7 @@ impl Viewer {
         self.camera.set_expanded_zoom(enabled, center(viewport));
         self.board_tabs.fitted = fitted.or_else(|| {
             (cached.is_none() && last.is_none())
-                .then(|| Fitted { shows: Shows::Work, view: SavedViewport::of(self.camera), room: None })
+                .then(|| Fitted { shows: Shows::Work, view: SavedViewport::of(self.camera), viewport, room: None })
         });
         self.board_tabs.viewport = viewport_id.map(|id| Viewport { id, last: SavedViewport::of(self.camera) });
     }
@@ -1510,19 +1511,21 @@ impl Viewer {
     }
 
     fn show_board(&mut self, shows: Shows, viewport: Frame) {
-        let viewport = self.clear_of_chrome(viewport);
+        let clear = self.clear_of_chrome(viewport);
         if let Some(scene) = &self.scene
-            && shows.aim(&mut self.camera, scene, viewport)
+            && shows.aim(&mut self.camera, scene, clear)
         {
-            self.board_tabs.fitted = Some(Fitted { shows, view: SavedViewport::of(self.camera), room: None });
+            self.board_tabs.fitted = Some(Fitted { shows, view: SavedViewport::of(self.camera), viewport, room: None });
         }
     }
 
     /// Shows the same again if the window has another size than when the viewer chose the view, and
     /// nobody has moved it since.
     pub(super) fn keep_board_fitted(&mut self, viewport: Frame, window: gpui::Size<gpui::Pixels>) {
-        let Some(Fitted { shows, view, room }) = &mut self.board_tabs.fitted else { return };
-        if *view != SavedViewport::of(self.camera) || room.get_or_insert(window) == &window {
+        let Some(Fitted { shows, view, viewport: chosen, room }) = &mut self.board_tabs.fitted else { return };
+        if *view != SavedViewport::of(self.camera)
+            || room.replace(window).map_or(*chosen == viewport, |room| room == window)
+        {
             return;
         }
         let shows = *shows;

@@ -18,6 +18,7 @@ Each version's section is its GitHub release's notes.
 - Tiles that show files in Easl Desktop follow them also while you work in another window.
 - Ctrl+1–9 (Cmd+1–9 on macOS) in Easl Desktop during a switch between boards opens the board you asked for last. The key was lost before.
 - Easl Desktop opens the board that `--board` names where you left it from its first frame on. A window resized at that moment could lose the view.
+- Easl Desktop fits a board to its window also when the window gets its size only as the board opens. The board could stay too small or off center.
 - What you type into a page in Easl Desktop no longer reaches the board as shortcuts when the page changes under you. That could happen for a moment.
 - A page in Easl Desktop on X11 hears at once that you let go of a key. On a busy machine it could take the last one for held until you pressed another.
 - A video tile in Easl Desktop always shows its picture. On a busy machine it could stay black.
