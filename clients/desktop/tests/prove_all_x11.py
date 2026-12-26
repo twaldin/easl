@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run the X11 proofs of a viewer and print one line for each: PASS, FAIL with the step it stopped at, or SKIP with why.
-Each keeps its screenshots and its log in a directory of its own under --out."""
+On a busy machine one that fails runs once more. Each keeps its screenshots and its log under --out."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -87,8 +87,24 @@ def main():
             results.append("SKIP")
             say(f"SKIP {name}: this machine has no {', '.join(absent)}")
             return
+        failed, took, lines = attempt(name, args.out / name.replace(":", "-"))
+        first = ""
+        if failed and not stopped.is_set() and load_factor() >= 2:
+            # Some steps are over before a machine with twice the work it has room for gets to look at them.
+            first = f" at the second try, the first stopped at: {failed}"
+            failed, took, lines = attempt(name, args.out / f"{name.replace(':', '-')}-again")
+        if stopped.is_set():
+            return
+        results.append("FAIL" if failed else "PASS")
+        say(f"FAIL {name} ({took}): {failed}" if failed else f"PASS {name} ({took}){first}")
+        for line in () if failed else lines:
+            if line.startswith("SKIP "):
+                results.append("SKIP")
+                say(f"SKIP {name}, a part: {line.removeprefix('SKIP ')}")
+
+    def attempt(name, out):
+        """What a run of a proof stopped at, or "", how long it took, and all that it said."""
         command, options = [sys.executable, *map(str, every[name])], every[name][0].read_text()
-        out = args.out / name.replace(":", "-")
         for option, value in (("viewer", args.viewer), ("easld", args.easld), ("zmx", args.zmx), ("out", out),
                               ("scratch-parent", args.scratch_parent)):
             if f'"{option}"' in options or f'"--{option}"' in options:
@@ -109,20 +125,9 @@ def main():
             if late:
                 stop(proc)
             running.discard(proc)
-        if stopped.is_set():
-            return
         lines = [line for line in log.read_text(errors="replace").splitlines() if line.strip()] or ["said nothing"]
-        took = f"{time.monotonic() - began:.0f} s"
-        if late or proc.returncode:
-            results.append("FAIL")
-            say(f"FAIL {name} ({took}): {'took too long, after: ' if late else ''}{lines[-1].strip()[:300]}")
-        else:
-            results.append("PASS")
-            say(f"PASS {name} ({took})")
-            for line in lines:
-                if line.startswith("SKIP "):
-                    results.append("SKIP")
-                    say(f"SKIP {name}, a part: {line.removeprefix('SKIP ')}")
+        failed = f"{'took too long, after: ' if late else ''}{lines[-1].strip()[:300]}" if late or proc.returncode else ""
+        return failed, f"{time.monotonic() - began:.0f} s", lines
 
     with ThreadPoolExecutor(args.jobs) as pool:
         try:

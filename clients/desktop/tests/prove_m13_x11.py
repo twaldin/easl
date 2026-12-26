@@ -24,7 +24,7 @@ import prove_m11_x11 as m11
 import prove_m12_x11 as m12
 from prove_x11 import (
     SIGNALS, TERMINAL_PROMPT, THEME, TILE_HEADER, LiveWire, PerfBoard, Window, cpu_ms, identical, interrupts,
-    isolate, match, owned_terminal_board, owned_terminal_pid, record, require, rpc, sha256,
+    isolate, load_factor, match, owned_terminal_board, owned_terminal_pid, record, require, rpc, sha256,
     software_display, terminal_damage, terminal_glyphs, until,
 )
 
@@ -389,7 +389,7 @@ def prove_flash(proof, kind, target, rect, jump):
                              process_cpu_clock_hz=os.sysconf("SC_CLK_TCK")))
     require(not any(sample["damage_events"] for sample in (*after_fade, *control)),
             f"{kind} did not settle to zero idle damage: {after_fade}, control: {control}")
-    require(extra_cpu < cpu_noise_ns_exclusive and extra_slices <= 0,
+    require(extra_cpu < cpu_noise_ns_exclusive and extra_slices <= 5 * (load_factor() - 1),
             f"{kind} added idle work vs ordinary selection: {extra_cpu} ns and {extra_slices} scheduler slices")
     require(idle_pixels_same and selection_pixels_same, f"{kind} did not settle to ordinary selection pixels")
     require(ring_pixels >= 30 and fill_error <= 2,

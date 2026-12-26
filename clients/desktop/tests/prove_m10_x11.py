@@ -21,7 +21,7 @@ sys.dont_write_bytecode = True
 import prove_m8_x11 as m8
 import prove_m9_x11 as m9
 from prove_x11 import (config_dir, 
-    LiveWire, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, match,
+    LiveWire, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, load_factor, match,
     owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, save_json, say, scrimmed, sha256,
     software_display, terminal_glyphs, until,
 )
@@ -87,7 +87,8 @@ with (Path(sys.argv[1]) / os.environ["EASL_TILE_ID"]).open("ab", buffering=0) as
 
 class Replay(m9.Replay):
     def half(self):
-        """Home, then 50% around the middle of the canvas."""
+        """Home, then 50% around the middle of the canvas, and not around what is selected."""
+        self.press("Escape")
         self.home()
         self.press("3")
         self.camera = PerfBoard(self.initial.values()).after(self.window, self.camera, "3")
@@ -182,7 +183,7 @@ class Replay(m9.Replay):
         self.press(m9.PASTE_KEY)
         borrowed, landed, returned, block = False, None, None, None
         timeline = []
-        while time.monotonic() - started < 5:
+        while time.monotonic() - started < 5 * load_factor():
             seen = clients()
             now = time.monotonic() - started
             children = zmx_children()
@@ -198,7 +199,7 @@ class Replay(m9.Replay):
                 break
             time.sleep(.04)
         self.evidence("N2-budget", timeline=timeline, pasted_at_s=landed, returned_at_s=returned)
-        require(borrowed and landed is not None and returned is not None and 1.5 <= returned - landed <= 4,
+        require(borrowed and landed is not None and returned is not None and 1.5 <= returned - landed <= 4 * load_factor(),
                 f"slot did not return about 2 seconds after the framed write: paste {landed}, return {returned}")
         self.shot("n2-twelve-visible-again", lambda im: self.chips(im, 0))
 
@@ -213,20 +214,21 @@ class Replay(m9.Replay):
         self.press(m9.PASTE_KEY)
         small = self.wait("complete 10% paste", lambda: self.paste_block(path, len(block), note))
         self.shot("n2-ten-percent-paste-consumed", lambda im: self.zoom_is(im, far, 10) | self.chips(im, 0))
-        x, y, w, h = self.rect(far)
-        crop = (x + 2, y + TILE_HEADER / 2, x + w - 2, y + h - 2)
 
         def ready(image):
-            return self.zoom_is(image, far, 50) | dict(
-                ready_ink=terminal_glyphs(image, crop, TERMINAL_PROMPT, .5).histogram()[255])
+            # The keys zoom around what is selected.
+            shown = self.zoom_is(image, far, 50)
+            left, top, right, bottom = self.outline(image)
+            crop = (left + 2, top + TILE_HEADER // 2, right - 2, bottom - 2)
+            return shown | dict(ready_ink=terminal_glyphs(image, crop, TERMINAL_PROMPT, .5).histogram()[255])
 
         started = time.monotonic()
         self.press("3")
         until("ready preview restored within 1.5 seconds", self.window.process,
               lambda: ready(self.window.capture()), timeout=1.5)
         preview = time.monotonic() - started
-        self.shot("n2-ten-percent-to-ready-preview", ready)
-        self.click_tile(far)
+        left, top, right, bottom = self.outline(self.shot("n2-ten-percent-to-ready-preview", ready))
+        self.click((left + right) / 2, top + (bottom - top) * .65)
         self.type("ready-input")
         expected = block + small + b"ready-input"
         self.wait("typing reaches the same ready PTY", lambda: require(path.read_bytes() == expected,

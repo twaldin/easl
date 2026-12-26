@@ -291,7 +291,7 @@ def prove_wrapped(proof, wide):
     proof.quiet()
     proof.shot("wrapped-line")
     proof.set_clip("nothing copied")
-    proof.drag_path([tuple(map(round, proof.text_point(wide, row, column - .4))) for row, column in ((1, 7), (2, 2), (2, 11))])
+    proof.drag_path([tuple(map(round, proof.text_point(wide, row, column - .4))) for row, column in ((1, 7), (2, 2), (2, 10))])
     proof.shot("wrapped-selection")
     proof.press("ctrl+c")
     proof.expect_text(CALL[7:CALL.index("(names")])

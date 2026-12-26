@@ -719,7 +719,7 @@ python3 tests/prove_all_x11.py \
   --out /absolute/path/to/new-evidence
 ```
 
-It prints one line for each: `PASS`, `FAIL` with the step it stopped at, or `SKIP` with the program that this machine does not have. Name some to run only those, such as `x11:notes terminal`; `--help` lists the names. All need Tesseract, xclip, and Git too. Time limits grow with the load of the machine. `--jobs` sets how many run at once.
+It prints one line for each: `PASS`, `FAIL` with the step it stopped at, or `SKIP` with the program that this machine does not have. Name some to run only those, such as `x11:notes terminal`; `--help` lists the names. All need Tesseract, xclip, and Git too. Time limits grow with the load of the machine. On a machine with twice the work it has room for, a proof that fails runs once more, and its line says so. `--jobs` sets how many run at once.
 
 The replay without an option checks what a board looks like:
 
@@ -751,7 +751,7 @@ The same replay opens **File ▸ New Note** with a link focused and checks that 
 
 Add `--changes-only` to check live changes tiles over a local socket and a relay against a real git repository. The proof checks each visible row's kind and number against `git diff`, wheel ownership, the window past the first 200 rows, revision refresh, viewport-gated reads, idle work, and the static fallback when the host refuses `changes.preview`.
 
-The replay also runs the viewer with `GPUI_X11_SCALE_FACTOR` set to 1, 1.25, 1.5, and 2. At each scale, every side of a titled tile must have an edge as many device pixels wide as GPUI's own 1 px border. A selected tile, shape, and arrow must each have one ring as wide as GPUI's 2 px border on every side, and selecting a tile must not move anything inside its ring. The arrow's own line, run from corner to corner, must end in a head. A five-point ink stroke must show its line at its vertices and not along its bounds, and a one-point stroke must show a dot.
+The replay also runs the viewer with `GPUI_X11_SCALE_FACTOR` set to 1, 1.25, 1.5, and 2. At each scale, every side of a titled tile must have an edge as many device pixels wide as GPUI's own 1 px border. A selected tile must have one ring as wide as GPUI's 2 px border on every side, and a selected shape a thin one around it. Selecting a tile must not move anything inside its ring. The arrow's own line, run from corner to corner, must end in a head. A five-point ink stroke must show its line at both ends and not along its bounds, and a one-point stroke must show a dot.
 
 To replay the Needs you drawer instead, add `--drawer`. The replay checks the highlighted ask's options, recommendation, note placeholder, and context at 960×660 and at 560 px wide. It clicks context chips to check that one for a tile that is gone does nothing and one for a tile centers it. It also checks keyboard navigation, ignored modifier chords, and host cancellations while the drawer is open. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`: browsing the drawer never writes. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
 

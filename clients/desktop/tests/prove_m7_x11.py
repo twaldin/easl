@@ -115,7 +115,12 @@ class Replay:
         self.initial = self.objects()
 
     def wait(self, label, check):
-        return until(label, self.window.process, check)
+        try:
+            return until(label, self.window.process, check)
+        except AssertionError:
+            if self.window.process.poll() is None:
+                self.window.capture().save(self.box.out / "failed-wait.png")
+            raise
 
     def press(self, *keys):
         self.window.xdo("key", "--delay", 45, *keys)

@@ -300,7 +300,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         # A new user, who has nothing: a board on this machine, and a terminal on it.
         local, project = box.home / ".local/state/easl/easl.sock", box.home / "Project"
         proof.launch(stack, "local", *command)
-        card_box = (20, 20, 290, 150)
+        card_box = (340, 240, 620, 370)
         image = proof.shot("00-local", says("open", "boards", "New", box=card_box))
         require(running("easld", root / first), "not the easld that came with the app")
         proof.click(*next(at for text, at in words(image, card_box) if text == "New"))
@@ -308,8 +308,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         proof.window.xdo("type", "--delay", 20, project.name)
         proof.window.xdo("key", "Return")
         until("the board", proof.proc, lambda: require(proof.session()["tabs"][0]["title"] == project.name, "not open"))
-        (box.home / ".bash_profile").write_text('PS1="ready " HISTFILE=\n')
-        prompt = says("ready", box=(20, 90, 800, 500))
+        (box.home / ".bash_profile").write_text('PS1="this shell is ready " HISTFILE=\n')
+        prompt = says("shell", box=(20, 90, 800, 500))
         proof.window.xdo("key", "ctrl+t")
         proof.shot("00-terminal", prompt)
         require(running("zmx", root / first), "not the zmx that came with the app")
@@ -471,7 +471,7 @@ def own_easld(box, unpacked, update, easld, zmx, receipt, save):
         proof = Proof(box, display, dict(shown, HOME=env["HOME"], PATH=env["PATH"]), receipt, save)
 
         def connected(image):
-            text = " ".join(word for word, _ in words(image, (20, 20, 290, 150)))
+            text = " ".join(word for word, _ in words(image, (340, 240, 620, 370)))
             require("open boards" in text, f"it says: {text}")
 
         proof.launch(stack, "own", home / ".local/bin/easl-desktop")
