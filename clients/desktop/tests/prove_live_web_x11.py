@@ -101,7 +101,7 @@ FORM = """<title>Form</title>
 <div id="status" style="left: 16px; top: 12px; width: 426px; height: 24px; border-radius: 6px; background: rgb(220,40,40)"></div>
 <input id="name" style="left: 16px; width: 260px; padding: 0 8px" placeholder="Release notes">
 <button id="go" style="left: 298px; width: 60px">Go</button>
-<a id="site" href="https://example.com/release" style="left: 374px; width: 60px; padding: 6px 14px">Site</a>
+<a id="site" href="https://release.example/notes" style="left: 374px; width: 60px; padding: 6px 14px">Site</a>
 <script>
   const at = (id) => document.getElementById(id);
   at('name').onfocus = () => { at('status').style.background = 'rgb(40,180,90)'; };
@@ -508,12 +508,20 @@ def prove_replaced(proof, opened):
     proof.quiet()
     click_in(proof, form, GO)
     shows(proof, form, STATUS, GOLD, "the page's own button works")
+    before = proof.objects()
     click_in(proof, form, SITE)
-    links = proof.wait("the user's click opened the link", lambda: need(
+    beside, = m14.new_objects(proof, before, 1)
+    require((beside["type"], beside["props"]["url"]) == ("browser", "https://release.example/notes"), f"opened {beside}")
+    proof.quiet()
+    proof.call("object.delete", id=beside["id"])
+    proof.home()
+    require(not opened.exists(), "a click opened another browser")
+    win.xdo("mousemove", "--window", win.id, *page_point(proof, form, SITE), "keydown", "alt", "click", 1, "keyup", "alt")
+    links = proof.wait("Alt opened the link in the user's own browser", lambda: need(
         opened.exists() and opened.read_text().split(), "nothing opened"))
     time.sleep(.3)
     links = opened.read_text().split()
-    require(links == ["https://example.com/release"], f"opened {links}")
+    require(links == ["https://release.example/notes"], f"opened {links}")
     click_in(proof, form, (100, 72))
     shows(proof, form, STATUS, GREEN, "the field has the keyboard")
     before = proof.objects()
