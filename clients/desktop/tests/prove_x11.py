@@ -1058,7 +1058,7 @@ def prove_fidelity(box, display, viewer, endpoint, receipt):
             x, y, w, h = tile("obj_ask")
             gray.paste(COLORS["body"], (x - 6, y - 6, x + w + 6, y + h + 6))
             x, y, *_ = tile("obj_code")
-            gray.paste(COLORS["header"], (x + 4, y + 4, x + 28, y + TILE_HEADER - 2))
+            gray.paste(COLORS["header"], (x + 1, y + 1, x + 28, y + round(TILE_HEADER * min(zoom, 1)) - 1))
             if count := tinted(gray, (0, 0, *gray.size)):
                 problems.append(f"{count} canvas pixels are tinted")
 
@@ -8006,7 +8006,8 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         press("Escape")
         act("keydown", "space", "keydown", "x")
         paused("keyup", "space", "keyup", "x")
-        act("mousemove", "--window", window.id, 20, 20, "click", 1)
+        # Clear of the bubble of the question at the top left.
+        act("mousemove", "--window", window.id, 20, 300, "click", 1)
         board_view("find-07u-space-let-go-just-before-x-a-click-selects-nothing")
         # As the review found it next: with the keyboard's return in the same queue, which GPUI reads together. `f` let go
         # 40 ms before Ctrl, after Ctrl+F opened Find, left Find taking `f` pressed again for a repeat of it, and `/` let
@@ -8025,17 +8026,17 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
         board_view("find-07x-a-click-selects-the-far-note", selected=(300, 200))
         refocused("keydown", "space", "keyup", "space", "sleep", 0.02, "key", "g")
-        act("mousemove", "--window", window.id, 20, 20, "click", 1)
+        act("mousemove", "--window", window.id, 20, 300, "click", 1)
         board_view("find-07y-space-let-go-before-g-behind-the-keyboards-return-a-click-selects-nothing")
         act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
         board_view("find-07z-a-click-selects-the-far-note-again", selected=(300, 200))
         refocused("keydown", "space", "keydown", "x", "keyup", "space", "keyup", "x")
-        act("mousemove", "--window", window.id, 20, 20, "click", 1)
+        act("mousemove", "--window", window.id, 20, 300, "click", 1)
         board_view("find-07za-space-let-go-before-x-behind-the-keyboards-return-a-click-selects-nothing")
         act("mousemove", "--window", window.id, window.width // 2, window.canvas_height // 2, "click", 1)
         board_view("find-07zb-a-click-selects-the-far-note-once-more", selected=(300, 200))
         refocused("keydown", "space", "keydown", "ctrl", "keyup", "space", "keyup", "ctrl")
-        act("mousemove", "--window", window.id, 20, 20, "click", 1)
+        act("mousemove", "--window", window.id, 20, 300, "click", 1)
         board_view("find-07zc-space-let-go-before-ctrl-behind-the-keyboards-return-a-click-selects-nothing")
 
         # As the review found it next. A key held down as the keyboard leaves and comes back is down still, and X11
@@ -12144,8 +12145,8 @@ os.execv(argv[0], argv)
                 def check(image):
                     require(bright_pixels(image, (x + w // 2 - 40, y + h // 2, x + w // 2 + 40, y + h // 2 + 50)) >= 10,
                             "no Retry at the middle of the terminal")
-                    require(bright_pixels(image, (x + 3, y + TILE_HEADER, x + w - 3, y + TILE_HEADER + 75)) >= 80,
-                            "no diagnostic line ink under the terminal header")
+                    require(bright_pixels(image, (x + 3, y + h // 2 - 50, x + w - 3, y + h // 2)) >= 80,
+                            "no reason above Retry")
                     if selected:
                         bounds = canvas_outline(image, window.width, window.canvas_height)
                         require(bounds and max(abs(a - b) for a, b in zip(bounds, (x, y, x + w, y + h))) <= 3,

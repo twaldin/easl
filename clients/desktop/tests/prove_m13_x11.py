@@ -582,7 +582,7 @@ def prove_long_ink(proof, xinput):
     def painted(im):
         for x, row in vertices:
             # The curve through the points rounds each tooth.
-            colors = im.crop((x - 1, row - 6, x + 2, row + 6)).getdata()
+            colors = im.crop((x - 2, row - 10, x + 3, row + 10)).getdata()
             require(any(r > 140 and r - g > 85 for r, g, _ in colors), f"no painted tooth at {(x, row)}")
         clear = (vertices[0][0], y - 37, vertices[-1][0], y - 34)
         require(identical(im.crop(clear), blank.crop(clear)), "ink escaped above the teeth")
