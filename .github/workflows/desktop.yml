@@ -78,7 +78,7 @@ jobs:
         with:
           go-version-file: easld/go.mod
           cache-dependency-path: easld/go.sum
-      # tests/prove_x11.py stays local: Ubuntu 24.04 restricts its unprivileged user namespaces.
+      # The X11 proofs run on demand: desktop-proofs.yml.
       - name: Test
         run: cargo test --locked --release -j 4
       # The tests already built this binary. On macOS a test-only crate (tempfile) turns on a rustix

@@ -1,0 +1,90 @@
+name: desktop proofs
+
+# The X11 proofs of Easl Desktop, on demand: push a commit to proofs/NAME, or start it by hand.
+on:
+  push:
+    branches: ["proofs/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-proofs-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: clients/desktop
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: easld/go.mod
+          cache-dependency-path: easld/go.sum
+      - run: |
+          cargo build --locked --release -j 4
+          mkdir bin
+          cp target/release/easl-desktop bin
+          CGO_ENABLED=0 go build -C ../../easld -trimpath -o "$PWD/bin/easld" ./cmd/easld
+          ../../scripts/fetch-zmx.sh bin
+          tar -cf bin.tar bin
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bin
+          path: clients/desktop/bin.tar
+          retention-days: 3
+
+  prove:
+    needs: build
+    name: prove ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/download-artifact@v7
+        with:
+          name: bin
+          path: clients/desktop
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool xinput xclip x11-xkb-utils ffmpeg \
+            tesseract-ocr mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 dbus python3-pil python3-numpy
+          rustup toolchain install
+          rustup component add rust-analyzer rust-src
+          # The proofs run in namespaces of their own, which Ubuntu keeps from programs without a profile.
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          mkdir -p -m 1777 /tmp/.X11-unix
+      - name: Prove
+        run: |
+          tar -xf bin.tar
+          names=$(cd tests && /usr/bin/python3 -c 'import sys, prove_all_x11 as all; print(*list(all.proofs())[int(sys.argv[1])::6])' ${{ matrix.part }})
+          /usr/bin/python3 tests/prove_all_x11.py --viewer bin/easl-desktop --easld bin/easld --zmx bin/zmx \
+            --out "$RUNNER_TEMP/proofs" --jobs 1 $names
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: proofs-${{ matrix.part }}
+          path: ${{ runner.temp }}/proofs
+          retention-days: 3
