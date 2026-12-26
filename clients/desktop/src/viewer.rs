@@ -3618,10 +3618,9 @@ impl Viewer {
         } else if in_terminal {
             self.shortcuts.lookup_from_terminal(key)
         } else {
-            // What needs the user can be an ask after a terminal: the chord that left the terminal goes on.
+            // The chords that a terminal leaves to the app mean the same on the board.
             self.app_shortcut(key).filter(|action| !action.is_drawing()).or_else(|| {
-                self.shortcuts.lookup_from_terminal(key)
-                    .filter(|&action| action == Action::GoToNextNeedsYou && self.browser_typing(window).is_none())
+                self.shortcuts.lookup_from_terminal(key).filter(|_| self.browser_typing(window).is_none())
             })
         };
         if !dialog_open

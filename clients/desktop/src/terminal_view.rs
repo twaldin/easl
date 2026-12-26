@@ -3079,6 +3079,13 @@ pub(super) mod tests {
                     press_viewer_key(viewer, window, cx, "ctrl-shift-p");
                 }
                 assert!(writes.try_recv().is_none(), "the app's chords also typed");
+
+                press_viewer_key(viewer, window, cx, "escape");
+                viewer.leave_tile(window, cx);
+                viewer.selection.clear();
+                assert_eq!(viewer.terminals.typing(), None);
+                press_viewer_key(viewer, window, cx, "ctrl-shift-i");
+                assert!(viewer.composer.focused(), "the same chord does nothing on the board");
             }).unwrap();
         });
     }

@@ -46,9 +46,9 @@ The `easl` command that agents use needs [Bun](https://bun.sh) 1.4.3 or later, a
 
 1. Open easl and make a board: **New Board** (Ctrl+Alt+N, ⌃⌥⌘T on a Mac), or **Open Board** on a folder you work in.
 2. Press Ctrl+T (⌘T) for a terminal and run your agent: `claude`, `codex`, `opencode`, or `omp`.
-3. Press Ctrl+Shift+O (⌘O) and open a file. Hold ctrl+alt (⌃⌥⌘) and click a line of it. It is now in the prompt at the bottom.
+3. Press Ctrl+Shift+P (⌘P), type the name of a file and press Enter. Hold ctrl+alt (⌃⌥⌘) and click a line of it. It is now in the prompt at the bottom.
 4. Press Ctrl+Shift+I (⌘I), ask something about it, and press Ctrl+Enter (⌘↩).
-5. H opens the panel of what needs you. Ctrl+Shift+P (⌘P) goes to anything.
+5. H opens the panel of what needs you. Ctrl+Shift+P goes to anything else too: tiles, boards, a line of code.
 
 ## the mac app before it
 
