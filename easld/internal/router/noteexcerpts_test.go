@@ -102,3 +102,34 @@ func TestTwoProposalsForOneRangeKeepTheirOwnDiffs(t *testing.T) {
 		t.Errorf("%v", got)
 	}
 }
+
+func TestNoteExcerptsReadAndKeepOnlySoMuchOfAFile(t *testing.T) {
+	f := newFixture(t)
+	root := f.board.Root()
+	kept := func(id string) (bytes int) {
+		for _, lines := range f.router.noteTexts[noteKey{f.board.ID(), id}].captured {
+			for _, line := range lines {
+				bytes += len(line)
+			}
+		}
+		return bytes
+	}
+	codeFile(t, root, "bundle.min.js", strings.Repeat("x", 1<<20)+"\n")
+	huge := noteTile(f, "```js file=bundle.min.js#L1\n```\n")
+	if got := excerpts(f, huge)[0]; got["state"] != "stale" || got["reason"] != "code source exceeds the 1 MiB range limit" ||
+		len(got["lines"].([]any)) != 0 || got["file"] != filepath.Join(root, "bundle.min.js") || kept(huge) != 0 {
+		t.Errorf("more than the limit: %v, kept %d", got, kept(huge))
+	}
+
+	codeFile(t, root, "long.js", strings.Repeat("a", 200<<10)+"\n"+strings.Repeat("b", 100<<10)+"\nshort()\n")
+	long := noteTile(f, "```js file=long.js#L1\n```\n\n```js file=long.js#L2\n```\n\n```js file=long.js#L3\n```\n")
+	for range 2 {
+		got := excerpts(f, long)
+		if len(got) != 3 || got[0]["lines"].([]any)[0] != strings.Repeat("a", 512) || got[1]["lines"].([]any)[0] != strings.Repeat("b", 512) {
+			t.Fatalf("long lines: %.200v", got)
+		}
+		if n := kept(long); n != 200<<10+len("short()") {
+			t.Errorf("kept %d bytes", n)
+		}
+	}
+}

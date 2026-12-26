@@ -1,6 +1,7 @@
 package mention
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 
@@ -92,16 +93,19 @@ const (
 	excerptColumns = 512
 	// maxExcerpts is how many fences of a note are read. The others show the text they hold.
 	maxExcerpts = 100
+	// maxCaptured is how many bytes of code are kept for one note to find its fences' ranges by.
+	maxCaptured = 256 << 10
 )
 
 // NoteExcerpts is what the fences of a note that quote a file show now, for the app that draws
 // the note: each as NoteFences reports it, in the note's order, with its info string as written
 // there, the lines or the diff it shows, how many more there are, and the file to watch. captured
 // is what each showed when it first read exactly the range it names, by info string: more of it
-// than the first line in `anchor=` to find it by once it moved. The second result is that now.
+// than the first line in `anchor=` to find it by once it moved. The second result is that now, as
+// far as maxCaptured has room for it.
 func NoteExcerpts(markdown string, reading measure.LinkReading, captured map[string][]string) ([]any, map[string][]string) {
 	out := []any{}
-	kept := map[string][]string{}
+	kept, room := map[string][]string{}, maxCaptured
 	d := parseMarkdown(markdown)
 	for _, block := range d.codeBlocks() {
 		key := measure.TrimWS(block.info)
@@ -113,13 +117,22 @@ func NoteExcerpts(markdown string, reading measure.LinkReading, captured map[str
 			break
 		}
 		excerpt := reading.TrackedExcerpt(fence, captured[key], measure.NoteLines(block.code))
-		if text, ok := captured[key]; ok {
-			kept[key] = text
-		} else if excerpt.State() == "live" && len(excerpt.Lines) <= excerptRows {
-			// Its own copy: the lines are parts of the whole file.
-			text := make([]string, len(excerpt.Lines))
-			for i, line := range excerpt.Lines {
-				text[i] = strings.Clone(line)
+		text, known := captured[key]
+		if !known && excerpt.State() == "live" && len(excerpt.Lines) <= excerptRows {
+			text = excerpt.Lines
+		}
+		size := 0
+		for _, line := range text {
+			size += len(line)
+		}
+		if _, ok := kept[key]; !ok && text != nil && size <= room {
+			room -= size
+			if !known {
+				// Its own copy: the lines are parts of the whole file.
+				text = slices.Clone(text)
+				for i, line := range text {
+					text[i] = strings.Clone(line)
+				}
 			}
 			kept[key] = text
 		}
