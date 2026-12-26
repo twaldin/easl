@@ -1437,6 +1437,8 @@ export type BoardUndoParams = {
   step?: number;
   /** Without `step`: only a change made after this board revision. A window with undo steps of its own, which the host does not know, gives the revision of its latest. */
   after?: number;
+  /** Without `step`: only a change made by this board revision. */
+  until?: number;
   /** Without `step`: the terminals that may end with it. A replay that would end another one does nothing, and names them all in `ends`. */
   ends?: Id[];
 };

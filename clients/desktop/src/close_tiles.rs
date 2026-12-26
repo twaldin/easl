@@ -103,8 +103,9 @@ impl Viewer {
         }).detach();
     }
 
-    /// An undo, or a redo, ends `terminals`: it goes on by itself only if nothing runs in them.
-    pub(super) fn ask_to_end(&mut self, direction: Replay, terminals: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// An undo, or a redo, of the change made `at` that revision ends `terminals`: it goes on by itself only if
+    /// nothing runs in them.
+    pub(super) fn ask_to_end(&mut self, direction: Replay, at: u64, terminals: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scene) = self.edit_scene() else { return };
         let agents: Vec<_> = terminals.iter().map(|id| scene.object(id).and_then(reported)).collect();
         // They need not be in view, nor be what the user meant.
@@ -129,7 +130,7 @@ impl Viewer {
             }
             let _ = this.update(cx, |viewer, cx| {
                 if still(viewer) {
-                    viewer.edits.replay_ending(direction, terminals);
+                    viewer.edits.replay_ending(direction, at, terminals);
                     viewer.drain_edits();
                     cx.notify();
                 }

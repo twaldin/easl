@@ -945,7 +945,7 @@ pub(super) mod tests {
             assert_eq!(redo, direction == Replay::Redo);
             (after, until)
         };
-        let done = || Ok(EditOutcome::Latest(Some(LatestReplay { did: "moved a note".into(), by: None, kept: 0, ends: Vec::new() })));
+        let done = || Ok(EditOutcome::Latest(Some(LatestReplay { at: 1, did: "moved a note".into(), by: None, kept: 0, ends: Vec::new() })));
         let git = |edits: &mut Edits| {
             edits.finish(Ok(EditOutcome::Latest(None)));
             assert!(edits.next_queued_edit(&at(7)).is_none());
