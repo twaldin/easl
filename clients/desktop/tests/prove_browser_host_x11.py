@@ -7,6 +7,7 @@ and receipt.json."""
 import argparse
 from contextlib import ExitStack, suppress
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -118,6 +119,7 @@ WANTED = """(async () => {
 })()"""
 PAGES = {
     "/": HOME_PAGE,
+    "/daily": Path(__file__).with_name("browser_daily.html").read_text(),
     "/find-frame": """<!doctype html><p>Frame review</p><script>
 setInterval(() => parent.postMessage({
   all: CSS.highlights.get('easl-find-all')?.size ?? 0,
@@ -172,6 +174,9 @@ class Site(http.server.BaseHTTPRequestHandler):
         if path == "/report.txt":
             return self.answer("Three orders.\n", "application/octet-stream",
                                (("Content-Disposition", 'attachment; filename="report.txt"'),))
+        if path == "/browser-daily.txt":
+            return self.answer("Download from the page.\n", "application/octet-stream",
+                               (("Content-Disposition", 'attachment; filename="browser-daily.txt"'),))
         if path == "/find":
             return self.answer(FIND_PAGE.replace("PORT", str(self.server.server_port)))
         if path in PAGES:
@@ -432,6 +437,122 @@ def links(proof, tile, opened):
     proof.passed("app_links", opened=there)
 
 
+def daily(proof, tile, site, opened):
+    """The system clipboard, fullscreen, site permissions and download destination are the user's."""
+    proof.browse("navigate", tile, "--url", f"{site}daily")
+    proof.browse("wait", tile, "--load_state", "complete")
+    quiet_enough(proof)
+
+    def clipboard(mime, selection="clipboard"):
+        return proof.box.run("xclip", "-o", "-selection", selection, "-t", mime, env=proof.window.env).stdout
+
+    for button, mime, expected in (
+        ("#text", "UTF8_STRING", b"From the page"),
+        ("#html", "text/html", b"<b>Bold from the page</b>"),
+        ("#legacy", "UTF8_STRING", b"Field copy"),
+    ):
+        proof.press(tile, button)
+        proof.wait(f"{button} reaches the desktop", lambda: require(expected in clipboard(mime), f"missing {mime} from {button}"))
+
+    proof.press(tile, "#field")
+    proof.key("ctrl+a")
+    proof.type("Cut from the field")
+    proof.key("ctrl+a", "ctrl+x")
+    proof.wait("Cut empties the field", lambda: require(proof.eval(tile, "field.value") == "", "the field was not cut"))
+    proof.wait("Cut puts the text on the desktop", lambda: require(clipboard("UTF8_STRING") == b"Cut from the field", "no cut text"))
+    proof.key("ctrl+v")
+    proof.wait("Paste restores the cut text", lambda: require(proof.eval(tile, "field.value") == "Cut from the field", "no paste"))
+    proof.press(tile, "#read")
+    proof.wait("a read needs a paste", lambda: require(proof.eval(tile, "result.read ?? null") == "NotAllowedError", "a page read the clipboard"))
+
+    proof.press(tile, "#image")
+
+    def copied_image():
+        png = clipboard("image/png")
+        require(png.startswith(b"\x89PNG"), "the desktop has no PNG")
+        with Image.open(io.BytesIO(png)) as picture:
+            require(picture.convert("RGB").getpixel((12, 12)) == (210, 52, 80), "not the page's picture")
+        return png
+
+    proof.wait("the page's image on the desktop", copied_image)
+    proof.press(tile, "#editor")
+    proof.key("ctrl+a", "ctrl+v")
+    has_image = lambda: proof.eval(tile, "!!document.querySelector('#editor img')")
+    proof.wait("Ctrl+V pastes an image", lambda: require(has_image(), "no image in the editor"))
+    proof.key("ctrl+a", "ctrl+c")
+    proof.wait("Ctrl+C preserves the image", lambda: require(b"<img" in clipboard("text/html"), "no rich copy"))
+    proof.key("ctrl+a", "ctrl+x")
+    proof.wait("Ctrl+X cuts the image", lambda: require(not has_image(), "the image stays"))
+    proof.key("ctrl+v")
+    proof.wait("Ctrl+V pastes the rich selection", lambda: require(has_image(), "no image after cutting"))
+    require(proof.eval(tile, "pastes.every(p => p.trusted) && pastes.some(p => p.types.includes('Files'))"),
+            "the editor did not get a native image paste")
+
+    proof.press(tile, "#field")
+    proof.key("ctrl+a")
+    proof.wait("page selection on PRIMARY", lambda: require(clipboard("UTF8_STRING", "primary") == b"Cut from the field", "no primary selection"))
+    primary = proof.box.scratch / "primary.txt"
+    primary.write_text("Middle paste")
+    with proof.box.child("primary", "xclip", "-quiet", "-selection", "primary", primary, env=proof.window.env):
+        proof.wait("desktop owns PRIMARY", lambda: require(clipboard("UTF8_STRING", "primary") == b"Middle paste", "not selected"))
+        proof.press(tile, "#editor", 2)
+        proof.wait("Middle click pastes PRIMARY", lambda: require(
+            "Middle paste" in proof.eval(tile, "editor.textContent"), "the browser used its private selection"))
+    proof.shot("daily-clipboard")
+    proof.passed("daily_clipboard", text=True, html=True, png=True, primary=True, unasked_read="denied")
+
+    proof.press(tile, "#fullscreen")
+    proof.wait("the page fills its own viewport", lambda: require(proof.eval(tile, """(() => {
+        const full = document.fullscreenElement;
+        return full?.id === 'stage' && full.clientWidth === innerWidth && full.clientHeight === innerHeight;
+    })()"""), "not fullscreen in the tile"))
+    proof.shot("daily-fullscreen")
+    proof.key("Escape")
+    proof.wait("Esc leaves fullscreen", lambda: require(proof.eval(tile, "!document.fullscreenElement"), "still fullscreen"))
+    proof.passed("daily_fullscreen", entered=True, left=True)
+
+    # The permission bar overlays the bottom of this tile, not the board or the page's DOM.
+    view, frame = proof.call("view.get", board=proof.board)["viewport"], proof.object(tile)["frame"]
+    z, rect = view["zoom"], view["rect"]
+    sample = (round((frame["x"] + frame["w"] / 2 - rect["x"]) * z),
+              round((frame["y"] + frame["h"] - rect["y"] - 17) * z))
+    bright(proof, sample)
+    proof.press(tile, "#media")
+    proof.wait("the tile asks for devices", lambda: require(max(proof.window.capture().getpixel(sample)) < 160, "no permission bar"))
+    proof.shot("daily-permission")
+    proof.key("Tab", "Return")
+    proof.wait("allowed devices reach the page", lambda: require(proof.eval(tile, "result.media ?? null") == "audio,video", "no camera or microphone"))
+    bright(proof, sample)
+    proof.press(tile, "#location")
+    proof.wait("the tile asks for location", lambda: require(max(proof.window.capture().getpixel(sample)) < 160, "no location bar"))
+    proof.key("Return")
+    proof.wait("location was refused", lambda: require(proof.eval(tile, "result.location ?? null") == 1, "the page did not hear no"))
+    proof.eval(tile, "delete result.location")
+    proof.press(tile, "#location")
+    proof.wait("the location answer is remembered", lambda: require(proof.eval(tile, "result.location ?? null") == 1, "it asked twice"))
+    proof.passed("daily_permissions", media="audio,video", location="denied")
+
+    folder = proof.box.home / "Downloads"
+    original = folder / "browser-daily.txt"
+    original.write_text("Keep this.\n")
+    proof.press(tile, "#download")
+    saved = folder / "browser-daily 2.txt"
+    proof.wait("the second file is saved", lambda: require(saved.exists() and saved.read_text() == "Download from the page.\n", "not saved"))
+    require(original.read_text() == "Keep this.\n", "the original was overwritten")
+    proof.shot("daily-download")
+    count = len(opened.read_text().splitlines())
+    proof.key("alt+Return")
+    proof.wait("the notice opened the Downloads folder", lambda: require(
+        opened.read_text().splitlines()[count:] == [str(folder)], "the folder was not opened"))
+    proof.passed("daily_download", filename=saved.name, kept_original=True, opened_folder=True)
+
+    proof.press(tile, "#spellcheck")
+    proof.key("Menu", "Escape")
+    proof.wait("the page has the context menu key", lambda: require(proof.eval(tile, "window.menuKey ?? false"), "board took Menu"))
+    proof.browse("navigate", tile, "--url", site)
+    proof.browse("wait", tile, "--selector", "#sign")
+
+
 def changes_profile(proof, tile):
     """A tile that names another profile has its sign-ins at once, and the first one's when it names that again."""
     for name, signed_in in (("work", False), ("", True)):
@@ -656,6 +777,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
             files(proof, tile)
             answers(proof, tile)
             links(proof, tile, opened)
+            daily(proof, tile, site, opened)
             watched(proof, tile, viewer, display, env, link, stack)
             for url in (f"{site}login", site):
                 proof.browse("navigate", tile, "--url", url)
@@ -672,6 +794,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
                 rows := [cookie for path, cookie in Site.cookies if path == "/"], require(rows, "no request"))[0][0], 20)
             require("user=ada" in sent and "visit=1" in sent, f"the page came back with the cookies {sent!r}")
             proof.wait("it draws", lambda: require(proof.eval(tile, "document.title") == "Orders", "not loaded"), 20)
+            remembered = proof.eval(tile, "Promise.all(['camera','microphone','geolocation'].map(async name => (await navigator.permissions.query({name})).state))")
+            require(remembered == ["granted", "granted", "denied"], f"the profile forgot its decisions: {remembered}")
             quiet_enough(proof)
             proof.shot("again")
             proof.passed("restart", cookies=sorted(sent.split("; ")), quit_s=left)

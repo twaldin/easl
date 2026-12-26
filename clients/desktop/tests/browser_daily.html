@@ -1,0 +1,54 @@
+<!doctype html><meta charset=utf-8><title>Daily browser</title>
+<style>
+  body { margin: 20px; font: 16px system-ui; background: #fff; color: #222 }
+  p { margin: 8px 0 }
+  #editor { border: 1px solid #999; min-height: 26px; padding: 3px }
+  #stage { background: #274a70; padding: 14px }
+  #stage:fullscreen { display: grid; place-items: center }
+</style>
+<h2>Daily browser</h2>
+<p><button id=text>Copy text</button> <button id=html>Copy HTML</button>
+<button id=image>Copy image</button> <button id=legacy>Copy with command</button>
+<button id=read>Read clipboard</button></p>
+<p><input id=field value="Field copy"></p>
+<div id=editor contenteditable>Editor copy</div>
+<section id=stage><button id=fullscreen>Fullscreen</button></section>
+<p><button id=media>Camera and microphone</button> <button id=location>Location</button>
+<a id=download href=/browser-daily.txt>Download file</a></p>
+<p><select id=select><option>First</option><option>Second</option></select>
+<input id=date type=date> <input id=spellcheck spellcheck=true value=mispelled></p>
+<output id=status></output>
+<script>
+  const $ = id => document.getElementById(id);
+  const result = window.result = {};
+  const button = (id, ask) => $(id).onclick = async () => {
+    try { result[id] = await ask() ?? 'done'; } catch (error) { result[id] = error.name; }
+    $('status').textContent = `${id}: ${result[id]}`;
+  };
+  button('text', () => navigator.clipboard.writeText('From the page'));
+  button('html', () => navigator.clipboard.write([new ClipboardItem({
+    'text/html': new Blob(['<b>Bold from the page</b>'], {type: 'text/html'}),
+    'text/plain': new Blob(['Bold from the page'], {type: 'text/plain'}),
+  })]));
+  button('image', () => {
+    const pixels = document.createElement('canvas');
+    pixels.width = pixels.height = 24;
+    const pen = pixels.getContext('2d');
+    pen.fillStyle = '#d23450';
+    pen.fillRect(0, 0, 24, 24);
+    return navigator.clipboard.write([new ClipboardItem({'image/png': new Promise(done => pixels.toBlob(done))})]);
+  });
+  button('legacy', () => { $('field').select(); return document.execCommand('copy'); });
+  button('read', () => navigator.clipboard.readText());
+  button('fullscreen', () => $('stage').requestFullscreen());
+  button('media', async () => {
+    const stream = await navigator.mediaDevices.getUserMedia({video: true, audio: true});
+    const tracks = stream.getTracks();
+    tracks.forEach(track => track.stop());
+    return tracks.map(track => track.kind).sort().join(',');
+  });
+  button('location', () => new Promise(done => navigator.geolocation.getCurrentPosition(() => done('allowed'), error => done(error.code))));
+  window.pastes = [];
+  addEventListener('paste', event => pastes.push({trusted: event.isTrusted, types: [...event.clipboardData.types]}));
+  addEventListener('keydown', event => { if (event.key === 'ContextMenu') window.menuKey = event.isTrusted; });
+</script>
