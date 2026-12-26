@@ -6969,8 +6969,18 @@ def prove_switcher(box, viewer, easld, receipt, save):
             return image.crop(observations["tab"])
 
         # An empty host: a neutral notice, and nothing read but the list of its boards.
-        first = frame(window, receipt, "switcher-01-empty-host", empty(), started)
+        frame(window, receipt, "switcher-01-empty-host", empty(), started)
         linked(1)
+
+        def unlit(image):
+            state = empty()(image)
+            left, top, _, bottom = state["notice"]
+            require(not any(match(image.getpixel((left + 10, y)), "focus") for y in range(top + 8, bottom - 8)), "a row is still lit")
+            return state
+
+        # The pointer rests on the notice as the window opens. What it lights goes dark once it leaves.
+        park()
+        first = frame(window, receipt, "switcher-01-pointer-away", unlit, started)
         quiet("idle on an empty host", 2)
         # R lists them again over a new link, which starts once the last one has ended.
         press("r")
