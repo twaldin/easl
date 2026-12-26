@@ -6,7 +6,7 @@ use super::{
     CardText, DETAIL, Viewer, ZoomText, drawing_toolbar::Tip, icons::{self, Icon}, pixels, terminal_view,
 };
 use crate::palette::{HEADER, HIGHLIGHT, MUTED, rgb};
-use easl_desktop::{BoardObject, Frame, Kind};
+use easl_desktop::{BoardObject, Frame, Kind, ShapeKind};
 use gpui::{AnyElement, Context, Div, Pixels, SharedString, Stateful, div, prelude::*, px, relative};
 use std::borrow::Cow;
 
@@ -45,6 +45,14 @@ pub(super) fn mark(object: &BoardObject, terminal: Option<&terminal_view::Card<'
         Kind::Video => icons::VIDEO,
         Kind::Diagram => icons::DIAGRAM,
         Kind::Question => icons::QUESTION,
+        Kind::Group => icons::GROUP,
+        Kind::Arrow => icons::ARROW,
+        Kind::Shape => match object.shape().map(|shape| shape.kind) {
+            Some(ShapeKind::Ellipse) => icons::ELLIPSE,
+            Some(ShapeKind::Text) => icons::TEXT,
+            Some(ShapeKind::Ink) => icons::DRAW,
+            _ => icons::RECTANGLE,
+        },
         _ => icons::NOTE,
     };
     (icon, MUTED)

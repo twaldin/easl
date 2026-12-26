@@ -6644,6 +6644,11 @@ def go_to_state(window, image):
                 focused=focused[0] if focused else None)
 
 
+def dialog_open(window, image):
+    """Whether a dialog, or the field of Go to or Find, is over the board."""
+    return scrimmed(window, image) or go_to_state(window, image) is not None
+
+
 def switcher_state(window, image):
     """The open board switcher's panel, its filter, and its rows top to bottom as drawn, with the row the cursor is on
     and those that say Active; None when it is closed.
@@ -7331,7 +7336,7 @@ OTHER_BOARD = "brd_07e40000000000000000"
 OTHER_CARDS = [card("obj_other", "note", (40, 40, 300, 160), 1, 1, title="Another window", markdown="It takes keys.")]
 # The inspector as src/inspector.rs draws it: a panel INSPECTOR_WIDTH wide, or the window's width less its 12 px margins
 # if that is less, centered, with its top edge INSPECTOR_TOP below the window's, over the scrim of the switcher and of
-# Find, which draws its panel as the switcher does.
+# Find, which draws its panel as Go to does.
 INSPECTOR_TOP = 40
 INSPECTOR_WIDTH = 640
 # All that the viewer may send while it finds, inspects, copies, and switches boards.
@@ -7435,13 +7440,14 @@ CONVOY_CARDS = [
     *(card(id, "note", (n % 30 * 400, n // 30 * 300, 300, 200), n + 1, 1, title=f"member {n}", markdown="")
       for n, id in enumerate(CONVOY_MEMBERS)),
 ]
-FIND_RSS_KIB = 4 * 1024
+# Find draws ten rows with their icons, for which GPUI makes room in another texture.
+FIND_RSS_KIB = 5 * 1024
 # As the review of Find found it: 599 cancelled asks that name one terminal, whose name is 128 KiB, by `asker.tile`, and
 # no name of their own. Find copied the terminal's name into each ask's entry, and the viewer's resident memory grew by
 # 78 MiB as Find opened. Each ask is 10 px taller than the one before it, by tens, so that the selection ring's height
-# tells which one Enter selects once Page Down and Page Up have moved the cursor FIND_PAGE rows at a time, the rows that
-# Find's list shows whole, as src/find.rs has it: 336 px of 46 px rows. The viewer drew all the asks anew for each key,
-# which took the window's thread 98 to 161 ms; it may take VOYAGER_UI_MS.
+# tells which one Enter selects once Page Down and Page Up have moved the cursor FIND_PAGE rows at a time, one less than
+# Find's list shows, as src/find.rs has it. The viewer drew all the asks anew for each key, which took the window's
+# thread 98 to 161 ms; it may take VOYAGER_UI_MS.
 VOYAGER_BOARD = "brd_5a11ed00000000000000"
 VOYAGER_NAME = "W" * (128 * 1024) + " voyager"
 VOYAGER_CARDS = [
@@ -7451,7 +7457,7 @@ VOYAGER_CARDS = [
            question=f"Ask {n}?", status="cancelled", asker={"tile": "obj_voyager"})
       for n in range(599)),
 ]
-FIND_PAGE = 7
+FIND_PAGE = 9
 VOYAGER_UI_MS = 20
 # As the review of the inspector found it: once the host cancelled and archived an ask under the sheet, the sheet lost
 # who asked it, and Copy took only its question, though board.get still had its asker, option and reason. The sheet
@@ -7625,14 +7631,14 @@ def prove_request_limit(box, stack, viewer, saved, receipt):
         frame(window, receipt, name, check, started)
 
     def board(image):
-        require(not scrimmed(window, image), "a dialog is open")
+        require(not dialog_open(window, image), "a dialog is open")
         headers = sum(match(rgb, "header") for rgb in image.crop((0, 0, window.width, window.canvas_height))
                       .reduce(4).getdata())
         require(headers >= 200, f"the saved board shows {headers} sampled header pixels")
         return dict(header_samples=headers)
 
     def found(image):
-        state = switcher_state(window, image)
+        state = go_to_state(window, image)
         require(state is not None and len(state["rows"]) == 1, "Find does not show one row")
         return dict(rows=state["rows"])
 
@@ -7767,7 +7773,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             centered on the canvas, or `offset` px from its center, for "centered", one (w, h) px and so centered for a
             pair, or any for "any"."""
             def check(image):
-                require(not scrimmed(window, image), "a dialog is open")
+                require(not dialog_open(window, image), "a dialog is open")
                 if tile_pixel is not None:
                     require(match(image.getpixel(tile_pixel), "body"), "the fitted tile has not painted")
                 ring = canvas_outline(image, window.width, window.canvas_height)
@@ -7792,13 +7798,13 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             """Capture until Find shows `rows` rows, or any number for None, with the cursor on row `focused`, on a
             neutral panel, and with typed text in its filter if `filtered`, or none if it is False."""
             def check(image):
-                state = switcher_state(window, image)
+                state = go_to_state(window, image)
                 require(state is not None, "Find is closed")
                 require(rows is None or len(state["rows"]) == rows, f"{len(state['rows'])} rows, expected {rows}")
                 require(state["focused"] == focused, f"the cursor is on row {state['focused']}, expected {focused}")
-                left, top, right, bottom = panel = tuple(state["panel"])
-                # What is under it shows through its edge.
-                require(tinted(image, (left + 2, top + 2, right - 2, bottom - 2)) == 0, "Find's panel is tinted")
+                left, _, right, _ = state["panel"]
+                top, bottom = state["filter"]
+                require(tinted(image, (left + 2, top, right - 2, bottom)) == 0, "Find's field is tinted")
                 require(inspector_state(window, image) is None, "the inspector is open under Find")
                 ink = typed_ink(image, state)
                 require(filtered is None or (ink > 0) == filtered, f"Find's filter has {ink} pixels of typed text")
@@ -8185,7 +8191,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             require(state is not None, "the drawer is closed")
             require(state["focused"] == 0, f"the ask is not highlighted: {state}")
             require(any(option["picked"] for option in state["options"]), "A did not pick an option")
-            require(not scrimmed(window, image), "a dialog is open")
+            require(not dialog_open(window, image), "a dialog is open")
             return dict(focused=state["focused"])
 
         shot("find-23-a-answers-in-the-drawer", drawer_answering)
@@ -8290,7 +8296,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         def switched():
             require(loads(perf_board) == 1, "the perf board has not loaded")
             image = layout.check(window, layout.opens(window))
-            require(not scrimmed(window, image), "a dialog is open")
+            require(not dialog_open(window, image), "a dialog is open")
             return image
 
         until("find-33-the-switch-closes-the-inspector", proc, switched).save(
@@ -8567,14 +8573,12 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             last = {}
 
             def check(image):
-                state = switcher_state(window, image)
+                state = go_to_state(window, image)
                 require(state is not None, "Find is closed")
                 left, _, right, _ = state["panel"]
                 top, bottom = state["filter"]
-                # The field's edge, the ring's color, then its 8 px padding, along its middle.
-                ring = [x for x in range(left, right) if match(image.getpixel((x, (top + bottom) // 2)), "ring")]
-                require(len(ring) >= 2, "Find's filter has no edge")
-                area = (ring[0] + 9, top, ring[-1] - 8, bottom)
+                # Past the magnifier, up to the padding at the panel's right.
+                area = (left + 37, top, right - 12, bottom)
                 crop = image.crop(area)
                 previous, last["crop"] = last.get("crop"), crop
                 require(previous is not None and identical(previous, crop), "the filter is still changing")
@@ -8740,7 +8744,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
 
         def every_member(image):
             """Find lists the group and, after it, the members that only its title matches."""
-            state = switcher_state(window, image)
+            state = go_to_state(window, image)
             require(state is not None and len(state["rows"]) >= 5 and typed_ink(image, state) > 0,
                     "Find does not list the group's members by its title")
             return dict(panel=state["panel"], rows=state["rows"], focused=state["focused"])
@@ -8794,7 +8798,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
             """Find lists more rows than it shows, with typed text, and the cursor on the row in view of index `row`,
             -1 for the last."""
             def check(image):
-                state = switcher_state(window, image)
+                state = go_to_state(window, image)
                 require(state is not None and len(state["rows"]) >= FIND_PAGE and typed_ink(image, state) > 0,
                         "Find does not list the terminal's asks by its name")
                 focused = range(len(state["rows"]))[row]
@@ -9091,7 +9095,7 @@ class CanvasEdits:
 
     def modal(self, label, kind):
         def check(image):
-            state = switcher_state(self.window, image) if kind == "Find" else inspector_state(self.window, image)
+            state = go_to_state(self.window, image) if kind == "Find" else inspector_state(self.window, image)
             require(state is not None, f"{kind} did not open")
             return dict(modal=kind)
 
@@ -14686,7 +14690,7 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
 
         def history_kept_canvas_keys(label, *, rect=None):
             press("slash")
-            until(label, proc, lambda: require(scrimmed(window, window.capture()), "the canvas did not open Find"))
+            until(label, proc, lambda: require(go_to_state(window, window.capture()), "the canvas did not open Find"))
             press("Escape")
             look(label, entry, rect=rect, ready=True)
             require(page_keys() == {"y", "u"}, f"history sent typing to the browser: {page_keys()}")
@@ -14847,9 +14851,9 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         def shot(label, check):
             return frame(window, receipt, f"go-to-{label}", check, time.monotonic())
 
-        def picker(label, rows, *, typed=None, changed_from=(), state_of=go_to_state):
+        def picker(label, rows, *, typed=None, changed_from=()):
             def check(image):
-                state = state_of(window, image)
+                state = go_to_state(window, image)
                 require(state is not None and len(state["rows"]) == rows
                         and state["focused"] == (0 if rows else None),
                         f"expected {rows} choices with the first focused, got {state}")
@@ -14868,8 +14872,7 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         def landed(label, w, h, *, original=None, typing=False, beside=False):
             """A stop at `original`, or in the middle of the view, or where a new tile found room `beside` another."""
             def check(image):
-                require(not scrimmed(window, image) and go_to_state(window, image) is None,
-                        "a dialog still covers the board")
+                require(not dialog_open(window, image), "a dialog still covers the board")
                 dock_top = prompt_dock_top(image, window.canvas_height)
                 rect = original or ((window.width - w) / 2, (dock_top - h) / 2, w, h)
                 if beside:
@@ -14988,9 +14991,9 @@ def prove_go_to(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+bracketleft")
         landed("back-to-terminal-without-typing", w, h, original=terminal_rect)
         press("slash")
-        picker("slash-opens-find-after-back", 2, state_of=switcher_state)
+        picker("slash-opens-find-after-back", 2)
         type_text(location)
-        picker("slash-find-does-not-offer-a-file", 0, state_of=switcher_state)
+        picker("slash-find-does-not-offer-a-file", 0)
         press("Escape")
         press("ctrl+bracketright")
         landed("forward-to-note", 280, 140)

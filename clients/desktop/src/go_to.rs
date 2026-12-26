@@ -27,6 +27,7 @@ use gpui::{
 };
 use smol::channel::Sender;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     ops::Range,
     path::Path,
@@ -104,7 +105,7 @@ pub(in crate::viewer) enum Target {
 }
 
 #[derive(Clone)]
-struct Row {
+pub(super) struct Row {
     target: Target,
     mark: (Icon, u32),
     needs: Option<Reason>,
@@ -128,6 +129,16 @@ impl Row {
         }
     }
 
+    /// The tile of `object`, which `query` found.
+    pub(super) fn tile(object: &BoardObject, mark: (Icon, u32), title: String, detail: String, query: &str) -> Self {
+        Self {
+            mark,
+            lit: [held(&title, query), held(&detail, query)],
+            detail: detail.into(),
+            ..Self::new(Target::Tile(object.id.clone()), mark.0, title, object.kind.name().to_owned())
+        }
+    }
+
     /// A file, by its name and then its folder.
     fn file(path: &str, lit: &[usize], lines: Option<&Lines>, kind: &'static str) -> Self {
         let name = path.rfind('/').map_or(0, |slash| slash + 1);
@@ -148,6 +159,48 @@ impl Row {
             lit: [lit[split..].iter().map(|at| at - name).collect(), lit[..split].to_vec()],
             ..Self::new(Target::File(path.to_owned(), lines.cloned()), icon, title, kind)
         }
+    }
+
+    fn draw(&self, current: bool, session: u64, chrome: ChromeTextSize, cx: &Context<Viewer>) -> AnyElement {
+        let target = self.target.clone();
+        let muted = |size| div().text_size(chrome.px(size)).text_color(rgb(MUTED));
+        div()
+            .flex()
+            .items_center()
+            .gap(chrome.px(8.))
+            .w_full()
+            .h(chrome.px(ROW))
+            .px_2()
+            .rounded(style::control())
+            .cursor_pointer()
+            .when(current, |row| row.bg(rgb(HIGHLIGHT)))
+            .hover(|row| row.bg(rgb(HIGHLIGHT)))
+            .child(self.mark.0.draw(chrome.px(16.), self.mark.1))
+            .children(self.needs.map(|reason| {
+                div().flex_none().px(chrome.px(6.)).rounded(px(4.)).bg(tint(reason.color(), 0x2e)).text_color(rgb(reason.color()))
+                    .text_size(chrome.px(11.)).font_weight(gpui::FontWeight::MEDIUM).child(needs(reason).0)
+            }))
+            .child(div().min_w_0().truncate().child(marked(&self.title, &self.lit[0])))
+            .child(match self.target {
+                // The folders next to the file tell files of one name apart.
+                Target::File(..) => muted(12.).overflow_hidden().whitespace_nowrap().text_ellipsis_start(),
+                _ => muted(12.).truncate(),
+            }.flex_1().min_w_0().child(marked(&self.detail, &self.lit[1])))
+            .child(muted(11.).flex_none().max_w(chrome.px(160.)).truncate().child(self.kind.clone()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 1 {
+                        let beside = viewer.find.as_ref().is_some_and(Find::is_go_to) && super::beside(event.modifiers);
+                        viewer.choose_destination(session, &target, beside, window, cx);
+                        // The second press may now hit the canvas instead of the row.
+                        viewer.overlay_click = viewer.find.is_none();
+                        cx.notify();
+                    }
+                }),
+            )
+            .into_any_element()
     }
 }
 
@@ -636,6 +689,19 @@ fn address(url: &str) -> (&str, &str) {
     (address, address.split(['/', '?', '#']).next().unwrap_or(address))
 }
 
+/// What a row calls `object`, which shows the file `followed` for its terminal.
+pub(super) fn named(object: &BoardObject, followed: Option<&str>) -> String {
+    match object.kind {
+        Kind::Note => object.own_title().map_or_else(|| "Empty note".into(), short_line),
+        Kind::Question => short_line(object.preview().unwrap_or("Question")),
+        Kind::Group => object.own_title().map_or_else(|| "Untitled group".into(), short_line),
+        Kind::Browser => object.own_title().or_else(|| Some(address(&object.page.as_ref()?.url).0)).map_or_else(|| "Browser".into(), short_line),
+        Kind::Shape | Kind::Arrow => object.full_text().map(str::trim_start).filter(|text| !text.is_empty())
+            .map_or_else(|| object.kind.name().to_owned(), short_line),
+        _ => short_line(&tile_frame::name(object, followed)),
+    }
+}
+
 impl Viewer {
     pub(in crate::viewer) fn open_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.open_field(false, window, cx)
@@ -775,13 +841,6 @@ impl Viewer {
             .filter_map(|object| Some((inside(&live_code_path(object, &scene.root)?, &scene.root), object.id.clone())))
             .collect();
         let items = attention::items(scene);
-        let named = |object: &BoardObject| match object.kind {
-            Kind::Note => object.own_title().map_or_else(|| "Empty note".into(), short_line),
-            Kind::Question => short_line(object.preview().unwrap_or("Question")),
-            Kind::Group => object.own_title().map_or_else(|| "Untitled group".into(), short_line),
-            Kind::Browser => object.own_title().or_else(|| Some(address(&object.page.as_ref()?.url).0)).map_or_else(|| "Browser".into(), short_line),
-            _ => short_line(&tile_frame::name(object, self.code.follow_title(object))),
-        };
         let mut listed: Vec<&BoardObject> = scene.objects.iter()
             .filter(|object| !matches!(object.kind, Kind::Shape | Kind::Arrow) && !object.archived() && object.drawable_frame().is_some())
             .collect();
@@ -790,7 +849,7 @@ impl Viewer {
                 .then(a.frame.y.total_cmp(&b.frame.y))
                 .then(a.frame.x.total_cmp(&b.frame.x))
         });
-        let names: Vec<String> = listed.iter().map(|object| named(object)).collect();
+        let names: Vec<String> = listed.iter().map(|object| named(object, self.code.follow_title(object))).collect();
         let mut count: HashMap<&str, usize> = HashMap::new();
         for name in &names {
             *count.entry(name).or_default() += 1;
@@ -829,13 +888,8 @@ impl Viewer {
                 }
                 _ => (!alone).then(|| groups.get(object.id.as_str()).copied()).flatten().map(short_line),
             };
-            let row = Row::new(Target::Tile(object.id.clone()), icons::GROUP, name.clone(), object.kind.name().to_owned());
-            let card = self.terminals.card(&object.id);
-            let mut place = Place::new(Row {
-                mark: if object.kind == Kind::Group { row.mark } else { tile_frame::mark(object, card.as_ref()) },
-                detail: detail.unwrap_or_default().into(),
-                ..row
-            });
+            let mark = tile_frame::mark(object, self.terminals.card(&object.id).as_ref());
+            let mut place = Place::new(Row::tile(object, mark, name.clone(), detail.unwrap_or_default(), ""));
             let at = items.iter().position(|item| item.id() == object.id);
             if let Some(item) = at.map(|at| &items[at]) {
                 place.row.needs = Some(item.reason);
@@ -1404,55 +1458,11 @@ impl Find {
         self.scroll.scroll_to_item(self.cursor, ScrollStrategy::Nearest);
     }
 
-    fn go_to_rows(&self, range: Range<usize>, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Vec<AnyElement> {
-        let Some(go_to) = &self.go_to else { return Vec::new() };
-        let session = self.session;
-        range.filter_map(|index| Some((index, go_to.rows.get(index)?)))
-            .map(|(index, row)| {
-                let target = row.target.clone();
-                let muted = |size| div().text_size(chrome.px(size)).text_color(rgb(MUTED));
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(chrome.px(8.))
-                    .w_full()
-                    .h(chrome.px(ROW))
-                    .px_2()
-                    .rounded(style::control())
-                    .cursor_pointer()
-                    .when(index == self.cursor, |row| row.bg(rgb(HIGHLIGHT)))
-                    .hover(|row| row.bg(rgb(HIGHLIGHT)))
-                    .child(row.mark.0.draw(chrome.px(16.), row.mark.1))
-                    .children(row.needs.map(|reason| {
-                        div().flex_none().px(chrome.px(6.)).rounded(px(4.)).bg(tint(reason.color(), 0x2e)).text_color(rgb(reason.color()))
-                            .text_size(chrome.px(11.)).font_weight(gpui::FontWeight::MEDIUM).child(needs(reason).0)
-                    }))
-                    .child(div().min_w_0().truncate().child(marked(&row.title, &row.lit[0])))
-                    .child(match row.target {
-                        // The folders next to the file tell files of one name apart.
-                        Target::File(..) => muted(12.).overflow_hidden().whitespace_nowrap().text_ellipsis_start(),
-                        _ => muted(12.).truncate(),
-                    }.flex_1().min_w_0().child(marked(&row.detail, &row.lit[1])))
-                    .child(muted(11.).flex_none().max_w(chrome.px(160.)).truncate().child(row.kind.clone()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if event.click_count == 1 {
-                                viewer.choose_destination(session, &target, super::beside(event.modifiers), window, cx);
-                                // The second press may now hit the canvas instead of the row.
-                                viewer.overlay_click = viewer.find.is_none();
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .into_any_element()
-            })
-            .collect()
-    }
-
-    pub(super) fn render_go_to(&self, go_to: &GoTo, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
-        let count = go_to.rows.len();
+    /// The field with `hint` until something is typed and `right` at its end, over its `count` rows and what it `says`.
+    pub(super) fn palette(
+        &self, hint: &'static str, right: Option<String>, count: usize, says: Option<SharedString>, chrome: ChromeTextSize,
+        cx: &Context<Viewer>,
+    ) -> Div {
         let field = div()
             .relative()
             .flex()
@@ -1463,25 +1473,20 @@ impl Find {
             .px(px(style::INSET + 8.))
             .text_size(chrome.px(15.))
             .child(icons::SEARCH.draw(chrome.px(16.), MUTED))
-            .child(text_input::render(
-                &self.query, self.composition.composing(), true, if go_to.files_only { "Open file…" } else { "Go to…" },
-            ).flex_1())
+            .child(text_input::render(&self.query, self.composition.composing(), true, hint).flex_1())
+            .children(right.map(|right| div().flex_none().text_size(chrome.px(11.)).text_color(rgb(MUTED)).child(right)))
             .child(super::super::input_handler(cx));
         let list = (count > 0).then(|| {
             uniform_list(
-                "go-to",
+                "found",
                 count,
-                cx.processor(|viewer: &mut Viewer, range: Range<usize>, _, cx| {
-                    let chrome = viewer.chrome_text();
-                    viewer.find.as_ref().map_or_else(Vec::new, |find| find.go_to_rows(range, chrome, cx))
-                }),
+                cx.processor(|viewer: &mut Viewer, range: Range<usize>, _, cx| viewer.found_rows(range, cx)),
             )
             .h(chrome.px(ROW * count.min(PAGE) as f32))
             .min_h_0()
             .track_scroll(&self.scroll)
         });
-        let says = go_to.code.says().map(|says| SharedString::from(says.to_owned())).or_else(|| go_to.says.clone())
-            .map(|says| div().flex_none().h(chrome.px(ROW)).px_2().flex().items_center().text_color(rgb(MUTED)).child(says));
+        let says = says.map(|says| div().flex_none().h(chrome.px(ROW)).px_2().flex().items_center().text_color(rgb(MUTED)).child(says));
         let panel = div()
             .max_w(chrome.px(WIDTH))
             .text_size(chrome.px(13.))
@@ -1491,6 +1496,26 @@ impl Find {
                 div().flex().flex_col().min_h_0().p(px(style::INSET)).border_t_1().border_color(rgb(HAIRLINE)).children(list).children(says)
             }));
         popup(panel, TOP, cx, Viewer::dismiss_find)
+    }
+
+    pub(super) fn render_go_to(&self, go_to: &GoTo, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
+        let hint = if go_to.files_only { "Open file…" } else { "Go to…" };
+        let says = go_to.code.says().map(|says| SharedString::from(says.to_owned())).or_else(|| go_to.says.clone());
+        self.palette(hint, None, go_to.rows.len(), says, chrome, cx)
+    }
+}
+
+impl Viewer {
+    fn found_rows(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+        let (Some(find), Some(scene)) = (&self.find, &self.scene) else { return Vec::new() };
+        let chrome = self.chrome_text();
+        range.filter_map(|at| {
+            let row = match &find.go_to {
+                Some(go_to) => Cow::Borrowed(go_to.rows.get(at)?),
+                None => Cow::Owned(find.row(self, scene, at)?),
+            };
+            Some(row.draw(at == find.cursor, find.session, chrome, cx))
+        }).collect()
     }
 }
 

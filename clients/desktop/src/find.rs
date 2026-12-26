@@ -1,34 +1,26 @@
 //! Find: a palette over the board that lists the objects whose title, kind, ID, group, agent, or
-//! text holds what is typed, best first, and jumps to the one chosen.
+//! text holds what is typed, best first, and jumps to the one chosen. It looks as Go to does.
 
 #[path = "go_to.rs"]
 mod go_to;
 
-use super::{ChromeTextSize, LIST_ROW, PriorInput, Viewer, chrome_heading, field, focus, list_row, modal, nav_history, no_rows, short_line};
+use super::{ChromeTextSize, PriorInput, Viewer, focus, nav_history, note_markdown, short_line, tile_frame};
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::{MUTED, rgb};
 use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
 use easl_desktop::{Ask, Asked, BoardObject, Kind, Scene};
 pub(super) use go_to::BoardFiles;
-use go_to::{GoTo, Target};
-use gpui::{
-    AnyElement, Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, ScrollStrategy,
-    UniformListScrollHandle, Window, div, prelude::*, uniform_list,
-};
+use go_to::{GoTo, Row, Target};
+use gpui::{Context, Div, Keystroke, Modifiers, ScrollStrategy, UniformListScrollHandle, Window};
 use std::collections::HashMap;
 use std::ops::Range;
 
 /// The most matches Find lists: plenty to choose from. It lays out only the rows in view.
 const ROWS: usize = 50;
-/// The gap under each row.
-const ROW_GAP: f32 = 4.;
-/// The most height of the rows' list, which scrolls.
-const LIST_HEIGHT: f32 = 336.;
-/// The most of a row's line under its title that it puts together, in bytes: more than it shows.
+/// The most of what a row says after its title that it puts together, in bytes: more than it shows.
 const DETAIL_BYTES: usize = 400;
-/// How many rows the list shows whole: as far as Page Up and Page Down move the cursor.
-const PAGE: usize = (LIST_HEIGHT / (LIST_ROW + ROW_GAP)) as usize;
+/// How far Page Up and Page Down move the cursor: a row short of what the list shows.
+const PAGE: usize = go_to::PAGE - 1;
 
 /// What Find matches an object by, folded by `fold`: its title, and the rest of what it says but the
 /// titles of the groups it is a member of, which it matches by those groups' own entries, and a
@@ -331,7 +323,7 @@ fn held_words(text: &str, query: &str) -> Vec<bool> {
 }
 
 /// The line of `object`'s body that its row shows: the first that holds a word of `query`, folded
-/// as the query is, else its first. It finds the line, and its row shows the line as written.
+/// as the query is. It finds the line, and its row shows the line as written.
 fn snippet(object: &BoardObject, query: &str) -> Option<usize> {
     let lines = &object.body()?.lines;
     let mut folded = String::new();
@@ -342,7 +334,6 @@ fn snippet(object: &BoardObject, query: &str) -> Option<usize> {
             fold_into(&mut folded, line);
             query.split_whitespace().any(|word| folded.contains(word))
         })
-        .or((!lines.is_empty()).then_some(0))
 }
 
 /// `text` as Find matches it: each character folded alone, to its full case folding in Unicode's
@@ -719,8 +710,7 @@ impl Find {
         let Some(last) = self.count().checked_sub(1) else {
             return;
         };
-        let page = if self.is_go_to() { go_to::PAGE - 1 } else { PAGE };
-        self.go_to_row(if previous { self.cursor.saturating_sub(page) } else { (self.cursor + page).min(last) });
+        self.go_to_row(if previous { self.cursor.saturating_sub(PAGE) } else { (self.cursor + PAGE).min(last) });
     }
 
     fn go_to_row(&mut self, row: usize) {
@@ -731,128 +721,64 @@ impl Find {
         self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
     }
 
-    /// The line under the title of the object of `found`: its kind, the title of each group it
-    /// is a member of, and the line of its body that holds what is typed, as far as the row
-    /// might show.
-    fn detail(&self, scene: &Scene, found: &Found) -> String {
+    /// What the row of `found` says after its `title`: the line of its body that holds what is typed, who
+    /// asks, and the title of each group it is a member of, as far as the row might show.
+    fn detail(&self, scene: &Scene, found: &Found, title: &str) -> String {
         let object = &scene.objects[found.index];
+        let line = found.line.and_then(|line| object.body()?.lines.get(line)).map(|line| {
+            let line = short_line(line.trim_start());
+            if object.kind == Kind::Note { unmarked(&line) } else { line }
+        });
+        let asker = scene.asked(object).and_then(|asked| asked.asker).map(short_line);
         let groups = self
             .member_of(&self.entries[found.index])
             .iter()
-            .map(|&group| scene.objects[group as usize].title());
-        let line = found.line.and_then(|line| object.body()?.lines.get(line));
-        let mut detail = object.kind.as_str().to_owned();
-        for part in groups.chain(line.map(|line| &**line)) {
+            .map(|&group| short_line(scene.objects[group as usize].title()));
+        let mut detail = String::new();
+        for part in line.filter(|line| line != title).into_iter().chain(asker).chain(groups) {
             if detail.len() >= DETAIL_BYTES {
                 break;
             }
-            detail.push_str("   ·   ");
-            detail.push_str(&short_line(part));
+            if !detail.is_empty() {
+                detail.push_str("   ·   ");
+            }
+            detail.push_str(&part);
         }
         detail
     }
 
-    /// Find's rows `range`, of its matches and, past them, how many more match: only those that
-    /// show, so that what it lays out and draws stays the same however many match.
-    fn rows(&self, scene: &Scene, range: Range<usize>, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Vec<AnyElement> {
-        range
-            .map(|row| {
-                let Some(found) = self.matches.get(row) else {
-                    let more = self.found - self.matches.len();
-                    return no_rows(format!("{more} more: type to narrow")).text_size(chrome.px(13.)).into_any_element();
-                };
-                let object = &scene.objects[found.index];
-                let title = scene.asked(object).map_or_else(|| short_line(object.title()), |asked| super::question::asks(&asked));
-                let detail = self.detail(scene, found);
-                let destination = Target::Tile(object.id.clone());
-                let session = self.session;
-                div()
-                    .pb(chrome.px(ROW_GAP))
-                    .child(
-                        list_row(row == self.cursor)
-                            .h(chrome.px(LIST_ROW))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(chrome.px(13.))
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(chrome.px(11.))
-                                            .text_color(rgb(MUTED))
-                                            .child(detail),
-                                    ),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    if event.click_count == 1 {
-                                        viewer.choose_destination(session, &destination, false, window, cx);
-                                        // The second press may now hit the canvas instead of the row.
-                                        viewer.overlay_click = viewer.find.is_none();
-                                        cx.notify();
-                                    }
-                                }),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect()
+    /// Find's row `at`, one of its matches.
+    fn row(&self, viewer: &Viewer, scene: &Scene, at: usize) -> Option<Row> {
+        let found = self.matches.get(at)?;
+        let object = &scene.objects[found.index];
+        let title = go_to::named(object, viewer.code.follow_title(object));
+        let detail = self.detail(scene, found, &title);
+        let mark = tile_frame::mark(object, viewer.terminals.card(&object.id).as_ref());
+        Some(Row::tile(object, mark, title, detail, self.query.text()))
     }
 
     pub(super) fn render(&self, scene: &Scene, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
         if let Some(go_to) = &self.go_to {
             return self.render_go_to(go_to, chrome, cx);
         }
-        let objects = &scene.objects;
-        let rows = if self.found == 0 {
-            no_rows(if objects.is_empty() { "Board is empty" } else { "No matching objects" }.into())
-            .text_size(chrome.px(13.))
-            .into_any_element()
-        } else {
-            let count = self.matches.len()
-                + usize::from(self.found > self.matches.len());
-            uniform_list(
-                "found",
-                count,
-                cx.processor(|viewer: &mut Viewer, range: Range<usize>, _, cx| {
-                    match (&viewer.find, &viewer.scene) {
-                        (Some(find), Some(scene)) => find.rows(scene, range, viewer.chrome_text(), cx),
-                        _ => Vec::new(),
-                    }
-                }),
-            )
-            // As tall as its rows, each with the gap under it, up to seven and a bit of them.
-            .h(chrome.px((count as f32 * (LIST_ROW + ROW_GAP)).min(LIST_HEIGHT)))
-            .min_h_0()
-            .track_scroll(&self.scroll)
-            .into_any_element()
+        let of = scene.objects.len();
+        let count = (!self.query.text().trim().is_empty()).then(|| format!("{} of {of}", self.found));
+        let says = match self.found - self.matches.len() {
+            _ if of == 0 => Some("Board is empty".into()),
+            _ if self.found == 0 => Some("No matches".into()),
+            0 => None,
+            more => Some(format!("{more} more").into()),
         };
-        let count = div()
-            .flex_none()
-            .text_size(chrome.px(11.))
-            .text_color(rgb(MUTED))
-            .child(format!("{} of {}", self.found, objects.len()));
-        let panel = div()
-            .max_w(chrome.px(480.))
-            .text_size(chrome.px(15.))
-            .child(chrome_heading(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Find on Board"), chrome))
-            .child(
-                field(&self.query, self.composition.composing(), "Title, kind, group, agent or text", chrome, cx)
-                    .justify_between()
-                    .gap_2()
-                    .child(count),
-            )
-            .child(rows);
-        modal(panel, 56., cx, Viewer::dismiss_find)
+        self.palette("Find tiles…", count, self.matches.len(), says, chrome, cx)
     }
+}
+
+/// `line` of a note without the marks that its tile does not show.
+fn unmarked(line: &str) -> String {
+    note_markdown::written(line, line.starts_with('|')).into_iter()
+        .filter(|(_, style)| style & note_markdown::MARK == 0)
+        .map(|(range, _)| &line[range])
+        .collect()
 }
 
 impl Viewer {
@@ -2272,8 +2198,8 @@ mod tests {
         assert!(!mooring.text.contains("lane"));
         assert_eq!(find.groups.len(), 2);
         assert_eq!(
-            find.detail(&scene, &find.matches[0]),
-            "note   ·   Amberlane   ·   Cobaltlane"
+            find.detail(&scene, &find.matches[0], ""),
+            "Amberlane   ·   Cobaltlane"
         );
         typed(&mut find, &scene, "amberlane cobaltlane zebra");
         assert_eq!(find.found, 0);
@@ -2298,8 +2224,8 @@ mod tests {
             find.member_of(&find.entries[find.matches[0].index]).len(),
             40
         );
-        let detail = find.detail(&scene, &find.matches[0]);
-        assert!(detail.starts_with("note   ·   00ggg"));
+        let detail = find.detail(&scene, &find.matches[0], "");
+        assert!(detail.starts_with("00ggg"));
         assert!(
             detail.len() < DETAIL_BYTES + "   ·   ".len() + 200,
             "{}",
@@ -2364,7 +2290,8 @@ mod tests {
                 &Found {
                     index: 1,
                     line: None
-                }
+                },
+                ""
             )
             .len()
                 < DETAIL_BYTES
@@ -2567,10 +2494,10 @@ mod tests {
         );
         let mut find = Find::new(&scene);
         for (query, best, line, shown) in [
-            ("STRASSE", 3, 1, "ΐ then Straße"),
-            ("ΟΣ", 1, 2, "ΟΣΑ last"),
-            ("ΐ ΟΣ", 2, 1, "ΐ then Straße"),
-            ("ΐss", 0, 0, "first line"),
+            ("STRASSE", 3, Some(1), "ΐ then Straße"),
+            ("ΟΣ", 1, Some(2), "ΟΣΑ last"),
+            ("ΐ ΟΣ", 2, Some(1), "ΐ then Straße"),
+            ("ΐss", 0, None, ""),
         ] {
             assert_eq!(
                 rank(&find.entries[0], &fold(query), |_| false),
@@ -2578,10 +2505,10 @@ mod tests {
                 "{query}"
             );
             typed(&mut find, &scene, query);
-            assert_eq!(find.matches[0].line, Some(line), "{query}");
+            assert_eq!(find.matches[0].line, line, "{query}");
             assert_eq!(
-                find.detail(&scene, &find.matches[0]),
-                format!("note   ·   {shown}"),
+                find.detail(&scene, &find.matches[0], ""),
+                shown,
                 "{query}"
             );
         }

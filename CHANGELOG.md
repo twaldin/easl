@@ -63,6 +63,7 @@ Each version's section is its GitHub release's notes.
 - With large text, the sheet that connects Easl Desktop to a machine keeps its buttons and its list inside it in a small window.
 - **Stage**, **Unstage** and **Discard** in a Changes tile of Easl Desktop can be clicked in one file right after another. Git does them in turn, and a header says **Staging…** until its own is done. Before, a click while Git was busy did nothing.
 - **Commit or Ref…** in a Changes tile of Easl Desktop asks for the ref at once, also while the board still saves the edit before it. It did nothing then, and the ref that you typed ran as shortcuts.
+- **Find** (Ctrl+F) in Easl Desktop looks like **Go to**: one line for each tile, with its icon and the line that was found, over a board that stays bright.
 - A formula in a note of Easl Desktop shows its subscripts whole. Their lower ends were cut off.
 - The color bar of Easl Desktop shows the color and the fill of the drawing that is selected.
 

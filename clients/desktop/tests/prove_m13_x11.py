@@ -23,7 +23,7 @@ import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 import prove_m12_x11 as m12
 from prove_x11 import (
-    SIGNALS, TERMINAL_PROMPT, THEME, TILE_HEADER, LiveWire, PerfBoard, Window, cpu_ms, identical, interrupts,
+    SIGNALS, TERMINAL_PROMPT, THEME, TILE_HEADER, LiveWire, PerfBoard, Window, cpu_ms, go_to_state, identical, interrupts,
     isolate, load_factor, match, owned_terminal_board, owned_terminal_pid, record, require, rpc, sha256,
     software_display, terminal_damage, terminal_glyphs, until,
 )
@@ -403,8 +403,12 @@ def prove_jumps(proof, source, target):
     proof.home()
     proof.press("slash")
     proof.type("Quartz")
-    proof.shot("find-result", lambda im: dict(
-        result=m11.words(im, (230, 64, win.width - 230, 195), "Quartz destination")))
+    def found(im):
+        state = go_to_state(win, im)
+        require(state and state["rows"], "Find shows no match")
+        return dict(find=state)
+
+    proof.shot("find-result", found)
     _, _, w, h = proof.rect(target)
     require(proof.camera[0] == 1, "jump fixture does not fit at 100%")
     landed = (win.width / 2 - w / 2, win.canvas_height / 2 - h / 2, w, h)
