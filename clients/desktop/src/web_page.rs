@@ -337,6 +337,8 @@ pub(super) struct Drawn {
     pub(super) label: Option<SharedString>,
     pub(super) memory: Memory,
     pub(super) scrollers: Vec<Scroller>,
+    /// Whether the page can look otherwise later though its tile stays as it is.
+    pub(super) moves: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -452,6 +454,15 @@ impl Object {
 
     fn view(&self, size: [f64; 2], scale: Option<f64>) -> View {
         View::new(size.map(|side| side / self.zoom), scale.map(|scale| scale * self.zoom))
+    }
+
+    /// Whether something in the page can change it later: a script that goes on, or a file that it reads.
+    fn moves(&self) -> bool {
+        const LATER: [&str; 11] = [
+            "setInterval", "setTimeout", "requestAnimationFrame", "fetch(", "XMLHttpRequest", "EventSource", "WebSocket",
+            "canvasKit.excerpt", "http-equiv", "src=", "<link",
+        ];
+        matches!(&self.body, Body::Html(page) if LATER.iter().any(|later| page.html.contains(later)))
     }
 
     fn allow(&self) -> &[String] {
@@ -1237,11 +1248,11 @@ pub(super) async fn still(
     looks: Receiver<()>, label: impl Fn(SharedString),
 ) -> Result<Option<Drawn>, Fault> {
     let object = Object::load(&source).await?;
-    let (rev, key) = (object.rev, object.key(source.size));
+    let (rev, key, moves) = (object.rev, object.key(source.size), object.moves());
     let view = object.view(source.size, Some(scale));
     let size = view.size;
     if known == Some(key) {
-        return Ok(Some(Drawn { rev, key, image: None, whole: true, size, label: None, memory, scrollers: Vec::new() }));
+        return Ok(Some(Drawn { rev, key, image: None, whole: true, size, label: None, memory, scrollers: Vec::new(), moves }));
     }
     let html = matches!(object.body, Body::Html(_));
     let opened = open(engine.lease(display).await?, source, object, view, memory, None, label).await?;
@@ -1276,7 +1287,7 @@ pub(super) async fn still(
     if html && !whole && empty(&image) {
         return Err(Fault::Slow);
     }
-    Ok(Some(Drawn { rev, key, image: Some(image), whole, size, label, memory, scrollers }))
+    Ok(Some(Drawn { rev, key, image: Some(image), whole, size, label, memory, scrollers, moves }))
 }
 
 /// A tile's page, for a picture of its board.
@@ -1593,6 +1604,7 @@ async fn leave(session: &Session) -> Result<(Drawn, bool), Fault> {
         label: None,
         memory,
         scrollers: scrolled.parts,
+        moves: object.moves(),
     };
     Ok((drawn, scrolled.only && !session.touched.load(Ordering::SeqCst)))
 }
