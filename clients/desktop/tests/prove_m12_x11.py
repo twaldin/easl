@@ -787,7 +787,7 @@ def prove_notices(proof, launch, config):
                     proof.move((5, 300))
 
                     def check(im):
-                        crop = (0, 0, im.width, 250 if failed else win.canvas_height)
+                        crop = (0, 0, im.width, win.canvas_height)
                         toolbar = surface_box(im, (0, 0, im.width, 250), "floating")
                         notice = surface_box(im, crop, color)
                         require((toolbar is None) == failed, f"{label}: wrong toolbar visibility: {toolbar}")

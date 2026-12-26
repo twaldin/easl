@@ -342,7 +342,7 @@ Find, **Go to Next Needs-You**, and links to board objects give the destination 
 
 Each tile has a zoom of its own for what it holds: a terminal, code, changes, note, question, HTML, browser or diagram tile, or a text shape, from 25% to 800%. The tile keeps its size. A terminal gets more or fewer columns and rows, and a page or a note wraps again.
 
-- **Wheel**: hold Ctrl+Alt (Cmd+Option on macOS) and turn the wheel over the tile. Code, changes, notes and questions zoom around the pointer; a page and a terminal keep their top. Nothing else on the board moves.
+- **Wheel**: hold Ctrl+Alt (Cmd+Option on macOS) and turn the wheel over the tile. It goes in steps of 5% and stops at 100% on the way past. Code, changes, notes and questions zoom around the pointer; a page and a terminal keep their top. Nothing else on the board moves.
 - **Title bar**: point at it for `− 100% +`. Click the percentage for 100%. A tile at another zoom always shows its percentage.
 - **Keys**: Ctrl+Alt+=, Ctrl+Alt+− and Ctrl+Alt+0 (Ctrl+Cmd on macOS), also while you type in the tile. Ctrl+Super works too, where the desktop leaves it to apps. In a web page, Ctrl+= and Ctrl+− (Cmd on macOS) do the same.
 - **Menu**: right-click ▸ **Content Zoom**.

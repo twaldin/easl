@@ -28,15 +28,15 @@ const REST: Duration = Duration::from_millis(1500);
 /// A wheel gesture that zooms what a tile holds. The board gets the zoom when the gesture is over.
 pub(super) struct WheelZoom {
     id: String,
-    /// What the wheel has reached, between the whole percents that show.
+    /// What the wheel has reached, between the steps that show.
     level: f64,
     sent: bool,
     _rest: Task<()>,
 }
 
-/// `level` as it shows, in whole percents.
-fn whole(level: f64) -> f64 {
-    (level * 100.).round() / 100.
+/// `level` as it shows and is saved, in steps of 5%.
+fn stepped(level: f64) -> f64 {
+    (level * 20.).round() / 20.
 }
 
 /// Where the wheel takes `level`, at least once to 100% on its way past it.
@@ -211,7 +211,7 @@ impl Viewer {
             }
         };
         let next = turned(level, delta);
-        self.show_level(&id, whole(next), at);
+        self.show_level(&id, stepped(next), at);
         let rest = cx.background_executor().timer(REST);
         self.wheel_zoom = Some(WheelZoom {
             id, level: next, sent: false,
@@ -260,7 +260,7 @@ impl Viewer {
         zoom.sent = true;
         let mut tile = Selection::default();
         tile.select(&zoom.id);
-        let level = (whole(zoom.level) * 1000.).round() as u32;
+        let level = (stepped(zoom.level) * 1000.).round() as u32;
         if self.edit_scene().is_some() {
             self.edits.queue_zoom(&tile, ContentZoom::To(level));
             self.drain_edits();
@@ -288,7 +288,7 @@ impl Viewer {
         if let Some(zoom) = &self.wheel_zoom
             && let Some(object) = scene.objects.iter_mut().find(|object| object.id == zoom.id)
         {
-            object.show_level(Some(whole(zoom.level)));
+            object.show_level(Some(stepped(zoom.level)));
         }
     }
 }
@@ -299,8 +299,9 @@ mod tests {
 
     #[test]
     fn the_wheel_stops_at_100_percent_and_at_the_ends() {
-        assert_eq!(whole(turned(1., 48.)), 1.15);
-        assert_eq!(whole((0..5).fold(1., |level, _| turned(level, 48.))), 2.);
+        assert_eq!(stepped(turned(1., 48.)), 1.15);
+        assert_eq!(stepped((0..3).fold(1., |level, _| turned(level, 48.))), 1.5);
+        assert_eq!(stepped((0..5).fold(1., |level, _| turned(level, 48.))), 2.);
         assert_eq!(turned(1.1, -48.), 1.);
         assert_eq!(turned(0.95, 48.), 1.);
         assert_eq!((turned(7.9, 480.), turned(0.26, -480.)), (8., 0.25));
