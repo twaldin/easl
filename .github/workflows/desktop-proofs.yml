@@ -75,6 +75,8 @@ jobs:
           # The proofs run in namespaces of their own, which Ubuntu keeps from programs without a profile.
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
           mkdir -p -m 1777 /tmp/.X11-unix
+          # Its first start reads the browser from a slow disk for longer than a proof waits for a page.
+          time google-chrome --headless=new --user-data-dir="$RUNNER_TEMP/chrome" --dump-dom about:blank
       - name: Prove
         run: |
           tar -xf bin.tar
