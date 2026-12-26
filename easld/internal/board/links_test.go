@@ -170,7 +170,8 @@ func TestAFileOpensRenderedOnlyFromWhereThatIsSafe(t *testing.T) {
 			t.Errorf("%s with a line opens as %s", path, got)
 		}
 	}
-	for link, target := range map[string]string{"out.html": outside, "report.pdf": filepath.Join(root, "site/Index.HTML")} {
+	opensLinkAsCode := func(link, target string) {
+		t.Helper()
 		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
 			t.Fatal(err)
 		}
@@ -178,8 +179,10 @@ func TestAFileOpensRenderedOnlyFromWhereThatIsSafe(t *testing.T) {
 			t.Errorf("%s -> %s opens as %s", link, target, got)
 		}
 	}
+	opensLinkAsCode("report.pdf", filepath.Join(root, "site/Index.HTML"))
 	// The temp directories include /tmp, where the test runs on most machines.
 	if base := RealPath(base); !insideAny(base, "/tmp", "/var/tmp") {
+		opensLinkAsCode("out.html", outside)
 		if got := b.OpensAs(outside, nil); got != model.Code {
 			t.Errorf("a page outside the board opens as %s", got)
 		}

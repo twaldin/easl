@@ -118,6 +118,8 @@ mod tests {
         assert_eq!(file_title(&there, &root, false), there, "on another computer");
     }
 
+    /// Windows has no boards of its own, and the paths of others are not on it.
+    #[cfg(unix)]
     #[test]
     fn a_mention_goes_to_the_only_agent_in_its_worktree() {
         let dir = tempfile::tempdir().unwrap();
