@@ -15,8 +15,14 @@
 <section id=stage><button id=fullscreen>Fullscreen</button></section>
 <p><button id=media>Camera and microphone</button> <button id=location>Location</button>
 <a id=download href=/browser-daily.txt>Download file</a></p>
-<p><select id=select><option>First</option><option>Second</option></select>
+<p><select id=select style="width:185px">
+  <option>First</option>
+  <optgroup label="Second group"><option disabled>Disabled</option><option>Second</option><option>Third</option></optgroup>
+</select>
 <input id=date type=date> <input id=spellcheck spellcheck=true value=mispelled></p>
+<p><select id=multi multiple size=2 aria-label="Multiple">
+  <option>One</option><option id=multi-two>Two</option>
+</select></p>
 <output id=status></output>
 <script>
   const $ = id => document.getElementById(id);

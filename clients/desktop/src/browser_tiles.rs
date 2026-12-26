@@ -1517,7 +1517,22 @@ impl Viewer {
     pub(super) fn browser_prompt(&self, object: &BoardObject, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
         let dialog = self.browsers.dialog().filter(|dialog| dialog.in_tile())?;
         self.browsers.active(dialog.ticket).filter(|job| job.shows(object))?;
-        dialog.tile_prompt(zoom, self.chrome_text(), cx)
+        dialog.tile_prompt(zoom, cx)
+    }
+
+    pub(super) fn browser_select(&self, window: &Window, cx: &Context<Self>) -> Option<gpui::Div> {
+        let dialog = self.browsers.dialog()?;
+        let anchor = dialog.select_anchor()?;
+        let target = self.current_target(dialog.ticket)?;
+        let anchor = anchor.and_then(|sides| {
+            let [x, y, w, h] = sides.map(f64::from);
+            target.shown(Frame { x, y, w, h })
+        }).unwrap_or_else(|| {
+            let point = xy(window.mouse_position());
+            let [x, y] = if target.fit.contains(point) { point } else { [target.fit.x, target.fit.y] };
+            Frame { x, y, w: 0., h: 0. }
+        });
+        dialog.select_layer(anchor, self.camera.zoom(), self.chrome_text(), window, cx)
     }
 
     pub(super) fn browser_notice(&self, object: &BoardObject, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {

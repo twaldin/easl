@@ -546,6 +546,26 @@ def daily(proof, tile, site, opened):
         opened.read_text().splitlines()[count:] == [str(folder)], "the folder was not opened"))
     proof.passed("daily_download", filename=saved.name, kept_original=True, opened_folder=True)
 
+    x, y = proof.spot(tile, "#select")
+    proof.press(tile, "#select")
+    proof.wait("an anchored list is below the field", lambda: require(
+        max(proof.window.capture().getpixel((x, y + 20))) < 160, "the list did not open below its field"))
+    proof.shot("daily-select")
+    proof.key("Down", "Return")
+    proof.wait("Down skips the disabled option", lambda: require(
+        proof.eval(tile, "document.querySelector('#select').value") == "Second", "Down missed Second"))
+    proof.press(tile, "#select")
+    proof.key("t", "Escape")
+    require(proof.eval(tile, "document.querySelector('#select').value") == "Second", "Escape changed the choice")
+    proof.press(tile, "#select")
+    proof.key("t", "Return")
+    proof.wait("first letters move through the list", lambda: require(
+        proof.eval(tile, "document.querySelector('#select').value") == "Third", "t missed Third"))
+    proof.press(tile, "#multi-two")
+    proof.wait("multiple lists work in the page", lambda: require(
+        proof.eval(tile, "document.querySelector('#multi').value") == "Two", "no native multiple selection"))
+    proof.passed("daily_select", anchored=True, skips_disabled=True, typeahead=True, multiple=True)
+
     proof.press(tile, "#spellcheck")
     proof.key("Menu", "Escape")
     proof.wait("the page has the context menu key", lambda: require(proof.eval(tile, "window.menuKey ?? false"), "board took Menu"))

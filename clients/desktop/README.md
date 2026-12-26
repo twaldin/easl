@@ -77,6 +77,8 @@ On Linux, browser tiles copy and paste text, HTML, and images through your deskt
 
 A site that needs your camera, microphone, or location can ask at the bottom of the tile. Choose **Allow** or **Don't Allow**; Tab moves between them and Enter chooses. The browser profile remembers your choice for that site. Screen sharing and site notifications are blocked.
 
+Page dropdowns open next to the field. Click an option or press Enter to pick it; use the arrow keys or type its first letter to move. Press Esc or click outside to close without picking.
+
 Files upload through your desktop's file picker. Downloads go to your Downloads folder, with a number added if the name is taken. Choose **Open Folder** in the download notice, or press Alt+Enter while the page has the keyboard.
 
 Select a browser tile and use **File ▸ Open Page in Browser** to open its address in your usual browser, or **File ▸ Save Page as PDF…** to save a page drawn by this app. **Easl ▸ Clear Browsing Data…** asks before signing you out and clearing site data and permissions for the selected tile's profile. It doesn't clear your usual browser or remove saved downloads.

@@ -121,8 +121,21 @@ pub enum DialogKind {
     Permission,
     Prompt(String),
     Login(String),
-    Select { choices: Vec<String>, selected: Option<usize> },
+    Select(SelectMenu),
     File { multiple: bool, accept: Vec<String>, take: Take },
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct SelectMenu {
+    pub choices: Vec<String>,
+    pub selected: Option<usize>,
+    /// The field's [x, y, width, height] in the page viewport.
+    pub anchor: Option<[i32; 4]>,
+    /// Start, end (exclusive) and label of each option group.
+    #[serde(default)]
+    pub groups: Vec<(usize, usize, String)>,
+    #[serde(default)]
+    pub disabled: Vec<usize>,
 }
 
 /// What a page takes of the files that the user picks for it.
@@ -789,6 +802,11 @@ struct WireDialog<'a> {
     #[serde(borrow)]
     choices: Option<Vec<WireString<'a>>>,
     selected: Option<i64>,
+    anchor: Option<[i32; 4]>,
+    #[serde(default)]
+    groups: Vec<(usize, usize, String)>,
+    #[serde(default)]
+    disabled: Vec<usize>,
     multiple: Option<bool>,
     #[serde(borrow)]
     accept: Option<Vec<WireString<'a>>>,
@@ -1316,10 +1334,13 @@ impl<'a> Session<'a> {
                     "confirm" => DialogKind::Confirm,
                     "prompt" => DialogKind::Prompt(string(dialog.text)),
                     "login" => DialogKind::Login(string(dialog.text)),
-                    "select" => DialogKind::Select {
+                    "select" => DialogKind::Select(SelectMenu {
                         choices: strings(dialog.choices),
                         selected: dialog.selected.and_then(|index| usize::try_from(index).ok()),
-                    },
+                        anchor: dialog.anchor,
+                        groups: dialog.groups,
+                        disabled: dialog.disabled,
+                    }),
                     "file" => DialogKind::File {
                         multiple: dialog.multiple.unwrap_or_default(), accept: strings(dialog.accept), take: Take::Contents,
                     },
@@ -1328,7 +1349,7 @@ impl<'a> Session<'a> {
                 if self.dialogs.len() == MAX_CONTROL_QUEUE {
                     return Err(invalid("too many open surface dialogs"));
                 }
-                self.dialogs.insert(id.clone(), matches!(kind, DialogKind::Login(_) | DialogKind::Select { .. } | DialogKind::File { .. }));
+                self.dialogs.insert(id.clone(), matches!(kind, DialogKind::Login(_) | DialogKind::Select(_) | DialogKind::File { .. }));
                 self.controls.push(output, Output::Dialog(Dialog {
                     id,
                     origin: dialog.origin.0.into_owned(),

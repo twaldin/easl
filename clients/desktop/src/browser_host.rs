@@ -15,7 +15,8 @@ use super::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::browser_surface::{
-    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, Input, Output, PageState, Picture, SurfaceNotice, Take,
+    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, Input, Output, PageState, Picture, SelectMenu,
+    SurfaceNotice, Take,
 };
 use easl_desktop::{
     BoardObject, Frame, Kind, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
@@ -2744,13 +2745,12 @@ impl Live {
                 #[derive(Deserialize)]
                 struct Menu {
                     token: u64,
-                    choices: Vec<String>,
-                    selected: i64,
+                    #[serde(flatten)]
+                    select: SelectMenu,
                 }
                 let Ok(menu) = serde_json::from_value::<Menu>(value) else { return };
                 self.forget(|pending| matches!(pending, Pending::Select { .. }));
-                let kind = DialogKind::Select { selected: usize::try_from(menu.selected).ok(), choices: menu.choices };
-                self.ask(Pending::Select { context, token: menu.token }, kind, &self.url(), String::new());
+                self.ask(Pending::Select { context, token: menu.token }, DialogKind::Select(menu.select), &self.url(), String::new());
             }
             _ => {}
         }
@@ -2846,7 +2846,7 @@ impl Live {
             DialogKind::Alert | DialogKind::Confirm | DialogKind::Permission => Fits::Yes,
             DialogKind::Prompt(_) => Fits::Text,
             DialogKind::Login(_) => Fits::Login,
-            DialogKind::Select { choices, .. } => Fits::Choice(choices.len()),
+            DialogKind::Select(menu) => Fits::Choice(menu.choices.len()),
             DialogKind::File { multiple, .. } => Fits::Files { multiple: *multiple },
         };
         let dialog = Dialog { id: id.clone(), origin, message, kind };

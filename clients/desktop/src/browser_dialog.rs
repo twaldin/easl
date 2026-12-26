@@ -1,14 +1,15 @@
-use super::{ChromeTextSize, HIGHLIGHT, PANEL, SCRIM, Viewer, browser_tiles::PROMPT_BYTES, browser_upload, connect::button, field_frame, input_handler, list_row, modal, short_line, shortcut, style};
+use super::{ChromeTextSize, HIGHLIGHT, PANEL, Viewer, browser_tiles::PROMPT_BYTES, browser_upload, connect::button, field_frame, input_handler, list_row, modal, short_line, shortcut, style};
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::{MUTED, rgb, tint};
+use crate::palette::{MUTED, rgb};
 use crate::text_input::{self, Composition, Edit, Key, LINE, TextInput, Waiting, clipboard_request_id};
-use easl_desktop::browser_surface::{Answer, AnswerOutcome, AnswerValue, Dialog, DialogKind, Input, Secret, Take};
+use easl_desktop::{Frame, browser_surface::{Answer, AnswerOutcome, AnswerValue, Dialog, DialogKind, Input, Secret, SelectMenu, Take}};
 use gpui::{AnyElement, Context, CursorStyle, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list};
 use std::ops::Range;
 
-const SELECT_PAGE: usize = 5;
-const SELECT_ROW: f32 = 28.;
+const SELECT_PAGE: usize = 8;
+const SELECT_ROW: f32 = 26.;
+const SELECT_PAD: f32 = 4.;
 
 pub(super) struct PageDialog {
     pub(super) ticket: u64,
@@ -37,30 +38,101 @@ struct Login {
 }
 
 struct Select {
-    choices: Vec<String>,
-    chosen: usize,
+    rows: Vec<SelectRow>,
+    chosen: Option<usize>,
+    anchor: Option<[i32; 4]>,
+    label_width: f32,
     scroll: UniformListScrollHandle,
 }
 
+struct SelectRow {
+    label: String,
+    choice: Option<usize>,
+    heading: bool,
+    grouped: bool,
+}
+
 impl Select {
+    fn new(menu: SelectMenu) -> Self {
+        let mut groups = menu.groups.into_iter().peekable();
+        let mut rows = Vec::with_capacity(menu.choices.len() + groups.len());
+        let (mut end, mut chosen) = (0, None);
+        for (index, label) in menu.choices.into_iter().enumerate() {
+            if let Some((start, until, title)) = groups.next_if(|group| group.0 <= index)
+                && start == index && until > index
+            {
+                end = until;
+                rows.push(SelectRow { label: title, choice: None, heading: true, grouped: false });
+            }
+            if menu.selected == Some(index) {
+                chosen = Some(rows.len());
+            }
+            rows.push(SelectRow {
+                label,
+                choice: menu.disabled.binary_search(&index).is_err().then_some(index),
+                heading: false,
+                grouped: index < end,
+            });
+        }
+        let label_width = rows.iter().map(|row| row.label.chars().take(72).count() + if row.grouped { 2 } else { 0 })
+            .max().unwrap_or(0) as f32 * 7. + 24.;
+        let mut select = Self { rows, chosen: None, anchor: menu.anchor, label_width, scroll: UniformListScrollHandle::new() };
+        if let Some(row) = chosen.or_else(|| select.rows.iter().position(|row| row.choice.is_some())) {
+            select.choose(row);
+        }
+        select
+    }
+
+    fn value(&self) -> Option<usize> {
+        self.rows.get(self.chosen?)?.choice
+    }
+
     fn choose(&mut self, index: usize) {
-        self.chosen = index;
+        self.chosen = Some(index);
         self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
     }
 
     fn key(&mut self, key: &str) -> bool {
-        let Some(last) = self.choices.len().checked_sub(1) else { return false };
-        let index = match key {
-            "up" => self.chosen.saturating_sub(1),
-            "down" => (self.chosen + 1).min(last),
-            "home" => 0,
-            "end" => last,
-            "pageup" => self.chosen.saturating_sub(SELECT_PAGE),
-            "pagedown" => (self.chosen + SELECT_PAGE).min(last),
+        let ready = |index: &usize| self.rows[*index].choice.is_some();
+        let len = self.rows.len();
+        let here = self.chosen.unwrap_or(0);
+        let next = match key {
+            "up" => (0..here).rev().find(ready),
+            "down" => (here + 1..len).find(ready),
+            "home" => (0..len).find(ready),
+            "end" => (0..len).rev().find(ready),
+            "pageup" => (0..here.saturating_sub(SELECT_PAGE - 1)).rev().find(ready).or_else(|| (0..here).find(ready)),
+            "pagedown" => (here + SELECT_PAGE..len).find(ready).or_else(|| (here + 1..len).rev().find(ready)),
+            key if key.chars().count() == 1 => {
+                let prefix = key.to_lowercase();
+                (here + 1..len).chain(0..(here + 1).min(len))
+                    .find(|i| ready(i) && self.rows[*i].label.to_lowercase().starts_with(&prefix))
+            }
             _ => return false,
         };
-        self.choose(index);
+        if let Some(row) = next {
+            self.choose(row);
+        }
         true
+    }
+}
+
+/// Edge of the field, a readable list, and the space above and below it.
+fn select_bounds(anchor: Frame, [w, h]: [f64; 2], [width, height]: [f64; 2]) -> Frame {
+    const GAP: f64 = 3.;
+    const MARGIN: f64 = 4.;
+    let width = width.max(anchor.w).min((w - 2. * MARGIN).max(0.));
+    let top = (anchor.y - GAP).clamp(MARGIN.min(h), h);
+    let bottom = (anchor.y + anchor.h + GAP).clamp(0., (h - MARGIN).max(0.));
+    let above = (top - MARGIN).max(0.);
+    let below = (h - MARGIN - bottom).max(0.);
+    let flip = below < height && above > below;
+    let height = height.min(if flip { above } else { below });
+    Frame {
+        x: anchor.x.clamp(MARGIN, (w - MARGIN - width).max(MARGIN)),
+        y: if flip { top - height } else { bottom },
+        w: width,
+        h: height,
     }
 }
 
@@ -213,14 +285,7 @@ impl PageDialog {
                     password: Prompt::new(String::new(), session, true),
                     password_focused: false,
                 })),
-                DialogKind::Select { choices, selected } => {
-                    let chosen = selected.filter(|index| *index < choices.len()).unwrap_or(0);
-                    let scroll = UniformListScrollHandle::new();
-                    if chosen != 0 {
-                        scroll.scroll_to_item(chosen, ScrollStrategy::Nearest);
-                    }
-                    PageKind::Select(Select { choices, chosen, scroll })
-                }
+                DialogKind::Select(menu) => PageKind::Select(Select::new(menu)),
                 DialogKind::File { multiple, take, .. } => PageKind::File { multiple, take, started: false },
             },
         }
@@ -245,14 +310,14 @@ impl PageDialog {
     }
 
     fn waits_for_reply(&self) -> bool {
-        matches!(self.kind, PageKind::Login(_) | PageKind::Select(_) | PageKind::File { .. })
+        matches!(self.kind, PageKind::Login(_) | PageKind::File { .. })
     }
 
     fn ready(&self) -> bool {
         !self.submitting && match &self.kind {
             PageKind::Prompt(prompt) => prompt.ready(),
             PageKind::Login(login) => login.user.ready() && login.password.ready(),
-            PageKind::Select(select) => !select.choices.is_empty(),
+            PageKind::Select(select) => select.value().is_some(),
             PageKind::File { .. } => false,
             _ => true,
         }
@@ -280,23 +345,34 @@ impl PageDialog {
                     password: login.password.input.take_secret(),
                 })
             }
-            PageKind::Select(select) => Some(AnswerValue::Choice(select.chosen)),
+            PageKind::Select(select) => select.value().map(AnswerValue::Choice),
             PageKind::File { .. } => None,
         }
     }
 
-    fn select_rows(&self, range: Range<usize>, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Vec<AnyElement> {
+    fn select_rows(&self, range: Range<usize>, scale: f32, cx: &Context<Viewer>) -> Vec<AnyElement> {
         let PageKind::Select(select) = &self.kind else { return Vec::new() };
+        let scaled = |n| px(n * scale);
         range.filter_map(|index| {
-            let text = select.choices.get(index)?;
-            Some(list_row(index == select.chosen).w_full()
-                .h(chrome.px(SELECT_ROW))
-                .text_size(chrome.px(13.))
-                .child(div().flex_1().min_w_0().truncate().child(short_line(&text[..text.floor_char_boundary(800)])))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    viewer.choose_browser_option(index, event.click_count, window, cx);
-                }))
+            let row = select.rows.get(index)?;
+            let text = short_line(&row.label[..row.label.floor_char_boundary(800)]);
+            let label = div().flex_1().min_w_0().truncate().child(text);
+            let item = if row.choice.is_some() {
+                list_row(Some(index) == select.chosen)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                        if event.click_count == 1 {
+                            viewer.choose_browser_option(index, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
+            } else {
+                div().flex_none().flex().items_center().px_2().text_color(rgb(MUTED)).when(row.heading, |item| {
+                    item.font_weight(gpui::FontWeight::SEMIBOLD)
+                }).when(!row.heading, |item| item.opacity(0.65))
+            };
+            Some(item.w_full().h(scaled(SELECT_ROW)).text_size(scaled(if row.heading { 12. } else { 13. }))
+                .when(row.grouped, |item| item.pl(scaled(20.))).child(label).id(index)
+                .when(row.choice.is_some(), |item| item.active(|row| row.bg(rgb(HIGHLIGHT))))
                 .into_any_element())
         }).collect()
     }
@@ -313,29 +389,43 @@ impl PageDialog {
         matches!(self.kind, PageKind::Permission { .. } | PageKind::Select(_))
     }
 
-    pub(super) fn tile_prompt(&self, zoom: f64, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Option<Div> {
-        if let PageKind::Select(select) = &self.kind {
-            let end = div().flex_none().flex().justify_end().gap_1()
-                .child(dialog_button("Cancel", false, !self.submitting, chrome, cx))
-                .when(!select.choices.is_empty(), |end| end.child(dialog_button("OK", true, self.ready(), chrome, cx)));
-            let panel = div().w_full().max_w(chrome.px(440.)).max_h_full().flex().flex_col().gap_1().p_2()
-                .map(style::sheet)
-                .child(div().flex_none().truncate().text_size(chrome.px(12.)).child(self.origin.clone()))
-                .when(!select.choices.is_empty(), |panel| panel.child(
-                    uniform_list("browser-dialog-choices", select.choices.len(),
-                        cx.processor(move |viewer: &mut Viewer, range: Range<usize>, _, cx| {
-                            viewer.browsers.dialog().map_or_else(Vec::new, |dialog| dialog.select_rows(range, chrome, cx))
-                        }))
-                        .w_full().h(chrome.px(select.choices.len().min(SELECT_PAGE) as f32 * SELECT_ROW)).min_h_0()
-                        .track_scroll(&select.scroll),
-                ))
-                .when(self.rejected, |panel| panel.child(div().text_size(chrome.px(11.)).text_color(rgb(MUTED)).child("This option is unavailable.")))
-                .child(end);
-            return Some(div().absolute().inset_0().p_2().flex().justify_center().items_start()
-                .occlude().overflow_hidden().bg(tint(0, SCRIM))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(panel));
+    pub(super) fn select_anchor(&self) -> Option<Option<[i32; 4]>> {
+        match &self.kind {
+            PageKind::Select(select) => Some(select.anchor),
+            _ => None,
         }
+    }
+
+    pub(super) fn select_layer(
+        &self, anchor: Frame, zoom: f64, chrome: ChromeTextSize, window: &Window, cx: &Context<Viewer>,
+    ) -> Option<Div> {
+        let PageKind::Select(select) = &self.kind else { return None };
+        let scale = zoom.clamp(0.9, 1.6) as f32 * f32::from(chrome.percent()) / 100.;
+        let area = window.viewport_size();
+        let box_at = select_bounds(anchor, [f64::from(area.width), f64::from(area.height)], [
+            f64::from(select.label_width.max(116.) * scale),
+            f64::from(select.rows.len().min(SELECT_PAGE) as f32 * SELECT_ROW * scale + SELECT_PAD * 2. + 2.),
+        ]);
+        let list = uniform_list("browser-select", select.rows.len(),
+            cx.processor(move |viewer: &mut Viewer, range: Range<usize>, _, cx| {
+                viewer.browsers.dialog().map_or_else(Vec::new, |dialog| dialog.select_rows(range, scale, cx))
+            })).size_full().track_scroll(&select.scroll);
+        let eat = |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| cx.stop_propagation();
+        let panel = style::sheet(div()).absolute().left(px(box_at.x as f32)).top(px(box_at.y as f32))
+            .w(px(box_at.w as f32)).h(px(box_at.h as f32)).p(px(SELECT_PAD)).overflow_hidden().occlude()
+            .on_mouse_down(MouseButton::Left, eat).on_mouse_down(MouseButton::Middle, eat).on_mouse_down(MouseButton::Right, eat)
+            .child(list);
+        Some(div().absolute().inset_0().occlude()
+            .capture_any_mouse_down(cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                if !box_at.contains(super::xy(event.position)) {
+                    viewer.answer_browser_dialog(false, window, cx);
+                    viewer.overlay_click = true;
+                    cx.stop_propagation();
+                }
+            })).child(panel))
+    }
+
+    pub(super) fn tile_prompt(&self, zoom: f64, cx: &Context<Viewer>) -> Option<Div> {
         let PageKind::Permission { allow_focused } = self.kind else { return None };
         let px = |length| px(length * zoom as f32);
         let choice = |label, allow| {
@@ -365,7 +455,7 @@ impl PageDialog {
             .when(!matches!(self.kind, PageKind::Alert), |row| {
                 row.child(dialog_button("Cancel", false, !self.submitting, chrome, cx))
             })
-            .when(!matches!(&self.kind, PageKind::Select(select) if select.choices.is_empty()) && !matches!(self.kind, PageKind::File { .. }), |row| {
+            .when(!matches!(self.kind, PageKind::File { .. }), |row| {
                 let label = if matches!(self.kind, PageKind::Login(_)) { "Log In" } else { "OK" };
                 row.child(dialog_button(label, true, self.ready(), chrome, cx))
             });
@@ -376,7 +466,7 @@ impl PageDialog {
             .when(self.rejected, |panel| panel.child(feedback(match self.kind {
                 PageKind::Login(_) => "The page rejected the login response. Check both fields (16 KiB each).",
                 PageKind::File { .. } => "The page did not accept those files. Choose files again.",
-                _ => "The page rejected the selection. Choose an option and try again.",
+                _ => unreachable!(),
             })));
         let panel = match &self.kind {
             PageKind::Prompt(prompt) => panel.child(prompt.render(!self.submitting, "", chrome, cx)),
@@ -516,18 +606,13 @@ impl Viewer {
         }
     }
 
-    fn choose_browser_option(&mut self, index: usize, clicks: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_browser_option(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(dialog) = self.browsers.dialog_mut()
-            && !dialog.submitting
             && let PageKind::Select(select) = &mut dialog.kind
-            && index < select.choices.len()
+            && let Some(choice) = select.rows.get(index).and_then(|row| row.choice)
         {
-            select.choose(index);
-            if clicks == 2 {
-                self.answer_browser_dialog(true, window, cx);
-                self.overlay_click = true;
-            }
-            cx.notify();
+            self.submit_browser_answer(AnswerValue::Choice(choice), window, cx);
+            self.overlay_click = true;
         }
     }
 
@@ -570,11 +655,13 @@ impl Viewer {
                 }
                 return;
             }
-            if !dialog.submitting && let PageKind::Select(select) = &mut dialog.kind
-                && shortcut(key).is_some_and(|key| select.key(key))
-            {
+            if let PageKind::Select(select) = &mut dialog.kind {
                 cx.stop_propagation();
-                cx.notify();
+                if !key.modifiers.control && !key.modifiers.platform && !key.modifiers.alt
+                    && select.key(key.key_char.as_deref().unwrap_or(&key.key))
+                {
+                    cx.notify();
+                }
                 return;
             }
         }

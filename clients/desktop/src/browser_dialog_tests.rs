@@ -121,52 +121,56 @@ fn login_focus_ime_editing_and_retry_do_not_disclose_the_password() {
 }
 
 #[test]
-fn select_navigates_pages_and_empty_choices_cannot_be_accepted() {
+fn select_skips_disabled_options_and_group_titles_and_picks_with_one_click() {
     with_page(|cx, handle, events| {
         let any: gpui::AnyWindowHandle = handle.into();
         let chosen = |viewer: &Viewer| {
             let PageKind::Select(select) = &viewer.browsers.dialog().unwrap().kind else { panic!("missing select") };
-            select.chosen
+            select.value()
         };
         handle.update(cx, |viewer, window, cx| {
-            open(viewer, DialogKind::Select { choices: (0..25).map(|i| format!("Option {i}")).collect(), selected: Some(8) }, window, cx);
-            assert_eq!(chosen(viewer), 8);
+            open(viewer, DialogKind::Select(SelectMenu {
+                choices: (0..25).map(|i| format!("Option {i}")).collect(), selected: Some(8),
+                groups: vec![(7, 12, "Group".into())], disabled: vec![7], ..Default::default()
+            }), window, cx);
+            assert_eq!(chosen(viewer), Some(8));
         }).unwrap();
-        for (key, expected) in [("up", 7), ("down", 8), ("home", 0), ("end", 24), ("pageup", 19), ("pagedown", 24)] {
+        for (key, expected) in [("up", 6), ("down", 8), ("home", 0), ("end", 24), ("pageup", 16), ("pagedown", 24)] {
             any.update(cx, |_, window, cx| {
                 window.draw(cx).clear(cx);
                 stroke(window, cx, key);
             }).unwrap();
-            handle.update(cx, |viewer, _, _| assert_eq!(chosen(viewer), expected)).unwrap();
+            handle.update(cx, |viewer, _, _| assert_eq!(chosen(viewer), Some(expected))).unwrap();
         }
         any.update(cx, |_, window, cx| stroke(window, cx, "enter")).unwrap();
         assert!(matches!(events.try_recv(), Ok(Input::Answer(Answer { value: AnswerValue::Choice(24), .. }))));
-        handle.update(cx, |viewer, window, cx| {
-            viewer.browser_dialog_answered(1, "dlg_test", AnswerOutcome::InvalidParams, window, cx);
-            assert_eq!(chosen(viewer), 24);
-        }).unwrap();
-        any.update(cx, |_, window, cx| stroke(window, cx, "escape")).unwrap();
-        assert!(matches!(events.try_recv(), Ok(Input::Answer(Answer { value: AnswerValue::Cancel, .. }))));
+        let menu = || DialogKind::Select(SelectMenu {
+            choices: vec!["Alpha".into(), "Beta".into(), "Gamma".into()], selected: Some(0), disabled: vec![2],
+            anchor: Some([40, 30, 130, 24]), ..Default::default()
+        });
         let second = handle.update(cx, |viewer, window, cx| {
-            viewer.browser_dialog_answered(1, "dlg_test", AnswerOutcome::Accepted, window, cx);
-            open(viewer, DialogKind::Select { choices: vec!["Alpha".into(), "Beta".into(), "Gamma".into()], selected: Some(900) }, window, cx);
-            assert_eq!(chosen(viewer), 0, "out-of-range selection did not fall back to the first option");
+            assert!(viewer.browsers.dialog().is_none(), "Enter left the menu open");
+            open(viewer, menu(), window, cx);
             let tile = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
             let frame = viewer.camera.screen_frame(tile.frame);
-            point(px((frame.x + frame.w / 2.) as f32), px((frame.y + 78.) as f32))
+            let body = super::super::browser_tiles::body(frame, 1.).unwrap();
+            point(px((body.x + 54.) as f32), px((body.y + 100.) as f32))
         }).unwrap();
         any.update(cx, |_, window, cx| {
             window.draw(cx).clear(cx);
+            stroke(window, cx, "b");
+            stroke(window, cx, "down");
+        }).unwrap();
+        handle.update(cx, |viewer, _, _| assert_eq!(chosen(viewer), Some(1))).unwrap();
+        any.update(cx, |_, window, cx| click_at(window, cx, point(px(1.), px(1.)), 1)).unwrap();
+        assert!(matches!(events.try_recv(), Ok(Input::Answer(Answer { value: AnswerValue::Cancel, .. }))));
+        handle.update(cx, |viewer, window, cx| open(viewer, menu(), window, cx)).unwrap();
+        any.update(cx, |_, window, cx| {
+            window.draw(cx).clear(cx);
             click_at(window, cx, second, 1);
-            assert!(events.is_empty(), "a single click submitted the select");
         }).unwrap();
-        handle.update(cx, |viewer, _, _| assert_eq!(chosen(viewer), 1)).unwrap();
-        any.update(cx, |_, window, cx| click_at(window, cx, second, 2)).unwrap();
         assert!(matches!(events.try_recv(), Ok(Input::Answer(Answer { value: AnswerValue::Choice(1), .. }))));
-        handle.update(cx, |viewer, window, cx| {
-            viewer.browser_dialog_answered(1, "dlg_test", AnswerOutcome::Accepted, window, cx);
-            open(viewer, DialogKind::Select { choices: vec![], selected: Some(900) }, window, cx);
-        }).unwrap();
+        handle.update(cx, |viewer, window, cx| open(viewer, DialogKind::Select(SelectMenu::default()), window, cx)).unwrap();
         any.update(cx, |_, window, cx| {
             window.draw(cx).clear(cx);
             stroke(window, cx, "enter");
@@ -175,4 +179,15 @@ fn select_navigates_pages_and_empty_choices_cannot_be_accepted() {
         }).unwrap();
         assert!(matches!(events.try_recv(), Ok(Input::Answer(Answer { value: AnswerValue::Cancel, .. }))));
     });
+}
+
+#[test]
+fn select_flips_above_a_field_at_the_bottom_and_clamps_to_the_window() {
+    let field = Frame { x: 210., y: 196., w: 85., h: 26. };
+    let panel = select_bounds(field, [300., 240.], [120., 185.]);
+    assert!(panel.x < field.x && panel.x + panel.w <= 300.);
+    assert!(panel.y > 0. && panel.y + panel.h < field.y);
+    let wide = Frame { x: 10., y: 15., w: 180., h: 26. };
+    let panel = select_bounds(wide, [300., 240.], [120., 185.]);
+    assert!(panel.y > wide.y + wide.h && panel.w >= wide.w);
 }

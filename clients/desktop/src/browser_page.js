@@ -116,19 +116,41 @@
 
   // A menu of the browser is a window of its own, which no frame shows.
   let select = null, token = 0;
-  const choices = (el) => [...el.options].map((option) => {
-    const group = option.parentElement instanceof HTMLOptGroupElement ? option.parentElement : null;
-    const label = (option.label || option.text).trim();
-    return { label: group ? `${group.label}: ${label}` : label, disabled: option.disabled || group?.disabled === true };
-  });
+  const anchor = (el) => {
+    let { x, y, width, height } = el.getBoundingClientRect();
+    for (let win = window; win !== win.top; win = win.parent) {
+      const frame = win.frameElement;
+      if (!frame) return null;
+      const rect = frame.getBoundingClientRect();
+      const sx = rect.width / frame.offsetWidth, sy = rect.height / frame.offsetHeight;
+      x = rect.x + (x + frame.clientLeft) * sx;
+      y = rect.y + (y + frame.clientTop) * sy;
+      width *= sx;
+      height *= sy;
+    }
+    return [x, y, width, height].map(Math.round);
+  };
   const open = (el) => {
+    if (!el.options.length) return;
     select = el;
-    const list = choices(el);
-    say('select', { token: ++token, choices: list.map((choice) => choice.label), selected: el.selectedIndex, frame: main ? '' : location.origin });
+    const choices = [], groups = [], disabled = [];
+    let group = null;
+    for (const option of el.options) {
+      const parent = option.parentElement instanceof HTMLOptGroupElement ? option.parentElement : null;
+      if (parent && parent !== group) groups.push([choices.length, choices.length, parent.label]);
+      if (parent) groups.at(-1)[1]++;
+      group = parent;
+      if (option.matches(':disabled')) disabled.push(choices.length);
+      choices.push(option.label.trim());
+    }
+    say('select', {
+      token: ++token, choices, groups, disabled, anchor: anchor(el),
+      selected: el.selectedIndex < 0 ? null : el.selectedIndex,
+    });
   };
   const menu = (event) => {
     const el = event.composedPath().find((el) => el instanceof HTMLSelectElement);
-    return el && !el.multiple && el.size <= 1 && !el.disabled ? el : null;
+    return el && !el.multiple && el.size <= 1 && !el.matches(':disabled') ? el : null;
   };
   addEventListener('mousedown', (event) => {
     if (!event.isTrusted || event.button !== 0) return;
@@ -192,7 +214,8 @@
     // The choice of the last menu, as if the user had made it there.
     choose: (at, index) => {
       const el = select;
-      if (at !== token || !el?.isConnected || el.disabled || !choices(el)[index] || choices(el)[index].disabled) return false;
+      if (at !== token || !el?.isConnected || el.matches(':disabled') ||
+          !el.options[index] || el.options[index].matches(':disabled')) return false;
       if (el.selectedIndex === index) return true;
       el.selectedIndex = index;
       el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
