@@ -960,7 +960,7 @@ impl Viewer {
 mod tests {
     use super::super::browser_tiles::tests::{next_event, with_page};
     use super::*;
-    use easl_desktop::Scene;
+    use easl_desktop::{EditOutcome, ReviewChange, Scene};
     use gpui::{Modifiers, point};
     use serde_json::json;
 
@@ -987,6 +987,34 @@ mod tests {
                 "board":"brd_page", "opening":"open_page", "root":"/board", "revision":rev, "objects":objects
             }).to_string()).unwrap()
         )
+    }
+
+    /// What is typed next would run as shortcuts otherwise.
+    #[test]
+    fn a_ref_to_compare_with_is_asked_for_while_an_edit_is_saved_and_waits_for_it() {
+        with_page(|cx, handle, _events| {
+            handle
+                .update(cx, |viewer, window, cx| {
+                    let snapshot = json!({
+                        "board":"brd_page", "opening":"open_page", "root":"/board", "revision":1, "objects":[{
+                            "id":"obj_changes","type":"changes","rev":1,"z":0,
+                            "frame":{"x":0,"y":0,"w":300,"h":200},"props":{"base":"HEAD"}
+                        }]
+                    });
+                    let [scene, shown] = [(); 2].map(|()| Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap()));
+                    viewer.scene = Some(shown);
+                    let _ = viewer.edits.author(scene.epoch, EditAction::Delete { id: "obj_other".into() });
+                    viewer.review_branch(Some("obj_changes".into()), window, cx);
+                    let field = viewer.browser_chrome.field.as_ref().expect("no field");
+                    field.input.update(cx, |input, _| *input = AddressInput::new("main".into(), input.session));
+                    viewer.submit_browser_field(window, cx);
+                    assert!(viewer.edits.next_queued_edit(&scene).is_none(), "the edit before it is still being saved");
+                    viewer.edits.finish(Ok(EditOutcome::Updated));
+                    let sent = viewer.edits.next_queued_edit(&scene).expect("the ref was dropped");
+                    assert!(matches!(sent.action, EditAction::Review { change: ReviewChange::Base(base), .. } if base == "main"));
+                })
+                .unwrap();
+        });
     }
 
     #[test]

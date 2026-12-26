@@ -385,7 +385,7 @@ def prove_base(proof, tile):
     proof.press("ctrl+z")
     compares("HEAD")
     proof.press("b", "Up", "Return")
-    proof.shot("base-field")
+    proof.shot("base-field", lambda im: m11.reading(im, (372, 70, 780, 110), "Compare With"))
     proof.press("m", "a", "i", "n", "Return")
     compares("main")
     proof.shot("base-main")

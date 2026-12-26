@@ -65,9 +65,6 @@ fn matching_review<'a>(scene: &'a Scene, base: &str) -> Option<(&'a str, Frame)>
 
 impl Viewer {
     pub(super) fn review_epoch(&mut self) -> Option<u64> {
-        if self.edits.busy() {
-            return None;
-        }
         let epoch = self.edit_scene().filter(|scene| !scene.closed).map(|scene| scene.epoch);
         if epoch.is_none() {
             self.edits.notice = Some("Board editing is unavailable.".into());
@@ -76,6 +73,9 @@ impl Viewer {
     }
 
     pub(super) fn review_changes(&mut self, base: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edits.busy() {
+            return;
+        }
         let Some(epoch) = self.review_epoch() else { return };
         let base = if base == "head" { "HEAD" } else { base };
         self.leave_tile(window, cx);
