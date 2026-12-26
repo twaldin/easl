@@ -182,8 +182,13 @@ impl Composer {
 }
 
 impl Disk {
-    fn write(self, boards: HashMap<BoardScope, BoardMemory>) -> io::Result<()> {
+    fn write(self, mut boards: HashMap<BoardScope, BoardMemory>) -> io::Result<()> {
         let Some(dir) = self.dir.as_deref() else { return Ok(()) };
+        boards.retain(|key, memory| {
+            self.loaded.contains_key(key) || !memory.draft.input.text().is_empty()
+                || !memory.draft.tokens.is_empty() || !memory.history.is_empty()
+        });
+        if boards.is_empty() { return Ok(()); }
         let mut directories = fs::DirBuilder::new();
         directories.recursive(true);
         #[cfg(unix)]
@@ -204,8 +209,6 @@ impl Disk {
         let mut error = Ok(());
         for (key, memory) in boards {
             let Some(file) = self.file(&key) else { continue };
-            let empty = memory.draft.input.text().is_empty() && memory.draft.tokens.is_empty() && memory.history.is_empty();
-            if empty && !self.loaded.contains_key(&key) { continue; }
             let result = (|| {
                 let previous = Archive::read(&file).ok();
                 let archive = Archive::merge(memory, previous, self.loaded.get(&key))?;
