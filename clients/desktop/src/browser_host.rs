@@ -1467,6 +1467,14 @@ impl Tab {
                     }
                 }
                 Input::Answer(answer) => self.answer(live, answer, output),
+                Input::Ask { expression, reply } => {
+                    let live = live.clone();
+                    smol::spawn(async move {
+                        if let Some(said) = live.glance(&expression).await {
+                            let _ = reply.try_send(said);
+                        }
+                    }).detach();
+                }
             }
         }
     }
@@ -2249,8 +2257,13 @@ impl Live {
 
     /// Asks `browser_page.js` for something, which it has at once.
     async fn host(&self, call: &str) -> Option<Value> {
+        self.glance(&format!("easlHost.{call}")).await
+    }
+
+    /// What `expression` gives at once in this app's own world of the page.
+    async fn glance(&self, expression: &str) -> Option<Value> {
         let soon = Instant::now() + Duration::from_secs(1);
-        self.eval(World::Ours, None, &format!("easlHost.{call}"), Run::Copy { awaits: false }, soon).await.ok()
+        self.eval(World::Ours, None, expression, Run::Copy { awaits: false }, soon).await.ok()
     }
 
     /// Takes up a document that came before this app could listen: the browser loads a link that the

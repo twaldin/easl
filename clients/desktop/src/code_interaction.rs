@@ -7,11 +7,15 @@ use crate::viewer::code_nav::Aim;
 use crate::viewer::code_search::{first_name, word_at};
 use crate::viewer::nav_history::CodeView;
 use crate::viewer::{BODY_ZOOM, CanvasHit, pixels, xy};
-use easl_desktop::{BoardObject, CodePreview, Kind};
+use easl_desktop::{BoardObject, CodePreview, Frame, Kind};
 use gpui::{Context, KeyDownEvent, MouseDownEvent, Pixels, Point, ShapedLine, TextRun, Window, px};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 type Spot = (usize, usize);
+
+/// Whether Shift opens a definition in a new tile. On macOS Option does, which elsewhere is one of the keys
+/// that point at a thing for the prompt.
+const ASIDE_SHIFT: bool = !cfg!(target_os = "macos");
 
 struct Selection {
     id: String,
@@ -87,6 +91,14 @@ impl CodeInput {
             .chain(selected.map(|range| (range, FOUND_CURRENT))).collect()
     }
 
+    /// The lines that the selection in the tile `id` has text of, or that it was pressed on.
+    pub(in crate::viewer) fn selected_lines(&self, id: &str) -> Option<RangeInclusive<usize>> {
+        let (start, end) = self.selection.as_ref().filter(|s| s.id == id)?.bounds();
+        // One that ends before the first letter of a line has none of it.
+        let last = if end.1 == 0 && end.0 > start.0 { end.0 - 1 } else { end.0 };
+        Some(start.0..=last)
+    }
+
     pub(super) fn find_in(&self, id: &str, rev: u64) -> Option<&Find> {
         self.find.as_ref().filter(|find| find.id == id && find.rev == rev)
     }
@@ -101,6 +113,22 @@ impl<K: Source> PreviewTiles<K> {
         let line = entry.moved(shown, row.max(0.)) as usize + 1;
         let window = entry.windows.iter().flatten().find(|w| (w.start..w.start + w.lines.len()).contains(&line))?;
         layout.rows.contains(at).then_some((line, window))
+    }
+}
+
+impl CodeTiles {
+    /// The text of a line that was read, counted from 1.
+    pub(in crate::viewer) fn line(&self, id: &str, line: usize) -> Option<&str> {
+        self.entries.get(id)?.line(line).map(|text| text.as_ref())
+    }
+
+    /// Where the rows of `lines` that show are on screen.
+    pub(in crate::viewer) fn frame_of(&self, id: &str, layout: Layout, lines: &RangeInclusive<usize>) -> Option<Frame> {
+        let entry = self.entries.get(id)?;
+        let (_, shown, _) = entry.position(layout.count)?;
+        let [top, bottom] = [lines.start() - 1, *lines.end()]
+            .map(|line| (entry.between(shown, line as f64) * layout.row()).clamp(0., layout.rows.h));
+        (bottom > top).then_some(Frame { y: layout.rows.y + top, h: bottom - top, ..layout.rows })
     }
 }
 
@@ -201,7 +229,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> bool {
         let hit = (|| {
-            if event.modifiers.shift {
+            if event.modifiers.shift && !(ASIDE_SHIFT && event.modifiers.secondary(cx)) {
                 return None;
             }
             let at = xy(event.position);
@@ -239,7 +267,7 @@ impl Viewer {
                 self.leave_tile(window, cx);
                 self.selection.select(&id);
                 if let Some(aim) = aim.filter(|_| event.click_count == 1) {
-                    self.code_click(id, aim, event.modifiers.alt, window, cx);
+                    self.code_click(id, aim, event.modifiers.alt || event.modifiers.shift, window, cx);
                 }
                 cx.notify();
                 true

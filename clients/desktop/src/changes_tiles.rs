@@ -689,6 +689,33 @@ impl ChangesTiles {
         Some(Aim { file, hunk, line, byte })
     }
 
+    /// The hunk at `at` on screen, and its line there unless that is its head.
+    pub(super) fn hunk_at(&self, id: &str, layout: Layout, at: [f64; 2]) -> Option<((usize, usize), Option<usize>)> {
+        let tile = self.tiles.get(id)?;
+        let (rows, area) = (&tile.laid.as_ref()?.rows, layout.rows());
+        let y = (at[1] - area.y) / layout.scale;
+        if !area.contains(at) || rows.pinned(tile.offset).is_some_and(|(_, up)| y < rows::FILE + up) {
+            return None;
+        }
+        match rows.row(rows.at(y + tile.offset)?) {
+            Row::Line(file, hunk, line) => Some(((file, hunk), Some(line))),
+            Row::Hunk(file, hunk) => Some(((file, hunk), None)),
+            _ => None,
+        }
+    }
+
+    /// Where on screen a hunk shows, or with `line` that line of it.
+    pub(super) fn hunk_area(&self, id: &str, layout: Layout, (file, hunk): (usize, usize), line: Option<usize>) -> Option<Frame> {
+        let tile = self.tiles.get(id)?;
+        let (rows, area) = (&tile.laid.as_ref()?.rows, layout.rows());
+        let head = rows.find(file, Some(hunk))?;
+        let (top, bottom) = line.map_or_else(|| (rows.top(head), rows.end(head)), |line| (rows.top(head + 1 + line), rows.top(head + 2 + line)));
+        let shown = rows.pinned(tile.offset).map_or(0., |(_, up)| rows::FILE + up);
+        let on_screen = |y: f64| area.y + ((y - tile.offset).max(shown) * layout.scale).min(area.h);
+        let (top, bottom) = (on_screen(top), on_screen(bottom));
+        (top < bottom).then_some(Frame { y: top, h: bottom - top, ..area })
+    }
+
     /// The branch that others go into, in the repository of `id`.
     pub(super) fn default_branch(&self, id: &str) -> Option<&str> {
         self.shown(id).map(|shown| shown.model.default_branch.as_str()).filter(|name| !name.is_empty())

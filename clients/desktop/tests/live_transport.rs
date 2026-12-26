@@ -2364,12 +2364,11 @@ fn a_note_read_of_an_opening_that_ended_never_reaches_the_editor() {
     });
 }
 
-/// Mention notes are read a window at a time on the link's one connection: every read of a window
-/// is on the wire, each under its own request ID, before the host answers any, and the notes reach
-/// the caller in the order asked whatever order the host answers in. A window out as the board
-/// closes and opens again is unsent, though the host answers each read.
+/// The host writes what is mentioned for the agent in a terminal. A read whose board closes and opens
+/// again is unsent, though the host answers it, and one whose reader gave up while another request was on
+/// the wire, as on its deadline, never goes to the host.
 #[test]
-fn a_window_of_notes_is_on_the_wire_at_once_and_lands_in_order_whatever_order_replies_take() {
+fn mentions_are_read_as_text_in_the_opening_that_they_are_staged_in() {
     let (_dir, path, listener) = listen();
     within_deadline(async {
         let mut follower = Follower::new(Link::Socket(path.clone()));
@@ -2383,144 +2382,49 @@ fn a_window_of_notes_is_on_the_wire_at_once_and_lands_in_order_whatever_order_re
         peer.expect_get().await;
         peer.snapshot(BOARD, 3, false).await;
         let first = next_scene(&updates).await.epoch;
-        let ids: Vec<String> = (0..Host::NOTE_WINDOW).map(|n| format!("obj_{n}")).collect();
-        let read = |epoch: u64| {
-            let (host, ids) = (host.clone(), ids.clone());
-            smol::spawn(async move { host.notes(epoch, ids).await })
+        let staged = json!([{"id": "men_1", "target": {"kind": "object", "object": "obj_a"}, "label": "a", "stagedAt": 1, "edited": false}]);
+        let read = || {
+            let (host, staged) = (host.clone(), staged.clone());
+            smol::spawn(async move { host.mentions(first, staged, "obj_term".into()).await })
         };
-        async fn expect_window(peer: &mut Peer, ids: &[String]) -> Vec<Value> {
-            let mut rpcs = Vec::new();
-            for id in ids {
-                let request = peer.read().await;
-                assert_eq!(request["method"], "object.get");
-                assert_eq!(request["params"], json!({"id": id, "board": BOARD}));
-                assert!(request["id"].is_string() && request["id"] != NOTE_ID);
-                assert!(!rpcs.contains(&request["id"]), "request IDs repeat: {request}");
-                rpcs.push(request["id"].clone());
-            }
-            rpcs
-        }
-        async fn answer(peer: &mut Peer, rpc: &Value, id: &str, markdown: &str) {
-            peer.send(json!({"id": rpc, "ok": true, "result": {"object": {
-                "id": id, "type": "note", "rev": 1, "props": {"markdown": markdown}
-            }}}))
-            .await;
-        }
-
-        let window = read(first);
-        let rpcs = expect_window(&mut peer, &ids).await;
-        for (rpc, id) in rpcs.iter().zip(&ids).rev() {
-            answer(&mut peer, rpc, id, &format!("text of {id}")).await;
-        }
-        let texts: Vec<_> = ids.iter().map(|id| format!("text of {id}")).collect();
-        assert_eq!(
-            window.await.unwrap().into_iter().map(|note| note.markdown).collect::<Vec<_>>(),
-            texts
-        );
-
-        let held = read(first);
-        let rpcs = expect_window(&mut peer, &ids).await;
-        peer.event("board.closed", BOARD).await;
-        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
-        peer.event("board.opened", BOARD).await;
-        for (rpc, id) in rpcs.iter().zip(&ids) {
-            answer(&mut peer, rpc, id, "the text of the opening that ended").await;
-        }
-        assert!(matches!(held.await, Err(TransportError::Unsent)));
-        peer.expect_get().await;
-        peer.snapshot(BOARD, 7, false).await;
-        assert!(next_scene(&updates).await.epoch > first);
-
-        drop(updates);
-        worker.await;
-    });
-}
-
-/// A host that takes no board with `object.get` refuses every read of a window. Each note is then
-/// read by ID alone, one at a time, under the single read's guard: the followed board is the host's
-/// one open board before the read and after it. The notes still reach the caller in order.
-#[test]
-fn a_window_a_host_reads_by_id_alone_is_read_one_note_at_a_time_between_listings() {
-    let alone = json!([{"board": BOARD, "root": "/work/live", "open": true}]);
-    let (_dir, path, listener) = listen();
-    within_deadline(async {
-        let mut follower = Follower::new(Link::Socket(path.clone()));
-        let (mut peer, updates, host, _answers, worker) = connect(
-            &mut follower,
-            &listener,
-            BoardTarget::Explicit(BOARD.into()),
-        )
-        .await;
-        peer.subscribe_host().await;
-        peer.expect_get().await;
-        peer.snapshot(BOARD, 3, false).await;
-        let epoch = next_scene(&updates).await.epoch;
-        let ids = ["obj_a", "obj_b"];
-        let window = {
-            let host = host.clone();
-            smol::spawn(async move { host.notes(epoch, ids.map(str::to_owned).into()).await })
-        };
-        let mut rpcs = Vec::new();
-        for id in ids {
+        async fn expect(peer: &mut Peer, staged: &Value) -> Value {
             let request = peer.read().await;
-            assert_eq!(request["params"], json!({"id": id, "board": BOARD}));
-            rpcs.push(request["id"].clone());
+            assert_eq!(request["method"], "tray.render");
+            assert_eq!(request["params"], json!({"board": BOARD, "staged": staged, "caller": "obj_term"}));
+            request["id"].clone()
         }
-        for rpc in rpcs.iter().rev() {
-            peer.send(json!({"id": rpc, "ok": false, "error": {
-                "code": "invalid_params",
-                "message": "unknown param board; object.get takes id (required), as, since"
-            }}))
-            .await;
-        }
-        for id in ids {
-            peer.list(alone.clone()).await;
-            peer.expect_note_read(id, None).await;
-            peer.note(id, 1, &format!("text of {id}")).await;
-            peer.list(alone.clone()).await;
-        }
-        assert_eq!(
-            window.await.unwrap().into_iter().map(|note| note.markdown).collect::<Vec<_>>(),
-            ["text of obj_a", "text of obj_b"]
-        );
 
-        drop(updates);
-        worker.await;
-    });
-}
+        let text = read();
+        let rpc = expect(&mut peer, &staged).await;
+        peer.send(json!({"id": rpc, "ok": true, "result": {"context": "<canvas-mentions>"}})).await;
+        assert_eq!(text.await.unwrap(), "<canvas-mentions>");
 
-/// A window whose reader gives up, as a paste whose reads time out, while it waits its turn behind
-/// another request never goes to the host, and the link goes on following its board.
-#[test]
-fn a_window_dropped_before_its_turn_is_never_sent() {
-    let (_dir, path, listener) = listen();
-    within_deadline(async {
-        let mut follower = Follower::new(Link::Socket(path.clone()));
-        let (mut peer, updates, host, _answers, worker) = connect(
-            &mut follower,
-            &listener,
-            BoardTarget::Explicit(BOARD.into()),
-        )
-        .await;
-        peer.subscribe_host().await;
-        peer.expect_get().await;
-        peer.snapshot(BOARD, 3, false).await;
-        let epoch = next_scene(&updates).await.epoch;
+        let refused = read();
+        let rpc = expect(&mut peer, &staged).await;
+        peer.send(json!({"id": rpc, "ok": false, "error": {"code": "invalid_params", "message": "unknown method tray.render"}})).await;
+        assert!(matches!(refused.await, Err(TransportError::Server { message, .. }) if message == "unknown method tray.render"));
 
-        let mut busy = Box::pin(host.note(epoch, "obj_busy".into()));
+        let mut busy = Box::pin(host.note(first, "obj_busy".into()));
         assert!(future::poll_once(&mut busy).await.is_none());
         peer.expect_note_read("obj_busy", Some(BOARD)).await;
-        let mut dropped = Box::pin(host.notes(epoch, vec!["obj_dropped".into()]));
+        let mut dropped = Box::pin(host.mentions(first, staged.clone(), "obj_term".into()));
         assert!(future::poll_once(&mut dropped).await.is_none());
         drop(dropped);
         peer.note("obj_busy", 1, "busy").await;
         assert_eq!(busy.await.unwrap().markdown, "busy");
         peer.expect_quiet().await;
 
-        peer.event("object.updated", BOARD).await;
+        let held = read();
+        let rpc = expect(&mut peer, &staged).await;
+        peer.event("board.closed", BOARD).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Closed));
+        peer.event("board.opened", BOARD).await;
+        peer.send(json!({"id": rpc, "ok": true, "result": {"context": "the board that closed"}})).await;
+        assert!(matches!(held.await, Err(TransportError::Unsent)));
         peer.expect_get().await;
-        peer.snapshot(BOARD, 4, false).await;
-        assert_eq!(next_scene(&updates).await.revision, 4);
+        peer.snapshot(BOARD, 7, false).await;
+        assert!(next_scene(&updates).await.epoch > first);
+
         drop(updates);
         worker.await;
     });

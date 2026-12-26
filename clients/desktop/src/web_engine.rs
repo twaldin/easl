@@ -1220,6 +1220,23 @@ impl Page {
 
     /// The value of `expression`, as if the user had just clicked.
     pub(super) async fn evaluate(&self, expression: &str) -> Result<Value> {
+        self.evaluate_in(None, expression).await
+    }
+
+    /// What `expression` gives in a world of this app's own, which the page cannot reach.
+    pub(super) async fn ask(&self, expression: &str) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct World {
+            execution_context_id: i64,
+        }
+        // The browser has one of each name in a document, and gives that again.
+        let world = self.call("Page.createIsolatedWorld", json!({"frameId": self.frame, "worldName": "easl"})).await?;
+        let world: World = serde_json::from_str(world.get()).map_err(|_| Fault::Gone)?;
+        self.evaluate_in(Some(world.execution_context_id), expression).await
+    }
+
+    async fn evaluate_in(&self, context: Option<i64>, expression: &str) -> Result<Value> {
         #[derive(Deserialize)]
         struct Evaluated {
             result: Remote,
@@ -1229,9 +1246,11 @@ impl Page {
             #[serde(default)]
             value: Value,
         }
-        let answer = self.call("Runtime.evaluate", json!({
-            "expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true,
-        })).await?;
+        let mut params = json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": context.is_none()});
+        if let Some(context) = context {
+            params["contextId"] = context.into();
+        }
+        let answer = self.call("Runtime.evaluate", params).await?;
         serde_json::from_str::<Evaluated>(answer.get()).map(|answer| answer.result.value).map_err(|_| Fault::Gone)
     }
 

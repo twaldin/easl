@@ -337,11 +337,15 @@ class Replay:
         self.expect_ids(pair)
         start = len(self.wire.records())
         self.menu("Edit", "Mention")
+        self.shot("10a-selection-is-one-mention", lambda im: self.chips(im, 1))
+        self.press("ctrl+shift+m")
+        self.shot("10b-second-mention-takes-it-out", lambda im: self.chips(im, 0))
+        for id in (self.west, self.cover):
+            self.press("Escape")
+            self.click_tile(id)
+            self.menu("Edit", "Mention")
         self.shot("11-staged-two-mentions", lambda im: self.chips(im, 2))
         staged = self.receipt["frames"]["11-staged-two-mentions"]["chips"]
-        self.press("ctrl+shift+m")
-        quiet(self.window.process)
-        require(self.chips(self.window.capture(), 2)["chips"] == staged, "repeated Mention changed the chips")
         self.press("ctrl+alt+shift+m")
         self.shot("11a-removed-last-mention", lambda im: self.chips(im, 1))
         left = self.receipt["frames"]["11a-removed-last-mention"]["chips"]

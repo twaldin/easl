@@ -29,6 +29,7 @@ const LIST_ID: &str = "easl-viewer-boards";
 const OPEN_ID: &str = "easl-viewer-open-board";
 const CLOSE_ID: &str = "easl-viewer-close-board";
 const CODE_LOCATION_ID: &str = "easl-viewer-code-location";
+const MENTIONS_ID: &str = "easl-viewer-mentions";
 pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 // ssh gives up on an unreachable host after 10 s; the rest is for its login and the host's first
 // reply.
@@ -410,17 +411,13 @@ enum Command {
     Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
-    Notes(u64, Vec<String>, Sender<Vec<Result<NoteText, TransportError>>>),
+    Mentions { epoch: u64, staged: serde_json::Value, caller: String, reply: Sender<Result<String, TransportError>> },
     ClipboardObject(u64, String, u64, Sender<Result<ClipboardObject, TransportError>>),
     CodeLocation { epoch: u64, request: u64, path: String, range: Option<RangeInclusive<usize>>, refresh: bool },
     Seen(u64, Seen, WriteReply<SeenReply>),
 }
 
 impl Host {
-    /// The most notes [`Host::notes`] reads at once: a few round trips read hundreds of mentions,
-    /// while the host queues, and the reader holds, no more than eight whole notes.
-    pub const NOTE_WINDOW: usize = 8;
-
     /// The boards open on the host, in its order. A refusal is a [`TransportError::Server`], and
     /// leaves the link as it was.
     pub async fn list(&self) -> Result<Vec<OpenBoard>, TransportError> {
@@ -491,14 +488,13 @@ impl Host {
             .unwrap_or_else(|_| Err(not_connected("read note")))
     }
 
-    /// Notes `ids`, at most [`Host::NOTE_WINDOW`] of them, whole and in their order, each read as
-    /// [`Host::note`] reads one. Every read is on the wire at once, each under its own request ID,
-    /// so the host may answer them in any order. The first failure, in their order, is returned.
-    pub async fn notes(&self, epoch: u64, ids: Vec<String>) -> Result<Vec<NoteText>, TransportError> {
-        debug_assert!(ids.len() <= Self::NOTE_WINDOW);
+    /// What the agent in terminal `caller` reads of the mentions `staged`, a list of them as
+    /// `agent.prompt` takes it, in the opening `epoch`. A request that nobody waits for any more
+    /// when its turn comes is not sent.
+    pub async fn mentions(&self, epoch: u64, staged: serde_json::Value, caller: String) -> Result<String, TransportError> {
         let (reply, read) = smol::channel::bounded(1);
-        let _ = self.commands.send(Command::Notes(epoch, ids, reply)).await;
-        read.recv().await.map_err(|_| not_connected("read note"))?.into_iter().collect()
+        let _ = self.commands.send(Command::Mentions { epoch, staged, caller, reply }).await;
+        read.recv().await.unwrap_or(Err(TransportError::Unsent))
     }
 
     pub async fn clipboard_object(&self, epoch: u64, id: String, rev: u64) -> Result<ClipboardObject, TransportError> {
@@ -982,11 +978,10 @@ async fn follow_stream(
                 let read = follow.note(&mut wire, epoch, &id).await?;
                 let _ = reply.try_send(read);
             }
-            Next::Command(Command::Notes(epoch, ids, reply)) => {
-                // A reader that gave up, as on its deadline, is sent nothing.
+            Next::Command(Command::Mentions { epoch, staged, caller, reply }) => {
                 if !reply.is_closed() {
-                    let reads = follow.notes(&mut wire, epoch, &ids).await?;
-                    let _ = reply.try_send(reads);
+                    let read = follow.mentions(&mut wire, epoch, &staged, &caller).await?;
+                    let _ = reply.try_send(read);
                 }
             }
             Next::Command(Command::ClipboardObject(epoch, id, rev, reply)) => {
@@ -2185,56 +2180,45 @@ impl Follow<'_> {
         Ok(read)
     }
 
-    /// Notes `ids` of the board the link follows, in their order, read in the opening `epoch`
-    /// counts: each read's own failure inside, the link's outside. Every read goes out before the
-    /// first reply is read, each under its own request ID, so the replies may come in any order.
-    async fn notes(
+    /// The mentions `staged` as text for `caller`, read in the opening `epoch` counts: the host's
+    /// refusal inside, the link's failure outside.
+    async fn mentions(
         &mut self,
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
         epoch: u64,
-        ids: &[String],
-    ) -> Result<Vec<Result<NoteText, TransportError>>, TransportError> {
-        let unsent = || ids.iter().map(|_| Err(TransportError::Unsent)).collect();
-        let (Some(board), Status::Tracking { .. }) = (&self.board, &self.status) else {
-            return Ok(unsent());
+        staged: &serde_json::Value,
+        caller: &str,
+    ) -> Result<Result<String, TransportError>, TransportError> {
+        let (Some(board), Status::Tracking { .. }) = (self.board.as_deref(), &self.status) else {
+            return Ok(Err(TransportError::Unsent));
         };
         if epoch != self.epoch {
-            return Ok(unsent());
+            return Ok(Err(TransportError::Unsent));
         }
-        let rpcs: Vec<_> = (0..ids.len()).map(|slot| format!("{NOTE_ID}-{slot}")).collect();
-        let mut requests = Vec::new();
-        for (rpc, id) in rpcs.iter().zip(ids) {
-            requests.extend(note_request(rpc, id, Some(board))?);
+        #[derive(Serialize)]
+        struct Params<'a> {
+            board: &'a str,
+            staged: &'a serde_json::Value,
+            caller: &'a str,
         }
-        let mut requests = requests.as_slice();
-        let mut reads: Vec<Option<Result<NoteText, TransportError>>> = ids.iter().map(|_| None).collect();
-        for _ in ids {
-            // The first exchange writes every read; each one after it takes the next reply.
-            let (slot, read) = self
-                .rpc(wire, std::mem::take(&mut requests), "object.get", RPC_TIMEOUT, |got, _| {
-                    let slot = rpcs.iter().position(|rpc| *rpc == got.id.0)
-                        .filter(|&slot| reads[slot].is_none())
-                        .ok_or(TransportError::InvalidReply("unexpected reply id"))?;
-                    Ok((slot, decode_note(got, &rpcs[slot], &ids[slot])?))
-                })
-                .await?;
-            reads[slot] = Some(read);
-        }
-        let mut reads: Vec<_> = reads.into_iter().flatten().collect();
-        for (id, read) in ids.iter().zip(&mut reads) {
-            // A host that takes no board with `object.get` refuses one; it is asked by ID alone, as
-            // `note` asks it, one read at a time.
-            if self.epoch == epoch
-                && matches!(read, Err(TransportError::Server { code, .. }) if code == "invalid_params")
-            {
-                *read = self.unscoped_note(wire, epoch, id).await?;
-            }
-        }
-        // What the host read then may not be the note of the opening the user sees now.
-        if epoch != self.epoch {
-            return Ok(unsent());
-        }
-        Ok(reads)
+        let method = "tray.render";
+        let request = rpc_request(MENTIONS_ID, method, Params { board, staged, caller })?;
+        let read = match self
+            .rpc(wire, &request, method, RPC_TIMEOUT, |reply, _| {
+                #[derive(Deserialize)]
+                struct Rendered {
+                    context: String,
+                }
+                Ok(parse_object::<Rendered>(reply.rpc_result(MENTIONS_ID)?.get().as_bytes())
+                    .map_err(TransportError::Json)?.context)
+            })
+            .await
+        {
+            read @ (Ok(_) | Err(TransportError::Server { .. })) => read,
+            Err(error) => return Err(error),
+        };
+        // What the host read then may not be the board that the user sees now.
+        Ok(if epoch == self.epoch { read } else { Err(TransportError::Unsent) })
     }
 
     /// Note `id` read by ID alone, from whichever open board holds one: only while the host lists

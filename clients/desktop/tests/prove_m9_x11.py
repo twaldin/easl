@@ -184,9 +184,7 @@ class Replay(m8.Replay):
         extra = [self.create("note", (52 + (i % 3) * 208, 345 + (i // 3) * 80, 164, 70),
                              title=title, markdown="Overflow fixture") for i, title in enumerate(titles)]
         self.home()
-        self.pick(*notes, *extra, header=True)
-        self.ids(set(notes) | set(extra))
-        self.press("ctrl+shift+m")
+        self.mention(*notes, *extra, header=True)
         self.shot("m1-nine-chips-collapsed", lambda im: self.more(im, 6))
         self.click(*self.receipt["frames"]["m1-nine-chips-collapsed"]["click"])
         hidden = ("Delta", "Echo", *titles)
@@ -222,10 +220,8 @@ class Replay(m8.Replay):
         crop = (x + 2, y + TILE_HEADER, x + w - 2, y + h - 2)
         self.shot("n5-pty-bracketed-paste-enabled", lambda im: dict(terminal_ink=
                   terminal_glyphs(im, crop, TERMINAL_PROMPT).histogram()[255]))
-        self.pick(*notes, header=True)
-        self.ids(set(notes))
         start = len(self.wire.records())
-        self.press("ctrl+shift+m")
+        self.mention(*notes, header=True)
         self.shot("n6-collapsed-shows-two-hidden-chips", lambda im: self.more(im, 2))
         self.click(*self.receipt["frames"]["n6-collapsed-shows-two-hidden-chips"]["click"])
         self.shot("n6-overflow-shows-fourth-and-fifth", lambda im: self.hidden_rows(im, ("Delta", "Echo")))

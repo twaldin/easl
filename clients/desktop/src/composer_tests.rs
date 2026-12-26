@@ -245,78 +245,56 @@ fn at_mentions_rank_like_find_stage_and_serialize() {
     assert!(!composer.picker_open());
     assert_eq!(composer.tokens().len(), 1);
     let token = &composer.tokens()[0];
-    assert_eq!(token.object, "obj_note");
-    assert_eq!(token.label, "note Audit log");
-    assert_eq!(token.location, "Audit log");
-    assert!(token.excerpt.contains("Audit log"));
+    assert_eq!(token.wire(&token.id), json!({
+        "id": token.id, "target": {"kind": "object", "object": "obj_note"}, "label": "note Audit log",
+        "stagedAt": "2023-11-14T22:13:20Z", "edited": false,
+    }));
+    assert_eq!((token.mention.name.as_str(), token.mention.detail.as_str()), ("note Audit log", ""));
     assert_eq!(token.staged_at, "2023-11-14T22:13:20Z");
     assert!(!token.edited);
     assert!(composer.text().contains('\u{FFFC}'));
     assert_eq!(composer.prompt_text(), "see [1]");
 
-    let block = super::MentionBlock::snapshot(
-        "brd_desk", "/repo", "obj_omp", composer.tokens(), &mention_scene("stale listing preview"),
-    ).unwrap();
-    let block = smol::block_on(block.render(|ids| {
-        assert_eq!(ids, ["obj_note"]);
-        std::future::ready(Ok(vec!["Audit log body (current)".to_owned()]))
-    })).unwrap();
-    assert!(block.starts_with("<canvas-mentions board=\"brd_desk\" root=\"/repo\">"));
-    assert!(block.contains("[1] note obj_note \"Audit log\""));
-    assert!(block.contains("    Audit log body (current)\n"));
-    assert!(!block.contains("stale listing preview"));
-    assert!(block.contains("easl get <id> --as graph"));
-    assert!(block.ends_with("</canvas-mentions>\n"));
-
     composer.commit_text(None, " @src");
     composer.press(&key("enter"));
     assert_eq!(composer.tokens().len(), 2);
-    assert_eq!(composer.tokens()[1].object, "obj_code");
-    assert_eq!(composer.tokens()[1].location, "src/app.ts");
+    assert_eq!(composer.tokens()[1].mention.tile(), "obj_code");
+    assert!(composer.tokens()[1].mention.detail.starts_with("src/app.ts"));
     assert_eq!(composer.prompt_text(), "see [1] [2]");
 
     composer.commit_text(None, " @Audit");
     composer.press(&key("enter"));
     assert_eq!(composer.tokens().len(), 1);
-    assert_eq!(composer.tokens()[0].object, "obj_code");
+    assert_eq!(composer.tokens()[0].mention.tile(), "obj_code");
 
     composer.remove_mention(0);
     assert!(composer.tokens().is_empty());
     assert!(!composer.text().contains('\u{FFFC}'));
 }
 
+fn stage(composer: &mut Composer, ids: &[&str]) {
+    let scene = mention_scene("preview");
+    for id in ids {
+        assert_eq!(composer.toggle_mention(super::whole(scene.object(id).unwrap())), Ok(true));
+    }
+}
+
 #[test]
-fn selection_mentions_stage_in_reading_order_and_leave_the_draft_untouched_when_cleared() {
+fn a_mention_goes_in_at_the_caret_and_out_again_and_leaves_the_draft_as_it_was() {
     let mut c = board();
     c.open();
     c.commit_text(None, "Keep this text  ");
     c.press(&key("ctrl-a"));
-    let scene = mention_scene("Updated note");
-    let mut selection = super::Selection::default();
-    selection.replace(["obj_right", "obj_undrawn", "obj_left", "obj_note"].into_iter());
-    c.stage_selection(&scene, &selection).unwrap();
-    c.stage_selection(&scene, &selection).unwrap();
-    let objects: Vec<_> = c.tokens().iter().map(|chip| chip.object.as_str()).collect();
-    assert_eq!(objects, ["obj_note", "obj_left", "obj_right"]);
+    stage(&mut c, &["obj_note", "obj_left"]);
+    assert_eq!(c.prompt_text(), "Keep this text  [1][2]");
+    let left = super::whole(mention_scene("edited").object("obj_left").unwrap());
+    assert_eq!(c.toggle_mention(left), Ok(false), "it was there already");
+    let line = super::Mention { target: json!({"kind": "code", "object": "obj_note"}), ..c.tokens()[0].mention.clone() };
+    assert_eq!(c.toggle_mention(line), Ok(true), "a thing in a tile is another than the tile");
+    let objects: Vec<_> = c.tokens().iter().map(|chip| (chip.mention.tile(), chip.mention.target["kind"].as_str().unwrap())).collect();
+    assert_eq!(objects, [("obj_note", "object"), ("obj_note", "code")]);
     assert!(c.clear_mentions());
     assert_eq!(c.text(), "Keep this text  ");
-}
-
-#[test]
-fn all_staged_mentions_reach_the_block_even_when_only_some_chips_are_visible() {
-    let mut c = board();
-    let mut selection = super::Selection::default();
-    selection.replace(["obj_right", "obj_extra", "obj_left", "obj_note"].into_iter());
-    let scene = mention_scene("preview");
-    c.stage_selection(&scene, &selection).unwrap();
-    let block = super::MentionBlock::snapshot("brd_desk", "/repo", "obj_omp", c.tokens(), &scene).unwrap();
-    let mut reads = Vec::new();
-    let output = smol::block_on(block.render(|ids| {
-        reads.extend_from_slice(&ids);
-        std::future::ready(Ok(ids.iter().map(|id| format!("markdown for {id}")).collect()))
-    })).unwrap();
-    assert_eq!(reads, ["obj_note", "obj_left", "obj_right", "obj_extra"]);
-    assert!(output.contains("[4] note obj_extra \"Extra\"\n    markdown for obj_extra\n"));
 }
 
 #[test]
@@ -324,12 +302,9 @@ fn overflow_exposes_individual_mentions_and_removes_the_clicked_identity() {
     let mut c = board();
     c.open();
     c.commit_text(None, "Keep my draft");
-    let scene = mention_scene("preview");
-    let mut selection = super::Selection::default();
-    selection.replace(scene.objects.iter().map(|object| object.id.as_str()));
-    c.stage_selection(&scene, &selection).unwrap();
+    stage(&mut c, &["obj_note", "obj_left", "obj_right", "obj_extra"]);
     fn shown(c: &Composer) -> Vec<&str> {
-        c.shown_chips().iter().map(|chip| chip.object.as_str()).collect()
+        c.shown_chips().iter().map(|chip| chip.mention.tile()).collect()
     }
     assert_eq!(shown(&c), ["obj_note", "obj_left", "obj_right"]);
     c.toggle_chip_overflow();
@@ -346,78 +321,15 @@ fn overflow_exposes_individual_mentions_and_removes_the_clicked_identity() {
 #[test]
 fn switching_boards_closes_the_open_chip_overflow_without_losing_mentions() {
     let mut c = board();
-    let mut selection = super::Selection::default();
-    selection.replace(["obj_right", "obj_extra", "obj_left", "obj_note"].into_iter());
-    c.stage_selection(&mention_scene("preview"), &selection).unwrap();
+    stage(&mut c, &["obj_note", "obj_left", "obj_right", "obj_extra"]);
     c.toggle_chip_overflow();
-    assert_eq!(c.shown_chips()[0].object, "obj_extra");
+    assert_eq!(c.shown_chips()[0].mention.tile(), "obj_extra");
 
     c.switch_scope("brd_other", "/repo", None);
     c.switch_scope("brd_desk", "/repo", None);
-    assert_eq!(c.shown_chips()[0].object, "obj_note");
+    assert_eq!(c.shown_chips()[0].mention.tile(), "obj_note");
     c.toggle_chip_overflow();
-    assert_eq!(c.shown_chips()[0].object, "obj_extra");
-}
-
-#[test]
-fn mention_notes_are_read_a_window_at_a_time_in_order_and_a_failed_window_reads_no_further() {
-    let objects: Vec<_> = (0..10).map(|n| json!({
-        "id": format!("obj_{n}"), "type": "note", "rev": 1, "z": n,
-        "frame": {"x": 0, "y": n * 200, "w": 120, "h": 120},
-        "props": {"title": format!("Note {n}"), "markdown": ""}
-    })).collect();
-    let snapshot = json!({"board": "brd_desk", "root": "/repo", "revision": 1, "objects": objects});
-    let scene = super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
-    let mut c = board();
-    let mut selection = super::Selection::default();
-    selection.replace(scene.objects.iter().map(|object| object.id.as_str()));
-    c.stage_selection(&scene, &selection).unwrap();
-    let render = |fail: bool| {
-        let block = super::MentionBlock::snapshot("brd_desk", "/repo", "obj_omp", c.tokens(), &scene).unwrap();
-        let mut windows = Vec::new();
-        let output = smol::block_on(block.render(|ids| {
-            windows.push(ids.clone());
-            std::future::ready(if fail {
-                Err("unreadable")
-            } else {
-                Ok(ids.iter().map(|id| format!("markdown for {id}")).collect())
-            })
-        }));
-        (windows, output)
-    };
-
-    let ids: Vec<_> = (0..10).map(|n| format!("obj_{n}")).collect();
-    let (windows, output) = render(false);
-    assert_eq!(windows, [&ids[..8], &ids[8..]]);
-    let output = output.unwrap();
-    let at: Vec<_> = ids.iter().map(|id| output.find(&format!("{id} \"Note")).unwrap()).collect();
-    assert!(at.is_sorted());
-    for id in &ids {
-        assert!(output.contains(&format!("{id} \"Note {}\"\n    markdown for {id}\n", &id[4..])));
-    }
-
-    let (windows, output) = render(true);
-    assert_eq!(windows, [&ids[..8]]);
-    assert_eq!(output, Err("unreadable"));
-}
-
-#[test]
-fn mention_note_cap_matches_host_whole_lines_and_graphemes() {
-    let mut output = String::new();
-    let text: String = (1..=83).map(|n| format!("line {n}\n")).collect();
-    super::append_mention_note(&mut output, "obj_note", &text).unwrap();
-    assert!(output.ends_with("    line 80\n    … 3 more lines (easl get obj_note)\n"));
-    assert!(!output.contains("line 81"));
-
-    output.clear();
-    let line = "e\u{301}".repeat(3999);
-    let text = format!("{line}\nx\nz\n");
-    super::append_mention_note(&mut output, "obj_note", &text).unwrap();
-    assert_eq!(output, format!("    {line}\n    … 2 more lines (easl get obj_note)\n"));
-
-    output.clear();
-    super::append_mention_note(&mut output, "obj_note", "a\r\nb\nc\r").unwrap();
-    assert_eq!(output, "    a\r\nb\n    c\n");
+    assert_eq!(c.shown_chips()[0].mention.tile(), "obj_extra");
 }
 
 #[test]
@@ -427,10 +339,10 @@ fn remove_last_mention_uses_staging_order_rather_than_position_in_the_draft() {
     c.press(&key("enter"));
     c.commit_text(Some(0..0), "@src");
     c.press(&key("enter"));
-    assert_eq!(c.tokens()[0].object, "obj_code");
+    assert_eq!(c.tokens()[0].mention.tile(), "obj_code");
     assert!(c.remove_last_mention());
     assert_eq!(c.prompt_text(), "keep [1]");
-    assert_eq!(c.tokens()[0].object, "obj_note");
+    assert_eq!(c.tokens()[0].mention.tile(), "obj_note");
 }
 
 #[test]
@@ -461,7 +373,7 @@ fn terminal_paste_consumes_only_the_delivered_chips_on_their_own_board() {
 
     c.switch_scope("brd_desk", "/repo", None);
     assert_eq!(c.prompt_text(), "draft  [1]");
-    assert_eq!(c.tokens()[0].object, "obj_code");
+    assert_eq!(c.tokens()[0].mention.tile(), "obj_code");
 }
 
 #[test]
@@ -620,7 +532,7 @@ fn a_terminal_that_takes_no_mentions_gets_them_as_text_and_its_receipt_is_asked_
     assert!(beside.written.is_empty());
     // The host refuses a prompt with mentions that nothing there would take.
     assert!(within.params.get("staged").is_none());
-    assert_eq!(within.written[0].object, "obj_note");
+    assert_eq!(within.written[0].mention.tile(), "obj_note");
     let typed = within.params["text"].as_str().unwrap().to_owned();
     composer.write_mentions(within, "<canvas-mentions>\n".into());
     assert_eq!(within.params["text"], format!("<canvas-mentions>\n{typed}"));
@@ -982,7 +894,7 @@ fn stored_id(composer: &Composer, index: usize) -> String {
     composer
         .tokens()
         .get(index)
-        .map(|token| token.object.clone())
+        .map(|token| token.mention.tile().to_owned())
         .unwrap_or_else(|| match_id(composer, index))
 }
 
@@ -1134,7 +1046,7 @@ fn typed_does_not_consume_private_chips_and_late_outcomes_are_idempotent() {
     assert!(!composer.apply_receipt("composer.returned", "another", "obj_omp", &ids));
     assert!(!composer.apply_receipt("composer.returned", &viewer, "obj_shell", &ids));
     assert!(composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
-    assert_eq!(composer.tokens()[0].object, "obj_note");
+    assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
     let (two, calls) = send_ready(&mut composer);
     let id = calls[0].params["staged"][0]["id"]
         .as_str()
@@ -1246,7 +1158,7 @@ fn a_chip_return_during_ime_preserves_the_marked_range() {
     assert_eq!(composer.visible(), "x文");
     composer.commit_text(None, "文");
     assert_eq!(composer.text(), "\u{FFFC} x文");
-    assert_eq!(composer.tokens()[0].object, "obj_note");
+    assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
 }
 
 #[test]
@@ -1277,7 +1189,7 @@ fn one_receipt_settles_two_sends_to_the_same_terminal() {
         }
         let viewer = composer.viewer().to_owned();
         assert!(composer.apply_receipt(event, &viewer, "obj_omp", &ids));
-        let restored: Vec<_> = composer.tokens().iter().map(|token| token.object.as_str()).collect();
+        let restored: Vec<_> = composer.tokens().iter().map(|token| token.mention.tile()).collect();
         let expected = if event == "composer.returned" { &["obj_note", "obj_code"][..] } else { &[] };
         assert_eq!(restored, expected);
         assert!(!composer.apply_receipt(event, &viewer, "obj_omp", &ids));
@@ -1506,7 +1418,7 @@ fn a_sibling_refusal_and_return_keep_one_chip_in_its_submitted_position_in_eithe
         assert_eq!(composer.prompt_text(), expected);
         assert_eq!(composer.tokens().len(), 1);
         assert_eq!(composer.tokens()[0].id, original);
-        assert_eq!(composer.tokens()[0].object, "obj_note");
+        assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
     }
 }
 
@@ -1533,7 +1445,7 @@ fn retry_consumes_only_its_restored_text_after_an_unrelated_chip_returns() {
     assert!(calls[0].params.get("staged").is_none());
     deliver(&mut composer, ticket, &calls);
     assert_eq!(composer.prompt_text(), "[1] next");
-    assert_eq!(composer.tokens()[0].object, "obj_note");
+    assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
 }
 
 #[test]
@@ -1558,7 +1470,7 @@ fn sending_a_recalled_prompt_leaves_a_returned_chip_in_the_live_draft() {
     assert!(calls[0].params.get("staged").is_none());
     deliver(&mut composer, ticket, &calls);
     assert_eq!(composer.prompt_text(), "[1]");
-    assert_eq!(composer.tokens()[0].object, "obj_note");
+    assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
     assert!(!composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
 }
 
@@ -1660,7 +1572,7 @@ fn receipt_regression_recalled_prompt_caret_moves_keep_the_returned_chip() {
         assert!(calls[0].params.get("staged").is_none());
         deliver(&mut composer, ticket, &calls);
         assert_eq!(composer.prompt_text(), "[1]", "{movement}");
-        assert_eq!(composer.tokens()[0].object, "obj_note");
+        assert_eq!(composer.tokens()[0].mention.tile(), "obj_note");
         assert!(!composer.apply_receipt("composer.returned", &viewer, "obj_omp", &ids));
     }
 }
@@ -2295,7 +2207,7 @@ fn r7_retry_during_recall_consumes_only_its_waiting_refusal() {
     deliver(&mut c, ticket, &calls);
     c.commit_text(None, " edited");
     assert_eq!(c.prompt_text(), "[1] first edited");
-    assert_eq!(c.tokens()[0].object, "obj_note");
+    assert_eq!(c.tokens()[0].mention.tile(), "obj_note");
 }
 
 #[test]
@@ -2782,7 +2694,7 @@ fn r9_metadata_and_retry_state_machine() {
                         c.commit_text(None, TEXT[pick(TEXT.len())]);
                     }
                 }
-                12 if !c.tokens().iter().any(|chip| chip.object == "obj_shell") => {
+                12 if !c.tokens().iter().any(|chip| chip.mention.tile() == "obj_shell") => {
                     c.press(&key("end"));
                     c.commit_text(None, " @zsh");
                     c.assert_metadata_invariants();
@@ -2913,12 +2825,12 @@ fn r11_click_one_authored_chip_does_not_discard_another() {
         if !trailing.is_empty() {
             c.commit_text(None, trailing);
         }
-        assert_eq!(c.tokens()[1].object, "obj_code");
+        assert_eq!(c.tokens()[1].mention.tile(), "obj_code");
         if refuse_first {
             c.land(t, calls[1].kind.clone(), Err(Fault::Unsent));
             c.assert_metadata_invariants();
         }
-        assert_eq!(c.tokens()[1].object, "obj_code");
+        assert_eq!(c.tokens()[1].mention.tile(), "obj_code");
         c.remove_mention(1);
         c.assert_metadata_invariants();
         if !refuse_first {
@@ -3178,7 +3090,7 @@ fn r12_empty_refusal_does_not_shield_the_deleted_authored_suffix() {
     let (_, next) = send_ready(&mut c);
     let objects: Vec<_> = next[0].params["staged"].as_array().unwrap()
         .iter().map(|m| &m["target"]["object"]).collect();
-    assert_eq!(objects, vec![&note.object], "text={}", next[0].params["text"]);
+    assert_eq!(objects, vec![&note.mention.target["object"]], "text={}", next[0].params["text"]);
 }
 
 #[test]
@@ -3207,7 +3119,7 @@ fn r12_later_chip_click_does_not_reclassify_an_earlier_selection_on_replay() {
             c.press(&key(k));
         }
         if delayed {
-            assert_eq!(c.tokens()[1].object, "obj_code");
+            assert_eq!(c.tokens()[1].mention.tile(), "obj_code");
             c.remove_mention(1);
             c.paste_landed(id, Some(Pasted::new("x".into())));
         }
@@ -3260,7 +3172,7 @@ fn split_click(cut: bool) {
         _ => panic!("clipboard edit"),
     };
     assert_eq!(c.text(), "\u{FFFC} ");
-    assert_eq!(c.tokens()[0].object, "obj_code");
+    assert_eq!(c.tokens()[0].mention.tile(), "obj_code");
     c.remove_mention(0);
     if cut {
         c.finish_clipboard(|waiting, draft, keep| {
@@ -3295,11 +3207,11 @@ fn r12_paste_replay_redraws_when_the_visible_chip_identity_changes() {
     c.press(&key("right"));
     c.press(&key("delete"));
     assert_eq!(c.prompt_text(), "[1]");
-    assert_eq!(c.tokens()[0].object, "obj_code");
+    assert_eq!(c.tokens()[0].mention.tile(), "obj_code");
 
     let redraw = c.paste_landed(id, None);
     assert_eq!(c.prompt_text(), "[1]");
-    assert_eq!(c.tokens()[0].object, "obj_note");
+    assert_eq!(c.tokens()[0].mention.tile(), "obj_note");
     assert!(redraw, "the chip row must redraw even when the field text is unchanged");
 }
 
@@ -3449,7 +3361,7 @@ fn r13_removing_a_middle_returned_chip_does_not_duplicate_the_join() {
     r9_return(&mut c, "obj_omp", &ids[0]);
     r9_return(&mut c, "obj_omp", &ids[1]);
     assert_eq!(c.prompt_text(), "[1] [2] tail");
-    assert_eq!(c.tokens()[1].object, "obj_note");
+    assert_eq!(c.tokens()[1].mention.tile(), "obj_note");
     c.remove_mention(1);
     c.assert_metadata_invariants();
     let (_, next) = send_ready(&mut c);
@@ -3487,7 +3399,7 @@ fn r13_dismissing_an_unrelated_return_does_not_reauthorize_a_confirmed_target() 
         deliver(&mut c, t, &calls[..1]);
         if refuse_before_click { c.land(t, calls[1].kind.clone(), Err(Fault::Unsent)); }
         r9_return(&mut c, "obj_omp", &id);
-        assert_eq!(c.tokens()[0].object, "obj_note");
+        assert_eq!(c.tokens()[0].mention.tile(), "obj_note");
         c.remove_mention(0);
         if !refuse_before_click { c.land(t, calls[1].kind.clone(), Err(Fault::Unsent)); }
         assert_eq!(c.prompt_text(), "approved");
@@ -4521,14 +4433,14 @@ mod r15_checks {
             c.press(&key(k));
         }
         c.commit_text(None, " @src");
-        assert_eq!(c.tokens()[0].object, "obj_code");
+        assert_eq!(c.tokens()[0].mention.tile(), "obj_code");
         c.press(&key("escape"));
         assert!(!c.picker_open());
         let view = (c.text().to_owned(), c.input.caret(), c.input.selection());
         r9_return(&mut c, "obj_omp", &note);
         assert!(c.paste_landed(req, None), "a chip-only swap must redraw");
         assert_eq!(view, (c.text().to_owned(), c.input.caret(), c.input.selection()));
-        assert_eq!(c.tokens()[0].object, "obj_note");
+        assert_eq!(c.tokens()[0].mention.tile(), "obj_note");
         assert!(!c.picker_open());
         c.press(&key("enter"));
         let (_, calls) = send_ready(&mut c);
@@ -4596,7 +4508,7 @@ mod r15_checks {
         assert_eq!(c.prompt_text(), "[1][2] tail");
         c.land(t, pending[0].kind.clone(), Err(Fault::Unsent));
         assert_eq!(c.prompt_text(), "[1] pre [2] tail");
-        assert_eq!(c.tokens()[1].object, "obj_note");
+        assert_eq!(c.tokens()[1].mention.tile(), "obj_note");
         let paste = replay.then(|| {
             let Pressed::Paste(id) = c.press(&key("ctrl-v")) else { panic!("paste") };
             id
@@ -4704,6 +4616,6 @@ mod r20_checks {
         assert!(c.cursor < PICKER_ROWS);
         assert_eq!(c.items[c.matches()[c.cursor]].id, "obj_ahead_0");
         c.press(&key("enter"));
-        assert_eq!(c.tokens()[0].object, "obj_ahead_0");
+        assert_eq!(c.tokens()[0].mention.tile(), "obj_ahead_0");
     }
 }

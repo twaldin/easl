@@ -8,7 +8,7 @@ use super::edit_here::EditTarget;
 use super::icons::{self, Icon};
 use super::shortcuts_config::Action;
 use super::style::{ROOM, control, sheet};
-use super::{ChromeTextSize, HAIRLINE, HIGHLIGHT, INK, MUTED, Viewer, xy};
+use super::{ChromeTextSize, HAIRLINE, HIGHLIGHT, INK, MUTED, Viewer, point_at, xy};
 use crate::palette::{ERROR, RAISED, rgb};
 use crate::settings;
 use easl_desktop::{BoardObject, DrawingChange, DrawingColor, Fill};
@@ -47,6 +47,7 @@ pub(super) enum Does {
     Style(DrawingChange),
     EditText,
     EditFile,
+    Mention,
     CopyText,
     PasteText,
     OpenPage,
@@ -257,6 +258,8 @@ pub(super) struct Menu {
     pub bar: Option<usize>,
     /// What Edit Here opens.
     pub file: Option<EditTarget>,
+    /// What Mention adds to the prompt.
+    pub mention: Option<point_at::Asked>,
     /// Lists it again while it is open, where that can change.
     pub renew: Option<fn(&Viewer) -> Rows>,
     anchor: Anchor,
@@ -274,7 +277,7 @@ pub(super) struct Menu {
 impl Menu {
     pub fn new(rows: Rows, anchor: Anchor, asked: Asked) -> Self {
         Self {
-            rows, asked, anchor, bar: None, file: None, renew: None, world: [0.; 2], path: vec![None], pointer: anchor.at(),
+            rows, asked, anchor, bar: None, file: None, mention: None, renew: None, world: [0.; 2], path: vec![None], pointer: anchor.at(),
             dragged: false, crossing: None, typed: (String::new(), Instant::now()),
         }
     }
@@ -428,6 +431,7 @@ impl Viewer {
             Does::Run(action) | Does::Here(action) => *action,
             Does::Zoom(1000) => Action::ResetContentZoom,
             Does::EditFile => Action::EditHere,
+            Does::Mention => Action::MentionCurrent,
             Does::EditText => return Some("E".into()),
             Does::CopyText | Does::PasteText if terminal => {
                 let name = if matches!(does, Does::CopyText) { "C" } else { "V" };
@@ -563,6 +567,11 @@ impl Viewer {
             Does::EditFile => {
                 if let Some(file) = menu.file {
                     self.edit_here(file, window, cx);
+                }
+            }
+            Does::Mention => {
+                if let Some(mention) = menu.mention {
+                    self.mention(mention, cx);
                 }
             }
             Does::CopyText => {

@@ -106,9 +106,7 @@ class Replay(m9.Replay):
         quiet(self.window.process)
 
     def collapse_wheel(self, notes):
-        self.pick(*notes, header=True)
-        self.ids(set(notes))
-        self.press("ctrl+shift+m")
+        self.mention(*notes, header=True)
         self.shot("n1-nine-mentions", lambda im: self.more(im, 6))
         self.click(*self.receipt["frames"]["n1-nine-mentions"]["click"])
 

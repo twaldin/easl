@@ -208,7 +208,7 @@ impl Grid {
     }
 
     /// The bounds of `cols` cells from `(row, col)`.
-    fn bounds(&self, (row, col): CellPoint, cols: u16) -> Bounds<Pixels> {
+    pub(super) fn bounds(&self, (row, col): CellPoint, cols: u16) -> Bounds<Pixels> {
         let at = |row: u16, col: u16| self.place(f32::from(col) * self.cells.w, f32::from(row) * self.cells.h);
         Bounds::from_corners(at(row, col), at(row + 1, col + cols))
     }

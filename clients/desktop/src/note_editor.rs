@@ -333,6 +333,11 @@ impl NoteEditor {
         (self.text(), self.session << 32 | self.version)
     }
 
+    /// The line that the caret is on, counted from 1.
+    pub(super) fn line(&self) -> usize {
+        self.text()[..self.doc.input().caret()].matches('\n').count() + 1
+    }
+
     fn blank(&self) -> bool {
         self.text().trim().is_empty()
     }

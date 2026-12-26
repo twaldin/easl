@@ -415,7 +415,7 @@ impl Viewer {
             Action::CopyNoteMarkdown => self.copy_note_markdown(cx),
             Action::CopyObjectIDs => self.copy_object_ids(cx),
             Action::Inspect if canvas => self.inspect_selection(),
-            Action::MentionCurrent => self.stage_selection_mentions(cx),
+            Action::MentionCurrent => self.mention_current(cx),
             Action::RemoveLastMention => self.remove_last_staged_mention(cx),
             Action::ClearMentions => self.clear_staged_mentions(cx),
             Action::PasteMentions => self.paste_staged_mentions(cx),

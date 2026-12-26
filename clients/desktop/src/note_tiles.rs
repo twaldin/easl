@@ -6,7 +6,7 @@ use super::note_markdown::{self, DiagramResult, DiagramState, Document, Hit, Row
 use super::note_style::{self, SIDE, TOP};
 use super::miniature::{Pen, Small, whole};
 use super::note_mermaid::{Renderer, Theme};
-use easl_desktop::{BoardObject, Frame, Kind, Link, NoteKind, PreviewError, Scene, TransportError, note_preview};
+use easl_desktop::{BoardObject, Frame, Kind, Link, NoteKind, NotePlace, PreviewError, Scene, TransportError, note_place, note_preview};
 use gpui::{Context, Div, Window, div, prelude::*};
 use smol::channel::{self, Receiver};
 use std::{
@@ -14,6 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
+    ops::RangeInclusive,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -654,6 +655,26 @@ impl NoteTiles {
             Hit::Text(at, top) => Hit::Text(at, top - first as f32),
             task => task,
         })
+    }
+
+    /// The block of `object` at `at` on screen, where `layout` shows it, with the Markdown that it is in.
+    pub(super) fn block_at<'a>(&'a self, object: &'a BoardObject, layout: Layout, at: [f64; 2]) -> Option<(&'a str, NotePlace)> {
+        let (content, markdown) = self.shown(object).filter(|_| layout.rows.contains(at))?;
+        let y = self.entries[&object.id].offset.floor() + (at[1] - layout.rows.y) / layout.scale;
+        let line = content.document.line_at(markdown, &content.rows, y)?;
+        Some((markdown, note_place(markdown, line, note_markdown::heads_table)?))
+    }
+
+    /// Where of `lines` of its Markdown those that show are on screen.
+    pub(super) fn frame_of(&self, object: &BoardObject, layout: Layout, lines: &RangeInclusive<usize>) -> Option<Frame> {
+        const EDGE: f64 = 6.;
+        let (content, markdown) = self.shown(object)?;
+        let span = content.document.span(markdown, &content.rows, lines)?;
+        let first = self.entries[&object.id].offset.floor();
+        let [top, bottom] = [span.start as f64 - 2., span.end as f64 + 2.]
+            .map(|at| ((at - first) * layout.scale).clamp(0., layout.rows.h));
+        let side = (SIDE - EDGE) * layout.scale / object.content_zoom;
+        Some(Frame { x: layout.rows.x + side, y: layout.rows.y + top, w: layout.rows.w - 2. * side, h: bottom - top })
     }
 
     /// The whole Markdown of `object`, if the board lists it or it was read.

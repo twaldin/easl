@@ -1819,6 +1819,11 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
                 page.post("Input.insertText", json!({"text": text}));
             }
         }
+        Input::Ask { expression, reply } => {
+            if let Some(Ok(said)) = within(Duration::from_secs(1), page.ask(&expression)).await {
+                let _ = reply.try_send(said);
+            }
+        }
         Input::Answer(_) | Input::Cut => {}
     }
 }

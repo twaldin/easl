@@ -3,7 +3,7 @@
 
 #[path = "changes_git.rs"]
 mod git;
-pub(super) use git::{Action, Diff, Line, Model, Scope, look, read as read_git, wrap};
+pub(super) use git::{Action, Diff, DiffFile, DiffHunk, Line, Model, Scope, look, read as read_git, wrap};
 
 use super::canvas_edit::{Replay, ReviewReplay};
 use super::changes_tiles::{Layout, Reveal, Shown};
@@ -174,6 +174,13 @@ impl Review {
         Some((if line == first { start } else { 0 }..if line == last { end } else { length }, false))
     }
 
+    /// The hunk that holds the selected lines, and those lines.
+    pub(super) fn picked_in(&self, tile: &str, model: u64) -> Option<((usize, usize), Range<usize>)> {
+        let picked = self.picked.as_ref()?;
+        let [(first, _), (last, _)] = picked.bounds();
+        picked.is_in(tile, model, picked.hunk).then_some((picked.hunk, first..last + 1))
+    }
+
     /// The selected lines of a hunk, if any of them is a changed one: an action takes those alone.
     pub(super) fn picked_lines(&self, tile: &str, model: u64, hunk: (usize, usize), lines: &[Line]) -> Option<Range<usize>> {
         let [(first, _), (last, _)] = self.picked.as_ref().filter(|picked| picked.is_in(tile, model, hunk))?.bounds();
@@ -205,7 +212,7 @@ impl Viewer {
         self.review.filtering && self.changes_keys().is_some()
     }
 
-    fn changes_layout(&self, id: &str) -> Option<Layout> {
+    pub(super) fn changes_layout(&self, id: &str) -> Option<Layout> {
         let object = self.scene.as_ref()?.object(id).filter(|object| object.kind == Kind::Changes)?;
         let zoom = self.camera.zoom();
         Layout::new(object, self.camera.screen_frame(object.frame), zoom).filter(|_| zoom >= BODY_ZOOM)

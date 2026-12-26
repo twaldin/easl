@@ -6,7 +6,7 @@
 //! number, and `vt100` draws the text with that number as its color: the cell takes it along as it
 //! wraps, scrolls and is overwritten. The [`Host`] answers what the program asks the terminal.
 
-use super::{Command, InputSender, NoBlock, Snapshot, Status, Tail, VisibleScreen, commands::Commands, keys::KeyModes};
+use super::{Command, InputSender, NoBlock, Snapshot, Status, Tail, VisibleScreen, commands::{Block, Commands, Lines}, keys::KeyModes};
 use crate::{
     palette,
     settings::{self, Cursor},
@@ -352,6 +352,12 @@ impl Emulator {
     pub(super) fn block(&mut self, back: usize) -> Result<(Command, Vec<String>), NoBlock> {
         let text = Tail::read(self.parser.screen_mut(), usize::MAX, self.scrollback).lines;
         self.parser.callbacks().commands.block(back, &text)
+    }
+
+    /// The finished command that the row `row` of what shows is of, or without a row the last, if none runs.
+    pub(super) fn block_at(&mut self, row: Option<u16>) -> Option<Block> {
+        let lines = Lines::read(self.parser.screen_mut());
+        self.parser.callbacks().commands.block_at(row, &lines)
     }
 
     /// When the synchronized update under way stops holding the screen back.

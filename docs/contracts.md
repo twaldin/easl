@@ -843,6 +843,8 @@ Read more of a terminal: easl agent.read --target <id> (--block -1: its last com
 </canvas-mentions>
 ```
 
+Easl Desktop keeps the mentions its user stages to itself and sends them with `agent.prompt`. For a terminal that nothing drains the tray for, `tray.render {board, opening, staged, caller?}` on `easld` returns the `context` that `tray.drain` would give the terminal `caller` for those mentions. It stages and drains nothing. Text over 1 MiB is `refused`.
+
 A note block reads `[n] note obj_… "Audit log" · list item, markdown lines 11-13 · in Audit log › Leads` followed by the block's markdown, indented, as the note reads at drain time: `NoteItem.find` re-finds it by its text nearest where it was (lines ignoring indentation), else by its first line with `(changed since it was mentioned; as it reads now:)`, else prints the staged text after `(no longer in the note; as it read when mentioned:)`; a cut block ends `… N more lines (easl get obj_…)`. A whole note (`object`) carries its markdown up to 80 lines and 4000 characters, then the same `… N more lines` line.
 
 A page's console entry (`MentionTarget.console`) reads `[n] page error · browser tile obj_… "Shop" · page http://localhost:3000/ · at 14:03:05` (the kind: `error`, `console error`, `warning`, `failed request`, `console.log`…) followed by its text, `source: url:line:column`, and up to 8 stack frames (easl's own left out), indented.

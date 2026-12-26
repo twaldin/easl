@@ -58,6 +58,9 @@ pub enum Input {
     Cut,
     Paste(PasteClip),
     Answer(Answer),
+    /// Asks what a page that this app draws has at a point of it, or what is selected or focused there, as
+    /// `expression` finds it.
+    Ask { expression: String, reply: Sender<Value> },
 }
 
 pub struct Picture {
@@ -375,7 +378,7 @@ impl<'a> Inputs<'a> {
                 self.copy = Some(reply);
                 self.batch.push(json!({"kind":"command", "name":"copy"}));
             }
-            Input::Cut => {}
+            Input::Cut | Input::Ask { .. } => {}
             Input::Paste(read) => self.paste = Some(read),
             Input::Answer(answer) => return Some(answer),
         }

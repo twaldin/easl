@@ -15,7 +15,7 @@ pub use model::{
     Outcome, RouteStyle, Scene, Shape, ShapeKind, Stroke, rfc3339,
 };
 #[cfg(feature = "viewer")]
-pub use model::{AgentReport, Comparison, MermaidLine, NoteKind, PageIntent, Problem, Reroute, Shown, WebPage, folder_name, note_lines, reroute};
+pub use model::{AgentReport, Comparison, MermaidLine, NoteBlock, NoteKind, NotePlace, PageIntent, Problem, Reroute, Shown, WebPage, folder_name, note_lines, note_place, reroute, source_lines};
 #[cfg(unix)]
 pub use transport::{authenticate_peer, probe_local_socket};
 #[cfg(feature = "viewer")]

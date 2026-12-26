@@ -461,9 +461,8 @@ fn words<'a>(node: &'a GraphNode, code: &'a NodeCode, whole: bool) -> impl Itera
         ..line(node.name.as_str(), left, top, room - badge - stale, tall)
     };
     let stale = code.stale.then(|| Words { color: STALE, ..line("stale", left + room - badge - stale + 2., top, stale - 2., tall) });
-    let top = y + 8. + NAME_HEIGHT;
-    let place = whole.then(|| line(&code.place, left, top, room, PLACE_HEIGHT));
-    let top = top + PLACE_HEIGHT + 4.;
+    let place = whole.then(|| line(&code.place, left, y + 8. + NAME_HEIGHT, room, PLACE_HEIGHT));
+    let top = y + CODE_TOP;
     let lines = code.lines.iter().take(if whole { usize::MAX } else { 0 }).enumerate().flat_map(move |(n, (number, text))| {
         let top = top + n as f64 * CODE_LINE;
         [
@@ -473,6 +472,9 @@ fn words<'a>(node: &'a GraphNode, code: &'a NodeCode, whole: bool) -> impl Itera
     });
     [Some(name), stale, place].into_iter().flatten().chain(lines)
 }
+
+/// How far under the top of a node its first line of code is.
+const CODE_TOP: f64 = 8. + NAME_HEIGHT + PLACE_HEIGHT + 4.;
 
 /// The sign that shows or hides what is behind a node of a call graph. Beside a name alone it is larger.
 fn opens(node: &GraphNode, code: &NodeCode, whole: bool) -> Option<(Frame, icons::Icon)> {
@@ -641,6 +643,27 @@ impl Viewer {
         let (index, part) = Placement::new(graph_body(frame, zoom), zoom * object.content_zoom, graph)?
             .fitted(object.content_zoom).hit(graph, position)?;
         Some((object.id.clone(), graph.nodes[index].id.clone(), part == Part::Opens))
+    }
+
+    /// The function in the call graph `object` at `at` on screen, the line of it there if it is on one, and where
+    /// on screen that is.
+    pub(super) fn code_node<'a>(&self, object: &'a BoardObject, at: [f64; 2]) -> Option<(&'a NodeCode, Option<usize>, Frame)> {
+        let graph = object.calls()?.graph.as_ref()?;
+        let (frame, zoom) = (self.camera.screen_frame(object.frame), self.camera.zoom());
+        let body = graph_body(frame, zoom);
+        if !bodied(frame, zoom) || !body.contains(at) {
+            return None;
+        }
+        let placement = Placement::new(body, zoom * object.content_zoom, graph)?.fitted(object.content_zoom);
+        let node = &graph.nodes[placement.hit(graph, at)?.0];
+        let code = node.code.as_ref()?;
+        let shown = placement.frame(node.frame);
+        let tall = CODE_LINE * placement.scale;
+        let top = shown.y + CODE_TOP * placement.scale;
+        let row = ((at[1] - top) / tall).floor();
+        let line = (placement.shows_code() && row >= 0.).then(|| code.lines.get(row as usize)).flatten()
+            .and_then(|(number, _)| number.trim().parse().ok());
+        Some((code, line, if line.is_some() { Frame { y: top + row * tall, h: tall, ..shown } } else { shown }))
     }
 
     /// Picks the node of a call graph at `at`, or none if there is none.

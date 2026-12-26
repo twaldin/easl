@@ -5,8 +5,8 @@
 //! the dock and keeps the draft. Up and Down in an empty dock walk that target's sent prompts.
 
 use super::app_menu::scroll_cue;
-use super::canvas_edit::Selection;
 use super::find::rank_query;
+use super::mentions::{Mention, clip};
 use super::{ChromeTextSize, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
 use super::icons;
@@ -18,18 +18,16 @@ use crate::terminal::{
 };
 use crate::text_input::{
     self, Commit, Composition, Did, Doc, Edit, EditIntent, Heard, Kept, Key, LINES, Paste, TextInput,
-    To, Waiting,
+    Waiting,
 };
-use easl_desktop::{BoardObject, Host, Kind, Link, Scene, TransportError};
+use easl_desktop::{BoardObject, Kind, Link, Scene, TransportError};
 use gpui::{Context, Div, Keystroke, MouseButton, Pixels, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use unicode_segmentation::UnicodeSegmentation;
 
 const MARK: char = '\u{FFFC}';
 const HISTORY_LIMIT: usize = 100;
@@ -42,7 +40,10 @@ const ASKING: f32 = 24.;
 const ASKING_GAP: f32 = 4.;
 const VISIBLE_CHIPS: usize = 3;
 const MENTION_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const MENTION_READ_TIMED_OUT: &str = "Reading the mentioned notes timed out. Mentions were kept.";
+const MENTION_READ_TIMED_OUT: &str = "Reading what is mentioned timed out. Mentions were kept.";
+const MENTION_UNREADABLE: &str = "Couldn't read what is mentioned. Mentions were kept.";
+const MENTION_HOST_TOO_OLD: &str = "Update easl on the board's host to write mentions as text. Mentions were kept.";
+const MENTION_CONTEXT_TOO_LARGE: &str = "Mention context is too large to paste. Mentions were kept.";
 const MENTION_PASTE_TIMEOUT: Duration = Duration::from_secs(10);
 const MENTION_PASTE_PENDING: &str = "Mentions are being pasted into the terminal.";
 const EPOCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -112,12 +113,31 @@ impl Item {
         }
     }
 
+    fn mention(&self) -> Mention {
+        let location = self.location();
+        // A note goes by its first line, and says no more: its text is Markdown.
+        let named = self.kind == Kind::Note.as_str() && !self.title.is_empty();
+        let detail = if named || self.excerpt.is_empty() {
+            if location == self.title { String::new() } else { location }
+        } else if location == self.id {
+            self.excerpt.clone()
+        } else {
+            format!("{location} · {}", self.excerpt)
+        };
+        Mention::object(&self.id, self.label(), detail)
+    }
+
     fn rest(&self) -> String {
         format!(
             "{}\n{}\n{}\n{}",
             self.kind, self.id, self.path, self.excerpt
         )
     }
+}
+
+/// The mention of `object` itself.
+pub(super) fn whole(object: &BoardObject) -> Mention {
+    Item::from(object).mention()
 }
 
 pub(super) fn items(scene: &Scene) -> Vec<Item> {
@@ -150,28 +170,22 @@ fn asking(scene: &Scene) -> Vec<Asking> {
     }).collect()
 }
 
-/// A staged `@` mention. `staged_at` is RFC 3339, which easld accepts beside API seconds.
+/// A staged mention. `staged_at` is RFC 3339, which easld accepts beside API seconds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Staged {
     pub id: String,
     order: u64,
-    pub object: String,
-    pub kind: String,
-    pub title: String,
-    pub label: String,
-    pub location: String,
-    pub excerpt: String,
+    pub mention: Mention,
     pub staged_at: String,
     pub edited: bool,
-    pub terminal: bool,
 }
 
 impl Staged {
     fn wire(&self, id: &str) -> Value {
         json!({
             "id": id,
-            "target": {"kind": "object", "object": self.object},
-            "label": self.label,
+            "target": self.mention.target,
+            "label": self.mention.label,
             "stagedAt": self.staged_at,
             "edited": self.edited,
         })
@@ -1508,36 +1522,23 @@ impl Composer {
         self.finish_edit(field_changed);
     }
 
-    fn stage_selection(&mut self, scene: &Scene, selection: &Selection) -> Result<(), &'static str> {
+    /// Adds `mention` to the draft at the caret, or takes it out if it is there. Returns whether it was
+    /// added.
+    fn toggle_mention(&mut self, mention: Mention) -> Result<bool, &'static str> {
         if !self.composition.is_empty() || !self.waiting.is_empty() {
             return Err("Finish the composition or clipboard edit before staging mentions.");
         }
-        let mut selected: Vec<_> = scene.objects.iter()
-            .filter(|object| selection.contains(&object.id))
-            .collect();
-        if selected.is_empty() {
-            return Err("Nothing to mention. Select a tile.");
+        if let Some(index) = self.tokens.iter().position(|token| token.mention.target == mention.target) {
+            self.remove_mention(index);
+            return Ok(false);
         }
-        let existing: HashSet<_> = self.tokens.iter().map(|token| token.object.as_str()).collect();
-        selected.retain(|object| !existing.contains(object.id.as_str()));
-        if selected.is_empty() {
-            return Ok(());
-        }
-        selected.sort_unstable_by(|a, b| {
-            a.frame.y.total_cmp(&b.frame.y)
-                .then(a.frame.x.total_cmp(&b.frame.x))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        self.edit_draft(|waiting, draft| waiting.edit(draft, Edit::Move(To::End, false)));
-        let mut changed = false;
-        for object in selected {
-            let insert = self.item_chip(Item::from(object));
-            changed |= self.edit_draft(|waiting, draft| {
-                waiting.insert_paste(draft, insert, EditIntent::PickerReplace)
-            });
-        }
+        // What is selected in the draft stays.
+        let end = self.input.selection().end;
+        self.input.select(end..end);
+        let insert = self.chip_of(mention);
+        let changed = self.edit_draft(|waiting, draft| waiting.insert_paste(draft, insert, EditIntent::PickerReplace));
         self.finish_edit(changed);
-        Ok(())
+        Ok(true)
     }
 
     fn remove_last_mention(&mut self) -> bool {
@@ -2245,15 +2246,7 @@ impl Composer {
 
     fn chip(token: &Staged, index: usize, expanded: bool, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let order = token.order;
-        // A note goes by its first line, and says no more: its text is Markdown.
-        let named = token.kind == Kind::Note.as_str() && !token.title.is_empty();
-        let detail = if named || token.excerpt.is_empty() {
-            if token.location == token.title { String::new() } else { token.location.clone() }
-        } else if token.location == token.object {
-            token.excerpt.clone()
-        } else {
-            format!("{} · {}", token.location, token.excerpt)
-        };
+        let detail = &token.mention.detail;
         div()
             .flex()
             .flex_none()
@@ -2265,14 +2258,14 @@ impl Composer {
             .rounded(px(4.))
             .bg(rgb(RAISED))
             .text_size(chrome.px(11.))
-            .child(div().min_w_0().truncate().child(token.label.clone()))
+            .child(div().min_w_0().truncate().child(token.mention.name.clone()))
             .children((expanded || !detail.is_empty()).then(|| {
                 div()
                     .min_w_0()
                     .truncate()
                     .when(expanded, |detail| detail.flex_1())
                     .text_color(rgb(MUTED))
-                    .child(clip(&detail, 48))
+                    .child(clip(detail, 48))
             }))
             .child(
                 div()
@@ -2593,14 +2586,14 @@ impl Composer {
             return;
         };
         let item = self.items[index].clone();
-        if let Some(existing) = self.tokens.iter().position(|token| token.object == item.id) {
+        if let Some(existing) = self.tokens.iter().position(|token| token.mention.is_object(&item.id)) {
             self.delete_query();
             self.remove_token(existing);
             self.settle_edit();
             self.dismiss_picker();
             return;
         }
-        let insert = self.item_chip(item);
+        let insert = self.chip_of(item.mention());
         let caret = self.input.caret();
         let at = self.picker_at.min(caret);
         self.input.select(at..caret);
@@ -2609,20 +2602,14 @@ impl Composer {
         self.dismiss_picker();
     }
 
-    fn item_chip(&mut self, item: Item) -> Insert {
+    fn chip_of(&mut self, mention: Mention) -> Insert {
         let order = self.fresh();
         Insert::Chip(Box::new(Staged {
             id: format!("men_{order:08x}"),
             order,
-            label: item.label(),
-            location: item.location(),
-            object: item.id,
-            kind: item.kind,
-            title: item.title,
-            excerpt: item.excerpt,
+            mention,
             staged_at: rfc3339(self.now()),
             edited: false,
-            terminal: item.terminal,
         }))
     }
 
@@ -3387,135 +3374,6 @@ fn numbered(text: &str) -> String {
     out.trim().to_owned()
 }
 
-const MENTION_CONTEXT_TOO_LARGE: &str = "Mention context is too large to paste. Mentions were kept.";
-
-struct MentionNote {
-    before: String,
-    id: String,
-}
-
-struct MentionBlock {
-    notes: Vec<MentionNote>,
-    tail: String,
-}
-
-impl MentionBlock {
-    fn snapshot(board: &str, root: &str, caller: &str, tokens: &[Staged], scene: &Scene) -> Result<Self, &'static str> {
-        let mut text = format!("<canvas-mentions board=\"{}\" root=\"{}\">\n", attr(board), attr(root));
-        let mut notes = Vec::new();
-        let mut prefix_bytes = 0;
-        let mut any_terminal = false;
-        let mut any_other = false;
-        for (index, token) in tokens.iter().enumerate() {
-            let id = &token.object;
-            if prefix_bytes + text.len() > NOTE_BYTES {
-                return Err(MENTION_CONTEXT_TOO_LARGE);
-            }
-            let Some(object) = scene.object(id) else {
-                let _ = writeln!(text, "[{}] object {id} (deleted)", index + 1);
-                continue;
-            };
-            let _ = write!(text, "[{}] {} {id}", index + 1, object.kind.as_str());
-            if let Some(title) = object.own_title().filter(|title| !title.is_empty()) {
-                let _ = write!(text, " \"{}\"", attr(title));
-            }
-            let terminal = object.kind == Kind::Terminal;
-            if terminal && id == caller {
-                text.push_str(" (your terminal)");
-            }
-            text.push('\n');
-            if object.kind == Kind::Note {
-                prefix_bytes += text.len();
-                notes.push(MentionNote { before: std::mem::take(&mut text), id: id.clone() });
-            } else if let Some(body) = object.full_text().or_else(|| object.preview()) {
-                let end = body.char_indices().nth(4000).map_or(body.len(), |(at, _)| at);
-                for line in body[..end].lines().take(80) {
-                    let _ = writeln!(text, "    {line}");
-                }
-            }
-            any_terminal |= terminal;
-            any_other |= !terminal;
-        }
-        if any_other {
-            text.push_str("Read more with the easl SDK or CLI: easl get <id> --as graph; look with easl render <id>\n");
-        }
-        if any_terminal {
-            text.push_str("Read more of a terminal: easl agent.read --target <id> (--block -1: its last command's output, -2 the one before)\n");
-        }
-        text.push_str("</canvas-mentions>\n");
-        if prefix_bytes + text.len() > NOTE_BYTES {
-            return Err(MENTION_CONTEXT_TOO_LARGE);
-        }
-        Ok(Self { notes, tail: text })
-    }
-
-    /// The block whole, with the notes `read_window` gives for each window of up to
-    /// [`Host::NOTE_WINDOW`] note IDs, in their order. It holds one window of notes at a time, and
-    /// reads no further once the block is too large.
-    async fn render<F>(self, mut read_window: impl FnMut(Vec<String>) -> F) -> Result<String, &'static str>
-    where
-        F: Future<Output = Result<Vec<String>, &'static str>>,
-    {
-        let mut out = String::new();
-        let mut notes = self.notes.into_iter();
-        loop {
-            let window: Vec<_> = notes.by_ref().take(Host::NOTE_WINDOW).collect();
-            if window.is_empty() {
-                break;
-            }
-            let markdowns = read_window(window.iter().map(|note| note.id.clone()).collect()).await?;
-            for (MentionNote { before, id }, markdown) in window.into_iter().zip(markdowns) {
-                append_mention_text(&mut out, &before)?;
-                append_mention_note(&mut out, &id, &markdown)?;
-            }
-        }
-        append_mention_text(&mut out, &self.tail)?;
-        Ok(out)
-    }
-}
-
-fn append_mention_text(out: &mut String, text: &str) -> Result<(), &'static str> {
-    if out.len() + text.len() > NOTE_BYTES {
-        return Err(MENTION_CONTEXT_TOO_LARGE);
-    }
-    out.push_str(text);
-    Ok(())
-}
-
-fn append_mention_note(out: &mut String, id: &str, markdown: &str) -> Result<(), &'static str> {
-    const LINES: usize = 80;
-    const CHARACTERS: usize = 4000;
-    // Match the host's Swift-style line split: CRLF is one character, not a bare LF.
-    let ends = markdown.match_indices('\n')
-        .filter_map(|(at, _)| (at == 0 || markdown.as_bytes()[at - 1] != b'\r').then_some(at))
-        .chain(std::iter::once(markdown.len()));
-    let (mut start, mut total, mut shown, mut characters) = (0, 0, 0, 0);
-    for end in ends {
-        let line = &markdown[start..end];
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if end == markdown.len() && start != 0 && line.is_empty() {
-            break;
-        }
-        if shown == total && shown < LINES {
-            let n = line.graphemes(true).take(CHARACTERS + 1 - characters).count();
-            if characters + n <= CHARACTERS {
-                if out.len() + 5 + line.len() > NOTE_BYTES {
-                    return Err(MENTION_CONTEXT_TOO_LARGE);
-                }
-                let _ = writeln!(out, "    {line}");
-                shown += 1;
-                characters += n + 1;
-            }
-        }
-        total += 1;
-        start = end + 1;
-    }
-    if total > shown {
-        let _ = writeln!(out, "    … {} more lines (easl get {id})", total - shown);
-    }
-    Ok(())
-}
-
 fn prompt_params(
     target: &str,
     text: &str,
@@ -3560,17 +3418,6 @@ fn chip_range(text: &str, mut at: usize) -> Range<usize> {
         at -= 1;
     }
     at..end
-}
-
-fn attr(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| match ch {
-            '"' => '\'',
-            '\n' | '\r' => ' ',
-            other => other,
-        })
-        .collect()
 }
 
 fn window_id() -> String {
@@ -3623,16 +3470,6 @@ fn marks_in(text: &str) -> usize {
 
 fn scrub_marks(text: &str) -> Option<String> {
     text.contains(MARK).then(|| text.replace(MARK, ""))
-}
-
-fn clip(text: &str, limit: usize) -> String {
-    let count = text.chars().count();
-    if count <= limit {
-        return text.to_owned();
-    }
-    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 pub(super) fn rfc3339(secs: i64) -> String {
@@ -3751,10 +3588,13 @@ impl super::Viewer {
         self.terminals.focus(id);
     }
 
-    pub(super) fn stage_selection_mentions(&mut self, cx: &mut Context<Self>) {
-        self.edits.notice = match &self.scene {
-            Some(scene) => self.composer.stage_selection(scene, &self.selection).err().map(Into::into),
-            None => Some("Nothing to mention. Select a tile.".into()),
+    /// Adds `mention` to the prompt, or takes it out if it is there.
+    pub(super) fn toggle_mention(&mut self, mention: Mention, cx: &mut Context<Self>) {
+        let name = mention.name.clone();
+        self.edits.notice = match self.composer.toggle_mention(mention) {
+            Ok(true) => None,
+            Ok(false) => Some(format!("Removed {name} from the prompt.").into()),
+            Err(why) => Some(why.into()),
         };
         cx.notify();
     }
@@ -3798,18 +3638,14 @@ impl super::Viewer {
             .ok_or("No terminal to paste into. Focus a terminal or choose a prompt target.")?
             .to_owned();
         let (link, epoch) = (self.link, scene.epoch);
-        let text = self.mentions_text(scene, &target, &self.composer.tokens)?;
+        let text = self.mentions_text(epoch, &target, &self.composer.tokens);
         let (permit, receipt) = self.composer.track_mention_paste(&target);
         let (written, tab) = (permit.clone(), self.board_tabs.active_key().cloned());
         let pasted = target.clone();
         let prepared = cx.background_executor().spawn(async move { text.await.map(|text| BracketedPaste::new(&text)) });
         cx.spawn(async move |this, cx| {
             let result = smol::future::or(receipt.received(), async {
-                // Dropping the reads on their deadline sends no window of notes not yet asked for.
-                let paste = smol::future::or(prepared, async {
-                    smol::Timer::after(MENTION_READ_TIMEOUT).await;
-                    Err(MENTION_READ_TIMED_OUT)
-                }).await?;
+                let paste = prepared.await?;
                 // The write and its receipt get their own deadline once the text is ready.
                 let deadline = Instant::now() + MENTION_PASTE_TIMEOUT;
                 this.update(cx, |viewer, cx| {
@@ -3841,38 +3677,36 @@ impl super::Viewer {
         Ok(())
     }
 
-    /// Reads what `tokens` mention for the agent in `target`, as text. Not on the UI thread: the
-    /// block can be a megabyte.
+    /// What the agent in `target` reads of the things that `tokens` mention, as the host writes it.
     fn mentions_text(
-        &self, scene: &Scene, target: &str, tokens: &[Staged],
-    ) -> Result<impl Future<Output = Result<String, &'static str>> + Send + use<>, &'static str> {
-        const NOTE_UNAVAILABLE: &str = "Couldn't read a mentioned note. Mentions were kept.";
-        let block = MentionBlock::snapshot(&scene.board, &self.composer.root, target, tokens, scene)?;
-        let (host, epoch) = (self.host.clone(), scene.epoch);
-        Ok(async move {
-            let host = host.as_ref();
-            block.render(|ids| async move {
-                let notes = host.ok_or(NOTE_UNAVAILABLE)?.notes(epoch, ids).await.map_err(|_| NOTE_UNAVAILABLE)?;
-                Ok(notes.into_iter().map(|note| note.markdown).collect())
-            }).await
-        })
+        &self, epoch: u64, target: &str, tokens: &[Staged],
+    ) -> impl Future<Output = Result<String, &'static str>> + Send + use<> {
+        let (host, caller) = (self.host.clone(), target.to_owned());
+        let staged = Value::Array(tokens.iter().map(|token| token.wire(&token.id)).collect());
+        async move {
+            let host = host.ok_or(MENTION_UNREADABLE)?;
+            let read = async { Some(host.mentions(epoch, staged, caller).await) };
+            // A request dropped on its deadline before its turn came is never sent.
+            let timeout = async { smol::Timer::after(MENTION_READ_TIMEOUT).await; None };
+            match smol::future::or(read, timeout).await.ok_or(MENTION_READ_TIMED_OUT)? {
+                // What comes after it, of the prompt or of what the user types, starts on its own line.
+                Ok(text) => Ok(text + "\n"),
+                Err(TransportError::Server { message, .. }) if message == "unknown method tray.render" => Err(MENTION_HOST_TOO_OLD),
+                Err(TransportError::Server { code, .. }) if code == "refused" => Err(MENTION_CONTEXT_TOO_LARGE),
+                Err(_) => Err(MENTION_UNREADABLE),
+            }
+        }
     }
 
     /// The mentions to write into a prompt to a terminal that takes none beside it.
     fn prompt_mentions(&self, call: &Call, cx: &Context<Self>) -> Task<Result<String, &'static str>> {
-        let text = self.scene.as_ref()
+        let Some(scene) = self.scene.as_ref()
             .filter(|scene| !scene.closed && scene.board == self.composer.board.1 && call.params["board"] == scene.board)
-            .ok_or("The board changed. Nothing was sent.")
-            .and_then(|scene| self.mentions_text(scene, call.params["target"].as_str().unwrap_or_default(), &call.written));
-        match text {
-            Ok(text) => cx.background_executor().spawn(async move {
-                smol::future::or(text, async {
-                    smol::Timer::after(MENTION_READ_TIMEOUT).await;
-                    Err(MENTION_READ_TIMED_OUT)
-                }).await
-            }),
-            Err(why) => Task::ready(Err(why)),
-        }
+        else {
+            return Task::ready(Err("The board changed. Nothing was sent."));
+        };
+        let target = call.params["target"].as_str().unwrap_or_default();
+        cx.background_executor().spawn(self.mentions_text(scene.epoch, target, &call.written))
     }
 
     pub(super) fn composer_key(

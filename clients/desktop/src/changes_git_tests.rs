@@ -1,5 +1,7 @@
 use super::*;
-use easl_desktop::Link;
+use crate::viewer::mentions::Mention;
+use easl_desktop::{Link, Scene};
+use serde_json::json;
 use std::{
     fs,
     io::Write,
@@ -1071,6 +1073,40 @@ fn a_diff_shows_each_kind_of_file_with_its_lines_and_their_numbers() {
         ('+', 0, 4, "// end", true),
     ]));
     assert_eq!(diff.files[2].hunks[0].label, "Removed line 1");
+}
+
+/// The cases of easl.app, whose hunks are cut the same.
+#[test]
+fn a_mention_names_the_lines_of_a_hunk_on_the_side_they_are_on() {
+    let repo = Repo::new(&[("app.txt", &numbered(&[])), ("gone.txt", "line 1\nline 2\nline 3\n"), ("old.txt", &numbered(&[]))]);
+    repo.write("app.txt", &numbered(&[(3, "line 3 changed"), (20, "line 20\ninserted after 20")]));
+    fs::remove_file(repo.path("gone.txt")).unwrap();
+    repo.git(&["mv", "old.txt", "renamed.txt"]);
+    repo.write("renamed.txt", &numbered(&[(1, "one")]));
+    let head = Comparison { base: "HEAD".into(), ..Comparison::default() };
+    let tile = Scene::from_snapshot(serde_json::from_str(&json!({"board": "brd_a", "root": "/r", "revision": 1, "objects": [
+        {"id": "obj_a", "type": "changes", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 6, "h": 4}, "props": {"base": "HEAD"}},
+    ]}).to_string()).unwrap()).objects.remove(0);
+    let (model, diff, commit) = (repo.model(), shown(&repo, &head), repo.git(&["rev-parse", "HEAD"]));
+    let mention = |file: usize, hunk: usize, lines| Mention::change(&tile, &model, &diff.files[file], &diff.files[file].hunks[hunk], lines);
+    // The first hunk of app.txt: lines 1 and 2, line 3 as it was and as it is, and lines 4 to 6.
+    for (file, hunk, lines, path, side, [start, end], detail, label) in [
+        (0, 0, None, "app.txt", "new", [3, 3], "whole hunk +1 \u{2212}1 · unstaged", "app.txt:3"),
+        (0, 0, Some(2..4), "app.txt", "new", [3, 3], "changed lines · unstaged hunk", "app.txt:3"),
+        (0, 0, Some(2..3), "app.txt", "old", [3, 3], "removed line · unstaged hunk", "app.txt:3 (old)"),
+        (0, 0, Some(3..4), "app.txt", "new", [3, 3], "added line · unstaged hunk", "app.txt:3"),
+        (0, 0, Some(0..6), "app.txt", "new", [1, 5], "changed lines · unstaged hunk", "app.txt:1-5"),
+        (0, 1, Some(0..1), "app.txt", "new", [18, 18], "context line · unstaged hunk", "app.txt:18"),
+        (1, 0, None, "gone.txt", "old", [1, 3], "whole hunk +0 \u{2212}3 · unstaged", "gone.txt:1-3 (old)"),
+        (2, 0, Some(0..1), "old.txt", "old", [1, 1], "removed line · unstaged hunk", "old.txt:1 (old)"),
+    ] {
+        let mention = mention(file, hunk, lines);
+        assert_eq!(mention.target, json!({
+            "kind": "code", "object": "obj_a", "path": path, "side": side, "commit": commit.trim(), "diff": detail,
+            "lines": {"start": start, "end": end},
+        }));
+        assert_eq!(mention.label, label);
+    }
 }
 
 #[test]

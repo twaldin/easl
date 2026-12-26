@@ -477,6 +477,8 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool, wo
 		return r.validateCodeLocation(p, c, work)
 	case "terminal.signals":
 		return r.terminalSignals(id, p, c)
+	case "tray.render":
+		return r.renderStaged(p, c, work)
 	case "events.subscribe":
 		boardID := ""
 		if s, ok := p["board"].(string); ok {
@@ -589,11 +591,17 @@ func asFailure(err error) *Failure {
 // naming what the method takes.
 func checkParams(method string, raw any) error {
 	spec, ok := api.Methods[method]
-	// The desktop-only location check does not change the shared v2 schema.
-	if method == "code.validate_location" {
+	// Easl Desktop's own methods do not change the shared v2 schema.
+	switch method {
+	case "code.validate_location":
 		spec, ok = api.ParamSpec{
 			Accepted: []string{"board", "opening", "path", "line", "endLine"},
 			Required: []string{"board", "opening", "path"},
+		}, true
+	case "tray.render":
+		spec, ok = api.ParamSpec{
+			Accepted: []string{"board", "opening", "staged", "caller"},
+			Required: []string{"board", "staged"},
 		}, true
 	}
 	if method == "terminal.signals" {

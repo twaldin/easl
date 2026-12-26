@@ -507,6 +507,20 @@ impl Images {
         self.cache.extra = bytes;
     }
 
+    /// Where the picture of the image tile `id` is in its `body` on screen, at `zoom`, and which pixel of its file
+    /// is at `at`. A drawing has none.
+    pub(super) fn pixel_at(&self, id: &str, body: Frame, zoom: f64, at: [f64; 2]) -> Option<(Frame, [u32; 2])> {
+        let entry = self.cache.entries.get(id)?;
+        let size = entry.image.as_ref()?.1.size(0);
+        let span = f64::from(entry.span);
+        let (w, h) = (f64::from(size.width.0), f64::from(size.height.0));
+        let scale = (body.w / w).min(body.h / h).min(span * zoom);
+        let (width, height) = (w * scale, h * scale);
+        let frame = Frame { x: body.x + (body.w - width) / 2., y: body.y + (body.h - height) / 2., w: width, h: height };
+        let pixel = |from: f64, side: f64| (from / scale * span).clamp(0., (side * span).round() - 1.) as u32;
+        (span.is_finite() && frame.contains(at)).then(|| (frame, [pixel(at[0] - frame.x, w), pixel(at[1] - frame.y, h)]))
+    }
+
     /// What a picture shows of the image tile `id`.
     pub(super) fn pictured(&self, id: &str) -> State {
         match self.cache.entries.get(id) {

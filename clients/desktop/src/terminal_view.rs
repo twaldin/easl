@@ -9,7 +9,7 @@ use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::settings::{self, Settings};
 use crate::palette::{FOCUS_RING, DONE, ACCENT, ERROR, INK, MUTED, STALE, TILE, resolve, rgb};
-use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, Tail, TerminalSession, TextRange, Unit, VisibleScreen};
+use crate::terminal::{self, Block, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, Tail, TerminalSession, TextRange, Unit, VisibleScreen};
 use crate::terminal_pty::{Attach, AttachFailure, TerminalHost};
 use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link, Scene};
 use gpui::prelude::*;
@@ -22,6 +22,7 @@ use portable_pty::PtySize;
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
+    ops::Range,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -1867,6 +1868,49 @@ impl Viewer {
         let screen = entry.session.snapshot().screen;
         let waits = self.scene.as_ref().and_then(|scene| scene.terminal(id)?.terminal_lifecycle()) == Some("blocked");
         self.terminals.line(board, id).typed(means, &screen, waits);
+    }
+
+    /// What the terminal of `tile` shows, and where its cells are on screen.
+    fn terminal_cells(&self, tile: &BoardObject) -> Option<(&Attached, &VisibleScreen, TerminalGrid)> {
+        let entry = self.terminals.attached.get(&tile.id)?;
+        let (screen, picture) = entry.picture.as_ref()?;
+        let grid = TerminalGrid::new(self.camera.screen_frame(tile.frame), self.camera.zoom(), picture.cells, screen.size());
+        Some((entry, screen, grid))
+    }
+
+    /// The row of the terminal of `tile` that is at `at` on screen, and the first that shows, from the first
+    /// that the terminal keeps.
+    pub(super) fn terminal_row(&self, tile: &BoardObject, at: [f64; 2]) -> Option<(u16, usize)> {
+        let (entry, _, grid) = self.terminal_cells(tile)?;
+        Some((grid.hit(at)?.0, entry.session.snapshot().top()))
+    }
+
+    /// Where `rows` of the terminal of `tile` are on screen.
+    pub(super) fn terminal_area(&self, tile: &BoardObject, rows: &Range<u16>) -> Option<Frame> {
+        let (_, _, TerminalGrid { grid, dims }) = self.terminal_cells(tile)?;
+        let [top, bottom] = [rows.start, rows.end.checked_sub(1)?].map(|row| grid.bounds((row, 0), dims.1));
+        let ([x, y], [right, end]) = (xy(top.origin), xy(bottom.bottom_right()));
+        Some(Frame { x, y, w: right - x, h: end - y })
+    }
+
+    /// The rows of the terminal of `tile` that have selected text.
+    pub(super) fn terminal_selected_rows(&self, tile: &BoardObject) -> Option<Range<u16>> {
+        let (entry, screen, _) = self.terminal_cells(tile)?;
+        let mut rows = entry.selection.as_ref()?.rows(screen.size().1).map(|(row, _)| row);
+        let first = rows.next()?;
+        Some(first..rows.last().unwrap_or(first) + 1)
+    }
+
+    /// The text of the rows that the terminal of `tile` shows.
+    pub(super) fn terminal_rows(&self, tile: &BoardObject) -> Option<Vec<String>> {
+        let (_, screen, _) = self.terminal_cells(tile)?;
+        Some((0..screen.size().0).map(|row| screen.text(row)).collect())
+    }
+
+    /// Asks the terminal `id` which finished command the row `row` of what it shows is of, or, without a
+    /// row, which was the last, if none runs now.
+    pub(super) fn ask_terminal(&self, id: &str, row: Option<u16>) -> Option<smol::channel::Receiver<Option<Block>>> {
+        Some(self.terminals.attached.get(id)?.session.block_at(row))
     }
 
     pub(super) fn terminal_selected_text(&self, id: &str) -> Option<String> {

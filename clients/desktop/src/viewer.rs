@@ -80,6 +80,8 @@ mod content_links;
 mod context_menu;
 #[path = "menu.rs"]
 mod menu;
+#[path = "mentions.rs"]
+mod mentions;
 #[path = "host_menu.rs"]
 mod host_menu;
 #[path = "edit_here.rs"]
@@ -129,6 +131,8 @@ mod overview;
 mod placement;
 #[path = "question.rs"]
 mod question;
+#[path = "point_at.rs"]
+mod point_at;
 #[path = "question_text.rs"]
 mod question_text;
 #[path = "view_render.rs"]
@@ -298,6 +302,7 @@ pub(crate) struct Viewer {
     pictures: web_pictures::Pictures,
     browser_chrome: browser_chrome::Chrome,
     code: CodeTiles,
+    point: point_at::PointAt,
     code_input: CodeInput,
     code_nav: code_nav::CodeNav,
     changes: ChangesTiles,
@@ -707,6 +712,7 @@ impl Viewer {
             scene: None,
             board_view: OnceCell::new(),
             miniatures: Miniatures::default(),
+            point: point_at::PointAt::default(),
             kept: KeptTiles::default(),
             availability: Availability::Connecting,
             live: None,
@@ -3538,6 +3544,9 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.finish_glide();
+        if self.point_key(&event.keystroke.key, cx) {
+            return cx.stop_propagation();
+        }
         let Some(held) = self.held(event) else {
             if self.step_keys.contains(&StepKeyId::new(event.native_key_code, &event.keystroke.key))
                 || self.dialogs().into_iter().any(|open| open)
@@ -4729,7 +4738,12 @@ impl Viewer {
     /// The arrow at `at` on screen, by its line or its caption, unless a tile or a filled shape that is over
     /// it there covers it.
     fn arrow_at<'a>(&self, scene: &'a Scene, at: [f64; 2]) -> Option<&'a BoardObject> {
-        let (zoom, members) = (self.camera.zoom(), self.active_group(scene).map(BoardObject::members));
+        self.arrow_in(scene, at, self.active_group(scene).map(BoardObject::members))
+    }
+
+    /// The same, of only the arrows among `members`, if there are some.
+    fn arrow_in<'a>(&self, scene: &'a Scene, at: [f64; 2], members: Option<&[String]>) -> Option<&'a BoardObject> {
+        let zoom = self.camera.zoom();
         let captions = self.board_view.get().map(|index| index.captions(&scene.objects));
         for (index, object) in scene.objects.iter().enumerate().rev() {
             let Some(arrow) = object.arrow() else {
@@ -4893,6 +4907,9 @@ impl Viewer {
     }
 
     fn release_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.point_release(xy(event.position), window, cx) {
+            return;
+        }
         if self.size_work(event.position.x.into(), false, cx) {
             return;
         }
@@ -5036,6 +5053,9 @@ impl Viewer {
     }
 
     fn move_drag(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.point_move(event, window, cx) {
+            return;
+        }
         if self.size_work(event.position.x.into(), event.dragging(), cx) {
             return;
         }
@@ -5322,6 +5342,7 @@ impl Viewer {
     /// The board, with the layers of `ink` among its objects, and the footer's status.
     fn draw_board(&mut self, viewport: Frame, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
         let chrome = self.chrome_text();
+        self.point_again(window);
         let notice_width = chrome.px(560.).min((window.viewport_size().width - px(48.)).max(px(0.)));
         let message = |title: &'static str, detail: &str, failed| message(title, detail, failed, notice_width, chrome);
         let scene = div().relative().flex_1().overflow_hidden();
@@ -5953,6 +5974,7 @@ impl Viewer {
             Some(Drag::Lasso(lasso)) => scene = scene.child(freehand_preview(lasso.path.points(), ACCENT, 1., true)),
             _ => {}
         }
+        scene = scene.children(self.draw_pointed());
         let mut status = format!(
             "Rev {}   ·   {}   ·   {} of {} in view",
             board.revision, zoom_text(zoom), in_view, board.objects.len(),
@@ -6210,12 +6232,13 @@ impl Render for Viewer {
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
                 viewer.settle_keys(cx);
+                viewer.point_keys(event.modifiers, cx);
                 if !event.modifiers.secondary(cx) || !event.modifiers.alt {
                     viewer.end_wheel_zoom();
                 }
             }))
             .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
-                if viewer.press_again(event, window, cx) {
+                if viewer.point_press(event, window, cx) || viewer.press_again(event, window, cx) {
                     return cx.stop_propagation();
                 }
                 viewer.glide = None;

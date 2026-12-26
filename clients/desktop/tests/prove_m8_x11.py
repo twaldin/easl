@@ -131,6 +131,12 @@ class Replay(m7.Replay):
                             round(y + (12 if header else h * .65)), "keydown", "Shift_L", "click", 1,
                             "keyup", "Shift_L")
 
+    def mention(self, *ids, header=False):
+        """A chip for each: what is selected together makes one."""
+        for id in ids:
+            self.pick(id, header=header)
+            self.press("ctrl+shift+m")
+
     def state_is(self, expected, label):
         return self.wait(label, lambda: require(visible_state(self.objects()) == expected, label))
 
@@ -696,7 +702,9 @@ class Replay(m7.Replay):
             require(data.count(OPEN) == data.count(CLOSE) == 1, "large paste has extra framing")
             text = data[len(OPEN):-len(CLOSE)]
             require(b"\x1b" not in text and text.endswith(b"</canvas-mentions>\r"), "large paste is not inert and complete")
-            require(all(body.encode() + b"\r" in text for body in bodies), "large paste lost a ledger body")
+            require(f"[1] group of {len(ids)} objects\r".encode() in text, "the selection is not one mention")
+            require(all(f"- note {id} ".encode() in text for id in ids if self.initial[id]["type"] == "note"),
+                    "large paste lost a note")
             return data
 
         data = self.wait("large selection arrived in the terminal", framed)
@@ -704,20 +712,9 @@ class Replay(m7.Replay):
         quiet(self.window.process)
         require(received.read_bytes()[held:] == data, "extra PTY bytes after the large paste")
         require(not self.requests(start, m7.TRAY_WRITES | {"agent.prompt"}), "large paste changed the host tray or sent a prompt")
-        pending, order, peak = set(), [], 0
-        for connection, kind, message in self.wire.records()[start:]:
-            key = connection, message.get("id")
-            if kind == "request" and message["method"] == "object.get":
-                order.append(message["params"]["id"])
-                pending.add(key)
-                peak = max(peak, len(pending))
-            elif kind == "reply":
-                pending.discard(key)
-        require(not pending and 1 < peak <= 8, f"note reads were not bounded and overlapping: peak={peak}")
-        headings = [line.split()[2].decode() for line in data[len(OPEN):-len(CLOSE)].splitlines() if b"] note obj_" in line]
-        require(headings == order and len(order) == len(ids) - 1, "large paste changed the fetched note order")
-        self.evidence("S2-note-fetch", staged=len(ids), note_bodies=len(order), peak_in_flight=peak,
-                      pty_frames=1, pty_bytes=len(data))
+        require(len(self.requests(start, {"tray.render"})) == 1 and not self.requests(start, {"object.get"}),
+                "the host did not write the text in one reply")
+        self.evidence("S2-mention-text", staged=len(ids), pty_frames=1, pty_bytes=len(data))
         self.press(m7.LEAVE)
 
     def scoped_protocol(self):

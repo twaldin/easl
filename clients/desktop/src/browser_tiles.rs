@@ -233,6 +233,16 @@ impl Target {
         ]
     }
 
+    /// Where on screen `area` of the page is, as far as the page shows.
+    fn shown(self, area: Frame) -> Option<Frame> {
+        let scale = [self.fit.w / self.size[0], self.fit.h / self.size[1]];
+        let [x, y] = [self.fit.x + area.x * scale[0], self.fit.y + area.y * scale[1]];
+        let (left, top) = (x.max(self.fit.x), y.max(self.fit.y));
+        let right = (x + area.w * scale[0]).min(self.fit.x + self.fit.w);
+        let bottom = (y + area.h * scale[1]).min(self.fit.y + self.fit.h);
+        (right > left && bottom > top).then_some(Frame { x: left, y: top, w: right - left, h: bottom - top })
+    }
+
     fn mouse(self, action: &str, at: [f64; 2], clicks: usize, modifiers: Modifiers) -> Value {
         let [x, y] = self.point(at);
         json!({"kind":"mouse", "action":action, "x":x, "y":y, "clicks":clicks.max(1), "mods":mods(modifiers)})
@@ -1610,6 +1620,28 @@ impl Viewer {
         }
         self.web_hover(at, free && target.is_none(), window, cx);
         false
+    }
+
+    /// The page of `tile`, if it runs, and what is at `at` on screen in its own pixels.
+    fn page_of(&self, tile: &BoardObject) -> Option<Target> {
+        let (job, picture) = self.browsers.picture(tile).filter(|(job, _)| job.active())?;
+        Some(self.browser_target(job, picture, tile, self.browser_frame(tile))?.1)
+    }
+
+    /// Where in the page of `tile` the point `at` on screen is, if the page runs and shows there.
+    pub(super) fn page_point(&self, tile: &BoardObject, at: [f64; 2]) -> Option<[f64; 2]> {
+        self.page_of(tile).filter(|target| target.fit.contains(at)).map(|target| target.point(at))
+    }
+
+    /// Where on screen `area` of the page of `tile` is.
+    pub(super) fn page_area(&self, tile: &BoardObject, area: Frame) -> Option<Frame> {
+        self.page_of(tile)?.shown(area)
+    }
+
+    /// Asks the page of `tile` what `expression` gives there. Nothing comes if it does not answer.
+    pub(super) fn ask_page(&self, tile: &BoardObject, expression: String) -> Option<channel::Receiver<Value>> {
+        let (reply, said) = channel::bounded(1);
+        self.browsers.enqueue(self.page_of(tile)?.ticket, Input::Ask { expression, reply }).then_some(said)
     }
 
     /// Tells the page of `ticket` where the pointer is, if that is on it.

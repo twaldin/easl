@@ -12,7 +12,7 @@ use super::tile_notice::{Notice, sentence};
 use super::{BODY_ZOOM, Viewer, content_links::resolved};
 use crate::{palette::{MUTED, STALE}, settings};
 use easl_desktop::{
-    BoardObject, CallGraph, CallSource, CallSpec, CallTile, CodeAnswer, CodeHost, LanguageServer, Opens, Question, ReviewChange, Scene,
+    BoardObject, CallGraph, CallSource, CallSpec, CallTile, CodeAnswer, CodeHost, LanguageServer, NodeCode, Opens, Question, ReviewChange, Scene,
     ServerConfig, TransportError, Trouble, build_call_graph,
     client_link::{Call, Failure, Pusher, Reply},
 };
@@ -507,9 +507,13 @@ impl Viewer {
 
     /// The code of the node that the user picked: its tile, its file and its line.
     pub(super) fn node_place(&self) -> Option<(String, String, usize)> {
-        let (object, id) = self.picked()?;
-        let code = object.graph()?.nodes.iter().find(|node| node.id == *id)?.code.as_ref()?;
+        let (object, code) = self.picked_code()?;
         Some((object.id.clone(), code.path.clone(), code.line))
+    }
+
+    pub(super) fn picked_code(&self) -> Option<(&BoardObject, &NodeCode)> {
+        let (object, id) = self.picked()?;
+        Some((object, object.graph()?.nodes.iter().find(|node| node.id == *id)?.code.as_ref()?))
     }
 
     /// Whether the node that the user picked opens or closes a level, and whether that has callers.

@@ -29,6 +29,8 @@ struct Facts<'a> {
     pastes: bool,
     /// Edit Here has a file and a line.
     file: bool,
+    /// What Mention adds to the prompt.
+    mention: Option<&'a super::point_at::Asked>,
     /// A node of a call graph is picked, and what is behind it can be shown or hidden.
     node: bool,
     opens: Option<(Opens, bool)>,
@@ -107,8 +109,9 @@ fn all(facts: &Facts<'_>) -> Rows {
     if facts.copies && facts.live && editable {
         rows.add("Duplicate", Does::Run(Duplicate));
     }
-    if !facts.selected.iter().any(|object| object.archived()) {
-        rows.run(MentionCurrent);
+    if let Some(mention) = &facts.mention {
+        rows.add(mention.noun().map_or_else(|| MentionCurrent.label().into(), |noun| format!("Mention {noun}")), Does::Mention)
+            .icon(icons::AT);
     }
     rows.rule();
     if editable {
@@ -386,7 +389,10 @@ impl Viewer {
         let selected: Vec<_> = if board { Vec::new() } else { self.selection.objects(scene).collect() };
         let one = if let [object] = selected[..] { Some(object) } else { None };
         let file = one.and_then(|object| self.edit_target(object, aim, window));
+        let mention = one.zip(aim).and_then(|(object, at)| self.asked_at(object, at))
+            .or_else(|| self.current_mention(scene, &selected));
         let facts = Facts {
+            mention: mention.as_ref(),
             objects: scene.objects.iter().any(|object| object.drawable_frame().is_some()),
             live: matches!(self.availability, super::Availability::Live),
             editable: self.edit_scene().is_some_and(|scene| !scene.closed),
@@ -408,7 +414,7 @@ impl Viewer {
             selected,
         };
         let mut menu = Menu::new(menu(&facts), Anchor::Pointer(at), Asked::Context);
-        menu.file = file;
+        (menu.file, menu.mention) = (file, mention);
         self.show_menu(menu, window, cx);
     }
 

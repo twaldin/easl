@@ -82,7 +82,7 @@ impl Viewer {
             .child(div().min_w_0().truncate().child(short_line(&name))))
     }
 
-    fn tile_at<'a>(&self, scene: &'a Scene, at: [f64; 2]) -> Option<&'a BoardObject> {
+    pub(super) fn tile_at<'a>(&self, scene: &'a Scene, at: [f64; 2]) -> Option<&'a BoardObject> {
         let members = self.active_group(scene).map(BoardObject::members);
         Self::object_at(scene, self.camera, CanvasHit::Select { shapes: true }, self.edits.preview(), at, members)
             .filter(|object| object.kind != Kind::Group)

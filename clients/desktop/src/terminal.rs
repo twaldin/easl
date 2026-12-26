@@ -30,7 +30,7 @@ mod screen;
 pub(crate) use screen::{CellPoint, TextRange, Unit, VisibleScreen};
 #[path = "terminal_commands.rs"]
 mod commands;
-pub(crate) use commands::{Command, NoBlock, REMEMBERED};
+pub(crate) use commands::{Block, Command, NoBlock, REMEMBERED};
 #[path = "terminal_tail.rs"]
 mod tail;
 pub(crate) use tail::Tail;
@@ -110,6 +110,13 @@ pub(crate) struct Snapshot {
     max_scrollback: usize,
     /// It has the size of another viewer's terminal, and not its tile's own.
     pub(crate) guest: bool,
+}
+
+impl Snapshot {
+    /// The first row that shows, from the first that the terminal keeps.
+    pub(crate) fn top(&self) -> usize {
+        self.max_scrollback - self.scrollback.min(self.max_scrollback)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +254,7 @@ struct Pending {
     tails: Vec<tail::TailRequest>,
     screens: Vec<Sender<Snapshot>>,
     blocks: Vec<commands::BlockRequest>,
+    rows: Vec<(Option<u16>, Sender<Option<Block>>)>,
 }
 
 struct Shared {
@@ -370,7 +378,7 @@ impl Worker<'_> {
     }
 
     fn apply_controls(&self, master: &dyn MasterPty) -> Result<(), String> {
-        let Pending { size, take, to_live, scroll, tails, screens, blocks } =
+        let Pending { size, take, to_live, scroll, tails, screens, blocks, rows } =
             std::mem::take(&mut *self.shared.pending.lock().unwrap());
         let mut state = self.state.lock().unwrap();
         if size.is_some() || take {
@@ -401,6 +409,9 @@ impl Worker<'_> {
         }
         for (back, reply) in blocks {
             let _ = reply.try_send(state.parser.block(back));
+        }
+        for (row, reply) in rows {
+            let _ = reply.try_send(state.parser.block_at(row));
         }
         drop(state);
         if changed {
@@ -1097,6 +1108,14 @@ impl TerminalSession {
     pub(crate) fn block(&self, back: usize) -> Receiver<Result<(Command, Vec<String>), NoBlock>> {
         let (reply, block) = channel::bounded(1);
         self.shared.control(|pending| pending.blocks.push((back, reply)));
+        block
+    }
+
+    /// The finished command that the row `row` of what shows is of, if it is of one, or without a row the
+    /// last, if none runs. Nothing comes if it ends first.
+    pub(crate) fn block_at(&self, row: Option<u16>) -> Receiver<Option<Block>> {
+        let (reply, block) = channel::bounded(1);
+        self.shared.control(|pending| pending.rows.push((row, reply)));
         block
     }
 

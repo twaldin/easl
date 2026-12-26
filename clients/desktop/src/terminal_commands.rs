@@ -1,4 +1,5 @@
 use super::screen::row_text;
+use std::ops::Range;
 use std::{collections::VecDeque, time::{Duration, Instant}};
 use vt100::Screen;
 
@@ -34,6 +35,13 @@ impl Command {
     }
 }
 
+#[cfg(test)]
+impl Command {
+    pub(crate) fn ran(line: &str, exit: i32, took: Duration) -> Self {
+        Self { line: Some(line.to_owned()), lines: 1, exit: Some(exit), took }
+    }
+}
+
 struct Running {
     /// None: of a program that marks what it does as a shell would, but shows no prompt.
     command: Option<Command>,
@@ -62,6 +70,14 @@ pub(crate) enum NoBlock {
     Unknown(usize),
     /// The rows of the command are gone.
     Gone(Option<String>),
+}
+
+/// A finished command and its output, and which of the rows that show are theirs.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Block {
+    pub(crate) command: Command,
+    pub(crate) output: Vec<String>,
+    pub(crate) rows: Range<u16>,
 }
 
 pub(crate) type BlockRequest = (usize, smol::channel::Sender<Result<(Command, Vec<String>), NoBlock>>);
@@ -158,15 +174,8 @@ impl Commands {
         let count = self.finished.len();
         let command = count.checked_sub(back + 1).map(|at| &self.finished[at]).ok_or(NoBlock::Unknown(count))?;
         let gone = || NoBlock::Gone(command.line.clone());
-        let find = |command: &Command, before: usize| {
-            let line = command.line.as_deref()?;
-            text[..before].iter().rposition(|text| holds(text, line))
-        };
-        // Without a command that runs, the last line is the prompt that waits for one.
-        let mut next = match self.running.first() {
-            Some(Running { command: Some(running), .. }) => find(running, text.len()).ok_or_else(gone)?,
-            _ => text.len().saturating_sub(1),
-        };
+        let find = |command: &Command, before| Self::find(command, &text[..before]);
+        let mut next = self.end(text).ok_or_else(gone)?;
         for newer in self.finished.range(count - back..).rev() {
             next = find(newer, next).ok_or_else(gone)?;
         }
@@ -180,6 +189,96 @@ impl Commands {
         };
         let to = next.saturating_sub(self.above).max(from).min(text.len());
         Ok((command.clone(), text[from.min(to)..to].to_vec()))
+    }
+
+    /// The last of the lines of `text` that `command` was typed on.
+    fn find(command: &Command, text: &[String]) -> Option<usize> {
+        let line = command.line.as_deref()?;
+        text.iter().rposition(|text| holds(text, line))
+    }
+
+    /// The line of `text` that comes after all that the finished commands put there.
+    fn end(&self, text: &[String]) -> Option<usize> {
+        match self.running.first() {
+            Some(Running { command: Some(running), .. }) => Self::find(running, text),
+            // Without a command that runs, the last line is the prompt that waits for one.
+            _ => Some(text.len().saturating_sub(1)),
+        }
+    }
+
+    /// The finished command that was typed on the row `row` of those that show, or that said what is there,
+    /// or without a row the last, if none runs.
+    pub(super) fn block_at(&self, row: Option<u16>, Lines { text, starts, shown }: &Lines) -> Option<Block> {
+        let at = match row {
+            Some(row) => starts.partition_point(|start| *start <= shown.start + usize::from(row)).checked_sub(1)?,
+            None if self.running.is_empty() => Self::find(self.finished.back()?, &text[..self.end(text)?])?,
+            None => return None,
+        };
+        let (command, lines, output) = self.holding(at, text)?;
+        let row_of = |line: usize| {
+            let start = starts.get(line).copied().unwrap_or(shown.end);
+            (start.clamp(shown.start, shown.end) - shown.start) as u16
+        };
+        Some(Block { rows: row_of(lines.start)..row_of(lines.end), output: text[output].to_vec(), command })
+    }
+
+    /// The finished command that the line `at` of `text` is of, with the lines from where it was typed on, and
+    /// those of its output.
+    fn holding(&self, at: usize, text: &[String]) -> Option<(Command, Range<usize>, Range<usize>)> {
+        let mut next = self.end(text)?;
+        for command in self.finished.iter().rev() {
+            let typed = Self::find(command, &text[..next])?;
+            if at >= typed {
+                let from = typed + command.lines;
+                let to = next.saturating_sub(self.above).max(from);
+                return (at < to).then(|| (command.clone(), typed..to, from.min(text.len())..to.min(text.len())));
+            }
+            next = typed;
+        }
+        None
+    }
+}
+
+/// All lines that a terminal has, soft-wrapped rows joined, without the blank ones at the end.
+pub(super) struct Lines {
+    text: Vec<String>,
+    /// The row that each begins in, from the first that the terminal keeps.
+    starts: Vec<usize>,
+    /// The rows that show.
+    shown: Range<usize>,
+}
+
+impl Lines {
+    pub(super) fn read(screen: &mut Screen) -> Self {
+        let scrolled = screen.scrollback();
+        screen.set_scrollback(usize::MAX);
+        let above = screen.scrollback();
+        let (height, cols) = screen.size();
+        let height = usize::from(height);
+        let (mut text, mut starts): (Vec<String>, Vec<usize>) = Default::default();
+        let (mut at, mut goes_on) = (0, false);
+        while at < above + height {
+            screen.set_scrollback(above.saturating_sub(at));
+            let first = above - screen.scrollback();
+            for (row, shown) in screen.rows(0, cols).enumerate().skip(at - first) {
+                if goes_on && let Some(line) = text.last_mut() {
+                    line.push_str(&shown);
+                } else {
+                    starts.push(first + row);
+                    text.push(shown);
+                }
+                goes_on = screen.row_wrapped(row as u16);
+            }
+            at = first + height;
+        }
+        screen.set_scrollback(scrolled);
+        for line in &mut text {
+            line.truncate(line.trim_end().len());
+        }
+        while text.last().is_some_and(String::is_empty) {
+            text.pop();
+        }
+        Self { text, starts, shown: above - scrolled..above - scrolled + height }
     }
 }
 
@@ -236,6 +335,29 @@ mod tests {
         terminal.screen_mut().set_scrollback(2);
         terminal.process(ran("test", "three\r\n", 0).replace(PROMPT, &prompt).as_bytes());
         assert_eq!(read(&mut terminal, 0), Ok(("test".into(), Some(0), vec!["three".to_owned()])));
+    }
+
+    #[test]
+    fn a_row_is_of_the_command_that_was_typed_there_or_said_it() {
+        let mut terminal = terminal(8, 20);
+        terminal.process(PROMPT.as_bytes());
+        for bytes in [ran("make", "one\r\ntwo\r\n", 0), ran("test", "a line that wraps on its row\r\nbad\r\n", 1)] {
+            terminal.process(bytes.as_bytes());
+        }
+        // The first prompt and `make` with its first line are above what shows.
+        let rows = |terminal: &mut Emulator| (0..8).map(|row| {
+            terminal.block_at(Some(row)).map(|block| (block.command.line.unwrap(), block.output.join("|"), block.rows))
+        }).collect::<Vec<_>>();
+        let make = |rows| Some(("make".to_owned(), "one|two".to_owned(), rows));
+        let test = |rows| Some(("test".to_owned(), "a line that wraps on its row|bad".to_owned(), rows));
+        assert_eq!(rows(&mut terminal), [make(0..1), None, test(2..6), test(2..6), test(2..6), test(2..6), None, None]);
+        terminal.screen_mut().set_scrollback(2);
+        assert_eq!(rows(&mut terminal), [make(0..3), make(0..3), make(0..3), None, test(4..8), test(4..8), test(4..8), test(4..8)]);
+        terminal.screen_mut().set_scrollback(0);
+        assert_eq!(terminal.block_at(None).unwrap().command.line.as_deref(), Some("test"));
+        terminal.process(b"agent\r\n\x1b]133;C\x07busy\r\n");
+        assert_eq!(rows(&mut terminal)[4..], [None, None, None, None], "a program that runs");
+        assert_eq!(terminal.block_at(None), None);
     }
 
     #[test]

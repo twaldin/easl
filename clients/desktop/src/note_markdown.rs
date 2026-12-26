@@ -6,11 +6,11 @@ use super::note_mermaid::{self, Diagram, Failure};
 use super::{content_links, file_open};
 use crate::settings;
 use crate::palette::{ACCENT, BOARD, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED, TILE, is_gray, resolve, rgb};
-use easl_desktop::{Frame, MermaidLine, NoteKind, note_lines};
+use easl_desktop::{Frame, MermaidLine, NoteKind, note_lines, source_lines};
 use gpui::{
     ClickEvent, Context, Div, FontFeatures, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
     Point, Role, SharedString, Window, div, prelude::*, px, };
-use std::{borrow::Cow, iter::Peekable, ops::Range, sync::{Arc, LazyLock}};
+use std::{borrow::Cow, fmt::Write as _, iter::Peekable, ops::{Range, RangeInclusive}, sync::{Arc, LazyLock}};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[path = "note_rich.rs"]
@@ -424,6 +424,28 @@ impl Document {
         Hit::Text(markdown.trim_end_matches('\n').len(), top as f32)
     }
 
+    /// The line of `markdown`, counted from 1, that shows `y` pixels under its top in `rows`, which are
+    /// this document's. The space over a block is the block's.
+    pub(super) fn line_at(&self, markdown: &str, rows: &[Row], y: f64) -> Option<usize> {
+        let row = rows.get(rows.partition_point(|row| row.slots.end as f64 <= y))?;
+        let at = self.blocks[row.block].at;
+        (y >= 0. && !row.is_footer())
+            .then(|| source_lines(markdown).take_while(|line| offset_in(markdown, line).is_some_and(|start| start <= at)).count())
+    }
+
+    /// From where to where `lines` of `markdown` show in `rows`, which are this document's.
+    pub(super) fn span(&self, markdown: &str, rows: &[Row], lines: &RangeInclusive<usize>) -> Option<Range<usize>> {
+        let mut starts = source_lines(markdown).skip(lines.start() - 1).filter_map(|line| offset_in(markdown, line));
+        let start = starts.next()?;
+        let end = starts.nth(lines.end() - lines.start()).unwrap_or(markdown.len() + 1);
+        let [first, last] = [start, end].map(|at| {
+            let block = self.blocks.partition_point(|block| block.at < at);
+            rows.partition_point(|row| row.block < block && !row.is_footer())
+        });
+        let shown = rows.get(first..last)?;
+        Some(shown.first()?.slots.start..shown.last()?.slots.end)
+    }
+
     /// The first row of what the byte `at` of the Markdown is in.
     pub(super) fn row_of(&self, at: usize, width: u16, diagrams: &[DiagramState]) -> usize {
         let mut flow = Flow::new(self, width, diagrams);
@@ -437,6 +459,44 @@ impl Document {
         }
         row
     }
+}
+
+/// Whether `line` and the one `under` it are the head of a table.
+pub(super) fn heads_table(line: &str, under: &str) -> bool {
+    rich::cells(line).zip(rich::cells(under))
+        .is_some_and(|(head, dividers)| head.len() == dividers.len() && dividers.into_iter().all(|cell| rich::alignment(cell).is_some()))
+}
+
+/// The cells of a row of a table that hold something, as text.
+pub(super) fn cell_texts(row: &str) -> Vec<String> {
+    rich::cells(row).unwrap_or_default().into_iter().filter_map(plain_text).collect()
+}
+
+/// The first block of `markdown` as text on one line, if it has some: without its marks, but code keeps
+/// its backticks and a numbered item its number.
+pub(super) fn plain_text(markdown: &str) -> Option<String> {
+    let document = Document::excerpt(markdown);
+    let first = document.blocks.first().filter(|block| block.kind != NoteKind::Code)?;
+    let mut shown = String::new();
+    if first.marker.len > 1 {
+        shown.push_str(first.marker.text().trim_end_matches(['.', ')']));
+        shown.push_str(". ");
+    }
+    for (index, block) in document.blocks.iter().enumerate() {
+        if index > 0 {
+            if block.kind != first.kind || block.marker.len > 0 || block.table.is_some() {
+                break;
+            }
+            shown.push(' ');
+        }
+        let mut at = 0;
+        for run in block.styles.iter().filter(|run| run.style & CODE != 0) {
+            let _ = write!(shown, "{}`{}`", &block.text[at..run.at.start], &block.text[run.at.clone()]);
+            at = run.at.end;
+        }
+        shown.push_str(&block.text[at..]);
+    }
+    Some(shown.trim().to_owned()).filter(|shown| !shown.is_empty())
 }
 
 /// The byte of `source` that shows `x` from the left in the row `at` of `rows`, which are its text.
@@ -512,7 +572,7 @@ struct Flow<'a> {
 
 impl<'a> Flow<'a> {
     fn new(document: &'a Document, width: u16, diagrams: &'a [DiagramState]) -> Self {
-        let rows = Rows { items: Vec::new(), budget: document.row_limit, gap: 0, widths: note_style::widths() };
+        let rows = Rows { items: Vec::new(), block: 0, budget: document.row_limit, gap: 0, widths: note_style::widths() };
         Self { document, width, diagrams, lists: Lists::default(), columns: Vec::new(), rows }
     }
 
@@ -544,6 +604,7 @@ impl<'a> Flow<'a> {
         }
         let inset = Inset::new(block, list, self.width);
         self.rows.gap = self.gap(index);
+        self.rows.block = index;
         if let Some(table) = &block.table {
             if table.header {
                 let body = blocks[index + 1..].iter().map_while(|block| block.table.as_deref().filter(|row| !row.header));
@@ -1089,7 +1150,7 @@ fn wrap_table(rows: &mut Rows, inset: Inset, table: &TableRow, columns: &[Column
     let mut cells = Vec::with_capacity(columns.len());
     for (index, column) in columns.iter().enumerate() {
         let inset = Inset { room: column.width, align: column.align, table: true, header: table.header, ..Inset::default() };
-        let mut wrapped = Rows { items: Vec::new(), budget: rows.budget, gap: 0, widths: Arc::clone(&rows.widths) };
+        let mut wrapped = Rows { items: Vec::new(), block: 0, budget: rows.budget, gap: 0, widths: Arc::clone(&rows.widths) };
         if let Some(cell) = table.cells.get(index)
             && !wrap_text(&mut wrapped, cell.kind, inset, &mut Marker::default(), &cell.text, (&cell.math, &cell.links, &cell.styles))
         {
@@ -1291,6 +1352,8 @@ enum Art {
 
 struct Rows {
     items: Vec<Row>,
+    /// The block that the next rows are of.
+    block: usize,
     budget: usize,
     /// The space above the next row.
     gap: u16,
@@ -1321,7 +1384,8 @@ impl Rows {
             _ => line,
         };
         let first = self::height(&self.items) + usize::from(std::mem::take(&mut self.gap));
-        self.items.push(Row { text, links, styles, kind, inset, marker, slots: first..first + height.ceil() as usize, art });
+        let slots = first..first + height.ceil() as usize;
+        self.items.push(Row { text, links, styles, kind, inset, marker, slots, block: self.block, art });
         true
     }
 }
@@ -1365,6 +1429,8 @@ pub(super) struct Row {
     marker: Marker,
     /// Where it is from the top of the text, in pixels at 100%.
     slots: Range<usize>,
+    /// The block of the document that it shows some of.
+    block: usize,
     art: Art,
 }
 

@@ -53,6 +53,9 @@ pub struct CallTile {
 pub struct NodeCode {
     pub path: String,
     pub line: usize,
+    /// The first and last line of the function, and its name after that of the type it is in.
+    pub extent: [usize; 2],
+    pub symbol: String,
     /// What the function is in, and its file and line.
     pub place: String,
     pub lines: Box<[(String, String)]>,
@@ -335,6 +338,7 @@ impl KnowledgeGraph {
         let root = graph.root;
         let mut nodes = Vec::with_capacity(graph.nodes.len());
         for node in graph.nodes {
+            let symbol = node.qualified();
             let id = Arc::<str>::from(node.id);
             if ids.insert(Arc::clone(&id), nodes.len()).is_some() {
                 continue;
@@ -344,6 +348,8 @@ impl KnowledgeGraph {
             let place = node.container.iter().map(|container| format!("{container} · ")).collect::<String>();
             let code = NodeCode {
                 place: format!("{place}{file}:{}", node.line),
+                symbol,
+                extent: [node.lines.start, node.lines.end],
                 lines: node.excerpt.into_iter().map(|excerpt| (format!("{:>digits$}", excerpt.line), excerpt.text)).collect(),
                 root: root.as_deref() == Some(&*id),
                 stale: node.stale,

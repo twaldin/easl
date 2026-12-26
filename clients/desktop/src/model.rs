@@ -18,6 +18,10 @@ use std::{
 };
 
 mod avoid;
+#[cfg(feature = "viewer")]
+mod note_block;
+#[cfg(feature = "viewer")]
+pub use note_block::{NoteBlock, NotePlace, note_place, source_lines};
 
 #[derive(Debug, Deserialize)]
 pub struct BoardSnapshot {
@@ -162,6 +166,9 @@ pub struct BoardObject {
     pub note_ref: Option<crate::CodeRef>,
     #[cfg(feature = "viewer")]
     pub live_code_source: bool,
+    /// The commit or the ref that a code tile shows its file at, if not the working tree.
+    #[cfg(feature = "viewer")]
+    pub code_commit: Option<String>,
     /// The agent that reports in this terminal.
     #[cfg(feature = "viewer")]
     pub agent_report: Option<Box<AgentReport>>,
@@ -726,9 +733,12 @@ impl<'de> Deserialize<'de> for BoardObject {
         #[cfg(feature = "viewer")]
         let content_zoom = if matches!(kind, Kind::Image | Kind::Video) { 1. } else { props.content_zoom() };
         #[cfg(feature = "viewer")]
-        let live_code_source = kind == Kind::Code && code_source.is_some()
-            && text(props.git_ref).is_none_or(|value| value.is_empty())
-            && text(props.pinned_commit).is_none_or(|value| value.is_empty());
+        let code_commit = (kind == Kind::Code).then(|| {
+            let named = |value| text(value).filter(|value| !value.is_empty());
+            named(props.pinned_commit).or_else(|| named(props.git_ref).map(|name| named(props.ref_sha).unwrap_or(name)))
+        }).flatten();
+        #[cfg(feature = "viewer")]
+        let live_code_source = code_source.is_some() && kind == Kind::Code && code_commit.is_none();
         #[derive(Deserialize)]
         struct Lifecycle<'a> {
             #[serde(borrow)]
@@ -862,6 +872,8 @@ impl<'de> Deserialize<'de> for BoardObject {
             note_ref,
             #[cfg(feature = "viewer")]
             live_code_source,
+            #[cfg(feature = "viewer")]
+            code_commit,
             #[cfg(feature = "viewer")]
             agent_report,
             #[cfg(feature = "viewer")]
@@ -1704,6 +1716,9 @@ struct Fence<'a> {
 struct Blocks<'a> {
     /// The containers, outermost first.
     containers: Vec<Container>,
+    /// The line that each began on, if `number` says which one is read.
+    starts: Vec<usize>,
+    number: usize,
     /// Where among them each quote is, outermost first.
     quotes: Vec<usize>,
     list_columns: usize,
@@ -1724,10 +1739,12 @@ impl Blocks<'_> {
             Container::Item(width) => self.list_columns += width,
         }
         self.containers.push(container);
+        self.starts.push(self.number);
     }
 
     /// Ends all but the first `keep` containers.
     fn close(&mut self, keep: usize) {
+        self.starts.truncate(keep);
         for container in self.containers.drain(keep..) {
             if let Container::Item(width) = container {
                 self.list_columns -= width;

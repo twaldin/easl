@@ -59,7 +59,7 @@ Click in a Changes tile, or select it and press Enter, to use its keys. A bar ma
 
 Undo takes back a Stage or Unstage while the staged version is as it left it, and a Discard while the file is, including the discard of an untracked file. Otherwise it says **File changed.**, touches nothing, and keeps the step for another try; the next Undo goes on to older steps. Quitting the viewer clears these steps. The discarded bytes stay in the repository's Git folder for 30 days.
 
-Ctrl-click a name in a Code tile (Cmd-click on macOS) to go to its definition. The **Code** menu also has **Open Definition in New Tile**, **Find References**, and **Outline**. Type to filter a list, then press Enter to go to a line. **Back** returns to where you were. The viewer uses `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, or `sourcekit-lsp` from the `PATH` of the board's host, starts it at the first question, and ends it after five idle minutes. As in any editor, a language server follows the project's own toolchain settings, so ask only in projects you trust. Without one the viewer searches the text and says **text search**. A tile pinned to another commit has no code navigation.
+Ctrl-click a name in a Code tile (Cmd-click on macOS) to go to its definition. Hold Shift too (Option on macOS) to open it in a new tile. The **Code** menu also has **Open Definition in New Tile**, **Find References**, and **Outline**. Type to filter a list, then press Enter to go to a line. **Back** returns to where you were. The viewer uses `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`, or `sourcekit-lsp` from the `PATH` of the board's host, starts it at the first question, and ends it after five idle minutes. As in any editor, a language server follows the project's own toolchain settings, so ask only in projects you trust. Without one the viewer searches the text and says **text search**. A tile pinned to another commit has no code navigation.
 
 Choose **File ▸ Open File…** (Ctrl+O, or Cmd+O on macOS) and type a few letters of a file's path. It lists the files in the board's folder that Git tracks or does not ignore, the best match first. Start with `/`, `~`, `./`, or `../` to list a folder instead: Enter or Tab goes into the folder under the cursor. All paths are on the board's host, also over SSH. Add `:line` or `:start-end` to highlight lines. An image or video opens in its own kind of tile, and anything else as code. If a tile shows the file already, Enter goes there; Ctrl+Enter (Cmd+Enter on macOS) opens another one beside the selected tile. A file outside the board's folder opens in its own program if the board is on this machine, and is refused if it is not. Code files over 1 MiB are refused.
 
@@ -332,7 +332,7 @@ When you copy and paste in the same window on the same board, **Paste** keeps th
 
 Use the **Object ▸ Align** commands with two or more movable objects. **Distribute Horizontally** and **Distribute Vertically** make gaps equal between three or more movable objects. Each command takes one undo step.
 
-**Edit ▸ Mention** adds the selection to the Prompt dock. Click the overflow count to see, scroll, and remove chips beyond the first three. **Remove Last Mention** removes the newest chip. **Clear Mentions** removes all chips. **Paste Mentions into Terminal** pastes into the terminal you're typing in or the first Prompt target, at any board zoom and without submitting the input. If you haven't chosen a target and the dock has none, Paste Mentions falls back to a selected or available terminal.
+**Edit ▸ Mention** adds what you are on to the Prompt dock, as [Point at things](#point-at-things) says. Click the overflow count to see, scroll, and remove chips beyond the first three. **Remove Last Mention** removes the newest chip. **Clear Mentions** removes all chips. **Paste Mentions into Terminal** pastes into the terminal you're typing in or the first Prompt target, at any board zoom and without submitting the input. If you haven't chosen a target and the dock has none, Paste Mentions falls back to a selected or available terminal.
 
 If another viewer saves first, restart this viewer before retrying your edit. If the shortcut file cannot be read, the viewer uses default bindings without replacing the file. Choose **Restore Defaults** to explicitly replace it.
 
@@ -406,6 +406,25 @@ If a Mac app shows the board too, the app that you used last on that board answe
 The Prompt (Primary+I) is one line at the bottom of the board, and grows with what you type. It names where a prompt goes: to the agent you typed to or selected last, or to the terminals you pick there. Until you use one, that is the first agent on the board. An agent without easl's hooks gets the mentioned tiles as text before the prompt. The empty line says who that is, such as **Write to docs**. If that agent waits for you, the dock shows what it asks. **Go to** takes you to its terminal. What you send to it is its answer, and carries no mentions.
 
 Each installation has an ID in `client-id`, beside `settings.json`. A second copy of the app that runs at the same time gets an ID of its own until it quits. Set `serveAgents` to `false` in `settings.json` to serve no agents.
+
+### Point at things
+
+Show an agent what you mean. Hold Ctrl+Alt (Ctrl+Option+Cmd on macOS, with or without Shift) and move the pointer: the thing under it gets an outline. Click to add it to your next prompt, and click it again to take it out. The click does nothing to what is under it. Release the keys, or press Esc, to end it.
+
+| Where | What you point at |
+| --- | --- |
+| Code | A line, or the lines you selected. Drag for several lines. |
+| Changes | A line. On the line over a hunk, the whole hunk. |
+| Note | A paragraph, list item, table row, quote or code block. On a heading, its whole section. |
+| Browser and HTML | An element of the page: the agent gets its selector, its text and the page's address. On a picture or a canvas, also the pixel. |
+| Terminal | The text you selected. Otherwise a command with its output, if the shell has easl's integration, or a line with those around it. |
+| Call graph | A function, or one line of its code. |
+| Image | A pixel. |
+| Board | A shape or an arrow, with the sketch it is part of. On a group's title, the group with the arrows inside it. Drag from an empty place for all tiles in a box. |
+
+Everywhere else, and below 35% zoom, it is the whole tile. The agent reads the lines, the text or the output as they are when you send the prompt.
+
+**Mention** in a right-click menu adds what you right-clicked, and says what that is: **Mention Line 42**, **Mention List Item**. Shift+Primary+M adds what the keyboard is on: the selected lines or text, the block of the note you type in, the hunk, the page's focused element, the terminal's last command, or else the selected tiles. Several tiles together are one mention. Use these where the desktop takes Ctrl+Alt with the mouse for itself.
 
 ### Right-click menus
 
