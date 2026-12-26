@@ -143,9 +143,10 @@ struct Entry {
     key: u64,
     /// Whether that is all it showed.
     whole: bool,
-    /// The zoom that it was drawn at, and in which frame.
+    /// The zoom that it was drawn at, and in which frame, and in which one before that.
     zoom: f64,
     drawn: u64,
+    before: u64,
     /// Something may have changed in it since.
     old: bool,
     seen: u64,
@@ -203,12 +204,12 @@ pub(super) struct KeptTiles {
     meter: Rc<Meter>,
     /// How many tiles that can wait the last frames had the time for.
     pace: usize,
-    /// How many of them this frame draws, and may draw. Those that were drawn before have `again` of it, for
-    /// the ones that were last drawn in the frame `turn` or before.
+    /// How many of them this frame draws, and may draw. Of those that were drawn before, it may draw the ones that
+    /// were before the frame `turn`, and `ties` of those that were in it.
     draws: usize,
     each: usize,
-    again: usize,
     turn: u64,
+    ties: usize,
     timer: Option<Task<()>>,
 }
 
@@ -243,7 +244,8 @@ impl KeptTiles {
         }
         for id in late {
             if let Some(entry) = self.entries.get_mut(&id) {
-                entry.old = true;
+                // It keeps its place among those that wait.
+                (entry.old, entry.drawn) = (true, entry.before);
             }
         }
         (self.draws, self.looks) = (0, false);
@@ -257,15 +259,20 @@ impl KeptTiles {
             DRAWS
         };
         if self.still_for(SETTLES) && !std::mem::take(&mut self.behind) {
-            (self.each, self.again, self.turn) = (usize::MAX, usize::MAX, u64::MAX);
+            (self.each, self.turn, self.ties) = (usize::MAX, u64::MAX, 0);
             most = Duration::MAX;
         } else {
             self.behind = false;
             self.each = if rests { self.pace.max(4) } else { self.pace };
-            self.again = if rests { self.each } else { self.each.min(EACH_MOVING) };
+            let again = if rests { self.each } else { self.each.min(EACH_MOVING) };
             let mut waiting: Vec<u64> = self.entries.values()
                 .filter(|entry| entry.seen + 1 >= self.frame && entry.waits(camera[2], rests, window)).map(|entry| entry.drawn).collect();
-            self.turn = if waiting.len() <= self.again { u64::MAX } else { *waiting.select_nth_unstable(self.again - 1).1 };
+            (self.turn, self.ties) = if waiting.len() <= again {
+                (u64::MAX, 0)
+            } else {
+                let turn = *waiting.select_nth_unstable(again - 1).1;
+                (turn, again - waiting.iter().filter(|&&drawn| drawn < turn).count())
+            };
         }
         self.meter = Rc::new(Meter { most, first: Cell::new(!self.meter.drew.get()), ..Meter::default() });
         self.bound();
@@ -335,18 +342,21 @@ impl KeptTiles {
         entry.whole = whole;
         entry.seen = self.frame;
         let there = entry.kept.there(window);
-        let turn = if there { self.draws < self.again && entry.drawn <= self.turn } else { self.draws < self.each };
+        let tied = there && entry.drawn == self.turn;
+        let turn = if tied { self.ties > 0 } else if there { entry.drawn < self.turn } else { self.draws < self.each };
         let waits = entry.waits(zoom, rests, window);
         let draws = if used || changes && there || waits && !can_wait { Draws::Now } else if turn && waits { Draws::MayWait } else { Draws::Not };
         let kept = there.then(|| entry.kept.clone());
         self.behind |= draws == Draws::Not && entry.waits(zoom, true, window);
         if draws == Draws::MayWait {
             self.draws += 1;
+            self.ties -= usize::from(tied);
             // The time may not do for it.
             self.behind |= self.each != usize::MAX;
         }
         if draws != Draws::Not {
-            (entry.key, entry.zoom, entry.drawn, entry.old) = (key, zoom, self.frame, false);
+            (entry.before, entry.drawn) = (entry.drawn, self.frame);
+            (entry.key, entry.zoom, entry.old) = (key, zoom, false);
         }
         Plan { kept, draws }
     }
@@ -462,7 +472,8 @@ impl Viewer {
     /// tile is drawn first, and pressed after that.
     pub(super) fn press_again(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let there = self.tile_under(xy(event.position), window);
-        let shown = there.and_then(|id| self.kept.entries.get(id)).is_some_and(|entry| entry.drawn != self.kept.frame);
+        let shown = there.and_then(|id| Some((id, self.kept.entries.get(id)?)))
+            .is_some_and(|(id, entry)| entry.drawn != self.kept.frame || self.kept.meter.late.borrow().iter().any(|late| late == id));
         if std::mem::replace(&mut self.kept.pressed, shown) || !shown {
             self.kept.pressed = false;
             return false;
@@ -515,7 +526,14 @@ mod tests {
                 pan(viewer);
                 object(viewer, "obj_7").rev += 1;
             }), ["obj_7"]);
-            let turns: std::collections::HashSet<String> = (0..60).flat_map(|_| draws(cx, handle, true, pan)).collect();
+            // How many a frame draws is up to the time that they take.
+            let mut turns = std::collections::HashSet::new();
+            for n in 0..200 {
+                let drawn = draws(cx, handle, true, |viewer| viewer.camera.offset[0] += [1., -1.][n % 2]);
+                let late = handle.update(cx, |viewer, _, _| viewer.kept.meter.late.borrow().clone()).unwrap();
+                turns.extend(drawn.into_iter().filter(|id| !late.contains(id)));
+                if turns.len() == 20 { break }
+            }
             assert_eq!(turns.len(), 20);
         });
     }
