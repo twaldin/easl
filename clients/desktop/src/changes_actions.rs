@@ -270,7 +270,7 @@ impl Viewer {
         now
     }
 
-    fn can_review(&mut self) -> bool {
+    pub(super) fn can_review(&mut self) -> bool {
         let can = self.edit_scene().is_some();
         if !can {
             self.edits.notice = Some("Board editing is unavailable.".into());

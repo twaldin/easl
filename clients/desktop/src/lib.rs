@@ -1,8 +1,14 @@
+mod call_graph;
 mod graph_model;
 mod model;
 mod transport;
 
-pub use graph_model::{GraphEdge, GraphNode, GraphSource, GraphStatus, KnowledgeGraph};
+pub use call_graph::{Aim, Direction, Graph as CallGraph, Node as CallNode, Spec as CallSpec};
+#[cfg(feature = "viewer")]
+pub use call_graph::{Code as CallSource, build as build_call_graph};
+pub use graph_model::{
+    CODE_LINE, CallTile, GraphEdge, GraphNode, GraphSource, GraphStatus, KnowledgeGraph, NAME_HEIGHT, NodeCode, Opens, PLACE_HEIGHT,
+};
 pub use model::{
     Arrow, Ask, AskContext, AskOption, Asked, AttentionMarker, BODY_COLUMNS, BODY_LINES, BoardObject,
     BoardSnapshot, Body, BodyFont, Camera, DrawingColor, DrawingStyle, Ending, Fill, Frame, INK_POINTS, Kind,
@@ -24,7 +30,7 @@ pub use transport::{
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 #[cfg(feature = "viewer")]
-pub use transport::{CodeAnswer, CodeHost, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol};
+pub use transport::{CodeAnswer, CodeHost, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol, Trouble};
 #[cfg(feature = "viewer")]
 pub use transport::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
 pub use transport::{ClipboardObject, PasteObject};

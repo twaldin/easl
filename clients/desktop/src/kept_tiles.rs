@@ -458,6 +458,7 @@ impl Viewer {
         if let Some(card) = terminal {
             card.key(&mut hasher);
         }
+        object.calls().map(|calls| self.graphs.calls.version(&object.id, calls)).hash(&mut hasher);
         match art {
             Art::Static => {}
             Art::Failed => 1.hash(&mut hasher),

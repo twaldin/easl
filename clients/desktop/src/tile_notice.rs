@@ -6,7 +6,7 @@ use super::{
     image_tiles::Art, pixels, short_line, style::control, terminal_view,
 };
 use crate::palette::{HAIRLINE, HEADER, HIGHLIGHT, INK, MUTED, RAISED, TILE, rgb, tint};
-use easl_desktop::{BoardObject, Frame, Kind, Problem};
+use easl_desktop::{BoardObject, Direction, Frame, Kind, Problem};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, div, prelude::*, relative,
 };
@@ -49,6 +49,7 @@ pub(super) const RETRY: Help = ("Retry", |viewer, id, _, cx| {
         viewer.browsers.retry_tile(object);
     }
     viewer.terminals.retry(id);
+    viewer.graphs.calls.again(id);
     cx.notify();
 });
 
@@ -174,10 +175,9 @@ impl Viewer {
             Kind::Changes => self.changes.notice(&object.id),
             Kind::Note => object.preview().is_none_or(|text| text.trim().is_empty()).then(|| Notice::empty("Empty note")),
             Kind::Browser => self.browser_trouble(object),
-            Kind::Diagram => match (object.knowledge(), object.full_text().and_then(|text| text.split_once('\n'))) {
-                (Some(graph), _) => Some(Notice::broken("Graph cannot be drawn").about(Some(graph.err()?.to_owned()))),
-                (None, Some((symbol, path))) => Some(Notice::empty(format!("Calls of {symbol}")).about(Some(path.to_owned()))),
-                (None, None) => Some(Notice::empty("Empty diagram")),
+            Kind::Diagram => match object.calls() {
+                Some(calls) => self.graphs.calls.notice(&object.id, calls),
+                None => Some(Notice::broken("Graph cannot be drawn").about(Some(object.knowledge()?.err()?.to_owned()))),
             },
             Kind::Terminal => {
                 let card = terminal?;
@@ -201,6 +201,10 @@ impl Viewer {
             Kind::Changes => self.changes.waits(&object.id) && changes_tiles::Layout::new(object, frame, zoom).is_some(),
             Kind::Terminal if self.terminals.card(&object.id)?.connecting() => return Some("Connecting…".into()),
             Kind::Note => object.listed_start(),
+            Kind::Diagram => return object.calls().filter(|calls| calls.graph.is_none()).map(|calls| match calls.spec.aim.direction {
+                Direction::Incoming => "Finding callers…".into(),
+                Direction::Outgoing | Direction::Both => "Finding calls…".into(),
+            }),
             _ => false,
         };
         waits.then(|| self.web.progress(object).unwrap_or("Loading…".into()))

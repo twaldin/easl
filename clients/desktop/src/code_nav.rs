@@ -20,19 +20,20 @@ use gpui::{
 };
 use smol::channel::{self, Receiver, Sender};
 use std::{
+    collections::HashMap,
     future::Future,
     ops::Range,
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
 
-const MAX_FILE: usize = 4 * 1024 * 1024;
-const MAX_SEARCH: usize = 32 * 1024 * 1024;
+pub(super) const MAX_FILE: usize = 4 * 1024 * 1024;
+pub(super) const MAX_SEARCH: usize = 32 * 1024 * 1024;
 const MAX_LINES: usize = 2 * 1024 * 1024;
 /// How long the host has for one command.
-const COMMAND: Duration = Duration::from_secs(10);
+pub(super) const COMMAND: Duration = Duration::from_secs(10);
 /// How long it has to search all files for a symbol, below what is listed by then.
-const SYMBOLS: Duration = Duration::from_secs(30);
+pub(super) const SYMBOLS: Duration = Duration::from_secs(30);
 /// How long a language server has before the text search answers.
 const SERVER: Duration = Duration::from_secs(10);
 const MAX_SERVERS: usize = 4;
@@ -71,7 +72,7 @@ exec head -c 4194305 < "$file""#;
 
 /// Writes out the lines that hold the word `$2` in the folder `$1`, as `git grep` lists them,
 /// and a NUL once it has listed them all.
-const SEARCH: &str = r#"cd -P -- "$1" || exit 3
+pub(super) const SEARCH: &str = r#"cd -P -- "$1" || exit 3
 export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1
 scope=--untracked
 git rev-parse --git-dir >/dev/null 2>&1 || scope='--no-index --exclude-standard'
@@ -81,7 +82,7 @@ git -c core.quotepath=off -c core.fsmonitor=false -c submodule.recurse=false -c 
 
 /// Writes out the lines in the folder `$1` that hold `$2` in any case and match the pattern `$3`, as `git
 /// grep` lists them.
-const DECLARED: &str = r#"cd -P -- "$1" || exit 3
+pub(super) const DECLARED: &str = r#"cd -P -- "$1" || exit 3
 export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 LC_ALL=C
 scope=--untracked
 git rev-parse --git-dir >/dev/null 2>&1 || scope='--no-index --exclude-standard'
@@ -133,7 +134,7 @@ struct Running {
     board: BoardKey,
     language: &'static str,
     project: String,
-    server: LanguageServer,
+    server: Arc<LanguageServer>,
 }
 
 /// The language servers in use, the last one used last.
@@ -146,38 +147,46 @@ pub(super) struct CodeNav {
     action: Option<Task<()>>,
     /// The definition being opened comes from a text search.
     by_text: bool,
+    /// The call graphs that are being built, by their boards and tiles.
+    pub(super) graphs: HashMap<(BoardKey, String), Task<()>>,
 }
 
 impl Default for CodeNav {
     fn default() -> Self {
-        Self { servers: Servers::default(), alive: channel::bounded(1), action: None, by_text: false }
+        Self { servers: Servers::default(), alive: channel::bounded(1), action: None, by_text: false, graphs: HashMap::new() }
     }
 }
 
 impl CodeNav {
     /// Ends the servers of the boards that `open` does not name.
-    pub(super) fn keep(&self, open: impl Fn(&BoardKey) -> bool) {
+    pub(super) fn keep(&mut self, open: impl Fn(&BoardKey) -> bool) {
+        self.graphs.retain(|(board, _), _| open(board));
         self.servers.lock().unwrap().retain(|running| open(&running.board));
     }
 
     /// Ends every server. The future waits until their processes are gone.
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
-        let Self { servers, alive: (alive, gone), .. } = std::mem::take(self);
+        let Self { servers, alive: (alive, gone), graphs, .. } = std::mem::take(self);
+        drop(graphs);
         servers.lock().unwrap().clear();
         drop(alive);
         async move {
             let _ = gone.recv().await;
         }
     }
+
+    pub(super) fn desk(&self, host: CodeHost, board: BoardKey, root: String) -> Desk {
+        Desk { host, board, servers: self.servers.clone(), alive: self.alive.0.clone(), root }
+    }
 }
 
 /// The host of a board and its language servers there.
 pub(super) struct Desk {
-    host: CodeHost,
+    pub(super) host: CodeHost,
     board: BoardKey,
     servers: Servers,
     alive: Sender<()>,
-    root: String,
+    pub(super) root: String,
 }
 
 struct Request {
@@ -188,7 +197,7 @@ struct Request {
 }
 
 /// A file on the host, as `READ` found it.
-struct Source {
+pub(super) struct Source {
     root: String,
     file: String,
     top: String,
@@ -239,38 +248,42 @@ struct Found {
     more: bool,
 }
 
-/// The language server's answer, or None if it has none in time. It starts here if it has to.
-async fn ask(desk: &Desk, source: &Source, question: Question) -> Option<CodeAnswer> {
+/// The language server that knows the file. It starts here if it has to.
+pub(super) fn server(desk: &Desk, source: &Source) -> Option<Arc<LanguageServer>> {
     let config = ServerConfig::of(&source.file)?;
-    let answer = {
-        let mut servers = desk.servers.lock().unwrap();
-        servers.retain(|running| !running.server.gone());
-        let ours = |running: &Running| running.board == desk.board && running.language == config.language;
-        // Only a server that led to a library's source knows it.
-        let library = source.repo.is_empty() && relative(&source.file, &source.root) == source.file;
-        let running = servers.iter().position(|running| ours(running) && running.project == source.project)
-            .or_else(|| servers.iter().rposition(|running| library && ours(running)));
-        let running = match running {
-            Some(at) => servers.remove(at),
-            None if library => return None,
-            None => {
-                if servers.len() == MAX_SERVERS {
-                    servers.remove(0);
-                }
-                let repo = if source.repo.is_empty() { &source.project } else { &source.repo };
-                Running {
-                    board: desk.board.clone(),
-                    language: config.language,
-                    project: source.project.clone(),
-                    server: LanguageServer::start(desk.host.clone(), config, &source.project, repo, desk.alive.clone()),
-                }
+    let mut servers = desk.servers.lock().unwrap();
+    servers.retain(|running| !running.server.gone());
+    let ours = |running: &Running| running.board == desk.board && running.language == config.language;
+    // Only a server that led to a library's source knows it.
+    let library = source.repo.is_empty() && relative(&source.file, &source.root) == source.file;
+    let running = servers.iter().position(|running| ours(running) && running.project == source.project)
+        .or_else(|| servers.iter().rposition(|running| library && ours(running)));
+    let running = match running {
+        Some(at) => servers.remove(at),
+        None if library => return None,
+        None => {
+            if servers.len() == MAX_SERVERS {
+                servers.remove(0);
             }
-        };
-        let answer = running.server.ask(question, source.file.clone(), source.text.clone(), SERVER);
-        servers.push(running);
-        answer
+            let repo = if source.repo.is_empty() { &source.project } else { &source.repo };
+            let server = LanguageServer::start(desk.host.clone(), config, &source.project, repo, desk.alive.clone());
+            Running {
+                board: desk.board.clone(),
+                language: config.language,
+                project: source.project.clone(),
+                server: Arc::new(server),
+            }
+        }
     };
-    answer.await
+    let server = running.server.clone();
+    servers.push(running);
+    Some(server)
+}
+
+/// The language server's answer, or None if it has none in time.
+async fn ask(desk: &Desk, source: &Source, question: Question) -> Option<CodeAnswer> {
+    let server = server(desk, source)?;
+    server.ask(question, source.file.clone(), source.text.as_str().into(), SERVER).await
 }
 
 /// What each of `places` says, trimmed; nothing for one that cannot be read.
@@ -288,7 +301,7 @@ async fn search(host: &CodeHost, source: &Source, name: &str) -> Option<Vec<u8>>
     (output.pop()? == 0).then_some(output)
 }
 
-async fn read(desk: &Desk, path: &str) -> Result<Source, &'static str> {
+pub(super) async fn read(desk: &Desk, path: &str) -> Result<Source, &'static str> {
     const UNREAD: &str = "Could not read the file.";
     let mut args = vec![desk.root.as_str(), path];
     args.extend(ServerConfig::of(path).iter().flat_map(|config| config.markers));
@@ -395,7 +408,7 @@ async fn find(request: Request) -> Result<Found, &'static str> {
                 .collect();
             return Ok(Found { rows, name, by_text: false, more: false });
         }
-        Some(CodeAnswer::Named(_)) | None => {}
+        Some(_) | None => {}
     }
     if request.goal == Goal::Outline {
         let found = code_search::outline(&source.text, code_search::extension(&source.file));
@@ -607,13 +620,8 @@ impl Viewer {
 
     /// None over a connection that runs no commands on the host.
     pub(super) fn desk(&self) -> Option<Desk> {
-        Some(Desk {
-            host: CodeHost::of(self.code.link.as_ref()?)?,
-            board: self.board_tabs.active_key()?.clone(),
-            servers: self.code_nav.servers.clone(),
-            alive: self.code_nav.alive.0.clone(),
-            root: self.scene.as_ref()?.root.clone(),
-        })
+        let host = CodeHost::of(self.code.link.as_ref()?)?;
+        Some(self.code_nav.desk(host, self.board_tabs.active_key()?.clone(), self.scene.as_ref()?.root.clone()))
     }
 
     fn find_code(&mut self, id: String, goal: Goal, aim: Option<Aim>, window: &mut Window, cx: &mut Context<Self>) {
@@ -672,7 +680,7 @@ impl Viewer {
 
     /// Goes to a line of the file `path`: in the code tile `tile` if that shows it, else in
     /// another that does, else in a new one beside it.
-    fn open_code(&mut self, tile: &str, path: &str, line: usize, new_tile: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_code(&mut self, tile: &str, path: &str, line: usize, new_tile: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scene) = self.edit_scene() else { return };
         let destination = resolved(path, &scene.root);
         let shown = if new_tile { None } else { existing_code(scene, &destination, Some(tile)) };

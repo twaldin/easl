@@ -191,6 +191,7 @@ impl Contents<'_> {
             Kind::Image => self.images.snapshot(&object.id).map(|image| image.id.0 as u64),
             Kind::Html | Kind::Video => self.browsers.still(object).or_else(|| self.web.still(&object.id))
                 .or_else(|| self.images.snapshot(&object.id)).map(|image| image.id.0 as u64),
+            Kind::Diagram => object.calls().map(|calls| calls.version),
             _ => None,
         }
     }

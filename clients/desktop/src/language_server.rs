@@ -17,7 +17,7 @@ use std::{
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -31,6 +31,10 @@ const IDLE: Duration = Duration::from_secs(5 * 60);
 const SETTLED: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_millis(250);
 const FAREWELL: Duration = Duration::from_millis(500);
+/// How long a server has for one question of a call graph, and how much longer while it says that it
+/// is at work: a big project takes minutes to load.
+const GRAPH: Duration = Duration::from_secs(60);
+const LOADING: Duration = Duration::from_secs(4 * 60);
 /// A server that was not on the host's `PATH` is looked for again after this long.
 const MISSING: Duration = Duration::from_secs(30);
 const MAX_HEADER: usize = 4096;
@@ -148,16 +152,18 @@ pub struct ServerConfig {
     ids: &'static [(&'static str, &'static str)],
     /// Files that mark a project's root.
     pub markers: &'static [&'static str],
+    /// It hears that a file changed on disk from its client alone.
+    pub told: bool,
 }
 
 const SERVERS: [ServerConfig; 5] = [
     ServerConfig {
         language: "swift", command: "sourcekit-lsp", args: &[], ids: &[("swift", "swift")],
-        markers: &["Package.swift", "compile_commands.json", "buildServer.json"],
+        markers: &["Package.swift", "compile_commands.json", "buildServer.json"], told: true,
     },
     ServerConfig {
         language: "python", command: "pyright-langserver", args: &["--stdio"], ids: &[("py", "python"), ("pyi", "python")],
-        markers: &["pyrightconfig.json", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt"],
+        markers: &["pyrightconfig.json", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt"], told: false,
     },
     ServerConfig {
         language: "typescript", command: "typescript-language-server", args: &["--stdio"],
@@ -165,19 +171,28 @@ const SERVERS: [ServerConfig; 5] = [
             ("ts", "typescript"), ("mts", "typescript"), ("cts", "typescript"), ("tsx", "typescriptreact"),
             ("js", "javascript"), ("mjs", "javascript"), ("cjs", "javascript"), ("jsx", "javascriptreact"),
         ],
-        markers: &["tsconfig.json", "jsconfig.json", "package.json"],
+        markers: &["tsconfig.json", "jsconfig.json", "package.json"], told: false,
     },
     ServerConfig {
-        language: "go", command: "gopls", args: &[], ids: &[("go", "go")], markers: &["go.work", "go.mod"],
+        language: "go", command: "gopls", args: &[], ids: &[("go", "go")], markers: &["go.work", "go.mod"], told: true,
     },
     ServerConfig {
-        language: "rust", command: "rust-analyzer", args: &[], ids: &[("rs", "rust")], markers: &["Cargo.toml"],
+        language: "rust", command: "rust-analyzer", args: &[], ids: &[("rs", "rust")], markers: &["Cargo.toml"], told: false,
     },
 ];
 
 impl ServerConfig {
     pub fn of(path: &str) -> Option<&'static Self> {
         SERVERS.iter().find(|server| server.id(path).is_some())
+    }
+
+    pub fn command(&self) -> &'static str {
+        self.command
+    }
+
+    /// The extensions of its files.
+    pub fn extensions(&self) -> impl Iterator<Item = &'static str> {
+        self.ids.iter().map(|(extension, _)| *extension)
     }
 
     fn id(&self, path: &str) -> Option<&'static str> {
@@ -217,6 +232,24 @@ pub enum Question {
     Symbols,
     /// The symbols of the whole project that have a name like this.
     Named(String),
+    /// Every symbol of the file, with what it is inside.
+    Declarations,
+    /// What can be called by the name at this place.
+    Callables(Position),
+    /// What calls this one, and what it calls, by its [`Callable::handle`].
+    Callers(Arc<str>),
+    Callees(Arc<str>),
+}
+
+impl Question {
+    /// A server that still reads its project answers these with a part of it.
+    fn partial(&self) -> bool {
+        matches!(self, Self::References(_) | Self::Callers(_) | Self::Callees(_))
+    }
+
+    fn of_calls(&self) -> bool {
+        matches!(self, Self::Callables(_) | Self::Callers(_) | Self::Callees(_))
+    }
 }
 
 /// A 1-based line of a file, by its absolute path on the host.
@@ -243,11 +276,47 @@ pub struct NamedSymbol {
     pub place: Place,
 }
 
+/// A symbol of a file, by the names of what it is inside, the outermost first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declared {
+    pub name: String,
+    pub kind: &'static str,
+    pub within: Vec<String>,
+    /// Where its name is.
+    pub at: Position,
+    /// The first and the last line of all of it, 0-based.
+    pub lines: [usize; 2],
+}
+
+/// A function as a server's call hierarchy knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Callable {
+    pub name: String,
+    pub kind: &'static str,
+    /// Some servers put what it is inside here, others a signature or a module.
+    pub detail: Option<String>,
+    pub path: String,
+    pub at: Position,
+    pub lines: [usize; 2],
+    /// What the server knows it by: its own words, sent back as they came.
+    pub handle: Arc<str>,
+}
+
+/// One end of calls: who makes them or takes them, and their 1-based lines in the caller's file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Calls {
+    pub end: Callable,
+    pub lines: Vec<usize>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
     Places(Vec<Place>),
     Symbols(Vec<Symbol>),
     Named(Vec<NamedSymbol>),
+    Declarations(Vec<Declared>),
+    Callables(Vec<Callable>),
+    Calls(Vec<Calls>),
 }
 
 impl Answer {
@@ -256,22 +325,71 @@ impl Answer {
             Self::Places(places) => places.is_empty(),
             Self::Symbols(symbols) => symbols.is_empty(),
             Self::Named(symbols) => symbols.is_empty(),
+            Self::Declarations(symbols) => symbols.is_empty(),
+            Self::Callables(callables) => callables.is_empty(),
+            Self::Calls(calls) => calls.is_empty(),
         }
     }
 }
 
+/// Why a server gave no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// It is not on the host.
+    Missing,
+    /// It answers nothing about calls.
+    Unable,
+    /// It said nothing in time, or ended.
+    Silent,
+    /// It refused the question, with these words.
+    Refused(String),
+}
+
+/// Whose question it is. The user's newer question takes the place of the older one, and leaves that
+/// of a call graph alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    User,
+    Graph,
+}
+
 struct Ask {
+    lane: Lane,
     question: Question,
     path: String,
-    text: String,
+    text: Arc<str>,
     deadline: Instant,
-    reply: Sender<Answer>,
+    /// How much longer it waits for a server that says that it is at work.
+    patience: Duration,
+    reply: Sender<Result<Answer, Trouble>>,
+}
+
+enum Order {
+    Ask(Box<Ask>),
+    /// These files changed on disk, or are gone.
+    Changed(Vec<String>),
+}
+
+/// What a session is asked. It ends with the session, along with what the session did not come to: the channel
+/// would keep that, and whoever asked it would wait until it is too late.
+struct Orders(Receiver<Order>);
+
+impl Drop for Orders {
+    fn drop(&mut self) {
+        self.0.close();
+        while self.0.try_recv().is_ok() {}
+    }
 }
 
 pub struct LanguageServer {
-    asks: Sender<Ask>,
+    orders: Sender<Order>,
     started: Instant,
     missing: Arc<AtomicBool>,
+    /// Closed once it has ended, and the last line that it wrote about that.
+    ended: Receiver<()>,
+    said: Arc<OnceLock<String>>,
+    /// Who asks for a call graph now: the others wait.
+    turn: smol::lock::Mutex<()>,
 }
 
 impl LanguageServer {
@@ -283,42 +401,80 @@ impl LanguageServer {
     }
 
     fn spawn(command: Relay, config: &'static ServerConfig, project: &str, local: bool, alive: Sender<()>) -> Self {
-        // A newer question takes the place of one that no one has taken yet.
-        let (asks, queue) = channel::bounded(1);
+        let (orders, queue) = channel::unbounded();
         let missing = Arc::new(AtomicBool::new(false));
-        let (project, not_found) = (project.to_owned(), missing.clone());
+        let (running, ended) = channel::bounded(1);
+        let said = Arc::new(OnceLock::new());
+        let (project, not_found, last) = (project.to_owned(), missing.clone(), said.clone());
         smol::spawn(async move {
-            let ended = command.run(|pipe| serve(pipe, config, project, local, queue, &not_found)).await;
-            if let Err(error) = ended {
+            let end = command.run(|pipe| serve(pipe, config, project, local, queue, &not_found)).await;
+            if let Err(error) = end {
                 eprintln!("{}: {error}", config.command);
+                if let TransportError::RelayEnded { said: Some(said), .. } = error {
+                    let _ = last.set(said.trim_start_matches("error: ").to_owned());
+                }
             }
-            drop(alive);
+            drop((running, alive));
         })
         .detach();
-        Self { asks, started: Instant::now(), missing }
+        Self { orders, started: Instant::now(), missing, ended, said, turn: smol::lock::Mutex::new(()) }
     }
 
     /// Whether to start another in its place: this one ended, but not for want of a server.
     pub fn gone(&self) -> bool {
-        self.asks.is_closed() && !(self.missing.load(Ordering::Relaxed) && self.started.elapsed() < MISSING)
+        self.orders.is_closed() && !(self.missing.load(Ordering::Relaxed) && self.started.elapsed() < MISSING)
     }
 
     /// The answer about the file `path`, whose text is `text`, or None if the server has none
     /// `within` this long, whatever became of it. Dropping it gives up the question.
     pub fn ask(
-        &self, question: Question, path: String, text: String, within: Duration,
+        &self, question: Question, path: String, text: Arc<str>, within: Duration,
     ) -> impl Future<Output = Option<Answer>> + Send + use<> {
+        let answer = self.send(Lane::User, question, path, text, within, Duration::ZERO);
+        async move { answer.await.ok() }
+    }
+
+    /// As [`Self::ask`], for a call graph: its questions wait for one another, and a server that is
+    /// still loading its project gets longer.
+    pub async fn ask_for_graph(&self, question: Question, path: String, text: Arc<str>) -> Result<Answer, Trouble> {
+        let _turn = self.turn.lock().await;
+        let answer = self.send(Lane::Graph, question, path, text, GRAPH, LOADING).await;
+        match answer {
+            Err(Trouble::Silent) if self.missing.load(Ordering::Relaxed) => Err(Trouble::Missing),
+            Err(Trouble::Silent) if self.orders.is_closed() => {
+                let _ = self.ended.recv().await;
+                Err(self.said.get().map_or(Trouble::Silent, |said| Trouble::Refused(said.clone())))
+            }
+            answer => answer,
+        }
+    }
+
+    pub fn age(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Tells the server which files changed on disk since it may have read them.
+    pub fn changed(&self, paths: Vec<String>) {
+        if !paths.is_empty() {
+            let _ = self.orders.try_send(Order::Changed(paths));
+        }
+    }
+
+    fn send(
+        &self, lane: Lane, question: Question, path: String, text: Arc<str>, within: Duration, patience: Duration,
+    ) -> impl Future<Output = Result<Answer, Trouble>> + Send + use<> {
         let (reply, answer) = channel::bounded(1);
         let deadline = Instant::now() + within;
-        let sent = self.asks.force_send(Ask { question, path, text, deadline, reply }).is_ok();
+        let ask = Ask { lane, question, path, text, deadline, patience, reply };
+        let sent = self.orders.try_send(Order::Ask(Box::new(ask))).is_ok();
         async move {
-            let answered = async { answer.recv().await.ok() };
+            let answered = async { answer.recv().await.unwrap_or(Err(Trouble::Silent)) };
             let late = async {
                 // Room for what the server had found by the deadline.
-                Timer::at(deadline + RETRY).await;
-                None
+                Timer::at(deadline + patience + RETRY).await;
+                Err(Trouble::Silent)
             };
-            if sent { future::or(answered, late).await } else { None }
+            if sent { future::or(answered, late).await } else { Err(Trouble::Silent) }
         }
     }
 }
@@ -391,6 +547,8 @@ struct Message<'a> {
 #[derive(Deserialize)]
 struct Failure {
     code: i64,
+    #[serde(default)]
+    message: String,
 }
 
 #[derive(Deserialize)]
@@ -406,14 +564,30 @@ struct ProgressValue {
     kind: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 struct WirePosition {
     line: usize,
+    #[serde(default)]
+    character: usize,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 struct WireRange {
     start: WirePosition,
+    end: Option<WirePosition>,
+}
+
+impl WireRange {
+    fn at(self) -> Position {
+        Position { line: self.start.line, character: self.start.character }
+    }
+
+    /// Its first and its last line. One that ends before a line starts has none of that.
+    fn lines(self) -> [usize; 2] {
+        let start = self.start.line;
+        let last = self.end.map_or(start, |end| if end.character == 0 { end.line.saturating_sub(1) } else { end.line });
+        [start, last.max(start)]
+    }
 }
 
 /// A `Location` or a `LocationLink`.
@@ -432,6 +606,7 @@ struct WirePlace {
 struct WireSymbol {
     name: String,
     kind: usize,
+    range: Option<WireRange>,
     selection_range: Option<WireRange>,
     location: Option<WireLocation>,
     #[serde(default)]
@@ -441,6 +616,27 @@ struct WireSymbol {
 #[derive(Deserialize)]
 struct WireLocation {
     range: WireRange,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireCallable {
+    name: String,
+    kind: usize,
+    detail: Option<String>,
+    uri: String,
+    range: WireRange,
+    selection_range: WireRange,
+}
+
+/// Who calls has `from`, and what is called has `to`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireCalls<'a> {
+    #[serde(borrow, alias = "to")]
+    from: &'a RawValue,
+    #[serde(default)]
+    from_ranges: Vec<WireRange>,
 }
 
 /// A `SymbolInformation`, or a `WorkspaceSymbol` whose place has its range.
@@ -453,11 +649,28 @@ struct WireNamed {
 
 impl WirePlace {
     fn place(self) -> Option<Place> {
-        let path = media_file(self.uri.starts_with("file://").then_some(self.uri.as_str())?)?.into_owned();
         let range = self.target_selection_range.or(self.range)?;
-        (path.starts_with('/') && !path.contains(['\n', '\0']))
-            .then(|| Place { path, line: range.start.line.saturating_add(1) })
+        Some(Place { path: file(&self.uri)?, line: range.start.line.saturating_add(1) })
     }
+}
+
+/// The absolute path of a file by its URI.
+fn file(uri: &str) -> Option<String> {
+    let path = media_file(uri.starts_with("file://").then_some(uri)?)?.into_owned();
+    (path.starts_with('/') && !path.contains(['\n', '\0'])).then_some(path)
+}
+
+fn callable(raw: &RawValue) -> Option<Callable> {
+    let wire: WireCallable = serde_json::from_str(raw.get()).ok()?;
+    Some(Callable {
+        name: wire.name,
+        kind: kind(wire.kind),
+        detail: wire.detail.filter(|detail| !detail.is_empty()),
+        path: file(&wire.uri)?,
+        at: wire.selection_range.at(),
+        lines: wire.range.lines(),
+        handle: raw.get().into(),
+    })
 }
 
 fn kind(number: usize) -> &'static str {
@@ -503,8 +716,46 @@ fn outline(mut symbols: Vec<WireSymbol>, depth: usize, list: &mut Vec<Symbol>) {
     }
 }
 
-fn answer(question: &Question, result: Option<&RawValue>) -> Option<Answer> {
+fn declarations(symbols: Vec<WireSymbol>, within: &[String], list: &mut Vec<Declared>) {
+    for symbol in symbols {
+        let Some(range) = symbol.range.or(symbol.location.map(|at| at.range)) else { continue };
+        if let Some(children) = symbol.children.filter(|children| !children.is_empty()) {
+            // A symbol comes before what it holds.
+            let at = list.len();
+            declarations(children, &[within, std::slice::from_ref(&symbol.name)].concat(), list);
+            list.insert(at, declared(symbol.name, symbol.kind, within, range, symbol.selection_range));
+        } else {
+            list.push(declared(symbol.name, symbol.kind, within, range, symbol.selection_range));
+        }
+    }
+}
+
+fn declared(name: String, number: usize, within: &[String], range: WireRange, named: Option<WireRange>) -> Declared {
+    Declared { name, kind: kind(number), within: within.to_vec(), at: named.unwrap_or(range).at(), lines: range.lines() }
+}
+
+/// What a server's `result` says to `question`; None if it cannot be read.
+pub(crate) fn answer(question: &Question, result: Option<&RawValue>) -> Option<Answer> {
+    fn list<'a, T: Deserialize<'a>>(result: Option<&'a RawValue>) -> Option<Vec<T>> {
+        result.map_or(Some(Vec::new()), |raw| serde_json::from_str(raw.get()).ok())
+    }
+
     match question {
+        Question::Declarations => {
+            let mut found = Vec::new();
+            declarations(list(result)?, &[], &mut found);
+            Some(Answer::Declarations(found))
+        }
+        Question::Callables(_) => {
+            Some(Answer::Callables(list::<&RawValue>(result)?.into_iter().filter_map(callable).collect()))
+        }
+        Question::Callers(_) | Question::Callees(_) => {
+            let calls = list::<WireCalls<'_>>(result)?.into_iter().take(MAX_ANSWERS).filter_map(|calls| {
+                let lines = calls.from_ranges.iter().map(|range| range.start.line.saturating_add(1)).collect();
+                Some(Calls { end: callable(calls.from)?, lines })
+            });
+            Some(Answer::Calls(calls.collect()))
+        }
         Question::Definition(_) | Question::References(_) => places(result).map(Answer::Places),
         Question::Symbols => {
             let mut list = Vec::new();
@@ -558,8 +809,11 @@ struct Session {
     local: bool,
     greeted: bool,
     ready: bool,
+    /// It says that it knows what calls what.
+    knows_calls: bool,
     last_id: u64,
-    pending: Option<Pending>,
+    /// The question of each [`Lane`].
+    pending: [Option<Pending>; 2],
     open: Option<Open>,
     /// The work that the server says it is doing.
     progress: HashSet<String>,
@@ -572,7 +826,7 @@ struct Session {
 enum Event {
     Read(usize),
     Wrote(usize),
-    Ask(Box<Ask>),
+    Order(Order),
     Dropped,
     Wake,
 }
@@ -615,6 +869,7 @@ impl Session {
                     "synchronization": {"dynamicRegistration": false, "didSave": false},
                     "definition": {"linkSupport": true},
                     "references": {},
+                    "callHierarchy": {"dynamicRegistration": false},
                     "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                 },
             },
@@ -623,7 +878,7 @@ impl Session {
     }
 
     /// Gives the server the text that the question is about: what is on disk may have changed.
-    fn sync(&mut self, path: &str, text: String) -> String {
+    fn sync(&mut self, path: &str, text: &str) -> String {
         let uri = uri(path);
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
@@ -653,22 +908,32 @@ impl Session {
     }
 
     fn put(&mut self, ask: Ask) {
-        self.give_up();
+        let lane = ask.lane;
+        self.give_up(lane);
         self.last_used = Instant::now();
-        self.pending = Some(Pending { ask, id: None, retry: None, found: None });
+        self.pending[lane as usize] = Some(Pending { ask, id: None, retry: None, found: None });
         if self.ready {
-            self.ask();
+            self.ask(lane);
         }
     }
 
-    fn ask(&mut self) {
-        let Some(mut pending) = self.pending.take() else { return };
-        let uri = if pending.retry.take().is_some() {
-            uri(&pending.ask.path)
-        } else {
-            let text = std::mem::take(&mut pending.ask.text);
-            self.sync(&pending.ask.path, text)
-        };
+    fn changed(&mut self, paths: &[String]) {
+        // One that has not started reads them as they are.
+        if self.ready {
+            let changes: Vec<_> = paths.iter().map(|path| json!({"uri": uri(path), "type": 2})).collect();
+            self.notify("workspace/didChangeWatchedFiles", json!({"changes": changes}));
+        }
+    }
+
+    fn ask(&mut self, lane: Lane) {
+        let Some(mut pending) = self.pending[lane as usize].take() else { return };
+        if pending.ask.question.of_calls() && !self.knows_calls {
+            let _ = pending.ask.reply.try_send(Err(Trouble::Unable));
+            return;
+        }
+        pending.retry = None;
+        // The other lane may have opened another file since.
+        let uri = self.sync(&pending.ask.path, &pending.ask.text);
         let mut params = json!({"textDocument": {"uri": uri}});
         let mut at = |position: Position| {
             params["position"] = json!({"line": position.line, "character": position.character});
@@ -683,18 +948,26 @@ impl Session {
                 params["context"] = json!({"includeDeclaration": true});
                 "textDocument/references"
             }
-            Question::Symbols => "textDocument/documentSymbol",
+            Question::Symbols | Question::Declarations => "textDocument/documentSymbol",
             Question::Named(name) => {
                 params = json!({"query": name});
                 "workspace/symbol"
             }
+            Question::Callables(position) => {
+                at(*position);
+                "textDocument/prepareCallHierarchy"
+            }
+            Question::Callers(handle) | Question::Callees(handle) => {
+                params = json!({"item": serde_json::from_str::<Value>(handle).unwrap_or_default()});
+                if matches!(pending.ask.question, Question::Callers(_)) { "callHierarchy/incomingCalls" } else { "callHierarchy/outgoingCalls" }
+            }
         };
         pending.id = Some(self.request(method, params));
-        self.pending = Some(pending);
+        self.pending[lane as usize] = Some(pending);
     }
 
-    fn give_up(&mut self) {
-        if let Some(id) = self.pending.take().and_then(|pending| pending.id) {
+    fn give_up(&mut self, lane: Lane) {
+        if let Some(id) = self.pending[lane as usize].take().and_then(|pending| pending.id) {
             self.notify("$/cancelRequest", json!({"id": id}));
         }
     }
@@ -724,10 +997,28 @@ impl Session {
                     if message.error.is_some() {
                         return Err("the server refused to start");
                     }
+                    #[derive(Deserialize)]
+                    struct Started<'a> {
+                        #[serde(borrow)]
+                        capabilities: Capabilities<'a>,
+                    }
+
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Capabilities<'a> {
+                        #[serde(borrow)]
+                        call_hierarchy_provider: Option<&'a RawValue>,
+                    }
+
+                    self.knows_calls = message.result
+                        .and_then(|raw| serde_json::from_str::<Started<'_>>(raw.get()).ok())
+                        .and_then(|started| started.capabilities.call_hierarchy_provider)
+                        .is_some_and(|provider| provider.get() != "false");
                     self.ready = true;
                     self.quiet_since = Instant::now();
                     self.notify("initialized", json!({}));
-                    self.ask();
+                    self.ask(Lane::User);
+                    self.ask(Lane::Graph);
                 }
             }
             (Some(id), None) => self.answered(id.get(), message.result, message.error),
@@ -753,35 +1044,37 @@ impl Session {
 
     fn answered(&mut self, id: &str, result: Option<&RawValue>, error: Option<Failure>) {
         let settled = self.settled();
-        let Some(pending) = self.pending.as_mut().filter(|pending| pending.id.is_some_and(|sent| sent.to_string() == id))
+        let Some(slot) = self.pending.iter_mut()
+            .find(|slot| slot.as_ref().and_then(|pending| pending.id).is_some_and(|sent| sent.to_string() == id))
         else {
             return;
         };
+        let Some(pending) = slot else { return };
         pending.id = None;
         let found = match error {
             // Cancelled by the server, or its content changed: it says to ask again.
-            Some(Failure { code: -32802 | -32801 }) => None,
-            Some(_) => {
-                self.pending = None;
+            Some(Failure { code: -32802 | -32801, .. }) => None,
+            Some(Failure { message, .. }) => {
+                let _ = pending.ask.reply.try_send(Err(Trouble::Refused(message)));
+                *slot = None;
                 return;
             }
             None => match answer(&pending.ask.question, result) {
                 Some(found) if settled => Some((found, true)),
                 Some(found) => {
-                    // Until the project is loaded, references may miss files.
-                    let whole = !found.is_empty() && !matches!(pending.ask.question, Question::References(_));
+                    let whole = !found.is_empty() && !pending.ask.question.partial();
                     Some((found, whole))
                 }
                 None => {
-                    self.pending = None;
+                    *slot = None;
                     return;
                 }
             },
         };
         match found {
             Some((found, true)) => {
-                let _ = pending.ask.reply.try_send(found);
-                self.pending = None;
+                let _ = pending.ask.reply.try_send(Ok(found));
+                *slot = None;
             }
             found => {
                 if let Some((found, _)) = found.filter(|(found, _)| !found.is_empty()) {
@@ -792,10 +1085,19 @@ impl Session {
         }
     }
 
+    /// When it gives up on the question.
+    fn deadline(&self, ask: &Ask) -> Instant {
+        ask.deadline + if self.progress.is_empty() { Duration::ZERO } else { ask.patience }
+    }
+
     /// When to act next if nothing happens before.
     fn wake(&self, started: Instant) -> Instant {
-        match &self.pending {
-            Some(pending) => pending.retry.map_or(pending.ask.deadline, |retry| retry.min(pending.ask.deadline)),
+        let next = self.pending.iter().flatten().map(|pending| {
+            let deadline = self.deadline(&pending.ask);
+            pending.retry.map_or(deadline, |retry| retry.min(deadline))
+        }).min();
+        match next {
+            Some(next) => next,
             None if self.ready => self.last_used + IDLE,
             None => started + START,
         }
@@ -807,19 +1109,28 @@ impl Session {
         if !self.ready && now >= started + START {
             return false;
         }
-        let Some(pending) = &mut self.pending else { return !self.ready };
-        if pending.ask.reply.is_closed() {
-            self.give_up();
-        } else if now >= pending.ask.deadline {
-            let found = pending.found.take();
-            let hung = self.ready && found.is_none() && pending.id.is_some() && self.progress.is_empty();
-            if let Some(found) = found {
-                let _ = pending.ask.reply.try_send(found);
+        if self.pending.iter().all(Option::is_none) {
+            return !self.ready || now < self.last_used + IDLE;
+        }
+        for lane in [Lane::User, Lane::Graph] {
+            let Some(pending) = &self.pending[lane as usize] else { continue };
+            let deadline = self.deadline(&pending.ask);
+            let Some(pending) = &mut self.pending[lane as usize] else { continue };
+            if pending.ask.reply.is_closed() {
+                self.give_up(lane);
+            } else if now >= deadline {
+                let found = pending.found.take();
+                let hung = self.ready && found.is_none() && pending.id.is_some() && self.progress.is_empty();
+                if let Some(found) = found {
+                    let _ = pending.ask.reply.try_send(Ok(found));
+                }
+                self.give_up(lane);
+                if hung {
+                    return false;
+                }
+            } else if pending.retry.is_some_and(|retry| now >= retry) {
+                self.ask(lane);
             }
-            self.give_up();
-            return !hung;
-        } else if pending.retry.is_some_and(|retry| now >= retry) {
-            self.ask();
         }
         true
     }
@@ -827,16 +1138,16 @@ impl Session {
 
 async fn serve(
     pipe: impl io::AsyncRead + io::AsyncWrite + Unpin, config: &'static ServerConfig, project: String, local: bool,
-    asks: Receiver<Ask>, missing: &AtomicBool,
+    orders: Receiver<Order>, missing: &AtomicBool,
 ) -> Result<(), TransportError> {
     let failed = |reason: &'static str| io_error("language server")(io::Error::new(io::ErrorKind::InvalidData, reason));
     let started = Instant::now();
     let mut session = Session {
-        config, project, local, greeted: false, ready: false, last_id: 0, pending: None, open: None,
+        config, project, local, greeted: false, ready: false, knows_calls: false, last_id: 0, pending: [None, None], open: None,
         progress: HashSet::new(), quiet_since: started, last_used: started, unsent: Vec::new(), sent: 0,
     };
     // Closed before the session drops its question, so that whoever asked sees that the server is gone.
-    let asks = asks;
+    let orders = Orders(orders);
     let (mut reader, mut writer) = io::split(pipe);
     let mut framer = Framer::default();
     let mut chunk = vec![0; 64 * 1024];
@@ -848,19 +1159,18 @@ async fn serve(
                 if unsent.is_empty() { future::pending::<()>().await }
                 writer.write(unsent).await.map(Event::Wrote)
             };
-            let ask = async {
-                Ok(asks.recv().await.map_or(Event::Dropped, |ask| Event::Ask(Box::new(ask))))
-            };
+            let order = async { Ok(orders.0.recv().await.map_or(Event::Dropped, Event::Order)) };
             let wake = async {
                 Timer::at(session.wake(started)).await;
                 Ok(Event::Wake)
             };
-            future::race(future::race(read, write), future::race(ask, wake)).await.map_err(io_error("language server"))?
+            future::race(future::race(read, write), future::race(order, wake)).await.map_err(io_error("language server"))?
         };
         match event {
             Event::Read(0) => {
                 missing.store(!session.greeted, Ordering::Relaxed);
-                return Ok(());
+                // It may have said why.
+                return if session.greeted { Err(failed("the server ended")) } else { Ok(()) };
             }
             Event::Read(read) => {
                 framer.buffer.extend_from_slice(&chunk[..read]);
@@ -878,7 +1188,8 @@ async fn serve(
                 }
             }
             Event::Wrote(wrote) => session.sent += wrote,
-            Event::Ask(ask) => session.put(*ask),
+            Event::Order(Order::Ask(ask)) => session.put(*ask),
+            Event::Order(Order::Changed(paths)) => session.changed(&paths),
             Event::Dropped => break,
             Event::Wake if session.wakened(started) => {}
             Event::Wake => break,
@@ -921,7 +1232,7 @@ mod tests {
     impl Fake {
         fn start() -> (LanguageServer, Self, Receiver<()>) {
             let (client, stream) = UnixStream::pair().unwrap();
-            let (asks, queue) = channel::bounded(1);
+            let (orders, queue) = channel::unbounded();
             let (alive, gone) = channel::bounded(1);
             let missing = Arc::new(AtomicBool::new(false));
             let not_found = missing.clone();
@@ -930,7 +1241,10 @@ mod tests {
                 drop(alive);
             })
             .detach();
-            (LanguageServer { asks, started: Instant::now(), missing }, Self { stream, framer: Framer::default() }, gone)
+            let server = LanguageServer {
+                orders, started: Instant::now(), missing, ended: gone.clone(), said: Arc::default(), turn: smol::lock::Mutex::new(()),
+            };
+            (server, Self { stream, framer: Framer::default() }, gone)
         }
 
         async fn next(&mut self) -> Value {
@@ -1058,6 +1372,54 @@ mod tests {
     }
 
     #[test]
+    fn the_user_and_a_graph_ask_at_the_same_time_and_each_gets_its_answer() {
+        smol::block_on(async {
+            let (server, mut fake, _gone) = Fake::start();
+            let range = |line: usize| json!({"start": {"line": line, "character": 0}, "end": {"line": line, "character": 4}});
+            let item = |name: &str, line| {
+                json!({"name": name, "kind": 12, "uri": "file:///src/a.go", "range": range(line), "selectionRange": range(line), "data": 7})
+            };
+            let graph = server.ask_for_graph(Question::Callers(item("total", 8).to_string().into()), "/src/a.go".into(), "a".into());
+            let position = Position { line: 0, character: 0 };
+            let user = server.ask(Question::Definition(position), "/src/b.go".into(), "b".into(), Duration::from_secs(10));
+            let serve = async {
+                fake.stream.write_all(b"easl \n").await.unwrap();
+                let start = fake.next().await;
+                fake.answer(&start, json!({"capabilities": {"callHierarchyProvider": true}})).await;
+                loop {
+                    let ask = fake.next().await;
+                    let answer = match ask["method"].as_str() {
+                        Some("callHierarchy/incomingCalls") => {
+                            assert_eq!(ask["params"]["item"], item("total", 8));
+                            json!([{"from": item("pay", 1), "fromRanges": [range(3), range(5)]}])
+                        }
+                        Some("textDocument/definition") => json!([at("file:///src/a.go", 8)]),
+                        _ => continue,
+                    };
+                    fake.answer(&ask, answer).await;
+                }
+            };
+            let (graph, user) = future::or(future::zip(graph, user), serve).await;
+            assert_eq!(user, Some(Answer::Places(vec![Place { path: "/src/a.go".into(), line: 9 }])));
+            let Ok(Answer::Calls(calls)) = graph else { panic!("no calls") };
+            let [Calls { end, lines }] = &calls[..] else { panic!("{} callers", calls.len()) };
+            assert_eq!((end.name.as_str(), end.path.as_str(), end.at.line, &lines[..]), ("pay", "/src/a.go", 1, &[4, 6][..]));
+            // What the server is asked next about it is all that it said itself.
+            assert_eq!(serde_json::from_str::<Value>(&end.handle).unwrap(), item("pay", 1));
+
+            let (server, mut fake, _gone) = Fake::start();
+            let graph = server.ask_for_graph(Question::Callables(position), "/src/a.go".into(), "a".into());
+            let serve = async {
+                fake.stream.write_all(b"easl \n").await.unwrap();
+                let start = fake.next().await;
+                fake.answer(&start, json!({"capabilities": {}})).await;
+                future::pending().await
+            };
+            assert!(matches!(future::or(graph, serve).await, Err(Trouble::Unable)));
+        });
+    }
+
+    #[test]
     fn symbols_come_in_source_order_without_what_functions_hold() {
         let range = |line: usize| json!({"start": {"line": line, "character": 0}, "end": {"line": line, "character": 1}});
         let raw = serde_json::value::to_raw_value(&json!([
@@ -1099,12 +1461,40 @@ mod tests {
                 let started = Instant::now();
                 let server = LanguageServer::spawn(Relay::local_script(script, &[]), GO, "/", true, alive);
                 let within = Duration::from_millis(400);
-                assert_eq!(server.ask(Question::Symbols, "/a.go".into(), String::new(), within).await, None, "{script}");
+                assert_eq!(server.ask(Question::Symbols, "/a.go".into(), "".into(), within).await, None, "{script}");
                 assert!(started.elapsed() < Duration::from_secs(5), "{script}");
                 assert_eq!(server.gone(), gone_after, "{script}");
                 drop(server);
                 let ended = async { gone.recv().await.is_err() };
                 assert!(future::or(ended, async { Timer::after(Duration::from_secs(5)).await; false }).await, "{script}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_question_that_a_server_ends_before_is_given_up_at_once() {
+        smol::block_on(async {
+            let (server, fake, _gone) = Fake::start();
+            // The session finds the end and the question at the same time, and may take the end first.
+            drop(fake);
+            let answer = server.ask(Question::Symbols, "/a.go".into(), "".into(), Duration::from_secs(60));
+            let late = async { Timer::after(Duration::from_secs(20)).await; panic!("it waits for a server that ended") };
+            assert_eq!(future::or(answer, late).await, None);
+        });
+    }
+
+    #[test]
+    fn a_graph_hears_what_a_server_said_as_it_ended() {
+        smol::block_on(async {
+            for (script, trouble) in [
+                ("exit 127", Trouble::Missing),
+                ("printf 'easl \\n'; echo 'error: no such toolchain' >&2; exit 1", Trouble::Refused("no such toolchain".into())),
+                ("printf 'easl \\n'; exit 0", Trouble::Silent),
+            ] {
+                let started = Instant::now();
+                let server = LanguageServer::spawn(Relay::local_script(script, &[]), GO, "/", true, channel::bounded(1).0);
+                assert_eq!(server.ask_for_graph(Question::Declarations, "/a.go".into(), "".into()).await, Err(trouble), "{script}");
+                assert!(started.elapsed() < Duration::from_secs(30), "{script}");
             }
         });
     }

@@ -12,6 +12,7 @@ use super::{
 use crate::offscreen::Offscreen;
 use crate::palette::{INK, rgb};
 use crate::settings;
+use easl_desktop::CallTile;
 use gpui::{Context, Div, RenderImage, SharedString, Window, div, prelude::*};
 use image::RgbaImage;
 use smol::channel::{self, Receiver, Sender};
@@ -434,10 +435,11 @@ impl Viewer {
                 let more = self.questions.overflow(&object.id);
                 Told { state: State::Rendered, content: Some([body[0], body[1] + more]) }
             }
-            Kind::Diagram => of(match object.knowledge() {
-                Some(Ok(_)) => State::Rendered,
-                Some(Err(problem)) => State::Failed(problem.to_owned().into()),
-                None => State::Placeholder("Easl Desktop draws no call graphs".into()),
+            Kind::Diagram => of(match (object.graph(), object.knowledge(), object.calls()) {
+                (Some(_), ..) => State::Rendered,
+                (_, Some(Err(problem)), _) => State::Failed(problem.to_owned().into()),
+                (.., Some(CallTile { error: Some(problem), .. })) => State::Failed(problem.clone().into()),
+                _ => State::Placeholder("the graph is not built yet".into()),
             }),
             Kind::Unknown(kind) => of(State::Placeholder(format!("Easl Desktop draws no {kind} tiles").into())),
         })

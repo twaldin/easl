@@ -53,8 +53,10 @@ mod work_feed;
 pub use work_feed::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
 #[cfg(feature = "viewer")]
 pub use language_server::{
-    Answer as CodeAnswer, CodeHost, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol,
+    Answer as CodeAnswer, Callable, Calls, CodeHost, Declared, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol, Trouble,
 };
+#[cfg(all(test, feature = "viewer"))]
+pub(crate) use language_server::answer as code_answer;
 #[cfg(unix)]
 pub use live::{authenticate_peer, probe_local_socket};
 pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt, write_edits};
@@ -169,13 +171,15 @@ pub struct CodeRef {
     pub sha: Option<String>,
 }
 
-/// What a user sets of a changes tile.
+/// What a user sets of a changes tile, or of a call graph.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReviewChange {
     /// The files marked as viewed, each with what its diff was then.
     Viewed(BTreeMap<String, String>),
     /// The commit, branch or tag to compare with.
     Base(String),
+    /// The nodes of a call graph that show one level more than the others.
+    Expanded(Vec<String>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -1521,6 +1525,7 @@ fn edit_request(
                     // Null takes the prop away.
                     ReviewChange::Viewed(viewed) => serde_json::json!({"viewed": (!viewed.is_empty()).then_some(viewed)}),
                     ReviewChange::Base(base) => serde_json::json!({"base": base}),
+                    ReviewChange::Expanded(nodes) => serde_json::json!({"expanded": nodes}),
                 },
             },
         ),

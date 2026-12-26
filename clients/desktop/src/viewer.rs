@@ -157,6 +157,8 @@ mod surface_host;
 mod switcher;
 #[path = "code_nav.rs"]
 mod code_nav;
+#[path = "call_graphs.rs"]
+mod call_graphs;
 #[path = "code_search.rs"]
 mod code_search;
 #[path = "terminal_view.rs"]
@@ -4159,7 +4161,7 @@ impl Viewer {
         if let Some(open) = opens(&event.keystroke, repeats, self.drawer) {
             cx.stop_propagation();
             if event.keystroke.key == "enter" && matches!(self.answering.keys(), Keys::Browse)
-                && (self.web_enter(window, cx) || self.text_enter(window, cx) || self.enter_tile(window))
+                && (self.web_enter(window, cx) || self.text_enter(window, cx) || self.enter_node(window, cx) || self.enter_tile(window))
             {
                 return cx.notify();
             }
@@ -4259,6 +4261,7 @@ impl Viewer {
             }
             "home" => self.fit_board(viewport),
             key @ ("left" | "right") if self.drawer && !repeats && self.work.highlighted() => self.fold_work(key == "left", cx),
+            "left" | "right" | "up" | "down" if !self.drawer && self.step_node(key) => {}
             "left" | "right" => {
                 self.camera.pan([if key == "left" { 64. } else { -64. }, 0.]);
                 return self.redraw(cx);
@@ -4286,6 +4289,7 @@ impl Viewer {
             "delete" | "backspace" if !blocked && self.drag.is_none() => {
                 self.close_tiles(false, window, cx);
             }
+            "escape" if !repeats && self.drop_node() => {}
             "escape" if self.entered_group.is_some() && !repeats => self.entered_group = None,
             "escape" if !repeats && self.selection.len() > 0 => {
                 self.selection.clear();
@@ -4792,7 +4796,7 @@ impl Viewer {
             && self.scene.as_ref().is_some_and(|scene| self.aim_at(scene, position).is_some() || self.arrow_at(scene, position).is_some());
         if on_arrow {
             self.leave_tile(window, cx);
-        } else if self.code_press(event, window, cx) || self.changes_press(event, window, cx) {
+        } else if self.code_press(event, window, cx) || self.changes_press(event, window, cx) || self.node_press(event, window, cx) {
             self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
             return;
@@ -5371,6 +5375,7 @@ impl Viewer {
         let mut changes_in_view = false;
         let mut in_view = 0;
         let mut files_in_view = false;
+        let mut graphs = Vec::new();
         let (mut handles, mut aims) = (None, None);
         let marquee = match &self.drag {
             Some(Drag::Marquee(pointer)) => pointer.bounds(viewport),
@@ -5478,6 +5483,12 @@ impl Viewer {
                 handles = Some(frame);
             }
             in_view += usize::from(viewport.intersects(frame));
+            if let Some(calls) = object.calls().filter(|_| self.picture.is_none() && viewport.intersects(frame)) {
+                files_in_view |= bodied(frame, zoom);
+                if self.graphs.calls.wants(object, calls, &board.board) {
+                    graphs.push(object.id.clone());
+                }
+            }
             let is_tile = !drawing(&object.kind) && object.kind != Kind::Group;
             // What was painted before a page came is not what there is of it now.
             let page = matches!(object.kind, Kind::Browser | Kind::Html | Kind::Video);
@@ -5729,7 +5740,7 @@ impl Viewer {
             if object.kind == Kind::Diagram && bodied(frame, zoom) {
                 let body = graph_body(frame, zoom);
                 if viewport.intersects(body) {
-                    content = self.graphs.paint(object, body, zoom * object.content_zoom, board, cx);
+                    content = self.graphs.paint(object, body, zoom * object.content_zoom, is_selected, cx);
                 }
             }
             if let Some((id, message)) = &self.link_notice && id == &object.id {
@@ -5956,6 +5967,9 @@ impl Viewer {
         }
         if watch_files {
             self.watch_files(window, cx);
+        }
+        if !graphs.is_empty() {
+            self.refresh_graphs(graphs, cx);
         }
         (scene, status)
     }

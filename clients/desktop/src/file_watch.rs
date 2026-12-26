@@ -1,11 +1,11 @@
-//! Shows what an image or a code tile's file holds when it is saved again, and that it is gone. The
-//! host does not say so: while such a tile is in view in a window that shows, the viewer looks at the
+//! Shows what an image or a code tile's file, or a call graph's files hold when they are saved again, and that they
+//! are gone. The host does not say so: while such a tile is in view in a window that shows, the viewer looks at the
 //! files' times and sizes, all of them at once.
 
-use super::{Availability, Viewer, bodied, graph_body};
+use super::{Availability, Viewer, bodied, content_links::resolved, graph_body};
 use easl_desktop::{CodeHost, Kind, Link, media_file};
 use gpui::{Context, Task, Window};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::{HashMap, hash_map::Entry}, time::Duration};
 
 const EVERY: Duration = Duration::from_secs(2);
 /// Over SSH a look is a process on both ends.
@@ -16,50 +16,45 @@ const SCRIPT: &str = r#"for file; do
 done"#;
 const LINE: usize = 128;
 
-struct Seen {
-    path: String,
-    stamp: String,
-}
-
 #[derive(Default)]
 pub(super) struct FileWatch {
-    /// What each tile's file was at the last look. It outlives a tile's time in view, so that a
+    /// What each file of a tile was at the last look. It outlives a tile's time in view, so that a
     /// file saved meanwhile shows at once.
-    seen: HashMap<String, Seen>,
-    link: u64,
+    seen: HashMap<(String, String), String>,
     running: Option<Task<()>>,
 }
 
 impl FileWatch {
+    /// `tile` shows what its files were at these stamps, so it is not the next look that says what they were.
+    pub(super) fn read(&mut self, tile: &str, files: Vec<(String, String)>) {
+        self.seen.extend(files.into_iter().map(|(path, stamp)| ((tile.to_owned(), path), stamp)));
+    }
+
     /// The tiles whose file is not what it was, with their new stamps.
     fn changed(&mut self, files: Vec<(String, String)>, stamps: Vec<String>, mut reread: impl FnMut(&str) -> bool) -> bool {
         let mut changed = false;
-        for ((id, path), stamp) in files.into_iter().zip(stamps) {
-            match self.seen.get_mut(&id) {
-                Some(seen) if seen.path == path => {
-                    // A tile that is reading its file now is looked at again.
-                    if seen.stamp != stamp && reread(&id) {
-                        seen.stamp = stamp;
-                        changed = true;
-                    }
-                }
-                _ => drop(self.seen.insert(id, Seen { path, stamp })),
+        for (file, stamp) in files.into_iter().zip(stamps) {
+            match self.seen.entry(file) {
+                // A tile that is reading its file now is looked at again.
+                Entry::Occupied(mut seen) => if *seen.get() != stamp && reread(&seen.key().0) {
+                    seen.insert(stamp);
+                    changed = true;
+                },
+                Entry::Vacant(seen) => drop(seen.insert(stamp)),
             }
         }
         changed
     }
 }
 
-async fn stamps(link: Link, paths: Vec<String>) -> Option<Vec<String>> {
-    #[cfg(unix)]
-    if matches!(link, Link::Socket(_)) {
+pub(super) async fn stamps(host: &CodeHost, paths: Vec<String>) -> Option<Vec<String>> {
+    if host.here() {
         return Some(smol::unblock(move || paths.iter().map(|path| {
             std::fs::metadata(path).ok()
                 .and_then(|file| Some(format!("{:?} {}", file.modified().ok()?, file.len())))
                 .unwrap_or_default()
         }).collect()).await);
     }
-    let host = CodeHost::of(&link)?;
     let args: Vec<&str> = paths.iter().map(String::as_str).collect();
     let reply = host.run("look at files", SCRIPT, &args, &[], LINE * args.len(), Duration::from_secs(10)).await.ok()?;
     let lines: Vec<_> = std::str::from_utf8(&reply).ok()?.lines().map(str::to_owned).collect();
@@ -67,7 +62,7 @@ async fn stamps(link: Link, paths: Vec<String>) -> Option<Vec<String>> {
 }
 
 impl Viewer {
-    /// An image or a code tile is in view.
+    /// An image, a code tile or a call graph is in view.
     pub(super) fn watch_files(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.file_watch.running.is_some() || !window.is_visible() {
             return;
@@ -81,46 +76,48 @@ impl Viewer {
                     }
                     files
                 }) else { return };
-                let every = if CodeHost::of(&link).is_some_and(|host| host.here()) { EVERY } else { EVERY_REMOTE };
+                let Some(host) = CodeHost::of(&link) else { return };
                 let paths = files.iter().map(|(_, path)| path.clone()).collect();
-                if let Some(stamps) = stamps(link, paths).await {
+                if let Some(stamps) = stamps(&host, paths).await {
                     let _ = this.update(cx, |viewer, cx| {
-                        let (images, code) = (&mut viewer.images, &mut viewer.code);
-                        if viewer.file_watch.changed(files, stamps, |id| images.reread(id) && code.reread(id)) {
+                        let (images, code, graphs) = (&mut viewer.images, &mut viewer.code, &mut viewer.graphs.calls);
+                        let reread = |id: &str| {
+                            graphs.again(id);
+                            images.reread(id) && code.reread(id)
+                        };
+                        if viewer.file_watch.changed(files, stamps, reread) {
                             cx.notify();
                         }
                     });
                 }
-                cx.background_executor().timer(every).await;
+                cx.background_executor().timer(if host.here() { EVERY } else { EVERY_REMOTE }).await;
             }
         }));
     }
 
-    /// The image and code tiles in view, with their files on the board's host. None ends the watch, which
+    /// The tiles in view that show files, with their files on the board's host. None ends the watch, which
     /// the next frame that shows one starts again.
     fn watched_files(&mut self, window: &Window) -> Option<(Link, Vec<(String, String)>)> {
         if !window.is_visible() || !matches!(self.availability, Availability::Live) {
             return None;
         }
-        if self.file_watch.link != self.link {
-            self.file_watch.link = self.link;
-            self.file_watch.seen.clear();
-        }
         let link = self.images.link.clone()?;
         let scene = self.scene.as_ref().filter(|scene| !scene.closed)?;
         let viewport = self.viewport(window);
         let files: Vec<_> = scene.objects.iter()
-            .filter(|object| object.kind == Kind::Image || object.live_code_source)
+            .filter(|object| object.kind == Kind::Image || object.live_code_source || object.calls().is_some())
             .filter(|object| object.drawable_frame().is_some_and(|frame| {
                 let frame = self.camera.screen_frame(frame);
                 bodied(frame, self.camera.zoom()) && graph_body(frame, self.camera.zoom()).intersects(viewport)
             }))
-            .filter_map(|object| {
-                let path = match object.kind {
-                    Kind::Code => object.title().into(),
-                    _ => media_file(object.media_path.as_deref()?)?,
+            .flat_map(|object| {
+                let paths: Vec<_> = match object.kind {
+                    Kind::Diagram => object.calls().map_or_else(Vec::new, |calls| super::call_graphs::files(calls, &scene.root).collect()),
+                    Kind::Code => vec![resolved(object.title(), &scene.root).into_owned()],
+                    _ => object.media_path.as_deref().and_then(media_file)
+                        .map(|path| resolved(&path, &scene.root).into_owned()).into_iter().collect(),
                 };
-                Some((object.id.clone(), super::content_links::resolved(&path, &scene.root).into_owned()))
+                paths.into_iter().map(|path| (object.id.clone(), path))
             })
             .collect();
         (!files.is_empty()).then_some((link, files))
@@ -149,6 +146,9 @@ mod tests {
         assert_eq!(look(&mut watch, ["2", ""], false), ["a"]);
         assert_eq!(look(&mut watch, ["2", "1"], true), ["a", "b"]);
         assert!(look(&mut watch, ["2", "1"], true).is_empty());
+        // Saved between a graph's read of it and the first look.
+        watch.read("a", vec![("/new.rs".into(), "1".into())]);
+        assert!(watch.changed(vec![("a".into(), "/new.rs".into())], vec!["2".into()], |_| true));
     }
 
     #[cfg(unix)]

@@ -9,7 +9,7 @@ use super::icons;
 use super::menu::{Anchor, Does, Mark, Menu, Rows};
 use super::shortcuts_config::Action;
 use super::{BODY_ZOOM, CanvasHit, TILE_HEADER, Tool, Viewer, center, pixels, xy};
-use easl_desktop::{Arrow, BoardObject, DrawingChange, Fill, Kind, Shape, ShapeKind};
+use easl_desktop::{Arrow, BoardObject, DrawingChange, Fill, Kind, Opens, Shape, ShapeKind};
 use gpui::{Context, Keystroke, MouseDownEvent, Pixels, Point, Window, point};
 
 /// What the items depend on.
@@ -29,6 +29,9 @@ struct Facts<'a> {
     pastes: bool,
     /// Edit Here has a file and a line.
     file: bool,
+    /// A node of a call graph is picked, and what is behind it can be shown or hidden.
+    node: bool,
+    opens: Option<(Opens, bool)>,
     /// Some of the selection can be copied.
     copies: bool,
     /// It can be grouped.
@@ -187,6 +190,27 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
                 rows.run(Ungroup);
             }
         }
+        Kind::Diagram if editable && object.calls().is_some() => {
+            if facts.node {
+                rows.call("Open Code", |viewer, window, cx| _ = viewer.open_node(window, cx)).icon(icons::CODE);
+            }
+            if let Some((opens, callers)) = facts.opens {
+                let (label, icon) = match (opens, callers) {
+                    (Opens::More, true) => ("Show Callers", icons::PLUS),
+                    (Opens::More, false) => ("Show Calls", icons::PLUS),
+                    (Opens::Less, true) => ("Hide Callers", icons::MINUS),
+                    (Opens::Less, false) => ("Hide Calls", icons::MINUS),
+                };
+                rows.call(label, |viewer, _, cx| viewer.turn_node(cx)).icon(icon);
+            }
+            if live {
+                let id = object.id.clone();
+                rows.call("Refresh", move |viewer, _, cx| {
+                    viewer.graphs.calls.again(&id);
+                    cx.notify();
+                }).icon(icons::RESTART);
+            }
+        }
         Kind::Changes if editable => {
             let compared = compared(object, facts.default_branch);
             if compared.items().next().is_some() {
@@ -325,6 +349,7 @@ impl Viewer {
             }
             _ => {}
         }
+        self.point_at_node(event.position, window);
         self.open_context_menu(event.position, hit.is_none(), Some(at), window, cx);
         cx.notify();
     }
@@ -371,6 +396,8 @@ impl Viewer {
             text: one.is_some_and(|object| self.selected_text(object).is_some()),
             pastes: one.is_some_and(|object| self.camera.zoom() >= BODY_ZOOM && self.terminals.takes_keys(&object.id)),
             file: file.is_some(),
+            node: self.node_place().is_some(),
+            opens: self.node_opens(),
             copies: !board && super::canvas_clipboard::copies(scene, &self.selection),
             groups: !board && GroupCommand::Group.action(&self.selection, scene).is_ok(),
             movable: self.arrange_count(),
@@ -482,6 +509,14 @@ mod tests {
         };
         assert_eq!(compared(json!({})), ["✓ Uncommitted Changes", "Branch vs main", "Commit or Ref…"]);
         assert_eq!(compared(json!({"base": "v1", "head": "v2"})), ["Branch vs main", "✓ vs v1", "Commit or Ref…"]);
+
+        let calls = [object("diagram", json!({"kind": "calls", "symbol": "pay"}))];
+        assert!(!has(&shown(&calls, |_| {}), "Open Code") && has(&shown(&calls, |_| {}), "Refresh"));
+        let node = |opens| shown(&calls, |facts| (facts.node, facts.opens) = (true, Some(opens)));
+        assert!(has(&node((Opens::More, true)), "Open Code") && has(&node((Opens::More, true)), "Show Callers"));
+        assert!(has(&node((Opens::Less, false)), "Hide Calls"));
+        let graph = [object("diagram", json!({"kind": "graph", "knowledge": {"nodes": [{"id": "a", "label": "A"}]}}))];
+        assert!(!has(&shown(&graph, |_| {}), "Refresh"));
 
         let page = [object("browser", json!({"url": "file:///etc/passwd"}))];
         assert!(!has(&shown(&page, |_| {}), "Open in Browser"));

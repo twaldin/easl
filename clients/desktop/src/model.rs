@@ -1,4 +1,5 @@
-use crate::graph_model::KnowledgeGraph;
+use crate::call_graph::Spec;
+use crate::graph_model::{CallTile, KnowledgeGraph};
 use serde::{
     Deserialize, Deserializer,
     de::{
@@ -198,6 +199,7 @@ pub struct BoardObject {
     /// A group's members and flow, for the routes of `avoid` arrows.
     group: Option<Box<Group>>,
     knowledge: Option<Result<Arc<KnowledgeGraph>, String>>,
+    calls: Option<Arc<CallTile>>,
 }
 
 /// A browser tile's page, as its props have it.
@@ -464,6 +466,29 @@ impl BoardObject {
         self.knowledge.as_ref().map(|graph| graph.as_ref().map_err(String::as_str))
     }
 
+    /// The call graph of a diagram that has none of its author's.
+    pub fn calls(&self) -> Option<&CallTile> {
+        self.calls.as_deref()
+    }
+
+    /// The graph that a diagram draws.
+    pub fn graph(&self) -> Option<&Arc<KnowledgeGraph>> {
+        self.calls.as_ref().and_then(|calls| calls.graph.as_ref()).or_else(|| self.knowledge()?.ok())
+    }
+
+    /// The box of a diagram's node `id` on the board, with the tile at `frame`.
+    fn node(&self, frame: Frame, id: &str) -> Option<Frame> {
+        let graph = self.graph()?;
+        let node = graph.nodes.iter().find(|node| *node.id == *id)?.frame;
+        let body = Frame { x: frame.x + 1., y: frame.y + CodeRows::TITLE + 1., w: frame.w - 2., h: frame.h - CodeRows::TITLE - 2. };
+        #[cfg(feature = "viewer")]
+        let zoom = self.content_zoom;
+        #[cfg(not(feature = "viewer"))]
+        let zoom = 1.;
+        let (scale, bounds) = graph.placed(body, zoom);
+        (scale > 0.).then_some(Frame { x: bounds.x + node.x * scale, y: bounds.y + node.y * scale, w: node.w * scale, h: node.h * scale })
+    }
+
     /// A group's members, by ID, as its props list them.
     pub fn members(&self) -> &[String] {
         self.group
@@ -574,16 +599,19 @@ impl BoardObject {
     }
 
     /// What an arrow end bound to this object attaches to: on a code tile, the row of the end's
-    /// `line` if it names one; an ellipse's curve; else the frame, as for a diagram's node, whose
-    /// box the wire does not carry. `None` for an archived question, which the host hides.
-    fn target(&self, line: Option<f64>) -> Option<Target> {
-        self.target_in(self.frame, line)
+    /// `line` if it names one; the box of a diagram's `node`; an ellipse's curve; else the frame.
+    /// `None` for an archived question, which the host hides.
+    fn target(&self, line: Option<f64>, node: Option<&str>) -> Option<Target> {
+        self.target_in(self.frame, line, node)
     }
 
     /// `target`, with this object at `rect`.
-    fn target_in(&self, rect: Frame, line: Option<f64>) -> Option<Target> {
+    fn target_in(&self, rect: Frame, line: Option<f64>, node: Option<&str>) -> Option<Target> {
         if self.archived {
             return None;
+        }
+        if let Some(rect) = node.and_then(|node| self.node(rect, node)) {
+            return Some(Target::Outline { rect, ellipse: false });
         }
         Some(match (line, self.rows.as_deref()) {
             (Some(line), Some(rows)) => Target::Row {
@@ -655,7 +683,9 @@ impl<'de> Deserialize<'de> for BoardObject {
         let knowledge = (kind == Kind::Diagram
             && parse::<String>(props.kind).as_deref() == Some("graph"))
             .then(|| KnowledgeGraph::decode(props.knowledge).map(Arc::new));
-        let title = title.or_else(|| knowledge.is_some().then(|| "Graph".into()))
+        let (calls, called) = (kind == Kind::Diagram && knowledge.is_none())
+            .then(|| CallTile::new(props.calls(), props.graph)).unzip();
+        let title = title.or_else(|| knowledge.is_some().then(|| "Graph".into())).or(called)
             .or_else(|| preview.as_deref().filter(|_| kind == Kind::Note).and_then(first_words));
         let terminal_host = if kind == Kind::Terminal {
             props.host.map(|raw| text(Some(raw)).unwrap_or_default())
@@ -856,6 +886,7 @@ impl<'de> Deserialize<'de> for BoardObject {
             rows,
             group,
             knowledge,
+            calls: calls.map(Arc::new),
         })
     }
 }
@@ -930,6 +961,16 @@ struct Props<'a> {
     kind: Option<&'a RawValue>,
     #[serde(borrow)]
     knowledge: Option<&'a RawValue>,
+    #[serde(borrow)]
+    graph: Option<&'a RawValue>,
+    #[serde(borrow)]
+    line: Option<&'a RawValue>,
+    #[serde(borrow)]
+    direction: Option<&'a RawValue>,
+    #[serde(borrow)]
+    depth: Option<&'a RawValue>,
+    #[serde(borrow)]
+    expanded: Option<&'a RawValue>,
     #[serde(borrow)]
     status: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -1033,6 +1074,20 @@ fn terminal_host_present<'de, D: Deserializer<'de>>(
 }
 
 impl Props<'_> {
+    /// What a diagram's call graph is of.
+    fn calls(&self) -> Spec {
+        Spec::of(|name| {
+            parse(match name {
+                "path" => self.path,
+                "symbol" => self.symbol,
+                "line" => self.line,
+                "direction" => self.direction,
+                "depth" => self.depth,
+                _ => self.expanded,
+            })
+        })
+    }
+
     #[cfg(feature = "viewer")]
     fn terminal_author(&self) -> Option<Box<str>> {
         #[derive(Deserialize)]
@@ -2420,12 +2475,11 @@ pub enum RouteStyle {
 #[derive(Clone, Debug, PartialEq)]
 enum End {
     Point([f64; 2]),
-    /// An object, and on a code tile, the line whose row the end attaches to. `inside`: it attaches
-    /// to a part of the object whose place only the host knows, as a node of a diagram.
+    /// An object, and on a code tile, the line whose row the end attaches to, or on a diagram its node.
     Object {
         id: String,
         line: Option<f64>,
-        inside: bool,
+        node: Option<String>,
     },
 }
 
@@ -2453,7 +2507,7 @@ impl EndWire {
                         integer(span.end.as_ref())?;
                         integer(span.start.as_ref())
                     });
-                Some(End::Object { id, line, inside: node.is_some() })
+                Some(End::Object { id, line, node: node.and_then(|node| Some(node.as_str()?.to_owned())) })
             }
             Self {
                 point: Some(point), ..
@@ -2585,11 +2639,11 @@ impl BoardObject {
     ) -> Option<Reroute<'a>> {
         let arrow = self.arrow()?;
         let stays = match ends(arrow)[1 - end]? {
-            End::Object { id, line, inside: false } => find(id)?.target(*line)?,
-            _ => Target::Point(if end == 0 { *arrow.path.last()? } else { *arrow.path.first()? }),
+            End::Object { id, line, node } => find(id)?.target(*line, node.as_deref())?,
+            End::Point(_) => Target::Point(if end == 0 { *arrow.path.last()? } else { *arrow.path.first()? }),
         };
         let aimed = match to {
-            Ok(object) => object.target(None)?,
+            Ok(object) => object.target(None, None)?,
             Err(point) => Target::Point(point),
         };
         Some(Reroute { object: self, arrow, ends: if end == 0 { [aimed, stays] } else { [stays, aimed] } })
@@ -2613,8 +2667,8 @@ impl BoardObject {
             return Some(Err(arrow.path.iter().map(|[x, y]| [x + a[0], y + a[1]]).collect()));
         }
         let mut target = |end: &End, by: [f64; 2], shown: Option<Shown<'a>>, at: Option<&[f64; 2]>| match (end, shown) {
-            (End::Object { line, inside: false, .. }, Some(shown)) => {
-                let target = shown.object.target_in(shown.frame, *line)?;
+            (End::Object { line, node, .. }, Some(shown)) => {
+                let target = shown.object.target_in(shown.frame, *line, node.as_deref())?;
                 Some(match (target, line) {
                     (Target::Row { rect, y }, Some(line)) => Target::Row { rect, y: row_y(shown, *line).unwrap_or(y) },
                     (target, _) => target,
@@ -2647,7 +2701,7 @@ impl Arrow {
     pub fn draft_path(points: [[f64; 2]; 2], objects: [Option<&BoardObject>; 2]) -> [[f64; 2]; 2] {
         let [from, to] = std::array::from_fn(|i| {
             objects[i]
-                .and_then(|object| object.target(None))
+                .and_then(|object| object.target(None, None))
                 .unwrap_or(Target::Point(points[i]))
         });
         [
@@ -3598,7 +3652,7 @@ fn route_arrows(objects: &mut [BoardObject]) {
         .collect();
     let target = |end: Option<&End>| match end? {
         End::Point(point) => Some(Target::Point(*point)),
-        End::Object { id, line, .. } => targets.get(id.as_str())?.target(*line),
+        End::Object { id, line, node } => targets.get(id.as_str())?.target(*line, node.as_deref()),
     };
     let offsets = parallel_offsets(objects);
     let (mut paths, mut unrouted) = (Vec::new(), false);

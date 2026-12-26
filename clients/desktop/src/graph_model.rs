@@ -1,7 +1,10 @@
+use crate::call_graph::{Direction, Graph, Spec};
 use crate::{BoardObject, Frame, Kind, Scene};
 use serde::{Deserialize, Deserializer, de::{self, SeqAccess, Visitor}};
 use serde_json::value::RawValue;
-use std::{collections::{BTreeMap, HashMap, HashSet}, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet}, fmt, hash::{DefaultHasher, Hash, Hasher}, sync::Arc,
+};
 
 const NODE_LIMIT: usize = 500;
 const EDGE_LIMIT: usize = 2_000;
@@ -10,12 +13,60 @@ const WIDTH: f64 = 300.;
 const COLUMN_GAP: f64 = 112.;
 const ROW_GAP: f64 = 14.;
 const MARGIN: f64 = 36.;
+/// A call graph's measures, as the host has them for arrows to its nodes and for a tile's size to fit it.
+const CALLS_GAP: f64 = 76.;
+const CALLS_HEADER: f64 = 28.;
+const PADDING: f64 = 8.;
+pub const NAME_HEIGHT: f64 = 18.;
+pub const PLACE_HEIGHT: f64 = 16.;
+pub const CODE_LINE: f64 = 16.;
+const CODE_GAP: f64 = 4.;
 
 #[derive(Debug)]
 pub struct KnowledgeGraph {
     pub nodes: Box<[GraphNode]>,
     pub edges: Box<[GraphEdge]>,
     pub size: [f64; 2],
+    /// The room over it for a line of what it shows.
+    pub header: f64,
+}
+
+/// A tile with a function's call graph.
+#[derive(Debug)]
+pub struct CallTile {
+    pub spec: Spec,
+    pub graph: Option<Arc<KnowledgeGraph>>,
+    /// The graph is of what the tile is of now.
+    pub current: bool,
+    /// Another for each graph that the host writes.
+    pub version: u64,
+    /// Why the graph is not there, or is an old one.
+    pub error: Option<String>,
+    /// How much it shows.
+    pub summary: String,
+    /// The files that it is of.
+    pub files: Box<[String]>,
+}
+
+/// What a node of a call graph shows of its function.
+#[derive(Debug)]
+pub struct NodeCode {
+    pub path: String,
+    pub line: usize,
+    /// What the function is in, and its file and line.
+    pub place: String,
+    pub lines: Box<[(String, String)]>,
+    pub root: bool,
+    /// The function is gone.
+    pub stale: bool,
+    /// It hides one level behind it, or shows one more than the others.
+    pub opens: Option<Opens>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opens {
+    More,
+    Less,
 }
 
 #[derive(Debug)]
@@ -27,6 +78,7 @@ pub struct GraphNode {
     pub level: i64,
     pub status: Option<GraphStatus>,
     pub sources: Box<[GraphSource]>,
+    pub code: Option<Box<NodeCode>>,
     pub frame: Frame,
 }
 
@@ -35,6 +87,8 @@ pub struct GraphEdge {
     pub from: usize,
     pub to: usize,
     pub label: Option<String>,
+    /// One of its functions is gone.
+    pub stale: bool,
     /// Cubic control points from the tail to the tip of the arrow.
     pub curve: [[f64; 2]; 4],
 }
@@ -244,7 +298,7 @@ impl KnowledgeGraph {
                 None
             };
             nodes.push(GraphNode {
-                id, name, detail, excerpt, level: 0, status, sources,
+                id, name, detail, excerpt, level: 0, status, sources, code: None,
                 frame: rect(0., 0., 0., 0.),
             });
         }
@@ -265,15 +319,107 @@ impl KnowledgeGraph {
                     return Err(format!("Duplicate graph edge {:?} → {:?}", nodes[from].id, nodes[to].id));
                 }
                 let label = label.map(|raw| read_text(raw, 256, "edge label")).transpose()?;
-                edges.push(GraphEdge { from, to, label: label.filter(|text| !text.is_empty()), curve: [[0.; 2]; 4] });
+                edges.push(GraphEdge { from, to, label: label.filter(|text| !text.is_empty()), stale: false, curve: [[0.; 2]; 4] });
             }
         }
         let levels = reasoning_levels(&nodes, &edges, &given)?;
         for (node, level) in nodes.iter_mut().zip(levels) {
             node.level = level;
         }
-        let size = layout(&mut nodes, &mut edges, &pairs);
-        Ok(Self { nodes: nodes.into(), edges: edges.into(), size })
+        let size = layout(&mut nodes, &mut edges, &pairs, COLUMN_GAP);
+        Ok(Self { nodes: nodes.into(), edges: edges.into(), size, header: 0. })
+    }
+
+    fn of_calls(graph: Graph) -> Self {
+        let mut ids = HashMap::with_capacity(graph.nodes.len());
+        let root = graph.root;
+        let mut nodes = Vec::with_capacity(graph.nodes.len());
+        for node in graph.nodes {
+            let id = Arc::<str>::from(node.id);
+            if ids.insert(Arc::clone(&id), nodes.len()).is_some() {
+                continue;
+            }
+            let file = node.path.rsplit('/').next().unwrap_or_default();
+            let digits = node.excerpt.last().map_or(0, |excerpt| excerpt.line.to_string().len());
+            let place = node.container.iter().map(|container| format!("{container} · ")).collect::<String>();
+            let code = NodeCode {
+                place: format!("{place}{file}:{}", node.line),
+                lines: node.excerpt.into_iter().map(|excerpt| (format!("{:>digits$}", excerpt.line), excerpt.text)).collect(),
+                root: root.as_deref() == Some(&*id),
+                stale: node.stale,
+                opens: if node.expanded { Some(Opens::Less) } else { node.expandable.then_some(Opens::More) },
+                path: node.path,
+                line: node.line,
+            };
+            nodes.push(GraphNode {
+                id, name: node.name, detail: None, excerpt: Box::default(), level: node.level, status: None, sources: Box::default(),
+                code: Some(Box::new(code)), frame: rect(0., 0., 0., 0.),
+            });
+        }
+        let mut pairs = HashSet::new();
+        let mut edges = Vec::with_capacity(graph.edges.len());
+        for edge in graph.edges {
+            if let (Some(&from), Some(&to)) = (ids.get(edge.from.as_str()), ids.get(edge.to.as_str()))
+                && pairs.insert((from, to))
+            {
+                edges.push(GraphEdge { from, to, label: None, stale: edge.stale, curve: [[0.; 2]; 4] });
+            }
+        }
+        let size = layout(&mut nodes, &mut edges, &pairs, CALLS_GAP);
+        Self { nodes: nodes.into(), edges: edges.into(), size, header: CALLS_HEADER }
+    }
+
+    /// How large it is on a tile whose body is `room`, drawn at `zoom`, and where. It never gets larger than it
+    /// is for a tile that has more room.
+    pub fn placed(&self, room: Frame, zoom: f64) -> (f64, Frame) {
+        let header = (self.header * zoom).min(room.h);
+        let (room, [width, height]) = (Frame { y: room.y + header, h: room.h - header, ..room }, self.size);
+        let scale = (room.w / width).min(room.h / height).min(zoom);
+        (scale, Frame {
+            x: room.x + (room.w - width * scale) / 2.,
+            y: room.y + (room.h - height * scale) / 2.,
+            w: width * scale,
+            h: height * scale,
+        })
+    }
+}
+
+impl CallTile {
+    /// `raw` is the graph as the host keeps it.
+    pub(crate) fn new(spec: Spec, raw: Option<&RawValue>) -> (Self, String) {
+        let graph = raw.and_then(|raw| serde_json::from_str::<Graph>(raw.get()).ok())
+            .filter(|graph| graph.nodes.len() <= NODE_LIMIT && graph.edges.len() <= EDGE_LIMIT);
+        let title = spec.title(graph.as_ref());
+        let mut version = DefaultHasher::new();
+        raw.map(RawValue::get).hash(&mut version);
+        let mut files: Vec<_> = graph.iter().flat_map(|graph| &graph.nodes).map(|node| node.path.clone())
+            .chain(spec.aim.path.clone()).collect();
+        files.sort_unstable();
+        files.dedup();
+        let mut tile = Self {
+            current: graph.as_ref().is_some_and(|graph| graph.aim == spec.aim),
+            version: version.finish(), files: files.into(), spec, graph: None, error: None, summary: String::new(),
+        };
+        if let Some(mut graph) = graph {
+            tile.error = graph.error.take();
+            if !graph.nodes.is_empty() {
+                let count = graph.nodes.len() - 1;
+                let what = match graph.aim.direction {
+                    Direction::Incoming => "caller",
+                    Direction::Outgoing => "call",
+                    Direction::Both => "function",
+                };
+                tile.summary = format!("{count} {what}{} · depth {}", if count == 1 { "" } else { "s" }, tile.spec.depth);
+                let stale = graph.nodes.iter().filter(|node| node.stale).count();
+                for (count, what) in [(stale, "stale"), (graph.omitted.unwrap_or(0), "more")] {
+                    if count > 0 {
+                        tile.summary.push_str(&format!(" · {count} {what}"));
+                    }
+                }
+                tile.graph = Some(Arc::new(KnowledgeGraph::of_calls(graph)));
+            }
+        }
+        (tile, title)
     }
 }
 
@@ -346,10 +492,16 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Frame {
 }
 
 fn height(node: &GraphNode) -> f64 {
+    if let Some(code) = &node.code {
+        let lines = code.lines.len() as f64;
+        return 2. * PADDING + NAME_HEIGHT + PLACE_HEIGHT + if lines > 0. { CODE_GAP + lines * CODE_LINE } else { 0. };
+    }
     if node.detail.is_some() { 70. } else { 50. }
 }
 
-fn layout(nodes: &mut [GraphNode], edges: &mut [GraphEdge], pairs: &HashSet<(usize, usize)>) -> [f64; 2] {
+/// One column for each level, `gap` apart, each in the order of what it is linked to in the next one toward
+/// level 0.
+fn layout(nodes: &mut [GraphNode], edges: &mut [GraphEdge], pairs: &HashSet<(usize, usize)>, gap: f64) -> [f64; 2] {
     let mut columns = BTreeMap::<i64, Vec<usize>>::new();
     let mut neighbours = vec![Vec::new(); nodes.len()];
     for (i, node) in nodes.iter().enumerate() {
@@ -359,7 +511,7 @@ fn layout(nodes: &mut [GraphNode], edges: &mut [GraphEdge], pairs: &HashSet<(usi
         neighbours[edge.from].push(edge.to);
         neighbours[edge.to].push(edge.from);
     }
-    let width = 2. * MARGIN + columns.len() as f64 * (WIDTH + COLUMN_GAP) - COLUMN_GAP;
+    let width = 2. * MARGIN + columns.len() as f64 * (WIDTH + gap) - gap;
     let column_height = |column: &[usize]| {
         column.iter().map(|&i| height(&nodes[i])).sum::<f64>() + (column.len() - 1) as f64 * ROW_GAP
     };
@@ -367,9 +519,11 @@ fn layout(nodes: &mut [GraphNode], edges: &mut [GraphEdge], pairs: &HashSet<(usi
     let tallest = heights.iter().copied().fold(0., f64::max);
     let mut positions = vec![0usize; nodes.len()];
     let mut rank = vec![f64::INFINITY; nodes.len()];
-    for (column_index, ((level, column), height_sum)) in columns.into_iter().zip(heights).enumerate() {
+    let mut columns: Vec<_> = columns.into_iter().zip(heights).enumerate().collect();
+    columns.sort_by_key(|(_, ((level, _), _))| level.unsigned_abs());
+    for (column_index, ((level, column), height_sum)) in columns {
         for &i in &column {
-            let (sum, count) = neighbours[i].iter().filter(|&&n| nodes[n].level == level - 1)
+            let (sum, count) = neighbours[i].iter().filter(|&&n| level != 0 && nodes[n].level == level - level.signum())
                 .fold((0, 0), |(sum, count), &n| (sum + positions[n], count + 1));
             if count > 0 {
                 rank[i] = sum as f64 / f64::from(count);
@@ -377,7 +531,7 @@ fn layout(nodes: &mut [GraphNode], edges: &mut [GraphEdge], pairs: &HashSet<(usi
         }
         let mut column = column;
         column.sort_by(|&a, &b| rank[a].total_cmp(&rank[b]));
-        let x = MARGIN + column_index as f64 * (WIDTH + COLUMN_GAP);
+        let x = MARGIN + column_index as f64 * (WIDTH + gap);
         let mut y = MARGIN + (tallest - height_sum) / 2.;
         for (row, i) in column.into_iter().enumerate() {
             let h = height(&nodes[i]);

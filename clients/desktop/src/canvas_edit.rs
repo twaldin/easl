@@ -1878,23 +1878,34 @@ impl Edits {
         }
     }
 
-    /// Has the board keep what the user set of a changes tile, in place of what it does not have yet.
+    /// Has the board keep what the user set of a changes tile or a call graph, in place of what it does not have yet.
     pub fn queue_review(&mut self, tile: &str, change: ReviewChange) {
         self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Review { tile: other, change: old }
             if other == tile && std::mem::discriminant(old) == std::mem::discriminant(&change)));
         self.queued.push_back((QueuedEdit::Review { tile: tile.to_owned(), change }, self.stroke_failure));
     }
 
-    /// The viewed files of a changes tile that the board does not have yet.
-    pub fn viewed(&self, tile: &str) -> Option<&Viewed> {
-        let queued = self.queued.iter().rev().find_map(|(edit, _)| match edit {
-            QueuedEdit::Review { tile: other, change: ReviewChange::Viewed(viewed) } if other == tile => Some(viewed),
+    /// What the user set of the tile that the board does not have yet, the newest first.
+    fn reviewed(&self, tile: &str) -> impl Iterator<Item = &ReviewChange> {
+        let queued = self.queued.iter().rev().filter_map(|(edit, _)| match edit {
+            QueuedEdit::Review { tile, change } => Some((tile, change)),
             _ => None,
         });
-        queued.or_else(|| match self.pending.as_ref()?.action {
-            PendingAction::Review { tile: ref other, change: ReviewChange::Viewed(ref viewed) } if other == tile => Some(viewed),
+        let pending = self.pending.as_ref().and_then(|pending| match &pending.action {
+            PendingAction::Review { tile, change } => Some((tile, change)),
             _ => None,
-        })
+        });
+        queued.chain(pending).filter(move |(other, _)| *other == tile).map(|(_, change)| change)
+    }
+
+    /// The viewed files of a changes tile that the board does not have yet.
+    pub fn viewed(&self, tile: &str) -> Option<&Viewed> {
+        self.reviewed(tile).find_map(|change| if let ReviewChange::Viewed(viewed) = change { Some(viewed) } else { None })
+    }
+
+    /// The expanded nodes of a call graph that the board does not have yet.
+    pub fn expanded(&self, tile: &str) -> Option<&Vec<String>> {
+        self.reviewed(tile).find_map(|change| if let ReviewChange::Expanded(nodes) = change { Some(nodes) } else { None })
     }
 
     /// Whether the board does not have every zoom yet that was asked for.
