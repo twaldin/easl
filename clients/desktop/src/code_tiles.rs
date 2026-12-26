@@ -1,9 +1,11 @@
 #[path = "code_interaction.rs"]
 mod interaction;
+#[path = "code_find.rs"]
+mod find;
 pub(super) use interaction::CodeInput;
 #[path = "follow_files.rs"]
 mod follow_files;
-pub(super) use follow_files::follow_deletion;
+pub(super) use follow_files::{STRIP as FOLLOW_STRIP, follow_deletion};
 
 use super::board_picture::State;
 use super::{TILE_HEADER, Viewer, ZoomText, holds, pixels, titled, whole_rows};
@@ -11,6 +13,7 @@ use super::changes_actions::wrap;
 use super::code_syntax::{self, Language};
 use super::miniature::{Pen, Small, whole};
 use super::terminal_view::NOTCH_LINES;
+use super::tile_notice::Notice;
 use follow_files::Reading;
 use crate::settings;
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, rgb, tint};
@@ -29,7 +32,7 @@ use std::{
 };
 
 pub(super) const ROW: f64 = 16.;
-pub(super) const FONT: f32 = 11.;
+pub(super) const FONT: f32 = 12.;
 /// As many rows as leave a window room to scroll in.
 const MAX_ROWS: usize = 120;
 const PREFETCH: f64 = 24.;
@@ -37,6 +40,8 @@ const LEAST_COLUMNS: f64 = 8.;
 const PARALLEL: usize = 2;
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(4);
+/// The wait after a read that failed from which on the tile says so.
+const SILENT: Duration = Duration::from_secs(1);
 // Two windows per entry, each with at most 200 × 512 Unicode scalars (or 4 spaces per tab).
 // Including text and row storage, 19 entries fit in 16 MiB. Wire buffers are worker-local.
 const CACHE_ENTRIES: usize = 19;
@@ -195,6 +200,8 @@ struct Entry {
     seen: u64,
     slot: Option<usize>,
     retry: Retry,
+    /// Why its last read gave nothing.
+    trouble: Option<&'static str>,
     // Keep the window being painted even while the target is out of reach.
     windows: [Option<CodePreview>; 2],
     target: Option<f64>,
@@ -251,6 +258,7 @@ impl Entry {
             seen,
             slot: None,
             retry: Retry::Ready(RETRY_INITIAL),
+            trouble: None,
             windows: [None, None],
             target: None,
             shown: 0.,
@@ -448,7 +456,7 @@ impl Entry {
     fn receive(&mut self, result: ResultCode, now: Instant, permanent: &[&str]) {
         match result {
             Ok(window) => {
-                self.retry = Retry::Ready(RETRY_INITIAL);
+                (self.retry, self.trouble) = (Retry::Ready(RETRY_INITIAL), None);
                 if self.windows[0].as_ref().is_some_and(|prior| {
                     prior.total == window.total
                         && prior.highlight == window.highlight
@@ -477,12 +485,16 @@ impl Entry {
             Err(PreviewError::Transport(TransportError::Server { code, .. }))
                 if permanent.contains(&code.as_str()) =>
             {
-                self.retry = Retry::Blocked;
+                (self.retry, self.trouble) = (Retry::Blocked, refusal(&code));
             }
-            Err(_) => {
+            Err(error) => {
                 let Retry::Ready(delay) = self.retry else {
                     unreachable!("only ready requests can run");
                 };
+                self.trouble = match error {
+                    PreviewError::Transport(TransportError::Server { code, .. }) => refusal(&code),
+                    _ => None,
+                }.or((delay >= SILENT).then_some("No answer from the host"));
                 self.retry = Retry::Backoff {
                     until: now + delay,
                     delay: (delay * 2).min(RETRY_MAX),
@@ -805,6 +817,16 @@ impl<K: Source> PreviewTiles<K> {
     }
 
     /// Reads the tile again, and shows what it has in the same place until then.
+    /// Reads the file of `id` again, whose lines stay until then. False while a read is on its way, which
+    /// may have met the file as it was.
+    pub(super) fn reread(&mut self, id: &str) -> bool {
+        if self.entries.get(id).is_some_and(|entry| entry.slot.is_some()) {
+            return false;
+        }
+        self.reload(id);
+        true
+    }
+
     pub(super) fn reload(&mut self, id: &str) {
         if let Some(entry) = self.entries.get_mut(id) {
             entry.reload = true;
@@ -866,7 +888,36 @@ impl<K: Source> PreviewTiles<K> {
     }
 }
 
+/// The host's word for why it gives no text of a file, in ours.
+fn refusal(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "not_found" => "File not found",
+        "refused" => "Not a file in the board's folder",
+        "unreadable" => "File cannot be read",
+        _ => return None,
+    })
+}
+
 impl CodeTiles {
+    /// Why the tile of `object` does not show its file, or still shows what that was.
+    pub(super) fn notice(&self, object: &BoardObject) -> Option<Notice> {
+        if self.unsupported || self.scope.is_none() {
+            return None;
+        }
+        let entry = self.entries.get(&object.id).filter(|entry| entry.version.0 == object.rev || entry.follow.is_some())?;
+        if let Some(trouble) = entry.trouble {
+            let title = entry.follow.as_ref().map_or_else(|| object.title(), |reading| reading.title.as_str());
+            return Some(Notice::broken(trouble).about(Some(title.to_owned())).retry().over(entry.windows[0].is_some()));
+        }
+        let window = entry.windows[0].as_ref().filter(|window| window.total == 0)?;
+        Some(Notice::empty(if window.binary { "Binary file" } else { "Empty file" }))
+    }
+
+    /// Whether the text of `object` is on its way.
+    pub(super) fn waits(&self, object: &BoardObject) -> bool {
+        !self.unsupported && self.scope.is_some() && CodeSource::key(object).is_some()
+    }
+
     /// Takes how wide a character is now, as the user can choose another font.
     pub(super) fn measure(&mut self, text: &WindowTextSystem) {
         let font = text.resolve_font(&gpui::font(settings::mono()));
@@ -893,7 +944,8 @@ impl CodeTiles {
         let (shown, request) = self.visible_window(object, layout);
         let show_strip = cx.filter(|_| object.follow_history_present());
         let body = shown.map(|(entry, window)| {
-            paint(object, layout, window, entry, input)
+            let find = cx.zip(input.find_in(&object.id, entry.version.0));
+            paint(object, layout, window, entry, input).children(find.map(|(cx, find)| find.bar(layout, cx)))
         });
         let body = if let Some(cx) = show_strip {
             let range = shown.and_then(|(_, window)| window.highlight.map(|(a, b)| [a, b]));
@@ -942,8 +994,7 @@ fn draw_small(object: &BoardObject, window: &CodePreview, entry: &Entry, layout:
             pen.words(object.body().unwrap().lines.join("  ·  "), style, [9., layout.top], wide - 16., 1);
         }
         if window.total == 0 {
-            let empty = if window.binary { "Binary file" } else { "Empty file" };
-            return pen.words(empty, style, [1. + side, layout.rows.y], wide - 2. * side, 1);
+            return;
         }
         let language = Language::of(object.title());
         let gutter = f64::from(gutter(window.total)) * scale;
@@ -1007,7 +1058,7 @@ pub(super) fn width(total: usize, columns: usize, window: &Window) -> f64 {
 }
 
 fn gutter(total: usize) -> f32 {
-    12. + f32::from(total.ilog10().max(3) as u8 + 1) * 7.
+    12. + f32::from(total.ilog10().max(3) as u8 + 1) * 7.2
 }
 
 fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, entry: &Entry, input: &CodeInput) -> Div {
@@ -1015,11 +1066,7 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, entry: &Ent
     let side = pixels(8. * layout.zoom);
     let code = layout.text(object);
     if window.total == 0 {
-        return code.child(div().px(side).text_color(rgb(MUTED)).child(ZoomText::new(if window.binary {
-            "Binary file"
-        } else {
-            "Empty file"
-        }, scale)));
+        return code;
     }
     let gutter = gutter(window.total) * scale;
     let rev = entry.version.0;
@@ -1040,7 +1087,7 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, entry: &Ent
             let at = edits.partition_point(|&[start, _]| start <= line);
             at > 0 && line <= edits[at - 1][1]
         });
-        let marks = input.style(&object.id, rev, line, text);
+        let marks = input.marks(&object.id, rev, line, text);
         let (number, color): (SharedString, _) = if shown.bytes.start == 0 {
             (line.to_string().into(), rgb(MUTED))
         } else {
@@ -1059,7 +1106,7 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, entry: &Ent
             )
             .child(
                 div().flex_1().min_w_0().px(side).overflow_hidden().whitespace_nowrap().text_color(rgb(INK))
-                    .child(code_syntax::styled(text, &shown, language, marks, scale)),
+                    .child(code_syntax::styled(text, &shown, language, &marks, scale)),
             )
     };
     let mut rows: Vec<Div> = entry.rows_from(window, entry.shown).take(count).enumerate().map(row).collect();
@@ -1067,7 +1114,7 @@ fn paint(object: &BoardObject, layout: Layout, window: &CodePreview, entry: &Ent
         rows.push(layout.place(rows.len(), above).px(side).truncate().text_color(rgb(MUTED))
             .child(ZoomText::new("Source cut at preview limit", scale)));
     }
-    code.child(layout.window().children(rows)).children(input.bar(&object.id, rev, layout))
+    code.child(layout.window().children(rows))
 }
 
 #[cfg(test)]

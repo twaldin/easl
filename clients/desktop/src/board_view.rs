@@ -1,8 +1,9 @@
 use super::canvas_edit::Gesture;
 use super::captions::{self, Captions};
-use super::{BODY_ZOOM, CAPTION_CLEARANCE, CAPTION_HEIGHT, chip_width};
+use super::following::Following;
+use super::{CAPTION_CLEARANCE, arrow_reach, chip_size};
 use easl_desktop::{BoardObject, Camera, Frame};
-use std::{cell::{Ref, RefCell}, ops::Range};
+use std::{cell::OnceCell, ops::Range};
 
 #[derive(Clone, Copy)]
 pub(super) struct Bounds {
@@ -22,7 +23,7 @@ impl Bounds {
             return None;
         }
         // Pad in screen pixels before inverting the camera to keep the margin at every zoom.
-        let pad = 8.;
+        let pad = arrow_reach(camera.zoom());
         Some(Self {
             low: camera.world([viewport.x - pad, viewport.y - pad]).map(f64::next_down),
             high: camera.world([viewport.x + viewport.w + pad, viewport.y + viewport.h + pad])
@@ -62,10 +63,9 @@ impl Bounds {
             None
         });
         if let Some(caption) = arrow.caption() {
-            // The chip can sit beside any route segment, or at the end of a leader from one. Its maximum
-            // world size is at `BODY_ZOOM`.
-            let reach = (f64::from(chip_width(caption) + CAPTION_CLEARANCE) + CAPTION_HEIGHT)
-                .max(f64::from(captions::REACH)) / BODY_ZOOM;
+            // The chip can sit beside any route segment, or at the end of a leader from one.
+            let [w, h] = chip_size(caption);
+            let reach = f64::from((w + CAPTION_CLEARANCE + h).max(captions::REACH));
             for axis in 0..2 {
                 let pad = reach + (self.high[axis] - self.low[axis]) * f64::from(f32::EPSILON) * 4.;
                 self.low[axis] = (self.low[axis] - pad).next_down();
@@ -96,7 +96,7 @@ pub(super) struct BoardView {
     by_id: Vec<usize>,
     entries: Vec<Entry>,
     nodes: Vec<Node>,
-    captions: RefCell<Captions>,
+    captions: OnceCell<Captions>,
 }
 
 fn index_of(objects: &[BoardObject], by_id: &[usize], id: &str) -> Option<usize> {
@@ -116,13 +116,12 @@ impl BoardView {
         if !entries.is_empty() {
             Self::build(&mut nodes, &mut entries, 0);
         }
-        Self { entries, nodes, by_id, captions: RefCell::default() }
+        Self { entries, nodes, by_id, captions: OnceCell::new() }
     }
 
-    /// The captions that are not on their arrows at `zoom`.
-    pub(super) fn captions(&self, objects: &[BoardObject], zoom: f64) -> Ref<'_, Captions> {
-        self.captions.borrow_mut().place(objects, self, zoom);
-        self.captions.borrow()
+    /// The captions that are not on their arrows.
+    pub(super) fn captions(&self, objects: &[BoardObject]) -> &Captions {
+        self.captions.get_or_init(|| Captions::new(objects, self))
     }
 
     fn build(nodes: &mut Vec<Node>, entries: &mut [Entry], start: usize) -> usize {
@@ -165,7 +164,9 @@ impl BoardView {
         found
     }
 
-    pub(super) fn candidates(&self, objects: &[BoardObject], view: Bounds, preview: Option<&Gesture>) -> Vec<usize> {
+    pub(super) fn candidates(
+        &self, objects: &[BoardObject], view: Bounds, preview: Option<&Gesture>, following: Option<&Following<'_>>,
+    ) -> Vec<usize> {
         let mut found = self.query(|bounds| view.overlaps(bounds));
         if let Some(gesture) = preview {
             found.extend(gesture.affected().filter_map(|id| {
@@ -175,6 +176,10 @@ impl BoardView {
                 let shown = gesture.shown(object, frame);
                 (shown != frame && view.overlaps(shown.into())).then_some(index)
             }));
+        }
+        if let Some(following) = following {
+            found.extend(following.frames().filter(|&(_, frame)| view.overlaps(frame.into()))
+                .filter_map(|(id, _)| index_of(objects, &self.by_id, id)));
         }
         found.sort_unstable();
         found.dedup();

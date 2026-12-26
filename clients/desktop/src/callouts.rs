@@ -1,13 +1,12 @@
-//! What points at the tiles that need their person: a ring and a bubble around one in view, and a pill at
-//! the edge of the board on the way to one that is not. All of them keep their size at every zoom.
+//! What points at the tiles that need their person: a ring and a bubble around one in view, and for one that
+//! is not a pill beside the toolbar, whose arrow points there. All of them keep their size at every zoom, and
+//! none jumps from one place to another as the board moves.
 
 use super::attention::{Item, Reason};
 use super::board_view::{BoardView, Bounds as Area};
 use super::canvas_edit::Gesture;
 use super::drawing_toolbar::Tip;
-use super::{
-    GROUP_HEADER, TILE_HEADER, Viewer, browser_chrome, drawing, pixels, radius, short_line, titled,
-};
+use super::{GROUP_HEADER, TILE_HEADER, Viewer, drawing, pixels, radius, short_line, titled};
 use crate::palette::{BOARD, DONE, FLOATING, HAIRLINE, INK, MUTED, rgb, tint};
 use crate::settings;
 use easl_desktop::{BoardObject, Frame, Kind, Scene};
@@ -20,21 +19,18 @@ use gpui::{
 pub(super) const NAMED: f64 = 0.25;
 /// The space between two callouts, and between a bubble and the ring of its tile.
 const GAP: f64 = 4.;
-/// How far a callout stays from the sides of the board.
+/// How far a callout stays from the sides of the board, and a pill from the toolbar.
 const MARGIN: f64 = 12.;
-/// How far from its ring a bubble goes for a place that hides nothing, and how short it gets for one.
-const STRAY: f64 = 160.;
+/// How wide a callout is at least where its words need more than there is, and a bubble and a pill at most.
 const SHORTEST: f64 = 120.;
-/// How wide a bubble is that has to hide something.
-const COVER: f64 = 200.;
+const LONGEST: f64 = 480.;
+const PILL: f64 = 260.;
+/// The most of a name in a callout.
+const NAME: f64 = 100.;
+/// What the controls of a title bar take of it at 100%, which show while the pointer is there.
+const CONTROLS: f64 = 130.;
 /// A tile is in view once this much of it is.
 const PEEK: f64 = 24.;
-/// The most pills at one edge. The others are a number.
-const PILLS: usize = 3;
-/// What it costs to hide a tile that the user has to read: more than any way to go or tile to hide.
-const READ: f64 = 1e5;
-/// How many times as much it costs to hide a tile's title as what the tile holds.
-const TITLE: f64 = 4.;
 
 const HEIGHT: f32 = 26.;
 const TEXT: f32 = 12.;
@@ -42,44 +38,25 @@ const PAD: f32 = 11.;
 const ICON: f32 = 14.;
 const SPACE: f32 = 6.;
 
-/// A tile on screen, by its place among the board's objects. `header` is the height of its title and controls.
+/// A tile on screen, by its place among the board's objects. `title` is the height of its title bar.
 #[derive(Clone, Copy)]
 struct Tile {
     at: usize,
     frame: Frame,
-    header: f64,
+    title: f64,
 }
 
-impl Tile {
-    fn title(self) -> Frame {
-        Frame { h: self.header, ..self.frame }
-    }
-}
-
-/// Where callouts go.
+/// Where bubbles go.
 struct Room {
     /// The board, clear of the toolbar and the prompt bar.
     clear: Frame,
     tiles: Vec<Tile>,
-    /// The callouts that have their place.
+    /// The bubbles that have their place.
     placed: Vec<Frame>,
-    /// Tiles that the user has to read: the ones that ask, by their place, and the one that has the keys.
-    read: Vec<(Option<usize>, Frame)>,
 }
 
-fn grown(frame: Frame, [x, y]: [f64; 2]) -> Frame {
-    Frame { x: frame.x - x, y: frame.y - y, w: frame.w + 2. * x, h: frame.h + 2. * y }
-}
-
-/// The area that two frames share.
-fn shared(a: Frame, b: Frame) -> f64 {
-    let side = |a: f64, w: f64, b: f64, v: f64| ((a + w).min(b + v) - a.max(b)).max(0.);
-    side(a.x, a.w, b.x, b.w) * side(a.y, a.h, b.y, b.h)
-}
-
-fn distance(a: Frame, b: Frame) -> f64 {
-    let side = |a: f64, w: f64, b: f64, v: f64| (b - a - w).max(a - b - v).max(0.);
-    side(a.x, a.w, b.x, b.w).hypot(side(a.y, a.h, b.y, b.h))
+fn grown(frame: Frame, by: f64) -> Frame {
+    Frame { x: frame.x - by, y: frame.y - by, w: frame.w + 2. * by, h: frame.h + 2. * by }
 }
 
 /// `at` in `from..=to`, or `from` where there is no such place.
@@ -88,178 +65,53 @@ fn between(at: f64, from: f64, to: f64) -> f64 {
 }
 
 impl Room {
-    fn within(&self, frame: Frame) -> Frame {
+    /// The place of a bubble for `tile` in its `ring`: over the top left of that, or over the tile's own title
+    /// where another tile or the edge of the view is in the way. None where the title is out of view, as it would
+    /// be over what the tile shows.
+    fn bubble(&self, tile: Tile, ring: Frame, [w, h]: [f64; 2]) -> Option<Frame> {
         let clear = self.clear;
-        Frame {
-            x: between(frame.x, clear.x + MARGIN, clear.x + clear.w - MARGIN - frame.w),
-            y: between(frame.y, clear.y + GAP, clear.y + clear.h - GAP - frame.h),
-            ..frame
+        let above = ring.y - GAP - h;
+        let over = tile.frame.y + if tile.title > h { (tile.title - h) / 2. } else { tile.title - h };
+        if over < clear.y {
+            return None;
         }
-    }
-
-    /// How much a callout on `frame` hides. Another callout is the last thing to hide, after a tile to read.
-    fn hides(&self, frame: Frame, own: Option<usize>) -> f64 {
-        let hidden: f64 = self.tiles.iter().filter(|tile| Some(tile.at) != own)
-            .map(|tile| shared(tile.frame, frame) + (TITLE - 1.) * shared(tile.title(), frame)).sum();
-        let on = |taken: Frame| grown(taken, [GAP - 0.5; 2]).intersects(frame);
-        let read = self.read(own).filter(|&tile| on(tile)).count() as f64;
-        let placed = self.placed.iter().filter(|&&callout| on(callout)).count() as f64;
-        hidden / frame.h + read * READ + placed * 100. * READ
-    }
-
-    fn read(&self, own: Option<usize>) -> impl Iterator<Item = Frame> {
-        self.read.iter().filter(move |(at, _)| own.is_none() || *at != own).map(|(_, frame)| *frame)
-    }
-
-    /// What a callout goes beside: the others, and the tiles to read.
-    fn taken(&self, own: Option<usize>) -> impl Iterator<Item = Frame> {
-        self.placed.iter().copied().chain(self.read(own))
-    }
-
-    /// The place of a bubble, at most `w` wide, for `tile` in its `ring`: in the free space nearest to the ring,
-    /// cut short for that if need be, and else where it hides the least. It stays off the tile's own
-    /// title, and off what the tile holds where that is `readable`.
-    fn bubble(&self, tile: Tile, ring: Frame, [w, h]: [f64; 2], readable: bool) -> Frame {
-        let (clear, own) = (self.clear, Some(tile.at));
-        let left = clear.x + MARGIN;
-        let end = clear.x + clear.w - MARGIN;
-        let near = grown(ring, [STRAY + w, STRAY + h]);
-        let mut solid: Vec<_> = self.tiles.iter().filter(|other| Some(other.at) != own).map(|other| other.frame)
-            .chain(self.taken(own).map(|taken| grown(taken, [GAP - 0.5; 2])))
-            .filter(|frame| frame.intersects(near))
-            .chain([tile.title()])
-            .collect();
-        solid.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let row = |y: f64| between(y, clear.y + GAP, clear.y + clear.h - GAP - h);
-        let inside = row(tile.frame.y + tile.header + GAP);
-        // What an agent asks is at the end of what its terminal shows.
-        let weight = |y: f64| if !readable { 0.25 } else if y > inside { 2. } else { 1. };
-        let body = |at: Frame| shared(tile.frame, at) / h * weight(at.y);
-        let sides = [ring.y - GAP - h, inside, ring.y, ring.y + ring.h + GAP];
-        let mut best: Option<(f64, Frame)> = None;
-        for y in sides.into_iter().chain(solid.iter().flat_map(|one| [one.y + one.h + GAP, one.y - GAP - h])) {
-            let y = row(y);
-            let band = Frame { x: clear.x, y, w: clear.w, h };
-            // What a tile holds starts at its left, so its right end is where the least is hidden.
-            let lined = |w: f64| if y == inside { [ring.x + ring.w - 2. * GAP - w, ring.x] } else { [ring.x, ring.x + ring.w - w] };
-            let mut start = left;
-            for (until, next) in solid.iter().filter(|one| one.intersects(band)).map(|one| (one.x, one.x + one.w)).chain([(end, end)]) {
-                let until = until.min(end);
-                if until - start >= SHORTEST.min(w) {
-                    let width = w.min(until - start);
-                    let beside = [ring.x + ring.w + GAP, ring.x - GAP - width].into_iter().filter(|x| (start..=until - width).contains(x));
-                    for x in lined(width).into_iter().map(|x| between(x, start, until - width)).chain(beside) {
-                        let at = Frame { x, y, w: width, h };
-                        let away = distance(at, ring);
-                        let cost = body(at) + 2. * away + (w - width) / 2.;
-                        // The places come in the order in which they are liked; a later one has to be worth it.
-                        if away <= STRAY && best.is_none_or(|(least, _)| cost < least - 2. * GAP) {
-                            best = Some((cost, at));
-                        }
-                    }
-                }
-                start = start.max(next);
-            }
+        let x = between(ring.x, clear.x + MARGIN, clear.x + clear.w - MARGIN - w);
+        let way = Frame { x, y: above, w, h: ring.y - above };
+        let blocked = self.tiles.iter()
+            .any(|other| other.at != tile.at && other.frame.y < tile.frame.y && other.frame.intersects(way));
+        let y = if blocked { over } else { above.max(clear.y + GAP).min(over.max(above)) };
+        let mut at = Frame { x, y, w, h };
+        // Of two tiles that are close and far away, one bubble is over the other.
+        while let Some(taken) = self.placed.iter().find(|taken| taken.intersects(at)) {
+            at.y = taken.y - GAP - h;
         }
-        if let Some((_, at)) = best {
-            return at;
-        }
-        let w = w.min(COVER);
-        let mut best = (f64::INFINITY, Frame { x: ring.x, y: inside, w, h });
-        for (x, y) in [
-            (ring.x, sides[0]), (ring.x + ring.w - 2. * GAP - w, inside), (ring.x, inside), (ring.x + ring.w + GAP, ring.y),
-            (ring.x - GAP - w, ring.y), (ring.x, sides[3]),
-        ] {
-            let base = self.within(Frame { x, y, w, h });
-            let beside = self.taken(own).flat_map(|taken| {
-                [(taken.x + taken.w + GAP, y), (taken.x - GAP - w, y), (x, taken.y + taken.h + GAP), (x, taken.y - GAP - h)]
-            });
-            for (x, y) in [(x, y)].into_iter().chain(beside) {
-                let at = self.within(Frame { x, y, w, h });
-                let title = if at.intersects(tile.title()) { 1e4 } else { 0. };
-                let cost = self.hides(at, own) + body(at) + title + distance(at, ring) + (at.x - base.x).hypot(at.y - base.y);
-                if cost < best.0 {
-                    best = (cost, at);
-                }
-            }
-        }
-        best.1
-    }
-
-    /// The edge that the way from the middle of the board to `to` leaves it by, and where on it.
-    fn edge(&self, to: [f64; 2]) -> (Edge, [f64; 2]) {
-        let clear = self.clear;
-        let middle = [clear.x + clear.w / 2., clear.y + clear.h / 2.];
-        let way = [to[0] - middle[0], to[1] - middle[1]];
-        let share = |half: f64, way: f64| if way == 0. { f64::INFINITY } else { half / way.abs() };
-        let [across, down] = [share(clear.w / 2., way[0]), share(clear.h / 2., way[1])];
-        let edge = match (across < down, way[0] < 0., way[1] < 0.) {
-            (true, true, _) => Edge::Left,
-            (true, false, _) => Edge::Right,
-            (false, _, true) => Edge::Top,
-            (false, _, false) => Edge::Bottom,
-        };
-        let part = across.min(down).min(1.);
-        (edge, [middle[0] + way[0] * part, middle[1] + way[1] * part])
-    }
-
-    /// The place of a pill at `edge`, as near to `at` as the others there let it be, and moved along the
-    /// edge where that hides less, or into the next row where that is nearer than past another pill.
-    fn pill(&self, edge: Edge, [x, y]: [f64; 2], [w, h]: [f64; 2]) -> Frame {
-        let ideal = self.within(Frame { x: x - w / 2., y: y - h / 2., w, h });
-        let ideal = match edge {
-            Edge::Top => Frame { y: self.clear.y + MARGIN, ..ideal },
-            Edge::Bottom => Frame { y: self.clear.y + self.clear.h - MARGIN - h, ..ideal },
-            Edge::Left | Edge::Right => ideal,
-        };
-        let (sideways, inward) = match edge {
-            Edge::Top => (true, h + GAP),
-            Edge::Bottom => (true, -h - GAP),
-            // A column of pills is low enough to find room in.
-            Edge::Left | Edge::Right => (false, 0.),
-        };
-        let mut best = (f64::INFINITY, ideal);
-        for row in 0..if sideways { PILLS } else { 1 } {
-            let line = Frame { y: ideal.y + inward * row as f64, ..ideal };
-            let crosses = |one: &Frame| if sideways {
-                one.y < line.y + h && line.y < one.y + one.h
-            } else {
-                one.x < line.x + w && line.x < one.x + one.w
-            };
-            let beside = self.tiles.iter().map(|tile| tile.frame).chain(self.taken(None)).filter(crosses).flat_map(|one| {
-                if sideways {
-                    [Frame { x: one.x + one.w + GAP, ..line }, Frame { x: one.x - GAP - w, ..line }]
-                } else {
-                    [Frame { y: one.y + one.h + GAP, ..line }, Frame { y: one.y - GAP - h, ..line }]
-                }
-            });
-            for at in [line].into_iter().chain(beside) {
-                let at = self.within(at);
-                let cost = self.hides(at, None) + (at.x - ideal.x).hypot(at.y - ideal.y) / 2. + row as f64 * w / 4.;
-                if cost < best.0 {
-                    best = (cost, at);
-                }
-            }
-        }
-        best.1
+        Some(at)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Edge {
-    Top,
-    Right,
-    Bottom,
-    Left,
+/// Where in the `free` stretches of a row pills go that would be `widths` wide, one after the other: from where on, and
+/// how wide. Where they are not all of them, `more` stays free after the last one, from the place that is given too.
+fn line_up(free: &[[f64; 2]], widths: &[f64], more: f64) -> (Vec<[f64; 2]>, Option<f64>) {
+    let mut placed = Vec::new();
+    let mut free = free.iter().copied();
+    let Some([mut at, mut end]) = free.next() else { return (placed, None) };
+    for (n, &width) in widths.iter().enumerate() {
+        let rest = if n + 1 == widths.len() { 0. } else { GAP + more };
+        while end - at - rest < width.min(SHORTEST) {
+            let Some(next) = free.next() else { return (placed, Some(at)) };
+            [at, end] = next;
+        }
+        let width = width.min(end - at - rest);
+        placed.push([at, width]);
+        at += width + GAP;
+    }
+    (placed, None)
 }
 
-/// A tile that needs the user and is out of view.
+/// A tile that needs the user and is out of view, and its middle.
 struct Away<'a> {
     item: &'a Item,
     object: &'a BoardObject,
-    edge: Edge,
-    /// Where the way to it crosses the edge, and its middle.
-    at: [f64; 2],
     to: [f64; 2],
 }
 
@@ -301,23 +153,6 @@ fn arrow(side: Pixels, [x, y]: [f64; 2], color: u32) -> Canvas<()> {
     }).flex_none().size(side)
 }
 
-/// A line from a bubble that had to go elsewhere to its tile's ring.
-fn tether(bubble: Frame, ring: Frame, color: u32) -> Canvas<()> {
-    let ends = |a: f64, w: f64, b: f64, v: f64| {
-        let (from, to) = (a.max(b), (a + w).min(b + v));
-        // Side by side, the line is straight between them; else it joins their nearest corners.
-        if from <= to { [(from + to) / 2.; 2] } else if a < b { [a + w, b] } else { [a, b + v] }
-    };
-    let (x, y) = (ends(bubble.x, bubble.w, ring.x, ring.w), ends(bubble.y, bubble.h, ring.y, ring.h));
-    canvas(|_, _, _| {}, move |bounds, (), window, _| {
-        let at = |end: usize| bounds.origin + point(pixels(x[end]), pixels(y[end]));
-        let mut path = PathBuilder::stroke(px(2.));
-        path.move_to(at(0));
-        path.line_to(at(1));
-        super::paint(window, path.build(), color);
-    }).absolute().inset_0()
-}
-
 /// What a callout with `text` cut short says whole, under the pointer.
 fn told(callout: Stateful<Div>, text: Option<SharedString>, size: Pixels) -> Stateful<Div> {
     callout.when_some(text, |callout, text| callout.tooltip(move |_, cx| cx.new(|_| Tip(text.clone(), size)).into()))
@@ -338,32 +173,23 @@ impl Viewer {
             let frame = object.drawable_frame()?;
             Some(self.camera.screen_frame(preview.map_or(frame, |gesture| gesture.shown(object, frame))))
         };
-        let header = |object: &BoardObject, frame: Frame| {
-            if titled(frame, zoom) {
-                let bar = object.kind == Kind::Browser && browser_chrome::fits(frame, zoom);
-                1. + (TILE_HEADER + if bar { browser_chrome::HEIGHT } else { 0. }) * zoom
-            } else {
-                0.
-            }
-        };
-        let mut room = Room { clear: self.clear_of_chrome(viewport), tiles: Vec::new(), placed: Vec::new(), read: Vec::new() };
+        let mut room = Room { clear: self.clear_of_chrome(viewport), tiles: Vec::new(), placed: Vec::new() };
         if room.clear.w < SHORTEST + 2. * MARGIN || room.clear.h < 3. * f64::from(HEIGHT) {
             return Vec::new();
         }
         if let Some(view) = Area::viewport(self.camera, viewport) {
-            room.tiles.extend(index.candidates(&board.objects, view, preview).into_iter().filter_map(|at| {
+            room.tiles.extend(index.candidates(&board.objects, view, preview, None).into_iter().filter_map(|at| {
                 let object = &board.objects[at];
                 let frame = on_screen(object).filter(|_| !drawing(&object.kind))?;
                 if object.kind == Kind::Group {
                     // Its title alone: its tiles say for themselves what they need.
                     let title = short_line(object.title()).chars().count() as f64;
                     let h = GROUP_HEADER * zoom;
-                    return Some(Tile { at, frame: Frame { w: ((title * 9. + 14.) * zoom).min(frame.w), h, ..frame }, header: h });
+                    return Some(Tile { at, frame: Frame { w: ((title * 9. + 14.) * zoom).min(frame.w), h, ..frame }, title: h });
                 }
-                Some(Tile { at, frame, header: header(object, frame) })
+                Some(Tile { at, frame, title: if titled(frame, zoom) { 1. + TILE_HEADER * zoom } else { 0. } })
             }));
         }
-        let nothing_near = room.tiles.is_empty();
         let typing = self.terminals.typing();
         let mut marks = Vec::new();
         let mut bubbles = Vec::new();
@@ -382,7 +208,7 @@ impl Viewer {
                 Reason::Ask | Reason::Marked => (2., 2.),
                 Reason::Done => (2., 0.),
             };
-            let ring = grown(frame, [stroke + inset; 2]);
+            let ring = grown(frame, stroke + inset);
             if ring.intersects(viewport) {
                 let color = if item.reason == Reason::Done { tint(DONE, 0xa8) } else { rgb(item.reason.color()) };
                 let corner = radius(frame, object.kind == Kind::Group, zoom) + stroke + inset;
@@ -391,23 +217,17 @@ impl Viewer {
             }
             let shown = [(frame.x, frame.w, room.clear.x, room.clear.w), (frame.y, frame.h, room.clear.y, room.clear.h)]
                 .into_iter().all(|(at, side, from, space)| (at + side).min(from + space) - at.max(from) >= PEEK.min(side));
+            let one = Away { item, object, to: [frame.x + frame.w / 2., frame.y + frame.h / 2.] };
             if !shown {
-                let to = [frame.x + frame.w / 2., frame.y + frame.h / 2.];
-                let (edge, at) = room.edge(to);
-                away.push(Away { item, object, edge, at, to });
+                away.push(one);
             } else if typing == Some(object.id.as_str()) {
                 // The user is there, and reads the question itself.
             } else if blocked || item.reason == Reason::Marked && readable {
                 let tile = room.tiles.iter().find(|tile| std::ptr::eq(&board.objects[tile.at], object));
-                let tile = tile.map_or(Tile { at: usize::MAX, frame, header: 0. }, |tile| Tile { frame, ..*tile });
-                if blocked && readable {
-                    room.read.push((Some(tile.at), ring));
-                }
-                bubbles.push((item, object, tile, ring, readable));
+                let tile = tile.map_or(Tile { at: usize::MAX, frame, title: 0. }, |tile| Tile { frame, ..*tile });
+                // Where its title is out of view, a pill says it.
+                if room.bubble(tile, ring, [0.; 2]).is_none() { away.push(one) } else { bubbles.push((one, tile, ring, readable)) }
             }
-        }
-        if let Some(frame) = typing.and_then(|id| index.object(&board.objects, id)).and_then(on_screen) {
-            room.read.push((None, grown(frame, [6.; 2])));
         }
         let mut style = window.text_style();
         style.font_family = settings::ui_font();
@@ -418,60 +238,55 @@ impl Viewer {
         };
         let [height, pad, icon, space] = [HEIGHT, PAD, ICON, SPACE].map(|length| f64::from(f32::from(chrome.px(length))));
 
-        for (item, object, tile, ring, readable) in bubbles {
+        for (Away { item, object, .. }, tile, ring, readable) in bubbles {
             let (name, says) = words(item);
-            // A tile that is too small to read has no name next to the question.
-            let name = (!readable).then_some(name);
-            let named = name.as_ref().map_or(0., |name| width(name, FontWeight::BOLD).min(COVER / 2.) + space);
-            let natural = 2. * pad + named + width(&says, FontWeight::MEDIUM) + 1.;
-            let most = if readable { ring.w.clamp(240., 480.) } else { 280. };
-            let at = room.bubble(tile, ring, [natural.min(most), height], readable);
-            room.placed.push(at);
-            let gap = distance(at, ring);
-            if gap > GAP + 1. {
-                marks.push(tether(at, ring, item.reason.color()).into_any_element());
+            let natural = 2. * pad + width(&says, FontWeight::MEDIUM) + 1.;
+            let place = |room: &Room, width: f64| room.bubble(tile, ring, [width, height]).unwrap();
+            let mut at = place(&room, natural.min(ring.w.clamp(2. * SHORTEST, LONGEST)));
+            // Where the title cannot be read, or is under the bubble, that has the name.
+            let named = !readable || at.y + height > tile.frame.y + 2.;
+            let natural = if named { natural + width(&name, FontWeight::BOLD).min(NAME) + space } else { natural };
+            if named {
+                let most = if readable { tile.frame.w - CONTROLS * zoom } else { ring.w.min(PILL) };
+                at = place(&room, natural.min(most.clamp(SHORTEST, LONGEST)));
             }
+            room.placed.push(at);
             let cut = (at.w < natural).then(|| whole(board, item, object)).flatten();
             marks.push(told(self.callout("bubble", item, at, cx), cut, size)
-                .children(name.map(|name| div().flex_none().max_w(pixels(COVER / 2.)).truncate().font_weight(FontWeight::BOLD).child(name)))
+                .children(named.then(|| div().flex_none().max_w(pixels(NAME)).truncate().font_weight(FontWeight::BOLD).child(name)))
                 .child(div().min_w_0().truncate().child(says))
                 .into_any_element());
         }
 
-        if nothing_near {
-            // The way back to the board's tiles is at the middle of the lower edge.
-            let clear = room.clear;
-            room.placed.push(Frame { x: clear.x + clear.w / 2. - 120., y: clear.y + clear.h - 46., w: 240., h: 46. });
+        // What the work panel says beside the board needs no pill.
+        away.retain(|one| !self.work.shows(one.item.id()));
+        let pills: Vec<_> = away.iter().map(|one| {
+            let (name, says) = words(one.item);
+            let natural = 2. * pad + icon + 2. * space + width(&name, FontWeight::BOLD).min(NAME) + width(&says, FontWeight::MEDIUM) + 1.;
+            (name, says, natural)
+        }).collect();
+        let more = |count: usize| SharedString::from(format!("+{count}"));
+        let count = 2. * pad + icon + space + width(&more(away.len()), FontWeight::BOLD) + 1.;
+        let (y, free) = self.beside_toolbar(viewport, MARGIN, height, SHORTEST);
+        let widths: Vec<_> = pills.iter().map(|(.., natural)| natural.min(PILL)).collect();
+        let (places, rest) = line_up(&free, &widths, count);
+        let shown = places.len();
+        for ((one, (name, says, natural)), [x, w]) in away.iter().zip(pills).zip(places) {
+            let at = Frame { x, y, w, h: height };
+            let quiet = one.item.reason == Reason::Done;
+            let cut = (w < natural).then(|| whole(board, one.item, one.object)).flatten();
+            marks.push(told(self.callout("pill", one.item, at, cx), cut, size)
+                .child(arrow(chrome.px(ICON), [one.to[0] - x, one.to[1] - y], if quiet { DONE } else { BOARD }))
+                .child(div().flex_none().max_w(pixels(NAME)).truncate().font_weight(FontWeight::BOLD).child(name))
+                .child(div().min_w_0().truncate().when(quiet, |says| says.text_color(rgb(MUTED))).child(says))
+                .into_any_element());
         }
-        for edge in [Edge::Top, Edge::Right, Edge::Bottom, Edge::Left] {
-            // What the work panel says beside the board needs no pill.
-            let mut waiting = away.iter().filter(|one| one.edge == edge && !self.work.shows(one.item.id()));
-            let count = waiting.clone().count();
-            let shown = if count > PILLS + 1 { PILLS } else { count };
-            for one in waiting.by_ref().take(shown) {
-                let (name, says) = words(one.item);
-                let named = width(&name, FontWeight::BOLD).min(COVER / 2.);
-                let natural = 2. * pad + icon + 2. * space + named + width(&says, FontWeight::MEDIUM) + 1.;
-                let at = room.pill(edge, one.at, [natural.min(300.), height]);
-                room.placed.push(at);
-                let quiet = one.item.reason == Reason::Done;
-                let cut = (at.w < natural).then(|| whole(board, one.item, one.object)).flatten();
-                marks.push(told(self.callout("pill", one.item, at, cx), cut, size)
-                    .child(arrow(chrome.px(ICON), [one.to[0] - at.x, one.to[1] - at.y], if quiet { DONE } else { BOARD }))
-                    .child(div().flex_none().max_w(pixels(COVER / 2.)).truncate().font_weight(FontWeight::BOLD).child(name))
-                    .child(div().min_w_0().truncate().when(quiet, |says| says.text_color(rgb(MUTED))).child(says))
-                    .into_any_element());
-            }
-            if let Some(first) = waiting.next() {
-                let more = SharedString::from(format!("+{}", count - shown));
-                let at = room.pill(edge, first.at, [2. * pad + icon + space + width(&more, FontWeight::BOLD) + 1., height]);
-                room.placed.push(at);
-                let color = if first.item.reason == Reason::Done { DONE } else { BOARD };
-                marks.push(self.callout("more", first.item, at, cx)
-                    .child(arrow(chrome.px(ICON), [first.to[0] - at.x, first.to[1] - at.y], color))
-                    .child(div().font_weight(FontWeight::BOLD).child(more))
-                    .into_any_element());
-            }
+        if let Some((x, first)) = rest.zip(away.get(shown)) {
+            let color = if first.item.reason == Reason::Done { DONE } else { BOARD };
+            marks.push(self.callout("more", first.item, Frame { x, y, w: count, h: height }, cx)
+                .child(arrow(chrome.px(ICON), [first.to[0] - x, first.to[1] - y], color))
+                .child(div().font_weight(FontWeight::BOLD).child(more(away.len() - shown)))
+                .into_any_element());
         }
         marks
     }
@@ -508,111 +323,55 @@ mod tests {
     const CLEAR: Frame = Frame { x: 0., y: 50., w: 1000., h: 700. };
     const SIZE: [f64; 2] = [230., 26.];
 
-    fn tile(at: usize, x: f64, y: f64, w: f64, h: f64, header: f64) -> Tile {
-        Tile { at, frame: Frame { x, y, w, h }, header }
+    fn tile(at: usize, x: f64, y: f64, w: f64, h: f64) -> Tile {
+        Tile { at, frame: Frame { x, y, w, h }, title: 27. }
     }
 
-    fn room(tiles: &[Tile]) -> Room {
-        Room { clear: CLEAR, tiles: tiles.to_vec(), placed: Vec::new(), read: Vec::new() }
-    }
-
-    fn bubble(room: &Room, tile: Tile, readable: bool) -> Frame {
-        room.bubble(tile, grown(tile.frame, [6.; 2]), SIZE, readable)
-    }
-
-    fn inside(at: Frame) -> bool {
-        at.x >= CLEAR.x && at.y >= CLEAR.y && at.x + at.w <= CLEAR.x + CLEAR.w && at.y + at.h <= CLEAR.y + CLEAR.h
+    fn bubble(tiles: &[Tile], own: Tile) -> Option<Frame> {
+        Room { clear: CLEAR, tiles: tiles.to_vec(), placed: Vec::new() }.bubble(own, grown(own.frame, 6.), SIZE)
     }
 
     #[test]
-    fn a_bubble_sits_on_top_of_its_tile_and_goes_elsewhere_rather_than_hide_another() {
-        let own = tile(0, 300., 300., 400., 200., 27.);
-        let at = bubble(&room(&[own]), own, true);
+    fn a_bubble_is_over_its_tile_and_else_over_its_title_but_never_over_another_tile_or_the_text() {
+        let own = tile(0, 300., 300., 400., 200.);
+        let at = bubble(&[own], own).unwrap();
         assert_eq!((at.x, at.y + at.h), (294., 290.));
-
-        // A tile close above leaves no room there. The question is not to be read off another tile's text.
-        let above = tile(1, 300., 100., 400., 180., 27.);
-        let tiles = [own, above];
-        let at = bubble(&room(&tiles), own, true);
-        assert!(inside(at) && shared(at, above.frame) == 0. && shared(at, own.title()) == 0., "{at:?}");
-        assert!(distance(at, own.frame) < STRAY);
+        for gap in 0..=40 {
+            let above = tile(1, 300., 100., 400., 200. - f64::from(gap));
+            let at = bubble(&[own, above], own).unwrap();
+            assert!(!at.intersects(above.frame) && at.y + at.h <= own.frame.y + own.title, "{gap}: {at:?}");
+        }
+        // Of a tile whose title is out of view, only what a bubble would hide is there.
+        assert_eq!(bubble(&[own], tile(0, 300., 40., 400., 200.)), None);
     }
 
     #[test]
-    fn a_bubble_on_its_own_tile_leaves_the_title_and_the_start_of_the_lines() {
-        let own = tile(0, 20., 60., 960., 680., 27.);
-        let at = bubble(&room(&[own]), own, true);
-        assert!(inside(at) && shared(at, own.title()) == 0., "{at:?}");
-        assert!(at.x > 500., "{at:?}");
-    }
-
-    #[test]
-    fn on_a_board_packed_with_small_tiles_a_bubble_stays_near_and_off_every_title() {
-        let tiles: Vec<_> = (0..240).map(|at| tile(at, (at % 12) as f64 * 84., 50. + (at / 12) as f64 * 46., 80., 42., 15.)).collect();
-        let own = tiles[101];
-        let at = room(&tiles).bubble(own, own.frame, SIZE, false);
-        assert!(inside(at) && distance(at, own.frame) <= STRAY, "{at:?}");
-        assert_eq!(tiles.iter().map(|tile| shared(tile.title(), at)).sum::<f64>(), 0., "{at:?}");
-    }
-
-    #[test]
-    fn bubbles_keep_off_each_other_and_off_what_the_user_reads() {
-        let tiles = [tile(0, 300., 300., 200., 100., 14.), tile(1, 520., 300., 200., 100., 14.)];
-        let mut room = room(&tiles);
-        let reading = Frame { x: 294., y: 200., w: 440., h: 94. };
-        room.read.push((None, reading));
-        for own in tiles {
-            let at = bubble(&room, own, true);
-            assert!(inside(at) && !at.intersects(reading), "{at:?}");
-            assert!(room.placed.iter().all(|other| !other.intersects(at)), "{at:?} {:?}", room.placed);
-            room.placed.push(at);
+    fn a_bubble_moves_with_the_board_and_stays_in_view_without_a_jump() {
+        let shown = |x: f64, y: f64| {
+            let own = tile(0, x, y, 400., 600.);
+            bubble(&[own, tile(1, x, y - 220., 400., 200.), tile(2, x - 420., y, 400., 600.)], own)
+        };
+        for way in [[1., 0.], [0., 1.], [1., 1.]] {
+            let mut last = shown(-390., 51.).unwrap();
+            for step in 1..600 {
+                let at = shown(-390. + way[0] * f64::from(step), 51. + way[1] * f64::from(step)).unwrap();
+                assert!((at.x - last.x).abs() <= 1. && (at.y - last.y).abs() <= 1., "{step}: {last:?} to {at:?}");
+                assert!(at.x >= CLEAR.x && at.x + at.w <= CLEAR.x + CLEAR.w && at.y >= CLEAR.y && at.y + at.h <= CLEAR.y + CLEAR.h);
+                last = at;
+            }
         }
     }
 
     #[test]
-    fn a_pill_is_at_the_edge_that_the_way_to_its_tile_crosses() {
-        let room = room(&[]);
-        for (to, edge) in [
-            ([500., -900.], Edge::Top), ([5000., 420.], Edge::Right), ([480., 3000.], Edge::Bottom), ([-300., 380.], Edge::Left),
-            ([-4000., 9000.], Edge::Bottom),
-        ] {
-            let (found, on) = room.edge(to);
-            assert_eq!(found, edge);
-            let at = room.pill(found, on, SIZE);
-            assert!(inside(at), "{at:?}");
-            let gap = match edge {
-                Edge::Top => at.y - CLEAR.y,
-                Edge::Right => CLEAR.x + CLEAR.w - at.x - at.w,
-                Edge::Bottom => CLEAR.y + CLEAR.h - at.y - at.h,
-                Edge::Left => at.x - CLEAR.x,
-            };
-            assert_eq!(gap, MARGIN, "{edge:?}");
-        }
-    }
-
-    #[test]
-    fn pills_for_one_direction_stack_and_keep_off_titles() {
-        let shown = tile(0, 700., 380., 400., 300., 27.);
-        let mut room = room(&[shown]);
-        for _ in 0..4 {
-            let (edge, on) = room.edge([3000., 400.]);
-            let at = room.pill(edge, on, SIZE);
-            assert!(inside(at) && shared(at, shown.title()) == 0., "{at:?}");
-            assert!(room.placed.iter().all(|other| !other.intersects(at)), "{at:?} {:?}", room.placed);
-            room.placed.push(at);
-        }
-    }
-
-    #[test]
-    fn where_the_edge_is_full_a_pill_is_in_the_next_row() {
-        let asks = Frame { x: 300., y: 100., w: 400., h: 650. };
-        let mut room = room(&[]);
-        room.read.push((Some(0), asks));
-        for x in [100., 500., 900., 510.] {
-            let at = room.pill(Edge::Bottom, [x, 750.], SIZE);
-            assert!(inside(at) && !at.intersects(asks), "{at:?}");
-            assert!(room.placed.iter().all(|other| !other.intersects(at)), "{at:?} {:?}", room.placed);
-            room.placed.push(at);
-        }
+    fn pills_fill_the_row_on_both_sides_of_the_toolbar_and_then_say_how_many_more() {
+        let free = [[12., 500.], [900., 1400.]];
+        let (all, more) = line_up(&free, &[200.; 4], 50.);
+        assert_eq!((all, more), (vec![[12., 200.], [216., 200.], [900., 200.], [1104., 200.]], None));
+        let (some, more) = line_up(&free, &[200.; 9], 50.);
+        assert_eq!(some.last(), Some(&[1104., 200.]));
+        assert_eq!(more, Some(1308.));
+        // One that is too long is cut rather than left out.
+        assert_eq!(line_up(&[[12., 200.]], &[260.], 50.), (vec![[12., 188.]], None));
+        assert_eq!(line_up(&[], &[260.], 50.), (vec![], None));
     }
 }

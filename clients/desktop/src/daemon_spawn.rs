@@ -80,9 +80,9 @@ impl Installed {
     pub(crate) fn needs(self) -> Option<&'static str> {
         match (self.easld, self.zmx) {
             (true, true) => None,
-            (true, false) => Some("Needs zmx"),
-            (false, true) => Some("Needs easld"),
-            (false, false) => Some("Needs easld, zmx"),
+            (true, false) => Some("zmx is not installed"),
+            (false, true) => Some("easl is not installed"),
+            (false, false) => Some("easl and zmx are not installed"),
         }
     }
 }

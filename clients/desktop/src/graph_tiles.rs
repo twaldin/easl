@@ -48,7 +48,7 @@ struct Wrapped {
 impl Wrapped {
     fn new(text: &str, width: u16) -> Self {
         let rows = Document::graph_detail(text).wrap(width);
-        let count = note_markdown::row_count(&rows);
+        let count = note_markdown::height(&rows);
         Self { width, rows, count }
     }
 }
@@ -72,7 +72,7 @@ impl Detail {
     fn scroll(&mut self, delta: f64) -> Option<bool> {
         let max = self.max_offset()?;
         let previous = self.offset as usize;
-        self.offset = (self.offset + delta).clamp(0., max);
+        self.offset = (self.offset + delta * PREVIEW_LINE).clamp(0., max);
         Some(previous != self.offset as usize)
     }
 }
@@ -138,7 +138,7 @@ impl GraphTiles {
         let drawer = panel.map(|(panel, detail)| {
             // The edges of the tile and of the panel are 1 px at every zoom.
             let width = ((panel.w + 4.) / zoom - 22. + 1e-6).clamp(1., f64::from(u16::MAX)) as u16;
-            let visible = whole_rows(panel.h - 1. - DETAIL_HEADER * zoom, PREVIEW_LINE * zoom);
+            let visible = whole_rows(panel.h - 1. - DETAIL_HEADER * zoom, zoom);
             let node = &graph.nodes[detail.node];
             let current = detail.rows.as_ref().filter(|rows| rows.width == width);
             detail.visible = if current.is_some() { visible } else { 0 };
@@ -149,7 +149,7 @@ impl GraphTiles {
                 || div().px(px(8.)).text_size(px(11.)).text_color(rgb(MUTED)).child(text("Preparing detail…")),
                 |wrapped| {
                     detail.offset = detail.offset.min(wrapped.count.saturating_sub(detail.visible) as f64);
-                    let height = detail.visible as f64 * PREVIEW_LINE * zoom;
+                    let height = detail.visible as f64 * zoom;
                     note_markdown::paint(&wrapped.rows, detail.offset as usize, detail.visible, height, [scale; 2], true, None)
                 },
             );
@@ -596,7 +596,7 @@ mod tests {
         let long = format!("{}LAST-LINE-8192", "x\n".repeat((8192 - "LAST-LINE-8192".len()) / 2));
         let wrapped = Wrapped::new(&long, 320);
         assert!(wrapped.rows.last().is_some_and(|row| !row.is_footer()));
-        assert_eq!(wrapped.count, long.lines().count());
+        assert_eq!(wrapped.count, long.lines().count() * 17);
         let count = wrapped.count;
         let detail = tile.detail.as_mut().unwrap();
         detail.rows = Some(wrapped);

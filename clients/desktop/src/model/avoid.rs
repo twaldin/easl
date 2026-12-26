@@ -77,6 +77,8 @@ pub(super) struct Avoid<'a> {
     pub ends: [Target; 2],
     pub objects: [Option<&'a str>; 2],
     pub frame: Frame,
+    /// The user moves its ends, so the host has yet to route it and `frame` says nothing.
+    pub live: bool,
 }
 
 /// An arrow with both ends placed, of any route, from which the board's flow follows.
@@ -312,6 +314,10 @@ fn search(
             continue;
         };
         let arrow = items[index].arrow;
+        if arrow.live {
+            found[order[index]] = Some(simplified(chosen.path).into());
+            continue;
+        }
         match moved(arrow.frame, &chosen.path) {
             Some(moved)
                 if crossings(arrow, &moved, chosen.ports, &chosen.ports, obstacles) == (0, 0)

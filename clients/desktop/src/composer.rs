@@ -1093,7 +1093,7 @@ struct MentionPaste {
 }
 
 pub(super) struct Composer {
-    pub(super) dock_height: f64,
+    pub(super) dock_height: Option<f64>,
     /// Whether `dock_height` has the row of what an agent asks in it.
     dock_asks: bool,
     /// The selection that [`Self::follow_selection`] saw last.
@@ -1178,7 +1178,7 @@ impl Composer {
     fn with_clock(clock: Option<i64>) -> Self {
         Self {
             // Of a prompt with nothing in it, until the first one measures itself.
-            dock_height: 50.,
+            dock_height: None,
             dock_asks: false,
             selected: None,
             chip_overflow: false,
@@ -1419,6 +1419,13 @@ impl Composer {
             self.targets.push(id.to_owned());
         }
         self.remember_targets();
+    }
+
+    /// What is typed goes to the terminal `id` alone.
+    fn target_only(&mut self, id: &str) {
+        self.edit_targets();
+        self.targets.clear();
+        self.toggle_target(id);
     }
 
     #[cfg(test)]
@@ -2003,10 +2010,12 @@ impl Composer {
     pub(super) fn height(&self, scene: Option<&Scene>, chrome: ChromeTextSize) -> f64 {
         let row = f64::from(f32::from(chrome.px(ASKING)) + ASKING_GAP);
         let asks = scene.map_or(!self.asking.is_empty(), |scene| waiting(scene).next().is_some());
+        // Until it is first drawn: its one line, the space round that, and the space below the bar.
+        let drawn = self.dock_height.unwrap_or_else(|| f64::from(f32::from(chrome.px(LINE)) + 2. * (1. + INSET) + 12.));
         match (self.dock_asks, asks) {
-            (false, true) => self.dock_height + row,
-            (true, false) => self.dock_height - row,
-            _ => self.dock_height,
+            (false, true) => drawn + row,
+            (true, false) => drawn - row,
+            _ => drawn,
         }
     }
 
@@ -2103,12 +2112,16 @@ impl Composer {
                 &self.input,
                 self.composition.composing(),
                 self.focused,
-                &self.answers().map_or_else(|| "Write a prompt".to_owned(), |name| format!("Answer {name}")),
+                &match (self.answers(), self.targets.as_slice()) {
+                    (Some(name), _) => format!("Answer {name}"),
+                    (None, []) => "Write a prompt".to_owned(),
+                    (None, _) => format!("Write to {}", self.target_label()),
+                },
             ))
             .when(self.focused, |field| field.child(input_handler(cx)));
         panel = panel.child(div().flex().flex_shrink(1.).min_h(chrome.px(LINE)).items_start().child(target).child(field));
         let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
-            viewer.composer.dock_height = bounds.size.height.into();
+            viewer.composer.dock_height = Some(bounds.size.height.into());
             viewer.composer.dock_asks = !viewer.composer.asking.is_empty();
         });
         div()
@@ -2191,7 +2204,9 @@ impl Composer {
 
     fn asking_row(&self, one: &Asking, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let more = self.asking.len() - 1;
-        let id = one.id.clone();
+        let (id, answers) = (one.id.clone(), one.id.clone());
+        // What is typed goes to someone else, until this is pressed.
+        let elsewhere = !self.targets.contains(&one.id);
         div().flex().flex_none().h(chrome.px(ASKING)).items_center().gap(px(6.)).pl(px(INSET)).text_size(chrome.px(13.))
             .child(icons::NEEDS_YOU.draw(chrome.px(16.), STALE))
             .child(div().flex_none().max_w(gpui::relative(0.3)).truncate().font_weight(gpui::FontWeight::MEDIUM).text_color(rgb(STALE))
@@ -2199,6 +2214,15 @@ impl Composer {
             .child(div().min_w_0().truncate().child(one.says.clone()))
             .children((more > 0).then(|| div().flex_none().text_color(rgb(MUTED)).child(format!("+{more}"))))
             .child(div().flex_1())
+            .children(elsewhere.then(|| small_button("Answer", chrome).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
+                    if viewer.press_panel(event, window, cx) {
+                        viewer.focus_composer(window, cx);
+                        viewer.composer.target_only(&answers);
+                    }
+                }),
+            )))
             .child(small_button("Go to", chrome).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
@@ -2233,8 +2257,10 @@ impl Composer {
 
     fn chip(token: &Staged, index: usize, expanded: bool, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let order = token.order;
-        let detail = if token.excerpt.is_empty() {
-            token.location.clone()
+        // A note goes by its first line, and says no more: its text is Markdown.
+        let named = token.kind == Kind::Note.as_str() && !token.title.is_empty();
+        let detail = if named || token.excerpt.is_empty() {
+            if token.location == token.title { String::new() } else { token.location.clone() }
         } else if token.location == token.object {
             token.excerpt.clone()
         } else {
@@ -2252,14 +2278,14 @@ impl Composer {
             .bg(rgb(RAISED))
             .text_size(chrome.px(11.))
             .child(div().min_w_0().truncate().child(token.label.clone()))
-            .child(
+            .children((expanded || !detail.is_empty()).then(|| {
                 div()
                     .min_w_0()
                     .truncate()
                     .when(expanded, |detail| detail.flex_1())
                     .text_color(rgb(MUTED))
-                    .child(clip(&detail, 48)),
-            )
+                    .child(clip(&detail, 48))
+            }))
             .child(
                 div()
                     .id(("composer-chip", index))
@@ -3749,6 +3775,10 @@ impl super::Viewer {
         if self.composer.remove_last_mention() {
             cx.notify();
         }
+    }
+
+    pub(super) fn has_mentions(&self) -> bool {
+        !self.composer.tokens.is_empty()
     }
 
     pub(super) fn clear_staged_mentions(&mut self, cx: &mut Context<Self>) {

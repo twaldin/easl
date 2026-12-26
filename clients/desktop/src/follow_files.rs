@@ -6,7 +6,7 @@ use gpui::{Context, Div, MouseButton, Task, div, prelude::*, px};
 use std::time::{Duration, Instant};
 
 /// How high the strip is at 100%.
-pub(super) const STRIP: f64 = 22.;
+pub(in crate::viewer) const STRIP: f64 = 22.;
 const HOLD: Duration = Duration::from_secs(10);
 pub(super) const FLASH: Duration = Duration::from_secs(3);
 
@@ -169,7 +169,7 @@ pub(in crate::viewer) fn follow_deletion(scene: &Scene, terminal: &str) -> Optio
 
 impl Viewer {
     pub(in crate::viewer) fn follow_terminal(&self) -> Option<&BoardObject> {
-        if self.drawer || self.draining_current_board() || self.edits.busy() { return None; }
+        if self.drawer || self.draining_current_board() { return None; }
         self.follow_terminal_in(crate::viewer::editable(&self.availability, &self.scene)?)
     }
 

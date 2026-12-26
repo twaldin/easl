@@ -17,7 +17,7 @@ import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 from prove_work_panel_x11 import SCREEN, Proof
 from prove_x11 import (SIGNALS, LiveWire, ask, card, interrupts, isolate, match, object_on, record, require, rpc,
-                       save_json, seed, software_display)
+                       save_json, seed, software_display, until)
 
 # The title bar of a tile, with the edge above it.
 HEADER = 27
@@ -167,7 +167,7 @@ def with_keys(proof):
     stored = proof.answered(id, option="later", note="after 4 more tests")
     # The controls of a title bar lie over what it says at the right.
     proof.window.xdo("mousemove", "--window", proof.window.id, left + 230, top + 60)
-    proof.tile(id, "Answered", "Wait for Friday", without=["Ship it tonight"])
+    proof.tile(id, "Answered by you", "Wait for Friday", without=["Ship it tonight"])
     proof.shot("answered")
     require(len(proof.writes()) == before + 1, "one answer went more than once")
     proof.case("keyboard", answer=stored)
@@ -242,8 +242,14 @@ def journey(box, viewer, easld, receipt, save):
                 dismissed(proof)
                 proof.press("Escape", "2")
                 middle = [n // 2 for n in SCREEN]
-                proof.look("the board at 25%", lambda: (middle[0] - 200, middle[1] - 120, middle[0], middle[1]),
-                           "Wrong Which")
+
+                def small():
+                    image = proof.window.capture().crop((middle[0] - 200, middle[1] - 120, middle[0], middle[1]))
+                    red, green = (sum(rgb[a] - max(rgb[b], rgb[c]) >= 30 for rgb in image.getdata())
+                                  for a, b, c in ((0, 1, 2), (1, 0, 2)))
+                    require(red and green, "a question at 25% does not show that its answer is wrong, and the right one")
+
+                until("the board at 25%", proof.window.process, small)
                 proof.shot("overview")
             except AssertionError:
                 proof.shot("failed")
@@ -257,7 +263,7 @@ def main():
     for name in ("viewer", "easld", "out", "scratch-parent"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for name in ("viewer", "easld", "out", "scratch_parent"):
         if not getattr(args, name).is_absolute():

@@ -258,6 +258,19 @@ pub(super) struct Emulator {
     complete: Option<Snapshot>,
     /// Its size is that of another viewer's terminal.
     pub(super) guest: bool,
+    /// Nothing but text has come yet. So zmx begins with the lines above the screen, if there are any.
+    history: bool,
+    under: Under,
+}
+
+/// What this viewer knows of the lines under the screen of a program that has one of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Under {
+    /// No text has come yet.
+    Blank,
+    /// Nothing: the program had it already, and zmx tells only what is in sight.
+    Unknown,
+    Known,
 }
 
 impl Emulator {
@@ -277,7 +290,18 @@ impl Emulator {
             region: None,
             complete: None,
             guest: false,
+            history: true,
+            under: Under::Blank,
         }
+    }
+
+    /// Whether the program has just left its own screen for lines that this viewer never got.
+    pub(super) fn lacks_lines(&mut self) -> bool {
+        let lacks = self.under == Under::Unknown && !self.screen().alternate_screen();
+        if lacks {
+            self.under = Under::Known;
+        }
+        lacks
     }
 
     pub(super) fn screen(&self) -> &Screen {
@@ -290,6 +314,11 @@ impl Emulator {
 
     pub(super) fn callbacks(&self) -> &Host {
         self.parser.callbacks()
+    }
+
+    /// What the program asks of its keys now.
+    pub(super) fn keys(&self) -> KeyModes {
+        self.callbacks().modes(self.screen()).keys
     }
 
     /// The text that the program put on the clipboard since the last call.
@@ -335,6 +364,7 @@ impl Emulator {
             status: Status::Ready,
             screen: Arc::new(VisibleScreen::read(screen, host.modes(screen), &self.looks)),
             cwd: host.cwd.clone(),
+            title: host.title.clone(),
             bell: host.bell,
             scrollback,
             max_scrollback,
@@ -408,6 +438,9 @@ impl Emulator {
         if run.is_empty() {
             return;
         }
+        if self.under == Under::Blank {
+            self.under = if self.screen().alternate_screen() { Under::Unknown } else { Under::Known };
+        }
         let Some(end) = run.iter().rposition(|&byte| byte >= b' ' && byte != 0x7f) else {
             return self.parser.process(run);
         };
@@ -461,6 +494,15 @@ impl Emulator {
         let body = &sequence[2..];
         let private = body.first().is_some_and(|byte| (b'<'..=b'?').contains(byte));
         let mut restore = false;
+        if self.history && last != b'm' {
+            self.history = false;
+            if last == b'J' && body == b"2" {
+                // zmx clears the screen after them, for what the screen shows. The last of them are
+                // still on it.
+                let (row, _) = self.screen().cursor_position();
+                self.parser.process(format!("\x1b[{}S", row + 1).as_bytes());
+            }
+        }
         if private {
             if body[0] == b'?' && matches!(last, b'h' | b'l') {
                 for mode in body[1..].split(|&byte| byte == b';').map(number) {
@@ -780,6 +822,7 @@ impl Flags {
 pub(super) struct Host {
     input: InputSender,
     pub(super) cwd: Option<Arc<str>>,
+    title: Option<Arc<str>>,
     bell: Option<Instant>,
     copied: Copied,
     kitty: [Flags; 2],
@@ -803,6 +846,7 @@ impl Host {
             commands: Commands::default(),
             history,
             cwd: None,
+            title: None,
             bell: None,
             copied: Copied::default(),
             kitty: Default::default(),
@@ -824,6 +868,7 @@ impl Host {
         let fresh = Self::new(self.input.clone(), self.history);
         *self = Self {
             cwd: self.cwd.take(),
+            title: self.title.take(),
             bell: self.bell,
             copied: std::mem::take(&mut self.copied),
             commands: std::mem::take(&mut self.commands),
@@ -884,9 +929,26 @@ impl Host {
     }
 }
 
+/// What a program's `title` says. A shell's, which says where it is, is the name of the folder.
+fn title_of(title: &str) -> Option<&str> {
+    let title = title.trim();
+    let place = title.split_once(':').filter(|(who, _)| who.contains('@') && !who.contains(char::is_whitespace));
+    let path = place.map_or(title, |(_, path)| path.trim_start());
+    let title = if path.starts_with(['/', '~']) { path.trim_end_matches('/').rsplit('/').next()? } else { title };
+    (!title.is_empty()).then_some(title)
+}
+
 impl vt100::Callbacks for Host {
     fn audible_bell(&mut self, _: &mut Screen) {
         self.bell = Some(Instant::now());
+    }
+
+    fn set_window_title(&mut self, _: &mut Screen, title: &[u8]) {
+        let title = String::from_utf8_lossy(title);
+        let title = title_of(&title);
+        if self.title.as_deref() != title {
+            self.title = title.map(Arc::from);
+        }
     }
 
     /// OSC 52. A program may only write: what the clipboard holds is not its own.
@@ -1056,6 +1118,17 @@ mod tests {
         String::from_utf8(std::iter::from_fn(|| sent.try_recv()).flatten().collect()).unwrap()
     }
 
+    #[test]
+    fn a_viewer_that_came_while_a_program_had_its_own_screen_lacks_the_lines_under_it() {
+        for (attached, lacks) in [("\x1b[?1h\x1b[?1049h\x1b[?2004hother\x1b[1;6H", true), ("hi\x1b[2;1H\x1b[0m\x1b[?1049hother", false)] {
+            let (mut terminal, _) = terminal();
+            terminal.process(attached.as_bytes());
+            assert!(!terminal.lacks_lines());
+            terminal.process(b"\x1b[?1049lback");
+            assert_eq!([(); 2].map(|()| terminal.lacks_lines()), [lacks, false], "{attached:?}");
+        }
+    }
+
     /// What a terminal answers to `bytes`, which may come in one read or in many.
     fn answers(bytes: &str) -> String {
         let (mut whole, answered) = terminal();
@@ -1077,6 +1150,26 @@ mod tests {
 
     fn shown(terminal: &mut Emulator) -> Arc<VisibleScreen> {
         terminal.snapshot().screen
+    }
+
+    #[test]
+    fn an_attachment_has_all_lines_of_the_session_once() {
+        // As zmx 0.8.1 sends them: those above the screen, a clear, the screen and the modes.
+        let lines = |from: usize, to: usize| (from..to).map(|n| format!("\x1b[32mline {n}\x1b[0m")).collect::<Vec<_>>().join("\r\n");
+        for above in [1, 3, 4, 5, 30] {
+            let dump = format!("{}\x1b[2J\x1b[H\x1b[0m{}\x1b[?2004h\x1b[4;8H", lines(0, above), lines(above, above + 4));
+            for size in [1, 7, dump.len()] {
+                let mut terminal = terminal().0;
+                for read in dump.as_bytes().chunks(size) {
+                    terminal.process(read);
+                }
+                // What a program clears later is gone.
+                terminal.process(b"\r\nnext\x1b[H\x1b[2Jlast");
+                let all = Tail::read(terminal.screen_mut(), usize::MAX, 50).lines;
+                let expected: Vec<_> = (0..=above).map(|n| format!("line {n}")).chain(["last".into()]).collect();
+                assert_eq!(all, expected, "{above} lines in reads of {size}");
+            }
+        }
     }
 
     #[test]
@@ -1321,5 +1414,11 @@ mod tests {
     fn the_bell_rings_and_a_title_that_ends_with_it_does_not() {
         assert!(after("\x1b]0;title\x07\x1b]2;other\x1b\\").snapshot().bell.is_none());
         assert!(after("\x07").snapshot().bell.is_some());
+        for (said, title) in [
+            ("easl: tests", Some("easl: tests")), ("ann@pc: ~/src/shop", Some("shop")), ("ann@pc:/srv/www/", Some("www")),
+            ("~/src/shop", Some("shop")), ("ann@pc: ~", Some("~")), ("vim notes.md", Some("vim notes.md")), (" ", None),
+        ] {
+            assert_eq!(after(&format!("\x1b]2;{said}\x07")).snapshot().title.as_deref(), title, "{said}");
+        }
     }
 }

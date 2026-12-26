@@ -13,8 +13,8 @@ import sys
 sys.dont_write_bytecode = True
 
 from prove_m12_x11 import Replay
-from prove_x11 import (config_dir, TERMINAL_PROMPT, Window, interrupts, isolate, owned_terminal_board, record,
-                       require, software_display, terminal_glyphs, until)
+from prove_x11 import (config_dir, TERMINAL_PROMPT, Window, interrupts, isolate, match, owned_terminal_board, record,
+                       require, rpc, software_display, terminal_glyphs, until)
 
 PLAIN, DIM = (200, 120, 40), (110, 70, 30)
 # Prints what it is sent, and does what some of the keys say.
@@ -85,7 +85,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     config, bindir = box.home / "desktop-config", box.home / ".local/bin"
     config_dir(config)
     bindir.mkdir(parents=True)
-    (bindir / "zmx").symlink_to(zmx)
+    # Slow once there is a file `slow`, as zmx is on a busy machine.
+    slow = box.home / "slow"
+    (bindir / "zmx").write_text(f'#!/bin/sh\n[ ! -e "{slow}" ] || sleep 2\nexec "{zmx}" "$@"\n')
+    (bindir / "zmx").chmod(0o700)
     (box.cwd / "probe.py").write_text(PROGRAM)
     ghostty = Path(box.env["XDG_CONFIG_HOME"]) / "ghostty"
     ghostty.mkdir(parents=True)
@@ -147,9 +150,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 require(row is not None, "the program's blocks do not show")
                 run = [col for col in range(x + 2, x + 200) if image.getpixel((col, row)) == PLAIN]
                 down = [r for r in range(row, row + 60) if image.getpixel((x + 12, r)) == PLAIN]
-                require(len(run) % 6 == 0 and run[-1] - run[0] == len(run) - 1, f"gaps between blocks: {run}")
-                require(len(down) % 2 == 0 and down[-1] - down[0] == len(down) - 1, f"gaps between rows: {down}")
-                return run[0], row, len(run) // 6, len(down) // 2
+                require(run[-1] - run[0] == len(run) - 1, f"gaps between blocks: {run}")
+                require(down[-1] - down[0] == len(down) - 1, f"gaps between rows: {down}")
+                # A cell can have half a pixel.
+                return run[0], row, len(run) / 6, len(down) / 2
 
             left, top, cw, ch = proof.wait("blocks meet on whole pixels", cells)
 
@@ -285,6 +289,25 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 press("a key here", "x", b"x")
                 proof.wait("the program has the tile's grid", lambda: require(grid() == own, f"the grid is {grid()}"))
                 proof.shot("08-own-size", lambda image: drawn(image, 1))
+
+            # A click on a terminal that attaches again, as after a change of boards, and what is typed right after it.
+            def switch(name, shows):
+                proof.press("b")
+                proof.type(name)
+                proof.press("Return")
+                proof.wait(f"board {name}", lambda: require(
+                    match(win.capture().getpixel((x + w // 2, y + 13)), "header") == shows, f"{name} does not show"))
+
+            proof.click(x + w + 20, y + h + 60)
+            other_root = box.home / "second"
+            other_root.mkdir()
+            rpc(endpoint, "board.open", root=str(other_root))
+            switch("second", False)
+            slow.touch()
+            switch(box.cwd.name, True)
+            win.xdo("mousemove", "--window", win.id, x + w // 2, y + h - 40, "click", 1, "type", "my text")
+            hears("typed after the click on a terminal that attaches", b"my text")
+            slow.unlink()
             proof.click(x + w + 20, y + h + 60)
             proof.window.quit()
 
@@ -294,7 +317,7 @@ def main():
     for name in ("viewer", "easld", "zmx", "out", "scratch-parent"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for name in ("viewer", "easld", "zmx", "out", "scratch_parent"):
         if not getattr(args, name).is_absolute():

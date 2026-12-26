@@ -560,7 +560,7 @@ def main():
     for name in ("viewer", "easld", "out", "scratch-parent"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for name in ("viewer", "easld", "out", "scratch_parent"):
         if not getattr(args, name).is_absolute():

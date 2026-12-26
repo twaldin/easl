@@ -1,5 +1,5 @@
 use super::board_picture::State;
-use super::Viewer;
+use super::{Viewer, tile_notice::Notice};
 use easl_desktop::{
     BoardObject, Frame, Kind, Link, ImagePreview, PreviewError, Scene, TransportError,
     image_original, image_preview, tile_render_preview,
@@ -48,10 +48,8 @@ pub(super) enum Art {
     Static,
     /// The preview, and how many points each of its pixels spans at most, at 100%.
     Preview(Arc<RenderImage>, f32),
-    /// Why the host sent no preview of a file it could read.
-    Fallback(&'static str),
-    /// Why the image cannot show: its file is missing or unreadable, or its preview failed.
-    Failed(&'static str),
+    /// The image cannot show, and its tile says why.
+    Failed,
     /// What the viewer drew of a page or a video itself, and what to say of it.
     Local(Option<Arc<RenderImage>>, Option<gpui::SharedString>),
 }
@@ -66,7 +64,7 @@ fn failure(error: &PreviewError) -> &'static str {
         PreviewError::Transport(TransportError::Server { code, .. }) => match code.as_str() {
             "unreadable" => "Image file unreadable",
             "too_large" => "Image file too large",
-            "refused" => "Image path refused",
+            "refused" => "Not a file in the board's folder",
             _ => UNAVAILABLE,
         },
         _ => UNAVAILABLE,
@@ -171,6 +169,17 @@ impl Entry {
             && !self.missing
             && ((self.original_tiers | self.unavailable_tiers) & tier) == 0
             && (self.again || self.image.as_ref().is_none_or(|(cached, _)| *cached < tier))
+    }
+
+    /// What is wrong with its file, or with all that there is of it here.
+    fn trouble(&self) -> Option<&'static str> {
+        match self.failure {
+            _ if self.missing => Some(MISSING),
+            // A smaller one that shows is good.
+            UNAVAILABLE if self.image.is_some() => None,
+            failure if self.unavailable_tiers != 0 => Some(failure),
+            _ => (self.original_tiers != 0 && self.image.is_none()).then_some(NO_PREVIEW),
+        }
     }
 
     fn matches(&self, object: &BoardObject) -> bool {
@@ -293,9 +302,7 @@ impl Cache {
         let art = match &entry.image {
             Some((_, image)) => Art::Preview(Arc::clone(image), entry.span),
             None if rendered(&object.kind) => Art::Static,
-            None if entry.missing => Art::Failed(MISSING),
-            None if (entry.unavailable_tiers & tier) != 0 => Art::Failed(entry.failure),
-            None if entry.original_tiers != 0 => Art::Fallback(NO_PREVIEW),
+            None if entry.missing || (entry.unavailable_tiers & tier) != 0 || entry.original_tiers != 0 => Art::Failed,
             None => Art::Static,
         };
         (art, entry.wants(tier))
@@ -522,6 +529,14 @@ impl Images {
             *tier = 0;
         }
         true
+    }
+
+    /// Why the tile of `object` does not show its image, or still shows what that was.
+    pub(super) fn notice(&self, object: &BoardObject) -> Option<Notice> {
+        let entry = self.cache.entries.get(&object.id).filter(|entry| entry.pending.is_none() && entry.matches(object))?;
+        let says = entry.trouble()?;
+        let notice = if says == NO_PREVIEW { Notice::empty(says) } else { Notice::broken(says) };
+        Some(notice.about(object.media_path.clone()).retry().over(entry.image.is_some()))
     }
 
     pub(super) fn begin(&mut self) -> bool {

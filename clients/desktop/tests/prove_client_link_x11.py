@@ -599,7 +599,7 @@ def main():
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--bun", type=Path, default=shutil.which("bun"), help="runs the easl CLI and the agent hooks")
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for name in ("viewer", "easld", "zmx", "out", "scratch_parent", "bun"):
         path = getattr(args, name)

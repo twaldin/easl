@@ -22,15 +22,15 @@ const FILE: &str = "settings.json";
 const BYTES: u64 = 1 << 20;
 
 #[cfg(target_os = "macos")]
-const MONO: &str = "Menlo";
+pub(crate) const MONO: &str = "Menlo";
 #[cfg(target_os = "windows")]
-const MONO: &str = "Consolas";
+pub(crate) const MONO: &str = "Consolas";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const MONO: &str = "JetBrains Mono";
+pub(crate) const MONO: &str = "JetBrains Mono";
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-const UI: &str = ".SystemUIFont";
+pub(crate) const UI: &str = ".SystemUIFont";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const UI: &str = "Inter";
+pub(crate) const UI: &str = "Inter";
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -54,6 +54,8 @@ pub(crate) struct Settings {
     pub(crate) updates: Option<bool>,
     /// Answers what agents ask of the app that shows their board, unless `false`.
     pub(crate) serve_agents: Option<bool>,
+    /// The folders whose boards keep no pictures of pages on this machine.
+    pub(crate) no_pictures: Vec<PathBuf>,
     /// The file these came from, with the keys that this version does not know.
     #[serde(skip)]
     file: Map<String, Value>,
@@ -130,7 +132,7 @@ impl Default for Terminal {
             ghostty: true,
             font: None,
             fallbacks: Vec::new(),
-            font_size: 13.,
+            font_size: 14.,
             cursor: Cursor::default(),
             copy_on_select: false,
             clipboard_write: true,
@@ -401,8 +403,9 @@ pub(crate) fn ui_font() -> SharedString {
 
 /// The app's own fonts, as Linux has no one system font: each one's file, family, weight, style and bytes.
 #[cfg(target_os = "linux")]
-pub(crate) const FONTS: [(&str, &str, u16, &str, &[u8]); 8] = [
+pub(crate) const FONTS: [(&str, &str, u16, &str, &[u8]); 9] = [
     ("Inter-Regular.ttf", UI, 400, "normal", include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+    ("Inter-Italic.ttf", UI, 400, "italic", include_bytes!("../assets/fonts/Inter-Italic.ttf")),
     ("Inter-Medium.ttf", UI, 500, "normal", include_bytes!("../assets/fonts/Inter-Medium.ttf")),
     ("Inter-SemiBold.ttf", UI, 600, "normal", include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
     ("JetBrainsMono-Regular.ttf", MONO, 400, "normal", include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),
@@ -605,7 +608,7 @@ mod tests {
         assert_eq!((settings.terminal.cursor, settings.terminal.font_size), (Cursor::Bar, 15.));
         let file: Value = serde_json::from_slice(&fs::read(dir.path().join(FILE)).unwrap()).unwrap();
         assert_eq!(file, json!({"later": {"a": [1]}, "terminal": {"cursor": "bar", "fontSize": 15}}));
-        assert_eq!(write(dir.path(), vec![(&["terminal", "fontSize"], None)]).unwrap().terminal.font_size, 13.);
+        assert_eq!(write(dir.path(), vec![(&["terminal", "fontSize"], None)]).unwrap().terminal.font_size, 14.);
 
         fs::write(dir.path().join(FILE), r#"{"theme": "graphite","#).unwrap();
         assert!(write(dir.path(), vec![(&["theme"], Some(json!("black")))]).is_err());
@@ -692,7 +695,7 @@ mod tests {
         let all = settings("{}");
         let Terminal { font, fallbacks, font_size, cursor, copy_on_select, clipboard_write, .. } = &all.terminal;
         assert_eq!((font.as_deref(), fallbacks.as_slice()), (Some("Some Mono"), &["Some Icons".into()][..]));
-        assert_eq!((*font_size, *cursor, *copy_on_select, *clipboard_write), (13., Cursor::Bar, true, false));
+        assert_eq!((*font_size, *cursor, *copy_on_select, *clipboard_write), (14., Cursor::Bar, true, false));
         assert_eq!((color(&all, 1), color(&all, 2), color(&all, 3)), (0xff0000, 0x00ff00, palette::ANSI[3]));
         assert_eq!((all.terminal_colors.ink, all.terminal_colors.paper), (INK, 0x101010));
         assert_eq!(all.typed(&enter, true), Some(&b"\n"[..]));

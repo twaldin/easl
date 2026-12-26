@@ -17,9 +17,9 @@ sys.dont_write_bytecode = True
 from prove_attention_x11 import AttentionWire
 from prove_m6_x11 import screen_rect, selection_at
 from prove_x11 import (
-    COLORS, DOCK_INSET, MENU_COMMANDS, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, bright_pixels, canvas_outline,
-    changes_git, dock_span, frame, identical, interrupts, isolate, lengthen, match, owned_terminal_board,
-    owned_terminal_pid, quiet, record, require, rpc, runs, setup_scope, sha256, software_display, switcher_state, tab_chips,
+    COLORS, DOCK_INSET, MenuBar, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, canvas_outline,
+    changes_git, dock_span, frame, go_to_state, identical, interrupts, isolate, lengthen, match, owned_terminal_board,
+    owned_terminal_pid, quiet, record, require, rpc, runs, setup_scope, sha256, software_display, tab_chips,
     terminal_glyphs, until, prompt_dock_top, walkthrough_stop_pixels,
 )
 
@@ -28,9 +28,6 @@ MARKDOWN = "# West ledger\n\n- **Alpha**\n- `beta`\n"
 HIDE = "ctrl+alt+y"
 LEAVE = "ctrl+shift+Escape"
 TRAY_WRITES = {"tray.stage", "tray.unstage", "tray.drain", "tray.commit"}
-# Each menu in the footer: its place, how many of its commands fit over the footer at once, and the row of each command.
-MENU = {name: (index, min(len(MENU_COMMANDS[name]), 23), {label: row for row, label in enumerate(MENU_COMMANDS[name])})
-        for index, name in enumerate(("Easl", "File", "Edit", "View", "Board"))}
 
 
 def fixtures(box):
@@ -115,7 +112,12 @@ class Replay:
         self.initial = self.objects()
 
     def wait(self, label, check):
-        return until(label, self.window.process, check)
+        try:
+            return until(label, self.window.process, check)
+        except AssertionError:
+            if self.window.process.poll() is None:
+                self.window.capture().save(self.box.out / "failed-wait.png")
+            raise
 
     def press(self, *keys):
         self.window.xdo("key", "--delay", 45, *keys)
@@ -168,7 +170,7 @@ class Replay:
     def footer(self, image):
         y = self.window.canvas_height
         # Right of the menus.
-        return image.crop((368, y + 24, self.window.width - 8, self.window.height - 1))
+        return image.crop((322, y + 24, self.window.width - 8, self.window.height - 1))
 
     def notice(self, label, action):
         baseline = self.footer(self.window.capture())
@@ -181,41 +183,11 @@ class Replay:
         self.shot(label, check)
 
     def menu(self, name, action, label=None):
-        index, count, row = MENU[name]
-        win = self.window
-        left = 8 + 44 * index
-        self.click(left + 22, win.height - 10)
-
-        def rows(image):
-            bottom = win.canvas_height - 5
-            top = bottom - 8
-            require(match(image.getpixel((left + 3, top)), "floating"), f"{name} menu is closed")
-            while top > 0 and match(image.getpixel((left + 3, top - 1)), "floating"):
-                top -= 1
-            bands = []
-            for y in range(top, bottom):
-                if bright_pixels(image, (left + 12, y, left + 170, y + 1)) >= 3:
-                    if not bands or y - bands[-1][1] > 4:
-                        bands.append([y, y])
-                    else:
-                        bands[-1][1] = y
-            found = [(a + b) // 2 for a, b in bands]
-            require(len(found) == count, f"expected {count} commands in {name}, found {found}")
-            return dict(rows=found, command=action)
-
-        if name == "View":
-            self.wait("View menu opened", lambda: rows(win.capture()))
-            win.xdo("mousemove", "--window", win.id, left + 50, win.canvas_height - 20,
-                    "click", "--repeat", 8, 5)
-            quiet(win.process)
-
+        menus = MenuBar(self.window)
+        _, sub = menus.go(name, action)
         if label:
-            self.shot(label, rows)
-            opened = self.receipt["frames"][label]
-        else:
-            opened = self.wait(f"{name} menu", lambda: rows(win.capture()))
-        # View is at its end by now.
-        self.click(left + 50, opened["rows"][row[action] - (len(row) if name == "View" else 0)])
+            self.shot(label, lambda image: dict(row=menus.lit(image, sub), command=action))
+        self.press("Return")
 
     def clip(self):
         result = self.box.run("xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out", env=self.window.env)
@@ -229,7 +201,7 @@ class Replay:
         self.wait("system clipboard text", check)
 
     def expect_ids(self, ids):
-        self.menu("Board", "Copy Object ID")
+        self.menu("Object", "Copy Object ID")
 
         def check():
             got = self.clip().splitlines()
@@ -270,7 +242,7 @@ class Replay:
         whole = self.expect_ids(self.notes)
         self.click_tile(self.outer, header=True)
         parent = self.expect_ids({self.outer})
-        self.menu("Board", "Enter Group")
+        self.menu("Object", "Enter Group")
         self.press("ctrl+a")
         self.shot("03-entered-select-all", self.selected)
         active = self.expect_ids({self.direct})
@@ -285,18 +257,18 @@ class Replay:
         self.marquee(self.outer)
         self.shot("04-entered-marquee", self.selected)
         enclosed = self.expect_ids({self.direct, self.inner})
-        self.menu("View", "Exit Group")
+        self.menu("Object", "Exit Group")
         self.press("ctrl+a")
         self.expect_ids(self.notes)
         self.press("Home")
         self.camera = home
         self.click_tile(self.outer, header=True)
-        self.menu("Board", "Enter Group")
+        self.menu("Object", "Enter Group")
         self.press("ctrl+a", HIDE, "ctrl+o")
 
         def chrome(image, *, hidden, modal):
             if modal:
-                require(switcher_state(win, image) is not None, "Code picker did not open")
+                require(go_to_state(win, image) is not None, "Code picker did not open")
             else:
                 require(match(image.getpixel((win.width // 2 - 185, 67)), "background"),
                         "Code picker still covers the board")
@@ -412,7 +384,7 @@ class Replay:
         cx, cy, cw, _ = self.rect(self.cover)
         overlap = (cx + cw - 40, cy + 15)
         self.shot("14-typing-chord-keeps-terminal-behind", lambda im: self.overlap(im, overlap, "header"))
-        self.menu("Board", "Bring to Front", "15-board-menu-while-typing")
+        self.menu("Object", "Bring to Front", "15-object-menu-while-typing")
 
         def raised():
             after = self.objects()
@@ -523,7 +495,7 @@ class Replay:
         baseline = self.objects()
         details = {}
         for label, query, code, text, min_width in (
-            ("23-code-not-found", "missing.txt:1", "not_found", "code source not found", 94),
+            ("23-code-not-found", "missing.txt:1", "not_found", "code source not found", 70),
             ("24-code-unreadable", "oversize.txt:1", "unreadable", "code source exceeds the 1 MiB range limit", 180),
         ):
             self.press("ctrl+o")
@@ -537,12 +509,11 @@ class Replay:
                     f"{query} did not get its own refusal: {reply}")
 
             def refused(image):
-                state = switcher_state(self.window, image)
-                require(state and len(state["rows"]) == 1 and state["focused"] == 0, "Code picker lost the rejected row")
-                left, _, right, _ = state["panel"]
-                top, bottom = state["rows"][0]
-                detail = image.crop((left + 15, (top + bottom) // 2 + 2, right - 18, bottom - 2))
-                diff = ImageChops.difference(detail, Image.new("RGB", detail.size, COLORS["focus"]))
+                state = go_to_state(self.window, image)
+                require(state and len(state["rows"]) == 1 and state["says"], f"Code picker lost the rejected row: {state}")
+                left, _, right, bottom = state["panel"]
+                detail = image.crop((left + 12, bottom - 28, right - 12, bottom - 6))
+                diff = ImageChops.difference(detail, Image.new("RGB", detail.size, COLORS["floating"]))
                 ink = diff.convert("L").point(lambda value: 255 if value > 35 else 0).getbbox()
                 require(ink and ink[2] - ink[0] >= min_width, f"Code detail is still generic or missing: {ink}")
                 return dict(picker=state, host_code=code, host_message=text, detail_width=ink[2] - ink[0])
@@ -604,7 +575,7 @@ def main():
     for flag in ("viewer", "easld", "zmx", "out"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.set_defaults(scratch_parent=Path("/tmp"), terminal=False, terminal_regressions=False,
-                        notes_only=False, changes_only=False, browser_only=False, html_video=False)
+                        notes_only=False, changes_only=False, browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "zmx", "out"):
         if not getattr(args, flag).is_absolute():

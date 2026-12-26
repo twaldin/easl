@@ -1,22 +1,23 @@
 //! Find: a palette over the board that lists the objects whose title, kind, ID, group, agent, or
 //! text holds what is typed, best first, and jumps to the one chosen.
 
-use super::{ChromeTextSize, LIST_ROW, SavedInput, Selection, Viewer, chrome_heading, editable, field, focus, list_row, modal, nav_history, no_rows, short_line};
-use super::canvas_edit::CodeCreation;
-use super::content_links::{explicit_file_line, resolved};
+#[path = "go_to.rs"]
+mod go_to;
+
+use super::{ChromeTextSize, LIST_ROW, Viewer, chrome_heading, field, focus, list_row, modal, nav_history, no_rows, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::{MUTED, rgb};
 use crate::text_input::{Commit, Composition, Edit, Key, LINE, TextInput, Waiting};
-use easl_desktop::{
-    Ask, Asked, BoardObject, Camera, CodeLocation, EditAction, Frame, Kind, Scene, TransportError,
-};
+use easl_desktop::{Ask, Asked, BoardObject, Kind, Scene};
+pub(super) use go_to::BoardFiles;
+use go_to::{GoTo, Target};
 use gpui::{
-    AnyElement, Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollStrategy,
+    AnyElement, Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, ScrollStrategy,
     UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
 use std::collections::HashMap;
-use std::ops::{Range, RangeInclusive};
+use std::ops::Range;
 
 /// The most matches Find lists: plenty to choose from. It lays out only the rows in view.
 const ROWS: usize = 50;
@@ -28,7 +29,6 @@ const LIST_HEIGHT: f32 = 336.;
 const DETAIL_BYTES: usize = 400;
 /// How many rows the list shows whole: as far as Page Up and Page Down move the cursor.
 const PAGE: usize = (LIST_HEIGHT / (LIST_ROW + ROW_GAP)) as usize;
-
 
 /// What Find matches an object by, folded by `fold`: its title, and the rest of what it says but the
 /// titles of the groups it is a member of, which it matches by those groups' own entries, and a
@@ -85,8 +85,11 @@ enum FindKey {
     /// once the next key composes a character with it.
     Input,
     Close,
-    /// Enter, which chooses the cursor's row ([`Find::choose`]).
-    Choose,
+    /// Enter, which chooses the cursor's row ([`Find::choose`]), or with Ctrl or Cmd opens its file in a
+    /// tile beside the selected one.
+    Choose { beside: bool },
+    /// Tab, which completes a path in Go to, or moves on.
+    Tab { back: bool },
     /// Copy: this text goes on the clipboard.
     Copy(String),
     /// Cut: this text goes on the clipboard, or else back to the query where it waits as this
@@ -94,69 +97,6 @@ enum FindKey {
     Cut(String, u64),
     /// Ctrl+V or Cmd+V, which reads the clipboard for this paste.
     Paste(u64),
-}
-
-struct GoTo {
-    prior: Option<SavedInput>,
-    files: Files,
-    code: CodeOpening,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Files {
-    Disabled,
-    LineOnly,
-    Picker,
-}
-
-#[derive(Default)]
-enum CodeOpening {
-    #[default]
-    Idle,
-    Checking { request: u64, check: CodeCheck },
-    Creating { epoch: u64, camera: Camera, selection: Selection, viewport: Frame },
-    Unavailable(Option<String>),
-    UpgradeHost,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CodeCheck {
-    Initial,
-    Refresh,
-    FindWinner,
-}
-
-impl CodeOpening {
-    fn detail(&self) -> &str {
-        match self {
-            Self::Idle => "Code",
-            Self::Checking { .. } | Self::Creating { .. } => "Opening…",
-            Self::Unavailable(reason) => reason.as_deref().unwrap_or("Unavailable"),
-            Self::UpgradeHost => "Unavailable. Upgrade the host.",
-        }
-    }
-}
-
-enum Destination {
-    Tile(String),
-    Code(String, Option<RangeInclusive<usize>>),
-}
-
-fn code_picker_source(query: &str) -> Option<(&str, Option<RangeInclusive<usize>>)> {
-    let (path, suffix) = query.split_once(':').map_or((query, None), |(path, suffix)| (path, Some(suffix)));
-    if path.trim().is_empty() || path.contains(char::is_control) {
-        return None;
-    }
-    let Some(suffix) = suffix else { return Some((path, None)) };
-    let (first, last) = suffix.split_once('-').unwrap_or((suffix, suffix));
-    fn line(text: &str) -> Option<usize> {
-        if !text.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        text.parse().ok()
-    }
-    let (first, last) = (line(first)?, line(last)?);
-    (first > 0 && last >= first).then_some((path, Some(first..=last)))
 }
 
 pub(super) struct Find {
@@ -180,9 +120,10 @@ pub(super) struct Find {
     /// How many objects match in all.
     found: usize,
     cursor: usize,
-    /// Enter chose the cursor's row while a paste, or a Cut's text, waited to land in the query,
-    /// which may change what matches: the row is chosen once nothing waits ([`Self::chosen`]).
-    choosing: bool,
+    /// Enter chose the cursor's row, `true` beside the selected tile, while a paste, or a Cut's text,
+    /// waited to land in the query, which may change what matches, or while Go to had nothing to choose
+    /// yet: the row is chosen once nothing waits ([`Self::chosen`]).
+    choosing: Option<bool>,
     scroll: UniformListScrollHandle,
 }
 
@@ -191,6 +132,11 @@ impl Drop for Find {
     fn drop(&mut self) {
         clipboard::abandon(self.session);
     }
+}
+
+/// Whether a press or an Enter with `mods` opens a file beside the selected tile: with Ctrl, or Cmd on macOS.
+fn beside(mods: Modifiers) -> bool {
+    if cfg!(target_os = "macos") { mods.platform && !mods.control } else { mods.control && !mods.platform }
 }
 
 /// What Find matches each of `scene`'s objects by: its title, and its kind, ID, agent, body, a
@@ -427,28 +373,33 @@ fn fold_into(folded: &mut String, text: &str) {
 
 impl Find {
     fn new(scene: &Scene) -> Self {
-        Self::with_mode(scene, None)
+        let mut find = Self::empty();
+        find.reindex(scene, None);
+        find
     }
 
-    fn with_mode(scene: &Scene, go_to: Option<GoTo>) -> Self {
-        let (entries, groups, askers) = Default::default();
-        let mut find = Self {
-            go_to,
+    fn with(go_to: GoTo) -> Self {
+        let mut find = Self::empty();
+        find.go_to = Some(go_to);
+        find
+    }
+
+    fn empty() -> Self {
+        Self {
+            go_to: None,
             query: TextInput::new(String::new(), LINE),
             waiting: Waiting::default(),
             composition: Composition::default(),
             session: 0,
-            entries,
-            groups,
-            askers,
+            entries: Vec::new(),
+            groups: Vec::new(),
+            askers: Vec::new(),
             matches: Vec::new(),
             found: 0,
             cursor: 0,
-            choosing: false,
+            choosing: None,
             scroll: UniformListScrollHandle::new(),
-        };
-        find.reindex(scene, None);
-        find
+        }
     }
 
     pub(super) fn is_go_to(&self) -> bool {
@@ -459,35 +410,16 @@ impl Find {
         self.go_to.as_ref().map(|_| self.session)
     }
 
-    fn code_picker(&self) -> bool {
-        self.go_to.as_ref().is_some_and(|mode| mode.files == Files::Picker)
-    }
-
-    fn source(&self, scene: &Scene) -> Option<(&str, Option<RangeInclusive<usize>>)> {
-        if scene.closed {
-            return None;
-        }
-        let query = self.query.text().trim();
-        if query.len() > 4096 {
-            return None;
-        }
-        match self.go_to.as_ref()?.files {
-            Files::Disabled => None,
-            Files::LineOnly => explicit_file_line(query).map(|(path, line)| (path, Some(line..=line))),
-            Files::Picker => code_picker_source(query),
+    /// Where the row leads.
+    fn destination(&self, scene: &Scene, row: usize) -> Option<Target> {
+        match &self.go_to {
+            Some(go_to) => go_to.target(row).cloned(),
+            None => Some(Target::Tile(scene.objects.get(self.matches.get(row)?.index)?.id.clone())),
         }
     }
 
-    fn destination(&self, scene: &Scene, row: usize) -> Option<Destination> {
-        if let Some(found) = self.matches.get(row) {
-            return Some(Destination::Tile(scene.objects[found.index].id.clone()));
-        }
-        let (path, range) = self.source(scene).filter(|_| row == 0)?;
-        Some(Destination::Code(path.into(), range))
-    }
-
-    fn resolve_tile<'a>(&self, scene: &'a Scene, id: &str) -> Option<&'a BoardObject> {
-        self.matches.iter().map(|found| &scene.objects[found.index]).find(|object| object.id == id)
+    fn count(&self) -> usize {
+        self.go_to.as_ref().map_or(self.matches.len(), GoTo::count)
     }
 
     /// The object under the cursor, in the scene that Find last matched.
@@ -499,10 +431,11 @@ impl Find {
     /// `scene` replaces the one that Find matched: it matches anew, with the cursor on the object
     /// `keep`, if it still matches.
     pub(super) fn reindex(&mut self, scene: &Scene, keep: Option<&str>) {
-        if !self.code_picker() {
+        // Go to lists more than the scene has: `Viewer::refresh_go_to`.
+        if self.go_to.is_none() {
             (self.entries, self.groups, self.askers) = entries(scene);
+            self.refilter(scene, keep);
         }
-        self.refilter(scene, keep);
     }
 
     /// The groups that the object of `entry` is a member of, by their indices among the scene's
@@ -513,15 +446,8 @@ impl Find {
 
     /// Matches the query: with none, every object, in reading order.
     fn refilter(&mut self, scene: &Scene, keep: Option<&str>) {
-        let source = self.source(scene).is_some();
-        if source || self.code_picker() {
-            self.matches.clear();
-            self.found = usize::from(source);
-            self.cursor = 0;
-            if source {
-                self.scroll.scroll_to_item(0, ScrollStrategy::Nearest);
-            }
-            return;
+        if self.go_to.is_some() {
+            return self.refilter_go_to();
         }
         let objects = &scene.objects;
         let query = fold(self.query.text().trim());
@@ -539,9 +465,6 @@ impl Find {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                if self.is_go_to() && objects[index].drawable_frame().is_none() {
-                    return None;
-                }
                 let rank = if query.is_empty() {
                     0
                 } else {
@@ -594,7 +517,7 @@ impl Find {
 
     fn query_changed(&mut self, scene: &Scene) {
         if let Some(go_to) = &mut self.go_to {
-            go_to.code = CodeOpening::Idle;
+            go_to.typed();
         }
         self.refilter(scene, None);
     }
@@ -623,7 +546,7 @@ impl Find {
         let Commit::Type(at, text) = commit else {
             return commit == Commit::Kept(true);
         };
-        self.choosing = false;
+        self.choosing = None;
         self.waiting.type_text(&mut self.query, at, &text);
         self.query_changed(scene);
         true
@@ -643,9 +566,9 @@ impl Find {
             .composition
             .mark(&self.query, range, text, selected, relative);
         if changed && !self.composition.is_empty() {
-            self.choosing = false;
+            self.choosing = None;
             if let Some(go_to) = &mut self.go_to {
-                go_to.code = CodeOpening::Idle;
+                go_to.typed();
             }
         }
         changed
@@ -679,11 +602,12 @@ impl Find {
     }
 
     /// Enter: the cursor's row, unless a paste, or a Cut's text, waits to land in the query,
-    /// which may change what matches: then Find waits for it, and chooses the cursor's row of what
-    /// matches once nothing waits ([`Self::chosen`]), unless another key comes first.
-    fn choose(&mut self, latch: impl FnOnce()) -> Option<usize> {
-        self.choosing = !self.waiting.is_empty();
-        if self.choosing {
+    /// which may change what matches, or Go to still waits for all that it can list: then Find waits
+    /// for it, and chooses the cursor's row of what matches once nothing waits ([`Self::chosen`]),
+    /// unless another key comes first.
+    fn choose(&mut self, beside: bool, latch: impl FnOnce()) -> Option<usize> {
+        self.choosing = self.waits().then_some(beside);
+        if self.choosing.is_some() {
             latch();
             None
         } else {
@@ -691,14 +615,18 @@ impl Find {
         }
     }
 
-    /// The row that an Enter which waited for the query chooses, now that nothing waits to land
-    /// in it, if one waited.
-    fn chosen(&mut self) -> Option<usize> {
-        if !self.choosing || !self.waiting.is_empty() {
+    fn waits(&self) -> bool {
+        !self.waiting.is_empty()
+            || self.go_to.as_ref().is_some_and(|go_to| go_to.count() == 0 && go_to.waits(self.query.text()))
+    }
+
+    /// The row that an Enter which waited chooses, now that nothing it waited for is to come, if one
+    /// waited, and whether beside the selected tile.
+    fn chosen(&mut self) -> Option<(usize, bool)> {
+        if self.waits() {
             return None;
         }
-        self.choosing = false;
-        Some(self.cursor)
+        Some((self.cursor, self.choosing.take()?))
     }
 
     /// What `stroke` does in Find, if it is Find's: it moves the cursor, or closes Find or chooses
@@ -708,18 +636,18 @@ impl Find {
         let mods = stroke.modifiers;
         let key = stroke.key.as_str();
         let (list, plain) = (!mods.control && !mods.platform, !mods.alt && !mods.shift);
-        if !(key == "enter" && list && plain) {
-            self.choosing = false;
+        if !(key == "enter" && plain) {
+            self.choosing = None;
         }
         match key {
             "p" | "n" if mods.control && !mods.platform && plain => self.step(key == "p"),
             "up" | "down" if list && plain => self.step(key == "up"),
             "pageup" | "pagedown" if list && plain => self.page(key == "pageup"),
-            "tab" if list && !mods.alt => self.step(mods.shift),
+            "tab" if list && !mods.alt => return Some(FindKey::Tab { back: mods.shift }),
             "escape" if list && plain => return Some(FindKey::Close),
-            "enter" if list && plain => {
+            "enter" if plain && (list || self.is_go_to() && beside(mods)) => {
                 self.composition.unmark();
-                return Some(FindKey::Choose);
+                return Some(FindKey::Choose { beside: !list });
             }
             _ => {
                 let edit = match self.query.key(stroke) {
@@ -742,8 +670,8 @@ impl Find {
                         let replaces = !self.query.selection().is_empty();
                         let id = self.waiting.paste(&mut self.query);
                         if !replaces {
-                            if let Some(mode) = &mut self.go_to {
-                                mode.code = CodeOpening::Idle;
+                            if let Some(go_to) = &mut self.go_to {
+                                go_to.typed();
                             }
                             return Some(FindKey::Paste(id));
                         }
@@ -772,26 +700,27 @@ impl Find {
     }
 
     fn step(&mut self, previous: bool) {
-        let count = self.matches.len();
+        let count = self.count();
         if count != 0 {
-            self.cursor = (self.cursor + if previous { count - 1 } else { 1 }) % count;
-            self.scroll
-                .scroll_to_item(self.cursor, ScrollStrategy::Nearest);
+            self.go_to_row((self.cursor + if previous { count - 1 } else { 1 }) % count);
         }
     }
 
     /// Moves the cursor a page down, or up for `previous`, as far as the last or first match.
     fn page(&mut self, previous: bool) {
-        let Some(last) = self.matches.len().checked_sub(1) else {
+        let Some(last) = self.count().checked_sub(1) else {
             return;
         };
-        self.cursor = if previous {
-            self.cursor.saturating_sub(PAGE)
-        } else {
-            (self.cursor + PAGE).min(last)
-        };
-        self.scroll
-            .scroll_to_item(self.cursor, ScrollStrategy::Nearest);
+        let page = if self.is_go_to() { go_to::PAGE - 1 } else { PAGE };
+        self.go_to_row(if previous { self.cursor.saturating_sub(page) } else { (self.cursor + page).min(last) });
+    }
+
+    fn go_to_row(&mut self, row: usize) {
+        self.cursor = row;
+        if let Some(go_to) = &mut self.go_to {
+            go_to.moved = true;
+        }
+        self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
     }
 
     /// The line under the title of the object of `found`: its kind, the title of each group it
@@ -820,30 +749,14 @@ impl Find {
     fn rows(&self, scene: &Scene, range: Range<usize>, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Vec<AnyElement> {
         range
             .map(|row| {
-                let destination = self.destination(scene, row);
-                let (title, detail) = if let Some(found) = self.matches.get(row) {
-                    (short_line(scene.objects[found.index].title()), self.detail(scene, found))
-                } else if let Some(Destination::Code(path, range)) = &destination {
-                    let title = match range {
-                        Some(range) if range.start() == range.end() => short_line(&format!("{path}:{}", range.start())),
-                        Some(range) => short_line(&format!("{path}:{}-{}", range.start(), range.end())),
-                        None => short_line(path),
-                    };
-                    let state = match super::file_open::media(path).filter(|_| self.code_picker() && range.is_none()) {
-                        Some(super::file_open::Media::Image) => "Image",
-                        Some(super::file_open::Media::Video) => "Video",
-                        None => self.go_to.as_ref().map_or("Code", |mode| mode.code.detail()),
-                    };
-                    (title, state.into())
-                } else {
+                let Some(found) = self.matches.get(row) else {
                     let more = self.found - self.matches.len();
-                    return no_rows(if self.is_go_to() {
-                        format!("+{more}")
-                    } else {
-                        format!("{more} more: type to narrow")
-                    }).text_size(chrome.px(13.)).into_any_element();
+                    return no_rows(format!("{more} more: type to narrow")).text_size(chrome.px(13.)).into_any_element();
                 };
-                let destination = destination.expect("a result row has a destination");
+                let object = &scene.objects[found.index];
+                let title = scene.asked(object).map_or_else(|| short_line(object.title()), |asked| super::question::asks(&asked));
+                let detail = self.detail(scene, found);
+                let destination = Target::Tile(object.id.clone());
                 let session = self.session;
                 div()
                     .pb(chrome.px(ROW_GAP))
@@ -873,7 +786,7 @@ impl Find {
                                 cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
                                     if event.click_count == 1 {
-                                        viewer.choose_destination(session, &destination, window, cx);
+                                        viewer.choose_destination(session, &destination, false, window, cx);
                                         // The second press may now hit the canvas instead of the row.
                                         viewer.overlay_click = viewer.find.is_none();
                                         cx.notify();
@@ -887,16 +800,12 @@ impl Find {
     }
 
     pub(super) fn render(&self, scene: &Scene, chrome: ChromeTextSize, cx: &Context<Viewer>) -> Div {
+        if let Some(go_to) = &self.go_to {
+            return self.render_go_to(go_to, chrome, cx);
+        }
         let objects = &scene.objects;
-        let picker = self.code_picker();
         let rows = if self.found == 0 {
-            no_rows(if picker {
-                "Enter a file path on the board host.".into()
-            } else if objects.is_empty() {
-                "Board is empty".into()
-            } else {
-                "No matching objects".into()
-            })
+            no_rows(if objects.is_empty() { "Board is empty" } else { "No matching objects" }.into())
             .text_size(chrome.px(13.))
             .into_any_element()
         } else {
@@ -922,37 +831,16 @@ impl Find {
             .flex_none()
             .text_size(chrome.px(11.))
             .text_color(rgb(MUTED))
-            .child(if self.is_go_to() { self.found.to_string() } else { format!("{} of {}", self.found, objects.len()) });
+            .child(format!("{} of {}", self.found, objects.len()));
         let panel = div()
             .max_w(chrome.px(480.))
             .text_size(chrome.px(15.))
-            .child(if picker {
-                div().font_weight(gpui::FontWeight::SEMIBOLD).child("Open File")
-            } else if self.is_go_to() {
-                div().font_weight(gpui::FontWeight::SEMIBOLD).child("Go to")
-            } else {
-                chrome_heading(
-                    div().font_weight(gpui::FontWeight::SEMIBOLD).child("Find on board"),
-                    "Esc to dismiss",
-                    chrome,
-                )
-            })
+            .child(chrome_heading(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Find on Board"), chrome))
             .child(
-                field(
-                    &self.query,
-                    self.composition.composing(),
-                    match &self.go_to {
-                        Some(mode) if mode.files == Files::Picker => "path, path:line, or path:first-last",
-                        Some(mode) if mode.files == Files::LineOnly && !scene.closed => "Tile, group, or path:line",
-                        Some(_) => "Tile or group",
-                        None => "Title, kind, group, agent or text",
-                    },
-                    chrome,
-                    cx,
-                )
-                .justify_between()
-                .gap_2()
-                .when(!picker, |field| field.child(count)),
+                field(&self.query, self.composition.composing(), "Title, kind, group, agent or text", chrome, cx)
+                    .justify_between()
+                    .gap_2()
+                    .child(count),
             )
             .child(rows);
         modal(panel, 56., cx, Viewer::dismiss_find)
@@ -960,61 +848,8 @@ impl Find {
 }
 
 impl Viewer {
-    pub(super) fn open_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.open_navigation_picker(false, window, cx)
-    }
-
-    pub(super) fn open_code_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if editable(&self.availability, &self.scene).is_none_or(|scene| scene.closed) {
-            self.edits.notice = Some("Board editing is unavailable.".into());
-            return false;
-        }
-        self.open_navigation_picker(true, window, cx)
-    }
-
-    fn open_navigation_picker(&mut self, code_picker: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(find) = self.find.as_mut().filter(|find| find.is_go_to() && find.code_picker() == code_picker) {
-            find.composition.unmark();
-            find.choosing = false;
-            find.waiting.edit(&mut find.query, Edit::All);
-        } else {
-            if self.navigation_takes_text()
-                || self.space_down
-                || self.drag.is_some()
-                || self.terminals.pointer_active()
-                || self.browsers.dragging()
-                || self.zoom_clamp.is_some()
-                || !self.availability.records_navigation()
-            {
-                return false;
-            }
-            // Go To leads to the board, so the work panel beside it gives the keys back.
-            if self.drawer {
-                self.set_drawer(false);
-            }
-            let Some(scene) = self.scene.as_ref().filter(|scene| {
-                !scene.closed || matches!(self.availability, super::Availability::Captured)
-            }) else {
-                return false;
-            };
-            let mode = GoTo {
-                prior: self.capture_prior(),
-                files: if code_picker {
-                    Files::Picker
-                } else if self.edit_scene().is_some() {
-                    Files::LineOnly
-                } else {
-                    Files::Disabled
-                },
-                code: CodeOpening::Idle,
-            };
-            self.install_find(Find::with_mode(scene, Some(mode)), window, cx);
-        }
-        cx.notify();
-        true
-    }
-
     fn dismiss_find(&mut self) {
+        self.end_preview();
         if let Some(saved) = self.find.take().and_then(|mut find| find.go_to.take()?.prior)
             && matches!(self.availability, super::Availability::Live)
         {
@@ -1048,6 +883,7 @@ impl Viewer {
         let (Some(find), Some(scene)) = (&mut self.find, &self.scene) else {
             return false;
         };
+        let cursor = find.cursor;
         let Some(key) = find.key(scene, stroke).filter(|key| *key != FindKey::Input) else {
             // Not Find's, or text, which the platform commits to `find_text`.
             return false;
@@ -1057,10 +893,15 @@ impl Viewer {
         cx.stop_propagation();
         match key {
             FindKey::Changed | FindKey::Input => {}
+            FindKey::Tab { back } => {
+                if !self.complete_go_to() && let Some(find) = &mut self.find {
+                    find.step(back);
+                }
+            }
             FindKey::Close => self.dismiss_find(),
-            FindKey::Choose => {
+            FindKey::Choose { beside } => {
                 if !held {
-                    let row = find.choose(|| {
+                    let row = find.choose(beside, || {
                         Self::latch_keys(
                             &mut self.answering,
                             #[cfg(target_os = "linux")]
@@ -1068,7 +909,7 @@ impl Viewer {
                         );
                     });
                     if let Some(row) = row {
-                        self.choose_found(row, window, cx);
+                        self.choose_found(row, beside, window, cx);
                     }
                 }
             }
@@ -1086,6 +927,9 @@ impl Viewer {
                 })
             }
             FindKey::Paste(id) => self.paste_found(session, id, window, cx),
+        }
+        if self.find.as_ref().is_some_and(|find| find.cursor != cursor && find.go_to.as_ref().is_some_and(|go_to| go_to.moved)) {
+            self.preview_go_to(window);
         }
         cx.notify();
         true
@@ -1116,10 +960,10 @@ impl Viewer {
     /// What waited to land in Find's query landed, or never will: an Enter that waited for it
     /// chooses the cursor's row now, of what matches. Returns whether it did.
     fn found_settled(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(row) = self.find.as_mut().and_then(Find::chosen) else {
+        let Some((row, beside)) = self.find.as_mut().and_then(Find::chosen) else {
             return false;
         };
-        self.choose_found(row, window, cx);
+        self.choose_found(row, beside, window, cx);
         true
     }
 
@@ -1157,19 +1001,20 @@ impl Viewer {
         }
     }
 
-    fn choose_found(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_found(&mut self, row: usize, beside: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(find), Some(scene)) = (&self.find, &self.scene) else {
             return;
         };
         if let Some(destination) = find.destination(scene, row) {
-            self.choose_destination(find.session, &destination, window, cx);
+            self.choose_destination(find.session, &destination, beside, window, cx);
         }
     }
 
     fn choose_destination(
         &mut self,
         session: u64,
-        destination: &Destination,
+        destination: &Target,
+        beside: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1185,27 +1030,22 @@ impl Viewer {
         {
             return;
         }
-        let Destination::Tile(id) = destination else {
-            if let Destination::Code(path, range) = destination
-                && find.source(scene).is_some_and(|(wanted_path, wanted_range)| wanted_path == path && &wanted_range == range)
-            {
-                if range.is_none() && super::file_open::media(path).is_some() {
-                    self.find = None;
-                    self.terminals.cancel_scroll_for_go_to(&self.browsers);
-                    self.open_media(path, window, cx);
-                } else {
-                    self.check_go_to_code(CodeCheck::Initial);
-                }
-                cx.notify();
-            }
+        let (id, heading) = match destination {
+            Target::Tile(id) => (id, None),
+            Target::Heading(id, at) => (id, Some(*at)),
+            _ => return self.go(destination, beside, window, cx),
+        };
+        let Some(object) = scene.object(id) else {
             return;
         };
-        let Some(object) = find.resolve_tile(scene, id) else {
-            return;
-        };
+        if beside && let Some(file) = go_to::file_of(object, scene) {
+            return self.go(&file, true, window, cx);
+        }
         let destination = if go_to {
             let viewport = self.navigation_viewport(window);
-            let Some(camera) = nav_history::present(self.camera, scene, object, viewport, true) else {
+            // From where the board shows it now, if it does.
+            let from = if self.previewed() == Some(id) { self.camera } else { self.before_preview().unwrap_or(self.camera) };
+            let Some(camera) = nav_history::present(from, scene, object, viewport, true) else {
                 return;
             };
             self.terminals.cancel_scroll_for_go_to(&self.browsers);
@@ -1217,6 +1057,12 @@ impl Viewer {
             }
             camera
         };
+        if let Some(before) = self.before_preview() {
+            self.camera = before;
+        }
+        if let Some(at) = heading {
+            self.notes.show_from(id, at);
+        }
         self.navigation.jump(
             &mut self.camera,
             &mut self.selection,
@@ -1233,144 +1079,6 @@ impl Viewer {
         self.link_notice = None;
         self.find = None;
         self.acknowledge_selection(go_to && self.terminals.typing().is_some(), cx);
-    }
-
-    fn go_to_code_scene(&self) -> Option<&Scene> {
-        if self.drawer || self.composer.focused() || self.dialogs().into_iter().filter(|open| *open).count() != 1 {
-            return None;
-        }
-        editable(&self.availability, &self.scene).filter(|scene| !scene.closed)
-    }
-
-    fn check_go_to_code(&mut self, check: CodeCheck) {
-        let Some(scene) = self.go_to_code_scene() else { return };
-        let Some(find) = &self.find else { return };
-        let Some(mode) = &find.go_to else { return };
-        if self.edits.busy() || matches!(mode.code, CodeOpening::Checking { .. } | CodeOpening::Creating { .. }) {
-            return;
-        }
-        let Some((path, range)) = find.source(scene) else { return };
-        let epoch = scene.epoch;
-        let path = resolved(path, &scene.root).into_owned();
-        let request = self.answering.stretch();
-        self.find.as_mut().unwrap().go_to.as_mut().unwrap().code =
-            if self.host.as_ref().is_some_and(|host| host.validate_code_location(
-                epoch, request, path, range, check == CodeCheck::Refresh,
-            ).is_ok()) {
-                CodeOpening::Checking { request, check }
-            } else {
-                CodeOpening::Unavailable(None)
-            };
-    }
-
-    pub(super) fn checked_go_to_code(
-        &mut self, epoch: u64, request: u64, location: Result<CodeLocation, TransportError>,
-        window: &mut Window, cx: &mut Context<Self>,
-    ) {
-        if self.scene.as_ref().is_none_or(|scene| scene.epoch != epoch) {
-            return;
-        }
-        let Some(mode) = self.find.as_mut().and_then(|find| find.go_to.as_mut()) else { return };
-        let CodeOpening::Checking { request: pending, check } = mode.code else { return };
-        if pending != request {
-            return;
-        }
-        mode.code = CodeOpening::Unavailable(None);
-        cx.notify();
-        let CodeLocation { path, matches } = match location {
-            Ok(location) => location,
-            Err(TransportError::Server { code, .. }) if code == "conflict" && check == CodeCheck::Initial => {
-                self.check_go_to_code(CodeCheck::Refresh);
-                return;
-            }
-            Err(TransportError::Server { code, message }) if code == "invalid_params"
-                && (message.starts_with("missing line; code.validate_location takes ")
-                    || message.starts_with("unknown param endLine; code.validate_location takes ")) =>
-            {
-                mode.code = CodeOpening::UpgradeHost;
-                return;
-            }
-            Err(TransportError::Server { message, .. }) => {
-                mode.code = CodeOpening::Unavailable(Some(short_line(&message)));
-                return;
-            }
-            Err(_) => return,
-        };
-        let Some(matches) = matches else {
-            mode.code = CodeOpening::UpgradeHost;
-            return;
-        };
-        let Some(scene) = self.go_to_code_scene().filter(|_| !self.edits.busy()) else { return };
-        let Some((_, range)) = self.find.as_ref().and_then(|find| find.source(scene)) else { return };
-        let reuse = (!matches.is_empty()).then(|| scene.on_board().find_map(|object| {
-            if object.kind != Kind::Code || !object.live_code_source || object.archived()
-                || matches.get(&object.id) != Some(&object.rev)
-            {
-                return None;
-            }
-            Some((object.id.clone(), object.drawable_frame()?))
-        })).flatten();
-        if let Some((id, frame)) = reuse {
-            self.find = None;
-            self.terminals.cancel_scroll_for_go_to(&self.browsers);
-            self.show_link_target(&id, frame, window);
-            self.acknowledge_selection(false, cx);
-            self.code.refresh_at(&id, range.map_or(1, |range| *range.start()));
-            return;
-        }
-        if !matches.is_empty() {
-            if check == CodeCheck::Initial {
-                self.check_go_to_code(CodeCheck::Refresh);
-            }
-            return;
-        }
-        if check == CodeCheck::FindWinner {
-            return;
-        }
-        let frame = self.new_tile_frame(super::file_open::CODE, window);
-        self.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Creating {
-            epoch,
-            camera: self.camera,
-            selection: self.selection.clone(),
-            viewport: self.clear_of_chrome(self.viewport(window)),
-        };
-        let edit = self.edits.author(epoch, EditAction::CreateCode {
-            frame, path, range, reference: None, require_location: true,
-        });
-        self.send_edit(edit);
-    }
-
-    pub(super) fn finish_go_to_code(&mut self, outcome: CodeCreation) {
-        let Some(mode) = self.find.as_mut().and_then(|find| find.go_to.as_mut()) else { return };
-        if !matches!(mode.code, CodeOpening::Creating { .. }) {
-            return;
-        }
-        let CodeOpening::Creating { epoch, camera, selection, viewport } =
-            std::mem::replace(&mut mode.code, CodeOpening::Unavailable(None))
-        else { return };
-        if self.camera.offset != camera.offset || self.camera.zoom() != camera.zoom() || self.selection != selection {
-            return;
-        }
-        let Some(scene) = self.go_to_code_scene().filter(|scene| scene.epoch == epoch) else { return };
-        let id = match outcome {
-            CodeCreation::Created(id) => id,
-            CodeCreation::Conflict => {
-                // The edit stream refreshes the board before reporting the conflict.
-                self.check_go_to_code(CodeCheck::FindWinner);
-                return;
-            }
-            CodeCreation::Refused => return,
-        };
-        let Some(frame) = scene.object(&id).and_then(BoardObject::drawable_frame)
-        else { return };
-        self.find = None;
-        self.clear_walk();
-        self.terminals.cancel_scroll_for_go_to(&self.browsers);
-        self.link_notice = None;
-        let after = nav_history::pan_to(camera, frame, viewport);
-        self.navigation.jump(&mut self.camera, &mut self.selection, after, &id, true);
-        self.reconcile_group_selection();
-        self.reveal_selected();
     }
 }
 
@@ -1671,65 +1379,8 @@ mod tests {
     }
 
     #[test]
-    fn go_to_offers_one_source_destination_only_on_a_writable_open_board() {
-        let mut scene = fixture();
-        let mut find = Find::with_mode(&scene, Some(GoTo { prior: None, files: Files::LineOnly, code: CodeOpening::Idle }));
-        for (query, path, line) in [
-            ("src/lib.rs:27", "src/lib.rs", 27),
-            ("src/my file.rs:42:5", "src/my file.rs", 42),
-            (r"C:\repo\src\lib.rs:7", r"C:\repo\src\lib.rs", 7),
-            ("justfile:1", "justfile", 1),
-            ("makefile:1", "makefile", 1),
-        ] {
-            typed(&mut find, &scene, query);
-            assert_eq!(find.source(&scene), Some((path, Some(line..=line))));
-            assert_eq!(find.found, 1);
-            assert!(find.current(&scene).is_none());
-        }
-        for query in ["src/lib.rs:0", "https://example.test:443", "deploy"] {
-            typed(&mut find, &scene, query);
-            assert_eq!(find.source(&scene), None, "{query}");
-        }
-        assert_eq!(find.current(&scene).unwrap().id, "obj_check");
-        typed(&mut find, &scene, "src/lib.rs:27");
-        scene.closed = true;
-        find.reindex(&scene, None);
-        assert_eq!(find.found, 0);
-
-        scene.closed = false;
-        let mut read_only = Find::with_mode(&scene, Some(GoTo { prior: None, files: Files::Disabled, code: CodeOpening::Idle }));
-        typed(&mut read_only, &scene, "src/lib.rs:27");
-        assert_eq!(read_only.found, 0);
-    }
-
-    #[test]
-    fn code_picker_only_offers_host_paths_with_optional_line_bounds() {
-        let mut scene = fixture();
-        let mut find = Find::with_mode(&scene, Some(GoTo { prior: None, files: Files::Picker, code: CodeOpening::Idle }));
-        for (query, path, range) in [
-            ("  justfile  ", "justfile", None),
-            ("/repo/src/my file.rs", "/repo/src/my file.rs", None),
-            ("src/lib.rs:7", "src/lib.rs", Some(7..=7)),
-            ("./src/lib.rs:7-12", "./src/lib.rs", Some(7..=12)),
-        ] {
-            typed(&mut find, &scene, query);
-            assert!(matches!(find.destination(&scene, 0), Some(Destination::Code(actual, bounds))
-                if actual == path && bounds == range), "{query}");
-        }
-        for query in ["", "https://example.test", "host:/file", r"C:\repo\file.rs", "file:", "file:0",
-            "file:2-1", "file:1-0", "file:1-", "file:1:2", "file:1-2-3", "file:+1", "file\0.rs"]
-        {
-            typed(&mut find, &scene, query);
-            assert!(find.destination(&scene, 0).is_none(), "{query:?}");
-        }
-        scene.closed = true;
-        typed(&mut find, &scene, "justfile:2-5");
-        assert!(find.destination(&scene, 0).is_none());
-    }
-
-    #[test]
     fn explicit_extensionless_locations_do_not_become_prose_links() {
-        use super::super::content_links::{file_line, links};
+        use super::super::content_links::{explicit_file_line, file_line, links};
         for name in ["justfile:1", "makefile:1"] {
             assert!(explicit_file_line(name).is_some());
             assert!(file_line(name).is_none());
@@ -1747,7 +1398,8 @@ mod tests {
             Availability, shortcuts_config::Action, terminal_view::tests::record_terminal,
             tests::{press_viewer_key, with_keyboard_board},
         };
-        use easl_desktop::{EditOutcome, Follower, Link};
+        use super::super::go_to::CodeOpening;
+        use easl_desktop::{CodeLocation, EditOutcome, Follower, Frame, Link, TransportError};
         use gpui::{EntityInputHandler, KeyDownEvent, KeyUpEvent};
 
         fn note() -> Value {
@@ -1804,7 +1456,7 @@ mod tests {
                             viewer.find_text(Some(0..2), "terminal");
                             let find = viewer.find.as_ref().unwrap();
                             let destination = find.destination(viewer.scene.as_ref().unwrap(), 0).unwrap();
-                            viewer.choose_destination(find.session, &destination, window, cx);
+                            viewer.choose_destination(find.session, &destination, false, window, cx);
                         } else {
                             viewer.dismiss_find();
                         }
@@ -1855,21 +1507,21 @@ mod tests {
                     assert!(viewer.open_go_to(window, cx));
                     let find = viewer.find.as_ref().unwrap();
                     let session = find.session;
-                    let stale = find.destination(viewer.scene.as_ref().unwrap(), 0).unwrap();
-                    assert!(matches!(&stale, Destination::Tile(id) if id == "obj_origin"));
+                    let stale = find.destination(viewer.scene.as_ref().unwrap(), 1).unwrap();
+                    assert!(matches!(&stale, Target::Tile(id) if id == "obj_origin"));
                     replace_scene(viewer, window, vec![terminal()]);
                     let find = viewer.find.as_ref().unwrap();
-                    assert_eq!(find.current(viewer.scene.as_ref().unwrap()).unwrap().id, "obj_terminal");
-                    let terminal = find.destination(viewer.scene.as_ref().unwrap(), 0).unwrap();
-                    viewer.choose_destination(session, &stale, window, cx);
+                    let terminal = find.destination(viewer.scene.as_ref().unwrap(), 1).unwrap();
+                    assert!(matches!(&terminal, Target::Tile(id) if id == "obj_terminal"));
+                    viewer.choose_destination(session, &stale, false, window, cx);
                     assert_eq!(viewer.selection.single(), None);
                     assert_eq!(viewer.terminals.typing(), None);
                     viewer.dismiss_find();
                     assert!(viewer.open_go_to(window, cx));
-                    viewer.choose_destination(session, &terminal, window, cx);
+                    viewer.choose_destination(session, &terminal, false, window, cx);
                     assert_eq!(viewer.selection.single(), None);
                     assert_eq!(viewer.terminals.typing(), None);
-                    viewer.choose_found(0, window, cx);
+                    viewer.choose_found(1, false, window, cx);
                     assert_eq!(viewer.terminals.typing(), Some("obj_terminal"));
                 }).unwrap();
             });
@@ -1883,12 +1535,12 @@ mod tests {
                     viewer.scene.as_mut().unwrap().closed = true;
                     assert!(viewer.open_go_to(window, cx));
                     viewer.find_text(None, "justfile:1");
-                    assert_eq!(viewer.find.as_ref().unwrap().found, 0);
-                    viewer.choose_found(0, window, cx);
+                    assert_eq!(viewer.find.as_ref().unwrap().count(), 0);
+                    viewer.choose_found(0, false, window, cx);
                     assert!(!viewer.edits.busy());
                     viewer.dismiss_find();
                     assert!(viewer.open_go_to(window, cx));
-                    viewer.choose_found(0, window, cx);
+                    viewer.choose_found(1, false, window, cx);
                     assert_eq!(viewer.selection.single(), Some("obj_origin"));
                     assert!(viewer.find.is_none());
                 }).unwrap();
@@ -1906,7 +1558,7 @@ mod tests {
                     for (query, valid) in [("makefile:1", false), ("justfile:2", false), ("justfile:1", true)] {
                         assert!(viewer.open_go_to(window, cx));
                         assert!(viewer.find_text(None, query));
-                        viewer.choose_found(0, window, cx);
+                        viewer.choose_found(0, false, window, cx);
                         let request = pending_code(viewer);
                         let location = if valid {
                             Ok(CodeLocation {
@@ -1955,7 +1607,7 @@ mod tests {
                         viewer.selection.select("obj_origin");
                         assert!(viewer.open_go_to(window, cx));
                         assert!(viewer.find_text(None, query));
-                        viewer.choose_found(0, window, cx);
+                        viewer.choose_found(0, false, window, cx);
                         let request = pending_code(viewer);
                         let location = CodeLocation {
                             path: authorized.into(),
@@ -1985,10 +1637,10 @@ mod tests {
                     viewer.selection.select("obj_origin");
                     assert!(viewer.open_code_picker(window, cx));
                     assert!(viewer.find_text(None, "justfile"));
-                    viewer.choose_found(0, window, cx);
+                    viewer.choose_found(0, false, window, cx);
                     let first = pending_code(viewer);
                     assert!(viewer.find_text(Some(0..8), "lib.rs:1-2"));
-                    viewer.choose_found(0, window, cx);
+                    viewer.choose_found(0, false, window, cx);
                     let second = pending_code(viewer);
                     let verdict = || Ok(CodeLocation { path: "/fixture/source".into(), matches: Some(HashMap::new()) });
                     viewer.checked_go_to_code(epoch, first, verdict(), window, cx);
@@ -2016,7 +1668,7 @@ mod tests {
                         viewer.selection.select("obj_origin");
                         assert!(viewer.open_go_to(window, cx));
                         assert!(viewer.find_text(None, "justfile:1"));
-                        viewer.choose_found(0, window, cx);
+                        viewer.choose_found(0, false, window, cx);
                         let first = pending_code(viewer);
                         viewer.checked_go_to_code(epoch, first, verdict(next), window, cx);
                         assert_eq!(viewer.selection.single(), Some("obj_origin"));
@@ -2051,13 +1703,13 @@ mod tests {
                     assert!(viewer.open_go_to(window, cx));
                     assert!(viewer.find_text(None, "justfile:1"));
                     for _ in 0..2 {
-                        viewer.choose_found(0, window, cx);
+                        viewer.choose_found(0, false, window, cx);
                         let request = pending_code(viewer);
                         let reply = Ok(CodeLocation { path: "/fixture/justfile".into(), matches: None });
                         viewer.checked_go_to_code(epoch, request, reply, window, cx);
                         assert_eq!(viewer.selection.single(), Some("obj_origin"));
                         assert!(!viewer.edits.busy());
-                        assert!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code.detail().contains("Upgrade the host"));
+                        assert!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code.says().unwrap().contains("Upgrade the host"));
                     }
                 }).unwrap();
             });
@@ -2072,18 +1724,18 @@ mod tests {
                     for (path, code, message, expected) in [
                         ("justfile", "invalid_params", "missing line; code.validate_location takes board", "Unavailable. Upgrade the host."),
                         ("justfile:2-3", "invalid_params", "unknown param endLine; code.validate_location takes board", "Unavailable. Upgrade the host."),
-                        ("missing.rs", "not_found", "File does not exist\nHost diagnostic", "File does not exist"),
-                        ("binary.rs", "unreadable", "Source file is not text", "Source file is not text"),
+                        ("missing.rs", "not_found", "code source not found", "File not found"),
+                        ("binary.rs", "unreadable", "Source file is not text\nHost diagnostic", "Source file is not text"),
                     ] {
                         assert!(viewer.open_code_picker(window, cx));
                         assert!(viewer.find_text(None, path));
-                        viewer.choose_found(0, window, cx);
+                        viewer.choose_found(0, false, window, cx);
                         let request = pending_code(viewer);
                         viewer.checked_go_to_code(epoch, request, Err(TransportError::Server {
                             code: code.into(),
                             message: message.into(),
                         }), window, cx);
-                        assert_eq!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code.detail(), expected);
+                        assert_eq!(viewer.find.as_ref().unwrap().go_to.as_ref().unwrap().code.says(), Some(expected));
                         assert!(!viewer.edits.busy());
                         viewer.dismiss_find();
                     }
@@ -2101,7 +1753,7 @@ mod tests {
                     for winner in [None, Some(("obj_winner", 1))] {
                         assert!(viewer.open_go_to(window, cx));
                         assert!(viewer.find_text(None, "justfile:2"));
-                        viewer.choose_found(0, window, cx);
+                        viewer.choose_found(0, false, window, cx);
                         let request = pending_code(viewer);
                         let verdict = |matches| Ok(CodeLocation { path: "/fixture/justfile".into(), matches: Some(matches) });
                         viewer.checked_go_to_code(epoch, request, verdict(HashMap::new()), window, cx);
@@ -2150,7 +1802,7 @@ mod tests {
                         let camera = viewer.camera;
                         assert!(viewer.open_go_to(window, cx));
                         assert!(viewer.find_text(None, &format!("path{n}.rs:1")));
-                        viewer.choose_found(0, window, cx);
+                        viewer.choose_found(0, false, window, cx);
                         let request = pending_code(viewer);
                         let location = CodeLocation { path: format!("/fixture/path{n}.rs"), matches: Some(HashMap::new()) };
                         viewer.checked_go_to_code(epoch, request, Ok(location), window, cx);
@@ -2242,7 +1894,7 @@ mod tests {
         assert_eq!(find.query.text(), "deplo");
         assert_eq!(
             find.key(&scene, &Keystroke::parse("enter").unwrap()),
-            Some(FindKey::Choose)
+            Some(FindKey::Choose { beside: false })
         );
         assert_eq!(
             find.key(&scene, &Keystroke::parse("escape").unwrap()),
@@ -3080,12 +2732,12 @@ mod tests {
         typed(&mut find, &scene, "zebra");
         key(&mut find, "ctrl-a");
         let redeploy = paste(&mut find);
-        assert_eq!(key(&mut find, "enter"), Some(FindKey::Choose));
+        assert_eq!(key(&mut find, "enter"), Some(FindKey::Choose { beside: false }));
         let enter = Keystroke::parse("enter").unwrap();
         let mut keys = crate::answering::Answering::default();
         assert!(!keys.held(&enter, false));
         assert_eq!(
-            find.choose(|| Viewer::latch_keys(
+            find.choose(false, || Viewer::latch_keys(
                 &mut keys,
                 #[cfg(target_os = "linux")]
                 &mut None,
@@ -3100,7 +2752,7 @@ mod tests {
         );
         assert_eq!(find.chosen(), None);
         assert!(find.paste(&scene, redeploy, Some("Redeploy".into())));
-        assert_eq!(find.chosen(), Some(0));
+        assert_eq!(find.chosen(), Some((0, false)));
         assert_eq!(current(&find).as_deref(), Some("obj_redeploy"));
         assert_eq!(find.chosen(), None, "it chooses once");
         assert!(
@@ -3114,29 +2766,29 @@ mod tests {
         key(&mut find, "ctrl-a");
         let zebra = paste(&mut find);
         key(&mut find, "enter");
-        assert_eq!(find.choose(|| {}), None);
+        assert_eq!(find.choose(false, || {}), None);
         key(&mut find, "down");
         assert!(find.paste(&scene, zebra, Some("zebra".into())));
         assert_eq!(find.chosen(), None, "Down took Enter back");
         // A paste that brings nothing: Enter chooses from the query as it is, once it hears so.
         let nothing = paste(&mut find);
         key(&mut find, "enter");
-        assert_eq!(find.choose(|| {}), None);
+        assert_eq!(find.choose(false, || {}), None);
         assert!(!find.paste(&scene, nothing, None));
-        assert_eq!(find.chosen(), Some(0));
+        assert_eq!(find.chosen(), Some((0, false)));
         // A Cut's text, which may come back, as Find hears once the clipboard takes it or not.
         key(&mut find, "ctrl-a");
         let Some(FindKey::Cut(_, cut)) = key(&mut find, "ctrl-x") else {
             panic!("Ctrl+X cuts");
         };
         key(&mut find, "enter");
-        assert_eq!(find.choose(|| {}), None);
+        assert_eq!(find.choose(false, || {}), None);
         assert!(find.paste(&scene, cut, Some("zebra".into())));
-        assert_eq!(find.chosen(), Some(0));
+        assert_eq!(find.chosen(), Some((0, false)));
         assert_eq!(current(&find).as_deref(), Some("obj_box"));
         // With nothing waiting, Enter chooses at once.
         assert_eq!(
-            find.choose(|| panic!("immediate Enter must not defer")),
+            find.choose(false, || panic!("immediate Enter must not defer")),
             Some(0)
         );
     }
@@ -3163,7 +2815,7 @@ mod tests {
         };
         assert!(find.paste(&scene, paste, Some("Redeploy".into())));
         assert_eq!(find.query.text(), "Redeploy");
-        assert_eq!(find.choose(|| panic!("Enter waits for nothing")), Some(0));
+        assert_eq!(find.choose(false, || panic!("Enter waits for nothing")), Some(0));
         assert_eq!(
             find.current(&scene).map(|object| object.id.as_str()),
             Some("obj_redeploy")
@@ -3194,11 +2846,11 @@ mod tests {
         else {
             panic!("Ctrl+V pastes");
         };
-        assert_eq!(find.choose(|| {}), None, "Enter waits for the paste");
+        assert_eq!(find.choose(false, || {}), None, "Enter waits for the paste");
         assert!(!find.type_text(&scene, None, ""), "a cancel types nothing");
         assert!(!find.compose(None, "", None), "nor does composing nothing");
         assert!(find.paste(&scene, paste, Some("Redeploy".into())));
-        assert_eq!(find.chosen(), Some(0), "and Enter still waited");
+        assert_eq!(find.chosen(), Some((0, false)), "and Enter still waited");
         assert_eq!(
             find.current(&scene).map(|object| object.id.as_str()),
             Some("obj_redeploy")

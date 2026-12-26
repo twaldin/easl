@@ -8,6 +8,8 @@ use super::code_tiles::FONT;
 use super::drawing_toolbar::Tip;
 use super::icons;
 use super::miniature::{Pen, Run, Small, Type, whole};
+use super::scroll_bars::Bar;
+use super::tile_notice::{Notice, sentence};
 use super::{Availability, Viewer, ZoomText, graph_body, holds, pixels, short_line, titled};
 use crate::palette::{
     ACCENT, ADDED_MARK, ADDED_SURFACE, BOARD, ERROR, FOCUS_RING, HAIRLINE, HEADER, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED,
@@ -460,6 +462,17 @@ impl ChangesTiles {
         self.scope.is_some() && self.tiles.get(&object.id).is_none_or(Tile::waits)
     }
 
+    /// Why the tile `id` shows no diff.
+    pub(super) fn notice(&self, id: &str) -> Option<Notice> {
+        let tile = self.tiles.get(id).filter(|tile| tile.shown.is_none())?;
+        Some(Notice::broken("Changes cannot be read").about(Some(sentence(tile.notice.as_ref()?))).retry())
+    }
+
+    /// Whether the diff of the tile `id` is on its way.
+    pub(super) fn waits(&self, id: &str) -> bool {
+        self.scope.is_some() && self.tiles.get(id).is_none_or(|tile| tile.job.is_some() || tile.waits())
+    }
+
     /// Reads the diff of `object`, unless enough are being read.
     pub(super) fn start(&mut self, scene: &Scene, object: &BoardObject, window: &mut Window, cx: &mut Context<Viewer>) -> bool {
         if self.tiles.values().filter(|tile| tile.job.is_some()).count() >= PARALLEL {
@@ -592,6 +605,13 @@ impl ChangesTiles {
         let Some(laid) = &tile.laid else { return false };
         let to = (tile.offset + delta * rows::LINE / laid.scale).clamp(0., tile.limit());
         std::mem::replace(&mut tile.offset, to) != to
+    }
+
+    pub(super) fn bar(&self, id: &str, layout: Layout) -> Option<Bar> {
+        let tile = self.tiles.get(id)?;
+        let laid = tile.laid.as_ref()?;
+        let thumb = thumb(laid.rows.height(), laid.page, tile.offset)?;
+        Some(Bar::right_of(layout.rows(), layout.zoom, [thumb.0, thumb.1].map(|at| at * layout.scale), tile.limit() * laid.scale / rows::LINE))
     }
 
     /// How far it is scrolled, at 100%.
@@ -861,12 +881,7 @@ impl ChangesTiles {
     ) -> Option<Div> {
         let tile = self.tiles.get_mut(&object.id)?;
         tile.seen = self.frame;
-        let Some(shown) = tile.shown.clone() else {
-            let notice = tile.notice.clone()?;
-            let scale = layout.scale as f32;
-            return Some(div().px(px(10. * scale)).pt(px(6. * scale)).text_size(px(12. * scale)).text_color(rgb(MUTED)).truncate()
-                .child(ZoomText::new(notice, scale)));
-        };
+        let shown = tile.shown.clone()?;
         let viewed = look.viewed.or(object.comparison.as_deref().map(|comparison| &comparison.viewed));
         if let Some(viewed) = viewed.filter(|viewed| **viewed != tile.viewed) {
             tile.viewed = viewed.clone();
@@ -936,7 +951,8 @@ impl Painter<'_> {
         let mut rows = div().absolute().left_0().w_full().top(self.px(STRIP)).h(pixels(area.h)).overflow_hidden();
         if laid.rows.is_empty() {
             let why = if self.shown.diff.files.is_empty() { "No changes" } else { "No files match" };
-            rows = rows.child(div().p(self.px(10.)).text_color(rgb(MUTED)).child(self.text(why)));
+            rows = rows.child(div().size_full().flex().items_center().justify_center().text_size(self.px(13.)).text_color(rgb(MUTED))
+                .child(self.text(why)));
         }
         let current = self.look.keys.then(|| self.tile.current()).flatten();
         for at in laid.rows.visible(offset, offset + laid.page) {

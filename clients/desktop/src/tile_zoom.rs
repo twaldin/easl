@@ -18,8 +18,8 @@ use gpui::{AnyElement, Context, Div, MouseButton, MouseDownEvent, Pixels, Scroll
 use std::time::Duration;
 
 /// How wide the percents are in a title bar, and each of the signs beside them, at 100%.
-pub(super) const VALUE: f32 = 38.;
-pub(super) const STEP: f32 = 20.;
+const VALUE: f32 = 38.;
+const STEP: f32 = 20.;
 /// How far the wheel turns, in pixels, for content twice as large: five notches.
 const DOUBLED: f64 = 240.;
 /// The wheel's gesture is over once it rests this long with the keys still held.
@@ -28,28 +28,21 @@ const REST: Duration = Duration::from_millis(1500);
 /// A wheel gesture that zooms what a tile holds. The board gets the zoom when the gesture is over.
 pub(super) struct WheelZoom {
     id: String,
-    /// What the wheel has reached, between the whole percents that show.
+    /// What the wheel has reached, between the steps that show.
     level: f64,
     sent: bool,
     _rest: Task<()>,
 }
 
-/// `level` as it shows, in whole percents.
-fn whole(level: f64) -> f64 {
-    (level * 100.).round() / 100.
+/// `level` as it shows and is saved, in steps of 5%.
+fn stepped(level: f64) -> f64 {
+    (level * 20.).round() / 20.
 }
 
 /// Where the wheel takes `level`, at least once to 100% on its way past it.
 fn turned(level: f64, delta: f64) -> f64 {
     let next = (level * f64::exp2(delta / DOUBLED)).clamp(0.25, 8.);
     if (level - 1.) * (next - 1.) < 0. { 1. } else { next }
-}
-
-/// The control for a tile's zoom in its title bar, and how wide it is at 100% while the pointer is
-/// elsewhere.
-pub(super) struct ZoomControl {
-    pub(super) kept: Pixels,
-    pub(super) element: AnyElement,
 }
 
 impl Viewer {
@@ -77,7 +70,7 @@ impl Viewer {
     pub(super) fn far_name(&self, scene: &Scene, viewport: Frame) -> Option<Div> {
         let object = self.hovered_title.as_deref().filter(|_| self.camera.zoom() < NAMED).and_then(|id| scene.object(id))?;
         let (icon, color) = tile_frame::mark(object, self.terminals.card(&object.id).as_ref());
-        let name = tile_frame::name(object, self.code.follow_title(object));
+        let name = tile_frame::name(object, self.code.follow_title(object).or_else(|| self.terminals.name(object)));
         let (chrome, frame) = (self.chrome_text(), self.shown_frame(object));
         let height = chrome.px(24.);
         Some(floating(div()).absolute()
@@ -110,21 +103,17 @@ impl Viewer {
     /// The percents that the title bar of `object`, `wide` at 100%, shows while the pointer is elsewhere.
     pub(super) fn shown_zoom(&self, object: &BoardObject, wide: f64) -> Option<u32> {
         let percent = (object.level().filter(|_| object.kind != Kind::Shape)? * 100.).round() as u32;
-        (percent != 100 && !self.hide_board_chrome && self.has_room(object, wide, VALUE + STEP)).then_some(percent)
+        (percent != 100 && !self.hide_board_chrome && self.has_room(object, wide, VALUE)).then_some(percent)
     }
 
-    /// `−  125%  +` while the pointer is in the title bar of `object`, and else what it is zoomed
-    /// to, if that is not 100%. That stays in its place, so that a pointer on its way to it does not
-    /// end up on the `+`. None where the bar has no room for it.
-    pub(super) fn zoom_control(&self, object: &BoardObject, frame: Frame, zoom: f64, cx: &Context<Self>) -> Option<ZoomControl> {
+    /// `−  125%  +` in the title bar of `object`, for the pointer that is there. None where the bar has no room
+    /// for it.
+    pub(super) fn zoom_control(&self, object: &BoardObject, frame: Frame, zoom: f64, cx: &Context<Self>) -> Option<Div> {
         let level = object.level().filter(|_| object.kind != Kind::Shape)?;
         let percent = (level * 100.).round() as u32;
         let chrome = self.chrome_text();
         let (value, step) = (chrome.px(VALUE), chrome.px(STEP));
-        let hovered = self.on_title(object, zoom)
-            && self.has_room(object, frame.w / zoom, VALUE + STEP * 2.);
-        let stays = self.shown_zoom(object, frame.w / zoom).is_some();
-        if !hovered && !stays {
+        if !self.has_room(object, frame.w / zoom, VALUE + STEP * 2.) {
             return None;
         }
         let scale = zoom as f32;
@@ -142,9 +131,6 @@ impl Viewer {
                     cx.notify();
                 }
             }));
-            if !hovered {
-                return part;
-            }
             let tip = SharedString::from(match self.shortcuts.display(tip) {
                 Some(keys) => format!("{}   {keys}", tip.label()),
                 None => tip.label().to_owned(),
@@ -155,14 +141,11 @@ impl Viewer {
             })
             .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone(), size)).into())
         };
-        let out = hovered.then(|| part("zoom-out", sign(icons::MINUS), step, Action::ZoomContentOut, ContentZoom::Out));
+        let out = part("zoom-out", sign(icons::MINUS), step, Action::ZoomContentOut, ContentZoom::Out);
         let now = part("zoom", ZoomText::new(format!("{percent}%"), scale).into_any_element(), value, Action::ResetContentZoom, ContentZoom::To(1000));
         let more = part("zoom-in", sign(icons::PLUS), step, Action::ZoomContentIn, ContentZoom::In);
-        Some(ZoomControl {
-            kept: if stays { value + step } else { px(0.) },
-            element: div().flex_none().flex().items_center().text_size(chrome.px(11.) * scale).text_color(rgb(MUTED))
-                .children(out).child(now).child(more.when(!hovered, |more| more.invisible())).into_any_element(),
-        })
+        Some(div().flex_none().flex().items_center().text_size(chrome.px(11.) * scale).text_color(rgb(MUTED))
+            .child(out).child(now).child(more))
     }
 
     /// Zooms the tile `id`, and those that are selected with it.
@@ -211,7 +194,7 @@ impl Viewer {
             }
         };
         let next = turned(level, delta);
-        self.show_level(&id, whole(next), at);
+        self.show_level(&id, stepped(next), at);
         let rest = cx.background_executor().timer(REST);
         self.wheel_zoom = Some(WheelZoom {
             id, level: next, sent: false,
@@ -260,7 +243,7 @@ impl Viewer {
         zoom.sent = true;
         let mut tile = Selection::default();
         tile.select(&zoom.id);
-        let level = (whole(zoom.level) * 1000.).round() as u32;
+        let level = (stepped(zoom.level) * 1000.).round() as u32;
         if self.edit_scene().is_some() {
             self.edits.queue_zoom(&tile, ContentZoom::To(level));
             self.drain_edits();
@@ -288,7 +271,7 @@ impl Viewer {
         if let Some(zoom) = &self.wheel_zoom
             && let Some(object) = scene.objects.iter_mut().find(|object| object.id == zoom.id)
         {
-            object.show_level(Some(whole(zoom.level)));
+            object.show_level(Some(stepped(zoom.level)));
         }
     }
 }
@@ -299,8 +282,9 @@ mod tests {
 
     #[test]
     fn the_wheel_stops_at_100_percent_and_at_the_ends() {
-        assert_eq!(whole(turned(1., 48.)), 1.15);
-        assert_eq!(whole((0..5).fold(1., |level, _| turned(level, 48.))), 2.);
+        assert_eq!(stepped(turned(1., 48.)), 1.15);
+        assert_eq!(stepped((0..3).fold(1., |level, _| turned(level, 48.))), 1.5);
+        assert_eq!(stepped((0..5).fold(1., |level, _| turned(level, 48.))), 2.);
         assert_eq!(turned(1.1, -48.), 1.);
         assert_eq!(turned(0.95, 48.), 1.);
         assert_eq!((turned(7.9, 480.), turned(0.26, -480.)), (8., 0.25));

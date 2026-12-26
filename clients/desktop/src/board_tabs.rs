@@ -4,7 +4,10 @@ use super::canvas_edit::Edits;
 use super::agent_calls::Places;
 use super::browser_host::BrowserHost;
 use super::fit::Shows;
+use super::app_menu::Asked;
 use super::icons;
+use super::menu::{Anchor, Menu, Rows};
+use super::shortcuts_config::Action;
 use super::style::{control, icon_button};
 use super::notifications;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
@@ -12,8 +15,9 @@ use crate::clipboard;
 use crate::palette::{HIGHLIGHT, INK, MUTED, RAISED, rgb};
 use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Scene, TransportError, WorkItem, follow_board_attention};
 use gpui::{
-    Context, Div, Keystroke, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Task, Window, div,
-    prelude::*, px, };
+    Bounds, Context, Div, Keystroke, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Size, Task, Window, div,
+    prelude::*, px,
+};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, collections::HashMap, fs, io::Read, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
@@ -38,7 +42,7 @@ impl BoardKey {
 
     // A stable filename, not Rust's version-dependent Hash. Never serialize relay arguments:
     // a custom relay can carry credentials in its command line.
-    fn viewport_id(&self) -> u64 {
+    pub(super) fn viewport_id(&self) -> u64 {
         let mut hash = 0xcbf29ce484222325_u64;
         let mut add = |bytes: &[u8]| {
             for byte in (bytes.len() as u64).to_le_bytes().into_iter().chain(bytes.iter().copied()) {
@@ -850,7 +854,8 @@ impl Viewer {
                 .children(self.board_tabs.tabs.iter().enumerate().map(|(index, tab)| {
                     let active = self.board_tabs.active == Some(index);
                     let needs = tab.attention.needs().filter(|items| !items.is_empty());
-                    div().id(("board-tab", index)).group("board-tab").relative()
+                    let key = (index < 9).then(|| if cfg!(target_os = "macos") { format!("⌘{}", index + 1) } else { format!("Ctrl+{}", index + 1) }.into());
+                    self.bar_tip(div().id(("board-tab", index)), tab.title.clone(), key).group("board-tab").relative()
                         .flex_none().max_w(chrome.px(180.)).h(chrome.px(24.)).px_2().gap(px(6.)).rounded(control())
                         .when(compact, |tab| tab.flex_1().min_w(chrome.px(54.)))
                         .flex().items_center().cursor_pointer().text_size(chrome.px(13.))
@@ -879,14 +884,63 @@ impl Viewer {
                                 viewer.activate_tab(index, window, cx);
                             }
                         }))
+                        .on_mouse_down(MouseButton::Middle, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if !viewer.dialogs().into_iter().any(|open| open) {
+                                viewer.close_tab(index, window, cx);
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if !viewer.dialogs().into_iter().any(|open| open) && let Some(rows) = viewer.tab_rows(index) {
+                                let at = viewer.over_bar(Bounds::new(event.position, Size::default()), window);
+                                viewer.show_menu(Menu::new(rows, Anchor::Above(at, false), Asked::Menu), window, cx);
+                            }
+                        }))
                 })))
-            .child(icon_button("open-board", icons::PLUS, false, 24., chrome)
+            .child(self.bar_tip(icon_button("open-board", icons::PLUS, false, 24., chrome), "Open Board", self.shortcuts.display(Action::OpenBoard).map(Into::into))
                 .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if event.click_count == 1 && !viewer.dialogs().into_iter().any(|open| open) {
                         viewer.open_switcher(window, cx);
                     }
                 })))
+    }
+
+    /// What the right button offers on tab `index`.
+    fn tab_rows(&self, index: usize) -> Option<Rows> {
+        let tab = self.board_tabs.tabs.get(index)?;
+        let on = self.board_tabs.active == Some(index);
+        let mut rows = Rows::default();
+        let key = tab.key.clone();
+        rows.call("Close Tab", move |viewer, window, cx| {
+            if let Some(index) = viewer.board_tabs.tabs.iter().position(|tab| tab.key == key) {
+                viewer.close_tab(index, window, cx);
+            }
+        }).only(self.can_change_tab());
+        let key = tab.key.clone();
+        rows.call("Close Other Tabs", move |viewer, window, cx| {
+            // The shown one last, as its neighbor then shows.
+            let shown = viewer.board_tabs.active_key().cloned();
+            let mut others: Vec<_> = viewer.board_tabs.tabs.iter().map(|tab| tab.key.clone()).filter(|other| *other != key).collect();
+            others.sort_by_key(|other| Some(other) == shown.as_ref());
+            for other in others {
+                if let Some(index) = viewer.board_tabs.tabs.iter().position(|tab| tab.key == other) {
+                    viewer.close_tab(index, window, cx);
+                }
+            }
+        }).only(self.can_change_tab() && self.board_tabs.tabs.len() > 1);
+        rows.rule();
+        if let Some(scene) = self.scene.as_ref().filter(|_| on) {
+            let root = scene.root.clone();
+            rows.call("Copy Folder Path", move |_, _, cx| clipboard::write(cx, root.clone()).detach());
+        }
+        rows.run(Action::OpenBoard);
+        if on && self.connection.local() {
+            rows.rule();
+            rows.run(Action::CloseBoard).only(self.can_close()).ends = true;
+        }
+        Some(rows)
     }
 
     pub(super) fn board_tab_key(&mut self, key: &Keystroke, held: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1132,7 +1186,6 @@ impl Viewer {
 
     /// Shows a tab of `link`'s: `board`'s, or without one the current or first of them. Returns
     /// whether there is one to show.
-    #[cfg(unix)]
     pub(super) fn activate_board(
         &mut self, link: &Link, board: Option<&str>, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
@@ -1329,6 +1382,7 @@ impl Viewer {
     }
 
     fn park_board_state(&mut self) -> Option<Scene> {
+        self.finish_glide();
         self.save_board_viewport();
         self.leave_text();
         let mut texts = std::mem::take(&mut self.edits.texts);
@@ -1499,7 +1553,7 @@ impl Viewer {
 
     pub(super) fn save_board_viewport(&mut self) {
         let (Some(store), Some(viewport)) = (&self.board_tabs.store, &mut self.board_tabs.viewport) else { return };
-        let saved = SavedViewport::of(self.camera);
+        let saved = SavedViewport::of(self.glide.map_or(self.camera, |glide| glide.to));
         if saved != viewport.last && saved.valid() {
             // A movement during the async read wins over the disk copy.
             viewport.loading = false;

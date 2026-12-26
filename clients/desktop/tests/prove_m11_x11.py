@@ -2,7 +2,6 @@
 """Replay M11 using private X11/Xwayland, easld and zmx, with screenshots and a JSON receipt."""
 
 import argparse
-import csv
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -20,7 +19,7 @@ import prove_m10_x11 as m10
 from prove_attention_x11 import AttentionWire, BADGE_COLORS, OPTIONS, dots
 from prove_m9_x11 import read_ink
 from prove_x11 import (
-    BROWSER_DRAWER, BROWSER_SWATCHES, COLORS, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, PerfBoard, Window, browser_drawer,
+    BROWSER_DRAWER, BROWSER_SWATCHES, COLORS, MenuBar, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, PerfBoard, Window, browser_drawer,
     identical, interrupts, isolate, match, owned_terminal_board, owned_terminal_pid, quiet, record, require,
     rpc, scrimmed, sha256, software_display, tab_chips, terminal_glyphs,
 )
@@ -45,17 +44,6 @@ def words(image, crop, phrase, *, lines=None):
 def reading(image, crop, phrase):
     bounds = words(image, crop, phrase)
     return dict(text=phrase, height=bounds[3] - bounds[1], bounds=bounds)
-
-
-def menu_buttons(image, crop, *labels):
-    rows = csv.DictReader(read_ink(image.crop(crop), page=11, tsv=True).splitlines(), delimiter="\t")
-    buttons = {normalized(row["text"]): tuple(
-        round(crop[i] + (int(row[pos]) + int(row[size]) / 2 - 16) / 4)
-        for i, (pos, size) in enumerate((("left", "width"), ("top", "height"))))
-        for row in rows if row["text"]}
-    require(all(label.lower() in buttons for label in labels),
-            f"could not read {labels!r} in the compact menu strip: {buttons!r}")
-    return {label: buttons[label.lower()] for label in labels}
 
 
 class LandingGate(AttentionWire):
@@ -95,46 +83,25 @@ class Replay(m10.Replay):
         quiet(win.process)
 
     def menu_command(self, menu, title, scale, *, label=None, click=True, checked=None):
-        win = self.window
-        index = {"View": 3, "Board": 4}[menu]
-        cell = 44 * scale / 100
-        width = min(round(384 * scale / 100), win.width - 16)
-        left = min(round(8 + cell * index), win.width - width - 8)
-        right, bottom = left + width, win.canvas_height - 4
-        if win.width <= 660 and scale == 150:
-            strip = (10, win.height - 23, win.width - 8, win.height - 3)
-            button = self.wait(f"{menu} button in compact footer", lambda: menu_buttons(win.capture(), strip, menu)[menu])
-        else:
-            button = (8 + (index + .5) * cell, win.canvas_height + 32 * scale / 100)
-        self.click(*button)
+        menus = MenuBar(self.window, scale)
+        _, sub = menus.go(menu, title)
 
         def check(image):
-            x, top = left + 3, bottom - 5
-            require(match(image.getpixel((x, top)), "floating"), f"{menu} menu is closed")
-            while top > 1 and match(image.getpixel((x, top - 1)), "floating"):
-                top -= 1
-            crop = (left + 5, top, right - 5, bottom - 2)
-            text = list(m10.text_lines(image, crop))
-            bounds = words(image, crop, title, lines=text)
+            row = menus.lit(image, sub)
+            # A long one ends in "…" where text at 150% has a narrow window.
+            bounds = words(image, row, title[:12] if scale == 150 and self.window.width < 480 else title)
             if checked is not None:
-                if not checked:
-                    self.unchecked_label_right = bounds[2]
-                require((bounds[2] > self.unchecked_label_right + 6) == checked,
-                        f"{title} checkmark: expected {checked}, saw {text!r}")
-            require(8 <= left < right <= win.width - 8 and bounds[2] <= right - 5,
-                    f"menu label is clipped at width {win.width}: {bounds}")
-            return dict(command=title, bounds=bounds, menu=(left, top, right, bottom), checked=checked)
+                require(menus.checked(image, row) == checked, f"{title} checkmark: expected {checked}")
+            panel = left, _, right, _ = menus.submenu(image) if sub else menus.panel(image)
+            require(4 <= left < right <= self.window.width - 4 and bounds[2] <= right - 5,
+                    f"menu label is clipped at width {self.window.width}: {bounds}")
+            return dict(command=title, bounds=bounds, menu=panel, checked=checked)
 
-        quiet(win.process)
-        try:
-            info = check(win.capture())
-        except AssertionError:
-            win.xdo("mousemove", "--window", win.id, left + 45, bottom - 15, "click", "--repeat", 24, 5)
-            info = self.wait(f"scroll {menu} to {title}", lambda: check(win.capture()))
+        info = self.wait(f"{title} in {menu}", lambda: check(self.window.capture()))
         if label:
             self.shot(label, check)
         if click:
-            self.click(*m10.center(info["bounds"]))
+            self.press("Return")
         return info
 
     def surface(self, name, crop, phrase, *, modal=False):
@@ -272,8 +239,8 @@ class Replay(m10.Replay):
             self.press("Escape")
             self.menu_command("View", m10.DIAGONAL, 150, label=f"narrow-{width}-menu-long-row", click=False)
             self.press("Escape")
-            self.menu_command("View", "Exit Group", 150, label=f"narrow-{width}-menu-bottom", click=False)
-            self.press("Escape")
+            self.menu_command("View", m10.RESET, 150, label=f"narrow-{width}-menu-bottom", click=False)
+            self.press("Escape", "Escape")
         self.resize(480)
         self.open_board("Tab title")
         x = 0
@@ -294,7 +261,7 @@ class Replay(m10.Replay):
             (first, first_right), (left, right) = self.tab_bounds(image, count=2, active=1)
             title = words(image, (left, win.canvas_height + 5, right - 20, win.canvas_height + 36), "Tab title")
             inactive = words(image, (first, win.canvas_height + 5, first_right - 20, win.canvas_height + 36), "Chrome")
-            menu = menu_buttons(image, (10, win.height - 36, win.width - 8, win.height - 3), "View", "Board", "Window")
+            menu = reading(image, (10, win.height - 24, win.width - 8, win.height - 3), "View Object Draw Code")
             y = win.canvas_height
             require(match(image.getpixel((4, y + 3)), "panel") and not match(image.getpixel((4, y - 3)), "panel"),
                     "480 px footer did not reserve its three rows")
@@ -344,13 +311,13 @@ class Replay(m10.Replay):
         pid = lambda: owned_terminal_pid(sessions(), self.box.home, self.board, tile, 1)
         before = self.wait("live private terminal before restart", pid)
         self.wait("private terminal is ready", lambda: require((received / tile).exists(), "raw PTY not ready"))
-        self.click(x + w - 34, y + TILE_HEADER / 2)
+        self.press_restart(x + w, y)
 
         def sheet(image):
             require(scrimmed(win, image), "restart confirmation is closed")
             cropped = ImageOps.autocontrast(image.crop(header).convert("L"))
             text = read_ink(cropped)
-            require(normalized(text) == "restart", f"terminal header changed before confirmation: {text!r}")
+            require("restarting" not in normalized(text), f"terminal header changed before confirmation: {text!r}")
             require(pid() == before, "the PID changed while confirmation was open")
             crop = (win.width // 2 - 210, win.height // 3, win.width // 2 + 210, 2 * win.height // 3)
             words(image, crop, "Restart terminal")
@@ -360,7 +327,7 @@ class Replay(m10.Replay):
         self.press("Escape")
         self.wait("cancelling preserves PID", lambda: require(not scrimmed(win, win.capture()) and pid() == before,
                                                                "cancel changed the live terminal"))
-        self.click(x + w - 34, y + TILE_HEADER / 2)
+        self.press_restart(x + w, y)
         self.shot("restart-direct-confirmation-reopened", sheet)
         self.press("Tab", "Return")
 
@@ -393,7 +360,7 @@ class Replay(m10.Replay):
         left, right = self.tab_ready(2, 0)[1]
 
         def badge(image):
-            found = dots(image, (left, win.canvas_height + 7, min(left + 16, right), win.canvas_height + 23),
+            found = dots(image, (left, win.canvas_height + 7, right + 20, win.canvas_height + 23),
                          BADGE_COLORS["question"])
             require(found, "background question has not reached the tab")
             return dict(tab_badge=found)
@@ -403,7 +370,7 @@ class Replay(m10.Replay):
         try:
             self.press("ctrl+j")
             self.wait("candidate attention landing is held", lambda: require(wire.held_read.is_set(), "no candidate read"))
-            self.click(x + w - 34, y + TILE_HEADER / 2)
+            self.press_restart(x + w, y)
             self.wait("Restart sheet opens over the origin", lambda: require(scrimmed(win, win.capture()), "no sheet"))
             wire.release_read.set()
 
@@ -457,7 +424,7 @@ class Replay(m10.Replay):
         area = (220, 388, 522, 488)
         blank = win.capture().crop(area)
         footer = (277, win.canvas_height + 24, win.width - 8, win.height)
-        self.menu_command("Board", "Draw", 100, label="draw-board-menu", click=False)
+        self.menu_command("Draw", "Draw", 100, label="draw-menu", click=False)
         self.press("Escape", "p")
         self.surface("draw-p-arms-tool", footer, "Draw Esc")
         self.drag_path(STROKE)
@@ -471,7 +438,8 @@ class Replay(m10.Replay):
                 f"board.get points miss the freehand path: {painted_points}")
 
         def rendered(image):
-            for x, y in STROKE:
+            # The line rounds off the turns of the pointer, and runs through the middle between two of them.
+            for x, y in (((a + c) // 2, (b + d) // 2) for (a, b), (c, d) in zip(STROKE, STROKE[1:])):
                 point = (x - 6, y - 6, x + 7, y + 7)
                 old = blank.crop(tuple(v - area[i % 2] for i, v in enumerate(point)))
                 require(not identical(image.crop(point), old), f"no ink near stroke point {(x, y)}")
@@ -636,7 +604,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         proof.board = primary
         launch("m11-prompt-empty")
-        notice = (20, 18, 580, 150)
+        w, h = proof.window.width, proof.window.height
+        notice = (w // 2 - 200, h // 2 - 160, w // 2 + 200, h // 2 + 160)
         small = proof.surface("chrome-100-empty-board-notice", notice, "Board is empty")
         proof.empty_dock(config)
         large = proof.surface("chrome-150-empty-board-notice", notice, "Board is empty")
@@ -695,6 +664,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         proof.lasso(config, inside, corner, enabled=True, reopen=True)
         proof.window.quit()
 
+        if m10.left_out():
+            return
         proof.board = new_board("Dual-axis burst")
         anchor = proof.create("note", (0, 0, 200, 130), title="Scroll anchor", markdown="A fixed canvas marker")
         xwayland, pointer = m10.diagonal_display(box, stack, x11)
@@ -717,7 +688,7 @@ def main():
     for flag in ("viewer", "easld", "zmx", "out", "scratch-parent"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "zmx", "out", "scratch_parent"):
         if not getattr(args, flag).is_absolute():

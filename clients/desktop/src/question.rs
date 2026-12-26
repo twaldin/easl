@@ -4,6 +4,7 @@
 use super::content_links::{links, web};
 use super::file_open::media_link;
 use super::note_editor::input_handler;
+use super::scroll_bars::Bar;
 use super::{
     BODY_ZOOM, ChromeTextSize, PREVIEW_LINE, TILE_HEADER, Viewer, ZoomText, bodied, drawing_toolbar::Tip, ellipse, paint,
     pixels, short_line, stroke, title_size,
@@ -29,6 +30,8 @@ use std::{
 /// could hold up the window.
 const QUESTION_BYTES: usize = 8 << 10;
 const OPTION_BYTES: usize = 2 << 10;
+/// How high the buttons under a question are, with the space around them.
+const FOOTER: f32 = 48.;
 const HOUR: i64 = 3600;
 
 /// What the question tiles keep between frames.
@@ -66,6 +69,21 @@ impl Questions {
         let to = (at.y - pixels(rows * PREVIEW_LINE)).clamp(-handle.max_offset().y, px(0.));
         handle.set_offset(point(at.x, to));
         to != at.y
+    }
+
+    /// The scroll bar of the tile of `id`, which has `frame` on screen and is drawn at `zoom`.
+    pub(super) fn bar(&self, id: &str, frame: Frame, zoom: f64) -> Option<Bar> {
+        let scrolls = self.scrolls.borrow();
+        let handle = &scrolls.get(id)?.handle;
+        let (body, more) = (handle.bounds(), handle.max_offset().y);
+        // It moves in all of its body but a little at each end.
+        let ends = 4. * zoom;
+        let [top, height] = [body.top(), body.size.height].map(|side| f64::from(f32::from(side)));
+        let area = Frame { y: top + ends, h: height - 2. * ends, ..frame };
+        (more >= px(2.) && area.h > 0.).then(|| {
+            let [at, long] = thumb(handle, zoom as f32).map(|side| f64::from(f32::from(side)));
+            Bar::right_of(area, zoom, [at - ends, long], f64::from(f32::from(more)) / PREVIEW_LINE)
+        })
     }
 
     /// Has the tile of `id` keep what is `y` pixels under its title where it is as its text gets another size.
@@ -116,6 +134,13 @@ fn ago(then: i64, now: i64) -> (String, i64) {
 
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64)
+}
+
+/// What a question is called: who asks it, or asked it.
+pub(super) fn asks(asked: &Asked<'_>) -> String {
+    asked.asker.map_or_else(|| "Question".into(), |asker| {
+        format!("{} {}", short_line(asker), if asked.open { "asks" } else { "asked" })
+    })
 }
 
 fn cut(text: &str, bytes: usize) -> SharedString {
@@ -199,6 +224,34 @@ impl Sizes {
 
 /// The parts of a question from the top down, each with the space above it.
 type Items = Vec<(f32, AnyElement)>;
+
+/// How an open question gives way to its options where there is little room.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fit {
+    /// The most rows of the question. With none the title bar has it.
+    rows: usize,
+    /// The options have a row each, without their reasons.
+    tight: bool,
+}
+
+impl Fit {
+    const WHOLE: Self = Self { rows: usize::MAX, tight: false };
+
+    /// For `ask` in a body `room` high at 100% of its text, of which its buttons keep `kept`: its first
+    /// options show, and the question has the rows that are left.
+    fn new(ask: &Ask, room: f32, kept: f32) -> Self {
+        /// How many options have to show.
+        const FIRST: usize = 3;
+        let rows = |tight: bool| {
+            let options: f32 = ask.options.iter().take(FIRST).map(|option| {
+                if tight { 34. } else if option.why.as_ref().is_some_and(|why| !why.is_empty()) { 58. } else { 44. }
+            }).sum();
+            ((room - kept - 12. - 4. - options) / 20.).floor()
+        };
+        let tight = !ask.options.is_empty() && rows(false) < 2.;
+        Self { rows: rows(tight).max(0.) as usize, tight }
+    }
+}
 
 /// One question as it draws now.
 struct Card<'a, 'c> {
@@ -290,11 +343,16 @@ impl Card<'_, '_> {
     }
 
     /// The question's text, whole and wrapped, its web links live.
-    fn question(&self, text: &str, viewer: &Viewer) -> AnyElement {
+    fn question(&self, text: &str, rows: usize, viewer: &Viewer) -> AnyElement {
         let text = cut(text, QUESTION_BYTES);
-        let words = self.words(text.clone(), 0.);
+        let words = self.words(text.clone(), 0.).rows(rows);
+        // What is cut here is whole under the pointer.
+        let (whole, size) = (text.clone(), self.sizes.chrome.px(12.));
+        let told = move |question: Stateful<Div>| question.when(rows != usize::MAX, |question| {
+            question.tooltip(move |_, cx| cx.new(|_| Tip(whole.clone(), size)).into())
+        });
         if !text.contains("://") {
-            return words.into_any_element();
+            return told(div().id("question").child(words)).into_any_element();
         }
         let ranges: Vec<_> = links(&text, false)
             .filter(|link| web(link))
@@ -314,7 +372,7 @@ impl Card<'_, '_> {
         }
         let words = words.links(ranges.clone());
         let shown = words.shown();
-        div().id("question").role(Role::Label).aria_value(text.clone()).child(words)
+        told(div().id("question").role(Role::Label).aria_value(text.clone()).child(words))
             .on_click(self.cx.listener(move |viewer, event: &ClickEvent, _, cx| {
                 let ClickEvent::Mouse(event) = event else { return };
                 let link = |at| {
@@ -332,9 +390,11 @@ impl Card<'_, '_> {
             .into_any_element()
     }
 
-    fn option(&self, viewer: &Viewer, ask: &Ask, index: usize, option: &AskOption, draft: Option<&Draft>) -> Stateful<Div> {
+    fn option(
+        &self, viewer: &Viewer, ask: &Ask, index: usize, option: &AskOption, draft: Option<&Draft>, tight: bool,
+    ) -> Stateful<Div> {
         /// What the edge, the space at the sides and the key take of an option's width.
-        const BESIDE: f32 = 2. + 16. + 18. + 8.;
+        const BESIDE: f32 = 2. + 16. + 20. + 8.;
         let sizes = self.sizes;
         let picked = draft.is_some_and(|draft| draft.picked(ask) == Some(index));
         let live = viewer.can_answer() && !draft.is_some_and(Draft::busy);
@@ -348,17 +408,17 @@ impl Card<'_, '_> {
             .items_start()
             .gap(sizes.px(8.))
             .px(sizes.px(8.))
-            .py(sizes.px(6.))
+            .py(sizes.px(if tight { 4. } else { 8. }))
             .rounded(sizes.px(6.))
             .border_1()
             .border_color(rgb(if picked { INK } else { RAISED }))
             .bg(rgb(if picked { HIGHLIGHT } else { RAISED }))
             .child(
-                sizes.text(div(), 11., 18., if picked { BOARD } else { MUTED })
+                sizes.text(div(), 11., 20., if picked { BOARD } else { MUTED })
                     .flex_none()
                     .flex()
                     .justify_center()
-                    .size(sizes.px(18.))
+                    .size(sizes.px(20.))
                     .rounded(sizes.px(4.))
                     .bg(rgb(if picked { INK } else { PANEL }))
                     .font_weight(FontWeight::MEDIUM)
@@ -385,7 +445,7 @@ impl Card<'_, '_> {
                                 )
                             }),
                     )
-                    .children(option.why.as_deref().filter(|why| !why.is_empty()).map(|why| {
+                    .children(option.why.as_deref().filter(|why| !tight && !why.is_empty()).map(|why| {
                         sizes.text(div(), 12., 16., MUTED).child(self.words(cut(why, OPTION_BYTES), BESIDE))
                     })),
             );
@@ -645,7 +705,7 @@ impl Card<'_, '_> {
             sizes.text(div(), 11., 16., MUTED).flex().items_center().gap(px(8. * sizes.zoom))
                 .children(model).children(right.map(|right| div().flex_none().child(right))).into_any_element()
         });
-        (asked.asker.map_or_else(|| "Question".into(), short_line).into(), words)
+        (asks(asked).into(), words)
     }
 
     /// Who asks, and at the right how the question stands.
@@ -665,7 +725,7 @@ impl Card<'_, '_> {
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(ZoomText::new(asked.asker.map_or_else(|| "Question".into(), short_line), title / natural)),
+                    .child(ZoomText::new(asks(asked), title / natural)),
             )
             .children(asked.model.map(|model| div().min_w_0().truncate().child(sizes.words(short_line(model)))))
             .child(div().flex_1())
@@ -678,6 +738,14 @@ const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 /// Each item is as wide as what holds it, and keeps its height when that is too short for all.
 fn stacked(items: Items, sizes: Sizes) -> impl Iterator<Item = Div> {
     items.into_iter().map(move |(space, item)| div().flex_none().w_full().pt(sizes.px(space)).child(item))
+}
+
+/// Where the bar of what `scroll` holds is, from the top of its body, and how long, on a tile drawn at `zoom`.
+fn thumb(scroll: &ScrollHandle, zoom: f32) -> [Pixels; 2] {
+    let (body, more) = (scroll.bounds(), scroll.max_offset().y);
+    let room = body.size.height - px(8. * zoom);
+    let long = (room * (body.size.height / (body.size.height + more))).max(px(16. * zoom)).min(room);
+    [px(4. * zoom) + (room - long) * (-scroll.offset().y / more), long]
 }
 
 /// Over a tile drawn at `zoom`: where its body has scrolled to, and a line where it goes on below, if
@@ -693,11 +761,9 @@ fn overflow(scroll: ScrollHandle, zoom: f32) -> Canvas<()> {
             let line = Bounds::new(point(tile.left(), body.bottom()), size(tile.size.width, px(1.)));
             window.paint_quad(fill(line, rgb(HAIRLINE)));
         }
+        let [at, length] = thumb(&scroll, zoom);
         let px = |length: f32| px(length * zoom);
-        let room = body.size.height - px(8.);
-        let length = (room * (body.size.height / (body.size.height + more))).max(px(16.)).min(room);
-        let at = (room - length) * (-scroll.offset().y / more);
-        let thumb = Bounds::new(point(tile.right() - px(6.), body.top() + px(4.) + at), size(px(3.), length));
+        let thumb = Bounds::new(point(tile.right() - px(6.), body.top() + at), size(px(3.), length));
         window.paint_quad(fill(thumb, rgb(OUTLINE)).corner_radii(px(1.5)));
     })
     .absolute()
@@ -748,7 +814,7 @@ impl Viewer {
                 .flex_col()
                 .child(Card::heading(sizes, &Asked::from(ask), self.time_left(ask, sizes)))
                 .child(div().h(sizes.px(8.)))
-                .children(stacked(self.question_items(&card, scene, ask).0, sizes))
+                .children(stacked(self.question_items(&card, scene, ask, Fit::WHOLE).0, sizes))
                 .when(can_answer, |body| {
                     body.child(card.footer(self, ask, self.answering.draft(&ask.id)).pt(sizes.px(12.)))
                 }),
@@ -757,23 +823,34 @@ impl Viewer {
 
     /// The parts of an open question from its text to its note, and which of them is its first
     /// option.
-    fn question_items(&self, card: &Card<'_, '_>, scene: &Scene, ask: &Ask) -> (Items, usize) {
+    fn question_items(&self, card: &Card<'_, '_>, scene: &Scene, ask: &Ask, fit: Fit) -> (Items, usize) {
         let sizes = card.sizes;
         let draft = self.answering.draft(&ask.id);
         let live = self.can_answer() && !draft.is_some_and(Draft::busy);
         let mut items = Vec::with_capacity(ask.options.len() + 4);
-        items.push((
-            0.,
-            sizes.text(div(), 15., 20., INK)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(card.question(&ask.question, self))
-                .into_any_element(),
-        ));
-        items.extend(card.context(scene, ask).map(|context| (8., context.into_any_element())));
+        if fit.rows > 0 {
+            items.push((
+                0.,
+                sizes.text(div(), 15., 20., INK)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(card.question(&ask.question, fit.rows, self))
+                    .into_any_element(),
+            ));
+        }
+        let context = card.context(scene, ask).map(|context| (8., context.into_any_element()));
+        // What it is about comes after the options where these have little room.
+        let (before, after) = if fit.tight { (None, context) } else { (context, None) };
+        items.extend(before);
         let first = items.len();
         items.extend(ask.options.iter().enumerate().map(|(index, option)| {
-            (if index == 0 { 12. } else { 4. }, card.option(self, ask, index, option, draft).into_any_element())
+            let space = match index {
+                0 if first == 0 => 0.,
+                0 => if fit.tight { 6. } else { 10. },
+                _ => if fit.tight { 4. } else { 6. },
+            };
+            (space, card.option(self, ask, index, option, draft, fit.tight).into_any_element())
         }));
+        items.extend(after);
         if ask.ask_confidence && self.can_answer() {
             items.push((8., card.confidence(ask, draft, live).into_any_element()));
         }
@@ -810,11 +887,17 @@ impl Viewer {
         let room = pixels((frame.w / zoom - 2.) / object.content_zoom) - sizes.chrome.px(2. * natural_pad);
         let card = Card { id: object.id.clone().into(), place: Place::Tile, sizes, room: Some(room), cx };
         let ask = scene.asks.iter().find(|ask| ask.id == object.id);
+        // The buttons stay in view while there is room for some of the question above them.
+        let pins = pixels(frame.h) >= sizes.px(144.);
         let (heading, items, first, footer) = if let Some(ask) = ask {
-            let (items, first) = self.question_items(&card, scene, ask);
+            let room = pixels(frame.h - TILE_HEADER * zoom - 2.) / sizes.px(1.);
+            let fit = Fit::new(ask, room, if pins && self.can_answer() { FOOTER } else { 0. });
+            let (items, first) = self.question_items(&card, scene, ask, fit);
             let footer = self.can_answer().then(|| card.footer(self, ask, self.answering.draft(&ask.id)));
             let asked = Asked::from(ask);
-            (Card::asker(title, &asked, self.time_left(ask, title)), items, first, footer)
+            let (asker, words) = Card::asker(title, &asked, self.time_left(ask, title));
+            let asker = if fit.rows == 0 { format!("{asker}: {}", short_line(&ask.question)).into() } else { asker };
+            ((asker, words), items, first, footer)
         } else {
             let asked = scene.asked(object)?;
             let outcome = asked.outcome?;
@@ -841,8 +924,7 @@ impl Viewer {
             scroll.handle.clone()
         };
         let pad = sizes.px(natural_pad);
-        // The buttons stay in view while there is room for some of the question above them.
-        let (pinned, last) = if pixels(frame.h) >= sizes.px(144.) { (footer, None) } else { (None, footer) };
+        let (pinned, last) = if pins { (footer, None) } else { (None, footer) };
         Some((
             div()
                 .absolute()
@@ -865,7 +947,7 @@ impl Viewer {
                                 .overflow_hidden()
                                 .track_scroll(&scroll)
                                 .px(pad)
-                                .pt(sizes.px(12.))
+                                .pt(sizes.px(if items.len() > first && first == 0 { 8. } else { 12. }))
                                 .pb(sizes.px(4.))
                                 .children(stacked(items, sizes))
                                 .children(last.map(|footer| footer.flex_none().w_full().pt(sizes.px(8.)).pb(sizes.px(8.)))),
@@ -880,16 +962,10 @@ impl Viewer {
     /// How a question closed, and when.
     fn closed_mark(&self, outcome: &Outcome, sizes: Sizes) -> AnyElement {
         let (icon, word, color) = ending(outcome);
-        let when = outcome.at.map(|at| {
-            let (text, next) = ago(at, now());
-            self.questions.changes_in(next);
-            text
-        });
         let space = px(4. * sizes.zoom);
         div().flex().items_center().gap(space)
             .child(icon.draw(sizes.px(12.), color))
             .child(div().text_color(rgb(if color == MUTED { MUTED } else { INK })).child(sizes.words(word)))
-            .children(when.map(|when| div().pl(space).child(sizes.words(when))))
             .into_any_element()
     }
 
@@ -903,7 +979,7 @@ impl Viewer {
         let mut items = vec![(
             0.,
             sizes.text(div(), 13., 18., if answered { MUTED } else { INK })
-                .child(card.question(object.preview().unwrap_or_default(), self))
+                .child(card.question(object.preview().unwrap_or_default(), usize::MAX, self))
                 .into_any_element(),
         )];
         let pick = option(outcome.option.as_ref());
@@ -919,7 +995,7 @@ impl Viewer {
                         .child(card.words(cut(label, OPTION_BYTES), 0.)),
                 )
                 .children(why.map(|why| sizes.text(div(), 12., 16., MUTED).child(card.words(cut(why, OPTION_BYTES), 0.))));
-            (4., answer.into_any_element())
+            (8., answer.into_any_element())
         }));
         items.extend(right.filter(|_| graded == Some(false)).map(|right| {
             // What the space at the sides and the mark take of its width.
@@ -956,9 +1032,18 @@ impl Viewer {
                 .child(card.words(cut(note.trim(), QUESTION_BYTES), 10.));
             (8., note.into_any_element())
         }));
+        // Of the other endings the title bar says which it was.
         let by = answered.then(|| match outcome.by.as_deref() {
-            None => "You".to_owned(),
-            Some(tile) => scene.terminal(tile).map_or_else(|| "Agent".into(), |terminal| short_line(terminal.title())),
+            None => "Answered by you".to_owned(),
+            Some(tile) => {
+                let name = scene.terminal(tile).map_or_else(|| "an agent".into(), |terminal| short_line(terminal.title()));
+                format!("Answered by {name}")
+            }
+        });
+        let when = outcome.at.map(|at| {
+            let (text, next) = ago(at, now());
+            self.questions.changes_in(next);
+            text
         });
         let sure = outcome.confidence.map(|sure| format!("{sure}% sure"));
         let archiving = self.questions.archiving.get(&object.id).filter(|(rev, _)| *rev == object.rev);
@@ -971,19 +1056,17 @@ impl Viewer {
             Some(problem) => sizes.text(div(), 11., 16., ERROR).child(sizes.words(problem)),
             None => sizes
                 .text(div(), 11., 16., MUTED)
-                .child(sizes.words([by, sure].into_iter().flatten().collect::<Vec<_>>().join(" · "))),
+                .child(sizes.words([by, when, sure].into_iter().flatten().collect::<Vec<_>>().join(" · "))),
         };
-        let footer = self.can_answer().then(|| {
-            div()
-                .flex()
-                .items_center()
-                .gap(sizes.px(8.))
-                .child(line.flex_1().min_w_0())
-                .child(card.button(archive, (false, archive == "Archive"), |viewer, id, window, cx| {
-                    viewer.archive_question(id, window, cx);
-                }))
-        });
-        (items, footer)
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(sizes.px(8.))
+            .child(line.flex_1().min_w_0())
+            .children(self.can_answer().then(|| card.button(archive, (false, archive == "Archive"), |viewer, id, window, cx| {
+                viewer.archive_question(id, window, cx);
+            })));
+        (items, Some(footer))
     }
 
     /// Whether a press at `at` is the question `id`'s where `place` shows it, and not a tile's or a
@@ -1036,7 +1119,9 @@ impl Viewer {
                 self.answering.turn_to(ask);
                 false
             }
-            "tab" => {
+            // On one that Tab came to, it goes on.
+            "tab" if self.tabbed.as_ref() != Some(&ask.id) => {
+                self.tabbed = Some(ask.id.clone());
                 self.answering.click_note(ask);
                 true
             }
@@ -1207,6 +1292,19 @@ mod tests {
             ("example.com/plan".into(), true),
             ("/etc/passwd".into(), false),
         ]);
+    }
+
+    #[test]
+    fn in_a_small_tile_the_question_makes_room_for_its_options() {
+        let options = |why: &str| ["Yes", "No"].map(|label| json!({"id": label, "label": label, "why": why}));
+        let scene = scene(json!([{
+            "id": "obj_ask", "type": "question", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 300, "h": 190},
+            "props": {"question": "Delete the old one?", "options": options("Less to keep")},
+        }]));
+        let fit = |room| Fit::new(&scene.asks[0], room, FOOTER);
+        assert!(!fit(260.).tight && fit(260.).rows >= 3, "it has room for the reasons");
+        assert!(fit(160.).tight && fit(160.).rows >= 1, "one line of the question, and both options");
+        assert_eq!((fit(110.).tight, fit(110.).rows), (true, 0), "the title bar has the question");
     }
 
     #[cfg(target_os = "linux")]

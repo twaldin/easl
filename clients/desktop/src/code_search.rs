@@ -257,6 +257,50 @@ pub(super) fn matches(output: &[u8]) -> (Vec<Match>, bool) {
     (list, more)
 }
 
+/// How near `found`, a `kind`, is to the `name` that is asked for: itself, which in small letters is so in
+/// any case, but for its case, one that starts so, and any other. Of these, what a file is called comes last.
+pub(super) fn nearness(found: &str, kind: &str, name: &str) -> (usize, bool) {
+    let (lower, small) = (found.to_lowercase(), name.to_lowercase());
+    let far = if found == name || lower == name { 0 } else if lower == small { 1 } else if lower.starts_with(&small) { 2 } else { 3 };
+    (far, kind == "module")
+}
+
+/// Whether `grep` can look for a declaration of `name`.
+pub(super) fn is_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| in_word(c) || c == '$')
+}
+
+/// The lines, as `grep -E` has it, that may declare a name with `name` in it.
+pub(super) fn declaration_pattern(name: &str) -> String {
+    let words: Vec<&str> = KINDS.iter().map(|(word, _)| *word).collect();
+    let (words, name) = (words.join("|"), name.replace('$', "[$]"));
+    format!(
+        "({words}|static)[[:space:]!*]+(mut[[:space:]]+)?[[:alnum:]_$]*{name}\
+         |func[[:space:]]*\\([^)]*\\)[[:space:]]*[[:alnum:]_]*{name}\
+         |{name}[[:alnum:]_$]*[[:space:]]*\\([^()]*\\)[^=;]*\\{{[[:space:]]*$\
+         |{name}[[:alnum:]_]*[[:space:]]*(:[^=]+)?=[^=]"
+    )
+}
+
+/// What the lines of `output` look to declare with `name` in its name, the nearest first, and what each
+/// is. A variable inside something else is not listed.
+pub(super) fn declared_like(name: &str, output: &[u8], limit: usize) -> Vec<(String, &'static str, Match)> {
+    let wanted = name.to_lowercase();
+    let mut found: Vec<_> = rows(output)
+        .flat_map(|row| {
+            let inside = row.text.starts_with([' ', '\t']);
+            let declared: Vec<_> = declarations(&row.text, extension(&row.path)).into_iter()
+                .filter(|(found, kind)| found.to_lowercase().contains(&wanted) && !(inside && *kind == "variable"))
+                .map(|(found, kind)| (found.to_owned(), kind))
+                .collect();
+            declared.into_iter().map(move |(found, kind)| (found, kind, row.clone()))
+        })
+        .collect();
+    found.sort_by_cached_key(|(found, kind, row)| (nearness(found, kind, name), found.len(), row.path.clone(), row.line));
+    found.truncate(limit);
+    found
+}
+
 /// The matches whose lines look to declare `name`: those in `file` first, then those in its
 /// language, then the rest.
 pub(super) fn declaring(name: &str, output: &[u8], file: &str) -> Vec<Match> {
@@ -340,6 +384,26 @@ mod tests {
         ] {
             assert_eq!(first_name(line).map(|at| &line[word_at(line, at).unwrap()]), name, "{line}");
         }
+    }
+
+    #[test]
+    fn names_like_the_one_typed_come_nearest_first_without_uses_and_locals() {
+        let row = |path: &str, line: usize, text: &str| format!("{path}\0{line}\0{}\0{text}\n", 1);
+        let output = [
+            row("a.rs", 2, "    let cart_total = cart();"), row("a.rs", 9, "pub fn empty_cart() {"),
+            row("b.rs", 1, "struct Cart {"), row("b.rs", 7, "fn cart_total(&self) {"), row("c.go", 3, "func (s *Shop) Cart() {"),
+            row("d.rs", 4, "    cart.push(1);"), row("e.py", 1, "CART = 3"),
+        ].concat();
+        let found = declared_like("Cart", output.as_bytes(), 10);
+        let found: Vec<_> = found.iter().map(|(name, kind, row)| (name.as_str(), *kind, row.path.as_str(), row.line)).collect();
+        assert_eq!(found, [
+            ("Cart", "struct", "b.rs", 1), ("Cart", "method", "c.go", 3), ("CART", "variable", "e.py", 1),
+            ("cart_total", "function", "b.rs", 7), ("empty_cart", "function", "a.rs", 9),
+        ]);
+        let output = [row("a/mod.rs", 1, "mod cart;"), row("b.rs", 1, "struct Cart {"), row("a.py", 2, "def carts(): pass")].concat();
+        assert_eq!(declared_like("cart", output.as_bytes(), 10).iter().map(|(_, kind, _)| *kind).collect::<Vec<_>>(),
+            ["struct", "module", "function"]);
+        assert!(is_name("_cart$1") && !is_name("cart rs") && !is_name(""));
     }
 
     #[test]

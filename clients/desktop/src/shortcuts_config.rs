@@ -1,3 +1,4 @@
+use super::app_menu::commands;
 use super::settings_window::{Tab, dialog};
 use super::{RETRY_KEY, Viewer, chrome_heading, connect::button, list_row, modal};
 use crate::palette::{ERROR, HAIRLINE, MUTED, rgb};
@@ -131,6 +132,9 @@ impl Binding<&str> {
             "down" => text.push('↓'),
             "left" => text.push('←'),
             "right" => text.push('→'),
+            // What it takes to type them.
+            "{" if !MAC => text.push_str("Shift+["),
+            "}" if !MAC => text.push_str("Shift+]"),
             key => text.extend(key.chars().flat_map(char::to_uppercase)),
         }
         text
@@ -139,7 +143,7 @@ impl Binding<&str> {
 
 // Keep the ID alongside the label and default; the IDs match the Swift client where applicable.
 macro_rules! actions {
-    ($($action:ident => ($id:literal, $label:literal, $group:literal, $default:expr);)+) => {
+    ($($action:ident => ($id:literal, $label:literal, $default:expr);)+) => {
         #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
         pub(crate) enum Action { $($action),+ }
 
@@ -154,10 +158,6 @@ macro_rules! actions {
                 match self { $(Self::$action => $label),+ }
             }
 
-            pub(super) fn group(self) -> &'static str {
-                match self { $(Self::$action => $group),+ }
-            }
-
             fn default_binding(self) -> Option<Binding<&'static str>> {
                 match self { $(Self::$action => $default),+ }
             }
@@ -166,97 +166,97 @@ macro_rules! actions {
 }
 
 actions! {
-    Settings => ("showSettings", "Settings…", "Easl", Some(binding(",", PRIMARY)));
-    CheckForUpdates => ("checkForUpdates", "Check for Updates…", "Easl", None);
-    Quit => ("terminate", "Quit easl", "Easl", Some(binding("q", PRIMARY)));
-    NewBoard => ("newBoard", "New Board…", "File", Some(if MAC { binding("t", THREE) } else { binding("n", PRIMARY_ALT) }));
-    OpenBoardFolder => ("openBoardFolder", "Open Board Folder…", "File", Some(binding("o", PRIMARY_ALT)));
-    NewTerminal => ("newTerminal", "New Terminal", "File", Some(binding("t", PRIMARY)));
-    NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY)));
-    NewBrowser => ("newBrowserTile", "New Browser Tile…", "File", Some(binding("b", PRIMARY_SHIFT)));
-    NewHtml => ("newHtmlTile", "New HTML Tile", "File", Some(binding("h", PRIMARY_SHIFT)));
-    OpenFileAsCode => ("openCodeTile", "Open File…", "File", Some(binding("o", PRIMARY)));
-    ReviewChanges => ("reviewChanges", "Review Changes", "File", Some(binding("r", PRIMARY_SHIFT)));
-    ReviewBranch => ("reviewBranch", "Review Branch", "File", Some(binding("r", THREE)));
-    SaveAsPng => ("saveAsPNG", "Save as PNG…", "File", Some(binding("e", PRIMARY_SHIFT)));
-    SaveNoteMarkdown => ("saveNoteAsMarkdown", "Save Note as Markdown…", "File", None);
-    CloseTile => ("closeSelection", "Close Tile", "File", Some(binding("w", PRIMARY)));
-    CloseBoard => ("closeBoard", "Close Board", "File", None);
+    Settings => ("showSettings", "Settings…", Some(binding(",", PRIMARY)));
+    CheckForUpdates => ("checkForUpdates", "Check for Updates…", None);
+    Quit => ("terminate", "Quit easl", Some(binding("q", PRIMARY)));
+    NewBoard => ("newBoard", "New Board…", Some(if MAC { binding("t", THREE) } else { binding("n", PRIMARY_ALT) }));
+    OpenBoardFolder => ("openBoardFolder", "Open Board Folder…", Some(binding("o", PRIMARY_ALT)));
+    NewTerminal => ("newTerminal", "New Terminal", Some(binding("t", PRIMARY)));
+    NewNote => ("newNote", "New Note", Some(binding("n", PRIMARY)));
+    NewBrowser => ("newBrowserTile", "New Browser Tile…", Some(binding("b", PRIMARY_SHIFT)));
+    NewHtml => ("newHtmlTile", "New HTML Tile", Some(binding("h", PRIMARY_SHIFT)));
+    OpenFileAsCode => ("openCodeTile", "Open File…", Some(binding("o", PRIMARY)));
+    ReviewChanges => ("reviewChanges", "Review Changes", Some(binding("r", PRIMARY_SHIFT)));
+    ReviewBranch => ("reviewBranch", "Review Branch", Some(binding("r", THREE)));
+    SaveAsPng => ("saveAsPNG", "Save as PNG…", Some(binding("e", PRIMARY_SHIFT)));
+    SaveNoteMarkdown => ("saveNoteAsMarkdown", "Save Note as Markdown…", None);
+    CloseTile => ("closeSelection", "Close Tile", Some(binding("w", PRIMARY)));
+    CloseBoard => ("closeBoard", "Close Board", None);
     // Elsewhere that chord closes a tile, as in a terminal, and Quit closes the window.
-    Close => ("performClose", "Close Window", "File", if MAC { Some(binding("w", PRIMARY_SHIFT)) } else { None });
-    WritePrompt => ("focusComposer", "Write Prompt", "Edit", Some(binding("i", PRIMARY)));
-    Undo => ("undoCanvas", "Undo", "Edit", Some(binding("z", PRIMARY)));
-    Redo => ("redoCanvas", "Redo", "Edit", Some(binding("z", PRIMARY_SHIFT)));
-    Copy => ("copy", "Copy", "Edit", Some(binding("c", PRIMARY)));
-    CopyAsImage => ("copyAsImage", "Copy as Image", "Edit", Some(binding("c", PRIMARY_SHIFT)));
-    CopyNoteMarkdown => ("copyNoteAsMarkdown", "Copy Note as Markdown", "Edit", None);
-    Paste => ("paste", "Paste", "Edit", Some(binding("v", PRIMARY)));
-    SelectAll => ("selectAll", "Select All", "Edit", Some(binding("a", PRIMARY)));
-    Find => ("findInPage", "Find Tiles…", "Edit", Some(binding("f", PRIMARY)));
-    Delete => ("deleteSelection", "Delete Selection", "Edit", Some(binding("backspace", PRIMARY)));
-    PasteMentions => ("pasteMentions", "Paste Mentions into Terminal", "Edit", Some(binding("v", Modifiers { shift: true, ..THREE })));
-    MentionCurrent => ("mentionCurrent", "Mention", "Edit", Some(binding("m", PRIMARY_SHIFT)));
-    RemoveLastMention => ("removeLastMention", "Remove Last Mention", "Edit", Some(binding("m", Modifiers { alt: true, ..PRIMARY_SHIFT })));
-    ClearMentions => ("clearMentions", "Clear Mentions", "Edit", None);
-    Duplicate => ("duplicateSelection", "Duplicate Selection", "Edit", Some(binding("d", PRIMARY)));
-    AlignLeft => ("alignLeft", "Align Left", "Edit", None);
-    AlignCenter => ("alignCenter", "Align Center", "Edit", None);
-    AlignRight => ("alignRight", "Align Right", "Edit", None);
-    AlignTop => ("alignTop", "Align Top", "Edit", None);
-    AlignMiddle => ("alignMiddle", "Align Middle", "Edit", None);
-    AlignBottom => ("alignBottom", "Align Bottom", "Edit", None);
-    DistributeHorizontally => ("distributeHorizontally", "Distribute Horizontally", "Edit", None);
-    DistributeVertically => ("distributeVertically", "Distribute Vertically", "Edit", None);
-    GoTo => ("showNavigator", "Go to…", "View", Some(binding("p", PRIMARY)));
-    GoToNextNeedsYou => ("goToNextNeedsYou", "Go to Next Needs-You", "View", Some(binding("j", PRIMARY)));
-    LeaveTile => ("leaveTile", "Leave Tile", "View", Some(binding("escape", PRIMARY)));
-    ActualSize => ("zoomToActual", "Actual Size", "View", Some(binding("0", PRIMARY)));
-    ZoomIn => ("zoomIn", "Zoom In", "View", Some(binding("=", PRIMARY)));
-    ZoomOut => ("zoomOut", "Zoom Out", "View", Some(binding("-", PRIMARY)));
-    ZoomFit => ("zoomToFit", "Zoom to Fit", "View", Some(binding("9", PRIMARY)));
-    AllowExpandedZoom => ("toggleBoardZoomPast100", "Allow Board Zoom Past 100%", "View", None);
-    AllowDiagonalBoardScrolling => ("toggleDiagonalBoardScrolling", "Allow Diagonal Board Scrolling", "View", None);
-    LassoSelection => ("toggleLassoSelection", "Lasso Selection", "View", None);
-    IncreaseChromeTextSize => ("increaseChromeText", "Increase Chrome Text Size", "View", if MAC { Some(binding("=", PRIMARY_ALT)) } else { None });
-    DecreaseChromeTextSize => ("decreaseChromeText", "Decrease Chrome Text Size", "View", if MAC { Some(binding("-", PRIMARY_ALT)) } else { None });
-    ResetChromeTextSize => ("resetChromeText", "Reset Chrome Text Size", "View", if MAC { Some(binding("0", PRIMARY_ALT)) } else { None });
-    Address => ("focusBrowserAddress", "Focus Browser Address", "View", Some(binding("l", PRIMARY)));
-    ReloadPage => ("reloadPage", "Reload Page", "View", Some(binding("r", PRIMARY)));
-    NavigateBack => ("navigateBack", "Back", "View", Some(binding("[", PRIMARY)));
-    NavigateForward => ("navigateForward", "Forward", "View", Some(binding("]", PRIMARY)));
-    StepLeft => ("stepLeft", "Step Left", "View", Some(binding("left", PRIMARY_ALT)));
-    StepRight => ("stepRight", "Step Right", "View", Some(binding("right", PRIMARY_ALT)));
-    StepUp => ("stepUp", "Step Up", "View", Some(binding("up", PRIMARY_ALT)));
-    StepDown => ("stepDown", "Step Down", "View", Some(binding("down", PRIMARY_ALT)));
-    ClearAttention => ("clearAttentionMarkers", "Clear Attention Markers", "View", None);
-    HideBoardChrome => ("toggleCanvasChrome", "Hide Board Chrome", "View", Some(binding(if cfg!(target_os = "linux") { "y" } else { "t" }, PRIMARY_ALT)));
-    ExitGroup => ("exitGroup", "Exit Group", "View", None);
-    OpenBoard => ("openBoard", "Open Board…", "Board", Some(binding("o", PRIMARY_SHIFT)));
-    OpenRemote => ("openRemote", "Open Remote…", "Board", Some(binding("o", THREE)));
-    Group => ("groupSelection", "Group", "Board", Some(binding("g", PRIMARY)));
-    Ungroup => ("ungroupSelection", "Ungroup", "Board", Some(binding("g", PRIMARY_SHIFT)));
-    BringToFront => ("bringToFront", "Bring to Front", "Board", Some(binding("}", PRIMARY)));
-    SendToBack => ("sendToBack", "Send to Back", "Board", Some(binding("{", PRIMARY)));
-    EnterGroup => ("enterGroup", "Enter Group", "Board", None);
-    CopyObjectIDs => ("copyObjectIDs", "Copy Object ID", "Board", None);
-    Select => ("selectTool", "Select", "Board", Some(binding("v", PLAIN)));
-    Move => ("moveTool", "Move", "Board", Some(binding("m", PLAIN)));
-    Rectangle => ("rectangleTool", "Rectangle", "Board", Some(binding(RETRY_KEY, PLAIN)));
-    Ellipse => ("ellipseTool", "Ellipse", "Board", Some(binding("o", PLAIN)));
-    Arrow => ("arrowTool", "Arrow", "Board", Some(binding("a", PLAIN)));
-    Text => ("textTool", "Text", "Board", Some(binding("t", PLAIN)));
-    Draw => ("drawTool", "Draw", "Board", Some(binding("p", PLAIN)));
-    Inspect => ("inspect", "Inspect", "Object", None);
-    FollowFiles => ("toggleFollowFiles", "Follow Files", "Object", None);
-    ZoomContentIn => ("zoomContentIn", "Zoom Content In", "Object", Some(binding("=", TILE_ZOOM)));
-    ZoomContentOut => ("zoomContentOut", "Zoom Content Out", "Object", Some(binding("-", TILE_ZOOM)));
-    ResetContentZoom => ("zoomContent", "Reset Content Zoom", "Object", Some(binding("0", TILE_ZOOM)));
-    GoToDefinition => ("goToDefinition", "Go to Definition", "Code", Some(binding("j", CONTROL_COMMAND)));
-    OpenDefinitionInNewTile => ("openDefinitionInNewTile", "Open Definition in New Tile", "Code", Some(binding("j", THREE)));
-    FindReferences => ("findReferences", "Find References", "Code", Some(binding("r", CONTROL_COMMAND)));
-    ShowOutline => ("showOutline", "Outline", "Code", Some(binding("o", CONTROL_COMMAND)));
-    EditHere => ("editHere", "Edit Here", "Code", None);
-    Minimize => ("performMiniaturize", "Minimize", "Window", Some(binding("m", PRIMARY)));
+    Close => ("performClose", "Close Window", if MAC { Some(binding("w", PRIMARY_SHIFT)) } else { None });
+    WritePrompt => ("focusComposer", "Write Prompt", Some(binding("i", PRIMARY)));
+    Undo => ("undoCanvas", "Undo", Some(binding("z", PRIMARY)));
+    Redo => ("redoCanvas", "Redo", Some(binding("z", PRIMARY_SHIFT)));
+    Copy => ("copy", "Copy", Some(binding("c", PRIMARY)));
+    CopyAsImage => ("copyAsImage", "Copy as Image", Some(binding("c", PRIMARY_SHIFT)));
+    CopyNoteMarkdown => ("copyNoteAsMarkdown", "Copy Note as Markdown", None);
+    Paste => ("paste", "Paste", Some(binding("v", PRIMARY)));
+    SelectAll => ("selectAll", "Select All", Some(binding("a", PRIMARY)));
+    Find => ("findInPage", "Find Tiles…", Some(binding("f", PRIMARY)));
+    Delete => ("deleteSelection", "Delete Selection", Some(binding("backspace", PRIMARY)));
+    PasteMentions => ("pasteMentions", "Paste Mentions into Terminal", Some(binding("v", Modifiers { shift: true, ..THREE })));
+    MentionCurrent => ("mentionCurrent", "Mention", Some(binding("m", PRIMARY_SHIFT)));
+    RemoveLastMention => ("removeLastMention", "Remove Last Mention", Some(binding("m", Modifiers { alt: true, ..PRIMARY_SHIFT })));
+    ClearMentions => ("clearMentions", "Clear Mentions", None);
+    Duplicate => ("duplicateSelection", "Duplicate Selection", Some(binding("d", PRIMARY)));
+    AlignLeft => ("alignLeft", "Align Left", None);
+    AlignCenter => ("alignCenter", "Align Center", None);
+    AlignRight => ("alignRight", "Align Right", None);
+    AlignTop => ("alignTop", "Align Top", None);
+    AlignMiddle => ("alignMiddle", "Align Middle", None);
+    AlignBottom => ("alignBottom", "Align Bottom", None);
+    DistributeHorizontally => ("distributeHorizontally", "Distribute Horizontally", None);
+    DistributeVertically => ("distributeVertically", "Distribute Vertically", None);
+    GoTo => ("showNavigator", "Go to…", Some(binding("p", PRIMARY)));
+    GoToNextNeedsYou => ("goToNextNeedsYou", "Go to Next Needs-You", Some(binding("j", PRIMARY)));
+    LeaveTile => ("leaveTile", "Leave Tile", Some(binding("escape", PRIMARY)));
+    ActualSize => ("zoomToActual", "Actual Size", Some(binding("0", PRIMARY)));
+    ZoomIn => ("zoomIn", "Zoom In", Some(binding("=", PRIMARY)));
+    ZoomOut => ("zoomOut", "Zoom Out", Some(binding("-", PRIMARY)));
+    ZoomFit => ("zoomToFit", "Zoom to Fit", Some(binding("9", PRIMARY)));
+    AllowExpandedZoom => ("toggleBoardZoomPast100", "Allow Board Zoom Past 100%", None);
+    AllowDiagonalBoardScrolling => ("toggleDiagonalBoardScrolling", "Allow Diagonal Board Scrolling", None);
+    LassoSelection => ("toggleLassoSelection", "Lasso Selection", None);
+    IncreaseChromeTextSize => ("increaseChromeText", "Increase Chrome Text Size", if MAC { Some(binding("=", PRIMARY_ALT)) } else { None });
+    DecreaseChromeTextSize => ("decreaseChromeText", "Decrease Chrome Text Size", if MAC { Some(binding("-", PRIMARY_ALT)) } else { None });
+    ResetChromeTextSize => ("resetChromeText", "Reset Chrome Text Size", if MAC { Some(binding("0", PRIMARY_ALT)) } else { None });
+    Address => ("focusBrowserAddress", "Focus Browser Address", Some(binding("l", PRIMARY)));
+    ReloadPage => ("reloadPage", "Reload Page", Some(binding("r", PRIMARY)));
+    NavigateBack => ("navigateBack", "Back", Some(binding("[", PRIMARY)));
+    NavigateForward => ("navigateForward", "Forward", Some(binding("]", PRIMARY)));
+    StepLeft => ("stepLeft", "Step Left", Some(binding("left", PRIMARY_ALT)));
+    StepRight => ("stepRight", "Step Right", Some(binding("right", PRIMARY_ALT)));
+    StepUp => ("stepUp", "Step Up", Some(binding("up", PRIMARY_ALT)));
+    StepDown => ("stepDown", "Step Down", Some(binding("down", PRIMARY_ALT)));
+    ClearAttention => ("clearAttentionMarkers", "Clear Attention Markers", None);
+    HideBoardChrome => ("toggleCanvasChrome", "Hide Board Chrome", Some(binding(if cfg!(target_os = "linux") { "y" } else { "t" }, PRIMARY_ALT)));
+    ExitGroup => ("exitGroup", "Exit Group", None);
+    OpenBoard => ("openBoard", "Open Board…", Some(binding("o", PRIMARY_SHIFT)));
+    OpenRemote => ("openRemote", "Open Remote…", Some(binding("o", THREE)));
+    Group => ("groupSelection", "Group", Some(binding("g", PRIMARY)));
+    Ungroup => ("ungroupSelection", "Ungroup", Some(binding("g", PRIMARY_SHIFT)));
+    BringToFront => ("bringToFront", "Bring to Front", Some(binding("}", PRIMARY)));
+    SendToBack => ("sendToBack", "Send to Back", Some(binding("{", PRIMARY)));
+    EnterGroup => ("enterGroup", "Enter Group", None);
+    CopyObjectIDs => ("copyObjectIDs", "Copy Object ID", None);
+    Select => ("selectTool", "Select", Some(binding("v", PLAIN)));
+    Move => ("moveTool", "Move", Some(binding("m", PLAIN)));
+    Rectangle => ("rectangleTool", "Rectangle", Some(binding(RETRY_KEY, PLAIN)));
+    Ellipse => ("ellipseTool", "Ellipse", Some(binding("o", PLAIN)));
+    Arrow => ("arrowTool", "Arrow", Some(binding("a", PLAIN)));
+    Text => ("textTool", "Text", Some(binding("t", PLAIN)));
+    Draw => ("drawTool", "Draw", Some(binding("p", PLAIN)));
+    Inspect => ("inspect", "Inspect", None);
+    FollowFiles => ("toggleFollowFiles", "Follow Files", None);
+    ZoomContentIn => ("zoomContentIn", "Zoom Content In", Some(binding("=", TILE_ZOOM)));
+    ZoomContentOut => ("zoomContentOut", "Zoom Content Out", Some(binding("-", TILE_ZOOM)));
+    ResetContentZoom => ("zoomContent", "Reset Content Zoom", Some(binding("0", TILE_ZOOM)));
+    GoToDefinition => ("goToDefinition", "Go to Definition", Some(binding("j", CONTROL_COMMAND)));
+    OpenDefinitionInNewTile => ("openDefinitionInNewTile", "Open Definition in New Tile", Some(binding("j", THREE)));
+    FindReferences => ("findReferences", "Find References", Some(binding("r", CONTROL_COMMAND)));
+    ShowOutline => ("showOutline", "Outline", Some(binding("o", CONTROL_COMMAND)));
+    EditHere => ("editHere", "Edit Here", None);
+    Minimize => ("performMiniaturize", "Minimize", Some(binding("m", PRIMARY)));
 }
 
 impl Action {
@@ -279,7 +279,7 @@ impl Action {
     }
 
     /// Whether its keys act while a terminal has the keyboard. Those of every other action type there.
-    fn acts_from_terminal(self) -> bool {
+    pub(super) fn acts_from_terminal(self) -> bool {
         self.walk_heading().is_some() || matches!(
             self,
             Self::GoTo | Self::WritePrompt | Self::LeaveTile
@@ -295,10 +295,15 @@ impl Action {
         matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile)
     }
 
-    /// A chord that works beside the default one: the keys of a tile's zoom on a Mac, and those that
-    /// a terminal leaves to the app, so that they mean the same on the board.
+    /// A chord that works beside the default one: vim's keys for a step to another tile, the keys of a
+    /// tile's zoom on a Mac, and those that a terminal leaves to the app, so that they mean the same on
+    /// the board.
     fn second_binding(self) -> Option<Binding<&'static str>> {
         let (key, modifiers) = match self {
+            Self::StepLeft => ("h", PRIMARY_ALT),
+            Self::StepDown => ("j", PRIMARY_ALT),
+            Self::StepUp => ("k", PRIMARY_ALT),
+            Self::StepRight => ("l", PRIMARY_ALT),
             Self::ZoomContentIn => ("=", CONTROL_COMMAND),
             Self::ZoomContentOut => ("-", CONTROL_COMMAND),
             Self::ResetContentZoom => ("0", CONTROL_COMMAND),
@@ -307,7 +312,7 @@ impl Action {
             Self::CloseTile => ("w", PRIMARY_SHIFT),
             _ => return None,
         };
-        (!MAC).then_some(binding(key, modifiers))
+        (!MAC || self.walk_heading().is_some()).then_some(binding(key, modifiers))
     }
 
     fn validate(self, chord: Option<Binding<&str>>) -> Result<(), &'static str> {
@@ -370,7 +375,7 @@ impl Action {
             return Err("This shortcut is reserved for leaving a terminal.");
         }
         if system_reserved(key, m)
-            && !(self.walk_heading().is_some() && self.default_binding() == chord)
+            && !(self.walk_heading().is_some() && [self.default_binding(), self.second_binding()].contains(&chord))
         {
             return Err("This keyboard shortcut is reserved by the system.");
         }
@@ -772,7 +777,10 @@ impl Shortcuts {
         let key = key_name(&stroke.key);
         let mut modifiers = event_modifiers(&key, stroke.modifiers, MAC);
         let key = bracket_key(&key, &mut modifiers);
-        let chord = binding(key, modifiers);
+        self.bound(binding(key, modifiers))
+    }
+
+    fn bound(&self, chord: Binding<&str>) -> Option<Action> {
         let find = |has: &dyn Fn(Action) -> bool| Action::ALL.iter().copied().find(|&action| has(action));
         find(&|action| assigned(self.overrides(), action) == Some(chord))
             .or_else(|| find(&|action| action.second_binding() == Some(chord) && self.is_default(action)))
@@ -808,7 +816,13 @@ impl Shortcuts {
     }
 
     pub(super) fn display(&self, action: Action) -> Option<String> {
-        assigned(self.overrides(), action).map(Binding::display)
+        let chord = assigned(self.overrides(), action)?.display();
+        // The keys of a step differ in the key alone.
+        let second = action.second_binding().filter(|&second| action.walk_heading().is_some() && self.bound(second) == Some(action));
+        Some(match second {
+            Some(second) if self.is_default(action) => format!("{chord} or {}", second.key.to_uppercase()),
+            _ => chord,
+        })
     }
 
     pub(crate) fn is_default(&self, action: Action) -> bool {
@@ -984,7 +998,7 @@ impl Shortcuts {
         if let Some(pending) = self.pending {
             let panel = div()
                 .text_size(chrome.px(15.))
-                .child(chrome_heading("Keyboard Shortcuts", "Esc to dismiss", chrome))
+                .child(chrome_heading("Keyboard Shortcuts", chrome))
                 .child(hint(match pending {
                     Pending::Load => "Loading shortcuts…",
                     Pending::Save => "Saving shortcuts…",
@@ -1000,7 +1014,7 @@ impl Shortcuts {
             Page::Conflict(conflict) => Some(conflict),
             _ => None,
         };
-        let mut group = "";
+        let mut shown = "";
         let list = div()
             .id("shortcut-rows")
             .flex()
@@ -1009,16 +1023,16 @@ impl Shortcuts {
             .gap_1()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .children(Action::ALL.iter().copied().flat_map(|action| {
-                let title = (group != action.group()).then(|| {
-                    group = action.group();
+            .children(commands().flat_map(|(menu, action)| {
+                let title = (shown != menu).then(|| {
+                    shown = menu;
                     div()
                         .flex_none()
                         .px_2()
                         .pt_3()
                         .text_size(chrome.px(12.))
                         .text_color(rgb(MUTED))
-                        .child(group)
+                        .child(menu)
                 });
                 let selected = recording == Some(action);
                 let changes = action != Action::Address && conflict.is_none() && self.load_error.is_none();
@@ -1040,11 +1054,10 @@ impl Shortcuts {
                                 ("Reset", Command::Reset(action)),
                             ].map(|(label, command)| control(label, false, command, cx).h(chrome.px(24.)).px_2().text_size(chrome.px(12.))))
                     }))
-                    .child(hint(
-                        assigned(self.overrides(), action)
-                            .map_or_else(|| "None".into(), Binding::display),
-                        chrome,
-                    ))
+                    .child(match self.display(action) {
+                        Some(keys) => super::style::key(keys, chrome).h(chrome.px(22.)).text_size(chrome.px(12.)),
+                        None => hint("None", chrome),
+                    })
                     .when(action == Action::Address, |row| row.child(hint("Fixed", chrome)));
                 title.into_iter().chain(std::iter::once(row))
             }));
@@ -1093,7 +1106,7 @@ impl Shortcuts {
             .children([&self.load_error, &self.error].into_iter().flatten().map(|error| hint(error.clone(), chrome).px_2().text_color(rgb(ERROR))))
             .child(list.flex_1())
             .when(conflict.is_none(), |body| {
-                body.child(div().flex().flex_none().child(control("Restore Defaults", false, Command::RestoreDefaults, cx)))
+                body.child(div().flex().flex_none().px_2().child(control("Restore Defaults", false, Command::RestoreDefaults, cx)))
             });
         dialog(Tab::Shortcuts, body, chrome, cx, |_| {}, |viewer| viewer.shortcuts.close())
     }

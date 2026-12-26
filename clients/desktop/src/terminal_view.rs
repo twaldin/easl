@@ -68,7 +68,8 @@ pub(super) struct Terminals {
     typing: Option<(String, u64)>,
     // The high bit keeps terminal clipboard reads apart from the existing field sessions.
     serial: u64,
-    /// The terminal that is being made, once the host has said which, and what the user typed for it.
+    /// The terminal that has the keys and is still attached, or made until the host says which, and
+    /// what the user typed for it.
     early: Option<(Option<String>, Vec<Early>)>,
     scroll: Option<ScrollGesture>,
     discarded_scroll: Option<ScrollDevice>,
@@ -78,6 +79,8 @@ pub(super) struct Terminals {
     suspended: HashMap<String, Arc<Picture>>,
     /// The revision at which each terminal was last seen long enough for a picture of it.
     caught: HashMap<String, u64>,
+    /// What their programs call them, or else the folders they are in.
+    names: HashMap<String, Arc<str>>,
     /// How many pictures there have been of their screens.
     screens: u64,
     look: Option<Rc<Look>>,
@@ -100,10 +103,10 @@ pub(super) struct LentScreen {
     cells: Cells,
 }
 
-/// What a key typed into a terminal before its program could take it sends, and is for the line there.
-struct Early {
-    bytes: Vec<u8>,
-    means: String,
+/// What the user typed into a terminal before its program could take it.
+enum Early {
+    Key { key: gpui::Keystroke, shift: bool, press: Press },
+    Paste(String),
 }
 
 /// What a key sends to a program that asked for `modes`, and what that is for its line
@@ -839,16 +842,25 @@ impl Terminals {
     }
 
     fn keep_early(&mut self, event: &KeyDownEvent, held: bool, window: &Window) {
-        let Some((_, keys)) = &mut self.early else { return };
+        let Some((_, typed)) = &mut self.early else { return };
         let mut key = typed_key(event);
         if let std::borrow::Cow::Owned(key) = &mut key {
             key.modifiers.alt = false;
         }
-        let shift = window.modifiers().shift;
         let press = if held { Press::Repeat } else { Press::Down };
-        // No program is there yet that asked anything of its keys.
-        if let Some((bytes, means)) = sends(&key, shift, press, terminal::KeyModes::default()) {
-            keys.push(Early { bytes, means });
+        typed.push(Early::Key { key: key.into_owned(), shift: window.modifiers().shift, press });
+    }
+
+    /// Whether `id` has the keys and is still attached.
+    fn is_early(&self, id: &str) -> bool {
+        matches!(&self.early, Some((Some(early), _)) if early == id)
+    }
+
+    /// Whether `id` can have the keys, now or once it is attached, which nothing hinders.
+    pub(super) fn takes_keys(&self, id: &str) -> bool {
+        !self.restarting.contains_key(id) && match self.attached.get(id) {
+            Some(entry) => !matches!(entry.session.snapshot().status, Status::Unavailable(_)),
+            None => !self.failed.contains_key(id) && self.link.as_ref().is_some_and(|link| link.host.is_some()),
         }
     }
 
@@ -860,19 +872,18 @@ impl Terminals {
     }
 
     pub(super) fn focus_ready(&mut self, id: &str, zoom: f64) {
-        if zoom >= BODY_ZOOM
-            && !self.restarting.contains_key(id)
-            && self.attached.get(id).is_some_and(|entry| {
-                entry.picture.is_some() && entry.session.snapshot().status == Status::Ready
-            })
-        {
+        if zoom >= BODY_ZOOM && self.takes_keys(id) {
             self.focus(id.to_owned());
         }
     }
 
+    /// Gives terminal `id` the keys. What is typed before it is attached waits for that.
     pub(super) fn focus(&mut self, id: String) {
         if self.typing() != Some(&id) {
             self.blur();
+            if !self.is_early(&id) && !self.attached.get(&id).is_some_and(|entry| entry.session.ready()) {
+                self.early = Some((Some(id.clone()), Vec::new()));
+            }
             self.typing = Some((id, self.stamp()));
         }
     }
@@ -951,6 +962,7 @@ impl Terminals {
         self.failed.retain(|id, _| board.terminal(id).is_some());
         self.suspended.retain(|id, _| board.terminal(id).is_some());
         self.caught.retain(|id, _| board.terminal(id).is_some());
+        self.names.retain(|id, _| board.terminal(id).is_some());
         if self.mention_paste.as_ref().is_some_and(|paste| {
             board.closed || board.epoch != paste.epoch || board.board != paste.board || board.terminal(&paste.id).is_none()
         }) {
@@ -1000,7 +1012,7 @@ impl Terminals {
         if let Some(pictured) = self.pictured.get(id) {
             let phase = match pictured {
                 Ok(picture) => CardPhase::Live { picture, typing: false, selection: None, preedit: None },
-                Err(reason) => CardPhase::Unavailable(reason),
+                Err(reason) => CardPhase::Unavailable(reason, None),
             };
             return Some(Card { phase, restarting: false, bell: false });
         }
@@ -1019,7 +1031,7 @@ impl Terminals {
                 None => cached(),
             }
         } else if let Some(failure) = self.failed.get(id) {
-            CardPhase::Unavailable(&failure.reason)
+            CardPhase::Unavailable(&failure.reason, self.suspended.get(id))
         } else if restarting || self.suspended.contains_key(id) {
             cached()
         } else {
@@ -1030,17 +1042,20 @@ impl Terminals {
 }
 
 impl Terminals {
+    /// What a terminal is called that the user gave no title: its agent, its program's title, or its folder.
+    pub(super) fn name<'a>(&'a self, object: &'a BoardObject) -> Option<&'a str> {
+        if object.own_title().is_some() {
+            return None;
+        }
+        object.agent_report.as_ref().map(|agent| &*agent.kind).or_else(|| self.names.get(&object.id).map(|name| &**name))
+    }
+
     /// Which of the terminal's screens there is a picture of.
     pub(super) fn screen_version(&self, id: &str) -> Option<u64> {
         match self.attached.get(id).and_then(|entry| entry.drawn) {
             Some((_, _, count)) => Some(count),
             None => self.suspended.contains_key(id).then_some(0),
         }
-    }
-
-    /// Why the terminal has no screen to show.
-    pub(super) fn trouble(&self, id: &str) -> Option<&str> {
-        self.failed.get(id).filter(|_| !self.attached.contains_key(id)).map(|failure| &*failure.reason)
     }
 
     pub(super) fn screen(&self, object: &BoardObject) -> Option<Screen> {
@@ -1110,6 +1125,9 @@ impl Viewer {
                 clipboard::abandon(stamp);
             }
             if board.terminal(&id).is_some() {
+                if let Some((_, picture)) = entry.picture {
+                    terms.suspended.insert(id.clone(), picture);
+                }
                 Terminals::record_exit(&mut terms.failed, id, &entry.session, now);
             }
         }
@@ -1257,6 +1275,11 @@ impl Viewer {
                         retry_at = Some(retry_at.map_or(until, |earliest| earliest.min(until)));
                     }
                     entry.bell = rang;
+                    if let Some(name) = snapshot.title.as_deref().or_else(|| easl_desktop::folder_name(snapshot.cwd.as_deref()?))
+                        && terms.names.get(&object.id).map(|name| &**name) != Some(name)
+                    {
+                        terms.names.insert(object.id.clone(), name.into());
+                    }
                     let cells = fitted(Look::cells(&look, object.content_zoom), &snapshot, drawn(object).unwrap_or(object.frame));
                     let mut shown = entry.picture.as_ref().is_some_and(|(screen, picture)| {
                         entry.fresh && picture.cells == cells && Arc::ptr_eq(screen, &snapshot.screen)
@@ -1390,11 +1413,21 @@ impl Viewer {
         let Some((Some(id), _)) = &self.terminals.early else { return };
         if self.terminals.typing() != Some(id) {
             self.terminals.early = None;
-        } else if self.terminals.attached.get(id).is_some_and(|entry| entry.session.snapshot().status == Status::Ready)
-            && let Some((_, keys)) = self.terminals.early.take()
+        } else if self.terminals.failed.get(id).is_some_and(|failure| failure.retry == Retry::Manual) {
+            self.terminals.blur();
+        } else if self.terminals.attached.get(id).is_some_and(|entry| entry.session.ready())
+            && let Some((Some(id), typed)) = self.terminals.early.take()
         {
-            for Early { bytes, means } in keys {
-                self.type_into_terminal(bytes, &means, cx);
+            for typed in typed {
+                match typed {
+                    Early::Key { key, shift, press } => {
+                        let modes = self.terminals.attached[&id].session.snapshot().screen.modes.keys;
+                        if let Some((bytes, means)) = sends(&key, shift, press, modes) {
+                            self.type_into_terminal(bytes, &means, cx);
+                        }
+                    }
+                    Early::Paste(text) => self.paste_into_terminal(&id, &text, cx),
+                }
             }
         }
     }
@@ -1414,13 +1447,23 @@ impl Viewer {
         (object.kind == Kind::Terminal).then(|| (object, self.camera.screen_frame(shown)))
     }
 
-    fn terminal_at(&self, position: [f64; 2], scoped: bool) -> Option<(&str, Frame)> {
+    /// The terminal whose screen has its place at `position`.
+    fn terminal_body_at(&self, position: [f64; 2], scoped: bool) -> Option<(&str, Frame)> {
         let (object, frame) = self.terminal_object_at(position, scoped).filter(|_| self.camera.zoom() >= BODY_ZOOM)?;
-        let entry = self.terminals.attached.get(&object.id)?;
-        (entry.picture.is_some()
-            && position[1] >= frame.y + 1. + TILE_HEADER * self.camera.zoom()
+        (position[1] >= frame.y + 1. + TILE_HEADER * self.camera.zoom()
             && in_card(frame, false, self.camera.zoom(), position))
         .then_some((&object.id, frame))
+    }
+
+    fn terminal_at(&self, position: [f64; 2], scoped: bool) -> Option<(&str, Frame)> {
+        self.terminal_body_at(position, scoped)
+            .filter(|(id, _)| self.terminals.attached.get(*id).is_some_and(|entry| entry.picture.is_some()))
+    }
+
+    /// Whether a press at `position` resizes the selected terminal `id`, which is at `frame` on screen.
+    fn resizes_terminal(&self, id: &str, frame: Frame, position: [f64; 2]) -> bool {
+        self.selection.single() == Some(id) && self.terminals.typing().is_none() && self.edit_scene().is_some()
+            && !self.edits.busy() && super::Handle::at(frame, position).is_some()
     }
 
     pub(super) fn terminal_press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
@@ -1433,9 +1476,7 @@ impl Viewer {
                 if self.terminals.restarting.contains_key(id) { return None; }
                 let (screen, picture) = self.terminals.attached[id].picture.as_ref()?;
                 let mouse_mode = screen.mouse_mode != MouseProtocolMode::None;
-                let resizing = left && !event.modifiers.shift && self.selection.single() == Some(id)
-                    && self.terminals.typing().is_none() && self.edit_scene().is_some()
-                    && !self.edits.busy() && super::Handle::at(frame, position).is_some();
+                let resizing = left && !event.modifiers.shift && self.resizes_terminal(id, frame, position);
                 let pastes = cfg!(target_os = "linux") && event.button == MouseButton::Middle;
                 if resizing || (event.modifiers.shift && !mouse_mode && !pastes) { return None; }
                 let grid = TerminalGrid::new(frame, zoom, picture.cells, screen.size());
@@ -1451,8 +1492,19 @@ impl Viewer {
                 (left || reporting || pastes).then(|| (id.to_owned(), grid, hit, reporting, link))
             });
         let Some((id, grid, hit, reporting, link)) = target else {
-            if left { self.terminals.blur(); }
-            return false;
+            let waits = (selectable && left && !event.modifiers.modified()).then(|| self.terminal_body_at(position, true)).flatten()
+                .filter(|&(id, frame)| self.terminals.takes_keys(id) && !self.resizes_terminal(id, frame, position))
+                .map(|(id, _)| id.to_owned());
+            let Some(id) = waits else {
+                if left { self.terminals.blur(); }
+                return false;
+            };
+            self.selection.select(&id);
+            self.type_in_terminal(id);
+            self.drag = None;
+            self.acknowledge_selection(true, cx);
+            cx.notify();
+            return true;
         };
 
         self.terminals.cancel_pointer();
@@ -1628,21 +1680,31 @@ impl Viewer {
             "Restart terminal?", "Stops the current session and starts a fresh one.", "Restart", window, cx,
         );
         cx.spawn(async move |this, cx| {
-            if answer.recv().await.is_err() {
-                return;
+            if answer.recv().await.is_ok() {
+                let _ = this.update(cx, |viewer, cx| {
+                    if viewer.link == link_id && viewer.edit_scene().is_some_and(|scene| scene.epoch == epoch) {
+                        viewer.start_terminal_again(id, link, cx);
+                    }
+                });
             }
-            let Ok(Some(ticket)) = this.update(cx, |viewer, cx| {
-                if viewer.link != link_id || viewer.terminals.restarting.contains_key(&id)
-                    || !viewer.edit_scene().is_some_and(|scene| scene.epoch == epoch && scene.terminal(&id).is_some())
-                {
-                    return None;
-                }
-                let terms = &mut viewer.terminals;
-                let ticket = terms.stamp();
-                terms.restarting.insert(id.clone(), ticket);
-                cx.notify();
-                Some(ticket)
-            }) else { return };
+        }).detach();
+    }
+
+    /// Starts the terminal `id` afresh, whose program has ended, so that nothing is lost.
+    pub(super) fn revive_terminal(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(link) = self.live.as_ref().map(|live| live.link().clone()) {
+            self.start_terminal_again(id.to_owned(), link, cx);
+        }
+    }
+
+    fn start_terminal_again(&mut self, id: String, link: Link, cx: &mut Context<Self>) {
+        if self.terminals.restarting.contains_key(&id) || self.edit_scene().is_none_or(|scene| scene.terminal(&id).is_none()) {
+            return;
+        }
+        let ticket = self.terminals.stamp();
+        self.terminals.restarting.insert(id.clone(), ticket);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
             let (prompt, worker) = easl_desktop::spawn_prompt(link);
             cx.background_executor().spawn(worker).detach();
             let result = prompt.call(
@@ -1713,7 +1775,7 @@ impl Viewer {
             if !held {
                 self.paste_terminal_clipboard(cx);
             }
-        } else if matches!(&self.terminals.early, Some((Some(early), _)) if early == id) {
+        } else if self.terminals.is_early(id) {
             self.terminals.keep_early(event, held, window);
         } else if let Some(entry) = self.terminals.attached.get(id) {
             let snapshot = entry.session.snapshot();
@@ -1748,7 +1810,10 @@ impl Viewer {
             && let Some((screen, _)) = &entry.picture
             && let Some(bytes) = terminal::key(key, window.modifiers().shift, Press::Up, screen.modes.keys)
         {
-            entry.write(bytes);
+            match &mut entry.held {
+                Some((_, held)) => held.extend(bytes),
+                None => entry.session.report(&bytes),
+            }
         }
     }
 
@@ -1817,11 +1882,19 @@ impl Viewer {
     /// Pastes `text` if the stretch of typing `session` goes on.
     fn paste_terminal_text(&mut self, session: u64, text: &str, cx: &mut Context<Self>) {
         let Some(id) = self.paste_target(session) else { return };
-        let Some(snapshot) = self.terminals.session(&id).map(TerminalSession::snapshot) else { return };
+        if self.terminals.is_early(&id) {
+            self.terminals.early.as_mut().unwrap().1.push(Early::Paste(text.to_owned()));
+        } else {
+            self.paste_into_terminal(&id, text, cx);
+        }
+    }
+
+    fn paste_into_terminal(&mut self, id: &str, text: &str, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.terminals.session(id).map(TerminalSession::snapshot) else { return };
         if matches!(snapshot.status, Status::Ready) {
             let bracketed = snapshot.screen.bracketed_paste;
-            self.note_line(&id, &line::pasted(text, bracketed));
-            let entry = self.terminals.attached.get_mut(&id).unwrap();
+            self.note_line(id, &line::pasted(text, bracketed));
+            let entry = self.terminals.attached.get_mut(id).unwrap();
             entry.write(terminal::paste(text, bracketed));
             if entry.selection.take().is_some() { cx.notify(); }
         }
@@ -2238,7 +2311,8 @@ enum CardPhase<'a> {
     Cached(&'a Arc<Picture>),
     Connecting,
     Live { picture: &'a Arc<Picture>, typing: bool, selection: Option<&'a TextRange>, preedit: Option<&'a str> },
-    Unavailable(&'a str),
+    /// Why it has no program, and what that showed last.
+    Unavailable(&'a str, Option<&'a Arc<Picture>>),
 }
 
 /// How the program of a terminal does, in the marks and colors of the work panel.
@@ -2247,7 +2321,7 @@ pub(super) fn mark(object: &BoardObject, terminal: Option<&Card<'_>>) -> (icons:
         Some("working") => (icons::WORKING, ACCENT),
         Some("blocked") => (icons::NEEDS_YOU, STALE),
         Some("done") if object.terminal_needs_seen() => (icons::CHECK, DONE),
-        None if terminal.is_some_and(|card| card.reason().is_some()) => (icons::FAILED, ERROR),
+        None if terminal.is_some_and(|card| card.reason().is_some() && !card.ended()) => (icons::TERMINAL, ERROR),
         _ => (icons::TERMINAL, MUTED),
     }
 }
@@ -2310,39 +2384,54 @@ impl Card<'_> {
 
     pub(super) fn label(&self) -> Option<SharedString> {
         match &self.phase {
-            CardPhase::Connecting => (!self.restarting).then(|| "Connecting…".into()),
+            CardPhase::Connecting => None,
             CardPhase::Cached(_) => Some("Reconnecting…".into()),
-            CardPhase::Unavailable(_) => Some("R: Retry".into()),
             CardPhase::Live { picture, typing, .. } if picture.scrollback != 0 => Some(
                 format!("↑ {}{}", picture.scrollback, if *typing { " · Typing" } else { "" }).into(),
             ),
             CardPhase::Live { typing: true, .. } => Some("Typing".into()),
-            CardPhase::Live { .. } => None,
+            CardPhase::Live { .. } | CardPhase::Unavailable(..) => None,
         }
     }
 
     /// What its title bar says from afar, where terminals take turns to be attached.
     pub(super) fn standing(&self) -> Option<SharedString> {
-        self.label().filter(|_| !matches!(self.phase, CardPhase::Connecting | CardPhase::Cached(_)))
+        self.label().filter(|_| !matches!(self.phase, CardPhase::Cached(_)))
+    }
+
+    /// Whether it has nothing to show yet.
+    pub(super) fn connecting(&self) -> bool {
+        matches!(self.phase, CardPhase::Connecting)
     }
 
     pub(super) fn reason(&self) -> Option<&str> {
         match self.phase {
-            CardPhase::Unavailable(reason) => Some(reason),
+            CardPhase::Unavailable(reason, _) => Some(reason),
             _ => None,
         }
     }
 
+    /// Whether its program has ended: the host has no session of it.
+    pub(super) fn ended(&self) -> bool {
+        self.reason().is_some_and(|reason| reason.ends_with("not found or unresponsive"))
+    }
+
+    /// Whether it still shows what was on its screen before.
+    pub(super) fn stale(&self) -> bool {
+        matches!(self.phase, CardPhase::Unavailable(_, Some(_)))
+    }
+
     /// The body of the tile whose `frame` on screen is at `zoom`, and whose lower corners are rounded
-    /// by `corner`.
-    pub(super) fn content(&self, corner: Pixels, frame: Frame, zoom: f64) -> Option<Canvas<()>> {
+    /// by `corner`. A notice as high as `strip` is over its top: its rows go down as far as there is room.
+    pub(super) fn content(&self, corner: Pixels, frame: Frame, zoom: f64, strip: f64) -> Option<Canvas<()>> {
         let (picture, typing, selection, preedit) = match &self.phase {
             CardPhase::Live { picture, typing, selection, preedit } => {
                 (Arc::clone(picture), *typing, selection.cloned(), preedit.map(str::to_owned))
             }
-            CardPhase::Cached(picture) => (Arc::clone(picture), false, None, None),
+            CardPhase::Cached(picture) | CardPhase::Unavailable(_, Some(picture)) => (Arc::clone(picture), false, None, None),
             _ => return None,
         };
+        let frame = Frame { y: frame.y + strip.min(f64::from(picture.free()) * zoom), ..frame };
         Some(
             gpui::canvas(
                 |_, _, _| (),
@@ -2428,14 +2517,14 @@ pub(super) mod tests {
     fn a_terminal_has_the_same_cells_at_the_same_places_of_its_tile_at_every_zoom() {
         let frame = Frame { x: 100., y: 60., w: 640., h: 400. };
         let size = pty_size(frame, Cells::GUESS).unwrap();
-        assert_eq!((size.rows, size.cols), (21, 77));
+        assert_eq!((size.rows, size.cols), (19, 73));
         for zoom in [0.35, 0.5, 0.75, 1., 2.] {
             let shown = Frame { x: frame.x * zoom, y: frame.y * zoom, w: frame.w * zoom, h: frame.h * zoom };
             let grid = TerminalGrid::new(shown, zoom, Cells::GUESS, (size.rows, size.cols));
             for (row, col) in [(0, 0), (10, 40), (size.rows - 1, size.cols - 1)] {
                 let middle = [
-                    shown.x + 1. + (SIDE + (f64::from(col) + 0.5) * 8.) * zoom,
-                    shown.y + 1. + (TILE_HEADER + TOP + (f64::from(row) + 0.5) * 17.) * zoom,
+                    shown.x + 1. + (SIDE + (f64::from(col) + 0.5) * 8.5) * zoom,
+                    shown.y + 1. + (TILE_HEADER + TOP + (f64::from(row) + 0.5) * 18.5) * zoom,
                 ];
                 assert_eq!(grid.hit(middle), Some((row, col)), "{zoom}");
             }
@@ -2456,13 +2545,13 @@ pub(super) mod tests {
                 let grid = TerminalGrid::new(shown, zoom, cells, dims);
                 let start = [shown.x + 1. + SIDE * zoom, shown.y + 1. + (TILE_HEADER + TOP) * zoom];
                 let at = |right: f64, down: f64| grid.hit([start[0] + right, start[1] + down]);
-                assert_eq!(at(1., 1.), Some((0, 0)), "{dims:?} at {zoom}");
+                assert_eq!(at(0.5, 0.5), Some((0, 0)), "{dims:?} at {zoom}");
                 // One of the two sides has no room left, and neither has too little.
                 let (right, down) = (width * zoom, height * zoom);
                 assert_eq!(at(right + 1.5, 1.), None, "{dims:?} at {zoom}");
                 assert_eq!(at(1., down + 1.5), None, "{dims:?} at {zoom}");
                 assert!(
-                    at(right - 1.5, 1.) == Some((0, dims.1 - 1)) || at(1., down - 1.5) == Some((dims.0 - 1, 0)),
+                    at(right - 1.5, 0.5) == Some((0, dims.1 - 1)) || at(0.5, down - 1.5) == Some((dims.0 - 1, 0)),
                     "{dims:?} at {zoom}"
                 );
             }
@@ -2827,8 +2916,8 @@ pub(super) mod tests {
                 let cell = |viewer: &Viewer, col: f64| {
                     let (shown, zoom) = (viewer.camera.screen_frame(Frame { x: 0., y: 0., w: 320., h: 180. }), viewer.camera.zoom());
                     point(
-                        pixels(shown.x + 1. + (SIDE + (col + 0.5) * 8.) * zoom),
-                        pixels(shown.y + 1. + (TILE_HEADER + TOP + 0.5 * 17.) * zoom),
+                        pixels(shown.x + 1. + (SIDE + (col + 0.5) * 8.5) * zoom),
+                        pixels(shown.y + 1. + (TILE_HEADER + TOP + 0.5 * 18.5) * zoom),
                     )
                 };
                 let press = MouseDownEvent {
@@ -3070,6 +3159,50 @@ pub(super) mod tests {
                 press_viewer_key(viewer, window, cx, "y");
                 let typed: Vec<u8> = std::iter::from_fn(|| writes.try_recv()).flatten().collect();
                 assert_eq!(typed, b"ls\rxy");
+            }).unwrap();
+        });
+    }
+
+    /// As after a switch to its board's tab, until the terminal is attached again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_typed_after_a_click_on_a_terminal_that_is_still_attached_reaches_it() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+        use serde_json::json;
+
+        with_keyboard_board(json!([
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.terminals.set_link(&Link::Socket("/fixture/host.sock".into()), cx);
+                let body = viewer.camera.screen_frame(Frame { x: 100., y: 100., w: 0., h: 0. });
+                let press = MouseDownEvent {
+                    button: MouseButton::Left, position: gpui::point(pixels(body.x), pixels(body.y)),
+                    modifiers: Modifiers::default(), click_count: 1, first_mouse: false,
+                };
+                assert!(viewer.terminal_press(&press, cx));
+                assert_eq!(viewer.selection.single(), Some("obj_term"));
+                press_viewer_key(viewer, window, cx, "l");
+                press_viewer_key(viewer, window, cx, "up");
+                let session = viewer.terminals.typing.as_ref().unwrap().1;
+                viewer.paste_terminal_text(session, "pasted", cx);
+                // The program asked for its own arrow keys before it was left.
+                let (writes, _stop) = record_terminal_with_modes(viewer, "obj_term", b"\x1b[?1h");
+                viewer.type_early(cx);
+                press_viewer_key(viewer, window, cx, "s");
+                let typed: Vec<u8> = std::iter::from_fn(|| writes.try_recv()).flatten().collect();
+                assert_eq!(typed, b"l\x1bOApasteds");
+
+                // One that cannot be attached takes no keys, and hands back those it had.
+                viewer.terminals.blur();
+                viewer.terminals.attached.clear();
+                assert!(viewer.terminal_press(&press, cx));
+                viewer.terminals.failed.insert("obj_term".into(), Failure { reason: "gone".into(), retry: Retry::Manual });
+                viewer.type_early(cx);
+                assert_eq!(viewer.terminals.typing(), None);
+                assert!(!viewer.terminal_press(&press, cx));
+                assert_eq!(viewer.terminals.typing(), None);
             }).unwrap();
         });
     }
@@ -3434,7 +3567,7 @@ pub(super) mod tests {
         Terminals::record_exit(&mut terms.failed, id.into(), &session, now);
         session.join();
         assert_eq!(terms.card(id).unwrap().reason(), Some("Terminal session belongs to another Easl board, instance, or tile"));
-        assert_eq!(terms.card(id).unwrap().label().as_deref(), Some("R: Retry"));
+        assert!(terms.card(id).unwrap().reason().is_some());
         assert_eq!(terms.failed[id].retry, Retry::Manual);
         for visible in [true, false, true] {
             let retry = &mut terms.failed.get_mut(id).unwrap().retry;

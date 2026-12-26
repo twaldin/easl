@@ -1,6 +1,6 @@
 use super::code_tiles::Row;
 use super::miniature::Run;
-use crate::palette::{COMMENT, FOUND, FOUND_CURRENT, INK, KEYWORD, NAME, NUMBER, STRING, rgb};
+use crate::palette::{COMMENT, INK, KEYWORD, NAME, NUMBER, STRING, rgb};
 use crate::viewer::zoom_text::ZoomText;
 use gpui::{FontId, HighlightStyle, SharedString};
 use std::ops::Range;
@@ -139,7 +139,7 @@ pub(super) fn styled(
     text: &SharedString,
     row: &Row,
     language: Language,
-    [selected, found]: [Option<Range<usize>>; 2],
+    marks: &[(Range<usize>, u32)],
     zoom: f32,
 ) -> ZoomText {
     let mut spans = Vec::new();
@@ -155,14 +155,12 @@ pub(super) fn styled(
             while at < span.end {
                 let mut next = span.end;
                 let mut bg = None;
-                for (range, paint) in [(&found, FOUND), (&selected, FOUND_CURRENT)] {
-                    if let Some(range) = range {
-                        if at < range.start {
-                            next = next.min(range.start);
-                        } else if at < range.end {
-                            next = next.min(range.end);
-                            bg = Some(paint);
-                        }
+                for (range, paint) in marks {
+                    if at < range.start {
+                        next = next.min(range.start);
+                    } else if at < range.end {
+                        next = next.min(range.end);
+                        bg = Some(*paint);
                     }
                 }
                 let shown = row.clip(&(at..next));

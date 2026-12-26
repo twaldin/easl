@@ -9,7 +9,7 @@ pub use model::{
     Outcome, RouteStyle, Scene, Shape, ShapeKind, Stroke, rfc3339,
 };
 #[cfg(feature = "viewer")]
-pub use model::{AgentReport, Comparison, MermaidLine, NoteKind, PageIntent, Problem, WebPage, note_lines};
+pub use model::{AgentReport, Comparison, MermaidLine, NoteKind, PageIntent, Problem, Reroute, Shown, WebPage, folder_name, note_lines, reroute};
 #[cfg(unix)]
 pub use transport::{authenticate_peer, probe_local_socket};
 #[cfg(feature = "viewer")]
@@ -24,7 +24,7 @@ pub use transport::{
 #[cfg(all(target_os = "linux", feature = "viewer"))]
 pub use transport::{LinuxProcessGroup, LinuxSshProbe, spawn_group_leader};
 #[cfg(feature = "viewer")]
-pub use transport::{CodeAnswer, CodeHost, LanguageServer, Place, Position, Question, ServerConfig, Symbol};
+pub use transport::{CodeAnswer, CodeHost, LanguageServer, NamedSymbol, Place, Position, Question, ServerConfig, Symbol};
 #[cfg(feature = "viewer")]
 pub use transport::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkSection, WorkState, WorkUpdate, follow_work};
 pub use transport::{ClipboardObject, PasteObject};

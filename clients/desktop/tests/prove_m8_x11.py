@@ -20,9 +20,9 @@ sys.dont_write_bytecode = True
 import prove_m7_x11 as m7
 from prove_attention_x11 import AttentionWire
 from prove_x11 import (config_dir, 
-    PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, canvas_outline, identical, interrupts,
-    isolate, match, owned_terminal_board, owned_terminal_pid, quiet, record, reply_to, require,
-    sha256, software_display, switcher_state, terminal_damage, terminal_glyphs, view_menu_rows,
+    MenuBar, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, canvas_outline, go_to_state, identical, interrupts,
+    isolate, owned_terminal_board, owned_terminal_pid, quiet, record, reply_to, require,
+    sha256, software_display, switcher_state, terminal_damage, terminal_glyphs,
 )
 
 
@@ -92,9 +92,13 @@ class Replay(m7.Replay):
             any(revision in line for line in reversed(self.log.read_text().splitlines())
                 if line.startswith("board.get loaded ")), f"no board.get with {revision.rstrip()}"))
         self.initial = {o["id"]: o for o in snapshot["objects"]}
-        self.camera = PerfBoard(self.initial.values()).fit(self.window)
         self.press("Home")
         quiet(self.window.process)
+        try:
+            dock_top = self.view(self.window.capture())
+        except AssertionError:
+            dock_top = None  # It is hidden, or something is over it.
+        self.camera = PerfBoard(self.initial.values()).fit(self.window, dock_top)
 
     def set_clip(self, text):
         subprocess.run(("xclip", "-selection", "clipboard", "-in"), input=text.encode(), env=self.window.env,
@@ -124,40 +128,6 @@ class Replay(m7.Replay):
             self.window.xdo("mousemove", "--window", self.window.id, round(x + w / 2),
                             round(y + (12 if header else h * .65)), "keydown", "Shift_L", "click", 1,
                             "keyup", "Shift_L")
-
-    def menu(self, name, action, label=None):
-        if name != "Edit":
-            return super().menu(name, action, label)
-        win = self.window
-        left = 96
-        self.click(left + 22, win.height - 10)
-
-        def row(image):
-            bottom = win.canvas_height - 5
-            top = bottom - 8
-            require(match(image.getpixel((left + 3, top)), "floating"), "Edit menu is closed")
-            while top and match(image.getpixel((left + 3, top - 1)), "floating"):
-                top -= 1
-            bands = []
-            for y in range(top, bottom):
-                if sum(min(image.getpixel((x, y))) >= 65 for x in range(left + 12, left + 170)) >= 3:
-                    if not bands or y - bands[-1][1] > 4:
-                        bands.append([y, y])
-                    else:
-                        bands[-1][1] = y
-            _, count, rows = m7.MENU["Edit"]
-            require(len(bands) == count, f"Edit menu did not show all {count} rows: {bands}")
-            start, end = bands[rows[action]]
-            ink = max(min(rgb) for rgb in image.crop((left + 12, start, left + 230, end + 1)).getdata())
-            return dict(row=(start + end) // 2, command=action, label_ink=ink)
-
-        if label:
-            self.shot(label, row)
-            hit = self.receipt["frames"][label]
-        else:
-            hit = self.wait(f"Edit menu for {action}", lambda: row(win.capture()))
-        self.click(left + 50, hit["row"])
-        return hit
 
     def state_is(self, expected, label):
         return self.wait(label, lambda: require(visible_state(self.objects()) == expected, label))
@@ -228,27 +198,18 @@ class Replay(m7.Replay):
             return dict(outline=outline, zoom_percent=round(factor * 100))
 
         def zoom_menu(label, close):
-            self.click(166, win.height - 10)
-
-            def menu_row(image):
-                rows = view_menu_rows(win, image)
-                require(len(rows) == m7.MENU["View"][1], f"wrong View menu rows: {rows}")
-                return dict(row=rows[m7.MENU["View"][2][ZOOM_LABEL]], expected_label=ZOOM_LABEL)
-
-            image = self.shot(label, menu_row)
-            row = self.receipt["frames"][label]["row"]
-            if close:
-                self.press("Escape")
-            else:
-                self.click(195, row)
-            return image.crop((156, row - 6, 520, row + 7))
+            menus = MenuBar(win)
+            menus.go("View", ZOOM_LABEL)
+            image = self.shot(label, lambda image: dict(row=menus.lit(image), expected_label=ZOOM_LABEL))
+            self.press("Escape" if close else "Return")
+            return image.crop(self.receipt["frames"][label]["row"])
 
         self.press("ctrl+0", "ctrl+equal", "ctrl+equal")
         self.shot("zoom-01-default-caps-at-100", lambda im: bounds(im, 1))
         off = zoom_menu("zoom-02-view-label-unchecked", close=False)
         on = zoom_menu("zoom-03-view-label-checked", close=True)
         require(not identical(off, on), "the View toggle did not acquire its checkmark")
-        self.press("ctrl+equal")
+        self.press("ctrl+equal", "ctrl+equal")
         self.shot("zoom-04-125-percent", lambda im: bounds(im, 1.25))
         self.press(*(["ctrl+equal"] * 8))
         self.shot("zoom-05-caps-at-400", lambda im: bounds(im, 4))
@@ -286,15 +247,30 @@ class Replay(m7.Replay):
     def arrange(self, notes):
         before = visible_state(self.objects())
         all_frames = {id: before[id]["frame"] for id in notes}
-        dimmed = {}
-        for command, ids in (("Align Left", notes[:1]), ("Distribute Horizontally", notes[:2])):
+        menus = MenuBar(self.window)
+        for command, ids in (("Align", notes[:1]), ("Distribute Horizontally", notes[:2])):
             self.pick(*ids)
             self.ids(set(ids))
             baseline, start = self.call("board.get"), len(self.wire.records())
-            label = "arrange-disabled-" + command.lower().replace(" ", "-")
-            dimmed[command] = self.menu("Edit", command, label)["label_ink"]
-            self.press("Escape")
+            if command == "Align":
+                menus.open("Object")
+            else:
+                menus.go("Object", "Align Left")
+
+            def dimmed(image):
+                row = menus.row(image, "Object", command)
+                require(row, "the menu is not all there")
+                left, top, right, bottom = row
+                ink = max(min(rgb) for rgb in image.crop((left + 32, top, right - 24, bottom)).getdata())
+                require(60 <= ink < 160, f"{command} looks enabled below its selection threshold: {ink}")
+                return dict(row=row, label_ink=ink)
+
+            self.shot("arrange-disabled-" + command.lower().replace(" ", "-"), dimmed)
+            left, top, right, bottom = menus.row(self.window.capture(), "Object", command)
+            self.click((left + right) // 2, (top + bottom) // 2)
+            self.press("Escape", "Escape")
             self.did_not_write(start, baseline)
+            self.pick(*ids)
 
         cases = (
             ("Align Left", "x", 0, notes[:2]), ("Align Center", "x", .5, notes), ("Align Right", "x", 1, notes),
@@ -321,9 +297,7 @@ class Replay(m7.Replay):
                 positions = {id: anchor - f[size] * fraction for id, f in frames.items()}
 
             label = command.lower().replace(" ", "-")
-            enabled = self.menu("Edit", command, f"arrange-menu-{label}")["label_ink"]
-            if command in dimmed:
-                require(enabled > dimmed[command], f"{command} looked enabled below its selection threshold")
+            self.menu("Object", command, f"arrange-menu-{label}")
 
             def moved():
                 now = visible_state(self.objects())
@@ -464,7 +438,7 @@ class Replay(m7.Replay):
             self.home()
             self.pick(group, header=True)
             self.ids({group})
-            self.menu("Board", "Enter Group")
+            self.menu("Object", "Enter Group")
             self.press("ctrl+a")
             self.ids(set(ids))
 
@@ -516,7 +490,7 @@ class Replay(m7.Replay):
                 self.type(self.initial[east]["props"]["title"])
 
                 def picker(image):
-                    state = switcher_state(win, image)
+                    state = (switcher_state if label == "find" else go_to_state)(win, image)
                     require(state and len(state["rows"]) == 1, f"{label} did not narrow to the outside note")
                     return dict(picker=state)
 
@@ -835,7 +809,7 @@ def main():
     for flag in ("viewer", "easld", "zmx", "out"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.set_defaults(scratch_parent=Path("/tmp"), terminal=False, terminal_regressions=False,
-                        notes_only=False, changes_only=False, browser_only=False, html_video=False)
+                        notes_only=False, changes_only=False, browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "zmx", "out"):
         if not getattr(args, flag).is_absolute():

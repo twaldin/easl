@@ -13,8 +13,8 @@ import sys
 sys.dont_write_bytecode = True
 
 from prove_m12_x11 import Replay
-from prove_x11 import (config_dir, TERMINAL_PROMPT, THEME, Window, interrupts, isolate, owned_terminal_board, record,
-                       match, require, software_display, terminal_glyphs, until)
+from prove_x11 import (config_dir, MenuBar, TERMINAL_PROMPT, THEME, Window, interrupts, isolate, owned_terminal_board, record,
+                       require, software_display, terminal_glyphs, until)
 
 FIRST, SECOND, THIRD = "alpha.txt", "bravo.txt", "charlie.txt"
 FIXTURES = {
@@ -22,8 +22,6 @@ FIXTURES = {
     SECOND: (126, "bravo marker: changed lines beside the same terminal", "bravo revision"),
     THIRD: (74, "charlie anchor: the latest reported location after reading stays in view", "charlie response line"),
 }
-# A menu row's height.
-ROW = 26
 INK = tuple(255 if i >= 144 else 0 for i in range(256))
 ACTIVE_INK = tuple(255 if i >= 208 else 0 for i in range(256))
 
@@ -34,25 +32,17 @@ def ink_box(image, rect, lookup=INK):
 
 
 def command(proof, label=None):
-    win = proof.window
-    left, bottom = 8 + 44 * 5, win.canvas_height - 4
-    proof.click(left + 22, win.canvas_height + 32)
+    menus = MenuBar(proof.window)
+    menus.go("Object", "Follow Files")
 
     def item(image):
-        require(match(image.getpixel((left + 3, bottom - 7)), "floating"), "Object menu did not open")
-        # The three Content Zoom rows come after it.
-        below = bottom - 3 * ROW
-        bounds = ink_box(image, (left + 5, below - 34, left + 130, below - 3), ACTIVE_INK)
-        require(bounds and 50 <= bounds[2] - bounds[0] <= 115, f"Follow Files row not visible: {bounds}")
-        # The checkmark is at the row's right end.
-        marked = ink_box(image, (left + 344, below - 34, left + 376, below - 3), ACTIVE_INK) is not None
-        return dict(command="Follow Files", bounds=bounds, marked=marked)
+        row = menus.lit(image)
+        return dict(command="Follow Files", bounds=row, marked=menus.checked(image, row))
 
-    info = proof.wait("Object > Follow Files", lambda: item(win.capture()))
+    info = proof.wait("Object ▸ Follow Files", lambda: item(proof.window.capture()))
     if label:
         proof.shot(label, item)
-    x1, y1, x2, y2 = info["bounds"]
-    proof.click((x1 + x2) // 2, (y1 + y2) // 2)
+    proof.press("Return")
     return info["marked"]
 
 
@@ -74,9 +64,9 @@ def expect(proof, tile, name, label=None, *, edit=False, stable=None, held=False
     content = (x + 42, y + 52, x + w - 5, y + min(h - 4, 170))
     at, body, ordinary = FIXTURES[name]
     # Each reported line has a distinct width at the preview's 11 px monospace size.
-    signatures = [len(f"{body} {at}") * 6.62]
+    signatures = [len(f"{body} {at}") * 7.22]
     if held:
-        signatures.append(len(f"{ordinary} {at}") * 6.62)
+        signatures.append(len(f"{ordinary} {at}") * 7.22)
 
     def check(image):
         require(ink_box(image, title), "follow title is not visible")
@@ -233,7 +223,7 @@ def main():
     for name in ("viewer", "easld", "zmx", "out", "scratch-parent"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for name in ("viewer", "easld", "zmx", "out", "scratch_parent"):
         if not getattr(args, name).is_absolute():

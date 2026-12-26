@@ -3,11 +3,11 @@
 //! A title bar says what the tile is and how it does at the left, and more about it, quietly, at the
 //! right. Its controls lie over the right end while the pointer is there, so that nothing moves.
 use super::{
-    CardText, Viewer, drawing_toolbar::Tip, icons::{self, Icon}, pixels, terminal_view,
+    CardText, DETAIL, Viewer, ZoomText, drawing_toolbar::Tip, icons::{self, Icon}, pixels, terminal_view,
 };
 use crate::palette::{HEADER, HIGHLIGHT, MUTED, rgb};
 use easl_desktop::{BoardObject, Frame, Kind};
-use gpui::{AnyElement, Context, Div, Pixels, SharedString, Stateful, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, Pixels, SharedString, Stateful, div, prelude::*, px, relative};
 use std::borrow::Cow;
 
 /// How far the marks at the left and the words at the right are from the tile's edge, at 100%.
@@ -19,11 +19,18 @@ pub(super) const GAP: f32 = 6.;
 pub(super) const CONTROL: f32 = 20.;
 pub(super) const INSET: f32 = 3.;
 
-/// What lies over the right end of a title bar, and how much of that it takes also while the
-/// pointer is elsewhere.
+/// How much of the title, at 100%, the words at the right leave it, or else they are not there, and the most of
+/// the bar that they take.
+pub(super) const TITLE: f32 = 48.;
+pub(super) const SAYS: f32 = 0.6;
+
+/// What a title bar has beside its words.
+#[derive(Default)]
 pub(super) struct Controls {
-    element: Div,
-    pub(super) kept: Pixels,
+    /// What the contents are zoomed to, after the title. It keeps its place while the pointer is in the bar.
+    pub(super) level: Option<Div>,
+    /// What lies over the right end while the pointer is in the bar.
+    over: Option<Div>,
 }
 
 /// What stands before the title of `object`: how its agent does, or what kind of tile it is.
@@ -43,53 +50,41 @@ pub(super) fn mark(object: &BoardObject, terminal: Option<&terminal_view::Card<'
     (icon, MUTED)
 }
 
-/// What the title bar of `object` calls it, `followed` for one that shows the file an agent is at.
-pub(super) fn name<'a>(object: &'a BoardObject, followed: Option<&str>) -> Cow<'a, str> {
-    match followed {
+/// What the title bar of `object` calls it, `shown` where its title says what it shows.
+pub(super) fn name<'a>(object: &'a BoardObject, shown: Option<&str>) -> Cow<'a, str> {
+    match shown {
         Some(title) => Cow::Owned(title.to_owned()),
-        None => object.own_title().unwrap_or_else(|| kind_name(&object.kind)).into(),
-    }
-}
-
-/// What a tile without a title is called.
-fn kind_name(kind: &Kind) -> &str {
-    match kind {
-        Kind::Terminal => "Terminal",
-        Kind::Browser => "Browser",
-        Kind::Code => "Code",
-        Kind::Note => "Note",
-        Kind::Html => "Page",
-        Kind::Changes => "Changes",
-        Kind::Image => "Image",
-        Kind::Video => "Video",
-        Kind::Diagram => "Diagram",
-        Kind::Question => "Question",
-        kind => kind.as_str(),
+        None => object.title().into(),
     }
 }
 
 /// A title bar of `height` with its `title`, and the `words` at its right.
 pub(super) fn bar(
-    (icon, color): (Icon, u32), title: Div, words: Option<AnyElement>, controls: Option<Controls>, text: &CardText, height: Pixels,
+    (icon, color): (Icon, u32), title: Div, words: Option<AnyElement>, controls: Controls, text: &CardText, height: Pixels,
 ) -> Div {
     let zoomed = |length: f32| px(length * text.zoom);
-    let kept = controls.as_ref().map_or(px(0.), |controls| controls.kept);
+    let line = height - px(1.);
     div()
         .relative()
         .h(height)
         .pl(zoomed(LEFT))
-        .pr(zoomed(RIGHT).max(kept + zoomed(INSET)))
+        .pr(zoomed(RIGHT))
         .flex()
         .items_center()
+        // Words with too little room beside the title go to the next line, which does not show.
+        .flex_wrap()
+        .content_start()
+        .overflow_hidden()
         // Text of every size has the middle of its capitals in the middle of the bar, above its rule.
-        .line_height(height - px(1.))
+        .line_height(line)
         .pb(px(1.))
         .child(icon.draw(text.title.0 * (14. / 13.), color).mr(zoomed(GAP)))
-        .child(title.min_w_0())
-        .children(words.map(|words| div().ml_auto().pl(zoomed(GAP)).min_w_0().child(words)))
-        .children(controls.map(|controls| {
-            controls.element.absolute().top_0().right(zoomed(INSET)).h(height - px(1.)).pl(zoomed(GAP)).bg(rgb(HEADER))
-        }))
+        .child(
+            div().flex_1().flex_basis(zoomed(TITLE)).min_w_0().h(line).flex().items_center().gap(zoomed(GAP))
+                .child(title.min_w_0()).children(controls.level),
+        )
+        .children(words.map(|words| div().flex_none().h(line).flex().items_center().pl(zoomed(GAP)).max_w(relative(SAYS)).child(words)))
+        .children(controls.over.map(|over| over.absolute().top_0().right(zoomed(INSET)).h(line).pl(zoomed(GAP)).bg(rgb(HEADER))))
 }
 
 /// A square control of a title bar.
@@ -116,35 +111,25 @@ pub(super) fn ring(frame: Frame, radius: f64, color: u32) -> Div {
 }
 
 impl Viewer {
-    /// The controls of the title bar of `object`: its zoom, Restart, and the cross. A zoom other than
-    /// 100% stays without the pointer, and so does the Restart of a terminal with no program, each in
-    /// its place.
+    /// The controls of the title bar of `object`: its zoom, Restart, and the cross.
     pub(super) fn tile_controls(
         &self, object: &BoardObject, terminal: Option<&terminal_view::Card<'_>>, frame: Frame, zoom: f64, cx: &Context<Self>,
-    ) -> Option<Controls> {
+    ) -> Controls {
         let hovered = self.on_title(object, zoom);
         let scale = zoom as f32;
-        let ended = terminal.is_some_and(|card| card.reason().is_some());
-        let level = self.zoom_control(object, frame, zoom, cx);
-        let stays = level.as_ref().map_or(px(0.), |level| level.kept);
-        if !hovered && !ended && stays == px(0.) {
-            return None;
-        }
-        let place = || div().size(px(CONTROL * scale)).flex_none();
-        let restarts = object.kind == Kind::Terminal && !terminal.is_some_and(|card| card.restarting);
-        let kept = if ended || stays > px(0.) {
-            stays + px(CONTROL) * if restarts { 2. } else { 1. }
-        } else {
-            px(0.)
-        };
-        // Not over the whole of a small tile's title.
-        let cross = hovered && frame.w / zoom >= 110.;
-        let element = div().flex().items_center()
-            .children(level.map(|level| level.element))
-            .children(restarts.then(|| {
-                if hovered || ended { self.restart(&object.id, scale, cx).into_any_element() } else { place().into_any_element() }
-            }))
-            .child(if cross { self.cross(&object.id, scale, cx).into_any_element() } else { place().into_any_element() });
-        Some(Controls { element, kept: kept * scale })
+        let level = self.shown_zoom(object, frame.w / zoom).map(|percent| {
+            div().flex_none().text_size(self.chrome_text().px(DETAIL) * scale).text_color(rgb(MUTED)).when(hovered, |level| level.invisible())
+                .child(ZoomText::new(format!("{percent}%"), scale))
+        });
+        let over = hovered.then(|| {
+            let restarts = object.kind == Kind::Terminal && !terminal.is_some_and(|card| card.restarting);
+            // Not over the whole of a small tile's title.
+            let cross = frame.w / zoom >= 110.;
+            div().flex().items_center()
+                .children(self.zoom_control(object, frame, zoom, cx))
+                .children(restarts.then(|| self.restart(&object.id, scale, cx)))
+                .children(cross.then(|| self.cross(&object.id, scale, cx)))
+        });
+        Controls { level, over }
     }
 }

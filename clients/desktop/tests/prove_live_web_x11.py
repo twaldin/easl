@@ -14,6 +14,7 @@ import signal
 from statistics import median
 import subprocess
 import sys
+from threading import Event
 import time
 
 sys.dont_write_bytecode = True
@@ -22,7 +23,7 @@ import prove_m11_x11 as m11
 import prove_m12_x11 as m12
 import prove_m14_x11 as m14
 from prove_m14_x11 import BLUE, FAKE_SSH, GOLD, GREEN, RED, STALL_MS, TARGET, idle, near, tile_body
-from prove_x11 import (config_dir, 
+from prove_x11 import (config_dir,
     SIGNALS, THEME, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, record, require, rpc, sha256,
     software_display, terminal_damage, until,
 )
@@ -223,9 +224,11 @@ def click_in(proof, tile, point):
     proof.click(*page_point(proof, tile, point))
 
 
-def header(proof, tile, text):
-    x, y, w, _ = proof.rect(tile)
-    return lambda im: m11.reading(im, (round(x + w / 2), round(y + 2), round(x + w - 4), round(y + TILE_HEADER)), text)
+def notice(proof, tile, text):
+    """What a tile without a page says at its middle, over what may help and its Retry button."""
+    x, y, w, h = tile_body(proof.rect(tile))
+    middle = y + h / 2
+    return lambda im: m11.reading(im, tuple(map(round, (x + w / 4, middle - 38, x + 3 * w / 4, middle - 16))), text)
 
 
 def says(proof, page, text):
@@ -270,7 +273,7 @@ def prove_first_click(proof, other):
             button, bar = (60, h - 36), (60, h - 80)
             # The page can start after the first turns of the wheel. Past its end the board would take them.
             for _ in range(8):
-                time.sleep(.5)
+                until("the page rests", win.process, lambda: require(not frames_differ(proof, page, .5), "it scrolls"))
                 if near(pixel(proof, page, bar), RED, 18):
                     break
                 win.xdo("click", "--repeat", 4, "--delay", 40, 5)
@@ -313,14 +316,12 @@ def prove_links(proof, page, video):
             f"opened {code}")
     proof.quiet()
     proof.call("object.delete", id=code["id"])
-    # Out of view it ends, and its still keeps its last frame.
+    # Out of view it goes on for a while.
     win = proof.window
     win.xdo("mousemove", "--window", win.id, 480, win.canvas_height - 12, "click", "--repeat", 40, "--delay", 20, 5)
     proof.quiet()
     proof.home()
     shows(proof, page, STATUS, GOLD, "the page is not as it was left")
-    click_in(proof, page, RUN)
-    shows(proof, page, STATUS, GREEN, "the page that opened again took the click that opened it")
     click_in(proof, page, DEMO)
     x, y, w, _ = map(round, proof.rect(video))
     proof.wait("the page went to the video", lambda: require(
@@ -472,13 +473,23 @@ def prove_replaced(proof, opened):
     click_in(proof, form, (100, 72))
     shows(proof, form, STATUS, GREEN, "the field has the keyboard")
     before = proof.objects()
-    text = "aq" * 70
+    text, replaced = "", Event()
+
+    def type_on():
+        nonlocal text
+        while not replaced.is_set():
+            text += "aq" * 10
+            win.xdo("type", "--delay", 25, "aq" * 10)
+
     with ThreadPoolExecutor(1) as hands:
-        typing = hands.submit(win.xdo, "type", "--delay", 25, text)
-        time.sleep(1)
-        proof.call("object.update", id=form, props={"html": TRAP})
-        shows(proof, form, STATUS, BLUE, "the new page is drawn")
-        require(not typing.done(), "the typing ended before the page was replaced")
+        typing = hands.submit(type_on)
+        try:
+            time.sleep(1)
+            proof.call("object.update", id=form, props={"html": TRAP})
+            shows(proof, form, STATUS, BLUE, "the new page is drawn")
+            time.sleep(.5)
+        finally:
+            replaced.set()
         typing.result()
     require(win.process.poll() is None, "a key for the page quit the viewer")
     proof.shot("page-changed")
@@ -569,7 +580,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.quiet()
             proof.shot("stills")
             require(len(profiles(box)) == 1, f"one browser, not {profiles(box)}")
-            receipt["cases"]["idle_stills"] = idle(proof)
+            # The page starts by itself meanwhile, once.
+            receipt["cases"]["idle_stills"] = proof.wait("the board rests", lambda: idle(proof))
             proof.evidence("page", **prove_page(proof, page))
             proof.evidence("scroll", **prove_scroll(proof, page, video))
             proof.press("Escape")
@@ -604,7 +616,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.evidence("killed", browser_processes=len(running), gone_after_ms=took)
 
         slow_browser = box.scratch / "slow-browser"
-        slow_browser.write_text('#!/bin/sh\nsleep 1.5\nexec google-chrome "$@"\n')
+        slow_browser.write_text('#!/bin/sh\nsleep 4\nexec google-chrome "$@"\n')
         slow_browser.chmod(0o700)
         slow = dict(env, EASL_BROWSER=str(slow_browser))
 
@@ -628,9 +640,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         with launch("live-web-no-browser", env=dict(env, EASL_BROWSER=str(box.scratch / "none"))):
             proof.home()
-            # Over a tile, its controls have the place of what it says.
-            proof.move((480, 600))
-            proof.shot("needs-chrome", header(proof, page, "Needs Chrome"))
+            proof.shot("needs-chrome", notice(proof, page, "Needs Chrome"))
             quit_with(lambda: proof.window.xdo("key", "q"))
 
         remote, calls, ssh_bin = (box.scratch / name for name in ("remote", "ssh-calls", "ssh-bin"))
@@ -658,7 +668,7 @@ def main():
     for name in ("viewer", "easld", "zmx", "out", "scratch-parent"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for name in ("viewer", "easld", "zmx", "out", "scratch_parent"):
         if not getattr(args, name).is_absolute():

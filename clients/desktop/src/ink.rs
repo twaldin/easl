@@ -10,7 +10,7 @@
 //! allocate no buckets.
 
 use crate::palette::{drawing_color, resolve};
-use crate::viewer::{ARROW_REACH, ARROW_STROKE, Opaque, chip_bounds, opaque};
+use crate::viewer::{Opaque, arrow_reach, chip_bounds, opaque};
 use easl_desktop::{BoardObject, Camera, Frame, Kind, ShapeKind, Stroke};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
@@ -23,8 +23,6 @@ pub(crate) const TILE: usize = 128;
 /// point simplification, and compositing a run of color. A frame finishes the operation that
 /// crosses the limit, then leaves the rest of the tile for the next frame.
 const FRAME_WORK: usize = 1 << 19;
-/// How far past its points a stroke paints on screen: a dot's radius and its anti-aliased edge.
-const INK_REACH: f64 = ARROW_STROKE as f64 + 0.5;
 /// The most objects a layer checks a stroke against: past them, any stroke inside the box round
 /// them all starts a layer.
 const COVERING: usize = 256;
@@ -109,13 +107,23 @@ fn layers(objects: &[BoardObject], zoom: f64) -> Vec<Layer> {
     layers
 }
 
+/// How wide the line of a pen is on screen at `zoom`.
+pub(crate) fn pen_width(zoom: f64) -> f32 {
+    (4. * zoom).max(1.5) as f32
+}
+
+/// How far past its points a stroke paints on screen: half its line, and that one's anti-aliased edge.
+fn ink_reach(zoom: f64) -> f64 {
+    f64::from(pen_width(zoom)) / 2. + 0.5
+}
+
 /// Where `object`, in `frame` on the board, paints at `zoom` if it is an ink stroke: round its
 /// points as far as its line reaches.
 fn ink_box(object: &BoardObject, frame: Frame, zoom: f64) -> Option<Frame> {
     let shape = object
         .shape()
         .filter(|shape| shape.kind == ShapeKind::Ink)?;
-    let reach = INK_REACH / zoom;
+    let reach = ink_reach(zoom) / zoom;
     let [low, high] = shape.ink.bounds();
     Some(Frame {
         x: frame.x + f64::from(low[0]) - reach,
@@ -151,14 +159,14 @@ fn painted(object: &BoardObject, frame: Frame, zoom: f64) -> Frame {
     if object.kind != Kind::Arrow {
         return frame;
     }
-    let reach = ARROW_REACH / zoom;
+    let reach = arrow_reach(zoom) / zoom;
     let line = Frame {
         x: frame.x - reach,
         y: frame.y - reach,
         w: frame.w + reach * 2.,
         h: frame.h + reach * 2.,
     };
-    chip_bounds(object, zoom).map_or(line, |chip| union(line, chip))
+    chip_bounds(object).map_or(line, |chip| union(line, chip))
 }
 
 fn union(a: Frame, b: Frame) -> Frame {
@@ -224,7 +232,7 @@ fn place(
         InkMark::Dot(point) => [point; 2],
         InkMark::Line => stroke.bounds(),
     };
-    let reach = INK_REACH * scale;
+    let reach = ink_reach(zoom) * scale;
     let bounds = [
         origin[0] + f64::from(low[0]) * ratio - reach,
         origin[1] + f64::from(low[1]) * ratio - reach,
@@ -690,7 +698,7 @@ fn draw(
     let [row, column] = tile.key;
     let (side, ratio) = (TILE as f64, zoom * scale);
     let corner = [column as f64 * side, row as f64 * side];
-    let scale = scale as f32;
+    let half = pen_width(zoom) * scale as f32 / 2.;
     for &index in &tile.indices[progress.stroke..] {
         #[cfg(test)]
         CANDIDATE_VISITS.with_borrow_mut(|visits| *visits.entry(tile.key).or_default() += 1);
@@ -714,7 +722,7 @@ fn draw(
         match placed.mark {
             InkMark::Dot(point) => {
                 let center = at(point);
-                *work += 1 + progress.paint(center, center, ARROW_STROKE * scale);
+                *work += 1 + progress.paint(center, center, half);
             }
             InkMark::Line => {
                 let shape = objects[placed.index].shape().unwrap();
@@ -725,11 +733,7 @@ fn draw(
                         progress.segment = segment;
                         return false;
                     }
-                    *work += 1 + progress.paint(
-                        at(pair[0]),
-                        at(pair[1]),
-                        ARROW_STROKE * scale / 2.,
-                    );
+                    *work += 1 + progress.paint(at(pair[0]), at(pair[1]), half);
                 }
             }
         }
@@ -942,10 +946,10 @@ mod tests {
                 let i = (y * TILE + 12) * 4;
                 images[0][i..i + 4].try_into().unwrap()
             };
-            [at(8), at(7)]
+            [at(8), at(6)]
         };
-        assert_eq!(paint(&["#ff0000", "#ff0000", "#0000ff"]), [[255, 0, 0, 255], [146, 0, 109, 112]]);
-        assert_eq!(paint(&["#0000ff", "#ff0000"]), [[0, 0, 255, 255], [109, 0, 146, 112]]);
+        assert_eq!(paint(&["#ff0000", "#ff0000", "#0000ff"]), [[255, 0, 0, 255], [170, 0, 85, 192]]);
+        assert_eq!(paint(&["#0000ff", "#ff0000"]), [[0, 0, 255, 255], [85, 0, 170, 192]]);
     }
 
     #[test]
@@ -972,9 +976,9 @@ mod tests {
             let i = (y * TILE + x % TILE) * 4;
             image[i..i + 4].try_into().unwrap()
         };
-        assert_eq!(pixel(108, 7), [83, 0, 172, 148]);
-        assert_eq!(pixel(TILE - 1, 7), [0, 0, 255, 112]);
-        assert_eq!(pixel(TILE, 7), [0, 0, 255, 112]);
+        assert_eq!(pixel(108, 6), [73, 0, 182, 224]);
+        assert_eq!(pixel(TILE - 1, 6), [0, 0, 255, 192]);
+        assert_eq!(pixel(TILE, 6), [0, 0, 255, 192]);
     }
 
     #[test]
@@ -1532,11 +1536,9 @@ mod tests {
         // reaches its 30 × 17 tiles of 64 px, and no others.
         for [x0, y0] in [[2_624., 3_840.], [33_344., 3_840.]] {
             let [x1, y1] = [x0 + 1920., y0 + 1088.];
+            let reach = ink_reach(1.);
             let reaches = |&&(_, [x, y]): &&(usize, [f64; 2])| {
-                x + 11. - INK_REACH < x1
-                    && x + 168. + INK_REACH > x0
-                    && y + 45. - INK_REACH < y1
-                    && y + 104. + INK_REACH > y0
+                x + 11. - reach < x1 && x + 168. + reach > x0 && y + 45. - reach < y1 && y + 104. + reach > y0
             };
             let mut reaching: Vec<_> = strokes.iter().filter(reaches).map(|&(at, _)| at).collect();
             reaching.dedup();
@@ -1656,17 +1658,17 @@ mod tests {
                     };
                     match placed.mark {
                         InkMark::Dot(point) => {
-                            cover(&mut alpha, at(point), at(point), ARROW_STROKE);
+                            cover(&mut alpha, at(point), at(point), pen_width(1.) / 2.);
                         }
                         InkMark::Line => {
                             let shape = board.objects[placed.index].shape().unwrap();
                             for pair in shape.ink.drawn(1.).windows(2) {
-                                cover(&mut alpha, at(pair[0]), at(pair[1]), ARROW_STROKE / 2.);
+                                cover(&mut alpha, at(pair[0]), at(pair[1]), pen_width(1.) / 2.);
                             }
                         }
                     }
                 }
-                pixels(&alpha, resolve(crate::palette::OUTLINE)).unwrap()
+                pixels(&alpha, resolve(drawing_color(easl_desktop::DrawingColor::Default))).unwrap()
             };
             let checks: Vec<_> = layer
                 .1
@@ -1786,7 +1788,7 @@ mod tests {
                             &mut alpha,
                             at(pair[0]),
                             at(pair[1]),
-                            ARROW_STROKE * scale / 2.,
+                            pen_width(1.) * scale / 2.,
                         );
                     }
                 }

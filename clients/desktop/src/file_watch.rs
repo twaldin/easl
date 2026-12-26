@@ -1,6 +1,6 @@
-//! Shows the new picture of an image tile when its file is saved again. The host does not say so:
-//! while an image tile is in view and the window is active, the viewer looks at the files' times
-//! and sizes, all of them at once.
+//! Shows what an image or a code tile's file holds when it is saved again, and that it is gone. The
+//! host does not say so: while such a tile is in view and the window is active, the viewer looks at
+//! the files' times and sizes, all of them at once.
 
 use super::{Availability, Viewer, bodied, graph_body};
 use easl_desktop::{CodeHost, Kind, Link, media_file};
@@ -22,7 +22,7 @@ struct Seen {
 }
 
 #[derive(Default)]
-pub(super) struct ImageWatch {
+pub(super) struct FileWatch {
     /// What each tile's file was at the last look. It outlives a tile's time in view, so that a
     /// file saved meanwhile shows at once.
     seen: HashMap<String, Seen>,
@@ -30,7 +30,7 @@ pub(super) struct ImageWatch {
     running: Option<Task<()>>,
 }
 
-impl ImageWatch {
+impl FileWatch {
     /// The tiles whose file is not what it was, with their new stamps.
     fn changed(&mut self, files: Vec<(String, String)>, stamps: Vec<String>, mut reread: impl FnMut(&str) -> bool) -> bool {
         let mut changed = false;
@@ -61,23 +61,23 @@ async fn stamps(link: Link, paths: Vec<String>) -> Option<Vec<String>> {
     }
     let host = CodeHost::of(&link)?;
     let args: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let reply = host.run("look at images", SCRIPT, &args, &[], LINE * args.len(), Duration::from_secs(10)).await.ok()?;
+    let reply = host.run("look at files", SCRIPT, &args, &[], LINE * args.len(), Duration::from_secs(10)).await.ok()?;
     let lines: Vec<_> = std::str::from_utf8(&reply).ok()?.lines().map(str::to_owned).collect();
     (lines.len() == paths.len()).then_some(lines)
 }
 
 impl Viewer {
-    /// An image tile is in view.
-    pub(super) fn watch_images(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.image_watch.running.is_some() || !window.is_window_active() {
+    /// An image or a code tile is in view.
+    pub(super) fn watch_files(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.file_watch.running.is_some() || !window.is_window_active() {
             return;
         }
-        self.image_watch.running = Some(cx.spawn_in(window, async move |this, cx| {
+        self.file_watch.running = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 let Ok(Some((link, files))) = this.update_in(cx, |viewer, window, _| {
-                    let files = viewer.watched_images(window);
+                    let files = viewer.watched_files(window);
                     if files.is_none() {
-                        viewer.image_watch.running = None;
+                        viewer.file_watch.running = None;
                     }
                     files
                 }) else { return };
@@ -85,8 +85,8 @@ impl Viewer {
                 let paths = files.iter().map(|(_, path)| path.clone()).collect();
                 if let Some(stamps) = stamps(link, paths).await {
                     let _ = this.update(cx, |viewer, cx| {
-                        let images = &mut viewer.images;
-                        if viewer.image_watch.changed(files, stamps, |id| images.reread(id)) {
+                        let (images, code) = (&mut viewer.images, &mut viewer.code);
+                        if viewer.file_watch.changed(files, stamps, |id| images.reread(id) && code.reread(id)) {
                             cx.notify();
                         }
                     });
@@ -96,27 +96,30 @@ impl Viewer {
         }));
     }
 
-    /// The image tiles in view, with their files on the board's host. None ends the watch, which
+    /// The image and code tiles in view, with their files on the board's host. None ends the watch, which
     /// the next frame that shows one starts again.
-    fn watched_images(&mut self, window: &Window) -> Option<(Link, Vec<(String, String)>)> {
+    fn watched_files(&mut self, window: &Window) -> Option<(Link, Vec<(String, String)>)> {
         if !window.is_window_active() || !matches!(self.availability, Availability::Live) {
             return None;
         }
-        if self.image_watch.link != self.link {
-            self.image_watch.link = self.link;
-            self.image_watch.seen.clear();
+        if self.file_watch.link != self.link {
+            self.file_watch.link = self.link;
+            self.file_watch.seen.clear();
         }
         let link = self.images.link.clone()?;
         let scene = self.scene.as_ref().filter(|scene| !scene.closed)?;
         let viewport = self.viewport(window);
         let files: Vec<_> = scene.objects.iter()
-            .filter(|object| object.kind == Kind::Image)
+            .filter(|object| object.kind == Kind::Image || object.live_code_source)
             .filter(|object| object.drawable_frame().is_some_and(|frame| {
                 let frame = self.camera.screen_frame(frame);
                 bodied(frame, self.camera.zoom()) && graph_body(frame, self.camera.zoom()).intersects(viewport)
             }))
             .filter_map(|object| {
-                let path = media_file(object.media_path.as_deref()?)?;
+                let path = match object.kind {
+                    Kind::Code => object.title().into(),
+                    _ => media_file(object.media_path.as_deref()?)?,
+                };
                 Some((object.id.clone(), super::content_links::resolved(&path, &scene.root).into_owned()))
             })
             .collect();
@@ -130,9 +133,9 @@ mod tests {
 
     #[test]
     fn a_tile_reads_its_file_again_only_when_the_file_changed_and_no_read_is_on_its_way() {
-        let mut watch = ImageWatch::default();
+        let mut watch = FileWatch::default();
         let files = || vec![("a".to_owned(), "/x.png".to_owned()), ("b".to_owned(), "/y.png".to_owned())];
-        let look = |watch: &mut ImageWatch, stamps: [&str; 2], free: bool| {
+        let look = |watch: &mut FileWatch, stamps: [&str; 2], free: bool| {
             let mut read = Vec::new();
             watch.changed(files(), stamps.map(str::to_owned).into(), |id| {
                 read.push(id.to_owned());

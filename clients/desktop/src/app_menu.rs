@@ -1,13 +1,16 @@
-use super::shortcuts_config::{Action, Shortcuts};
+use super::shortcuts_config::Action;
 use super::canvas_edit::{Arrange, ContentZoom, Edge};
+use super::context_menu::align;
+use super::icons::{self, Icon};
+use super::menu::{Anchor, Does, Mark, Menu, Place, Rows};
 use super::{
-    Drag, GroupCommand, HIGHLIGHT, INK, Keys, MUTED, Replay, ShapeTool, Tool, Viewer, center, icons, lifecycle, pixels,
-    shortcut, style::{control, INSET, floating},
+    Drag, GroupCommand, HIGHLIGHT, INK, Keys, MUTED, Replay, ShapeTool, Tool, Viewer, lifecycle, pixels, style::control,
 };
 use crate::palette::{OUTLINE, rgb};
+use easl_desktop::Kind;
 use gpui::{
-    App, Bounds, Context, Div, Menu, MenuItem, MouseButton, MouseDownEvent, Pixels, ScrollHandle,
-    Window, div, point, prelude::*, px, size,
+    App, Bounds, Context, Div, MenuItem, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Window, div, point, prelude::*, px,
+    size,
 };
 
 /// What asked for a command. While a tile has the keys, its own keys come before the board's
@@ -48,13 +51,127 @@ fn arrangement(action: Action) -> Option<Arrange> {
     Some(Arrange::Align { vertical, edge })
 }
 
-pub(super) const MENUS: &[&str] = &["Easl", "File", "Edit", "View", "Board", "Object", "Code", "Window"];
+/// The commands of a menu between two of its rules, or the name of the submenu that holds them.
+type Section = (&'static str, &'static [Action]);
 
-fn actions(menu: &str) -> impl Iterator<Item = Action> + '_ {
-    Action::ALL
-        .iter()
-        .copied()
-        .filter(move |action| action.group() == menu)
+mod table {
+    use super::{Action::*, Section};
+
+    pub const NEW: &[Section] =
+        &[("", &[NewTerminal, NewNote, NewBrowser, NewHtml, OpenFileAsCode, ReviewChanges])];
+    pub const GO: &[Section] = &[("", &[GoTo, Find, GoToNextNeedsYou])];
+    pub const APP: &[Section] = &[("", &[Settings, CheckForUpdates, Quit])];
+    pub const FILE: &[Section] = &[
+        ("", &[OpenBoard, NewBoard, OpenBoardFolder, OpenRemote]),
+        ("", &[ReviewBranch]),
+        ("", &[SaveAsPng, SaveNoteMarkdown]),
+        ("", &[CloseTile, CloseBoard]),
+        ("", &[Minimize, Close]),
+    ];
+    pub const EDIT: &[Section] = &[
+        ("", &[Undo, Redo]),
+        ("", &[Copy, Paste, Duplicate, Delete, SelectAll]),
+        ("", &[CopyAsImage, CopyNoteMarkdown]),
+        ("", &[WritePrompt, MentionCurrent, PasteMentions, RemoveLastMention, ClearMentions]),
+    ];
+    pub const VIEW: &[Section] = &[
+        ("", &[ZoomIn, ZoomOut, ActualSize, ZoomFit]),
+        ("", &[NavigateBack, NavigateForward]),
+        (STEP, &[StepLeft, StepRight, StepUp, StepDown]),
+        ("", &[AllowExpandedZoom, AllowDiagonalBoardScrolling, LassoSelection]),
+        ("", &[HideBoardChrome, ClearAttention]),
+        (TEXT_SIZE, &[IncreaseChromeTextSize, DecreaseChromeTextSize, ResetChromeTextSize]),
+    ];
+    pub const OBJECT: &[Section] = &[
+        ("", &[Group, Ungroup, EnterGroup, ExitGroup]),
+        ("", &[BringToFront, SendToBack]),
+        (ALIGN, &[AlignLeft, AlignCenter, AlignRight, AlignTop, AlignMiddle, AlignBottom, DistributeHorizontally, DistributeVertically]),
+        ("Content Zoom", &[ZoomContentIn, ZoomContentOut, ResetContentZoom]),
+        ("", &[Address, ReloadPage]),
+        ("", &[FollowFiles, Inspect, CopyObjectIDs, LeaveTile]),
+    ];
+    pub const DRAW: &[Section] = &[("", &[Select, Move, Rectangle, Ellipse, Arrow, Text, Draw])];
+    pub const CODE: &[Section] = &[("", &[GoToDefinition, OpenDefinitionInNewTile, FindReferences, ShowOutline]), ("", &[EditHere])];
+
+    pub const ALIGN: &str = "Align";
+    pub const STEP: &str = "Step Through the Board";
+    pub const TEXT_SIZE: &str = "Text Size";
+}
+
+/// The menus that the app menu holds.
+const MORE: [(&str, Icon, &[Section]); 6] = [
+    ("File", icons::FOLDER, table::FILE), ("Edit", icons::DRAW, table::EDIT), ("View", icons::EYE, table::VIEW),
+    ("Object", icons::LAYERS, table::OBJECT), ("Draw", icons::RECTANGLE, table::DRAW), ("Code", icons::CODE, table::CODE),
+];
+
+/// The names of the menu bar: that of macOS, and the one in the full footer.
+const BAR: [&str; 7] = ["Easl", "File", "Edit", "View", "Object", "Draw", "Code"];
+
+/// What the menu `name` of the bar holds. It has no menu around it, so what that begins with goes along.
+fn bar(name: &str) -> impl Iterator<Item = &'static Section> {
+    let before = match name {
+        "Easl" => table::APP,
+        "File" => table::NEW,
+        "View" => table::GO,
+        _ => &[],
+    };
+    let own = MORE.iter().find(|(menu, ..)| *menu == name).map_or(&[][..], |(.., sections)| sections);
+    before.iter().chain(own)
+}
+
+/// Every command, by the menu that has it.
+pub(super) fn commands() -> impl Iterator<Item = (&'static str, Action)> {
+    BAR.iter().flat_map(|&name| bar(name).flat_map(move |(_, actions)| actions.iter().map(move |&action| (name, action))))
+}
+
+/// The icon of `action` where it is among others that all have one.
+pub(super) fn icon(action: Action) -> Option<Icon> {
+    use Action::*;
+    Some(match action {
+        NewTerminal => icons::TERMINAL,
+        NewNote => icons::NOTE,
+        NewBrowser => icons::GLOBE,
+        NewHtml => icons::PAGE,
+        OpenFileAsCode => icons::CODE,
+        ReviewChanges => icons::CHANGES,
+        GoTo => icons::ARROW,
+        Find => icons::SEARCH,
+        GoToNextNeedsYou => icons::BELL,
+        Settings => icons::SETTINGS,
+        CheckForUpdates => icons::UPDATE,
+        Quit => icons::QUIT,
+        Select => icons::SELECT,
+        Move => icons::MOVE,
+        Rectangle => icons::RECTANGLE,
+        Ellipse => icons::ELLIPSE,
+        Arrow => icons::ARROW,
+        Text => icons::TEXT,
+        Draw | EditHere => icons::DRAW,
+        Copy => icons::COPY,
+        Paste => icons::PASTE,
+        Duplicate => icons::DUPLICATE,
+        Delete => icons::TRASH,
+        SelectAll | Ungroup => icons::DASHED,
+        CopyAsImage => icons::IMAGE,
+        CopyNoteMarkdown => icons::NOTE,
+        SaveAsPng | SaveNoteMarkdown | SendToBack => icons::UPDATE,
+        BringToFront => icons::FRONT,
+        MentionCurrent => icons::AT,
+        Inspect => icons::INFO,
+        CopyObjectIDs => icons::NUMBER,
+        ZoomFit => icons::FIT,
+        Group => icons::GROUP,
+        EnterGroup => icons::ENTER,
+        ExitGroup | LeaveTile => icons::QUIT,
+        ClearAttention => icons::BELL,
+        GoToDefinition => icons::ARROW,
+        FindReferences => icons::SEARCH,
+        ShowOutline => icons::LIST,
+        FollowFiles => icons::LINK,
+        ReloadPage => icons::RESTART,
+        Address => icons::DRAW,
+        _ => return None,
+    })
 }
 
 pub(super) fn scroll_cue(scroll: ScrollHandle) -> impl IntoElement {
@@ -70,40 +187,6 @@ pub(super) fn scroll_cue(scroll: ScrollHandle) -> impl IntoElement {
     }).absolute().right_0().top_0().bottom_0().w(px(3.))
 }
 
-fn checked(action: Action, expanded: bool, hidden: bool, diagonal: bool, lasso: bool) -> bool {
-    match action {
-        Action::AllowExpandedZoom => expanded,
-        Action::AllowDiagonalBoardScrolling => diagonal,
-        Action::LassoSelection => lasso,
-        Action::HideBoardChrome => hidden,
-        _ => false,
-    }
-}
-
-fn install(shortcuts: &Shortcuts, expanded: bool, hidden: bool, diagonal: bool, lasso: bool, follows: bool, cx: &App) {
-    cx.set_menus(MENUS.iter().map(|&name| {
-        let items = actions(name).map(|action| {
-            // Display the chord without AppKit taking it away from a typing tile or recorder.
-            let label = shortcuts.display(action).map_or_else(
-                || action.label().to_owned(),
-                |key| format!("{}    {key}", action.label()),
-            );
-            match arrangement(action) {
-                Some(Arrange::Align { .. }) => MenuItem::action(label, InvokeAlign(action)),
-                Some(Arrange::Distribute { .. }) => MenuItem::action(label, InvokeDistribute(action)),
-                None => MenuItem::action(label, Invoke(action)).checked(
-                    checked(action, expanded, hidden, diagonal, lasso) || action == Action::FollowFiles && follows,
-                ),
-            }
-        });
-        Menu::new(name).items(
-            items.chain(
-                (name == "Easl")
-                    .then(|| MenuItem::os_submenu("Services", gpui::SystemMenuType::Services)),
-            ),
-        )
-    }));
-}
 
 pub(super) fn tool(action: Action, writable: bool) -> Option<Tool> {
     if action == Action::Select {
@@ -123,12 +206,51 @@ pub(super) fn tool(action: Action, writable: bool) -> Option<Tool> {
 
 impl Viewer {
     pub(super) fn refresh_shortcut_menu(&self, cx: &App) {
-        install(&self.shortcuts, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(),
-            self.lasso_selection(), self.follow_terminal().is_some_and(|tile| tile.terminal_follows), cx);
+        let item = |&action: &Action| {
+            // Display the chord without AppKit taking it away from a typing tile or recorder.
+            let label = self.shortcuts.display(action).map_or_else(
+                || action.label().to_owned(),
+                |key| format!("{}    {key}", action.label()),
+            );
+            match arrangement(action) {
+                Some(Arrange::Align { .. }) => MenuItem::action(label, InvokeAlign(action)),
+                Some(Arrange::Distribute { .. }) => MenuItem::action(label, InvokeDistribute(action)),
+                None => MenuItem::action(label, Invoke(action)).checked(self.checked(action)),
+            }
+        };
+        cx.set_menus(BAR.iter().map(|&name| {
+            let mut items = Vec::new();
+            for &(within, actions) in bar(name) {
+                if !items.is_empty() {
+                    items.push(MenuItem::separator());
+                }
+                if within.is_empty() {
+                    items.extend(actions.iter().map(item));
+                } else {
+                    items.push(MenuItem::submenu(gpui::Menu::new(within).items(actions.iter().map(item))));
+                }
+            }
+            if name == "Easl" {
+                items.push(MenuItem::os_submenu("Services", gpui::SystemMenuType::Services));
+            }
+            gpui::Menu::new(name).items(items)
+        }));
     }
 
     pub(super) fn expanded_zoom(&self) -> bool {
         self.zoom_clamp.is_none() && self.camera.expanded_zoom()
+    }
+
+    /// Whether `action` is a choice that is on.
+    fn checked(&self, action: Action) -> bool {
+        match action {
+            Action::AllowExpandedZoom => self.expanded_zoom(),
+            Action::AllowDiagonalBoardScrolling => self.diagonal_scrolling(),
+            Action::LassoSelection => self.lasso_selection(),
+            Action::HideBoardChrome => self.hide_board_chrome,
+            Action::FollowFiles => self.follow_terminal().is_some_and(|tile| tile.terminal_follows),
+            _ => false,
+        }
     }
 
     pub(super) fn menu_invoke(
@@ -137,11 +259,17 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.open_menu.take().is_some() {
+        if self.close_menu() {
             self.overlay_click = true;
         }
         self.here.take();
         self.dispatch_action(command.0, Asked::Menu, window, cx);
+    }
+
+    /// A command that was chosen by its name, for the selection.
+    pub(super) fn menu_command(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.here.take();
+        self.dispatch_action(action, Asked::Context, window, cx);
     }
 
     pub(super) fn app_action(
@@ -168,6 +296,7 @@ impl Viewer {
         if self.dialogs().into_iter().any(|open| open) {
             return;
         }
+        self.finish_glide();
         if let Some(heading) = action.walk_heading() {
             self.step_walkthrough(heading, window, cx);
             return;
@@ -327,14 +456,10 @@ impl Viewer {
             Action::ActualSize
                 if self.zoom_clamp.is_none() && !self.drag.as_ref().is_some_and(Drag::canvas) =>
             {
-                self.camera.zoom_to(1., center(viewport));
+                self.zoom_level(1., viewport);
             }
             Action::ZoomIn | Action::ZoomOut if !self.drag.as_ref().is_some_and(Drag::canvas) => {
-                self.zoom_by(
-                    if action == Action::ZoomIn { 1.25 } else { 0.8 },
-                    center(viewport),
-                    cx,
-                );
+                self.zoom_step(action == Action::ZoomIn, viewport, cx);
             }
             Action::ZoomFit
                 if self.zoom_clamp.is_none() && !self.drag.as_ref().is_some_and(Drag::canvas) =>
@@ -366,52 +491,170 @@ impl Viewer {
         })
     }
 
-    pub(super) fn menu_key(
-        &mut self,
-        key: &gpui::Keystroke,
-        window: &mut Window,
+    /// Whether `action` can do something now.
+    pub(super) fn offers(&self, action: Action) -> bool {
+        use Action::*;
+        let editable = || self.writable_scene().is_some_and(|scene| !scene.closed);
+        let one = || self.scene.as_ref()?.object(self.selection.single()?);
+        let some = self.selection.len() > 0;
+        match action {
+            NewTerminal | NewNote | NewBrowser | NewHtml | OpenFileAsCode | ReviewChanges | ReviewBranch | Paste | Undo | Redo
+            | Move | Rectangle | Ellipse | Arrow | Text | Draw => editable(),
+            Duplicate | Delete | BringToFront | SendToBack => some && editable(),
+            NewBoard | OpenBoardFolder => self.connection.local(),
+            CloseBoard => self.connection.local() && self.can_close(),
+            OpenRemote => self.connection.enabled,
+            Copy => self.scene.as_ref().is_some_and(|scene| super::canvas_clipboard::copies(scene, &self.selection)),
+            CopyAsImage | SaveAsPng => some && crate::offscreen::DRAWS,
+            CopyNoteMarkdown | SaveNoteMarkdown => one().is_some_and(|tile| tile.kind == Kind::Note),
+            CopyObjectIDs | Inspect | MentionCurrent => some,
+            RemoveLastMention | ClearMentions => self.has_mentions(),
+            Group | Ungroup => {
+                let command = if action == Group { GroupCommand::Group } else { GroupCommand::Ungroup };
+                self.writable_scene().is_some_and(|scene| command.action(&self.selection, scene).is_ok())
+            }
+            EnterGroup => one().is_some_and(|tile| tile.kind == Kind::Group),
+            ExitGroup => self.entered_group.is_some(),
+            ZoomContentIn | ZoomContentOut | ResetContentZoom => self.writable_scene()
+                .is_some_and(|scene| self.selection.objects(scene).any(|tile| ContentZoom::level(tile).is_some())),
+            Address | ReloadPage => one().is_some_and(|tile| tile.kind == Kind::Browser),
+            FollowFiles => self.follow_terminal().is_some(),
+            LeaveTile => self.terminals.typing().is_some() || self.browsers.typing(self.selection.single()),
+            GoToDefinition | OpenDefinitionInNewTile | FindReferences | ShowOutline | EditHere => {
+                one().is_some_and(|tile| tile.kind == Kind::Code)
+            }
+            NavigateBack => self.history_destination(super::nav_history::Step::Back).is_some(),
+            NavigateForward => self.history_destination(super::nav_history::Step::Forward).is_some(),
+            ClearAttention => self.scene.as_ref().is_some_and(|scene| !scene.attention().is_empty()),
+            _ => arrangement(action).is_none_or(|command| self.arrange_count() >= command.minimum()),
+        }
+    }
+
+    fn fill<'a>(&self, rows: &mut Rows, sections: impl IntoIterator<Item = &'a Section>) {
+        for (within, actions) in sections {
+            rows.rule();
+            if *within == table::ALIGN {
+                let mut lines = Rows::default();
+                align(&mut lines, self.arrange_count());
+                rows.more(*within, lines);
+            } else if within.is_empty() {
+                let begins = [table::NEW, table::GO, table::APP, table::DRAW].iter().any(|menu| menu.iter().any(|(_, own)| own == actions));
+                self.fill_section(rows, begins, actions);
+            } else {
+                let mut lines = Rows::default();
+                self.fill_section(&mut lines, false, actions);
+                rows.more(*within, lines);
+            }
+        }
+    }
+
+    fn fill_section(&self, rows: &mut Rows, icons: bool, actions: &[Action]) {
+        for &action in actions {
+            let row = rows.run(action).check(self.checked(action)).only(self.offers(action));
+            if icons && let Some(icon) = icon(action) {
+                row.icon(icon);
+            }
+            if action == Action::CheckForUpdates {
+                row.says(env!("CARGO_PKG_VERSION"));
+            }
+        }
+    }
+
+    pub(super) fn renew_items(&mut self, window: &Window) {
+        fn renew(rows: &mut Rows, viewer: &Viewer, window: &Window) {
+            let slim = !rows.marked();
+            for item in rows.items_mut() {
+                match &mut item.does {
+                    &mut Ok(Does::Run(action)) => {
+                        item.off = !viewer.offers(action);
+                        if matches!(item.mark, None | Some(Mark::Check)) {
+                            item.check(viewer.checked(action));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(rows) => renew(rows, viewer, window),
+                }
+            }
+            if slim && rows.marked() {
+                viewer.measure(rows, false, window);
+            }
+        }
+        if let Some(mut menu) = self.menu.take_if(|menu| menu.asked == Asked::Menu) {
+            renew(&mut menu.rows, self, window);
+            self.menu = Some(menu);
+        }
+    }
+
+    /// All that the app can do: what begins something and what finds it at once, the rest a step away.
+    fn app_rows(&self) -> Rows {
+        let mut rows = Rows::default();
+        self.fill(&mut rows, table::NEW.iter().chain(table::GO));
+        rows.rule();
+        for (name, icon, sections) in MORE {
+            let mut more = Rows::default();
+            self.fill(&mut more, sections);
+            rows.more(name, more).icon(icon);
+        }
+        self.fill(&mut rows, table::APP);
+        rows
+    }
+
+    /// Opens the app menu, or closes the open menu.
+    pub(super) fn toggle_app_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_menu(Self::app_rows, |bar| &bar.app, false, window, cx);
+    }
+
+    pub(super) fn app_menu_from_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slim_footer() {
+            self.toggle_app_menu(window, cx);
+        } else {
+            self.show_bar_menu(0, window, cx);
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.first();
+        }
+    }
+
+    /// Whether a plain key is the board's, and not a program's, a page's or a text field's.
+    pub(super) fn board_has_keys(&self, window: &Window) -> bool {
+        self.keyboard.is_focused(window) && self.terminals.typing().is_none() && self.browser_typing(window).is_none()
+            && !self.navigation_takes_text()
+    }
+
+    /// Opens the menu of `rows` above its button in the bottom bar, or closes the open menu.
+    pub(super) fn toggle_menu(
+        &mut self, rows: impl FnOnce(&Self) -> Rows, button: fn(&Buttons) -> &Place, right: bool, window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(name), Some(index)) = (shortcut(key), self.open_menu) else { return };
-        match name {
-            "escape" => self.open_menu = None,
-            "left" => self.open_menu_at((index + MENUS.len() - 1) % MENUS.len()),
-            "right" => self.open_menu_at((index + 1) % MENUS.len()),
-            "up" | "down" => {
-                let items: Vec<_> = actions(MENUS[index]).collect();
-                let enabled = |row: &usize| self.menu_enabled(items[*row]);
-                let row = match (name, self.menu_cursor) {
-                    ("down", at) => (at.map_or(0, |at| at + 1)..items.len()).find(enabled),
-                    (_, at) => (0..at.unwrap_or(items.len())).rev().find(enabled),
-                };
-                if let Some(row) = row {
-                    self.menu_cursor = Some(row);
-                    self.menu_scroll.scroll_to_item(row);
-                }
-            }
-            "enter" => {
-                let action = self.menu_cursor.and_then(|row| actions(MENUS[index]).nth(row));
-                if let Some(action) = action.filter(|&action| self.menu_enabled(action)) {
-                    self.menu_invoke(&Invoke(action), window, cx);
-                    return cx.notify();
-                }
-            }
-            _ => return,
+        if !self.close_menu() && !self.dialogs().into_iter().any(|open| open) {
+            let anchor = Anchor::Above(self.over_bar(button(&self.buttons).get(), window), right);
+            self.show_menu(Menu::new(rows(self), anchor, Asked::Menu), window, cx);
         }
-        self.keyboard.focus(window, cx);
         cx.notify();
     }
 
-    /// Opens menu `index` at its first item.
-    pub(super) fn open_menu_at(&mut self, index: usize) {
-        self.open_menu = Some(index);
-        self.menu_cursor = None;
-        self.menu_scroll.set_offset(point(px(0.), px(0.)));
+    /// `button` as high as the bottom bar, which a menu that opens from it leaves in sight.
+    pub(super) fn over_bar(&self, button: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
+        let space = window.viewport_size();
+        Bounds::from_corners(point(button.left(), space.height - pixels(self.footer_height(space.width))), button.bottom_right())
     }
 
-    fn menu_enabled(&self, action: Action) -> bool {
-        arrangement(action).is_none_or(|command| self.arrange_count() >= command.minimum())
-            && (action != Action::FollowFiles || self.follow_terminal().is_some())
+    /// Opens the menu of the full footer that comes after `from`, or before it.
+    pub(super) fn open_bar_menu(&mut self, from: usize, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_bar_menu((from + if forward { 1 } else { BAR.len() - 1 }) % BAR.len(), window, cx);
+        if let Some(menu) = &mut self.menu {
+            menu.first();
+        }
+    }
+
+    fn show_bar_menu(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu();
+        let mut rows = Rows::default();
+        self.fill(&mut rows, bar(BAR[index]));
+        let anchor = Anchor::Above(self.over_bar(self.buttons.bar[index].get(), window), false);
+        let mut menu = Menu::new(rows, anchor, Asked::Menu);
+        menu.bar = Some(index);
+        self.show_menu(menu, window, cx);
     }
 
     // GPUI publishes menus but does not display a system menu bar on Linux or Windows.
@@ -420,110 +663,46 @@ impl Viewer {
             return None;
         }
         let item = self.chrome_text().px(44.);
-        let compact = self.compact_footer(width) || item * MENUS.len() as f32 > width - px(24.);
+        let compact = self.compact_footer(width) || item * BAR.len() as f32 > width - px(24.);
+        let open = self.menu.as_ref().and_then(|menu| menu.bar);
         Some(
             div()
                 .flex()
                 .flex_none()
-                .children(MENUS.iter().enumerate().map(|(index, &name)| {
+                .children(BAR.iter().enumerate().map(|(index, &name)| {
                     div()
+                        .relative()
                         .when(compact, |button| button.flex_none().px_1().whitespace_nowrap())
                         .when(!compact, |button| button.w(item))
                         .text_center()
                         .rounded(control())
                         .cursor_pointer()
-                        .text_color(rgb(if self.open_menu == Some(index) { INK } else { MUTED }))
+                        .text_color(rgb(if open == Some(index) { INK } else { MUTED }))
+                        .when(open == Some(index), |button| button.bg(rgb(HIGHLIGHT)))
                         .hover(|button| button.bg(rgb(HIGHLIGHT)))
+                        .child(self.buttons.bar[index].follow())
                         .child(name)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                            cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                if event.click_count == 1
-                                    && (viewer.open_menu.is_some()
-                                        || !viewer.dialogs().into_iter().any(|open| open))
-                                {
-                                    if viewer.open_menu == Some(index) {
-                                        viewer.open_menu = None;
-                                    } else {
-                                        viewer.open_menu_at(index);
-                                        viewer.keyboard.focus(window, cx);
-                                    }
-                                    cx.notify();
+                                if !viewer.dialogs().into_iter().any(|open| open) {
+                                    viewer.show_bar_menu(index, window, cx);
                                 }
                             }),
                         )
                 })),
         )
     }
+}
 
-    pub(super) fn menu_popup(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
-        let index = self.open_menu?;
-        let follow = self.follow_terminal().is_some_and(|tile| tile.terminal_follows);
-        let space = window.viewport_size();
-        let chrome = self.chrome_text();
-        let row_height = chrome.px(26.);
-        let around = px(2. * (1. + INSET));
-        let above = pixels(self.footer_height(space.width)) + px(INSET);
-        let most = (space.height - above - px(INSET)).max(px(0.));
-        let row = |row: Div| {
-            row.flex_none().h(row_height).px_2().flex().items_center().justify_between().gap_4().rounded(control())
-        };
-        // Paste Mentions into Terminal shows whole, beside its keys, also in a wide font as DejaVu Sans.
-        let width = chrome.px(384.);
-        // The slim footer has one button for all menus, so their names show beside the open one's items.
-        let (names, left, bottom) = if self.slim_footer() {
-            let wide = chrome.px(132.);
-            let names = floating(div()).occlude().absolute().left(px(8.)).bottom(above).w(wide).p(px(INSET)).text_size(chrome.px(13.))
-                .children(MENUS.iter().enumerate().map(|(at, &name)| {
-                    row(div()).cursor_pointer().child(name)
-                        .when(at == index, |name| name.bg(rgb(HIGHLIGHT)))
-                        .child(icons::RIGHT.draw(chrome.px(16.), MUTED))
-                        .on_mouse_move(cx.listener(move |viewer, _: &gpui::MouseMoveEvent, _, cx| {
-                            if viewer.open_menu.is_some_and(|open| open != at) {
-                                viewer.open_menu_at(at);
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                }));
-            // The items start beside the name, or as far down as they all show.
-            let below = row_height * (MENUS.len() - index) as f32;
-            let items = row_height * actions(MENUS[index]).count() as f32;
-            (Some(names), px(8.) + wide + px(INSET), above + (below - items).max(px(0.)))
-        } else {
-            (None, (px(8.) + chrome.px(44.) * index as f32).min(space.width - width - px(8.)).max(px(8.)), above)
-        };
-        // Whole rows, so that the last one is not cut in half.
-        let rows = ((most - around) / row_height).floor().max(1.);
-        let items = div().id(("app-menu", index)).size_full().overflow_y_scroll().track_scroll(&self.menu_scroll)
-            .children(actions(MENUS[index]).enumerate().map(|(at, action)| {
-                let enabled = self.menu_enabled(action);
-                let on = action == Action::FollowFiles && follow
-                    || checked(action, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(), self.lasso_selection());
-                row(div())
-                    .when(enabled, |row| row.cursor_pointer().hover(|row| row.bg(rgb(HIGHLIGHT))))
-                    .when(!enabled, |row| row.text_color(rgb(MUTED)))
-                    .when(self.menu_cursor == Some(at), |row| row.bg(rgb(HIGHLIGHT)))
-                    .child(div().min_w_0().flex_1().truncate().child(action.label()))
-                    .children(on.then(|| icons::CHECK.draw(chrome.px(16.), INK)))
-                    .children(self.shortcuts.display(action).map(|key| {
-                        div().flex_none().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(key)
-                    }))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        if enabled && event.click_count == 1 {
-                            viewer.menu_invoke(&Invoke(action), window, cx);
-                            cx.notify();
-                        }
-                    }))
-            }));
-        let items = floating(div()).occlude().absolute().left(left).bottom(bottom)
-            .w(width.min(space.width - left - px(8.))).max_h(row_height * rows + around).p(px(INSET)).flex().flex_col()
-            .text_size(chrome.px(13.)).child(items)
-            .child(div().absolute().right(px(1.)).top(px(INSET)).bottom(px(INSET)).w(px(3.)).child(scroll_cue(self.menu_scroll.clone())));
-        Some(div().absolute().inset_0().children(names).child(items))
-    }
+/// The buttons of the bottom bar that have a menu.
+#[derive(Default)]
+pub(super) struct Buttons {
+    pub app: Place,
+    pub host: Place,
+    pub zoom: Place,
+    bar: [Place; BAR.len()],
 }
 
 #[cfg(test)]
@@ -531,53 +710,64 @@ mod tests {
     use super::*;
     use easl_desktop::Camera;
 
+    #[test]
+    fn every_command_is_in_one_menu() {
+        let mut held: Vec<_> = commands().map(|(_, action)| action).collect();
+        held.sort();
+        let mut all = Action::ALL.to_vec();
+        all.sort();
+        assert_eq!(held, all);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_keys_walk_an_open_menu_past_what_cannot_run_and_enter_runs_it() {
+    fn the_app_menu_reaches_every_command_by_its_keys() {
         super::super::tests::with_keyboard_board(serde_json::json!([]), |cx, handle| {
             handle.update(cx, |viewer, window, cx| {
-                let menu = MENUS.iter().position(|&menu| menu == "View").unwrap();
-                let items: Vec<_> = actions("View").collect();
-                viewer.open_menu_at(menu);
-                let mut press = |viewer: &mut Viewer, key| viewer.menu_key(&gpui::Keystroke::parse(key).unwrap(), window, cx);
-                press(viewer, "down");
-                assert_eq!(viewer.menu_cursor, Some(0));
-                press(viewer, "up");
-                assert_eq!(viewer.menu_cursor, Some(0));
-                let row = items.iter().position(|&action| action == Action::AllowDiagonalBoardScrolling).unwrap();
-                for _ in 0..row {
-                    press(viewer, "down");
+                fn names(rows: &Rows, all: &mut Vec<String>) {
+                    for item in rows.items() {
+                        all.push(item.label.to_string());
+                        if let Err(rows) = &item.does {
+                            names(rows, all);
+                        }
+                    }
                 }
-                press(viewer, "enter");
-                assert!(viewer.diagonal_scrolling() && viewer.open_menu.is_none());
+                let mut all = Vec::new();
+                names(&viewer.app_rows(), &mut all);
+                for action in Action::ALL {
+                    assert!(all.iter().any(|name| name == action.label()), "{action:?}");
+                }
 
-                // Nothing is selected, so nothing aligns.
-                viewer.open_menu_at(MENUS.iter().position(|&menu| menu == "Edit").unwrap());
-                for _ in actions("Edit") {
-                    press(viewer, "down");
-                    let row = viewer.menu_cursor.unwrap();
-                    assert!(arrangement(actions("Edit").nth(row).unwrap()).is_none());
-                }
+                let mut press = |viewer: &mut Viewer, keys: &'static str| for key in keys.split(' ') {
+                    if viewer.menu.is_none() {
+                        viewer.app_menu_from_key(window, cx);
+                    }
+                    viewer.menu_key(&gpui::Keystroke::parse(key).unwrap(), false, window, cx);
+                };
+                press(viewer, "v i e right l a enter");
+                assert!(viewer.menu.is_none() && viewer.lasso_selection());
+
+                // Back in the first menu, which Esc then closes.
+                press(viewer, "v i e right l a left");
+                assert!(viewer.menu.is_some());
+                press(viewer, "escape");
+                assert!(viewer.menu.is_none());
             }).unwrap();
         });
     }
 
     #[test]
-    fn zoom_menu_starts_unchecked_and_tracks_the_camera_limit() {
+    fn the_board_goes_back_to_100_percent_once_it_may_not_zoom_further() {
         let mut camera = Camera::default();
         let anchor = [320., 240.];
         let world = camera.world(anchor);
-        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false, false));
         camera.zoom_to(4., anchor);
-        assert_eq!(Action::AllowExpandedZoom.label(), "Allow Board Zoom Past 100%");
         assert_eq!(camera.zoom(), 1.);
         camera.set_expanded_zoom(true, anchor);
-        assert!(checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false, false));
         camera.zoom_to(6., anchor);
         assert_eq!(camera.zoom(), 4.);
         camera.set_expanded_zoom(false, anchor);
         assert_eq!(camera.zoom(), 1.);
         assert_eq!(camera.world(anchor), world);
-        assert!(!checked(Action::AllowExpandedZoom, camera.expanded_zoom(), false, false, false));
     }
 }

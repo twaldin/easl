@@ -22,7 +22,7 @@ import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 import prove_m12_x11 as m12
 import prove_m13_x11 as m13
-from prove_x11 import (config_dir, 
+from prove_x11 import (config_dir, go_to_state,
     SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, record, require, rpc,
     sha256, software_display, terminal_damage, terminal_glyphs, until,
 )
@@ -272,7 +272,14 @@ def prove_picker(proof, tiles):
     proof.press("ctrl+o")
     proof.quiet()
     proof.type("other.png")
-    proof.shot("open-file-picker", lambda im: m11.reading(im, (230, 40, 760, 140), "Open File"))
+
+
+    def picker(im):
+        state = go_to_state(proof.window, im)
+        require(state and len(state["rows"]) == 1, f"Open File does not list the one image: {state}")
+        return state
+
+    proof.shot("open-file-picker", picker)
     proof.press("Return")
     opened, = new_objects(proof, before, 1)
     require((opened["type"], opened["props"]["path"]) == ("image", "other.png"), f"Open File made {opened}")
@@ -470,7 +477,7 @@ def main():
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--baseline", type=Path, help="an earlier viewer to capture and time on the same image board")
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for name in ("viewer", "easld", "zmx", "out", "scratch_parent", "baseline"):
         path = getattr(args, name)

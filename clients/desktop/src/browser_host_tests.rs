@@ -550,6 +550,7 @@ fn input_reaches_the_page_at_its_own_scale_and_is_let_go_of() {
 fn only_the_words_of_a_failure_are_said() {
     for (code, words) in [
         ("net::ERR_CONNECTION_REFUSED", "connection refused"), ("ERR_NAME_NOT_RESOLVED", "server not found"),
+        ("DNS_PROBE_FINISHED_NXDOMAIN", "server not found"),
         ("ERR_CERT_DATE_INVALID", "secure connection failed"), ("ERR_TOO_MANY_REDIRECTS", "too many redirects"), ("", "failed to load"),
     ] {
         assert_eq!(failure_words(code), words);

@@ -25,7 +25,7 @@ from prove_x11 import (config_dir,
     SIGNALS, TILE_HEADER, Window, interrupts, isolate, record, require, rpc, scrimmed, sha256, software_display, until,
 )
 
-ROW, GUTTER, COLUMN = 16, 48, 6.62
+ROW, GUTTER, COLUMN = 16, 48, 7.22
 FILLER = "".join(f"\nfn step_{n}(value: u32) -> u32 {{\n    value + {n}\n}}\n" for n in range(24))
 MAIN = """mod shape;
 
@@ -447,7 +447,7 @@ def main():
     parser.add_argument("--toolchain", type=Path, help="the Rust toolchain that holds rust-analyzer",
                         default=Path.home() / ".rustup/toolchains/stable-x86_64-unknown-linux-gnu")
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
-                        browser_only=False, html_video=False)
+                        browser_only=False)
     args = parser.parse_args()
     for name in ("viewer", "easld", "zmx", "out", "scratch_parent", "toolchain"):
         if not getattr(args, name).is_absolute():

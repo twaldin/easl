@@ -72,13 +72,14 @@ pub(crate) struct ZoomText {
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     zoom: f32,
     room: Option<Pixels>,
+    most: usize,
     links: Vec<Range<usize>>,
     shown: Shown,
 }
 
 impl ZoomText {
     pub(crate) fn new(text: impl Into<SharedString>, zoom: f32) -> Self {
-        Self { text: text.into(), highlights: Vec::new(), zoom, room: None, links: Vec::new(), shown: Shown::default() }
+        Self { text: text.into(), highlights: Vec::new(), zoom, room: None, most: usize::MAX, links: Vec::new(), shown: Shown::default() }
     }
 
     pub(crate) fn highlights(mut self, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Self {
@@ -90,6 +91,12 @@ impl ZoomText {
     /// sides are on whole pixels of the screen, and so can break elsewhere at another zoom.
     pub(crate) fn room(mut self, room: f32) -> Self {
         self.room = Some(px(room));
+        self
+    }
+
+    /// It has at most `most` rows, the last of which ends in an ellipsis if there is more.
+    pub(crate) fn rows(mut self, most: usize) -> Self {
+        self.most = most;
         self
     }
 
@@ -114,8 +121,9 @@ pub(crate) struct Spec {
     line: Pixels,
     zoom: f32,
     wraps: bool,
-    /// What ends a line that is longer than its box.
-    cut: Option<SharedString>,
+    /// What stands for the part of a line that has no room in its box, and where.
+    cut: Option<(SharedString, TruncateFrom)>,
+    most: usize,
     align: TextAlign,
     room: Option<Pixels>,
 }
@@ -133,12 +141,19 @@ impl Spec {
             window.text_system().shape_text(text.clone(), self.size, runs, wrap, None).unwrap_or_default().into_vec()
         };
         let lines = shape(&self.text, &self.runs, if self.wraps { self.room.or(width) } else { None });
-        if let Some((end, width)) = self.cut.as_ref().zip(width)
+        if self.wraps && lines.iter().map(|line| line.wrap_boundaries().len() + 1).sum::<usize>() > self.most
+            && let Some((run, width)) = self.runs.first().zip(self.room.or(width))
+        {
+            let mut wrapper = cx.text_system().line_wrapper(run.font.clone(), self.size);
+            let (text, runs) = wrapper.truncate_wrapped_line(self.text.clone(), width, self.most, "…", &self.runs, TruncateFrom::End);
+            return Lines { lines: shape(&text, &runs, Some(width)), runs: runs.into_owned(), cut: false };
+        }
+        if let Some(((end, from), width)) = self.cut.as_ref().zip(width)
             && let Some(run) = self.runs.first()
             && lines.iter().any(|line| line.width() > width)
         {
             let mut wrapper = cx.text_system().line_wrapper(run.font.clone(), self.size);
-            let (text, runs) = wrapper.truncate_line(self.text.clone(), width, end, &self.runs, TruncateFrom::End);
+            let (text, runs) = wrapper.truncate_line(self.text.clone(), width, end, &self.runs, *from);
             return Lines { lines: shape(&text, &runs, None), runs: runs.into_owned(), cut: true };
         }
         Lines { lines, runs: self.runs.clone(), cut: false }
@@ -321,8 +336,11 @@ impl Element for ZoomText {
             zoom,
             wraps: style.white_space == WhiteSpace::Normal,
             cut: style.text_overflow.map(|end| match end {
-                TextOverflow::Truncate(end) | TextOverflow::TruncateStart(end) | TextOverflow::TruncateMiddle(end) => end,
+                TextOverflow::Truncate(end) => (end, TruncateFrom::End),
+                TextOverflow::TruncateStart(end) => (end, TruncateFrom::Start),
+                TextOverflow::TruncateMiddle(end) => (end, TruncateFrom::Middle),
             }),
+            most: self.most,
             align: style.text_align,
             room: self.room,
         });

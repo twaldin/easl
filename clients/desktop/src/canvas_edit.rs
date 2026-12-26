@@ -2,7 +2,8 @@ use super::Viewer;
 use super::changes_actions::ReviewStep;
 use super::changes_tiles::Viewed;
 use super::close_tiles::Closed;
-use super::note_editor::{NoteEditor, Texts, Wrote};
+use super::following::Followers;
+use super::note_editor::{Fresh, NoteEditor, Texts, Wrote};
 use easl_desktop::{
     Arrow, ArrowEndpoint, BatchEdit, BoardObject, Camera, Drawing, DrawingChange, DrawingStyle,
     Edit, EditAction, EditOutcome, Frame, INK_POINTS, Kind, QuestionStep, ReviewChange, Scene, ShapeKind, TransportError,
@@ -607,6 +608,11 @@ impl DrawGesture {
         }
     }
 
+    /// Where an arrow that is drawn ends for now.
+    pub fn binds(&self) -> Option<[f64; 2]> {
+        matches!(self.start, DrawStart::Arrow(_)).then_some(self.pointer.at)
+    }
+
     pub fn draft<'a>(
         &self,
         camera: Camera,
@@ -968,6 +974,7 @@ pub(super) enum Drag {
     Marquee(Pointer),
     Ink(Freehand),
     Lasso(Lasso),
+    Aim(Aim),
     /// Selects in the text that is typed.
     Text([f64; 2]),
 }
@@ -986,6 +993,7 @@ impl Drag {
             match drag.take().unwrap() {
                 Self::Object(gesture) => Some(gesture.pointer.at),
                 Self::Draw(gesture) => Some(gesture.pointer.at),
+                Self::Aim(aim) => Some(aim.pointer.at),
                 Self::Click(pointer, ..) | Self::Marquee(pointer) => Some(pointer.at),
                 Self::Text(at) => Some(at),
                 Self::Ink(path) | Self::Lasso(Lasso { path, .. }) => path.points.last().map(|sample| sample.at),
@@ -994,6 +1002,24 @@ impl Drag {
         } else {
             None
         }
+    }
+}
+
+/// A drag of an arrow's tail, end 0, or of its head, end 1, to what it is to be bound to.
+pub(super) struct Aim {
+    pub id: String,
+    pub rev: u64,
+    pub end: usize,
+    pub pointer: Pointer,
+}
+
+impl Aim {
+    pub fn at(&self) -> [f64; 2] {
+        self.pointer.at
+    }
+
+    pub fn binding(&self, object: Option<&BoardObject>, point: [f64; 2]) -> ArrowEndpoint {
+        object.map_or(ArrowEndpoint::Point { point }, |object| ArrowEndpoint::Object { object: object.id.clone() })
     }
 }
 
@@ -1009,6 +1035,7 @@ pub(super) struct Gesture {
     // Shared descendants of nested groups translate once, as on the host.
     members: HashMap<String, u64>,
     moves_ink: bool,
+    followers: Box<Followers>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1090,6 +1117,7 @@ impl Gesture {
                 }
             }
         }
+        let followers = Followers::of(scene, |id| id == object.id || members.contains_key(id));
         Self {
             id: object.id.clone(),
             rev: object.rev,
@@ -1101,6 +1129,20 @@ impl Gesture {
             members,
             batch,
             moves_ink,
+            followers: Box::new(followers),
+        }
+    }
+
+    pub(super) fn followers(&self) -> &Followers {
+        &self.followers
+    }
+
+    /// How far it moves the objects that it moves, on the board.
+    pub(super) fn delta(&self) -> [f64; 2] {
+        match self.preview {
+            Some(Preview::Frame(frame)) => [frame.x - self.frame.x, frame.y - self.frame.y],
+            Some(Preview::Translate(delta)) => delta,
+            None => [0.; 2],
         }
     }
 
@@ -1345,6 +1387,7 @@ enum PendingAction {
     Changes,
     Code { go_to: bool },
     Arrange,
+    Aim,
     Drawing,
     Ink(SavedStroke),
     Style(Vec<StyleTarget>),
@@ -1605,6 +1648,7 @@ impl Edits {
             action: pending,
             stroke_failure: self.stroke_failure,
         });
+        self.texts.fresh = Fresh::of(step, &action);
         self.notice = None;
         Edit {
             epoch,
@@ -1635,6 +1679,13 @@ impl Edits {
         };
         self.next += 1;
         Some(self.request(epoch, self.next, action, PendingAction::Frame(gesture)))
+    }
+
+    /// Binds the end of the arrow of `aim` `to` something else.
+    pub fn aim(&mut self, epoch: u64, aim: Aim, to: ArrowEndpoint) -> Edit {
+        self.next += 1;
+        let action = EditAction::Aim { id: aim.id, rev: aim.rev, end: ["from", "to"][aim.end], to };
+        self.request(epoch, self.next, action, PendingAction::Aim)
     }
 
     /// Deletes `ids` in one step. The host takes several at once, but each terminal alone.
@@ -1982,6 +2033,15 @@ impl Edits {
                 Wrote::Text => Finished::Edit,
             };
         }
+        if matches!(pending.action, PendingAction::Drawing) && self.texts.awaits(pending.step) {
+            if result.is_ok() {
+                self.landed(pending.step);
+            }
+            return match self.texts.wrote(pending.step, result) {
+                Wrote::Made(id) => Finished::Drawn(id),
+                Wrote::Text | Wrote::Unmade => Finished::Edit,
+            };
+        }
         if matches!(pending.action, PendingAction::Code { go_to: true }) {
             return match result {
                 Ok(EditOutcome::Created(id)) => {
@@ -2029,6 +2089,7 @@ impl Edits {
             }
             (PendingAction::Drawing, Ok(EditOutcome::Created(id))) => {
                 self.landed(pending.step);
+                self.texts.made(pending.step, &id);
                 self.notice = Some("Drawing created.".into());
                 return Finished::Drawn(id);
             }
@@ -2111,6 +2172,10 @@ impl Edits {
             (PendingAction::Arrange, Ok(EditOutcome::Updated)) => {
                 self.landed(pending.step);
                 "Arranged."
+            }
+            (PendingAction::Aim, Ok(EditOutcome::Updated)) => {
+                self.landed(pending.step);
+                return Finished::Edit;
             }
             (PendingAction::Ungroup(members), Ok(EditOutcome::Deleted)) => {
                 self.landed(pending.step);

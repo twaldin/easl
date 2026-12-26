@@ -64,6 +64,9 @@ const PASTE_FINISH_GRACE: Duration = Duration::from_secs(2);
 /// How long a prompt waits between its text and Enter, as in the Mac app: a program takes an Enter
 /// that follows the text within a few milliseconds as part of the paste, and never sends it.
 const SUBMIT_DELAY: Duration = Duration::from_millis(80);
+/// How long after each key that is typed only so that zmx takes the next one: some programs know a
+/// key only if they read it alone.
+const CLAIM_DELAY: Duration = Duration::from_millis(40);
 #[cfg(any(windows, test))]
 const CONPTY_WRITE_CHUNK: usize = 4096;
 const INPUT_TIMED_OUT: &str = "Terminal input timed out";
@@ -97,6 +100,8 @@ pub(crate) struct Snapshot {
     pub(crate) status: Status,
     pub(crate) screen: Arc<VisibleScreen>,
     pub(crate) cwd: Option<Arc<str>>,
+    /// What the program calls the terminal.
+    pub(crate) title: Option<Arc<str>>,
     /// When the program last rang the bell.
     pub(crate) bell: Option<Instant>,
     pub(crate) scrollback: usize,
@@ -116,7 +121,7 @@ pub(crate) enum ScrollMode {
 
 impl Snapshot {
     fn new(status: Status, screen: Arc<VisibleScreen>) -> Self {
-        Self { status, screen, cwd: None, bell: None, scrollback: 0, max_scrollback: 0, guest: false }
+        Self { status, screen, cwd: None, title: None, bell: None, scrollback: 0, max_scrollback: 0, guest: false }
     }
 
     #[cfg(test)]
@@ -247,7 +252,7 @@ struct Shared {
     wake: Sender<()>,
     finished: AtomicBool,
     preview: AtomicBool,
-    /// Some of the screen was drawn for another size than the emulator had.
+    /// Some of the screen was drawn for another size than the emulator had, or lines are missing.
     misdrawn: AtomicBool,
     paste_activity: Mutex<PasteActivity>,
     /// What the program put on the clipboard, for the UI thread to take.
@@ -279,6 +284,10 @@ impl Worker<'_> {
         let mut copied = Copied::default();
         if !bytes.is_empty() {
             state.parser.process(bytes);
+            state.size.heard(Instant::now());
+            if state.parser.lacks_lines() {
+                self.shared.misdrawn.store(true, Ordering::Relaxed);
+            }
             copied = state.parser.take_copied();
         }
         if let Some(arrival) = &mut state.arrives {
@@ -305,16 +314,21 @@ impl Worker<'_> {
         }
     }
 
-    /// Whether the session is to get `input`. What the user types gives it this viewer's size.
-    #[cfg(any(unix, test))]
-    fn sends(&self, input: &QueuedInput) -> bool {
+    /// Whether the session is to get `input`, and in which form. What the user types gives it this
+    /// viewer's size.
+    fn sends(&self, input: &mut QueuedInput) -> bool {
         let mut state = self.state.lock().unwrap();
-        if input.automatic {
+        match input.source {
             // The viewer that typed last answers what the program asks. zmx would take the answer
             // to a question about the kitty keyboard for typing.
-            return !state.size.is_other();
+            Source::Reply => return !state.size.is_other(),
+            Source::User if !state.size.leads() => {
+                let pastes = state.parser.screen().bracketed_paste();
+                input.claim = size::claim(&mut input.bytes, state.parser.keys(), pastes);
+            }
+            Source::User | Source::Report => {}
         }
-        if size::types(&input.bytes) {
+        if input.source == Source::User || size::types(&input.bytes) {
             state.size.typed(Instant::now());
             if state.follow_size() {
                 drop(state);
@@ -529,9 +543,28 @@ impl PendingPaste {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Keys, text and pastes.
+    User,
+    /// The mouse, the focus, and keys that come up.
+    Report,
+    /// The terminal's answer to what the program asked.
+    Reply,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Claim,
+    Bytes,
+    Enter,
+}
+
 struct QueuedInput {
     bytes: Vec<u8>,
-    automatic: bool,
+    source: Source,
+    /// Keys to type before the bytes, each on its own.
+    claim: &'static [u8],
     paste: Option<PasteWrite>,
     prompt: Option<Prompt>,
 }
@@ -548,9 +581,10 @@ impl QueuedInput {
         }
     }
 
-    /// What follows the bytes once they have landed.
-    fn enter(&self) -> &'static [u8] {
-        if self.prompt.is_some() { b"\r" } else { b"" }
+    /// What to write, one after another. Enter follows the bytes once they have landed.
+    fn parts(&self) -> impl Iterator<Item = (Part, &[u8])> {
+        let enter: &[u8] = if self.prompt.is_some() { b"\r" } else { b"" };
+        self.claim.chunks(1).map(|key| (Part::Claim, key)).chain([(Part::Bytes, self.bytes.as_slice()), (Part::Enter, enter)])
     }
 
     fn may_start(&self, worker: &Worker<'_>) -> bool {
@@ -623,31 +657,31 @@ fn input_channel() -> (InputSender, InputReceiver) {
 }
 
 impl InputSender {
-    fn try_send(&self, bytes: Vec<u8>) -> bool {
-        self.enqueue(false, None, None, || bytes)
+    fn send(&self, source: Source, bytes: Vec<u8>) -> bool {
+        self.enqueue(source, None, None, || bytes)
     }
 
     fn reply(&self, bytes: impl FnOnce() -> Vec<u8>) {
-        self.enqueue(true, None, None, bytes);
+        self.enqueue(Source::Reply, None, None, bytes);
     }
 
     fn enqueue(
-        &self, automatic: bool, paste: Option<PasteWrite>, prompt: Option<Prompt>, bytes: impl FnOnce() -> Vec<u8>,
+        &self, source: Source, paste: Option<PasteWrite>, prompt: Option<Prompt>, bytes: impl FnOnce() -> Vec<u8>,
     ) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if self.ready.is_closed() {
             return false;
         }
-        if automatic && queue.queued_replies == MAX_QUEUED_REPLIES {
+        if source == Source::Reply && queue.queued_replies == MAX_QUEUED_REPLIES {
             return false;
         }
         // Preserve the last move of a drag before input that ends its coalescing run.
         if let Some(Motion::Drag(report)) = queue.motion.take() {
-            queue.fifo.push_back(QueuedInput { bytes: report.into_bytes(), automatic: false, paste: None, prompt: None });
+            queue.fifo.push_back(QueuedInput { bytes: report.into_bytes(), source: Source::Report, claim: b"", paste: None, prompt: None });
         }
         queue.last_motion = None;
-        queue.fifo.push_back(QueuedInput { bytes: bytes(), automatic, paste, prompt });
-        queue.queued_replies += usize::from(automatic);
+        queue.fifo.push_back(QueuedInput { bytes: bytes(), source, claim: b"", paste, prompt });
+        queue.queued_replies += usize::from(source == Source::Reply);
         drop(queue);
         let _ = self.ready.try_send(());
         true
@@ -686,7 +720,7 @@ impl InputReceiver {
     fn next(&self) -> Option<QueuedInput> {
         let mut queue = self.queue.lock().unwrap();
         if let Some(item) = queue.fifo.pop_front() {
-            queue.queued_replies -= usize::from(item.automatic);
+            queue.queued_replies -= usize::from(item.source == Source::Reply);
             return Some(item);
         }
         let motion = queue.motion.take();
@@ -695,7 +729,8 @@ impl InputReceiver {
             bytes: match motion {
                 Motion::Hover(report) | Motion::Drag(report) => report.into_bytes(),
             },
-            automatic: false,
+            source: Source::Report,
+            claim: b"",
             paste: None,
             prompt: None,
         })
@@ -954,7 +989,7 @@ impl TerminalSession {
         if self.stop.is_closed() || bytes.is_empty() {
             return;
         }
-        if self.shared.shown.lock().unwrap().status == Status::Ready && self.input.try_send(bytes) {
+        if self.shared.shown.lock().unwrap().status == Status::Ready && self.input.send(Source::User, bytes) {
             self.shared.control(|pending| {
                 pending.to_live = true;
                 pending.scroll = 0;
@@ -977,7 +1012,7 @@ impl TerminalSession {
         paste.write.stop = Some(self.stop.clone());
         self.shared.paste_activity.lock().unwrap().queued += 1;
         paste.write.activity = Some(Arc::clone(&self.shared));
-        if !self.input.enqueue(false, Some(paste.write), paste.prompt, || paste.bytes.0) {
+        if !self.input.enqueue(Source::User, Some(paste.write), paste.prompt, || paste.bytes.0) {
             return Err(MENTION_PASTE_NOT_READY);
         }
         if self.preview() {
@@ -1001,7 +1036,7 @@ impl TerminalSession {
     /// Tells the program what it asked to hear of, which is no typing: the view stays where it is.
     pub(crate) fn report(&self, bytes: &[u8]) {
         if self.ready() {
-            self.input.try_send(bytes.to_vec());
+            self.input.send(Source::Report, bytes.to_vec());
         }
     }
 
@@ -1052,7 +1087,7 @@ impl TerminalSession {
         report.is_some_and(|report| match action {
             MouseAction::Hover => self.input.motion(Motion::Hover(report)),
             MouseAction::Drag(_) => self.input.motion(Motion::Drag(report)),
-            MouseAction::Press(_) | MouseAction::Release(_) => self.input.try_send(report.into_bytes()),
+            MouseAction::Press(_) | MouseAction::Release(_) => self.input.send(Source::Report, report.into_bytes()),
         })
     }
 
@@ -1073,7 +1108,7 @@ impl TerminalSession {
                 if frame.mouse_wheel(typing, modifiers) {
                     let bytes = wheel(lines, row, col, modifiers, &frame.screen);
                     if !bytes.is_empty() {
-                        let _ = self.input.try_send(bytes);
+                        let _ = self.input.send(Source::Report, bytes);
                     }
                 }
                 Some(ScrollMode::Mouse)
@@ -1081,7 +1116,7 @@ impl TerminalSession {
             Some(ScrollMode::Arrows) => {
                 if typing && frame.screen.modes.wheel_arrows {
                     let arrow = [0x1b, if frame.screen.modes.keys.cursor { b'O' } else { b'[' }, if lines > 0 { b'A' } else { b'B' }];
-                    let _ = self.input.try_send(arrow.repeat(lines.unsigned_abs().min(64) as usize));
+                    let _ = self.input.send(Source::Report, arrow.repeat(lines.unsigned_abs().min(64) as usize));
                 }
                 Some(ScrollMode::Arrows)
             }
@@ -1588,21 +1623,21 @@ async fn write_nonblocking_pty<T: Future>(
 ) -> Result<(), AttachFailure> {
     'input: while let Some(mut item) = watch.writes.recv().await {
         item.settle(worker);
-        if !item.may_start(worker) || !worker.sends(&item) {
+        if !item.may_start(worker) || !worker.sends(&mut item) {
             continue;
         }
-        if item.paste.is_none() && !watch.begin(&item) {
+        if (item.paste.is_none() || !item.claim.is_empty()) && !watch.begin(&item) {
             break;
         }
-        for (enter, mut remaining) in [(false, item.bytes.as_slice()), (true, item.enter())] {
-            if enter && !remaining.is_empty() {
+        for (part, mut remaining) in item.parts() {
+            if part == Part::Enter && !remaining.is_empty() {
                 at(Instant::now() + SUBMIT_DELAY).await;
                 if !watch.begin(&item) {
                     break 'input;
                 }
             }
             while !remaining.is_empty() {
-                let first_paste = item.paste.as_ref().filter(|_| !enter && remaining.len() == item.bytes.len());
+                let first_paste = item.paste.as_ref().filter(|_| part == Part::Bytes && remaining.len() == item.bytes.len());
                 let result = if let Some(paste) = first_paste {
                     // Waiting for the first nonblocking write is safe to cancel without closing the PTY.
                     future::or(async {
@@ -1630,6 +1665,10 @@ async fn write_nonblocking_pty<T: Future>(
                     }
                     future::yield_now().await;
                 }
+            }
+            if part == Part::Claim {
+                at(Instant::now() + CLAIM_DELAY).await;
+                watch.progress();
             }
         }
         let finished = Instant::now();
@@ -1748,20 +1787,20 @@ fn with_conpty_io(
             smol::block_on(async {
                 while let Some(mut item) = writes.recv().await {
                     item.settle(worker);
-                    if !item.may_start(worker) {
+                    if !item.may_start(worker) || !worker.sends(&mut item) {
                         continue;
                     }
                     if !watch.begin(&item) {
                         break;
                     }
                     let result = (|| {
-                        for (enter, mut remaining) in [(false, item.bytes.as_slice()), (true, item.enter())] {
-                            if enter && !remaining.is_empty() {
+                        for (part, mut remaining) in item.parts() {
+                            if part == Part::Enter && !remaining.is_empty() {
                                 thread::sleep(SUBMIT_DELAY);
                                 watch.progress();
                             }
                             while !remaining.is_empty() && !watch.is_stopped() {
-                                if !enter && remaining.len() == item.bytes.len()
+                                if part == Part::Bytes && remaining.len() == item.bytes.len()
                                     && item.paste.as_ref().is_some_and(|paste| paste.permit.is_closed())
                                 {
                                     break;
@@ -1781,6 +1820,10 @@ fn with_conpty_io(
                             }
                             if !remaining.is_empty() {
                                 return Ok(false);
+                            }
+                            if part == Part::Claim {
+                                thread::sleep(CLAIM_DELAY);
+                                watch.progress();
                             }
                         }
                         Ok(true)
@@ -2012,7 +2055,7 @@ mod tests {
 
     #[test]
     fn the_screen_has_the_size_that_the_session_has_and_the_tiles_own_once_the_user_types() {
-        let input = |bytes: &[u8], automatic| QueuedInput { bytes: bytes.to_vec(), automatic, paste: None, prompt: None };
+        let input = |bytes: &[u8], source| QueuedInput { bytes: bytes.to_vec(), source, claim: b"", paste: None, prompt: None };
         for conpty in [false, true] {
             let (shared, sender, _writes) = output_fixture();
             let worker = output_worker(&shared, sender);
@@ -2034,12 +2077,12 @@ mod tests {
             assert!(!shared.misdrawn.load(Ordering::Relaxed));
 
             // Whoever gave the session that size answers its program, and zmx drops what no one typed.
-            assert!(!worker.sends(&input(b"\x1b[?1u", true)));
-            assert!(worker.sends(&input(b"\x1b[A", false)));
+            assert!(!worker.sends(&mut input(b"\x1b[?1u", Source::Reply)));
+            assert!(worker.sends(&mut input(b"\x1b[I", Source::Report)));
             assert_eq!(size(), ((5, 40), true));
-            assert!(worker.sends(&input(b"a", false)));
+            assert!(worker.sends(&mut input(b"\x03", Source::User)));
             assert_eq!(size(), ((3, 24), false));
-            assert!(worker.sends(&input(b"\x1b[?1u", true)));
+            assert!(worker.sends(&mut input(b"\x1b[?1u", Source::Reply)));
             // From before the session heard of that key.
             output.process(b"\x1b]7717;easl 5 40\x07");
             assert_eq!(size(), ((3, 24), false));
@@ -2051,6 +2094,34 @@ mod tests {
             assert_eq!(size(), ((5, 40), true));
             assert!(shared.misdrawn.load(Ordering::Relaxed));
         }
+    }
+
+    /// Keeps each write apart.
+    struct Writes<'a>(&'a mut Vec<Vec<u8>>);
+
+    impl Write for Writes<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_the_first_key_that_zmx_may_drop_goes_after_others_and_no_report_does() {
+        let (session, writes, _stopped) = record_input(Arc::clone(&BLANK));
+        let worker = output_worker(&session.shared, session.input.clone());
+        worker.output(b"", true);
+        session.report(b"\x1b[I");
+        session.input.reply(|| b"\x1b[?62;22c".to_vec());
+        session.write(b"\x03".to_vec());
+        session.write(b"\x1b".to_vec());
+        let mut written = Vec::new();
+        with_conpty_io(&b"^C"[..], Writes(&mut written), &worker, writes, |_, _, _, _| Ok(())).unwrap();
+        assert_eq!(written, [b"\x1b[I".as_slice(), b"\x1b[?62;22c", b"\"", b"\x7f", b"\x03", b"\x1b"]);
     }
 
     #[test]

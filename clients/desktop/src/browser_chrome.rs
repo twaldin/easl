@@ -929,7 +929,7 @@ impl Viewer {
             div()
                 .max_w(chrome.px(460.))
                 .text_size(chrome.px(15.))
-                .child(chrome_heading(title, "Esc to cancel", chrome))
+                .child(chrome_heading(title, chrome))
                 .child(super::field_frame(true).h(chrome.px(32.)).text_size(chrome.px(13.))
                     .child(render_address(field, &self.keyboard, cx)))
                 .children(field.error.or((!placeholder.is_empty()).then_some(placeholder)).map(|message| {
@@ -938,7 +938,7 @@ impl Viewer {
                         .text_color(rgb(if field.error.is_some() { ERROR } else { MUTED }))
                         .child(message)
                 }))
-                .child(super::connect::button(submit, false, true)
+                .child(div().flex_none().flex().justify_end().child(super::connect::button(submit, false, true)
                     .h(chrome.px(32.))
                     .text_size(chrome.px(13.))
                     .on_mouse_down(
@@ -948,7 +948,7 @@ impl Viewer {
                             viewer.submit_browser_field(window, cx);
                             viewer.overlay_click = true;
                         }),
-                    )),
+                    ))),
             64.,
             cx,
             |viewer| viewer.browser_chrome.field = None,

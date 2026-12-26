@@ -22,7 +22,7 @@ use smol::channel::{self, Receiver, Sender};
 use std::{
     future::Future,
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
 
@@ -31,6 +31,8 @@ const MAX_SEARCH: usize = 32 * 1024 * 1024;
 const MAX_LINES: usize = 2 * 1024 * 1024;
 /// How long the host has for one command.
 const COMMAND: Duration = Duration::from_secs(10);
+/// How long it has to search all files for a symbol, below what is listed by then.
+const SYMBOLS: Duration = Duration::from_secs(30);
 /// How long a language server has before the text search answers.
 const SERVER: Duration = Duration::from_secs(10);
 const MAX_SERVERS: usize = 4;
@@ -76,6 +78,15 @@ git rev-parse --git-dir >/dev/null 2>&1 || scope='--no-index --exclude-standard'
 git -c core.quotepath=off -c core.fsmonitor=false -c submodule.recurse=false -c grep.fullName=false \
   --no-pager grep --no-color -n -z --column -w -I -F $scope -e "$2"
 [ $? -gt 1 ] || printf '\0'"#;
+
+/// Writes out the lines in the folder `$1` that hold `$2` in any case and match the pattern `$3`, as `git
+/// grep` lists them.
+const DECLARED: &str = r#"cd -P -- "$1" || exit 3
+export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 LC_ALL=C
+scope=--untracked
+git rev-parse --git-dir >/dev/null 2>&1 || scope='--no-index --exclude-standard'
+git -c core.quotepath=off -c core.fsmonitor=false -c submodule.recurse=false -c grep.fullName=false \
+  --no-pager grep --no-color -n -z --column -i -I -F $scope -e "$2" | grep -a -i -E -e "$3""#;
 
 /// Writes out one line for each of the `$1` lines of its input, `LINE PATH`.
 const LINES: &str = r#"head -n "$1" | LC_ALL=C awk '{
@@ -160,12 +171,17 @@ impl CodeNav {
     }
 }
 
-struct Request {
+/// The host of a board and its language servers there.
+pub(super) struct Desk {
     host: CodeHost,
     board: BoardKey,
     servers: Servers,
     alive: Sender<()>,
     root: String,
+}
+
+struct Request {
+    desk: Desk,
     path: String,
     goal: Goal,
     aim: Option<Aim>,
@@ -224,12 +240,12 @@ struct Found {
 }
 
 /// The language server's answer, or None if it has none in time. It starts here if it has to.
-async fn ask(request: &Request, source: &Source, question: Question) -> Option<CodeAnswer> {
+async fn ask(desk: &Desk, source: &Source, question: Question) -> Option<CodeAnswer> {
     let config = ServerConfig::of(&source.file)?;
     let answer = {
-        let mut servers = request.servers.lock().unwrap();
+        let mut servers = desk.servers.lock().unwrap();
         servers.retain(|running| !running.server.gone());
-        let ours = |running: &Running| running.board == request.board && running.language == config.language;
+        let ours = |running: &Running| running.board == desk.board && running.language == config.language;
         // Only a server that led to a library's source knows it.
         let library = source.repo.is_empty() && relative(&source.file, &source.root) == source.file;
         let running = servers.iter().position(|running| ours(running) && running.project == source.project)
@@ -243,12 +259,10 @@ async fn ask(request: &Request, source: &Source, question: Question) -> Option<C
                 }
                 let repo = if source.repo.is_empty() { &source.project } else { &source.repo };
                 Running {
-                    board: request.board.clone(),
+                    board: desk.board.clone(),
                     language: config.language,
                     project: source.project.clone(),
-                    server: LanguageServer::start(
-                        request.host.clone(), config, &source.project, repo, request.alive.clone(),
-                    ),
+                    server: LanguageServer::start(desk.host.clone(), config, &source.project, repo, desk.alive.clone()),
                 }
             }
         };
@@ -274,15 +288,66 @@ async fn search(host: &CodeHost, source: &Source, name: &str) -> Option<Vec<u8>>
     (output.pop()? == 0).then_some(output)
 }
 
-async fn find(request: Request) -> Result<Found, &'static str> {
+async fn read(desk: &Desk, path: &str) -> Result<Source, &'static str> {
     const UNREAD: &str = "Could not read the file.";
-    let mut args = vec![request.root.as_str(), request.path.as_str()];
-    args.extend(ServerConfig::of(&request.path).iter().flat_map(|config| config.markers));
-    let output = request.host.run("read code", READ, &args, &[], MAX_FILE + 64 * 1024, COMMAND).await;
+    let mut args = vec![desk.root.as_str(), path];
+    args.extend(ServerConfig::of(path).iter().flat_map(|config| config.markers));
+    let output = desk.host.run("read code", READ, &args, &[], MAX_FILE + 64 * 1024, COMMAND).await;
     let source = Source::parse(&output.map_err(|_| UNREAD)?).ok_or(UNREAD)?;
-    if source.text.len() > MAX_FILE {
-        return Err("The file is too large.");
-    }
+    if source.text.len() > MAX_FILE { Err("The file is too large.") } else { Ok(source) }
+}
+
+/// A symbol of the project, by the path of its file from the board's root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Named {
+    pub(super) name: String,
+    pub(super) kind: &'static str,
+    pub(super) path: String,
+    pub(super) line: usize,
+}
+
+/// The symbols with a name like `name`: at first those that lines of the text look to declare, then those
+/// that the language servers of `files` know, if they know any. An error is a text that could not be searched.
+pub(super) async fn symbols(desk: Desk, files: Vec<String>, name: String, limit: usize, found: Sender<Result<Vec<Named>, ()>>) {
+    let known = AtomicBool::new(false);
+    let text = async {
+        let pattern = code_search::declaration_pattern(&name);
+        let args = [desk.root.as_str(), &name, &pattern];
+        let output = desk.host.run("search symbols", DECLARED, &args, &[], MAX_SEARCH, SYMBOLS).await;
+        let list = output.map_err(drop).map(|output| {
+            code_search::declared_like(&name, &output, limit).into_iter()
+                .map(|(name, kind, Match { path, line, .. })| Named { name, kind, path, line })
+                .collect()
+        });
+        if !known.load(Ordering::Relaxed) {
+            let _ = found.send(list).await;
+        }
+    };
+    let served = async {
+        let mut list = Vec::new();
+        for path in &files {
+            let Ok(source) = read(&desk, path).await else { continue };
+            let Some(CodeAnswer::Named(symbols)) = ask(&desk, &source, Question::Named(name.clone())).await else { continue };
+            // What a library declares is not the project's.
+            list.extend(symbols.into_iter().filter_map(|symbol| {
+                let path = relative(&symbol.place.path, &source.root);
+                (path != symbol.place.path).then(|| Named {
+                    name: symbol.name, kind: symbol.kind, path: path.to_owned(), line: symbol.place.line,
+                })
+            }));
+        }
+        if !list.is_empty() {
+            known.store(true, Ordering::Relaxed);
+            list.sort_by_cached_key(|symbol| code_search::nearness(&symbol.name, symbol.kind, &name));
+            list.truncate(limit);
+            let _ = found.send(Ok(list)).await;
+        }
+    };
+    smol::future::zip(served, text).await;
+}
+
+async fn find(request: Request) -> Result<Found, &'static str> {
+    let source = read(&request.desk, &request.path).await?;
     let (name, position) = match &request.aim {
         Some(aim) => source.name(aim)?,
         None => (String::new(), Position { line: 0, character: 0 }),
@@ -301,7 +366,7 @@ async fn find(request: Request) -> Result<Found, &'static str> {
             })
             .collect::<Vec<_>>()
     };
-    match ask(&request, &source, question).await {
+    match ask(&request.desk, &source, question).await {
         Some(CodeAnswer::Symbols(mut found)) => {
             // The protocol has no macros, traits or impl blocks: the line that declares one says so.
             let lines: Vec<&str> = source.text.split('\n').collect();
@@ -315,7 +380,7 @@ async fn find(request: Request) -> Result<Found, &'static str> {
         }
         Some(CodeAnswer::Places(places)) => {
             let texts = if places.len() > 1 || request.goal == Goal::References {
-                line_texts(&request.host, &places).await
+                line_texts(&request.desk.host, &places).await
             } else {
                 vec![String::new(); places.len()]
             };
@@ -330,13 +395,13 @@ async fn find(request: Request) -> Result<Found, &'static str> {
                 .collect();
             return Ok(Found { rows, name, by_text: false, more: false });
         }
-        None => {}
+        Some(CodeAnswer::Named(_)) | None => {}
     }
     if request.goal == Goal::Outline {
         let found = code_search::outline(&source.text, code_search::extension(&source.file));
         return Ok(Found { rows: symbols(found), name, by_text: true, more: false });
     }
-    let output = search(&request.host, &source, &name).await.ok_or("Could not search the files.")?;
+    let output = search(&request.desk.host, &source, &name).await.ok_or("Could not search the files.")?;
     let (found, more) = if request.goal == Goal::References {
         code_search::matches(&output)
     } else {
@@ -500,7 +565,7 @@ impl Listing {
         let panel = div()
             .max_w(chrome.px(640.))
             .text_size(chrome.px(15.))
-            .child(chrome_heading(title, "Esc to dismiss", chrome))
+            .child(chrome_heading(title, chrome))
             .child(field(filter, composition.composing(), "Filter", chrome, cx))
             .child(rows);
         modal(panel, 56., cx, |viewer| viewer.switcher = None)
@@ -540,6 +605,17 @@ impl Viewer {
         }
     }
 
+    /// None over a connection that runs no commands on the host.
+    pub(super) fn desk(&self) -> Option<Desk> {
+        Some(Desk {
+            host: CodeHost::of(self.code.link.as_ref()?)?,
+            board: self.board_tabs.active_key()?.clone(),
+            servers: self.code_nav.servers.clone(),
+            alive: self.code_nav.alive.0.clone(),
+            root: self.scene.as_ref()?.root.clone(),
+        })
+    }
+
     fn find_code(&mut self, id: String, goal: Goal, aim: Option<Aim>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scene) = self.edit_scene().filter(|scene| !scene.closed) else {
             return self.tell("Board editing is unavailable.", cx);
@@ -549,18 +625,12 @@ impl Viewer {
         let Some(path) = live_code_path(object, &scene.root) else {
             return self.tell("This code is from another commit.", cx);
         };
-        let Some(host) = self.code.link.as_ref().and_then(CodeHost::of) else {
+        let Some(desk) = self.desk() else {
             return self.tell("Unavailable over this connection.", cx);
         };
-        let Some(board) = self.board_tabs.active_key().cloned() else { return };
         let (scope, source, camera) = ((self.link, scene.epoch), object.code_source, self.camera);
-        let root = scene.root.clone();
         self.tell(goal.waiting(), cx);
-        let found = cx.background_executor().spawn(find(Request {
-            host, board, root, path, goal, aim,
-            servers: self.code_nav.servers.clone(),
-            alive: self.code_nav.alive.0.clone(),
-        }));
+        let found = cx.background_executor().spawn(find(Request { desk, path, goal, aim }));
         self.code_nav.action = Some(cx.spawn_in(window, async move |this, cx| {
             let found = found.await;
             let _ = this.update_in(cx, |viewer, window, cx| {
@@ -669,16 +739,14 @@ mod tests {
 
     fn request(root: &Path, path: &str, goal: Goal, aim: Option<Aim>) -> Request {
         let link = Link::Socket("/fixture/easl.sock".into());
-        Request {
+        let desk = Desk {
             host: CodeHost::of(&link).unwrap(),
             board: BoardKey::new(link, "brd_a".into()),
             servers: Servers::default(),
             alive: channel::bounded(1).0,
             root: root.to_str().unwrap().into(),
-            path: path.into(),
-            goal,
-            aim,
-        }
+        };
+        Request { desk, path: path.into(), goal, aim }
     }
 
     fn aim(line: usize, text: &str, name: &str) -> Option<Aim> {
@@ -717,6 +785,11 @@ mod tests {
         }
         let found = smol::block_on(find(request(&linked, "lib/load.lua", Goal::Outline, None))).ok().unwrap();
         assert_eq!(places(&found), [("lib/load.lua", 2, "load_all")]);
+        let (found, symbols) = channel::unbounded();
+        let desk = request(&linked, "", Goal::Outline, None).desk;
+        smol::block_on(super::symbols(desk, vec!["main.lua".into()], "Load".into(), 9, found));
+        let loads = Named { name: "load_all".into(), kind: "function", path: "lib/load.lua".into(), line: 2 };
+        assert_eq!(symbols.try_recv(), Ok(Ok(vec![loads])));
         // What the tile shows is no longer what is on disk.
         let stale = smol::block_on(find(request(&linked, "main.lua", Goal::References, aim(1, "print(load_all(1))", "load_all"))));
         assert_eq!(stale.err(), Some("The file changed."));

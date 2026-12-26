@@ -1,15 +1,16 @@
-use super::{Keys, PREVIEW_LINE, Tool, Viewer, ZoomText, pixels};
+use super::{Keys, Tool, Viewer, ZoomText, icons, pixels};
+use super::note_style::{self, Style, Widths};
 use super::miniature::Pen;
 use super::note_math::{self, Formula};
 use super::note_mermaid::{self, Diagram, Failure};
 use super::{content_links, file_open};
 use crate::settings;
-use crate::palette::{tint, ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, rgb};
-use easl_desktop::{BodyFont, Frame, MermaidLine, NoteKind, note_lines};
+use crate::palette::{ACCENT, BOARD, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED, TILE, is_gray, resolve, rgb};
+use easl_desktop::{Frame, MermaidLine, NoteKind, note_lines};
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
+    ClickEvent, Context, Div, FontFeatures, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
     Point, Role, SharedString, Window, div, prelude::*, px, };
-use std::{borrow::Cow, iter::Peekable, ops::Range, sync::Arc};
+use std::{borrow::Cow, iter::Peekable, ops::Range, sync::{Arc, LazyLock}};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[path = "note_rich.rs"]
@@ -21,6 +22,12 @@ const MAX_BYTES: usize = 64 * 1024;
 const MAX_ROWS: usize = 1536;
 const MAX_ROW_BYTES: usize = 1024;
 const MAX_FENCES: usize = 20;
+/// The letters of a line that was wrapped where it was written.
+const WRAPPED: usize = 60;
+/// The space after a table.
+const TABLE_AFTER: u16 = 8;
+/// Digits of one width, for numbers that are under each other.
+static FIGURES: LazyLock<FontFeatures> = LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
 
 pub(super) type DiagramResult = Result<Arc<Diagram>, Failure>;
 
@@ -305,7 +312,7 @@ impl Document {
         if may_link {
             recognize_links(&mut blocks, &source);
         }
-        if blocks.iter().any(|block| block.kind != NoteKind::Code
+        if blocks.iter().any(|block| block.continues || block.kind != NoteKind::Code
             && (block.text.contains('$') || (rich && block.text.contains(['*', '_', '~', '`', '\\']))))
         {
             blocks = math_blocks(blocks);
@@ -336,11 +343,14 @@ impl Document {
     }
 
     pub(super) fn diagrams(&self, width: u16) -> impl Iterator<Item = (&Arc<str>, u16)> {
+        let mut lists = Lists::default();
         self.blocks.iter().filter_map(move |block| {
+            let list = lists.indent(block);
             let fence = block.fence.as_ref()?;
             fence.request.ok()?;
-            let inset = Inset::new(block, width);
-            Some((&fence.source, inset.room + 2 * inset.code))
+            let inset = Inset::new(block, list, width);
+            // In few widths, as each is drawn anew.
+            Some((&fence.source, (inset.room + 2 * inset.code) & !3))
         })
     }
 
@@ -349,12 +359,14 @@ impl Document {
     }
 
     pub(super) fn wrap_diagrams(&self, width: u16, diagrams: &[DiagramState]) -> Vec<Row> {
-        let mut rows = Rows { items: Vec::new(), budget: self.row_limit };
-        let complete = self.blocks.iter().all(|block| wrap_block(&mut rows, block, width, diagrams));
+        let mut flow = Flow::new(self, width, diagrams);
+        let complete = (0..self.blocks.len()).all(|index| flow.lay(index));
+        let mut rows = flow.rows;
         let truncated = self.truncated || !complete;
         if truncated {
             rows.items.truncate(self.row_limit - 1);
             rows.budget = 1;
+            rows.gap = Style::of(NoteKind::Prose).after;
             rows.push(NoteKind::Prose, Inset::default(), Marker::default(),
                 "Note cut at preview limit".into(), Art::Footer);
         }
@@ -363,65 +375,65 @@ impl Document {
 }
 
 /// What of a note's Markdown a click is on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Hit {
-    Text(usize),
+    /// Its place in the Markdown, and how far below the top of the text the row is that shows it.
+    Text(usize, f32),
     /// The box of the task whose text starts here.
     Task(usize),
 }
 
 impl Document {
-    /// What of `markdown`, which this is the document of, is `x` from the left in `row` of its text.
+    /// What of `markdown`, which this is the document of, is `x` from the left and `y` from the top of its text.
     pub(super) fn hit(
-        &self, markdown: &str, width: u16, diagrams: &[DiagramState], [x, row]: [f32; 2], window: &Window,
+        &self, markdown: &str, width: u16, diagrams: &[DiagramState], [x, y]: [f32; 2], window: &Window,
     ) -> Hit {
-        let mut wrapped = Rows { items: Vec::new(), budget: self.row_limit };
+        let mut flow = Flow::new(self, width, diagrams);
         for (index, block) in self.blocks.iter().enumerate() {
-            let first = wrapped.items.len();
-            if !wrap_block(&mut wrapped, block, width, diagrams) {
+            let first = flow.rows.items.len();
+            if !flow.lay(index) {
                 break;
             }
-            let rows = &wrapped.items[first..];
-            let Some(at) = rows.iter().position(|shown| shown.slots.end as f32 > row) else { continue };
+            let rows = &flow.rows.items[first..];
+            let Some(at) = rows.iter().position(|shown| shown.slots.end as f32 > y) else { continue };
             let left = f32::from(rows[at].inset.quote + rows[at].inset.list);
-            if at == 0 && block.marker.task.is_some() && (left - 17. ..left + 2.).contains(&x) {
+            if at == 0 && block.marker.task.is_some() && (left - 24. ..left - 1.).contains(&x) {
                 return Hit::Task(block.at);
             }
+            let top = rows[at].slots.start as f32;
             let end = self.blocks[index..].iter().map(|next| next.at).find(|&next| next > block.at).unwrap_or(markdown.len());
             let source = &markdown[block.at..end];
             let place = if let Art::Table { cells, .. } = &rows[at].art {
-                let mut left = left;
-                let mut column = 0;
-                while column + 1 < cells.len() && x >= left + f32::from(cells[column].width) {
-                    left += f32::from(cells[column].width);
-                    column += 1;
-                }
+                let x = x - left;
+                let column = cells.partition_point(|cell| f32::from(cell.left + cell.width) <= x).min(cells.len() - 1);
                 let cell = &cells[column];
                 let line = source.lines().next().unwrap_or_default();
                 let Some(source) = rich::cells(line).and_then(|parts| parts.get(column).copied()) else {
-                    return Hit::Text(block.at + line.len());
+                    return Hit::Text(block.at + line.len(), top);
                 };
-                let row = row - rows[at].slots.start as f32;
-                let at = cell.rows.iter().position(|shown| shown.slots.end as f32 > row).unwrap_or(cell.rows.len().max(1) - 1);
+                let y = y - top;
+                let at = cell.rows.iter().position(|shown| shown.slots.end as f32 > y).unwrap_or(cell.rows.len().max(1) - 1);
                 offset_in(markdown, source).unwrap_or(block.at)
-                    + place_in(source, &cell.rows, at, x - left - f32::from(cell.padding), window)
+                    + place_in(source, &cell.rows, at, x - f32::from(cell.left), window)
             } else {
                 block.at + place_in(source, rows, at, x, window)
             };
-            return Hit::Text(place);
+            return Hit::Text(place, top);
         }
-        Hit::Text(markdown.trim_end_matches('\n').len())
+        let top = flow.rows.items.last().map_or(0, |last| last.slots.start);
+        Hit::Text(markdown.trim_end_matches('\n').len(), top as f32)
     }
 
     /// The first row of what the byte `at` of the Markdown is in.
     pub(super) fn row_of(&self, at: usize, width: u16, diagrams: &[DiagramState]) -> usize {
-        let mut rows = Rows { items: Vec::new(), budget: self.row_limit };
+        let mut flow = Flow::new(self, width, diagrams);
         let mut row = 0;
-        for block in self.blocks.iter().take_while(|block| block.at <= at) {
-            row = row_count(&rows.items);
-            if !wrap_block(&mut rows, block, width, diagrams) {
+        for index in 0..self.blocks.partition_point(|block| block.at <= at) {
+            let laid = flow.rows.items.len();
+            if !flow.lay(index) {
                 break;
             }
+            row = flow.rows.items.get(laid).map_or(row, |first| first.slots.start);
         }
         row
     }
@@ -467,9 +479,84 @@ fn written_place(source: &str, shown: impl Iterator<Item = char>) -> usize {
     place
 }
 
-/// Adds the rows of `block`. Returns whether all of them had room.
-fn wrap_block(rows: &mut Rows, block: &Block, width: u16, diagrams: &[DiagramState]) -> bool {
-    let inset = Inset::new(block, width);
+/// The lists that a block is in: the column that the text of each starts at, and how far that is moved in.
+#[derive(Default)]
+struct Lists(Vec<(u8, u16)>);
+
+impl Lists {
+    /// How far the lists that `block` is in move it, which comes after the one before.
+    fn indent(&mut self, block: &Block) -> u16 {
+        let item = block.marker.len > 0;
+        // An item is in the lists whose text starts no further right than its mark.
+        let column = if item { block.list_columns.saturating_sub(block.marker.len + 1) } else { block.list_columns };
+        while self.0.last().is_some_and(|&(text, _)| text > column) {
+            self.0.pop();
+        }
+        if item {
+            self.0.push((block.list_columns, note_style::mark_width(block.marker.len, block.marker.task.is_some()) + note_style::MARK_GAP));
+        }
+        self.0.iter().map(|&(_, indent)| indent).sum()
+    }
+}
+
+/// Lays out the blocks of a document, each below the one before.
+struct Flow<'a> {
+    document: &'a Document,
+    width: u16,
+    diagrams: &'a [DiagramState],
+    lists: Lists,
+    /// The columns of the table that is laid out.
+    columns: Vec<Column>,
+    rows: Rows,
+}
+
+impl<'a> Flow<'a> {
+    fn new(document: &'a Document, width: u16, diagrams: &'a [DiagramState]) -> Self {
+        let rows = Rows { items: Vec::new(), budget: document.row_limit, gap: 0, widths: note_style::widths() };
+        Self { document, width, diagrams, lists: Lists::default(), columns: Vec::new(), rows }
+    }
+
+    /// The space above the block `index`.
+    fn gap(&self, index: usize) -> u16 {
+        let blocks = &self.document.blocks;
+        let block = &blocks[index];
+        let Some(last) = blocks[..index].iter().rposition(|block| block.kind != NoteKind::Blank) else { return 0 };
+        let above = &blocks[last];
+        let beside = last + 1 == index;
+        match (&block.table, &above.table) {
+            (Some(row), Some(_)) if beside && !row.header => return note_style::ROW_GAP,
+            _ if beside && block.continues => return 0,
+            _ if beside && [block, above].iter().all(|block| block.kind == NoteKind::Code && block.fence.is_none())
+                && block.marker.len == 0 => return 0,
+            _ => {}
+        }
+        let after = if above.table.is_some() { TABLE_AFTER } else { Style::of(above.kind).after };
+        after + Style::of(block.kind).before
+    }
+
+    /// Adds the rows of the block `index`, the next one. Returns whether all of them had room.
+    fn lay(&mut self, index: usize) -> bool {
+        let blocks = &self.document.blocks;
+        let block = &blocks[index];
+        let list = self.lists.indent(block);
+        if block.kind == NoteKind::Blank {
+            return true;
+        }
+        let inset = Inset::new(block, list, self.width);
+        self.rows.gap = self.gap(index);
+        if let Some(table) = &block.table {
+            if table.header {
+                let body = blocks[index + 1..].iter().map_while(|block| block.table.as_deref().filter(|row| !row.header));
+                self.columns = columns(&std::iter::once(&**table).chain(body).collect::<Vec<_>>(), inset.room, &self.rows.widths);
+            }
+            return wrap_table(&mut self.rows, inset, table, &self.columns);
+        }
+        wrap_block(&mut self.rows, block, inset, self.diagrams)
+    }
+}
+
+/// Adds the rows of `block`, which is no row of a table. Returns whether all of them had room.
+fn wrap_block(rows: &mut Rows, block: &Block, inset: Inset, diagrams: &[DiagramState]) -> bool {
     let mut marker = block.marker;
     if let Some(fence) = &block.fence {
         let status = match fence.request.map(|index| diagrams.get(index)) {
@@ -489,9 +576,7 @@ fn wrap_block(rows: &mut Rows, block: &Block, width: u16, diagrams: &[DiagramSta
         let source = fence.source.strip_suffix('\n').unwrap_or(&fence.source);
         return wrap_text(rows, block.kind, inset, &mut marker, source, (&[], &[], &[]));
     }
-    if let Some(table) = &block.table {
-        wrap_table(rows, inset, table)
-    } else if let [run] = block.math.as_slice()
+    if let [run] = block.math.as_slice()
         && run.display
         && block.kind == NoteKind::Prose
         && block.links.is_empty()
@@ -714,12 +799,17 @@ fn math_blocks(blocks: Vec<Block>) -> Vec<Block> {
         let same_paragraph = |next: &Block| next.continues && block.kind == next.kind;
         if blocks.peek().is_some_and(&same_paragraph) {
             let mut text = String::from(block.text);
+            let mut from = 0;
             while blocks.peek().is_some_and(&same_paragraph) {
-                text.push('\n');
+                // A line this long was broken by an editor or an agent, and is broken anew here. A
+                // shorter one ends where who wrote it wanted that.
+                let line = &text[from..];
+                let wrapped = line.chars().count() >= WRAPPED && !line.ends_with('\\');
+                text.push(if wrapped { ' ' } else { '\n' });
                 let mut next = blocks.next().unwrap();
-                let start = text.len();
+                from = text.len();
                 for link in &mut next.links {
-                    link.label = link.label.start + start..link.label.end + start;
+                    link.label = link.label.start + from..link.label.end + from;
                 }
                 block.links.append(&mut next.links);
                 text.push_str(&next.text);
@@ -786,6 +876,7 @@ fn wrap_text(
     text: &str, (runs, links, styles): (&[MathRun], &[InlineLink], &[StyleRun]),
 ) -> bool {
     let prose = kind != NoteKind::Code;
+    let (look, widths) = (inset.style(kind), Arc::clone(&rows.widths));
     let mut links = links.iter().peekable();
     let mut runs_at_breaks = runs.iter().peekable();
     // A physical newline inside a typeset formula is not a row break.
@@ -831,7 +922,7 @@ fn wrap_text(
                     Unit {
                         source_bytes: run.at.len(),
                         painted_bytes: 0,
-                        width: (formula.width() as usize).min(usize::from(inset.room.max(1))),
+                        width: formula.width().min(f32::from(inset.room.max(1))),
                         space: false,
                     }
                 } else {
@@ -839,27 +930,21 @@ fn wrap_text(
                         next_style += 1;
                     }
                     let rich = styles.get(next_style).filter(|style| style.at.start <= position).map_or(0, |run| run.style);
-                    let style = if run.is_some() || rich & rich::CODE != 0 { NoteKind::Code } else { kind };
-                    let (len, width, space) = if ascii {
-                        let byte = tail.as_bytes()[0];
-                        (1, ascii_advance(byte, style), byte.is_ascii_whitespace())
+                    // Math that is not drawn shows as its source.
+                    let marks = if run.is_some() { rich | rich::CODE } else { rich };
+                    let (cluster, space) = if ascii {
+                        (&tail[..1], tail.as_bytes()[0].is_ascii_whitespace())
                     } else {
                         let boundary = next_run.map_or(tail.len(), |run| {
                             let end = if position < run.at.start { run.at.start } else { run.at.end };
                             (end - position).min(tail.len())
                         });
                         let cluster = tail[..boundary].graphemes(true).next().unwrap();
-                        let first = cluster.as_bytes()[0];
-                        let width = if first.is_ascii() && !cluster.contains('\u{fe0f}') {
-                            ascii_advance(first, style)
-                        } else {
-                            16
-                        };
-                        (cluster.len(), width, cluster.chars().all(break_space))
+                        (cluster, cluster.chars().all(break_space))
                     };
                     Unit {
-                        source_bytes: len, painted_bytes: len,
-                        width: width + usize::from(rich & rich::BOLD != 0),
+                        source_bytes: cluster.len(), painted_bytes: cluster.len(),
+                        width: widths.of(cluster, &look, !prose, marks, inset.table),
                         space: run.is_none() && rich & rich::CODE == 0 && space,
                     }
                 };
@@ -906,21 +991,112 @@ fn inline_style(styles: &[StyleRun], at: usize) -> u8 {
         .filter(|style| style.at.start <= at).map_or(0, |style| style.style)
 }
 
-fn wrap_table(rows: &mut Rows, inset: Inset, table: &TableRow) -> bool {
-    let columns = table.aligns.len() as u16;
-    let mut cells = Vec::with_capacity(columns as usize);
-    for (column, &align) in table.aligns.iter().enumerate() {
-        let width = inset.room / columns + u16::from(column < usize::from(inset.room % columns));
-        let padding = 4.min(width / 4);
-        let inset = Inset { room: width - padding * 2, align, ..Inset::default() };
-        let mut wrapped = Rows { items: Vec::new(), budget: rows.budget };
-        if let Some(cell) = table.cells.get(column)
+/// A column of a table: where it is from the left of the table, and how wide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Column {
+    left: u16,
+    width: u16,
+    align: Align,
+}
+
+/// How wide `cell` is in one row, and how wide its longest word, link or code is.
+fn cell_width(cell: &Block, header: bool, widths: &Widths) -> [f32; 2] {
+    let look = Inset { header, ..Inset::default() }.style(cell.kind);
+    let (mut all, mut word, mut longest) = (0., 0., 0_f32);
+    let mut math = cell.math.iter().peekable();
+    for (at, cluster) in cell.text.grapheme_indices(true) {
+        while math.peek().is_some_and(|run| run.at.end <= at) {
+            math.next();
+        }
+        let run = math.peek().filter(|run| run.at.start <= at);
+        let marks = inline_style(&cell.styles, at) | if run.is_some() { rich::CODE } else { 0 };
+        let width = match run.and_then(|run| Some((run.at.start == at, run.formula.as_ref()?))) {
+            Some((first, formula)) => if first { formula.width() } else { 0. },
+            None => widths.of(cluster, &look, false, marks, true),
+        };
+        all += width;
+        let whole = marks & rich::CODE != 0 || cell.links.iter().any(|link| link.label.contains(&at));
+        word = if !whole && cluster.chars().all(break_space) { 0. } else { word + width };
+        longest = longest.max(word);
+    }
+    [all.ceil(), longest.ceil()]
+}
+
+/// Whether a column of cells like this one reads best with its ends under each other: a number, maybe
+/// with a sign and a short unit.
+fn number(text: &str) -> bool {
+    let text = text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '`'));
+    let mut unit = 0;
+    text.contains(|c: char| c.is_ascii_digit()) && text.chars().all(|c| {
+        unit = if c.is_alphabetic() { unit + 1 } else { 0 };
+        unit <= 2 && (c.is_alphanumeric() || matches!(c, ' ' | '.' | ',' | ':' | '%' | '+' | '-' | '−' | '~' | '×' | '/' | '$' | '€' | '£'))
+    }) && text.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '−' | '~' | '$' | '€' | '£' | '.'))
+}
+
+/// The columns of the table of `rows` in `room`, as a browser has them: each as wide as its widest cell if
+/// all of them fit, or else as its longest word, and more where there is more to wrap. Where not even
+/// that fits, the longest words break.
+fn columns(rows: &[&TableRow], room: u16, widths: &Widths) -> Vec<Column> {
+    let count = rows[0].aligns.len();
+    let (mut natural, mut words) = (vec![0_f32; count], vec![0_f32; count]);
+    for row in rows {
+        for (column, cell) in row.cells.iter().enumerate() {
+            let [all, word] = cell_width(cell, row.header, widths);
+            natural[column] = natural[column].max(all);
+            words[column] = words[column].max(word);
+        }
+    }
+    let gaps = note_style::COLUMN_GAP * (count as u16 - 1);
+    let (gap, inset) = if room > gaps + note_style::TABLE_INSET + 8 * count as u16 {
+        (note_style::COLUMN_GAP, note_style::TABLE_INSET)
+    } else {
+        (0, 0)
+    };
+    let room = f32::from(room - inset - gap * (count as u16 - 1));
+    let sum = |widths: &[f32]| widths.iter().sum::<f32>();
+    let least: Vec<f32> = natural.iter().map(|width| width.min(note_style::LEAST_COLUMN)).collect();
+    let words: Vec<f32> = words.iter().zip(&least).map(|(word, least)| word.max(*least)).collect();
+    let wide: Vec<f32> = if sum(&natural) <= room {
+        natural
+    } else if sum(&words) <= room {
+        let spare = (room - sum(&words)) / (sum(&natural) - sum(&words));
+        words.iter().zip(&natural).map(|(word, natural)| (word + (natural - word) * spare).floor()).collect()
+    } else if sum(&least) <= room {
+        // The longest words break first.
+        let capped = |cap: f32| words.iter().zip(&least).map(|(word, least)| word.min(cap).max(*least).floor()).collect::<Vec<_>>();
+        let (mut low, mut high) = (0., room);
+        for _ in 0..24 {
+            let cap = (low + high) / 2.;
+            if sum(&capped(cap)) <= room { low = cap } else { high = cap }
+        }
+        capped(low)
+    } else {
+        vec![(room / count as f32).floor(); count]
+    };
+    let body = || rows.iter().filter(|row| !row.header);
+    let mut left = inset;
+    wide.iter().zip(rows[0].aligns.iter()).enumerate().map(|(column, (&width, &align))| {
+        let mut cells = body().filter_map(|row| row.cells.get(column)).filter(|cell| !cell.text.trim().is_empty()).peekable();
+        let numbers = align == Align::Left && cells.peek().is_some() && cells.all(|cell| number(&cell.text));
+        let align = if numbers { Align::Right } else { align };
+        let at = Column { left, width: width.max(1.) as u16, align };
+        left += at.width + gap;
+        at
+    }).collect()
+}
+
+fn wrap_table(rows: &mut Rows, inset: Inset, table: &TableRow, columns: &[Column]) -> bool {
+    let mut cells = Vec::with_capacity(columns.len());
+    for (index, column) in columns.iter().enumerate() {
+        let inset = Inset { room: column.width, align: column.align, table: true, header: table.header, ..Inset::default() };
+        let mut wrapped = Rows { items: Vec::new(), budget: rows.budget, gap: 0, widths: Arc::clone(&rows.widths) };
+        if let Some(cell) = table.cells.get(index)
             && !wrap_text(&mut wrapped, cell.kind, inset, &mut Marker::default(), &cell.text, (&cell.math, &cell.links, &cell.styles))
         {
             return false;
         }
         rows.budget = wrapped.budget;
-        cells.push(WrappedCell { rows: wrapped.items.into_boxed_slice(), width, padding });
+        cells.push(WrappedCell { rows: wrapped.items.into_boxed_slice(), left: column.left, width: column.width });
     }
     rows.push(NoteKind::Prose, inset, Marker::default(), "".into(), Art::Table {
         cells: cells.into_boxed_slice(), header: table.header,
@@ -998,7 +1174,7 @@ fn break_space(c: char) -> bool {
 struct Unit {
     source_bytes: usize,
     painted_bytes: usize,
-    width: usize,
+    width: f32,
     space: bool,
 }
 
@@ -1008,7 +1184,7 @@ fn row_end(
     prose: bool,
 ) -> (usize, bool) {
     let mut end = 0;
-    let mut used_width = 0;
+    let mut used_width = 0.;
     let mut used_bytes = 0;
     let mut word_end = 0;
     let mut was_space = false;
@@ -1020,7 +1196,7 @@ fn row_end(
         if space && !was_space && end != 0 {
             word_end = end;
         }
-        if end > 0 && (used_width + unit.width > usize::from(room)
+        if end > 0 && (used_width + unit.width > f32::from(room) + 0.01
             || used_bytes + unit.painted_bytes > MAX_ROW_BYTES)
         {
             return (if word_end > 0 { word_end } else { end }, false);
@@ -1033,26 +1209,6 @@ fn row_end(
     (end, false)
 }
 
-// Use conservative advances for the platform fonts. Wrapping stays independent of GPUI shaping,
-// which only runs for the visible rows.
-fn ascii_advance(byte: u8, kind: NoteKind) -> usize {
-    if kind == NoteKind::Code {
-        return 7;
-    }
-    let pixels = match byte {
-        b' ' | b'i' | b'l' | b'I' | b'!' | b'.' | b',' | b':' | b';' | b'\'' | b'|' => 5,
-        b'm' | b'w' | b'M' | b'W' | b'@' | b'%' => 12,
-        b'A'..=b'Z' | b'&' | b'#' | b'=' | b'+' | b'<' | b'>' | b'^' | b'~' => 10,
-        _ => 8,
-    };
-    pixels + match kind {
-        NoteKind::Heading(1) => 3,
-        NoteKind::Heading(2) => 2,
-        NoteKind::Heading(_) => 1,
-        _ => 0,
-    }
-}
-
 #[derive(Clone, Copy, Default, Debug)]
 struct Inset {
     quote: u16,
@@ -1060,15 +1216,23 @@ struct Inset {
     code: u16,
     room: u16,
     align: Align,
+    /// It is in a cell of a table, and that is in the first row.
+    table: bool,
+    header: bool,
 }
 
 impl Inset {
-    fn new(block: &Block, width: u16) -> Self {
-        let quote = (9 * u16::from(block.quotes)).min(width / 5);
-        let extra = if block.marker.task.is_some() && block.marker.len > 1 { 14 } else { 0 };
-        let list = (7 * u16::from(block.list_columns) + extra).min((width - quote) / 2);
-        let code = if block.kind == NoteKind::Code { 5.min(width / 16) } else { 0 };
-        Self { quote, list, code, room: width - quote - list - 2 * code, align: Align::Left }
+    fn new(block: &Block, list: u16, width: u16) -> Self {
+        let quote = (note_style::QUOTE * u16::from(block.quotes)).min(width / 5);
+        let list = list.min((width - quote) / 2);
+        let code = if block.kind == NoteKind::Code { note_style::CODE_INSET.min(width / 16) } else { 0 };
+        Self { quote, list, code, room: width - quote - list - 2 * code, ..Self::default() }
+    }
+
+    /// How a text of `kind` is set here.
+    fn style(&self, kind: NoteKind) -> Style {
+        let style = Style::of(kind);
+        if self.header { Style { weight: FontWeight::SEMIBOLD, ..style } } else { style }
     }
 }
 
@@ -1110,8 +1274,8 @@ fn row_links<'a>(
 #[derive(Debug)]
 struct WrappedCell {
     rows: Box<[Row]>,
+    left: u16,
     width: u16,
-    padding: u16,
 }
 
 #[derive(Debug)]
@@ -1128,6 +1292,9 @@ enum Art {
 struct Rows {
     items: Vec<Row>,
     budget: usize,
+    /// The space above the next row.
+    gap: u16,
+    widths: Arc<Widths>,
 }
 
 impl Rows {
@@ -1143,28 +1310,28 @@ impl Rows {
             return false;
         }
         self.budget -= 1;
+        let line = f32::from(Style::of(kind).line);
         let height = match &art {
             Art::Inline(parts) => parts.iter().filter_map(|(_, formula)| formula.as_ref())
                 .map(|formula| formula.height() * formula.scale_to(inset.room))
-                .fold(PREVIEW_LINE as f32, f32::max),
-            Art::Display(formula) => formula.height() * formula.scale_to(inset.room.saturating_sub(12)) + 12.,
+                .fold(line, f32::max),
+            Art::Display(formula) => formula.height() * formula.scale_to(inset.room) + 4.,
             Art::Diagram(diagram) => diagram.height() + 4.,
-            Art::Table { cells, .. } => cells.iter().map(|cell| row_count(&cell.rows)).max().unwrap_or(1) as f32
-                * PREVIEW_LINE as f32,
-            _ => PREVIEW_LINE as f32,
+            Art::Table { cells, .. } => cells.iter().map(|cell| height(&cell.rows)).max().unwrap_or(0).max(line as usize) as f32,
+            _ => line,
         };
-        let first = row_count(&self.items);
-        let slots = (height / PREVIEW_LINE as f32).ceil().max(1.) as usize;
-        self.items.push(Row { text, links, styles, kind, inset, marker, slots: first..first + slots, art });
+        let first = self::height(&self.items) + usize::from(std::mem::take(&mut self.gap));
+        self.items.push(Row { text, links, styles, kind, inset, marker, slots: first..first + height.ceil() as usize, art });
         true
     }
 }
 
-pub(super) fn row_count(rows: &[Row]) -> usize {
+/// How high `rows` are, in pixels at 100%.
+pub(super) fn height(rows: &[Row]) -> usize {
     rows.last().map_or(0, |row| row.slots.end)
 }
 
-/// How much of the note is above the row `at`, in letters: the same however its text wraps.
+/// How much of the note is above `at` pixels from its top, in letters: the same however its text wraps.
 pub(super) fn place(rows: &[Row], at: f64) -> f64 {
     let mut above = 0.;
     for row in rows {
@@ -1177,7 +1344,7 @@ pub(super) fn place(rows: &[Row], at: f64) -> f64 {
     above
 }
 
-/// The row that has `place` above it.
+/// How far from the top it is that has `place` above it.
 pub(super) fn row_at(rows: &[Row], mut place: f64) -> f64 {
     for row in rows {
         if place < row.letters() {
@@ -1185,7 +1352,7 @@ pub(super) fn row_at(rows: &[Row], mut place: f64) -> f64 {
         }
         place -= row.letters();
     }
-    row_count(rows) as f64
+    height(rows) as f64
 }
 
 #[derive(Debug)]
@@ -1196,6 +1363,7 @@ pub(super) struct Row {
     kind: NoteKind,
     inset: Inset,
     marker: Marker,
+    /// Where it is from the top of the text, in pixels at 100%.
     slots: Range<usize>,
     art: Art,
 }
@@ -1215,22 +1383,16 @@ impl Row {
 
     /// The byte of its text that is nearest to `x` from its left.
     fn index_at(&self, x: f32, window: &Window) -> usize {
-        let (size, weight) = match self.kind {
-            NoteKind::Heading(1) => (14., FontWeight::BOLD),
-            NoteKind::Heading(2) => (13., FontWeight::SEMIBOLD),
-            NoteKind::Heading(_) => (12., FontWeight::SEMIBOLD),
-            NoteKind::Code => (11., FontWeight::NORMAL),
-            _ => (12., FontWeight::NORMAL),
-        };
+        let style = self.inset.style(self.kind);
         let parts: &[InlinePart] = if let Art::Inline(parts) = &self.art { parts } else { &[] };
         // Each stretch in one font, or one formula, with where it ends from the left.
         let mut stretches = Vec::new();
         let (mut at, mut left) = (0, 0.);
         while at < self.text.len() {
             let part = parts.iter().find(|(range, _)| range.end > at);
-            let style = self.styles.iter().find(|run| run.at.end > at);
+            let marked = self.styles.iter().find(|run| run.at.end > at);
             let next = |range: Option<&Range<usize>>| range.map_or(self.text.len(), |range| if range.start > at { range.start } else { range.end });
-            let end = next(part.map(|(range, _)| range)).min(next(style.map(|run| &run.at))).min(self.text.len());
+            let end = next(part.map(|(range, _)| range)).min(next(marked.map(|run| &run.at))).min(self.text.len());
             let part = part.filter(|(range, _)| range.start <= at);
             let layout = if let Some((range, Some(formula))) = part {
                 left += formula.width() * formula.scale_to(self.inset.room);
@@ -1238,17 +1400,17 @@ impl Row {
                 at = range.end;
                 continue;
             } else {
-                let marks = style.filter(|run| run.at.start <= at).map_or(0, |run| run.style);
+                let marks = marked.filter(|run| run.at.start <= at).map_or(0, |run| run.style);
                 let mono = self.kind == NoteKind::Code || marks & CODE != 0 || part.is_some();
                 let mut font = gpui::font(if mono { settings::mono() } else { settings::ui_font() });
-                font.weight = if marks & BOLD != 0 { FontWeight::BOLD } else { weight };
+                font.weight = if marks & BOLD != 0 { FontWeight::SEMIBOLD } else { style.weight };
                 if marks & ITALIC != 0 {
                     font.style = gpui::FontStyle::Italic;
                 }
                 let run = gpui::TextRun {
                     len: end - at, font, color: rgb(INK).into(), background_color: None, underline: None, strikethrough: None,
                 };
-                window.text_system().layout_line(&self.text[at..end], gpui::px(if mono { 11. } else { size }), &[run], None)
+                window.text_system().layout_line(&self.text[at..end], gpui::px(if mono && self.kind != NoteKind::Code { style.code() } else { style.size }), &[run], None)
             };
             left += f32::from(layout.width);
             stretches.push((at, end, left, Some(layout)));
@@ -1264,75 +1426,70 @@ impl Row {
         layout.as_ref().map_or(*start, |layout| start + layout.closest_index_for_x(gpui::px(x - end) + layout.width))
     }
 
-    /// What stands before its text, and how wide that is.
-    fn mark(&self) -> (SharedString, u16) {
-        let width = 7 * (u16::from(self.marker.len) + 1);
-        let (mark, width) = match self.marker.task.filter(|_| self.marker.len > 1) {
-            Some(checked) => (format!("{} {}", self.marker.text(), if checked { "☑" } else { "☐" }).into(), width + 14),
-            None => (self.marker.text().into(), width),
-        };
-        (mark, width.min(self.inset.list))
-    }
-
+    /// Draws the row `inset` from the left of what holds it, and `width` wide or, if that is 0, to as far from
+    /// the right, below the first `first` pixels of the text.
     fn paint(
-        &self, first: usize, last: usize, first_row: bool, padding: f32, zoom: f32, scope: Option<(&str, &Context<Viewer>)>,
+        &self, first: usize, last: usize, first_row: bool, [inset, width]: [f32; 2], zoom: f32, scope: Option<(&str, bool, &Context<Viewer>)>,
     ) -> Div {
         let px = |length: f32| px(length * zoom);
+        let style = self.inset.style(self.kind);
+        let line = f32::from(style.line);
         let left = self.inset.quote + self.inset.list;
-        let mut row = div().absolute().left(px(padding)).right(px(padding))
-            .top(px((self.slots.start as f32 - first as f32) * PREVIEW_LINE as f32))
-            .h(px(self.slots.len() as f32 * PREVIEW_LINE as f32));
-        if self.inset.quote > 0 {
-            row = row.child(div().absolute().left_0().h_full().w(px(2.)).bg(rgb(OUTLINE)));
-        }
+        let mut row = div().absolute().left(px(inset)).top(px(self.slots.start as f32 - first as f32)).h(px(self.slots.len() as f32))
+            .line_height(px(line)).text_size(px(style.size)).font_weight(style.weight)
+            .text_color(rgb(if self.inset.quote > 0 || self.is_footer() { MUTED } else { INK }));
+        row = if width > 0. { row.w(px(width)) } else { row.right(px(inset)) };
         if self.marker.len > 0 {
-            let (marker, width) = self.mark();
-            row = row.child(
-                div().absolute()
-                    .left(px(f32::from(left - width)))
-                    .w(px(f32::from(width)))
-                    .pr(px(3.))
-                    .font_family(settings::mono())
-                    .text_size(px(11.))
-                    .text_right()
-                    .truncate()
-                    .child(ZoomText::new(marker, zoom)),
-            );
+            let mark = |side: f32, end: f32| div().absolute().left(px(f32::from(left) - end - side)).top(px((line - side) / 2.)).size(px(side));
+            let mut end = 8.;
+            if let Some(checked) = self.marker.task {
+                let task = mark(14., end).rounded(px(3.5)).flex().items_center().justify_center();
+                row = row.child(if checked {
+                    task.bg(rgb(ACCENT)).child(icons::CHECK.draw(px(14.), BOARD))
+                } else {
+                    task.border_1().border_color(rgb(OUTLINE))
+                });
+                end = 26.;
+            }
+            if self.marker.len > 1 {
+                let number = SharedString::from(self.marker.text());
+                row = row.child(div().absolute().right_0().left(px(f32::from(left) - end - 80.)).w(px(82.)).text_right()
+                    .font_features(FIGURES.clone()).text_color(rgb(MUTED)).child(ZoomText::new(number, zoom)));
+            } else if self.marker.task.is_none() {
+                row = row.child(mark(5., 9.).rounded_full().bg(rgb(MUTED)));
+            }
         }
         let content = div().ml(px(f32::from(left))).h_full();
         match &self.art {
             Art::Display(formula) => {
-                let scale = formula.scale_to(self.inset.room.saturating_sub(12));
-                return row.child(content.flex().items_center().justify_center().py(px(2.)).child(
-                    div().flex().items_center().justify_center().w_full().h_full()
-                        .border_1().border_color(rgb(HAIRLINE)).rounded(px(4.))
-                        .bg(rgb(PANEL)).child(formula.paint(scale * zoom)),
-                ));
+                let scale = formula.scale_to(self.inset.room);
+                return row.child(content.flex().items_center().justify_center().child(formula.paint(scale * zoom)));
             }
             Art::Diagram(diagram) => {
                 return row.child(content.flex().items_center().justify_center().child(diagram.paint(zoom)));
             }
             Art::Diagnostic => {
                 return row.child(content.flex().items_center().child(
-                    div().rounded(px(4.)).px(px(5.)).bg(rgb(PANEL))
-                        .text_size(px(10.)).truncate().child(ZoomText::new(self.text.clone(), zoom)),
+                    div().rounded(px(4.)).px(px(5.)).bg(rgb(PANEL)).text_color(rgb(MUTED))
+                        .text_size(px(11.)).truncate().child(ZoomText::new(self.text.clone(), zoom)),
                 ));
             }
             Art::Table { cells, header } => {
                 let local_first = first.saturating_sub(self.slots.start);
                 let local_last = last.saturating_sub(self.slots.start);
-                let mut table = content.id((SharedString::from(scope.map_or("", |(source, _)| source)), self.slots.start))
-                    .flex().border_b_1().border_color(rgb(HAIRLINE));
-                if *header {
-                    table = table.bg(rgb(PANEL)).text_color(rgb(INK)).font_weight(FontWeight::BOLD);
-                }
+                let end = cells.last().map_or(0, |cell| cell.left + cell.width) + note_style::TABLE_INSET;
+                let table = content.id((SharedString::from(scope.map_or("", |(source, ..)| source)), self.slots.start)).relative()
+                    .font_features(FIGURES.clone())
+                    // In the space below the first row.
+                    .children(header.then(|| {
+                        div().absolute().left_0().bottom(px(-1.)).w(px(f32::from(end))).h(gpui::px(1.)).bg(rgb(HAIRLINE))
+                    }));
                 return row.child(table.children(cells.iter().enumerate().map(|(column, cell)| {
                     let start = cell.rows.partition_point(|row| row.slots.end <= local_first);
-                    div().id(("note-column", column)).relative().flex_none().h_full().w(px(f32::from(cell.width)))
-                        .overflow_hidden().border_l_1().border_color(rgb(HAIRLINE))
+                    div().id(("note-column", column)).absolute().top_0().left(px(f32::from(cell.left))).w(px(f32::from(cell.width))).h_full()
                         .children(cell.rows[start..].iter().take_while(|row| row.slots.start < local_last)
                             .enumerate().map(|(index, row)| row.paint(
-                                0, local_last, index == 0 && first_row, f32::from(cell.padding), zoom, scope,
+                                0, local_last, index == 0 && first_row, [0., f32::from(cell.width)], zoom, scope,
                             )))
                 })));
             }
@@ -1347,29 +1504,10 @@ impl Row {
             );
         }
         let mut content = content.whitespace_nowrap().overflow_hidden();
-        let font = if self.kind == NoteKind::Code {
-            BodyFont::Mono
-        } else {
-            BodyFont::Prose
-        };
-        if font == BodyFont::Mono {
-            content = content
-                .bg(rgb(PANEL))
-                .px(px(f32::from(self.inset.code)))
-                .font_family(settings::mono())
-                .text_size(px(11.))
-                .text_color(rgb(INK));
-        } else if let NoteKind::Heading(level) = self.kind {
-            let (size, weight) = match level {
-                1 => (14., FontWeight::BOLD),
-                2 => (13., FontWeight::SEMIBOLD),
-                _ => (12., FontWeight::SEMIBOLD),
-            };
-            content = content.text_size(px(size)).font_weight(weight).text_color(rgb(INK));
+        if self.kind == NoteKind::Code {
+            content = content.px(px(f32::from(self.inset.code))).font_family(settings::mono());
         } else if self.is_footer() {
             content = content.truncate();
-        } else if self.inset.quote > 0 {
-            content = content.text_color(tint(MUTED, 0xe0));
         }
         content = match self.inset.align {
             Align::Left => content,
@@ -1380,7 +1518,7 @@ impl Row {
             Art::Inline(parts) => parts.as_ref(),
             _ => &[],
         };
-        if let Some((source, cx)) = scope.filter(|_| !self.links.is_empty()) {
+        if let Some((source, selected, cx)) = scope.filter(|_| !self.links.is_empty()) {
             let source = SharedString::from(source);
             let mut content = content.id((source.clone(), self.slots.start)).flex().items_center();
             let mut end = 0;
@@ -1395,7 +1533,7 @@ impl Row {
                     || self.styles.get(first_style).is_some_and(|style| style.at.start < end))
                     .then(|| self.paint_inline(link.label.clone(), &mut parts, zoom));
                 let body = body.unwrap_or_else(|| div().child(ZoomText::new(label.clone(), zoom)));
-                content = content.child(paint_link(link, label, body, source.clone(), first_row || !link.continuation, cx));
+                content = content.child(paint_link(link, label, body, source.clone(), selected && (first_row || !link.continuation), cx));
             }
             if end < self.text.len() {
                 content = content.child(self.paint_inline(end..self.text.len(), &mut parts, zoom));
@@ -1409,94 +1547,137 @@ impl Row {
     }
 
     /// Draws the row in the picture of its tile, with its left top at `x` and `y`, as `paint` nests it.
-    fn draw_small(&self, at: [f64; 2], header: bool, scale: f64, pen: &mut Pen<'_>) {
-        pen.within(at, |pen| self.draw_in(at, header, scale, pen));
+    fn draw_small(&self, at: [f64; 2], scale: f64, pen: &mut Pen<'_>) {
+        pen.within(at, |pen| self.draw_in(at, scale, pen));
     }
 
-    fn draw_in(&self, [x, y]: [f64; 2], header: bool, scale: f64, pen: &mut Pen<'_>) {
+    fn draw_in(&self, [x, y]: [f64; 2], scale: f64, pen: &mut Pen<'_>) {
         let px = |length: u16| f64::from(length) * scale;
-        let line = PREVIEW_LINE * scale;
-        let height = self.slots.len() as f64 * line;
+        let set = self.inset.style(self.kind);
+        let line = px(set.line);
+        let height = self.slots.len() as f64 * scale;
         let left = self.inset.quote + self.inset.list;
-        if self.inset.quote > 0 {
-            pen.fill(Frame { x, y, w: 2. * scale, h: height }, OUTLINE);
-        }
-        let small = pen.style(true, FontWeight::NORMAL, [11. * scale, line], MUTED);
+        let small = pen.style(false, FontWeight::NORMAL, [f64::from(set.size) * scale, line], MUTED);
         if self.marker.len > 0 {
-            let (text, width) = self.mark();
-            let run = (text.len(), small.font, small.color);
-            pen.runs(text, vec![run], small, [x + px(left - width), y], px(width) - 3. * scale, 1, 1.);
+            let mark = |side: f64, end: f64| {
+                Frame { x: x + px(left) - (end + side) * scale, y: y + (line - side * scale) / 2., w: side * scale, h: side * scale }
+            };
+            let mut end = 8.;
+            if let Some(checked) = self.marker.task {
+                let task = mark(14., end);
+                if checked {
+                    pen.rounded(task, 3.5 * scale, ACCENT, None);
+                    pen.icon(&mut task.x.clone(), [task.y, task.h], icons::CHECK, task.h, BOARD);
+                } else {
+                    pen.rounded(task, 3.5 * scale, TILE, Some(OUTLINE));
+                }
+                end = 26.;
+            }
+            if self.marker.len > 1 {
+                let text = SharedString::from(self.marker.text().to_owned());
+                let run = (text.len(), small.font, small.color);
+                pen.runs(text, vec![run], small, [x + px(left) - (end + 78.) * scale, y], 80. * scale, 1, 1.);
+            } else if self.marker.task.is_none() {
+                pen.rounded(mark(5., 9.), 2.5 * scale, MUTED, None);
+            }
         }
         let x = x + px(left);
         let room = px(self.inset.room + 2 * self.inset.code);
         let area = Frame { x, y, w: room, h: height };
         let point = pen.point();
         match &self.art {
-            Art::Display(_) | Art::Diagnostic => {
-                pen.rounded(area, 4. * scale, PANEL, Some(HAIRLINE));
+            Art::Display(formula) => {
+                let part = f64::from(formula.scale_to(self.inset.room)) * scale;
+                let [w, h] = [formula.width(), formula.height()].map(|side| f64::from(side) * part);
+                return formula.draw_small([x + (room - w) / 2., y + (height - h) / 2.], part, pen);
+            }
+            Art::Diagnostic => {
+                pen.rounded(area, 4. * scale, PANEL, None);
                 let run = (self.text.len(), small.font, small.color);
                 pen.runs(self.text.clone(), vec![run], small, [x, y + (height - line) / 2.], room, 1, 0.5);
                 return;
             }
             // It is in the middle of all the room there is, and other rows only take what their text needs.
             Art::Diagram(diagram) => {
-                let w = pen.right() - pen.whole(8.) - x;
+                let w = pen.right() - pen.whole(note_style::SIDE) - x;
                 return diagram.draw_small(Frame { w, ..area }, scale, pen);
             }
             Art::Table { cells, header } => {
-                let width = cells.iter().map(|cell| px(cell.width)).sum();
-                if *header {
-                    pen.fill(Frame { w: width, ..area }, PANEL);
-                }
-                let mut left = x;
                 for cell in cells {
-                    pen.within([left, y], |pen| {
-                        pen.fill(Frame { x: left, w: point, ..area }, HAIRLINE);
-                        for row in &cell.rows {
-                            row.draw_small([left + point + px(cell.padding), y + row.slots.start as f64 * line], *header, scale, pen);
-                        }
+                    let left = x + px(cell.left);
+                    pen.within([left, y], |pen| for row in &cell.rows {
+                        row.draw_small([left, y + row.slots.start as f64 * scale], scale, pen);
                     });
-                    left += px(cell.width);
                 }
-                return pen.fill(Frame { y: y + height - point, w: width, h: point, ..area }, HAIRLINE);
+                if let Some(cell) = cells.last().filter(|_| *header) {
+                    pen.fill(Frame { y: y + height, w: px(cell.left + cell.width + note_style::TABLE_INSET), h: point, ..area }, HAIRLINE);
+                }
+                return;
             }
             _ => {}
         }
         if self.kind == NoteKind::Rule {
             return pen.fill(Frame { y: y + (height - point) / 2., h: point, ..area }, HAIRLINE);
         }
-        let (code, size, weight, color) = match self.kind {
-            NoteKind::Code => (true, 11., FontWeight::NORMAL, INK),
-            NoteKind::Heading(1) => (false, 14., FontWeight::BOLD, INK),
-            NoteKind::Heading(2) => (false, 13., FontWeight::SEMIBOLD, INK),
-            NoteKind::Heading(_) => (false, 12., FontWeight::SEMIBOLD, INK),
-            _ if header => (false, 12., FontWeight::BOLD, INK),
-            _ => (false, 12., FontWeight::NORMAL, MUTED),
-        };
-        if code {
-            pen.fill(area, PANEL);
-        }
-        let style = pen.style(code, weight, [size * scale, line], color);
-        let mut runs = Vec::new();
+        let code = self.kind == NoteKind::Code;
+        let color = if self.inset.quote > 0 { MUTED } else { INK };
+        let style = pen.style(code, set.weight, [f64::from(set.size) * scale, line], color);
+        let formulas = if let Art::Inline(parts) = &self.art { parts.as_ref() } else { &[] };
+        // Each stretch of one look, or formula, and how wide it is.
+        let mut stretches = Vec::new();
         let mut at = 0;
         while at < self.text.len() {
+            let part = formulas.iter().find(|(range, _)| range.end > at);
+            if let Some((range, Some(formula))) = part.filter(|(range, _)| range.start <= at) {
+                let part = f64::from(formula.scale_to(self.inset.room)) * scale;
+                stretches.push((f64::from(formula.width()) * part, Err((formula, part))));
+                at = range.end;
+                continue;
+            }
             let marked = self.styles.iter().find(|style| style.at.end > at);
             let link = self.links.iter().find(|link| link.label.end > at);
-            // Up to where the style or the link ends, or the next one begins.
-            let end = [marked.map(|style| &style.at), link.map(|link| &link.label)].into_iter().flatten()
+            // Up to where the look ends, or the next one begins.
+            let end = [marked.map(|style| &style.at), link.map(|link| &link.label), part.map(|(range, _)| range)].into_iter().flatten()
                 .map(|range| if range.start > at { range.start } else { range.end })
                 .min().unwrap_or(self.text.len());
             let marks = marked.filter(|style| style.at.start <= at).map_or(0, |style| style.style);
-            let font = if marks == 0 { style.font } else {
-                let weight = if marks & rich::BOLD != 0 { FontWeight::BOLD } else { weight };
-                pen.font(code || marks & rich::CODE != 0, weight, marks & rich::ITALIC != 0)
-            };
-            let linked = link.is_some_and(|link| link.label.start <= at);
-            runs.push((end - at, font, if linked { ACCENT } else { color }));
+            // A formula that is not drawn shows as its source.
+            let marks = if part.is_some_and(|(range, _)| range.start <= at) { marks | CODE } else { marks };
+            let mut look = style;
+            if marks != 0 {
+                let weight = if marks & BOLD != 0 { FontWeight::SEMIBOLD } else { set.weight };
+                look.font = pen.font(code || marks & CODE != 0, weight, marks & ITALIC != 0);
+            }
+            if marks & CODE != 0 {
+                look.size = f64::from(set.code()) * scale;
+            }
+            if link.is_some_and(|link| link.label.start <= at) {
+                look.color = ACCENT;
+            }
+            let text = SharedString::from(self.text[at..end].to_owned());
+            stretches.push((pen.width(&text, look), Ok((text, look, marks & CODE != 0))));
             at = end;
         }
         let lead = match self.inset.align { Align::Left => 0., Align::Center => 0.5, Align::Right => 1. };
-        pen.within([x, y], |pen| pen.runs(self.text.clone(), runs, style, [x + px(self.inset.code), y], px(self.inset.room), 1, lead));
+        let spare = px(self.inset.room) - stretches.iter().map(|(width, _)| width).sum::<f64>();
+        let mut left = x + px(self.inset.code) + spare.max(0.) * lead;
+        let top = y + (height - line) / 2.;
+        pen.within([x, y], |pen| for (width, what) in stretches {
+            match what {
+                Ok((text, look, band)) => {
+                    if band {
+                        pen.rounded(Frame { x: left, y: top, w: width, h: line }, 3. * scale, RAISED, None);
+                    }
+                    let run = (text.len(), look.font, look.color);
+                    pen.runs(text, vec![run], look, [left, top], width + 1., 1, 0.);
+                }
+                Err((formula, part)) => {
+                    let down = (height - f64::from(formula.height()) * part) / 2. + f64::from(formula.baseline()) * part;
+                    formula.draw_small([left, y + down], part, pen);
+                }
+            }
+            left += width;
+        });
     }
 
     fn paint_inline(&self, range: Range<usize>, parts: &mut &[InlinePart], zoom: f32) -> Div {
@@ -1507,9 +1688,10 @@ impl Row {
                 content = self.paint_styled(content, end..part.start, zoom);
             }
             content = content.child(if let Some(formula) = formula {
-                formula.paint(formula.scale_to(self.inset.room) * zoom)
+                let scale = formula.scale_to(self.inset.room) * zoom;
+                formula.paint(scale).relative().top(px(formula.baseline() * scale))
             } else {
-                div().flex_none().font_family(settings::mono()).text_size(px(11. * zoom)).font_weight(FontWeight::NORMAL)
+                div().flex_none().font_family(settings::mono()).text_size(px(self.inset.style(self.kind).code() * zoom)).font_weight(FontWeight::NORMAL)
                     .child(ZoomText::new(&self.text[part.clone()], zoom))
             });
             end = part.end;
@@ -1533,10 +1715,10 @@ impl Row {
             let end = run.at.end.min(range.end);
             let mut span = plain(start..end);
             if run.style & rich::CODE != 0 {
-                span = span.font_family(settings::mono()).text_size(px(11. * zoom)).bg(rgb(PANEL));
+                span = span.font_family(settings::mono()).text_size(px(self.inset.style(self.kind).code() * zoom)).rounded(px(3. * zoom)).bg(rgb(RAISED));
             }
             if run.style & rich::BOLD != 0 {
-                span = span.font_weight(FontWeight::BOLD);
+                span = span.font_weight(FontWeight::SEMIBOLD);
             }
             if run.style & rich::ITALIC != 0 {
                 span = span.italic();
@@ -1583,7 +1765,9 @@ fn paint_link(
         .flex_none()
         .cursor_pointer()
         .text_color(rgb(ACCENT))
-        .underline()
+        // An accent without a hue does not tell a link from the text around it.
+        .when(is_gray(resolve(ACCENT)), |link| link.underline())
+        .hover(|style| style.underline())
         .focus_visible(|style| style.bg(rgb(HIGHLIGHT)))
         .child(body)
         .on_mouse_down(MouseButton::Left, cx.listener({
@@ -1615,7 +1799,7 @@ fn paint_link(
                 cx.stop_propagation();
                 let Some(held) = viewer.held(event) else { return };
                 let key = &event.keystroke;
-                if viewer.answering.held(key, held) || viewer.focus_note_tab(key, false, window, cx)
+                if viewer.answering.held(key, held) || viewer.board_tab(key, false, window, cx)
                     || key.modifiers.modified()
                 {
                     return;
@@ -1639,51 +1823,90 @@ fn paint_link(
         }))
 }
 
-/// Draws the `visible` rows from `first` on in the picture of a tile, from `x` and `y` on, with text
-/// `scale` times as large as at 100%.
-pub(super) fn draw_small(rows: &[Row], first: usize, visible: usize, at: [f64; 2], scale: f64, pen: &mut Pen<'_>) {
-    let total = row_count(rows);
-    let first = first.min(total.saturating_sub(visible));
-    let start = rows.partition_point(|row| row.slots.end <= first);
-    pen.within(at, |pen| {
-        for row in rows[start..].iter().take_while(|row| row.slots.start < first + visible) {
-            let down = (row.slots.start as f64 - first as f64) * PREVIEW_LINE * scale;
-            row.draw_small([at[0] + 8., at[1] + down], false, scale, pen);
+/// The top that shows the end of `rows` where `visible` pixels of them show, with the space below it.
+pub(super) fn last_top(rows: &[Row], visible: usize) -> usize {
+    let total = height(rows);
+    if total > visible { total + note_style::TOP as usize - visible } else { 0 }
+}
+
+/// What is drawn behind `rows`, or beside them, over more than one: the band of a block of code, and the
+/// bars of a quotation. Each with its color and corners.
+fn bands(rows: &[Row]) -> Vec<(Frame, u32, f32)> {
+    let mut bands: Vec<(Frame, u32, f32)> = Vec::new();
+    for level in 0..3 {
+        for run in rows.split(|row| row.inset.quote <= note_style::QUOTE * level).filter(|run| !run.is_empty()) {
+            let (top, end) = (run[0].slots.start as f64, run[run.len() - 1].slots.end as f64);
+            let x = f64::from(note_style::QUOTE * level) + 2.;
+            bands.push((Frame { x, y: top, w: 3., h: end - top }, OUTLINE, 1.5));
         }
-        if total > visible {
-            let height = visible as f64 * PREVIEW_LINE * scale;
-            let thumb = height * visible as f64 / total as f64;
-            let y = at[1] + (height - thumb) * first as f64 / (total - visible) as f64;
-            pen.thumb(y, thumb);
+    }
+    let code = |row: &Row| row.kind == NoteKind::Code && matches!(row.art, Art::Text);
+    for run in rows.chunk_by(|a, b| code(a) && code(b) && a.slots.end == b.slots.start).filter(|run| code(&run[0])) {
+        let inset = run[0].inset;
+        let band = f64::from(note_style::CODE_BAND);
+        let (top, end) = (run[0].slots.start as f64 - band, run[run.len() - 1].slots.end as f64 + band);
+        let frame = Frame { x: f64::from(inset.quote + inset.list), y: top, w: f64::from(inset.room + 2 * inset.code), h: end - top };
+        bands.push((frame, PANEL, 4.));
+    }
+    bands
+}
+
+/// The part of `rows` that shows where `first` pixels of them are above the top and `visible` below it.
+fn shown(rows: &[Row], first: usize, visible: usize) -> &[Row] {
+    let band = note_style::CODE_BAND as usize;
+    let start = rows.partition_point(|row| row.slots.end + band <= first);
+    let end = rows.partition_point(|row| row.slots.start < first + visible + band);
+    &rows[start..end.max(start)]
+}
+
+/// Draws the `visible` pixels of `rows` from `first` on in the picture of a tile, from `x` and `y` on, with
+/// text `scale` times as large as at 100%.
+pub(super) fn draw_small(rows: &[Row], first: usize, visible: usize, at: [f64; 2], scale: f64, pen: &mut Pen<'_>) {
+    let most = last_top(rows, visible);
+    let first = first.min(most);
+    let rows = shown(rows, first, visible);
+    let x = at[0] + note_style::SIDE;
+    let down = |row: f64| at[1] + (row - first as f64) * scale;
+    pen.within(at, |pen| {
+        for (band, color, corner) in bands(rows) {
+            let frame = Frame { x: x + band.x * scale, y: down(band.y), w: band.w * scale, h: band.h * scale };
+            pen.rounded(frame, f64::from(corner) * scale, color, None);
+        }
+        for row in rows {
+            row.draw_small([x, down(row.slots.start as f64)], scale, pen);
+        }
+        if most > 0 {
+            let height = visible as f64 * scale;
+            let thumb = height * visible as f64 / (most + visible) as f64;
+            pen.thumb(at[1] + (height - thumb) * first as f64 / most as f64, thumb);
         }
     });
 }
 
-/// The `visible` rows from `first` on, `height` px high in all, on a tile drawn at the zoom `tile`,
-/// with text `zoom` times as large as at 100%.
+/// The `visible` pixels of `rows` from `first` on, `height` px high in all on screen, on a tile drawn at the
+/// zoom `tile`, with text `zoom` times as large as at 100%.
 pub(super) fn paint(
     rows: &[Row], first: usize, visible: usize, height: f64, [tile, zoom]: [f32; 2], bar: bool,
-    scope: Option<(&str, &Context<Viewer>)>,
+    scope: Option<(&str, bool, &Context<Viewer>)>,
 ) -> Div {
-    let total = row_count(rows);
-    let first = first.min(total.saturating_sub(visible));
-    let start = rows.partition_point(|row| row.slots.end <= first);
-    let body = div()
-        .relative()
-        .h(pixels(height))
-        .line_height(px(PREVIEW_LINE as f32 * zoom))
-        .overflow_hidden()
-        .text_size(px(12. * zoom))
-        .text_color(rgb(MUTED))
-        // The note's content zoom leaves the space beside the text as it is.
-        .children(rows[start..].iter().take_while(|row| row.slots.start < first + visible)
-            .enumerate().map(|(index, row)| row.paint(first, first + visible, index == 0, 8. * tile / zoom, zoom, scope)));
-    if !bar || total <= visible || height < 6. {
+    let most = last_top(rows, visible);
+    let first = first.min(most);
+    // The note's content zoom leaves the space beside the text as it is.
+    let side = note_style::SIDE as f32 * tile / zoom;
+    let part = shown(rows, first, visible);
+    let body = div().relative().h(pixels(height)).overflow_hidden()
+        .children(bands(part).into_iter().map(|(band, color, corner)| {
+            let px = |length: f64| pixels(length * f64::from(zoom));
+            div().absolute().left(px(band.x + f64::from(side))).top(px(band.y - first as f64)).w(px(band.w)).h(px(band.h))
+                .rounded(px(f64::from(corner))).bg(rgb(color))
+        }))
+        .children(part.iter().enumerate().map(|(index, row)| row.paint(first, first + visible, index == 0, [side, 0.], zoom, scope)));
+    if !bar || most == 0 || height < 6. {
         return body;
     }
     let px = |length: f32| px(length * tile);
-    let thumb = (height * visible as f64 / total as f64).clamp(6., height);
-    let top = (height - thumb) * first as f64 / (total - visible) as f64;
+    let thumb = (height * visible as f64 / (most + visible) as f64).clamp(6., height);
+    let top = (height - thumb) * first as f64 / most as f64;
     body.child(
         div()
             .absolute()
@@ -1896,9 +2119,9 @@ mod tests {
                 (NoteKind::Heading(3), "Third", "", 0),
                 (NoteKind::Heading(1), "Old heading", "", 0),
                 (NoteKind::Rule, "", "", 0),
-                (NoteKind::Prose, "Quote", "", 9),
-                (NoteKind::Prose, "quote continuation", "", 9),
-                (NoteKind::Prose, "Nested", "", 18),
+                (NoteKind::Prose, "Quote", "", 14),
+                (NoteKind::Prose, "quote continuation", "", 14),
+                (NoteKind::Prose, "Nested", "", 28),
                 (NoteKind::Prose, "Bullet", "•", 0),
                 (NoteKind::Prose, "Number", "1.", 0),
                 (NoteKind::Prose, "#42 remains plain", "", 0),
@@ -1936,7 +2159,7 @@ mod tests {
     #[test]
     fn widths_reflow_words_and_hang_wrapped_and_indented_list_text() {
         let doc = Document::new("10. Alpha beta gamma delta\n    next line");
-        let narrow = doc.wrap(85);
+        let narrow = doc.wrap(75);
         assert_eq!(
             narrow.iter().map(|row| row.text.as_ref()).collect::<Vec<_>>(),
             ["Alpha", "beta", "gamma", "delta", "next", "line"],
@@ -1955,7 +2178,7 @@ mod tests {
     #[test]
     fn link_labels_reflow_with_prose_and_keep_their_target_on_each_row() {
         let doc = Document::new("See [blue 👩‍🔬 kit](easl:key/kit%2F1) and [it](easl:object/obj_2).");
-        let narrow = doc.wrap(43);
+        let narrow = doc.wrap(36);
         assert_eq!(
             narrow.iter().map(|row| row.text.as_ref()).collect::<Vec<_>>(),
             ["See", "blue", "👩‍🔬 kit", "and", "it."],
@@ -2086,12 +2309,12 @@ mod tests {
             "| red \\| green | `a+b` | [reader name](src/main.rs:17) |\n\n",
             "After."
         ));
-        for width in [174, 480] {
+        for (width, lines) in [(174, 2), (480, 1)] {
             let rows = doc.wrap(width);
             let Art::Table { cells: head, header: true } = &rows[0].art else { panic!("{rows:?}") };
             let Art::Table { cells, header: false } = &rows[1].art else { panic!("{rows:?}") };
             assert_eq!(head[0].rows[0].text.as_ref(), "Name");
-            assert_eq!(cells.iter().map(|cell| cell.width).sum::<u16>(), width);
+            assert!(cells.iter().map(|cell| cell.width).sum::<u16>() <= width);
             assert_eq!(cells.iter().map(|cell| cell.rows[0].inset.align).collect::<Vec<_>>(),
                 [Align::Left, Align::Center, Align::Right]);
             assert_eq!(cells[0].rows.iter().map(|row| row.text.as_ref()).collect::<Vec<_>>().join(" "), "red | green");
@@ -2100,7 +2323,7 @@ mod tests {
                 assert_eq!(url, "src/main.rs:17");
                 label
             }).collect::<Vec<_>>().join(" "), "reader name");
-            assert_eq!(rows[1].slots.len(), if width == 174 { 2 } else { 1 });
+            assert_eq!(cells.iter().map(|cell| cell.rows.len()).max(), Some(lines));
             assert_eq!(rows.last().unwrap().text.as_ref(), "After.");
         }
     }

@@ -13,9 +13,9 @@ sys.dont_write_bytecode = True
 from prove_attention_x11 import AttentionWire
 from prove_x11 import (
     LiveWire, PerfBoard, SIGNALS, Window, active_tab, bright_pixels, canvas_outline, card,
-    changes_git, code_source_line, drawer_state, frame, interrupts, isolate, match, quiet, record,
-    require, rpc, scrimmed, seed, sha256, software_display, switcher_state, tab_chips, terminal_damage, until,
-    prompt_dock_top,
+    changes_git, code_source_line, drawer_state, frame, go_to_state, interrupts, isolate, match, quiet, record,
+    require, rpc, scrimmed, seed, sha256, software_display, switcher_state, tab_chips, terminal_damage,
+    until, prompt_dock_top,
 )
 
 
@@ -274,7 +274,7 @@ class Replay:
             drain()
             time.sleep(.5)
             require(drain() == 0, "quiet hidden canvas produced XDamage")
-        self.shot("21-hidden-go-to", lambda im: self.picker(im, 2), lambda: self.press("ctrl+p"))
+        self.shot("21-hidden-go-to", lambda im: self.picker(im, 3), lambda: self.press("ctrl+p"))
         self.shot("22-hidden-go-to-narrowed", lambda im: self.picker(im, 1), lambda: self.type("Cobalt ledger"))
 
         def goto_landed(im, hidden=True):
@@ -332,10 +332,15 @@ class Replay:
                   lambda: win.xdo("mousemove", "--window", win.id, *anchor,
                                   "keydown", "Control_L", "click", "--repeat", 3, 5, "keyup", "Control_L"))
 
-    def picker(self, image, rows):
-        state = switcher_state(self.window, image)
+    def picker(self, image, rows, state_of=go_to_state):
+        state = state_of(self.window, image)
         require(state and len(state["rows"]) == rows and state["focused"] == 0,
-                f"Ctrl+P did not show {rows} destination rows: {state}")
+                f"expected {rows} rows with the first focused: {state}")
+        return state
+
+    def open_file(self, image):
+        state = go_to_state(self.window, image)
+        require(state and state["rows"], f"Ctrl+O did not list the board's folder: {state}")
         return state
 
     def dialog(self, image):
@@ -420,7 +425,7 @@ class Replay:
         branch = until("Review Branch created a default-branch diff", proc,
                        lambda: self.tile("changes", lambda p: p.get("base") == "merge-base"))
         self.shot("29-review-host-default-branch", lambda im: self.diff_pixels(im, branch, 2, 2))
-        self.shot("30-open-code-prompt", self.dialog, lambda: self.press("ctrl+o"))
+        self.shot("30-open-code-prompt", self.open_file, lambda: self.press("ctrl+o"))
         self.type("source.txt:7-9")
         self.press("Return")
         source = until("Open Code created a host file tile", proc,
@@ -430,7 +435,7 @@ class Replay:
         self.shot("31-open-code-range", lambda im: self.code_pixels(im, source, (7, 9), expected))
         before = self.snapshot()
         self.press("Escape")
-        self.shot("32-repeat-code-prompt", self.dialog, lambda: self.press("ctrl+o"))
+        self.shot("32-repeat-code-prompt", self.open_file, lambda: self.press("ctrl+o"))
         self.type("source.txt:7-9")
         self.shot("33-reuse-code-range", lambda im: self.code_pixels(im, source, (7, 9), expected),
                   lambda: self.press("Return"))
@@ -466,7 +471,7 @@ class Replay:
         self.board = rpc(self.host, "board.open", root=str(root))["board"]
         self.press("Escape", HIDE, "ctrl+shift+o")
         self.type(root.name)
-        self.shot("36-non-git-board-picker", lambda im: self.picker(im, 1))
+        self.shot("36-non-git-board-picker", lambda im: self.picker(im, 1, switcher_state))
         self.press("Return")
 
         def active(image):
@@ -517,7 +522,7 @@ def main():
     for flag in ("viewer", "easld", "out"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.set_defaults(scratch_parent=Path("/tmp"), terminal=False, terminal_regressions=False,
-                        notes_only=False, changes_only=False, browser_only=False, html_video=False)
+                        notes_only=False, changes_only=False, browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "out"):
         if not getattr(args, flag).is_absolute():

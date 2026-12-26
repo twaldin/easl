@@ -433,7 +433,6 @@ impl Inspection {
                         .text_size(chrome.px(TITLE_SIZE))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(format!("{count} selected")),
-                    "Esc to close",
                     chrome,
                 ));
                 modal(panel, 40., cx, |viewer| viewer.inspector = None)
@@ -625,7 +624,6 @@ impl Inspector {
                     .text_ellipsis()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(shown.heading.clone()),
-                "Esc to close",
                 chrome,
             ))
             .child(
@@ -1011,7 +1009,7 @@ mod tests {
         // Its group lists it by its title, not by its ID as if it were gone.
         assert_eq!(
             inspector(&resized, "obj_train").shown.wide().text,
-            "obj_note\nquestion\nobj_gone"
+            "obj_note\nQuestion\nobj_gone"
         );
         // Only a snapshot without it says it is deleted.
         assert!(sheet.refresh(&train(vec![])));

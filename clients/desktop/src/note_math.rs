@@ -1,5 +1,7 @@
+use super::miniature::Pen;
 use super::zoom_text::scaled;
 use crate::palette::{INK, rgb};
+use easl_desktop::Frame;
 use gpui::{
     Bounds, DecorationRun, Div, FontStyle, SharedString, TextAlign, TextRun, canvas, div, fill, font, point,
     prelude::*, px, size,
@@ -142,6 +144,8 @@ impl Iterator for Specials<'_> {
     }
 }
 
+/// That of the text around it.
+const SIZE: f32 = 13.;
 const MAX_BYTES: usize = 2048;
 const MAX_STRUCTURE: usize = 256;
 const MAX_FRAMES: usize = 16;
@@ -167,7 +171,7 @@ impl Formula {
             return None;
         }
         let mut parser = Parser { rest: latex, marks: Vec::new(), work: MAX_WORK };
-        let style = Style { size: if display { 15. } else { 12. }, display, variables: true };
+        let style = Style { size: SIZE, display, variables: true };
         let mut layout = parser.row(style, 0, Stop::Cell)?;
         if parser.peek().is_some() && display {
             layout = parser.table(style, 0, layout, Columns::Aligned, None)?;
@@ -186,8 +190,30 @@ impl Formula {
         (self.metrics.above + self.metrics.below).ceil()
     }
 
+    /// How far below the middle of its line that of the formula is, so that both stand on one baseline.
+    pub(super) fn baseline(&self) -> f32 {
+        SIZE * 0.3 - (self.metrics.above - self.metrics.below) / 2.
+    }
+
     pub(super) fn scale_to(&self, width: u16) -> f32 {
         (f32::from(width.max(1)) / self.width()).min(1.)
+    }
+
+    /// Draws it in the picture of a tile, with its left top at `x` and `y`.
+    pub(super) fn draw_small(&self, [x, y]: [f64; 2], scale: f64, pen: &mut Pen<'_>) {
+        for mark in self.marks.iter() {
+            let [x, y] = [x + f64::from(mark.x) * scale, y + f64::from(self.metrics.above + mark.y) * scale];
+            match &mark.ink {
+                Ink::Glyph { text, size, variable } => {
+                    let style = pen.serif(MATH_FONT, *variable, [*size, glyph_height(*size)].map(|side| f64::from(side) * scale), INK);
+                    pen.runs(text.clone(), vec![(text.len(), style.font, INK)], style, [x, y], 1000., 1, 0.);
+                }
+                Ink::Rule { width, height } => {
+                    let [w, h] = [width, height].map(|side| f64::from(*side) * scale);
+                    pen.fill(Frame { x, y, w, h: h.max(pen.point()) }, INK);
+                }
+            }
+        }
     }
 
     pub(super) fn paint(&self, scale: f32) -> Div {
@@ -760,15 +786,26 @@ fn glyph_height(size: f32) -> f32 {
     size * 1.2
 }
 
-// Font shaping lives in GPUI. These conservative advances let worker layout reserve the space.
+/// The advances of DejaVu Serif from the space to the tilde, in thousandths. Those of Times are less.
+const ADVANCES: [u16; 95] = [
+    318, 402, 460, 838, 636, 950, 890, 275, 390, 390, 500, 838, 318, 338, 318, 337, 636, 636, 636, 636, 636, 636, 636, 636, 636,
+    636, 337, 337, 838, 838, 838, 536, 1000, 722, 735, 765, 802, 730, 694, 799, 872, 395, 401, 747, 664, 1024, 875, 820, 673, 820,
+    753, 685, 667, 843, 722, 1028, 712, 660, 695, 390, 337, 390, 838, 500, 500, 596, 640, 560, 640, 592, 370, 640, 644, 320, 310,
+    606, 320, 948, 644, 602, 640, 640, 478, 513, 402, 644, 565, 856, 564, 565, 527, 636, 337, 636, 838,
+];
+
+// Fonts are GPUI's, and this runs where it is not: the advances of the other characters have some room.
 fn advance(ch: char) -> f32 {
+    if let Some(&width) = (ch as usize).checked_sub(32).and_then(|at| ADVANCES.get(at)) {
+        return f32::from(width) / 1000.;
+    }
     match ch {
-        ' ' | 'i' | 'l' | 'j' | 'I' | '.' | ',' | ':' | ';' | '!' | '′' | '|' => 0.39,
-        '(' | ')' | '[' | ']' | '/' | 'f' | 't' | 'r' | '{' | '}' | '⟨' | '⟩' => 0.49,
-        'm' | 'w' | 'M' | 'W' | '…' | '⋯' => 1.01,
+        '′' => 0.39,
+        '⟨' | '⟩' => 0.49,
+        '…' | '⋯' => 1.01,
+        '∑' => 0.72,
+        '−' => 0.84,
         '∀'..='⋿' | '←'..='⇿' => 0.89,
-        c if c.is_ascii_uppercase() => 0.80,
-        c if c.is_ascii() => 0.67,
         c if c.is_alphabetic() && c.len_utf8() >= 3 => 1.05,
         _ => 0.79,
     }
@@ -929,11 +966,9 @@ mod tests {
 
     #[test]
     fn aligns_matrix_columns_and_equations_and_stretches_delimiters() {
-        let matrix = Formula::parse(r"\begin{bmatrix}a & b\\c & d\end{bmatrix}", true).unwrap();
-        let a = glyph(&matrix, "a");
-        let b = glyph(&matrix, "b");
-        let c = glyph(&matrix, "c");
-        let d = glyph(&matrix, "d");
+        // Letters of one width, as each is centered in its column.
+        let matrix = Formula::parse(r"\begin{bmatrix}b & d\\p & q\end{bmatrix}", true).unwrap();
+        let [a, b, c, d] = ["b", "d", "p", "q"].map(|letter| glyph(&matrix, letter));
         let left = glyph(&matrix, "[");
         let right = glyph(&matrix, "]");
         assert_eq!((a.0, b.0), (c.0, d.0));

@@ -19,9 +19,8 @@ from PIL import ImageOps
 sys.dont_write_bytecode = True
 
 import prove_m8_x11 as m8
-from prove_m7_x11 import MENU
 from prove_attention_x11 import AttentionWire
-from prove_x11 import (config_dir, 
+from prove_x11 import (config_dir, MenuBar,
     LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab, identical, interrupts, isolate,
     match, owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, sha256,
     software_display, switcher_state, tab_chips, terminal_glyphs, until,
@@ -67,39 +66,20 @@ class Replay(m8.Replay):
         return dict(bounds=bounds, zoom_percent=percent)
 
     def long_menu(self, name, action, chord, label):
-        win = self.window
-        index, count, rows = MENU[name]
-        left, row = 8 + 44 * index, rows[action]
-        self.click(left + 22, win.height - 10)
+        menus = MenuBar(self.window)
+        menus.go(name, action)
 
         def check(image):
-            bottom = win.canvas_height - 5
-            top = bottom - 8
-            pixels = image.load()
-            require(match(pixels[left + 3, top], "floating"), f"{name} menu is closed")
-            right = next((x for x in range(left + 190, win.width) if match(pixels[x, top], "edge")), None)
-            require(right is not None, f"{name} menu has no right border")
-            while top and match(pixels[left + 3, top - 1], "floating"):
-                top -= 1
-            bands = []
-            for y in range(top, bottom):
-                if sum(min(pixels[x, y]) >= 65 for x in range(left + 12, left + 170)) >= 3:
-                    if not bands or y - bands[-1][1] > 4:
-                        bands.append([y, y])
-                    else:
-                        bands[-1][1] = y
-            require(len(bands) == count, f"{name} rows: {bands}")
-            first, last = bands[row]
-            y = (first + last) // 2
-            # Clear of the scroll bar at the right. OCR takes an 8 for an s, and can see a stroke in the space between.
-            text = read_ink(image.crop((left + 7, y - 9, right - 4, y + 10)))
+            left, top, right, bottom = row = menus.lit(image)
+            # OCR takes an 8 for an s, and can see a stroke in the space between.
+            text = read_ink(image.crop((left + 4, top + 4, right - 4, bottom - 4)))
             plain = lambda text: re.sub(r"[^\w+%.]", "", text)
             actual, expected = plain(text.replace("|", "l").replace("Fs", "F8")), plain(action + chord)
             require(actual == expected, f"{name} row must show the full {action!r} and {chord!r}; OCR read {text!r}")
-            return dict(label=action, chord=chord, ocr=text, row=y, menu_width=right - left)
+            return dict(label=action, chord=chord, ocr=text, row=row)
 
         self.shot(label, check)
-        self.click(left + 50, self.receipt["frames"][label]["row"])
+        self.press("Return")
 
     def viewer_at(self, snapshot):
         prefix = f"board.get loaded board={snapshot['board']} revision={snapshot['revision']} "
@@ -522,30 +502,30 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         fresh = launch("m9-viewer-fresh")
         replay.pick(anchor, header=True)
-        replay.press("ctrl+0", "ctrl+equal")
+        replay.press("ctrl+0", "ctrl+equal", "ctrl+equal")
         replay.shot("n1-fresh-profile-caps-at-100", lambda im: replay.zoom_is(im, anchor, 100))
         replay.long_menu("View", m8.ZOOM_LABEL, ZOOM_CHORD, "n3-view-full-label-and-chord")
-        replay.press("ctrl+equal")
+        replay.press("ctrl+equal", "ctrl+equal")
         replay.shot("n1-toggle-enabled-125", lambda im: replay.zoom_is(im, anchor, 125))
         replay.window.quit()
 
         reopened = launch("m9-viewer-reopened")
         replay.pick(anchor, header=True)
-        replay.press("ctrl+0", "ctrl+equal")
+        replay.press("ctrl+0", "ctrl+equal", "ctrl+equal")
         replay.shot("n1-reopened-still-allows-125", lambda im: replay.zoom_is(im, anchor, 125))
-        replay.press(ZOOM_KEY, ZOOM_KEY, "ctrl+0", "ctrl+equal")
+        replay.press(ZOOM_KEY, ZOOM_KEY, "ctrl+0", "ctrl+equal", "ctrl+equal")
         replay.shot("cr-zoom-reenabled-during-clamp", lambda im: replay.zoom_is(im, anchor, 125))
         replay.press(ZOOM_KEY)
         replay.shot("n1-disabling-clamps-to-100", lambda im: replay.zoom_is(im, anchor, 100))
         quiet(reopened)
-        replay.press("ctrl+equal")
+        replay.press("ctrl+equal", "ctrl+equal")
         replay.shot("n1-disabled-zoom-stays-at-100", lambda im: replay.zoom_is(im, anchor, 100))
         replay.evidence("R1-N1", fresh_pid=fresh.pid, reopened_pid=reopened.pid,
                         zoom_percent=[100, 125, 125, 100, 100])
         replay.window.quit()
 
         launch("m9-viewer-saves-viewport", recent=True)
-        replay.press(ZOOM_KEY, "ctrl+equal")
+        replay.press(ZOOM_KEY, "ctrl+equal", "ctrl+equal")
         replay.shot("n8-save-view-at-125-percent", lambda im: replay.zoom_status(im, 125))
         replay.window.quit()
         saved, = (config / "viewports").glob("*.json")
@@ -602,7 +582,7 @@ def main():
     for flag in ("viewer", "easld", "zmx", "out"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.set_defaults(scratch_parent=Path("/tmp"), terminal=False, terminal_regressions=False,
-                        notes_only=False, changes_only=False, browser_only=False, html_video=False)
+                        notes_only=False, changes_only=False, browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "zmx", "out"):
         if not getattr(args, flag).is_absolute():

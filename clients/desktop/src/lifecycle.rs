@@ -1,4 +1,4 @@
-use super::{Availability, ChromeTextSize, LIST_ROW, Viewer, chrome_heading, connect::button, field, list_row, modal, short_line};
+use super::{Availability, ChromeTextSize, LIST_ROW, Viewer, chrome_heading, connect::button, field, icons, list_row, modal, short_line};
 use super::shortcuts_config;
 use crate::clipboard;
 use crate::palette::{ERROR, MUTED, rgb};
@@ -39,7 +39,7 @@ pub(super) fn actions(close: bool, chrome: ChromeTextSize, cx: &Context<Viewer>)
     let action = |label, action| {
         click(
             label,
-            action == Action::New,
+            false,
             chrome,
             cx,
             move |viewer, window, cx| {
@@ -79,34 +79,27 @@ impl Folder {
         chrome: ChromeTextSize,
         cx: &Context<Viewer>,
     ) -> Div {
-        let (title, detail, placeholder, submit) = match self {
-            Self::New => (
-                "New Board",
-                "Create a folder in your home directory or enter a full path. Folders in a Git repository share its board.",
-                "Name or new folder path",
-                "Create",
-            ),
-            Self::Open(_) => (
-                "Open Board",
-                "Choose an existing folder. Easl opens its board or creates one if missing.",
-                "Absolute path or ~/folder",
-                "Open",
-            ),
+        let (title, placeholder, submit) = match self {
+            Self::New => ("New Board", "Name, or path of a new folder", "Create"),
+            Self::Open(_) => ("Open Board", "Path of a folder", "Open"),
         };
         let mut panel = div()
             .max_w(chrome.px(500.))
             .text_size(chrome.px(15.))
-            .child(chrome_heading(title, "Esc to cancel", chrome))
-            .child(detail_line(detail, chrome))
+            .child(chrome_heading(title, chrome))
             .child(field(input, composition.composing(), placeholder, chrome, cx));
         if let Self::Open(roots) = self
             && !roots.is_empty()
             && input.text().is_empty()
         {
             let rows = roots.iter().enumerate().map(|(i, root)| {
+                let folder = Path::new(root).file_name().and_then(|name| name.to_str()).unwrap_or(root);
                 list_row(i == cursor)
                     .h(chrome.px(LIST_ROW))
-                    .child(div().truncate().text_size(chrome.px(13.)).child(short_line(root)))
+                    .child(icons::FOLDER.draw(chrome.px(16.), MUTED))
+                    .child(div().min_w_0().flex_1()
+                        .child(div().truncate().text_size(chrome.px(13.)).child(short_line(folder)))
+                        .child(div().truncate().text_size(chrome.px(11.)).text_color(rgb(MUTED)).child(short_line(root))))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
@@ -117,7 +110,7 @@ impl Folder {
                         }),
                     )
             });
-            panel = panel.child(detail_line("Recent Boards", chrome)).child(
+            panel = panel.child(div().pt_1().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child("Recent")).child(
                 div()
                     .id("recent-boards")
                     .min_h_0()
@@ -131,8 +124,9 @@ impl Folder {
             );
         }
         let buttons = div()
+            .flex_none()
             .flex()
-            .flex_wrap()
+            .justify_end()
             .gap_2()
             .children(
                 matches!(self, Self::Open(_))
@@ -225,11 +219,7 @@ impl Lifecycle {
         let mut panel = div()
             .max_w(chrome.px(560.))
             .text_size(chrome.px(15.))
-            .child(chrome_heading(
-                div().text_color(rgb(ERROR)).child(title),
-                "Esc to dismiss",
-                chrome,
-            ))
+            .child(chrome_heading(div().text_color(rgb(ERROR)).child(title), chrome))
             .child(
                 div()
                     .id("board-error")
@@ -238,10 +228,10 @@ impl Lifecycle {
                     .text_size(chrome.px(13.))
                     .child(message.clone()),
             );
-        let mut buttons = div().flex().flex_wrap().gap_2();
+        let mut buttons = div().flex_none().flex().flex_wrap().justify_end().gap_2();
         if let Some(Dialog::Refused { .. }) = self.0.front() {
             panel = panel.child(detail_line(
-                "The original was not replaced. Restore a known-good backup at the board file path above or update easld, then retry.",
+                "The board's file was not changed. Put a backup in its place or update easl, then try again.",
                 chrome,
             ));
             if recovery_path(message).is_some() {

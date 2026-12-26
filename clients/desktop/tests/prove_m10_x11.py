@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay M10 on private X11, easld and zmx. Dual-axis input requires sway, Xwayland and xinput in PATH."""
+"""Replay M10 on private X11, easld and zmx. Scrolling both ways at once is left out without sway, Xwayland and xinput."""
 
 import argparse
 from contextlib import ExitStack
@@ -20,10 +20,10 @@ sys.dont_write_bytecode = True
 
 import prove_m8_x11 as m8
 import prove_m9_x11 as m9
-from prove_x11 import (config_dir, 
-    LiveWire, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, match,
-    owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, save_json, scrimmed, sha256, software_display,
-    terminal_glyphs, until,
+from prove_x11 import (config_dir, MenuBar,
+    LiveWire, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, load_factor, match,
+    owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, save_json, say, scrimmed, sha256,
+    software_display, terminal_glyphs, until,
 )
 
 INCREASE = "Increase Chrome Text Size"
@@ -32,6 +32,7 @@ DECREASE = "Decrease Chrome Text Size"
 BIGGER, SMALLER, USUAL = "ctrl+shift+F10", "ctrl+shift+F9", "ctrl+shift+F11"
 RESET = "Reset Chrome Text Size"
 DIAGONAL = "Allow Diagonal Board Scrolling"
+DIAGONAL_NEEDS = "sway", "Xwayland", "xinput"
 RESTART = "Stops the current session and starts a fresh one."
 LEVELS = (100, 115, 130, 150)
 GRID = [(270 * col, 224 * row, 256, 210) for row in range(3) for col in range(4)]
@@ -86,7 +87,8 @@ with (Path(sys.argv[1]) / os.environ["EASL_TILE_ID"]).open("ab", buffering=0) as
 
 class Replay(m9.Replay):
     def half(self):
-        """Home, then 50% around the middle of the canvas."""
+        """Home, then 50% around the middle of the canvas, and not around what is selected."""
+        self.press("Escape")
         self.home()
         self.press("3")
         self.camera = PerfBoard(self.initial.values()).after(self.window, self.camera, "3")
@@ -181,7 +183,7 @@ class Replay(m9.Replay):
         self.press(m9.PASTE_KEY)
         borrowed, landed, returned, block = False, None, None, None
         timeline = []
-        while time.monotonic() - started < 5:
+        while time.monotonic() - started < 5 * load_factor():
             seen = clients()
             now = time.monotonic() - started
             children = zmx_children()
@@ -197,7 +199,7 @@ class Replay(m9.Replay):
                 break
             time.sleep(.04)
         self.evidence("N2-budget", timeline=timeline, pasted_at_s=landed, returned_at_s=returned)
-        require(borrowed and landed is not None and returned is not None and 1.5 <= returned - landed <= 4,
+        require(borrowed and landed is not None and returned is not None and 1.5 <= returned - landed <= 4 * load_factor(),
                 f"slot did not return about 2 seconds after the framed write: paste {landed}, return {returned}")
         self.shot("n2-twelve-visible-again", lambda im: self.chips(im, 0))
 
@@ -212,20 +214,21 @@ class Replay(m9.Replay):
         self.press(m9.PASTE_KEY)
         small = self.wait("complete 10% paste", lambda: self.paste_block(path, len(block), note))
         self.shot("n2-ten-percent-paste-consumed", lambda im: self.zoom_is(im, far, 10) | self.chips(im, 0))
-        x, y, w, h = self.rect(far)
-        crop = (x + 2, y + TILE_HEADER / 2, x + w - 2, y + h - 2)
 
         def ready(image):
-            return self.zoom_is(image, far, 50) | dict(
-                ready_ink=terminal_glyphs(image, crop, TERMINAL_PROMPT, .5).histogram()[255])
+            # The keys zoom around what is selected.
+            shown = self.zoom_is(image, far, 50)
+            left, top, right, bottom = self.outline(image)
+            crop = (left + 2, top + TILE_HEADER // 2, right - 2, bottom - 2)
+            return shown | dict(ready_ink=terminal_glyphs(image, crop, TERMINAL_PROMPT, .5).histogram()[255])
 
         started = time.monotonic()
         self.press("3")
         until("ready preview restored within 1.5 seconds", self.window.process,
               lambda: ready(self.window.capture()), timeout=1.5)
         preview = time.monotonic() - started
-        self.shot("n2-ten-percent-to-ready-preview", ready)
-        self.click_tile(far)
+        left, top, right, bottom = self.outline(self.shot("n2-ten-percent-to-ready-preview", ready))
+        self.click((left + right) / 2, top + (bottom - top) * .65)
         self.type("ready-input")
         expected = block + small + b"ready-input"
         self.wait("typing reaches the same ready PTY", lambda: require(path.read_bytes() == expected,
@@ -246,36 +249,20 @@ class Replay(m9.Replay):
         return dict(chrome_percent=level, footer_pixels=footer, dock_top=None if menu else self.view(image))
 
     def view_command(self, label, scale, *, capture=None, click=True):
-        win = self.window
-        left = round(8 + 3 * 44 * scale / 100)
-        width = round(384 * scale / 100)
-        bottom = win.canvas_height - 5
-        self.click(left + 22 * scale / 100, win.canvas_height + 32 * scale / 100)
+        menus = MenuBar(self.window, scale)
+        _, sub = menus.go("View", label)
 
         def read(image):
-            require(match(image.getpixel((left + 3, bottom - 8)), "floating"), "View menu is not open")
-            top = bottom - 8
-            while top and match(image.getpixel((left + 3, top - 1)), "floating"):
-                top -= 1
-            crop = (left + 4, top, left + width - 5, bottom)
-            visible = list(text_lines(image, crop))
-            hits = [(text, box) for text, box in visible if label in text]
-            require(len(hits) == 1, f"View menu did not show {label!r}: {visible}")
-            text, box = hits[0]
-            return self.chrome(image, scale, menu=True) | dict(label=label, ocr=text, click=center(box))
+            text = " ".join(text for text, _ in text_lines(image, menus.lit(image, sub)))
+            require(label.lower() in text.lower(), f"the View menu shows {text!r} for {label!r}")
+            return self.chrome(image, scale, menu=True) | dict(label=label, ocr=text)
 
-        quiet(win.process)
-        try:
-            info = read(win.capture())
-        except AssertionError:
-            win.xdo("mousemove", "--window", win.id, left + 95, bottom - 28, "click", "--repeat", 12, 5)
-            quiet(win.process)
-            info = self.wait(f"find {label!r} in the scrolled View menu", lambda: read(win.capture()))
         if capture:
             self.shot(capture, read)
+        else:
+            self.wait(f"{label!r} in the View menu", lambda: read(self.window.capture()))
         if click:
-            self.click(*info["click"])
-        return info
+            self.press("Return")
 
     def change_chrome(self, config, action, old, new, *, changed=True, key=None):
         quiet(self.window.process)
@@ -295,14 +282,18 @@ class Replay(m9.Replay):
             require(file.exists() and file.read_text() == value, f"expected {name} to persist {value!r}")
         self.wait(f"save {name}", saved)
 
+    def press_restart(self, right, top):
+        """The control in the title bar of the terminal with this corner, which is there once the pointer is."""
+        at = round(right - 34), round(top + TILE_HEADER / 2)
+        self.window.xdo("mousemove", "--window", self.window.id, *at)
+        quiet(self.window.process)
+        self.click(*at)
+
     def restart_sheet(self, tile, scale, sessions):
         x, y, w, _ = self.rect(tile)
         before = self.wait("restart fixture owns a live PTY", lambda: owned_terminal_pid(
             sessions(), self.box.home, self.board, tile, 1))
-        # The controls are there once the pointer is.
-        self.window.xdo("mousemove", "--window", self.window.id, round(x + w - 34), round(y + TILE_HEADER / 2))
-        quiet(self.window.process)
-        self.click(x + w - 34, y + TILE_HEADER / 2)
+        self.press_restart(x + w, y)
         win = self.window
 
         def check(image):
@@ -312,13 +303,15 @@ class Replay(m9.Replay):
                     win.width // 2 + half - 9, 3 * win.height // 4)
             lines = list(text_lines(image, crop))
             title = next((box for line, box in lines if line == "Restart terminal?"), None)
-            detail = next((box for line, box in lines if line == RESTART), None)
+            detail = next((box for line, box in lines if line.rstrip(".") == RESTART.rstrip(".")), None)
             require(title and detail, f"wrong restart sheet: {lines!r}")
             buttons = image.crop((crop[2] - round(275 * scale / 100), round(detail[3] + 3),
                                   crop[2], round(detail[3] + 52)))
             # Keep the Cancel focus outline from being recognized as part of its label.
             labels = m9.read_ink(buttons.convert("L").point(lambda value: 255 if value >= 180 else 0))
-            require(re.fullmatch(r"Cancel Restart Ctrl.{1,2}Backspace", labels), f"wrong restart controls: {labels!r}")
+            # The other button is dark on red.
+            require(labels.startswith("Cancel") and any(re.fullmatch(r"(Cancel )?Restart Ctr.{1,3}Backspace", line) for line, _ in lines),
+                    f"wrong restart controls: {labels!r} in {lines!r}")
             return dict(chrome_percent=scale, detail=RESTART, title_height=title[3] - title[1])
 
         label = f"restart-sheet-{scale}"
@@ -499,9 +492,16 @@ class Pointer:
         raise AssertionError(f"missing dual-axis XI2 RawMotion for {deltas}; see m10-xi2.log")
 
 
+def left_out():
+    """Whether this machine cannot scroll both ways at once, which it then says."""
+    absent = [name for name in DIAGONAL_NEEDS if not shutil.which(name)]
+    if absent:
+        say(f"SKIP scrolling both ways at once: this machine has no {', '.join(absent)}")
+    return bool(absent)
+
+
 def diagonal_display(box, stack, base):
-    paths = {name: shutil.which(name) for name in ("sway", "Xwayland", "xinput")}
-    require(all(paths.values()), f"dual-axis X11 proof needs sway, Xwayland and xinput, found {paths}")
+    paths = {name: shutil.which(name) for name in DIAGONAL_NEEDS}
     runtime = Path(box.env["XDG_RUNTIME_DIR"])
     config = box.scratch / "headless-sway.conf"
     config.write_text(f"xwayland disable\ndefault_border none\noutput HEADLESS-1 mode {SCREEN[0]}x{SCREEN[1]}\n",
@@ -600,8 +600,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.pick(anchor, header=True)
         replay.press("ctrl+shift+m")
         replay.shot("chrome-min-dock", lambda im: replay.chrome(im, 100))
-        replay.view_command("Exit Group", 100, capture="chrome-min-view-menu", click=False)
-        replay.press("Escape")
+        replay.view_command(INCREASE, 100, capture="chrome-min-view-menu", click=False)
+        replay.press("Escape", "Escape")
         min_title = replay.restart_sheet(tile, 100, sessions)
         replay.change_chrome(config, DECREASE, 100, 100, changed=False)
         replay.change_chrome(config, INCREASE, 100, 115, key=BIGGER)
@@ -615,8 +615,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.shot("chrome-max-dock", lambda im: replay.chrome(im, 150))
         replay.view_command(DIAGONAL, 150, capture="chrome-max-view-menu", click=False)
         replay.press("Escape")
-        replay.view_command("Exit Group", 150, capture="chrome-max-view-menu-end", click=False)
-        replay.press("Escape")
+        replay.view_command(RESET, 150, capture="chrome-max-view-menu-end", click=False)
+        replay.press("Escape", "Escape")
         replay.home()
         max_title = replay.restart_sheet(tile, 150, sessions)
         require(max_title > min_title, f"restart title did not grow: {min_title} -> {max_title} pixels")
@@ -627,6 +627,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.evidence("chrome", mac_levels=LEVELS, restart_title_pixels=[min_title, max_title], persisted_percent=150)
         replay.window.quit()
 
+        if left_out():
+            return
         new_board("scroll-board")
         anchor = replay.create("note", (50, 100, 180, 110), title="Scroll anchor", markdown="Fixed canvas marker")
         note = replay.create("note", (355, 100, 365, 210), title="Scrollable ledger",
@@ -666,7 +668,7 @@ def main():
     for flag in ("viewer", "easld", "zmx", "out"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.set_defaults(scratch_parent=Path("/tmp"), terminal=False, terminal_regressions=False,
-                        notes_only=False, changes_only=False, browser_only=False, html_video=False)
+                        notes_only=False, changes_only=False, browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "zmx", "out"):
         if not getattr(args, flag).is_absolute():

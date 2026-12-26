@@ -119,6 +119,25 @@ impl CodeHost {
             .await?;
         Ok(written)
     }
+
+    /// Hands `take` what `script` writes as it comes. A link to another machine compresses it.
+    pub async fn stream(
+        &self, action: &'static str, script: &str, args: &[&str], within: Duration, mut take: impl FnMut(&[u8]),
+    ) -> Result<(), TransportError> {
+        let command = self.command(script, args);
+        let command = if self.here() { command } else { command.compressed() };
+        command
+            .run(|mut pipe| before_deadline(Instant::now() + within, action, async move {
+                let mut part = vec![0; 64 * 1024];
+                loop {
+                    match pipe.read(&mut part).await.map_err(io_error(action))? {
+                        0 => return Ok(()),
+                        read => take(&part[..read]),
+                    }
+                }
+            }))
+            .await
+    }
 }
 
 pub struct ServerConfig {
@@ -177,6 +196,7 @@ impl ServerConfig {
                 "cargo": {"buildScripts": {"enable": false}},
                 "procMacro": {"enable": false},
                 "checkOnSave": false,
+                "workspace": {"symbol": {"search": {"kind": "all_symbols"}}},
             }),
             _ => Value::Null,
         }
@@ -190,11 +210,13 @@ pub struct Position {
     pub character: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Question {
     Definition(Position),
     References(Position),
     Symbols,
+    /// The symbols of the whole project that have a name like this.
+    Named(String),
 }
 
 /// A 1-based line of a file, by its absolute path on the host.
@@ -213,10 +235,19 @@ pub struct Symbol {
     pub depth: usize,
 }
 
+/// A symbol of a project, by its place there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedSymbol {
+    pub name: String,
+    pub kind: &'static str,
+    pub place: Place,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
     Places(Vec<Place>),
     Symbols(Vec<Symbol>),
+    Named(Vec<NamedSymbol>),
 }
 
 impl Answer {
@@ -224,6 +255,7 @@ impl Answer {
         match self {
             Self::Places(places) => places.is_empty(),
             Self::Symbols(symbols) => symbols.is_empty(),
+            Self::Named(symbols) => symbols.is_empty(),
         }
     }
 }
@@ -411,6 +443,27 @@ struct WireLocation {
     range: WireRange,
 }
 
+/// A `SymbolInformation`, or a `WorkspaceSymbol` whose place has its range.
+#[derive(Deserialize)]
+struct WireNamed {
+    name: String,
+    kind: usize,
+    location: WirePlace,
+}
+
+impl WirePlace {
+    fn place(self) -> Option<Place> {
+        let path = media_file(self.uri.starts_with("file://").then_some(self.uri.as_str())?)?.into_owned();
+        let range = self.target_selection_range.or(self.range)?;
+        (path.starts_with('/') && !path.contains(['\n', '\0']))
+            .then(|| Place { path, line: range.start.line.saturating_add(1) })
+    }
+}
+
+fn kind(number: usize) -> &'static str {
+    number.checked_sub(1).and_then(|kind| KINDS.get(kind)).copied().unwrap_or("symbol")
+}
+
 fn places(result: Option<&RawValue>) -> Option<Vec<Place>> {
     let Some(raw) = result.map(RawValue::get) else { return Some(Vec::new()) };
     let wire: Vec<WirePlace> = if raw.starts_with('[') {
@@ -418,14 +471,7 @@ fn places(result: Option<&RawValue>) -> Option<Vec<Place>> {
     } else {
         vec![serde_json::from_str(raw).ok()?]
     };
-    let mut places: Vec<_> = wire.into_iter()
-        .filter_map(|place| {
-            let path = media_file(place.uri.starts_with("file://").then_some(place.uri.as_str())?)?.into_owned();
-            let range = place.target_selection_range.or(place.range)?;
-            (path.starts_with('/') && !path.contains(['\n', '\0']))
-                .then(|| Place { path, line: range.start.line.saturating_add(1) })
-        })
-        .collect();
+    let mut places: Vec<_> = wire.into_iter().filter_map(WirePlace::place).collect();
     // Servers list a line twice for the two names of a re-export.
     places.sort_unstable();
     places.dedup();
@@ -447,7 +493,7 @@ fn outline(mut symbols: Vec<WireSymbol>, depth: usize, list: &mut Vec<Symbol>) {
     symbols.sort_by_key(line);
     for symbol in symbols {
         let Some(line) = line(&symbol).filter(|_| list.len() < MAX_ANSWERS) else { continue };
-        let kind = symbol.kind.checked_sub(1).and_then(|kind| KINDS.get(kind)).copied().unwrap_or("symbol");
+        let kind = kind(symbol.kind);
         list.push(Symbol { name: symbol.name, kind, line: line.saturating_add(1), depth });
         if let Some(children) = symbol.children
             && matches!(kind, "module" | "namespace" | "package" | "class" | "enum" | "interface" | "object" | "struct")
@@ -457,15 +503,25 @@ fn outline(mut symbols: Vec<WireSymbol>, depth: usize, list: &mut Vec<Symbol>) {
     }
 }
 
-fn answer(question: Question, result: Option<&RawValue>) -> Option<Answer> {
-    if question != Question::Symbols {
-        return places(result).map(Answer::Places);
+fn answer(question: &Question, result: Option<&RawValue>) -> Option<Answer> {
+    match question {
+        Question::Definition(_) | Question::References(_) => places(result).map(Answer::Places),
+        Question::Symbols => {
+            let mut list = Vec::new();
+            if let Some(result) = result {
+                outline(serde_json::from_str(result.get()).ok()?, 0, &mut list);
+            }
+            Some(Answer::Symbols(list))
+        }
+        Question::Named(_) => {
+            let wire: Vec<WireNamed> = result.map_or(Some(Vec::new()), |raw| serde_json::from_str(raw.get()).ok())?;
+            let symbols = wire.into_iter().take(MAX_ANSWERS)
+                .filter_map(|symbol| {
+                    Some(NamedSymbol { name: symbol.name, kind: kind(symbol.kind), place: symbol.location.place()? })
+                });
+            Some(Answer::Named(symbols.collect()))
+        }
     }
-    let mut list = Vec::new();
-    if let Some(result) = result {
-        outline(serde_json::from_str(result.get()).ok()?, 0, &mut list);
-    }
-    Some(Answer::Symbols(list))
 }
 
 fn uri(path: &str) -> String {
@@ -617,17 +673,21 @@ impl Session {
         let mut at = |position: Position| {
             params["position"] = json!({"line": position.line, "character": position.character});
         };
-        let method = match pending.ask.question {
+        let method = match &pending.ask.question {
             Question::Definition(position) => {
-                at(position);
+                at(*position);
                 "textDocument/definition"
             }
             Question::References(position) => {
-                at(position);
+                at(*position);
                 params["context"] = json!({"includeDeclaration": true});
                 "textDocument/references"
             }
             Question::Symbols => "textDocument/documentSymbol",
+            Question::Named(name) => {
+                params = json!({"query": name});
+                "workspace/symbol"
+            }
         };
         pending.id = Some(self.request(method, params));
         self.pending = Some(pending);
@@ -705,7 +765,7 @@ impl Session {
                 self.pending = None;
                 return;
             }
-            None => match answer(pending.ask.question, result) {
+            None => match answer(&pending.ask.question, result) {
                 Some(found) if settled => Some((found, true)),
                 Some(found) => {
                     // Until the project is loaded, references may miss files.
@@ -1008,9 +1068,22 @@ mod tests {
             {"name": "FLAT", "kind": 99, "location": {"uri": "file:///a", "range": range(4)}},
         ]))
         .unwrap();
-        let Some(Answer::Symbols(list)) = answer(Question::Symbols, Some(&raw)) else { panic!("no symbols") };
+        let Some(Answer::Symbols(list)) = answer(&Question::Symbols, Some(&raw)) else { panic!("no symbols") };
         let list: Vec<_> = list.iter().map(|s| (s.name.as_str(), s.kind, s.line, s.depth)).collect();
         assert_eq!(list, [("Shape", "struct", 2, 0), ("side", "field", 3, 1), ("FLAT", "symbol", 5, 0), ("main", "function", 10, 0)]);
+    }
+
+    #[test]
+    fn a_projects_symbols_are_those_with_a_place() {
+        let raw = serde_json::value::to_raw_value(&json!([
+            {"name": "Shape", "kind": 23, "location": at("file:///src/a%20b.rs", 3), "containerName": "shapes"},
+            {"name": "unplaced", "kind": 12, "location": {"uri": "file:///src/a.rs"}},
+            {"name": "elsewhere", "kind": 12, "location": at("untitled:1", 1)},
+        ]))
+        .unwrap();
+        let place = Place { path: "/src/a b.rs".into(), line: 4 };
+        assert_eq!(answer(&Question::Named("shape".into()), Some(&raw)),
+            Some(Answer::Named(vec![NamedSymbol { name: "Shape".into(), kind: "struct", place }])));
     }
 
     #[test]

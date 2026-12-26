@@ -168,14 +168,13 @@ pub(super) fn agents<'a>(objects: impl IntoIterator<Item = &'a BoardObject>, old
             .or(object.terminal_lifecycle_message())
             .or(object.own_title().filter(|title| *title != name))
             .unwrap_or(&agent.kind);
-        let folder = object.terminal_cwd().and_then(|cwd| cwd.trim_end_matches('/').rsplit('/').next());
         let at = old.iter().find(|row| row.id == object.id.as_str() && row.state == state).map_or(object.updated, |row| row.at);
         Some(Arc::new(WorkItem {
             id: object.id.clone().into(),
             title: short_line(name).into(),
             state,
             detail: Some(short_line(doing).into()),
-            project: folder.filter(|folder| !folder.is_empty() && *folder != name).map(|folder| folder.to_owned().into()),
+            project: object.terminal_folder().filter(|folder| *folder != name).map(|folder| folder.to_owned().into()),
             at,
             object: Some(object.id.clone().into()),
             ..WorkItem::default()

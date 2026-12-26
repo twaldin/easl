@@ -4,8 +4,11 @@
 //! bottom of the window, and 15 px for a question or a dialog's title; medium or semibold is for a
 //! title alone. Spaces are 4, 8, 12, 16 and 24 px.
 use super::{ChromeTextSize, icons::Icon};
-use crate::palette::{self, FLOATING, HAIRLINE, HIGHLIGHT, INK, MUTED, rgb};
-use gpui::{BoxShadow, Div, ElementId, Pixels, Stateful, div, hsla, prelude::*, px};
+use crate::palette::{self, FLOATING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, rgb};
+use crate::settings;
+use gpui::{
+    AnyView, App, BoxShadow, Context, Div, ElementId, Pixels, SharedString, Stateful, Window, div, hsla, prelude::*, px,
+};
 
 /// A control's corner: a button, a field, a row of a menu.
 pub(super) fn control() -> Pixels {
@@ -31,6 +34,64 @@ fn shadows() -> Vec<BoxShadow> {
 /// The surface of what floats over the board.
 pub(super) fn floating(item: Div) -> Div {
     item.rounded(float()).border_1().border_color(rgb(HAIRLINE)).bg(rgb(FLOATING)).text_color(rgb(INK)).shadow(shadows())
+}
+
+/// Between the edge of a menu or a dialog, with its line, and what is in it.
+pub(super) const ROOM: f32 = 6.;
+
+/// The surface of a menu or a dialog, which is large enough for a rounder corner.
+pub(super) fn sheet(item: Div) -> Div {
+    let control = control();
+    floating(item).rounded(if control > px(0.) { control + px(ROOM) } else { control })
+}
+
+/// What holds a few choices beside each other.
+pub(super) fn well() -> Div {
+    div().flex().items_center().p(px(2.)).gap(px(2.)).rounded(control() + px(1.)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL))
+}
+
+/// One of the choices in a [`well`], and whether it is the one that is on.
+pub(super) fn choice(on: bool, chrome: ChromeTextSize) -> Div {
+    div().px(px(10.)).h(chrome.px(24.)).flex().items_center().justify_center().rounded((control() - px(1.)).max(px(0.))).cursor_pointer()
+        .text_size(chrome.px(12.)).text_color(rgb(if on { INK } else { MUTED }))
+        .when(on, |one| one.bg(rgb(HIGHLIGHT)))
+        .hover(|one| one.text_color(rgb(INK)))
+}
+
+/// A key to press, as a key looks.
+pub(super) fn key(name: impl Into<SharedString>, chrome: ChromeTextSize) -> Div {
+    div().flex_none().h(chrome.px(20.)).px(px(6.)).flex().items_center().rounded(px(4.)).border_1().border_color(rgb(HAIRLINE))
+        .text_size(chrome.px(11.)).text_color(rgb(MUTED)).child(name.into())
+}
+
+/// A tooltip that holds `text`.
+pub(super) fn bubble(text: impl IntoElement, size: Pixels) -> Div {
+    // GPUI puts it at the pointer's tip: this is clear of the pointer, and of the bar or the button below that.
+    div().pt(px(22.)).pb(px(18.)).child(
+        floating(div()).font_family(settings::ui_font()).rounded(control()).px_2().py(px(5.)).max_w(px(480.)).text_size(size).child(text),
+    )
+}
+
+/// What a control does, and the key that does it as well.
+pub(super) struct Tip {
+    pub does: SharedString,
+    pub key: Option<SharedString>,
+    pub chrome: ChromeTextSize,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let text = div().flex().gap_2().child(div().min_w_0().child(self.does.clone()))
+            .children(self.key.clone().map(|key| div().flex_none().text_color(rgb(MUTED)).child(key)));
+        bubble(text, self.chrome.px(12.))
+    }
+}
+
+pub(super) fn tip(
+    does: impl Into<SharedString>, key: Option<SharedString>, chrome: ChromeTextSize,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let does = does.into();
+    move |_, cx| cx.new(|_| Tip { does: does.clone(), key: key.clone(), chrome }).into()
 }
 
 /// A square button of `side` that is only its icon, lit while `on`.

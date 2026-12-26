@@ -92,6 +92,10 @@ pub struct PageState {
     pub back: bool,
     pub forward: bool,
     pub loading: bool,
+    /// It has shown nothing yet.
+    pub blank: bool,
+    /// Why the page did not load, which is empty until that is known.
+    pub trouble: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1398,7 +1402,7 @@ impl<'a> Session<'a> {
         if self.navigation != info.navigation {
             self.navigation = info.navigation;
             let [back, forward, loading] = info.navigation;
-            self.controls.push(output, Output::Page(PageState { url: None, back, forward, loading }))?;
+            self.controls.push(output, Output::Page(PageState { back, forward, loading, ..Default::default() }))?;
         }
         Ok(())
     }

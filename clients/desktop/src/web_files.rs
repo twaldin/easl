@@ -229,13 +229,13 @@ pub(super) async fn video_file(
     label: impl Fn(SharedString),
 ) -> Result<File, SharedString> {
     let say = |error| match error {
-        Missing::Refused => "Video path refused",
+        Missing::Refused => "Not a file in the board's folder",
         Missing::NotFound => "Video not found",
         Missing::TooLarge => "Video too large",
         Missing::NoHost => "Video needs --ssh",
     };
     if !matches!(link, Link::Relay(_)) {
-        let path = media_file(path).ok_or("Video path refused")?.into_owned();
+        let path = media_file(path).ok_or("Not a file in the board's folder")?.into_owned();
         let root = root.to_owned();
         return smol::unblock(move || confined(&real_root(&root, &root)?, Path::new(&path))).await
             .map_err(|error| say(error).into());

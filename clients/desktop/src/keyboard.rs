@@ -42,8 +42,9 @@ use x11rb::{
 };
 use xkbcommon::xkb as xkbc;
 
-/// The most reports the record keeps for GPUI, including presses an input method may keep.
-const REPORTS: usize = 512;
+/// The most reports the record keeps for GPUI, including presses an input method may keep. A key past
+/// it is lost, so it holds more than a tool that types a long text can send while the window is busy.
+const REPORTS: usize = 1 << 14;
 
 /// The longest that the window's thread waits for the server to send what GPUI reported: then it
 /// does without it, as for a key pressed before the window's keys were selected.

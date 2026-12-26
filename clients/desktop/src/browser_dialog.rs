@@ -288,7 +288,7 @@ impl PageDialog {
             let text = select.choices.get(index)?;
             Some(list_row(index == select.chosen).w_full()
                 .h(chrome.px(LIST_ROW))
-                .text_size(chrome.px(16.))
+                .text_size(chrome.px(13.))
                 .child(div().flex_1().min_w_0().truncate().child(short_line(&text[..text.floor_char_boundary(800)])))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -317,7 +317,7 @@ impl PageDialog {
                 row.child(dialog_button(label, true, self.ready(), chrome, cx))
             });
         let panel = div().max_w(chrome.px(440.))
-            .child(div().truncate().text_size(chrome.px(16.)).child(self.origin.clone()))
+            .child(div().truncate().text_size(chrome.px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child(self.origin.clone()))
             .child(div().id("browser-dialog-message").min_h_0().max_h(chrome.px(180.)).overflow_y_scroll().text_size(chrome.px(13.)).child(self.message.clone()))
             .when(self.submitting, |panel| panel.child(feedback("Sending…")))
             .when(self.rejected, |panel| panel.child(feedback(match self.kind {
@@ -329,7 +329,7 @@ impl PageDialog {
             PageKind::Prompt(prompt) => panel.child(prompt.render(!self.submitting, "", chrome, cx)),
             PageKind::Login(login) => [(&login.user, "User name", false), (&login.password, "Password", true)]
                 .into_iter().fold(panel, |panel, (prompt, label, password)| {
-                    panel.child(div().flex_none().child(feedback(label)).child(
+                    panel.child(div().flex_none().flex().flex_col().gap_1().child(feedback(label)).child(
                         prompt.render(!self.submitting && password == login.password_focused, label, chrome, cx)
                             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _, window, cx| {
                                 cx.stop_propagation();

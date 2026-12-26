@@ -1,7 +1,7 @@
 use super::{BODY_ZOOM, Selection};
 use super::board_tabs::BoardKey;
 use easl_desktop::{BoardObject, Camera, Frame, Scene};
-use std::{borrow::Cow, collections::VecDeque};
+use std::{borrow::Cow, collections::VecDeque, time::Instant};
 
 const TARGET_BYTES: usize = 1024;
 const LIMIT: usize = 64;
@@ -254,6 +254,16 @@ impl History {
         Some((jump.id, match dest.step { Step::Back => jump.before?, Step::Forward => jump.after }))
     }
 
+    /// The tiles that the jumps on `board` went to, the last one first, and the line in each.
+    pub(super) fn landings<'a>(&'a self, board: &'a BoardKey) -> impl Iterator<Item = (&'a str, Option<usize>)> {
+        self.jumps.iter().rev()
+            .filter(move |jump| jump.boards.as_ref().is_some_and(|(_, after)| after == board))
+            .filter_map(|jump| {
+                let LandingSelection::Target(id) = &jump.target else { return None };
+                Some((id.as_str(), jump.code.as_ref().and_then(|code| code.after.1)))
+            })
+    }
+
     #[cfg(test)]
     pub(super) fn can_step(&self, step: Step) -> bool {
         self.destination(step, |_| true).is_some()
@@ -322,6 +332,49 @@ pub(super) fn reveal(mut camera: Camera, frame: Frame, viewport: Frame) -> Camer
     camera
 }
 
+/// The slide of the view to a tile stepped to, which shows on which side of the last one it lies.
+#[derive(Clone, Copy)]
+pub(super) struct Glide {
+    started: Instant,
+    /// How far the view started from `to`, on screen.
+    way: [f64; 2],
+    shown: [f64; 2],
+    pub(super) to: Camera,
+}
+
+impl Glide {
+    const SECONDS: f64 = 0.16;
+
+    /// From `from` to `to`, or none if the zoom changes: a jump. Only the last screenful of a long
+    /// way is shown.
+    pub(super) fn new(from: Camera, to: Camera, viewport: Frame) -> Option<Self> {
+        let [x, y] = [from.offset[0] - to.offset[0], from.offset[1] - to.offset[1]];
+        if from.zoom() != to.zoom() || x == 0. && y == 0. {
+            return None;
+        }
+        let part = (viewport.w / x.abs()).min(viewport.h / y.abs()).min(1.);
+        Some(Self { started: Instant::now(), way: [x * part, y * part], shown: to.offset, to })
+    }
+
+    /// Moves `camera` on. False at the end, or once something else has moved it.
+    pub(super) fn advance(&mut self, camera: &mut Camera) -> bool {
+        if camera.offset != self.shown || camera.zoom() != self.to.zoom() {
+            return false;
+        }
+        let left = (1. - self.started.elapsed().as_secs_f64() / Self::SECONDS).max(0.).powi(3);
+        camera.offset = [self.to.offset[0] + self.way[0] * left, self.to.offset[1] + self.way[1] * left];
+        self.shown = camera.offset;
+        left > 0.
+    }
+
+    /// Takes `camera` to the end at once, unless something else has moved it.
+    pub(super) fn finish(self, camera: &mut Camera) {
+        if camera.offset == self.shown && camera.zoom() == self.to.zoom() {
+            camera.offset = self.to.offset;
+        }
+    }
+}
+
 pub(super) fn present(
     camera: Camera,
     scene: &Scene,
@@ -372,11 +425,17 @@ fn present_frame(camera: Camera, frame: Frame, viewport: Frame, authored: bool) 
 
 /// `frame` at `max_zoom`, or as wide as there is room for: in the middle, or from its top if the
 /// rest does not fit.
-pub(super) fn close_up(mut camera: Camera, frame: Frame, viewport: Frame, max_zoom: f64) -> Camera {
-    camera.zoom_to((room(viewport.w) / frame.w).min(max_zoom), [viewport.x, viewport.y]);
+pub(super) fn close_up(camera: Camera, frame: Frame, viewport: Frame, max_zoom: f64) -> Camera {
+    show_at(camera, frame, viewport, (room(viewport.w) / frame.w).min(max_zoom))
+}
+
+/// `frame` at `zoom`: in the middle, or from its left top where the rest does not fit.
+pub(super) fn show_at(mut camera: Camera, frame: Frame, viewport: Frame, zoom: f64) -> Camera {
+    camera.zoom_to(zoom, [viewport.x, viewport.y]);
     camera.center_on(frame, viewport);
-    let top = viewport.y + (viewport.h - room(viewport.h)) / 2.;
-    camera.pan([0., (top - camera.screen_frame(frame).y).max(0.)]);
+    let shown = camera.screen_frame(frame);
+    let past = |start: f64, extent: f64, at: f64| (start + (extent - room(extent)) / 2. - at).max(0.);
+    camera.pan([past(viewport.x, viewport.w, shown.x), past(viewport.y, viewport.h, shown.y)]);
     camera
 }
 
@@ -401,6 +460,34 @@ pub(super) fn pan_to(mut camera: Camera, frame: Frame, viewport: Frame) -> Camer
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_step_slides_to_its_tile_and_leaves_the_view_to_whatever_else_moves_it() {
+        let view = Frame { x: 0., y: 0., w: 1000., h: 800. };
+        let at = |x| {
+            let mut camera = Camera::default();
+            camera.offset = [x, 40.];
+            camera
+        };
+        let mut camera = at(-4000.);
+        let mut glide = Glide::new(at(0.), camera, view).unwrap();
+        assert!(glide.advance(&mut camera));
+        assert!(camera.offset[0] > -4000. && camera.offset[0] <= -3000., "{:?}", camera.offset);
+        let mut keyed = camera;
+        glide.finish(&mut keyed);
+        assert_eq!(keyed.offset, [-4000., 40.]);
+
+        let mut scrolled = camera;
+        scrolled.pan([0., 25.]);
+        let there = scrolled.offset;
+        assert!(!glide.advance(&mut scrolled));
+        glide.finish(&mut scrolled);
+        assert_eq!(scrolled.offset, there);
+
+        glide.started -= std::time::Duration::from_secs(1);
+        assert!(!glide.advance(&mut camera));
+        assert_eq!(camera.offset, [-4000., 40.]);
+    }
 
     #[test]
     fn note_targets_decode_once_and_reject_malformed_urls() {

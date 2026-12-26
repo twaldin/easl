@@ -14,9 +14,9 @@ from pathlib import Path
 from prove_x11 import (
     BROWSER_DRAWER, COLORS, LiveWire, SIGNALS, THEME, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab,
     bright_pixels, browser_drawer, browser_tile_pixels, browser_typing_shortcuts, canvas_outline, cpu_ms,
-    drawer_left, drawer_state, footer, frame, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
+    drawer_left, drawer_state, footer, frame, go_to_state, identical, interrupts, isolate, match, owned_terminal_board, quiet, record,
     require, rpc, runs, scrimmed, setup_scope, software_display, switcher_state, tab_chips, terminal_glyphs, until,
-    view_menu_rows, prompt_dock_top, walkthrough_stop_pixels,
+    MenuBar, prompt_dock_top, walkthrough_stop_pixels,
 )
 
 BADGE_COLORS = {
@@ -91,9 +91,9 @@ def marker_identity(marker):
 
 
 def tinged(rgb, color):
-    """Whether `rgb` is `color`, or a little darker under the shadow of the Prompt."""
+    """Whether `rgb` is `color`, or a little darker under the shadow of the toolbar or the Prompt."""
     light = sum(rgb) / sum(color)
-    return .85 <= light <= 1.02 and max(abs(a - b * light) for a, b in zip(rgb, color)) <= 3
+    return .8 <= light <= 1.02 and max(abs(a - b * light) for a, b in zip(rgb, color)) <= 3
 
 
 def dots(image, crop, color):
@@ -119,6 +119,10 @@ def dots(image, crop, color):
 def one(boxes, what):
     require(len(boxes) == 1, f"expected one {what}: {boxes}")
     return boxes
+
+
+# The part of the board that the toolbar and the pills beside it take.
+TOOLBAR_ROW = 50
 
 
 def callouts(boxes):
@@ -290,20 +294,12 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 raise AssertionError(f"no accepted view.seen for {target}, with {guard}: {wanted}")
             detail.setdefault("seen", {})[target] = until("host accepted guarded view.seen", proc, check)
 
-        def view_menu(label, *, at_bottom=False):
-            click(166, window.height - 10)
-            if at_bottom:
-                until("View menu opened", proc, lambda: view_menu_rows(window, window.capture()))
-                window.xdo("mousemove", "--window", window.id, 185, window.canvas_height - 20,
-                           "click", "--repeat", 8, 5)
-                quiet(proc)
-
-            def check(image):
-                rows = view_menu_rows(window, image)
-                require(len(rows) >= 7, f"the View menu shows too few commands: {rows}")
-                return dict(rows=rows)
-            shot(label, check)
-            return receipt["frames"][label]["rows"]
+        def view_menu(label, command):
+            menus = MenuBar(window)
+            menus.go("View", command)
+            shot(label, lambda image: dict(row=menus.lit(image)))
+            left, top, right, bottom = receipt["frames"][label]["row"]
+            click((left + right) // 2, (top + bottom) // 2)
 
         until("initial board load", proc, lambda: require(f"board.get loaded board={primary} " in log.read_text(),
                                                           "primary board not loaded"))
@@ -324,8 +320,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         press("ctrl+shift+o")
         type_text("Review")
 
-        def chooser(image):
-            state = switcher_state(window, image)
+        def chooser(image, state_of=switcher_state):
+            state = state_of(window, image)
             require(state and len(state["rows"]) == 1 and state["focused"] == 0, f"expected one focused match: {state}")
             return state
         shot("02-open-review-tab", chooser)
@@ -365,9 +361,12 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         def overview(image):
             bounds = (0, 0, window.width, prompt_dock_top(image, window.canvas_height))
-            found = {name: dots(image, bounds, color) for name, color in BADGE_COLORS.items()}
+            # The ring of a tile that is only done is quiet: at 0xa8 of its color.
+            done = tuple(round(a + (b - a) * 0xa8 / 255) for a, b in zip(COLORS["background"], BADGE_COLORS["done"]))
+            found = {name: dots(image, bounds, color) for name, color in dict(BADGE_COLORS, done=done).items()}
             asks = callouts(found["blocked"])
-            rings = {name: [box for box in boxes if box[2] - box[0] >= 30 and box not in asks] for name, boxes in found.items()}
+            rings = {name: [box for box in boxes if box[2] - box[0] >= 30 and box not in callouts(boxes)]
+                     for name, boxes in found.items()}
             if {name: len(boxes) for name, boxes in rings.items()} != dict(blocked=2, question=1, marked=3, done=1):
                 press("ctrl+9")
                 raise AssertionError(f"expected a ring round each tile that needs the user: {rings}")
@@ -379,11 +378,11 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         shot("06-board-overview-rings-and-bubbles", overview)
 
         def bubble_of(image, target):
-            """The bubble of the one blocked terminal in view; none while it has the keys. A pill is at the edge."""
+            """The bubble of the one blocked terminal in view; none while it has the keys. The pills are beside the toolbar."""
             found = dots(image, (0, 0, window.width, prompt_dock_top(image, window.canvas_height)), BADGE_COLORS["blocked"])
             w = target["frame"]["w"]
             require(any(abs(box[2] - box[0] - w) <= 14 for box in found), f"no ring round {target['id']}: {found}")
-            return [box for box in callouts(found) if box[0] > 14 and box[2] < window.width - 14]
+            return [box for box in callouts(found) if box[1] >= TOOLBAR_ROW]
 
         def press_callout(box):
             click((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
@@ -396,10 +395,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         shot("06c-bubble-at-100", lambda image: dict(bubbles=one(bubble_of(image, left), "bubble at the terminal")))
 
         def pills(image):
-            require(all(box[1] >= 50 for box in dots(image, (0, 0, window.width, 50), BADGE_COLORS["blocked"])),
-                    "a blocked terminal is still in view")
-            asks = callouts(dots(image, (0, 50, window.width, 120), BADGE_COLORS["blocked"]))
-            require(len(asks) == 2, f"expected a pill for each blocked terminal at the upper edge: {asks}")
+            below = dots(image, (0, TOOLBAR_ROW, window.width, prompt_dock_top(image, window.canvas_height)), BADGE_COLORS["blocked"])
+            require(not below, f"a blocked terminal is still in view: {below}")
+            asks = callouts(dots(image, (0, 0, window.width, TOOLBAR_ROW), BADGE_COLORS["blocked"]))
+            require(len(asks) == 2, f"expected a pill for each blocked terminal beside the toolbar: {asks}")
             return dict(pills=asks)
         window.xdo("mousemove", "--window", window.id, window.width // 2, 300, "click", "--repeat", 12, 5)
         shot("06d-pills-point-to-blocked-terminals", pills)
@@ -416,7 +415,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         window.xdo("mousemove", "--window", window.id, window.width // 2, 300, "click", "--repeat", 12, 5)
         quiet(proc)
         middle = (row[0][1] + row[0][3]) // 2
-        [(start, end)] = runs([image.getpixel((x, middle - 7)) for x in range(row[0][2], window.width // 2 + 318)],
+        # Go to is the last of its buttons.
+        *_, (start, end) = runs([image.getpixel((x, middle - 7)) for x in range(row[0][2], window.width // 2 + 318)],
                               lambda rgb: match(rgb, "raised"), 24)
         click(row[0][2] + (start + end) / 2, middle)
         landed("06f-prompt-goes-to-the-agent-that-waits", left)
@@ -435,7 +435,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         press("ctrl+p")
         type_text("Origin shell")
-        shot("07-find-typing-origin", chooser)
+        shot("07-find-typing-origin", lambda image: chooser(image, go_to_state))
         press("Return")
         original = landed("07b-origin-shell-ready", origin, typing=None)
         x, y, w, h = original
@@ -480,9 +480,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         landed("14-j-visits-first-marker-before-done", review_note, typing=False, flash=True)
         ack(review_note["id"], "cleared", dict(marker=marker_identity(raised[review_note["id"]])), start)
         require(set(markers()) == {note["id"] for note in clear_notes}, "visiting one marker cleared other markers")
-        rows = view_menu("15-view-menu-clear-attention-markers", at_bottom=True)
         start = len(wire.records())
-        click(185, rows[-3])
+        view_menu("15-view-menu-clear-attention-markers", "Clear Attention Markers")
         for note in clear_notes:
             ack(note["id"], "cleared", dict(marker=marker_identity(raised[note["id"]])), start)
         require(not markers(), "View menu did not clear every marker on the primary board")
@@ -490,9 +489,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         shot("15b-cleared-tab-shows-done", lambda image: dict(
              **tab(image, 0), primary_dot=tab_badge(image, 0, "done")))
 
-        rows = view_menu("16-view-menu-go-to-next-needs-you")
         start = len(wire.records())
-        click(185, rows[1])
+        view_menu("16-view-menu-go-to-next-needs-you", "Go to Next Needs-You")
         done_rect = landed("17-menu-goes-to-done-terminal", done)
         ack(done["id"], "seen", dict(rev=unseen["rev"]), start)
         lifecycle = tile(done["id"])["props"]["lifecycle"]
@@ -577,7 +575,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         press("ctrl+p")
         type_text("History browser")
-        shot("28-go-to-browser", chooser)
+        shot("28-go-to-browser", lambda image: chooser(image, go_to_state))
         press("Return")
         browser_rect = landed("29-browser-stream-ready", browser, typing=None, count=3)
         click(40, 100)
@@ -682,7 +680,7 @@ def main():
     for flag in ("viewer", "easld", "zmx", "out"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
     parser.set_defaults(scratch_parent=Path("/tmp"), terminal=False, terminal_regressions=False,
-                        notes_only=False, changes_only=False, browser_only=False, html_video=False)
+                        notes_only=False, changes_only=False, browser_only=False)
     args = parser.parse_args()
     for flag in ("viewer", "easld", "zmx", "out"):
         if not getattr(args, flag).is_absolute():

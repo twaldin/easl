@@ -1,11 +1,12 @@
 use super::{
-    PREVIEW_GAP, PREVIEW_HEIGHT, PREVIEW_LINE, TILE_HEADER, Viewer, bodied, pixels, text_room, whole_rows,
+    PREVIEW_LINE, TILE_HEADER, Viewer, bodied, pixels, whole_rows,
 };
 use super::board_picture::State;
-use super::note_markdown::{self, DiagramResult, DiagramState, Document, Hit, Row, row_count};
+use super::note_markdown::{self, DiagramResult, DiagramState, Document, Hit, Row, height, last_top};
+use super::note_style::{self, SIDE, TOP};
 use super::miniature::{Pen, Small, whole};
 use super::note_mermaid::{Renderer, Theme};
-use easl_desktop::{BoardObject, Frame, Kind, Link, PreviewError, Scene, TransportError, note_preview};
+use easl_desktop::{BoardObject, Frame, Kind, Link, NoteKind, PreviewError, Scene, TransportError, note_preview};
 use gpui::{Context, Div, Window, div, prelude::*};
 use smol::channel::{self, Receiver};
 use std::{
@@ -19,8 +20,9 @@ use std::{
 
 const PARALLEL: usize = 2;
 const CACHE_ENTRIES: usize = 32;
-/// More than a tile of any sensible height has.
-const MAX_VISIBLE_ROWS: usize = 160;
+/// How much of a note shows at the most, in pixels of its text at 100%: more than a tile of any sensible
+/// height has.
+const MAX_VISIBLE: usize = 2720;
 // Notes listed whole (at most 400 scalars) lay out in a few KiB each. They keep their own bound,
 // so they never take or evict an entry a long note's full text needs.
 const SHORT_ENTRIES: usize = 64;
@@ -31,6 +33,7 @@ const RETRY_MAX: Duration = Duration::from_secs(4);
 pub(super) struct Layout {
     pub(super) rows: Frame,
     pub(super) width: u16,
+    /// How many pixels of its text at 100% show.
     count: usize,
     /// How large its text is: the board's zoom times the note's content zoom, as if its tile were
     /// that much smaller.
@@ -45,16 +48,16 @@ impl Layout {
             return None;
         }
         let scale = zoom * content;
-        let line = PREVIEW_LINE * scale;
-        let count = whole_rows(text_room(frame.h, zoom), line).min(MAX_VISIBLE_ROWS);
+        let room = frame.h - 2. - (TILE_HEADER + TOP) * zoom;
+        let count = whole_rows(room, scale).min(MAX_VISIBLE);
         (count >= 1).then(|| Self {
             rows: Frame {
                 x: frame.x + 1.,
-                y: frame.y + 1. + (TILE_HEADER + PREVIEW_GAP) * zoom,
+                y: frame.y + 1. + (TILE_HEADER + TOP) * zoom,
                 w: frame.w - 2.,
-                h: count as f64 * line,
+                h: count as f64 * scale,
             },
-            width: ((frame.w / zoom - 18.) / content + 1e-6) as u16 & !3,
+            width: ((frame.w / zoom - 2. - 2. * SIDE) / content + 1e-6) as u16,
             count,
             scale,
         })
@@ -66,6 +69,8 @@ struct Content {
     whole: Option<Box<str>>,
     document: Arc<Document>,
     width: u16,
+    /// The fonts that it is wrapped for.
+    fonts: u32,
     rows: Vec<Row>,
     diagrams: Vec<DiagramState>,
     /// The diagram that is drawn now, and the number of that render.
@@ -80,7 +85,8 @@ impl Content {
     fn from_document(document: Document, width: u16) -> Self {
         let rows = document.wrap(width);
         let diagrams = document.diagrams(width).map(|_| DiagramState::Source).collect();
-        Self { whole: None, document: Arc::new(document), width, rows, diagrams, rendering: None }
+        let fonts = note_style::widths().version;
+        Self { whole: None, document: Arc::new(document), width, fonts, rows, diagrams, rendering: None }
     }
 
     fn reflow(&mut self) {
@@ -97,14 +103,14 @@ impl Content {
 
 /// The height of a tile `width` wide that shows all of the note at 100%, without a scroll.
 pub(super) fn fitting_height(markdown: &str, width: f64, diagrams: &Renderer) -> f64 {
-    let mut content = Content::new(markdown, (width.max(40.) - 18.) as u16 & !3);
+    let mut content = Content::new(markdown, (width.max(40.) - 2. - 2. * SIDE) as u16);
     if !content.diagrams.is_empty() {
         content.diagrams = content.document.diagrams(content.width)
             .map(|(source, width)| DiagramState::Shown(diagrams.render(source, width, Theme::Dark)))
             .collect();
         content.reflow();
     }
-    PREVIEW_HEIGHT - PREVIEW_LINE + row_count(&content.rows).max(1) as f64 * PREVIEW_LINE
+    TILE_HEADER + 2. * TOP + height(&content.rows).max(note_style::Style::of(NoteKind::Prose).line.into()) as f64
 }
 
 struct Prepared<'a> {
@@ -136,7 +142,7 @@ struct Entry {
     sample: u64,
     seen: u64,
     content: Option<Content>,
-    visible_rows: usize,
+    visible: usize,
     scale: f64,
     offset: f64,
     /// How far under its first row the row is that stays where it is as the rows get another size.
@@ -178,7 +184,7 @@ impl Entry {
             sample,
             seen,
             content: None,
-            visible_rows: 0,
+            visible: 0,
             scale: 1.,
             offset: 0.,
             held: 0.,
@@ -242,10 +248,12 @@ impl Entry {
             self.offset = content.document.row_of(top, content.width, &content.diagrams) as f64;
         }
         let held = std::mem::take(&mut self.held);
-        if content.width != layout.width || held != 0. {
-            let place = note_markdown::place(&content.rows, self.offset + held / (PREVIEW_LINE * self.scale));
-            if content.width != layout.width {
-                content.width = layout.width;
+        let set = (layout.width, note_style::widths().version);
+        let anew = (content.width, content.fonts) != set;
+        if anew || held != 0. {
+            let place = note_markdown::place(&content.rows, self.offset + held / self.scale);
+            if anew {
+                (content.width, content.fonts) = set;
                 content.rendering = None;
                 for state in &mut content.diagrams {
                     if let DiagramState::Shown(drawn) = state {
@@ -254,12 +262,12 @@ impl Entry {
                 }
                 content.reflow();
             }
-            self.offset = (note_markdown::row_at(&content.rows, place) - held / (PREVIEW_LINE * layout.scale)).max(0.);
+            self.offset = (note_markdown::row_at(&content.rows, place) - held / layout.scale).max(0.);
         }
-        self.visible_rows = layout.count;
+        self.visible = layout.count;
         self.scale = layout.scale;
         let rows = &content.rows;
-        let offset = self.offset.min(row_count(rows).saturating_sub(layout.count) as f64);
+        let offset = self.offset.min(last_top(rows, layout.count) as f64);
         if matches!(self.read, Read::Done) {
             self.offset = offset;
         }
@@ -268,9 +276,9 @@ impl Entry {
 
     fn scroll(&mut self, delta: f64) -> Scroll {
         let Some(content) = self.content.as_ref() else { return Scroll::Edge };
-        let max = row_count(&content.rows).saturating_sub(self.visible_rows) as f64;
+        let max = last_top(&content.rows, self.visible) as f64;
         let current = self.offset.min(max);
-        let next = (current + delta / self.scale).clamp(0., max);
+        let next = (current + delta * PREVIEW_LINE / self.scale).clamp(0., max);
         if next != current {
             self.offset = next;
             Scroll::Moved { repaint: next as usize != current as usize }
@@ -295,6 +303,8 @@ pub(super) struct NoteTiles {
     completion_frame: u64,
     waiting_for_slot: bool,
     entries: HashMap<String, Entry>,
+    /// The place that a note goes to once it is in view.
+    pending_top: Option<(String, usize)>,
     jobs: [Option<Job>; PARALLEL],
     mermaid: Arc<Renderer>,
     renders: usize,
@@ -318,7 +328,7 @@ impl NoteTiles {
             Read::Backoff { .. } => State::Failed("the note could not be read".into()),
             Read::Ready(_) | Read::Pending { .. } => State::LATE,
         };
-        (state, entry.content.as_ref().map_or(0, |content| row_count(&content.rows)))
+        (state, entry.content.as_ref().map_or(0, |content| height(&content.rows)))
     }
 
     /// The first row that shows.
@@ -364,7 +374,7 @@ impl NoteTiles {
                             fresh.read
                         };
                         *entry = Entry {
-                            content, visible_rows: entry.visible_rows, scale: entry.scale, offset: entry.offset, held: entry.held,
+                            content, visible: entry.visible, scale: entry.scale, offset: entry.offset, held: entry.held,
                             top: entry.top, read, ..fresh
                         };
                     }
@@ -421,15 +431,17 @@ impl NoteTiles {
             if self.scope.is_none() {
                 entry.read = Read::Done;
             }
+            entry.top = self.pending_top.take_if(|(id, _)| *id == object.id).map(|(_, top)| top);
             entry
         });
         entry.seen = self.frame;
         Some(entry)
     }
 
-    /// `draft` is its text that the board does not have yet, and which version of it that is.
+    /// `draft` is its text that the board does not have yet, and which version of it that is. Tab goes to
+    /// its links if it is `selected`.
     pub(super) fn observe(
-        &mut self, object: &BoardObject, draft: Option<(&str, u64)>, layout: Layout, cx: &Context<Viewer>,
+        &mut self, object: &BoardObject, draft: Option<(&str, u64)>, layout: Layout, selected: bool, cx: &Context<Viewer>,
     ) -> (Option<Div>, bool) {
         let (zoom, bar) = (layout.scale / object.content_zoom, !self.whole.contains(&object.id));
         if let Some((markdown, version)) = draft
@@ -454,9 +466,9 @@ impl NoteTiles {
         }
         let (preview, wanted) = self.prepare(object, layout);
         let body = preview.map(|preview| {
-            div().pt(pixels(PREVIEW_GAP * zoom)).child(note_markdown::paint(
+            div().pt(pixels(TOP * zoom)).child(note_markdown::paint(
                 preview.rows, preview.first, layout.count, layout.rows.h, [zoom, layout.scale].map(|zoom| zoom as f32),
-                bar, Some((&object.id, cx)),
+                bar, Some((&object.id, selected, cx)),
             ))
         });
         (body, wanted)
@@ -468,7 +480,7 @@ impl NoteTiles {
         let Some(layout) = Layout::new(whole(object), 1., content) else { return Small::Drawn };
         let loads = self.scope.is_some();
         if let Some(rows) = self.prepare(object, layout).0 {
-            let top = 1. + pen.whole(TILE_HEADER) + pen.whole(PREVIEW_GAP);
+            let top = 1. + pen.whole(TILE_HEADER) + pen.whole(TOP);
             note_markdown::draw_small(rows.rows, rows.first, layout.count, [1., top], content, pen);
         } else if object.preview().is_some() && !self.entries.contains_key(&object.id) {
             return Small::Waits(None);
@@ -628,10 +640,13 @@ impl NoteTiles {
     pub(super) fn hit(&self, object: &BoardObject, layout: Layout, [x, y]: [f64; 2], window: &Window) -> Option<Hit> {
         let (content, markdown) = self.shown(object)?;
         let first = self.entries[&object.id].offset as usize;
-        let row = first as f64 + (y - layout.rows.y) / (PREVIEW_LINE * layout.scale);
+        let y = first as f64 + (y - layout.rows.y) / layout.scale;
         // The space beside the text is the tile's, whatever its content zoom.
-        let x = (x - layout.rows.x - 8. * layout.scale / object.content_zoom) / layout.scale;
-        Some(content.document.hit(markdown, content.width, &content.diagrams, [x as f32, row as f32], window))
+        let x = (x - layout.rows.x - SIDE * layout.scale / object.content_zoom) / layout.scale;
+        Some(match content.document.hit(markdown, content.width, &content.diagrams, [x as f32, y as f32], window) {
+            Hit::Text(at, top) => Hit::Text(at, top - first as f32),
+            task => task,
+        })
     }
 
     /// The whole Markdown of `object`, if the board lists it or it was read.
@@ -648,20 +663,30 @@ impl NoteTiles {
     /// Whether all of the note shows.
     pub(super) fn shows_all(&self, id: &str) -> bool {
         self.entries.get(id).is_none_or(|entry| {
-            entry.content.as_ref().is_none_or(|content| row_count(&content.rows) <= entry.visible_rows)
+            entry.content.as_ref().is_none_or(|content| height(&content.rows) <= entry.visible)
         })
     }
 
-    /// Shows the note from the byte `top` of its Markdown on.
+    /// Shows the note from the byte `top` of its Markdown on, also one that was not in view yet.
     pub(super) fn show_from(&mut self, id: &str, top: usize) {
         if let Some(entry) = self.entries.get_mut(id) {
             entry.top = Some(top);
+        } else {
+            self.pending_top = Some((id.to_owned(), top));
         }
     }
 
     pub(super) fn scroll(&mut self, id: &str, rev: u64, delta: f64) -> Scroll {
         self.entries.get_mut(id).filter(|entry| entry.rev == rev)
             .map_or(Scroll::Edge, |entry| entry.scroll(delta))
+    }
+
+    /// The first pixel of its text that shows, how many do, and the most that the first can be, if it
+    /// scrolls.
+    pub(super) fn scrolled(&self, id: &str, rev: u64) -> Option<[f64; 3]> {
+        let entry = self.entries.get(id).filter(|entry| entry.rev == rev)?;
+        let most = last_top(&entry.content.as_ref()?.rows, entry.visible) as f64;
+        (most > 0. && !self.whole.contains(id)).then(|| [entry.offset.min(most), entry.visible as f64, most])
     }
 
     /// Has what is `y` pixels under the first row stay where it is as the note's text gets another size.
@@ -746,7 +771,7 @@ mod tests {
         assert!(matches!(tiles.scroll("obj_000", 1, 4.), Scroll::Moved { .. }));
         let under = |tiles: &NoteTiles, y: f64, scale: f64| {
             let entry = &tiles.entries["obj_000"];
-            note_markdown::place(&entry.content.as_ref().unwrap().rows, entry.offset + y / (PREVIEW_LINE * scale))
+            note_markdown::place(&entry.content.as_ref().unwrap().rows, entry.offset + y / scale)
         };
 
         // What is under the pointer.
@@ -798,7 +823,7 @@ mod tests {
         tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         assert!(!tiles.prepare(first, bounds).1);
         assert!(matches!(tiles.scroll(&first.id, 1, 70.), Scroll::Moved { .. }));
-        assert_eq!(tiles.entries[&first.id].offset, 70.);
+        assert_eq!(tiles.entries[&first.id].offset, 70. * PREVIEW_LINE);
 
         tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
         for object in rest {
@@ -932,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn a_width_bucket_reuses_rows_and_a_larger_bucket_rewraps() {
+    fn a_tile_as_wide_as_before_keeps_its_rows_and_a_wider_one_wraps_again() {
         let source = "Some words that will fit in fewer rows when there is more room.";
         let board = scene(source, 1, 1, "one");
         let note = &board.objects[0];
@@ -945,7 +970,7 @@ mod tests {
             (content.rows.as_ptr(), content.rows.len())
         };
         let before = rows(&tiles);
-        tiles.prepare(note, layout(91., 80.));
+        tiles.prepare(note, layout(90., 120.));
         assert_eq!(rows(&tiles), before);
         tiles.prepare(note, layout(330., 80.));
         assert!(rows(&tiles).1 < before.1);

@@ -47,6 +47,8 @@ const BROWSER: &str = "EASL_BROWSER";
 const IDLE: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(60) };
 const LAUNCH: Duration = Duration::from_secs(20);
 const CALL: Duration = Duration::from_secs(10);
+/// The same for a tile's own page, which nobody waits for: a busy machine takes its time.
+const PATIENT_CALL: Duration = Duration::from_secs(40);
 #[cfg(unix)]
 const CLOSE: Duration = Duration::from_secs(2);
 /// A lasting profile is written as its browser closes: a browser that is killed loses the last
@@ -57,7 +59,7 @@ const CLOSE_PROFILE: Duration = Duration::from_secs(10);
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const TAIL: usize = 256;
 /// The most pixels that a page is drawn with, live or still: a 4K display's.
-const PIXELS: f64 = 3840. * 2160.;
+pub(super) const PIXELS: f64 = 3840. * 2160.;
 /// The same of a picture that `view.render` gives, and the longest side that the browser draws whole.
 pub(super) const RENDERED: f64 = 32_000_000.;
 pub(super) const LONGEST: f64 = 16_384.;
@@ -68,9 +70,11 @@ const EVENT_BYTES: usize = 2 * MAX_MESSAGE;
 pub(super) const DRAWN: usize = 4;
 /// Pages beside those that are laid out or drawn at once for the hosts' calls.
 pub(super) const ASKED: usize = 2;
+/// Pages that run for the user, those that are ending included.
+pub(super) const LIVE: usize = 12;
 /// The calls that wait for the browser to read them, at most, and those of one page. The pages
-/// being drawn and the one in use all fit, so none fills another's part.
-const OUTGOING: usize = (DRAWN + ASKED + 1) * PAGE_OUTGOING + 128;
+/// being drawn and those that run all fit, so none fills another's part.
+const OUTGOING: usize = (DRAWN + ASKED + LIVE) * PAGE_OUTGOING + 128;
 const PAGE_OUTGOING: usize = 960;
 /// How far down a page is drawn: Swift's `RenderMath.maxContentExtent`.
 pub(super) const TALLEST: f64 = 20_000.;
@@ -457,6 +461,8 @@ struct Client {
     tabs: Mutex<Tabs>,
     /// None sends to it in a private browser.
     told: (Sender<Told>, Mutex<Option<Receiver<Told>>>),
+    /// A page that is set up and shows nothing yet, for the next one to begin with.
+    spare: Mutex<Spare>,
     lasting: bool,
     /// Closed to end the browser.
     end: Sender<()>,
@@ -533,6 +539,7 @@ impl Client {
             opening: Mutex::default(),
             tabs: Mutex::default(),
             told: (tell, Mutex::new(Some(told))),
+            spare: Mutex::default(),
             lasting,
             end,
             gone,
@@ -758,7 +765,11 @@ impl Client {
 }
 
 async fn settle(answer: Receiver<Answer>) -> Answer {
-    within(CALL, answer.recv()).await.ok_or(Fault::Slow)?.map_err(|_| Fault::Gone)?
+    settle_within(CALL, answer).await
+}
+
+async fn settle_within(limit: Duration, answer: Receiver<Answer>) -> Answer {
+    within(limit, answer.recv()).await.ok_or(Fault::Slow)?.map_err(|_| Fault::Gone)?
 }
 
 /// A browser that does not answer yet. It ends unless it becomes [`Started::ready`].
@@ -801,7 +812,7 @@ impl View {
         Self { size, scale, pixels: PIXELS }
     }
 
-    fn sides(self) -> [f64; 2] {
+    pub(super) fn sides(self) -> [f64; 2] {
         self.size.map(|side| side.round().clamp(1., TALLEST))
     }
 
@@ -844,6 +855,16 @@ pub(super) struct Page {
 enum Ends {
     Context(String),
     Target,
+}
+
+#[derive(Default)]
+enum Spare {
+    #[default]
+    None,
+    /// It is being made.
+    Coming,
+    /// It has no lease: it keeps no browser running.
+    There { session: String, context: Ends, frame: String, events: Receiver<Event> },
 }
 
 /// Runs before any script of the page, in the page's own world: the channel that Swift's web view
@@ -905,12 +926,49 @@ const WATCH: &str = r#"(() => {
 })()"#;
 
 impl Page {
-    /// Opens a blank page, set up and ready for [`Page::load`]. It may reach the hosts in `allow`.
-    pub(super) async fn open(lease: Lease, view: View, allow: Vec<String>) -> Result<Self> {
-        owned(Self::opened(lease, view, allow)).await
+    /// Opens a blank page, set up and ready for [`Page::load`]. It may reach the hosts in `allow`. The
+    /// spare one is for the user, who waits for theirs.
+    pub(super) async fn open(lease: Lease, view: View, allow: Vec<String>, spare: bool) -> Result<Self> {
+        owned(Self::opened(lease, view, allow, spare)).await
     }
 
-    async fn opened(lease: Lease, view: View, allow: Vec<String>) -> Result<Self> {
+    async fn opened(lease: Lease, view: View, allow: Vec<String>, spare: bool) -> Result<Self> {
+        if spare && allow.is_empty() {
+            let mut spare = lease.client.spare.lock().unwrap();
+            if matches!(&*spare, Spare::There { session, .. } if lease.client.pages.lock().unwrap().contains_key(session))
+                && let Spare::There { session, context, frame, events } = std::mem::take(&mut *spare)
+            {
+                drop(spare);
+                let page = Self { session, context: Mutex::new(Some(context)), frame, events, lease };
+                page.dress(view).for_each(|(method, params)| page.post(method, params));
+                return Ok(page);
+            }
+        }
+        Self::made(lease, view, &allow).await
+    }
+
+    /// Has a page ready for the next one that opens.
+    pub(super) fn prepare(&self) {
+        let Some(lease) = self.lease.again() else { return };
+        {
+            let mut spare = lease.client.spare.lock().unwrap();
+            if !matches!(*spare, Spare::None) {
+                return;
+            }
+            *spare = Spare::Coming;
+        }
+        smol::spawn(async move {
+            let client = lease.client.clone();
+            let made = Self::made(lease, View::new([800., 600.], None), &[]).await;
+            *client.spare.lock().unwrap() = made.map_or(Spare::None, |mut page| {
+                let context = page.context.get_mut().unwrap().take().expect("nothing closed it");
+                let events = std::mem::replace(&mut page.events, channel::bounded(1).1);
+                Spare::There { session: std::mem::take(&mut page.session), context, frame: std::mem::take(&mut page.frame), events }
+            });
+        }).detach();
+    }
+
+    async fn made(lease: Lease, view: View, allow: &[String]) -> Result<Self> {
         #[derive(Deserialize)]
         struct Context {
             #[serde(rename = "browserContextId")]
@@ -920,7 +978,7 @@ impl Page {
         // Every address goes to a proxy that is not there, but for the hosts that bypass it: the
         // page's own requests, its workers', its sockets' and its redirects' alike.
         let mut bypass = "<-loopback>".to_owned();
-        for host in &allow {
+        for host in allow {
             let bare = host.strip_prefix("*.");
             for host in bare.into_iter().chain([host.as_str()]) {
                 bypass.push(';');
@@ -948,7 +1006,7 @@ impl Page {
             target.as_object_mut().unwrap().remove(key);
         }
         client.post(None, "Target.createTarget", target);
-        let attached = within(CALL, attached.recv()).await;
+        let attached = within(PATIENT_CALL, attached.recv()).await;
         client.opening.lock().unwrap().remove(&context);
         let (send, events) = channel::bounded(EVENTS);
         let context = Mutex::new(Some(Ends::Context(context)));
@@ -1025,9 +1083,6 @@ impl Page {
     async fn set_up(&self, view: View) -> Result<()> {
         let channel = CHANNEL.replace("/*most*/", &PAYLOAD_BYTES.to_string())
             .replace("/*refused*/", &refused(0).replace("(0 ", "(${payload.length} "));
-        let color = crate::palette::resolve(crate::palette::TILE);
-        let scheme = if crate::palette::light() { "light" } else { "dark" };
-        let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift) & 0xff);
         let calls = [
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
@@ -1036,21 +1091,30 @@ impl Page {
             ("Fetch.enable", json!({"patterns": [
                 {"urlPattern": format!("{ORIGIN}/*")}, {"urlPattern": "*", "resourceType": "Document"},
             ]})),
-            ("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display)),
-            ("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": scheme}]})),
-            ("Emulation.setDefaultBackgroundColorOverride", json!({"color": {"r": r, "g": g, "b": b, "a": 1}})),
             ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
             ("Runtime.addBinding", json!({"name": "easlPost"})),
             ("Runtime.addBinding", json!({"name": "easlWatch", "executionContextName": "easl"})),
             ("Page.addScriptToEvaluateOnNewDocument", json!({"source": channel})),
             ("Page.addScriptToEvaluateOnNewDocument", json!({"source": WATCH, "worldName": "easl"})),
-            ("Runtime.runIfWaitingForDebugger", json!({})),
         ];
-        let answers = calls.map(|(method, params)| self.lease.client.send(Some(&self.session), method, params));
+        let answers: Vec<_> = calls.into_iter().chain(self.dress(view)).chain([("Runtime.runIfWaitingForDebugger", json!({}))])
+            .map(|(method, params)| self.send(method, params)).collect();
         for answer in answers {
-            settle(answer).await?;
+            settle_within(PATIENT_CALL, answer).await?;
         }
         Ok(())
+    }
+
+    /// Its size, and the colors that the app has now.
+    fn dress(&self, view: View) -> impl Iterator<Item = (&'static str, Value)> + use<> {
+        let color = crate::palette::resolve(crate::palette::TILE);
+        let scheme = if crate::palette::light() { "light" } else { "dark" };
+        let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift) & 0xff);
+        [
+            ("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display)),
+            ("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": scheme}]})),
+            ("Emulation.setDefaultBackgroundColorOverride", json!({"color": {"r": r, "g": g, "b": b, "a": 1}})),
+        ].into_iter()
     }
 
     /// Loads `path` of the page's origin.
@@ -1069,7 +1133,8 @@ impl Page {
     }
 
     pub(super) async fn call(&self, method: &str, params: Value) -> Answer {
-        self.lease.client.call(Some(&self.session), method, params).await
+        let own = matches!(*self.context.lock().unwrap(), Some(Ends::Context(_)));
+        settle_within(if own { PATIENT_CALL } else { CALL }, self.send(method, params)).await
     }
 
     /// A call that may take as long as it wants to. Its reply never comes, with an error, once the
@@ -1119,6 +1184,24 @@ impl Page {
         format["sendLastFrame"] = true.into();
         self.post("Page.stopScreencast", json!({}));
         self.post("Page.startScreencast", format);
+    }
+
+    /// The window that the page has for itself.
+    pub(super) async fn window(&self) -> Result<i64> {
+        #[derive(Deserialize)]
+        struct Window {
+            #[serde(rename = "windowId")]
+            id: i64,
+        }
+        let window = self.lease.call("Browser.getWindowForTarget", json!({"targetId": self.frame})).await?;
+        Ok(serde_json::from_str::<Window>(window.get()).map_err(|_| Fault::Gone)?.id)
+    }
+
+    /// Shows or hides `window`, the page's own. In a hidden one the page draws nothing, and its timers
+    /// hardly run.
+    pub(super) fn show(&self, window: i64, shown: bool) {
+        let state = if shown { "normal" } else { "minimized" };
+        self.lease.post("Browser.setWindowBounds", json!({"windowId": window, "bounds": {"windowState": state}}));
     }
 
     /// Ends the page at once, with all it could reach.
@@ -1183,19 +1266,40 @@ impl<'a> Shot<'a> {
     }
 }
 
+/// How long a page that got another size can still be drawn at one between the two, and how long the next
+/// frame of it takes then at most.
+pub(super) const RESIZED: Duration = Duration::from_millis(600);
+pub(super) const REDRAWN: Duration = Duration::from_millis(200);
+
+/// Whether `image` has one color all along its right and its bottom side, as that of a page has whose
+/// window is larger already.
+pub(super) fn bordered(image: &RenderImage) -> bool {
+    let sides = image.size(0);
+    let [w, h] = [sides.width.0, sides.height.0].map(|side| side.max(0) as usize);
+    let Some((pixels, corner)) = image.as_bytes(0).and_then(|bytes| Some((bytes.as_chunks::<4>().0, bytes.last_chunk::<4>()?))) else {
+        return false;
+    };
+    let [right, bottom] = [w, h].map(|side| side - (side / 50).clamp(1, side.max(1)));
+    pixels.chunks_exact(w).enumerate().all(|(y, row)| row[if y < bottom { right } else { 0 }..].iter().all(|pixel| pixel == corner))
+}
+
 pub(super) fn picture(json: &str, format: ImageFormat) -> Option<Arc<RenderImage>> {
     image(Shot::of(json)?.data, format, PIXELS)
 }
 
 /// The image in `data`, a file in base64, if it has no more than `most` pixels.
 pub(super) fn image(data: &str, format: ImageFormat, most: f64) -> Option<Arc<RenderImage>> {
-    let bytes = STANDARD.decode(data).ok()?;
-    let (w, h) = image::ImageReader::with_format(Cursor::new(&bytes), format).into_dimensions().ok()?;
+    decoded(&STANDARD.decode(data).ok()?, format, most)
+}
+
+/// The same of the file itself.
+pub(super) fn decoded(bytes: &[u8], format: ImageFormat, most: f64) -> Option<Arc<RenderImage>> {
+    let (w, h) = image::ImageReader::with_format(Cursor::new(bytes), format).into_dimensions().ok()?;
     // The browser rounds a page's sides up.
     if w == 0 || h == 0 || f64::from(w) * f64::from(h) > most * 1.02 {
         return None;
     }
-    let mut pixels = image::load_from_memory_with_format(&bytes, format).ok()?.into_rgba8();
+    let mut pixels = image::load_from_memory_with_format(bytes, format).ok()?.into_rgba8();
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -1377,7 +1481,8 @@ done"#;
         // Pages reach `http:` and local hosts only where the tile allows them, which the proxy
         // decides; the browser's own rules would refuse the ones that it does.
         "--allow-running-insecure-content",
-        "--disable-features=AutoupgradeMixedContent,LocalNetworkAccessChecks,MediaRouter,OptimizationHints,Translate",
+        "--disable-features=AutoupgradeMixedContent,LocalNetworkAccessChecks,MediaRouter,OptimizationHints,Translate,\
+         WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,WebUIOmniboxPopup",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     ];
 
@@ -1385,7 +1490,8 @@ done"#;
     /// answers that a browser with a window gives.
     const PROFILE_FLAGS: &[&str] = &[
         "--disable-blink-features=AutomationControlled",
-        "--disable-features=MediaRouter,OptimizationHints,Translate",
+        "--disable-features=MediaRouter,OptimizationHints,Translate,\
+         WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,WebUIOmniboxPopup",
         // No page gets the camera, the microphone or the screen. A denied permission alone leaves a
         // page that asks for the screen waiting for a picker that nobody sees.
         "--use-fake-ui-for-media-stream=deny",
@@ -1780,7 +1886,7 @@ mod tests {
         let client = lease.client.clone();
         smol::block_on(async {
             let view = View::new([100., 100.], None);
-            let open = smol::spawn(Page::open(lease, view, Vec::new()));
+            let open = smol::spawn(Page::open(lease, view, Vec::new(), false));
             let first = sent(&outgoing.recv().await.unwrap());
             assert_eq!(first["method"], "Target.createBrowserContext");
             open.cancel().await;
@@ -1929,7 +2035,12 @@ mod tests {
             within(Duration::from_secs(5), engine.stop()).await.expect("stopping waits for the browser to answer");
             assert!(!private.exists());
             assert_eq!(std::fs::read_to_string(profile.join("cookies")).unwrap(), "signed in");
-            assert!(lock.try_lock().is_ok(), "the profile stays taken");
+            // A child that another test forks meanwhile holds the lock too, until it starts its program.
+            within(Duration::from_secs(5), async {
+                while lock.try_lock().is_err() {
+                    Timer::after(Duration::from_millis(10)).await;
+                }
+            }).await.expect("the profile stays taken");
         });
     }
 
@@ -2014,7 +2125,7 @@ mod tests {
         smol::block_on(async {
             let view = View::new([200., 100.], Some(1.));
             let allow = vec![format!("127.0.0.1:{open}"), format!("127.0.0.1:{hop}")];
-            let page = Page::open(engine.lease(1.).await.unwrap(), view, allow).await.unwrap();
+            let page = Page::open(engine.lease(1.).await.unwrap(), view, allow, false).await.unwrap();
             serve(&page, "<p>page").await;
             for (port, reached) in [(open, true), (secret, false), (hop, false)] {
                 let fetched = page.evaluate(&format!("fetch('http://127.0.0.1:{port}/').then((r) => r.text(), () => 'refused')")).await.unwrap();
@@ -2057,7 +2168,7 @@ mod tests {
         smol::block_on(async {
             let open = async || {
                 let view = View::new([200., 100.], Some(1.));
-                let page = Page::open(engine.lease(1.).await.unwrap(), view, Vec::new()).await.unwrap();
+                let page = Page::open(engine.lease(1.).await.unwrap(), view, Vec::new(), false).await.unwrap();
                 serve(&page, "<p>page").await;
                 page
             };
@@ -2094,7 +2205,7 @@ mod tests {
         let engine = Engine::default();
         smol::block_on(async {
             let mut view = View::new([3000., 2200.], None);
-            let page = Page::open(engine.lease(2.).await.unwrap(), view, Vec::new()).await.unwrap();
+            let page = Page::open(engine.lease(2.).await.unwrap(), view, Vec::new(), false).await.unwrap();
             let html = "<body style='margin:0'><a id=out href='https://example.invalid/x' style='display:block;height:100px'>\
                 <button style='position:absolute;top:50px;width:90px;height:40px' onclick='pressed = 1'>x</button></a>";
             serve(&page, html).await;

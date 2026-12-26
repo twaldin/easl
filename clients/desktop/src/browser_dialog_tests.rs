@@ -65,7 +65,7 @@ fn login_focus_ime_editing_and_retry_do_not_disclose_the_password() {
         }).unwrap();
         any.update(cx, |_, window, cx| {
             window.draw(cx).clear(cx);
-            click(window, cx, 0., 202., 1);
+            click(window, cx, 0., 218., 1);
         }).unwrap();
         handle.update(cx, |viewer, window, cx| {
             let field = viewer.browsers.dialog().unwrap().prompt().unwrap();
