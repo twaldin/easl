@@ -306,7 +306,8 @@ fn columns(text: &str) -> usize {
 }
 
 /// Where the rows after the first begin that `text` takes `columns` wide, and how far those are set in:
-/// two columns more than the line. A row ends after a space if it can.
+/// two columns more than the line. A row ends after a space if it can. The spaces after its last word may
+/// go past its end, where nothing shows of them: a row begins with none.
 pub(in crate::viewer) fn wrap(text: &str, columns: usize) -> (Vec<usize>, usize) {
     let indent = text.len() - text.trim_start_matches(' ').len();
     let indent = (indent + 2).min(columns / 2);
@@ -318,7 +319,11 @@ pub(in crate::viewer) fn wrap(text: &str, columns: usize) -> (Vec<usize>, usize)
             used += 1 + usize::from(wide(c));
             // A row takes a character even if that is wider than the row.
             if used > room && at > 0 {
-                next = Some(row + space.unwrap_or(at));
+                next = Some(if begun && c == ' ' {
+                    text.len() - text[row + at..].trim_start_matches(' ').len()
+                } else {
+                    row + space.unwrap_or(at)
+                });
                 break;
             }
             // The spaces that a row begins with are not between its words.
@@ -327,7 +332,7 @@ pub(in crate::viewer) fn wrap(text: &str, columns: usize) -> (Vec<usize>, usize)
                 space = Some(at + 1);
             }
         }
-        let Some(next) = next else { return (starts, indent) };
+        let Some(next) = next.filter(|next| *next < text.len()) else { return (starts, indent) };
         starts.push(next);
         (row, room) = (next, columns - indent);
     }
@@ -452,12 +457,15 @@ mod tests {
             let rows: Vec<_> = [0].into_iter().chain(starts.clone()).zip(ends).map(|(from, to)| text[from..to].to_owned()).collect();
             assert_eq!(rows.concat(), text);
             for (at, row) in rows.iter().enumerate() {
-                assert!(super::columns(row) + if at == 0 { 0 } else { indent } <= columns, "{row:?} is wider than {columns}");
+                let shown = super::columns(row.trim_end());
+                assert!(shown + if at == 0 { 0 } else { indent } <= columns, "{row:?} is wider than {columns}");
             }
             (rows, indent)
         };
         assert_eq!(rows("    let a = one + two + three;", 16), (vec!["    let a = one ".into(), "+ two + ".into(), "three;".into()], 6));
         assert_eq!(rows("short", 16), (vec!["short".into()], 2));
+        assert_eq!(rows("let abcd  = one;", 8), (vec!["let abcd  ".into(), "= one;".into()], 2));
+        assert_eq!(rows("let abcd  ", 8).0.len(), 1);
         assert_eq!(rows(&"x".repeat(30), 12).0.len(), 3);
         rows(&"漢字".repeat(20), 9);
         rows("a bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 12);
