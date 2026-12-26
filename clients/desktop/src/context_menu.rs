@@ -393,7 +393,8 @@ impl Viewer {
         if !self.keyboard.is_focused(window) || key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
             return false;
         }
-        key.key == "menu" || key.key == "f10" && key.modifiers.shift && self.board_has_keys(window)
+        key.key == "menu" && !self.browsers.typing(self.selection.single())
+            || key.key == "f10" && key.modifiers.shift && self.board_has_keys(window)
     }
 
     pub(super) fn context_menu_from_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {

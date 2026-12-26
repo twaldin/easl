@@ -350,6 +350,20 @@ impl BrowserHost {
         self.tab(board, tile)?.live()
     }
 
+    pub(super) async fn clear_data(&self, name: Option<&str>) -> Result<(), Failure> {
+        let profile = self.0.profile(name)?;
+        let mut engine = profile.engine.lock().await;
+        let pages: Vec<_> = lock(&self.0.pages).values().filter_map(Weak::upgrade)
+            .filter(|live| Arc::ptr_eq(&live.profile, &profile)).collect();
+        for live in pages {
+            live.leave();
+        }
+        engine.stop().await;
+        let result = engine.clear_profile().await.map_err(refusal);
+        *engine = Engine::profile(profile.dir.clone());
+        result
+    }
+
     /// Ends every browser, and resolves once they have written their profiles.
     pub(super) fn stop(&self) -> impl Future<Output = ()> + use<> {
         let profiles: Vec<_> = lock(&self.0.profiles).values().cloned().collect();
@@ -3504,6 +3518,20 @@ impl Live {
             });
         }
         Err(Trouble::Changed.into())
+    }
+
+    pub(super) async fn pdf(&self) -> Result<Vec<u8>, Failure> {
+        #[derive(Deserialize)]
+        struct Printed<'a> {
+            #[serde(borrow)]
+            data: &'a str,
+        }
+        let printed = self.page.call("Page.printToPDF", json!({"printBackground": true, "preferCSSPageSize": true}))
+            .await.map_err(refusal)?;
+        smol::unblock(move || {
+            let print: Printed<'_> = serde_json::from_str(printed.get()).ok()?;
+            STANDARD.decode(print.data).ok().filter(|bytes| bytes.starts_with(b"%PDF-"))
+        }).await.ok_or_else(|| Failure::unavailable("The browser did not give a PDF."))
     }
 
     /// The page as it shows now, one pixel to a CSS pixel.

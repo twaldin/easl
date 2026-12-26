@@ -220,6 +220,17 @@ impl Engine {
         }).await
     }
 
+    /// Removes the browser's data after it has stopped, without removing its interprocess lock.
+    pub(super) async fn clear_profile(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let dir = self.0.profile.clone().ok_or(Fault::Gone)?;
+            smol::unblock(move || process::Profile::clear(&dir)).await.map_err(|error| Fault::Refused(error.to_string()))
+        }
+        #[cfg(not(unix))]
+        Err(Fault::Unsupported)
+    }
+
     /// Ends the browser for good, and resolves once its processes and files are gone.
     pub(super) fn stop(&self) -> impl Future<Output = ()> + use<> {
         let shared = self.0.clone();
@@ -1486,6 +1497,7 @@ fn key(event: &Value) -> Option<Value> {
         "\u{f72b}" => ("End".into(), 35, "End"),
         "\u{f729}" => ("Home".into(), 36, "Home"),
         "\u{f746}" => ("Insert".into(), 45, "Insert"),
+        "\u{f735}" => ("ContextMenu".into(), 93, "ContextMenu"),
         _ if let Some(number) = plain.chars().next().and_then(|key| (key as u32).checked_sub(0xf704)).filter(|&key| key < 12) => {
             const NAMES: [&str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
             let name = NAMES[number as usize];
@@ -1621,6 +1633,34 @@ done"#;
     impl Profile {
         /// Waits for a browser that still closes there.
         pub(super) fn open(dir: &Path, browser: &Path) -> io::Result<Self> {
+            let lock = Self::lock(dir)?;
+            // Sites that sign a user in until the browser closes mean the user's closing it, not
+            // that a tile was out of sight: the profile keeps those cookies, as Chrome does for
+            // someone who continues where they left off.
+            let settings = dir.join("Default/Preferences");
+            if !settings.exists() {
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("Default"))?;
+                fs::write(settings, r#"{"session":{"restore_on_startup":1}}"#)?;
+            }
+            Ok(Self { dir: dir.to_owned(), lock, agent: agent(browser) })
+        }
+
+        pub(super) fn clear(dir: &Path) -> io::Result<()> {
+            let _lock = Self::lock(dir)?;
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_name() != "easl.lock" {
+                    if entry.file_type()?.is_dir() {
+                        fs::remove_dir_all(entry.path())?;
+                    } else {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn lock(dir: &Path) -> io::Result<fs::File> {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("easl.lock"))?;
@@ -1635,15 +1675,7 @@ done"#;
                     Err(fs::TryLockError::Error(error)) => return Err(error),
                 }
             }
-            // Sites that sign a user in until the browser closes mean the user's closing it, not
-            // that a tile was out of sight: the profile keeps those cookies, as Chrome does for
-            // someone who continues where they left off.
-            let settings = dir.join("Default/Preferences");
-            if !settings.exists() {
-                fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("Default"))?;
-                fs::write(settings, r#"{"session":{"restore_on_startup":1}}"#)?;
-            }
-            Ok(Self { dir: dir.to_owned(), lock, agent: agent(browser) })
+            Ok(lock)
         }
     }
 
@@ -2181,6 +2213,26 @@ mod tests {
         client.tabs.lock().unwrap().making = 1;
         attached("MADE", None);
         assert!(told.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_one_profile_keeps_its_lock_and_the_other_profiles() {
+        use std::{fs, os::unix::fs::symlink};
+        let root = tempfile::tempdir().unwrap();
+        let own = root.path().join("own");
+        let other = root.path().join("other");
+        fs::create_dir_all(own.join("Default")).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(own.join("Default/Cookies"), "own cookie").unwrap();
+        fs::write(own.join("easl.lock"), "lock").unwrap();
+        fs::write(other.join("Cookies"), "other cookie").unwrap();
+        symlink(&other, own.join("link")).unwrap();
+        smol::block_on(Engine::profile(own.clone()).clear_profile()).unwrap();
+        assert_eq!(fs::read(own.join("easl.lock")).unwrap(), b"lock");
+        assert!(!own.join("Default").exists());
+        assert!(!own.join("link").is_symlink());
+        assert_eq!(fs::read(other.join("Cookies")).unwrap(), b"other cookie");
     }
 
     /// A browser that answers the first call and then dies fails what waits on it at once, and

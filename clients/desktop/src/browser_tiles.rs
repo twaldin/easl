@@ -1929,6 +1929,45 @@ impl Viewer {
         self.browsers.fallback_release(typing, "space");
     }
 
+    pub(super) fn selected_browser(&self) -> Option<&BoardObject> {
+        self.scene.as_ref()?.object(self.selection.single()?).filter(|object| object.kind == Kind::Browser)
+    }
+
+    pub(super) fn selected_browser_url(&self) -> Option<&str> {
+        self.selected_browser()?.full_text().filter(|url| super::context_menu::web(url))
+    }
+
+    pub(super) fn selected_browser_host(&self) -> Option<&BrowserHost> {
+        let tile = self.selected_browser()?;
+        self.browsers.host.as_ref().filter(|host| host.draws(tile.drawing_machine.as_deref()))
+    }
+
+    pub(super) fn selected_browser_page(&self) -> Option<std::sync::Arc<super::browser_host::Live>> {
+        let host = self.selected_browser_host()?;
+        host.live_page(self.browsers.place.as_ref()?, self.selection.single()?).filter(|live| !live.is_over() && !live.url().is_empty())
+    }
+
+    pub(super) fn clear_browser_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.selected_browser_host().cloned() else { return };
+        let name = self.selected_browser().and_then(|object| object.page.as_deref()?.profile.clone());
+        let label = name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or("Default");
+        let answer = self.ask_first("Clear browsing data?",
+            format!("This signs you out and clears site data and permissions in the “{label}” profile."),
+            "Clear", window, cx);
+        cx.spawn(async move |viewer, cx| {
+            if answer.recv().await.is_ok() {
+                let result = host.clear_data(name.as_deref()).await;
+                let _ = viewer.update(cx, |viewer, cx| {
+                    viewer.edits.notice = Some(match result {
+                        Ok(()) => "Browsing data cleared.".into(),
+                        Err(error) => format!("Could not clear browsing data: {}", error.message).into(),
+                    });
+                    cx.notify();
+                });
+            }
+        }).detach();
+    }
+
     pub(super) fn browser_typing(&self, window: &Window) -> Option<u64> {
         if self.drawer
             || !window.is_window_active()
@@ -2078,6 +2117,7 @@ fn key(stroke: &Keystroke, down: bool, repeat: bool) -> Option<Value> {
         "pageup" => (116, "\u{f72c}"),
         "pagedown" => (121, "\u{f72d}"),
         "insert" => (114, "\u{f746}"),
+        "menu" => (110, "\u{f735}"),
         "f1" => (122, "\u{f704}"),
         "f2" => (120, "\u{f705}"),
         "f3" => (99, "\u{f706}"),

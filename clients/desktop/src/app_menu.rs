@@ -60,11 +60,11 @@ mod table {
     pub const NEW: &[Section] =
         &[("", &[NewTerminal, NewNote, NewBrowser, NewHtml, OpenFileAsCode, ReviewChanges])];
     pub const GO: &[Section] = &[("", &[GoTo, Find, GoToNextNeedsYou])];
-    pub const APP: &[Section] = &[("", &[Settings, CheckForUpdates, Quit])];
+    pub const APP: &[Section] = &[("", &[Settings, CheckForUpdates, ClearBrowsingData, Quit])];
     pub const FILE: &[Section] = &[
         ("", &[OpenBoard, NewBoard, OpenBoardFolder, OpenRemote]),
         ("", &[ReviewBranch]),
-        ("", &[SaveAsPng, SaveNoteMarkdown]),
+        ("", &[SaveAsPng, SaveNoteMarkdown, OpenPageInBrowser, SavePagePdf]),
         ("", &[CloseTile, CloseBoard]),
         ("", &[Minimize, Close]),
     ];
@@ -154,7 +154,9 @@ pub(super) fn icon(action: Action) -> Option<Icon> {
         SelectAll | Ungroup => icons::DASHED,
         CopyAsImage => icons::IMAGE,
         CopyNoteMarkdown => icons::NOTE,
-        SaveAsPng | SaveNoteMarkdown | SendToBack => icons::UPDATE,
+        SaveAsPng | SaveNoteMarkdown | SavePagePdf | SendToBack => icons::UPDATE,
+        OpenPageInBrowser => icons::EXTERNAL,
+        ClearBrowsingData => icons::TRASH,
         BringToFront => icons::FRONT,
         MentionCurrent => icons::AT,
         Inspect => icons::INFO,
@@ -381,6 +383,13 @@ impl Viewer {
                 self.picture_selection(action == Action::SaveAsPng, window, cx);
             }
             Action::SaveNoteMarkdown if canvas => self.save_note_markdown(cx),
+            Action::OpenPageInBrowser => {
+                if let Some(url) = self.selected_browser_url() {
+                    cx.open_url(url);
+                }
+            }
+            Action::SavePagePdf => self.save_browser_pdf(cx),
+            Action::ClearBrowsingData => self.clear_browser_data(window, cx),
             Action::WritePrompt if self.drag.is_none() && !self.composer.focused() => {
                 if self.hide_board_chrome && self.scene.is_some() {
                     self.hide_board_chrome = false;
@@ -508,6 +517,9 @@ impl Viewer {
             Copy => self.scene.as_ref().is_some_and(|scene| super::canvas_clipboard::copies(scene, &self.selection)),
             CopyAsImage | SaveAsPng => some && crate::offscreen::DRAWS,
             CopyNoteMarkdown | SaveNoteMarkdown => one().is_some_and(|tile| tile.kind == Kind::Note),
+            OpenPageInBrowser => self.selected_browser_url().is_some(),
+            SavePagePdf => self.selected_browser_page().is_some(),
+            ClearBrowsingData => self.selected_browser_host().is_some(),
             CopyObjectIDs | Inspect | MentionCurrent => some,
             RemoveLastMention | ClearMentions => self.has_mentions(),
             Group | Ungroup => {
