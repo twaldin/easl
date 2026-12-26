@@ -165,6 +165,7 @@ pub(super) fn icon(action: Action) -> Option<Icon> {
         ExitGroup | LeaveTile => icons::QUIT,
         ClearAttention => icons::BELL,
         GoToDefinition => icons::ARROW,
+        OpenDefinitionInNewTile => icons::EXTERNAL,
         FindReferences => icons::SEARCH,
         ShowOutline => icons::LIST,
         FollowFiles => icons::LINK,

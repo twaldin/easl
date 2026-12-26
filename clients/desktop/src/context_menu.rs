@@ -160,7 +160,7 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
     match object.kind {
         Kind::Code if editable => {
             rows.rule();
-            for action in [GoToDefinition, FindReferences, ShowOutline] {
+            for action in [GoToDefinition, OpenDefinitionInNewTile, FindReferences, ShowOutline] {
                 rows.run(action);
             }
         }
@@ -477,7 +477,7 @@ mod tests {
     fn a_tile_has_the_items_of_its_kind() {
         let code = [object("code", json!({"path": "a.rs"}))];
         let rows = shown(&code, |facts| (facts.file, facts.copies) = (true, true));
-        for label in ["Edit Here", "Go to Definition", "Copy", "Duplicate", "Content Zoom", "Arrange", "Copy Object ID", "Delete"] {
+        for label in ["Edit Here", "Go to Definition", "Open Definition in New Tile", "Copy", "Duplicate", "Content Zoom", "Arrange", "Copy Object ID", "Delete"] {
             assert!(has(&rows, label), "{label}");
         }
         for label in ["Copy Text", "Color", "Fill", "Leave Tile"] {

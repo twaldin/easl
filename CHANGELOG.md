@@ -76,6 +76,7 @@ Each version's section is its GitHub release's notes.
 - One tile with a value of the wrong kind, such as a terminal whose `command` is text and not a list, no longer keeps its board from opening in Easl Desktop.
 - A terminal that starts on a very busy machine shows what it printed first, and no longer says that it belongs to another board. `easld` starts it properly where zmx gave up halfway.
 - A copy of a tile in Easl Desktop, pasted or duplicated, goes into the next free place as a new tile does. It lay on top of the original.
+- The right-click menu of a Code tile in Easl Desktop has **Open Definition in New Tile**.
 
 ## 0.3.14
 
