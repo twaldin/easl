@@ -4,7 +4,7 @@
 #[path = "go_to.rs"]
 mod go_to;
 
-use super::{ChromeTextSize, LIST_ROW, Viewer, chrome_heading, field, focus, list_row, modal, nav_history, no_rows, short_line};
+use super::{ChromeTextSize, LIST_ROW, PriorInput, Viewer, chrome_heading, field, focus, list_row, modal, nav_history, no_rows, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
 use crate::palette::{MUTED, rgb};
@@ -408,6 +408,14 @@ impl Find {
 
     pub(super) fn go_to_session(&self) -> Option<u64> {
         self.go_to.as_ref().map(|_| self.session)
+    }
+
+    /// The page that has the keys again once the user dismisses this.
+    pub(super) fn page_behind(&self) -> Option<u64> {
+        match self.go_to.as_ref()?.prior.as_ref()?.owner {
+            PriorInput::Browser(ticket) => Some(ticket),
+            _ => None,
+        }
     }
 
     /// Where the row leads.
@@ -865,9 +873,9 @@ impl Viewer {
     }
 
     fn install_find(&mut self, mut find: Find, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_tile(window, cx);
         find.session = self.answering.stretch();
         self.find = Some(find);
+        self.leave_tile(window, cx);
         self.space_down = false;
         self.drag = None;
         self.overlay_click = false;

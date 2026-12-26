@@ -1045,9 +1045,10 @@ impl Viewer {
     }
 
     /// The user goes from the page to something else. A video stops, and so does what they went to and
-    /// never came.
+    /// never came, unless they may dismiss what they went to and type on.
     pub(super) fn leave_page(&mut self) {
-        let left = |live: &&Live| live.video || live.used && live.loading;
+        let behind = self.find.as_ref().and_then(super::Find::page_behind);
+        let left = |live: &&Live| live.video || live.used && live.loading && behind != Some(live.ticket);
         for ticket in self.web.live.iter().filter(left).map(|live| live.ticket).collect::<Vec<_>>() {
             self.end_page(ticket);
         }
@@ -1652,6 +1653,32 @@ mod tests {
                     assert_eq!(looks.try_recv().is_ok(), asks, "at revision {rev}");
                 }
                 assert!(viewer.web.jobs[0].cancel.is_some(), "a tile that only moved is never drawn");
+            }).unwrap();
+        });
+    }
+
+    /// A page that is still starting has the keys again when Go to over it is dismissed, and ends when the user
+    /// goes elsewhere.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_that_is_starting_waits_behind_go_to() {
+        use super::super::browser_tiles::{LOCAL, tests::with_page};
+        with_page(|cx, handle, _events| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.web.link = Some(Link::Socket("/nonexistent/easl.sock".into()));
+                viewer.selection.select("obj_page");
+                viewer.sync_web(window);
+                let opening = viewer.browsers.occupy(LOCAL, viewer.scene.as_ref().unwrap().object("obj_page").unwrap());
+                viewer.web.live = vec![live(opening.ticket, viewer.web.place.clone().unwrap(), [1.; 2])];
+                viewer.browsers.type_in(opening.ticket);
+                assert!(viewer.open_go_to(window, cx));
+                assert!(!viewer.browsers.typing(Some("obj_page")), "the page types beside Go to");
+                assert!(viewer.find_key(&gpui::Keystroke::parse("escape").unwrap(), false, window, cx));
+                assert!(viewer.browsers.typing(Some("obj_page")), "the next key goes to the board");
+                assert!(viewer.open_go_to(window, cx));
+                viewer.find = None;
+                viewer.leave_tile(window, cx);
+                assert!(viewer.web.live.is_empty(), "a page that never came goes on without its user");
             }).unwrap();
         });
     }
