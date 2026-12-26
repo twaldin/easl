@@ -69,6 +69,7 @@ Each version's section is its GitHub release's notes.
 - The color bar of Easl Desktop shows the color and the fill of the drawing that is selected.
 - A browser tile in Easl Desktop shows its page also on a board that is zoomed out from the start. It stayed empty until you zoomed in.
 - An HTML tile in Easl Desktop is sharp past 100% zoom.
+- One tile with a value of the wrong kind, such as a terminal whose `command` is text and not a list, no longer keeps its board from opening in Easl Desktop.
 
 ## 0.3.14
 

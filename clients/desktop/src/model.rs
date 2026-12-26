@@ -646,9 +646,7 @@ impl<'de> Deserialize<'de> for BoardObject {
         }
         let props: Props<'_> =
             parse_object(props.get().as_bytes()).map_err(<D::Error as de::Error>::custom)?;
-        let (title, preview, archived, ink) = props
-            .display(&kind)
-            .map_err(<D::Error as de::Error>::custom)?;
+        let (title, preview, archived, ink) = props.display(&kind);
         #[cfg(feature = "viewer")]
         let problem = props.problem(&kind, preview.as_deref(), || {
             matches!(parse(created_by), Some(Creator::Agent { .. }))
@@ -1137,45 +1135,26 @@ impl Props<'_> {
         }
     }
 
-    fn display(
-        &self,
-        kind: &Kind,
-    ) -> serde_json::Result<(Option<String>, Option<String>, bool, bool)> {
-        fn read<T: DeserializeOwned>(value: Option<&RawValue>) -> serde_json::Result<Option<T>> {
-            value
-                .map(|value| serde_json::from_str(value.get()))
-                .transpose()
-        }
-
-        let title: Option<String> = match kind {
-            Kind::Terminal => read(self.title.or(self.name))?,
-            Kind::Image | Kind::Video => read(self.title.or(self.path))?,
-            Kind::Code => read(self.path)?,
-            Kind::Browser => match read::<String>(self.title)?.filter(|title| !title.is_empty()) {
-                Some(title) => Some(title),
-                None => read(self.page_title)?,
-            },
-            Kind::Note
-            | Kind::Html
-            | Kind::Changes
-            | Kind::Diagram
-            | Kind::Group => read(self.title)?,
+    /// The title, the preview, whether it is archived, and whether it is ink. A malformed value is left out:
+    /// one tile of an agent never keeps the board from opening.
+    fn display(&self, kind: &Kind) -> (Option<String>, Option<String>, bool, bool) {
+        let title = match kind {
+            Kind::Terminal => text(self.title.or(self.name)),
+            Kind::Image | Kind::Video => text(self.title.or(self.path)),
+            Kind::Code => text(self.path),
+            Kind::Browser => text(self.title).filter(|title| !title.is_empty()).or_else(|| text(self.page_title)),
+            Kind::Note | Kind::Html | Kind::Changes | Kind::Diagram | Kind::Group => text(self.title),
             _ => None,
         };
-        let preview: Option<String> = match kind {
-            Kind::Note => read(self.markdown)?,
-            Kind::Question => read(self.question)?,
-            Kind::Terminal => read::<Vec<String>>(self.command)?.map(|args| args.join(" ")),
+        let preview = match kind {
+            Kind::Note => text(self.markdown),
+            Kind::Question => text(self.question),
+            Kind::Terminal => parse::<Vec<String>>(self.command).map(|args| args.join(" ")).or_else(|| text(self.command)),
             _ => None,
         };
-        let archived = *kind == Kind::Question && read(self.archived)?.unwrap_or(false);
-        let ink = *kind == Kind::Shape && read::<String>(self.kind)?.as_deref() == Some("ink");
-        Ok((
-            title.filter(|s| !s.is_empty()),
-            preview.filter(|s| !s.is_empty()),
-            archived,
-            ink,
-        ))
+        let archived = *kind == Kind::Question && parse(self.archived).unwrap_or(false);
+        let ink = *kind == Kind::Shape && text(self.kind).as_deref() == Some("ink");
+        (title.filter(|s| !s.is_empty()), preview.filter(|s| !s.is_empty()), archived, ink)
     }
 
     /// A question's asker, options and expiry, open or not, or a terminal's agent identity.
@@ -6282,7 +6261,11 @@ mod tests {
                 [0., 0., 9., 9.],
                 json!({"from": "a", "to": [1]}),
             ),
+            object("obj_shell", "terminal", [0., 0., 99., 99.], json!({"command": "make test", "title": 7})),
+            object("obj_note", "note", [0., 0., 99., 99.], json!({"markdown": ["a"], "title": {}})),
         ]);
+        assert_eq!(find(&scene, "obj_shell").preview(), Some("make test"));
+        assert_eq!(find(&scene, "obj_note").own_title(), None);
         assert_eq!(find(&scene, "obj_code").body(), None);
         assert_eq!(
             find(&scene, "obj_changes").body().unwrap().lines.as_ref(),
