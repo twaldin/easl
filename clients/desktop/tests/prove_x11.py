@@ -1057,8 +1057,8 @@ def prove_fidelity(box, display, viewer, endpoint, receipt):
             gray = image.crop((0, 0, window.width, window.canvas_height))
             x, y, w, h = tile("obj_ask")
             gray.paste(COLORS["body"], (x - 6, y - 6, x + w + 6, y + h + 6))
-            x, y, *_ = tile("obj_code")
-            gray.paste(COLORS["header"], (x + 1, y + 1, x + 28, y + round(TILE_HEADER * min(zoom, 1)) - 1))
+            x, y, w, h = tile("obj_code")
+            gray.paste(COLORS["body"], (x + 1, y + 1, x + w // 5, y + h // 3))
             if count := tinted(gray, (0, 0, *gray.size)):
                 problems.append(f"{count} canvas pixels are tinted")
 
@@ -12229,7 +12229,7 @@ os.execv(argv[0], argv)
             diagnostic = "Terminal session belongs to another Easl board, instance, or tile"
 
             def refusal_frame(name, *, selected=False):
-                body = (x + 4, y + TILE_HEADER, x + w - 4, y + TILE_HEADER + 40)
+                body = (x + 4, y + h // 2 - 50, x + w - 4, y + h // 2)
 
                 def check(image):
                     error = terminal_caption_error(image, body, diagnostic)
