@@ -455,6 +455,7 @@ struct Client {
     next: AtomicU64,
     calls: Mutex<HashMap<u64, Sender<Answer>>>,
     pages: Mutex<HashMap<String, Inbox>>,
+    frames: Mutex<Vec<Subframe>>,
     /// Browser contexts whose page has not attached yet.
     opening: Mutex<HashMap<String, Sender<Attached>>>,
     /// The same for the pages of a lasting profile, which are all in one context.
@@ -486,10 +487,19 @@ struct Attached {
     target: TargetInfo,
 }
 
+#[derive(Clone)]
+pub(super) struct Subframe {
+    parent: String,
+    session: String,
+    frame: String,
+}
+
 #[derive(Deserialize)]
 struct TargetInfo {
     #[serde(rename = "targetId")]
     id: String,
+    #[serde(rename = "type", default)]
+    kind: String,
     #[serde(rename = "openerId")]
     opener: Option<String>,
     #[serde(rename = "browserContextId")]
@@ -536,6 +546,7 @@ impl Client {
             next: AtomicU64::new(1),
             calls: Mutex::default(),
             pages: Mutex::default(),
+            frames: Mutex::default(),
             opening: Mutex::default(),
             tabs: Mutex::default(),
             told: (tell, Mutex::new(Some(told))),
@@ -653,6 +664,19 @@ impl Client {
         }
         let (Some(method), Some(params)) = (message.method, message.params) else { return };
         if let Some(session) = message.session {
+            if method == "Target.attachedToTarget"
+                && let Ok(attached) = serde_json::from_str::<Attached>(params.get())
+                && attached.target.kind == "iframe"
+            {
+                self.frames.lock().unwrap().push(Subframe { parent: session, session: attached.session, frame: attached.target.id });
+                return;
+            }
+            if method == "Target.detachedFromTarget"
+                && let Ok(detached) = serde_json::from_str::<Detached>(params.get())
+            {
+                self.drop_frames(&detached.session);
+                return;
+            }
             // A web page may log all day, and nobody here reads it.
             if self.lasting && matches!(&*method, "Runtime.consoleAPICalled" | "Runtime.exceptionThrown") {
                 return;
@@ -681,6 +705,7 @@ impl Client {
         } else if method == "Target.detachedFromTarget"
             && let Ok(detached) = serde_json::from_str::<Detached>(params.get())
         {
+            self.drop_frames(&detached.session);
             // Its last event says that the page itself is gone: one that says too much ends without.
             if let Some(page) = self.pages.lock().unwrap().remove(&detached.session) {
                 page.put(method, params);
@@ -688,6 +713,25 @@ impl Client {
         } else if self.lasting && method.starts_with("Browser.download") {
             let held = Budget::new(0).share();
             let _ = self.told.0.try_send(Told::Event(Event { method, params: params.to_owned(), _held: held }));
+        }
+    }
+
+    fn drop_frames(&self, session: &str) {
+        let frames = &mut *self.frames.lock().unwrap();
+        if frames.is_empty() { return; }
+        let mut removed = vec![session.to_owned()];
+        let mut at = 0;
+        while let Some(parent) = removed.get(at).cloned() {
+            let mut index = 0;
+            while index < frames.len() {
+                if frames[index].session == parent || frames[index].parent == parent {
+                    let frame = frames.remove(index);
+                    if frame.session != parent { removed.push(frame.session); }
+                } else {
+                    index += 1;
+                }
+            }
+            at += 1;
         }
     }
 
@@ -762,6 +806,12 @@ impl Client {
     async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Answer {
         settle(self.send(session, method, params)).await
     }
+}
+
+fn frame_tracking(enabled: bool) -> Value {
+    let mut params = json!({ "autoAttach": enabled, "waitForDebuggerOnStart": false, "flatten": true });
+    if enabled { params["filter"] = json!([{"type": "iframe"}]); }
+    params
 }
 
 async fn settle(answer: Receiver<Answer>) -> Answer {
@@ -1141,6 +1191,49 @@ impl Page {
     /// browser is gone.
     pub(super) fn send(&self, method: &str, params: Value) -> Receiver<Answer> {
         self.lease.client.send(Some(&self.session), method, params)
+    }
+
+    pub(super) async fn subframes(&self) -> Vec<Subframe> {
+        // The attach events for its current children precede the reply.
+        if self.call("Target.setAutoAttach", frame_tracking(true)).await.is_err() {
+            return Vec::new();
+        }
+        let children = |parent: &str, found: &mut Vec<Subframe>| {
+            found.extend(self.lease.client.frames.lock().unwrap().iter().filter(|frame| frame.parent == parent).cloned());
+        };
+        let mut found = Vec::new();
+        children(&self.session, &mut found);
+        let mut next = 0;
+        while let Some(frame) = found.get(next) {
+            // A cross-origin frame can itself contain another out-of-process frame.
+            self.call_frame(frame, "Target.setAutoAttach", frame_tracking(true)).await;
+            let session = frame.session.clone();
+            children(&session, &mut found);
+            next += 1;
+        }
+        found
+    }
+
+    pub(super) fn release_subframes(&self) {
+        self.post("Target.setAutoAttach", frame_tracking(false));
+    }
+
+    pub(super) async fn frame_world(&self, frame: &Subframe) -> Option<i64> {
+        let result = self.call_frame(frame, "Page.createIsolatedWorld",
+            json!({"frameId": frame.frame, "worldName": "easl-find"})).await?;
+        result["executionContextId"].as_i64()
+    }
+
+    pub(super) async fn eval_frame(&self, frame: &Subframe, context: i64, expression: &str) -> Option<Value> {
+        let mut result = self.call_frame(frame, "Runtime.evaluate",
+            json!({"contextId": context, "expression": expression, "returnByValue": true, "silent": true})).await?;
+        let value = result["result"]["value"].take();
+        value.is_object().then_some(value)
+    }
+
+    async fn call_frame(&self, frame: &Subframe, method: &str, params: Value) -> Option<Value> {
+        let reply = settle(self.lease.client.queue(Some(&frame.session), method, params, None)).await.ok()?;
+        serde_json::from_str(reply.get()).ok()
     }
 
     /// The browser that has it.

@@ -6,6 +6,7 @@ and receipt.json."""
 
 import argparse
 from contextlib import ExitStack, suppress
+from copy import copy
 import http.server
 import json
 import os
@@ -23,6 +24,20 @@ from urllib.parse import parse_qs, urlparse
 sys.dont_write_bytecode = True
 
 PORTAL, PICKER = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+
+FIND_PAGE = """<!doctype html><title>Find proof</title>
+<body style="font:20px sans-serif;margin:24px;background:#fff;color:#111">
+<input id=search-outside-bar aria-label="Page input">
+<p id=first-match style="color:teal">Find this review</p>
+<iframe id=near src=/find-frame></iframe>
+<p id=last-match style="margin-top:900px">The other review</p>
+<iframe id=far src="http://localhost:PORT/find-frame"></iframe>
+<script>
+window.foundFar = {};
+addEventListener('message', event => {
+  if (event.source === document.getElementById('far').contentWindow) window.foundFar = event.data;
+});
+</script>"""
 
 
 def file_picker(answer, ready):
@@ -104,6 +119,12 @@ WANTED = """(async () => {
 })()"""
 PAGES = {
     "/": HOME_PAGE,
+    "/find-frame": """<!doctype html><p>Frame review</p><script>
+setInterval(() => parent.postMessage({
+  all: CSS.highlights.get('easl-find-all')?.size ?? 0,
+  active: CSS.highlights.get('easl-find-current')?.size ?? 0,
+}, '*'), 90);
+</script>""",
     # It tells its site whether the browser believes that its user pressed something.
     "/user": "<!doctype html><title>User</title><button id=press>Press</button><script>"
              "setInterval(() => fetch('/pressed-' + navigator.userActivation.hasBeenActive), 50)</script>",
@@ -152,6 +173,8 @@ class Site(http.server.BaseHTTPRequestHandler):
         if path == "/report.txt":
             return self.answer("Three orders.\n", "application/octet-stream",
                                (("Content-Disposition", 'attachment; filename="report.txt"'),))
+        if path == "/find":
+            return self.answer(FIND_PAGE.replace("PORT", str(self.server.server_port)))
         if path in PAGES:
             return self.answer(PAGES[path])
         self.answer("missing", code=404)
@@ -280,6 +303,83 @@ def types(proof, tile):
     proof.browse("wait", tile, "--selector", "#sign")
     proof.passed("user_types", posted=Site.posts[-1])
 
+
+def finds_in_page(proof, tile, site):
+    """Find reaches a long page and both kinds of frame; Esc leaves its form alone."""
+    proof.browse("navigate", tile, "--url", f"{site}find")
+    proof.browse("wait", tile, "--load_state", "complete")
+    proof.press(tile, "#search-outside-bar")
+    proof.key("ctrl+f")
+    proof.type("review")
+    def marks():
+        return proof.eval(tile, """[
+          CSS.highlights.get('easl-find-all')?.size ?? 0,
+          near.contentWindow.CSS.highlights.get('easl-find-all')?.size ?? 0,
+          foundFar.all ?? 0
+        ]""")
+    proof.wait("the browser marked every match, across origins", lambda: require((got := marks()) == [2, 1, 1], str(got)), 20)
+    proof.shot("find-in-page")
+    proof.key("shift+Return")
+    proof.wait("previous wraps to the cross-origin frame", lambda: require(proof.eval(tile, "foundFar.active") == 1, "not the last match"))
+    proof.key("Return")
+    proof.wait("next wraps back to the top", lambda: require(proof.eval(tile, "scrollY") < 100, "did not return"))
+    proof.key("Return", "Return")
+    proof.wait("next goes to the match down the page", lambda: require(proof.eval(tile, "scrollY") > 500, "did not scroll"))
+    proof.key("Escape")
+    proof.wait("Escape removes the marks", lambda: require((got := marks()) == [0, 0, 0], str(got)))
+    proof.type("page input")
+    proof.wait("the page has its keys again", lambda: require(
+        proof.eval(tile, "document.querySelector('input').value") == "page input", "input lost its keys"))
+    proof.eval(tile, "window.scrollTo(0, 0)")
+    inspects_element(proof, tile)
+    proof.browse("navigate", tile, "--url", site)
+    proof.browse("wait", tile, "--selector", "#sign")
+    proof.passed("find_in_page", matches=4, frames=2)
+
+def inspects_element(proof, tile):
+    """The tile menu opens an inspector of the actual element under the pointer."""
+    window = proof.window
+    x, y = proof.spot(tile, "#first-match")
+    window.xdo("mousemove", "--window", window.id, x, y, "keydown", "Shift", "click", 3, "keyup", "Shift")
+    image = proof.box.scratch / "inspect-menu.png"
+
+    def menu_row():
+        window.capture().save(image)
+        tsv = proof.box.run("tesseract", image, "stdout", "--psm", "11", "tsv").stdout.decode()
+        for row in tsv.splitlines():
+            cols = row.split("\t")
+            if len(cols) == 12 and cols[-1] == "Inspect":
+                x, y, width, height = map(int, cols[6:10])
+                return x + width // 2, y + height // 2
+        require(False, "Inspect Element did not appear")
+
+    x, y = proof.wait("Inspect Element in the tile menu", menu_row, 20)
+    window.xdo("mousemove", "--window", window.id, x, y, "click", 1)
+
+    def inspector_ids():
+        return proof.box.run("xdotool", "search", "--onlyvisible", "--all", "--pid", str(window.process.pid),
+                             "--name", "^Web Inspector$", env=window.env).stdout.split()
+
+    def inspector_window():
+        found = inspector_ids()
+        require(len(found) == 1, f"web inspector window not visible: {found}")
+        return found[0].decode()
+
+    inspector = copy(window)
+    inspector.id = proof.wait("the inspector window", inspector_window)
+    geometry = dict(line.split("=", 1) for line in inspector.xdo("getwindowgeometry", "--shell", inspector.id).decode().splitlines()[1:])
+    inspector.width, inspector.height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
+    captured = proof.box.out / "web-inspector.png"
+    quiet(inspector.process)
+    inspector.capture().save(captured)
+    text = proof.box.run("tesseract", captured, "stdout", "--psm", "11").stdout.decode()
+    require("Find this review" in text and "Computed" in text, f"inspector did not show the element: {text}")
+    proof.receipt["frames"].append(captured.name)
+    inspector.xdo("windowfocus", "--sync", inspector.id)
+    inspector.xdo("key", "Escape")
+    proof.wait("Escape closes only the inspector", lambda: require(not inspector_ids(), "inspector is still open"))
+    window.xdo("windowfocus", "--sync", window.id)
+    proof.passed("inspect_element", target="first-match")
 
 def signs_in(proof, tile):
     """A login in a pop-up: a tile of its own beside the page, which hears from it and closes with it."""
@@ -598,6 +698,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
             proof.key("ctrl+9")
             quiet_enough(proof)
             types(proof, tile)
+            finds_in_page(proof, tile, site)
             signs_in(proof, tile)
             files(proof, tile)
             answers(proof, tile)

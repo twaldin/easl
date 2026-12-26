@@ -85,6 +85,7 @@ fn page(host: &BrowserHost, profile: Option<&str>) -> (Arc<Live>, Receiver<web_e
         cast: Mutex::default(),
         fresh: Signal::default(),
         questions: Mutex::default(),
+        search: AsyncMutex::default(),
         left: OnceLock::new(),
         over: channel::bounded(1),
     };

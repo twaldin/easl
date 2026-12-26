@@ -23,6 +23,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "browser_find.rs"]
+mod browser_find;
+#[path = "browser_inspector.rs"]
+mod browser_inspector;
+
 const STREAMS: usize = 4;
 /// The slots after the host's streams are for the HTML tiles and the video that run, and for those before
 /// them that are still ending.
@@ -73,6 +78,7 @@ pub(super) struct Browsers {
     /// Which machines draw is known since the board opened.
     drawers_known: bool,
     typing: Option<u64>,
+    find: Option<browser_find::Find>,
     /// The page that the pointer is over.
     over: Option<u64>,
     /// The viewer's own page ended under the user's typing, and they have not clicked or pressed Esc since.
@@ -999,6 +1005,11 @@ impl Browsers {
         }
     }
 
+    fn own_page(&self, ticket: u64) -> Option<Arc<super::browser_host::Live>> {
+        if !self.is_own(ticket) { return None; }
+        self.host.as_ref()?.live_page(self.place.as_ref()?, &self.active(ticket)?.id)
+    }
+
     pub(super) fn typing_ticket(&self, single: Option<&str>) -> Option<u64> {
         let ticket = self.typing?;
         (self.active(ticket).map(|job| job.id.as_str()) == single && single.is_some())
@@ -1035,6 +1046,7 @@ impl Browsers {
     }
 
     pub(super) fn blur(&mut self) -> bool {
+        self.find = None;
         self.stray = false;
         self.fallback_releases.clear();
         #[cfg(target_os = "linux")]

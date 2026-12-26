@@ -31,6 +31,7 @@ struct Facts<'a> {
     file: bool,
     /// What Mention adds to the prompt.
     mention: Option<&'a super::point_at::Asked>,
+    inspect: Option<[f64; 2]>,
     /// A node of a call graph is picked, and what is behind it can be shown or hidden.
     node: bool,
     opens: Option<(Opens, bool)>,
@@ -181,6 +182,10 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
             if live {
                 rows.run(ReloadPage);
                 rows.add("Edit Address", Does::Run(Address));
+                if let Some(point) = facts.inspect {
+                    let id = object.id.clone();
+                    rows.call("Inspect Element", move |viewer, _, cx| viewer.inspect_browser(&id, point, cx)).icon(icons::CODE);
+                }
             }
             if object.full_text().is_some_and(web) {
                 rows.add("Open in Browser", Does::OpenPage).icon(icons::EXTERNAL);
@@ -402,6 +407,7 @@ impl Viewer {
             text: one.is_some_and(|object| self.selected_text(object).is_some()),
             pastes: one.is_some_and(|object| self.camera.zoom() >= BODY_ZOOM && self.terminals.takes_keys(&object.id)),
             file: file.is_some(),
+            inspect: one.filter(|object| object.kind == Kind::Browser).and_then(|object| self.browser_inspection_point(object, aim)),
             node: self.node_place().is_some(),
             opens: self.node_opens(),
             copies: !board && super::canvas_clipboard::copies(scene, &self.selection),

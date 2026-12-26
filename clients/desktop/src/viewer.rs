@@ -3783,6 +3783,9 @@ impl Viewer {
                 || action.is_some_and(Action::acts_from_tile)
                 || matches!(action, Some(Action::Address | Action::ReloadPage))
                     && self.browser_typing(window).is_some();
+            if self.browser_find_key(event, held, action == Some(Action::Find), window, cx) {
+                return;
+            }
             // The physical editing chords still belong to the tile after a canvas rebind.
             if (!tile_command || Replay::shortcut(key).is_some())
                 && (self.terminal_key(event, held, window, cx) || self.browser_key(event, held, window, cx))
@@ -5838,6 +5841,7 @@ impl Viewer {
                     notice: notice.filter(|_| shows_body).map(|notice| notice.draw(object, frame, zoom, chrome, cx)),
                 }, window)
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
+                    .children(self.browser_find_bar(object, frame, zoom, cx))
                     .children(line)
                     .into_any_element())
             };
