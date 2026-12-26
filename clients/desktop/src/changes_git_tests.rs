@@ -991,9 +991,15 @@ fn a_conflict_a_filter_and_a_locked_index_are_refused() {
 
     repo.write("a.txt", "edited\n");
     let model = repo.model();
-    fs::write(repo.path(".git/index.lock"), "").unwrap();
+    let lock = repo.path(".git/index.lock");
+    fs::write(&lock, "").unwrap();
     assert_eq!(repo.act(&model, "a.txt", Some(0), Action::Stage).unwrap_err(), Refused::Locked);
-    fs::remove_file(repo.path(".git/index.lock")).unwrap();
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        fs::remove_file(lock).unwrap();
+    });
+    repo.act(&model, "a.txt", Some(0), Action::Stage).expect("it waits for one that only reads");
+    reader.join().unwrap();
 
     repo.commit("ours");
     repo.git(&["checkout", "-q", "-b", "other", "HEAD~1"]);

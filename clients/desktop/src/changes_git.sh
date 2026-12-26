@@ -411,10 +411,16 @@ publish_index() {
   case $old_index in - | '') ;; *) git cat-file blob "${old_index#* }" >"$keep/old" || quit failed ;; esac
   in_time
   [ ! -L "$dir/index" ] || quit failed
-  if ! (set -C && : >"$dir/index.lock") 2>/dev/null; then
-    [ -e "$dir/index.lock" ] && quit locked
-    quit failed
-  fi
+  # Even a `git diff`, such as the tile's own, holds the lock for a moment to note the times of files.
+  tries=10
+  until (set -C && : >"$dir/index.lock") 2>/dev/null; do
+    tries=$((tries - 1))
+    if [ $tries = 0 ]; then
+      [ -e "$dir/index.lock" ] && quit locked
+      quit failed
+    fi
+    sleep 0.1
+  done
   lock=$dir/index.lock
   unmoved && { [ -n "$index_only" ] || [ "$(held "$path")" = "$was" ]; } || quit stale
   [ ! -e "$dir/index" ] || cp -p -- "$dir/index" "$keep/next" || quit failed
