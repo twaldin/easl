@@ -2357,10 +2357,12 @@ mod tests {
         let listed = |rev, text: &str| scene(7, &[note(rev, &format!("{}…", text.chars().take(400).collect::<String>()))]);
         let read = |rev, text: &str| Ok(NoteText { id: "obj_note".into(), rev, title: String::new(), markdown: text.into() });
         let mut edits = typing(&listed(4, &long));
-        for key in ["x", "ctrl-end", "ctrl-v", "enter", "down"] {
+        let [end, paste] = if cfg!(target_os = "macos") { ["cmd-down", "cmd-v"] } else { ["ctrl-end", "ctrl-v"] };
+        for key in ["x", end, paste, "enter", "down"] {
             assert_eq!(open(&mut edits).key(&stroke(key), false), Typed::Early, "{key}: the rest would be lost");
         }
-        assert_eq!(open(&mut edits).key(&stroke("ctrl-w"), false), Typed::Pass);
+        let close = if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" };
+        assert_eq!(open(&mut edits).key(&stroke(close), false), Typed::Pass);
         open(&mut edits).read(read(4, &long));
         open(&mut edits).types("new ");
         leave(&mut edits);
