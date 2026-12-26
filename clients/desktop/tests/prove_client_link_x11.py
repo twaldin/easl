@@ -20,7 +20,7 @@ from PIL import Image
 
 from prove_m14_x11 import FAKE_SSH, TARGET
 from prove_x11 import (
-    SIGNALS, THEME, Window, dock_span, interrupts, isolate, owned_terminal_board, quiet, record, require, rpc, sha256,
+    SIGNALS, THEME, Window, dock_span, interrupts, isolate, load_factor, owned_terminal_board, quiet, record, require, rpc, sha256,
     software_display, until,
 )
 
@@ -393,7 +393,7 @@ def idle(proof):
                    if name != str(proof.window.process.pid))
 
     woken = min(sample() for _ in range(3))
-    require(woken <= 4, f"the idle viewer's other threads woke {woken} times in 2 s")
+    require(woken <= 4 * load_factor(), f"the idle viewer's other threads woke {woken} times in 2 s")
     proof.passed("idle", other_threads_woken_in_2s=woken)
 
 

@@ -18,6 +18,8 @@ import time
 
 sys.dont_write_bytecode = True
 
+from PIL import Image, ImageChops, ImageOps
+
 import prove_m8_x11 as m8
 import prove_m9_x11 as m9
 from prove_x11 import (config_dir, MenuBar,
@@ -33,6 +35,7 @@ BIGGER, SMALLER, USUAL = "ctrl+shift+F10", "ctrl+shift+F9", "ctrl+shift+F11"
 RESET = "Reset Chrome Text Size"
 DIAGONAL = "Allow Diagonal Board Scrolling"
 DIAGONAL_NEEDS = "sway", "Xwayland", "xinput"
+DANGER = (0xff, 0x66, 0x5c)
 RESTART = "Stops the current session and starts a fresh one."
 LEVELS = (100, 115, 130, 150)
 GRID = [(270 * col, 224 * row, 256, 210) for row in range(3) for col in range(4)]
@@ -59,6 +62,14 @@ def text_lines(image, crop):
     for words in lines.values():
         yield " ".join(word for word, _ in words), tuple(
             fn(bounds[i] for _, bounds in words) for i, fn in enumerate((min, min, max, max)))
+
+
+def filled(image, crop, color):
+    """The bounds of what has just this color in `crop`."""
+    part = image.crop(crop).convert("RGB")
+    off = ImageChops.difference(part, Image.new("RGB", part.size, color)).convert("L")
+    bounds = off.point(lambda value: 255 * (value == 0)).getbbox()
+    return bounds and tuple(crop[i % 2] + at for i, at in enumerate(bounds))
 
 
 def center(bounds):
@@ -305,14 +316,18 @@ class Replay(m9.Replay):
             title = next((box for line, box in lines if line == "Restart terminal?"), None)
             detail = next((box for line, box in lines if line.rstrip(".") == RESTART.rstrip(".")), None)
             require(title and detail, f"wrong restart sheet: {lines!r}")
-            buttons = image.crop((crop[2] - round(275 * scale / 100), round(detail[3] + 3),
-                                  crop[2], round(detail[3] + 52)))
+            red = filled(image, crop, DANGER)
+            require(red and detail[3] < red[1] and red[2] < crop[2], f"the red button is at {red}, below {detail} in {crop}")
             # Keep the Cancel focus outline from being recognized as part of its label.
-            labels = m9.read_ink(buttons.convert("L").point(lambda value: 255 if value >= 180 else 0))
-            # The other button is dark on red.
-            require(labels.startswith("Cancel") and any(re.fullmatch(r"(Cancel )?Restart Ctr.{1,3}Backspace", line) for line, _ in lines),
-                    f"wrong restart controls: {labels!r} in {lines!r}")
-            return dict(chrome_percent=scale, detail=RESTART, title_height=title[3] - title[1])
+            cancel = m9.read_ink(image.crop((crop[0], red[1], red[0] - 1, red[3])).convert("L")
+                                 .point(lambda value: 255 if value >= 180 else 0))
+            # Dark on red, which OCR does not read beside the rest. Without its round corners.
+            restart = m9.read_ink(ImageOps.invert(ImageOps.autocontrast(
+                image.crop((red[0] + 8, red[1], red[2] - 8, red[3])).convert("L"))))
+            require(cancel == "Cancel" and re.fullmatch(r"Restart Ctr.{1,3}Backspace", restart),
+                    f"wrong restart controls: {cancel!r} and {restart!r}")
+            return dict(chrome_percent=scale, detail=RESTART, buttons=[cancel, restart], red=red,
+                        title_height=title[3] - title[1])
 
         label = f"restart-sheet-{scale}"
         self.shot(label, check)

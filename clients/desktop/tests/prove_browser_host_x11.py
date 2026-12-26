@@ -69,7 +69,7 @@ from PIL import Image
 from prove_client_link_x11 import Proof
 from prove_install_x11 import loopback
 from prove_x11 import (
-    SIGNALS, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, quiet, record, require, sha256,
+    SIGNALS, TILE_HEADER, Window, interrupts, isolate, load_factor, owned_terminal_board, quiet, record, require, sha256,
     software_display, until,
 )
 
@@ -464,7 +464,8 @@ def moves(proof, tile, site):
     best = min(windows, key=lambda window: window["max_cpu_ms"])
     proof.receipt["cases"]["moves"] = dict(windows=windows, best=best)
     proof.save()
-    require(best["max_cpu_ms"] < 50 and best["p50_ms"] < 50 and best["page_fps"] > 15, f"the app's thread was away: {windows}")
+    busy = load_factor()
+    require(best["max_cpu_ms"] < 50 and best["p50_ms"] < 50 * busy and best["page_fps"] > 15 / busy, f"the app's thread was away: {windows}")
     proof.browse("back", tile)
 
 

@@ -226,7 +226,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 proof.quiet()
                 try:
                     yield
-                    proof.window.xdo("key", "q")
+                    proof.window.xdo("key", "ctrl+q")
                     require(proc.wait(timeout=8) == 0, "the viewer did not quit cleanly")
                     nothing_left(box)
                 except AssertionError:

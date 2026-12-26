@@ -44,8 +44,9 @@ const USED: Duration = Duration::from_secs(120);
 const PATIENCE: Duration = Duration::from_millis(700);
 const QUIET: Duration = Duration::from_secs(3);
 /// How often a page is drawn anew that was not done in time, and how long after the first time. Each
-/// further time comes after twice as long.
+/// further time comes after twice as long. One that has something to show gets less.
 const TRIES: u32 = 5;
+const TRIES_SHOWN: u32 = 1;
 const PAUSE: Duration = Duration::from_secs(2);
 /// The heading of Swift's `HtmlKit.emptyTemplate`.
 const EMPTY: &str = "<h1 class=\"text-xl font-semibold\">Untitled</h1>";
@@ -77,6 +78,9 @@ struct Entry {
     label: Option<SharedString>,
     /// `label` is why it could not be drawn.
     failed: bool,
+    /// `still` is of a page that was not done in time. It does not run until someone uses it: one that waits
+    /// for ever keeps the browser busy for as long as it is there.
+    half: bool,
     /// How often it was not done in time, and when it is drawn again.
     tries: u32,
     rests: Option<Instant>,
@@ -91,8 +95,8 @@ struct Entry {
 
 impl Entry {
     /// Has it wait for its next try, unless it had them all.
-    fn rests(&mut self) -> bool {
-        let again = self.tries < TRIES;
+    fn rests(&mut self, most: u32) -> bool {
+        let again = self.tries < most;
         (self.tries, self.rests) = if again { (self.tries + 1, Some(Instant::now() + PAUSE * (1 << self.tries))) } else { (0, None) };
         again
     }
@@ -651,12 +655,14 @@ impl WebTiles {
         let Some(image) = drawn.image else { return };
         let whole = drawn.whole;
         // One that was not done in time is drawn again, and shows as it is where there is nothing better.
-        if !whole && entry.label.is_none() && entry.rests() {
+        let half = !whole && entry.label.is_none();
+        if half && entry.rests(TRIES_SHOWN) {
             (entry.key, entry.again) = (None, true);
             if entry.still.is_some() {
                 return;
             }
         }
+        entry.half = half;
         entry.scrollers = Some(drawn.scrollers);
         let still = Still { image, scale, size: drawn.size };
         if still.bytes() > room {
@@ -732,7 +738,7 @@ impl WebTiles {
         if *fault == Fault::NoBrowser {
             self.absent = Some(trouble(fault));
         } else if let Some(entry) = self.entries.get_mut(id) {
-            if *fault == Fault::Slow && entry.rests() {
+            if *fault == Fault::Slow && entry.rests(TRIES) {
                 (entry.key, entry.label, entry.again) = (None, None, true);
                 return;
             }
@@ -793,7 +799,7 @@ impl WebTiles {
     /// Whether the page of `object` can run in place of its still, which is as the tile is now.
     fn ready(&self, object: &BoardObject) -> bool {
         self.entries.get(&object.id).is_some_and(|entry| {
-            entry.still.is_some() && entry.label.is_none() && !entry.again && entry.rev >= object.rev
+            entry.still.is_some() && entry.label.is_none() && !entry.half && !entry.again && entry.rev >= object.rev
         }) && !self.jobs.iter().any(|job| job.id == object.id)
     }
 
@@ -918,7 +924,7 @@ impl Viewer {
                 let _ = viewer.update_in(cx, |viewer, window, cx| {
                     viewer.web.resting = None;
                     viewer.warm_pages(viewer.viewport(window), window, cx);
-                    cx.notify();
+                    viewer.redraw(cx);
                 });
             }));
         } else if self.web.resting.is_none() {
@@ -1039,9 +1045,10 @@ impl Viewer {
     }
 
     /// The user goes from the page to something else. A video stops, and so does what they went to and
-    /// never came.
+    /// never came, unless they may dismiss what they went to and type on.
     pub(super) fn leave_page(&mut self) {
-        let left = |live: &&Live| live.video || live.used && live.loading;
+        let behind = self.find.as_ref().and_then(super::Find::page_behind);
+        let left = |live: &&Live| live.video || live.used && live.loading && behind != Some(live.ticket);
         for ticket in self.web.live.iter().filter(left).map(|live| live.ticket).collect::<Vec<_>>() {
             self.end_page(ticket);
         }
@@ -1528,10 +1535,10 @@ mod tests {
         tiles.keep("obj_page", size, Some(1.), Drawn { whole: false, ..drawn(64, 2) }, |_| panic!("half a page is in the place of a whole one"));
         let half = |tiles: &mut WebTiles| tiles.keep("obj_page", size, Some(1.), Drawn { whole: false, ..drawn(64, 1) }, |_| ());
         let slow = |tiles: &mut WebTiles| tiles.fail("obj_page", 1, size, &Fault::Slow);
-        for (late, shows) in [(&half as &dyn Fn(&mut WebTiles), true), (&slow, false)] {
+        for (late, shows, tries) in [(&half as &dyn Fn(&mut WebTiles), true, TRIES_SHOWN), (&slow, false, TRIES)] {
             let mut tiles = WebTiles::default();
             assert_eq!(visit(&mut tiles, "a", "one"), (false, true));
-            for _ in 0..TRIES {
+            for _ in 0..tries {
                 late(&mut tiles);
                 assert_eq!(visit(&mut tiles, "a", "one"), (shows, false), "a busy machine gets no rest");
                 assert!(!tiles.entries["obj_page"].failed, "it gives up too soon");
@@ -1541,6 +1548,11 @@ mod tests {
             late(&mut tiles);
             assert_eq!(visit(&mut tiles, "a", "one"), (shows, false), "it is drawn over and over");
             assert_eq!(tiles.entries["obj_page"].failed, !shows);
+            let object = r#"{"id": "obj_page", "type": "html", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "props": {"html": "Hi"}}"#;
+            let object: BoardObject = serde_json::from_str(object).unwrap();
+            assert!(!tiles.ready(&object), "a page that waits for ever runs for as long as it is in view");
+            tiles.keep("obj_page", size, Some(1.), drawn(64, 3), |_| ());
+            assert!(tiles.ready(&object));
         }
     }
 
@@ -1641,6 +1653,32 @@ mod tests {
                     assert_eq!(looks.try_recv().is_ok(), asks, "at revision {rev}");
                 }
                 assert!(viewer.web.jobs[0].cancel.is_some(), "a tile that only moved is never drawn");
+            }).unwrap();
+        });
+    }
+
+    /// A page that is still starting has the keys again when Go to over it is dismissed, and ends when the user
+    /// goes elsewhere.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_that_is_starting_waits_behind_go_to() {
+        use super::super::browser_tiles::{LOCAL, tests::with_page};
+        with_page(|cx, handle, _events| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.web.link = Some(Link::Socket("/nonexistent/easl.sock".into()));
+                viewer.selection.select("obj_page");
+                viewer.sync_web(window);
+                let opening = viewer.browsers.occupy(LOCAL, viewer.scene.as_ref().unwrap().object("obj_page").unwrap());
+                viewer.web.live = vec![live(opening.ticket, viewer.web.place.clone().unwrap(), [1.; 2])];
+                viewer.browsers.type_in(opening.ticket);
+                assert!(viewer.open_go_to(window, cx));
+                assert!(!viewer.browsers.typing(Some("obj_page")), "the page types beside Go to");
+                assert!(viewer.find_key(&gpui::Keystroke::parse("escape").unwrap(), false, window, cx));
+                assert!(viewer.browsers.typing(Some("obj_page")), "the next key goes to the board");
+                assert!(viewer.open_go_to(window, cx));
+                viewer.find = None;
+                viewer.leave_tile(window, cx);
+                assert!(viewer.web.live.is_empty(), "a page that never came goes on without its user");
             }).unwrap();
         });
     }

@@ -785,6 +785,7 @@ impl Connect {
         let methods = Method::ALL.into_iter().map(|method| {
             style::choice(self.method == method, chrome)
             .flex_1()
+            .px(px(4.))
             .h(chrome.px(26.))
             .border_1()
             .border_color(tint(FOCUS_RING, if self.focus == Focus::Method(method) { 255 } else { 0 }))
@@ -840,6 +841,7 @@ impl Connect {
                 .flex()
                 .flex_col()
                 .min_h_0()
+                .overflow_hidden()
                 .gap_1()
                 .child(
                     div()

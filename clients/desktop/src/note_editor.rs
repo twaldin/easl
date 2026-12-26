@@ -1614,6 +1614,9 @@ impl Viewer {
         let Some(object) = hit.filter(|_| {
             selecting && !event.modifiers.shift && matches!(self.answering.keys(), Keys::Browse) && self.edit_scene().is_some()
         }) else { return false };
+        // Several tiles move together, by any part of theirs, also right after the click that added the last one.
+        let selected = self.selection.contains(&object.id);
+        let clicks = if selected && self.selection.len() > 1 { 0 } else { clicks };
         if object.kind != Kind::Note {
             if clicks != 2 || !matches!(Subject::of(&object), Some(Subject::Shape(_) | Subject::Arrow)) || !self.edit_text(&object, None, window, cx) {
                 return false;
@@ -1645,9 +1648,7 @@ impl Viewer {
                     self.drag = Some(Drag::Text(position));
                     return true;
                 }
-                // Several tiles move together, by any part of theirs.
-                let selected = self.selection.contains(&object.id);
-                if clicks == 1 && !(selected && self.selection.len() > 1) {
+                if clicks == 1 {
                     self.edits.texts.pressed = Some((spot, selected));
                 }
                 false
@@ -2537,6 +2538,41 @@ mod tests {
                 viewer.selection.select("obj_note");
                 viewer.close_tiles(true, window, cx);
                 assert_eq!(viewer.edits.texts.closing, Some(true), "the tile goes once its text is saved");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_press_right_after_the_shift_click_that_adds_a_note_or_a_shape_moves_all_that_is_selected() {
+        use super::super::tests::with_keyboard_board;
+        use gpui::{Modifiers, MouseButton, MouseUpEvent, point};
+
+        let tile = |id: &str, kind: &str, x: u32, props: serde_json::Value| json!({
+            "id": id, "type": kind, "rev": 1, "z": 0, "frame": {"x": x, "y": 40, "w": 200, "h": 190}, "props": props,
+        });
+        with_keyboard_board(json!([
+            tile("obj_one", "note", 40, json!({"markdown": "One two three"})),
+            tile("obj_two", "note", 280, json!({"markdown": "Four five six"})),
+            tile("obj_box", "shape", 520, json!({"kind": "rect", "text": "Seven", "fill": "solid"})),
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let mut click = |viewer: &mut Viewer, x: f64, modifiers, click_count| {
+                    let at = [x, 40. + TILE_HEADER + 20.];
+                    let position = point(pixels(at[0]), pixels(at[1]));
+                    viewer.press_board(&MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count, first_mouse: false }, at, window, cx);
+                    let moves = matches!(viewer.drag, Some(Drag::Object(_)));
+                    let mut up = MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count };
+                    up.position.x += px(if click_count == 2 { 30. } else { 0. });
+                    viewer.release_drag(&up, window, cx);
+                    (moves, viewer.edits.texts.open.is_some(), viewer.selection.len())
+                };
+                click(viewer, 60., Modifiers::default(), 1);
+                for (x, several) in [(300., 2), (600., 3)] {
+                    assert_eq!(click(viewer, x, Modifiers::shift(), 1), (false, false, several));
+                    assert_eq!(click(viewer, x, Modifiers::default(), 2), (true, false, several));
+                    viewer.edits = Default::default();
+                }
             }).unwrap();
         });
     }

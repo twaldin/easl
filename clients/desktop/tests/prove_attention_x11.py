@@ -400,7 +400,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             asks = callouts(dots(image, (0, 0, window.width, TOOLBAR_ROW), BADGE_COLORS["blocked"]))
             require(len(asks) == 2, f"expected a pill for each blocked terminal beside the toolbar: {asks}")
             return dict(pills=asks)
-        window.xdo("mousemove", "--window", window.id, window.width // 2, 300, "click", "--repeat", 12, 5)
+        # Past the marked note below: 3 s in view would clear its mark.
+        away = ("mousemove", "--window", window.id, window.width // 2, 300, "click", "--repeat", 24, "--delay", 20, 5)
+        window.xdo(*away)
         shot("06d-pills-point-to-blocked-terminals", pills)
         press_callout(receipt["frames"]["06d-pills-point-to-blocked-terminals"]["pills"][0])
         landed("06e-pill-gives-its-terminal-the-keys", left)
@@ -412,7 +414,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         top = prompt_dock_top(image, window.canvas_height)
         row = one([box for box in dots(image, (100, top, window.width // 2, top + 34), BADGE_COLORS["blocked"])
                    if box[2] - box[0] >= 6 and box[3] - box[1] >= 6][:1], "mark of the agent that waits in the Prompt")
-        window.xdo("mousemove", "--window", window.id, window.width // 2, 300, "click", "--repeat", 12, 5)
+        window.xdo(*away)
         quiet(proc)
         middle = (row[0][1] + row[0][3]) // 2
         # Go to is the last of its buttons.
@@ -559,7 +561,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 events = typing(stream)[before:]
                 chars = [e.get("text") or e.get("chars") or e.get("plain") for e in events
                          if e["kind"] == "text" or (e["kind"] == "key" and e["action"] == "down")]
-                require(chars == [key], f"{label}: browser did not type {key!r}: {events}")
+                require(chars == [key] and events[-1].get("action") == "up", f"{label}: browser did not type {key!r}: {events}")
                 return dict(stream=stream, chars=chars)
 
             browser_proof[label] = until(label, proc, check)

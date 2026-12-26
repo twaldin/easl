@@ -1045,7 +1045,7 @@ mod tests {
 
     #[test]
     fn browser_history_buttons_take_clicks_not_native_swipes() {
-        use gpui::{NavigationDirection, PlatformInput};
+        use gpui::{MouseMoveEvent, NavigationDirection, PlatformInput};
 
         with_page(|cx, handle, events| {
             handle.update(cx, |viewer, _, _| {
@@ -1069,6 +1069,16 @@ mod tests {
                 handle.update(cx, |viewer, _, _| {
                     assert!(!viewer.browser_chrome.pending("obj_page"));
                 }).unwrap();
+                // The pointer comes from somewhere else, where the tile did not have to be drawn.
+                for _ in 0..2 {
+                    window.update(cx, |_, window, cx| {
+                        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+                            position: point(px(900.), px(700.)), ..Default::default()
+                        }), cx);
+                    }).unwrap();
+                    handle.update(cx, |viewer, _, cx| viewer.redraw(cx)).unwrap();
+                    window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+                }
                 window.update(cx, |_, window, cx| {
                     window.dispatch_event(PlatformInput::MouseDown(click), cx);
                 }).unwrap();

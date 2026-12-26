@@ -411,6 +411,13 @@ impl NoteTiles {
         }
     }
 
+    /// The tile `id` is in view, though this frame does not draw it.
+    pub(super) fn keep(&mut self, id: &str) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.seen = self.frame;
+        }
+    }
+
     fn admit(&mut self, object: &BoardObject) -> Option<&mut Entry> {
         if self.entries.contains_key(&object.id) {
             let entry = self.entries.get_mut(&object.id).unwrap();

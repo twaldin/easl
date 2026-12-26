@@ -121,6 +121,8 @@ mod lifecycle;
 pub(crate) mod miniature;
 #[path = "nav_history.rs"]
 mod nav_history;
+#[path = "kept_tiles.rs"]
+mod kept_tiles;
 #[path = "overview.rs"]
 mod overview;
 #[path = "placement.rs"]
@@ -186,7 +188,8 @@ mod work_panel;
 #[path = "zoom_text.rs"]
 pub(crate) mod zoom_text;
 use miniature::{Miniatures, Spot};
-use overview::{Bar, Contents, Needs, Overview};
+use kept_tiles::{Draws, KeptTiles};
+use overview::{Bar, Contents, Face, Needs, Overview};
 use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
@@ -281,6 +284,7 @@ pub(crate) struct Viewer {
     scene: Option<Scene>,
     board_view: OnceCell<BoardView>,
     miniatures: Miniatures,
+    kept: KeptTiles,
     availability: Availability,
     live: Option<Follower>,
     terminals: Terminals,
@@ -695,6 +699,7 @@ impl Viewer {
             scene: None,
             board_view: OnceCell::new(),
             miniatures: Miniatures::default(),
+            kept: KeptTiles::default(),
             availability: Availability::Connecting,
             live: None,
             terminals: Terminals::default(),
@@ -1293,10 +1298,9 @@ fn edge(group: bool, titled: bool) -> u32 {
 }
 
 /// The device pixel boundary that GPUI rounds a logical coordinate to at `scale`: the nearest,
-/// with halves toward zero.
+/// with halves down.
 fn device_pixel(logical: f32, scale: f32) -> f32 {
-    let device = logical * scale;
-    (device.abs() - 0.5).ceil().copysign(device)
+    (logical * scale - 0.5).ceil()
 }
 
 /// What an opaque rectangle of a titled tile's surface shows.
@@ -1656,7 +1660,9 @@ fn graph_body(frame: Frame, zoom: f64) -> Frame {
 }
 
 fn short_line(text: &str) -> String {
-    text.lines()
+    // No more of it than 200 characters and a line's end can take.
+    text[..text.floor_char_boundary(802)]
+        .lines()
         .next()
         .unwrap_or_default()
         .chars()
@@ -2673,7 +2679,7 @@ impl Viewer {
         let code = self.code.stop();
         let code_nav = self.code_nav.stop();
         let changes = self.changes.stop();
-        let review = self.review.stop();
+        let review = self.review.stop(self.edits.take_changes());
         let notes = self.notes.stop();
         let stopped = self.live.take().map(|live| live.stopped());
         let clipboard = clipboard::stop(cx);
@@ -4229,11 +4235,15 @@ impl Viewer {
             }
             "home" => self.fit_board(viewport),
             key @ ("left" | "right") if self.drawer && !repeats && self.work.highlighted() => self.fold_work(key == "left", cx),
-            "left" => self.camera.pan([64., 0.]),
-            "right" => self.camera.pan([-64., 0.]),
+            "left" | "right" => {
+                self.camera.pan([if key == "left" { 64. } else { -64. }, 0.]);
+                return self.redraw(cx);
+            }
             key @ ("up" | "down" | "k" | "j") if self.drawer => self.step_work(matches!(key, "up" | "k")),
-            "up" => self.camera.pan([0., 64.]),
-            "down" => self.camera.pan([0., -64.]),
+            "up" | "down" => {
+                self.camera.pan([0., if key == "up" { 64. } else { -64. }]);
+                return self.redraw(cx);
+            }
             "enter" if self.drawer && !repeats => self.activate_work(window, cx),
             "n" => {
                 let previous = event.keystroke.modifiers.shift;
@@ -4258,7 +4268,6 @@ impl Viewer {
                 self.edits.stroke_notice = None;
             }
             "h" if !repeats => self.toggle_work(cx),
-            "q" => window.remove_window(),
             _ => return,
         }
         cx.notify();
@@ -5022,6 +5031,7 @@ impl Viewer {
             Some(Drag::Pan(start)) if *start != end => {
                 self.camera.pan([end[0] - start[0], end[1] - start[1]]);
                 *start = end;
+                return self.redraw(cx);
             }
             Some(Drag::Object(gesture)) => {
                 if !gesture.motion(end) {
@@ -5221,7 +5231,7 @@ impl Viewer {
         if let Some((frame, _)) = seen {
             self.camera = nav_history::pan_to(self.camera, frame, clear);
         }
-        cx.notify();
+        self.redraw(cx);
     }
 
     fn zoom_by(&mut self, factor: f64, anchor: [f64; 2], cx: &mut Context<Self>) {
@@ -5235,7 +5245,7 @@ impl Viewer {
         let next = if (next - 1.).abs() < 1e-6 { 1. } else { next };
         self.camera.zoom_to(next.max(min), anchor);
         if self.camera.zoom() != zoom {
-            cx.notify();
+            self.redraw(cx);
         }
     }
 
@@ -5364,7 +5374,7 @@ impl Viewer {
             let y = self.code.anchor(&tile.object.id, line, || CodeLayout::new(tile.object, self.camera.screen_frame(tile.frame), zoom))?;
             Some(self.camera.world([0., y])[1])
         })));
-        let candidates = view.map_or_else(Vec::new, |view| index.candidates(&board.objects, view, preview, following.as_ref()));
+        let mut candidates = view.map_or_else(Vec::new, |view| index.candidates(&board.objects, view, preview, following.as_ref()));
         let objects = candidates.iter().map(|&i| &board.objects[i]);
         self.notes.begin(board.objects.len(), objects, |object| {
             let Some(frame) = object.drawable_frame() else { return false };
@@ -5378,15 +5388,31 @@ impl Viewer {
         self.miniatures.begin((self.link, board.epoch), zoom, |id| index.object(&board.objects, id).is_some(), |image| {
             drop(window.drop_image(image));
         });
+        // A screen reader is told of what is drawn.
+        let keeps = self.picture.is_none() && !window.is_a11y_active();
+        if keeps {
+            let under = self.tile_under(xy(window.mouse_position()), window).map(str::to_owned);
+            let look = self.tiles_look(board, scale);
+            let camera = [self.camera.offset[0], self.camera.offset[1], zoom];
+            self.kept.begin((self.link, board.epoch), look, camera, under, window);
+        }
+        let ahead = if keeps && !far && self.drag.is_none() && self.kept.looks_ahead() {
+            let around = self.tiles_around(board, index, viewport);
+            self.kept.ahead(around, &board.objects, window)
+        } else {
+            Vec::new()
+        };
+        candidates.extend(&ahead);
+        candidates.sort_unstable();
         let mut overview = Overview::default();
         for item in paint_order(candidates, ink) {
-            let (object, aside) = match item {
+            let (object, aside, is_ahead) = match item {
                 Paint::Ink(tiles) => {
                     overview.flush(&mut children);
                     children.push(ink_layer(tiles).into_any_element());
                     continue;
                 }
-                Paint::Object(at) => (&board.objects[at], captions.get(at)),
+                Paint::Object(at) => (&board.objects[at], captions.get(at), ahead.contains(&at)),
             };
             if self.picture.as_ref().is_some_and(|picture| picture.hides(&object.id)) {
                 continue;
@@ -5401,7 +5427,7 @@ impl Viewer {
                 .or_else(|| Some(Cow::Owned(self.code_path(object, |id| index.object(&board.objects, id))?)));
             // A caption keeps its place beside an arrow only while that moves as it is.
             let aside = aside.filter(|_| follows.is_none_or(|path| path.whole));
-            if !shows(object, frame, &paints) && !aside.is_some_and(|aside| paints(captions::bounds(aside.chip, frame)))
+            if !is_ahead && !shows(object, frame, &paints) && !aside.is_some_and(|aside| paints(captions::bounds(aside.chip, frame)))
                 && !live_path.as_ref().is_some_and(|path| {
                     view.is_some_and(|view| shows_live_route(object, frame, path, view))
                 })
@@ -5426,6 +5452,8 @@ impl Viewer {
             }
             in_view += usize::from(viewport.intersects(frame));
             let is_tile = !drawing(&object.kind) && object.kind != Kind::Group;
+            // What was painted before a page came is not what there is of it now.
+            let page = matches!(object.kind, Kind::Browser | Kind::Html | Kind::Video);
             let terminal = (object.kind == Kind::Terminal)
                 .then(|| self.terminals.card(&object.id))
                 .flatten();
@@ -5452,11 +5480,13 @@ impl Viewer {
                 let version = contents.version(object);
                 let key = bar.version();
                 let spot = Spot::new(object, at, scale);
-                let mut picture = None;
+                let mut face = Face::Blank;
                 let (itself, stale) = if far {
                     let shown = self.miniatures.show(object, spot, version, key);
-                    picture = shown.picture;
-                    (shown.itself, shown.stale)
+                    let kept = if shown.picture.is_none() && !page { self.kept.stand_in(&object.id, window) } else { None };
+                    let itself = shown.itself && kept.is_none();
+                    face = shown.picture.map(Face::Small).or(kept.map(Face::Kept)).unwrap_or(Face::Blank);
+                    (itself, shown.stale)
                 } else {
                     (true, self.miniatures.shows_itself(object))
                 };
@@ -5468,9 +5498,12 @@ impl Viewer {
                     browsers.push((object, browser_tiles::Look::of(object, [whole, body], BODY_ZOOM, scale)));
                 }
                 // A page that is not open has nothing newer to show than the picture there is.
-                let closed = object.kind == Kind::Browser && picture.is_some() && version.is_none();
+                let closed = object.kind == Kind::Browser && matches!(face, Face::Small(_)) && version.is_none();
                 if stale && !closed && self.miniatures.turn(object) {
-                    match contents.sketch(object, &bar, window) {
+                    let start = Instant::now();
+                    let sketch = contents.sketch(object, &bar, window);
+                    self.miniatures.sketching += start.elapsed();
+                    match sketch {
                         Ok(sketch) => self.miniatures.order(object, spot, version.unwrap_or(0), key, sketch),
                         Err(needs) => {
                             self.miniatures.wait(object);
@@ -5490,7 +5523,7 @@ impl Viewer {
                 }
                 if !itself {
                     let corner = radius(frame, false, zoom);
-                    overview.push(overview::Tile { frame, picture, corner, edge: edge(false, titled(frame, zoom)) });
+                    overview.push(overview::Tile { frame, face, corner, edge: edge(false, titled(frame, zoom)) });
                     if is_selected {
                         overview.flush(&mut children);
                         children.push(tile_frame::ring(frame, corner, ACCENT).into_any_element());
@@ -5498,6 +5531,15 @@ impl Viewer {
                     continue;
                 }
             }
+            let intersects = viewport.intersects(frame);
+            if is_tile && !is_selected && !intersects && !is_ahead {
+                continue;
+            }
+            let keeps = keeps && is_tile && (intersects || is_ahead);
+            // What it lacks is asked for once it is in view.
+            let can_read_notes = can_read_notes && !is_ahead;
+            // What is kept of it is all of it, wherever the board goes.
+            let viewport = if keeps { frame } else { viewport };
             let mut art = ImageArt::Static;
             let mut content = None;
             let rendered = image_tiles::rendered(&object.kind);
@@ -5539,6 +5581,51 @@ impl Viewer {
                     }
                 }
             }
+            let mut kept = None;
+            if keeps {
+                let alone = is_selected && selected_count == 1;
+                let closed = self.closed_question_key(board, object);
+                let used = is_ahead || self.types_in(&object.id) || !self.kept.zooms() && (
+                    alone || self.kept.pointed(&object.id) || object.kind == Kind::Question && closed.is_none()
+                        || changes_keys.as_deref() == Some(object.id.as_str())
+                );
+                let key = self.tile_key(object, terminal.as_ref(), &art, is_selected, closed);
+                let plan = self.kept.plan(&object.id, key, closed.is_some(), used, !page, window);
+                let instead = (plan.draws != Draws::Now).then(|| overview::Tile {
+                    frame,
+                    face: plan.kept.map(Face::Kept).or_else(|| self.miniatures.stand_in(object).map(Face::Small)).unwrap_or(Face::Blank),
+                    corner: radius(frame, false, zoom),
+                    edge: edge(false, titled(frame, zoom)),
+                });
+                if plan.draws != Draws::Not {
+                    kept = self.kept.drawing(&object.id, instead);
+                } else if let Some(instead) = instead {
+                    files_in_view |= object.kind == Kind::Image || object.live_code_source;
+                    match object.kind {
+                        Kind::Browser => if let Some(body) = browser_tiles::body(frame, zoom) {
+                            browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
+                        },
+                        Kind::Changes => {
+                            self.changes.keep(&object.id);
+                            changes_in_view = true;
+                        }
+                        Kind::Code => self.code.keep(&object.id),
+                        Kind::Note => self.notes.keep(&object.id),
+                        _ => {}
+                    }
+                    let corner = instead.corner;
+                    overview.push(instead);
+                    if is_selected || self.previewed() == Some(object.id.as_str()) {
+                        overview.flush(&mut children);
+                        children.push(tile_frame::ring(frame, corner, ACCENT).into_any_element());
+                    }
+                    if let Some(text) = self.text_overlay(&object.id, frame, cx) {
+                        overview.flush(&mut children);
+                        children.push(text.into_any_element());
+                    }
+                    continue;
+                }
+            }
             let mut line = None;
             if object.kind == Kind::Browser
                 && let Some(body) = browser_tiles::body(frame, zoom)
@@ -5571,7 +5658,7 @@ impl Viewer {
                 let look = changes_tiles::Look {
                     review: &self.review,
                     keys: changes_keys.as_deref() == Some(object.id.as_str()),
-                    busy: self.edits.reviewing(),
+                    edits: &self.edits,
                     viewed: self.edits.viewed(&object.id),
                 };
                 content = self.changes.paint(object, layout, look, window, cx);
@@ -5673,7 +5760,10 @@ impl Viewer {
             };
             if let Some(tile) = tile {
                 overview.flush(&mut children);
-                children.push(tile);
+                children.push(match kept {
+                    Some(kept) => kept.record(tile),
+                    None => tile,
+                });
                 children.extend(ring);
                 // Two versions of a text are to be chosen from, so no tile covers that.
                 let over = if self.edits.texts.split(&object.id) { &mut choices } else { &mut children };
@@ -5689,14 +5779,15 @@ impl Viewer {
                 let done = drawn.await;
                 let _ = viewer.update_in(cx, |viewer, window, cx| {
                     viewer.miniatures.finish(done, |image| drop(window.drop_image(image)));
-                    cx.notify();
+                    viewer.redraw(cx);
                 });
             }).detach();
         }
         if self.miniatures.unloaded {
-            window.request_animation_frame();
+            cx.on_next_frame(window, |viewer, _, cx| viewer.redraw(cx));
         }
         self.miniatures.sleep(cx);
+        self.kept.catch_up(window, cx);
         let watch_files = files_in_view && matches!(self.availability, Availability::Live) && self.picture.is_none();
         let browser_dialog = self.picture.is_none() && self.browsers.visible(&board.board, &browsers, window, cx);
         if matches!(self.availability, Availability::Live) && !board.closed {
@@ -5888,6 +5979,7 @@ impl Render for Viewer {
         if self.picture.is_some() {
             return self.draw_picture(window, cx);
         }
+        self.kept.listen(cx);
         if std::mem::take(&mut self.board_tabs.connect_switch) {
             self.connect(window, cx);
         }
@@ -5930,7 +6022,7 @@ impl Render for Viewer {
         }
         if let Some(glide) = &mut self.glide {
             if glide.advance(&mut self.camera) {
-                window.request_animation_frame();
+                cx.on_next_frame(window, |viewer, _, cx| viewer.redraw(cx));
             } else {
                 self.glide = None;
             }
@@ -5957,7 +6049,7 @@ impl Render for Viewer {
         if shown.pending {
             window.request_animation_frame();
         }
-        self.replay_review(window, cx);
+        self.run_review(cx);
         self.follow_pages(viewport, window, cx);
         self.hovered_title = self.title_under_pointer(window).map(str::to_owned);
         self.lay_out_texts(window);
@@ -6068,7 +6160,10 @@ impl Render for Viewer {
                     viewer.end_wheel_zoom();
                 }
             }))
-            .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, _| {
+            .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
+                if viewer.press_again(event, window, cx) {
+                    return cx.stop_propagation();
+                }
                 viewer.glide = None;
                 viewer.turn_to_panel(event, window);
             }))
@@ -6877,6 +6972,25 @@ mod tests {
                     }, window, cx);
                     assert_eq!(viewer.selection.single(), expected, "{motions:?} -> {end:?}, shift={shift}");
                     assert_eq!(viewer.edits.stroke_notice, None);
+                }
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn home_brings_all_of_the_board_back_into_view() {
+        with_keyboard_board(json!([
+            {"id":"obj_one", "type":"note", "rev":1, "z":0, "frame":{"x":0, "y":0, "w":300, "h":200}, "props":{}},
+            {"id":"obj_two", "type":"note", "rev":1, "z":1, "frame":{"x":2400, "y":900, "w":300, "h":200}, "props":{}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.camera.pan([9000., 0.]);
+                press_viewer_key(viewer, window, cx, "home");
+                let viewport = viewer.viewport(window);
+                for object in &viewer.scene.as_ref().unwrap().objects {
+                    let Frame { x, y, w, h } = viewer.camera.screen_frame(object.frame);
+                    assert!(viewport.contains([x, y]) && viewport.contains([x + w, y + h]), "{} is at {x}, {y}", object.id);
                 }
             }).unwrap();
         });

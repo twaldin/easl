@@ -21,6 +21,7 @@ use gpui::{Stateful,
 use portable_pty::PtySize;
 use std::{
     collections::HashMap,
+    hash::{Hash, Hasher},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -582,7 +583,7 @@ impl Terminals {
                 let _ = receive.try_recv();
                 let seen = viewer.update(cx, |viewer, cx| {
                     viewer.terminals.take_copied(cx);
-                    cx.notify();
+                    viewer.redraw(cx);
                     if viewer.camera.zoom() < BODY_ZOOM { FAR_INTERVAL } else { FRAME_INTERVAL }
                 });
                 let Ok(interval) = seen else { break };
@@ -1041,6 +1042,19 @@ impl Terminals {
     }
 }
 
+impl Card<'_> {
+    /// Another for each thing that a terminal shows which is not typed in and has nothing selected.
+    pub(super) fn key(&self, hasher: &mut impl Hasher) {
+        (self.restarting, self.bell).hash(hasher);
+        match &self.phase {
+            CardPhase::Cached(picture) => (0, Arc::as_ptr(picture)).hash(hasher),
+            CardPhase::Connecting => 1.hash(hasher),
+            CardPhase::Live { picture, .. } => (2, Arc::as_ptr(picture)).hash(hasher),
+            CardPhase::Unavailable(reason, last) => (3, reason, last.map(Arc::as_ptr)).hash(hasher),
+        }
+    }
+}
+
 impl Terminals {
     /// What a terminal is called that the user gave no title: its agent, its program's title, or its folder.
     pub(super) fn name<'a>(&'a self, object: &'a BoardObject) -> Option<&'a str> {
@@ -1360,7 +1374,7 @@ impl Viewer {
                 let timer = cx.background_executor().timer(at.saturating_duration_since(now));
                 let task = cx.spawn(async move |viewer, cx| {
                     timer.await;
-                    let _ = viewer.update(cx, |_, cx| cx.notify());
+                    let _ = viewer.update(cx, |viewer, cx| viewer.redraw(cx));
                 });
                 (at, task)
             });
@@ -2011,7 +2025,7 @@ impl Viewer {
         };
         if delta != [0., 0.] {
             self.camera.pan(delta);
-            cx.notify();
+            self.redraw(cx);
         }
     }
 
@@ -2069,19 +2083,19 @@ impl Viewer {
                     if self.code.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), *layout)
                         || self.code.retry_due(id, *rev)
                     {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     return true;
                 }
                 ScrollRoute::Changes { id } => {
                     if self.changes.scroll(id, CodeTiles::scroll_delta(event.delta, zoom)) {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     return true;
                 }
                 ScrollRoute::Question { id } => {
                     if self.questions.scroll(id, CodeTiles::scroll_delta(event.delta, zoom)) {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     return true;
                 }
@@ -2093,13 +2107,13 @@ impl Viewer {
                         NoteScroll::Moved { repaint: true }
                     ) || self.notes.retry_due(id, *rev)
                     {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     return true;
                 }
                 ScrollRoute::Graph { id, rev, zoom: content } => {
                     if self.graphs.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), zoom * *content) == Some(true) {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     return true;
                 }
@@ -2186,7 +2200,7 @@ impl Viewer {
                     }
                     let moved = self.code.scroll(id, rev, delta, layout);
                     if moved || self.code.retry_due(id, rev) {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     if moved {
                         route = ScrollRoute::Code { id: id.clone(), rev, layout };
@@ -2200,7 +2214,7 @@ impl Viewer {
                         && self.changes.can_scroll(id, delta) =>
                 {
                     self.changes.scroll(id, delta);
-                    cx.notify();
+                    self.kept.redraw_tile(id, cx);
                     route = ScrollRoute::Changes { id: id.clone() };
                 }
                 Kind::Note
@@ -2210,7 +2224,7 @@ impl Viewer {
                     match super::note_editor::scroll(&mut self.edits.texts, &mut self.notes, id, rev, delta) {
                         NoteScroll::Moved { repaint } => {
                             if repaint || self.notes.retry_due(id, rev) {
-                                cx.notify();
+                                self.kept.redraw_tile(id, cx);
                             }
                             route = ScrollRoute::Note { id: id.clone(), rev };
                         }
@@ -2219,14 +2233,14 @@ impl Viewer {
                     }
                 }
                 Kind::Question if titled(frame, zoom) && self.questions.scroll(id, delta) => {
-                    cx.notify();
+                    self.kept.redraw_tile(id, cx);
                     route = ScrollRoute::Question { id: id.clone() };
                 }
                 Kind::Diagram if bodied(frame, zoom) => {
                     let content = object.content_zoom;
                     if let Some(repaint) = self.graphs.scroll_at(id, rev, delta, graph_body(frame, zoom), zoom * content, position) {
                         if repaint {
-                            cx.notify();
+                            self.kept.redraw_tile(id, cx);
                         }
                         route = ScrollRoute::Graph { id: id.clone(), rev, zoom: content };
                     }

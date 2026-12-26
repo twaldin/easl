@@ -154,7 +154,7 @@ impl Viewer {
             self.camera.pan([at[0] - middle.from[0], at[1] - middle.from[1]]);
             middle.from = at;
             self.terminals.cancel_scroll(&self.browsers);
-            cx.notify();
+            self.redraw(cx);
         }
         true
     }

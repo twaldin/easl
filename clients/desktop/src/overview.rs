@@ -7,6 +7,7 @@ use super::code_tiles::{CodeTiles, Request};
 use super::graph_tiles::GraphTiles;
 use super::icons::Icon;
 use super::image_tiles::{self, Art, Images};
+use super::kept_tiles::Kept;
 use super::miniature::{Pen, Shot, Sketch, Small, TitleBar, Type, whole};
 use super::note_tiles::NoteTiles;
 use super::terminal_view::Terminals;
@@ -28,10 +29,19 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 /// One tile of a board that is zoomed out.
 pub(super) struct Tile {
     pub(super) frame: Frame,
-    pub(super) picture: Option<Shot>,
+    pub(super) face: Face,
     /// How round its corners are.
     pub(super) corner: f64,
     pub(super) edge: u32,
+}
+
+/// What there is of a tile to show.
+pub(super) enum Face {
+    /// Nothing yet.
+    Blank,
+    Small(Shot),
+    /// All of it, with its corners and its edge.
+    Kept(Kept),
 }
 
 /// The tiles between two other things on the board, which share a canvas.
@@ -60,7 +70,7 @@ impl Overview {
 
 impl Tile {
     fn paint(self, origin: gpui::Point<Pixels>, window: &mut Window) {
-        let Self { frame, picture, corner, edge } = self;
+        let frame = self.frame;
         let scale = window.scale_factor();
         // On whole pixels of the display, as the tile itself.
         let whole = |length: Pixels| px(device_pixel(length.into(), scale) / scale);
@@ -68,12 +78,18 @@ impl Tile {
             point(whole(origin.x + pixels(frame.x)), whole(origin.y + pixels(frame.y))),
             size(whole(pixels(frame.w)), whole(pixels(frame.h))),
         );
+        self.paint_at(bounds, window);
+    }
+
+    pub(super) fn paint_at(self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let Self { face, corner, edge, .. } = self;
         let corners = Corners::all(pixels(corner));
-        match picture {
-            Some(Shot { image, level }) => {
+        match face {
+            Face::Kept(kept) => return kept.paint(bounds, window),
+            Face::Small(Shot { image, level }) => {
                 let _ = window.paint_image(bounds, bounds, corners, image, level, false);
             }
-            None => window.paint_quad(fill(bounds, rgb(TILE)).corner_radii(corners)),
+            Face::Blank => window.paint_quad(fill(bounds, rgb(TILE)).corner_radii(corners)),
         }
         window.paint_quad(gpui::outline(bounds, rgb(edge), gpui::BorderStyle::Solid).corner_radii(corners));
     }

@@ -401,6 +401,12 @@ impl Browsers {
         }
     }
 
+    /// Whether the page of `object` ended by itself, and is not started again. What it did while another
+    /// machine drew it says nothing of it now: a tile that said so would have its page start over and over.
+    fn gave_up(&self, object: &BoardObject) -> bool {
+        self.failed.get(&object.id) == Some(&object.drawing_machine)
+    }
+
     /// Whether the page of `object` is on its way and has shown nothing before.
     pub(super) fn comes(&self, object: &BoardObject) -> bool {
         self.page(object).is_some_and(|page| page.blank && page.loading)
@@ -448,7 +454,7 @@ impl Browsers {
             let Some(slot) = self.jobs[slots].iter().position(Option::is_none).map(|slot| slot + start) else {
                 continue;
             };
-            if self.failed.get(&object.id) == Some(&object.drawing_machine)
+            if self.gave_up(object)
                 || self.jobs.iter().flatten().any(|job| job.id == object.id)
             {
                 continue;
@@ -621,10 +627,11 @@ impl Browsers {
                     return;
                 }
             }
-            let _ = viewer.update_in(cx, |viewer, window, cx| {
+            let Ok(id) = viewer.update_in(cx, |viewer, window, cx| {
                 ended(viewer, window);
                 let browsers = &mut viewer.browsers;
                 let job = browsers.jobs[slot].as_mut().unwrap();
+                let id = job.id.clone();
                 let own = (LOCAL..OWN).contains(&slot);
                 let shown = if own { job.clear_picture(window) } else { job.set_aside(&mut browsers.last, window) };
                 if !own && job.input.is_some() {
@@ -641,14 +648,17 @@ impl Browsers {
                     viewer.sync_browser_dialog(window, cx);
                 }
                 if shown || dialog || notice {
-                    cx.notify();
+                    viewer.kept.redraw_tile(&id, cx);
                 }
-            });
+                id
+            }) else {
+                return;
+            };
             let _ = done.recv().await;
             let _ = viewer.update_in(cx, |viewer, _, cx| {
                 viewer.browsers.jobs[slot] = None;
                 if viewer.browsers.scope.is_some() {
-                    cx.notify();
+                    viewer.kept.redraw_tile(&id, cx);
                 }
             });
         })
@@ -1166,7 +1176,7 @@ impl Viewer {
                 if (LOCAL..OWN).contains(&slot) {
                     job.clear_picture(window);
                     job.picture = Some(picture);
-                    return cx.notify();
+                    return self.redraw(cx);
                 }
                 let since = job.early.take().and_then(|(_, since)| since);
                 job.early = Some((picture, since));
@@ -1290,7 +1300,7 @@ impl Viewer {
             drop(window.drop_image(browsers.last.remove(at).2.image));
         }
         browsers.keep(slot);
-        cx.notify();
+        self.redraw(cx);
     }
 
     /// Starts to draw the pages of the tiles that name this app, and does what they ask of it.
@@ -1376,7 +1386,7 @@ impl Viewer {
                     ..Notice::empty(says).about((!help && !*INSTALLED).then_some(INSTALL))
                 }
             }
-            (None, None) if self.browsers.failed.contains_key(&object.id) => Notice::broken("Page unavailable").retry(),
+            (None, None) if self.browsers.gave_up(object) => Notice::broken("Page unavailable").retry(),
             (None, None) => return None,
         };
         Some(notice.over(self.browsers.last(object).is_some()))
@@ -2187,6 +2197,34 @@ pub(crate) mod tests {
                 assert!(Arc::ptr_eq(&shown(viewer), &last));
                 viewer.browser_output(0, Output::Page(PageState::default()), window, cx);
                 assert!(Arc::ptr_eq(&shown(viewer), &page) && viewer.browsers.last.is_empty());
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tile_whose_page_ended_out_of_need_does_not_ask_for_it_again() {
+        with_page(|cx, handle, _events| {
+            handle.update(cx, |viewer, window, cx| {
+                let object = viewer.scene.as_ref().unwrap().object("obj_page").unwrap().clone();
+                let frame = viewer.camera.screen_frame(object.frame);
+                let look = Look::of(&object, [frame, frame], 0.25, 1.);
+                let starts = |viewer: &Viewer| viewer.browsers.next;
+                // It had failed on another machine, before it was given to the one that draws it.
+                viewer.browsers.failed.insert(object.id.clone(), Some("mch_other".into()));
+                viewer.browsers.visible("brd_page", &[], window, cx);
+                assert!(viewer.browsers.jobs[0].as_ref().unwrap().input.is_none(), "zoomed out, its picture is enough");
+                viewer.browsers.jobs[0] = None;
+                assert!(viewer.browser_trouble(&object).is_none(), "it says that it failed, and opens its page to show what is new");
+
+                // One that did fail says so, and stays as it is however often the board is drawn.
+                viewer.browsers.failed.insert(object.id.clone(), object.drawing_machine.clone());
+                assert!(viewer.browser_trouble(&object).is_some());
+                let before = starts(viewer);
+                for _ in 0..3 {
+                    viewer.browsers.visible("brd_page", &[(&object, look)], window, cx);
+                }
+                assert_eq!(starts(viewer), before);
             }).unwrap();
         });
     }

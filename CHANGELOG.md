@@ -9,6 +9,10 @@ Each version's section is its GitHub release's notes.
 - Easl Desktop draws HTML and video tiles as soon as a board opens. On a board without image or code tiles they stayed blank until something else changed in the window.
 - Easl Desktop shows the last picture of each page, video and browser tile at once when a board opens, in place of empty tiles until Chrome has drawn them all. The pictures stay on your machine, readable by you alone; `noPictures` in `settings.json` names the folders of boards that keep none.
 - An HTML tile in Easl Desktop is drawn once its fonts and images are there. On a busy machine text could be missing for good. A page that takes too long is tried again a few times before its tile says so.
+- Easl Desktop comes to rest with a browser tile zoomed out whose site cannot be reached. Its page started over and over there, and kept Chrome busy.
+- An HTML tile in Easl Desktop that waits for something that never comes no longer keeps Chrome busy. It runs once you click it.
+- Easl Desktop no longer quits when a tile that needs you goes out of view at the top of the board.
+- A page in Easl Desktop on X11 hears at once that you let go of a key. On a busy machine it could take the last one for held until you pressed another.
 - A video tile in Easl Desktop always shows its picture. On a busy machine it could stay black.
 - The wheel in Easl Desktop scrolls what is under the pointer from its first turn, also in a page that you never clicked, and the board only moves once you turn it again at the end. Up to eight pages in view run at once, so that they scroll and take a click without a wait.
 - The scroll bars of notes, questions, and reviews in Easl Desktop can be dragged, also in a tile that is not selected, and a drag over a note's text selects it instead of moving the note.
@@ -34,6 +38,8 @@ Each version's section is its GitHub release's notes.
 - Undo in Easl Desktop also takes back an answer to a question.
 - Easl Desktop keeps every key that you type while a terminal attaches again or a long note is still read, and types them there once it is ready. A long text that a tool types into a busy window arrives whole.
 - A Changes tile in Easl Desktop is now a review: a list of the files, line numbers, code colors, the words that changed in a line, files that fold, **Viewed** marks that the Mac app shares, and a filter. It follows the files as they change. Click a line's number to open the code there, select lines to stage or discard only those, and click the first line to compare with another branch or commit.
+- A click below the last line of a short review in Easl Desktop no longer ends the app.
+- The letter Q alone no longer closes Easl Desktop. Ctrl+Q does (Cmd+Q on macOS).
 - `easl render`, `easl view.snapshot` and `easl agent.read --block` work with only Easl Desktop open. A render draws every tile but call graphs as the app does, also on a background tab. Pictures are made on Linux only, and `view.snapshot` needs this version of `easld` on the board's machine too.
 - **Copy as Image** and **Save as PNG** in Easl Desktop draw the selection at twice its size, whatever the board's zoom, and no longer flash the window or ask the desktop for a screenshot.
 - Easl Desktop installs on Linux without root, updates itself after it checks the checksum, opens one window per desktop, and starts with your last boards.
@@ -43,6 +49,11 @@ Each version's section is its GitHub release's notes.
 - Tab in Easl Desktop goes through the tiles of the board in reading order, and gives a terminal or a page the keys. The zoom keys keep the selected tile in view, and a click on the percentage in the footer opens the zoom levels.
 - A terminal in Easl Desktop is called what its program calls it, or by its folder. An empty board offers a terminal, a note and a file.
 - The label of an arrow in Easl Desktop keeps its place and its size on the board at every zoom, as in the Mac app. Before, it had one size on screen, moved as you zoomed, and was gone below 35%. A long label wraps instead of being cut off, and one between two tiles that are close together no longer goes missing.
+- A full board in Easl Desktop pans and zooms several times faster. It draws again only the tiles that changed and the one that you use, and shows the others as they were, sharp as soon as the zoom rests. Scrolling in one tile no longer draws all the others.
+- In Easl Desktop a drag right after the Shift+click that adds a note or a shape to the selection moves all that is selected. It opened the note's text before.
+- A board in Easl Desktop with hundreds of closed questions answers each key and each pan at once.
+- With large text, the sheet that connects Easl Desktop to a machine keeps its buttons and its list inside it in a small window.
+- **Stage**, **Unstage** and **Discard** in a Changes tile of Easl Desktop can be clicked in one file right after another. Git does them in turn, and a header says **Staging…** until its own is done. Before, a click while Git was busy did nothing.
 
 ## 0.3.14
 
