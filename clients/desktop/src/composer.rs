@@ -1421,6 +1421,13 @@ impl Composer {
         self.remember_targets();
     }
 
+    /// What is typed goes to the terminal `id` alone.
+    fn target_only(&mut self, id: &str) {
+        self.edit_targets();
+        self.targets.clear();
+        self.toggle_target(id);
+    }
+
     #[cfg(test)]
     pub(super) fn set_targets(&mut self, ids: &[&str]) {
         self.edit_targets();
@@ -2105,7 +2112,11 @@ impl Composer {
                 &self.input,
                 self.composition.composing(),
                 self.focused,
-                &self.answers().map_or_else(|| "Write a prompt".to_owned(), |name| format!("Answer {name}")),
+                &match (self.answers(), self.targets.as_slice()) {
+                    (Some(name), _) => format!("Answer {name}"),
+                    (None, []) => "Write a prompt".to_owned(),
+                    (None, _) => format!("Write to {}", self.target_label()),
+                },
             ))
             .when(self.focused, |field| field.child(input_handler(cx)));
         panel = panel.child(div().flex().flex_shrink(1.).min_h(chrome.px(LINE)).items_start().child(target).child(field));
@@ -2193,7 +2204,9 @@ impl Composer {
 
     fn asking_row(&self, one: &Asking, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let more = self.asking.len() - 1;
-        let id = one.id.clone();
+        let (id, answers) = (one.id.clone(), one.id.clone());
+        // What is typed goes to someone else, until this is pressed.
+        let elsewhere = !self.targets.contains(&one.id);
         div().flex().flex_none().h(chrome.px(ASKING)).items_center().gap(px(6.)).pl(px(INSET)).text_size(chrome.px(13.))
             .child(icons::NEEDS_YOU.draw(chrome.px(16.), STALE))
             .child(div().flex_none().max_w(gpui::relative(0.3)).truncate().font_weight(gpui::FontWeight::MEDIUM).text_color(rgb(STALE))
@@ -2201,6 +2214,15 @@ impl Composer {
             .child(div().min_w_0().truncate().child(one.says.clone()))
             .children((more > 0).then(|| div().flex_none().text_color(rgb(MUTED)).child(format!("+{more}"))))
             .child(div().flex_1())
+            .children(elsewhere.then(|| small_button("Answer", chrome).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
+                    if viewer.press_panel(event, window, cx) {
+                        viewer.focus_composer(window, cx);
+                        viewer.composer.target_only(&answers);
+                    }
+                }),
+            )))
             .child(small_button("Go to", chrome).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
@@ -2235,8 +2257,10 @@ impl Composer {
 
     fn chip(token: &Staged, index: usize, expanded: bool, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
         let order = token.order;
-        let detail = if token.excerpt.is_empty() {
-            token.location.clone()
+        // A note goes by its first line, and says no more: its text is Markdown.
+        let named = token.kind == Kind::Note.as_str() && !token.title.is_empty();
+        let detail = if named || token.excerpt.is_empty() {
+            if token.location == token.title { String::new() } else { token.location.clone() }
         } else if token.location == token.object {
             token.excerpt.clone()
         } else {
@@ -2254,14 +2278,14 @@ impl Composer {
             .bg(rgb(RAISED))
             .text_size(chrome.px(11.))
             .child(div().min_w_0().truncate().child(token.label.clone()))
-            .child(
+            .children((expanded || !detail.is_empty()).then(|| {
                 div()
                     .min_w_0()
                     .truncate()
                     .when(expanded, |detail| detail.flex_1())
                     .text_color(rgb(MUTED))
-                    .child(clip(&detail, 48)),
-            )
+                    .child(clip(&detail, 48))
+            }))
             .child(
                 div()
                     .id(("composer-chip", index))
