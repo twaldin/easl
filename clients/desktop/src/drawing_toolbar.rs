@@ -2,6 +2,7 @@ use super::{Action, ChromeTextSize, Frame, Tool, Viewer, app_menu, message_body,
 use super::icons::{self, Icon};
 use super::style::{control, INSET, floating, icon_button};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, drawing_color, rgb};
+use crate::settings;
 use easl_desktop::{DrawingChange, DrawingColor, Fill, Kind};
 use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, prelude::*, px, quad, size, transparent_black};
 
@@ -50,7 +51,9 @@ pub(super) struct Tip(pub(super) SharedString, pub(super) Pixels);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        floating(div()).rounded(control()).px_2().py_1().text_size(self.1).max_w(px(480.)).child(self.0.clone())
+        let tip = floating(div()).font_family(settings::ui_font()).rounded(control()).px_2().py_1().text_size(self.1).max_w(px(480.)).child(self.0.clone());
+        // GPUI puts it at the pointer's tip: this is clear of the pointer, and of what is beside the button.
+        div().pt(px(22.)).pb(px(6.)).child(tip)
     }
 }
 
