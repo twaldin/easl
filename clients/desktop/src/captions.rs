@@ -1,8 +1,9 @@
 //! Where the caption of an arrow goes that would hide a tile on its arrow, or has no room there: to the
-//! nearest free place, at the end of a dashed line from the arrow, as on the host.
+//! nearest free place, at the end of a dashed line from the arrow, as on the host. Without one it hides what is
+//! right beside the arrow, but it is always there.
 
 use super::board_view::BoardView;
-use super::{CAPTION_CLEARANCE, CAPTION_HEIGHT, GROUP_HEADER, artwork, chip_spot, chip_width, drawing, gap};
+use super::{CAPTION_CLEARANCE, GROUP_HEADER, artwork, chip_size, chip_spot, drawing, gap};
 use crate::palette::tint;
 use easl_desktop::{BoardObject, Frame, Kind};
 use gpui::{Canvas, PathBuilder, px};
@@ -102,39 +103,56 @@ impl Around {
         around
     }
 
-    /// Whether a caption at `chip` hides nothing, with `margin` around it.
-    fn free(&self, [x, y, w, h]: Chip, margin: f32) -> bool {
-        !self.solid.iter().any(|&[left, top, width, height]| {
+    /// What a caption at `chip` hides, with `margin` around it.
+    fn under(&self, [x, y, w, h]: Chip, margin: f32) -> impl Iterator<Item = &Chip> {
+        self.solid.iter().filter(move |&&[left, top, width, height]| {
             left < x + w + margin && left + width > x - margin && top < y + h + margin && top + height > y - margin
         })
     }
 
-    /// The nearest free place for a caption `width` wide beside the arrow's longest segment.
-    fn spot(&self, frame: Frame, path: &[[f64; 2]], width: f32) -> Option<Aside> {
+    fn free(&self, chip: Chip, margin: f32) -> bool {
+        self.under(chip, margin).next().is_none()
+    }
+
+    fn hidden(&self, chip: Chip) -> usize {
+        self.under(chip, 0.).count()
+    }
+
+    /// The nearest free place for a caption `size` large beside the arrow's longest segment, or else the one right
+    /// beside it that hides the least, unless `on_line`, on the arrow itself, hides as little.
+    fn spot(&self, frame: Frame, path: &[[f64; 2]], size: [f32; 2], on_line: Option<Chip>) -> Option<Aside> {
         let local = |[x, y]: [f64; 2]| [(x - frame.x) as f32, (y - frame.y) as f32];
         let ([a, b], length) = longest(path.windows(2).map(|pair| [local(pair[0]), local(pair[1])]))?;
         let [x, y] = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
         // Up, or else to the right.
         let out = if x.abs() < 0.01 { [1., 0.] } else if x > 0. { [y, -x] } else { [-y, x] };
-        let half = [width / 2., CAPTION_HEIGHT as f32 / 2.];
+        let half = size.map(|side| side / 2.);
         let deep = out[0].abs() * half[0] + out[1].abs() * half[1];
         let slack = (x.abs() * half[0] + y.abs() * half[1] - 8.).max(0.);
         let steps = ((REACH - 2. * deep - CAPTION_CLEARANCE) / STEP).max(0.) as usize;
-        (0..=steps).flat_map(|step| [1., -1.].map(|side| (deep + CAPTION_CLEARANCE + step as f32 * STEP, side)))
-            .flat_map(|(away, side)| STARTS.map(|start| (away, side, start)))
-            .flat_map(|(away, side, start)| [0., 0.5, -0.5, 1., -1.].map(|part| (away, side, start, part * slack)))
-            .find_map(|(away, side, start, shift)| {
-                let from = along([a, b], start);
-                let place = |away: f32, shift: f32| {
-                    [from[0] + out[0] * away * side + x * shift, from[1] + out[1] * away * side + y * shift]
-                };
-                let [left, top] = place(away, shift);
-                let chip = [left - half[0], top - half[1], width, 2. * half[1]];
-                let clear = self.free(chip, MARGIN)
-                    && self.lines.iter().all(|[a, b]| gap(chip, *a, *b) >= MARGIN)
-                    && !self.solid.iter().any(|solid| gap(*solid, from, place(away - deep, 0.)) == 0.);
-                clear.then_some(Aside { chip, start })
-            })
+        let spots = |steps: usize| {
+            (0..=steps).flat_map(|step| [1., -1.].map(|side| (deep + CAPTION_CLEARANCE + step as f32 * STEP, side)))
+                .flat_map(|(away, side)| STARTS.map(|start| (away, side, start)))
+                .flat_map(|(away, side, start)| [0., 0.5, -0.5, 1., -1.].map(|part| (away, side, start, part * slack)))
+                .map(|(away, side, start, shift)| {
+                    let from = along([a, b], start);
+                    let place = |away: f32, shift: f32| {
+                        [from[0] + out[0] * away * side + x * shift, from[1] + out[1] * away * side + y * shift]
+                    };
+                    let [left, top] = place(away, shift);
+                    let chip = [left - half[0], top - half[1], size[0], size[1]];
+                    (Aside { chip, start }, from, place(away - deep, 0.))
+                })
+        };
+        let clear = |(aside, from, edge): &(Aside, [f32; 2], [f32; 2])| {
+            self.free(aside.chip, MARGIN)
+                && self.lines.iter().all(|[a, b]| gap(aside.chip, *a, *b) >= MARGIN)
+                && !self.solid.iter().any(|solid| gap(*solid, *from, *edge) == 0.)
+        };
+        spots(steps).find(clear).map(|(aside, ..)| aside).or_else(|| {
+            let (hidden, aside) = spots(0).map(|(aside, ..)| (self.hidden(aside.chip), aside)).min_by_key(|(hidden, _)| *hidden)?;
+            on_line.is_none_or(|chip| hidden < self.hidden(chip)).then_some(aside)
+        })
     }
 }
 
@@ -151,21 +169,20 @@ impl Captions {
         for (at, object) in objects.iter().enumerate() {
             let Some((arrow, caption)) = object.arrow().and_then(|arrow| Some((arrow, arrow.caption()?))) else { continue };
             let Some(frame) = object.drawable_frame() else { continue };
-            let width = chip_width(caption);
+            let size = chip_size(caption);
             let around = Around::new(objects, index, at);
-            match chip_spot(frame, arrow.path(), width) {
+            match chip_spot(frame, arrow.path(), size) {
                 Some(chip) if around.free(chip, 0.) => taken.push(bounds(chip, frame)),
-                _ => homeless.push((at, frame, arrow.path(), width, around)),
+                on_line => homeless.push((at, frame, arrow.path(), size, on_line, around)),
             }
         }
-        for (at, frame, path, width, mut around) in homeless {
+        for (at, frame, path, size, on_line, mut around) in homeless {
             around.solid.extend(taken.iter().map(|chip| {
                 [chip.x - frame.x, chip.y - frame.y, chip.w, chip.h].map(|side| side as f32)
             }));
-            if let Some(aside) = around.spot(frame, path, width) {
-                taken.push(bounds(aside.chip, frame));
-                asides.insert(at, aside);
-            }
+            let aside = around.spot(frame, path, size, on_line);
+            taken.extend(aside.map(|aside| aside.chip).or(on_line).map(|chip| bounds(chip, frame)));
+            asides.extend(aside.map(|aside| (at, aside)));
         }
         Self(asides)
     }
@@ -208,7 +225,9 @@ mod tests {
             assert!(taken.iter().all(|other| clear(chip, *other)) && chip.y + chip.h < 60., "{chip:?}");
             taken.push(chip);
         }
-        // Far from any free place it stays off.
-        assert_eq!(placed(&board(&[230.])), [None]);
+        // Far from any free place it hides one of the tiles, not both.
+        let scene = board(&[230.]);
+        let chip = placed(&scene)[0].expect("the caption has gone");
+        assert!((190. ..270.).contains(&chip.y) && scene.objects[..2].iter().filter(|tile| !clear(chip, tile.frame)).count() == 1);
     }
 }

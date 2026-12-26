@@ -247,6 +247,7 @@ const LEAST_AIM: f64 = 24.;
 /// The shortest segment that a caption sits on. A caption is as large on the board at every zoom.
 const CAPTION_SEGMENT: f32 = 48.;
 const CAPTION_HEIGHT: f64 = 20.;
+const CAPTION_ROW: f32 = 18.;
 const CAPTION_TEXT: f32 = 13.;
 const CAPTION_WIDTH: f32 = 240.;
 /// How far a caption's chip beside a segment sits off its line, as on the host: clear of the
@@ -794,11 +795,11 @@ fn paints_in(bounds: Option<PaintBounds>) -> impl Fn(Frame) -> bool {
 /// past the arrow's frame: a chip is wider than an upright segment, and sits beside a short one.
 pub(crate) fn chip_bounds(object: &BoardObject) -> Option<Frame> {
     let arrow = object.arrow()?;
-    caption_bounds(object.frame, arrow.path(), chip_width(arrow.caption()?))
+    caption_bounds(object.frame, arrow.path(), chip_size(arrow.caption()?))
 }
 
-fn caption_bounds(frame: Frame, path: &[[f64; 2]], width: f32) -> Option<Frame> {
-    Some(captions::bounds(chip_spot(frame, path, width)?, frame))
+fn caption_bounds(frame: Frame, path: &[[f64; 2]], size: [f32; 2]) -> Option<Frame> {
+    Some(captions::bounds(chip_spot(frame, path, size)?, frame))
 }
 
 /// Whether `object`, on its board `frame`, paints anything that `paints` keeps: inside
@@ -810,7 +811,7 @@ fn shows(object: &BoardObject, frame: Frame, paints: impl Fn(Frame) -> bool) -> 
 fn shows_live_route(object: &BoardObject, frame: Frame, path: &[[f64; 2]], view: PaintBounds) -> bool {
     view.overlaps(PaintBounds::from(frame).with_path(path))
         || object.arrow().and_then(|arrow| arrow.caption()).is_some_and(|caption| {
-            caption_bounds(object.frame, path, chip_width(caption))
+            caption_bounds(object.frame, path, chip_size(caption))
                 .is_some_and(|chip| view.overlaps(chip.into()))
         })
 }
@@ -1782,20 +1783,42 @@ struct ArrowArt {
     head: Option<[[f32; 2]; 3]>,
 }
 
-/// How wide an arrow's caption chip is on the board: as wide as its text, up to `CAPTION_WIDTH`.
-fn chip_width(caption: &str) -> f32 {
-    (caption.chars().count() as f32 * 7.5 + 18.).min(CAPTION_WIDTH)
+/// How large an arrow's caption chip is on the board, `[width, height]`: as its text, which wraps at
+/// `CAPTION_WIDTH`.
+fn chip_size(caption: &str) -> [f32; 2] {
+    const LETTER: f32 = 7.5;
+    const ROW: usize = ((CAPTION_WIDTH - 18.) / LETTER) as usize;
+    let (mut rows, mut widest) = (0, 0);
+    for line in caption.split('\n') {
+        rows += 1;
+        let mut used = 0;
+        for word in line.split(' ').map(|word| word.chars().count()) {
+            used = match used {
+                0 => word,
+                _ if used + 1 + word <= ROW => used + 1 + word,
+                _ => {
+                    rows += 1;
+                    word
+                }
+            };
+            widest = widest.max(used.min(ROW));
+            while used > ROW {
+                rows += 1;
+                used -= ROW;
+            }
+        }
+    }
+    [widest as f32 * LETTER + 18., CAPTION_ROW * rows as f32 + 2.]
 }
 
 /// Where the caption chip of an arrow whose frame is `frame` goes, on its route `path`, for a chip
-/// that is `width` wide: `[left, top, width, height]` on the board from the
-/// frame's top left. As on the host, a chip on the middle of the route's longest segment must
+/// that is `size` large: `[left, top, width, height]` on the board from the frame's top left. As on the host, a chip on the middle of the route's longest segment must
 /// stay 12 px clear of the head's tip and 6 px clear of the tail. Else it sits beside that
 /// segment, `CAPTION_CLEARANCE` px off its line, above it or right of an upright one, or else on
 /// the other side: the first of them that keeps that far off every segment, and so off the head,
 /// which reaches less far from its own. None does where no segment is `CAPTION_SEGMENT` px long,
 /// or where the route crowds both sides.
-fn chip_spot(frame: Frame, path: &[[f64; 2]], width: f32) -> Option<captions::Chip> {
+fn chip_spot(frame: Frame, path: &[[f64; 2]], size: [f32; 2]) -> Option<captions::Chip> {
     let local = |[x, y]: [f64; 2]| [(x - frame.x) as f32, (y - frame.y) as f32];
     let (a, b, length) = path
         .windows(2)
@@ -1805,7 +1828,7 @@ fn chip_spot(frame: Frame, path: &[[f64; 2]], width: f32) -> Option<captions::Ch
         })
         .filter(|&(_, _, length)| length >= CAPTION_SEGMENT)
         .max_by(|a, b| a.2.total_cmp(&b.2))?;
-    let (w, h) = (width, CAPTION_HEIGHT as f32);
+    let [w, h] = size;
     let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
     let near = |[x, y]: [f32; 2], margin: f32| {
         (middle[0] - x).abs() < w / 2. + margin && (middle[1] - y).abs() < h / 2. + margin
@@ -1843,7 +1866,7 @@ fn chip_spot(frame: Frame, path: &[[f64; 2]], width: f32) -> Option<captions::Ch
 /// The middle of the caption of an arrow whose frame is `frame`, on its route `path`, on the board from
 /// the frame's top left.
 fn caption_middle(frame: Frame, path: &[[f64; 2]], caption: &str) -> Option<[f64; 2]> {
-    if let Some([x, y, w, h]) = chip_spot(frame, path, chip_width(caption)) {
+    if let Some([x, y, w, h]) = chip_spot(frame, path, chip_size(caption)) {
         return Some([f64::from(x + w / 2.), f64::from(y + h / 2.)]);
     }
     let length = |pair: &&[[f64; 2]]| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
@@ -2164,7 +2187,7 @@ fn drawn_arrow(
     let (caption, color) = (arrow.caption(), drawing_color(arrow.color));
     let Some(art) = arrow_art(world, path, zoom) else { return bounds };
     let look = ArrowLook { zoom, color, cased: arrow.color == easl_desktop::DrawingColor::Default, selected };
-    let on_line = caption.and_then(|caption| chip_spot(world, path, chip_width(caption)));
+    let on_line = caption.and_then(|caption| chip_spot(world, path, chip_size(caption)));
     // Where its caption has room on it, a line of code that scrolled has it there again.
     let aside = aside.filter(|_| path == arrow.path() || on_line.is_none());
     let chip = aside.map(|aside| aside.chip).or(on_line);
@@ -2330,22 +2353,22 @@ fn caption_chip(caption: &str, chip: captions::Chip, zoom: f32, color: u32) -> D
         .w(width)
         .h(height)
         .flex()
+        .items_center()
         .justify_center()
         .child(
             div()
                 .flex_none()
                 .max_w(px(CAPTION_WIDTH))
-                .h_full()
                 .px(px(8.))
                 .rounded(px(5.))
                 .border(px(1.))
                 .border_color(tint(color, captions::faded(0x99, zoom)))
                 .bg(rgb(BOARD))
                 .text_size(px(CAPTION_TEXT))
-                .line_height(px(CAPTION_HEIGHT as f32 - 2.))
+                .line_height(px(CAPTION_ROW))
                 .text_color(rgb(color))
-                .truncate()
-                .child(ZoomText::new(caption.to_owned(), zoom)),
+                .text_center()
+                .child(ZoomText::new(caption.to_owned(), zoom).room(CAPTION_WIDTH - 18.)),
         )
 }
 
@@ -4698,7 +4721,7 @@ impl Viewer {
             let live = self.code_path(object, |id| scene.object(id));
             let path = live.as_deref().unwrap_or(arrow.path());
             let aside = captions.and_then(|captions| captions.get(index)).map(|aside| aside.chip);
-            let chip = aside.or_else(|| chip_spot(object.frame, path, chip_width(arrow.caption()?)));
+            let chip = aside.or_else(|| chip_spot(object.frame, path, chip_size(arrow.caption()?)));
             let on_chip = chip.is_some_and(|chip| self.camera.screen_frame(captions::bounds(chip, object.frame)).contains(at));
             let near = ARROW_SLACK + f64::from(line_width(zoom)) / 2.;
             if on_chip || path.windows(2).any(|pair| away(at, pair[0], pair[1], self.camera) <= near) {
@@ -8427,10 +8450,10 @@ mod tests {
     fn a_caption_sits_on_its_arrows_longest_segment() {
         // Segments of 100, 150, and 300 px.
         let jog = [[0., 0.], [100., 0.], [100., 150.], [400., 150.]];
-        let [left, top, w, h] = chip_spot(at([0., 0., 400., 150.]), &jog, 60.).unwrap();
+        let [left, top, w, h] = chip_spot(at([0., 0., 400., 150.]), &jog, [60., 20.]).unwrap();
         assert!(near([left + w / 2., top + h / 2.], [250., 150.]));
         // A route whose segments are all short has no room for one.
-        assert_eq!(chip_spot(at([0., 0., 40., 20.]), &[[0., 0.], [40., 20.]], 60.), None);
+        assert_eq!(chip_spot(at([0., 0., 40., 20.]), &[[0., 0.], [40., 20.]], [60., 20.]), None);
     }
 
     /// Whether `point` lies inside `[left, top, width, height]`, or within `margin` of it.
@@ -8439,15 +8462,23 @@ mod tests {
     }
 
     #[test]
+    fn a_long_caption_has_room_for_all_of_its_text() {
+        assert_eq!(chip_size("charge"), [63., 20.]);
+        assert_eq!(chip_size("sends the order to the bank once the buyer has paid"), [220.5, 38.]);
+        assert_eq!(chip_size(&"a".repeat(60)), [235.5, 56.]);
+        assert_eq!(chip_size("one\ntwo"), [40.5, 38.]);
+    }
+
+    #[test]
     fn a_caption_never_covers_its_arrows_head_or_tail() {
-        let width = chip_width("describes dependency");
+        let size = chip_size("describes dependency");
         // Two 64 px arrows, one each way, too short for the chip on their line: it sits above
         // them, 6 px off, so that each shows its head and the two differ.
         let level = at([0., 100., 64., 0.]);
         let mut tips = vec![];
         for path in [[[0., 100.], [64., 100.]], [[64., 100.], [0., 100.]]] {
             let art = arrow_art(level, &path, 1.).unwrap();
-            let chip = chip_spot(level, &path, width).unwrap();
+            let chip = chip_spot(level, &path, size).unwrap();
             assert!(near(
                 [chip[1] + chip[3], chip[0] + chip[2] / 2.],
                 [-6., 32.]
@@ -8462,19 +8493,19 @@ mod tests {
         }
         assert_ne!(tips[0], tips[1]);
         // A long arrow keeps its chip on its line, clear of its tip and its tail.
-        let long = chip_spot(at([0., 0., 400., 0.]), &[[0., 0.], [400., 0.]], width).unwrap();
+        let long = chip_spot(at([0., 0., 400., 0.]), &[[0., 0.], [400., 0.]], size).unwrap();
         assert!(near(
             [long[0] + long[2] / 2., long[1] + long[3] / 2.],
             [200., 0.]
         ));
         assert!(!covers(long, [400., 0.], 12.) && !covers(long, [0., 0.], 6.));
         // Slanted and short, the chip's nearest corner is 6 px off the line, above it.
-        let slant = chip_spot(at([0., 0., 40., 40.]), &[[0., 0.], [40., 40.]], width).unwrap();
+        let slant = chip_spot(at([0., 0., 40., 40.]), &[[0., 0.], [40., 40.]], size).unwrap();
         let corner = [slant[0], slant[1] + slant[3]];
         assert!(((corner[0] - corner[1]) / 2_f32.sqrt() - CAPTION_CLEARANCE).abs() < 0.01);
         // Where the route crowds the chip on both sides, there is none.
         let crowded = [[0., 20.], [0., 10.], [64., 10.], [64., 0.]];
-        assert_eq!(chip_spot(at([0., 0., 64., 20.]), &crowded, width), None);
+        assert_eq!(chip_spot(at([0., 0., 64., 20.]), &crowded, size), None);
     }
 
     #[test]

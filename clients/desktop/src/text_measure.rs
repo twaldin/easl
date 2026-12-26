@@ -2,7 +2,7 @@
 //! to its text shows all of it here. The host may hold its boards while it waits, so nothing here
 //! asks it anything, and nothing here needs the UI thread.
 
-use super::{CAPTION_HEIGHT, PREVIEW_LINE, chip_width, note_mermaid::Renderer, note_style, note_tiles};
+use super::{CAPTION_HEIGHT, PREVIEW_LINE, chip_size, note_mermaid::Renderer, note_style, note_tiles};
 use crate::settings;
 use easl_desktop::client_link::{Call, Failure, Reply, Service};
 use gpui::{TextRun, TextSystem, WindowTextSystem, px};
@@ -95,7 +95,7 @@ impl Item {
             Kind::Text => shape(text, &self.text, self.text_size.unwrap_or(1.), self.width)?,
             Kind::Label => block(text, &self.text, LABEL_SIZE, PREVIEW_LINE, self.width)?,
             Kind::ArrowLabel if self.text.is_empty() => [0., 0.],
-            Kind::ArrowLabel => [f64::from(chip_width(&self.text)), CAPTION_HEIGHT],
+            Kind::ArrowLabel => chip_size(&self.text).map(f64::from),
             Kind::Caption => {
                 let line = self.text.replace(['\r', '\n'], " ");
                 [block(text, &line, CODE_CAPTION, CAPTION_HEIGHT, None)?[0] + CODE_CAPTION_INSET, CAPTION_HEIGHT]

@@ -1,7 +1,7 @@
 use super::canvas_edit::Gesture;
 use super::captions::{self, Captions};
 use super::following::Following;
-use super::{CAPTION_CLEARANCE, CAPTION_HEIGHT, arrow_reach, chip_width};
+use super::{CAPTION_CLEARANCE, arrow_reach, chip_size};
 use easl_desktop::{BoardObject, Camera, Frame};
 use std::{cell::OnceCell, ops::Range};
 
@@ -64,8 +64,8 @@ impl Bounds {
         });
         if let Some(caption) = arrow.caption() {
             // The chip can sit beside any route segment, or at the end of a leader from one.
-            let reach = (f64::from(chip_width(caption) + CAPTION_CLEARANCE) + CAPTION_HEIGHT)
-                .max(f64::from(captions::REACH));
+            let [w, h] = chip_size(caption);
+            let reach = f64::from((w + CAPTION_CLEARANCE + h).max(captions::REACH));
             for axis in 0..2 {
                 let pad = reach + (self.high[axis] - self.low[axis]) * f64::from(f32::EPSILON) * 4.;
                 self.low[axis] = (self.low[axis] - pad).next_down();
