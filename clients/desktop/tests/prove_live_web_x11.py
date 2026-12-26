@@ -568,7 +568,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         with launch("live-web-empty"):
             time.sleep(1)
             require(not browsers(box), "a browser runs for a board without pages")
-            quit_with(lambda: proof.window.xdo("key", "q"))
+            quit_with(lambda: proof.window.xdo("key", "ctrl+q"))
         video = proof.create("video", (480, 0, 420, 330), title="Demo", path="clip.mp4")
         page = proof.create("html", (0, 0, 460, 330), title="Release check", html=PAGE.replace("VIDEO", video))
 
@@ -641,7 +641,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         with launch("live-web-no-browser", env=dict(env, EASL_BROWSER=str(box.scratch / "none"))):
             proof.home()
             proof.shot("needs-chrome", notice(proof, page, "Needs Chrome"))
-            quit_with(lambda: proof.window.xdo("key", "q"))
+            quit_with(lambda: proof.window.xdo("key", "ctrl+q"))
 
         remote, calls, ssh_bin = (box.scratch / name for name in ("remote", "ssh-calls", "ssh-bin"))
         (remote / ".local/state/easl").mkdir(parents=True)

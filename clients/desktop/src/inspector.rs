@@ -749,7 +749,6 @@ impl Viewer {
         match key {
             "escape" => self.inspector = None,
             "i" if !held => self.inspector = None,
-            "q" => window.remove_window(),
             _ => {
                 let Some(Inspection::Object(inspector)) = &self.inspector else {
                     return;

@@ -254,7 +254,7 @@ def journey(box, viewer, easld, receipt, save):
             except AssertionError:
                 proof.shot("failed")
                 raise
-            proof.press("q")
+            proof.press("ctrl+q")
             require(proof.window.process.wait(timeout=5) == 0, "the viewer did not quit")
 
 

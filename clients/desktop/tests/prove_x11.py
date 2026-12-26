@@ -520,8 +520,8 @@ class Window:
                  "mousemove", "--window", self.id, *end, "mouseup", 1, "keyup", "space")
 
     def quit(self):
-        self.xdo("key", "q")
-        require(self.process.wait(timeout=5 * load_factor()) == 0, "viewer did not quit cleanly on q")
+        self.xdo("key", "ctrl+q")
+        require(self.process.wait(timeout=5 * load_factor()) == 0, "viewer did not quit cleanly on Ctrl+Q")
 
 
 def match(rgb, color):
@@ -4723,11 +4723,11 @@ SETTLE_S = 0.3
 
 
 def quit_ms(window, *first):
-    """Milliseconds from xdotool returning after dispatching `q` until the viewer exits cleanly. The keys `first` go
-    just before `q`, in the same dispatch."""
+    """Milliseconds from xdotool returning after dispatching Ctrl+Q until the viewer exits cleanly. The keys `first` go
+    just before it, in the same dispatch."""
     pidfd = os.pidfd_open(window.process.pid)
     try:
-        window.xdo("key", "--delay", 1, *first, "q")
+        window.xdo("key", "--delay", 1, *first, "ctrl+q")
         start = time.monotonic()
         exited = select.select([pidfd], [], [], 5)[0]
         elapsed = (time.monotonic() - start) * 1000

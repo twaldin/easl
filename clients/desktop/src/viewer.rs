@@ -4268,7 +4268,6 @@ impl Viewer {
                 self.edits.stroke_notice = None;
             }
             "h" if !repeats => self.toggle_work(cx),
-            "q" => window.remove_window(),
             _ => return,
         }
         cx.notify();

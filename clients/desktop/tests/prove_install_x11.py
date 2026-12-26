@@ -145,7 +145,7 @@ class Proof:
 
     def quit(self):
         self.window.xdo("mousemove", "--window", self.window.id, 5, 5)
-        self.window.xdo("key", "q")
+        self.window.xdo("key", "ctrl+q")
         require(self.proc.wait(timeout=10) == 0, "the app did not quit cleanly")
 
     def session(self):
