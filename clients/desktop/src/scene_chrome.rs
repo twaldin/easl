@@ -16,11 +16,13 @@ pub(super) fn grid_level(zoom: f64) -> (f64, f64) {
 }
 
 pub(super) fn dot_grid(camera: Camera) -> Canvas<()> {
-    let (period, fade) = grid_level(camera.zoom());
     canvas(|_, _, _| {}, move |bounds, (), window, _| {
         let [left, top] = xy(bounds.origin);
         let scale = f64::from(window.scale_factor());
-        let period = period * scale;
+        // A picture can have fewer pixels than points, where the dots would run together.
+        let coarse = scale.min(1.);
+        let (period, fade) = grid_level(camera.zoom() * coarse);
+        let period = period * scale / coarse;
         let origin = [left + camera.offset[0], top + camera.offset[1]]
             .map(|at| (at * scale).rem_euclid(period) as f32);
         window.paint_quad(fill(bounds, dot_lattice(rgb(BOARD), rgb(GRID_DOT), period as f32, origin, fade as f32)));

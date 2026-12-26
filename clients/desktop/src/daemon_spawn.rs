@@ -106,6 +106,14 @@ fn command() -> Result<Command, String> {
     Ok(command)
 }
 
+/// Whether the Mac app was the last to have the boards in `home`: it lists the open ones as plain
+/// folders. Their terminals run where easld does not look, so easld would start each of them, and
+/// the agent in it, a second time.
+fn mac_app_has(home: &Path) -> bool {
+    fs::read(home.join("open-boards.json"))
+        .is_ok_and(|list| serde_json::from_slice::<Vec<String>>(&list).is_ok_and(|roots| !roots.is_empty()))
+}
+
 fn ready(socket: &Path, timeout: Duration) -> bool {
     smol::block_on(easl_desktop::probe_local_socket(socket, timeout))
 }
@@ -149,6 +157,9 @@ impl Daemon {
         }
 
         let home = socket.parent().expect("the default socket has a home");
+        if mac_app_has(home) {
+            return Err("The Mac app has these boards. Open it, then retry.".into());
+        }
         let mut command = command?;
         command
             .arg("--home")
@@ -375,6 +386,21 @@ mod tests {
         assert_eq!(fs::read(&socket).unwrap(), b"keep");
         fs::remove_file(&socket).unwrap();
         assert!(launch().unwrap_err().contains('7'));
+    }
+
+    #[test]
+    fn boards_the_mac_app_left_never_get_a_second_host() {
+        let home = Home::new();
+        let socket = home.0.join("easl.sock");
+        let launch = |list: &str| {
+            fs::write(home.0.join("open-boards.json"), list).unwrap();
+            Daemon::default().launch(&socket, Ok(shell(r#"echo started > "$2/started"; exit 7"#)), START_TIMEOUT)
+        };
+        assert!(launch(r#"["/Users/me/board"]"#).unwrap_err().contains("Mac app"));
+        assert!(!home.0.join("started").exists());
+        // The list as easld writes it.
+        assert!(launch(r#"[{"root":"/home/me/board","board":"brd_1"}]"#).unwrap_err().contains('7'));
+        assert!(home.0.join("started").exists());
     }
 
     fn wait_for_file(path: &Path) {

@@ -42,7 +42,7 @@
           { "error": { "code": "unavailable", "message": "the board's window is closed" } }
         ],
         "view.snapshot": [
-          { "result": { "path": "/tmp/easl-snapshot.png", "viewport": { "rect": { "x": 0, "y": 0, "w": 1200, "h": 800 }, "zoom": 1 }, "scale": 2, "objects": [] } }
+          { "result": { "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "format": "png", "width": 1, "height": 1, "viewport": { "rect": { "x": 0, "y": 0, "w": 1200, "h": 800 }, "zoom": 1 }, "scale": 2, "objects": [] } }
         ],
         "agent.prompt": [
           { "result": { "agent": { "tile": "{{t.object.id}}", "board": "{{board}}", "root": "{{root}}", "kind": "omp", "lifecycle": { "state": "idle" }, "focused": true }, "submittedAt": "2026-10-05T13:00:00+01:00", "waitable": true } },
@@ -75,7 +75,7 @@
     { "call": "view.render", "params": { "board": "{{board}}", "target": "{{n.object.id}}", "scale": 2, "inline": true }, "note": "the client is asked inline with no out; easld returns the image and writes no file" },
     { "call": "view.render", "params": { "board": "{{board}}", "target": "{{n.object.id}}", "scale": 9 }, "note": "easld's own checks come first: nothing is forwarded" },
     { "call": "view.render", "params": { "board": "{{board}}", "target": { "x": 0, "y": 0, "w": 100, "h": 100 }, "timeoutMs": 500 }, "note": "the client's error is the caller's" },
-    { "call": "view.snapshot", "params": { "board": "{{board}}" } },
+    { "call": "view.snapshot", "params": { "board": "{{board}}", "out": "{{root}}/window.png" }, "note": "the client is asked inline with no out, and easld writes the file" },
     {
       "call": "agent.prompt",
       "params": { "target": "worker", "text": "hello", "mentions": [{ "object": "{{n.object.id}}" }] },

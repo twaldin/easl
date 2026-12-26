@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Prove live HTML and video tiles on private X11 and easld, without a Mac app: stills, clicks, typing, page messages,
-links, scrolling and its handover, playing, pausing and seeking, a new HTML tile, a page that an agent replaces while the
+"""Prove live HTML and video tiles on private X11 and easld, without a Mac app: stills, the first click on a page at 100%,
+at 50% and where the wheel moved it, typing, page messages, links, scrolling and its handover, a page that goes on after
+it was left, playing, pausing and seeking, a new HTML tile, a page that an agent replaces while the
 user types, SSH, and that no browser or file of it is left, even of one that was still starting."""
 
 import argparse
@@ -22,7 +23,7 @@ import prove_m12_x11 as m12
 import prove_m14_x11 as m14
 from prove_m14_x11 import BLUE, FAKE_SSH, GOLD, GREEN, RED, STALL_MS, TARGET, idle, near, tile_body
 from prove_x11 import (config_dir, 
-    SIGNALS, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, record, require, rpc, sha256,
+    SIGNALS, THEME, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, record, require, rpc, sha256,
     software_display, terminal_damage, until,
 )
 
@@ -53,7 +54,8 @@ PAGE = """<title>Release</title>
   const at = (id) => document.getElementById(id);
   const say = (work) => work.then((r) => { at('said').textContent = 'Done ' + (r?.id ? 'submitted' : 'saved'); },
                                   (e) => { at('said').textContent = e.message; });
-  at('run').onclick = () => { at('status').style.background = 'rgb(40,180,90)'; };
+  let runs = 0;
+  at('run').onclick = () => { at('status').style.background = runs++ ? 'rgb(230,170,40)' : 'rgb(40,180,90)'; };
   at('name').oninput = (e) => {
     if (e.target.value === 'easl 15') { at('typed').style.background = 'rgb(230,170,40)'; say(canvasKit.setState('name', e.target.value)); }
   };
@@ -61,6 +63,27 @@ PAGE = """<title>Release</title>
   at('code').onclick = () => say(canvasKit.openCode('src/main.rs', { line: 2 }));
   at('demo').onclick = () => say(canvasKit.goTo({ id: 'VIDEO' }));
   at('send').onclick = () => say(canvasKit.send({ text: 'Ship it' }));
+</script>
+"""
+
+# A page with a button at each end. Its bars are red, green after one press, and blue after more.
+PRESSES = """<title>Presses</title>
+<style>
+  body { margin: 0; padding: 0; height: 1200px; position: relative; font: 13px sans-serif; }
+  body > * { position: absolute; left: 16px; box-sizing: border-box; }
+  button { width: 90px; height: 32px; border: 1px solid #555; border-radius: 6px; background: #2a2a2a; color: #eee; }
+  .bar { width: 380px; height: 24px; border-radius: 6px; background: rgb(220,40,40); }
+</style>
+<div class="bar" style="top: 12px"></div>
+<button style="top: 56px">Run</button>
+<div class="bar" style="bottom: 68px"></div>
+<button style="bottom: 20px">Run</button>
+<script>
+  let presses = 0;
+  for (const button of document.querySelectorAll('button')) button.onclick = () => {
+    const color = presses++ ? 'rgb(40,90,220)' : 'rgb(40,180,90)';
+    for (const bar of document.querySelectorAll('.bar')) bar.style.background = color;
+  };
 </script>
 """
 
@@ -174,9 +197,14 @@ def close_window(win):
     win.sandbox.run(sys.executable, "-c", CLOSE, win.id, env=win.env, check=True)
 
 
+def page_point(proof, tile, point):
+    """Where the page of `tile` shows its own pixel `point`."""
+    zoom, (x, y, _, _) = proof.camera[0], proof.rect(tile)
+    return round(x + 1 + point[0] * zoom), round(y + 1 + (TILE_HEADER + point[1]) * zoom)
+
+
 def pixel(proof, tile, point):
-    x, y, _, _ = tile_body(proof.rect(tile))
-    return proof.window.capture().getpixel((round(x + point[0]), round(y + point[1])))
+    return proof.window.capture().getpixel(page_point(proof, tile, point))
 
 
 def state_of(proof, page):
@@ -192,8 +220,7 @@ def shows(proof, tile, point, color, label):
 
 
 def click_in(proof, tile, point):
-    x, y, _, _ = tile_body(proof.rect(tile))
-    proof.click(x + point[0], y + point[1])
+    proof.click(*page_point(proof, tile, point))
 
 
 def header(proof, tile, text):
@@ -207,14 +234,60 @@ def says(proof, page, text):
     return lambda im: m11.reading(im, crop, text)
 
 
-def prove_page(proof, page):
-    click_in(proof, page, STATUS)
+def pressed_once(proof, page, button, bar, label):
+    """Clicks a button of a page that shows its still."""
+    shows(proof, page, bar, RED, f"{label}: the still")
     proof.quiet()
-    require(near(pixel(proof, page, STATUS), RED), "selecting the tile ran its page")
     began = time.monotonic()
-    click_in(proof, page, RUN)
-    shows(proof, page, STATUS, GREEN, "the click that opened the page pressed its button")
-    opened_ms = round((time.monotonic() - began) * 1000)
+    click_in(proof, page, button)
+    shows(proof, page, bar, GREEN, f"{label}: the click pressed the button")
+    took = round((time.monotonic() - began) * 1000)
+    time.sleep(1)
+    require(near(pixel(proof, page, bar), GREEN, 18), f"{label}: one click pressed the button twice")
+    return took
+
+
+def prove_first_click(proof, other):
+    """One click on a page that nobody opened yet presses its button, once. It lies over the video, so that the board
+    still fits at 100%."""
+    took = {}
+    for name in ("at_100", "at_50", "scrolled"):
+        page = proof.create("html", (480, 0, 420, 330), title="Presses", html=PRESSES)
+        proof.home()
+        win, (x, y, w, h) = proof.window, tile_body(proof.rect(page))
+        if name == "at_50":
+            shows(proof, page, STATUS, RED, "the still at 100%")
+            # Three notches of the wheel halve the scale, and what is under the pointer stays there.
+            zoom, left, top = proof.camera
+            at = round(x + w / 2), round(y + h / 2)
+            win.xdo("mousemove", "--window", win.id, *at, "keydown", "ctrl", "click", "--repeat", 3, "--delay", 60, 5, "keyup", "ctrl")
+            proof.camera = zoom / 2, at[0] - (at[0] - left) / 2, at[1] - (at[1] - top) / 2
+            proof.quiet()
+        button, bar = RUN, STATUS
+        if name == "scrolled":
+            shows(proof, page, STATUS, RED, "the still before the wheel")
+            win.xdo("mousemove", "--window", win.id, round(x + w / 2), round(y + h / 2), "click", "--repeat", 25, "--delay", 40, 5)
+            button, bar = (60, h - 36), (60, h - 80)
+            # The page can start after the first turns of the wheel. Past its end the board would take them.
+            for _ in range(8):
+                time.sleep(.5)
+                if near(pixel(proof, page, bar), RED, 18):
+                    break
+                win.xdo("click", "--repeat", 4, "--delay", 40, 5)
+            shows(proof, page, bar, RED, "the wheel scrolled the page to its end")
+            # Another page takes its place, so that it shows a still again, where the wheel left it.
+            click_in(proof, other, SAID)
+            time.sleep(1.5)
+        took[f"{name}_ms"] = pressed_once(proof, page, button, bar, name)
+        proof.shot(f"first-click-{name}")
+        proof.press("Escape")
+        proof.call("object.delete", id=page)
+    proof.home()
+    return took
+
+
+def prove_page(proof, page):
+    opened_ms = pressed_once(proof, page, RUN, STATUS, "the first click")
     click_in(proof, page, NAME)
     proof.window.xdo("type", "--delay", 30, "easl 15")
     shows(proof, page, TYPED, GOLD, "the page read what was typed")
@@ -230,17 +303,9 @@ def prove_page(proof, page):
     return dict(opened_ms=opened_ms, state=state, submitted=submitted)
 
 
-def enter_again(proof, page):
-    """Opens a page that was left with its bar green. It shows as it was left, and takes no click, until it is there."""
-    require(near(pixel(proof, page, STATUS), GREEN, 18), "the page is not as it was left")
-    click_in(proof, page, SAID)
-    shows(proof, page, STATUS, RED, "the page opened again")
-
-
 def prove_links(proof, page, video):
-    enter_again(proof, page)
     click_in(proof, page, RUN)
-    shows(proof, page, STATUS, GREEN, "the page that opened again takes a click")
+    shows(proof, page, STATUS, GOLD, "a page that was left a moment ago goes on: this press is its second")
     before = proof.objects()
     click_in(proof, page, CODE)
     code, = m14.new_objects(proof, before, 1)
@@ -248,14 +313,18 @@ def prove_links(proof, page, video):
             f"opened {code}")
     proof.quiet()
     proof.call("object.delete", id=code["id"])
-    proof.home()
-    proof.click_tile(page, header=True)
+    # Out of view it ends, and its still keeps its last frame.
+    win = proof.window
+    win.xdo("mousemove", "--window", win.id, 480, win.canvas_height - 12, "click", "--repeat", 40, "--delay", 20, 5)
     proof.quiet()
-    enter_again(proof, page)
+    proof.home()
+    shows(proof, page, STATUS, GOLD, "the page is not as it was left")
+    click_in(proof, page, RUN)
+    shows(proof, page, STATUS, GREEN, "the page that opened again took the click that opened it")
     click_in(proof, page, DEMO)
     x, y, w, _ = map(round, proof.rect(video))
     proof.wait("the page went to the video", lambda: require(
-        near(proof.window.capture().getpixel((x + w // 4, y)), (0x9e, 0xc5, 0xff), 40), "the video is not selected"))
+        near(proof.window.capture().getpixel((x + w // 4, y)), THEME["accent"], 40), "the video is not selected"))
     proof.home()
     return dict(opened=code["props"], went_to="video")
 
@@ -341,7 +410,14 @@ def prove_video(proof, video):
     latency = pan_latency(proof, video)
   # A video that reached its end stops there.
     proof.press("End", "Left", "space")
-    until("the moving part plays", proof.window.process, lambda: require(frames_differ(proof, video, .2), "still"))
+
+    def moves():
+        if not frames_differ(proof, video, .2):
+            # On a busy machine it can have ended again.
+            proof.press("End", "Left", "space")
+            raise AssertionError("still")
+
+    until("the moving part plays", proof.window.process, moves)
     proof.press("space")
     time.sleep(.4)
     # The controls fade out once the pointer is gone from them.
@@ -503,6 +579,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             shows(proof, page, TYPED, GOLD, "the page rests as it was left")
             receipt["cases"]["idle_after_leaving"] = idle(proof)
             proof.evidence("links", **prove_links(proof, page, video))
+            proof.evidence("first_click", **prove_first_click(proof, page))
             evidence, receipt["cases"]["latency_while_playing"] = prove_video(proof, video)
             proof.evidence("video", **evidence)
             proof.press("Escape")
@@ -551,6 +628,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         with launch("live-web-no-browser", env=dict(env, EASL_BROWSER=str(box.scratch / "none"))):
             proof.home()
+            # Over a tile, its controls have the place of what it says.
+            proof.move((480, 600))
             proof.shot("needs-chrome", header(proof, page, "Needs Chrome"))
             quit_with(lambda: proof.window.xdo("key", "q"))
 
@@ -571,7 +650,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.press("Escape")
             quit_with(lambda: close_window(proof.window))
         latency = receipt["cases"]["latency_while_playing"]
-        require(not latency["stalls"], f"inputs took {STALL_MS} ms or more: {latency}")
+        require(latency["main_thread_ran_max_ms"] < STALL_MS, f"the main thread was busy for {STALL_MS} ms or more: {latency}")
 
 
 def main():

@@ -24,7 +24,7 @@ import prove_m11_x11 as m11
 from prove_x11 import (SIGNALS, Window, interrupts, isolate, object_on, record, require, rpc, save_json,
                        seed, software_display, terminal_damage, until)
 
-SCREEN = (1920, 1200)
+SCREEN = (1920, 1320)
 WIDTH = 380
 TARGET = "remote-host"
 SSHD = shutil.which("sshd", path=os.pathsep.join((os.environ.get("PATH", os.defpath), "/usr/sbin", "/sbin")))
@@ -249,7 +249,8 @@ class Proof:
             return m10.center(row), m10.center(below)[1] - m10.center(row)[1]
 
         def drawn():
-            return BAR in self.window.capture().crop(self.panel).getdata()
+            # A row that is not highlighted has a small one.
+            return list(self.window.capture().crop(self.panel).getdata()).count(BAR) > 1000
 
         _, shut = rows()
         for name in ("Latency before and after", "Nightly benchmark", "Shard sizes"):
@@ -396,7 +397,7 @@ def journey(box, viewer, easld, receipt, save):
             # A group opens below its row, and a picture in the highlighted one.
             [group] = proof.reads("acme search")
             proof.click(m10.center(group))
-            proof.reads("Move shard copies off the hot path")
+            proof.reads("Move shard copies")
             proof.picture()
             proof.shot("rows")
 

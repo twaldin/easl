@@ -1,17 +1,20 @@
 use super::board_tabs::BoardKey;
-use super::{Availability, BODY_ZOOM, Browsers, CanvasHit, CardText, RestartButton, RestartConfirmation, TILE_HEADER, Viewer, bodied, center, graph_body, in_card, pixels, titled, xy};
+use super::{Availability, BODY_ZOOM, Browsers, CanvasHit, CardText, TILE_HEADER, Viewer, bodied, graph_body, in_card, pixels, titled, xy};
+use super::changes_tiles::Layout as ChangesLayout;
 use super::code_tiles::{CodeTiles, Layout as CodeLayout};
+use super::icons;
+use super::miniature::Paper;
 use super::note_tiles::{Layout as NoteLayout, Scroll as NoteScroll};
 use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::settings::{self, Settings};
-use crate::palette::{DONE, ACCENT, ERROR, INK, MUTED, STALE, TILE, resolve, rgb};
+use crate::palette::{FOCUS_RING, DONE, ACCENT, ERROR, INK, MUTED, STALE, TILE, resolve, rgb};
 use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, Tail, TerminalSession, TextRange, Unit, VisibleScreen};
 use crate::terminal_pty::{Attach, AttachFailure, TerminalHost};
 use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link, Scene};
 use gpui::prelude::*;
-use gpui::{
-    Canvas, Context, Div, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+use gpui::{Stateful, 
+    AnyElement, Canvas, Context, Div, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Task, TouchPhase,
     Window, div, point, px,
 };
@@ -39,12 +42,19 @@ const MAX_ATTACHED: usize = 12;
 const SIDE: f64 = 8.;
 const TOP: f64 = 5.;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// How often a terminal's picture is drawn while the board is too small to read it.
+const FAR_INTERVAL: Duration = Duration::from_millis(400);
+/// How long a terminal keeps its attachment on such a board before one that waits gets it: its
+/// program may draw its screen anew once it hears of the attachment.
+const SETTLE: Duration = Duration::from_millis(800);
 const SCROLL_GAP: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How long a key can take to its program.
+const LANDS: Duration = Duration::from_secs(1);
+/// A new terminal's size, as Swift has it.
+const NEW_TERMINAL: [f64; 2] = [1000., 620.];
 /// How long a tile's title shows that its program rang the bell.
 const BELL: Duration = Duration::from_secs(2);
-pub(super) const RESTART_WIDTH: f32 = 57.;
-const HEADER_INSET: f64 = 8.;
 
 #[derive(Default)]
 pub(super) struct Terminals {
@@ -53,17 +63,23 @@ pub(super) struct Terminals {
     failed: HashMap<String, Failure>,
     attach_wake: Option<(Instant, Task<()>)>,
     retiring: Vec<(String, TerminalSession)>,
+    renewals: Renewals,
     mention_paste: Option<MentionPaste>,
     typing: Option<(String, u64)>,
     // The high bit keeps terminal clipboard reads apart from the existing field sessions.
     serial: u64,
-    reveal: Option<String>,
+    /// The terminal that is being made, once the host has said which, and what the user typed for it.
+    early: Option<(Option<String>, Vec<Early>)>,
     scroll: Option<ScrollGesture>,
     discarded_scroll: Option<ScrollDevice>,
     pointer: Option<TerminalPointer>,
     restarting: HashMap<String, u64>,
     viewport: Option<Frame>,
     suspended: HashMap<String, Arc<Picture>>,
+    /// The revision at which each terminal was last seen long enough for a picture of it.
+    caught: HashMap<String, u64>,
+    /// How many pictures there have been of their screens.
+    screens: u64,
     look: Option<Rc<Look>>,
     /// What the user typed into the terminals of each board. It outlasts the board's tab and the
     /// tile's attachment: the line stands on.
@@ -72,6 +88,31 @@ pub(super) struct Terminals {
     preedit: Option<String>,
     /// The terminal that had the keys as the window lost them, and its stretch of typing.
     away: Option<(String, u64)>,
+    /// What this viewer shows of terminals that it does not attach to, or why it shows nothing.
+    pictured: HashMap<String, Result<Arc<Picture>, String>>,
+}
+
+/// What a terminal shows, for a picture of its board, and the cells that it has on its tile.
+#[derive(Clone)]
+pub(super) struct LentScreen {
+    screen: Arc<VisibleScreen>,
+    scrollback: usize,
+    cells: Cells,
+}
+
+/// What a key typed into a terminal before its program could take it sends, and is for the line there.
+struct Early {
+    bytes: Vec<u8>,
+    means: String,
+}
+
+/// What a key sends to a program that asked for `modes`, and what that is for its line
+/// ([`line::meaning`]).
+fn sends(key: &gpui::Keystroke, shift: bool, press: Press, modes: terminal::KeyModes) -> Option<(Vec<u8>, String)> {
+    if let Some(bytes) = settings::get().typed(key, shift) {
+        return Some((bytes.to_vec(), line::bound(bytes).into_owned()));
+    }
+    Some((terminal::key(key, shift, press, modes)?, line::meaning(key, shift).to_owned()))
 }
 
 /// How terminals are drawn: by these settings, on a display of this scale.
@@ -88,6 +129,11 @@ impl Look {
             look.face.cells(look.settings.terminal.font_size * content as f32, look.scale)
         })
     }
+}
+
+/// `cells` as the tile with `frame` draws those of `snapshot`: it is filled by the grid of another viewer.
+fn fitted(cells: Cells, snapshot: &terminal::Snapshot, frame: Frame) -> Cells {
+    if snapshot.guest { cells.filling(room(frame), snapshot.screen.size()) } else { cells }
 }
 
 /// What the user has typed into a terminal: a prompt from an agent must not land in the middle of it.
@@ -109,6 +155,8 @@ struct Attached {
     session: TerminalSession,
     size: PtySize,
     picture: Option<(Arc<VisibleScreen>, Arc<Picture>)>,
+    /// When the first and the last of its pictures were made, and how many there were.
+    drawn: Option<(Instant, Instant, u64)>,
     selection: Option<TextRange>,
     /// The copy of an image on its way here, and what the user typed after it.
     held: Option<(u64, Vec<u8>)>,
@@ -118,13 +166,16 @@ struct Attached {
     told: Option<bool>,
     /// Until when its title shows the bell.
     bell: Option<Instant>,
+    /// When the user last typed into it.
+    typed: Option<Instant>,
 }
 
 impl Attached {
     fn new(session: TerminalSession, size: PtySize) -> Self {
-        Self { session, size, picture: None, selection: None, held: None, fresh: false, told: None, bell: None }
+        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, bell: None, typed: None }
     }
     fn write(&mut self, bytes: Vec<u8>) {
+        self.typed = Some(Instant::now());
         match &mut self.held {
             Some((_, held)) => held.extend(bytes),
             None => self.session.write(bytes),
@@ -196,9 +247,11 @@ fn owned_attach(host: &TerminalHost, board: &Scene, object: &BoardObject) -> Res
     ).map_err(AttachFailure::Permanent)
 }
 
-/// Where a terminal's cells begin in the tile whose `frame` on screen is at `zoom`.
-fn grid_start(frame: Frame, zoom: f64) -> Point<Pixels> {
-    point(pixels(frame.x + 1. + SIDE * zoom), pixels(frame.y + 1. + (TILE_HEADER + TOP) * zoom))
+/// Where a terminal's cells begin in the tile whose `frame` on screen is at `zoom`. The tile starts on a
+/// whole pixel, and its text stays in its place there as the board moves.
+fn grid_start(frame: Frame, zoom: f64, cells: Cells) -> Point<Pixels> {
+    let whole = |at: f64| f64::from(cells.whole(at as f32));
+    point(pixels(whole(frame.x) + 1. + SIDE * zoom), pixels(whole(frame.y) + 1. + (TILE_HEADER + TOP) * zoom))
 }
 
 #[derive(Clone, Copy)]
@@ -209,7 +262,7 @@ struct TerminalGrid {
 
 impl TerminalGrid {
     fn new(frame: Frame, zoom: f64, cells: Cells, dims: CellPoint) -> Self {
-        Self { grid: Grid::new(grid_start(frame, zoom), cells, zoom as f32), dims }
+        Self { grid: Grid::new(grid_start(frame, zoom, cells), cells, zoom as f32), dims }
     }
 
     /// The row and the column at `position`, which can be outside the terminal.
@@ -251,6 +304,86 @@ impl TerminalPointer {
         if entry.selection == next { return false; }
         entry.selection = next;
         true
+    }
+}
+
+/// New attachments for terminals that were drawn for another size than their sessions had. The old one
+/// is shown, and takes the keys, until the new one has the whole screen.
+#[derive(Default)]
+struct Renewals(HashMap<String, Renewal>);
+
+struct Renewal {
+    /// None once it has ended, or has a screen that is as wrong.
+    session: Option<TerminalSession>,
+    size: PtySize,
+    since: Instant,
+    /// It was told how much of the history to show.
+    scrolled: bool,
+}
+
+impl Renewals {
+    /// How many run at once, beside the attachments that the tiles have.
+    const MOST: usize = 2;
+
+    fn retire(&mut self, retiring: &mut Vec<(String, TerminalSession)>, gone: impl Fn(&str) -> bool) {
+        for (id, renewal) in self.0.extract_if(|id, _| gone(id)) {
+            if let Some(session) = renewal.session {
+                session.stop();
+                retiring.push((id, session));
+            }
+        }
+    }
+
+    /// Brings the renewal of `entry` on, if it needs one, and says when to look again.
+    fn drive(
+        &mut self, id: &str, entry: &mut Attached, retiring: &mut Vec<(String, TerminalSession)>, now: Instant,
+        start: impl FnOnce(PtySize) -> Option<TerminalSession>,
+    ) -> Option<Instant> {
+        if !entry.session.misdrawn() {
+            return None;
+        }
+        let Some(renewal) = self.0.get_mut(id) else {
+            if self.0.values().filter(|renewal| renewal.session.is_some()).count() < Self::MOST {
+                self.0.insert(id.to_owned(), Renewal { session: start(entry.size), size: entry.size, since: now, scrolled: false });
+            }
+            return Some(now + RETRY_DELAY);
+        };
+        if renewal.session.as_ref().is_some_and(|session| session.misdrawn() || session.is_finished()) {
+            let session = renewal.session.take().unwrap();
+            session.stop();
+            retiring.push((id.to_owned(), session));
+        }
+        let Some(session) = &renewal.session else {
+            let again = renewal.since + RETRY_DELAY;
+            if now >= again {
+                self.0.remove(id);
+            }
+            return Some(again.max(now));
+        };
+        if renewal.size != entry.size {
+            renewal.size = entry.size;
+            session.resize(entry.size);
+        }
+        if !session.ready() {
+            return None;
+        }
+        // What was just typed may still be on its way through the old one.
+        let landed = entry.typed.map(|typed| typed + LANDS).filter(|landed| now < *landed);
+        let landed = match entry.session.paste_hold(now) {
+            PasteHold::None => landed,
+            PasteHold::Writing => return None,
+            PasteHold::SettlingUntil(until) => landed.max(Some(until)),
+        };
+        if landed.is_some() {
+            return landed;
+        }
+        if !std::mem::replace(&mut renewal.scrolled, true) && !session.scrolled_as(&entry.session.snapshot()) {
+            return None;
+        }
+        let old = std::mem::replace(&mut entry.session, self.0.remove(id).unwrap().session.unwrap());
+        old.stop();
+        retiring.push((id.to_owned(), old));
+        None
     }
 }
 
@@ -309,6 +442,9 @@ fn scroll_phase(event: &ScrollEvent) -> Option<TouchPhase> {
     (cfg!(target_os = "windows") && matches!(event.delta, ScrollDelta::Pixels(_))).then_some(TouchPhase::Moved)
 }
 
+/// How many rows a line of the wheel is, so that a notch is three: AppKit has one line a notch, the others three.
+pub(super) const NOTCH_LINES: f32 = if cfg!(target_os = "macos") { 3. } else { 1. };
+
 struct ScrollGesture {
     device: ScrollDevice,
     wheel_tick: Option<Instant>,
@@ -318,6 +454,16 @@ struct ScrollGesture {
 }
 
 impl ScrollGesture {
+    /// Whether an event of `device` begins a gesture, and does not go on with the `active` one.
+    fn fresh(active: Option<&Self>, device: ScrollDevice, phase: Option<TouchPhase>, now: Instant) -> bool {
+        phase == Some(TouchPhase::Started)
+            || active.is_none_or(|gesture| {
+                device != gesture.device
+                    || gesture.wheel_tick.is_some() != phase.is_none()
+                    || gesture.wheel_tick.is_some_and(|last| now.duration_since(last) >= SCROLL_GAP)
+            })
+    }
+
     fn observe(
         active: &mut Option<Self>,
         device: ScrollDevice,
@@ -325,12 +471,7 @@ impl ScrollGesture {
         now: Instant,
         browsers: &Browsers,
     ) -> bool {
-        let fresh = phase == Some(TouchPhase::Started)
-            || active.as_ref().is_none_or(|gesture| {
-                device != gesture.device
-                    || gesture.wheel_tick.is_some() != phase.is_none()
-                    || gesture.wheel_tick.is_some_and(|last| now.duration_since(last) >= SCROLL_GAP)
-            });
+        let fresh = Self::fresh(active.as_ref(), device, phase, now);
         if fresh {
             Self::cancel(active, browsers);
             *active = Some(Self {
@@ -402,10 +543,10 @@ enum ScrollRoute {
     Browser(super::browser_tiles::Wheel),
     BrowserHandoff { shift: bool },
     Code { id: String, rev: u64, layout: CodeLayout },
-    Changes { id: String, rev: u64, layout: CodeLayout },
+    Changes { id: String },
     Note { id: String, rev: u64 },
     Question { id: String },
-    Graph { id: String, rev: u64 },
+    Graph { id: String, rev: u64, zoom: f64 },
     Terminal {
         id: String,
         row: u16,
@@ -436,14 +577,13 @@ impl Terminals {
                     executor.timer(wait).await;
                 }
                 let _ = receive.try_recv();
-                next = Instant::now() + FRAME_INTERVAL;
                 let seen = viewer.update(cx, |viewer, cx| {
                     viewer.terminals.take_copied(cx);
                     cx.notify();
+                    if viewer.camera.zoom() < BODY_ZOOM { FAR_INTERVAL } else { FRAME_INTERVAL }
                 });
-                if seen.is_err() {
-                    break;
-                }
+                let Ok(interval) = seen else { break };
+                next = Instant::now() + interval;
             }
         });
         self.link = Some(LiveLink {
@@ -606,6 +746,23 @@ impl Terminals {
         pty_size(frame, cells).unwrap_or_else(|| grid_size(24, 80, cells))
     }
 
+    /// What a session shows of a terminal whose content zoom is `zoom`, on a tile with `frame`.
+    pub(super) fn lend(&self, snapshot: terminal::Snapshot, frame: Frame, zoom: f64) -> LentScreen {
+        let cells = fitted(Look::cells(&self.look, zoom), &snapshot, frame);
+        LentScreen { screen: snapshot.screen, scrollback: snapshot.scrollback, cells }
+    }
+
+    pub(super) fn show_screens(&mut self, screens: HashMap<String, Result<LentScreen, String>>, window: &Window) {
+        self.follow_look(window);
+        let look = self.look.clone().unwrap();
+        self.pictured = screens.into_iter().map(|(id, screen)| {
+            let picture = screen.map(|LentScreen { screen, scrollback, cells }| {
+                Arc::new(Picture::new(&screen, scrollback, &look.face, cells.at(look.scale), None, window.text_system()))
+            });
+            (id, picture)
+        }).collect();
+    }
+
     pub(super) fn typing(&self) -> Option<&str> {
         self.typing.as_ref().map(|(id, _)| id.as_str())
     }
@@ -681,6 +838,27 @@ impl Terminals {
         self.pointer.is_some()
     }
 
+    fn keep_early(&mut self, event: &KeyDownEvent, held: bool, window: &Window) {
+        let Some((_, keys)) = &mut self.early else { return };
+        let mut key = typed_key(event);
+        if let std::borrow::Cow::Owned(key) = &mut key {
+            key.modifiers.alt = false;
+        }
+        let shift = window.modifiers().shift;
+        let press = if held { Press::Repeat } else { Press::Down };
+        // No program is there yet that asked anything of its keys.
+        if let Some((bytes, means)) = sends(&key, shift, press, terminal::KeyModes::default()) {
+            keys.push(Early { bytes, means });
+        }
+    }
+
+    /// Whether `id` has the keys and its program hears of the mouse.
+    pub(super) fn reports_mouse(&self, id: &str) -> bool {
+        self.typing() == Some(id)
+            && self.attached.get(id).and_then(|entry| entry.picture.as_ref())
+                .is_some_and(|(screen, _)| screen.mouse_mode != MouseProtocolMode::None)
+    }
+
     pub(super) fn focus_ready(&mut self, id: &str, zoom: f64) {
         if zoom >= BODY_ZOOM
             && !self.restarting.contains_key(id)
@@ -704,11 +882,26 @@ impl Terminals {
         ScrollGesture::cancel(&mut self.scroll, browsers)
     }
 
+    /// Whether `event` is still to choose what its gesture scrolls.
+    pub(super) fn chooses_scroll(&self, event: &ScrollEvent) -> bool {
+        let device = (event.source, matches!(event.delta, ScrollDelta::Pixels(_)));
+        let phase = scroll_phase(event);
+        (self.discarded_scroll != Some(device) || phase.is_none())
+            && (ScrollGesture::fresh(self.scroll.as_ref(), device, phase, Instant::now())
+                || self.scroll.as_ref().is_some_and(|gesture| gesture.route.is_none()))
+    }
+
     pub(super) fn cancel_scroll_for_go_to(&mut self, browsers: &Browsers) {
         if let Some(gesture) = &self.scroll && gesture.wheel_tick.is_none() {
             self.discarded_scroll = Some(gesture.device);
         }
         ScrollGesture::cancel(&mut self.scroll, browsers);
+    }
+
+    /// Ends the gesture that `event` goes on with, whose momentum then scrolls nothing.
+    pub(super) fn discard_scroll(&mut self, event: &ScrollEvent, browsers: &Browsers) {
+        ScrollGesture::cancel(&mut self.scroll, browsers);
+        self.discarded_scroll = scroll_phase(event).map(|_| (event.source, matches!(event.delta, ScrollDelta::Pixels(_))));
     }
 
     pub(super) fn reset(&mut self, browsers: &Browsers) {
@@ -725,7 +918,7 @@ impl Terminals {
         self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
         self.failed.clear();
         self.attach_wake = None;
-        self.reveal = None;
+        self.early = None;
         self.restarting.clear();
         self.cancel_scroll(browsers);
         for (id, attached) in self.attached.drain() {
@@ -735,6 +928,7 @@ impl Terminals {
             attached.session.stop();
             self.retiring.push((id, attached.session));
         }
+        self.renewals.retire(&mut self.retiring, |_| true);
     }
 
     pub(super) fn stop(&mut self, browsers: &Browsers) -> impl Future<Output = ()> + use<> {
@@ -753,13 +947,10 @@ impl Terminals {
         }
     }
 
-    pub(super) fn reveal(&mut self, id: String) {
-        self.reveal = Some(id);
-    }
-
     pub(super) fn install(&mut self, board: &easl_desktop::Scene) {
         self.failed.retain(|id, _| board.terminal(id).is_some());
         self.suspended.retain(|id, _| board.terminal(id).is_some());
+        self.caught.retain(|id, _| board.terminal(id).is_some());
         if self.mention_paste.as_ref().is_some_and(|paste| {
             board.closed || board.epoch != paste.epoch || board.board != paste.board || board.terminal(&paste.id).is_none()
         }) {
@@ -806,6 +997,13 @@ impl Terminals {
     }
 
     pub(super) fn card(&self, id: &str) -> Option<Card<'_>> {
+        if let Some(pictured) = self.pictured.get(id) {
+            let phase = match pictured {
+                Ok(picture) => CardPhase::Live { picture, typing: false, selection: None, preedit: None },
+                Err(reason) => CardPhase::Unavailable(reason),
+            };
+            return Some(Card { phase, restarting: false, bell: false });
+        }
         let restarting = self.restarting.contains_key(id);
         let bell = self.attached.get(id).is_some_and(|entry| entry.bell.is_some());
         let cached = || self.suspended.get(id).map_or(CardPhase::Connecting, CardPhase::Cached);
@@ -828,6 +1026,27 @@ impl Terminals {
             return None;
         };
         Some(Card { phase, restarting, bell })
+    }
+}
+
+impl Terminals {
+    /// Which of the terminal's screens there is a picture of.
+    pub(super) fn screen_version(&self, id: &str) -> Option<u64> {
+        match self.attached.get(id).and_then(|entry| entry.drawn) {
+            Some((_, _, count)) => Some(count),
+            None => self.suspended.contains_key(id).then_some(0),
+        }
+    }
+
+    /// Why the terminal has no screen to show.
+    pub(super) fn trouble(&self, id: &str) -> Option<&str> {
+        self.failed.get(id).filter(|_| !self.attached.contains_key(id)).map(|failure| &*failure.reason)
+    }
+
+    pub(super) fn screen(&self, object: &BoardObject) -> Option<Screen> {
+        let picture = self.attached.get(&object.id).and_then(|entry| Some(&entry.picture.as_ref()?.1))
+            .or_else(|| self.suspended.get(&object.id))?;
+        Some(Screen { picture: Arc::clone(picture), size: [object.frame.w, object.frame.h].map(|side| side as f32) })
     }
 }
 
@@ -868,16 +1087,6 @@ impl Viewer {
             return;
         };
         if terms.link.as_ref().and_then(|link| link.host.as_ref()).is_none() { return; }
-        if let Some(object) = terms.reveal.as_deref().and_then(|id| board.terminal(id)) {
-            terms.reveal = None;
-            let on_screen = self.camera.screen_frame(object.frame);
-            if self.camera.zoom() < BODY_ZOOM {
-                self.camera.zoom_to(1., center(viewport));
-                self.camera.center_on(object.frame, viewport);
-            } else if !viewport.contains(center(on_screen)) {
-                self.camera.center_on(object.frame, viewport);
-            }
-        }
         let preview = self
             .drag
             .as_ref()
@@ -907,17 +1116,20 @@ impl Viewer {
         // Keep the typing tile and the selection ahead of other visible attaches.
         let mut candidates = [None; MAX_ATTACHED];
         let mut count = 0;
-        let zoom = self.camera.zoom();
-        if zoom >= BODY_ZOOM {
-            terms.follow_look(window);
+        let far = self.camera.zoom() < BODY_ZOOM;
+        if far && terms.typing.is_some() {
+            // Nobody types into what they cannot read.
+            terms.blur();
         }
+        let mut in_view = 0;
+        terms.follow_look(window);
         let look = terms.look.clone();
-        let visible = |object: &easl_desktop::BoardObject| {
-            if zoom < BODY_ZOOM {
-                return None;
-            }
+        let drawn = |object: &easl_desktop::BoardObject| {
             let frame = object.drawable_frame()?;
-            let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
+            Some(preview.map_or(frame, |gesture| gesture.shown(object, frame)))
+        };
+        let visible = |object: &easl_desktop::BoardObject| {
+            let frame = drawn(object)?;
             viewport.intersects(self.camera.screen_frame(frame))
                 .then(|| pty_size(frame, Look::cells(&look, object.content_zoom))).flatten()
         };
@@ -930,37 +1142,40 @@ impl Viewer {
             }
         }
         terms.refuse_blocked_mention_retry(now);
-        if zoom >= BODY_ZOOM {
-            for object in board.drawn_terminals().rev() {
-                if terms.failed.get(&object.id).is_some_and(|f| !f.retry.ready(now))
-                    && !terms.attached.contains_key(&object.id)
-                {
-                    continue;
-                }
-                let Some(size) = visible(object) else {
-                    continue;
-                };
-                let rank = if terms.typing() == Some(&object.id) {
-                    0
-                } else if self.selection.contains(&object.id) {
-                    1
-                } else if terms.mention_paste.as_ref().is_some_and(|paste| paste.id == object.id) {
-                    2
-                } else if terms.attached.contains_key(&object.id) {
-                    3
-                } else {
-                    4
-                };
-                let pos = candidates[..count].partition_point(
-                    |item: &Option<(&easl_desktop::BoardObject, PtySize, u8)>| {
-                        item.is_some_and(|(_, _, other)| other <= rank)
-                    },
-                );
-                if pos < candidates.len() {
-                    count = (count + 1).min(candidates.len());
-                    candidates.copy_within(pos..count - 1, pos + 1);
-                    candidates[pos] = Some((object, size, rank));
-                }
+        for object in board.drawn_terminals().rev() {
+            if terms.failed.get(&object.id).is_some_and(|f| !f.retry.ready(now))
+                && !terms.attached.contains_key(&object.id)
+            {
+                continue;
+            }
+            let Some(size) = visible(object) else {
+                continue;
+            };
+            in_view += 1;
+            let attached = terms.attached.contains_key(&object.id);
+            let rank = if terms.typing() == Some(&object.id) {
+                0
+            } else if self.selection.contains(&object.id) {
+                1
+            } else if terms.mention_paste.as_ref().is_some_and(|paste| paste.id == object.id) {
+                2
+            } else if far && terms.caught.get(&object.id) != Some(&object.rev) {
+                // From afar more of them are in view than can be attached, and each has its turn.
+                if attached { 3 } else { 4 }
+            } else if attached {
+                5
+            } else {
+                6
+            };
+            let pos = candidates[..count].partition_point(
+                |item: &Option<(&easl_desktop::BoardObject, PtySize, u8)>| {
+                    item.is_some_and(|(_, _, other)| other <= rank)
+                },
+            );
+            if pos < candidates.len() {
+                count = (count + 1).min(candidates.len());
+                candidates.copy_within(pos..count - 1, pos + 1);
+                candidates[pos] = Some((object, size, rank));
             }
         }
         let paste_id = terms.mention_paste.as_ref().map(|paste| paste.id.as_str());
@@ -1012,6 +1227,7 @@ impl Viewer {
             entry.session.stop();
             terms.retiring.push((id, entry.session));
         }
+        terms.renewals.retire(&mut terms.retiring, |id| !terms.attached.contains_key(id));
         terms.drive_mention_paste(board, paste_size);
         if let Some(paste) = &terms.mention_paste {
             retry_at = Some(retry_at.map_or(paste.deadline, |earliest: Instant| earliest.min(paste.deadline)));
@@ -1026,6 +1242,12 @@ impl Viewer {
                     entry.size = size;
                 }
                 entry.session.set_preview(true);
+                let again = terms.renewals.drive(&object.id, entry, &mut terms.retiring, now, |size| {
+                    TerminalSession::start_anew(owned_attach(host, board, object).ok()?, size, link.wake.clone()).ok()
+                });
+                if let Some(again) = again {
+                    retry_at = Some(retry_at.map_or(again, |earliest| earliest.min(again)));
+                }
                 let snapshot = entry.session.snapshot();
                 if snapshot.status == Status::Ready {
                     terms.failed.remove(&object.id);
@@ -1035,10 +1257,27 @@ impl Viewer {
                         retry_at = Some(retry_at.map_or(until, |earliest| earliest.min(until)));
                     }
                     entry.bell = rang;
-                    let cells = Look::cells(&look, object.content_zoom);
-                    let shown = entry.picture.as_ref().is_some_and(|(screen, picture)| {
+                    let cells = fitted(Look::cells(&look, object.content_zoom), &snapshot, drawn(object).unwrap_or(object.frame));
+                    let mut shown = entry.picture.as_ref().is_some_and(|(screen, picture)| {
                         entry.fresh && picture.cells == cells && Arc::ptr_eq(screen, &snapshot.screen)
                     });
+                    if let Some((first, last, _)) = entry.drawn {
+                        let mut wake = |at: Instant| retry_at = Some(retry_at.map_or(at, |earliest| earliest.min(at)));
+                        if far && !shown && now < last + FAR_INTERVAL {
+                            shown = true;
+                            wake(last + FAR_INTERVAL);
+                        }
+                        if now < first + SETTLE {
+                            if far && in_view > MAX_ATTACHED {
+                                wake(first + SETTLE);
+                            }
+                        } else if terms.caught.get(&object.id) != Some(&object.rev) {
+                            terms.caught.insert(object.id.clone(), object.rev);
+                            if far && in_view > MAX_ATTACHED {
+                                wake(now);
+                            }
+                        }
+                    }
                     if !shown && let Some(look) = &look {
                         if let Some((before, previous)) = &entry.picture
                             && (previous.scrollback != snapshot.scrollback
@@ -1058,6 +1297,8 @@ impl Viewer {
                             &snapshot.screen, snapshot.scrollback, &look.face, cells, before, window.text_system(),
                         );
                         entry.picture = Some((snapshot.screen, Arc::new(picture)));
+                        terms.screens += 1;
+                        entry.drawn = Some((entry.drawn.map_or(now, |(first, ..)| first), now, terms.screens));
                         entry.fresh = true;
                     }
                 }
@@ -1103,27 +1344,59 @@ impl Viewer {
         }
     }
 
-    pub(super) fn create_terminal(&mut self, viewport: Frame) {
+    /// Makes a terminal, which has the keys from here on.
+    pub(super) fn create_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edits.busy() {
             return;
         }
         let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else {
             return;
         };
-        let [x, y] = self.camera.world(center(viewport));
-        let w = 660.;
-        let h = 400.;
-        let frame = Frame {
-            x: x - w / 2.,
-            y: y - h / 2.,
-            w,
-            h,
-        };
+        let frame = self.new_tile_frame(NEW_TERMINAL, window);
         self.tool = super::Tool::Select;
+        self.leave_tile(window, cx);
+        self.terminals.early = Some((None, Vec::new()));
         let edit = self
             .edits
             .author(epoch, EditAction::CreateTerminal { frame });
         self.send_edit(edit);
+    }
+
+    /// The host made the terminal: it shows, with the keys unless the user went on to something
+    /// else that takes them.
+    pub(super) fn terminal_opened(&mut self, id: &str, window: &Window) {
+        self.show_new(id, window);
+        if self.navigation_takes_text() || self.browser_typing(window).is_some() {
+            self.terminals.early = None;
+            return;
+        }
+        if let Some((early, _)) = &mut self.terminals.early {
+            *early = Some(id.to_owned());
+        }
+        self.terminals.focus(id.to_owned());
+    }
+
+    /// Keeps a key for the terminal that the host still makes.
+    pub(super) fn keep_early_key(&mut self, event: &KeyDownEvent, held: bool, window: &Window) -> bool {
+        let waits = self.edits.making_terminal() && matches!(self.terminals.early, Some((None, _)));
+        if waits {
+            self.terminals.keep_early(event, held, window);
+        }
+        waits
+    }
+
+    /// Types what the user typed before the terminal's program could take it.
+    pub(super) fn type_early(&mut self, cx: &mut Context<Self>) {
+        let Some((Some(id), _)) = &self.terminals.early else { return };
+        if self.terminals.typing() != Some(id) {
+            self.terminals.early = None;
+        } else if self.terminals.attached.get(id).is_some_and(|entry| entry.session.snapshot().status == Status::Ready)
+            && let Some((_, keys)) = self.terminals.early.take()
+        {
+            for Early { bytes, means } in keys {
+                self.type_into_terminal(bytes, &means, cx);
+            }
+        }
     }
 
     fn terminal_object_at(&self, position: [f64; 2], scoped: bool) -> Option<(&BoardObject, Frame)> {
@@ -1142,7 +1415,7 @@ impl Viewer {
     }
 
     fn terminal_at(&self, position: [f64; 2], scoped: bool) -> Option<(&str, Frame)> {
-        let (object, frame) = self.terminal_object_at(position, scoped)?;
+        let (object, frame) = self.terminal_object_at(position, scoped).filter(|_| self.camera.zoom() >= BODY_ZOOM)?;
         let entry = self.terminals.attached.get(&object.id)?;
         (entry.picture.is_some()
             && position[1] >= frame.y + 1. + TILE_HEADER * self.camera.zoom()
@@ -1150,24 +1423,11 @@ impl Viewer {
         .then_some((&object.id, frame))
     }
 
-    pub(super) fn terminal_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn terminal_press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
         let left = event.button == MouseButton::Left;
         let position = xy(event.position);
         let zoom = self.camera.zoom();
         let selectable = self.tool == super::Tool::Select && !self.space_down && !self.drawer;
-        if selectable && left && !event.modifiers.modified()
-            && let Some((object, frame)) = self.terminal_object_at(position, true)
-            && titled(frame, zoom)
-            && position[0] >= frame.x + frame.w - 1.
-                - (HEADER_INSET + f64::from(f32::from(self.chrome_text().px(RESTART_WIDTH)))) * zoom
-            && position[0] <= frame.x + frame.w - 1. - HEADER_INSET * zoom
-            && position[1] >= frame.y + 1. + 3. * zoom
-            && position[1] <= frame.y + 1. + (TILE_HEADER - 3.) * zoom
-        {
-            self.restart_terminal(object.id.clone(), window, cx);
-            return true;
-        }
-
         let target = selectable.then(|| self.terminal_at(position, true)).flatten()
             .and_then(|(id, frame)| {
                 if self.terminals.restarting.contains_key(id) { return None; }
@@ -1344,21 +1604,29 @@ impl Viewer {
         }
     }
 
+    /// The control in a terminal's title bar that starts it afresh.
+    pub(super) fn restart(&self, id: &str, scale: f32, cx: &Context<Self>) -> Stateful<Div> {
+        let id = id.to_owned();
+        super::tile_frame::control(format!("restart:{id}").into(), icons::RESTART, "Restart".into(), scale, self.chrome_text().px(11.))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                if viewer.chrome_press(&id, event) {
+                    cx.stop_propagation();
+                    viewer.restart_terminal(id.clone(), window, cx);
+                }
+            }))
+    }
+
     fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminals.restarting.contains_key(&id) || self.restart_confirmation.is_some() {
+        if self.terminals.restarting.contains_key(&id) || self.confirmation.is_some() {
             return;
         }
         let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else { return };
         let Some(link) = self.live.as_ref().map(|live| live.link().clone()) else { return };
         let link_id = self.link;
         self.composer.refuse_mention_paste_to(&id);
-        self.terminals.blur();
-        let (respond, answer) = smol::channel::bounded(1);
-        self.restart_confirmation = Some(RestartConfirmation {
-            response: respond, focused: RestartButton::Cancel,
-        });
-        self.keyboard.focus(window, cx);
-        cx.notify();
+        let answer = self.ask_first(
+            "Restart terminal?", "Stops the current session and starts a fresh one.", "Restart", window, cx,
+        );
         cx.spawn(async move |this, cx| {
             if answer.recv().await.is_err() {
                 return;
@@ -1445,6 +1713,8 @@ impl Viewer {
             if !held {
                 self.paste_terminal_clipboard(cx);
             }
+        } else if matches!(&self.terminals.early, Some((Some(early), _)) if early == id) {
+            self.terminals.keep_early(event, held, window);
         } else if let Some(entry) = self.terminals.attached.get(id) {
             let snapshot = entry.session.snapshot();
             let mut key = typed_key(event);
@@ -1459,12 +1729,7 @@ impl Viewer {
             let press = if held { Press::Repeat } else { Press::Down };
             let shift = window.modifiers().shift;
             if matches!(snapshot.status, Status::Ready) && !composes
-                && let Some((bytes, means)) = settings::get().typed(&key, shift)
-                    .map(|bytes| (bytes.to_vec(), line::bound(bytes).into_owned().into()))
-                    .or_else(|| {
-                        let bytes = terminal::key(&key, shift, press, snapshot.screen.modes.keys)?;
-                        Some((bytes, std::borrow::Cow::Borrowed(line::meaning(&key, shift))))
-                    })
+                && let Some((bytes, means)) = sends(&key, shift, press, snapshot.screen.modes.keys)
             {
                 if self.terminals.preedit.take().is_some() {
                     cx.notify();
@@ -1709,12 +1974,9 @@ impl Viewer {
         }
         let delta = event.delta.pixel_delta(px(1.));
         let (position, zoom) = (xy(event.position), self.camera.zoom());
-        let fresh = ScrollGesture::observe(&mut terms.scroll, device, phase, Instant::now(), &self.browsers);
-        if fresh {
-            self.zoom_scroll = 0.;
-        }
+        ScrollGesture::observe(&mut terms.scroll, device, phase, Instant::now(), &self.browsers);
         let rows = |height: f32| match event.delta {
-            ScrollDelta::Lines(delta) => delta.y * 3.,
+            ScrollDelta::Lines(delta) => delta.y * NOTCH_LINES,
             ScrollDelta::Pixels(delta) => f32::from(delta.y) / height,
         };
         if let Some(route) = terms.scroll.as_mut().and_then(|g| g.route.as_mut()) {
@@ -1738,10 +2000,8 @@ impl Viewer {
                     }
                     return true;
                 }
-                ScrollRoute::Changes { id, rev, layout } => {
-                    if self.changes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), *layout)
-                        || self.changes.retry_due(id, *rev)
-                    {
+                ScrollRoute::Changes { id } => {
+                    if self.changes.scroll(id, CodeTiles::scroll_delta(event.delta, zoom)) {
                         cx.notify();
                     }
                     return true;
@@ -1754,7 +2014,9 @@ impl Viewer {
                 }
                 ScrollRoute::Note { id, rev } => {
                     if matches!(
-                        self.notes.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom)),
+                        super::note_editor::scroll(
+                            &mut self.edits.texts, &mut self.notes, id, *rev, CodeTiles::scroll_delta(event.delta, zoom),
+                        ),
                         NoteScroll::Moved { repaint: true }
                     ) || self.notes.retry_due(id, *rev)
                     {
@@ -1762,8 +2024,8 @@ impl Viewer {
                     }
                     return true;
                 }
-                ScrollRoute::Graph { id, rev } => {
-                    if self.graphs.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), zoom) == Some(true) {
+                ScrollRoute::Graph { id, rev, zoom: content } => {
+                    if self.graphs.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), zoom * *content) == Some(true) {
                         cx.notify();
                     }
                     return true;
@@ -1806,9 +2068,10 @@ impl Viewer {
             let terms = &self.terminals;
             let entry = &terms.attached[id];
             let cells = entry.picture.as_ref().map_or(Cells::GUESS, |(_, picture)| picture.cells);
-            let (row, col) = TerminalGrid::new(frame, zoom, cells, (0, 0)).cell(position);
+            let grid = TerminalGrid::new(frame, zoom, cells, (0, 0));
+            let (row, col) = grid.cell(position);
             let (row, col) = (row as u16, col as u16);
-            let height = cells.height() * zoom as f32;
+            let height = grid.grid.row_height();
             let dy = rows(height);
             let lines = if dy.abs() < 1. { dy.signum() as i32 } else { dy as i32 };
             if let Some(mode) = entry.session.scroll(
@@ -1824,7 +2087,7 @@ impl Viewer {
                     height,
                 };
             }
-        } else if content_first
+        } else if content_first && zoom >= BODY_ZOOM
             && let Some(object) = self.scene.as_ref().and_then(|board| {
                 let hit = CanvasHit::Select { shapes: false };
                 Self::object_at(board, self.camera, hit, self.edits.preview(), position, None)
@@ -1860,26 +2123,18 @@ impl Viewer {
                     }
                 }
                 Kind::Changes
-                    if let Some(layout) = CodeLayout::new(object, frame, zoom)
-                        && layout.rows.contains(position)
-                        && self.changes.can_scroll(id, rev, delta, layout) =>
+                    if ChangesLayout::new(object, frame, zoom).is_some_and(|layout| layout.body.contains(position))
+                        && self.changes.can_scroll(id, delta) =>
                 {
-                    let moved = self.changes.scroll(id, rev, delta, layout);
-                    if moved || self.changes.retry_due(id, rev) {
-                        cx.notify();
-                    }
-                    if moved {
-                        route = ScrollRoute::Changes { id: id.clone(), rev, layout };
-                    } else {
-                        // The preview limit's footer consumes this tick without starting a gesture.
-                        return true;
-                    }
+                    self.changes.scroll(id, delta);
+                    cx.notify();
+                    route = ScrollRoute::Changes { id: id.clone() };
                 }
                 Kind::Note
                     if let Some(layout) = NoteLayout::new(frame, zoom, object.content_zoom)
                         && layout.rows.contains(position) =>
                 {
-                    match self.notes.scroll(id, rev, delta) {
+                    match super::note_editor::scroll(&mut self.edits.texts, &mut self.notes, id, rev, delta) {
                         NoteScroll::Moved { repaint } => {
                             if repaint || self.notes.retry_due(id, rev) {
                                 cx.notify();
@@ -1895,11 +2150,12 @@ impl Viewer {
                     route = ScrollRoute::Question { id: id.clone() };
                 }
                 Kind::Diagram if bodied(frame, zoom) => {
-                    if let Some(repaint) = self.graphs.scroll_at(id, rev, delta, graph_body(frame, zoom), zoom, position) {
+                    let content = object.content_zoom;
+                    if let Some(repaint) = self.graphs.scroll_at(id, rev, delta, graph_body(frame, zoom), zoom * content, position) {
                         if repaint {
                             cx.notify();
                         }
-                        route = ScrollRoute::Graph { id: id.clone(), rev };
+                        route = ScrollRoute::Graph { id: id.clone(), rev, zoom: content };
                     }
                 }
                 _ => {}
@@ -1934,14 +2190,19 @@ pub(super) fn terminal_clipboard_key(key: &gpui::Keystroke, name: &str) -> bool 
             || (cfg!(target_os = "macos") && platform && !control && !shift))
 }
 
+/// The width and the height that a terminal's cells have on a tile with `frame`, at 100%.
+fn room(frame: Frame) -> [f64; 2] {
+    [frame.w - 2. - 2. * SIDE, frame.h - TILE_HEADER - 2. - 2. * TOP].map(|side| side.max(0.))
+}
+
 /// The size of the terminal on a tile that has `frame` on its board: the same at every zoom of the
 /// board, so that no program draws itself anew for one.
 fn pty_size(frame: Frame, cells: Cells) -> Option<PtySize> {
-    let width = (frame.w - 2. - 2. * SIDE).max(0.);
-    let height = (frame.h - TILE_HEADER - 2. - 2. * TOP).max(0.);
+    let [width, height] = room(frame);
     let cols = ((width / f64::from(cells.width())) as u16).min(240);
     let rows = ((height / f64::from(cells.height())) as u16).min(100);
-    (cols >= 12 && rows >= 3).then(|| grid_size(rows, cols, cells))
+    // Text of 800% leaves a tile of the usual size about ten columns.
+    (cols >= 4 && rows >= 1).then(|| grid_size(rows, cols, cells))
 }
 
 fn grid_size(rows: u16, cols: u16, cells: Cells) -> PtySize {
@@ -1953,9 +2214,22 @@ fn grid_size(rows: u16, cols: u16, cells: Cells) -> PtySize {
     }
 }
 
+/// A terminal's screen, for the picture of its tile.
+pub(super) struct Screen {
+    picture: Arc<Picture>,
+    size: [f32; 2],
+}
+
+impl Screen {
+    pub(super) fn draw(&self, paper: &mut Paper<'_>) {
+        let ([w, h], top) = (self.size, 1. + TILE_HEADER as f32);
+        self.picture.draw_small(paper, [0., top, w, h], [1. + SIDE as f32, top + TOP as f32]);
+    }
+}
+
 pub(super) struct Card<'a> {
     phase: CardPhase<'a>,
-    restarting: bool,
+    pub(super) restarting: bool,
     /// Its program has just rung the bell.
     bell: bool,
 }
@@ -1967,40 +2241,47 @@ enum CardPhase<'a> {
     Unavailable(&'a str),
 }
 
-pub(super) fn header(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText) -> Div {
+/// How the program of a terminal does, in the marks and colors of the work panel.
+pub(super) fn mark(object: &BoardObject, terminal: Option<&Card<'_>>) -> (icons::Icon, u32) {
+    match object.terminal_lifecycle() {
+        Some("working") => (icons::WORKING, ACCENT),
+        Some("blocked") => (icons::NEEDS_YOU, STALE),
+        Some("done") if object.terminal_needs_seen() => (icons::CHECK, DONE),
+        None if terminal.is_some_and(|card| card.reason().is_some()) => (icons::FAILED, ERROR),
+        _ => (icons::TERMINAL, MUTED),
+    }
+}
+
+/// The same in words, at the right of its title, and their color. `label` is what its card says of it.
+pub(super) fn says(object: &BoardObject, terminal: Option<&Card<'_>>, label: Option<SharedString>) -> (SharedString, u32) {
     let status = object.terminal_lifecycle();
-    let dot = match status {
-        Some("working") => ACCENT,
-        Some("blocked") => STALE,
-        Some("done") => DONE,
-        Some("idle") => MUTED,
-        _ if terminal.is_some_and(|card| card.reason().is_some()) => ERROR,
-        _ => 0x666666,
-    };
-    let agent = match status {
-        Some("working") => Some("Working"),
-        Some("blocked") => Some("Blocked"),
-        Some("done") => Some("Done"),
-        Some("idle") => Some("Idle"),
-        Some(_) => Some("Unknown"),
-        None => None,
-    };
-    let restarting = terminal.is_some_and(|card| card.restarting);
-    let px = |length: f32| px(length * text.zoom);
-    let mut restart = div().w(text.px(RESTART_WIDTH)).h(px(TILE_HEADER as f32 - 6.)).flex_none()
-        .flex().justify_center().items_center().rounded(px(2.))
-        .text_size(text.detail).text_color(rgb(MUTED));
-    restart.style().text.line_height = text.compact_line;
-    div().flex().items_center().ml_auto().pl(px(8.)).gap(px(8.)).min_w_0()
-        .children(terminal.is_some_and(|card| card.bell).then(|| bell(text.detail)))
-        .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(dot)))
-        .children(agent.map(|label| {
-            div().truncate().max_w(text.px(120.)).text_color(rgb(MUTED)).text_size(text.detail)
-                .child(text.text(object.model().map_or_else(|| label.to_owned(), |model| format!("{label} · {model}"))))
-        }))
-        .child(restart
-            .when(!restarting, |button| button.cursor_pointer().hover(|style| style.bg(rgb(crate::palette::HIGHLIGHT))))
-            .child(text.text(if restarting { "Restarting" } else { "Restart" })))
+    let agent = status.map(|status| match status {
+        "working" => "Working",
+        "blocked" => "Needs you",
+        "done" if object.terminal_needs_seen() => "Done",
+        "done" | "idle" => "Idle",
+        _ => "Unknown",
+    });
+    if terminal.is_some_and(|card| card.restarting) {
+        ("Restarting".into(), MUTED)
+    } else if let Some(label) = label {
+        (label, if terminal.is_some_and(Card::typing) { FOCUS_RING } else { MUTED })
+    } else {
+        let says = match (agent, object.model()) {
+            (Some(agent), Some(model)) => format!("{agent} · {model}").into(),
+            (agent, _) => SharedString::new_static(agent.unwrap_or_default()),
+        };
+        (says, if status == Some("blocked") { STALE } else { MUTED })
+    }
+}
+
+pub(super) fn words(object: &BoardObject, terminal: Option<&Card<'_>>, text: &CardText) -> Option<AnyElement> {
+    let (says, color) = says(object, terminal, terminal.and_then(Card::label));
+    let bell = terminal.is_some_and(|card| card.bell).then(|| bell(text.detail.0));
+    (bell.is_some() || !says.is_empty()).then(|| {
+        div().flex().items_center().gap(px(super::tile_frame::GAP * text.zoom)).children(bell)
+            .child(text.words(says).text_color(rgb(color))).into_any_element()
+    })
 }
 
 fn bell(diameter: Pixels) -> Canvas<()> {
@@ -2035,9 +2316,14 @@ impl Card<'_> {
             CardPhase::Live { picture, typing, .. } if picture.scrollback != 0 => Some(
                 format!("↑ {}{}", picture.scrollback, if *typing { " · Typing" } else { "" }).into(),
             ),
-            CardPhase::Live { typing: true, .. } => Some("Typing · ×".into()),
+            CardPhase::Live { typing: true, .. } => Some("Typing".into()),
             CardPhase::Live { .. } => None,
         }
+    }
+
+    /// What its title bar says from afar, where terminals take turns to be attached.
+    pub(super) fn standing(&self) -> Option<SharedString> {
+        self.label().filter(|_| !matches!(self.phase, CardPhase::Connecting | CardPhase::Cached(_)))
     }
 
     pub(super) fn reason(&self) -> Option<&str> {
@@ -2068,7 +2354,7 @@ impl Card<'_> {
                             window.paint_quad(gpui::fill(bounds, rgb(paper)).corner_radii(corners));
                         }
                         picture.paint(
-                            (grid_start(frame, zoom), zoom as f32),
+                            (grid_start(frame, zoom, picture.cells), zoom as f32),
                             typing && window.is_window_active(),
                             selection.as_ref(),
                             preedit.as_deref(),
@@ -2157,6 +2443,72 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn the_grid_of_another_viewer_fills_the_tile_and_is_hit_where_it_is_drawn() {
+        let frame = Frame { x: 100., y: 60., w: 1000., h: 620. };
+        let [width, height] = room(frame);
+        for dims in [(64, 128), (20, 60), (24, 200), (90, 100)] {
+            let screen = terminal::screen_after(dims.0, dims.1, "");
+            let theirs = terminal::Snapshot::of(screen, true);
+            let cells = fitted(Cells::GUESS, &theirs, frame);
+            for zoom in [0.35, 0.5, 1., 1.3, 2.] {
+                let shown = Frame { x: frame.x * zoom, y: frame.y * zoom, w: frame.w * zoom, h: frame.h * zoom };
+                let grid = TerminalGrid::new(shown, zoom, cells, dims);
+                let start = [shown.x + 1. + SIDE * zoom, shown.y + 1. + (TILE_HEADER + TOP) * zoom];
+                let at = |right: f64, down: f64| grid.hit([start[0] + right, start[1] + down]);
+                assert_eq!(at(1., 1.), Some((0, 0)), "{dims:?} at {zoom}");
+                // One of the two sides has no room left, and neither has too little.
+                let (right, down) = (width * zoom, height * zoom);
+                assert_eq!(at(right + 1.5, 1.), None, "{dims:?} at {zoom}");
+                assert_eq!(at(1., down + 1.5), None, "{dims:?} at {zoom}");
+                assert!(
+                    at(right - 1.5, 1.) == Some((0, dims.1 - 1)) || at(1., down - 1.5) == Some((dims.0 - 1, 0)),
+                    "{dims:?} at {zoom}"
+                );
+            }
+        }
+        let own = terminal::Snapshot::of(terminal::screen_after(20, 60, ""), false);
+        assert_eq!(fitted(Cells::GUESS, &own, frame), Cells::GUESS);
+    }
+
+    #[test]
+    fn a_new_attachment_takes_the_place_of_a_misdrawn_one_only_once_nothing_typed_is_on_its_way() {
+        let session = || terminal::record_input(terminal::screen_after(3, 24, ""));
+        let now = Instant::now();
+        let ((old, input, old_stopped), (new, _writes, _stopped)) = (session(), session());
+        let new_serial = new.serial();
+        let mut entry = Attached::new(old, PtySize::default());
+        let (mut renewals, mut retiring, mut new) = (Renewals::default(), Vec::new(), Some(new));
+        let mut drive = |entry: &mut Attached, now| renewals.drive("obj_a", entry, &mut retiring, now, |_| new.take());
+        assert_eq!(drive(&mut entry, now), None);
+        terminal::misdraw(&entry.session);
+        drive(&mut entry, now);
+
+        entry.write(b"a".to_vec());
+        let typed = entry.typed.unwrap();
+        assert_eq!(drive(&mut entry, typed), Some(typed + LANDS));
+        assert_eq!(input.try_recv().unwrap(), b"a");
+        assert!(!old_stopped.is_closed());
+        assert_eq!(drive(&mut entry, typed + LANDS), None);
+        assert_eq!(entry.session.serial(), new_serial);
+        assert!(old_stopped.is_closed());
+        assert_eq!(retiring.len(), 1);
+        assert!(new.is_none());
+    }
+
+    #[test]
+    fn a_terminal_gets_the_columns_and_rows_that_its_zoom_leaves_room_for() {
+        let frame = Frame { x: 0., y: 0., w: 640., h: 400. };
+        let grid = |w, h, content: f32| {
+            let size = pty_size(frame, Cells::of(w * content, h * content)).unwrap();
+            (size.cols, size.rows)
+        };
+        assert_eq!([1., 0.5, 2., 8.].map(|content| grid(8., 17., content)), [(77, 21), (155, 42), (38, 10), (9, 2)]);
+        // The program hears of as many pixels as its cells have.
+        let size = pty_size(frame, Cells::of(16., 34.)).unwrap();
+        assert_eq!((size.pixel_width, size.pixel_height), (38 * 16, 10 * 34));
+    }
+
     #[cfg(target_os = "linux")]
     pub(in crate::viewer) fn record_terminal(viewer: &mut Viewer, id: &str) -> (terminal::InputReceiver, smol::channel::Receiver<()>) {
         record_terminal_with_modes(viewer, id, b"")
@@ -2198,12 +2550,12 @@ pub(super) mod tests {
                 assert!(viewer.can_land_attention());
 
                 viewer.restart_terminal("obj_term".into(), window, cx);
-                assert!(viewer.restart_confirmation.is_some());
+                assert!(viewer.confirmation.is_some());
                 assert!(!viewer.can_land_attention());
                 assert!(!viewer.terminals.card("obj_term").unwrap().restarting);
                 assert_eq!(smol::block_on(smol::future::poll_once(receipt.received())), Some(Err(MENTION_PASTE_NOT_READY)));
 
-                viewer.finish_restart_confirmation(RestartButton::Cancel);
+                viewer.answer_confirmation(false);
                 assert!(viewer.can_land_attention());
                 assert!(!stopped.is_closed());
             }).unwrap();
@@ -2436,7 +2788,7 @@ pub(super) mod tests {
                     };
                     viewer.key_down(&event, window, cx);
                     assert!(viewer.edits.notice.is_none(), "{chord}");
-                    assert!(viewer.editor.is_none() && viewer.find.is_none(), "{chord}");
+                    assert!(viewer.edits.texts.open.is_none() && viewer.find.is_none(), "{chord}");
                     assert_eq!(viewer.terminals.typing(), Some("obj_term"), "{chord}");
                 }
                 for (action, notice) in [
@@ -2470,7 +2822,7 @@ pub(super) mod tests {
         use super::super::tests::with_keyboard_board;
 
         with_keyboard_board(two_terminals(), |cx, handle| {
-            handle.update(cx, |viewer, window, cx| {
+            handle.update(cx, |viewer, _, cx| {
                 let _host = record_terminal_with_modes(viewer, "obj_term", b"alpha beta gamma");
                 let cell = |viewer: &Viewer, col: f64| {
                     let (shown, zoom) = (viewer.camera.screen_frame(Frame { x: 0., y: 0., w: 320., h: 180. }), viewer.camera.zoom());
@@ -2483,7 +2835,7 @@ pub(super) mod tests {
                     button: MouseButton::Left, position: cell(viewer, 0.), modifiers: Modifiers::default(),
                     click_count: 1, first_mouse: false,
                 };
-                assert!(viewer.terminal_press(&press, window, cx));
+                assert!(viewer.terminal_press(&press, cx));
                 viewer.camera.zoom_to(0.5, [200., 90.]);
                 viewer.terminal_move(&MouseMoveEvent {
                     position: cell(viewer, 9.), modifiers: Modifiers::default(), pressed_button: Some(MouseButton::Left),
@@ -2659,6 +3011,71 @@ pub(super) mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_shell_gets_the_keys_of_tiles_and_the_board_the_same_with_shift() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+        use serde_json::json;
+
+        with_keyboard_board(json!([
+            {"id": "obj_term", "type": "terminal", "rev": 1, "z": 0,
+             "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let (writes, _stop) = record_terminal(viewer, "obj_term");
+                viewer.selection.select("obj_term");
+                viewer.terminals.focus("obj_term".into());
+                for (key, code) in [("ctrl-w", 0x17), ("ctrl-t", 0x14), ("ctrl-n", 0x0e), ("ctrl-o", 0x0f)] {
+                    press_viewer_key(viewer, window, cx, key);
+                    assert_eq!(writes.try_recv().as_deref(), Some(&[code][..]), "{key}");
+                }
+                assert!(viewer.confirmation.is_none() && viewer.edits.texts.open.is_none() && !viewer.edits.busy());
+
+                press_viewer_key(viewer, window, cx, "ctrl-shift-w");
+                assert!(viewer.confirmation.is_some());
+                press_viewer_key(viewer, window, cx, "escape");
+                assert_eq!(viewer.terminals.typing(), Some("obj_term"));
+                press_viewer_key(viewer, window, cx, "ctrl-shift-n");
+                assert!(viewer.edits.texts.open.is_some());
+                assert_eq!(writes.try_recv(), None);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_typed_before_a_new_terminal_is_up_reaches_it() {
+        use super::super::tests::{keyboard_scene, press_viewer_key, with_keyboard_board};
+        use easl_desktop::{EditOutcome, Follower, Link};
+        use serde_json::json;
+
+        with_keyboard_board(json!([]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let mut follower = Follower::new(Link::Socket("/fixture/host.sock".into()));
+                let (_updates, host, _answers, _worker) = follower.connect(viewer.target.clone());
+                viewer.host = Some(host);
+                press_viewer_key(viewer, window, cx, "ctrl-t");
+                for key in ["l", "s", "enter"] {
+                    press_viewer_key(viewer, window, cx, key);
+                }
+                viewer.edits.finish(Ok(EditOutcome::Created("obj_new".into())));
+                let scene = keyboard_scene("brd_keyboard", Some("open_keyboard"), json!([
+                    {"id": "obj_new", "type": "terminal", "rev": 1, "z": 0,
+                     "frame": {"x": 0, "y": 0, "w": 320, "h": 180}, "props": {}},
+                ]));
+                viewer.install(scene, viewer.viewport(window));
+                viewer.terminal_opened("obj_new", window);
+                assert_eq!(viewer.terminals.typing(), Some("obj_new"));
+                press_viewer_key(viewer, window, cx, "x");
+                let (writes, _stop) = record_terminal(viewer, "obj_new");
+                viewer.type_early(cx);
+                press_viewer_key(viewer, window, cx, "y");
+                let typed: Vec<u8> = std::iter::from_fn(|| writes.try_recv()).flatten().collect();
+                assert_eq!(typed, b"ls\rxy");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn new_note_from_the_file_menu_releases_a_typing_terminal() {
         use super::super::{app_menu::Invoke, browser_tiles::tests::with_page, shortcuts_config::Action};
         use easl_desktop::Scene;
@@ -2677,7 +3094,7 @@ pub(super) mod tests {
                 assert_eq!(viewer.terminals.typing(), Some("obj_term"));
 
                 viewer.menu_invoke(&Invoke(Action::NewNote), window, cx);
-                assert!(viewer.editor.is_some());
+                assert!(viewer.edits.texts.open.is_some());
                 assert_eq!(viewer.terminals.typing(), None);
             }).unwrap();
         });
@@ -2763,7 +3180,7 @@ pub(super) mod tests {
                 viewer.camera.center_on(frame, viewport);
                 viewer.selection.select("obj_origin");
                 viewer.terminals.focus("obj_origin".into());
-                let at = center(viewport);
+                let at = super::super::center(viewport);
                 assert_eq!(viewer.terminal_at(at, false).map(|(id, _)| id), Some("obj_origin"));
                 (at, origin, destination)
             }).unwrap();
@@ -2802,7 +3219,7 @@ pub(super) mod tests {
 
             momentum(cx, vertical);
             assert!(destination.try_recv().is_none(), "old momentum scrolled the destination");
-            scroll(cx, Moved, ScrollDelta::Lines(point(0., 1.)));
+            scroll(cx, Moved, ScrollDelta::Lines(point(0., 3. / NOTCH_LINES)));
             let wheel = destination.try_recv().expect("the mouse wheel did not scroll the destination");
             scroll(cx, Moved, vertical);
             let pixel = destination.try_recv().expect("unphased pixel input did not scroll the destination");

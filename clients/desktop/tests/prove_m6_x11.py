@@ -164,9 +164,9 @@ class Replay:
         a, b = (rects[key] for key in (BACK, FRONT))
         ax, ay, aw, _ = a
         bx, by, bw, _ = b
-        overlap = (bx + round(144 * self.camera[0]), by + 5)
-        for point, color in (((ax + aw - 28, ay + 5), "header"),
-                             ((bx + bw - 24, by + 5), "header"),
+        overlap = (bx + round(144 * self.camera[0]), by + 2)
+        for point, color in (((ax + aw - 28, ay + 2), "header"),
+                             ((bx + bw - 24, by + 2), "header"),
                              (overlap, "header" if top == FRONT else "body")):
             require(match(image.getpixel(point), color), f"expected {color} at {point}, got {image.getpixel(point)}")
         for key, (x, y, w, h) in rects.items():
@@ -330,7 +330,7 @@ class Replay:
         self.camera = (.5, (x + ax) / 2, (y + ay) / 2)
         self.shot(label, lambda im: dict(self.chrome_pixels(im, hidden), anchor=anchor, **self.note_pixels(im)),
                   lambda: win.xdo("mousemove", "--window", win.id, *anchor,
-                                  "keydown", "Control_L", "click", 5, "keyup", "Control_L"))
+                                  "keydown", "Control_L", "click", "--repeat", 3, 5, "keyup", "Control_L"))
 
     def picker(self, image, rows):
         state = switcher_state(self.window, image)
@@ -353,18 +353,6 @@ class Replay:
         require(len(tiles) == 1, f"wanted one matching {kind} tile, found {len(tiles)}")
         return tiles[0]
 
-    def changed_source(self, tile, added, removed):
-        for reply in replies(self.wire, "changes.preview", tile["id"]):
-            if reply["ok"]:
-                lines = reply["result"]["lines"]
-                plus = [row for row in lines if row.startswith("+#")]
-                minus = [row for row in lines if row.startswith("-#")]
-                require(plus == ["+" + code_source_line(n) for n in added]
-                        and minus == ["-" + code_source_line(n) for n in removed],
-                        f"host returned the wrong review diff: {plus}, {minus}")
-                return dict(added_lines=added, removed_lines=removed)
-        raise AssertionError("viewer has not received a successful live changes.preview")
-
     def selected_tile(self, image, tile):
         window = self.window
         rect = canvas_outline(image, window.width, window.canvas_height)
@@ -377,15 +365,16 @@ class Replay:
         require(bright_pixels(image, (x + 8, y + 4, right - 16, y + 22)) >= 12, "selected tile title is blank")
         return rect
 
-    def diff_pixels(self, image, tile):
+    def diff_pixels(self, image, tile, added, removed):
+        """The rows of a small diff, all in view: how many of each color, and where the number of the first is."""
         left, top, right, bottom = self.selected_tile(image, tile)
         points = {}
-        for color in ("diff_added", "diff_removed"):
+        for color, count in (("diff_added", added), ("diff_removed", removed)):
             x = right - 18
             rows = [y for y in range(top + 45, bottom - 2) if match(image.getpixel((x, y)), color)]
-            require(len(rows) >= 8, f"no visible {color} row")
-            points[color] = (left + 70, rows[0] + 7)
-        return points
+            require(len(rows) == 16 * count, f"{len(rows)} px of {color} rows are not {count} rows")
+            points[color] = (left + 24, rows[0] + 7)
+        return dict(points, added=added, removed=removed)
 
     def code_pixels(self, image, tile, lines, contents=None):
         left, top, right, bottom = self.selected_tile(image, tile)
@@ -413,7 +402,7 @@ class Replay:
                          lambda: self.tile("changes", lambda p: p.get("base", "HEAD").lower() == "head"))
 
         def review(image):
-            return dict(self.changed_source(worktree, [522], [10]), **self.diff_pixels(image, worktree))
+            return self.diff_pixels(image, worktree, 1, 1)
 
         self.shot("25-review-working-tree", review)
         before = self.snapshot()
@@ -430,9 +419,8 @@ class Replay:
         self.press("Return")
         branch = until("Review Branch created a default-branch diff", proc,
                        lambda: self.tile("changes", lambda p: p.get("base") == "merge-base"))
-        self.shot("29-review-host-default-branch", lambda im: dict(self.changed_source(branch, [517, 522], [5, 10]),
-                                                                  **self.diff_pixels(im, branch)))
-        self.shot("30-open-code-prompt", self.dialog, lambda: self.press("ctrl+alt+o"))
+        self.shot("29-review-host-default-branch", lambda im: self.diff_pixels(im, branch, 2, 2))
+        self.shot("30-open-code-prompt", self.dialog, lambda: self.press("ctrl+o"))
         self.type("source.txt:7-9")
         self.press("Return")
         source = until("Open Code created a host file tile", proc,
@@ -442,7 +430,7 @@ class Replay:
         self.shot("31-open-code-range", lambda im: self.code_pixels(im, source, (7, 9), expected))
         before = self.snapshot()
         self.press("Escape")
-        self.shot("32-repeat-code-prompt", self.dialog, lambda: self.press("ctrl+alt+o"))
+        self.shot("32-repeat-code-prompt", self.dialog, lambda: self.press("ctrl+o"))
         self.type("source.txt:7-9")
         self.shot("33-reuse-code-range", lambda im: self.code_pixels(im, source, (7, 9), expected),
                   lambda: self.press("Return"))
@@ -452,8 +440,7 @@ class Replay:
         self.press("Return")
         explicit = until("Review Branch used the typed ref", proc,
                          lambda: self.tile("changes", lambda p: p.get("base") == "main"))
-        self.shot("33b-review-typed-base", lambda im: dict(self.changed_source(explicit, [514, 517, 522], [2, 5, 10]),
-                                                        **self.diff_pixels(im, explicit)))
+        self.shot("33b-review-typed-base", lambda im: self.diff_pixels(im, explicit, 3, 3))
         self.press("ctrl+alt+super+r")
         self.type("missing-m6-ref")
         self.press("Return")

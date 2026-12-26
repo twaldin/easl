@@ -925,7 +925,7 @@ impl Find {
             .child(if self.is_go_to() { self.found.to_string() } else { format!("{} of {}", self.found, objects.len()) });
         let panel = div()
             .max_w(chrome.px(480.))
-            .text_size(chrome.px(16.))
+            .text_size(chrome.px(15.))
             .child(if picker {
                 div().font_weight(gpui::FontWeight::SEMIBOLD).child("Open File")
             } else if self.is_go_to() {
@@ -1035,7 +1035,6 @@ impl Viewer {
         self.find = Some(find);
         self.space_down = false;
         self.drag = None;
-        self.zoom_scroll = 0.;
         self.overlay_click = false;
     }
 
@@ -1328,14 +1327,12 @@ impl Viewer {
         if check == CodeCheck::FindWinner {
             return;
         }
-        let viewport = self.navigation_viewport(window);
-        let [x, y] = self.new_tile_middle(viewport, [600., 380.]);
-        let frame = Frame { x: x - 300., y: y - 190., w: 600., h: 380. };
+        let frame = self.new_tile_frame(super::file_open::CODE, window);
         self.find.as_mut().unwrap().go_to.as_mut().unwrap().code = CodeOpening::Creating {
             epoch,
             camera: self.camera,
             selection: self.selection.clone(),
-            viewport,
+            viewport: self.clear_of_chrome(self.viewport(window)),
         };
         let edit = self.edits.author(epoch, EditAction::CreateCode {
             frame, path, range, reference: None, require_location: true,
@@ -1370,7 +1367,7 @@ impl Viewer {
         self.clear_walk();
         self.terminals.cancel_scroll_for_go_to(&self.browsers);
         self.link_notice = None;
-        let after = nav_history::reveal(camera, frame, viewport);
+        let after = nav_history::pan_to(camera, frame, viewport);
         self.navigation.jump(&mut self.camera, &mut self.selection, after, &id, true);
         self.reconcile_group_selection();
         self.reveal_selected();

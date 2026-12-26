@@ -1,10 +1,11 @@
+use super::board_picture::State;
 use super::Viewer;
 use easl_desktop::{
     BoardObject, Frame, Kind, Link, ImagePreview, PreviewError, Scene, TransportError,
     image_original, image_preview, tile_render_preview,
 };
 use gpui::{
-    Bounds, Canvas, Context, Corners, RenderImage, Window, canvas, point, prelude::*, px, size,
+    Bounds, Canvas, Context, Corners, Pixels, RenderImage, Window, canvas, point, prelude::*, px, size,
 };
 use smol::{
     Timer,
@@ -56,6 +57,8 @@ pub(super) enum Art {
 }
 
 const UNAVAILABLE: &str = "Image preview unavailable";
+const MISSING: &str = "Image file not found";
+const NO_PREVIEW: &str = "No image preview";
 
 /// What an image tile says of a failed preview: the host's reason where it names one of the file.
 fn failure(error: &PreviewError) -> &'static str {
@@ -70,14 +73,29 @@ fn failure(error: &PreviewError) -> &'static str {
     }
 }
 
-pub(super) fn paint(image: Arc<RenderImage>, body: Frame, span: f32) -> Canvas<()> {
-    paint_presented(image, body, span, |_| {})
+pub(super) fn paint(image: Arc<RenderImage>, body: Frame, corner: Pixels, span: f32) -> Canvas<()> {
+    paint_presented(image, body, corner, span, 1., |_| {})
+}
+
+/// A page's picture that is still at another zoom: `stretch` times the size of its tile's `body`, from
+/// its left top, until the page draws again.
+pub(super) fn paint_stretched(image: Arc<RenderImage>, body: Frame, corner: Pixels, stretch: f32) -> Canvas<()> {
+    paint_presented(image, body, corner, f32::INFINITY, stretch, |_| {})
+}
+
+/// How many times the size of its tile a page's picture shows, that has `drawn` in the page's own pixels where
+/// the page has `now`. One of another shape is not just at another zoom, and shows whole.
+pub(super) fn stretch(drawn: [f64; 2], now: [f64; 2]) -> f32 {
+    let [across, down] = [drawn[0] / now[0], drawn[1] / now[1]];
+    if (across - 1.).abs() < 0.01 || (across / down - 1.).abs() > 0.02 { 1. } else { across as f32 }
 }
 
 pub(super) fn paint_presented(
     image: Arc<RenderImage>,
     body: Frame,
+    corner: Pixels,
     span: f32,
+    stretch: f32,
     presented: impl FnOnce(bool) + 'static,
 ) -> Canvas<()> {
     canvas(
@@ -85,19 +103,21 @@ pub(super) fn paint_presented(
         move |bounds, (), window, _| {
             let pixels = image.size(0);
             let (w, h) = (pixels.width.0 as f32, pixels.height.0 as f32);
-            let scale = (f32::from(bounds.size.width) / w).min(f32::from(bounds.size.height) / h).min(span);
+            let room = bounds.size.map(|side| side * stretch);
+            let scale = (f32::from(room.width) / w).min(f32::from(room.height) / h).min(span);
             let image_size = size(px(w * scale), px(h * scale));
             let fit = Bounds::new(
                 point(
-                    bounds.origin.x + (bounds.size.width - image_size.width) / 2.,
-                    bounds.origin.y + (bounds.size.height - image_size.height) / 2.,
+                    bounds.origin.x + (room.width - image_size.width) / 2.,
+                    bounds.origin.y + (room.height - image_size.height) / 2.,
                 ),
                 image_size,
             );
             let fit = crisp(fit, (w, h), window.scale_factor());
-            // Only an image that reaches the tile's rounded corners follows them.
-            let reaches = fit.left() - bounds.left() < px(7.) && bounds.bottom() - fit.bottom() < px(7.);
-            let corner = px(if reaches { 7. } else { 0. });
+            // An image that reaches the tile's rounded corners follows them, and less so the further it
+            // is from them.
+            let gap = (fit.left() - bounds.left()).max(bounds.bottom() - fit.bottom());
+            let corner = (corner - gap).max(px(0.));
             let corners = Corners { bottom_left: corner, bottom_right: corner, ..Corners::default() };
             presented(window.paint_image(bounds, fit, corners, image, 0, false).is_ok());
         },
@@ -165,6 +185,8 @@ impl Entry {
 
 #[derive(Default)]
 struct Cache {
+    /// How many more bytes than a window's its images may take.
+    extra: usize,
     scope: Option<(u64, u64)>,
     sample: u64,
     frame: u64,
@@ -271,9 +293,9 @@ impl Cache {
         let art = match &entry.image {
             Some((_, image)) => Art::Preview(Arc::clone(image), entry.span),
             None if rendered(&object.kind) => Art::Static,
-            None if entry.missing => Art::Failed("Image file not found"),
+            None if entry.missing => Art::Failed(MISSING),
             None if (entry.unavailable_tiers & tier) != 0 => Art::Failed(entry.failure),
-            None if entry.original_tiers != 0 => Art::Fallback("No image preview"),
+            None if entry.original_tiers != 0 => Art::Fallback(NO_PREVIEW),
             None => Art::Static,
         };
         (art, entry.wants(tier))
@@ -292,20 +314,21 @@ impl Cache {
         } else {
             true
         };
-        while self.bytes + reserved > CACHE_BYTES && !self.left.is_empty() {
+        let room = CACHE_BYTES + self.extra;
+        while self.bytes + reserved > room && !self.left.is_empty() {
             for entry in self.left.remove(0).1.into_values() {
                 release(entry.image, &mut self.bytes, &mut drop_image);
             }
         }
         let fits = |cache: &Self| {
-            cache.bytes + reserved <= CACHE_BYTES
+            cache.bytes + reserved <= room
                 && (!new_entry || cache.entries.len() < CACHE_ENTRIES)
         };
         if !fits(self) {
             // Onscreen entries are pinned, so crossing the cap never makes two visible tiles
             // evict and refetch one another. Requests without room wait for a camera change.
             let evictable = |entry: &Entry| entry.seen != self.frame && entry.pending.is_none();
-            let mut needed = (self.bytes + reserved).saturating_sub(CACHE_BYTES);
+            let mut needed = (self.bytes + reserved).saturating_sub(room);
             let can_evict_enough = self
                 .entries
                 .values()
@@ -472,6 +495,21 @@ impl Images {
         self.jobs[..PARALLEL].iter().all(Option::is_none)
     }
 
+    pub(super) fn hold_more(&mut self, bytes: usize) {
+        self.cache.extra = bytes;
+    }
+
+    /// What a picture shows of the image tile `id`.
+    pub(super) fn pictured(&self, id: &str) -> State {
+        match self.cache.entries.get(id) {
+            Some(entry) if entry.image.is_some() => State::Rendered,
+            Some(entry) if entry.missing => State::Failed(MISSING.into()),
+            Some(entry) if entry.unavailable_tiers != 0 => State::Failed(entry.failure.into()),
+            Some(entry) if entry.original_tiers != 0 => State::Failed(NO_PREVIEW.into()),
+            _ => State::LATE,
+        }
+    }
+
     /// Reads the file again for `id`, which keeps its picture until then. False while a read is on
     /// its way, which may have met the file as it was.
     pub(super) fn reread(&mut self, id: &str) -> bool {
@@ -504,6 +542,11 @@ impl Images {
     /// The picture that an HTML or a video tile has now.
     pub(super) fn snapshot(&self, id: &str) -> Option<&Arc<RenderImage>> {
         self.cache.entries.get(id)?.image.as_ref().map(|(_, image)| image)
+    }
+
+    /// Whether the tile's image is on its way.
+    pub(super) fn waits(&self, id: &str) -> bool {
+        self.cache.entries.get(id).is_some_and(|entry| entry.pending.is_some())
     }
 
     /// Whether an app is being asked to draw a page or a video.

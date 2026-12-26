@@ -35,6 +35,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+/// How far around a click a page has to look as its still did for the click to be on what the user saw.
+const AROUND: [f64; 2] = [16., 8.];
 /// How much of a file one answer carries; the page asks for the rest of a video as it plays.
 const CHUNK: u64 = 1024 * 1024;
 /// The same of a file from an SSH host, which every answer copies whole again. Larger, and two of the
@@ -235,7 +237,55 @@ pub(super) enum Act {
 pub(super) enum Control {
     /// The board has the tile at another revision.
     Changed,
-    Size([f64; 2]),
+    /// How large the tile's body is at 100%, and what it holds.
+    Size([f64; 2], f64),
+}
+
+/// A part of a page that a wheel scrolls: its place in what shows, in the page's own pixels, and
+/// whether it has more above, below, to the left and to the right.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(super) struct Scroller([f64; 4], [bool; 4]);
+
+impl Scroller {
+    /// Whether a turn by `delta`, as the content moves, scrolls it at `point`.
+    pub(super) fn takes(&self, [x, y]: [f64; 2], [dx, dy]: [f64; 2]) -> bool {
+        let Self([left, top, w, h], [up, down, before, after]) = *self;
+        (left..left + w).contains(&x) && (top..top + h).contains(&y)
+            && if dy.abs() >= dx.abs() { dy > 0. && up || dy < 0. && down } else { dx > 0. && before || dx < 0. && after }
+    }
+}
+
+/// How a page is scrolled: how far down it is, whether that is all of it, and what a wheel can scroll now.
+#[derive(Default, Deserialize)]
+struct Scrolled {
+    y: f64,
+    only: bool,
+    parts: Vec<Scroller>,
+}
+
+impl Scrolled {
+    const READ: &str = r#"(() => {
+  const root = document.scrollingElement, parts = [];
+  let only = !(root?.scrollLeft > 0);
+  for (const el of document.querySelectorAll('*')) {
+    const tall = el.scrollHeight - el.clientHeight, wide = el.scrollWidth - el.clientWidth;
+    if (!(tall > 1 || wide > 1) || el === document.body && root !== el) continue;
+    const style = getComputedStyle(el), main = el === root;
+    const goes = (overflow) => main ? overflow !== 'hidden' && overflow !== 'clip' : overflow === 'auto' || overflow === 'scroll';
+    const [y, x] = [goes(style.overflowY), goes(style.overflowX)];
+    if (!main && (el.scrollTop > 0 || el.scrollLeft !== 0)) only = false;
+    const more = [y && el.scrollTop > 0, y && el.scrollTop < tall - 1, x && el.scrollLeft > 0, x && el.scrollLeft < wide - 1];
+    if (!more.includes(true) || parts.length === 64) continue;
+    const box = main ? { x: 0, y: 0, width: innerWidth, height: innerHeight } : el.getBoundingClientRect();
+    parts.push([[box.x, box.y, box.width, box.height], more]);
+  }
+  return { y: Math.max(0, Math.round(root?.scrollTop ?? 0)), only, parts };
+})()"#;
+
+    /// Of a page that does not say, nothing scrolls.
+    async fn read(page: &Page) -> Result<Self, Fault> {
+        Ok(serde_json::from_value(page.evaluate(Self::READ).await?).unwrap_or_default())
+    }
 }
 
 /// A tile's page, drawn.
@@ -248,6 +298,7 @@ pub(super) struct Drawn {
     pub(super) size: [f64; 2],
     pub(super) label: Option<SharedString>,
     pub(super) memory: Memory,
+    pub(super) scrollers: Vec<Scroller>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -340,7 +391,7 @@ impl Object {
         };
         Some(Self {
             rev: object["rev"].as_u64()?,
-            zoom: props["zoom"].as_f64().filter(|zoom| (0.1..=10.).contains(zoom)).unwrap_or(1.),
+            zoom: props["zoom"].as_f64().filter(|zoom| *zoom > 0. && object["type"] == "html").map_or(1., |zoom| zoom.clamp(0.25, 8.)),
             body,
             state: props["state"].as_object().cloned().unwrap_or_default(),
             behind: false,
@@ -480,8 +531,13 @@ struct Session {
     world: Mutex<Option<u64>>,
     /// Whether the user sees this page. Until then their input is for what they do see.
     seen: AtomicBool,
+    /// Whether the user clicked or typed in it, so that it may not be what opens again.
+    touched: AtomicBool,
     /// Whether the browser sends the page's pictures.
     casting: AtomicBool,
+    /// How many pixels of the page's window one of the page is. More than one draws text that a zoom
+    /// enlarges as sharp as the display is.
+    fine: Mutex<f64>,
     messages: Budget,
     requests: Budget,
     bytes: Budget,
@@ -518,7 +574,9 @@ impl Session {
             memory: Mutex::new(memory),
             world: Mutex::new(None),
             seen: AtomicBool::new(false),
+            touched: AtomicBool::new(false),
             casting: AtomicBool::new(false),
+            fine: Mutex::new(1.),
             messages: Budget::new(WAITING),
             requests: Budget::new(REQUESTS),
             bytes: Budget::new(IN_FLIGHT),
@@ -847,9 +905,8 @@ impl Session {
         }
         next.behind = object.behind || next.body != object.body;
         next.body = object.body.clone();
-        if next.zoom != object.zoom {
-            self.reshape(&next);
-        }
+        // The viewer tells that, which may be ahead of the host.
+        next.zoom = object.zoom;
         if next.state != object.state {
             let state = Value::Object(next.state.clone());
             self.page.post("Runtime.evaluate", json!({"expression": format!("window.canvasKit?.receiveState({state})")}));
@@ -859,8 +916,8 @@ impl Session {
 
     /// Lays the page out for its tile's size and zoom, and has its pictures follow.
     fn reshape(&self, object: &Object) {
-        let view = object.view(*self.size.lock().unwrap(), None);
-        self.page.resize(view);
+        let view = object.view(*self.size.lock().unwrap(), Some(self.page.display()));
+        *self.fine.lock().unwrap() = self.page.magnify(view);
         if self.casting.load(Ordering::SeqCst) {
             // A film's frames are cheaper as JPEG; text keeps its edges only as PNG.
             let format = if self.video.is_some() { json!({"format": "jpeg", "quality": 90}) } else { json!({"format": "png"}) };
@@ -1007,21 +1064,24 @@ pub(super) async fn still(
     let view = object.view(source.size, Some(scale));
     let size = view.size;
     if known == Some(key) {
-        return Ok(Some(Drawn { rev, key, image: None, size, label: None, memory }));
+        return Ok(Some(Drawn { rev, key, image: None, size, label: None, memory, scrollers: Vec::new() }));
     }
+    let html = matches!(object.body, Body::Html(_));
     let opened = open(engine.lease(display).await?, source, object, view, memory, None, label).await?;
     let Opened { session, label, .. } = opened;
-    let Some((image, ready)) = shot(&session, SETTLE, looks, Page::capture).await? else { return Ok(None) };
+    let take = async |page: &Page| {
+        let image = page.capture().await?;
+        Ok((image, if html { Scrolled::read(page).await?.parts } else { Vec::new() }))
+    };
+    let Some(((image, scrollers), ready)) = shot(&session, SETTLE, looks, take).await? else { return Ok(None) };
     let label = label.or(ready.is_some_and(|ready| ready.failed).then(|| NO_VIDEO.into()));
-    Ok(Some(Drawn { rev, key, image: Some(image), size, label, memory }))
+    Ok(Some(Drawn { rev, key, image: Some(image), size, label, memory, scrollers }))
 }
 
 /// A tile's page, for a picture of its board.
 pub(super) struct Rendered {
-    /// A PNG in base64.
-    pub(super) png: String,
-    /// How much of the board it covers at 100%, and how much all of its content would.
-    pub(super) size: [f64; 2],
+    pub(super) image: Arc<RenderImage>,
+    /// How much of the board all of its content covers at 100%.
     pub(super) content: [f64; 2],
     /// It is not all there yet.
     pub(super) unsettled: bool,
@@ -1056,39 +1116,18 @@ pub(super) async fn render(
             page.resize(view);
             page.evaluate(GROWN).await?;
         }
-        Ok((page.file(json!({"format": "png"})).await?, view.size, content))
+        Ok((page.capture_large().await?, content))
     };
     // It is drawn as it is now, whatever becomes of its tile meanwhile.
     let (_look, looks) = channel::bounded(1);
     let settle = until.saturating_duration_since(Instant::now());
-    let Some(((png, size, content), ready)) = shot(&session, settle, looks, take).await? else { return Err(Fault::Gone) };
+    let Some(((image, content), ready)) = shot(&session, settle, looks, take).await? else { return Err(Fault::Gone) };
     Ok(Rendered {
-        png,
-        size: size.map(|side| side * zoom),
+        image,
         content: content.map(|side| side * zoom),
         unsettled: ready.is_none(),
         problem: label.or(ready.is_some_and(|ready| ready.failed).then(|| NO_VIDEO.into())),
     })
-}
-
-/// A page of this app's own, `pixels` large, as a file in base64. Nothing if it does not finish:
-/// a part of it would pass for the whole.
-pub(super) async fn sheet(
-    lease: Lease, link: Link, html: String, pixels: [f64; 2], format: Value,
-) -> Result<String, Fault> {
-    let source = Source {
-        link, board: String::new(), opening: None, root: String::new(), id: "obj_sheet".into(), size: pixels,
-    };
-    let body = Body::Html(Html { html, allow: Vec::new(), root: String::new(), reference: None });
-    let object = Object { rev: 0, zoom: 1., body, state: Map::new(), behind: false };
-    let view = View { pixels: pixels[0] * pixels[1], ..object.view(pixels, Some(1.)) };
-    let Opened { session, .. } = open(lease, source, object, view, Memory::default(), None, |_| {}).await?;
-    let (_look, looks) = channel::bounded(1);
-    let take = async move |page: &Page| page.file(format).await;
-    match shot(&session, SETTLE, looks, take).await? {
-        Some((file, Some(_))) => Ok(file),
-        _ => Err(Fault::Slow),
-    }
 }
 
 /// How large all of the page is, in its own pixels.
@@ -1163,10 +1202,19 @@ pub(super) struct Wires {
     pub(super) control: Receiver<Control>,
 }
 
+/// What a page that someone uses starts from.
+pub(super) struct Start {
+    pub(super) memory: Memory,
+    /// The key of the still that the user sees, if the page opens like that.
+    pub(super) known: Option<u64>,
+    /// What shows in its place.
+    pub(super) shown: Option<Arc<RenderImage>>,
+}
+
 /// What became of a page that someone used.
 pub(super) enum Left {
-    /// They left it like this.
-    Page(Drawn),
+    /// They left it like this. `as_new` is whether it opens again just like that.
+    Page { drawn: Drawn, as_new: bool },
     /// Its tile shows another page now, which starts from there.
     Changed(Memory),
     /// They left before it had drawn.
@@ -1180,10 +1228,64 @@ enum End {
     Changed,
 }
 
-/// Runs the tile's page until the viewer closes `input`, and then draws it as the user left it, or
-/// until the tile shows another page. `known` is the key of the still that the user sees already.
+/// What the user does to a page that is not there yet, in order.
+#[derive(Default)]
+struct Early {
+    inputs: Vec<Input>,
+}
+
+impl Early {
+    fn hold(&mut self, input: Input) {
+        let moves = |input: &Input| matches!(input, Input::Event(event)
+            if event["kind"] == "mouse" && matches!(event["action"].as_str(), Some("move" | "drag")));
+        // Of a long way of the pointer, where it is now is enough.
+        if self.inputs.len() >= EARLY && moves(&input) && self.inputs.last().is_some_and(moves) {
+            self.inputs.pop();
+        }
+        self.inputs.push(input);
+    }
+
+    /// Holds all of `inputs` until the user leaves.
+    async fn gather(&mut self, inputs: &Receiver<Input>) {
+        while let Ok(input) = inputs.recv().await {
+            self.hold(input);
+        }
+    }
+
+    /// Where the user pressed first.
+    fn press(&self) -> Option<[f64; 2]> {
+        self.inputs.iter().find_map(|input| match input {
+            Input::Event(event) if event["kind"] == "mouse" && event["action"] == "down" => {
+                Some([event["x"].as_f64()?, event["y"].as_f64()?])
+            }
+            _ => None,
+        })
+    }
+}
+
+/// Whether two pictures of a page, `size` large, look the same around `at`.
+fn alike(one: &RenderImage, other: &RenderImage, size: [f64; 2], at: [f64; 2]) -> bool {
+    let sides = one.size(0);
+    let [w, h] = [sides.width.0, sides.height.0].map(|side| side.max(0) as usize);
+    let (Some(a), Some(b)) = (one.as_bytes(0), other.as_bytes(0)) else { return false };
+    if sides != other.size(0) || w == 0 || h == 0 {
+        return false;
+    }
+    let part = |at: f64, reach: f64, size: f64, side: usize| {
+        let pixel = |at: f64| ((at / size * side as f64) as usize).min(side - 1);
+        pixel((at - reach).max(0.))..=pixel(at + reach)
+    };
+    let columns = part(at[0], AROUND[0], size[0], w);
+    part(at[1], AROUND[1], size[1], h).all(|row| {
+        let bytes = (row * w + columns.start()) * 4..(row * w + columns.end() + 1) * 4;
+        a[bytes.clone()].iter().zip(&b[bytes]).all(|(a, b)| a.abs_diff(*b) <= 16)
+    })
+}
+
+/// Runs the tile's page, once it may start, until the viewer closes `input`, and then draws it as the
+/// user left it, or until the tile shows another page.
 pub(super) async fn live(
-    engine: &Engine, source: Source, display: f32, memory: Memory, known: Option<u64>, wires: Wires,
+    engine: &Engine, source: Source, display: f32, starts: Receiver<Start>, wires: Wires,
 ) -> Result<Left, Fault> {
     let Wires { input: inputs, sender, output, acts, control } = wires;
     let label = {
@@ -1191,6 +1293,7 @@ pub(super) async fn live(
         move |label| drop(acts.try_send(Act::Label(Some(label))))
     };
     let opening = async {
+        let Ok(Start { memory, known, shown }) = starts.recv().await else { return Ok(None) };
         let object = Object::load(&source).await?;
         let seen = known == Some(object.key(source.size));
         let video = match &object.body {
@@ -1201,27 +1304,29 @@ pub(super) async fn live(
         let view = object.view(source.size, None);
         let opened = open(engine.lease(display).await?, source, object, view, memory, Some(may), label).await?;
         opened.session.seen.store(seen, Ordering::SeqCst);
-        Ok(Some((opened, video)))
+        Ok(Some((opened, video, shown)))
     };
+    let mut early = Early::default();
     let left = async {
-        sender.closed().await;
+        early.gather(&inputs).await;
         Ok(None)
     };
-    let Some((Opened { session, queues, .. }, video)) = future::or(opening, left).await? else { return Ok(Left::Unseen) };
+    let Some((Opened { session, queues, .. }, video, shown)) = future::or(opening, left).await? else { return Ok(Left::Unseen) };
     let _ = acts.try_send(Act::Label(None));
-    used(session, queues, inputs, output, control, video).await
+    used(session, queues, (inputs, early), output, control, (video, shown)).await
 }
 
-/// Has the user use the page until it ends, and says what became of it.
+/// Has the user use the page until it ends, and says what became of it. `early` is what they did before it
+/// was there, and `shown` what they did that to.
 async fn used(
-    session: Arc<Session>, queues: Queues, inputs: Receiver<Input>, output: Sender<Output>, control: Receiver<Control>,
-    video: Option<bool>,
+    session: Arc<Session>, queues: Queues, (inputs, early): (Receiver<Input>, Early), output: Sender<Output>,
+    control: Receiver<Control>, (video, before): (Option<bool>, Option<Arc<RenderImage>>),
 ) -> Result<Left, Fault> {
     let tasks: Executor<'static> = Executor::new();
     let writer = tasks.spawn(session.clone().write_all(queues.writes));
     tasks.spawn(session.clone().follow_tile(queues.looks)).detach();
     let (frames, shown) = channel::unbounded();
-    let run = run(&session, &tasks, inputs, output.clone(), control, frames, video);
+    let run = run(&session, &tasks, (inputs, early), output.clone(), control, frames, (video, before));
     let shown = async { Err(present(&session, shown, output).await) };
     let changed = async {
         let _ = session.changed.1.recv().await;
@@ -1230,7 +1335,7 @@ async fn used(
     let left = match tasks.run(future::or(changed, future::or(run, shown))).await {
         Ok(End::Left) => tasks.run(future::or(async {
             within(LEAVE, leave(&session)).await.unwrap_or(Err(Fault::Slow))
-        }, session.serve(&tasks))).await.map(Left::Page),
+        }, session.serve(&tasks))).await.map(|(drawn, as_new)| Left::Page { drawn, as_new }),
         Ok(End::Unseen) => Ok(Left::Unseen),
         // Where a video was says nothing about another one.
         Ok(End::Changed) => Ok(Left::Changed(Memory { time: None, ..*session.memory.lock().unwrap() })),
@@ -1243,10 +1348,14 @@ async fn used(
     left
 }
 
-/// The page as the user left it, with a video paused where it was.
-async fn leave(session: &Session) -> Result<Drawn, Fault> {
+/// The page as the user left it, with a video paused where it was, and whether it opens like that again.
+async fn leave(session: &Session) -> Result<(Drawn, bool), Fault> {
     session.page.post("Page.stopScreencast", json!({}));
-    if session.video.is_some() {
+    let mut scrolled = Scrolled::default();
+    if session.video.is_none() {
+        scrolled = Scrolled::read(&session.page).await?;
+        session.memory.lock().unwrap().scroll = scrolled.y;
+    } else {
         let time = session.page.evaluate("leave()").await?.as_f64();
         let video = match &session.object.lock().unwrap().body {
             Body::Video(video) => Some(video.id()),
@@ -1254,24 +1363,38 @@ async fn leave(session: &Session) -> Result<Drawn, Fault> {
         };
         session.memory.lock().unwrap().time = video.zip(time);
     }
+    // A capture has the page's own density, whatever its window is.
+    let view = session.object.lock().unwrap().view(*session.size.lock().unwrap(), Some(session.page.display()));
+    session.page.resize(view);
     let image = session.page.capture().await?;
     let object = session.object.lock().unwrap();
     let memory = *session.memory.lock().unwrap();
     let size = *session.size.lock().unwrap();
-    Ok(Drawn {
+    let drawn = Drawn {
         rev: if object.behind { 0 } else { object.rev },
         key: object.key(size),
         image: Some(image),
         size: object.view(size, None).size,
         label: None,
         memory,
-    })
+        scrollers: scrolled.parts,
+    };
+    Ok((drawn, scrolled.only && !session.touched.load(Ordering::SeqCst)))
+}
+
+/// Whether the page has at `at` what `before` shows there, though it may not be the same elsewhere. A
+/// click that was meant for that is meant for this.
+async fn still_there(session: &Session, before: &RenderImage, at: [f64; 2]) -> bool {
+    let size = *session.size.lock().unwrap();
+    let view = session.object.lock().unwrap().view(size, Some(f64::from(before.size(0).width.0) / size[0]));
+    session.page.resize(view);
+    session.page.capture().await.is_ok_and(|now| alike(before, &now, view.size, at))
 }
 
 /// Serves the page until the user leaves it.
 async fn run(
-    session: &Arc<Session>, tasks: &Executor<'static>, inputs: Receiver<Input>, output: Sender<Output>,
-    control: Receiver<Control>, frames: Sender<Event>, video: Option<bool>,
+    session: &Arc<Session>, tasks: &Executor<'static>, (inputs, mut early): (Receiver<Input>, Early), output: Sender<Output>,
+    control: Receiver<Control>, frames: Sender<Event>, (video, before): (Option<bool>, Option<Arc<RenderImage>>),
 ) -> Result<End, Fault> {
     enum Step {
         Input(Option<Input>),
@@ -1281,7 +1404,7 @@ async fn run(
     }
     let page = &session.page;
     // Until the page has drawn, the tile's still stays up and the user's input waits.
-    let (mut ready, mut early) = (false, Vec::new());
+    let mut ready = false;
     let mut wheel = Wheels::default();
     let settle = Instant::now() + LIVE_SETTLE;
     loop {
@@ -1298,18 +1421,18 @@ async fn run(
         let told = match step {
             Step::Input(None) | Step::Control(None) => return Ok(if ready { End::Left } else { End::Unseen }),
             Step::Input(Some(input)) if !ready => {
-                if early.len() < EARLY {
-                    early.push(input);
-                }
+                early.hold(input);
                 None
             }
             Step::Input(Some(input)) => {
                 send(session, input, &mut wheel).await;
                 None
             }
-            Step::Control(Some(Control::Size(size))) => {
+            Step::Control(Some(Control::Size(size, zoom))) => {
                 *session.size.lock().unwrap() = size;
-                session.reshape(&session.object.lock().unwrap());
+                let mut object = session.object.lock().unwrap();
+                object.zoom = zoom;
+                session.reshape(&object);
                 None
             }
             Step::Control(Some(Control::Changed)) => {
@@ -1324,17 +1447,26 @@ async fn run(
             Some(Told::Ready { failed: true }) => return Err(Fault::Refused(NO_VIDEO.into())),
             Some(Told::Ready { .. }) if !ready => {
                 ready = true;
+                if video.is_none() && !session.seen.load(Ordering::SeqCst)
+                    && let Some((before, at)) = before.as_ref().zip(early.press())
+                {
+                    let there = future::or(still_there(session, before, at), async {
+                        let _ = session.serve::<()>(tasks).await;
+                        false
+                    }).await;
+                    session.seen.store(there, Ordering::SeqCst);
+                }
                 session.casting.store(true, Ordering::SeqCst);
                 session.reshape(&session.object.lock().unwrap());
                 if let Some(autoplay) = video {
                     // The click that opened a video plays it, and is not one on its controls.
                     let mouse = |input: &Input| matches!(input, Input::Event(event) if event["kind"] == "mouse");
-                    if autoplay || early.iter().any(mouse) {
+                    if autoplay || early.inputs.iter().any(mouse) {
                         page.post("Runtime.evaluate", json!({"expression": "video.play()", "userGesture": true}));
                     }
-                    early.retain(|input| !mouse(input));
+                    early.inputs.retain(|input| !mouse(input));
                 }
-                for input in early.drain(..) {
+                for input in early.inputs.drain(..) {
                     send(session, input, &mut wheel).await;
                 }
             }
@@ -1384,8 +1516,9 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
         return;
     }
     let page = &session.page;
+    let fine = *session.fine.lock().unwrap();
     let mut post = |event: &Value| {
-        let Some((method, params)) = input(event) else { return };
+        let Some((method, mut params)) = input(event) else { return };
         let gesture = match (event["kind"].as_str(), event["action"].as_str()) {
             (Some("mouse"), Some("down")) => Some(Gesture::Click),
             (Some("key"), Some("down")) if event["repeat"] != true => {
@@ -1396,8 +1529,16 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
         if let Some(gesture) = gesture {
             session.permit.lock().unwrap().arm(Instant::now(), gesture);
         }
+        if gesture.is_some() || matches!(event["kind"].as_str(), Some("text" | "compose")) {
+            session.touched.store(true, Ordering::SeqCst);
+        }
         if event["kind"] == "scroll" {
             wheel.sent(event);
+        }
+        for key in ["x", "y", "deltaX", "deltaY"] {
+            if let Some(at) = params[key].as_f64() {
+                params[key] = (at * fine).into();
+            }
         }
         page.post(method, params);
     };
@@ -1416,6 +1557,7 @@ async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
             if let Some(Some(Clip::Text(text))) = within(Duration::from_secs(2), read).await
                 && !text.is_empty() && !session.changed.0.is_closed()
             {
+                session.touched.store(true, Ordering::SeqCst);
                 page.post("Input.insertText", json!({"text": text}));
             }
         }
@@ -1452,7 +1594,8 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
         let Some(Sent { id, metadata }) = frame.params() else { break };
         let Some(image) = smol::unblock(move || picture(frame.json(), format)).await else { break };
         let (painted, done) = channel::bounded(1);
-        let picture = Picture { image, size: [metadata.width, metadata.height], painted };
+        let fine = *session.fine.lock().unwrap();
+        let picture = Picture { image, size: [metadata.width, metadata.height].map(|side| side / fine), painted };
         if output.send(Output::Picture(picture)).await.is_err() {
             break;
         }
@@ -1661,7 +1804,7 @@ mod session_tests {
                 }
                 assert_ne!(call["method"], "Input.dispatchKeyEvent", "{call}");
             };
-            let used = smol::spawn(used(session, queues, inputs, output, controls, None));
+            let used = smol::spawn(used(session, queues, (inputs, Early::default()), output, controls, (None, None)));
             page.page.feed("Runtime.executionContextCreated", json!({"context": {"id": 1, "auxData": {"isDefault": true, "frameId": "T"}}}));
             // Nobody has seen this page: the still may be of an older one.
             assert!(key("a"));
@@ -1785,6 +1928,51 @@ mod tests {
             assert_eq!(range(Some(header), 10, CHUNK), None, "{header}");
         }
         assert_eq!(range(Some("bytes=0-"), 0, CHUNK), None);
+    }
+
+    #[test]
+    fn what_the_user_does_before_the_page_is_there_waits_with_only_the_last_of_a_long_way() {
+        let mouse = |action: &str, x: usize| Input::Event(json!({"kind": "mouse", "action": action, "x": x, "y": 7}));
+        let mut early = Early::default();
+        early.hold(mouse("move", 0));
+        early.hold(mouse("down", 3));
+        for x in 0..2 * EARLY {
+            early.hold(mouse("drag", x));
+        }
+        early.hold(mouse("up", 9));
+        early.hold(mouse("down", 5));
+        let last: Vec<_> = early.inputs[EARLY - 1..].iter().map(|input| {
+            let Input::Event(event) = input else { panic!("not an event") };
+            (event["action"].as_str().unwrap().to_owned(), event["x"].as_u64().unwrap())
+        }).collect();
+        assert_eq!(last, [("drag".into(), 2 * EARLY as u64 - 1), ("up".into(), 9), ("down".into(), 5)]);
+        assert_eq!(early.press(), Some([3., 7.]));
+    }
+
+    #[test]
+    fn a_click_is_for_a_page_that_looks_the_same_where_it_was() {
+        // A page of 100 by 50 pixels, two to a point, with another word at its end.
+        let page = |word: u8| RenderImage::new([image::Frame::new(image::RgbaImage::from_fn(200, 100, |x, _| {
+            image::Rgba([if x >= 160 { word } else { 40 }; 4])
+        }))]);
+        let (one, other) = (page(200), page(90));
+        let size = [100., 50.];
+        assert!(alike(&one, &other, size, [20., 25.]) && alike(&one, &other, size, [0., 0.]));
+        assert!(!alike(&one, &other, size, [70., 25.]) && !alike(&one, &other, size, [99., 49.]));
+        assert!(alike(&one, &page(202), size, [99., 49.]));
+        let small = RenderImage::new([image::Frame::new(image::RgbaImage::new(100, 50))]);
+        assert!(!alike(&one, &small, size, [20., 25.]));
+    }
+
+    #[test]
+    fn a_wheel_wakes_only_a_page_that_has_more_that_way() {
+        let page: Scrolled = serde_json::from_value(json!({
+            "y": 40, "only": true, "parts": [[[0, 0, 300, 200], [false, true, false, false]], [[20, 20, 100, 50], [false, false, false, true]]],
+        })).unwrap();
+        let takes = |at, delta| page.parts.iter().any(|part| part.takes(at, delta));
+        assert!(takes([200., 100.], [0., -48.]) && !takes([200., 100.], [0., 48.]));
+        assert!(!takes([200., 100.], [-48., 0.]) && takes([50., 40.], [-48., 0.]) && !takes([50., 40.], [48., 0.]));
+        assert!(!takes([300., 100.], [0., -48.]));
     }
 
     #[test]

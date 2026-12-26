@@ -13,7 +13,7 @@ import sys
 sys.dont_write_bytecode = True
 
 from prove_m12_x11 import Replay
-from prove_x11 import (config_dir, TERMINAL_PROMPT, Window, interrupts, isolate, owned_terminal_board, record,
+from prove_x11 import (config_dir, TERMINAL_PROMPT, THEME, Window, interrupts, isolate, owned_terminal_board, record,
                        match, require, software_display, terminal_glyphs, until)
 
 FIRST, SECOND, THIRD = "alpha.txt", "bravo.txt", "charlie.txt"
@@ -23,7 +23,7 @@ FIXTURES = {
     THIRD: (74, "charlie anchor: the latest reported location after reading stays in view", "charlie response line"),
 }
 # A menu row's height.
-ROW = 24
+ROW = 26
 INK = tuple(255 if i >= 144 else 0 for i in range(256))
 ACTIVE_INK = tuple(255 if i >= 208 else 0 for i in range(256))
 
@@ -35,23 +35,25 @@ def ink_box(image, rect, lookup=INK):
 
 def command(proof, label=None):
     win = proof.window
-    left, bottom = 12 + 44 * 5, win.canvas_height
-    proof.click(left + 22, bottom + 32)
+    left, bottom = 8 + 44 * 5, win.canvas_height - 4
+    proof.click(left + 22, win.canvas_height + 32)
 
     def item(image):
-        require(match(image.getpixel((left + 3, bottom - 7)), "panel"), "Object menu did not open")
+        require(match(image.getpixel((left + 3, bottom - 7)), "floating"), "Object menu did not open")
         # The three Content Zoom rows come after it.
         below = bottom - 3 * ROW
         bounds = ink_box(image, (left + 5, below - 34, left + 130, below - 3), ACTIVE_INK)
         require(bounds and 50 <= bounds[2] - bounds[0] <= 115, f"Follow Files row not visible: {bounds}")
-        return dict(command="Follow Files", bounds=bounds)
+        # The checkmark is at the row's right end.
+        marked = ink_box(image, (left + 344, below - 34, left + 376, below - 3), ACTIVE_INK) is not None
+        return dict(command="Follow Files", bounds=bounds, marked=marked)
 
     info = proof.wait("Object > Follow Files", lambda: item(win.capture()))
     if label:
         proof.shot(label, item)
     x1, y1, x2, y2 = info["bounds"]
     proof.click((x1 + x2) // 2, (y1 + y2) // 2)
-    return info["bounds"][2]
+    return info["marked"]
 
 
 def follower(proof, terminal, path, identifier=None):
@@ -83,7 +85,7 @@ def expect(proof, tile, name, label=None, *, edit=False, stable=None, held=False
         require(any(abs(width - width_at_aim) < 9 for width_at_aim in signatures),
                 f"{body!r} not visible at its reported range: ink width {width}, expected {signatures}")
         if edit:
-            marks = sum(image.getpixel((x + 2, yy))[:3] == (163, 163, 163) for yy in range(y + 48, y + h - 4))
+            marks = sum(image.getpixel((x + 2, yy))[:3] == THEME["muted"] for yy in range(y + 48, y + h - 4))
             require(marks >= 32, f"edit gutter not marked: {marks} pixels")
         if history:
             places = ink_box(image, (x + 4, y + 27, x + w - 5, y + 48))
@@ -192,7 +194,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             expect(proof, tile, FIRST, stable=stable, held=True)
             expect(proof, tile, THIRD, stable=stable)
 
-            checked_x = command(proof, "04-menu")
+            marked = command(proof, "04-menu")
             proof.wait("turning off removes follow tile", lambda: (follower(proof, term, None), require(
                 proof.objects()[term]["props"].get("follow") is False, "terminal still follows")))
             report(proof, term, FIRST, 91)
@@ -204,8 +206,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             command(proof)
             proof.wait("turn off again", lambda: (follower(proof, term, None), require(
                 proof.objects()[term]["props"].get("follow") is False, "terminal still follows")))
-            unchecked_x = command(proof)
-            require(checked_x > unchecked_x + 5, f"Follow Files checkmark did not change: {checked_x}, {unchecked_x}")
+            unmarked = command(proof)
+            require(marked and not unmarked, f"Follow Files checkmark: {marked} while on, {unmarked} while off")
             proof.wait("turn on", lambda: require(proof.objects()[term]["props"].get("follow") is True, "not enabled"))
             follower(proof, term, None)
             report(proof, term, FIRST, 91)

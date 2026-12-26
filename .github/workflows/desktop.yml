@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "clients/desktop/**"
+      - "scripts/fetch-zmx.sh"
       - ".github/workflows/desktop.yml"
       - ".github/workflows/desktop-release.yml"
   # Pull requests can read main's Rust cache but not each other's, so build it here when its key changes.
@@ -102,12 +103,14 @@ jobs:
           test "$(plutil -extract CFBundleExecutable raw "$plist")" = easl-desktop
           test "$(plutil -extract CFBundlePackageType raw "$plist")" = APPL
           test "$(plutil -extract NSHighResolutionCapable raw "$plist")" = true
+          # A release signs this archive. Here the same steps run without the certificate.
+          packaging/notarize-macos.sh --dry-run "dist/$ARCHIVE" "$RUNNER_TEMP/dry-run.zip"
       - name: Package Linux
         if: runner.os == 'Linux'
         run: |
-          packaging/package-linux.sh target/release/easl-desktop dist
-          test "$(tar -tzf "dist/$ARCHIVE")" = "$(printf '%s\n' easl-desktop easl-desktop.desktop install-linux.sh \
-            icons/easl-desktop{.svg,-16.png,-32.png,-48.png,-128.png,-256.png} README.md THIRD_PARTY_LICENSES.txt)"
+          CGO_ENABLED=0 go build -C ../../easld -trimpath -ldflags '-s -w' -o "$RUNNER_TEMP/easld" ./cmd/easld
+          zmx=$(../../scripts/fetch-zmx.sh "$RUNNER_TEMP")
+          packaging/package-linux.sh target/release/easl-desktop "$RUNNER_TEMP/easld" "$zmx" dist
           mkdir package
           tar -xzf "dist/$ARCHIVE" -C package
           desktop-file-validate package/easl-desktop.desktop
@@ -118,6 +121,9 @@ jobs:
           mkdir "$HOME"
           package/install-linux.sh
           test "$("$HOME/.local/bin/easl-desktop" --version)" = "$(package/easl-desktop --version)"
+          XDG_STATE_HOME="$RUNNER_TEMP/state" "$HOME/.local/bin/zmx" version
+          test -x "$HOME/.local/bin/easld"
+          test -x "$HOME/.local/share/easl/bin/easl"
           desktop-file-validate "$HOME/.local/share/applications/easl-desktop.desktop"
           package/install-linux.sh --uninstall
           test -z "$(find "$HOME" ! -type d)"

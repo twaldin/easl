@@ -213,9 +213,11 @@ fn a_prompt_goes_to_the_agent_that_had_the_keys_last() {
         composer.close();
         target
     };
-    assert!(open(&mut composer).is_empty(), "no reason to pick one of two agents");
+    assert_eq!(open(&mut composer), ["obj_a"], "the first agent, until one is used");
+    let mut composer = Composer::at(CLOCK);
+    composer.sync_items("brd_desk", "/repo", items(), None);
     composer.terminal_focused("obj_b", true);
-    assert!(composer.targets().is_empty(), "a bar that nobody opened stays out of the way");
+    assert!(!composer.in_use(), "a bar that nobody opened stays out of the way");
     composer.terminal_focused("obj_shell", false);
     assert_eq!(open(&mut composer), ["obj_b"], "a shell takes no prompts from an agent");
     composer.terminal_focused("obj_a", true);
@@ -624,6 +626,47 @@ fn a_terminal_that_takes_no_mentions_gets_them_as_text_and_its_receipt_is_asked_
     assert_eq!(within.params["text"], format!("<canvas-mentions>\n{typed}"));
     let again = composer.land(ticket, within.kind.clone(), Err(Fault::Lost));
     assert_eq!(again[0].params["text"], within.params["text"], "another text would be another prompt");
+}
+
+#[test]
+fn a_prompt_to_an_agent_that_waits_is_its_answer_and_goes_alone() {
+    let scene = |docs| {
+        let object = |id, kind, title, y, lifecycle| json!({"id": id, "type": kind, "rev": 1, "z": 1,
+            "frame": {"x": 0, "y": y, "w": 120, "h": 80}, "props": {"title": title, "agent": {"kind": "omp"}, "lifecycle": lifecycle}});
+        let snapshot = json!({"board": "brd_desk", "root": "/repo", "revision": 1, "objects": [
+            object("obj_note", "note", "Audit log", 0, json!(null)),
+            object("obj_omp", "terminal", "omp", 100, json!({"state": "working"})),
+            object("obj_docs", "terminal", "docs", 200, docs),
+        ]});
+        super::Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    };
+    let waits = scene(json!({"state": "blocked", "message": "May I delete build?"}));
+    let mut composer = Composer::at(CLOCK);
+    let says = |composer: &Composer| composer.first_asking().map(|one| format!("{} asks: {}", one.name, one.says));
+    composer.sync_scene(&waits, None, None);
+    assert_eq!(says(&composer).as_deref(), Some("docs asks: May I delete build?"), "also before the Prompt has the keys");
+    composer.sync_scene(&scene(json!({"state": "working"})), None, None);
+    assert_eq!(says(&composer), None);
+
+    composer.open();
+    composer.sync_scene(&waits, None, None);
+    composer.set_targets(&["obj_omp"]);
+    assert!(says(&composer).is_some(), "the bar says who waits, whoever the prompt is for");
+    assert_eq!(composer.answers(), None);
+    composer.commit_text(None, "yes @au");
+    composer.press(&key("enter"));
+    composer.set_targets(&["obj_docs"]);
+    assert_eq!(composer.answers(), Some("docs"));
+    composer.press(&key("cmd-enter"));
+    assert!(composer.notice().unwrap().contains("no mentions"));
+    assert_eq!((composer.tokens().len(), composer.prompt_calls()), (1, 0), "the draft is kept whole");
+
+    composer.set_targets(&["obj_omp", "obj_docs"]);
+    let (_, calls) = send_ready(&mut composer);
+    let [prompt, answer] = &calls[..] else { panic!("one call for each target") };
+    assert_eq!((prompt.params.get("answer"), prompt.params["staged"].as_array().unwrap().len()), (None, 1));
+    assert_eq!((&answer.params["answer"], answer.params.get("staged")), (&json!(true), None));
+    assert!(answer.written.is_empty());
 }
 
 #[test]

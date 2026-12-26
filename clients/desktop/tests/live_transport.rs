@@ -2,7 +2,7 @@
 
 use easl_desktop::{
     Answer, Answered, Answers, BoardTarget, BoardUpdate, Closing, CodeLocation, Follower, Host, Link,
-    NoteText, OpenBoard, Scene, Seen, TransportError, answer_channel, follow_board,
+    NoteText, OpenBoard, QuestionStep, Scene, Seen, TransportError, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -807,6 +807,10 @@ fn pick(option: &str) -> Answer {
     }
 }
 
+fn step() -> QuestionStep {
+    QuestionStep { viewer: "vw_answers".into(), step: 3 }
+}
+
 #[test]
 fn a_lost_prompt_reply_does_not_block_answers_and_a_fresh_link_checks_the_receipt() {
     let (_dir, path, listener) = listen();
@@ -832,7 +836,7 @@ fn a_lost_prompt_reply_does_not_block_answers_and_a_fresh_link_checks_the_receip
         let mut peer = Peer(BufReader::new(listener.accept().await.unwrap().0));
         assert_eq!(peer.read().await["params"], params);
 
-        let answer = smol::spawn(async move { answers.submit(pick("later")).await });
+        let answer = smol::spawn(async move { answers.submit(pick("later"), step()).await });
         board.expect_answer().await;
         board.answered("obj_a", 4).await;
         assert_eq!(answer.await.unwrap().rev, 4);
@@ -934,7 +938,7 @@ fn an_answer_is_one_object_update_that_the_board_then_shows() {
         load_ask(&mut peer, &updates).await;
         peer.expect_quiet().await;
 
-        let submitted = smol::spawn(async move { answers.submit(pick("later")).await });
+        let submitted = smol::spawn(async move { answers.submit(pick("later"), step()).await });
         // The exact API v2 request: the user is the host's default actor, so there is no caller,
         // and a host that names no opening of the board is sent no board and no opening.
         let request = peer.expect_answer().await;
@@ -974,7 +978,7 @@ fn an_answer_reads_the_board_again_even_without_the_hosts_event() {
     within_deadline(async {
         let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
         load_ask(&mut peer, &updates).await;
-        let submitted = smol::spawn(async move { answers.submit(pick("now")).await });
+        let submitted = smol::spawn(async move { answers.submit(pick("now"), step()).await });
         peer.expect_answer().await;
         peer.answered("obj_a", 4).await;
         submitted.await.unwrap();
@@ -999,7 +1003,7 @@ fn a_note_and_an_option_travel_together_and_an_empty_answer_never_leaves() {
             ..pick("")
         };
         assert!(matches!(
-            answers.submit(nothing).await,
+            answers.submit(nothing, step()).await,
             Err(TransportError::EmptyAnswer)
         ));
         peer.expect_quiet().await;
@@ -1015,7 +1019,7 @@ fn a_note_and_an_option_travel_together_and_an_empty_answer_never_leaves() {
         };
         let first = smol::spawn({
             let answers = answers.clone();
-            async move { answers.submit(both).await }
+            async move { answers.submit(both, step()).await }
         });
         let request = peer.expect_answer().await;
         assert_eq!(
@@ -1030,7 +1034,7 @@ fn a_note_and_an_option_travel_together_and_an_empty_answer_never_leaves() {
         peer.snapshot("brd_live", 6, false).await;
         next_scene(&updates).await;
 
-        let second = smol::spawn(async move { answers.submit(note_only).await });
+        let second = smol::spawn(async move { answers.submit(note_only, step()).await });
         let request = peer.expect_answer().await;
         assert_eq!(
             request["params"]["props"],
@@ -1055,7 +1059,7 @@ fn a_confidence_a_dismissal_and_an_archive_go_with_the_revision_they_were_made_f
 
         let sure = smol::spawn({
             let answers = answers.clone();
-            async move { answers.submit(Answer { confidence: Some(85), ..pick("now") }).await }
+            async move { answers.submit(Answer { confidence: Some(85), ..pick("now") }, step()).await }
         });
         let request = peer.expect_answer().await;
         assert_eq!(request["params"]["props"]["answer"], json!({"option": "now", "confidence": 0.85}));
@@ -1071,7 +1075,7 @@ fn a_confidence_a_dismissal_and_an_archive_go_with_the_revision_they_were_made_f
             let closing = Closing { ask: "obj_a".into(), rev: 3, epoch: 0, archive };
             let sent = smol::spawn({
                 let answers = answers.clone();
-                async move { answers.close(closing).await }
+                async move { answers.close(closing, step()).await }
             });
             let request = peer.expect_answer().await;
             assert_eq!(request["params"]["rev"], 3);
@@ -1083,7 +1087,7 @@ fn a_confidence_a_dismissal_and_an_archive_go_with_the_revision_they_were_made_f
         }
         // One made in an earlier opening of the board never leaves.
         let late = Closing { ask: "obj_a".into(), rev: 3, epoch: 7, archive: false };
-        assert!(matches!(answers.close(late).await, Err(TransportError::Unsent)));
+        assert!(matches!(answers.close(late, step()).await, Err(TransportError::Unsent)));
         peer.expect_quiet().await;
         drop(updates);
         worker.await.unwrap();
@@ -1112,7 +1116,7 @@ fn a_host_refusal_reaches_the_answer_and_leaves_the_link_following() {
         ] {
             let attempt = smol::spawn({
                 let answers = answers.clone();
-                async move { answers.submit(pick("now")).await }
+                async move { answers.submit(pick("now"), step()).await }
             });
             peer.expect_answer().await;
             peer.refuse_answer(code, message).await;
@@ -1149,7 +1153,7 @@ fn a_stale_refusal_reads_the_board_again_and_the_retry_names_the_revision_it_sho
         load_ask(&mut peer, &updates).await;
         let first = smol::spawn({
             let answers = answers.clone();
-            async move { answers.submit(pick("now")).await }
+            async move { answers.submit(pick("now"), step()).await }
         });
         peer.expect_answer().await;
         peer.refuse_answer("conflict", "rev mismatch on update; re-read and retry")
@@ -1171,7 +1175,7 @@ fn a_stale_refusal_reads_the_board_again_and_the_retry_names_the_revision_it_sho
                 .submit(Answer {
                     rev: 4,
                     ..pick("now")
-                })
+                }, step())
                 .await
         });
         let request = peer.expect_answer().await;
@@ -1194,7 +1198,7 @@ fn answers_still_queued_when_the_link_ends_are_unsent_not_left_waiting() {
             // A read is in flight, so the answer waits its turn behind it.
             peer.event("object.updated", BOARD).await;
             peer.expect_get().await;
-            let mut queued = Box::pin(answers.submit(pick("now")));
+            let mut queued = Box::pin(answers.submit(pick("now"), step()));
             assert!(future::poll_once(&mut queued).await.is_none());
             if fails {
                 drop(peer);
@@ -1206,7 +1210,7 @@ fn answers_still_queued_when_the_link_ends_are_unsent_not_left_waiting() {
             // A surviving sender keeps the queue open, and the answer resolves all the same.
             assert!(matches!(queued.await, Err(TransportError::Unsent)));
             assert!(matches!(
-                answers.submit(pick("now")).await,
+                answers.submit(pick("now"), step()).await,
                 Err(TransportError::Unsent)
             ));
         });
@@ -1221,7 +1225,7 @@ fn an_answer_waiting_its_turn_is_not_written_to_a_board_that_closed_meanwhile() 
         load_ask(&mut peer, &updates).await;
         peer.event("object.updated", BOARD).await;
         peer.expect_get().await;
-        let mut queued = Box::pin(answers.submit(pick("now")));
+        let mut queued = Box::pin(answers.submit(pick("now"), step()));
         assert!(future::poll_once(&mut queued).await.is_none());
         // The host closes the board, then replies to the read it took before.
         peer.event("board.closed", BOARD).await;
@@ -1243,7 +1247,7 @@ fn an_answer_waiting_its_turn_is_not_written_to_a_board_that_closed_meanwhile() 
                 .submit(Answer {
                     epoch,
                     ..pick("now")
-                })
+                }, step())
                 .await
         });
         peer.expect_answer().await;
@@ -1272,7 +1276,7 @@ fn every_answer_waiting_its_turn_when_the_board_closes_is_unsent_at_once() {
                         .submit(Answer {
                             ask: format!("obj_{n}"),
                             ..pick("now")
-                        })
+                        }, step())
                         .await
                 })
             })
@@ -1309,7 +1313,7 @@ fn an_answer_from_before_the_board_closed_is_never_written_to_the_board_that_reo
         load_ask(&mut peer, &updates).await;
         peer.event("object.updated", BOARD).await;
         peer.expect_get().await;
-        let mut queued = Box::pin(answers.submit(pick("now")));
+        let mut queued = Box::pin(answers.submit(pick("now"), step()));
         assert!(future::poll_once(&mut queued).await.is_none());
         // The host closes the board, restores another question with the same ID and revision,
         // and opens it again, all before it replies to the read it took first.
@@ -1333,7 +1337,7 @@ fn an_answer_from_before_the_board_closed_is_never_written_to_the_board_that_reo
         assert!(matches!(queued.await, Err(TransportError::Unsent)));
         // Nor does one composed before the close that comes only now.
         assert!(matches!(
-            answers.submit(pick("now")).await,
+            answers.submit(pick("now"), step()).await,
             Err(TransportError::Unsent)
         ));
         peer.expect_quiet().await;
@@ -1344,7 +1348,7 @@ fn an_answer_from_before_the_board_closed_is_never_written_to_the_board_that_reo
                 .submit(Answer {
                     epoch,
                     ..pick("now")
-                })
+                }, step())
                 .await
         });
         peer.expect_answer().await;
@@ -1376,12 +1380,12 @@ fn an_answer_names_its_board_and_opening_and_a_refusal_after_the_opening_ended_i
         next_scene(&updates).await;
         let sent = smol::spawn({
             let answers = answers.clone();
-            async move { answers.submit(pick("now")).await }
+            async move { answers.submit(pick("now"), step()).await }
         });
         assert_eq!(
             peer.expect_answer().await,
             json!({"id": ANSWER_ID, "method": "object.update", "params": {
-                "id": "obj_a", "board": BOARD, "opening": "first", "rev": 3,
+                "id": "obj_a", "board": BOARD, "opening": "first", "viewer": "vw_answers", "step": 3, "rev": 3,
                 "props": {"status": "answered", "answer": {"option": "now"}}
             }})
         );
@@ -1408,7 +1412,7 @@ fn an_answer_names_its_board_and_opening_and_a_refusal_after_the_opening_ended_i
                 .submit(Answer {
                     epoch,
                     ..pick("later")
-                })
+                }, step())
                 .await
         });
         let request = peer.expect_answer().await;
@@ -1450,7 +1454,7 @@ fn a_snapshot_naming_another_opening_is_a_new_opening_before_its_events_come() {
         let mut queued = Box::pin(answers.submit(Answer {
             epoch: first,
             ..pick("now")
-        }));
+        }, step()));
         assert!(future::poll_once(&mut queued).await.is_none());
         // The host has closed the board and opened it again; its events have yet to come.
         peer.send(opening(6, "second")).await;
@@ -1465,7 +1469,7 @@ fn a_snapshot_naming_another_opening_is_a_new_opening_before_its_events_come() {
                 .submit(Answer {
                     epoch: first,
                     ..pick("now")
-                })
+                }, step())
                 .await,
             Err(TransportError::Unsent)
         ));
@@ -1478,7 +1482,7 @@ fn a_snapshot_naming_another_opening_is_a_new_opening_before_its_events_come() {
                     .submit(Answer {
                         epoch: second,
                         ..pick("later")
-                    })
+                    }, step())
                     .await
             }
         });
@@ -1536,7 +1540,7 @@ fn an_answer_composed_in_the_opening_the_link_publishes_is_not_dropped_as_stale(
         let mut sent = Box::pin(answers.submit(Answer {
             epoch: first + 1,
             ..pick("later")
-        }));
+        }, step()));
         assert!(future::poll_once(&mut sent).await.is_none());
         assert_eq!(next_scene(&updates).await.revision, 6);
         let second = next_scene(&updates).await;
@@ -1569,7 +1573,7 @@ fn each_opening_of_the_board_on_one_link_is_a_new_epoch() {
         // An answer that the host records, before it closes the board and opens it restored.
         let sent = smol::spawn({
             let answers = answers.clone();
-            async move { answers.submit(pick("now")).await }
+            async move { answers.submit(pick("now"), step()).await }
         });
         peer.expect_answer().await;
         peer.answered("obj_a", 4).await;
@@ -1595,7 +1599,7 @@ fn each_opening_of_the_board_on_one_link_is_a_new_epoch() {
                 .submit(Answer {
                     epoch,
                     ..pick("now")
-                })
+                }, step())
                 .await
         });
         peer.expect_answer().await;
@@ -1620,7 +1624,7 @@ fn a_refusal_over_the_ask_reads_the_board_at_once_even_after_a_slow_read() {
         }}))
         .await;
         next_scene(&updates).await;
-        let attempt = smol::spawn(async move { answers.submit(pick("now")).await });
+        let attempt = smol::spawn(async move { answers.submit(pick("now"), step()).await });
         peer.expect_answer().await;
         let refused = Instant::now();
         peer.refuse_answer("conflict", "rev mismatch on update; re-read and retry")
@@ -1646,7 +1650,7 @@ fn a_link_that_fails_mid_answer_says_it_is_unconfirmed_and_ends() {
         load_ask(&mut peer, &updates).await;
         let attempt = smol::spawn({
             let answers = answers.clone();
-            async move { answers.submit(pick("now")).await }
+            async move { answers.submit(pick("now"), step()).await }
         });
         peer.expect_answer().await;
         drop(peer);
@@ -1654,7 +1658,7 @@ fn a_link_that_fails_mid_answer_says_it_is_unconfirmed_and_ends() {
         assert!(worker.await.is_err());
         // The worker is gone: nothing more is queued for a link that cannot carry it.
         assert!(matches!(
-            answers.submit(pick("now")).await,
+            answers.submit(pick("now"), step()).await,
             Err(TransportError::Unsent)
         ));
         assert!(updates.recv().await.is_err());
@@ -1676,7 +1680,7 @@ fn a_reply_for_another_object_or_an_unanswered_question_is_not_taken_for_the_ans
         within_deadline(async {
             let (mut peer, updates, answers, worker) = follow_answering(&listener, &path).await;
             load_ask(&mut peer, &updates).await;
-            let attempt = smol::spawn(async move { answers.submit(pick("now")).await });
+            let attempt = smol::spawn(async move { answers.submit(pick("now"), step()).await });
             peer.expect_answer().await;
             peer.send(reply.clone()).await;
             assert!(
@@ -1699,7 +1703,7 @@ fn answers_queue_behind_each_other_and_each_gets_its_own_reply() {
         load_ask(&mut peer, &updates).await;
         let first = smol::spawn({
             let answers = answers.clone();
-            async move { answers.submit(pick("now")).await }
+            async move { answers.submit(pick("now"), step()).await }
         });
         let second = smol::spawn({
             let answers = answers.clone();
@@ -1709,7 +1713,7 @@ fn answers_queue_behind_each_other_and_each_gets_its_own_reply() {
                         ask: "obj_b".into(),
                         rev: 7,
                         ..pick("later")
-                    })
+                    }, step())
                     .await
             }
         });
@@ -3085,14 +3089,14 @@ fn a_switch_lets_the_answer_on_the_wire_finish_and_unsends_the_rest() {
         let left = next_scene(&updates).await.epoch;
         let sent = smol::spawn({
             let answers = answers.clone();
-            async move { answers.submit(pick("now")).await }
+            async move { answers.submit(pick("now"), step()).await }
         });
         let request = peer.expect_answer().await;
         assert_eq!(
             (&request["params"]["board"], &request["params"]["opening"]),
             (&json!(BOARD), &json!("first"))
         );
-        let mut queued = Box::pin(answers.submit(pick("later")));
+        let mut queued = Box::pin(answers.submit(pick("later"), step()));
         assert!(future::poll_once(&mut queued).await.is_none());
         let switched = host.switch(open_board(OTHER, "Other", None)).unwrap();
         peer.answered("obj_a", 4).await;
@@ -3103,7 +3107,7 @@ fn a_switch_lets_the_answer_on_the_wire_finish_and_unsends_the_rest() {
             BoardUpdate::Selected(Some(board)) if board.id == OTHER
         ));
         assert!(matches!(
-            answers.submit(pick("now")).await,
+            answers.submit(pick("now"), step()).await,
             Err(TransportError::Unsent)
         ));
 
@@ -3116,7 +3120,7 @@ fn a_switch_lets_the_answer_on_the_wire_finish_and_unsends_the_rest() {
                 .submit(Answer {
                     epoch: left,
                     ..pick("now")
-                })
+                }, step())
                 .await,
             Err(TransportError::Unsent)
         ));
@@ -3126,7 +3130,7 @@ fn a_switch_lets_the_answer_on_the_wire_finish_and_unsends_the_rest() {
                 .submit(Answer {
                     epoch,
                     ..pick("later")
-                })
+                }, step())
                 .await
         });
         let request = peer.expect_answer().await;
@@ -3166,7 +3170,7 @@ fn an_answer_to_a_listed_board_never_goes_without_the_hosts_opening() {
                 .submit(Answer {
                     epoch,
                     ..pick("now")
-                })
+                }, step())
                 .await,
             Err(TransportError::Unscoped)
         ));

@@ -9,11 +9,24 @@ Each version's section is its GitHub release's notes.
 - Easl Desktop draws HTML and video tiles as soon as a board opens. On a board without image or code tiles they stayed blank until something else changed in the window.
 - Easl Desktop on Linux needs no Mac beside it. Browser tiles run in a local Chrome or Chromium with a profile that lasts, `easl browser` works on them, and agents can prompt, read and measure through the app.
 - Easl Desktop has a Work panel (H) with your asks, agents, pull requests, and any list that the commands in `~/.config/easl/work.json` on the board's host print.
+- Easl Desktop puts a ring and a bubble with the question on a terminal whose agent waits for you, at every zoom, and a pill at the edge of the board when it is out of view. Click either one to go there and answer. The Prompt shows the question too, and can answer it.
 - Easl Desktop has themes, accents, fonts, text sizes and terminal colors in **Settings…** and in `settings.json`, and terminals start with the look of your Ghostty config.
 - Easl Desktop has right-click menus, Edit Here, content zoom, and pictures of tiles. You can answer a question on its tile. Zooming out shrinks whole tiles, text included, and below 35% they show their names.
 - A typing terminal in Easl Desktop on Linux and Windows gets every Ctrl+letter. Press Shift with it for the board's shortcut, such as Ctrl+Shift+P for Go to.
-- `easl render` of HTML and video tiles works with only Easl Desktop open. The board's `easld` must be this version too.
+- Easl Desktop zooms what one tile holds with Ctrl+Alt+wheel over it (Cmd+Option on macOS), with `− 100% +` in its title bar, and with Ctrl+Alt+= and Ctrl+Alt+−, also while you type in it. On Linux and Windows, Chrome Text Size has no keys of its own any more.
+- Text in an Easl Desktop terminal wraps anew when its tile or its zoom changes. The end of a line was cut off before, and stayed lost.
+- A terminal that you also use in another app or window shows its whole screen in Easl Desktop, scaled to fill the tile. Before, old lines stayed in the middle of an agent's text. It takes the tile's own size once you type in it.
+- The keys of tiles in Easl Desktop are now those of the Mac app: Ctrl+W (Cmd+W) closes the selected tiles, Ctrl+N writes a note, and Ctrl+O opens a file. On Linux and Windows, add Shift for the first two from a terminal. New Board is Ctrl+Alt+N there and Ctrl+Option+Cmd+T on macOS. Close Board has no keys any more and asks first. Shortcuts that you changed stay.
+- Closing a terminal in Easl Desktop asks first, and on Linux names the programs that end with it. A title bar has a cross to close its tile.
+- A new terminal, note, page or file in Easl Desktop goes into the free space beside the selected tile, never on top of another one. A new terminal has the keys at once.
+- Double-click a title bar in Easl Desktop to see the tile at 100%, and again to go back. The middle button drags the board from anywhere.
+- In Easl Desktop you type in a note right on its tile: click its text, or press Enter. It is saved when you leave it, lists go on with Enter, and a click ticks a task box. If an agent changes the note meanwhile, both texts stay and you pick one.
+- Undo in Easl Desktop also takes back an answer to a question.
+- A Changes tile in Easl Desktop is now a review: a list of the files, line numbers, code colors, the words that changed in a line, files that fold, **Viewed** marks that the Mac app shares, and a filter. It follows the files as they change. Click a line's number to open the code there, select lines to stage or discard only those, and click the first line to compare with another branch or commit.
+- `easl render`, `easl view.snapshot` and `easl agent.read --block` work with only Easl Desktop open. A render draws every tile but call graphs as the app does, also on a background tab. Pictures are made on Linux only, and `view.snapshot` needs this version of `easld` on the board's machine too.
+- **Copy as Image** and **Save as PNG** in Easl Desktop draw the selection at twice its size, whatever the board's zoom, and no longer flash the window or ask the desktop for a screenshot.
 - Easl Desktop installs on Linux without root, updates itself after it checks the checksum, opens one window per desktop, and starts with your last boards.
+- Easl Desktop's Linux archive brings what boards on your machine need: `easld`, zmx, and the `easl` command. An `easld` or zmx of your own stays as it is.
 
 ## 0.3.14
 

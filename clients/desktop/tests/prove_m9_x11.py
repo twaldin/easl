@@ -50,7 +50,7 @@ def read_ink(image, *, page=7, tsv=False):
         if tsv:
             command.append("tsv")
         read = subprocess.run(command, input=png.getvalue(), env=dict(os.environ, OMP_THREAD_LIMIT="1"),
-                              capture_output=True, timeout=4, check=True)
+                              capture_output=True, timeout=20, check=True)
     return read.stdout.decode().strip()
 
 
@@ -68,17 +68,18 @@ class Replay(m8.Replay):
 
     def long_menu(self, name, action, chord, label):
         win = self.window
-        left, row = (100, 9) if name == "Edit" else (144, 7)
+        index, count, rows = MENU[name]
+        left, row = 8 + 44 * index, rows[action]
         self.click(left + 22, win.height - 10)
 
         def check(image):
             bottom = win.canvas_height - 5
-            top = bottom - 4
+            top = bottom - 8
             pixels = image.load()
-            require(match(pixels[left + 3, top], "panel"), f"{name} menu is closed")
+            require(match(pixels[left + 3, top], "floating"), f"{name} menu is closed")
             right = next((x for x in range(left + 190, win.width) if match(pixels[x, top], "edge")), None)
             require(right is not None, f"{name} menu has no right border")
-            while top and match(pixels[left + 3, top - 1], "panel"):
+            while top and match(pixels[left + 3, top - 1], "floating"):
                 top -= 1
             bands = []
             for y in range(top, bottom):
@@ -87,12 +88,13 @@ class Replay(m8.Replay):
                         bands.append([y, y])
                     else:
                         bands[-1][1] = y
-            require(len(bands) == MENU[name][1], f"{name} rows: {bands}")
+            require(len(bands) == count, f"{name} rows: {bands}")
             first, last = bands[row]
             y = (first + last) // 2
-            text = read_ink(image.crop((left + 7, y - 9, right, y + 10)))
-            actual = re.sub(r"\s+", "", text).replace("|", "l")
-            expected = re.sub(r"\s+", "", action + chord)
+            # Clear of the scroll bar at the right. OCR takes an 8 for an s, and can see a stroke in the space between.
+            text = read_ink(image.crop((left + 7, y - 9, right - 4, y + 10)))
+            plain = lambda text: re.sub(r"[^\w+%.]", "", text)
+            actual, expected = plain(text.replace("|", "l").replace("Fs", "F8")), plain(action + chord)
             require(actual == expected, f"{name} row must show the full {action!r} and {chord!r}; OCR read {text!r}")
             return dict(label=action, chord=chord, ocr=text, row=y, menu_width=right - left)
 
@@ -166,9 +168,8 @@ class Replay(m8.Replay):
         self.evidence("N2", requests=methods, steps=steps, held_board_get_id=held["id"], duplicate=copy)
 
     def dock_words(self, image):
-        top = self.view(image)
-        x, y = 20, top + 16
-        text = read_ink(image.crop((x, y, image.width - 18, self.window.canvas_height - 10)), page=11, tsv=True)
+        x, y, *_ = box = self.in_dock(image)
+        text = read_ink(image.crop(box), page=11, tsv=True)
         return [(row["text"], x + (int(row["left"]) - 16) / 4, y + (int(row["top"]) - 16) / 4,
                  int(row["width"]) / 4, int(row["height"]) / 4)
                 for row in csv.DictReader(text.splitlines(), delimiter="\t") if row["text"]]
@@ -188,14 +189,14 @@ class Replay(m8.Replay):
         first = {name: min(((x, y, h) for word, x, y, _, h in words if word == name), default=None)
                  for name in known}
         require({name for name, location in first.items() if location} == set(names), f"wrong hidden chips: {words}")
-        ys = [first[name][1] + first[name][2] / 2 for name in names]
-        require(ys == sorted(ys), f"overflow chips are out of order: {first}")
+        xs, ys = zip(*((first[name][0], round(first[name][1] + first[name][2] / 2)) for name in names))
+        require(list(ys) == sorted(ys), f"overflow chips are out of order: {first}")
         clicks = []
-        for y in map(round, ys):
-            right = next((x for x in range(image.width - 120, image.width - 24)
-                          if all(match(image.getpixel((x, y + d)), "edge") for d in (-2, 0, 2))), None)
+        for x, y in zip(map(round, xs), ys):
+            right = next((at for at in range(x, self.dock(image)[2] - 4)
+                          if all(match(image.getpixel((at + d, y)), "floating") for d in range(4))), None)
             require(right is not None, f"no right edge on the hidden chip at {y}")
-            clicks.append([right - 15, y])
+            clicks.append([right - 17, y])
         return dict(titles=list(names), remove=clicks)
 
     def scroll_mentions(self, notes):
@@ -251,7 +252,7 @@ class Replay(m8.Replay):
         self.click(*self.receipt["frames"]["n6-overflow-shows-fourth-and-fifth"]["remove"][0])
         self.shot("n6-fourth-removed-fifth-retained", lambda im: self.hidden_rows(im, ("Echo",)))
         row = self.receipt["frames"]["n6-fourth-removed-fifth-retained"]["remove"][0][1]
-        self.click(self.window.width - 36, row)
+        self.click(self.dock(self.window.capture())[2] - 36, row)
         self.shot("n6-collapsed-shows-one-hidden-chip", lambda im: self.more(im, 1))
 
         self.pick(terminal, header=True)
@@ -335,7 +336,7 @@ class Replay(m8.Replay):
         origin = self.shot("n9-panned-viewport-before-paste", self.deselected).crop(area)
         fixtures = [dict(id=f"fixture-{i}", type="note", rev=1, frame=dict(x=x, y=0, w=192, h=112),
                          props=dict(title=f"Paste marker {i}", markdown=f"Distant ledger {i}"))
-                    for i, x in enumerate((-1600, 1600))]
+                    for i, x in enumerate((-600, 600))]
         self.set_clip(canvas_clipboard(fixtures))
         self.press("ctrl+v")
 

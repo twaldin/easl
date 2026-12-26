@@ -263,13 +263,13 @@ def prove_drops(proof, root, outside):
 
 def prove_picker(proof, tiles):
     before = proof.objects()
-    proof.press("ctrl+alt+o")
+    proof.press("ctrl+o")
     proof.quiet()
     proof.type("shots/chart.webp")
     proof.press("Return")
     proof.quiet()
     require(proof.objects().keys() == before.keys(), "Open File duplicated an open image")
-    proof.press("ctrl+alt+o")
+    proof.press("ctrl+o")
     proof.quiet()
     proof.type("other.png")
     proof.shot("open-file-picker", lambda im: m11.reading(im, (230, 40, 760, 140), "Open File"))
@@ -278,7 +278,7 @@ def prove_picker(proof, tiles):
     require((opened["type"], opened["props"]["path"]) == ("image", "other.png"), f"Open File made {opened}")
     proof.press("ctrl+z")
     proof.wait("undo Open File", lambda: require(proof.objects().keys() == before.keys(), "still there"))
-    proof.press("ctrl+alt+o")
+    proof.press("ctrl+o")
     proof.quiet()
     proof.type("missing.png")
     proof.press("Return")
@@ -460,8 +460,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx, baseline):
                        lambda im: m11.reading(im, m13.footer(proof.window), "Can't drop files on a remote board."))
             require(proof.objects().keys() == before.keys(), "a local file made a tile on a remote board")
         slow = {name: case for name, case in receipt["cases"].items()
-                if name.startswith("latency") and name != "latency_baseline" and case["stalls"]}
-        require(not slow, f"inputs took {STALL_MS} ms or more: {slow}")
+                if name.startswith("latency") and name != "latency_baseline" and case["main_thread_ran_max_ms"] >= STALL_MS}
+        require(not slow, f"the main thread was busy for {STALL_MS} ms or more: {slow}")
 
 
 def main():

@@ -8,10 +8,14 @@ mod ink;
 mod instance;
 #[cfg(target_os = "linux")]
 mod keyboard;
+#[cfg_attr(not(target_os = "linux"), path = "offscreen_absent.rs")]
+mod offscreen;
 mod palette;
 #[cfg(target_os = "linux")]
 mod raise;
+mod sessions;
 mod settings;
+mod themes;
 mod terminal;
 mod terminal_pty;
 mod text_input;
@@ -194,7 +198,10 @@ fn main() -> ExitCode {
             }
         }
     };
-    gpui_platform::application().run(move |cx: &mut App| {
+    let platform = gpui_platform::current_platform(false);
+    viewer::miniature::set_fonts(platform.text_system());
+    offscreen::share(&*platform);
+    gpui::Application::with_platform(platform).run(move |cx: &mut App| {
         // Grayscale like macOS: subpixel text fringes light ink on the near-black board with color.
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
         #[cfg(target_os = "linux")]

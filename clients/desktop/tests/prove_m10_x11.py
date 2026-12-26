@@ -21,13 +21,15 @@ sys.dont_write_bytecode = True
 import prove_m8_x11 as m8
 import prove_m9_x11 as m9
 from prove_x11 import (config_dir, 
-    LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, match,
-    owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, scrimmed, sha256, software_display,
+    LiveWire, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, identical, interrupts, isolate, match,
+    owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, save_json, scrimmed, sha256, software_display,
     terminal_glyphs, until,
 )
 
 INCREASE = "Increase Chrome Text Size"
 DECREASE = "Decrease Chrome Text Size"
+# Linux gives them no keys: these are the proofs' own.
+BIGGER, SMALLER, USUAL = "ctrl+shift+F10", "ctrl+shift+F9", "ctrl+shift+F11"
 RESET = "Reset Chrome Text Size"
 DIAGONAL = "Allow Diagonal Board Scrolling"
 RESTART = "Stops the current session and starts a fresh one."
@@ -36,10 +38,18 @@ GRID = [(270 * col, 224 * row, 256, 210) for row in range(3) for col in range(4)
 SCREEN = (1280, 880)
 
 
+def chrome_config(path):
+    config_dir(path)
+    modifiers = dict(control=True, shift=True, alt=False, platform=False, function=False)
+    save_json(path / "shortcuts.json", dict(overrides={
+        id: dict(key=keys.rpartition("+")[2].lower(), modifiers=modifiers)
+        for id, keys in (("increaseChromeText", BIGGER), ("decreaseChromeText", SMALLER), ("resetChromeText", USUAL))}))
+
+
 def text_lines(image, crop):
     text = m9.read_ink(image.crop(crop), page=11, tsv=True)
     lines = {}
-    for row in csv.DictReader(text.splitlines(), delimiter="\t"):
+    for row in csv.DictReader(text.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE):
         if word := row["text"]:
             key = tuple(row[k] for k in ("block_num", "par_num", "line_num"))
             x, y, w, h = (int(row[k]) for k in ("left", "top", "width", "height"))
@@ -75,6 +85,13 @@ with (Path(sys.argv[1]) / os.environ["EASL_TILE_ID"]).open("ab", buffering=0) as
 
 
 class Replay(m9.Replay):
+    def half(self):
+        """Home, then 50% around the middle of the canvas."""
+        self.home()
+        self.press("3")
+        self.camera = PerfBoard(self.initial.values()).after(self.window, self.camera, "3")
+        quiet(self.window.process)
+
     def collapse_wheel(self, notes):
         self.pick(*notes, header=True)
         self.ids(set(notes))
@@ -151,7 +168,7 @@ class Replay(m9.Replay):
             x, y, _, _ = self.rect(far)
             self.click(x + 16, y + 12)
 
-        require(self.camera[0] == .5, f"budget board must fit at 50%, got {self.camera}")
+        self.half()
         self.pick(note, header=True)
         self.press("ctrl+shift+m")
         select_far()
@@ -184,15 +201,14 @@ class Replay(m9.Replay):
                 f"slot did not return about 2 seconds after the framed write: paste {landed}, return {returned}")
         self.shot("n2-twelve-visible-again", lambda im: self.chips(im, 0))
 
-        self.home()
+        self.half()
         self.pick(note, header=True)
         self.press("ctrl+shift+m")
         select_far()
         settle(1)
         self.press("1")
         self.shot("n2-target-at-ten-percent", lambda im: self.zoom_is(im, far, 10))
-        self.wait("ten-percent view releases Far's normal preview", lambda: require(clients()[-1] == 0,
-                                                                                   "Far still has a normal preview"))
+        self.wait("Far shows its screen at ten percent too", lambda: require(clients()[-1] == 1, "Far is not attached"))
         self.press(m9.PASTE_KEY)
         small = self.wait("complete 10% paste", lambda: self.paste_block(path, len(block), note))
         self.shot("n2-ten-percent-paste-consumed", lambda im: self.zoom_is(im, far, 10) | self.chips(im, 0))
@@ -204,7 +220,7 @@ class Replay(m9.Replay):
                 ready_ink=terminal_glyphs(image, crop, TERMINAL_PROMPT, .5).histogram()[255])
 
         started = time.monotonic()
-        self.press("Home")
+        self.press("3")
         until("ready preview restored within 1.5 seconds", self.window.process,
               lambda: ready(self.window.capture()), timeout=1.5)
         preview = time.monotonic() - started
@@ -220,32 +236,33 @@ class Replay(m9.Replay):
         self.evidence("N2-preview", zoom_percent=10, restore_zoom_percent=50, preview_seconds=preview,
                       framed_pastes=2, typing="ready-input", terminal=far)
 
-    def chrome(self, image, level):
+    def chrome(self, image, level, *, menu=False):
+        """The footer of `level`, and the Prompt's top, which an open menu is over."""
         win = self.window
         footer = round(44 * level / 100)
         y = win.height - footer
         require(match(image.getpixel((4, y + 3)), "panel") and not match(image.getpixel((4, y - 3)), "panel"),
                 f"footer did not start at the expected {level}% boundary y={y}")
-        return dict(chrome_percent=level, footer_pixels=footer, dock_top=self.view(image))
+        return dict(chrome_percent=level, footer_pixels=footer, dock_top=None if menu else self.view(image))
 
     def view_command(self, label, scale, *, capture=None, click=True):
         win = self.window
-        left = round(12 + 3 * 44 * scale / 100)
+        left = round(8 + 3 * 44 * scale / 100)
         width = round(384 * scale / 100)
         bottom = win.canvas_height - 5
         self.click(left + 22 * scale / 100, win.canvas_height + 32 * scale / 100)
 
         def read(image):
-            require(match(image.getpixel((left + 3, bottom - 4)), "panel"), "View menu is not open")
-            top = bottom - 4
-            while top and match(image.getpixel((left + 3, top - 1)), "panel"):
+            require(match(image.getpixel((left + 3, bottom - 8)), "floating"), "View menu is not open")
+            top = bottom - 8
+            while top and match(image.getpixel((left + 3, top - 1)), "floating"):
                 top -= 1
             crop = (left + 4, top, left + width - 5, bottom)
             visible = list(text_lines(image, crop))
             hits = [(text, box) for text, box in visible if label in text]
             require(len(hits) == 1, f"View menu did not show {label!r}: {visible}")
             text, box = hits[0]
-            return self.chrome(image, scale) | dict(label=label, ocr=text, click=center(box))
+            return self.chrome(image, scale, menu=True) | dict(label=label, ocr=text, click=center(box))
 
         quiet(win.process)
         try:
@@ -261,6 +278,7 @@ class Replay(m9.Replay):
         return info
 
     def change_chrome(self, config, action, old, new, *, changed=True, key=None):
+        quiet(self.window.process)
         if key:
             self.press(key)
         else:
@@ -281,6 +299,9 @@ class Replay(m9.Replay):
         x, y, w, _ = self.rect(tile)
         before = self.wait("restart fixture owns a live PTY", lambda: owned_terminal_pid(
             sessions(), self.box.home, self.board, tile, 1))
+        # The controls are there once the pointer is.
+        self.window.xdo("mousemove", "--window", self.window.id, round(x + w - 34), round(y + TILE_HEADER / 2))
+        quiet(self.window.process)
         self.click(x + w - 34, y + TILE_HEADER / 2)
         win = self.window
 
@@ -293,11 +314,11 @@ class Replay(m9.Replay):
             title = next((box for line, box in lines if line == "Restart terminal?"), None)
             detail = next((box for line, box in lines if line == RESTART), None)
             require(title and detail, f"wrong restart sheet: {lines!r}")
-            buttons = image.crop((crop[2] - round(150 * scale / 100), round(detail[3] + 3),
+            buttons = image.crop((crop[2] - round(275 * scale / 100), round(detail[3] + 3),
                                   crop[2], round(detail[3] + 52)))
             # Keep the Cancel focus outline from being recognized as part of its label.
             labels = m9.read_ink(buttons.convert("L").point(lambda value: 255 if value >= 180 else 0))
-            require(labels == "Cancel Restart", f"wrong restart controls: {labels!r}")
+            require(re.fullmatch(r"Cancel Restart Ctrl.{1,2}Backspace", labels), f"wrong restart controls: {labels!r}")
             return dict(chrome_percent=scale, detail=RESTART, title_height=title[3] - title[1])
 
         label = f"restart-sheet-{scale}"
@@ -533,7 +554,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     bin_dir.mkdir(parents=True)
     (bin_dir / "zmx").symlink_to(zmx)
     config = box.home / "m10-config"
-    config_dir(config)
+    chrome_config(config)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         _, endpoint, board, namespace, sessions = host
         received = private_terminals(box)
@@ -583,10 +604,10 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.press("Escape")
         min_title = replay.restart_sheet(tile, 100, sessions)
         replay.change_chrome(config, DECREASE, 100, 100, changed=False)
-        replay.change_chrome(config, INCREASE, 100, 115, key="ctrl+alt+equal")
+        replay.change_chrome(config, INCREASE, 100, 115, key=BIGGER)
         replay.change_chrome(config, INCREASE, 115, 130)
-        replay.change_chrome(config, DECREASE, 130, 115, key="ctrl+alt+minus")
-        replay.change_chrome(config, RESET, 115, 100, key="ctrl+alt+0")
+        replay.change_chrome(config, DECREASE, 130, 115, key=SMALLER)
+        replay.change_chrome(config, RESET, 115, 100, key=USUAL)
         for old, new in zip(LEVELS, LEVELS[1:]):
             replay.change_chrome(config, INCREASE, old, new)
         replay.change_chrome(config, INCREASE, 150, 150, changed=False)

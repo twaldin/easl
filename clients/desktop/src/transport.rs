@@ -4,7 +4,7 @@ use serde_json::{Map, Value, value::RawValue};
 use smol::channel::{Receiver, Sender};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     error::Error,
     fmt, fs,
     io::{self, BufRead, BufReader},
@@ -55,7 +55,7 @@ pub use work_feed::{WorkAct, WorkAction, WorkFeed, WorkItem, WorkProgress, WorkS
 pub use language_server::{Answer as CodeAnswer, CodeHost, LanguageServer, Place, Position, Question, ServerConfig, Symbol};
 #[cfg(unix)]
 pub use live::{authenticate_peer, probe_local_socket};
-pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt};
+pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_board, spawn_prompt, write_edits};
 #[cfg(feature = "viewer")]
 pub use live::{AttentionLifecycle, follow_board_attention};
 #[cfg(feature = "viewer")]
@@ -167,6 +167,15 @@ pub struct CodeRef {
     pub sha: Option<String>,
 }
 
+/// What a user sets of a changes tile.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReviewChange {
+    /// The files marked as viewed, each with what its diff was then.
+    Viewed(BTreeMap<String, String>),
+    /// The commit, branch or tag to compare with.
+    Base(String),
+}
+
 #[derive(Debug, PartialEq)]
 pub enum EditAction {
     Frame {
@@ -221,10 +230,11 @@ pub enum EditAction {
         markdown: Option<String>,
     },
     /// A group's title or a shape's text, as `prop` names it, `title` or `text`: an empty one
-    /// removes it.
+    /// removes it. A text's own box follows it to `frame`.
     Label {
         id: String,
         rev: u64,
+        frame: Option<Frame>,
         prop: &'static str,
         text: String,
     },
@@ -232,6 +242,11 @@ pub enum EditAction {
         id: String,
         rev: u64,
         enabled: bool,
+    },
+    Review {
+        id: String,
+        rev: u64,
+        change: ReviewChange,
     },
     Delete {
         id: String,
@@ -654,8 +669,17 @@ pub struct Closing {
     pub archive: bool,
 }
 
+/// The step of a viewer's own history that a write to a question is, so that the viewer can undo it:
+/// the question is open again, and its asker does not get the answer that it has not read yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionStep {
+    pub viewer: String,
+    pub step: u64,
+}
+
 struct Submission {
     write: QuestionWrite,
+    step: QuestionStep,
     reply: WriteReply<Answered>,
 }
 
@@ -755,30 +779,32 @@ impl Answers {
     /// [`TransportError::Unscoped`] means nothing went either. [`TransportError::Unconfirmed`]
     /// means the link failed once some of the request was written. The future does no blocking
     /// work, so a caller may await it on its UI thread.
-    pub async fn submit(&self, answer: Answer) -> Result<Answered, TransportError> {
+    pub async fn submit(&self, answer: Answer, step: QuestionStep) -> Result<Answered, TransportError> {
         if answer.option.is_none() && answer.note.is_none() {
             return Err(TransportError::EmptyAnswer);
         }
-        self.write(QuestionWrite::Answer(answer)).await
+        self.write(QuestionWrite::Answer(answer), step).await
     }
 
     /// Dismisses or archives a question, with the outcomes that [`Self::submit`] has.
-    pub async fn close(&self, closing: Closing) -> Result<Answered, TransportError> {
-        self.write(QuestionWrite::Close(closing)).await
+    pub async fn close(&self, closing: Closing, step: QuestionStep) -> Result<Answered, TransportError> {
+        self.write(QuestionWrite::Close(closing), step).await
     }
 
-    async fn write(&self, write: QuestionWrite) -> Result<Answered, TransportError> {
+    async fn write(&self, write: QuestionWrite, step: QuestionStep) -> Result<Answered, TransportError> {
         let (reply, outcome) = WriteReply::channel();
-        let submission = Submission { write, reply };
+        let submission = Submission { write, step, reply };
         // Queued at once. A refused submission is dropped, and so resolves as unsent.
         let _ = self.0.send(submission).await;
         outcome.recv().await.unwrap_or(Err(TransportError::Unsent))
     }
 }
 
-/// The `object.update` line for `write`; to the board and its opening `scope`, if the host named the
-/// opening.
-fn answer_request(write: &QuestionWrite, scope: Option<(&str, &str)>) -> Result<Vec<u8>, TransportError> {
+/// The `object.update` line for `write`; to the board and its opening `scope` and as the viewer's
+/// `step`, if the host named the opening.
+fn answer_request(
+    write: &QuestionWrite, step: &QuestionStep, scope: Option<(&str, &str)>,
+) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
     struct Request<'a> {
         id: &'a str,
@@ -793,6 +819,10 @@ fn answer_request(write: &QuestionWrite, scope: Option<(&str, &str)>) -> Result<
         board: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         opening: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        viewer: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        step: Option<u64>,
         rev: u64,
         props: Props<'a>,
     }
@@ -841,6 +871,8 @@ fn answer_request(write: &QuestionWrite, scope: Option<(&str, &str)>) -> Result<
             id: write.ask(),
             board: scope.map(|(board, _)| board),
             opening: scope.map(|(_, opening)| opening),
+            viewer: scope.map(|_| step.viewer.as_str()),
+            step: scope.map(|_| step.step),
             rev,
             props,
         },
@@ -1144,6 +1176,8 @@ fn edit_request(
         id: &'a str,
         opening: &'a str,
         rev: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        frame: Option<Frame>,
         props: P,
     }
 
@@ -1248,7 +1282,7 @@ fn edit_request(
     };
     let method = match edit.action {
         EditAction::Frame { .. } | EditAction::Note { .. } | EditAction::Label { .. }
-        | EditAction::FollowFiles { .. } => "object.update",
+        | EditAction::FollowFiles { .. } | EditAction::Review { .. } => "object.update",
         EditAction::CreateNote { .. }
         | EditAction::CreateDrawing { .. }
         | EditAction::CreateBrowser { .. }
@@ -1280,7 +1314,7 @@ fn edit_request(
                 replay: params,
                 opening,
                 kind: "terminal",
-                props: std::collections::BTreeMap::<&str, &str>::new(),
+                props: BTreeMap::<&str, &str>::new(),
                 frame,
                 require_location: None,
             },
@@ -1419,6 +1453,7 @@ fn edit_request(
                 id,
                 opening,
                 rev: *rev,
+                frame: None,
                 props: Text {
                     title: title.as_deref().map(titled),
                     markdown: markdown.as_deref(),
@@ -1428,6 +1463,7 @@ fn edit_request(
         EditAction::Label {
             id,
             rev,
+            frame,
             prop,
             text,
         } => encode(
@@ -1437,6 +1473,7 @@ fn edit_request(
                 id,
                 opening,
                 rev: *rev,
+                frame: *frame,
                 props: HashMap::from([(*prop, titled(text))]),
             },
         ),
@@ -1447,7 +1484,23 @@ fn edit_request(
                 id,
                 opening,
                 rev: *rev,
+                frame: None,
                 props: serde_json::json!({"follow": enabled}),
+            },
+        ),
+        EditAction::Review { id, rev, change } => encode(
+            method,
+            Write {
+                replay: params,
+                id,
+                opening,
+                rev: *rev,
+                frame: None,
+                props: match change {
+                    // Null takes the prop away.
+                    ReviewChange::Viewed(viewed) => serde_json::json!({"viewed": (!viewed.is_empty()).then_some(viewed)}),
+                    ReviewChange::Base(base) => serde_json::json!({"base": base}),
+                },
             },
         ),
         EditAction::Delete { id } => encode(
@@ -1640,7 +1693,8 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
         EditAction::Frame { id, rev, .. }
         | EditAction::Note { id, rev, .. }
         | EditAction::Label { id, rev, .. }
-        | EditAction::FollowFiles { id, rev, .. } => {
+        | EditAction::FollowFiles { id, rev, .. }
+        | EditAction::Review { id, rev, .. } => {
             let object = written(result)?;
             if object.id.0 != id.as_str() || object.rev.get() < *rev {
                 return Err(TransportError::InvalidReply(

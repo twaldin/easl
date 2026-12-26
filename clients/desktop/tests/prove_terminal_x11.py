@@ -60,6 +60,19 @@ finally:
     termios.tcsetattr(0, termios.TCSADRAIN, kept)
 '''
 
+# Another viewer: it runs a command in a terminal of the size given first, and types a key.
+OTHER = r'''
+import fcntl, os, pty, struct, sys, termios
+pid, terminal = pty.fork()
+if not pid:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("4H", int(sys.argv[1]), int(sys.argv[2]), 0, 0))
+    os.execv(sys.argv[3], sys.argv[3:])
+os.read(terminal, 65536)
+os.write(terminal, b"x")
+while os.read(terminal, 65536):
+    pass
+'''
+
 
 def journey(box, viewer, easld, receipt, save, *, zmx):
     for key in ("PATH", "LD_LIBRARY_PATH", "EASL_CAPTURE_VIEWER_LIB_DIR"):
@@ -239,7 +252,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             tell("c")
             selection("clipboard", b"from the program")
             tell("n")
-            title = (x + w - 200, y + 3, x + w - 70, y + 24)
+            title = (x + w - 200, y + 3, x + w - 5, y + 24)
 
             def bell(image):
                 lit = sum(min(rgb) > 200 for rgb in image.crop(title).getdata())
@@ -252,6 +265,27 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             tell("b")
             proof.click(x + w + 20, y + h + 60)
             proof.shot("06-cursor-hollow", cursor("hollow"))
+
+            # Another viewer types in a terminal of twice the rows and columns, and the tile shows all of it.
+            own = grid()
+            other = (sys.executable, "-c", OTHER, 2 * own[1], 2 * own[0], zmx, "attach", f"canvas-{term}")
+            with box.child("other-viewer", *map(str, other), env=env):
+                hears("the other viewer's key", b"x")
+
+                def drawn(image, scale):
+                    row = [[image.getpixel((col, line)) for col in range(x + 2, x + w - 2)].count(PLAIN)
+                           for line in range(y + 27, y + 60)]
+                    share = max(row) / (6 * cw)
+                    require(abs(share - scale) < .07, f"cells are {share:.2f} of their size, not {scale}")
+                    return dict(share=round(share, 2), grid=grid())
+
+                proof.shot("07-another-viewers-size", lambda image: drawn(image, .53))
+                require(grid() == (2 * own[0], 2 * own[1]), f"the grid is {grid()}, though nobody typed here")
+                proof.click(x + w // 2, y + h - 40)
+                press("a key here", "x", b"x")
+                proof.wait("the program has the tile's grid", lambda: require(grid() == own, f"the grid is {grid()}"))
+                proof.shot("08-own-size", lambda image: drawn(image, 1))
+            proof.click(x + w + 20, y + h + 60)
             proof.window.quit()
 
 

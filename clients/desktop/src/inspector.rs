@@ -6,7 +6,7 @@ use super::{Action, ChromeTextSize, Viewer, ask_index, chrome_heading, modal, sh
 use crate::answering::byte_size;
 use crate::clipboard;
 use crate::settings;
-use crate::palette::{HAIRLINE, INK, MUTED, RAISED, STALE, TILE, rgb};
+use crate::palette::{HAIRLINE, INK, MUTED, PANEL, RAISED, STALE, rgb};
 use easl_desktop::{AskOption, BoardObject, BodyFont, Frame, Scene};
 use gpui::{
     Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Window, div,
@@ -647,7 +647,7 @@ impl Inspector {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(rgb(HAIRLINE))
-                    .bg(rgb(TILE))
+                    .bg(rgb(PANEL))
                     .text_size(chrome.px(13.))
                     .line_height(chrome.px(LINE))
                     .text_color(rgb(INK))
@@ -728,7 +728,6 @@ impl Viewer {
         self.answering.release();
         self.space_down = false;
         self.drag = None;
-        self.zoom_scroll = 0.;
         self.overlay_click = false;
     }
 

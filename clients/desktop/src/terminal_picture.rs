@@ -6,10 +6,10 @@ use crate::{
     palette::{self, rgb, tint},
     settings::{self, Cursor, Settings, TerminalColors},
     terminal::{CellPoint, Line, TextRange, VisibleScreen},
-    viewer::zoom_text::{scaled, step},
+    viewer::{miniature::{Paper, strengths}, zoom_text::{scaled, step}},
 };
 use gpui::{
-    App, Bounds, DecorationRun, Font, FontFallbacks, FontId, GlyphId, Hsla, LineLayout, Pixels, Point, SharedString,
+    App, Bounds, DecorationRun, Font, FontFallbacks, FontId, GlyphId, Hsla, LineLayout, Pixels, Point, Rgba, SharedString,
     TextRun, UnderlineStyle, Window, WindowTextSystem, fill, point, px, size,
 };
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
@@ -83,6 +83,7 @@ impl Face {
         Cells {
             size,
             scale,
+            drawn: 1.,
             w: (self.advance * pixels).round().max(1.),
             h,
             baseline: ((h - text) / 2. + self.ascent * pixels).round(),
@@ -109,6 +110,10 @@ fn nerd(names: &[String], narrow: bool) -> Option<String> {
 pub(super) struct Cells {
     size: f32,
     scale: f32,
+    /// How many times larger they are drawn: with cells of its own size, a terminal would not be as
+    /// wide in a picture of another scale as on its tile, nor would one with the grid of another
+    /// viewer fill its tile.
+    drawn: f32,
     w: f32,
     h: f32,
     baseline: f32,
@@ -118,14 +123,42 @@ pub(super) struct Cells {
 
 impl Cells {
     /// Before a window has measured its font.
-    pub(super) const GUESS: Self = Self { size: 13., scale: 1., w: 8., h: 17., baseline: 13., line: 1. };
+    pub(super) const GUESS: Self = Self { size: 13., scale: 1., drawn: 1., w: 8., h: 17., baseline: 13., line: 1. };
+
+    #[cfg(test)]
+    pub(super) fn of(w: f32, h: f32) -> Self {
+        Self { w, h, ..Self::GUESS }
+    }
 
     pub(super) fn width(&self) -> f32 {
         self.w / self.scale
     }
 
+    /// The same cells, for a picture with `scale` pixels to a point.
+    pub(super) fn at(self, scale: f32) -> Self {
+        let times = scale / self.scale;
+        Self { size: self.size / times, scale, drawn: self.drawn * times, ..self }
+    }
+
     pub(super) fn height(&self) -> f32 {
         self.h / self.scale
+    }
+
+    /// The whole pixel of the display nearest to `at`, where GPUI puts what is there.
+    pub(super) fn whole(&self, at: f32) -> f32 {
+        crate::viewer::device_pixel(at, self.scale) / self.scale
+    }
+
+    /// The same cells at the size at which `rows` and `cols` of them fill `width` and `height` as far
+    /// as they can.
+    pub(super) fn filling(self, [width, height]: [f64; 2], (rows, cols): CellPoint) -> Self {
+        let fit = |room: f64, side: f32, count: u16| room as f32 / (side * f32::from(count));
+        Self { drawn: fit(width, self.width(), cols).min(fit(height, self.height(), rows)), ..self }
+    }
+
+    /// Whether text is shaped the same for both.
+    fn alike(self, other: Self) -> bool {
+        self == Self { drawn: self.drawn, ..other }
     }
 }
 
@@ -142,7 +175,7 @@ pub(super) struct Grid {
 impl Grid {
     /// The grid that begins at `at`.
     pub(super) fn new(at: Point<Pixels>, cells: Cells, zoom: f32) -> Self {
-        Self { cells, zoom, origin: at.map(|at| (f32::from(at) * cells.scale).round()) }
+        Self { cells, zoom: zoom * cells.drawn, origin: at.map(|at| (f32::from(at) * cells.scale).round()) }
     }
 
     /// `length` pixels of the display, in the window's.
@@ -154,6 +187,11 @@ impl Grid {
     fn place(&self, x: f32, y: f32) -> Point<Pixels> {
         let at = |origin: f32, length: f32| self.px(origin + (length * self.zoom).round());
         point(at(self.origin.x, x), at(self.origin.y, y))
+    }
+
+    /// The height of a row in the window.
+    pub(super) fn row_height(&self) -> f32 {
+        self.cells.height() * self.zoom
     }
 
     /// How wide a line is that is `width` at 100%.
@@ -347,7 +385,7 @@ impl Picture {
         let colors = &blank.colors;
         let (rows, cols) = screen.size();
         let before = before.filter(|(old, picture)| {
-            old.size() == (rows, cols) && picture.cells == cells && picture.rows.len() == usize::from(rows)
+            old.size() == (rows, cols) && picture.cells.alike(cells) && picture.rows.len() == usize::from(rows)
         });
         let mut shaper = Shaper { text, face, cells, colors, run: Run::default() };
         let mut moved = 0;
@@ -387,6 +425,65 @@ impl Picture {
         Self { cells, scrollback, cols: screen.size().1, rows: Vec::new(), caret, place: screen.place, colors: colors.clone() }
     }
 
+    /// Draws the screen in the picture of its tile, over `body` and with the grid's left top at
+    /// `left` and `top`.
+    pub(super) fn draw_small(&self, paper: &mut Paper<'_>, body: [f32; 4], start: [f32; 2]) {
+        let cells = self.cells;
+        // Where `paint` has it. The cells are in pixels of the display.
+        let text = paper.scale() * cells.drawn;
+        let (origin, scale) = (paper.start(start), text / cells.scale);
+        let place = |x: f32, y: f32| [origin[0] + (x * scale).round(), origin[1] + (y * scale).round()];
+        let edge = paper.edge();
+        let line = |width: f32| (width * scale).round().max(edge);
+        let sides = |[left, top, right, bottom]: [f32; 4]| {
+            let ([left, top], [right, bottom]) = (place(left, top), place(right, bottom));
+            [left, top, right, bottom]
+        };
+        let cell = |row: usize, col: u16, cols: u16| {
+            let (x, y) = (f32::from(col) * cells.w, row as f32 * cells.h);
+            [x, y, x + f32::from(cols) * cells.w, y + cells.h]
+        };
+        paper.fill(body, palette::resolve(self.colors.paper), 255);
+        let height = paper.height();
+        let rows = || self.rows.iter().enumerate().take_while(|(n, _)| place(0., *n as f32 * cells.h)[1] < height);
+        for (n, row) in rows() {
+            for band in &row.backgrounds {
+                paper.fill_pixels(sides(cell(n, band.col, band.cols)), palette::resolve(band.color), 255);
+            }
+        }
+        for (n, row) in rows() {
+            let y = n as f32 * cells.h;
+            for &(rect, color) in &row.rects {
+                let [x0, y0, x1, y1] = rect.map(|at| at as f32);
+                let [left, top, right, bottom] = sides([x0, y + y0, x1, y + y1]);
+                let side = |length: f32, from: f32, to: f32| if length <= 2. * cells.line { from + line(length) } else { to };
+                paper.fill_pixels([left, top, side(x1 - x0, left, right), side(y1 - y0, top, bottom)], palette::resolve(color), 255);
+            }
+            for &(col, ch, color) in &row.curved {
+                let x = f32::from(col) * cells.w;
+                for [x0, y0, x1, y1] in glyphs::corner(ch, cells.w, cells.h, cells.line) {
+                    paper.fill_pixels(sides([x + x0, y + y0, x + x1, y + y1]), palette::resolve(color), 255);
+                }
+            }
+            let [left, baseline] = place(0., y + cells.baseline);
+            let mut start = 0;
+            for span in &row.spans {
+                let ink = Rgba::from(span.color);
+                let ink = u32::from(ink) >> 8;
+                let strengths = strengths(ink);
+                for glyph in &row.glyphs[start..span.end] {
+                    let at = [left + f32::from(glyph.at.x) * text, baseline + f32::from(glyph.at.y) * text];
+                    paper.glyph((span.font, glyph.id), f32::from(span.size) * cells.drawn, at, &strengths, ink, span.emoji);
+                }
+                start = span.end;
+            }
+        }
+        // As it is while the keys go elsewhere.
+        if let Some(caret) = self.caret {
+            paper.outline(sides(cell(caret.at.0.into(), caret.at.1, caret.cols)), palette::resolve(self.colors.cursor));
+        }
+    }
+
     /// The color behind it.
     pub(super) fn paper(&self) -> u32 {
         self.colors.paper
@@ -410,6 +507,7 @@ impl Picture {
     ) {
         let cells = self.cells;
         let grid = Grid::new(at, cells, zoom);
+        let zoom = grid.zoom;
         let shown = window.content_mask().bounds;
         let row = |y: Pixels| (grid.cell(point(px(0.), y)).0.max(0.) as usize).min(self.rows.len());
         let rows = row(shown.top())..(row(shown.bottom()) + 1).min(self.rows.len());

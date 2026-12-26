@@ -105,8 +105,10 @@ pub struct Comparison {
     pub base: String,
     pub git_ref: String,
     pub paths: Vec<String>,
-    /// Two commits, so none of it is in the working tree.
-    pub commits: bool,
+    /// The commit to compare in place of the working tree.
+    pub head: String,
+    /// Files marked as viewed, each with what its diff was then.
+    pub viewed: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +148,7 @@ pub struct BoardObject {
     /// What it lacks of what its kind shows, which its tile names in its place.
     #[cfg(feature = "viewer")]
     problem: Option<Problem>,
+    /// What a code or changes tile shows the source or the diff of.
     #[cfg(feature = "viewer")]
     pub code_source: Option<u64>,
     #[cfg(feature = "viewer")]
@@ -178,6 +181,9 @@ pub struct BoardObject {
     /// How large a tile draws its content under a title bar that keeps its size.
     #[cfg(feature = "viewer")]
     pub content_zoom: f64,
+    /// Its level and frame on the board, while it shows another level than that.
+    #[cfg(feature = "viewer")]
+    board_level: Option<(f64, Frame)>,
     /// What a tile shows under its header, cut to `BODY_LINES` lines of `BODY_COLUMNS` characters.
     /// `full_text` has all of it.
     body: Option<Box<Body>>,
@@ -349,6 +355,19 @@ impl BoardObject {
         self.preview.as_deref()
     }
 
+    /// A group with `text` as its title, or a shape with it as its text, as it shows before the
+    /// host has it.
+    #[cfg(feature = "viewer")]
+    pub fn showing(&self, text: &str) -> Self {
+        let mut object = self.clone();
+        if let Some(shape) = &mut object.shape {
+            shape.text = text_lines(text, false, BODY_LINES, BODY_COLUMNS).into();
+        } else {
+            object.title = Some(text.to_owned());
+        }
+        object
+    }
+
     /// Whether the host hides it: an archived question, which is still on the board.
     pub fn archived(&self) -> bool {
         self.archived
@@ -470,6 +489,47 @@ impl BoardObject {
         self.shape.as_deref()
     }
 
+    /// How large it shows what it holds: a tile's content zoom, or the size of a text shape's text.
+    /// None for an object that has only one size.
+    #[cfg(feature = "viewer")]
+    pub fn level(&self) -> Option<f64> {
+        match self.kind {
+            Kind::Terminal | Kind::Browser | Kind::Code | Kind::Changes | Kind::Note | Kind::Html
+            | Kind::Question | Kind::Diagram => Some(self.content_zoom),
+            Kind::Shape => self.shape().filter(|shape| shape.kind == ShapeKind::Text).map(|shape| shape.text_size),
+            _ => None,
+        }
+    }
+
+    /// Its level on the board, whatever [`Self::show_level`] has it show.
+    #[cfg(feature = "viewer")]
+    pub fn board_level(&self) -> Option<f64> {
+        self.board_level.map(|(level, _)| level).or_else(|| self.level())
+    }
+
+    /// Its frame on the board, and the one that it has at `level`: a tile's stays, and a text
+    /// shape's grows with its text from its left top.
+    #[cfg(feature = "viewer")]
+    pub fn frames_at(&self, level: f64) -> [Frame; 2] {
+        let frame = self.board_level.map_or(self.frame, |(_, frame)| frame);
+        let grown = if self.kind == Kind::Shape { self.board_level().map_or(1., |now| level / now) } else { 1. };
+        [frame, Frame { w: frame.w * grown, h: frame.h * grown, ..frame }]
+    }
+
+    /// Shows it at `level`, ahead of the board. None shows it as the board has it.
+    #[cfg(feature = "viewer")]
+    pub fn show_level(&mut self, level: Option<f64>) {
+        let Some(on_board) = self.board_level() else { return };
+        let shown = level.unwrap_or(on_board);
+        let [frame, grown] = self.frames_at(shown);
+        self.board_level = level.map(|_| (on_board, frame));
+        self.frame = grown;
+        match &mut self.shape {
+            Some(shape) => shape.text_size = shown,
+            None => self.content_zoom = shown,
+        }
+    }
+
     /// Whether a scene draws this object: not hidden, with a frame to draw in, and, for an arrow,
     /// with a route.
     fn drawn(&self) -> bool {
@@ -479,6 +539,14 @@ impl BoardObject {
                 .arrow
                 .as_deref()
                 .is_none_or(|arrow| !arrow.path.is_empty())
+    }
+
+    /// Whether a new tile keeps clear of it, as on the host: a tile, text, a filled shape, or a
+    /// group's area, but not an arrow, ink, or an outline around other things.
+    #[cfg(feature = "viewer")]
+    pub fn takes_room(&self) -> bool {
+        self.blocks_routes()
+            || self.kind == Kind::Group && !self.archived && self.frame.w > 0. && self.frame.h > 0.
     }
 
     /// Whether `avoid` routes go around this object, as on the host: a tile, text, or a filled
@@ -589,7 +657,11 @@ impl<'de> Deserialize<'de> for BoardObject {
         #[cfg(feature = "viewer")]
         let author_label = (kind == Kind::Terminal).then(|| props.terminal_author()).flatten();
         #[cfg(feature = "viewer")]
-        let code_source = (kind == Kind::Code).then(|| props.code_source()).flatten();
+        let code_source = match kind {
+            Kind::Code => props.code_source(),
+            Kind::Changes => Some(props.changes_source()),
+            _ => None,
+        };
         #[cfg(feature = "viewer")]
         let file_root = matches!(kind, Kind::Code | Kind::Changes | Kind::Note)
             .then(|| text(props.root)).flatten();
@@ -605,7 +677,9 @@ impl<'de> Deserialize<'de> for BoardObject {
             })
         }).flatten();
         #[cfg(feature = "viewer")]
-        let live_code_source = code_source.is_some()
+        let content_zoom = if matches!(kind, Kind::Image | Kind::Video) { 1. } else { props.content_zoom() };
+        #[cfg(feature = "viewer")]
+        let live_code_source = kind == Kind::Code && code_source.is_some()
             && text(props.git_ref).is_none_or(|value| value.is_empty())
             && text(props.pinned_commit).is_none_or(|value| value.is_empty());
         #[derive(Deserialize)]
@@ -652,7 +726,7 @@ impl<'de> Deserialize<'de> for BoardObject {
                     .is_some_and(|report| parse::<Box<str>>(report.via).as_deref() == Some("notifications")),
             }));
         #[cfg(feature = "viewer")]
-        let updated = updated_at.filter(|_| matches!(kind, Kind::Terminal | Kind::Question))
+        let updated = updated_at
             .and_then(|raw| rfc3339(&parse::<String>(Some(raw))?));
         #[cfg(feature = "viewer")]
         let terminal_cwd = (kind == Kind::Terminal).then(|| text(props.cwd)).flatten();
@@ -757,7 +831,9 @@ impl<'de> Deserialize<'de> for BoardObject {
             terminal_lifecycle: lifecycle.map(|lifecycle| lifecycle.state.into_owned()),
             terminal_needs_seen,
             #[cfg(feature = "viewer")]
-            content_zoom: props.content_zoom(),
+            content_zoom,
+            #[cfg(feature = "viewer")]
+            board_level: None,
             arrow,
             shape,
             rows,
@@ -923,6 +999,9 @@ struct Props<'a> {
     #[cfg(feature = "viewer")]
     #[serde(borrow, rename = "lastChanges")]
     last_changes: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow)]
+    viewed: Option<&'a RawValue>,
     #[serde(borrow)]
     members: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -957,15 +1036,20 @@ impl Props<'_> {
 
     #[cfg(feature = "viewer")]
     fn comparison(&self) -> Comparison {
+        use std::collections::BTreeMap;
+
         let git_ref = text(self.git_ref).unwrap_or_default();
+        let head = text(self.head).unwrap_or_default();
         let paths = parse::<Vec<serde_json::Value>>(self.paths).unwrap_or_default();
+        let viewed = parse::<BTreeMap<String, serde_json::Value>>(self.viewed).unwrap_or_default();
         Comparison {
             root: text(self.root).unwrap_or_default(),
             base: text(self.base).filter(|base| !base.is_empty())
-                .unwrap_or_else(|| if git_ref.is_empty() { "HEAD" } else { "merge-base" }.into()),
+                .unwrap_or_else(|| if git_ref.is_empty() && head.is_empty() { "HEAD" } else { "merge-base" }.into()),
             git_ref,
+            head,
             paths: paths.iter().filter_map(|path| path.as_str()).map(str::to_owned).collect(),
-            commits: text(self.head).is_some_and(|head| !head.is_empty()),
+            viewed: viewed.into_iter().filter_map(|(path, print)| Some((path, print.as_str()?.to_owned()))).collect(),
         }
     }
 
@@ -1002,6 +1086,17 @@ impl Props<'_> {
         .map(|value| value.map(RawValue::get))
         .hash(&mut key);
         Some(key.finish())
+    }
+
+    #[cfg(feature = "viewer")]
+    fn changes_source(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut key = DefaultHasher::new();
+        [self.root, self.git_ref, self.base, self.head, self.paths]
+            .map(|value| value.map(RawValue::get))
+            .hash(&mut key);
+        key.finish()
     }
 
     /// What the tile lacks of what its kind shows. `preview` is a note's Markdown as `display` read
@@ -3507,6 +3602,14 @@ impl Frame {
         self.x <= x && x < self.x + self.w && self.y <= y && y < self.y + self.h
     }
 
+    pub fn right(self) -> f64 {
+        self.x + self.w
+    }
+
+    pub fn bottom(self) -> f64 {
+        self.y + self.h
+    }
+
     fn middle(self) -> [f64; 2] {
         [self.x + self.w / 2., self.y + self.h / 2.]
     }
@@ -3978,12 +4081,7 @@ impl Camera {
             return;
         }
         let inner = |extent: f64| extent - 48.0_f64.min(extent / 2.0);
-        let limit = (inner(viewport.w) / bounds.w).min(inner(viewport.h) / bounds.h);
-        self.scale = Self::ZOOM_PRESETS
-            .into_iter()
-            .rev()
-            .find(|&scale| scale <= limit)
-            .unwrap_or(limit);
+        self.scale = (inner(viewport.w) / bounds.w).min(inner(viewport.h) / bounds.h).min(1.);
         self.center_on(bounds, viewport);
     }
 

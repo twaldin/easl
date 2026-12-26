@@ -95,7 +95,7 @@ impl Folder {
         };
         let mut panel = div()
             .max_w(chrome.px(500.))
-            .text_size(chrome.px(16.))
+            .text_size(chrome.px(15.))
             .child(chrome_heading(title, "Esc to cancel", chrome))
             .child(detail_line(detail, chrome))
             .child(field(input, composition.composing(), placeholder, chrome, cx));
@@ -216,7 +216,7 @@ impl Lifecycle {
         let (title, message) = match self.0.front()? {
             Dialog::Pending(title) => {
                 return Some(modal(
-                    div().max_w(chrome.px(380.)).text_size(chrome.px(16.)).child(*title), 80., cx, |_| {},
+                    div().max_w(chrome.px(380.)).text_size(chrome.px(15.)).child(*title), 80., cx, |_| {},
                 ));
             }
             Dialog::Error(title, message) => (*title, message),
@@ -224,7 +224,7 @@ impl Lifecycle {
         };
         let mut panel = div()
             .max_w(chrome.px(560.))
-            .text_size(chrome.px(16.))
+            .text_size(chrome.px(15.))
             .child(chrome_heading(
                 div().text_color(rgb(ERROR)).child(title),
                 "Esc to dismiss",
@@ -292,11 +292,28 @@ impl Viewer {
         self.leave_tile(window, cx);
         self.drag = None;
         self.space_down = false;
-        self.zoom_scroll = 0.;
         match action {
             Action::New => self.folder_switcher(Folder::New, cx),
             Action::Open => self.folder_switcher(Folder::Open(Vec::new()), cx),
-            Action::Close => self.close_board(window, cx),
+            Action::Close => {
+                let Some(scene) = &self.scene else { return };
+                let scope = (self.link, scene.epoch);
+                let answer = self.ask_first(
+                    "Close this board on the host?",
+                    "It closes in every window and app that shows it. Its terminals keep running, and it can be opened again.",
+                    "Close", window, cx,
+                );
+                cx.spawn_in(window, async move |this, cx| {
+                    if answer.recv().await.is_ok() {
+                        let _ = this.update_in(cx, |viewer, window, cx| {
+                            let shown = viewer.scene.as_ref().map(|scene| (viewer.link, scene.epoch));
+                            if viewer.can_close() && shown == Some(scope) {
+                                viewer.close_board(window, cx);
+                            }
+                        });
+                    }
+                }).detach();
+            }
         }
     }
 

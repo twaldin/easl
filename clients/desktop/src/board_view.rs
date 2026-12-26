@@ -1,7 +1,8 @@
 use super::canvas_edit::Gesture;
+use super::captions::{self, Captions};
 use super::{BODY_ZOOM, CAPTION_CLEARANCE, CAPTION_HEIGHT, chip_width};
 use easl_desktop::{BoardObject, Camera, Frame};
-use std::ops::Range;
+use std::{cell::{Ref, RefCell}, ops::Range};
 
 #[derive(Clone, Copy)]
 pub(super) struct Bounds {
@@ -61,9 +62,10 @@ impl Bounds {
             None
         });
         if let Some(caption) = arrow.caption() {
-            // The chip can sit beside any route segment. Its maximum world size is at `BODY_ZOOM`.
+            // The chip can sit beside any route segment, or at the end of a leader from one. Its maximum
+            // world size is at `BODY_ZOOM`.
             let reach = (f64::from(chip_width(caption) + CAPTION_CLEARANCE) + CAPTION_HEIGHT)
-                / BODY_ZOOM;
+                .max(f64::from(captions::REACH)) / BODY_ZOOM;
             for axis in 0..2 {
                 let pad = reach + (self.high[axis] - self.low[axis]) * f64::from(f32::EPSILON) * 4.;
                 self.low[axis] = (self.low[axis] - pad).next_down();
@@ -94,6 +96,7 @@ pub(super) struct BoardView {
     by_id: Vec<usize>,
     entries: Vec<Entry>,
     nodes: Vec<Node>,
+    captions: RefCell<Captions>,
 }
 
 fn index_of(objects: &[BoardObject], by_id: &[usize], id: &str) -> Option<usize> {
@@ -113,7 +116,13 @@ impl BoardView {
         if !entries.is_empty() {
             Self::build(&mut nodes, &mut entries, 0);
         }
-        Self { entries, nodes, by_id }
+        Self { entries, nodes, by_id, captions: RefCell::default() }
+    }
+
+    /// The captions that are not on their arrows at `zoom`.
+    pub(super) fn captions(&self, objects: &[BoardObject], zoom: f64) -> Ref<'_, Captions> {
+        self.captions.borrow_mut().place(objects, self, zoom);
+        self.captions.borrow()
     }
 
     fn build(nodes: &mut Vec<Node>, entries: &mut [Entry], start: usize) -> usize {

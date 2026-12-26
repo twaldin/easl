@@ -1,10 +1,11 @@
 use super::{Keys, PREVIEW_LINE, Tool, Viewer, ZoomText, pixels};
+use super::miniature::Pen;
 use super::note_math::{self, Formula};
 use super::note_mermaid::{self, Diagram, Failure};
 use super::{content_links, file_open};
 use crate::settings;
 use crate::palette::{tint, ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, rgb};
-use easl_desktop::{BodyFont, MermaidLine, NoteKind, note_lines};
+use easl_desktop::{BodyFont, Frame, MermaidLine, NoteKind, note_lines};
 use gpui::{
     ClickEvent, Context, Div, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
     Point, Role, SharedString, Window, div, prelude::*, px, };
@@ -14,6 +15,7 @@ use unicode_segmentation::UnicodeSegmentation;
 #[path = "note_rich.rs"]
 mod rich;
 use rich::{Align, StyleRun};
+pub(super) use rich::{BOLD, CODE, ITALIC, LINK, MARK, STRIKE, written};
 
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_ROWS: usize = 1536;
@@ -25,7 +27,8 @@ pub(super) type DiagramResult = Result<Arc<Diagram>, Failure>;
 #[derive(Clone, Debug)]
 pub(super) enum DiagramState {
     Source,
-    Rendering(u64),
+    /// Drawn for another width, and shown until it is drawn for this one.
+    Old(DiagramResult),
     Shown(DiagramResult),
 }
 
@@ -51,6 +54,8 @@ pub(super) struct Document {
 
 #[derive(Clone, Debug)]
 struct Block {
+    /// Where in the Markdown its text starts.
+    at: usize,
     text: Box<str>,
     links: Vec<InlineLink>,
     styles: Vec<StyleRun>,
@@ -138,6 +143,7 @@ impl Document {
         let mut shows = false;
         let mut open: Option<(Block, String)> = None;
         let (mut occurrences, mut requests) = (0, 0);
+        let mut at = 0;
         let mut lines = note_lines(markdown).peekable();
         'read: while let Some(mut line) = lines.next() {
             if !matches!(line.mermaid, Some(MermaidLine::Source))
@@ -169,7 +175,7 @@ impl Document {
                         source.push(SourceLine { text: "", spaces: 0, limit: 0 });
                     }
                     open = Some((Block {
-                        text: "".into(), kind: NoteKind::Code, quotes, list_columns, marker,
+                        at, text: "".into(), kind: NoteKind::Code, quotes, list_columns, marker,
                         links: Vec::new(), styles: Vec::new(), math: Vec::new(), fence: None, table: None,
                         continues: false,
                     }, String::new()));
@@ -200,6 +206,7 @@ impl Document {
                 {
                     lines.next();
                     shows = true;
+                    at = offset_in(markdown, line.text).unwrap_or(at);
                     let (mut cells, mut header) = (header, true);
                     loop {
                         if blocks.len() + table_cells + cells.len() >= row_limit {
@@ -209,7 +216,7 @@ impl Document {
                         table_cells += cells.len();
                         let (table, cut) = table_row(cells, aligns.clone(), header, &mut remaining);
                         blocks.push(Block {
-                            text: "".into(), kind: NoteKind::Prose, quotes, list_columns, marker,
+                            at, text: "".into(), kind: NoteKind::Prose, quotes, list_columns, marker,
                             links: Vec::new(), styles: Vec::new(), math: Vec::new(), fence: None,
                             table: Some(Box::new(table)), continues: false,
                         });
@@ -224,13 +231,15 @@ impl Document {
                             && next.marker.is_none() && (next.quotes, next.list_columns) == (line.quotes, line.list_columns))
                             .and_then(|next| rich::cells(next.text))
                             .filter(|next| next.len() <= aligns.len()) else { break };
-                        lines.next();
+                        at = lines.next().and_then(|line| offset_in(markdown, line.text)).unwrap_or(at);
                         cells = next;
                         header = false;
                     }
                     continue;
                 }
             }
+            // A line without text of its own is where the text before it was.
+            at = offset_in(markdown, line.text).unwrap_or(at);
             match line.kind {
                 NoteKind::Underline(level) => {
                     for block in blocks.iter_mut().rev() {
@@ -255,7 +264,10 @@ impl Document {
                 _ => {}
             }
             let (text, cut) = normalized(line.text.into(), line.spaces, line.kind, remaining, &mut []);
-            if let Some((_, source)) = &mut open {
+            if let Some((block, source)) = &mut open {
+                if source.is_empty() {
+                    block.at = at;
+                }
                 source.push_str(&text);
                 source.push('\n');
                 remaining = remaining.saturating_sub(text.len() + 1);
@@ -271,7 +283,7 @@ impl Document {
                 remaining -= text.len();
                 shows |= !text.trim().is_empty() || marker.len != 0 || line.kind == NoteKind::Rule;
                 blocks.push(Block {
-                    text, links: Vec::new(), kind: line.kind, quotes, list_columns, marker,
+                    at, text, links: Vec::new(), kind: line.kind, quotes, list_columns, marker,
                     styles: Vec::new(), math: Vec::new(), fence: None, table: None,
                     continues,
                 });
@@ -338,55 +350,8 @@ impl Document {
 
     pub(super) fn wrap_diagrams(&self, width: u16, diagrams: &[DiagramState]) -> Vec<Row> {
         let mut rows = Rows { items: Vec::new(), budget: self.row_limit };
-        let mut truncated = self.truncated;
-        for block in &self.blocks {
-            let inset = Inset::new(block, width);
-            let mut marker = block.marker;
-            if let Some(fence) = &block.fence {
-                let status = match fence.request.map(|index| diagrams.get(index)) {
-                    Ok(Some(DiagramState::Shown(Ok(diagram)))) => {
-                        if !rows.push(block.kind, inset, marker, "".into(), Art::Diagram(diagram.clone())) {
-                            truncated = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    Ok(Some(DiagramState::Shown(Err(failure)))) => Some(failure.label()),
-                    Ok(_) => None,
-                    Err(label) => Some(label),
-                };
-                if let Some(label) = status {
-                    if !rows.push(block.kind, inset, marker, label.into(), Art::Diagnostic) {
-                        truncated = true;
-                        break;
-                    }
-                    marker = Marker::default();
-                }
-                let source = fence.source.strip_suffix('\n').unwrap_or(&fence.source);
-                if !wrap_text(&mut rows, block.kind, inset, &mut marker, source, (&[], &[], &[])) {
-                    truncated = true;
-                    break;
-                }
-                continue;
-            }
-            let complete = if let Some(table) = &block.table {
-                wrap_table(&mut rows, inset, table)
-            } else if let [run] = block.math.as_slice()
-                && run.display
-                && block.kind == NoteKind::Prose
-                && block.links.is_empty()
-                && block.text.trim().len() == run.at.len()
-                && let Some(formula) = &run.formula
-            {
-                rows.push(block.kind, inset, marker, "".into(), Art::Display(formula.clone()))
-            } else {
-                wrap_text(&mut rows, block.kind, inset, &mut marker, &block.text, (&block.math, &block.links, &block.styles))
-            };
-            if !complete {
-                truncated = true;
-                break;
-            }
-        }
+        let complete = self.blocks.iter().all(|block| wrap_block(&mut rows, block, width, diagrams));
+        let truncated = self.truncated || !complete;
         if truncated {
             rows.items.truncate(self.row_limit - 1);
             rows.budget = 1;
@@ -395,6 +360,153 @@ impl Document {
         }
         rows.items
     }
+}
+
+/// What of a note's Markdown a click is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hit {
+    Text(usize),
+    /// The box of the task whose text starts here.
+    Task(usize),
+}
+
+impl Document {
+    /// What of `markdown`, which this is the document of, is `x` from the left in `row` of its text.
+    pub(super) fn hit(
+        &self, markdown: &str, width: u16, diagrams: &[DiagramState], [x, row]: [f32; 2], window: &Window,
+    ) -> Hit {
+        let mut wrapped = Rows { items: Vec::new(), budget: self.row_limit };
+        for (index, block) in self.blocks.iter().enumerate() {
+            let first = wrapped.items.len();
+            if !wrap_block(&mut wrapped, block, width, diagrams) {
+                break;
+            }
+            let rows = &wrapped.items[first..];
+            let Some(at) = rows.iter().position(|shown| shown.slots.end as f32 > row) else { continue };
+            let left = f32::from(rows[at].inset.quote + rows[at].inset.list);
+            if at == 0 && block.marker.task.is_some() && (left - 17. ..left + 2.).contains(&x) {
+                return Hit::Task(block.at);
+            }
+            let end = self.blocks[index..].iter().map(|next| next.at).find(|&next| next > block.at).unwrap_or(markdown.len());
+            let source = &markdown[block.at..end];
+            let place = if let Art::Table { cells, .. } = &rows[at].art {
+                let mut left = left;
+                let mut column = 0;
+                while column + 1 < cells.len() && x >= left + f32::from(cells[column].width) {
+                    left += f32::from(cells[column].width);
+                    column += 1;
+                }
+                let cell = &cells[column];
+                let line = source.lines().next().unwrap_or_default();
+                let Some(source) = rich::cells(line).and_then(|parts| parts.get(column).copied()) else {
+                    return Hit::Text(block.at + line.len());
+                };
+                let row = row - rows[at].slots.start as f32;
+                let at = cell.rows.iter().position(|shown| shown.slots.end as f32 > row).unwrap_or(cell.rows.len().max(1) - 1);
+                offset_in(markdown, source).unwrap_or(block.at)
+                    + place_in(source, &cell.rows, at, x - left - f32::from(cell.padding), window)
+            } else {
+                block.at + place_in(source, rows, at, x, window)
+            };
+            return Hit::Text(place);
+        }
+        Hit::Text(markdown.trim_end_matches('\n').len())
+    }
+
+    /// The first row of what the byte `at` of the Markdown is in.
+    pub(super) fn row_of(&self, at: usize, width: u16, diagrams: &[DiagramState]) -> usize {
+        let mut rows = Rows { items: Vec::new(), budget: self.row_limit };
+        let mut row = 0;
+        for block in self.blocks.iter().take_while(|block| block.at <= at) {
+            row = row_count(&rows.items);
+            if !wrap_block(&mut rows, block, width, diagrams) {
+                break;
+            }
+        }
+        row
+    }
+}
+
+/// The byte of `source` that shows `x` from the left in the row `at` of `rows`, which are its text.
+fn place_in(source: &str, rows: &[Row], at: usize, x: f32, window: &Window) -> usize {
+    let Some(row) = rows.get(at) else { return 0 };
+    if !matches!(row.art, Art::Text | Art::Inline(_)) {
+        return 0;
+    }
+    let column = row.index_at(x, window);
+    let before = &row.text[..column];
+    let shown = rows[..at].iter().filter(|row| matches!(row.art, Art::Text | Art::Inline(_)))
+        .flat_map(|row| row.text.chars()).chain(before.chars());
+    let place = written_place(source, shown);
+    let rest = &source[place..];
+    // After a space is before the word.
+    if before.ends_with(char::is_whitespace) || column == 0 && at > 0 {
+        place + rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len()
+    } else {
+        place
+    }
+}
+
+/// The byte of `source` after as much of it as shows `shown`, whose marks do not show.
+fn written_place(source: &str, shown: impl Iterator<Item = char>) -> usize {
+    let mut place = 0;
+    for c in shown.filter(|c| !c.is_whitespace()) {
+        let mut at = place;
+        while let Some(next) = source[at..].chars().next() {
+            if next == c {
+                place = at + next.len_utf8();
+                break;
+            }
+            // Where a link goes does not show.
+            at += match source[at..].strip_prefix(']').and_then(destination) {
+                Some((_, len)) => 1 + len,
+                None => next.len_utf8(),
+            };
+        }
+    }
+    place
+}
+
+/// Adds the rows of `block`. Returns whether all of them had room.
+fn wrap_block(rows: &mut Rows, block: &Block, width: u16, diagrams: &[DiagramState]) -> bool {
+    let inset = Inset::new(block, width);
+    let mut marker = block.marker;
+    if let Some(fence) = &block.fence {
+        let status = match fence.request.map(|index| diagrams.get(index)) {
+            Ok(Some(DiagramState::Shown(Ok(diagram)) | DiagramState::Old(Ok(diagram)))) => {
+                return rows.push(block.kind, inset, marker, "".into(), Art::Diagram(diagram.clone()));
+            }
+            Ok(Some(DiagramState::Shown(Err(failure)) | DiagramState::Old(Err(failure)))) => Some(failure.label()),
+            Ok(_) => None,
+            Err(label) => Some(label),
+        };
+        if let Some(label) = status {
+            if !rows.push(block.kind, inset, marker, label.into(), Art::Diagnostic) {
+                return false;
+            }
+            marker = Marker::default();
+        }
+        let source = fence.source.strip_suffix('\n').unwrap_or(&fence.source);
+        return wrap_text(rows, block.kind, inset, &mut marker, source, (&[], &[], &[]));
+    }
+    if let Some(table) = &block.table {
+        wrap_table(rows, inset, table)
+    } else if let [run] = block.math.as_slice()
+        && run.display
+        && block.kind == NoteKind::Prose
+        && block.links.is_empty()
+        && block.text.trim().len() == run.at.len()
+        && let Some(formula) = &run.formula
+    {
+        rows.push(block.kind, inset, marker, "".into(), Art::Display(formula.clone()))
+    } else {
+        wrap_text(rows, block.kind, inset, &mut marker, &block.text, (&block.math, &block.links, &block.styles))
+    }
+}
+
+/// Where `part`, if it is a slice of `text`, starts in it.
+fn offset_in(text: &str, part: &str) -> Option<usize> {
+    (part.as_ptr() as usize).checked_sub(text.as_ptr() as usize).filter(|&at| at <= text.len())
 }
 
 fn table_row(cells: Vec<&str>, aligns: Arc<[Align]>, header: bool, remaining: &mut usize) -> (TableRow, bool) {
@@ -406,7 +518,7 @@ fn table_row(cells: Vec<&str>, aligns: Arc<[Align]>, header: bool, remaining: &m
         *remaining -= text.len();
         cut |= shortened;
         let mut cell = Block {
-            text, kind: NoteKind::Prose, quotes: 0, list_columns: 0, marker: Marker::default(),
+            at: 0, text, kind: NoteKind::Prose, quotes: 0, list_columns: 0, marker: Marker::default(),
             links: Vec::new(), styles: Vec::new(), math: Vec::new(), fence: None, table: None,
             continues: false,
         };
@@ -1052,6 +1164,30 @@ pub(super) fn row_count(rows: &[Row]) -> usize {
     rows.last().map_or(0, |row| row.slots.end)
 }
 
+/// How much of the note is above the row `at`, in letters: the same however its text wraps.
+pub(super) fn place(rows: &[Row], at: f64) -> f64 {
+    let mut above = 0.;
+    for row in rows {
+        let part = (at - row.slots.start as f64) / row.slots.len() as f64;
+        if part < 1. {
+            return above + part.max(0.) * row.letters();
+        }
+        above += row.letters();
+    }
+    above
+}
+
+/// The row that has `place` above it.
+pub(super) fn row_at(rows: &[Row], mut place: f64) -> f64 {
+    for row in rows {
+        if place < row.letters() {
+            return row.slots.start as f64 + place / row.letters() * row.slots.len() as f64;
+        }
+        place -= row.letters();
+    }
+    row_count(rows) as f64
+}
+
 #[derive(Debug)]
 pub(super) struct Row {
     text: SharedString,
@@ -1069,6 +1205,75 @@ impl Row {
         matches!(self.art, Art::Footer)
     }
 
+    /// How many letters it has, and one for a row without.
+    fn letters(&self) -> f64 {
+        if let Art::Table { cells, .. } = &self.art {
+            return cells.iter().flat_map(|cell| &cell.rows).map(Self::letters).sum();
+        }
+        self.text.bytes().filter(|byte| !byte.is_ascii_whitespace()).count().max(1) as f64
+    }
+
+    /// The byte of its text that is nearest to `x` from its left.
+    fn index_at(&self, x: f32, window: &Window) -> usize {
+        let (size, weight) = match self.kind {
+            NoteKind::Heading(1) => (14., FontWeight::BOLD),
+            NoteKind::Heading(2) => (13., FontWeight::SEMIBOLD),
+            NoteKind::Heading(_) => (12., FontWeight::SEMIBOLD),
+            NoteKind::Code => (11., FontWeight::NORMAL),
+            _ => (12., FontWeight::NORMAL),
+        };
+        let parts: &[InlinePart] = if let Art::Inline(parts) = &self.art { parts } else { &[] };
+        // Each stretch in one font, or one formula, with where it ends from the left.
+        let mut stretches = Vec::new();
+        let (mut at, mut left) = (0, 0.);
+        while at < self.text.len() {
+            let part = parts.iter().find(|(range, _)| range.end > at);
+            let style = self.styles.iter().find(|run| run.at.end > at);
+            let next = |range: Option<&Range<usize>>| range.map_or(self.text.len(), |range| if range.start > at { range.start } else { range.end });
+            let end = next(part.map(|(range, _)| range)).min(next(style.map(|run| &run.at))).min(self.text.len());
+            let part = part.filter(|(range, _)| range.start <= at);
+            let layout = if let Some((range, Some(formula))) = part {
+                left += formula.width() * formula.scale_to(self.inset.room);
+                stretches.push((at, range.end, left, None));
+                at = range.end;
+                continue;
+            } else {
+                let marks = style.filter(|run| run.at.start <= at).map_or(0, |run| run.style);
+                let mono = self.kind == NoteKind::Code || marks & CODE != 0 || part.is_some();
+                let mut font = gpui::font(if mono { settings::mono() } else { settings::ui_font() });
+                font.weight = if marks & BOLD != 0 { FontWeight::BOLD } else { weight };
+                if marks & ITALIC != 0 {
+                    font.style = gpui::FontStyle::Italic;
+                }
+                let run = gpui::TextRun {
+                    len: end - at, font, color: rgb(INK).into(), background_color: None, underline: None, strikethrough: None,
+                };
+                window.text_system().layout_line(&self.text[at..end], gpui::px(if mono { 11. } else { size }), &[run], None)
+            };
+            left += f32::from(layout.width);
+            stretches.push((at, end, left, Some(layout)));
+            at = end;
+        }
+        let spare = (f32::from(self.inset.room) - left).max(0.);
+        let x = x - f32::from(self.inset.quote + self.inset.list + self.inset.code) - match self.inset.align {
+            Align::Left => 0.,
+            Align::Center => spare / 2.,
+            Align::Right => spare,
+        };
+        let Some((start, _, end, layout)) = stretches.iter().find(|&&(.., end, _)| x < end) else { return self.text.len() };
+        layout.as_ref().map_or(*start, |layout| start + layout.closest_index_for_x(gpui::px(x - end) + layout.width))
+    }
+
+    /// What stands before its text, and how wide that is.
+    fn mark(&self) -> (SharedString, u16) {
+        let width = 7 * (u16::from(self.marker.len) + 1);
+        let (mark, width) = match self.marker.task.filter(|_| self.marker.len > 1) {
+            Some(checked) => (format!("{} {}", self.marker.text(), if checked { "☑" } else { "☐" }).into(), width + 14),
+            None => (self.marker.text().into(), width),
+        };
+        (mark, width.min(self.inset.list))
+    }
+
     fn paint(
         &self, first: usize, last: usize, first_row: bool, padding: f32, zoom: f32, scope: Option<(&str, &Context<Viewer>)>,
     ) -> Div {
@@ -1081,13 +1286,7 @@ impl Row {
             row = row.child(div().absolute().left_0().h_full().w(px(2.)).bg(rgb(OUTLINE)));
         }
         if self.marker.len > 0 {
-            let extra = if self.marker.task.is_some() && self.marker.len > 1 { 14 } else { 0 };
-            let width = (7 * (u16::from(self.marker.len) + 1) + extra).min(self.inset.list);
-            let marker = if let Some(checked) = self.marker.task.filter(|_| self.marker.len > 1) {
-                SharedString::from(format!("{} {}", self.marker.text(), if checked { "☑" } else { "☐" }))
-            } else {
-                SharedString::from(self.marker.text())
-            };
+            let (marker, width) = self.mark();
             row = row.child(
                 div().absolute()
                     .left(px(f32::from(left - width)))
@@ -1207,6 +1406,97 @@ impl Row {
         } else {
             row.child(content.flex().child(self.paint_inline(0..self.text.len(), &mut parts, zoom)))
         }
+    }
+
+    /// Draws the row in the picture of its tile, with its left top at `x` and `y`, as `paint` nests it.
+    fn draw_small(&self, at: [f64; 2], header: bool, scale: f64, pen: &mut Pen<'_>) {
+        pen.within(at, |pen| self.draw_in(at, header, scale, pen));
+    }
+
+    fn draw_in(&self, [x, y]: [f64; 2], header: bool, scale: f64, pen: &mut Pen<'_>) {
+        let px = |length: u16| f64::from(length) * scale;
+        let line = PREVIEW_LINE * scale;
+        let height = self.slots.len() as f64 * line;
+        let left = self.inset.quote + self.inset.list;
+        if self.inset.quote > 0 {
+            pen.fill(Frame { x, y, w: 2. * scale, h: height }, OUTLINE);
+        }
+        let small = pen.style(true, FontWeight::NORMAL, [11. * scale, line], MUTED);
+        if self.marker.len > 0 {
+            let (text, width) = self.mark();
+            let run = (text.len(), small.font, small.color);
+            pen.runs(text, vec![run], small, [x + px(left - width), y], px(width) - 3. * scale, 1, 1.);
+        }
+        let x = x + px(left);
+        let room = px(self.inset.room + 2 * self.inset.code);
+        let area = Frame { x, y, w: room, h: height };
+        let point = pen.point();
+        match &self.art {
+            Art::Display(_) | Art::Diagnostic => {
+                pen.rounded(area, 4. * scale, PANEL, Some(HAIRLINE));
+                let run = (self.text.len(), small.font, small.color);
+                pen.runs(self.text.clone(), vec![run], small, [x, y + (height - line) / 2.], room, 1, 0.5);
+                return;
+            }
+            // It is in the middle of all the room there is, and other rows only take what their text needs.
+            Art::Diagram(diagram) => {
+                let w = pen.right() - pen.whole(8.) - x;
+                return diagram.draw_small(Frame { w, ..area }, scale, pen);
+            }
+            Art::Table { cells, header } => {
+                let width = cells.iter().map(|cell| px(cell.width)).sum();
+                if *header {
+                    pen.fill(Frame { w: width, ..area }, PANEL);
+                }
+                let mut left = x;
+                for cell in cells {
+                    pen.within([left, y], |pen| {
+                        pen.fill(Frame { x: left, w: point, ..area }, HAIRLINE);
+                        for row in &cell.rows {
+                            row.draw_small([left + point + px(cell.padding), y + row.slots.start as f64 * line], *header, scale, pen);
+                        }
+                    });
+                    left += px(cell.width);
+                }
+                return pen.fill(Frame { y: y + height - point, w: width, h: point, ..area }, HAIRLINE);
+            }
+            _ => {}
+        }
+        if self.kind == NoteKind::Rule {
+            return pen.fill(Frame { y: y + (height - point) / 2., h: point, ..area }, HAIRLINE);
+        }
+        let (code, size, weight, color) = match self.kind {
+            NoteKind::Code => (true, 11., FontWeight::NORMAL, INK),
+            NoteKind::Heading(1) => (false, 14., FontWeight::BOLD, INK),
+            NoteKind::Heading(2) => (false, 13., FontWeight::SEMIBOLD, INK),
+            NoteKind::Heading(_) => (false, 12., FontWeight::SEMIBOLD, INK),
+            _ if header => (false, 12., FontWeight::BOLD, INK),
+            _ => (false, 12., FontWeight::NORMAL, MUTED),
+        };
+        if code {
+            pen.fill(area, PANEL);
+        }
+        let style = pen.style(code, weight, [size * scale, line], color);
+        let mut runs = Vec::new();
+        let mut at = 0;
+        while at < self.text.len() {
+            let marked = self.styles.iter().find(|style| style.at.end > at);
+            let link = self.links.iter().find(|link| link.label.end > at);
+            // Up to where the style or the link ends, or the next one begins.
+            let end = [marked.map(|style| &style.at), link.map(|link| &link.label)].into_iter().flatten()
+                .map(|range| if range.start > at { range.start } else { range.end })
+                .min().unwrap_or(self.text.len());
+            let marks = marked.filter(|style| style.at.start <= at).map_or(0, |style| style.style);
+            let font = if marks == 0 { style.font } else {
+                let weight = if marks & rich::BOLD != 0 { FontWeight::BOLD } else { weight };
+                pen.font(code || marks & rich::CODE != 0, weight, marks & rich::ITALIC != 0)
+            };
+            let linked = link.is_some_and(|link| link.label.start <= at);
+            runs.push((end - at, font, if linked { ACCENT } else { color }));
+            at = end;
+        }
+        let lead = match self.inset.align { Align::Left => 0., Align::Center => 0.5, Align::Right => 1. };
+        pen.within([x, y], |pen| pen.runs(self.text.clone(), runs, style, [x + px(self.inset.code), y], px(self.inset.room), 1, lead));
     }
 
     fn paint_inline(&self, range: Range<usize>, parts: &mut &[InlinePart], zoom: f32) -> Div {
@@ -1349,10 +1639,31 @@ fn paint_link(
         }))
 }
 
+/// Draws the `visible` rows from `first` on in the picture of a tile, from `x` and `y` on, with text
+/// `scale` times as large as at 100%.
+pub(super) fn draw_small(rows: &[Row], first: usize, visible: usize, at: [f64; 2], scale: f64, pen: &mut Pen<'_>) {
+    let total = row_count(rows);
+    let first = first.min(total.saturating_sub(visible));
+    let start = rows.partition_point(|row| row.slots.end <= first);
+    pen.within(at, |pen| {
+        for row in rows[start..].iter().take_while(|row| row.slots.start < first + visible) {
+            let down = (row.slots.start as f64 - first as f64) * PREVIEW_LINE * scale;
+            row.draw_small([at[0] + 8., at[1] + down], false, scale, pen);
+        }
+        if total > visible {
+            let height = visible as f64 * PREVIEW_LINE * scale;
+            let thumb = height * visible as f64 / total as f64;
+            let y = at[1] + (height - thumb) * first as f64 / (total - visible) as f64;
+            pen.thumb(y, thumb);
+        }
+    });
+}
+
 /// The `visible` rows from `first` on, `height` px high in all, on a tile drawn at the zoom `tile`,
 /// with text `zoom` times as large as at 100%.
 pub(super) fn paint(
-    rows: &[Row], first: usize, visible: usize, height: f64, [tile, zoom]: [f32; 2], scope: Option<(&str, &Context<Viewer>)>,
+    rows: &[Row], first: usize, visible: usize, height: f64, [tile, zoom]: [f32; 2], bar: bool,
+    scope: Option<(&str, &Context<Viewer>)>,
 ) -> Div {
     let total = row_count(rows);
     let first = first.min(total.saturating_sub(visible));
@@ -1367,7 +1678,7 @@ pub(super) fn paint(
         // The note's content zoom leaves the space beside the text as it is.
         .children(rows[start..].iter().take_while(|row| row.slots.start < first + visible)
             .enumerate().map(|(index, row)| row.paint(first, first + visible, index == 0, 8. * tile / zoom, zoom, scope)));
-    if total <= visible || height < 6. {
+    if !bar || total <= visible || height < 6. {
         return body;
     }
     let px = |length: f32| px(length * tile);

@@ -165,6 +165,8 @@ def with_keys(proof):
     require(len(proof.writes()) == before, "composing an answer wrote to the host")
     proof.press("Return")
     stored = proof.answered(id, option="later", note="after 4 more tests")
+    # The controls of a title bar lie over what it says at the right.
+    proof.window.xdo("mousemove", "--window", proof.window.id, left + 230, top + 60)
     proof.tile(id, "Answered", "Wait for Friday", without=["Ship it tonight"])
     proof.shot("answered")
     require(len(proof.writes()) == before + 1, "one answer went more than once")

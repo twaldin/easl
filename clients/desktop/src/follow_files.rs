@@ -185,7 +185,8 @@ impl Viewer {
         // easld closes the terminal's follow mode in the same undo step when its tile is deleted.
         let action = if enabled { None } else { follow_deletion(scene, &terminal.id) }
             .unwrap_or_else(|| EditAction::FollowFiles { id: terminal.id.clone(), rev: terminal.rev, enabled });
-        let edit = self.edits.author(scene.epoch, action);
+        let (epoch, id) = (scene.epoch, terminal.id.clone());
+        let edit = self.edits.follow_files(epoch, id, enabled, action);
         self.send_edit(edit);
     }
 

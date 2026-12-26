@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Installs or updates easl-desktop for the current user from the archive this script is in, or
-# removes it. Needs no root and changes nothing outside the user's own directories.
+# Installs or updates easl-desktop, and what boards on this machine need, for the current user from
+# the archive this script is in, or removes it. Needs no root and changes nothing outside the user's
+# own directories. It starts and stops nothing.
 set -euo pipefail
 
 usage="Usage: $0 [--quiet]
@@ -14,6 +15,14 @@ target=$root/current/easl-desktop
 applications=$data/applications
 entry=$applications/easl-desktop.desktop
 icons=$data/icons/hicolor
+# What boards on this machine need, each a link into the current version. The app, easld, and other
+# machines look for them here, wherever XDG_DATA_HOME is.
+declare -A companions=(
+  ["$HOME/.local/bin/easld"]=$root/current/easld
+  ["$HOME/.local/bin/zmx"]=$root/current/zmx
+  ["$HOME/.local/bin/easl"]=$root/current/easl
+  ["$HOME/.local/share/easl"]=$root/current/resources
+)
 # Marks the desktop entry as this script's, to remove.
 mark=X-Easl-Installer=install-linux.sh
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -176,8 +185,28 @@ link() {
   mv -Tf -- "$2.$$" "$2"
 }
 
+# Links what boards here need, but only where there is none: another easld or zmx may be running,
+# and is its owner's to replace.
+link_companions() {
+  local at other
+  for at in "${!companions[@]}"; do
+    other=
+    if [[ -e $at || -L $at ]]; then
+      other=$at
+    elif [[ $at == */bin/* ]]; then
+      other=$(type -P "${at##*/}" || true)
+    fi
+    if [[ -z $other ]]; then
+      mkdir -p -- "${at%/*}"
+      link "${companions[$at]}" "$at"
+    elif [[ $(readlink -- "$other" || true) != "${companions[$at]}" ]]; then
+      say "Kept $other"
+    fi
+  done
+}
+
 install_app() {
-  local previous new count=1 dir name from to exec missing
+  local previous new count=1 dir name from to exec
   if ! version=$("$here/easl-desktop" --version); then
     report_missing >&2
     fail "easl-desktop does not run on this system. Nothing was installed."
@@ -192,9 +221,10 @@ install_app() {
   # What an installer that was killed left.
   rm -rf -- "$root"/.install-*
   mkdir -- "$stage" "$stage/icons"
-  install -m 0755 -- "$here/easl-desktop" "$here/install-linux.sh" "$stage"
-  install -m 0644 -- "$here/easl-desktop.desktop" "$here/README.md" "$here/THIRD_PARTY_LICENSES.txt" "$stage"
+  install -m 0755 -- "$here"/{easl-desktop,easld,zmx,easl,install-linux.sh} "$stage"
+  install -m 0644 -- "$here"/{easl-desktop.desktop,README.md,LICENSE,THIRD_PARTY_LICENSES.txt,THIRD_PARTY_NOTICES.md} "$stage"
   install -m 0644 -- "$here"/icons/easl-desktop* "$stage/icons"
+  cp -R -- "$here"/{licenses,resources} "$stage"
   previous=$(readlink -- "$root/current" || true)
   # The app may run from the directory of this same version, so that one stays as it is, and
   # the link leads to a whole app at every moment.
@@ -210,6 +240,7 @@ install_app() {
     move_aside "$bin"
   fi
   link "$target" "$bin"
+  link_companions
 
   while IFS=$'\t' read -r from to; do
     [[ ! -e $to ]] || known_icon "$to" "${from##*/}" || move_aside "$to"
@@ -238,15 +269,11 @@ install_app() {
   [[ :$PATH: == *":$HOME/.local/bin:"* ]] || say "$HOME/.local/bin is not on PATH"
   [[ -z $quiet ]] || return 0
   report_missing
-  missing=()
-  for name in easld zmx; do
-    command -v "$name" >/dev/null || [[ -x $HOME/.local/bin/$name ]] || missing+=("$name")
-  done
-  [[ ${#missing[@]} -eq 0 ]] || say "For local boards: ${missing[*]}"
+  command -v bun >/dev/null || [[ -x $HOME/.bun/bin/bun ]] || say "For agents on boards here: Bun, from https://bun.sh"
 }
 
 uninstall_app() {
-  local dir from to
+  local dir from to at
   [[ -d $root || -L $bin || -e $entry ]] || fail "easl-desktop is not installed in $root"
   if [[ -d $root/current/icons ]]; then
     while IFS=$'\t' read -r from to; do
@@ -255,6 +282,9 @@ uninstall_app() {
   fi
   ! grep -qsxF "$mark" "$entry" || rm -f -- "$entry"
   [[ $(readlink -- "$bin" || true) != "$target" ]] || rm -f -- "$bin"
+  for at in "${!companions[@]}"; do
+    [[ $(readlink -- "$at" || true) != "${companions[$at]}" ]] || rm -f -- "$at"
+  done
   [[ ! -L $root/current ]] || rm -f -- "$root/current"
   for dir in "$root"/*/; do
     [[ ! -f $dir/install-linux.sh ]] || rm -rf -- "${dir%/}"
@@ -262,7 +292,7 @@ uninstall_app() {
   rm -rf -- "$root"/.install-*
   rmdir -- "$root" 2>/dev/null || true
   refresh_desktop
-  say "Removed easl-desktop. Its settings stay in ${XDG_CONFIG_HOME:-$HOME/.config}/easl-desktop."
+  say "Removed easl-desktop. Its settings stay in ${XDG_CONFIG_HOME:-$HOME/.config}/easl-desktop, and boards in ${XDG_STATE_HOME:-$HOME/.local/state}/easl."
 }
 
 case $#:${1:-} in

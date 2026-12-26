@@ -553,14 +553,17 @@
       "step": "view.snapshot",
       "method": "view.snapshot",
       "request": {
-        "board": "<board>"
+        "board": "<board>",
+        "out": "<root>/window.png"
       },
       "response": {
         "id": "r10",
         "ok": true,
         "result": {
+          "format": "png",
+          "height": 1,
           "objects": [],
-          "path": "/tmp/easl-snapshot.png",
+          "path": "<root>/window.png",
           "scale": 2,
           "viewport": {
             "rect": {
@@ -570,7 +573,8 @@
               "y": 0
             },
             "zoom": 1
-          }
+          },
+          "width": 1
         }
       },
       "forwarded": [
@@ -578,7 +582,9 @@
           "conn": "app",
           "method": "view.snapshot",
           "params": {
-            "board": "<board>"
+            "board": "<board>",
+            "format": "png",
+            "inline": true
           }
         }
       ]

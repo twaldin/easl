@@ -1,0 +1,3 @@
+#!/bin/sh
+# The easl command of the Easl Desktop that this file came with, also when run through a link to it.
+exec "$(dirname -- "$(readlink -f -- "$0")")/resources/bin/easl" "$@"

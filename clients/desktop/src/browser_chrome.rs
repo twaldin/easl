@@ -1,5 +1,6 @@
+use super::miniature::Pen;
 use super::{
-    Availability, CanvasHit, Tool, Viewer, browser_host::Go, browser_verbs, chrome_heading, focus, modal, paint, pixels, shortcut,
+    Availability, CanvasHit, ChromeTextSize, Tool, Viewer, browser_host::Go, browser_verbs, chrome_heading, focus, modal, paint, pixels, shortcut,
     stroke, titled, xy,
 };
 use crate::answering::Pasted;
@@ -18,6 +19,8 @@ use smol::channel::{self, Sender};
 use std::{collections::HashMap, ops::Range};
 
 pub(super) const HEIGHT: f64 = 28.;
+/// A new page's size, as Swift has it.
+const NEW_BROWSER: [f64; 2] = [1000., 726.];
 const URL_BYTES: usize = 16 * 1024;
 const INVALID_URL: &str = "Not an address";
 
@@ -38,7 +41,8 @@ struct Field {
 
 enum Destination {
     New(Frame, u64),
-    ReviewBranch(u64),
+    /// For a new changes tile, or for the one that then compares with it.
+    ReviewBranch(u64, Option<String>),
     Tile { id: String, popup: bool },
 }
 
@@ -264,7 +268,7 @@ fn render_address(field: &Field, keyboard: &gpui::FocusHandle, cx: &Context<View
             &input.text,
             input.composing.composing(),
             true,
-            if matches!(field.target, Destination::ReviewBranch(_)) {
+            if matches!(field.target, Destination::ReviewBranch(..)) {
                 "Default branch"
             } else {
                 "https://example.com"
@@ -291,22 +295,70 @@ enum Mark {
     Stop,
 }
 
+/// The buttons of the bar, and whether the page can do what each does. Of a page that nobody here has
+/// seen, the board does not say where it can go.
+fn buttons(page: Option<&PageState>) -> [(Mark, bool); 3] {
+    let can = |known: fn(&PageState) -> bool| page.is_none_or(known);
+    [
+        (Mark::Back, can(|page| page.back)),
+        (Mark::Forward, can(|page| page.forward)),
+        (if page.is_some_and(|page| page.loading) { Mark::Stop } else { Mark::Reload }, true),
+    ]
+}
+
+fn address_of<'a>(object: &'a BoardObject, page: Option<&'a PageState>) -> &'a str {
+    page.and_then(|page| page.url.as_deref()).or(object.full_text()).filter(|url| !url.is_empty()).unwrap_or("Address")
+}
+
+/// Draws the bar in the picture of the tile of `object`, where `browser_chrome_tile` has it.
+pub(super) fn draw_small(object: &BoardObject, page: Option<&PageState>, live: bool, chrome: ChromeTextSize, pen: &mut Pen<'_>) {
+    let scale = f64::from(f32::from(chrome.px(1.)));
+    let (point, height, gap, button) = (pen.point(), pen.whole(HEIGHT), pen.whole(4.), pen.whole(22.));
+    let bar = Frame { x: 1., y: 1. + pen.whole(super::TILE_HEADER), w: object.frame.w - 2., h: height };
+    pen.fill(bar, RAISED);
+    pen.fill(Frame { y: bar.y + height - point, h: point, ..bar }, HAIRLINE);
+    let middle = |side: f64| bar.y + (height - point - side) / 2.;
+    let side = 13. * scale;
+    for (n, (mark, can)) in buttons(page).into_iter().enumerate() {
+        let room = pen.whole(side);
+        let [x, y] = [bar.x + gap + n as f64 * (button + gap) + (button - room) / 2., middle(room)];
+        let at = |[across, down]: [f32; 2]| [x as f32 + across * side as f32, y as f32 + down * side as f32];
+        // The turn of Reload, as `icon` has it.
+        let turn = (0..=16).map(|step| (-29. - 20.2 * step as f32).to_radians()).map(|angle| [0.5 + 0.37 * angle.cos(), 0.5 + 0.37 * angle.sin()]);
+        let turn: Vec<_> = matches!(mark, Mark::Reload).then_some(turn).into_iter().flatten().map(at).collect();
+        pen.within([x, y], |pen| {
+            for line in mark.lines().iter().map(|line| line.iter().copied().map(at).collect()).chain(Some(turn)) {
+                pen.line(line, side * 0.108, if live && can { INK } else { MUTED });
+            }
+        });
+    }
+    let tall = pen.whole((22. * scale).min(26.));
+    let x = bar.x + gap + 3. * (button + gap);
+    let field = Frame { x, y: middle(tall), w: pen.right() - gap - x, h: tall };
+    pen.rounded(field, 4., TILE, Some(HAIRLINE));
+    let style = pen.style(false, gpui::FontWeight::NORMAL, [11. * scale, tall - 2. * point], MUTED);
+    pen.words(super::short_line(address_of(object, page)), style, [field.x + point + gap, field.y + point], field.w - 2. * (point + gap), 1);
+}
+
 impl Mark {
+    fn lines(self) -> &'static [&'static [[f32; 2]]] {
+        match self {
+            Self::Back => &[&[[0.62, 0.14], [0.26, 0.5], [0.62, 0.86]]],
+            Self::Forward => &[&[[0.38, 0.14], [0.74, 0.5], [0.38, 0.86]]],
+            Self::Stop => &[&[[0.2, 0.2], [0.8, 0.8]], &[[0.8, 0.2], [0.2, 0.8]]],
+            Self::Reload => &[&[[0.86, 0.08], [0.86, 0.34], [0.6, 0.34]]],
+        }
+    }
+
     fn icon(self, color: u32, side: Pixels) -> impl IntoElement {
         canvas(|_, _, _| {}, move |bounds, (), window, _| {
             let at = |[x, y]: [f32; 2]| bounds.origin + gpui::point(side * x, side * y);
             let mut path = stroke(f32::from(side) * 0.108);
-            let lines: &[&[[f32; 2]]] = match self {
-                Self::Back => &[&[[0.62, 0.14], [0.26, 0.5], [0.62, 0.86]]],
-                Self::Forward => &[&[[0.38, 0.14], [0.74, 0.5], [0.38, 0.86]]],
-                Self::Stop => &[&[[0.2, 0.2], [0.8, 0.8]], &[[0.8, 0.2], [0.2, 0.8]]],
-                Self::Reload => {
-                    path.move_to(at([0.82, 0.32]));
-                    path.arc_to(gpui::point(side * 0.37, side * 0.37), px(0.), true, false, at([0.87, 0.55]));
-                    &[&[[0.86, 0.08], [0.86, 0.34], [0.6, 0.34]]]
-                }
-            };
-            for line in lines {
+            if let Self::Reload = self {
+                path.move_to(at([0.82, 0.32]));
+                path.arc_to(gpui::point(side * 0.37, side * 0.37), px(0.), true, false, at([0.87, 0.55]));
+            }
+            for line in self.lines() {
                 path.move_to(at(line[0]));
                 for &next in &line[1..] {
                     path.line_to(at(next));
@@ -338,7 +390,7 @@ impl Viewer {
             .field
             .as_ref()
             .is_some_and(|field| match &field.target {
-                Destination::New(_, epoch) | Destination::ReviewBranch(epoch) => *epoch != scene.epoch,
+                Destination::New(_, epoch) | Destination::ReviewBranch(epoch, _) => *epoch != scene.epoch,
                 Destination::Tile { id, .. } => !has_browser(id),
             })
         {
@@ -355,27 +407,14 @@ impl Viewer {
         if self.edits.busy() {
             return;
         }
-        let (w, h) = (720., 460.);
-        let [x, y] = self.new_tile_middle(self.viewport(window), [w, h]);
-        self.open_browser_field(
-            Destination::New(
-                Frame {
-                    x: x - w / 2.,
-                    y: y - h / 2.,
-                    w,
-                    h,
-                },
-                epoch,
-            ),
-            String::new(),
-            window,
-            cx,
-        );
+        let frame = self.new_tile_frame(NEW_BROWSER, window);
+        self.open_browser_field(Destination::New(frame, epoch), String::new(), window, cx);
     }
 
-    pub(super) fn review_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks what to compare with, in a new changes tile or in `tile`.
+    pub(super) fn review_branch(&mut self, tile: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(epoch) = self.review_epoch() {
-            self.open_browser_field(Destination::ReviewBranch(epoch), String::new(), window, cx);
+            self.open_browser_field(Destination::ReviewBranch(epoch, tile), String::new(), window, cx);
         } else {
             cx.notify();
         }
@@ -450,7 +489,6 @@ impl Viewer {
         self.leave_tile(window, cx);
         self.space_down = false;
         self.drag = None;
-        self.zoom_scroll = 0.;
         self.overlay_click = false;
         let session = self.answering.stretch();
         let input = cx.new(|_| AddressInput::new(text, session));
@@ -496,14 +534,14 @@ impl Viewer {
                 return None;
             }
             let text = input.text.text();
-            if matches!(field.target, Destination::ReviewBranch(_)) {
+            if matches!(field.target, Destination::ReviewBranch(..)) {
                 Some(text.trim().to_owned())
             } else {
                 address(text, matches!(field.target, Destination::New(..)))
             }
         });
         let Some(value) = value else {
-            if !matches!(field.target, Destination::ReviewBranch(_)) {
+            if !matches!(field.target, Destination::ReviewBranch(..)) {
                 field.error = Some(INVALID_URL);
                 cx.notify();
             }
@@ -525,10 +563,13 @@ impl Viewer {
             Destination::Tile { id, .. } => {
                 self.run_browser_command(id, BrowserCommand::Navigate(value), cx)
             }
-            Destination::ReviewBranch(epoch) => {
+            Destination::ReviewBranch(epoch, tile) => {
                 if self.edit_scene().is_some_and(|scene| scene.epoch == epoch && !scene.closed) {
                     let base = if value.is_empty() { "merge-base" } else { &value };
-                    self.review_changes(base, window, cx);
+                    match tile {
+                        Some(tile) => self.compare_with(&tile, base),
+                        None => self.review_changes(base, window, cx),
+                    }
                 }
             }
         }
@@ -634,7 +675,7 @@ impl Viewer {
                 .came(&mut input.text, id, text, keep.as_mut_slice());
             input.composing.moved(&input.text, keep);
             if heard.is_some_and(|heard| heard.full) {
-                field.error = Some(if matches!(field.target, Destination::ReviewBranch(_)) {
+                field.error = Some(if matches!(field.target, Destination::ReviewBranch(..)) {
                     "The ref is too long."
                 } else {
                     "The URL is too long."
@@ -701,7 +742,7 @@ impl Viewer {
         cx.notify();
     }
 
-    fn chrome_press(&self, id: &str, event: &MouseDownEvent) -> bool {
+    pub(super) fn chrome_press(&self, id: &str, event: &MouseDownEvent) -> bool {
         if event.button != MouseButton::Left
             || self.tool != Tool::Select
             || self.space_down
@@ -763,15 +804,7 @@ impl Viewer {
             .border_b_1()
             .border_color(rgb(HAIRLINE));
         let page = self.browsers.page(object);
-        let loading = page.is_some_and(|page| page.loading);
-        // Of a page that nobody here has seen, the board does not say where it can go.
-        let can = |known: fn(&PageState) -> bool| page.is_none_or(known);
-        let buttons = [
-            (Mark::Back, can(|page| page.back)),
-            (Mark::Forward, can(|page| page.forward)),
-            (if loading { Mark::Stop } else { Mark::Reload }, true),
-        ];
-        for (mark, can) in buttons {
+        for (mark, can) in buttons(page) {
             let id = id.clone();
             let usable = live && !busy && can;
             bar = bar.child(
@@ -839,10 +872,7 @@ impl Viewer {
                         .w_full()
                         .truncate()
                         .text_color(rgb(MUTED))
-                        .child(super::ZoomText::new(super::short_line(
-                            page.and_then(|page| page.url.as_deref()).or(object.full_text()).filter(|url| !url.is_empty())
-                                .unwrap_or("Address"),
-                        ), scale))
+                        .child(super::ZoomText::new(super::short_line(address_of(object, page)), scale))
                 })
                 .when(live && !busy, |button| {
                     button.cursor(CursorStyle::IBeam).on_mouse_down(
@@ -891,13 +921,14 @@ impl Viewer {
             Destination::Tile { popup: true, .. } => {
                 ("Browser Address", "Go", "Enter the page URL.")
             }
-            Destination::ReviewBranch(_) => ("Review Branch", "Review", ""),
+            Destination::ReviewBranch(_, None) => ("Review Branch", "Review", ""),
+            Destination::ReviewBranch(_, Some(_)) => ("Compare With", "Compare", "A commit, branch, or tag."),
             _ => return None,
         };
         Some(modal(
             div()
                 .max_w(chrome.px(460.))
-                .text_size(chrome.px(16.))
+                .text_size(chrome.px(15.))
                 .child(chrome_heading(title, "Esc to cancel", chrome))
                 .child(super::field_frame(true).h(chrome.px(32.)).text_size(chrome.px(13.))
                     .child(render_address(field, &self.keyboard, cx)))

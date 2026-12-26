@@ -1,14 +1,16 @@
+use super::icons;
+use super::style::control;
 use super::{ChromeTextSize, LIST_ROW, Viewer, chrome_heading, input_handler, list_row, modal, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
-use crate::palette::{BOARD, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, RAISED, TILE, rgb};
+use crate::palette::{BOARD, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, rgb};
 use super::board_tabs::Last;
 use crate::text_input::{self, Commit, Composition, Key, LINE, LINE_BYTES, TextInput, Waiting};
 #[cfg(unix)]
 use crate::{Launch, Source};
 use easl_desktop::{BoardTarget, Link, Relay};
 use gpui::{
-    Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, Window, div, prelude::*,
+    Context, Div, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Window, div, prelude::*,
     px, };
 use serde::{Deserialize, Serialize};
 use smol::channel::{Receiver, Sender};
@@ -696,10 +698,10 @@ impl Connect {
                     .px_2()
                     .flex()
                     .items_center()
-                    .rounded(px(6.))
+                    .rounded(control())
                     .border_1()
                     .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
-                    .bg(rgb(TILE))
+                    .bg(rgb(PANEL))
                     .text_size(chrome.px(13.))
                     .child(text_input::render(
                         &field.input,
@@ -869,7 +871,7 @@ impl Connect {
             .min_h_0()
             .child(chrome_heading(
                 div()
-                    .text_size(chrome.px(16.))
+                    .text_size(chrome.px(15.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(title),
                 hint,
@@ -915,23 +917,24 @@ impl Connect {
     }
 }
 
-pub(super) fn button(label: &'static str, focused: bool, selected: bool) -> Div {
+/// A dialog's button, `lit` if it is the one to press or the choice that is on.
+pub(super) fn button(label: impl Into<SharedString>, focused: bool, lit: bool) -> Div {
     div()
         .flex_none()
         .h(px(32.))
-        .px_2()
+        .px_3()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(control())
         .border_1()
-        .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
-        .bg(rgb(if selected { HIGHLIGHT } else { RAISED }))
+        .border_color(rgb(if focused { FOCUS_RING } else if lit { HIGHLIGHT } else { RAISED }))
+        .bg(rgb(if lit { HIGHLIGHT } else { RAISED }))
         .hover(|b| b.bg(rgb(HIGHLIGHT)))
         .text_color(rgb(INK))
         .text_size(px(13.))
         .cursor_pointer()
-        .child(label)
+        .child(label.into())
 }
 
 pub(super) struct Connection {
@@ -1079,6 +1082,27 @@ impl Viewer {
         .detach();
     }
 
+    /// Starts the default easld if the host is on it and does not answer: its tab may have come back
+    /// behind another host's. The link tries again until it is there.
+    pub(super) fn wake_host(&self, cx: &mut Context<Self>) {
+        #[cfg(unix)]
+        if let Some(HostKey::Local { socket }) = self.connection.host.clone() {
+            let daemon = self.connection.daemon.clone();
+            let reached = smol::unblock(move || reach_local(&socket, &daemon));
+            cx.spawn(async move |this, cx| {
+                if let Err(error) = reached.await {
+                    let _ = this.update(cx, |viewer, cx| {
+                        viewer.edits.notice = Some(error.into());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(unix))]
+        let _ = cx;
+    }
+
     pub(super) fn reopen(
         &mut self,
         last: Last,
@@ -1206,7 +1230,6 @@ impl Viewer {
         self.leave_tile(window, cx);
         self.drag = None;
         self.space_down = false;
-        self.zoom_scroll = 0.;
         self.connection.sheet = Some(Connect::new(
             local,
             self.answering.stretch(),
@@ -1257,21 +1280,22 @@ impl Viewer {
 
     pub(super) fn host_pill(&self, cx: &Context<Self>) -> Div {
         let label = self.connection.host.as_ref().map_or("Host", HostKey::label);
+        let chrome = self.chrome_text();
         div()
             .flex_none()
-            .max_w(self.chrome_text().px(132.))
+            .max_w(chrome.px(160.))
             .px_2()
-            .h(self.chrome_text().px(19.))
-            .rounded(px(9.))
+            .h(chrome.px(24.))
+            .rounded(control())
             .flex()
-            .gap_1()
+            .gap(px(6.))
             .items_center()
-            .bg(rgb(RAISED))
             .hover(|pill| pill.bg(rgb(HIGHLIGHT)))
             .cursor_pointer()
-            .text_size(self.chrome_text().px(11.))
-            .child(div().truncate().child(short_line(label)))
-            .child(div().flex_none().text_color(rgb(MUTED)).child("⌄"))
+            .text_size(chrome.px(13.))
+            .text_color(rgb(MUTED))
+            .child(icons::HOST.draw(chrome.px(16.), MUTED))
+            .child(div().min_w_0().truncate().child(short_line(label)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|viewer, e: &MouseDownEvent, window, cx| {

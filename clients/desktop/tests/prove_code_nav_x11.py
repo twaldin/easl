@@ -68,8 +68,11 @@ impl Named for Shape {
     }
 }
 """
-LOADER = "local M = {}\n\nfunction load_all(names)\n  return names\nend\n"
+LOADER = "local M = {}\n\nfunction load_all(names)\n  return names\nend\n\nfunction load_one(names)\n  return names[1]\nend\n"
 SCRIPT = "local names = {}\n\nprint(load_all(names))\n\n-- load_all_more is another name\n"
+# Its second line has room in a tile of 420 for all but its last call.
+CALL = f'print("{"a" * 40}", load_one(names))'
+WIDE = f"-- first\n{CALL}\n-- third\n" + "".join(f"-- line {n}\n" for n in range(4, 60))
 GO = "package main\n\nfunc main() {\n\tgreet()\n}\n"
 GREET = "package main\n\nfunc greet() {\n}\n"
 
@@ -80,7 +83,7 @@ def write_crate(root, box):
     for path, text in {
         "Cargo.toml": '[package]\nname = "proof"\nversion = "0.1.0"\nedition = "2021"\n',
         "Cargo.lock": 'version = 3\n\n[[package]]\nname = "proof"\nversion = "0.1.0"\n',
-        "src/main.rs": MAIN, "src/shape.rs": SHAPE, "loader.lua": LOADER, "script.lua": SCRIPT,
+        "src/main.rs": MAIN, "src/shape.rs": SHAPE, "loader.lua": LOADER, "script.lua": SCRIPT, "wide.lua": WIDE,
         "go/go.mod": "module proof\n", "go/main.go": GO, "go/greet.go": GREET,
     }.items():
         (root / path).write_text(text, encoding="utf-8")
@@ -280,6 +283,31 @@ def prove_shortcut(proof, call, describe):
     proof.quiet()
 
 
+def prove_wrapped(proof, wide):
+    """A line longer than its tile goes on in a row below, where it scrolls, copies, and opens a definition as any row."""
+    before = proof.objects()
+    proof.home()
+    proof.click_tile(wide, header=True)
+    proof.quiet()
+    proof.shot("wrapped-line")
+    proof.set_clip("nothing copied")
+    proof.drag_path([tuple(map(round, proof.text_point(wide, row, column - .4))) for row, column in ((1, 7), (2, 2), (2, 10))])
+    proof.shot("wrapped-selection")
+    proof.press("ctrl+c")
+    proof.expect_text(CALL[7:CALL.index("(names")])
+    proof.ctrl_click(proof.text_point(wide, 2, 5))
+    loader = proof.wait("a name in the second row of its line opens its declaration", lambda: opened(proof, before, "loader.lua", 7))
+    proof.quiet()
+    proof.call("object.delete", id=loader)
+    proof.home()
+    proof.click_tile(wide, header=True)
+    x, y, w, h = proof.rect(wide)
+    proof.move((round(x + w / 2), round(y + h / 2)))
+    proof.window.xdo("click", 5)
+    proof.wait("one notch of the wheel goes on by three rows", lambda: require(
+        "third" in m11.normalized(proof.code()["first"]), "the third line is not the first"))
+
+
 def prove_text(proof, script, silent, pinned):
     before = proof.objects()
     proof.home()
@@ -380,7 +408,7 @@ def journey(box, viewer, easld, receipt, save, *, toolchain):
             proof.home()
             prove_shortcut(proof, call, describe)
             require(servers(root), "no server")
-            rpc(endpoint, "board.close", board=board["id"])
+            proof.call("board.close")
             gone(root, 5)
             proof.evidence("board_closed", servers_left=0, viewer_runs=proof.window.process.poll() is None)
         rpc(endpoint, "board.open", root=str(root))
@@ -402,8 +430,10 @@ def journey(box, viewer, easld, receipt, save, *, toolchain):
         script = proof.create("code", (540, 0, 420, 180), path="script.lua")
         silent = proof.create("code", (0, 320, 420, 180), path="go/main.go")
         pinned = proof.create("code", (540, 320, 420, 180), path="src/shape.rs", pinnedCommit=commit)
+        wide = proof.create("code", (540, 190, 420, 120), path="wide.lua")
         proof.initial = proof.objects()
         with launch("text"):
+            prove_wrapped(proof, wide)
             prove_text(proof, script, silent, pinned)
             require(any("sleep" in name for name in servers(root).values()), "the silent server is not running")
         slow = receipt["cases"]["latency_with_server"]

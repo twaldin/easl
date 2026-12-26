@@ -356,25 +356,44 @@ pub(super) fn present(
     Some(landing)
 }
 
-fn present_frame(mut camera: Camera, frame: Frame, viewport: Frame, authored: bool) -> Camera {
+fn present_frame(camera: Camera, frame: Frame, viewport: Frame, authored: bool) -> Camera {
     let from_overview = authored && camera.zoom() < BODY_ZOOM;
     let max_zoom = if from_overview { 1. } else { camera.zoom().min(1.) };
-    let width_zoom = (room(viewport.w) / frame.w).min(max_zoom);
+    let wide = close_up(camera, frame, viewport, max_zoom);
     let mut whole = camera;
     if from_overview {
         whole.fit(frame, viewport);
     } else {
         whole = reveal(camera, frame, viewport);
     }
-    if whole.zoom() >= BODY_ZOOM || whole.zoom() >= width_zoom {
-        return whole;
-    }
-    // All of it would show without its body: as wide as there is room for, from its top if the rest
-    // does not fit.
-    camera.zoom_to(width_zoom, [viewport.x, viewport.y]);
+    // Where all of it would show without its body, its top does with one.
+    if whole.zoom() >= BODY_ZOOM || whole.zoom() >= wide.zoom() { whole } else { wide }
+}
+
+/// `frame` at `max_zoom`, or as wide as there is room for: in the middle, or from its top if the
+/// rest does not fit.
+pub(super) fn close_up(mut camera: Camera, frame: Frame, viewport: Frame, max_zoom: f64) -> Camera {
+    camera.zoom_to((room(viewport.w) / frame.w).min(max_zoom), [viewport.x, viewport.y]);
     camera.center_on(frame, viewport);
     let top = viewport.y + (viewport.h - room(viewport.h)) / 2.;
     camera.pan([0., (top - camera.screen_frame(frame).y).max(0.)]);
+    camera
+}
+
+/// Moves no further than it takes to show all of `frame`, or its top left if there is no room.
+pub(super) fn pan_to(mut camera: Camera, frame: Frame, viewport: Frame) -> Camera {
+    let shown = camera.screen_frame(frame);
+    // The free slot of a new tile is that far from the edge of the view, which so stays where it is.
+    let gap = super::placement::GAP * camera.zoom();
+    let shift = |start: f64, size: f64, from: f64, extent: f64| {
+        let margin = ((extent - room(extent)) / 2.).min(gap);
+        let (least, most) = (from + margin - start, from + extent - margin - start - size);
+        0f64.min(most).max(least)
+    };
+    camera.pan([
+        shift(shown.x, shown.w, viewport.x, viewport.w),
+        shift(shown.y, shown.h, viewport.y, viewport.h),
+    ]);
     camera
 }
 
@@ -393,6 +412,17 @@ mod tests {
         }
         assert!(Target::note(&format!("easl:key/{}", "%41".repeat(1024))).is_some());
         assert!(Target::note(&format!("easl:key/{}", "é".repeat(513))).is_none());
+    }
+
+    #[test]
+    fn a_new_tile_moves_the_view_no_further_than_it_takes_to_show_it() {
+        let view = Frame { x: 0., y: 0., w: 1000., h: 800. };
+        let offset = |x, y, w, h| pan_to(Camera::default(), Frame { x, y, w, h }, view).offset;
+        assert_eq!(offset(100., 100., 400., 300.), [0., 0.]);
+        assert_eq!(offset(700., 100., 400., 300.), [-100. - MARGIN, 0.]);
+        assert_eq!(offset(-200., 600., 400., 300.), [200. + MARGIN, -100. - MARGIN]);
+        let [x, y] = offset(500., 100., 3000., 300.);
+        assert!(x < -450. && y == 0., "one that is too wide shows from its left: {x}");
     }
 
     #[test]
@@ -560,13 +590,13 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_from_the_overview_shows_its_body_when_only_a_zoom_between_presets_does() {
+    fn a_stop_from_the_overview_shows_its_body() {
         let mut scene = scene(&["obj_stop"]);
         let viewport = Frame { x: 20., y: 10., w: 400., h: 300. };
         let mut overview = Camera::default();
         overview.zoom_to(0.25, [0.; 2]);
-        // All of the tall one fits at 40%, and all of the wide one.
-        for (w, h, zoom, top) in [(300., 650., 1., MARGIN), (900., 200., 0.4, 110.)] {
+        // All of the wide one fits at 39%, but of the tall one only at 32%, which shows no body.
+        for (w, h, zoom, top) in [(300., 800., 1., MARGIN), (900., 200., 352. / 900., 150. - 352. / 9.)] {
             scene.objects[0].frame = Frame { x: 1200., y: 960., w, h };
             let camera = present(overview, &scene, &scene.objects[0], viewport, true).unwrap();
             let shown = camera.screen_frame(scene.objects[0].frame);

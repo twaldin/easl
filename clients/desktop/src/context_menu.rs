@@ -4,16 +4,18 @@
 
 use super::app_menu::Asked;
 use super::canvas_edit::{ContentZoom, GroupCommand};
-use super::drawing_toolbar::{Icon, SWATCHES, glyph};
+use super::drawing_toolbar::{SWATCHES, fill_icon, swatch};
+use super::icons;
+use super::style::{control, floating};
 use super::edit_here::EditTarget;
 use super::shortcuts_config::Action;
-use super::{CanvasHit, ChromeTextSize, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, TILE_HEADER, Tool, Viewer, center, pixels, xy};
+use super::{CanvasHit, ChromeTextSize, HAIRLINE, HIGHLIGHT, INK, MUTED, TILE_HEADER, Tool, Viewer, center, pixels, xy};
 use crate::palette::rgb;
 use crate::settings;
 use easl_desktop::{Arrow, BoardObject, DrawingChange, DrawingColor, Fill, Kind, Shape, ShapeKind};
 use gpui::{
     AnyElement, Bounds, Context, Div, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, ScrollHandle, SharedString, Size, Task, TextRun, Window, canvas, div, fill, point,
+    Pixels, Point, ScrollHandle, SharedString, Size, Task, TextRun, Window, canvas, div, fill, point,
     prelude::*, px, size,
 };
 use std::time::{Duration, Instant};
@@ -38,6 +40,8 @@ enum Does {
     CopyText,
     PasteText,
     OpenPage,
+    /// What a changes tile compares with, or none to ask for it.
+    Compare(Option<String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,7 +126,7 @@ impl Rows {
 }
 
 fn row_height(chrome: ChromeTextSize) -> Pixels {
-    chrome.px(24.)
+    chrome.px(26.)
 }
 
 /// What the items depend on.
@@ -150,6 +154,8 @@ struct Facts<'a> {
     pictures: bool,
     entered: bool,
     attention: bool,
+    /// The branch that a changes tile's branch goes into.
+    default_branch: Option<&'a str>,
 }
 
 fn drawn_as(object: &BoardObject) -> (Option<&Shape>, Option<&Arrow>) {
@@ -221,13 +227,11 @@ fn menu(facts: &Facts<'_>) -> Rows {
         rows.run(SaveAsPng);
         rows.rule();
     }
+    rows.run(Inspect);
     rows.add(if facts.selected.len() == 1 { "Copy Object ID" } else { "Copy Object IDs" }, Does::Run(CopyObjectIDs));
     if editable {
-        // Several terminals are never deleted at once.
-        match facts.selected.iter().filter(|object| object.kind != Kind::Terminal).count() {
-            _ if facts.selected.len() == 1 => drop(rows.add("Delete", Does::Run(Delete))),
-            0 => {}
-            1 => drop(rows.add("Delete 1 Object", Does::Run(Delete))),
+        match facts.selected.len() {
+            1 => drop(rows.add("Delete", Does::Run(Delete))),
             count => drop(rows.add(format!("Delete {count} Objects"), Does::Run(Delete))),
         }
     }
@@ -287,6 +291,7 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
                 rows.run(Ungroup);
             }
         }
+        Kind::Changes if editable => rows.more("Compare With", compared(object, facts.default_branch)),
         Kind::Shape if editable && super::note_editor::holds_text(object) => {
             rows.add("Edit Text", Does::EditText);
         }
@@ -296,6 +301,27 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
         rows.rule();
         rows.run(LeaveTile);
     }
+}
+
+/// What a changes tile can be compared with.
+fn compared(object: &BoardObject, default_branch: Option<&str>) -> Rows {
+    let mut rows = Rows::default();
+    let Some(comparison) = object.comparison.as_deref() else { return rows };
+    let base = if comparison.base.eq_ignore_ascii_case("head") { "HEAD" } else { comparison.base.as_str() };
+    let mut add = |label: String, to: &str| {
+        rows.add(label, Does::Compare(Some(to.to_owned()))).mark = (base == to).then_some(Mark::Check);
+    };
+    // Two commits have nothing uncommitted.
+    if comparison.head.is_empty() {
+        add("Uncommitted Changes".into(), "HEAD");
+    }
+    add(format!("Branch vs {}", default_branch.unwrap_or("Default Branch")), "merge-base");
+    if !matches!(base, "HEAD" | "merge-base") {
+        add(format!("vs {base}"), base);
+    }
+    rows.rule();
+    rows.add("Commit or Ref…", Does::Compare(None));
+    rows
 }
 
 fn web(url: &str) -> bool {
@@ -404,12 +430,6 @@ fn place(rows: &Rows, at: Point<Pixels>, open: Option<usize>, space: Size<Pixels
 }
 
 impl Viewer {
-    /// The middle of a new tile of `[w, h]`: with its corner where a menu was opened, or else in
-    /// the middle of `viewport`.
-    pub(super) fn new_tile_middle(&self, viewport: super::Frame, [w, h]: [f64; 2]) -> [f64; 2] {
-        self.here.take().map_or_else(|| self.camera.world(center(viewport)), |[x, y]| [x + w / 2., y + h / 2.])
-    }
-
     /// A right press that no program or page took: it selects what is under it and opens its menu.
     pub(super) fn context_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let at = xy(event.position);
@@ -476,7 +496,7 @@ impl Viewer {
         let Some(scene) = self.scene.as_ref() else { return };
         let selected: Vec<_> = if board { Vec::new() } else { self.selection.objects(scene).collect() };
         let one = if let [object] = selected[..] { Some(object) } else { None };
-        let file = one.and_then(|object| self.edit_target(object, aim));
+        let file = one.and_then(|object| self.edit_target(object, aim, window));
         let facts = Facts {
             objects: scene.objects.iter().any(|object| object.drawable_frame().is_some()),
             live: matches!(self.availability, super::Availability::Live),
@@ -489,9 +509,10 @@ impl Viewer {
             copies: !board && super::canvas_clipboard::copies(scene, &self.selection),
             groups: !board && GroupCommand::Group.action(&self.selection, scene).is_ok(),
             movable: self.arrange_count(),
-            pictures: Self::takes_pictures(cx),
+            pictures: crate::offscreen::DRAWS,
             entered: self.entered_group.is_some(),
             attention: !scene.attention().is_empty(),
+            default_branch: one.and_then(|object| self.changes.default_branch(&object.id)),
             selected,
         };
         let mut rows = menu(&facts);
@@ -515,6 +536,7 @@ impl Viewer {
         match object.kind {
             Kind::Terminal => self.terminal_selected_text(&object.id),
             Kind::Code => self.code_selected_text(&object.id),
+            Kind::Changes => self.changes_selected_text(&object.id),
             _ => None,
         }
     }
@@ -527,27 +549,28 @@ impl Viewer {
                 len: label.len(), font: gpui::font(settings::ui_font()), color: gpui::black(),
                 background_color: None, underline: None, strikethrough: None,
             };
-            window.text_system().layout_line(label, chrome.px(12.), &[run], None).width.ceil()
+            window.text_system().layout_line(label, chrome.px(13.), &[run], None).width.ceil()
         };
         let marks = rows.items.iter().flatten().any(|item| item.mark.is_some());
-        let mut widest = chrome.px(150.);
+        let mut widest = chrome.px(176.);
         for item in rows.items.iter_mut().flatten() {
             match &mut item.does {
                 Ok(does) => item.key = self.item_key(does, terminal),
                 Err(rows) => self.measure(rows, terminal, window),
             }
             let after = match (&item.key, &item.does) {
-                (Some(key), _) => chrome.px(28.) + width(key),
-                (None, Err(_)) => chrome.px(28.),
+                (Some(key), _) => chrome.px(32.) + width(key),
+                (None, Err(_)) => chrome.px(26.),
                 _ => px(0.),
             };
-            widest = widest.max(width(&item.label) + after + if marks { chrome.px(20.) } else { px(0.) });
+            widest = widest.max(width(&item.label) + after + if marks { chrome.px(24.) } else { px(0.) });
         }
-        rows.width = widest + PAD * 2. + px(18.);
+        rows.width = widest + PAD * 2. + px(16.);
     }
 
     fn item_key(&self, does: &Does, terminal: bool) -> Option<SharedString> {
         let action = match does {
+            Does::Run(Action::Inspect) if self.shortcuts.is_default(Action::Inspect) => return Some("I".into()),
             Does::Run(action) | Does::Here(action) => *action,
             Does::Zoom(1000) => Action::ResetContentZoom,
             Does::EditFile => Action::EditHere,
@@ -557,7 +580,7 @@ impl Viewer {
                 return Some(format!("{}{name}", if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+Shift+" }).into());
             }
             Does::CopyText => Action::Copy,
-            Does::Zoom(_) | Does::Style(_) | Does::PasteText | Does::OpenPage => return None,
+            Does::Zoom(_) | Does::Style(_) | Does::PasteText | Does::OpenPage | Does::Compare(_) => return None,
         };
         self.shortcuts.display(action).map(Into::into)
     }
@@ -699,7 +722,26 @@ impl Viewer {
                     cx.open_url(url);
                 }
             }
+            Does::Compare(base) => {
+                let Some(id) = object.map(|object| object.id.clone()) else { return };
+                match base {
+                    Some(base) => self.compare_with(&id, &base),
+                    None => self.review_branch(Some(id), window, cx),
+                }
+            }
         }
+    }
+
+    /// The menu of what the changes tile `id`, which is selected, can be compared with, at `at`.
+    pub(super) fn open_compare_menu(&mut self, id: &str, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(object) = self.edit_scene().and_then(|scene| scene.object(id)) else { return };
+        let mut rows = compared(object, self.changes.default_branch(id));
+        self.measure(&mut rows, false, window);
+        self.context_menu = Some(ContextMenu {
+            rows, at, world: self.camera.world(xy(at)), file: None, cursor: None, open: None, pointer: at,
+            dragged: false, crossing: None, typed: (String::new(), Instant::now()),
+        });
+        cx.notify();
     }
 
     pub(super) fn context_menu_layer(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
@@ -739,21 +781,19 @@ impl Viewer {
 fn panel(rows: &Rows, cursor: Option<usize>, bounds: Bounds<Pixels>, inner: bool, chrome: ChromeTextSize, cx: &Context<Viewer>) -> AnyElement {
     let marks = rows.items.iter().flatten().any(|item| item.mark.is_some());
     let list = div().id(("context-menu", usize::from(inner))).size_full().overflow_y_scroll().track_scroll(&rows.scroll)
-        .p(PAD - px(1.)).text_size(chrome.px(12.))
+        .p(PAD - px(1.)).text_size(chrome.px(13.))
         .children(rows.items.iter().enumerate().map(|(row, item)| {
             let Some(item) = item else {
                 return div().flex_none().h(RULE).px_1().flex().items_center()
                     .child(div().w_full().h(px(1.)).bg(rgb(HAIRLINE)));
             };
-            div().flex_none().h(row_height(chrome)).px(px(9.)).flex().items_center().rounded(px(4.))
+            div().flex_none().h(row_height(chrome)).px(px(8.)).flex().items_center().rounded(control())
                 .when(cursor == Some(row), |line| line.bg(rgb(HIGHLIGHT)))
-                .when(marks, |line| line.child(div().flex_none().w(chrome.px(20.)).h(chrome.px(14.))
-                    .children(item.mark.map(|mark| div().size(chrome.px(14.)).child(marked(mark, chrome.px(14.)))))))
+                .when(marks, |line| line.child(div().flex_none().w(chrome.px(24.)).h(chrome.px(16.))
+                    .children(item.mark.map(|mark| marked(mark, chrome.px(16.))))))
                 .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
-                .children(item.key.clone().map(|key| div().flex_none().text_color(rgb(MUTED)).child(key)))
-                .when(item.does.is_err(), |line| line.child(div().flex_none().size(chrome.px(12.)).child(line_glyph(
-                    &[[0.35, 0.2], [0.68, 0.5], [0.35, 0.8]], MUTED,
-                ))))
+                .children(item.key.clone().map(|key| div().flex_none().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(key)))
+                .when(item.does.is_err(), |line| line.child(icons::RIGHT.draw(chrome.px(16.), MUTED)))
                 .on_mouse_move(cx.listener(move |viewer, event: &MouseMoveEvent, window, cx| {
                     viewer.hover_item(inner, row, event.position, window, cx);
                 }))
@@ -766,8 +806,8 @@ fn panel(rows: &Rows, cursor: Option<usize>, bounds: Bounds<Pixels>, inner: bool
                     }
                 }))
         }));
-    div().absolute().left(bounds.left()).top(bounds.top()).w(bounds.size.width).h(bounds.size.height)
-        .occlude().rounded(px(8.)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL)).text_color(rgb(INK)).shadow_lg()
+    floating(div()).absolute().left(bounds.left()).top(bounds.top()).w(bounds.size.width).h(bounds.size.height)
+        .occlude()
         .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Middle, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
@@ -775,27 +815,13 @@ fn panel(rows: &Rows, cursor: Option<usize>, bounds: Bounds<Pixels>, inner: bool
         .into_any_element()
 }
 
-fn marked(mark: Mark, diameter: Pixels) -> AnyElement {
+fn marked(mark: Mark, side: Pixels) -> AnyElement {
     match mark {
-        Mark::Check => line_glyph(&[[0.14, 0.52], [0.4, 0.78], [0.86, 0.24]], INK).into_any_element(),
-        Mark::Color(color, now) => glyph(Icon::Color(color, now), false, diameter).into_any_element(),
-        Mark::Fill(fill, now) => glyph(Icon::Fill(fill), now, diameter).into_any_element(),
-        Mark::Line(action) => arrange_glyph(action).into_any_element(),
+        Mark::Check => icons::CHECK.draw(side, INK).into_any_element(),
+        Mark::Color(color, now) => swatch(color, now, side).into_any_element(),
+        Mark::Fill(fill, now) => fill_icon(fill).draw(side, if now { INK } else { MUTED }).into_any_element(),
+        Mark::Line(action) => div().size(side).p(px(1.)).child(arrange_glyph(action)).into_any_element(),
     }
-}
-
-fn line_glyph(points: &'static [[f32; 2]], color: u32) -> impl IntoElement {
-    canvas(|_, _, _| {}, move |bounds, (), window, _| {
-        let at = |[x, y]: [f32; 2]| bounds.origin + point(bounds.size.width * x, bounds.size.height * y);
-        let mut path = PathBuilder::stroke(px(1.35));
-        path.move_to(at(points[0]));
-        for &next in &points[1..] {
-            path.line_to(at(next));
-        }
-        if let Ok(path) = path.build() {
-            window.paint_path(path, rgb(color));
-        }
-    }).size_full()
 }
 
 /// Two bars against the line they align to, or one bar between two lines.
@@ -891,6 +917,16 @@ mod tests {
         let rows = shown(&group, |_| {});
         assert!(has(&rows, "Enter Group") && has(&rows, "Rename") && has(&rows, "Ungroup") && !has(&rows, "Content Zoom"));
 
+        let compared = |props: Value| {
+            let changes = [object("changes", props)];
+            let rows = shown(&changes, |facts| facts.default_branch = Some("main"));
+            let row = rows.items.iter().position(|item| item.as_ref().is_some_and(|item| item.label == "Compare With")).unwrap();
+            rows.submenu(row).unwrap().items.iter().flatten()
+                .map(|item| format!("{}{}", if item.mark.is_some() { "✓ " } else { "" }, item.label)).collect::<Vec<_>>()
+        };
+        assert_eq!(compared(json!({})), ["✓ Uncommitted Changes", "Branch vs main", "Commit or Ref…"]);
+        assert_eq!(compared(json!({"base": "v1", "head": "v2"})), ["Branch vs main", "✓ vs v1", "Commit or Ref…"]);
+
         let page = [object("browser", json!({"url": "file:///etc/passwd"}))];
         assert!(!has(&shown(&page, |_| {}), "Open in Browser"));
     }
@@ -918,18 +954,15 @@ mod tests {
     }
 
     #[test]
-    fn several_objects_align_group_and_are_deleted_without_their_terminals() {
+    fn several_objects_align_group_and_are_deleted_with_their_terminals() {
         let tiles = [object("note", json!({"markdown": "a"})), object("terminal", json!({})), object("code", json!({"path": "b"}))];
         let rows = shown(&tiles, |facts| (facts.movable, facts.groups) = (3, true));
-        assert!(has(&rows, "Group") && has(&rows, "Delete 2 Objects") && has(&rows, "Copy Object IDs"));
+        assert!(has(&rows, "Group") && has(&rows, "Delete 3 Objects") && has(&rows, "Copy Object IDs"));
         assert!(!has(&rows, "Edit") && !has(&rows, "Follow Files"));
         let align = rows.items.iter().position(|item| item.as_ref().is_some_and(|item| item.label == "Align")).unwrap();
         assert_eq!(rows.submenu(align).unwrap().items.iter().flatten().count(), 8);
-        let terminals = [object("terminal", json!({})), object("terminal", json!({}))];
-        let rows = shown(&terminals, |facts| facts.movable = 2);
-        assert!(!labels(&rows).iter().any(|label| label.starts_with("Delete")));
         let locked = shown(&tiles, |facts| facts.editable = false);
-        for label in ["Bring to Front", "Align", "Content Zoom", "Group", "Delete 2 Objects", "Duplicate"] {
+        for label in ["Bring to Front", "Align", "Content Zoom", "Group", "Delete 3 Objects", "Duplicate"] {
             assert!(!has(&locked, label), "{label}");
         }
     }

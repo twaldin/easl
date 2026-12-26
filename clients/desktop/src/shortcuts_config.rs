@@ -1,3 +1,4 @@
+use super::settings_window::{Tab, dialog};
 use super::{RETRY_KEY, Viewer, chrome_heading, connect::button, list_row, modal};
 use crate::palette::{ERROR, HAIRLINE, MUTED, rgb};
 use gpui::{
@@ -33,6 +34,9 @@ const PRIMARY_SHIFT: Modifiers = Modifiers {
     ..PRIMARY
 };
 const CONTROL_COMMAND: Modifiers = Modifiers { control: true, platform: true, ..PLAIN };
+// A tiling desktop takes Super for itself, so a tile's zoom is the board's with Alt there, as it is
+// with the wheel.
+const TILE_ZOOM: Modifiers = if MAC { CONTROL_COMMAND } else { PRIMARY_ALT };
 // Keep Command and Control distinct when mapping ⌃⌥⌘ to non-Mac keyboards.
 const THREE: Modifiers = Modifiers {
     control: true,
@@ -165,19 +169,21 @@ actions! {
     Settings => ("showSettings", "Settings…", "Easl", Some(binding(",", PRIMARY)));
     CheckForUpdates => ("checkForUpdates", "Check for Updates…", "Easl", None);
     Quit => ("terminate", "Quit easl", "Easl", Some(binding("q", PRIMARY)));
-    NewBoard => ("newBoard", "New Board…", "File", Some(binding("n", PRIMARY)));
-    OpenBoardFolder => ("openBoardFolder", "Open Board Folder…", "File", Some(binding("o", PRIMARY)));
-    CloseBoard => ("closeBoard", "Close Board", "File", None);
+    NewBoard => ("newBoard", "New Board…", "File", Some(if MAC { binding("t", THREE) } else { binding("n", PRIMARY_ALT) }));
+    OpenBoardFolder => ("openBoardFolder", "Open Board Folder…", "File", Some(binding("o", PRIMARY_ALT)));
     NewTerminal => ("newTerminal", "New Terminal", "File", Some(binding("t", PRIMARY)));
-    NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY_SHIFT)));
+    NewNote => ("newNote", "New Note", "File", Some(binding("n", PRIMARY)));
     NewBrowser => ("newBrowserTile", "New Browser Tile…", "File", Some(binding("b", PRIMARY_SHIFT)));
     NewHtml => ("newHtmlTile", "New HTML Tile", "File", Some(binding("h", PRIMARY_SHIFT)));
-    OpenFileAsCode => ("openCodeTile", "Open File…", "File", Some(binding("o", PRIMARY_ALT)));
+    OpenFileAsCode => ("openCodeTile", "Open File…", "File", Some(binding("o", PRIMARY)));
     ReviewChanges => ("reviewChanges", "Review Changes", "File", Some(binding("r", PRIMARY_SHIFT)));
     ReviewBranch => ("reviewBranch", "Review Branch", "File", Some(binding("r", THREE)));
     SaveAsPng => ("saveAsPNG", "Save as PNG…", "File", Some(binding("e", PRIMARY_SHIFT)));
     SaveNoteMarkdown => ("saveNoteAsMarkdown", "Save Note as Markdown…", "File", None);
-    Close => ("performClose", "Close Window", "File", Some(binding("w", PRIMARY_SHIFT)));
+    CloseTile => ("closeSelection", "Close Tile", "File", Some(binding("w", PRIMARY)));
+    CloseBoard => ("closeBoard", "Close Board", "File", None);
+    // Elsewhere that chord closes a tile, as in a terminal, and Quit closes the window.
+    Close => ("performClose", "Close Window", "File", if MAC { Some(binding("w", PRIMARY_SHIFT)) } else { None });
     WritePrompt => ("focusComposer", "Write Prompt", "Edit", Some(binding("i", PRIMARY)));
     Undo => ("undoCanvas", "Undo", "Edit", Some(binding("z", PRIMARY)));
     Redo => ("redoCanvas", "Redo", "Edit", Some(binding("z", PRIMARY_SHIFT)));
@@ -211,9 +217,9 @@ actions! {
     AllowExpandedZoom => ("toggleBoardZoomPast100", "Allow Board Zoom Past 100%", "View", None);
     AllowDiagonalBoardScrolling => ("toggleDiagonalBoardScrolling", "Allow Diagonal Board Scrolling", "View", None);
     LassoSelection => ("toggleLassoSelection", "Lasso Selection", "View", None);
-    IncreaseChromeTextSize => ("increaseChromeText", "Increase Chrome Text Size", "View", Some(binding("=", PRIMARY_ALT)));
-    DecreaseChromeTextSize => ("decreaseChromeText", "Decrease Chrome Text Size", "View", Some(binding("-", PRIMARY_ALT)));
-    ResetChromeTextSize => ("resetChromeText", "Reset Chrome Text Size", "View", Some(binding("0", PRIMARY_ALT)));
+    IncreaseChromeTextSize => ("increaseChromeText", "Increase Chrome Text Size", "View", if MAC { Some(binding("=", PRIMARY_ALT)) } else { None });
+    DecreaseChromeTextSize => ("decreaseChromeText", "Decrease Chrome Text Size", "View", if MAC { Some(binding("-", PRIMARY_ALT)) } else { None });
+    ResetChromeTextSize => ("resetChromeText", "Reset Chrome Text Size", "View", if MAC { Some(binding("0", PRIMARY_ALT)) } else { None });
     Address => ("focusBrowserAddress", "Focus Browser Address", "View", Some(binding("l", PRIMARY)));
     ReloadPage => ("reloadPage", "Reload Page", "View", Some(binding("r", PRIMARY)));
     NavigateBack => ("navigateBack", "Back", "View", Some(binding("[", PRIMARY)));
@@ -240,10 +246,11 @@ actions! {
     Arrow => ("arrowTool", "Arrow", "Board", Some(binding("a", PLAIN)));
     Text => ("textTool", "Text", "Board", Some(binding("t", PLAIN)));
     Draw => ("drawTool", "Draw", "Board", Some(binding("p", PLAIN)));
+    Inspect => ("inspect", "Inspect", "Object", None);
     FollowFiles => ("toggleFollowFiles", "Follow Files", "Object", None);
-    ZoomContentIn => ("zoomContentIn", "Zoom Content In", "Object", Some(binding("=", CONTROL_COMMAND)));
-    ZoomContentOut => ("zoomContentOut", "Zoom Content Out", "Object", Some(binding("-", CONTROL_COMMAND)));
-    ResetContentZoom => ("zoomContent", "Reset Content Zoom", "Object", Some(binding("0", CONTROL_COMMAND)));
+    ZoomContentIn => ("zoomContentIn", "Zoom Content In", "Object", Some(binding("=", TILE_ZOOM)));
+    ZoomContentOut => ("zoomContentOut", "Zoom Content Out", "Object", Some(binding("-", TILE_ZOOM)));
+    ResetContentZoom => ("zoomContent", "Reset Content Zoom", "Object", Some(binding("0", TILE_ZOOM)));
     GoToDefinition => ("goToDefinition", "Go to Definition", "Code", Some(binding("j", CONTROL_COMMAND)));
     OpenDefinitionInNewTile => ("openDefinitionInNewTile", "Open Definition in New Tile", "Code", Some(binding("j", THREE)));
     FindReferences => ("findReferences", "Find References", "Code", Some(binding("r", CONTROL_COMMAND)));
@@ -280,7 +287,27 @@ impl Action {
                 | Self::ZoomContentIn | Self::ZoomContentOut | Self::ResetContentZoom
                 | Self::HideBoardChrome | Self::AllowDiagonalBoardScrolling | Self::LassoSelection
                 | Self::IncreaseChromeTextSize | Self::DecreaseChromeTextSize | Self::ResetChromeTextSize
-        )
+        ) || self.acts_from_tile() || matches!(self, Self::OpenFileAsCode | Self::OpenBoard)
+    }
+
+    /// Whether its keys also act while a page has the keyboard, which no browser hands to a page.
+    pub(super) fn acts_from_tile(self) -> bool {
+        matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile)
+    }
+
+    /// A chord that works beside the default one: the keys of a tile's zoom on a Mac, and those that
+    /// a terminal leaves to the app, so that they mean the same on the board.
+    fn second_binding(self) -> Option<Binding<&'static str>> {
+        let (key, modifiers) = match self {
+            Self::ZoomContentIn => ("=", CONTROL_COMMAND),
+            Self::ZoomContentOut => ("-", CONTROL_COMMAND),
+            Self::ResetContentZoom => ("0", CONTROL_COMMAND),
+            Self::NewTerminal => ("t", PRIMARY_SHIFT),
+            Self::NewNote => ("n", PRIMARY_SHIFT),
+            Self::CloseTile => ("w", PRIMARY_SHIFT),
+            _ => return None,
+        };
+        (!MAC).then_some(binding(key, modifiers))
     }
 
     fn validate(self, chord: Option<Binding<&str>>) -> Result<(), &'static str> {
@@ -489,6 +516,7 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
     for action in [
         Action::NewBoard,
         Action::OpenBoardFolder,
+        Action::CloseTile,
         Action::NewNote,
         Action::NewHtml,
         Action::Close,
@@ -520,12 +548,10 @@ fn read_config(path: &Path) -> io::Result<Option<Overrides>> {
         Action::ZoomContentOut,
         Action::ResetContentZoom,
     ] {
-        if !overrides.contains_key(&action)
-            && overrides.values().any(|custom| {
-                custom.as_ref().map(Binding::borrow) == action.default_binding()
-            })
-        {
-            overrides.insert(action, None);
+        let taken = |chord| overrides.values().flatten().any(|custom| custom.borrow() == chord);
+        if !overrides.contains_key(&action) && action.default_binding().is_some_and(taken) {
+            let second = action.second_binding().filter(|&second| !taken(second));
+            overrides.insert(action, second.map(Binding::own));
         }
     }
     // Validate the final assignment rather than each override against intermediate defaults.
@@ -747,10 +773,9 @@ impl Shortcuts {
         let mut modifiers = event_modifiers(&key, stroke.modifiers, MAC);
         let key = bracket_key(&key, &mut modifiers);
         let chord = binding(key, modifiers);
-        Action::ALL
-            .iter()
-            .copied()
-            .find(|&action| assigned(self.overrides(), action) == Some(chord))
+        let find = |has: &dyn Fn(Action) -> bool| Action::ALL.iter().copied().find(|&action| has(action));
+        find(&|action| assigned(self.overrides(), action) == Some(chord))
+            .or_else(|| find(&|action| action.second_binding() == Some(chord) && self.is_default(action)))
     }
 
     /// What `stroke` asks of the app while a terminal has the keyboard. On macOS the app's chords
@@ -958,7 +983,7 @@ impl Shortcuts {
         };
         if let Some(pending) = self.pending {
             let panel = div()
-                .text_size(chrome.px(16.))
+                .text_size(chrome.px(15.))
                 .child(chrome_heading("Keyboard Shortcuts", "Esc to dismiss", chrome))
                 .child(hint(match pending {
                     Pending::Load => "Loading shortcuts…",
@@ -990,47 +1015,41 @@ impl Shortcuts {
                     div()
                         .flex_none()
                         .px_2()
-                        .pt_2()
+                        .pt_3()
                         .text_size(chrome.px(12.))
                         .text_color(rgb(MUTED))
                         .child(group)
                 });
                 let selected = recording == Some(action);
+                let changes = action != Action::Address && conflict.is_none() && self.load_error.is_none();
                 let row = list_row(selected)
+                    .group("shortcut")
+                    .h(chrome.px(36.))
                     .when(chrome != super::ChromeTextSize::default(), |row| {
-                        row.h_auto().min_h(chrome.px(super::LIST_ROW)).py_1().flex_wrap()
+                        row.h_auto().min_h(chrome.px(36.)).py_1().flex_wrap()
                     })
-                    .flex_none()
-                    .child(
+                    .child(div().min_w_0().flex_1().text_size(chrome.px(13.)).child(action.label()))
+                    .children(changes.then(|| {
                         div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_size(chrome.px(13.))
-                            .child(action.label()),
-                    )
+                            .flex()
+                            .gap_1()
+                            .when(!selected, |changes| changes.invisible().group_hover("shortcut", |changes| changes.visible()))
+                            .children([
+                                (if selected { "Cancel" } else { "Record" }, Command::Record(action)),
+                                ("Clear", Command::Clear(action)),
+                                ("Reset", Command::Reset(action)),
+                            ].map(|(label, command)| control(label, false, command, cx).h(chrome.px(24.)).px_2().text_size(chrome.px(12.))))
+                    }))
                     .child(hint(
                         assigned(self.overrides(), action)
                             .map_or_else(|| "None".into(), Binding::display),
                         chrome,
                     ))
-                    .when(action == Action::Address, |row| row.child(hint("Fixed", chrome)))
-                    .when(
-                        action != Action::Address && conflict.is_none() && self.load_error.is_none(),
-                        |row| {
-                            row.child(control(
-                                if selected { "Cancel" } else { "Record" },
-                                selected,
-                                Command::Record(action),
-                                cx,
-                            ))
-                            .child(control("Clear", false, Command::Clear(action), cx))
-                            .child(control("Reset", false, Command::Reset(action), cx))
-                        },
-                    );
+                    .when(action == Action::Address, |row| row.child(hint("Fixed", chrome)));
                 title.into_iter().chain(std::iter::once(row))
             }));
         let status = if let Some(conflict) = conflict {
-            div()
+            Some(div()
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -1055,53 +1074,28 @@ impl Shortcuts {
                         .gap_2()
                         .child(control("Swap", true, Command::Swap, cx))
                         .child(control("Cancel", false, Command::Cancel, cx)),
-                )
+                ))
         } else if let Some(action) = recording {
-            hint(format!(
+            Some(hint(format!(
                 "Press a shortcut for {}. Escape cancels recording.",
                 action.label()
-            ), chrome)
+            ), chrome))
         } else if self.load_error.is_some() {
-            hint("Using default shortcuts.", chrome)
+            Some(hint("Using default shortcuts.", chrome))
         } else {
-            hint(
-                "",
-                chrome,
-            )
+            None
         };
-        let panel = div()
-            .max_w(chrome.px(560.))
-            .text_size(chrome.px(16.))
-            .child(chrome_heading(super::settings_window::tabs(super::settings_window::Tab::Shortcuts, chrome, cx), "Esc", chrome))
-            .child(status)
-            .children(
-                self.load_error
-                    .as_ref()
-                    .map(|error| hint(error.clone(), chrome).text_color(rgb(ERROR))),
-            )
-            .children(
-                self.error
-                    .as_ref()
-                    .map(|error| hint(error.clone(), chrome).text_color(rgb(ERROR))),
-            )
-            .child(list)
-            .when(conflict.is_none(), |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .justify_between()
-                        .gap_2()
-                        .child(control(
-                            "Restore Defaults",
-                            false,
-                            Command::RestoreDefaults,
-                            cx,
-                        ))
-                        .child(control("Done", true, Command::Done, cx)),
-                )
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(status.map(|status| status.px_2()))
+            .children([&self.load_error, &self.error].into_iter().flatten().map(|error| hint(error.clone(), chrome).px_2().text_color(rgb(ERROR))))
+            .child(list.flex_1())
+            .when(conflict.is_none(), |body| {
+                body.child(div().flex().flex_none().child(control("Restore Defaults", false, Command::RestoreDefaults, cx)))
             });
-        modal(panel, 48., cx, |_| {})
+        dialog(Tab::Shortcuts, body, chrome, cx, |_| {}, |viewer| viewer.shortcuts.close())
     }
 }
 

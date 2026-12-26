@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import ExitStack
-from itertools import groupby
 import os
 from pathlib import Path
 import shlex
@@ -18,9 +17,9 @@ sys.dont_write_bytecode = True
 from prove_attention_x11 import AttentionWire
 from prove_m6_x11 import screen_rect, selection_at
 from prove_x11 import (
-    COLORS, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, bright_pixels, canvas_outline,
-    changes_git, frame, identical, interrupts, isolate, lengthen, match, owned_terminal_board,
-    owned_terminal_pid, quiet, record, require, rpc, setup_scope, sha256, software_display, switcher_state, tab_chips,
+    COLORS, DOCK_INSET, MENU_COMMANDS, PerfBoard, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, bright_pixels, canvas_outline,
+    changes_git, dock_span, frame, identical, interrupts, isolate, lengthen, match, owned_terminal_board,
+    owned_terminal_pid, quiet, record, require, rpc, runs, setup_scope, sha256, software_display, switcher_state, tab_chips,
     terminal_glyphs, until, prompt_dock_top, walkthrough_stop_pixels,
 )
 
@@ -29,13 +28,9 @@ MARKDOWN = "# West ledger\n\n- **Alpha**\n- `beta`\n"
 HIDE = "ctrl+alt+y"
 LEAVE = "ctrl+shift+Escape"
 TRAY_WRITES = {"tray.stage", "tray.unstage", "tray.drain", "tray.commit"}
-MENU = {
-    "Edit": (2, 22, {"Write Prompt": 0, "Copy": 3, "Copy Note as Markdown": 4, "Paste": 5,
-                     "Select All": 6, "Paste Mentions into Terminal": 9, "Mention": 10,
-                     "Remove Last Mention": 11, "Clear Mentions": 12}),
-    "View": (3, 23, {"Exit Group": -1}),
-    "Board": (4, 15, {"Bring to Front": 4, "Enter Group": 6, "Copy Object ID": 7}),
-}
+# Each menu in the footer: its place, how many of its commands fit over the footer at once, and the row of each command.
+MENU = {name: (index, min(len(MENU_COMMANDS[name]), 23), {label: row for row, label in enumerate(MENU_COMMANDS[name])})
+        for index, name in enumerate(("Easl", "File", "Edit", "View", "Board"))}
 
 
 def fixtures(box):
@@ -156,11 +151,24 @@ class Replay:
         return image
 
     def view(self, image):
-        return prompt_dock_top(image, self.window.canvas_height)
+        return self.dock(image)[1]
+
+    def dock(self, image):
+        """The Prompt, whose size the chrome text's has, which the footer's height tells."""
+        win = self.window
+        scale = min((100, 115, 130, 150), key=lambda scale: abs(win.height - win.canvas_height - 44 * scale / 100))
+        left, right = dock_span(image.width, scale)
+        return left, prompt_dock_top(image, win.canvas_height, scale=scale), right, win.canvas_height - DOCK_INSET
+
+    def in_dock(self, image):
+        """The Prompt without its edge, which OCR reads no text in."""
+        left, top, right, bottom = self.dock(image)
+        return left + 2, top + 2, right - 2, bottom - 2
 
     def footer(self, image):
         y = self.window.canvas_height
-        return image.crop((280, y + 24, self.window.width - 8, self.window.height - 1))
+        # Right of the menus.
+        return image.crop((368, y + 24, self.window.width - 8, self.window.height - 1))
 
     def notice(self, label, action):
         baseline = self.footer(self.window.capture())
@@ -175,14 +183,14 @@ class Replay:
     def menu(self, name, action, label=None):
         index, count, row = MENU[name]
         win = self.window
-        left = 12 + 44 * index
+        left = 8 + 44 * index
         self.click(left + 22, win.height - 10)
 
         def rows(image):
             bottom = win.canvas_height - 5
-            top = bottom - 4
-            require(match(image.getpixel((left + 3, top)), "panel"), f"{name} menu is closed")
-            while top > 0 and match(image.getpixel((left + 3, top - 1)), "panel"):
+            top = bottom - 8
+            require(match(image.getpixel((left + 3, top)), "floating"), f"{name} menu is closed")
+            while top > 0 and match(image.getpixel((left + 3, top - 1)), "floating"):
                 top -= 1
             bands = []
             for y in range(top, bottom):
@@ -206,7 +214,8 @@ class Replay:
             opened = self.receipt["frames"][label]
         else:
             opened = self.wait(f"{name} menu", lambda: rows(win.capture()))
-        self.click(left + 50, opened["rows"][row[action]])
+        # View is at its end by now.
+        self.click(left + 50, opened["rows"][row[action] - (len(row) if name == "View" else 0)])
 
     def clip(self):
         result = self.box.run("xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out", env=self.window.env)
@@ -283,7 +292,7 @@ class Replay:
         self.camera = home
         self.click_tile(self.outer, header=True)
         self.menu("Board", "Enter Group")
-        self.press("ctrl+a", HIDE, "ctrl+alt+o")
+        self.press("ctrl+a", HIDE, "ctrl+o")
 
         def chrome(image, *, hidden, modal):
             if modal:
@@ -319,13 +328,13 @@ class Replay:
         return dict(dock_top=self.view(image))
 
     def chips(self, image, count):
-        dock = self.view(image)
-        rows = []
-        for y in range(dock + 28, self.window.canvas_height - 53):
-            pixels = (x for x in range(25, 650) if match(image.getpixel((x, y)), "edge"))
-            spans = [list(g) for _, g in groupby(enumerate(pixels), lambda pair: pair[1] - pair[0])]
-            rows.append([(span[0][1], span[-1][1]) for span in spans if len(span) >= 45])
-        bounds = max(rows, key=len)
+        # Above the Prompt's own line, each row of them starts without text.
+        bounds, top = [], self.view(image)
+        for y in range(top + 1, self.window.canvas_height - 53):
+            row = runs((image.getpixel((x, y)) for x in range(165, 795)), lambda rgb: match(rgb, "raised"), 45)
+            # The text in a row breaks it, but the next one is lower by more than its height.
+            if row and (not bounds or y - top - bounds[-1][2] >= 20):
+                bounds += [(165 + left, 165 + right, y - top) for left, right in row]
         require(len(bounds) == count, f"expected {count} staged chips, got {bounds}")
         return dict(chips=bounds)
 
@@ -517,7 +526,7 @@ class Replay:
             ("23-code-not-found", "missing.txt:1", "not_found", "code source not found", 94),
             ("24-code-unreadable", "oversize.txt:1", "unreadable", "code source exceeds the 1 MiB range limit", 180),
         ):
-            self.press("ctrl+alt+o")
+            self.press("ctrl+o")
             self.type(query)
             start = len(self.wire.records())
             self.press("Return")

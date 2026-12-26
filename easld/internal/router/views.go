@@ -141,8 +141,7 @@ func (r *Router) render(id any, p map[string]any) (any, error) {
 	if inline && len(raw) > server.MaxPendingOutput {
 		return nil, invalid(renderOutputTooLarge, server.MaxPendingOutput)
 	}
-	answered, _ := result["format"].(string)
-	data, w, h, err := decodeRender(c, raw, answered, format, result["width"], result["height"], inline)
+	data, w, h, err := decodeRender(c, "view.render", result, format, inline)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +169,7 @@ func (r *Router) render(id any, p map[string]any) (any, error) {
 		reply["data"] = raw
 		return reply, nil
 	}
-	path, err := r.writeRender(p, ext, data)
+	path, err := r.writeRender(p, "render", ext, data)
 	if err != nil {
 		return nil, err
 	}
@@ -254,12 +253,17 @@ func renderEncoding(p map[string]any) (format, ext string) {
 	return "png", "png"
 }
 
-func decodeRender(c *clients.Client, raw, answered, format string, width, height any, inline bool) ([]byte, int, int, error) {
+// decodeRender is the image in a client's reply to method. Of one that is passed on inline, only the
+// size and whether it is valid.
+func decodeRender(c *clients.Client, method string, result map[string]any, format string, inline bool) ([]byte, int, int, error) {
+	raw, _ := result["data"].(string)
+	answered, _ := result["format"].(string)
+	width, height := result["width"], result["height"]
 	if raw == "" {
-		return nil, 0, 0, fail(api.CodeInternal, "%s answered view.render with no image data", c.Name())
+		return nil, 0, 0, fail(api.CodeInternal, "%s answered %s with no image data", c.Name(), method)
 	}
 	if answered != "" && answered != format {
-		return nil, 0, 0, fail(api.CodeInternal, "%s answered view.render with format %s, not %s", c.Name(), answered, format)
+		return nil, 0, 0, fail(api.CodeInternal, "%s answered %s with format %s, not %s", c.Name(), method, answered, format)
 	}
 	var data []byte
 	var reader io.Reader
@@ -268,7 +272,7 @@ func decodeRender(c *clients.Client, raw, answered, format string, width, height
 		if first := strings.IndexByte(raw, '='); first >= 0 {
 			tail := raw[first:]
 			if strings.Trim(tail, "=\r\n") != "" || strings.Count(tail, "=") > 2 {
-				return nil, 0, 0, fail(api.CodeInternal, "%s answered view.render with image data that is not base64", c.Name())
+				return nil, 0, 0, fail(api.CodeInternal, "%s answered %s with image data that is not base64", c.Name(), method)
 			}
 		}
 		reader = base64.NewDecoder(base64.StdEncoding, strings.NewReader(raw))
@@ -276,22 +280,22 @@ func decodeRender(c *clients.Client, raw, answered, format string, width, height
 		var err error
 		data, err = base64.StdEncoding.DecodeString(raw)
 		if err != nil {
-			return nil, 0, 0, fail(api.CodeInternal, "%s answered view.render with image data that is not base64", c.Name())
+			return nil, 0, 0, fail(api.CodeInternal, "%s answered %s with image data that is not base64", c.Name(), method)
 		}
 		reader = bytes.NewReader(data)
 	}
 	config, imageErr := decodeRenderImage(reader, format)
 	if inline {
 		if _, err := io.Copy(io.Discard, reader); err != nil {
-			return nil, 0, 0, fail(api.CodeInternal, "%s answered view.render with image data that is not base64", c.Name())
+			return nil, 0, 0, fail(api.CodeInternal, "%s answered %s with image data that is not base64", c.Name(), method)
 		}
 	}
 	if imageErr != nil {
-		return nil, 0, 0, fail(api.CodeInternal, "%s answered view.render with image data that is not a %s", c.Name(), format)
+		return nil, 0, 0, fail(api.CodeInternal, "%s answered %s with image data that is not a %s", c.Name(), method, format)
 	}
 	w, h := config.Width, config.Height
 	if !samePixel(width, w) || !samePixel(height, h) {
-		return nil, 0, 0, fail(api.CodeInternal, "%s answered view.render with a %d×%d %s, not %v×%v", c.Name(), w, h, format, width, height)
+		return nil, 0, 0, fail(api.CodeInternal, "%s answered %s with a %d×%d %s, not %v×%v", c.Name(), method, w, h, format, width, height)
 	}
 	return data, w, h, nil
 }
@@ -312,11 +316,11 @@ func samePixel(v any, px int) bool {
 	return ok && px > 0 && n == float64(px) && n == math.Trunc(n)
 }
 
-func (r *Router) writeRender(p map[string]any, ext string, data []byte) (string, error) {
+func (r *Router) writeRender(p map[string]any, name, ext string, data []byte) (string, error) {
 	out, explicit := optStr(p, "out")
 	if !explicit {
 		r.renderScratch++
-		out = filepath.Join(os.TempDir(), "easl-renders", fmt.Sprintf("render-%d-%d.%s", time.Now().UnixMilli(), r.renderScratch, ext))
+		out = filepath.Join(os.TempDir(), "easl-renders", fmt.Sprintf("%s-%d-%d.%s", name, time.Now().UnixMilli(), r.renderScratch, ext))
 	}
 	r.reg.Mu.Unlock()
 	err := writeRenderFile(out, data)
@@ -356,7 +360,8 @@ func writeRenderFile(path string, data []byte) error {
 	return nil
 }
 
-// snapshot is view.snapshot: a client's picture of the board's window.
+// snapshot is view.snapshot: a client's picture of the board's window. As for render, the client answers
+// with the image and easld writes the file, since the client can be on another machine.
 func (r *Router) snapshot(p map[string]any) (any, error) {
 	b, err := r.boardOf(p)
 	if err != nil {
@@ -365,9 +370,35 @@ func (r *Router) snapshot(p map[string]any) (any, error) {
 	if err := imageDestination(p); err != nil {
 		return nil, err
 	}
+	c, err := r.client("view.snapshot", b.ID(), "view.snapshot is a picture of its window")
+	if err != nil {
+		return nil, err
+	}
+	format, ext := renderEncoding(p)
 	params := copyParams(p)
 	params["board"] = b.ID()
-	return r.forward("view.snapshot", b.ID(), params, clients.SnapshotDeadline, "view.snapshot is a picture of its window")
+	params["inline"] = true
+	params["format"] = format
+	delete(params, "out")
+	result, err := r.await(c, b.ID(), "view.snapshot", params, clients.SnapshotDeadline)
+	if err != nil {
+		return nil, err
+	}
+	data, w, h, err := decodeRender(c, "view.snapshot", result, format, false)
+	if err != nil {
+		return nil, err
+	}
+	path, err := r.writeRender(p, "snapshot", ext, data)
+	if err != nil {
+		return nil, err
+	}
+	reply := map[string]any{"path": path, "format": format, "width": float64(w), "height": float64(h)}
+	for _, k := range []string{"viewport", "scale", "objects"} {
+		if v, ok := result[k]; ok {
+			reply[k] = v
+		}
+	}
+	return reply, nil
 }
 
 // openURL is view.open_url: an http(s) address shown in a browser tile beside the caller's

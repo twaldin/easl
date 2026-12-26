@@ -1,0 +1,25 @@
+{
+  "background": "#000000",
+  "accent": "#f2f2f2",
+  "contrast": 40,
+  "corners": 3,
+  "colors": {
+    "comment": "#858585",
+    "string": "#b9b9b9",
+    "number": "#b9b9b9",
+    "keyword": "#ffffff",
+    "name": "#dcdcdc",
+    "ansiRed": "#d6675e",
+    "ansiGreen": "#7fa888",
+    "ansiYellow": "#c4ab74",
+    "ansiBlue": "#a9a9a9",
+    "ansiMagenta": "#c0c0c0",
+    "ansiCyan": "#969696",
+    "ansiBrightRed": "#ff7a72",
+    "ansiBrightGreen": "#9dc8a6",
+    "ansiBrightYellow": "#e0c88f",
+    "ansiBrightBlue": "#d0d0d0",
+    "ansiBrightMagenta": "#e2e2e2",
+    "ansiBrightCyan": "#bdbdbd"
+  }
+}

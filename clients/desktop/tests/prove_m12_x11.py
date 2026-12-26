@@ -20,9 +20,9 @@ from PIL import Image, ImageChops, ImageFilter
 import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 from prove_m8_x11 import visible_state
-from prove_x11 import (config_dir, 
-    COLORS, SIGNALS, LiveWire, Window, identical, interrupts, isolate, match, owned_terminal_board,
-    quiet, record, require, rpc, scrimmed, sha256, software_display, until,
+from prove_x11 import (
+    COLORS, SIGNALS, THEME, LiveWire, Window, identical, interrupts, isolate, match, owned_terminal_board,
+    quiet, record, require, rpc, sha256, software_display, until,
 )
 
 TOOLS = ("Select", "Move", "Rectangle", "Ellipse", "Arrow", "Text", "Draw")
@@ -30,7 +30,6 @@ PALETTE = (None, "grey", "blue", "green", "orange", "red", "violet")
 SWATCH_RGB = ((237, 237, 237), (152, 152, 157), (10, 132, 255), (50, 215, 75),
               (255, 159, 10), (255, 69, 58), (191, 90, 242))
 FILL = "Fill"
-EMPTY_LINES = ("no terminal on this board", "no terminals")
 NOTICE_WIDTHS = (360, 480, 660, 960)
 REFUSED_SNAPSHOT = "Private host refused this snapshot."
 STROKE_FAILURE = "Stroke not saved."
@@ -105,19 +104,13 @@ class Replay(m11.Replay):
     def toolbar_point(self, control, scale=100):
         win = self.window
         unit = scale / 100
-        button, padding, gap = 24 * unit, 5, 6
-        controls = TOOLS + PALETTE + (FILL,)
-        wide = len(controls) * button + 2 * gap + 2 * padding
-        if wide <= win.width - 24:
-            i = controls.index(control)
-            x = (win.width - wide) / 2 + padding + (i + .5) * button
-            x += gap * ((i >= len(TOOLS)) + (control == FILL))
-            return round(x), round(12 + padding + button / 2)
+        # A bar of tools, and below it one of colors and Fill.
+        tool, style, padding, divider = 28 * unit, 24 * unit, 5, 9
         if control in TOOLS:
-            return round(win.width / 2 + (TOOLS.index(control) - 3) * button), round(12 + padding + button / 2)
+            return round(win.width / 2 + (TOOLS.index(control) - 3) * tool), round(12 + padding + tool / 2)
         row = PALETTE + (FILL,)
-        x = (win.width - len(row) * button - gap) / 2 + (row.index(control) + .5) * button
-        return round(x + (gap if control == FILL else 0)), round(12 + padding + button * 1.5 + 2)
+        x = (win.width - len(row) * style - divider) / 2 + (row.index(control) + .5) * style
+        return round(x + divider * (control == FILL)), round(12 + 2 * padding + tool + 6 + padding + style / 2)
 
     def toolbar(self, control, scale=100):
         point = self.toolbar_point(control, scale)
@@ -186,20 +179,10 @@ def toolbar_presence(image):
 
 def read_only_toolbar(image):
     x = image.width // 2
-    require(image.getpixel((x - 9, 29)) == (46, 46, 46), "read-only toolbar has no active Select button")
-    require(all(match(image.getpixel((x + offset, 29)), "background") for offset in (-40, 40)),
+    require(match(image.getpixel((x - 10, 31)), "focus"), "read-only toolbar has no active Select button")
+    require(all(match(image.getpixel((x + offset, 31)), "background") for offset in (-40, 40)),
             "read-only toolbar exposes editing tools")
     return dict(editing_tools=False, select=True)
-
-
-def target_button(image, crop):
-    left, top, right, bottom = crop
-    pixels = image.load()
-    hits = [(x, y) for x in range(max(left, right - 185), right) for y in range(top, bottom)
-            if (rgb := pixels[x, y])[0] >= 180 and rgb[0] - rgb[1] >= 50]
-    require(hits, "No target button did not paint a red border")
-    xs, ys = zip(*hits)
-    return min(xs), min(ys), max(xs) + 1, max(ys) + 1
 
 
 def palette_pixels(proof, image):
@@ -211,7 +194,7 @@ def palette_pixels(proof, image):
 def fill_pixels(proof, image, fill):
     x, y = proof.toolbar_point(FILL)
     cells = tuple(image.getpixel((x + dx, y)) for dx in (-2, 2))
-    off, on = (16, 16, 16), (163, 163, 163)
+    off, on = COLORS["floating"], THEME["muted"]
     expected = {None: (off, off), "semi": (on, off), "solid": (on, on)}
     require(cells == expected[fill], f"Fill icon for {fill} did not paint the expected interior: {cells}")
     return dict(fill=fill, fill_icon_pixels=cells)
@@ -240,6 +223,8 @@ def prove_styles(proof, launch):
 
     with launch("m12-styles"):
         proof.home()
+        # The colors and Fill are there once a tool or a selection has a use for them.
+        proof.toolbar("Rectangle")
         proof.shot("toolbar-fresh-default", lambda im: dict(palette_pixels(proof, im), **fill_pixels(proof, im, None)))
         prove_fast_fill(proof)
         proof.toolbar("Move")
@@ -276,10 +261,8 @@ def prove_styles(proof, launch):
             proof.shot(f"toolbar-{label}-armed", lambda im: fill_pixels(proof, im, fill))
             if tool == "Text":
                 proof.click(*points[0])
-                proof.wait("Text opens the editor", lambda: require(scrimmed(proof.window, proof.window.capture()),
-                                                                    "Text editor is closed"))
                 proof.type("Room label")
-                proof.press("ctrl+Return")
+                proof.press("Return")
             else:
                 proof.drag_path(points)
             obj = proof.one_new(before, kind)
@@ -793,7 +776,7 @@ def prove_notices(proof, launch, config):
             cells = {}
             for index, scale in enumerate(levels):
                 if index:
-                    proof.press("ctrl+alt+minus" if failed else "ctrl+alt+equal")
+                    proof.press(m10.SMALLER if failed else m10.BIGGER)
                     proof.preference(config, "chrome-text-size", str(scale))
                 for width in NOTICE_WIDTHS:
                     proof.resize(width)
@@ -801,7 +784,7 @@ def prove_notices(proof, launch, config):
 
                     def check(im):
                         crop = (0, 0, im.width, 250)
-                        toolbar = surface_box(im, crop, "panel")
+                        toolbar = surface_box(im, crop, "floating")
                         notice = surface_box(im, crop, color)
                         require((toolbar is None) == failed, f"{label}: wrong toolbar visibility: {toolbar}")
                         require(notice is not None and 12 <= notice[0] < notice[2] <= im.width - 12
@@ -825,10 +808,10 @@ def prove_notices(proof, launch, config):
 def prove_short_prompt(proof, launch, config):
     with launch("m12-short-prompt"):
         win = proof.window
-        proof.change_chrome(config, m10.RESET, 150, 100, key="ctrl+alt+0")
+        proof.change_chrome(config, m10.RESET, 150, 100, key=m10.USUAL)
         for index, scale in enumerate(m10.LEVELS):
             if index:
-                proof.change_chrome(config, m10.INCREASE, m10.LEVELS[index - 1], scale, key="ctrl+alt+equal")
+                proof.change_chrome(config, m10.INCREASE, m10.LEVELS[index - 1], scale, key=m10.BIGGER)
             height = 340 if scale == 150 else 300
             win.xdo("windowsize", "--sync", win.id, 960, height)
             win.height, win.canvas_height = height, height - round(44 * scale / 100)
@@ -836,24 +819,19 @@ def prove_short_prompt(proof, launch, config):
             proof.move((5, 200))
             proof.quiet()
             plain = win.capture()
-            toolbar = surface_box(plain, (0, 0, win.width, 12 + round(24 * scale / 100) + 10), "panel")
+            toolbar = surface_box(plain, (0, 0, win.width, 12 + round(28 * scale / 100) + 10), "floating")
             require(toolbar, "unfocused short window has no toolbar for the control capture")
             proof.press("ctrl+i")
             proof.type("Focus proof")
 
             def focused(im):
-                dock_top = proof.view(im)
-                dock = (12, dock_top, im.width - 12, win.canvas_height - 8)
-                bar = surface_box(im, (0, 0, im.width, dock_top), "panel")
+                dock = proof.dock(im)
+                bar = surface_box(im, (0, 0, im.width, dock[1]), "floating")
                 require(bar in (None, toolbar), f"only part of the drawing toolbar is visible: {bar}")
-                swatches = [im.getpixel(proof.toolbar_point(color, scale)) == rgb
-                            for color, rgb in zip(PALETTE[1:], SWATCH_RGB[1:])]
-                require(all(swatches) if bar else not any(swatches), "drawing toolbar is partly covered")
                 pixels = overlap(bar, dock)
-                require(pixels == 0 and (scale != 115 or bar is None),
-                        f"drawing toolbar {bar} overlaps focused Prompt {dock}")
-                lines = list(m10.text_lines(im, dock))
-                for expected in ("Prompt", "Private shell", "Focus proof"):
+                require(pixels == 0, f"drawing toolbar {bar} overlaps focused Prompt {dock}")
+                lines = list(m10.text_lines(im, proof.in_dock(im)))
+                for expected in ("Private shell", "Focus proof"):
                     m11.words(im, dock, expected, lines=lines)
                 return dict(undocked_toolbar=toolbar, toolbar=bar,
                             prompt=dock, overlap_px=pixels, text=lines)
@@ -866,7 +844,7 @@ def prove_chrome(proof, launch, config):
     with launch("m12-chrome"):
         win = proof.window
         for old, new in zip(m10.LEVELS, m10.LEVELS[1:]):
-            proof.change_chrome(config, m10.INCREASE, old, new, key="ctrl+alt+equal")
+            proof.change_chrome(config, m10.INCREASE, old, new, key=m10.BIGGER)
         for width in (360, 480, 660):
             proof.resize(width)
             footer = (8, win.canvas_height + 4, width - 8, win.height - 3)
@@ -884,28 +862,26 @@ def prove_chrome(proof, launch, config):
             if width == 660:
                 prove_scroll_cue(proof)
             proof.press("ctrl+i")
-            crop = (20, 120, width - 18, win.canvas_height - 4)
 
-            def empty_state(expected):
-                def check(im):
-                    lines = list(m10.text_lines(im, crop))
-                    normal = " ".join(m11.normalized(text) for text, _ in lines)
-                    matching = re.findall(r"\bno terminal(?: on this board|s)\b", normal)
-                    require(matching == [expected], f"expected one {expected!r} line, saw {lines!r}")
-                    button = target_button(im, crop)
-                    heading = (crop[0], button[1] - 4, crop[2], button[3] + 4)
-                    left, top, right, bottom = button
-                    target_text = m11.normalized(m11.read_ink(im.crop((left + 5, top + 5, right - 5, bottom - 5))))
-                    require(target_text == "no target", f"Prompt target label clipped: {target_text!r}")
-                    return dict(prompt=m11.words(im, heading, "Prompt"),
-                                target_text=target_text, target_button=button,
-                                empty_message=expected)
-                return check
+            def prompt_line(im):
+                lines = list(m10.text_lines(im, proof.in_dock(im)))
+                # The narrowest one has room for a part of the target's name.
+                text, bounds = lines[-1] if lines else ("", None)
+                require(m11.normalized(text).startswith("no tar" if width == 360 else "no target"),
+                        f"Prompt target label clipped: {lines!r}")
+                return dict(lines=[text for text, _ in lines],
+                            target=(round(bounds[0] + 20), round((bounds[1] + bounds[3]) / 2)))
+
+            def no_targets(im):
+                found = prompt_line(im)
+                require([m11.normalized(text).strip(". ") for text in found["lines"][:-1]] == ["no terminals"],
+                        f"expected one line that says there are no terminals: {found}")
+                return found
 
             closed_label = f"n8-n9-{width}-150-prompt"
-            proof.shot(closed_label, empty_state(EMPTY_LINES[0]))
-            proof.click(*m10.center(proof.receipt["frames"][closed_label]["target_button"]))
-            proof.shot(f"n9-{width}-150-selector-single-empty-line", empty_state(EMPTY_LINES[1]))
+            proof.shot(closed_label, prompt_line)
+            proof.click(*proof.receipt["frames"][closed_label]["target"])
+            proof.shot(f"n9-{width}-150-selector-single-empty-line", no_targets)
             proof.press("Escape", "Escape")
             proof.quiet()
 
@@ -974,7 +950,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     os.environ.clear()
     os.environ.update(box.env)
     config = box.home / "desktop-config"
-    config_dir(config)
+    m10.chrome_config(config)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         daemon, endpoint, board, namespace, _sessions = host
         x11, env = software_display(box, stack)

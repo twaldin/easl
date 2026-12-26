@@ -7,9 +7,11 @@
 use super::app_menu::scroll_cue;
 use super::canvas_edit::Selection;
 use super::find::rank_query;
-use super::{ChromeTextSize, field_frame, input_handler, list_row, no_rows};
+use super::{ChromeTextSize, input_handler, list_row, no_rows};
 use crate::answering::{NOTE_BYTES, Pasted};
-use crate::palette::{ACCENT, ERROR, HAIRLINE, INK, MUTED, PANEL, TILE, rgb};
+use super::icons;
+use super::style::{control, INSET, floating};
+use crate::palette::{ACCENT, ERROR, FOCUS_RING, HIGHLIGHT, INK, MUTED, RAISED, STALE, rgb};
 use crate::terminal::{
     BracketedPaste, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, PastePermit, PasteReceipt,
     PendingPaste,
@@ -32,6 +34,12 @@ use unicode_segmentation::UnicodeSegmentation;
 const MARK: char = '\u{FFFC}';
 const HISTORY_LIMIT: usize = 100;
 const PICKER_ROWS: usize = 8;
+/// The bar's line at 100% chrome text, and how tall it grows with what is typed.
+const LINE: f32 = 28.;
+const TALLEST: f32 = 120.;
+/// How high the row above it is that says what an agent asks, and the space below that row.
+const ASKING: f32 = 24.;
+const ASKING_GAP: f32 = 4.;
 const VISIBLE_CHIPS: usize = 3;
 const MENTION_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MENTION_READ_TIMED_OUT: &str = "Reading the mentioned notes timed out. Mentions were kept.";
@@ -118,6 +126,28 @@ pub(super) fn items(scene: &Scene) -> Vec<Item> {
         .filter(|object| !object.archived())
         .map(Item::from)
         .collect()
+}
+
+/// A terminal whose agent waits for the user to say something.
+struct Asking {
+    id: String,
+    name: String,
+    says: String,
+}
+
+fn waiting(scene: &Scene) -> impl Iterator<Item = &BoardObject> {
+    scene.on_board().filter(|object| object.terminal_lifecycle() == Some("blocked") && !object.archived())
+}
+
+/// The terminals of the board whose agents wait, in reading order.
+fn asking(scene: &Scene) -> Vec<Asking> {
+    let mut found: Vec<_> = waiting(scene).collect();
+    found.sort_by(|a, b| a.frame.y.total_cmp(&b.frame.y).then(a.frame.x.total_cmp(&b.frame.x)));
+    found.into_iter().map(|object| Asking {
+        id: object.id.clone(),
+        name: object.own_title().filter(|title| !title.is_empty()).unwrap_or(object.kind.as_str()).to_owned(),
+        says: object.terminal_lifecycle_message().map_or_else(|| "a question or approval".into(), |text| super::short_line(text.trim())),
+    }).collect()
 }
 
 /// A staged `@` mention. `staged_at` is RFC 3339, which easld accepts beside API seconds.
@@ -1064,6 +1094,10 @@ struct MentionPaste {
 
 pub(super) struct Composer {
     pub(super) dock_height: f64,
+    /// Whether `dock_height` has the row of what an agent asks in it.
+    dock_asks: bool,
+    /// The selection that [`Self::follow_selection`] saw last.
+    selected: Option<String>,
     input: TextInput,
     waiting: Waiting<Draft>,
     composition: Composition,
@@ -1078,6 +1112,8 @@ pub(super) struct Composer {
     root: String,
     viewer: String,
     items: Vec<Item>,
+    /// Kept when the Prompt has no keys too, unlike `items`.
+    asking: Vec<Asking>,
     targets: Vec<String>,
     /// False until the user picks targets, including an explicit empty selection.
     targets_chosen: bool,
@@ -1141,7 +1177,10 @@ impl Composer {
 
     fn with_clock(clock: Option<i64>) -> Self {
         Self {
-            dock_height: 0.,
+            // Of a prompt with nothing in it, until the first one measures itself.
+            dock_height: 50.,
+            dock_asks: false,
+            selected: None,
             chip_overflow: false,
             chip_scroll: UniformListScrollHandle::new(),
             input: TextInput::new(String::new(), LINES),
@@ -1156,6 +1195,7 @@ impl Composer {
             root: String::new(),
             viewer: window_id(),
             items: Vec::new(),
+            asking: Vec::new(),
             targets: Vec::new(),
             targets_chosen: false,
             targets_edited_at: 0,
@@ -1291,6 +1331,7 @@ impl Composer {
         host: Option<&Link>,
     ) {
         self.switch_scope(&scene.board, &scene.root, host);
+        self.asking = asking(scene);
         if self.focused {
             self.install_items(items(scene), selected);
         } else {
@@ -1350,7 +1391,13 @@ impl Composer {
                 selected,
                 self.last_agent.as_deref(),
                 self.last_terminal.as_deref(),
-            );
+            )
+            // Nothing says which one it is: the bar names it before anything goes there.
+            .or_else(|| {
+                let first = |agent: bool| self.items.iter().filter(|item| item.terminal && (item.agent || !agent))
+                    .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+                first(true).or_else(|| first(false)).map(|item| item.id.as_str())
+            });
             self.targets.extend(target.map(str::to_owned));
             self.remember_targets();
             if self
@@ -1427,6 +1474,17 @@ impl Composer {
             self.targets.extend(shown.then_some(target));
         }
         self.targets_chosen = false;
+    }
+
+    /// The terminal that is selected gets the next prompt, as one that takes the keys does.
+    pub(super) fn follow_selection(&mut self, selected: Option<&str>, scene: &Scene) {
+        if self.selected.as_deref() == selected {
+            return;
+        }
+        self.selected = selected.map(str::to_owned);
+        if let Some(object) = selected.and_then(|id| scene.terminal(id)) {
+            self.terminal_focused(&object.id, object.runs_agent());
+        }
     }
 
     fn edit_targets(&mut self) {
@@ -1814,6 +1872,10 @@ impl Composer {
             self.notice = Some("Nothing to send.".into());
             return Err(());
         }
+        if !self.tokens.is_empty() && self.targets.iter().all(|id| self.asks(id).is_some()) {
+            self.notice = Some("An answer takes no mentions. The draft was kept.".into());
+            return Err(());
+        }
         self.dismiss_picker();
         self.target_menu = false;
         let draft = self.take_draft();
@@ -1936,6 +1998,18 @@ impl Composer {
         Ok(self.start(submitted, targets))
     }
 
+    /// How high the bar is once it is drawn over `scene`, or over the board that is shown. A tile that the user
+    /// goes to on another board must not end up under what its agent asks.
+    pub(super) fn height(&self, scene: Option<&Scene>, chrome: ChromeTextSize) -> f64 {
+        let row = f64::from(f32::from(chrome.px(ASKING)) + ASKING_GAP);
+        let asks = scene.map_or(!self.asking.is_empty(), |scene| waiting(scene).next().is_some());
+        match (self.dock_asks, asks) {
+            (false, true) => self.dock_height + row,
+            (true, false) => self.dock_height - row,
+            _ => self.dock_height,
+        }
+    }
+
     pub(super) fn clear_status(&mut self) {
         if let Some(status) = self.status.get_mut(&self.board) {
             status.dismissed = true;
@@ -1946,104 +2020,16 @@ impl Composer {
     pub(super) fn render(
         &self, footer: f64, [left, right]: [f32; 2], canvas_height: Pixels, chrome: ChromeTextSize, cx: &Context<super::Viewer>,
     ) -> Div {
-        let title = self.target_label();
-        let mut panel = div()
+        let mut panel = floating(div())
             .w_full()
-            .when(self.focused, |panel| panel.max_h((canvas_height - px(20.)).max(px(0.))))
+            .max_w(chrome.px(640.))
+            .when(self.focused, |panel| {
+                panel.border_color(rgb(FOCUS_RING)).max_h((canvas_height - px(24.)).max(px(0.)))
+            })
             .flex()
             .flex_col()
-            .text_size(chrome.px(16.))
-            .gap_2()
-            .p_3()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(HAIRLINE))
-            .bg(rgb(PANEL));
-        if let Some(banner) = self.banner() {
-            panel = panel.child(self.banner_row(banner, chrome, cx));
-        }
-        panel = panel.child(
-            div().flex().flex_none().items_center().justify_between().gap_2()
-                .child(div()
-                    .text_size(chrome.px(13.))
-                    .flex_none()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child("Prompt"))
-            .child(
-                div()
-                    .id("composer-targets")
-                    .min_w_0()
-                    .flex_none()
-                    .max_w(gpui::relative(0.5))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(if self.targets.is_empty() { ERROR } else { HAIRLINE }))
-                    .text_size(chrome.px(12.))
-                    .text_color(rgb(INK))
-                    .cursor_pointer()
-                    .child(div().truncate().child(title))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if event.click_count == 1 {
-                                if !viewer.composer.focused() {
-                                    viewer.focus_composer(window, cx);
-                                }
-                                viewer.composer.target_menu = !viewer.composer.target_menu;
-                                viewer.composer.dismiss_picker();
-                                cx.notify();
-                            }
-                        }),
-                    ),
-            ),
-        );
-        if self.target_menu {
-            panel = panel.child(self.target_rows(chrome, cx));
-        } else if self.focused && self.targets.is_empty() && self.items.iter().all(|item| !item.terminal) {
-            panel = panel.child(
-                no_rows("No terminal on this board.".into())
-                    .flex_none()
-                    .text_size(chrome.px(13.)),
-            );
-        }
-        if !self.tokens.is_empty() {
-            panel = panel.child(self.chips(chrome, cx));
-        }
-        let field = field_frame(self.focused)
-            .h(chrome.px(if self.focused { 120. } else { 32. }))
-            .when(self.focused, |field| field.flex_shrink(1.).min_h(chrome.px(32.)))
-            .text_size(chrome.px(13.))
-            .items_start()
-            .overflow_hidden()
-            .py_1()
-            .child(text_input::render(
-                &self.input,
-                self.composition.composing(),
-                self.focused,
-                "Write a prompt",
-            ))
-            .when(self.focused, |field| field.child(input_handler(cx)));
-        panel = panel.child(field);
-        if self.focused && self.picker_open() {
-            panel = panel.child(self.picker_rows(chrome, cx));
-        }
-        let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
-            viewer.composer.dock_height = bounds.size.height.into();
-        });
-        div()
-            .absolute()
-            .bottom(px(footer as f32))
-            .left(px(left))
-            .right(px(right))
-            .px_3()
-            .pb_2()
-            .child(panel)
-            .child(gpui::canvas(move |bounds, window, cx| measure(&bounds, window, cx), |_, (), _, _| {})
-                .absolute()
-                .inset_0())
+            .gap(px(ASKING_GAP))
+            .p(px(INSET))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
@@ -2052,7 +2038,92 @@ impl Composer {
                         viewer.focus_composer(window, cx);
                     }
                 }),
-            )
+            );
+        // What the line needs is above it, so that the line stays where it is.
+        if let Some(banner) = self.banner() {
+            panel = panel.child(self.banner_row(banner, chrome, cx));
+        }
+        if let Some(asking) = self.first_asking() {
+            panel = panel.child(self.asking_row(asking, chrome, cx));
+        }
+        if self.target_menu {
+            panel = panel.child(self.target_rows(chrome, cx));
+        }
+        if self.focused && self.picker_open() {
+            panel = panel.child(self.picker_rows(chrome, cx));
+        }
+        if !self.tokens.is_empty() {
+            panel = panel.child(self.chips(chrome, cx));
+        }
+        let target = div()
+            .id("composer-targets")
+            .flex_none()
+            .max_w(gpui::relative(0.4))
+            .h(chrome.px(LINE))
+            .pl_2()
+            .pr_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded(control())
+            .hover(|target| target.bg(rgb(HIGHLIGHT)).text_color(rgb(INK)))
+            .text_size(chrome.px(13.))
+            .line_height(chrome.px(LINE - 8.))
+            .text_color(rgb(MUTED))
+            .cursor_pointer()
+            .child(div().min_w_0().truncate().child(self.target_label()))
+            .child(icons::DOWN.draw(chrome.px(16.), MUTED))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 1 {
+                        if !viewer.composer.focused() {
+                            viewer.focus_composer(window, cx);
+                        }
+                        viewer.composer.target_menu = !viewer.composer.target_menu;
+                        viewer.composer.dismiss_picker();
+                        cx.notify();
+                    }
+                }),
+            );
+        let field = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h(chrome.px(LINE))
+            .max_h(chrome.px(if self.focused { TALLEST } else { LINE }))
+            .px_1()
+            .py(chrome.px(4.))
+            .overflow_hidden()
+            .cursor_text()
+            .text_size(chrome.px(13.))
+            .line_height(chrome.px(LINE - 8.))
+            .child(text_input::render(
+                &self.input,
+                self.composition.composing(),
+                self.focused,
+                &self.answers().map_or_else(|| "Write a prompt".to_owned(), |name| format!("Answer {name}")),
+            ))
+            .when(self.focused, |field| field.child(input_handler(cx)));
+        panel = panel.child(div().flex().flex_shrink(1.).min_h(chrome.px(LINE)).items_start().child(target).child(field));
+        let measure = cx.listener(|viewer: &mut super::Viewer, bounds: &gpui::Bounds<gpui::Pixels>, _, _| {
+            viewer.composer.dock_height = bounds.size.height.into();
+            viewer.composer.dock_asks = !viewer.composer.asking.is_empty();
+        });
+        div()
+            .absolute()
+            .bottom(px(footer as f32))
+            .left(px(left))
+            .right(px(right))
+            .px_3()
+            .pb_3()
+            .flex()
+            .justify_center()
+            .child(panel)
+            .child(gpui::canvas(move |bounds, window, cx| measure(&bounds, window, cx), |_, (), _, _| {})
+                .absolute()
+                .inset_0())
     }
 
     fn banner(&self) -> Option<String> {
@@ -2102,6 +2173,42 @@ impl Composer {
         row
     }
 
+    /// What the agent of terminal `id` waits for, if it does.
+    fn asks(&self, id: &str) -> Option<&Asking> {
+        self.asking.iter().find(|one| one.id == id)
+    }
+
+    /// Who the Prompt says is waiting: one that the prompt goes to, or else the first on the board.
+    fn first_asking(&self) -> Option<&Asking> {
+        self.targets.iter().find_map(|id| self.asks(id)).or(self.asking.first())
+    }
+
+    /// Whom the prompt answers, if it goes to nobody else.
+    fn answers(&self) -> Option<&str> {
+        let [target] = self.targets.as_slice() else { return None };
+        self.asks(target).map(|one| one.name.as_str())
+    }
+
+    fn asking_row(&self, one: &Asking, chrome: ChromeTextSize, cx: &Context<super::Viewer>) -> Div {
+        let more = self.asking.len() - 1;
+        let id = one.id.clone();
+        div().flex().flex_none().h(chrome.px(ASKING)).items_center().gap(px(6.)).pl(px(INSET)).text_size(chrome.px(13.))
+            .child(icons::NEEDS_YOU.draw(chrome.px(16.), STALE))
+            .child(div().flex_none().max_w(gpui::relative(0.3)).truncate().font_weight(gpui::FontWeight::MEDIUM).text_color(rgb(STALE))
+                .child(format!("{} asks:", one.name)))
+            .child(div().min_w_0().truncate().child(one.says.clone()))
+            .children((more > 0).then(|| div().flex_none().text_color(rgb(MUTED)).child(format!("+{more}"))))
+            .child(div().flex_1())
+            .child(small_button("Go to", chrome).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
+                    if viewer.press_panel(event, window, cx) {
+                        viewer.go_to_tile(None, &id, window, cx);
+                    }
+                }),
+            ))
+    }
+
     fn overflowing_chips(&self) -> bool {
         self.chip_overflow && self.tokens.len() > VISIBLE_CHIPS
     }
@@ -2141,10 +2248,8 @@ impl Composer {
             .gap_1()
             .h(chrome.px(20.))
             .px_2()
-            .rounded(px(6.))
-            .bg(rgb(TILE))
-            .border_1()
-            .border_color(rgb(HAIRLINE))
+            .rounded(px(4.))
+            .bg(rgb(RAISED))
             .text_size(chrome.px(11.))
             .child(div().min_w_0().truncate().child(token.label.clone()))
             .child(
@@ -2314,7 +2419,7 @@ impl Composer {
 
     /// Whether the bar has something to show while it lacks the keys.
     pub(super) fn in_use(&self) -> bool {
-        self.input.len() != 0 || !self.tokens.is_empty() || !self.targets.is_empty() || self.notice.is_some()
+        self.input.len() != 0 || !self.tokens.is_empty() || self.notice.is_some()
             || !self.inflight.is_empty() || self.approved.is_some()
     }
 
@@ -2337,7 +2442,7 @@ impl Composer {
                 .items
                 .iter()
                 .find(|item| item.id == *one)
-                .map(Item::label)
+                .map(|item| item.title.clone())
                 .unwrap_or_else(|| one.clone()),
             many => format!("{} terminals", many.len()),
         }
@@ -2672,11 +2777,14 @@ impl Composer {
         for index in approved.targets {
             let target = &ledger.targets[index].0;
             let submission = epoch.map(|_| submission_id());
-            let writes = self.items.iter().any(|item| item.id == *target && !item.takes_mentions);
+            let item = self.items.iter().find(|item| item.id == *target);
+            // An agent that waits takes the text as its answer, alone.
+            let answers = self.asks(target).is_some();
+            let writes = item.is_some_and(|item| !item.takes_mentions) && !answers;
             let staged = saved
                 .tokens
                 .iter()
-                .filter(|_| !writes)
+                .filter(|_| !writes && !answers)
                 .map(|token| {
                     let id = format!("men_{}", unique_tail());
                     (id, token.clone())
@@ -2692,6 +2800,9 @@ impl Composer {
                 &approved.created_at,
             );
             params["board"] = json!(saved.board.1);
+            if answers {
+                params["answer"] = json!(true);
+            }
             if !staged.is_empty() {
                 self.holds.push(Hold {
                     board: saved.board.clone(),
@@ -3554,23 +3665,27 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+fn small_button(label: impl Into<gpui::SharedString>, chrome: ChromeTextSize) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(RAISED))
+        .hover(|button| button.bg(rgb(HIGHLIGHT)))
+        .text_size(chrome.px(11.))
+        .text_color(rgb(INK))
+        .cursor_pointer()
+        .child(label.into())
+}
+
 fn action_button(
     label: impl Into<gpui::SharedString>,
     chrome: ChromeTextSize,
     cx: &Context<super::Viewer>,
     on: impl Fn(&mut super::Viewer, &mut Context<super::Viewer>) + 'static,
 ) -> Div {
-    div()
-        .flex_none()
-        .px_2()
-        .py(px(2.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(HAIRLINE))
-        .text_size(chrome.px(11.))
-        .text_color(rgb(INK))
-        .cursor_pointer()
-        .child(label.into())
+    small_button(label, chrome)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {

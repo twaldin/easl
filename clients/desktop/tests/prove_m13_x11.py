@@ -22,8 +22,8 @@ from prove_attention_x11 import AttentionWire
 import prove_m10_x11 as m10
 import prove_m11_x11 as m11
 import prove_m12_x11 as m12
-from prove_x11 import (config_dir, 
-    SIGNALS, TERMINAL_PROMPT, TILE_HEADER, LiveWire, PerfBoard, Window, cpu_ms, identical, interrupts,
+from prove_x11 import (
+    SIGNALS, TERMINAL_PROMPT, THEME, TILE_HEADER, LiveWire, PerfBoard, Window, cpu_ms, identical, interrupts,
     isolate, match, owned_terminal_board, owned_terminal_pid, record, require, rpc, sha256,
     software_display, terminal_damage, terminal_glyphs, until,
 )
@@ -32,7 +32,7 @@ HIDE = "ctrl+alt+y"
 FLASH = (191, 90, 242)
 RED = (255, 69, 58)
 BLUE = (10, 132, 255)
-BOARD = (8, 8, 8)
+BOARD, DOT = THEME["board"], THEME["gridDot"]
 GRID_WIDTHS = (1920, 2560)
 LONG_AUTHOR = "Extraordinarily long reviewer agent name that keeps going past the available title space"
 DROP = "Pending edit outcome unknown. · Queued strokes not saved."
@@ -40,7 +40,7 @@ PARTIAL = "Undone. Skipped 1 changed on the host."
 
 
 def footer(win):
-    return (275, win.canvas_height + 23, win.width - 8, win.height)
+    return (368, win.canvas_height + 23, win.width - 8, win.height)
 
 
 def crop_at(rect, pad=0):
@@ -64,7 +64,7 @@ def grid_pixels(image, crop, camera):
         period *= 2
     fraction = min(1, max(0, (period / 2 - 8) / 8)) if period > 40 * zoom else 0
     fade = fraction**2 * (3 - 2 * fraction)
-    fine_gray = round(BOARD[0] + (48 - BOARD[0]) * fade)
+    fine_gray = round(BOARD[0] + (DOT[0] - BOARD[0]) * fade)
     left, top, right, bottom = crop
     actual = image.crop(crop)
     expected = Image.new("RGB", actual.size, BOARD)
@@ -75,7 +75,7 @@ def grid_pixels(image, crop, camera):
     for row in range(math.floor((top - 1 - oy) / step), math.ceil((bottom + 1 - oy) / step) + 1):
         for col in range(math.floor((left - 1 - ox) / step), math.ceil((right + 1 - ox) / step) + 1):
             coarse = not fade or not (row % 2 or col % 2)
-            gray = 48 if coarse else fine_gray
+            gray = DOT[0] if coarse else fine_gray
             x, y = ox + col * step, oy + row * step
             sx, sy = math.floor(x + .5), math.floor(y + .5)
             dots.rectangle((sx - 1 - left, sy - 1 - top, sx - left, sy - top), fill=(gray,) * 3)
@@ -104,7 +104,8 @@ def prove_grid(proof):
         proof.home()
         camera = proof.camera
         viewport = PerfBoard(proof.initial.values())
-        crop = (4, 65, width - 4, 230)
+        # Below the toolbar's shadow.
+        crop = (4, 110, width - 4, 250)
 
         def lattice(label):
             return proof.shot(f"grid-{width}-{label}", lambda im: grid_pixels(im, crop, camera))
@@ -218,7 +219,7 @@ def prove_authors(proof, config, terminal, note, group, short, sessions):
         return result
 
     def set_scale(old, new):
-        key = "ctrl+alt+equal" if new > old else "ctrl+alt+minus"
+        key = m10.BIGGER if new > old else m10.SMALLER
         proof.press(key)
         win.canvas_height = win.height - round(44 * new / 100)
         proof.preference(config, "chrome-text-size", str(new))
@@ -246,7 +247,7 @@ def prove_authors(proof, config, terminal, note, group, short, sessions):
                     return marks(im, name)
 
                 proof.shot(f"{label}-escape", restored)
-    proof.press("ctrl+alt+0")
+    proof.press(m10.USUAL)
     proof.preference(config, "chrome-text-size", "100")
 
 
@@ -493,7 +494,7 @@ def prove_switch(proof, wire, other):
             im = capture()
             proof.tab_bounds(im, count=2, active=1)
             require(identical(im.crop(destination_title), live.crop(destination_title)), "destination note is not live")
-            m12.palette_pixels(proof, im)
+            require(match(im.getpixel((win.width // 2 - 100, 31)), "floating"), "the board has no toolbar")
             return time.monotonic(), im
 
         switched, other_frame = until("destination live with origin's reply held", win.process, switched_live, interval=.006)
@@ -634,7 +635,7 @@ def prove_partial_undo(proof, rects):
 def prove_empty_prompt(proof, config):
     win = proof.window
     for scale in m10.LEVELS[1:]:
-        proof.press("ctrl+alt+equal")
+        proof.press(m10.BIGGER)
         proof.preference(config, "chrome-text-size", str(scale))
     win.canvas_height = win.height - 66
     proof.surface("empty-notice-roomy-control", (16, 45, 550, 200), "Board is empty")
@@ -645,12 +646,11 @@ def prove_empty_prompt(proof, config):
     proof.move((5, 150))
 
     def no_overlap(im):
-        dock = (12, proof.view(im), win.width - 12, win.canvas_height - 8)
-        m11.words(im, (dock[0], dock[1], dock[2], dock[1] + 50), "Prompt")
-        m11.words(im, dock, "Overlap check")
+        dock = proof.dock(im)
+        m11.words(im, proof.in_dock(im), "Overlap check")
         above = (0, 0, win.width, dock[1])
-        toolbar_top = (200, 0, win.width - 200, min(68, dock[1]))
-        bar = m12.surface_box(im, toolbar_top, "panel")
+        toolbar_top = (200, 0, win.width - 200, min(90, dock[1]))
+        bar = m12.surface_box(im, toolbar_top, "floating")
         notice = m12.surface_box(im, (20, 12, 400, dock[1]), "body")
         lines = list(m10.text_lines(im, above))
         if notice:
@@ -666,7 +666,7 @@ def prove_empty_prompt(proof, config):
 
     proof.shot("empty-prompt-150-960x300", no_overlap)
     proof.press("ctrl+a", "BackSpace", "Escape")
-    proof.press("ctrl+alt+0")
+    proof.press(m10.USUAL)
     proof.preference(config, "chrome-text-size", "100")
 
 
@@ -756,7 +756,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     xinput = shutil.which("xinput")
     require(xinput, "M13 needs xinput in PATH to record raw moves, as in the M10 replay")
     config = box.home / "desktop-config"
-    config_dir(config)
+    m10.chrome_config(config)
     bin_dir = box.home / ".local/bin"
     bin_dir.mkdir(parents=True)
     (bin_dir / "zmx").symlink_to(zmx)

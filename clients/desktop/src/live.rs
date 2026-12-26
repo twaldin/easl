@@ -596,6 +596,21 @@ pub fn spawn_prompt(link: Link) -> (PromptLink, impl Future<Output = ()> + Send)
     (PromptLink { commands: send }, worker)
 }
 
+/// Writes `edits` to `board` on a link of their own, for a window that is gone, one after another.
+pub async fn write_edits(link: Link, board: String, opening: String, edits: Vec<Edit>) {
+    let (prompt, worker) = spawn_prompt(link);
+    let writes = async {
+        for edit in edits {
+            let Ok((method, line)) = super::edit_request(&edit, &board, &opening) else { continue };
+            if let Ok(mut request) = serde_json::from_slice::<serde_json::Value>(&line) {
+                let params = request["params"].take();
+                let _ = prompt.call("last-edit".into(), method.into(), params, Duration::from_secs(3)).await;
+            }
+        }
+    };
+    smol::future::or(writes, worker).await;
+}
+
 async fn prompt_session(
     link: &Link,
     commands: Receiver<PromptCommand>,
@@ -1607,7 +1622,7 @@ impl Follow<'_> {
             submission.reply.resolve(Err(TransportError::Unscoped));
             return Ok(());
         }
-        let request = match answer_request(&submission.write, scope) {
+        let request = match answer_request(&submission.write, &submission.step, scope) {
             Ok(request) => request,
             Err(error) => {
                 submission.reply.resolve(Err(error));
@@ -2722,7 +2737,7 @@ mod tests {
                         note: None,
                         confidence: None,
                         epoch: scene.epoch,
-                    })
+                    }, crate::QuestionStep { viewer: "vw_a".into(), step: 1 })
                     .await;
                 assert!(
                     matches!(attempt, Err(TransportError::Unsent)),

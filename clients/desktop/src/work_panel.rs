@@ -4,14 +4,16 @@
 use super::attention::{Item, Landing, Reason};
 use super::board_tabs::BoardKey;
 use super::drawing_toolbar::Tip;
+use super::icons::{self, Icon};
+use super::style::{control, icon_button};
 use super::{
-    Availability, ChromeTextSize, Viewer, ask_index, content_links::{resolved, web}, ellipse, image_tiles, nav_history, paint,
-    pixels, short_line, stroke, xy,
+    Availability, ChromeTextSize, Viewer, ask_index, content_links::{resolved, web}, image_tiles, nav_history, pixels,
+    short_line, xy,
 };
 use crate::answering::Place;
 use crate::clipboard;
 use crate::palette::{
-    ACCENT, ASK, DONE, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MARKED, MUTED, OUTLINE, PANEL, RAISED, STALE, TILE,
+    ACCENT, ASK, DONE, ERROR, FLOATING, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MARKED, MUTED, OUTLINE, PANEL, RAISED, STALE, TILE,
     rgb,
 };
 use crate::settings::{self, Settings, Side, WorkPanel};
@@ -19,8 +21,8 @@ use easl_desktop::{
     Frame, Kind, Link, WorkAct, WorkFeed, WorkItem, WorkSection, WorkState, WorkUpdate, follow_work, image_original,
 };
 use gpui::{
-    AnyElement, Canvas, Context, Div, FontWeight, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels,
-    RenderImage, SharedString, Stateful, Task, Window, canvas, div, list, point, prelude::*, px,
+    AnyElement, Context, Div, FontWeight, ListAlignment, ListState, MouseButton, MouseDownEvent, RenderImage,
+    SharedString, Stateful, Task, Window, canvas, div, list, prelude::*, px,
 };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender};
@@ -41,7 +43,14 @@ const SAVED: Duration = Duration::from_secs(5);
 /// How far into the panel its edge can be taken hold of.
 const EDGE: f64 = 4.;
 const PICTURE_HEIGHT: f32 = 180.;
+/// A picture beside its row, before the row is highlighted.
+const THUMB: [f32; 2] = [72., 45.];
+/// The most pictures kept, by how they show, and the most thumbs read at once.
 const PICTURES: usize = 8;
+const THUMBS: usize = 64;
+const READS: usize = 2;
+/// The side of a row's mark, and where its text starts.
+const MARK: f32 = 16.;
 /// The most buttons for a row's own actions.
 const ACTIONS: usize = 3;
 
@@ -85,6 +94,7 @@ struct Running {
 struct Picture {
     link: Link,
     path: SharedString,
+    thumb: bool,
     /// None until it is read, and then None if it cannot be shown.
     image: Option<Option<Arc<RenderImage>>>,
     _cancel: Receiver<()>,
@@ -171,10 +181,24 @@ fn color(state: WorkState) -> u32 {
     match state {
         WorkState::NeedsYou => STALE,
         WorkState::Failed => ERROR,
-        WorkState::Ready | WorkState::Done => DONE,
-        WorkState::Working => INK,
-        WorkState::Waiting | WorkState::Idle => MUTED,
+        WorkState::Ready => DONE,
+        WorkState::Working => ACCENT,
+        // What is over steps back, for what is not to stand out.
+        WorkState::Waiting | WorkState::Done | WorkState::Idle => MUTED,
     }
+}
+
+/// Whether a row's mark says its `status` already.
+fn shown(state: WorkState, status: &str) -> bool {
+    let words: &[&str] = match state {
+        WorkState::Working => &["running", "working"],
+        WorkState::Waiting => &["waiting"],
+        WorkState::Done => &["done"],
+        WorkState::Failed => &["failed"],
+        WorkState::Idle => &["idle"],
+        WorkState::NeedsYou | WorkState::Ready => &[],
+    };
+    words.iter().any(|word| status.eq_ignore_ascii_case(word))
 }
 
 fn now() -> i64 {
@@ -273,7 +297,10 @@ fn build(boards: &[Board<'_>], work: &HostWork, prefs: &WorkPanel, now: i64, ans
         .collect();
     let mut agents: Vec<_> = boards
         .iter()
-        .flat_map(|board| board.agents.iter().map(move |agent| own(board, agent, Spot::Tile, color(agent.state))))
+        .flat_map(|board| board.agents.iter().map(move |agent| {
+            // An agent is done until its person has seen what it did.
+            own(board, agent, Spot::Tile, if agent.state == WorkState::Done { DONE } else { color(agent.state) })
+        }))
         .collect();
     let (mut waiting, mut listed) = (needs.len(), agents.len());
 
@@ -381,7 +408,8 @@ impl Shown<'_> {
                 .filter(|project| **project != item.title && Some(project.as_ref()) != parent
                     && ![&item.status, &item.detail].contains(&&Some((*project).clone())));
             let mut about = String::new();
-            for part in [item.status.as_ref(), item.detail.as_ref(), project].into_iter().flatten() {
+            let status = item.status.as_ref().filter(|status| !shown(item.state, status));
+            for part in [status, item.detail.as_ref(), project].into_iter().flatten() {
                 if !about.is_empty() {
                     about.push_str("  ·  ");
                 }
@@ -432,6 +460,8 @@ pub(super) struct Work {
     /// it was drawn.
     reveal: Cell<u8>,
     list: ListState,
+    /// The tiles of the shown board that had a row in view when the list was last drawn.
+    in_view: Vec<SharedString>,
     hosts: HashMap<Link, HostWork>,
     running: Option<Running>,
     tickets: u64,
@@ -457,6 +487,7 @@ impl Default for Work {
             button: None,
             reveal: Cell::new(0),
             list: ListState::new(0, ListAlignment::Top, px(120.)),
+            in_view: Vec::new(),
             hosts: HashMap::new(),
             running: None,
             tickets: 0,
@@ -497,6 +528,22 @@ impl Work {
             Line::Row(row) => Some(row),
             _ => None,
         }
+    }
+
+    /// Whether the open panel has a row in view for the tile `id` of the shown board.
+    pub(super) fn shows(&self, id: &str) -> bool {
+        self.open && self.in_view.iter().any(|shown| shown == id)
+    }
+
+    /// The tiles of the shown board with a row in view, now that the list is laid out.
+    fn tiles_in_view(&self) -> Vec<SharedString> {
+        let bottom = self.list.viewport_bounds().bottom();
+        self.lines.iter().enumerate().filter_map(|(at, line)| match line {
+            Line::Row(Row { spot: Spot::Ask(None) | Spot::Tile(None), item, .. }) => {
+                item.object.clone().filter(|_| self.list.bounds_for_item(at).is_some_and(|row| row.bottom() <= bottom))
+            }
+            _ => None,
+        }).collect()
     }
 
     /// The highlight of the shown board's asks moved to `id`.
@@ -654,68 +701,16 @@ fn unfolds(item: &WorkItem) -> bool {
     !item.steps.is_empty() || item.image.is_some() || item.video.is_some()
 }
 
-#[derive(Clone, Copy)]
-enum Icon {
-    State(WorkState),
-    Fold(bool),
-    Up,
-    Down,
-    Hide,
-    Show,
-    Play,
-}
-
-/// `icon` in a square of `side`.
-fn glyph(icon: Icon, side: Pixels, color: u32) -> Canvas<()> {
-    canvas(|_, _, _| {}, move |bounds, (), window, _| {
-        let half = side / 2.;
-        let center = bounds.center();
-        let at = |[x, y]: [f32; 2]| center + point(half * (x - 1.), half * (y - 1.));
-        let round = |builder, size: f32| ellipse(builder, at([1. - size, 1. - size]), [f32::from(side) * size; 2], 0.);
-        let width = f32::from(side) * 0.17;
-        let lines: &[&[[f32; 2]]] = match icon {
-            Icon::State(WorkState::NeedsYou) => return paint(window, round(gpui::PathBuilder::fill(), 0.94).build(), color),
-            Icon::State(WorkState::Idle) => return paint(window, round(gpui::PathBuilder::fill(), 0.42).build(), color),
-            Icon::State(WorkState::Waiting) => return paint(window, round(stroke(width), 0.8).build(), color),
-            Icon::State(WorkState::Working) => {
-                let on = |turn: f32| {
-                    let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
-                    at([1. + 0.8 * sin, 1. - 0.8 * cos])
-                };
-                let mut path = stroke(width);
-                path.move_to(on(0.));
-                path.arc_to(point(half * 0.8, half * 0.8), px(0.), true, true, on(0.7));
-                return paint(window, path.build(), color);
-            }
-            Icon::State(WorkState::Ready) => {
-                let mut path = gpui::PathBuilder::fill();
-                path.add_polygon(&[[1., 0.], [2., 1.], [1., 2.], [0., 1.]].map(at), true);
-                return paint(window, path.build(), color);
-            }
-            Icon::Play => {
-                let mut path = gpui::PathBuilder::fill();
-                path.add_polygon(&[[0.45, 0.2], [1.75, 1.], [0.45, 1.8]].map(at), true);
-                return paint(window, path.build(), color);
-            }
-            Icon::State(WorkState::Done) => &[&[[0.1, 1.05], [0.75, 1.65], [1.9, 0.35]]],
-            Icon::State(WorkState::Failed) => &[&[[0.25, 0.25], [1.75, 1.75]], &[[1.75, 0.25], [0.25, 1.75]]],
-            Icon::Fold(true) => &[&[[0.65, 0.3], [1.35, 1.], [0.65, 1.7]]],
-            Icon::Fold(false) | Icon::Down => &[&[[0.3, 0.65], [1., 1.35], [1.7, 0.65]]],
-            Icon::Up => &[&[[0.3, 1.35], [1., 0.65], [1.7, 1.35]]],
-            Icon::Hide => &[&[[0.3, 1.], [1.7, 1.]]],
-            Icon::Show => &[&[[0.3, 1.], [1.7, 1.]], &[[1., 0.3], [1., 1.7]]],
-        };
-        let mut path = stroke(width);
-        for line in lines {
-            path.move_to(at(line[0]));
-            for &to in &line[1..] {
-                path.line_to(at(to));
-            }
-        }
-        paint(window, path.build(), color);
-    })
-    .flex_none()
-    .size(side)
+fn icon(state: WorkState) -> Icon {
+    match state {
+        WorkState::NeedsYou => icons::NEEDS_YOU,
+        WorkState::Failed => icons::FAILED,
+        WorkState::Working => icons::WORKING,
+        WorkState::Waiting => icons::WAITING,
+        WorkState::Ready => icons::READY,
+        WorkState::Done => icons::CHECK,
+        WorkState::Idle => icons::IDLE,
+    }
 }
 
 impl Viewer {
@@ -993,7 +988,7 @@ impl Viewer {
         cx.notify();
     }
 
-    fn go_to_tile(&mut self, board: Option<BoardKey>, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn go_to_tile(&mut self, board: Option<BoardKey>, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(board) = board {
             return self.land_on_tab(board, Landing::Tile(id.to_owned()), window, cx);
         }
@@ -1013,7 +1008,9 @@ impl Viewer {
         &self, scene: &easl_desktop::Scene, id: &str, camera: easl_desktop::Camera, window: &Window,
     ) -> Option<easl_desktop::Camera> {
         let object = scene.object(id).filter(|object| object.drawable_frame().is_some())?;
-        nav_history::present(camera, scene, object, self.navigation_viewport(window), true)
+        let mut viewport = self.viewport(window);
+        viewport.h = (viewport.h - self.composer_dock_height_on(Some(scene))).max(0.);
+        nav_history::present(camera, scene, object, viewport, true)
     }
 
     fn press_work(&mut self, key: SharedString, button: Button, cx: &mut Context<Self>) {
@@ -1043,8 +1040,9 @@ impl Viewer {
         }
     }
 
-    /// A press in the panel puts the keyboard there. Says whether it was one that the panel takes.
-    fn press_panel(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// A press in the panel, or on what stands for one of its rows, takes the keyboard off the board. Says
+    /// whether it was one to act on.
+    pub(super) fn press_panel(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         cx.stop_propagation();
         cx.notify();
         let overlay = std::mem::take(&mut self.overlay_click);
@@ -1146,6 +1144,13 @@ impl Viewer {
                     viewer.work.sizing = Some((event.position.x.into(), viewer.work.prefs.width.clamp(MIN_WIDTH, MAX_WIDTH)));
                 }
             }));
+        let look = cx.listener(|viewer: &mut Viewer, _: &(), window, _| {
+            let shown = viewer.work.tiles_in_view();
+            if viewer.work.in_view != shown {
+                viewer.work.in_view = shown;
+                window.request_animation_frame();
+            }
+        });
         div()
             .absolute()
             .top_0()
@@ -1161,13 +1166,15 @@ impl Viewer {
             }))
             .child(
                 // The list gives a line no more width than it asks for.
-                list(self.work.list.clone(), cx.processor(|viewer, line, _, cx| {
+                list(self.work.list.clone(), cx.processor(|viewer, line, window, cx| {
+                    viewer.show_thumb(line, window, cx);
                     div().w_full().flex().flex_col().child(viewer.work_line(line, cx)).into_any_element()
                 }))
                     .flex_1()
                     .min_h_0()
                     .pb(px(12.)),
             )
+            .child(canvas(move |_, window, cx| look(&(), window, cx), |_, (), _, _| {}).absolute().size_0())
             .child(edge)
     }
 
@@ -1182,20 +1189,22 @@ impl Viewer {
                 .gap(px(8.))
                 .px(px(12.))
                 .pt(px(8.))
-                .child(mark_box(chrome.px(15.)).child(glyph(Icon::State(WorkState::Failed), chrome.px(8.), ERROR)))
+                .child(icons::FAILED.draw(chrome.px(MARK), ERROR))
                 .child(div().min_w_0().text_color(rgb(ERROR)).child(problem.clone()))
                 .into_any_element(),
-            Some(Line::More(count)) => small(div(), chrome).pl(px(32.)).py(px(2.)).child(format!("{count} more")).into_any_element(),
+            Some(Line::More(count)) => {
+                small(div(), chrome).pl(px(12.) + chrome.px(MARK) + px(8.)).py(px(4.)).child(format!("{count} more")).into_any_element()
+            }
             Some(Line::Hidden(sections)) => div()
                 .flex()
                 .flex_wrap()
                 .gap(px(6.))
                 .px(px(12.))
-                .pt(px(16.))
+                .pt(px(20.))
                 .children(sections.iter().enumerate().map(|(index, (id, title))| {
                     let id = id.clone();
                     small(button(("work-hidden", index), chrome), chrome)
-                        .child(glyph(Icon::Show, chrome.px(8.), MUTED))
+                        .child(icons::PLUS.draw(chrome.px(12.), MUTED))
                         .child(title.clone())
                         .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
                             if viewer.press_panel(event, window, cx) {
@@ -1214,8 +1223,7 @@ impl Viewer {
         let first = !self.work.lines[..line].iter().any(|line| matches!(line, Line::Head(_)));
         let tool = |id: &'static str, icon, act: fn(&mut Viewer, &str, &mut Context<Viewer>)| {
             let section = head.id.clone();
-            button((id, line), chrome).w(chrome.px(20.)).px_0().justify_center()
-                .child(glyph(icon, chrome.px(8.), INK))
+            icon_button((id, line), icon, false, 22., chrome)
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
                     if viewer.press_panel(event, window, cx) {
                         act(viewer, &section, cx);
@@ -1223,25 +1231,27 @@ impl Viewer {
                 }))
         };
         let key = head.id.clone();
+        let needs = head.id == NEEDS && head.total > 0;
         div()
             .id(("work-head", line))
             .group("work-head")
             .relative()
             .mx(px(6.))
-            .mt(px(if first { 6. } else { 10. }))
+            .mt(px(if first { 6. } else { 14. }))
             .mb(px(2.))
             .px(px(6.))
             .h(chrome.px(26.))
-            .rounded(px(6.))
+            .rounded(control())
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(6.))
             .cursor_pointer()
-            .when(focused, |row| row.bg(rgb(RAISED)))
-            .child(mark_box(chrome.px(26.)).child(glyph(Icon::Fold(head.folded), chrome.px(8.), MUTED)))
-            .child(
-                div().text_size(chrome.px(12.)).font_weight(FontWeight::SEMIBOLD).truncate().child(head.title.clone()),
-            )
+            .text_size(chrome.px(12.))
+            .text_color(rgb(if needs { INK } else { MUTED }))
+            .when(focused, |row| row.bg(rgb(HIGHLIGHT)))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(head.title.clone()))
+            .child(div().flex_none().text_color(rgb(MUTED)).child(head.total.to_string()))
+            .children(head.folded.then(|| icons::RIGHT.draw(chrome.px(14.), MUTED)))
             .children(head.error.as_ref().map(|(error, since)| {
                 let error = error.clone();
                 small(div(), chrome)
@@ -1249,31 +1259,28 @@ impl Viewer {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(4.))
                     .text_color(rgb(ERROR))
-                    .child(glyph(Icon::State(WorkState::Failed), chrome.px(8.), ERROR))
+                    .child(icons::FAILED.draw(chrome.px(12.), ERROR))
                     .child(since.clone())
-                    .tooltip(move |_, cx| cx.new(|_| Tip(error.clone(), chrome.px(11.))).into())
+                    .tooltip(move |_, cx| cx.new(|_| Tip(error.clone(), chrome.px(12.))).into())
             }))
-            .child(div().flex_1())
-            .child(small(div(), chrome).flex_none().child(head.total.to_string()))
             .child(
-                over(RAISED)
+                over(HIGHLIGHT)
+                    .right_0()
+                    .rounded_r(control())
+                    .gap_0()
                     .group_hover("work-head", |tools| tools.visible())
-                    .when(!first, |tools| tools.child(tool("work-up", Icon::Up, |viewer, id, cx| viewer.move_section(id, true, cx))))
-                    .when(!last, |tools| tools.child(tool("work-down", Icon::Down, |viewer, id, cx| viewer.move_section(id, false, cx))))
-                    .child(tool("work-hide", Icon::Hide, |viewer, id, cx| viewer.toggle_in(Listed::Hidden, id, cx))),
+                    .when(!first, |tools| tools.child(tool("work-up", icons::UP, |viewer, id, cx| viewer.move_section(id, true, cx))))
+                    .when(!last, |tools| tools.child(tool("work-down", icons::DOWN, |viewer, id, cx| viewer.move_section(id, false, cx))))
+                    .child(tool("work-hide", icons::CLOSE, |viewer, id, cx| viewer.toggle_in(Listed::Hidden, id, cx))),
             )
-            .hover(|row| row.bg(rgb(RAISED)))
+            .hover(|row| row.bg(rgb(HIGHLIGHT)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
                 if viewer.press_panel(event, window, cx) {
                     viewer.toggle_in(Listed::Folded, &key, cx);
                 }
             }))
-    }
-
-    fn mark(state: WorkState, color: u32, side: Pixels) -> Div {
-        div().flex_none().size(side).child(glyph(Icon::State(state), side, color))
     }
 
     fn work_row(&self, line: usize, row: &Row, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1293,18 +1300,17 @@ impl Viewer {
             .mx(px(6.))
             .pl(px(6. + 16. * f32::from(row.depth)))
             .pr(px(6.))
-            .py(px(5.))
-            .rounded(px(6.))
+            .rounded(control())
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
                 viewer.press_row(key.clone(), event, window, cx);
             }));
         if let Some(ask) = ask {
             return frame
-                .my(px(4.))
-                .p(px(10.))
+                .mb(px(2.))
+                .p(px(12.))
                 .border_1()
-                .border_color(rgb(if typing { FOCUS_RING } else { HAIRLINE }))
+                .border_color(rgb(if typing { FOCUS_RING } else { TILE }))
                 .bg(rgb(TILE))
                 .child(self.question_card(ask, Place::Panel, cx));
         }
@@ -1315,46 +1321,67 @@ impl Viewer {
         let unfolded = group && self.work.prefs.unfolded.iter().any(|key| *key == row.key);
         let (state, mark) = if pending.is_some() { (WorkState::Working, INK) } else { (item.state, row.color) };
         let opened = focused && unfolds(item);
-        let quiet = item.state == WorkState::Idle || pending.is_some();
-        let count = group.then(|| leaves(&item.items).to_string());
-        let two = !row.about.is_empty() || refused.is_some();
+        let needs = item.state == WorkState::NeedsYou;
+        let quiet = matches!(item.state, WorkState::Done | WorkState::Idle) || pending.is_some();
+        let picture = item.image.is_some() || item.video.is_some();
+        // What waits for its user, or is there to be looked at, has room for all it says. Any other row is one line.
+        let roomy = needs || picture || focused || refused.is_some();
+        let two = roomy && (!row.about.is_empty() || refused.is_some());
         // A press on a button moves no row: what its row waits for shows in the place of the time.
         let end = pending.map_or_else(|| row.time.clone(), |(_, label)| format!("{label}…").into());
+        let end = || (!end.is_empty()).then(|| small(div(), chrome).flex_none().child(end.clone()));
         let text = div()
             .flex_1()
             .min_w_0()
             .child(
                 div()
                     .flex()
-                    .items_center()
                     .gap(px(8.))
                     .text_size(chrome.px(13.))
                     .line_height(chrome.px(18.))
                     .text_color(rgb(if quiet { MUTED } else { INK }))
-                    .child(div().flex_1().min_w_0().when(!focused, |title| title.truncate()).child(item.title.clone()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .when(needs, |title| title.font_weight(FontWeight::MEDIUM))
+                            .map(|title| match (focused, roomy) {
+                                (true, _) => title.flex_1(),
+                                (false, true) => title.flex_1().line_clamp(2),
+                                (false, false) => title.truncate(),
+                            })
+                            .child(item.title.clone()),
+                    )
+                    .when(!roomy, |line| {
+                        line.child(
+                            div().flex_1().truncate().text_size(chrome.px(12.)).text_color(rgb(MUTED))
+                                .when(!row.about.is_empty(), |about| about.min_w(chrome.px(88.)))
+                                .child(row.about.clone()),
+                        )
+                    })
                     .children(item.progress.filter(|progress| progress.total > 0).map(|progress| {
                         let part = (progress.done as f32 / progress.total as f32).clamp(0., 1.);
                         small(div(), chrome).flex().flex_none().items_center().gap(px(6.))
-                            .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(rgb(HIGHLIGHT))
+                            .child(div().w(px(32.)).h(px(3.)).rounded_full().bg(rgb(HIGHLIGHT))
                                 .child(div().h_full().w(gpui::relative(part)).rounded_full().bg(rgb(MUTED))))
                             .child(format!("{}/{}", progress.done, progress.total))
                     }))
-                    .children(count.map(|count| {
-                        small(div(), chrome).flex_none().flex().items_center().gap(px(6.)).child(count)
-                            .child(glyph(Icon::Fold(!unfolded), chrome.px(7.), MUTED))
+                    .children(group.then(|| {
+                        small(div(), chrome).flex_none().flex().items_center().gap(px(2.)).child(leaves(&item.items).to_string())
+                            .child((if unfolded { icons::DOWN } else { icons::RIGHT }).draw(chrome.px(14.), MUTED))
                     }))
-                    .when(!two && !end.is_empty(), |line| line.child(small(div(), chrome).flex_none().child(end.clone()))),
+                    .children((!two).then(end).flatten().map(|end| end.line_height(chrome.px(18.)))),
             )
             .when(two, |text| {
                 text.child(
                     small(div(), chrome)
                         .flex()
                         .gap(px(8.))
+                        .pt(px(1.))
                         .child(match refused {
                             Some(refused) => div().flex_1().min_w_0().truncate().text_color(rgb(ERROR)).child(refused.clone()),
                             None => div().flex_1().min_w_0().when(!focused, |about| about.truncate()).child(row.about.clone()),
                         })
-                        .child(div().flex_none().child(end)),
+                        .children(end()),
                 )
             })
             .when(opened, |text| text.children(self.work_details(item, cx)));
@@ -1375,12 +1402,27 @@ impl Viewer {
                     }))
             }).collect::<Vec<_>>()
         }).filter(|buttons| !buttons.is_empty());
+        let ground = if typing { HIGHLIGHT } else if focused || needs { TILE } else { PANEL };
+        // The highlighted row shows its picture whole, below its text.
+        let thumb = self.picture(item, true);
+        let shows = item.video.is_some() || item.image.is_some() && !thumb.is_some_and(|thumb| matches!(thumb.image, Some(None)));
+        let thumb = (shows && !focused).then(|| {
+            div().flex_none().w(chrome.px(THUMB[0])).h(chrome.px(THUMB[1])).relative().rounded(px(4.)).overflow_hidden().bg(rgb(RAISED))
+                .border_1().border_color(rgb(HAIRLINE))
+                .children(image_of(thumb, gpui::ObjectFit::Cover))
+                .when(item.video.is_some(), |thumb| thumb.child(play(chrome, 20.)))
+        });
         frame
             .flex()
             .gap(px(8.))
-            .when(focused, |row| row.bg(rgb(if typing { RAISED } else { TILE })))
-            .hover(|row| row.bg(rgb(RAISED)))
-            .child(mark_box(chrome.px(18.)).child(Self::mark(state, mark, chrome.px(8.))))
+            .mb(px(if roomy { 2. } else { 0. }))
+            .py(px(if needs { 8. } else if roomy { 6. } else { 4. }))
+            .when(ground != PANEL, |row| row.bg(rgb(ground)))
+            .hover(|row| row.bg(rgb(HIGHLIGHT)))
+            .map(|row| match thumb {
+                Some(thumb) => row.child(thumb),
+                None => row.child(div().h(chrome.px(18.)).flex().items_center().child(icon(state).draw(chrome.px(MARK), mark))),
+            })
             .map(|row| match buttons {
                 None => row.child(text),
                 // The highlighted row shows all of its text, which buttons over it would hide.
@@ -1388,7 +1430,7 @@ impl Viewer {
                     row.child(text.child(div().pt(px(6.)).pb(px(2.)).flex().flex_wrap().gap(px(4.)).children(buttons)))
                 }
                 Some(buttons) => row.child(text).child(
-                    over(RAISED).group_hover("work-row", |tools| tools.visible()).children(buttons),
+                    over(HIGHLIGHT).group_hover("work-row", |tools| tools.visible()).children(buttons),
                 ),
             })
     }
@@ -1408,7 +1450,7 @@ impl Viewer {
                     .into_any_element(),
             );
         }
-        let picture = self.picture(item);
+        let picture = self.picture(item, false);
         // Its place is kept while it is read. One that is not there leaves it.
         let shows = item.image.is_some() && !picture.is_some_and(|picture| matches!(picture.image, Some(None)));
         if let Some(path) = item.video.as_ref().or(item.image.as_ref().filter(|_| shows)).cloned() {
@@ -1420,18 +1462,15 @@ impl Viewer {
                 }
             });
             let shown = if shows {
-                div().h(chrome.px(PICTURE_HEIGHT)).children(image_of(picture))
+                // Its thumb stands in for it until it is read.
+                let thumb = image_of(self.picture(item, true), gpui::ObjectFit::Contain);
+                div().h(chrome.px(PICTURE_HEIGHT)).children(image_of(picture, gpui::ObjectFit::Contain).or(thumb))
             } else {
                 div().h(chrome.px(40.))
             };
             parts.push(
-                shown.mt(px(6.)).relative().w_full().rounded(px(6.)).bg(rgb(HIGHLIGHT)).overflow_hidden()
-                    .when(item.video.is_some(), |shown| {
-                        shown.child(div().absolute().inset_0().flex().items_center().justify_center().child(
-                            div().size(chrome.px(28.)).rounded_full().bg(rgb(PANEL)).flex().items_center().justify_center()
-                                .child(glyph(Icon::Play, chrome.px(11.), INK)),
-                        ))
-                    })
+                shown.mt(px(8.)).relative().w_full().rounded(px(4.)).bg(rgb(PANEL)).overflow_hidden()
+                    .when(item.video.is_some(), |shown| shown.child(play(chrome, 32.)))
                     .on_mouse_down(MouseButton::Left, open)
                     .into_any_element(),
             );
@@ -1440,31 +1479,50 @@ impl Viewer {
     }
 
     /// What has been read of `item`'s picture. A path that is not whole counts from the folder of the board shown.
-    fn picture(&self, item: &WorkItem) -> Option<&Picture> {
+    fn picture(&self, item: &WorkItem, thumb: bool) -> Option<&Picture> {
         let path = resolved(item.image.as_ref()?, &self.scene.as_ref()?.root);
         let link = self.live.as_ref()?.link();
-        self.work.pictures.iter().find(|picture| picture.path == *path && picture.link == *link)
+        self.work.pictures.iter().find(|picture| picture.thumb == thumb && picture.path == *path && picture.link == *link)
     }
 
     /// Reads the picture of the highlighted row, if it has one that is not there yet.
     fn show_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(live), Some(scene)) = (&self.live, &self.scene) else { return };
-        let Some(row) = self.work.cursor.as_deref().and_then(|key| self.work.row(key)) else { return };
-        let Some(path) = &row.item.image else { return };
-        if self.picture(&row.item).is_some() {
+        let row = self.work.cursor.as_deref().and_then(|key| self.work.row(key));
+        if let Some(item) = row.map(|row| row.item.clone()) {
+            self.read_picture(&item, false, window, cx);
+        }
+    }
+
+    /// Reads the thumb of a line that shows. Whichever finds others being read asks again once one of them is there,
+    /// as that draws the panel.
+    fn show_thumb(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Line::Row(row)) = self.work.lines.get(line)
+            && row.item.image.is_some()
+            && self.work.pictures.iter().filter(|picture| picture.thumb && picture.image.is_none()).count() < READS
+        {
+            let item = row.item.clone();
+            self.read_picture(&item, true, window, cx);
+        }
+    }
+
+    fn read_picture(&mut self, item: &WorkItem, thumb: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(live), Some(scene), Some(path)) = (&self.live, &self.scene, &item.image) else { return };
+        if self.picture(item, thumb).is_some() {
             return;
         }
         let (path, link) = (SharedString::from(resolved(path, &scene.root).into_owned()), live.link().clone());
-        if self.work.pictures.len() == PICTURES {
-            let old = self.work.pictures.remove(0);
-            if let Some(image) = old.image.flatten() {
-                let _ = window.drop_image(image);
-            }
+        let kept = self.work.pictures.iter().filter(|picture| picture.thumb == thumb).count();
+        if kept == if thumb { THUMBS } else { PICTURES }
+            && let Some(oldest) = self.work.pictures.iter().position(|picture| picture.thumb == thumb)
+            && let Some(image) = self.work.pictures.remove(oldest).image.flatten()
+        {
+            let _ = window.drop_image(image);
         }
-        let side = Frame { x: 0., y: 0., w: f64::from(self.work.prefs.width), h: f64::from(PICTURE_HEIGHT) };
+        // A thumb fills its place, so its longer side can reach past it.
+        let [w, h] = if thumb { THUMB.map(|side| f64::from(side) * 1.5) } else { [self.work.prefs.width, PICTURE_HEIGHT].map(f64::from) };
         // It can be anywhere on the host, not only in the board's folder.
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned() + "/";
-        let (tier, svg) = (image_tiles::tier(side, window.scale_factor()), cx.svg_renderer());
+        let (tier, svg) = (image_tiles::tier(Frame { x: 0., y: 0., w, h }, window.scale_factor()), cx.svg_renderer());
         let (canceled, cancel) = channel::bounded::<()>(1);
         let read = cx.background_executor().spawn({
             let (link, path) = (link.clone(), path.clone());
@@ -1472,11 +1530,12 @@ impl Viewer {
                 image_original(&link, &folder, &path, tier, &svg, async { canceled.closed().await }).await.ok().flatten()
             }
         });
-        self.work.pictures.push(Picture { link: link.clone(), path: path.clone(), image: None, _cancel: cancel });
+        self.work.pictures.push(Picture { link: link.clone(), path: path.clone(), thumb, image: None, _cancel: cancel });
         cx.spawn(async move |this, cx| {
             let image = read.await.map(|preview| preview.image);
             let _ = this.update(cx, |viewer, cx| {
-                if let Some(picture) = viewer.work.pictures.iter_mut().find(|picture| picture.path == path && picture.link == link) {
+                let read = |picture: &&mut Picture| picture.thumb == thumb && picture.path == path && picture.link == link;
+                if let Some(picture) = viewer.work.pictures.iter_mut().find(read) {
                     picture.image = Some(image);
                     cx.notify();
                 }
@@ -1508,17 +1567,21 @@ impl Viewer {
     }
 }
 
-fn image_of(picture: Option<&Picture>) -> Option<AnyElement> {
+fn image_of(picture: Option<&Picture>, fit: gpui::ObjectFit) -> Option<AnyElement> {
     let image = picture?.image.as_ref()?.clone()?;
-    Some(gpui::img(gpui::ImageSource::Render(image)).size_full().object_fit(gpui::ObjectFit::Contain).into_any_element())
+    Some(gpui::img(gpui::ImageSource::Render(image)).size_full().object_fit(fit).into_any_element())
+}
+
+/// Says over a picture that it is of a video.
+fn play(chrome: ChromeTextSize, side: f32) -> Div {
+    div().absolute().inset_0().flex().items_center().justify_center().child(
+        div().size(chrome.px(side)).rounded_full().bg(rgb(FLOATING)).flex().items_center().justify_center()
+            .child(icons::PLAY.draw(chrome.px(side * 0.6), INK)),
+    )
 }
 
 fn small<T: Styled>(item: T, chrome: ChromeTextSize) -> T {
     item.text_size(chrome.px(11.)).line_height(chrome.px(15.)).text_color(rgb(MUTED))
-}
-
-fn mark_box(height: Pixels) -> Div {
-    div().flex_none().w(px(12.)).h(height).flex().items_center().justify_center()
 }
 
 fn button(id: (&'static str, usize), chrome: ChromeTextSize) -> Stateful<Div> {
@@ -1527,13 +1590,13 @@ fn button(id: (&'static str, usize), chrome: ChromeTextSize) -> Stateful<Div> {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .h(chrome.px(20.))
+        .gap(px(4.))
+        .h(chrome.px(22.))
         .px(px(8.))
-        .rounded(px(5.))
+        .rounded(px(4.))
         .border_1()
-        .border_color(rgb(HAIRLINE))
-        .bg(rgb(HIGHLIGHT))
+        .border_color(rgb(RAISED))
+        .bg(rgb(RAISED))
         .cursor_pointer()
         .hover(|button| button.border_color(rgb(OUTLINE)))
 }

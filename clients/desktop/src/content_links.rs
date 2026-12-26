@@ -1,5 +1,5 @@
-use super::file_open::{clear_spot, media_link, taken};
-use super::{CanvasHit, Tool, Viewer, center, xy};
+use super::file_open::{CODE, media_link};
+use super::{BODY_ZOOM, CanvasHit, Tool, Viewer, xy};
 use easl_desktop::{BoardObject, CodeRef, EditAction, Frame, Kind};
 use gpui::{Context, Pixels, Point, Window};
 use std::borrow::Cow;
@@ -684,7 +684,8 @@ fn note_destination<'a>(
 impl Viewer {
     pub(super) fn content_hit(&self, id: &str, at: Point<Pixels>, window: &Window) -> bool {
         let at = xy(at);
-        self.tool == Tool::Select
+        self.camera.zoom() >= BODY_ZOOM
+            && self.tool == Tool::Select
             && !self.space_down
             && self.drag.is_none()
             && self.open_menu.is_none()
@@ -802,18 +803,14 @@ impl Viewer {
         } else if !self.edits.busy() {
             let path = destination.into_owned();
             let reference = reference.cloned();
-            let viewport = self.viewport(window);
-            let [x, y] = self.camera.world(center(viewport));
-            let mut frame = Frame {
-                x: x - 300.,
-                y: y - 190.,
-                w: 600.,
-                h: 380.,
+            let from = match origin {
+                Origin::Note(id) | Origin::Question(id) => scene.object(id),
+                Origin::Directory(_) => None,
             };
-            if let Origin::Question(id) = origin && let Some(tile) = scene.object(id) {
-                let tile = tile.frame;
-                frame = clear_spot(Frame { x: tile.x + tile.w + 24., y: tile.y, ..frame }, &taken(scene));
-            }
+            let frame = match from {
+                Some(tile) => self.frame_beside(tile.frame, CODE, window),
+                None => self.new_tile_frame(CODE, window),
+            };
             self.leave_tile(window, cx);
             let edit = self
                 .edits

@@ -42,7 +42,12 @@
       }
       // A page can add its images by script. Each load or error settles again. One that loads lazily
       // may stay out of view for good.
-      if ([...document.images].some((image) => !image.complete && image.loading !== 'lazy')) return;
+      const waiting = [...document.images].filter((image) => !image.complete && image.loading !== 'lazy');
+      if (waiting.length) {
+        // The page may take an image out before it is there; the document hears nothing of that one.
+        for (const image of waiting) for (const type of ['load', 'error']) image.addEventListener(type, settle, { once: true });
+        return;
+      }
       if (restoreY !== null) { window.scrollTo(0, restoreY); restoreY = null; }
       post({ type: 'view.rendered', scrollY: Math.max(0, Math.round(window.scrollY)) }).catch(() => {});
     }, 200);

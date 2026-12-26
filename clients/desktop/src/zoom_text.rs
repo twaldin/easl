@@ -28,14 +28,14 @@ fn end(line: &LineLayout) -> WrapBoundary {
 
 /// Where the rows of `line` begin and end. Glyphs are in the order that they are drawn in, which
 /// in Hebrew and Arabic is not that of their bytes.
-fn rows(line: &WrappedLineLayout) -> impl Iterator<Item = (WrapBoundary, WrapBoundary)> {
+pub(crate) fn rows(line: &WrappedLineLayout) -> impl Iterator<Item = (WrapBoundary, WrapBoundary)> {
     let wraps = || line.wrap_boundaries.iter().copied();
     iter::once(START).chain(wraps()).zip(wraps().chain([end(&line.unwrapped_layout)]))
 }
 
 /// The glyphs of `line` from `from` up to `to`, [`scaled`]. They keep their bytes in `line`, whose
 /// marks are theirs too.
-fn part(line: &LineLayout, from: WrapBoundary, to: WrapBoundary, zoom: f32) -> LineLayout {
+pub(crate) fn part(line: &LineLayout, from: WrapBoundary, to: WrapBoundary, zoom: f32) -> LineLayout {
     let x = |at: WrapBoundary| match line.runs.get(at.run_ix) {
         _ if at == START => px(0.),
         Some(run) => run.glyphs[at.glyph_ix].position.x,

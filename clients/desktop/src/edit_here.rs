@@ -2,9 +2,8 @@
 //! tile. It runs where the board is, so a board of another host opens that host's file.
 
 use super::content_links::{live_code_path, resolved};
-use super::file_open::{GAP, clear_spot, taken};
-use super::{Viewer, code_tiles::Layout};
-use easl_desktop::{BoardObject, EditAction, Frame, Kind};
+use super::{BODY_ZOOM, Viewer, code_tiles::Layout};
+use easl_desktop::{BoardObject, EditAction, Kind};
 use gpui::{Context, Window};
 
 /// Run by `sh` with the line and the path. The host's login shell reads no interactive settings,
@@ -40,9 +39,10 @@ pub(super) struct EditTarget {
 impl Viewer {
     /// What Edit Here opens for `object`: the row under `at`, or the one a command means when no
     /// pointer aims it.
-    pub(super) fn edit_target(&self, object: &BoardObject, at: Option<[f64; 2]>) -> Option<EditTarget> {
+    pub(super) fn edit_target(&self, object: &BoardObject, at: Option<[f64; 2]>, window: &Window) -> Option<EditTarget> {
         let scene = self.scene.as_ref()?;
-        let layout = Layout::new(object, self.camera.screen_frame(object.frame), self.camera.zoom());
+        let zoom = self.camera.zoom();
+        let layout = Layout::new(object, self.camera.screen_frame(object.frame), zoom).filter(|_| zoom >= BODY_ZOOM);
         let (path, line) = match object.kind {
             Kind::Code => {
                 let path = live_code_path(object, &scene.root)?;
@@ -50,10 +50,7 @@ impl Viewer {
                 (path, row.or_else(|| Some(self.code_aim(object)?.line)).unwrap_or(1))
             }
             Kind::Changes => {
-                let (row, window) = self.changes.row_at(&object.id, layout?, at?)?;
-                let nav = window.changes.as_ref()?;
-                let (path, line) = nav.target(row - window.start)?;
-                (resolved(path, nav.worktree()).into_owned(), line?)
+                self.changed_line(object, at?, window)?
             }
             _ => return None,
         };
@@ -63,7 +60,7 @@ impl Viewer {
     /// The Edit Here command, on the selected code tile.
     pub(super) fn edit_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.scene.as_ref().zip(self.selection.single())
-            .and_then(|(scene, id)| self.edit_target(scene.object(id)?, None));
+            .and_then(|(scene, id)| self.edit_target(scene.object(id)?, None, window));
         match target {
             Some(target) => self.edit_here(target, window, cx),
             None => {
@@ -85,9 +82,8 @@ impl Viewer {
         }
         let Some(tile) = scene.object(&target.tile) else { return };
         let from = tile.frame;
-        let beside = Frame { x: from.x + from.w + GAP, y: from.y, w: 720., h: from.h.clamp(400., 800.) };
         let edit = EditAction::RunTerminal {
-            frame: clear_spot(beside, &taken(scene)),
+            frame: self.frame_beside(from, [720., from.h.clamp(400., 800.)], window),
             title: target.path.rsplit('/').next().unwrap_or_default().to_owned(),
             command: command(&target.path, target.line),
             cwd: tile.file_root.as_deref().filter(|root| !root.is_empty())
@@ -102,9 +98,8 @@ impl Viewer {
     /// The host made the terminal: it comes whole into view with the keys, unless the user went on
     /// to something else that takes them.
     pub(super) fn editor_opened(&mut self, id: &str, window: &Window) {
-        let Some(frame) = self.scene.as_ref().and_then(|scene| scene.object(id)?.drawable_frame()) else { return };
         let free = !self.navigation_takes_text() && self.terminals.typing().is_none() && self.browser_typing(window).is_none();
-        self.show_link_target_in(id, frame, self.navigation_viewport(window));
+        self.show_new(id, window);
         if free {
             self.terminals.focus(id.to_owned());
         }

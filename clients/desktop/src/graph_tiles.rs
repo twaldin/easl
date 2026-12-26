@@ -1,12 +1,13 @@
 use super::{
     CanvasHit, PREVIEW_LINE, Tool, Viewer, ZoomText, focus,
+    miniature::Pen,
     note_markdown::{self, Document, Row},
     pixels, whole_rows, xy,
 };
 use crate::palette::{ACCENT, ERROR, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED, STALE, TILE, rgb};
 use easl_desktop::{BoardObject, Frame, GraphEdge, GraphNode, GraphSource, GraphStatus, KnowledgeGraph, Scene};
 use gpui::{
-    Context, Div, FillOptions, FillRule, MouseButton, MouseDownEvent, PathBuilder, PathStyle,
+    Context, Div, FillOptions, FontWeight, FillRule, MouseButton, MouseDownEvent, PathBuilder, PathStyle, SharedString,
     Window, canvas, div, point, prelude::*, px, };
 use std::{collections::HashMap, sync::Arc};
 
@@ -131,7 +132,7 @@ impl GraphTiles {
         };
         let expanded = detail.as_deref().map(|detail| detail.node);
         let layout = BodyLayout::new(frame, zoom, expanded.is_some(), problem.is_some());
-        let placement = Placement::new(layout.graph, zoom, graph.size);
+        let placement = Placement::new(layout.graph, zoom, graph.size).map(|placement| placement.fitted(object.content_zoom));
         let panel = layout.detail.zip(detail);
         let mut prepare = None;
         let drawer = panel.map(|(panel, detail)| {
@@ -149,7 +150,7 @@ impl GraphTiles {
                 |wrapped| {
                     detail.offset = detail.offset.min(wrapped.count.saturating_sub(detail.visible) as f64);
                     let height = detail.visible as f64 * PREVIEW_LINE * zoom;
-                    note_markdown::paint(&wrapped.rows, detail.offset as usize, detail.visible, height, [scale; 2], None)
+                    note_markdown::paint(&wrapped.rows, detail.offset as usize, detail.visible, height, [scale; 2], true, None)
                 },
             );
             placed(panel, frame)
@@ -175,6 +176,87 @@ impl GraphTiles {
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                 viewer.graph_press((&id, rev), (layout.detail, placement, zoom), event, window, cx);
             })))
+    }
+
+    /// Draws the graph in the picture of its tile.
+    pub(super) fn draw_small(&self, object: &BoardObject, body: Frame, pen: &mut Pen<'_>) {
+        let graph = match object.knowledge() {
+            Some(Ok(graph)) => graph,
+            Some(Err(error)) => {
+                let style = pen.style(false, FontWeight::NORMAL, [11., NOTICE_HEIGHT], STALE);
+                return pen.words(error.to_owned(), style, [body.x + 8., body.y], body.w - 16., 1);
+            }
+            None => return,
+        };
+        let Some(placement) = Placement::new(body, 1., graph.size) else { return };
+        let placement = placement.fitted(object.content_zoom);
+        let size = |size: f64, least: f64| f64::from(f32::from(placement.text(size, least)));
+        let phi = std::f64::consts::GOLDEN_RATIO;
+        let (scale, bounds) = (placement.scale, placement.bounds);
+        let place = |[x, y]: [f64; 2]| [bounds.x + x * scale, bounds.y + y * scale];
+        pen.within([bounds.x, bounds.y], |pen| {
+            for edge in &graph.edges {
+                let [start, a, b, end] = edge.curve;
+                let points = (0..=16).map(|n| {
+                    let t = f64::from(n) / 16.;
+                    let u = 1. - t;
+                    place([0, 1].map(|d| u * u * u * start[d] + 3. * u * u * t * a[d] + 3. * u * t * t * b[d] + t * t * t * end[d]))
+                        .map(|at| at as f32)
+                });
+                pen.line(points.collect(), size(1.4, 0.75), OUTLINE);
+                let back = end[0] - 8. * (end[0] - b[0]).signum();
+                pen.triangle([end, [back, end[1] - 3.], [back, end[1] + 3.]].map(place), OUTLINE);
+            }
+            for node in &graph.nodes {
+                let frame = placement.frame(node.frame);
+                let frame = Frame { w: pen.whole(frame.w), h: pen.whole(frame.h), ..frame };
+                pen.rounded(frame, 6. * scale, RAISED, placement.legible().then_some(HAIRLINE));
+                if !placement.legible() {
+                    continue;
+                }
+                let badges = Badges::new(node);
+                pen.within([frame.x, frame.y], |pen| {
+                    let left = node.frame.x + 8.;
+                    let right = badges.status.or(badges.source).map_or(node.frame.x + node.frame.w, |first| first.x) - 8.;
+                    let y = if node.detail.is_some() { node.frame.y + BADGE_TOP } else { node.frame.y + (node.frame.h - BADGE_HEIGHT) / 2. };
+                    let name = placement.frame(Frame { x: left, y, w: right - left, h: BADGE_HEIGHT });
+                    let style = pen.style(false, FontWeight::NORMAL, [size(14., 9.), size(14., 9.) * phi], INK);
+                    pen.words(node.name.to_string(), style, [name.x, name.y + (name.h - style.line) / 2.], name.w, 1);
+                    let style = pen.style(false, FontWeight::NORMAL, [size(11., 8.), size(14., 9.)], MUTED);
+                    for (n, text) in node.excerpt.iter().enumerate() {
+                        let at = [frame.x + 8. * scale, frame.y + 32. * scale + n as f64 * style.line];
+                        pen.words(text.to_string(), style, at, frame.w - 16. * scale, 1);
+                    }
+                    let sources = node.sources.len();
+                    let pills = node.status.zip(badges.status).map(|(status, rect)| (rect, status.label().into(), status_color(status)));
+                    let sources = badges.source.map(|rect| {
+                        (rect, if sources == 1 { "Source".into() } else { format!("{sources} sources") }, ACCENT)
+                    });
+                    for (rect, label, color) in pills.into_iter().chain(sources) {
+                        let rect = placement.frame(rect);
+                        let rect = Frame { w: pen.whole(rect.w), h: pen.whole(rect.h), ..rect };
+                        pen.rounded(rect, rect.h / 2., HIGHLIGHT, None);
+                        let style = pen.style(false, FontWeight::NORMAL, [size(11., 8.5), rect.h], color);
+                        let label = SharedString::from(label);
+                        pen.runs(label.clone(), vec![(label.len(), style.font, color)], style, [rect.x, rect.y], rect.w, 1, 0.5);
+                    }
+                });
+            }
+            for edge in graph.edges.iter().filter(|_| placement.legible()) {
+                let Some(label) = &edge.label else { continue };
+                let label = SharedString::from(label.to_string());
+                let [start, a, b, end] = edge.curve;
+                let half = |d: usize| (start[d] + 3. * (a[d] + b[d]) + end[d]) / 8.;
+                let looping = start[0] == end[0] + 1.;
+                let most = if looping { 110. * scale } else { ((end[0] - start[0]).abs() * scale).min(150. * placement.zoom) };
+                let left = (half(0) * scale - if looping { 12. * scale } else { most / 2. }).max(0.);
+                let style = pen.style(false, FontWeight::NORMAL, [size(11., 8.5), size(11., 8.5) * phi], MUTED);
+                let width = (pen.width(&label, style) + 8. * placement.zoom).min(most);
+                let (x, y) = (bounds.x + left + (most - width) / 2., bounds.y + half(1) * scale - style.line / 2.);
+                pen.rounded(Frame { x, y, w: width, h: style.line }, 2. * placement.zoom, TILE, None);
+                pen.words(label, style, [x + 4. * placement.zoom, y], width - 8. * placement.zoom + 0.5, 1);
+            }
+        });
     }
 
     fn prepare_detail(&mut self, object: &BoardObject, node: usize, width: u16, text: Arc<str>, cx: &mut Context<Viewer>) {
@@ -241,6 +323,13 @@ impl Placement {
             w: width * scale,
             h: height * scale,
         } })
+    }
+
+    /// A graph that already fills its tile gets no larger with the tile's content zoom, so its text
+    /// must not either.
+    fn fitted(mut self, content_zoom: f64) -> Self {
+        self.zoom = self.scale.max(self.zoom / content_zoom.max(1.));
+        self
     }
 
     fn frame(self, frame: Frame) -> Frame {

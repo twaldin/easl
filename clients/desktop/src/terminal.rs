@@ -28,14 +28,19 @@ use vt100::{MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
 #[path = "terminal_screen.rs"]
 mod screen;
 pub(crate) use screen::{CellPoint, TextRange, Unit, VisibleScreen};
+#[path = "terminal_commands.rs"]
+mod commands;
+pub(crate) use commands::{Command, NoBlock, REMEMBERED};
 #[path = "terminal_tail.rs"]
 mod tail;
 pub(crate) use tail::Tail;
 #[path = "terminal_keys.rs"]
 mod keys;
+#[path = "terminal_size.rs"]
+mod size;
 #[path = "terminal_vt.rs"]
 mod vt;
-pub(crate) use keys::{Press, encode as key, unshifted};
+pub(crate) use keys::{KeyModes, Press, encode as key, unshifted};
 pub(crate) use vt::{Copied, Line, url_path};
 use vt::{DA1_REPLY, Emulator};
 
@@ -44,6 +49,12 @@ const MAX_SCROLLBACK: usize = 100_000;
 const MAX_ROWS: u16 = 160;
 const MAX_COLS: u16 = 256;
 const FRAME: Duration = Duration::from_millis(16);
+/// A screen is whole once nothing more of it has come for this long, or after the longer time if its
+/// program never rests.
+const PAUSE: Duration = Duration::from_millis(100);
+const WHOLE: Duration = Duration::from_secs(1);
+/// How long the host can take to send any of it.
+const SILENT: Duration = Duration::from_secs(5);
 const MAX_QUEUED_REPLIES: usize = 64;
 // The attach PTY has no forwarding acknowledgement. This is a best-effort
 // window for zmx (and SSH) to read and forward bytes, not a delivery guarantee.
@@ -90,6 +101,8 @@ pub(crate) struct Snapshot {
     pub(crate) bell: Option<Instant>,
     pub(crate) scrollback: usize,
     max_scrollback: usize,
+    /// It has the size of another viewer's terminal, and not its tile's own.
+    pub(crate) guest: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +116,12 @@ pub(crate) enum ScrollMode {
 
 impl Snapshot {
     fn new(status: Status, screen: Arc<VisibleScreen>) -> Self {
-        Self { status, screen, cwd: None, bell: None, scrollback: 0, max_scrollback: 0 }
+        Self { status, screen, cwd: None, bell: None, scrollback: 0, max_scrollback: 0, guest: false }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(screen: Arc<VisibleScreen>, guest: bool) -> Self {
+        Self { guest, ..Self::new(Status::Ready, screen) }
     }
 
     fn mouse_wheel(&self, typing: bool, modifiers: Modifiers) -> bool {
@@ -152,6 +170,7 @@ mod scroll_tests {
                 wake: dummy,
                 finished: AtomicBool::new(false),
                 preview: AtomicBool::new(true),
+                misdrawn: AtomicBool::new(false),
                 paste_activity: Mutex::new(PasteActivity::default()),
                 copied: Mutex::new(Copied::default()),
             }),
@@ -174,6 +193,40 @@ mod scroll_tests {
 struct State {
     ready: bool,
     parser: Emulator,
+    size: size::Size,
+    /// The screen that comes is to take the place of another one.
+    arrives: Option<Arrival>,
+}
+
+struct Arrival {
+    first: Option<Instant>,
+    /// When the last of it came, or the attachment.
+    last: Instant,
+}
+
+impl Arrival {
+    fn heard(&mut self, attached: bool) {
+        self.last = Instant::now();
+        if !attached {
+            self.first.get_or_insert(self.last);
+        }
+    }
+
+    /// When it is whole, if nothing more comes.
+    fn whole(&self) -> Instant {
+        self.first.map_or(self.last + SILENT, |first| (self.last + PAUSE).min(first + WHOLE))
+    }
+}
+
+impl State {
+    /// Gives the emulator the size that the session has now, and says whether that is another one.
+    fn follow_size(&mut self) -> bool {
+        let (rows, cols) = self.size.now();
+        self.parser.guest = self.size.is_other();
+        let changes = self.parser.screen().size() != (rows, cols);
+        self.parser.resize(rows, cols);
+        changes
+    }
 }
 
 #[derive(Default)]
@@ -182,6 +235,8 @@ struct Pending {
     to_live: bool,
     scroll: i32,
     tails: Vec<tail::TailRequest>,
+    screens: Vec<Sender<Snapshot>>,
+    blocks: Vec<commands::BlockRequest>,
 }
 
 struct Shared {
@@ -192,6 +247,8 @@ struct Shared {
     wake: Sender<()>,
     finished: AtomicBool,
     preview: AtomicBool,
+    /// Some of the screen was drawn for another size than the emulator had.
+    misdrawn: AtomicBool,
     paste_activity: Mutex<PasteActivity>,
     /// What the program put on the clipboard, for the UI thread to take.
     copied: Mutex<Copied>,
@@ -224,6 +281,9 @@ impl Worker<'_> {
             state.parser.process(bytes);
             copied = state.parser.take_copied();
         }
+        if let Some(arrival) = &mut state.arrives {
+            arrival.heard(bytes.is_empty());
+        }
         drop(state);
         if !copied.is_empty() {
             self.shared.copied.lock().unwrap().merge(copied);
@@ -234,21 +294,49 @@ impl Worker<'_> {
         }
     }
 
+    /// The guard script says that the session has this size.
+    fn told_size(&self, size: (u16, u16)) {
+        let mut state = self.state.lock().unwrap();
+        state.size.told(size, Instant::now());
+        if state.follow_size() && state.ready {
+            drop(state);
+            self.shared.misdrawn.store(true, Ordering::Relaxed);
+            let _ = self.shared.dirty.try_send(());
+        }
+    }
+
+    /// Whether the session is to get `input`. What the user types gives it this viewer's size.
+    #[cfg(any(unix, test))]
+    fn sends(&self, input: &QueuedInput) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if input.automatic {
+            // The viewer that typed last answers what the program asks. zmx would take the answer
+            // to a question about the kitty keyboard for typing.
+            return !state.size.is_other();
+        }
+        if size::types(&input.bytes) {
+            state.size.typed(Instant::now());
+            if state.follow_size() {
+                drop(state);
+                let _ = self.shared.dirty.try_send(());
+            }
+        }
+        true
+    }
+
     fn apply_controls(&self, master: &dyn MasterPty) -> Result<(), String> {
-        let Pending { size, to_live, scroll, tails } =
+        let Pending { size, to_live, scroll, tails, screens, blocks } =
             std::mem::take(&mut *self.shared.pending.lock().unwrap());
         if let Some(size) = size {
             master.resize(size).map_err(|err| format!("Resize terminal PTY: {err}"))?;
         }
         let mut state = self.state.lock().unwrap();
-        let screen = state.parser.screen_mut();
         let mut changed = false;
-        if let Some(size) = size
-            && screen.size() != (size.rows, size.cols)
-        {
-            screen.set_size(size.rows, size.cols);
-            changed = true;
+        if let Some(size) = size {
+            state.size.resize((size.rows, size.cols), Instant::now());
+            changed = state.follow_size();
         }
+        let screen = state.parser.screen_mut();
         if to_live || scroll != 0 {
             let before = screen.scrollback();
             let base = if to_live { 0 } else { before };
@@ -257,6 +345,14 @@ impl Worker<'_> {
         }
         for (lines, reply) in tails {
             let _ = reply.try_send(Arc::new(Tail::read(screen, lines, scrollback_rows())));
+        }
+        for reply in screens {
+            // In the middle of an update, the screen before it, unless that is shown already.
+            let screen = state.parser.whole(Instant::now()).unwrap_or_else(|| self.shared.shown.lock().unwrap().clone());
+            let _ = reply.try_send(screen);
+        }
+        for (back, reply) in blocks {
+            let _ = reply.try_send(state.parser.block(back));
         }
         drop(state);
         if changed {
@@ -280,6 +376,14 @@ impl Worker<'_> {
                 let mut state = self.state.lock().unwrap();
                 if !state.ready {
                     continue;
+                }
+                if let Some(arrival) = &state.arrives {
+                    let whole = arrival.whole();
+                    if Instant::now() < whole {
+                        overdue = Some(whole);
+                        continue;
+                    }
+                    state.arrives = None;
                 }
                 if !self.shared.preview.load(Ordering::Relaxed) {
                     let mut shown = self.shared.shown.lock().unwrap();
@@ -720,6 +824,16 @@ impl<'a> WriteWatch<'a> {
     }
 }
 
+/// What an attachment is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Shown,
+    /// To read and to paste, with no tile that draws it.
+    Hidden,
+    /// To take the place of one that is shown.
+    Next,
+}
+
 fn next_serial() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -735,19 +849,24 @@ pub(crate) struct TerminalSession {
 
 impl TerminalSession {
     pub(crate) fn start(attach: Attach, size: PtySize, wake: Sender<()>) -> Result<Self, String> {
-        Self::start_with_preview(attach, size, wake, true)
+        Self::start_as(attach, size, wake, Role::Shown)
     }
 
     pub(crate) fn start_for_paste(attach: Attach, size: PtySize, wake: Sender<()>) -> Result<Self, String> {
-        Self::start_with_preview(attach, size, wake, false)
+        Self::start_as(attach, size, wake, Role::Hidden)
     }
 
-    fn start_with_preview(attach: Attach, size: PtySize, wake: Sender<()>, preview: bool) -> Result<Self, String> {
-        Self::start_with_command(size, wake, preview, INPUT_WRITE_TIMEOUT, move |stop| smol::block_on(attach.command(stop)))
+    /// One that takes the place of another of the same terminal, so it is ready once its screen is whole.
+    pub(crate) fn start_anew(attach: Attach, size: PtySize, wake: Sender<()>) -> Result<Self, String> {
+        Self::start_as(attach, size, wake, Role::Next)
+    }
+
+    fn start_as(attach: Attach, size: PtySize, wake: Sender<()>, role: Role) -> Result<Self, String> {
+        Self::start_with_command(size, wake, role, INPUT_WRITE_TIMEOUT, move |stop| smol::block_on(attach.command(stop)))
     }
 
     fn start_with_command(
-        size: PtySize, wake: Sender<()>, preview: bool, write_timeout: Duration,
+        size: PtySize, wake: Sender<()>, role: Role, write_timeout: Duration,
         command: impl FnOnce(&Receiver<()>) -> Result<CommandBuilder, AttachFailure> + Send + 'static,
     ) -> Result<Self, String> {
         let size = bounded_size(size);
@@ -762,14 +881,15 @@ impl TerminalSession {
             dirty,
             wake,
             finished: AtomicBool::new(false),
-            preview: AtomicBool::new(preview),
+            preview: AtomicBool::new(role != Role::Hidden),
+            misdrawn: AtomicBool::new(false),
             paste_activity: Mutex::new(PasteActivity::default()),
             copied: Mutex::new(Copied::default()),
         });
         let worker_state = shared.clone();
         let replies = input.clone();
         let worker = thread::Builder::new().name("easl-terminal".into()).spawn(move || {
-            let result = run(command, (size, write_timeout), &worker_state, writes, (control_events, frames), replies, &stopped);
+            let result = run(command, (size, role, write_timeout), &worker_state, writes, (control_events, frames), replies, &stopped);
             if !stopped.is_closed() {
                 let failure = result.err().unwrap_or_else(|| "Terminal session disconnected".into());
                 worker_state.shown.lock().unwrap().status = Status::Unavailable(failure);
@@ -786,6 +906,24 @@ impl TerminalSession {
 
     pub(crate) fn resize(&self, size: PtySize) {
         self.shared.control(|pending| pending.size = Some(bounded_size(size)));
+    }
+
+    /// Whether some of its screen was drawn for another size than the session had. A new attachment
+    /// gets a clean one.
+    pub(crate) fn misdrawn(&self) -> bool {
+        self.shared.misdrawn.load(Ordering::Relaxed)
+    }
+
+    /// Shows as much of the history as `frame` does, or all there is, and says whether it does already.
+    pub(crate) fn scrolled_as(&self, frame: &Snapshot) -> bool {
+        let shown = self.shared.shown.lock().unwrap();
+        let scrollback = frame.scrollback.min(shown.max_scrollback);
+        let already = shown.scrollback == scrollback;
+        drop(shown);
+        if !already {
+            self.shared.control(|pending| (pending.to_live, pending.scroll) = (true, scrollback as i32));
+        }
+        already
     }
 
     pub(crate) fn preview(&self) -> bool {
@@ -878,6 +1016,21 @@ impl TerminalSession {
         let (reply, tail) = channel::bounded(1);
         self.shared.control(|pending| pending.tails.push((lines, reply)));
         tail
+    }
+
+    /// The command that its shell finished `back` before the last one, and its output. Nothing comes
+    /// if it ends first.
+    pub(crate) fn block(&self, back: usize) -> Receiver<Result<(Command, Vec<String>), NoBlock>> {
+        let (reply, block) = channel::bounded(1);
+        self.shared.control(|pending| pending.blocks.push((back, reply)));
+        block
+    }
+
+    /// What it shows now, also while no tile draws it. Nothing comes if it ends first.
+    pub(crate) fn screen(&self) -> Receiver<Snapshot> {
+        let (reply, screen) = channel::bounded(1);
+        self.shared.control(|pending| pending.screens.push(reply));
+        screen
     }
 
     /// Where a reader waits for the text of a terminal that has no worker to give it.
@@ -983,7 +1136,7 @@ fn bounded_size(mut size: PtySize) -> PtySize {
 
 fn run(
     command: impl FnOnce(&Receiver<()>) -> Result<CommandBuilder, AttachFailure>,
-    (size, write_timeout): (PtySize, Duration),
+    (size, role, write_timeout): (PtySize, Role, Duration),
     shared: &Shared,
     writes: InputReceiver,
     (controls, frames): (Receiver<()>, Receiver<()>),
@@ -1006,6 +1159,8 @@ fn run(
         state: Mutex::new(State {
             ready: false,
             parser: Emulator::new(size.rows, size.cols, scrollback_rows(), replies),
+            size: size::Size::new((size.rows, size.cols)),
+            arrives: (role == Role::Next).then(|| Arrival { first: None, last: Instant::now() }),
         }),
     };
     run_pty(pair, command, &worker, writes, controls, frames, stop)
@@ -1186,6 +1341,7 @@ impl ConptyFrames {
 struct Output<'a> {
     worker: &'a Worker<'a>,
     ready: Sender<()>,
+    marks: size::Marks,
     prelude: Vec<u8>,
     refusal: Option<&'static str>,
     conpty_frames: Option<ConptyFrames>,
@@ -1198,6 +1354,7 @@ impl<'a> Output<'a> {
         Self {
             worker,
             ready,
+            marks: size::Marks::default(),
             prelude: Vec::new(),
             refusal: None,
             conpty_frames: None,
@@ -1207,6 +1364,16 @@ impl<'a> Output<'a> {
     }
 
     fn process(&mut self, bytes: &[u8]) {
+        let mut marks = std::mem::take(&mut self.marks);
+        marks.split(bytes, |piece| match piece {
+            size::Piece::Output(bytes) => self.take(bytes),
+            // ConPTY draws the screen for its own size, whatever the session's is.
+            size::Piece::Size(size) => if !self.conpty { self.worker.told_size(size) },
+        });
+        self.marks = marks;
+    }
+
+    fn take(&mut self, bytes: &[u8]) {
         if self.phase == OutputPhase::Attached {
             self.worker.output(bytes, false);
             return;
@@ -1421,7 +1588,7 @@ async fn write_nonblocking_pty<T: Future>(
 ) -> Result<(), AttachFailure> {
     'input: while let Some(mut item) = watch.writes.recv().await {
         item.settle(worker);
-        if !item.may_start(worker) {
+        if !item.may_start(worker) || !worker.sends(&item) {
             continue;
         }
         if item.paste.is_none() && !watch.begin(&item) {
@@ -1784,7 +1951,7 @@ fn wheel(lines: i32, row: u16, col: u16, m: Modifiers, screen: &VisibleScreen) -
 }
 
 #[cfg(test)]
-pub(crate) use tests::{record_input, screen_after};
+pub(crate) use tests::{misdraw, record_input, screen_after};
 
 #[cfg(test)]
 mod tests {
@@ -1801,6 +1968,7 @@ mod tests {
             wake: channel::bounded(1).0,
             finished: AtomicBool::new(false),
             preview: AtomicBool::new(true),
+            misdrawn: AtomicBool::new(false),
             paste_activity: Mutex::new(PasteActivity::default()),
             copied: Mutex::new(Copied::default()),
         };
@@ -1831,7 +1999,57 @@ mod tests {
             state: Mutex::new(State {
                 ready: false,
                 parser: Emulator::new(3, 24, DEFAULT_SCROLLBACK, input),
+                size: size::Size::new((3, 24)),
+                arrives: None,
             }),
+        }
+    }
+
+    /// Has `session` say that some of its screen is wrong.
+    pub(crate) fn misdraw(session: &TerminalSession) {
+        session.shared.misdrawn.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_screen_has_the_size_that_the_session_has_and_the_tiles_own_once_the_user_types() {
+        let input = |bytes: &[u8], automatic| QueuedInput { bytes: bytes.to_vec(), automatic, paste: None, prompt: None };
+        for conpty in [false, true] {
+            let (shared, sender, _writes) = output_fixture();
+            let worker = output_worker(&shared, sender);
+            let (ready, _connected) = channel::bounded(1);
+            let mut output = Output::new(&worker, ready, conpty);
+            let size = || {
+                let mut state = worker.state.lock().unwrap();
+                (state.parser.screen().size(), state.parser.whole(Instant::now()).unwrap().guest)
+            };
+            // The last row of a session that is larger than the tile.
+            output.process(b"\r\nEASL-OWNED\r\n\x1b]7717;easl 5 40\x07\x1b[2J\x1b[H\x1b[5;30Hstatus");
+            if conpty {
+                assert_eq!(size(), ((3, 24), false));
+                continue;
+            }
+            assert_eq!(size(), ((5, 40), true));
+            let shown = worker.state.lock().unwrap().parser.screen().contents();
+            assert_eq!(shown.lines().nth(4).unwrap().trim(), "status");
+            assert!(!shared.misdrawn.load(Ordering::Relaxed));
+
+            // Whoever gave the session that size answers its program, and zmx drops what no one typed.
+            assert!(!worker.sends(&input(b"\x1b[?1u", true)));
+            assert!(worker.sends(&input(b"\x1b[A", false)));
+            assert_eq!(size(), ((5, 40), true));
+            assert!(worker.sends(&input(b"a", false)));
+            assert_eq!(size(), ((3, 24), false));
+            assert!(worker.sends(&input(b"\x1b[?1u", true)));
+            // From before the session heard of that key.
+            output.process(b"\x1b]7717;easl 5 40\x07");
+            assert_eq!(size(), ((3, 24), false));
+            assert!(!shared.misdrawn.load(Ordering::Relaxed));
+
+            // Another viewer types later, and the program draws for its size before the script says so.
+            worker.state.lock().unwrap().size = size::Size::new((3, 24));
+            output.process(b"\x1b[5;30Hstatus\x1b]7717;easl 5 40\x07");
+            assert_eq!(size(), ((5, 40), true));
+            assert!(shared.misdrawn.load(Ordering::Relaxed));
         }
     }
 
@@ -1967,7 +2185,7 @@ mod tests {
         "#]);
         let (wake, events) = channel::bounded(1);
         let session = TerminalSession::start_with_command(
-            PtySize::default(), wake, true, Duration::from_secs(1), |_| Ok(command),
+            PtySize::default(), wake, Role::Shown, Duration::from_secs(1), |_| Ok(command),
         ).unwrap();
         wait_for_pty_to_be_ready(&session, &events, framed);
         let text = "a".repeat(48 * 16384 - if framed { 12 } else { 0 });
@@ -2082,7 +2300,7 @@ mod tests {
         "#]);
         let (wake, events) = channel::bounded(1);
         let session = TerminalSession::start_with_command(
-            PtySize::default(), wake, false, Duration::from_millis(100), |_| Ok(command),
+            PtySize::default(), wake, Role::Hidden, Duration::from_millis(100), |_| Ok(command),
         ).unwrap();
         wait_for_pty_to_be_ready(&session, &events, false);
         let pid: libc::pid_t = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();

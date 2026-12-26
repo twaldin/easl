@@ -24,7 +24,7 @@ impl Repo {
     fn new(files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let comparison = Comparison { base: "HEAD".into(), ..Comparison::default() };
-        let repo = Self { scope: Scope::new(dir.path().to_str().unwrap(), &comparison, ""), dir };
+        let repo = Self { scope: Scope::new(dir.path().to_str().unwrap(), &comparison), dir };
         repo.git(&["init", "-q", "-b", "main"]);
         for (path, text) in files {
             repo.write(path, text);
@@ -79,8 +79,8 @@ impl Repo {
 
     fn request(&self, model: &Model, path: &str, hunk: Option<usize>, action: Action) -> Option<Request> {
         let file = model.files.iter().position(|file| file.path() == path).unwrap_or_else(|| panic!("no {path}"));
-        assert!(model.offers(file, hunk, action, usize::MAX), "{action:?} is not offered on {path} {hunk:?}");
-        model.request(file, hunk, action)
+        assert!(model.offers(file, hunk, action), "{action:?} is not offered on {path} {hunk:?}");
+        model.request(file, hunk, None, action).ok()
     }
 
     fn act(&self, model: &Model, path: &str, hunk: Option<usize>, action: Action) -> Result<Swap, Refused> {
@@ -173,6 +173,56 @@ fn one_hunk_of_three_is_staged_unstaged_and_discarded_alone() {
 }
 
 #[test]
+fn selected_lines_of_a_hunk_are_staged_unstaged_and_discarded_alone() {
+    let repo = Repo::new(&[("a.txt", "a\nb\nc\nd\n")]);
+    repo.write("a.txt", "a\nB\nC\nmore\nd\n");
+    let lines = |model: &Model, lines: Range<usize>, action| repo.run(model.request(0, Some(0), Some(lines), action).unwrap()).unwrap();
+    let index = || repo.git(&["show", ":a.txt"]);
+    // The hunk is " a", "-b", "-c", "+B", "+C", "+more", " d".
+    let first = lines(&repo.model(), 5..6, Action::Stage);
+    assert_eq!(index(), "a\nb\nc\nmore\nd\n");
+    assert_eq!(repo.statuses("a.txt"), [Status::Partial]);
+    lines(&repo.model(), 3..4, Action::Stage);
+    assert_eq!(index(), "a\nb\nB\nc\nmore\nd\n", "beside the line that it is to take the place of");
+    assert_eq!(repo.undo(&first).unwrap_err(), Refused::Stale);
+    lines(&repo.model(), 4..7, Action::Unstage);
+    assert_eq!(index(), "a\nb\nB\nc\nd\n");
+    lines(&repo.model(), 1..5, Action::Stage);
+    assert_eq!(index(), "a\nB\nC\nd\n", "those that are staged stay so");
+    assert_eq!(repo.read("a.txt"), "a\nB\nC\nmore\nd\n");
+
+    let discarded = lines(&repo.model(), 5..6, Action::Discard);
+    assert_eq!(repo.read("a.txt"), "a\nB\nC\nd\n");
+    repo.undo(&discarded).unwrap();
+    lines(&repo.model(), 1..2, Action::Discard);
+    assert_eq!(repo.read("a.txt"), "a\nb\nB\nC\nmore\nd\n");
+    assert_eq!(index(), "a\nB\nC\nd\n", "Discard leaves the index");
+}
+
+#[test]
+fn lines_that_cannot_go_alone_say_so() {
+    let refusal = |repo: &Repo, hunk: usize, lines: Range<usize>, action| repo.model().request(0, Some(hunk), Some(lines), action).err();
+    let repo = Repo::new(&[("a.txt", "a\n}\n}\nb\n")]);
+    repo.write("a.txt", "a\n}\nb\n");
+    repo.git(&["add", "-A"]);
+    repo.write("a.txt", "a\nb\n");
+    // The hunk takes two such lines away, and git's own diff of what is not staged only one.
+    assert_eq!(refusal(&repo, 0, 1..2, Action::Stage), Some(WHOLE_HUNK));
+    repo.write("a.txt", "a\n}\nb\nc\n");
+    assert_eq!(repo.model().request(0, Some(0), Some(1..3), Action::Stage).err(), Some("Already staged."));
+    assert_eq!(refusal(&repo, 0, 3..5, Action::Unstage), Some("Not staged."));
+
+    let bare = Repo::new(&[("a.txt", "one\ntwo")]);
+    bare.write("a.txt", "ONE\nTWO");
+    assert_eq!(refusal(&bare, 0, 2..3, Action::Stage), Some(WHOLE_HUNK), "the old last line has no line break to go before another");
+    assert_eq!(refusal(&bare, 0, 0..4, Action::Stage), None);
+
+    let new = Repo::new(&[("b.txt", "b\n")]);
+    new.write("a.txt", "one\ntwo\n");
+    assert_eq!(refusal(&new, 0, 0..1, Action::Stage), Some(WHOLE_FILE));
+}
+
+#[test]
 fn a_hunk_staged_and_edited_again_is_partly_staged() {
     let repo = Repo::new(&[("a.txt", &numbered(&[]))]);
     repo.write("a.txt", &numbered(&[(30, "thirty")]));
@@ -180,7 +230,7 @@ fn a_hunk_staged_and_edited_again_is_partly_staged() {
     repo.write("a.txt", &numbered(&[(30, "thirty"), (32, "thirty-two")]));
     let model = repo.model();
     assert_eq!(model.files[0].status, [Status::Partial]);
-    assert!(model.offers(0, Some(0), Action::Unstage, usize::MAX));
+    assert!(model.offers(0, Some(0), Action::Unstage));
     repo.done("a.txt", Some(0), Action::Unstage);
     assert_eq!(repo.git(&["diff", "--cached"]), "");
     repo.done("a.txt", Some(0), Action::Stage);
@@ -765,17 +815,6 @@ fn an_undo_has_its_bytes_after_git_cleans_up() {
 }
 
 #[test]
-fn a_file_is_named_as_its_buttons_act() {
-    let repo = Repo::new(&[("dir b/report", "one\n"), ("before.txt", &numbered(&[]))]);
-    repo.write("dir b/report", "two\n");
-    repo.git(&["mv", "before.txt", "after.txt"]);
-    let model = repo.model();
-    assert_eq!(model.files.iter().map(File::name).collect::<Vec<_>>(), ["before.txt → after.txt", "dir b/report"]);
-    repo.act(&model, "dir b/report", None, Action::Discard).unwrap();
-    assert_eq!(repo.read("dir b/report"), "one\n");
-}
-
-#[test]
 fn an_undo_does_not_follow_another_worktree_to_the_same_place() {
     let main = Repo::new(&[("a.txt", "base\n")]);
     let trees = tempfile::tempdir().unwrap();
@@ -816,7 +855,7 @@ fn names_that_end_in_a_line_break_are_not_cut() {
         fs::write(both.path().join(name).join("a.txt"), "two\n").unwrap();
     }
     let scope = |name: &str| Scope { root: both.path().join(name).to_str().unwrap().into(), ..repo.scope.clone() };
-    let request = Repo { dir: tempfile::tempdir().unwrap(), scope: scope("r") }.model().request(0, None, Action::Discard);
+    let request = Repo { dir: tempfile::tempdir().unwrap(), scope: scope("r") }.model().request(0, None, None, Action::Discard);
     let odd = Repo { dir: tempfile::tempdir().unwrap(), scope: scope("r\n") };
     assert!(odd.read_model().is_none(), "no actions there");
     assert_eq!(odd.run(request.unwrap()).unwrap_err(), Refused::Failed);
@@ -868,7 +907,7 @@ fn links_are_changed_themselves_and_never_followed() {
     symlink(outside.path(), repo.path("kept.txt")).unwrap();
     let model = repo.model();
     for (at, _) in model.files.iter().enumerate().filter(|(_, file)| file.path() == "kept.txt") {
-        assert!(!model.offers(at, None, Action::Discard, usize::MAX));
+        assert!(!model.offers(at, None, Action::Discard));
     }
     assert_eq!(repo.undo(&edited).unwrap_err(), Refused::Stale);
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
@@ -900,7 +939,7 @@ fn commits_offer_nothing_and_a_discard_against_them_stops_at_head() {
     let model = repo.model();
     assert_eq!(model.files[0].status, [Status::Committed, Status::Unstaged, Status::Unstaged]);
     for action in [Action::Stage, Action::Unstage, Action::Discard] {
-        assert!(!model.offers(0, Some(0), action, usize::MAX));
+        assert!(!model.offers(0, Some(0), action));
     }
     repo.done("a.txt", Some(2), Action::Stage);
     assert_eq!(repo.statuses("a.txt"), [Status::Committed, Status::Unstaged, Status::Staged]);
@@ -936,7 +975,7 @@ fn a_conflict_a_filter_and_a_locked_index_are_refused() {
     let model = repo.model();
     let conflict = model.files.iter().position(|file| file.path() == "a.txt").unwrap();
     for action in [Action::Stage, Action::Unstage, Action::Discard] {
-        assert!(!model.offers(conflict, None, action, usize::MAX));
+        assert!(!model.offers(conflict, None, action));
     }
 }
 
@@ -948,9 +987,9 @@ fn a_file_taken_out_of_the_index_but_kept_can_go_back_in() {
     let model = repo.model();
     assert_eq!(model.files.iter().map(File::path).collect::<Vec<_>>(), ["a.txt", "a.txt"], "deleted, and untracked");
     for (file, action) in [(0, Action::Unstage), (1, Action::Stage)] {
-        assert!(!model.offers(file, None, Action::Discard, usize::MAX));
-        assert!(model.offers(file, None, action, usize::MAX));
-        let swap = repo.run(model.request(file, None, action).unwrap()).unwrap();
+        assert!(!model.offers(file, None, Action::Discard));
+        assert!(model.offers(file, None, action));
+        let swap = repo.run(model.request(file, None, None, action).unwrap()).unwrap();
         assert_eq!(repo.status(), if file == 0 { " M a.txt\n" } else { "M  a.txt\n" });
         repo.undo(&swap).unwrap();
         assert_eq!(repo.status(), "D  a.txt\n?? a.txt\n");
@@ -968,17 +1007,121 @@ fn a_file_git_only_intends_to_add_stages_and_goes_back() {
     assert_eq!(repo.status(), " A later.txt\n");
 }
 
+/// What the tile shows of `repo`.
+fn shown(repo: &Repo, comparison: &Comparison) -> Diff {
+    Diff::new(&repo.model(), comparison, repo.dir.path().to_str().unwrap())
+}
+
 #[test]
-fn the_host_shortens_hashes_and_long_rows_that_still_match() {
-    let blob = "1c99002b20b3c0e11a95c8423601a38fff9b3675";
-    let whole = format!("index {blob}..{blob} 100644");
-    assert!(same_row(whole.as_bytes(), "index 1c99002..1c99002 100644"));
-    assert!(!same_row(whole.as_bytes(), "index 1c99002..2c99002 100644"));
-    assert!(!same_row(whole.as_bytes(), "index 1c99002..1c99002 100755"));
-    assert!(same_row(b"+\tx\r", "+    x"));
-    assert!(!same_row(b"+\tx", "+    y"));
-    assert!(!same_row(b"-x", "+x"));
-    let long = format!("+{}", "é".repeat(2000));
-    assert!(same_row(long.as_bytes(), &format!("+{}", "é".repeat(COLUMNS - 1))));
-    assert!(!same_row(long.as_bytes(), "+é"));
+fn a_diff_shows_each_kind_of_file_with_its_lines_and_their_numbers() {
+    let old = "fn a() {\n    one();\n}\n";
+    let repo = Repo::new(&[("a.rs", old), ("gone.txt", "bye\n"), ("before.txt", &numbered(&[])), ("run.sh", "x\n"), ("logo.png", "a\0b")]);
+    repo.write("a.rs", "fn a() {\n    two();\n}\n// end");
+    fs::remove_file(repo.path("gone.txt")).unwrap();
+    repo.git(&["mv", "before.txt", "dir after.txt"]);
+    fs::set_permissions(repo.path("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    repo.write("logo.png", "a\0c");
+    repo.write("new\tfile.txt", "");
+    let diff = shown(&repo, &Comparison { base: "HEAD".into(), ..Comparison::default() });
+    let files: Vec<_> = diff.files.iter().map(|file| (file.name.as_str(), file.letter.0, file.added, file.removed, file.notice)).collect();
+    assert_eq!(files, [
+        ("a.rs", "M", 2, 1, None),
+        ("before.txt → dir after.txt", "R", 0, 0, Some("Renamed without changes")),
+        ("gone.txt", "D", 0, 1, None),
+        ("logo.png", "M", 0, 0, Some("Binary, or over 1 MiB")),
+        ("run.sh", "M", 0, 0, Some("Now executable")),
+        ("new\u{fffd}file.txt", "A", 0, 0, Some("Empty file")),
+    ]);
+    assert_eq!((diff.title.as_str(), diff.added, diff.removed), ("Uncommitted changes", 2, 2));
+    let hunk = &diff.files[0].hunks[0];
+    let lines: Vec<_> = hunk.lines.iter().map(|line| (char::from(line.mark), line.old, line.new, line.text.as_str(), line.bare)).collect();
+    assert_eq!((hunk.label.as_str(), lines), ("Lines 1–4", vec![
+        (' ', 1, 1, "fn a() {", false),
+        ('-', 2, 0, "    one();", false),
+        ('+', 0, 2, "    two();", false),
+        (' ', 3, 3, "}", false),
+        ('+', 0, 4, "// end", true),
+    ]));
+    assert_eq!(diff.files[2].hunks[0].label, "Removed line 1");
+}
+
+#[test]
+fn a_viewed_file_is_no_longer_once_its_diff_changes() {
+    let repo = Repo::new(&[("a.txt", &numbered(&[]))]);
+    let head = Comparison { base: "HEAD".into(), ..Comparison::default() };
+    let print = || shown(&repo, &head).files[0].print.clone();
+    repo.write("a.txt", &numbered(&[(5, "five")]));
+    let first = print();
+    repo.git(&["add", "a.txt"]);
+    assert_eq!(print(), first, "it shows the same");
+    repo.write("a.txt", &numbered(&[(5, "FIVE")]));
+    assert_ne!(print(), first);
+}
+
+#[test]
+fn a_branch_is_read_in_its_own_worktree_or_else_from_its_commits() {
+    let mut repo = Repo::new(&[("a.txt", "one\n")]);
+    let trees = tempfile::tempdir().unwrap();
+    let at = trees.path().join("topic");
+    repo.git(&["worktree", "add", "-q", "-b", "topic", at.to_str().unwrap()]);
+    fs::write(at.join("a.txt"), "two\n").unwrap();
+    let topic = Comparison { base: "merge-base".into(), git_ref: "topic".into(), ..Comparison::default() };
+    repo.scope = Scope::new(repo.dir.path().to_str().unwrap(), &topic);
+    let model = repo.model();
+    assert!(model.offers(0, Some(0), Action::Stage));
+    assert_eq!(model.top, at.canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(shown(&repo, &topic).title, "topic vs main");
+    let commit = Command::new("git").current_dir(&at)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "two"]).status().unwrap();
+    assert!(commit.success());
+    repo.git(&["worktree", "remove", at.to_str().unwrap()]);
+    let model = repo.model();
+    assert_eq!(model.files.len(), 1);
+    assert!([Action::Stage, Action::Unstage, Action::Discard].iter().all(|&action| !model.offers(0, None, action)));
+    let ends = model.commits.clone().unwrap();
+    assert_eq!(shown(&repo, &topic).title, format!("topic vs main · {}..{}", ends[0], ends[1]));
+}
+
+#[test]
+fn a_look_tells_every_change_that_a_tile_shows() {
+    let repo = Repo::new(&[("a.txt", &numbered(&[]))]);
+    let look = || smol::block_on(look(&CodeHost::of(&Link::Socket("/unused".into())).unwrap(), &repo.scope)).unwrap();
+    let mut seen = vec![look()];
+    assert_eq!(repo.model().looked, seen[0]);
+    let mut changed = |what: &str| {
+        let now = look();
+        assert!(!seen.contains(&now), "{what}");
+        assert_eq!(look(), now, "nothing changed since");
+        seen.push(now);
+    };
+    repo.write("a.txt", &numbered(&[(5, "five")]));
+    changed("an edit");
+    repo.git(&["add", "a.txt"]);
+    changed("a stage");
+    repo.write("a.txt", &numbered(&[(5, "FIVE")]));
+    changed("another edit of as many bytes");
+    repo.write("new.txt", "new\n");
+    changed("a new file");
+    repo.commit("all");
+    changed("a commit");
+    fs::remove_file(repo.path("new.txt")).unwrap();
+    changed("a file that is gone");
+}
+
+#[test]
+fn a_title_says_what_is_compared() {
+    let mut repo = Repo::new(&[("a.txt", "one\n")]);
+    let folder = repo.dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+    let title = |repo: &mut Repo, base: &str, git_ref: &str, root: &str| {
+        let comparison = Comparison { base: base.into(), git_ref: git_ref.into(), root: root.into(), ..Comparison::default() };
+        repo.scope = Scope::new(repo.dir.path().to_str().unwrap(), &comparison);
+        shown(repo, &comparison).title
+    };
+    assert_eq!(title(&mut repo, "HEAD", "", ""), "Uncommitted changes");
+    assert_eq!(title(&mut repo, "merge-base", "", ""), "Uncommitted changes", "main adds nothing to itself");
+    assert_eq!(title(&mut repo, "HEAD", "", "."), format!("{folder} · main · Uncommitted changes"));
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    assert_eq!(title(&mut repo, "merge-base", "", ""), "topic vs main");
+    assert_eq!(title(&mut repo, "main", "", "."), format!("{folder} · topic vs main"));
+    assert_eq!(title(&mut repo, "HEAD", "topic", ""), "topic · Uncommitted changes");
 }

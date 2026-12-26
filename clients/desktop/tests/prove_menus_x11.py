@@ -60,7 +60,7 @@ class Menus(Replay):
                 sign = dx if step[0] else dy
                 px, py = corner
                 while (0 <= px < image.width and 0 <= py < image.height
-                       and any(match(image.getpixel((px, py)), name) for name in ("panel", "focus", "edge", "group"))):
+                       and any(match(image.getpixel((px, py)), name) for name in ("floating", "focus", "edge"))):
                     px, py = px + step[0] * sign, py + step[1] * sign
                 ends.append(px if step[0] else py)
             left, right = sorted((x, ends[0]))
@@ -198,7 +198,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             require(clicks.read_bytes() == seen, "the program also got the press that opened the menu")
             proof.press("ctrl+Escape")
 
-            # New Note Here puts the note's corner where the menu was opened.
+            # New Terminal Here puts its corner where the menu was opened, or as close to there as there is room.
             before = proof.objects().keys()
             proof.right(empty)
             proof.context("canvas", empty, "07-canvas-again")
@@ -212,7 +212,14 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
             made = proof.wait("New Terminal Here", created)
             frame, wanted = proof.objects()[made]["frame"], proof.world(empty)
-            require(max(abs(frame["x"] - wanted[0]), abs(frame["y"] - wanted[1])) < 3, f"{frame} is not at {wanted}")
+            others = [proof.objects()[id]["frame"] for id in before]
+
+            def meets(y):
+                return any(frame["x"] < o["x"] + o["w"] and o["x"] < frame["x"] + frame["w"] and
+                           y < o["y"] + o["h"] and o["y"] < y + frame["h"] for o in others)
+
+            require(abs(frame["x"] - wanted[0]) < 3 and frame["y"] > wanted[1] - 3 and not meets(frame["y"]) and
+                    (frame["y"] < wanted[1] + 3 or meets(wanted[1])), f"{frame} is not as close to {wanted} as there is room")
             proof.press("ctrl+Escape", "ctrl+z")
             proof.wait("undo removes it", lambda: require(made not in proof.objects(), "still there"))
             # The viewer logs a board before it shows it, and Home fits what it shows.
@@ -268,14 +275,14 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.click(round((violet[0] + violet[2]) / 2), round((violet[1] + violet[3]) / 2))
             proof.wait("the shape is violet", lambda: require(proof.props(shape).get("color") == "violet", proof.props(shape)))
 
-            # Pictures: the whole tile at 100%, without its ring, on the clipboard and in a file.
+            # Pictures: the whole tile at twice its size, without its ring, on the clipboard and in a file.
             proof.click_tile(code, header=True)
             proof.press("ctrl+shift+c")
             shot = proof.picture("11-picture-code")
-            require(shot.size == (380, 300), f"the picture of a 380 by 300 tile is {shot.size}")
-            require(shot.getpixel((0, 0))[3] < 40 and shot.getpixel((190, 150))[3] == 255, "the round corners are not clear")
+            require(shot.size == (760, 600), f"the picture of a 380 by 300 tile is {shot.size}")
+            require(shot.getpixel((0, 0))[3] < 40 and shot.getpixel((380, 300))[3] == 255, "the round corners are not clear")
             unmarked(shot)
-            words = " ".join(text for text, _ in text_lines(shot.convert("RGB"), (0, 24, 380, 300)))
+            words = " ".join(text for text, _ in text_lines(shot.convert("RGB"), (0, 52, 760, 600)))
             require("row" in words, f"no code in the picture: {words}")
             proof.press("ctrl+shift+e")
             saved = home / "Downloads" / "a file's.rs.png"

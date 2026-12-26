@@ -398,7 +398,7 @@ impl Switcher {
         };
         let panel = div()
             .max_w(chrome.px(480.))
-            .text_size(chrome.px(16.))
+            .text_size(chrome.px(15.))
             .child(chrome_heading(title, "Esc to dismiss", chrome))
             .child(field(
                 &self.filter,
@@ -483,7 +483,6 @@ impl Viewer {
         self.leave_tile(window, cx);
         self.space_down = false;
         self.drag = None;
-        self.zoom_scroll = 0.;
         self.overlay_click = false;
         self.show_switcher(
             List::Loading,

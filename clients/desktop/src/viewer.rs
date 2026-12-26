@@ -6,8 +6,8 @@ use crate::ink::{self, InkTiles, ink_mark, tiny};
 #[cfg(target_os = "linux")]
 use crate::keyboard::X11Keys;
 use crate::palette::{
-    ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE,
-    PANEL, RAISED, STALE, TILE, drawing_color, rgb, tint,
+    ACCENT, BOARD, ERROR, ERROR_SURFACE, FOCUS_RING, HAIRLINE, HEADER, HIGHLIGHT, INK, MUTED, OUTLINE,
+    PANEL, STALE, TILE, drawing_color, rgb, tint,
 };
 use crate::settings::{self, Side};
 use crate::text_input::{self, Composing, TextInput};
@@ -24,15 +24,23 @@ mod attention;
 mod notifications;
 #[path = "browser_chrome.rs"]
 mod browser_chrome;
+#[path = "callouts.rs"]
+mod callouts;
 #[path = "settings_window.rs"]
 mod settings_window;
 #[path = "footer.rs"]
 mod footer;
+#[path = "icons.rs"]
+mod icons;
+#[path = "style.rs"]
+mod style;
 use app_menu::MENUS;
 #[path = "shortcuts_config.rs"]
 mod shortcuts_config;
 #[path = "board_tabs.rs"]
 mod board_tabs;
+#[path = "board_picture.rs"]
+mod board_picture;
 #[path = "board_view.rs"]
 mod board_view;
 #[path = "browser_dialog.rs"]
@@ -51,10 +59,16 @@ mod browser_verbs;
 mod canvas_clipboard;
 #[path = "canvas_edit.rs"]
 mod canvas_edit;
+#[path = "captions.rs"]
+mod captions;
 #[path = "changes_actions.rs"]
 mod changes_actions;
+#[path = "changes_rows.rs"]
+mod changes_rows;
 #[path = "changes_tiles.rs"]
 mod changes_tiles;
+#[path = "close_tiles.rs"]
+mod close_tiles;
 #[path = "code_tiles.rs"]
 mod code_tiles;
 #[path = "code_syntax.rs"]
@@ -71,6 +85,8 @@ mod export;
 mod drawing_toolbar;
 #[path = "composer.rs"]
 mod composer;
+#[path = "confirm.rs"]
+mod confirm;
 #[path = "connect.rs"]
 mod connect;
 pub(crate) use connect::atomic_private_write;
@@ -78,8 +94,12 @@ pub(crate) use connect::atomic_private_write;
 pub(crate) use connect::config_dir;
 #[path = "file_open.rs"]
 mod file_open;
+#[path = "fit.rs"]
+mod fit;
 #[path = "find.rs"]
 mod find;
+#[path = "get_around.rs"]
+mod get_around;
 #[path = "graph_tiles.rs"]
 mod graph_tiles;
 #[path = "image_tiles.rs"]
@@ -90,8 +110,14 @@ mod image_watch;
 mod inspector;
 #[path = "lifecycle.rs"]
 mod lifecycle;
+#[path = "miniature.rs"]
+pub(crate) mod miniature;
 #[path = "nav_history.rs"]
 mod nav_history;
+#[path = "overview.rs"]
+mod overview;
+#[path = "placement.rs"]
+mod placement;
 #[path = "question.rs"]
 mod question;
 #[path = "view_render.rs"]
@@ -106,6 +132,8 @@ mod note_markdown;
 mod note_math;
 #[path = "note_mermaid.rs"]
 mod note_mermaid;
+#[path = "note_text.rs"]
+mod note_text;
 #[path = "note_tiles.rs"]
 mod note_tiles;
 #[path = "scene_chrome.rs"]
@@ -122,6 +150,12 @@ mod code_search;
 mod terminal_view;
 #[path = "text_measure.rs"]
 mod text_measure;
+#[path = "text_page.rs"]
+mod text_page;
+#[path = "tile_frame.rs"]
+mod tile_frame;
+#[path = "tile_zoom.rs"]
+mod tile_zoom;
 #[path = "update.rs"]
 pub(crate) mod update;
 #[path = "web_engine.rs"]
@@ -138,13 +172,15 @@ mod web_tiles;
 mod work_panel;
 #[path = "zoom_text.rs"]
 pub(crate) mod zoom_text;
+use miniature::{Miniatures, Spot};
+use overview::{Bar, Contents, Needs, Overview};
 use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
     Draft as DrawingDraft, Drag, DrawGesture, Edits, Finished, Freehand, Gesture, GroupCommand,
     Handle, Lasso, Pointer, Polygon, Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
-use changes_tiles::ChangesTiles;
+use changes_tiles::{ChangesTiles, Layout as ChangesLayout};
 use code_tiles::{CodeInput, CodeTiles, Layout as CodeLayout};
 use connect::Connection;
 use easl_desktop::{
@@ -159,7 +195,7 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, };
 use image_tiles::{Art as ImageArt, Images};
 use inspector::Inspection;
-use note_editor::{NoteEditor, input_handler};
+use note_editor::input_handler;
 use shortcuts_config::{Action, Shortcuts};
 use note_tiles::{Layout as NoteLayout, NoteTiles};
 use std::borrow::Cow;
@@ -172,8 +208,8 @@ use terminal_view::Terminals;
 use zoom_text::ZoomText;
 
 const FOOTER: f64 = 44.;
-/// From this zoom up a tile shows its title and what it holds, all of it scaled with the board, a
-/// shape its text, and an arrow its caption. Below it, a tile is a card with its name.
+/// From this zoom up a tile takes clicks, scrolling and typing, and an arrow shows its caption. Below it, a
+/// tile looks the same, but most of the time what shows is a picture of it: a frame has many.
 pub(crate) const BODY_ZOOM: f64 = 0.35;
 /// A tile header's height at 100%: the height of a tile's title bar on macOS.
 const TILE_HEADER: f64 = 26.;
@@ -181,14 +217,17 @@ const TILE_HEADER: f64 = 26.;
 const GROUP_HEADER: f64 = 32.;
 /// The size of a tile's title at 100%, and the least it is on screen while its header holds it.
 const TILE_TITLE: f32 = 13.;
-const LEAST_TITLE: f32 = 9.;
+const LEAST_TITLE: f32 = 11.;
+/// The size of what a title bar says beside the title, at 100%.
+const DETAIL: f32 = 11.;
 /// The space above a tile's preview, and the height of its one line, at 100%.
 const PREVIEW_GAP: f64 = 6.;
 const PREVIEW_LINE: f64 = 16.;
 /// The least height at 100% that holds a tile's header and its whole preview line inside its 1 px
 /// edge. A shorter tile leaves the preview out rather than show part of it.
 const PREVIEW_HEIGHT: f64 = 1. + TILE_HEADER + PREVIEW_GAP + PREVIEW_LINE + 1.;
-const ZOOM_SCROLL_STEP: f64 = 48.;
+/// How far the wheel turns, in pixels, for a board twice as large: three notches, as in the Mac app.
+const ZOOM_DOUBLED: f64 = 144.;
 /// The most rows of body text under a tile's header.
 const BODY_ROWS: usize = 40;
 /// The width of an arrow's line, and the size of its head, in screen pixels.
@@ -210,6 +249,7 @@ pub(crate) struct Viewer {
     config_dir: Option<PathBuf>,
     scene: Option<Scene>,
     board_view: OnceCell<BoardView>,
+    miniatures: Miniatures,
     availability: Availability,
     live: Option<Follower>,
     terminals: Terminals,
@@ -232,7 +272,6 @@ pub(crate) struct Viewer {
     find: Option<Find>,
     composer: composer::Composer,
     inspector: Option<Inspection>,
-    editor: Option<NoteEditor>,
     /// A press dismissed a dialog or chose from it: the second press of its double click, which
     /// may land on the board, does nothing.
     overlay_click: bool,
@@ -270,20 +309,24 @@ pub(crate) struct Viewer {
     /// Where on the board an item of a context menu creates its tile.
     here: std::cell::Cell<Option<[f64; 2]>>,
     image_watch: image_watch::ImageWatch,
-    /// The picture being taken of the selection.
-    picture: Option<export::Picture>,
+    /// What this viewer leaves out, if it only draws pictures.
+    picture: Option<board_picture::Picture>,
     /// The folder of the last save.
     saved_in: Option<PathBuf>,
     #[cfg(target_os = "macos")]
     menu_follow: bool,
     menu_scroll: ScrollHandle,
+    /// The item of the open menu that the keys are on.
+    menu_cursor: Option<usize>,
     hide_board_chrome: bool,
     space_down: bool,
     tool: Tool,
     drawing_style: DrawingStyle,
     drag: Option<Drag>,
     edits: Edits,
-    zoom_scroll: f64,
+    /// The tile whose title bar the pointer is in, or the tile itself where those are too small to read.
+    hovered_title: Option<String>,
+    wheel_zoom: Option<tile_zoom::WheelZoom>,
     zoom_clamp: Option<(Instant, f64)>,
     chrome_text: Option<ChromeTextSize>,
     diagonal_scroll: Option<bool>,
@@ -305,7 +348,12 @@ pub(crate) struct Viewer {
     #[cfg(target_os = "linux")]
     space_key: Option<u8>,
     prior_input: Option<SavedInput>,
-    restart_confirmation: Option<RestartConfirmation>,
+    confirmation: Option<confirm::Confirmation>,
+    /// A press of the middle button that may yet move the board.
+    middle: Option<get_around::MiddlePress>,
+    close_up: Option<get_around::CloseUp>,
+    /// The notice that shows, and what ends it.
+    notice_end: Option<(SharedString, Task<()>)>,
 }
 
 const ZOOM_PREFERENCE: &str = "allow-zoom-past-100";
@@ -485,8 +533,6 @@ fn open_with_config(
     #[cfg(target_os = "linux")]
     let keys = X11Keys::open(window);
     cx.new(|cx: &mut Context<Viewer>| {
-        let keyboard = cx.focus_handle();
-        keyboard.focus(window, cx);
         let activation = cx.observe_window_activation(window, |viewer, window, cx| {
             let active = window.is_window_active();
             viewer.notifications.activation(active);
@@ -502,7 +548,6 @@ fn open_with_config(
                 if viewer.drag.take().is_some_and(|drag| drag.canvas()) {
                     cx.notify();
                 }
-                viewer.zoom_scroll = 0.;
                 if viewer.review.drop_question() {
                     cx.notify();
                 }
@@ -517,98 +562,13 @@ fn open_with_config(
             #[cfg(target_os = "linux")]
             viewer.follow_keys(|keys| keys.focus(active), cx);
         });
-        let recent_dir = (!launch.no_recent && !matches!(launch.source, Source::Reply(_)))
-            .then_some(config_dir.as_deref()).flatten();
-        let mut viewer = Viewer {
-            scene: None,
-            board_view: OnceCell::new(),
-            availability: Availability::Connecting,
-            live: None,
-            terminals: Terminals::default(),
-            images: Images::default(),
-            browsers: Browsers::default(),
-            web: web_tiles::WebTiles::default(),
-            browser_chrome: browser_chrome::Chrome::default(),
-            code: CodeTiles::default(),
-            code_input: CodeInput::default(),
-            code_nav: Default::default(),
-            changes: ChangesTiles::default(),
-            review: Default::default(),
-            notes: NoteTiles::default(),
-            graphs: GraphTiles::default(),
-            target: BoardTarget::Discover,
-            connection: Connection::new(
-                !matches!(launch.source, Source::Reply(_)),
-                recent_dir,
-            ),
-            lifecycle: Default::default(),
-            host: None,
-            switcher: None,
-            find: None,
-            composer: composer::Composer::new(),
-            inspector: None,
-            editor: None,
-            overlay_click: false,
-            answers: None,
-            link: 0,
-            updates: None,
-            update: Default::default(),
-            camera: Camera::default(),
-            board_tabs: board_tabs::BoardTabs::new(recent_dir),
-            agent_calls: Default::default(),
-            notifications: notifications::Notifications::new(window.is_window_active()),
-            navigation: nav_history::History::default(),
-            attention: attention::Attention::default(),
-            walk: walkthrough::Walk::default(),
-            link_notice: None,
-            reveal: None,
-            selection: Selection::default(),
-            entered_group: None,
-            canvas_paste: Default::default(),
-            work: work_panel::Work::default(),
-            drawer: false,
-            drawer_cursor: None,
-            answering: Answering::default(),
-            questions: question::Questions::default(),
-            keyboard,
-            shortcuts: Shortcuts::load(config_dir.as_deref().map(connect::shortcuts_path), cx),
-            step_keys: Default::default(),
-            open_menu: None,
-            context_menu: None,
-            here: Default::default(),
-            image_watch: Default::default(),
-            picture: None,
-            saved_in: None,
-            #[cfg(target_os = "macos")]
-            menu_follow: false,
-            menu_scroll: ScrollHandle::new(),
-            hide_board_chrome: false,
-            space_down: false,
-            tool: Tool::default(),
-            drawing_style: DrawingStyle::default(),
-            drag: None,
-            edits: Edits::default(),
-            zoom_scroll: 0.,
-            zoom_clamp: None,
-            chrome_text: None,
-            diagonal_scroll: None,
-            lasso_selection: None,
-            zoom_preference_changed: false,
-            preferences_pending: None,
-            preference_write: None,
-            settings_window: None,
-            setting_write: None,
-            config_dir,
-            ink: InkTiles::default(),
-            generation: 0,
-            _activation: activation,
-            #[cfg(target_os = "linux")]
-            keys,
-            #[cfg(target_os = "linux")]
-            space_key: None,
-            prior_input: None,
-            restart_confirmation: None,
-        };
+        let served = !matches!(launch.source, Source::Reply(_));
+        let mut viewer = Viewer::blank(served, config_dir, served && !launch.no_recent, window, cx);
+        viewer._activation = activation;
+        #[cfg(target_os = "linux")]
+        {
+            viewer.keys = keys;
+        }
         viewer.refresh_shortcut_menu(cx);
         if let Some(dir) = viewer.config_dir.clone() {
             let (ready, pending) = smol::channel::bounded(1);
@@ -641,7 +601,7 @@ fn open_with_config(
         if let Some(dir) = viewer.config_dir.clone().filter(|_| !launch.no_recent) {
             viewer.follow_updates(dir, cx);
         }
-        if !cfg!(test) && !matches!(launch.source, Source::Reply(_)) {
+        if !cfg!(test) && served {
             viewer.start_browser_host(window, cx);
             viewer.start_agent_calls(viewer.config_dir.clone(), window, cx);
         }
@@ -682,6 +642,108 @@ fn open_with_config(
         }
         viewer
     })
+}
+
+impl Viewer {
+    /// One that shows nothing yet. It keeps what it is told in `config_dir`, and the boards it shows
+    /// too if it `remembers` them.
+    fn blank(connects: bool, config_dir: Option<PathBuf>, remembers: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let recent_dir = config_dir.as_deref().filter(|_| remembers);
+        let keyboard = cx.focus_handle();
+        keyboard.focus(window, cx);
+        Self {
+            scene: None,
+            board_view: OnceCell::new(),
+            miniatures: Miniatures::default(),
+            availability: Availability::Connecting,
+            live: None,
+            terminals: Terminals::default(),
+            images: Images::default(),
+            browsers: Browsers::default(),
+            web: web_tiles::WebTiles::default(),
+            browser_chrome: browser_chrome::Chrome::default(),
+            code: CodeTiles::default(),
+            code_input: CodeInput::default(),
+            code_nav: Default::default(),
+            changes: ChangesTiles::default(),
+            review: Default::default(),
+            notes: NoteTiles::default(),
+            graphs: GraphTiles::default(),
+            target: BoardTarget::Discover,
+            connection: Connection::new(connects, recent_dir),
+            lifecycle: Default::default(),
+            host: None,
+            switcher: None,
+            find: None,
+            composer: composer::Composer::new(),
+            inspector: None,
+            overlay_click: false,
+            answers: None,
+            link: 0,
+            updates: None,
+            update: Default::default(),
+            camera: Camera::default(),
+            board_tabs: board_tabs::BoardTabs::new(recent_dir),
+            agent_calls: Default::default(),
+            notifications: notifications::Notifications::new(window.is_window_active()),
+            navigation: nav_history::History::default(),
+            attention: attention::Attention::default(),
+            walk: walkthrough::Walk::default(),
+            link_notice: None,
+            reveal: None,
+            selection: Selection::default(),
+            entered_group: None,
+            canvas_paste: Default::default(),
+            work: work_panel::Work::default(),
+            drawer: false,
+            drawer_cursor: None,
+            answering: Answering::default(),
+            questions: question::Questions::default(),
+            keyboard,
+            shortcuts: Shortcuts::load(config_dir.as_deref().map(connect::shortcuts_path), cx),
+            step_keys: Default::default(),
+            open_menu: None,
+            context_menu: None,
+            here: Default::default(),
+            image_watch: Default::default(),
+            picture: None,
+            saved_in: None,
+            #[cfg(target_os = "macos")]
+            menu_follow: false,
+            menu_scroll: ScrollHandle::new(),
+            hide_board_chrome: false,
+            space_down: false,
+            tool: Tool::default(),
+            drawing_style: DrawingStyle::default(),
+            drag: None,
+            edits: Edits::default(),
+            hovered_title: None,
+            wheel_zoom: None,
+            menu_cursor: None,
+            zoom_clamp: None,
+            chrome_text: None,
+            diagonal_scroll: None,
+            lasso_selection: None,
+            zoom_preference_changed: false,
+            preferences_pending: None,
+            preference_write: None,
+            settings_window: None,
+            setting_write: None,
+            config_dir,
+            ink: InkTiles::default(),
+            generation: 0,
+            _activation: Subscription::new(|| {}),
+            #[cfg(target_os = "linux")]
+            keys: None,
+            #[cfg(target_os = "linux")]
+            space_key: None,
+            prior_input: None,
+            confirmation: None,
+            middle: None,
+            close_up: None,
+            notice_end: None,
+        }
+    }
 }
 
 fn xy(point: Point<Pixels>) -> [f64; 2] {
@@ -945,53 +1007,18 @@ fn focus(camera: &mut Camera, frame: Frame, viewport: Frame) {
     };
     // As `Camera::fit` leaves a margin.
     let room = |extent: f64| extent - 48_f64.min(extent / 2.);
-    if titled(screen, zoom) && screen.w <= room(viewport.w) && screen.h <= room(viewport.h) {
+    if zoom >= BODY_ZOOM && titled(screen, zoom) && screen.w <= room(viewport.w) && screen.h <= room(viewport.h) {
         camera.center_on(frame, viewport);
     } else {
         camera.fit(frame, viewport);
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RestartButton {
-    Cancel,
-    Restart,
-}
+/// How much a dialog darkens what is behind it, of 255: the board still shows.
+const SCRIM: u8 = 0x66;
 
-struct RestartConfirmation {
-    response: smol::channel::Sender<()>,
-    focused: RestartButton,
-}
-
-fn restart_sheet(chrome: ChromeTextSize, focused: RestartButton, cx: &Context<Viewer>) -> Div {
-    div().absolute().inset_0().occlude()
-        .flex().items_center().justify_center().px_3().bg(tint(0, 0x88))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(div().w_full().max_w(chrome.px(420.)).flex().flex_col().gap_2().p_3()
-            .rounded(px(10.)).border_1().border_color(rgb(HAIRLINE)).bg(rgb(PANEL))
-            .text_size(chrome.px(14.))
-            .child(div().font_weight(gpui::FontWeight::MEDIUM).child("Restart terminal?"))
-            .child(div().min_w_0().text_color(rgb(MUTED))
-                .child("Stops the current session and starts a fresh one."))
-            .child(div().flex().justify_end().gap_2().children(
-                [("Cancel", RestartButton::Cancel), ("Restart", RestartButton::Restart)]
-                    .into_iter().map(|(label, button)| {
-                        connect::button(label, focused == button, button == RestartButton::Restart)
-                            .text_size(chrome.px(13.))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                if event.click_count == 1 {
-                                    viewer.finish_restart_confirmation(button);
-                                    viewer.overlay_click = true;
-                                    cx.notify();
-                                }
-                            }))
-                    }),
-            )))
-}
-
-/// A dialog over the dimmed window, as the board switcher is: `panel`, from `top` px down, on
-/// near-black. A press outside it calls `dismiss`.
+/// A dialog over the dimmed window, as the board switcher is: `panel`, from `top` px down. A press
+/// outside it calls `dismiss`.
 fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -> Div {
     div()
         .absolute()
@@ -1003,7 +1030,7 @@ fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -
         .px_3()
         .pt(px(top))
         .pb_3()
-        .bg(tint(0, 0x88))
+        .bg(tint(0, SCRIM))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
@@ -1023,10 +1050,7 @@ fn modal(panel: Div, top: f32, cx: &Context<Viewer>, dismiss: fn(&mut Viewer)) -
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(HAIRLINE))
-                .bg(rgb(PANEL))
+                .map(style::floating)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
         )
 }
@@ -1058,6 +1082,8 @@ fn field(
     cx: &Context<Viewer>,
 ) -> Div {
     field_frame(true)
+        // The only field, and so not ringed to tell it from another.
+        .border_color(rgb(HAIRLINE))
         .h(chrome.px(32.))
         .text_size(chrome.px(13.))
         .child(text_input::render(input, composing, true, placeholder))
@@ -1071,10 +1097,10 @@ fn field_frame(focused: bool) -> Div {
         .px_2()
         .flex()
         .items_center()
-        .rounded(px(6.))
+        .rounded(style::control())
         .border_1()
         .border_color(rgb(if focused { FOCUS_RING } else { HAIRLINE }))
-        .bg(rgb(TILE))
+        .bg(rgb(PANEL))
         .text_size(px(13.))
         .relative()
 }
@@ -1091,10 +1117,8 @@ fn list_row(cursor: bool) -> Div {
         .gap_2()
         .px_2()
         .h(px(LIST_ROW))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(if cursor { FOCUS_RING } else { HAIRLINE }))
-        .bg(rgb(if cursor { HIGHLIGHT } else { TILE }))
+        .rounded(style::control())
+        .when(cursor, |row| row.bg(rgb(HIGHLIGHT)))
         .hover(|row| row.bg(rgb(HIGHLIGHT)))
         .cursor_pointer()
 }
@@ -1125,9 +1149,9 @@ fn whole_rows(room: f64, row: f64) -> usize {
     (room / row + 1e-6).floor().max(0.) as usize
 }
 
-/// Whether a card is drawn large enough to show its title, and has room for one.
+/// Whether a card has room for its title.
 fn titled(frame: Frame, zoom: f64) -> bool {
-    zoom >= BODY_ZOOM && holds(frame, zoom, 64., 20.)
+    holds(frame, zoom, 64., 20.)
 }
 
 /// Whether a tile shows what it holds under its title.
@@ -1135,17 +1159,23 @@ fn bodied(frame: Frame, zoom: f64) -> bool {
     titled(frame, zoom) && holds(frame, zoom, 0., PREVIEW_HEIGHT)
 }
 
-/// A card's corner radius on screen. A tile without its title is square: macOS scales a tile's
-/// 8 pt corner with the board, to 2 px at 25%.
+/// A card's corner radius on screen. A tile's is scaled with the board, as on macOS, and one without
+/// room for its title is square.
 fn radius(frame: Frame, group: bool, zoom: f64) -> f64 {
-    let corner: f64 = if group {
-        10.
+    let own = f64::from(crate::palette::corners());
+    let corner = if group {
+        own * 1.25
     } else if titled(frame, zoom) {
-        8. * zoom
+        own * zoom
     } else {
         0.
     };
     corner.min(frame.w.min(frame.h) / 2.)
+}
+
+/// The corner radius of what fills the body of a tile at `zoom`, inside its edge.
+fn body_corner(zoom: f64) -> Pixels {
+    pixels((f64::from(crate::palette::corners()) * zoom - 1.).max(0.))
 }
 
 fn in_card(frame: Frame, group: bool, zoom: f64, point: [f64; 2]) -> bool {
@@ -1209,12 +1239,12 @@ pub(crate) fn opaque(object: &BoardObject, frame: Frame, zoom: f64) -> Option<Op
 
 /// The color of a group's or tile's 1 px edge.
 ///
-/// A group always shows its frame, as on macOS. A titled tile has a separator as quiet as the
-/// macOS one, since its title already marks it. A tile without its title has only its edge to
-/// show that it is there to select, so that edge clears 3:1 against all it can sit on: the board,
-/// a group, or a tile it overlaps, which shares its gray.
+/// A group and a titled tile have a separator as quiet as the macOS one, since their title and their
+/// surface already mark them. A tile without its title has only its edge to show that it is there to
+/// select, so that edge clears 3:1 against all it can sit on: the board, a group, or a tile it
+/// overlaps, which shares its gray.
 fn edge(group: bool, titled: bool) -> u32 {
-    if group || !titled { OUTLINE } else { HAIRLINE }
+    if group || titled { HAIRLINE } else { OUTLINE }
 }
 
 /// The device pixel boundary that GPUI rounds a logical coordinate to at `scale`: the nearest,
@@ -1237,8 +1267,8 @@ type SurfaceRect = ([f32; 4], Surface);
 /// Where a titled tile's surface lies at display `scale`, for the tile's logical `[left, top,
 /// right, bottom]`, corner `radius`, and height of its `header`, all as device pixel `[left, top,
 /// right, bottom]`: a quad for each corner, top left, top right, bottom left, then bottom right,
-/// and the opaque rectangles painted over them. Without its edge, as under a selected tile's ring,
-/// the header band and the body reach the tile's sides, and each edge is empty.
+/// and the opaque rectangles painted over them.
+/// The last line of the header band is a rule, as strong as the edge.
 ///
 /// GPUI rounds each side of a rectangle to the nearest device pixel, so at a fractional scale a
 /// 1 px strip can cover one device pixel or two. GPUI's own 1 px border is the same whole number
@@ -1247,11 +1277,10 @@ fn surface(
     [left, top, right, bottom]: [f32; 4],
     [radius, header]: [f32; 2],
     scale: f32,
-    edged: bool,
-) -> ([[f32; 4]; 4], [SurfaceRect; 8]) {
+) -> ([[f32; 4]; 4], [SurfaceRect; 9]) {
     use Surface::*;
     let snap = |logical| device_pixel(logical, scale);
-    let line = if edged { snap(1.).max(1.) } else { 0. };
+    let line = snap(1.).max(1.);
     let (l, t, r, b) = (snap(left), snap(top), snap(right), snap(bottom));
     // Where each corner's arc meets a straight side, and where the header band meets the body.
     let (arc_l, arc_t) = (snap(left + radius), snap(top + radius));
@@ -1268,7 +1297,8 @@ fn surface(
     let rects = [
         // The header band and the body, inside the edge if any and clear of the corners' arcs.
         ([arc_l, t + line, arc_r, arc_t], Header),
-        ([l + line, arc_t, r - line, band], Header),
+        ([l + line, arc_t, r - line, band - line], Header),
+        ([l + line, band - line, r - line, band], Edge),
         ([l + line, band, r - line, arc_b], Body),
         ([arc_l, arc_b, arc_r, b - line], Body),
         // The straight edges.
@@ -1280,13 +1310,13 @@ fn surface(
     (corners, rects)
 }
 
-/// A titled tile's surface: its edge, if any, header band, and body, as GPUI would paint the tile
+/// A titled tile's surface: its edge, header band, and body, as GPUI would paint the tile
 /// rounded and bordered under a rounded header, with far fewer pixels for a software renderer to
 /// shade. GPUI shades a rounded quad in strips as wide as a corner down each whole side, and a
 /// border widens them. Here a quad shades each corner, and opaque rectangles, painted after, fill
 /// the rest and hide all of each corner quad but its arc. The tile must reach a whole corner below
 /// its header band, so that each lower corner is all body. See `surface`.
-fn tile_surface(radius: f64, header: f64, edge: Option<u32>) -> Canvas<()> {
+fn tile_surface(radius: f64, header: f64, edge: u32) -> Canvas<()> {
     gpui::canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
@@ -1295,7 +1325,6 @@ fn tile_surface(radius: f64, header: f64, edge: Option<u32>) -> Canvas<()> {
                 [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()].map(f32::from),
                 [radius, header].map(|side| side as f32),
                 scale,
-                edge.is_some(),
             );
             // Logical bounds that GPUI rounds back to just these device pixels.
             let at = |[left, top, right, bottom]: [f32; 4]| {
@@ -1305,8 +1334,8 @@ fn tile_surface(radius: f64, header: f64, edge: Option<u32>) -> Canvas<()> {
                 )
             };
             let (zero, one, r) = (px(0.), px(1.), pixels(radius));
-            let (edge, header, body) = (edge.map(rgb), rgb(RAISED), rgb(TILE));
-            // Each corner shades its arc, and the edge along it if any, over the color inside.
+            let (edge, header, body) = (rgb(edge), rgb(HEADER), rgb(TILE));
+            // Each corner shades its arc, and the edge along it, over the color inside.
             let sides = [(true, true), (true, false), (false, true), (false, false)];
             for (corner, (top, left)) in corners.into_iter().zip(sides) {
                 let radii = Corners {
@@ -1317,22 +1346,18 @@ fn tile_surface(radius: f64, header: f64, edge: Option<u32>) -> Canvas<()> {
                 };
                 let quad =
                     gpui::fill(at(corner), if top { header } else { body }).corner_radii(radii);
-                window.paint_quad(match edge {
-                    Some(edge) => quad.border_color(edge).border_widths(Edges {
-                        top: if top { one } else { zero },
-                        bottom: if top { zero } else { one },
-                        left: if left { one } else { zero },
-                        right: if left { zero } else { one },
-                    }),
-                    None => quad,
-                });
+                window.paint_quad(quad.border_color(edge).border_widths(Edges {
+                    top: if top { one } else { zero },
+                    bottom: if top { zero } else { one },
+                    left: if left { one } else { zero },
+                    right: if left { zero } else { one },
+                }));
             }
             for (rect, part) in rects {
-                let color = match (part, edge) {
-                    (Surface::Header, _) => header,
-                    (Surface::Body, _) => body,
-                    (Surface::Edge, Some(edge)) => edge,
-                    (Surface::Edge, None) => continue,
+                let color = match part {
+                    Surface::Header => header,
+                    Surface::Body => body,
+                    Surface::Edge => edge,
                 };
                 window.paint_quad(gpui::fill(at(rect), color));
             }
@@ -1346,137 +1371,63 @@ fn drawing(kind: &Kind) -> bool {
 
 /// The size on screen of a tile's title that is `natural` at 100%.
 fn title_size(natural: Pixels, zoom: f32) -> Pixels {
-    (natural * zoom).max(px(LEAST_TITLE.min(TILE_HEADER as f32 * zoom)))
+    (natural * zoom).max(px(LEAST_TITLE.min(TILE_HEADER as f32 * zoom / 1.25)))
 }
 
 struct CardText {
     chrome: ChromeTextSize,
     zoom: f32,
-    /// A tile's title and a group's, each with what of its size at 100% that is.
+    /// A tile's title, a group's, and the words beside them, each with what of its size at 100% that is.
     title: (Pixels, f32),
     group_title: (Pixels, f32),
-    detail: Pixels,
-    compact_line: Option<gpui::DefiniteLength>,
+    detail: (Pixels, f32),
 }
 
 impl CardText {
     fn new(chrome: ChromeTextSize, zoom: f64) -> Self {
         let scale = zoom as f32;
         let title = title_size(chrome.px(TILE_TITLE), scale);
+        let detail = (chrome.px(DETAIL) * scale).max(title - px(1.)).min(title);
         let group_title = chrome.px((15. * scale).max(13.)).min(pixels(GROUP_HEADER * zoom / 1.2));
         Self {
             chrome,
             zoom: scale,
             title: (title, title / chrome.px(TILE_TITLE)),
             group_title: (group_title, group_title / chrome.px(15.)),
-            detail: chrome.px(11.) * scale,
-            // Keep the default line box unless enlarged text needs to fit the fixed header.
-            compact_line: (chrome != ChromeTextSize::default()).then_some(gpui::relative(1.2)),
+            detail: (detail, detail / chrome.px(DETAIL)),
         }
-    }
-
-    /// A length that grows with the app's text and with the board.
-    fn px(&self, base: f32) -> Pixels {
-        self.chrome.px(base) * self.zoom
     }
 
     fn text(&self, text: impl Into<SharedString>) -> ZoomText {
         ZoomText::new(text, self.zoom)
     }
-}
 
-/// Tiles too small for a header, each with its name in it at a fixed size where the name has room.
-/// They share a canvas until something must draw between them.
-struct Overview {
-    frames: Vec<Frame>,
-    names: Vec<(Frame, SharedString)>,
-    text: Pixels,
-}
-
-impl Overview {
-    const PAD: f64 = 5.;
-
-    fn new(chrome: ChromeTextSize) -> Self {
-        Self { frames: Vec::new(), names: Vec::new(), text: chrome.px(11.) }
+    /// Quiet words in a title bar, in one line that is cut where it has no room.
+    fn words(&self, text: impl Into<SharedString>) -> Div {
+        div().truncate().text_size(self.detail.0).text_color(rgb(MUTED))
+            .child(ZoomText::new(text, self.detail.1))
     }
-
-    fn push(&mut self, frame: Frame, children: &mut Vec<AnyElement>) {
-        // Names go over the tiles of their batch, so a tile over a name starts the next one.
-        if self.names.iter().any(|(named, _)| named.intersects(frame)) {
-            self.flush(children);
-        }
-        self.frames.push(frame);
-    }
-
-    fn name(&mut self, frame: Frame, name: impl FnOnce() -> String) {
-        let line = f64::from(f32::from(self.text)) * 1.3;
-        if frame.w >= 36. && frame.h >= line + 2. * Self::PAD {
-            let lines = ((frame.h - 2. * Self::PAD) / line).floor().min(4.);
-            let room = Frame {
-                x: frame.x + Self::PAD + 1.,
-                y: frame.y + Self::PAD,
-                w: frame.w - 2. * Self::PAD - 2.,
-                h: lines * line,
-            };
-            self.names.push((room, name().into()));
-        }
-    }
-
-    fn flush(&mut self, children: &mut Vec<AnyElement>) {
-        flush_overview(&mut self.frames, children);
-        let (text, line) = (self.text, self.text * 1.3);
-        children.extend(self.names.drain(..).map(|(room, name)| {
-            let lines = (pixels(room.h) / line).round() as usize;
-            div().absolute().left(pixels(room.x)).top(pixels(room.y)).w(pixels(room.w)).h(pixels(room.h))
-                .overflow_hidden().text_size(text).line_height(line).text_color(rgb(INK))
-                .map(|name| if lines > 1 { name.line_clamp(lines) } else { name.truncate() })
-                .child(name)
-                .into_any_element()
-        }));
-    }
-}
-
-fn flush_overview(frames: &mut Vec<Frame>, children: &mut Vec<AnyElement>) {
-    if frames.is_empty() {
-        return;
-    }
-    let frames = std::mem::take(frames);
-    children.push(gpui::canvas(|_, _, _| {}, move |canvas, (), window, _| {
-        let scale = window.scale_factor();
-        let line = device_pixel(1., scale).max(1.);
-        for frame in frames {
-            let origin = canvas.origin + gpui::point(pixels(frame.x), pixels(frame.y));
-            let bounds = Bounds::new(origin, gpui::size(pixels(frame.w), pixels(frame.h)));
-            window.paint_quad(gpui::fill(bounds, rgb(OUTLINE)));
-            let [left, top, right, bottom] = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
-                .map(|value| device_pixel(value.into(), scale));
-            if right - left > 2. * line && bottom - top > 2. * line {
-                let inner = Bounds::from_corners(
-                    gpui::point(px((left + line) / scale), px((top + line) / scale)),
-                    gpui::point(px((right - line) / scale), px((bottom - line) / scale)),
-                );
-                window.paint_quad(gpui::fill(inner, rgb(TILE)));
-            }
-        }
-    }).absolute().inset_0().into_any_element());
 }
 
 struct CardContent<'a> {
-    browser_typing: bool,
     terminal: Option<terminal_view::Card<'a>>,
     image: ImageArt,
     author: Option<&'a str>,
     preview: Option<Div>,
     title: Option<&'a str>,
+    /// What a question's title bar says at the right.
+    words: Option<AnyElement>,
+    controls: Option<tile_frame::Controls>,
+    /// What the tile showed last, for as long as it has nothing else to show.
+    stand_in: Option<miniature::Shot>,
 }
 
 fn card(
     object: &BoardObject,
     frame: Frame,
     zoom: f64,
-    selected: bool,
     text: &CardText,
-    CardContent { terminal, image, preview, author, browser_typing, title }: CardContent<'_>,
+    CardContent { terminal, image, preview, author, title, words, controls, stand_in }: CardContent<'_>,
     window: &Window,
 ) -> Div {
     let group = object.kind == Kind::Group;
@@ -1486,7 +1437,6 @@ fn card(
     let header = TILE_HEADER * zoom;
     let corners = radius(frame, group, zoom);
     let edge = edge(group, titled);
-    let typing = browser_typing || terminal.as_ref().is_some_and(terminal_view::Card::typing);
     let mut card = positioned
         .w(pixels(frame.w))
         .h(pixels(frame.h))
@@ -1495,10 +1445,9 @@ fn card(
     // `tile_surface`.
     let painted = titled && !group && frame.h >= 1. + header + corners;
     card = if painted {
-        // Padding takes the place of the edge, so the header and preview sit inside it. Selected,
-        // the tile paints no edge under the ring, which would show through at its rounded corners.
+        // Padding takes the place of the edge, so the header and preview sit inside it.
         card.p(px(1.)).child(
-            tile_surface(corners, header, (!selected).then_some(edge))
+            tile_surface(corners, header, edge)
                 .absolute()
                 .top_0()
                 .left_0()
@@ -1507,26 +1456,21 @@ fn card(
     } else {
         // A titled tile too short for a whole corner below its header is all header, as a header
         // band's square lower corners would show past the rounded ones that a click selects.
-        let card = card.rounded(pixels(corners)).bg(rgb(if group {
+        //
+        // GPUI draws a square card with a solid edge as five opaque rectangles, its inside and four
+        // strips, which a software renderer fills without blending or shading, far faster than a
+        // rounded card. Zoomed out, where hundreds of tiles show, every tile is square.
+        card.rounded(pixels(corners)).bg(rgb(if group {
             PANEL
         } else if titled {
-            RAISED
+            HEADER
         } else {
             TILE
-        }));
-        if selected {
-            // Padding takes the place of the edge, which the ring covers.
-            card.p(px(1.))
-        } else {
-            // GPUI draws a square card with a solid edge as five opaque rectangles, its inside
-            // and four strips, which a software renderer fills without blending or shading, far
-            // faster than a rounded card. Zoomed out, where hundreds of tiles show, every tile is
-            // square.
-            card.border_1().border_color(rgb(edge))
-        }
+        }))
+        .border_1().border_color(rgb(edge))
     };
     if titled {
-        let title: SharedString = short_line(title.unwrap_or_else(|| object.title())).into();
+        let title: SharedString = short_line(&tile_frame::name(object, title)).into();
         let snapshot: Option<SharedString> = match &image {
             ImageArt::Local(_, label) => label.clone(),
             _ if !image_tiles::rendered(&object.kind) => None,
@@ -1535,34 +1479,36 @@ fn card(
         };
         let gap = pixels(8. * zoom);
         let author = author.and_then(|name| {
+            // What the bar's ends and the mark take, at 100%.
             let (sides, title_size, weight) = if group {
-                (28., text.group_title.0 / text.zoom, gpui::FontWeight::SEMIBOLD)
+                (28., text.group_title.0, gpui::FontWeight::SEMIBOLD)
             } else {
-                (16., text.title.0 / text.zoom, gpui::FontWeight::MEDIUM)
+                (f64::from(tile_frame::LEFT + tile_frame::RIGHT + 14. + tile_frame::GAP), text.title.0, gpui::FontWeight::MEDIUM)
             };
-            // All in the lengths of 100%.
-            let detail = text.chrome.px(11.);
+            let detail = text.chrome.px(DETAIL);
             let mut style = window.text_style();
+            // As wide as at 100%, and then as large as it is.
             let measure = |label: SharedString, size, style: &gpui::TextStyle| {
                 let run = style.to_run(label.len());
                 window.text_system().layout_line(label, detail, &[run], None).width.ceil() * (size / detail)
             };
-            let mut space = pixels(frame.w / zoom - sides - 2.);
-            if let Some(snapshot) = &snapshot {
-                space -= px(8.) + measure(snapshot.clone(), detail, &style);
+            let mut space = pixels(frame.w - sides * zoom - 2.);
+            if let Some(controls) = &controls {
+                space -= controls.kept;
             }
-            if space < px(160.) {
+            if let Some(snapshot) = &snapshot {
+                space -= gap + measure(snapshot.clone(), text.detail.0, &style);
+            }
+            if space < px(160. * text.zoom) {
                 return None;
             }
             let shown = short_line(name);
             let shortened = shown != name;
             let label: SharedString = format!("by {shown}").into();
-            let natural = measure(label.clone(), detail, &style);
+            let natural = measure(label.clone(), text.detail.0, &style);
             style.font_weight = weight;
             let width = author_width(natural, measure(title.clone(), title_size, &style), space);
-            let mark = div().ml_auto().w(width * text.zoom).flex_none().truncate()
-                .text_size(text.detail).line_height(gpui::relative(1.2)).text_color(rgb(MUTED))
-                .child(text.text(label));
+            let mark = text.words(label).ml_auto().w(width).flex_none();
             Some(if width < natural || shortened {
                 let name: SharedString = name.to_owned().into();
                 mark.id(SharedString::from(format!("author-mark:{}", object.id)))
@@ -1591,31 +1537,17 @@ fn card(
                 )
                 .children(author)
         } else {
-            let mut title = title.text_size(text.title.0).font_weight(gpui::FontWeight::MEDIUM);
-            title.style().text.line_height = text.compact_line;
-            div()
-                .h(pixels(header))
-                .px(gap)
-                .flex()
-                .items_center()
-                .child(title)
-                .children(
-                    terminal
-                        .as_ref()
-                        .and_then(terminal_view::Card::label)
-                        .map(|label| terminal_label(label, typing, text)),
-                )
-                .when(object.kind == Kind::Terminal, |header| {
-                    header.child(terminal_view::header(object, terminal.as_ref(), text))
-                })
-                .children(snapshot.map(|label| {
-                    terminal_label(label, false, text)
-                        .when(author.is_some(), |status| status.flex_none())
-                }))
-                .children(author)
+            let title = title.text_size(text.title.0).font_weight(gpui::FontWeight::MEDIUM);
+            let words = words
+                .or_else(|| if object.kind == Kind::Terminal { terminal_view::words(object, terminal.as_ref(), text) } else { None })
+                .or_else(|| (snapshot.is_some() || author.is_some()).then(|| {
+                    div().flex().items_center().children(snapshot.map(|label| text.words(label).when(author.is_some(), |label| label.flex_none())))
+                        .children(author).into_any_element()
+                }));
+            tile_frame::bar(tile_frame::mark(object, terminal.as_ref()), title, words, controls, text, pixels(header))
         });
         if shows_body {
-            card = if let Some(content) = terminal.as_ref().and_then(|card| card.content(pixels((corners - 1.).max(0.)), frame, zoom)) {
+            card = if let Some(content) = terminal.as_ref().and_then(|card| card.content(body_corner(zoom), frame, zoom)) {
                 card.child(content)
             } else if let Some(reason) = terminal.as_ref().and_then(terminal_view::Card::reason) {
                 card.child(div().px(gap).pt(gap).text_size(px(12. * text.zoom)).text_color(rgb(MUTED))
@@ -1631,48 +1563,27 @@ fn card(
                             .line_height(pixels(height)).text_size(pixels(12. * zoom)).text_color(rgb(MUTED))
                             .truncate().child(text.text(short_line(caption)))
                     });
-                card.child(image_tiles::paint(image, body, span * zoom as f32)).children(caption)
+                card.child(image_tiles::paint(image, body, body_corner(zoom), span * zoom as f32)).children(caption)
             } else if let Some(preview) = preview {
                 card.child(preview)
             } else if let ImageArt::Local(Some(image), _) = image {
                 let body = image_body(frame, zoom);
-                card.child(web_tiles::backdrop(&object.kind, &image, body)).child(image_tiles::paint(image, body, f32::INFINITY))
+                card.child(web_tiles::backdrop(&object.kind, &image, body, body_corner(zoom)))
+                    .child(image_tiles::paint(image, body, body_corner(zoom), f32::INFINITY))
+            } else if let Some(picture) = stand_in.filter(|_| {
+                object.problem().is_none() && matches!(image, ImageArt::Static | ImageArt::Local(None, _))
+            }) {
+                card.child(overview::stand_in(picture, frame, zoom))
             } else {
                 card.child(body(object, frame, zoom, notice(object, &image)))
             };
         }
-    }
-    if selected {
-        // One 2 px ring in place of the card's edge, as on a selected shape or arrow. It takes no
-        // room, so that selecting a card moves nothing inside it.
-        card = card.child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .rounded(pixels(corners))
-                .border_2()
-                .border_color(rgb(if typing { FOCUS_RING } else { ACCENT })),
-        );
     }
     card
 }
 
 fn author_width(natural: Pixels, title: Pixels, space: Pixels) -> Pixels {
     natural.min((space - title - px(8.)).max(space * 0.35))
-}
-
-/// A terminal's status beside its title. Both ellipsize, so a long one on a narrow tile, such as
-/// `↑ 10000 · Typing`, leaves the title room.
-fn terminal_label(label: gpui::SharedString, typing: bool, text: &CardText) -> Div {
-    div()
-        .ml_auto()
-        .pl(px(8. * text.zoom))
-        .truncate()
-        .text_size(text.detail)
-        .text_color(rgb(if typing { FOCUS_RING } else { MUTED }))
-        .child(text.text(label))
 }
 
 /// Swift's `LocalImage.captionHeight`: the one-line strip under an image, at 100%.
@@ -2093,15 +2004,21 @@ fn interior(fill: Fill, color: u32) -> Option<gpui::Rgba> {
     }
 }
 
-/// A rectangle's or ellipse's own text, centered, in the lines that fit whole: an ellipse's is
-/// kept inside the box inscribed in it.
-fn shape_label(lines: &[Box<str>], frame: Frame, zoom: f64, ellipse: bool) -> Option<Div> {
-    let (inset_x, inset_y) = if ellipse {
+/// Where the text of a rectangle or an ellipse goes in it.
+fn label_room(frame: Frame, zoom: f64, ellipse: bool) -> Frame {
+    let (x, y) = if ellipse {
         (frame.w * 0.15 + 4. * zoom, frame.h * 0.15 + 2. * zoom)
     } else {
         (8. * zoom, 4. * zoom)
     };
-    let (w, h, line) = (frame.w - inset_x * 2., frame.h - inset_y * 2., PREVIEW_LINE * zoom);
+    Frame { x, y, w: frame.w - x * 2., h: frame.h - y * 2. }
+}
+
+/// A rectangle's or ellipse's own text, centered, in the lines that fit whole: an ellipse's is
+/// kept inside the box inscribed in it.
+fn shape_label(lines: &[Box<str>], frame: Frame, zoom: f64, ellipse: bool) -> Option<Div> {
+    let Frame { x: inset_x, y: inset_y, w, h } = label_room(frame, zoom, ellipse);
+    let line = PREVIEW_LINE * zoom;
     let rows = whole_rows(h, line);
     (w / zoom >= 24. - 1e-6 && rows >= 1).then(|| {
         div()
@@ -2199,7 +2116,10 @@ fn ink_dot(at: gpui::Point<Pixels>) -> Option<gpui::Path> {
 
 /// A shape or arrow on its frame. Selection adds the same 2 px accent ring as on a tile.
 /// Ink strokes are drawn with the rest of their layer in `ink`.
-fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_path: Option<&[[f64; 2]]>, moving: bool) -> Div {
+fn drawn(
+    object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_path: Option<&[[f64; 2]]>, moving: bool,
+    aside: Option<captions::Aside>,
+) -> Div {
     let mut bounds = drawing_bounds(frame);
     let color = object.shape().map(|shape| shape.color).or_else(|| object.arrow().map(|arrow| arrow.color))
         .map_or(OUTLINE, drawing_color);
@@ -2221,7 +2141,10 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
         let caption = arrow.caption();
         if let Some(art) = arrow_art(object.frame, live_path.unwrap_or_else(|| arrow.path()), zoom, caption.map(chip_width)) {
             bounds = bounds.child(arrow_line(&art, frame, color));
-            if let (Some(chip), Some(caption)) = (art.chip, caption) {
+            // A code tile that scrolled has moved the arrow, and maybe to where its caption has room.
+            let aside = aside.filter(|_| live_path.is_none() || art.chip.is_none());
+            bounds = bounds.children(aside.and_then(|aside| captions::leader(&art.line, frame, aside, color)));
+            if let (Some(chip), Some(caption)) = (aside.map(|aside| aside.chip).or(art.chip), caption) {
                 bounds = bounds.child(caption_chip(caption, chip));
             }
         }
@@ -2234,15 +2157,11 @@ fn drawn(object: &BoardObject, frame: Frame, zoom: f64, selected: bool, live_pat
                 if !selected {
                     bounds = bounds.child(outline);
                 }
-                if zoom >= BODY_ZOOM {
-                    bounds = bounds.children(shape_label(&shape.text, frame, zoom, false));
-                }
+                bounds = bounds.children(shape_label(&shape.text, frame, zoom, false));
             }
             ShapeKind::Ellipse => {
                 bounds = bounds.child(ellipse_art(frame, interior(shape.fill, color), color));
-                if zoom >= BODY_ZOOM {
-                    bounds = bounds.children(shape_label(&shape.text, frame, zoom, true));
-                }
+                bounds = bounds.children(shape_label(&shape.text, frame, zoom, true));
             }
             ShapeKind::Text => {
                 let color = if shape.color == easl_desktop::DrawingColor::Default { INK } else { color };
@@ -2329,13 +2248,13 @@ fn ink_layer(tiles: Vec<(Arc<RenderImage>, [i64; 2])>) -> Canvas<()> {
 
 /// A text shape's own `lines`, at its `size` times 20 px times the zoom, wrapped at the width of
 /// its `frame` on screen, as on the host. It shows the whole lines that fit the frame's height and
-/// nothing where not one does. Below `BODY_ZOOM` only text of 8 px and more shows.
+/// nothing where not one does.
 fn text_block(lines: &[Box<str>], size: f64, frame: Frame, zoom: f64, color: u32) -> Option<Div> {
     let natural = text_measure::SHAPE_TEXT * size;
     let size = (natural * zoom).min(400.);
     let line = size * text_measure::SHAPE_LINE;
     let rows = whole_rows(frame.h, line);
-    ((zoom >= BODY_ZOOM || size >= 8.) && rows >= 1).then(|| {
+    (rows >= 1).then(|| {
         let scale = size / natural;
         let room = (frame.w / scale) as f32;
         div()
@@ -2442,9 +2361,6 @@ impl Viewer {
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.board_tabs.cancel_retry();
         self.reset_input("Connection changed", self.scene.is_some());
-        if let Some(editor) = &mut self.editor {
-            editor.forget_save();
-        }
         let Some(live) = &mut self.live else {
             return;
         };
@@ -2610,29 +2526,33 @@ impl Viewer {
                                         cx.notify();
                                         return;
                                     }
+                                    if matches!(result, Ok(easl_desktop::EditOutcome::Deleted))
+                                        && let Some(edit) = viewer.scene.as_ref().and_then(|scene| viewer.edits.close_next(scene))
+                                    {
+                                        viewer.send_edit(edit);
+                                        cx.notify();
+                                        return;
+                                    }
                                     let disconnected = matches!(result, Err(TransportError::Unconfirmed | TransportError::Unsent));
                                     let finished = viewer.edits.finish(result);
                                     viewer.reveal_canvas_paste(&finished, window);
-                                    if let Finished::Changes(id) = &finished
-                                        && let Some(frame) = viewer.scene.as_ref()
-                                            .and_then(|scene| scene.object(id))
-                                            .and_then(BoardObject::drawable_frame)
-                                    {
-                                        viewer.show_link_target_in(id, frame, viewer.navigation_viewport(window));
-                                    } else if let Finished::Code(id) = &finished {
-                                        viewer.code_opened(id, window);
-                                    } else if let Finished::Editor(id) = &finished {
-                                        viewer.editor_opened(id, window);
-                                    } else {
-                                        viewer.finish_edit(finished);
+                                    match &finished {
+                                        Finished::Changes(id) => viewer.show_new(id, window),
+                                        Finished::Browser(id) => {
+                                            viewer.show_new(id, window);
+                                            viewer.attention.focus_tile = Some(id.clone());
+                                        }
+                                        Finished::Terminal(id) => viewer.terminal_opened(id, window),
+                                        Finished::Code(id) => viewer.code_opened(id, window),
+                                        Finished::Editor(id) => viewer.editor_opened(id, window),
+                                        Finished::Closed(after) => viewer.tiles_closed(after, window),
+                                        _ => viewer.finish_edit(finished),
                                     }
                                     if disconnected {
                                         viewer.edits.reset("Disconnected");
                                     } else {
                                         viewer.drain_edits();
                                     }
-                                    cx.notify();
-                                } else if viewer.late_save(epoch, &result) {
                                     cx.notify();
                                 }
                                 return;
@@ -2688,6 +2608,7 @@ impl Viewer {
             self.keys = None;
         }
         self.updates = None;
+        let texts = self.write_last_texts();
         self.edits.reset("Window closed");
         if let Some(notice) = self.edits.footer_notice() {
             eprintln!("{notice}");
@@ -2709,6 +2630,9 @@ impl Viewer {
         #[cfg(unix)]
         let daemon = self.connection.daemon.clone();
         async move {
+            if let Some(texts) = texts {
+                texts.await;
+            }
             if let Some(stopped) = stopped {
                 stopped.await;
             }
@@ -2769,24 +2693,47 @@ impl Viewer {
         canvas(width, size.height.into(), panel, self.work.side(), self.footer_height(size.width))
     }
 
+    /// What the prompt bar takes of the board, also of the one that is about to open.
     fn composer_dock_height(&self) -> f64 {
-        if self.composer_visible() { self.composer.dock_height } else { 0. }
+        self.composer_dock_height_on(None)
+    }
+
+    /// The same over `scene`, a board that is about to be shown.
+    fn composer_dock_height_on(&self, scene: Option<&Scene>) -> f64 {
+        let board = scene.is_some() || self.scene.is_some();
+        if board && self.composer_wanted() { self.composer.height(scene, self.chrome_text()) } else { 0. }
     }
 
     fn composer_visible(&self) -> bool {
-        self.scene.is_some() && (self.composer.focused() || !self.hide_board_chrome
-            && (settings::get().prompt_bar == settings::PromptBar::Always || self.composer.in_use()))
+        self.scene.is_some() && self.composer_wanted()
+    }
+
+    /// Whether a board has the bar over it.
+    fn composer_wanted(&self) -> bool {
+        self.composer.focused() || !self.hide_board_chrome
+            && (settings::get().prompt_bar == settings::PromptBar::Always || self.composer.in_use())
     }
 
     /// Whether no tile waits for content of its own.
     fn previews_idle(&self) -> bool {
-        self.images.idle() && self.code.idle() && self.changes.idle() && self.notes.idle()
+        self.images.idle() && self.code.idle() && self.changes.idle() && self.notes.idle() && self.miniatures.idle()
     }
 
     fn navigation_viewport(&self, window: &Window) -> Frame {
         let mut viewport = self.viewport(window);
         viewport.h = (viewport.h - self.composer_dock_height()).max(0.);
         viewport
+    }
+
+    /// The part of `viewport` that no toolbar and no prompt bar is over.
+    fn clear_of_chrome(&self, viewport: Frame) -> Frame {
+        self.clear_of_chrome_on(None, viewport)
+    }
+
+    /// The same over `scene`, a board that is about to be shown.
+    fn clear_of_chrome_on(&self, scene: Option<&Scene>, viewport: Frame) -> Frame {
+        let top = self.toolbar_bottom(viewport);
+        Frame { y: viewport.y + top, h: (viewport.h - top - self.composer_dock_height_on(scene)).max(0.), ..viewport }
     }
 
     fn sync_previews(&mut self, window: &mut Window) {
@@ -2808,8 +2755,10 @@ impl Viewer {
             self.code.pause();
             self.changes.pause();
         } else {
-            self.code.sync(scope, self.generation, scene);
-            self.changes.sync(scope, self.generation, scene);
+            for (id, from, to) in self.code.sync(scope, self.generation, scene) {
+                self.code_input.revise(&id, from, to);
+            }
+            self.changes.sync(scope, scene);
             self.sync_note_previews();
         }
         self.code_nav.keep(|board| self.board_tabs.has_history_board(board));
@@ -2829,6 +2778,7 @@ impl Viewer {
             _ => self.edits.preview(),
         };
         let drawn_here = self.web.draws();
+        let miniatures = &self.miniatures;
         self.images.refresh(scene, |object| {
             if drawn_here || !image_tiles::rendered(&object.kind) {
                 return None;
@@ -2838,9 +2788,15 @@ impl Viewer {
             if preview.is_some_and(|gesture| gesture.shown(object, frame) != frame) {
                 return None;
             }
-            let frame = camera.screen_frame(frame);
-            let body = graph_body(frame, camera.zoom());
-            (bodied(frame, camera.zoom()) && viewport.intersects(body))
+            let shown = camera.screen_frame(frame);
+            // From afar only for the tile's picture, which is as sharp as a tile that can be read.
+            let zoom = camera.zoom().max(BODY_ZOOM);
+            if camera.zoom() < BODY_ZOOM && !miniatures.lacks(object) {
+                return None;
+            }
+            let frame = Frame { w: frame.w * zoom, h: frame.h * zoom, ..shown };
+            let body = graph_body(frame, zoom);
+            (bodied(frame, zoom) && viewport.intersects(shown) && viewport.intersects(body))
                 .then(|| image_tiles::snapshot_tier(body, scale))
         }, window, cx);
     }
@@ -2859,7 +2815,8 @@ impl Viewer {
         self.notes.sync(self.link, self.generation, self.scene.as_ref());
     }
 
-    fn install(&mut self, scene: Scene, viewport: Frame) {
+    fn install(&mut self, mut scene: Scene, viewport: Frame) {
+        self.keep_wheel_zoom(&mut scene);
         self.terminals.install(&scene);
         self.browsers.prune(&scene);
         if scene.closed {
@@ -3107,6 +3064,7 @@ impl Viewer {
         self.dialogs().into_iter().any(|open| open)
             || self.composer.focused()
             || self.code_input.finding()
+            || self.filters_changes()
             || self.code_input.dragging()
             || !matches!(self.answering.keys(), Keys::Browse)
     }
@@ -3187,7 +3145,8 @@ impl Viewer {
     }
 
     fn can_answer(&self) -> bool {
-        self.answers.is_some()
+        // A picture has the buttons that the window has.
+        self.answers.is_some() || self.picture.is_some()
     }
 
     fn answer_mode(&self) -> AnswerMode {
@@ -3423,11 +3382,15 @@ impl Viewer {
             return;
         };
         let board = self.board_tabs.active_key().cloned();
+        let step = self.edits.question_step();
         let task = cx.spawn_in(window, {
             let id = id.to_owned();
             async move |this, cx| {
-                let result = answers.submit(answer).await;
+                let result = answers.submit(answer, step.clone()).await;
                 let _ = this.update_in(cx, |viewer, _, cx| {
+                    if result.is_ok() {
+                        viewer.edits.question_landed(&step);
+                    }
                     let outcome = result.map(drop).map_err(|error| {
                         eprintln!("answer to {id} failed: {error}");
                         viewer.failure(&error, view)
@@ -3480,14 +3443,6 @@ impl Viewer {
         .detach();
     }
 
-    fn finish_restart_confirmation(&mut self, button: RestartButton) {
-        if let Some(sheet) = self.restart_confirmation.take()
-            && button == RestartButton::Restart
-        {
-            let _ = sheet.response.try_send(());
-        }
-    }
-
     /// A key that opened or closed a dialog does nothing more until it comes up, though X11
     /// reports its repeats as presses of their own: a held `i`, `/`, `b`, or Enter opens once,
     /// and neither closes what it opened nor types into it.
@@ -3503,6 +3458,7 @@ impl Viewer {
                 || self.composer.focused()
                 || self.answering.typing_note().is_some()
                 || self.code_input.finding()
+                || self.filters_changes()
                 || self.terminals.typing().is_some()
                 || self.browsers.typing(self.selection.single())
             {
@@ -3510,29 +3466,11 @@ impl Viewer {
             }
             return;
         };
-        if let Some(sheet) = &mut self.restart_confirmation {
+        if self.confirmation.is_some() {
             cx.stop_propagation();
-            let key = &event.keystroke;
-            let mods = key.modifiers;
-            if !held && !mods.control && !mods.alt && !mods.platform {
-                let pressed = match (key.key.as_str(), mods.shift) {
-                    ("tab", _) | ("left" | "right", false) => {
-                        sheet.focused = match sheet.focused {
-                            RestartButton::Cancel => RestartButton::Restart,
-                            RestartButton::Restart => RestartButton::Cancel,
-                        };
-                        cx.notify();
-                        None
-                    }
-                    ("escape", false) => Some(RestartButton::Cancel),
-                    ("enter" | "space", false) => Some(sheet.focused),
-                    _ => None,
-                };
-                if let Some(button) = pressed {
-                    self.finish_restart_confirmation(button);
-                    self.latch_key();
-                    cx.notify();
-                }
+            if !held && self.confirmation_key(&event.keystroke, cx) {
+                self.latch_key();
+                cx.notify();
             }
             return;
         }
@@ -3551,6 +3489,10 @@ impl Viewer {
         let key = &event.keystroke;
         let dialog_open = dialogs.into_iter().any(|open| open);
         let composing = !dialog_open && self.composer.focused();
+        // Before every shortcut that a character or the text's own chords could be.
+        if !dialog_open && !composing && self.text_key(event, held, window, cx) {
+            return;
+        }
         let in_terminal = !dialog_open && !composing && self.terminals.typing().is_some()
             && self.terminals.typing() == self.selection.single();
         let action = if dialog_open || (composing && !key.modifiers.modified()) {
@@ -3594,6 +3536,7 @@ impl Viewer {
             && matches!(typed_key(event), std::borrow::Cow::Borrowed(_))
             && !self.tile_editing_shortcut(key, window)
             && !self.code_input.finding()
+            && !self.filters_changes()
             && self.answering.typing_note().is_none()
         {
             cx.stop_propagation();
@@ -3639,7 +3582,7 @@ impl Viewer {
             cx.stop_propagation();
             return;
         }
-        if (!dialog_open || (self.editor.is_some() && !self.edits.busy() && dialogs.into_iter().filter(|open| *open).count() == 1))
+        if !dialog_open
             && self.board_tab_key(key, held, window, cx)
         {
             return;
@@ -3709,6 +3652,8 @@ impl Viewer {
         } else if !held && self.context_menu_key(key, window) {
             cx.stop_propagation();
             self.context_menu_from_key(window, cx);
+        } else if (action.is_none() || !key.modifiers.modified()) && self.keep_early_key(event, held, window) {
+            cx.stop_propagation();
         } else {
             let heading = action.and_then(Action::walk_heading);
             if let Some(heading) = heading
@@ -3727,8 +3672,11 @@ impl Viewer {
                     return;
                 }
             }
-            let tile_command = matches!(action, Some(Action::LeaveTile | Action::ZoomContentIn | Action::ZoomContentOut
-                | Action::ResetContentZoom))
+            let zoom = matches!(action, Some(Action::ZoomContentIn | Action::ZoomContentOut | Action::ResetContentZoom));
+            // From a terminal only what acts there got this far.
+            let tile_command = zoom || action == Some(Action::LeaveTile)
+                || in_terminal && heading.is_none() && action.is_some()
+                || action.is_some_and(Action::acts_from_tile)
                 || matches!(action, Some(Action::Address | Action::ReloadPage))
                     && self.browser_typing(window).is_some();
             // The physical editing chords still belong to the tile after a canvas rebind.
@@ -3744,7 +3692,7 @@ impl Viewer {
             }
             if let Some(action) = action.filter(|_| heading.is_none())
                 && self.keyboard.is_focused(window)
-                && matches!(self.answering.keys(), Keys::Browse)
+                && (matches!(self.answering.keys(), Keys::Browse) || zoom && self.answering.place == Place::Tile)
             {
                 cx.stop_propagation();
                 if !held && !self.answering.repeats(key) {
@@ -3938,20 +3886,19 @@ impl Viewer {
         .absolute()
     }
 
-    fn dialogs(&self) -> [bool; 12] {
+    fn dialogs(&self) -> [bool; 11] {
         [
             self.settings_window.is_some(),
             self.switcher.is_some(),
             self.find.is_some(),
             self.inspector.is_some(),
-            self.editor.is_some(),
             self.connection.sheet.is_some(),
             self.lifecycle.showing(),
             self.browsers.dialog().is_some(),
             self.shortcuts.is_open(),
             self.browser_chrome.active(),
             self.open_menu.is_some() || self.context_menu.is_some(),
-            self.restart_confirmation.is_some(),
+            self.confirmation.is_some(),
         ]
     }
 
@@ -3985,8 +3932,7 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The note editor takes every key, so that typing never reaches the board. A field takes
-        // AltGr's character as typed text, never as a Ctrl chord.
+        // A field takes AltGr's character as typed text, never as a Ctrl chord.
         let typed = typed_key(event);
         if self.connection.sheet.is_some() {
             let held = self.answering.held(&event.keystroke, held);
@@ -3995,11 +3941,6 @@ impl Viewer {
         }
         if self.lifecycle.showing() {
             self.lifecycle_key(&typed, held, window, cx);
-            return;
-        }
-        if self.editor.is_some() {
-            let held = self.answering.held(&event.keystroke, held);
-            self.editor_key(&typed, held, window, cx);
             return;
         }
         if self.switcher.is_some() {
@@ -4112,7 +4053,9 @@ impl Viewer {
         }
         if let Some(open) = opens(&event.keystroke, repeats, self.drawer) {
             cx.stop_propagation();
-            if event.keystroke.key == "enter" && matches!(self.answering.keys(), Keys::Browse) && self.web_enter(window, cx) {
+            if event.keystroke.key == "enter" && matches!(self.answering.keys(), Keys::Browse)
+                && (self.web_enter(window, cx) || self.text_enter(window, cx) || self.enter_tile(window))
+            {
                 return cx.notify();
             }
             // Neither takes the keys from an answer being composed.
@@ -4235,7 +4178,7 @@ impl Viewer {
             }
             "e" if !self.drawer && !repeats => self.edit_selected(window, cx),
             "delete" | "backspace" if !blocked && self.drag.is_none() => {
-                self.delete_selection();
+                self.close_tiles(false, window, cx);
             }
             "escape" if self.entered_group.is_some() && !repeats => self.entered_group = None,
             "escape" if !repeats && self.selection.len() > 0 => {
@@ -4250,6 +4193,7 @@ impl Viewer {
     }
 
     fn leave_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_text();
         self.attention.focus_tile = None;
         self.attention.focus_ask = None;
         self.code_input = CodeInput::default();
@@ -4258,7 +4202,7 @@ impl Viewer {
         self.answering.release();
         self.terminals.blur();
         self.browsers.blur();
-        self.browsers.end_local();
+        self.leave_page();
         self.keyboard.focus(window, cx);
     }
 
@@ -4445,13 +4389,7 @@ impl Viewer {
         if self.drag.take().is_some_and(|drag| drag.canvas()) {
             self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
         }
-        let saving = self.edits.saving();
         self.edits.reset(reason);
-        if !reconnecting && self.editor.as_ref().is_some_and(NoteEditor::drawing_draft) {
-            self.close_editor();
-        } else if saving {
-            self.keep_draft();
-        }
     }
 
     fn replay_board_edit(&mut self, replay: Replay) {
@@ -4464,14 +4402,41 @@ impl Viewer {
     }
 
     fn drain_edits(&mut self) {
-        while let Some(edit) = editable(&self.availability, &self.scene)
+        self.edits.texts.held = self.drag.as_ref().is_some_and(Drag::canvas);
+        if let Some(edit) = editable(&self.availability, &self.scene)
             .and_then(|scene| self.edits.next_queued_edit(scene))
         {
             self.send_edit(edit);
         }
     }
 
+    /// What just happened is said long enough to read. What still goes on, and an outcome that
+    /// nobody knows, stay.
+    fn end_notice(&mut self, cx: &mut Context<Self>) {
+        let passing = |notice: &&SharedString| !notice.ends_with('…') && self.edits.unknown_outcome().is_none();
+        let notice = self.edits.notice.as_ref().filter(passing);
+        if notice == self.notice_end.as_ref().map(|(ending, _)| ending) {
+            return;
+        }
+        self.notice_end = notice.cloned().map(|notice| {
+            let read = std::time::Duration::from_millis(4000 + 50 * notice.chars().count() as u64);
+            let (timer, ending) = (cx.background_executor().timer(read), notice.clone());
+            let end = cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |viewer, cx| {
+                    if viewer.edits.notice.as_ref() == Some(&ending) {
+                        viewer.edits.notice = None;
+                        cx.notify();
+                    }
+                });
+            });
+            (notice, end)
+        });
+    }
+
     fn send_edit(&mut self, edit: Edit) {
+        // The same words after this edit are news again.
+        self.notice_end = None;
         let result = self
             .host
             .as_ref()
@@ -4481,25 +4446,6 @@ impl Viewer {
             let finished = self.edits.finish(Err(error));
             self.edits.reset("Disconnected");
             self.finish_edit(finished);
-        }
-    }
-
-    fn delete_selection(&mut self) {
-        if self.selection.len() == 0 || self.edits.busy() {
-            return;
-        }
-        let Some(scene) = self.edit_scene() else {
-            self.edits.notice = Some("Board editing is unavailable.".into());
-            return;
-        };
-        let epoch = scene.epoch;
-        match self.selection.delete(scene) {
-            Ok(Some(action)) => {
-                let edit = self.edits.author(epoch, action);
-                self.send_edit(edit);
-            }
-            Ok(None) => {}
-            Err(notice) => self.edits.notice = Some(notice.into()),
         }
     }
 
@@ -4599,10 +4545,6 @@ impl Viewer {
             self.selection.clear();
             return None;
         };
-        if self.selection.single() == Some(object.id.as_str()) && clicks == 2 {
-            self.inspect(&object.id.clone());
-            return None;
-        }
         let writable = scene.filter(|_| movable(object));
         if browse && self.selection.len() > 1 && self.selection.contains(&object.id) {
             return Some(match writable {
@@ -4645,7 +4587,12 @@ impl Viewer {
             self.clear_walk();
         }
         self.review.leave();
-        if self.code_press(event, window, cx) {
+        if self.text_press(event, window, cx) {
+            self.edits.stroke_notice = None;
+            self.acknowledge_selection(false, cx);
+            return;
+        }
+        if self.code_press(event, window, cx) || self.changes_press(event, window, cx) {
             self.edits.stroke_notice = None;
             self.acknowledge_selection(false, cx);
             return;
@@ -4665,13 +4612,17 @@ impl Viewer {
                 cx.notify();
                 return;
             }
-            if self.terminal_press(event, window, cx) {
+            if self.terminal_press(event, cx) {
                 if self.terminals.typing().is_some() {
                     self.edits.stroke_notice = None;
                 }
                 cx.notify();
                 return;
             }
+        }
+        if self.double_clicks(event) && self.double_click(position, window, cx) {
+            self.drag = None;
+            return;
         }
         let pan = self.space_down;
         self.drag = Drag::press(pan, position, || {
@@ -4699,6 +4650,12 @@ impl Viewer {
         if self.dialogs().into_iter().any(|open| open) || !self.viewport(window).contains(xy(event.position)) {
             return;
         }
+        if !self.middle_press(event) {
+            self.press_button(event, window, cx);
+        }
+    }
+
+    fn press_button(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.drawer && event.button == MouseButton::Right {
             self.set_drawer(false);
         }
@@ -4706,7 +4663,7 @@ impl Viewer {
             self.terminals.blur();
             self.acknowledge_selection(false, cx);
             cx.notify();
-        } else if self.terminal_press(event, window, cx) {
+        } else if self.terminal_press(event, cx) {
             self.code_input = CodeInput::default();
             self.release_composer();
             self.browsers.blur();
@@ -4717,7 +4674,7 @@ impl Viewer {
     }
 
     fn release_terminal_button(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.terminal_release(event, window, cx) {
+        if !self.middle_release(event, window, cx) && !self.terminal_release(event, window, cx) {
             self.browser_release(event, cx);
         }
     }
@@ -4727,6 +4684,7 @@ impl Viewer {
             return;
         }
         if self.terminal_release(event, window, cx) || self.code_drag(event.position, false, window, cx)
+            || self.changes_drag(event.position, false, window, cx)
             || self.browser_release(event, cx)
         {
             return;
@@ -4740,6 +4698,8 @@ impl Viewer {
                         self.selection.select(id);
                         self.edits.stroke_notice = None;
                     }
+                } else if gesture.still() {
+                    self.text_click(window, cx);
                 } else if let Some(scene) = self.edit_scene() {
                     if gesture.changed(scene) {
                         self.edits.notice =
@@ -4760,7 +4720,7 @@ impl Viewer {
                     let epoch = scene.epoch;
                     if let DrawingDraft::Shape(ShapeTool::Text, frame) = draft {
                         self.tool = Tool::Select;
-                        self.new_shape_text(frame, (self.link, epoch), window, cx);
+                        self.new_shape_text(frame, !gesture.pointer.clicked(), window, cx);
                     } else if let Some(action) = draft.action(self.drawing_style) {
                         self.tool = Tool::Select;
                         let edit = self.edits.author(epoch, action);
@@ -4849,10 +4809,14 @@ impl Viewer {
         if self.size_work(event.position.x.into(), event.dragging(), cx) {
             return;
         }
-        if std::mem::take(&mut self.review.redrawn) {
+        if self.middle_move(event, cx) {
+            return;
+        }
+        if std::mem::take(&mut self.review.redrawn) || self.title_under_pointer(window) != self.hovered_title.as_deref() {
             cx.notify();
         }
         if self.terminal_move(event, cx) || self.code_drag(event.position, event.dragging(), window, cx)
+            || self.changes_drag(event.position, event.dragging(), window, cx)
             || self.browser_move(event, window, cx)
         {
             return;
@@ -4900,6 +4864,10 @@ impl Viewer {
                 pointer.motion(end);
                 return;
             }
+            Some(Drag::Text(at)) if *at != end => {
+                *at = end;
+                self.text_drag(event.position);
+            }
             _ => return,
         }
         cx.notify();
@@ -4926,7 +4894,6 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Reads the settings file now and whenever it changes.
     /// Shows the settings in `dir` now, which `ready` tells, and after every change.
     fn follow_settings(&mut self, dir: PathBuf, ready: smol::channel::Sender<()>, cx: &mut Context<Self>) {
         let mut ready = Some(ready);
@@ -4936,6 +4903,8 @@ impl Viewer {
             let from = dir.clone();
             let read = smol::unblock(move || settings::load(&from, &crate::ghostty::Places::here())).await;
             let shown = this.update(cx, |viewer, cx| match read {
+                // What is dragged goes to the file, and comes back from there, when it is let go.
+                Ok(_) if viewer.settings_window.as_ref().is_some_and(|window| window.dragged()) => {}
                 Ok(read) => viewer.show_settings(read, cx),
                 Err(error) => {
                     viewer.edits.notice = Some(error.into());
@@ -4956,7 +4925,7 @@ impl Viewer {
     }
 
     fn show_settings(&mut self, settings: settings::Settings, cx: &mut Context<Self>) {
-        if settings::install(settings) {
+        if settings::install(settings, false) {
             cx.refresh_windows();
             cx.notify();
         }
@@ -5031,37 +5000,43 @@ impl Viewer {
         }
         let zoom = self.camera.zoom();
         let min = zoom.min(Camera::ZOOM_PRESETS[0]);
-        self.camera.zoom_to((zoom * factor).max(min), anchor);
+        let next = zoom * factor;
+        // As far out as in again is 100%, whatever the products round to.
+        let next = if (next - 1.).abs() < 1e-6 { 1. } else { next };
+        self.camera.zoom_to(next.max(min), anchor);
         if self.camera.zoom() != zoom {
             cx.notify();
         }
     }
 
-    fn fit_camera(camera: &mut Camera, scene: &Scene, viewport: Frame) {
-        let mut frames = scene.objects.iter().filter_map(BoardObject::drawable_frame);
-        let Some(first) = frames.next() else {
-            return;
+    /// The board's ink in `viewport`, as much as one frame draws.
+    fn show_ink(&mut self, viewport: Frame, window: &mut Window) -> ink::Shown<Arc<RenderImage>> {
+        let Some(scene) = &self.scene else { return ink::Shown { layers: Vec::new(), pending: false } };
+        let preview = match &self.drag {
+            Some(Drag::Object(gesture)) => gesture.preview(),
+            _ => self.edits.preview(),
         };
-        let [left, top, right, bottom] = frames.fold(
-            [first.x, first.y, first.x + first.w, first.y + first.h],
-            |[left, top, right, bottom], frame| {
-                [
-                    left.min(frame.x),
-                    top.min(frame.y),
-                    right.max(frame.x + frame.w),
-                    bottom.max(frame.y + frame.h),
-                ]
+        let hidden = self.picture.iter().flat_map(|picture| picture.hidden.iter().map(String::as_str));
+        self.ink.exclude(preview.into_iter().flat_map(Gesture::moving_ink).chain(hidden));
+        self.ink.show(
+            ink::InkScene {
+                objects: &scene.objects,
+                generation: self.generation,
             },
-        );
-        camera.fit(
-            Frame {
-                x: left,
-                y: top,
-                w: right - left,
-                h: bottom - top,
-            },
+            self.camera,
             viewport,
-        );
+            window.scale_factor(),
+            |pixels| {
+                let side = ink::TILE as u32;
+                let buffer = image::RgbaImage::from_raw(side, side, pixels)
+                    .expect("a tile's pixels fill it");
+                Arc::new(RenderImage::new([image::Frame::new(buffer)]))
+            },
+            |image| {
+                // It only takes the image out of the atlas, and does not fail.
+                let _ = window.drop_image(image);
+            },
+        )
     }
 
     /// The board, with the layers of `ink` among its objects, and the footer's status.
@@ -5106,16 +5081,18 @@ impl Viewer {
             };
             return (scene.bg(rgb(BOARD)).child(notice), String::new());
         };
-        let picturing = self.picture.is_some();
-        let scene = if picturing { scene.bg(rgb(BOARD)) } else { scene.child(scene_chrome::dot_grid(self.camera)) };
+        let plain = self.picture.as_ref().is_some_and(|picture| picture.plain);
+        let scene = if plain { scene.bg(rgb(BOARD)) } else { scene.child(scene_chrome::dot_grid(self.camera)) };
         let zoom = self.camera.zoom();
         let card_text = CardText::new(chrome, zoom);
         let view = PaintBounds::viewport(self.camera, viewport);
         let paints = paints_in(view);
         let index = self.board_view.get_or_init(|| BoardView::new(&board.objects));
         let can_fetch = self.images.begin();
+        let captions = index.captions(&board.objects, zoom);
         self.web.begin();
         self.code.begin();
+        self.code.measure(window.text_system());
         self.changes.begin();
         let scale = window.scale_factor();
         let mut previews = Vec::new();
@@ -5125,7 +5102,8 @@ impl Viewer {
         let mut notes = Vec::new();
         let mut diagrams = Vec::new();
         let can_read_notes = matches!(self.availability, Availability::Live) && !board.closed;
-        let changes_keys = self.changes_keys().is_some();
+        let changes_keys = self.changes_keys().map(str::to_owned);
+        let mut changes_in_view = false;
         let mut in_view = 0;
         let mut images_in_view = false;
         let mut handles = None;
@@ -5145,7 +5123,7 @@ impl Viewer {
             && selected_count == 1
             && self.terminals.typing().is_none()
             && !browser_typing
-            && !picturing
+            && self.edits.texts.open.is_none()
             && self.edit_scene().is_some();
         let preview = match &self.drag {
             Some(Drag::Object(gesture)) => gesture.preview(),
@@ -5156,26 +5134,30 @@ impl Viewer {
         self.notes.begin(board.objects.len(), objects, |object| {
             let Some(frame) = object.drawable_frame() else { return false };
             let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
-            NoteLayout::new(self.camera.screen_frame(frame), zoom, object.content_zoom)
+            zoom >= BODY_ZOOM && NoteLayout::new(self.camera.screen_frame(frame), zoom, object.content_zoom)
                 .is_some_and(|layout| viewport.intersects(layout.rows))
         });
         let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
-        let mut overview = Overview::new(chrome);
-        // Names of groups whose own title is too small, above their frames and over all tiles.
-        let mut group_names = Vec::new();
-        let has_attention = !self.board_tabs.active_attention().is_empty();
+        let mut choices = Vec::new();
+        let far = zoom < BODY_ZOOM && self.picture.is_none();
+        self.miniatures.begin((self.link, board.epoch), zoom, |id| index.object(&board.objects, id).is_some(), |image| {
+            drop(window.drop_image(image));
+        });
+        let mut overview = Overview::default();
         for item in paint_order(candidates, ink) {
-            let object = match item {
-                Paint::Ink(_) if self.picture.as_ref().is_some_and(|picture| !picture.ink) => continue,
+            let (object, aside) = match item {
                 Paint::Ink(tiles) => {
                     overview.flush(&mut children);
                     children.push(ink_layer(tiles).into_any_element());
                     continue;
                 }
-                Paint::Object(at) => &board.objects[at],
+                Paint::Object(at) => (&board.objects[at], captions.get(at)),
             };
+            if self.picture.as_ref().is_some_and(|picture| picture.hides(&object.id)) {
+                continue;
+            }
             let Some(frame) = object.drawable_frame() else { continue };
-            let frame = preview.map_or(frame, |gesture| gesture.shown(object, frame));
+            let frame = self.text_frame(&object.id, preview.map_or(frame, |gesture| gesture.shown(object, frame)));
             let live_path = object.arrow().filter(|_| zoom >= BODY_ZOOM).and_then(|arrow| {
                 arrow.with_code_anchors(|id, line| {
                     let y = self.code.anchor(id, line, || {
@@ -5185,9 +5167,11 @@ impl Viewer {
                     Some(self.camera.world([0., y])[1])
                 })
             });
-            if !shows(object, frame, zoom, &paints) && !live_path.as_ref().is_some_and(|path| {
-                view.is_some_and(|view| shows_live_route(object, frame, path, zoom, view))
-            }) {
+            if !shows(object, frame, zoom, &paints) && !aside.is_some_and(|aside| paints(captions::bounds(aside.chip, frame, zoom)))
+                && !live_path.as_ref().is_some_and(|path| {
+                    view.is_some_and(|view| shows_live_route(object, frame, path, zoom, view))
+                })
+            {
                 continue;
             }
             let frame = self.camera.screen_frame(frame);
@@ -5200,15 +5184,84 @@ impl Viewer {
                 }
                 hit
             } else {
-                !picturing && self.selection.contains(&object.id)
+                self.selection.contains(&object.id)
             };
             if is_selected && resize && resizable(object) {
                 handles = Some(frame);
             }
             in_view += usize::from(viewport.intersects(frame));
+            let is_tile = !drawing(&object.kind) && object.kind != Kind::Group;
             let terminal = (object.kind == Kind::Terminal)
                 .then(|| self.terminals.card(&object.id))
                 .flatten();
+            // A question changes with what the user picks and types, and a board has few of them.
+            if is_tile && self.picture.is_none() && object.kind != Kind::Question && viewport.intersects(frame) && (far || bodied(frame, zoom)) {
+                // As it is where it can be read, there from the start when the board is zoomed out.
+                let at = if far { zoom } else { BODY_ZOOM };
+                let bar = Bar {
+                    title: tile_frame::name(object, self.code.follow_title(object)),
+                    mark: tile_frame::mark(object, terminal.as_ref()),
+                    says: (object.kind == Kind::Terminal).then(|| {
+                        terminal_view::says(object, terminal.as_ref(), terminal.as_ref().and_then(terminal_view::Card::standing))
+                    }),
+                    ended: terminal.as_ref().is_some_and(|card| card.reason().is_some()),
+                    author: object.author_name(board).filter(|_| !self.hide_board_chrome),
+                    percent: self.shown_zoom(object, object.frame.w),
+                };
+                let mut contents = Contents {
+                    notes: &mut self.notes, code: &mut self.code, changes: &mut self.changes, images: &mut self.images,
+                    web: &mut self.web, browsers: &self.browsers, graphs: &self.graphs, terminals: &self.terminals, chrome,
+                    zoom: at, density: scale, live: can_read_notes,
+                };
+                let version = contents.version(object);
+                let key = bar.version();
+                let spot = Spot::new(object, at, scale);
+                let mut picture = None;
+                let (itself, stale) = if far {
+                    let shown = self.miniatures.show(object, spot, version, key);
+                    picture = shown.picture;
+                    (shown.itself, shown.stale)
+                } else {
+                    (true, self.miniatures.shows_itself(object))
+                };
+                if !itself && object.kind == Kind::Browser && (stale || version.is_some())
+                    && self.miniatures.visits(object, version.is_some())
+                {
+                    let whole = Frame { w: object.frame.w * BODY_ZOOM, h: object.frame.h * BODY_ZOOM, ..frame };
+                    let body = browser_tiles::local_body(whole, BODY_ZOOM);
+                    browsers.push((object, browser_tiles::Look::of(object, [whole, body], BODY_ZOOM, scale)));
+                }
+                // A page that is not open has nothing newer to show than the picture there is.
+                let closed = object.kind == Kind::Browser && picture.is_some() && version.is_none();
+                if stale && !closed && self.miniatures.turn(object) {
+                    match contents.sketch(object, &bar, window) {
+                        Ok(sketch) => self.miniatures.order(object, spot, version.unwrap_or(0), key, sketch),
+                        Err(needs) => {
+                            self.miniatures.wait(object);
+                            // A tile that shows itself asks for what it needs.
+                            match needs.filter(|_| !itself && board.opening.is_some()) {
+                                Some(Needs::Code(request)) => sources.push((object, request)),
+                                Some(Needs::Changes) => diffs.push(object),
+                                Some(Needs::Note) => notes.push(object),
+                                Some(Needs::Image(tier)) if can_fetch => previews.push((object, tier)),
+                                _ => {}
+                            }
+                            if !itself && object.kind == Kind::Note && self.notes.wants_diagram(object, can_read_notes) {
+                                diagrams.push(object);
+                            }
+                        }
+                    }
+                }
+                if !itself {
+                    let corner = radius(frame, false, zoom);
+                    overview.push(overview::Tile { frame, picture, corner, edge: edge(false, titled(frame, zoom)) });
+                    if is_selected {
+                        overview.flush(&mut children);
+                        children.push(tile_frame::ring(frame, corner, ACCENT).into_any_element());
+                    }
+                    continue;
+                }
+            }
             let mut art = ImageArt::Static;
             let mut content = None;
             let rendered = image_tiles::rendered(&object.kind);
@@ -5234,10 +5287,19 @@ impl Viewer {
                             art = ImageArt::Local(None, Some("Loading…".into()));
                         }
                         let body = image_body(frame, zoom);
-                        content = self.browsers.paint(object, body).zip(self.browsers.local_image()).map(|(painted, image)| {
+                        content = self.browsers.paint(object, body, body_corner(zoom)).zip(self.browsers.still(object)).map(|(painted, image)| {
                             div().absolute().top_0().left_0().size_full()
-                                .child(web_tiles::backdrop(&object.kind, image, body)).child(painted)
+                                .child(web_tiles::backdrop(&object.kind, image, body, body_corner(zoom))).child(painted)
                         });
+                        if content.is_none()
+                            && let ImageArt::Local(Some(image), _) = &art
+                            && let stretch = self.web.stretch(object)
+                            && stretch != 1.
+                        {
+                            content = Some(div().absolute().top_0().left_0().size_full()
+                                .child(web_tiles::backdrop(&object.kind, image, body, body_corner(zoom)))
+                                .child(image_tiles::paint_stretched(image.clone(), body, body_corner(zoom), stretch)));
+                        }
                     }
                 }
             }
@@ -5248,7 +5310,7 @@ impl Viewer {
             {
                 browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
                 let body = browser_tiles::local_body(frame, zoom);
-                if let Some(painted) = self.browsers.paint(object, body) {
+                if let Some(painted) = self.browsers.paint(object, body, body_corner(zoom)) {
                     content = Some(div().absolute().top_0().left_0().size_full().cursor(self.browsers.cursor(object)).child(painted));
                 } else {
                     content = self.browser_blank(object, body, zoom, cx);
@@ -5266,19 +5328,19 @@ impl Viewer {
                 }
             }
             if object.kind == Kind::Changes
-                && let Some(layout) = CodeLayout::new(object, frame, zoom)
-                && viewport.intersects(layout.rows)
+                && let Some(layout) = ChangesLayout::new(object, frame, zoom)
+                && viewport.intersects(layout.body)
             {
-                if can_read_notes {
-                    self.review.follow(&mut self.changes, board, object, layout, window, cx);
-                }
-                let actions = changes_tiles::Actions { review: &self.review, keys: changes_keys, busy: self.edits.reviewing() };
-                let (body, wanted) = self.changes.observe_with(object, layout, |window, offset| {
-                    changes_tiles::paint(object, layout, window, offset, Some((actions, cx)))
-                });
-                content = body;
-                if can_read_notes && let Some(wanted) = wanted {
-                    diffs.push((object, wanted));
+                let look = changes_tiles::Look {
+                    review: &self.review,
+                    keys: changes_keys.as_deref() == Some(object.id.as_str()),
+                    busy: self.edits.reviewing(),
+                    viewed: self.edits.viewed(&object.id),
+                };
+                content = self.changes.paint(object, layout, look, window, cx);
+                changes_in_view = true;
+                if can_read_notes && self.changes.wants(object) {
+                    diffs.push(object);
                 }
             }
             if object.kind == Kind::Note
@@ -5286,8 +5348,14 @@ impl Viewer {
                 && let Some(layout) = NoteLayout::new(frame, zoom, object.content_zoom)
                 && viewport.intersects(layout.rows)
             {
-                let (body, wanted) = self.notes.observe(object, layout, cx);
-                content = body;
+                let (body, wanted) = self.notes.observe(object, self.edits.texts.draft(&object.id), layout, cx);
+                // The text shows as it is typed, over the tile.
+                content = if self.types_in(&object.id) {
+                    Some(div())
+                } else {
+                    body.map(|body| body.mt(pixels(self.text_bar(&object.id)))
+                        .when(is_selected && handles.is_some(), |body| body.cursor(gpui::CursorStyle::IBeam)))
+                };
                 if wanted && can_read_notes {
                     notes.push(object);
                 }
@@ -5295,13 +5363,14 @@ impl Viewer {
                     diagrams.push(object);
                 }
             }
+            let mut asked = None;
             if object.kind == Kind::Question {
-                content = self.question_tile(board, object, frame, zoom, cx);
+                (content, asked) = self.question_tile(board, object, frame, zoom, cx).unzip();
             }
             if object.kind == Kind::Diagram && bodied(frame, zoom) {
                 let body = graph_body(frame, zoom);
                 if viewport.intersects(body) {
-                    content = self.graphs.paint(object, body, zoom, board, cx);
+                    content = self.graphs.paint(object, body, zoom * object.content_zoom, board, cx);
                 }
             }
             if let Some((id, message)) = &self.link_notice && id == &object.id {
@@ -5310,34 +5379,35 @@ impl Viewer {
                     .px(px(4.)).rounded(px(3.)).bg(rgb(PANEL)).text_size(px(11.))
                     .truncate().child(ZoomText::new(*message, zoom as f32)));
             }
-            // Its content is still kept above, so nothing starts over after the picture.
-            if self.picture.as_ref().is_some_and(|picture| picture.hides(&object.id)) {
-                continue;
-            }
+            let mut ring = None;
             let tile = if drawing(&object.kind) {
                 let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
-                Some(drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving).into_any_element())
-            } else if !is_selected && object.kind != Kind::Group && notice.is_none()
-                && !titled(frame, zoom) && frame.w >= 2. && frame.h >= 2.
-            {
-                overview.push(frame, &mut children);
-                None
+                let labeled = self.edits.texts.labeled(object);
+                let object = labeled.as_ref().unwrap_or(object);
+                Some(drawn(object, frame, zoom, is_selected, live_path.as_deref(), moving, aside).into_any_element())
             } else {
-                if object.kind == Kind::Group && !titled(frame, zoom) && frame.w >= 40. {
-                    group_names.push((frame, SharedString::from(short_line(object.title()).to_string())));
-                }
                 // A question's own title bar says who asks.
                 let question = object.kind == Kind::Question && content.is_some();
-                let author = (!self.hide_board_chrome && zoom >= BODY_ZOOM && !question).then(|| {
+                let author = (!self.hide_board_chrome && !question).then(|| {
                     object.author_name(board).filter(|_| {
                         let (header, sides) =
                             if object.kind == Kind::Group { (GROUP_HEADER, 28.) } else { (TILE_HEADER, 16.) };
                         holds(frame, zoom, 160. + sides + 2., header + 2.)
                     })
                 }).flatten();
-                Some(card(object, frame, zoom, is_selected, &card_text, CardContent {
-                    terminal, image: art, preview: content, author, browser_typing: browser_typing && is_selected,
-                    title: if question { Some("") } else { self.code.follow_title(object) },
+                let controls = (titled(frame, zoom) && object.kind != Kind::Group)
+                    .then(|| self.tile_controls(object, terminal.as_ref(), frame, zoom, cx)).flatten();
+                let typing = is_selected && (browser_typing || terminal.as_ref().is_some_and(terminal_view::Card::typing));
+                ring = is_selected.then(|| {
+                    let radius = radius(frame, object.kind == Kind::Group, zoom);
+                    tile_frame::ring(frame, radius, if typing { FOCUS_RING } else { ACCENT }).into_any_element()
+                });
+                let (asker, words) = asked.unzip();
+                Some(card(object, frame, zoom, &card_text, CardContent {
+                    terminal, image: art, preview: content, author,
+                    title: asker.as_deref().or_else(|| self.code.follow_title(object)),
+                    words: words.flatten(), controls,
+                    stand_in: if is_tile { self.miniatures.stand_in(&object.id) } else { None },
                 }, window)
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
                     .children(notice)
@@ -5346,32 +5416,32 @@ impl Viewer {
             if let Some(tile) = tile {
                 overview.flush(&mut children);
                 children.push(tile);
-            }
-            if !drawing(&object.kind) && object.kind != Kind::Group && !titled(frame, zoom) {
-                overview.name(frame, || {
-                    question::overview(board, object)
-                        .unwrap_or_else(|| self.code.follow_title(object).map_or_else(|| short_name(object), short_line))
-                });
-            }
-            if has_attention && !picturing
-                && let Some(reason) = attention::reason(board, object)
-                && (!matches!(reason, attention::Reason::Blocked | attention::Reason::Done) || !titled(frame, zoom))
-            {
-                overview.flush(&mut children);
-                // On the corner, clear of a title however small the tile is.
-                children.push(attention::dot(reason).absolute()
-                    .left(pixels(frame.x - 4.)).top(pixels(frame.y - 4.)).into_any_element());
+                children.extend(ring);
+                // Two versions of a text are to be chosen from, so no tile covers that.
+                let over = if self.edits.texts.split(&object.id) { &mut choices } else { &mut children };
+                over.extend(self.text_overlay(&object.id, frame, cx).map(IntoElement::into_any_element));
             }
         }
         overview.flush(&mut children);
-        children.extend(group_names.into_iter().map(|(frame, name)| {
-            let line = chrome.px(16.);
-            div().absolute().left(pixels(frame.x)).top(pixels(frame.y) - line).h(line).max_w(pixels(frame.w.max(160.)))
-                .truncate().text_size(chrome.px(11.)).line_height(line).font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(MUTED)).child(name).into_any_element()
-        }));
-        let watch_images = images_in_view && matches!(self.availability, Availability::Live);
-        let browser_dialog = self.browsers.visible(&board.board, &browsers, window, cx);
+        children.append(&mut choices);
+        children.extend(self.loose_texts(cx).into_iter().map(IntoElement::into_any_element));
+        drop(captions);
+        if let Some(work) = self.miniatures.work() {
+            let drawn = cx.background_executor().spawn(async move { work() });
+            cx.spawn_in(window, async move |viewer, cx| {
+                let done = drawn.await;
+                let _ = viewer.update_in(cx, |viewer, window, cx| {
+                    viewer.miniatures.finish(done, |image| drop(window.drop_image(image)));
+                    cx.notify();
+                });
+            }).detach();
+        }
+        if self.miniatures.unloaded {
+            window.request_animation_frame();
+        }
+        self.miniatures.sleep(cx);
+        let watch_images = images_in_view && matches!(self.availability, Availability::Live) && self.picture.is_none();
+        let browser_dialog = self.picture.is_none() && self.browsers.visible(&board.board, &browsers, window, cx);
         if matches!(self.availability, Availability::Live) && !board.closed {
             self.web.draw(board, window, cx);
         }
@@ -5386,11 +5456,13 @@ impl Viewer {
                 break;
             }
         }
-        self.changes.cancel_hidden();
-        for (object, request) in diffs.into_iter().rev() {
-            if !self.changes.start(board, object, request, window, cx) {
+        for object in diffs.into_iter().rev() {
+            if !self.changes.start(board, object, window, cx) {
                 break;
             }
+        }
+        if changes_in_view {
+            self.changes.watch(window, cx);
         }
         self.notes.cancel_hidden();
         for object in notes.into_iter().rev() {
@@ -5404,7 +5476,7 @@ impl Viewer {
             }
         }
         let mut scene = scene.children(children);
-        if let Some(group) = group.filter(|_| !picturing)
+        if let Some(group) = group
             && let Some(frame) = group.drawable_frame()
         {
             let frame = preview.map_or(frame, |gesture| gesture.shown(group, frame));
@@ -5419,22 +5491,26 @@ impl Viewer {
             let frame = self.camera.screen_frame(frame);
             viewport.intersects(frame).then_some((frame, strength))
         });
-        if let Some((frame, strength)) = flash.filter(|_| !picturing) {
+        if let Some((frame, strength)) = flash {
             scene = scene.child(scene_chrome::flash(frame, zoom, strength));
             self.reveal.as_mut().unwrap().schedule(cx);
         } else {
             self.reveal = None;
         }
+        scene = scene.children(self.callouts(board, index, preview, viewport, window, cx));
+        scene = scene.children(self.far_name(board, viewport).filter(|_| self.picture.is_none()));
         if let Some(frame) = handles {
-            scene = scene.children(Handle::points(frame).map(|(_, [x, y])| {
+            // A side resizes as well, which the pointer says there.
+            scene = scene.children(Handle::points(frame).filter(|(handle, _)| handle.corner()).map(|(_, [x, y])| {
                 div()
                     .absolute()
-                    .left(pixels(x.round() - 3.))
-                    .top(pixels(y.round() - 3.))
-                    .size(px(7.))
-                    .bg(rgb(INK))
+                    .left(pixels(x.round() - 4.))
+                    .top(pixels(y.round() - 4.))
+                    .size(px(8.))
+                    .rounded(px(2.))
+                    .bg(gpui::white())
                     .border_1()
-                    .border_color(rgb(BOARD))
+                    .border_color(rgb(ACCENT))
             }));
         }
         if let Some(area) = marquee {
@@ -5510,7 +5586,7 @@ fn message_body(title: &'static str, detail: &str, failed: bool, width: Pixels, 
         .gap_1()
         .child(
             div()
-                .text_size(chrome.px(16.))
+                .text_size(chrome.px(15.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(heading))
                 .child(title),
@@ -5534,14 +5610,6 @@ fn zoom_text(zoom: f64) -> String {
     }
 }
 
-/// What to call `object` where only its name shows: its title, or how a note starts.
-fn short_name(object: &BoardObject) -> String {
-    let start = object.preview().filter(|_| object.kind == Kind::Note && object.own_title().is_none()).and_then(|text| {
-        text.lines().map(|line| line.trim_start_matches(['#', '>', '-', '*', ' ', '\t']).trim()).find(|line| !line.is_empty())
-    });
-    short_line(start.unwrap_or_else(|| object.title()))
-}
-
 fn footer_text(label: &'static str, details: String, compact_tabs: bool) -> (Option<&'static str>, SharedString) {
     if compact_tabs && label == "Live" {
         (Some(label), details.into())
@@ -5554,17 +5622,28 @@ fn footer_text(label: &'static str, details: String, compact_tabs: bool) -> (Opt
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.picture.is_some() {
+            return self.draw_picture(window, cx);
+        }
         if std::mem::take(&mut self.board_tabs.connect_switch) {
             self.connect(window, cx);
+        }
+        self.end_notice(cx);
+        if let Some(scene) = &self.scene {
+            self.composer.follow_selection(self.selection.single(), scene);
         }
         // Whatever ended a stretch of typing, whose pastes went at once, asked for this frame: a
         // read of the clipboard for those pastes, which can never land now, stops.
         for session in self.answering.abandoned() {
             clipboard::abandon(session);
         }
-        // Whatever left the note editor wanting a long note whole asked for this frame too: a read
-        // of it starts, in the link's turn.
-        self.read_editor(cx);
+        self.settle_text();
+        // What was typed and left goes to the host once nothing is dragged.
+        self.drain_edits();
+        if !self.edits.busy() && !self.edits.texts.saving() && let Some(next) = self.edits.texts.closing.take() {
+            self.close_tiles(next, window, cx);
+        }
+        self.read_texts(cx);
         let (label, status_color) = if self.board_tabs.reconnecting() {
             ("Reconnecting… · R: Retry now", STALE)
         } else {
@@ -5585,8 +5664,9 @@ impl Render for Viewer {
             }
         }
         self.save_board_viewport();
-        let scale = window.scale_factor();
+        self.settle_wheel_zoom();
         self.sync_terminals(viewport, window, cx);
+        self.type_early(cx);
         self.reveal_browser(window, cx);
         self.finish_attention_focus(window);
         self.refresh_attention_dwell(viewport, window, cx);
@@ -5600,43 +5680,16 @@ impl Render for Viewer {
         }
         self.sync_previews(window);
         self.sync_browser_streams(window, cx);
-        let ink = match &self.scene {
-            Some(scene) => {
-                let preview = match &self.drag {
-                    Some(Drag::Object(gesture)) => gesture.preview(),
-                    _ => self.edits.preview(),
-                };
-                self.ink.exclude(preview.into_iter().flat_map(Gesture::moving_ink));
-                let shown = self.ink.show(
-                    ink::InkScene {
-                        objects: &scene.objects,
-                        generation: self.generation,
-                    },
-                    self.camera,
-                    viewport,
-                    scale,
-                    |pixels| {
-                        let side = ink::TILE as u32;
-                        let buffer = image::RgbaImage::from_raw(side, side, pixels)
-                            .expect("a tile's pixels fill it");
-                        Arc::new(RenderImage::new([image::Frame::new(buffer)]))
-                    },
-                    |image| {
-                        // It only takes the image out of the atlas, and does not fail.
-                        let _ = window.drop_image(image);
-                    },
-                );
-                // The ink a frame leaves undrawn, the next draws.
-                if shown.pending {
-                    window.request_animation_frame();
-                }
-                shown.layers
-            }
-            None => Vec::new(),
-        };
+        let shown = self.show_ink(viewport, window);
+        // The ink a frame leaves undrawn, the next draws.
+        if shown.pending {
+            window.request_animation_frame();
+        }
         self.replay_review(window, cx);
         self.follow_page(viewport, window, cx);
-        let (mut board, details) = self.draw_board(viewport, ink, window, cx);
+        self.hovered_title = self.title_under_pointer(window).map(str::to_owned);
+        self.lay_out_texts(window);
+        let (mut board, details) = self.draw_board(viewport, shown.layers, window, cx);
         self.refresh_snapshots(window, cx);
         let window_width = window.viewport_size().width;
         let footer_height = self.footer_height(window_width);
@@ -5738,8 +5791,8 @@ impl Render for Viewer {
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(|viewer, event: &gpui::ModifiersChangedEvent, _, cx| {
                 viewer.settle_keys(cx);
-                if !event.modifiers.secondary(cx) {
-                    viewer.zoom_scroll = 0.;
+                if !event.modifiers.secondary(cx) || !event.modifiers.alt {
+                    viewer.end_wheel_zoom();
                 }
             }))
             .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, _| {
@@ -5800,55 +5853,28 @@ impl Render for Viewer {
                         return;
                     }
                     viewer.attention.focus_tile = None;
+                    if viewer.wheel_zooms_tile(event, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     let viewport = viewer.viewport(window);
                     let zooming = event.modifiers.secondary(cx);
+                    if !zooming {
+                        viewer.web_wheel(event, window, cx);
+                    }
                     if viewer.content_scroll(event, zooming, viewport, cx) {
                         cx.stop_propagation();
                         return;
                     }
                     if event.touch_phase == gpui::TouchPhase::Cancelled {
-                        viewer.zoom_scroll = 0.;
                         return;
                     }
-                    let anchor = xy(event.position);
-                    let delta = xy(event.delta.pixel_delta(px(16.)));
-                    if !zooming {
-                        viewer.zoom_scroll = 0.;
-                        viewer.pan_board_scroll(delta, cx);
-                        return;
-                    }
-                    if viewer.camera.expanded_zoom() {
-                        viewer.zoom_by(f64::exp2(delta[1] / 96.), anchor, cx);
-                        return;
-                    }
-                    use gpui::TouchPhase::*;
-                    match event.touch_phase {
-                        Started => viewer.zoom_scroll = 0.,
-                        Cancelled | Ended => {
-                            viewer.zoom_scroll = 0.;
-                            return;
-                        }
-                        Moved => {}
-                    }
-                    viewer.zoom_scroll += delta[1];
-                    if viewer.zoom_scroll.abs() < ZOOM_SCROLL_STEP {
-                        return;
-                    }
-                    let current = viewer.camera.zoom();
-                    let presets = Camera::ZOOM_PRESETS;
-                    let next = if viewer.zoom_scroll > 0. {
-                        if current < presets[0] {
-                            Some((current * 2.).min(presets[0]))
-                        } else {
-                            presets.into_iter().find(|zoom| *zoom > current)
-                        }
+                    let [dx, dy] = xy(event.delta.pixel_delta(px(16. * terminal_view::NOTCH_LINES)));
+                    // A turn that is mostly sideways pans with the zoom key held too.
+                    if zooming && dy.abs() >= dx.abs() {
+                        viewer.zoom_by(f64::exp2(dy / ZOOM_DOUBLED), xy(event.position), cx);
                     } else {
-                        presets.into_iter().rev().find(|zoom| *zoom < current)
-                    };
-                    viewer.zoom_scroll %= ZOOM_SCROLL_STEP;
-                    if let Some(next) = next {
-                        viewer.camera.zoom_to(next, anchor);
-                        cx.notify();
+                        viewer.pan_board_scroll([dx, dy], cx);
                     }
                 }),
             )
@@ -5907,14 +5933,15 @@ impl Render for Viewer {
                 div().absolute().left(px(12.)).top(px(12.)).px_2().py_1().rounded(px(4.))
                     .bg(rgb(PANEL)).text_size(chrome.px(12.)).text_color(rgb(STALE)).child(label)
             }))
+            .children(self.edits.texts.open.is_some().then(|| input_handler(cx)))
             .children(self.terminal_input(cx))
             .children(self.browser_input(window, cx))
             .children(self.composer_visible().then(|| self.composer.render(footer_height, beside, pixels(viewport.h), chrome, cx)))
             .children(self.drawing_overlay(viewport, cx))
+            .children(self.way_back(viewport, footer_height, cx))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))
-            .children(self.note_editor(cx))
             .children(self.lifecycle.render(chrome, cx))
             .children(self.connection.sheet.as_ref().map(|sheet| sheet.render(chrome, cx)))
             .children(self.menu_popup(window, cx))
@@ -5923,8 +5950,7 @@ impl Render for Viewer {
             .children(self.shortcuts.is_open().then(|| self.shortcuts.render(chrome, cx)))
             .children(self.settings_window.as_ref().map(|settings| settings.render(self, cx)))
             .children(self.browsers.dialog().map(|dialog| dialog.render(chrome, cx)))
-            .children(self.restart_confirmation.as_ref().map(|sheet| restart_sheet(chrome, sheet.focused, cx)))
-            .children(self.picture.as_ref().and_then(export::Picture::markers));
+            .children(self.confirmation.as_ref().map(|asked| asked.sheet(chrome, cx)));
         #[cfg(target_os = "linux")]
         let root = root.child(Self::follow_clicks(cx));
         root
@@ -6076,7 +6102,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn restart_confirmation_keys_cancel_safely_or_send_one_confirmation() {
+    fn confirmation_keys_cancel_safely_or_send_one_yes() {
         with_composer_keyboard(|viewer, window, cx| {
             for (keys, confirmed) in [
                 (&["escape"][..], false),
@@ -6085,11 +6111,10 @@ mod tests {
                 (&["shift-tab", "space"][..], true),
                 (&["left", "right", "enter"][..], false),
                 (&["right", "escape"][..], false),
+                (&["backspace", "enter"][..], false),
+                (&["ctrl-backspace"][..], true),
             ] {
-                let (response, answer) = smol::channel::bounded(1);
-                viewer.restart_confirmation = Some(RestartConfirmation {
-                    response, focused: RestartButton::Cancel,
-                });
+                let answer = viewer.ask_first("Close?", "It ends.", "Close", window, cx);
                 let before = viewer.camera.offset;
                 press_viewer_key(viewer, window, cx, "home");
                 press_viewer_key(viewer, window, cx, "ctrl-alt-=");
@@ -6101,7 +6126,7 @@ mod tests {
                 }
                 assert_eq!(answer.try_recv().is_ok(), confirmed, "{keys:?}");
                 assert!(answer.is_closed());
-                assert!(viewer.restart_confirmation.is_none());
+                assert!(viewer.confirmation.is_none());
             }
         });
     }
@@ -7062,12 +7087,11 @@ mod tests {
                 press_viewer_key(viewer, window, cx, "ctrl-i");
                 viewer.replace_text_in_range(None, "keep this draft", window, cx);
                 viewer.menu_invoke(&app_menu::Invoke(Action::NewNote), window, cx);
-                assert!(viewer.editor.is_some());
                 assert!(!viewer.composer.focused());
-                press_viewer_key(viewer, window, cx, "ctrl-i");
-                viewer.replace_text_in_range(None, "title", window, cx);
+                viewer.replace_text_in_range(None, "typed", window, cx);
+                assert_eq!(viewer.edits.texts.open.as_ref().unwrap().draft().0, "typed");
                 press_viewer_key(viewer, window, cx, "escape");
-                assert!(viewer.editor.is_none());
+                assert!(viewer.edits.texts.open.is_none());
 
                 press_viewer_key(viewer, window, cx, "ctrl-i");
                 viewer.menu_invoke(&app_menu::Invoke(Action::Move), window, cx);
@@ -7304,14 +7328,6 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_status_label_ellipsizes_beside_the_title() {
-        let mut label = terminal_label("↑ 10000 · Typing".into(), false, &CardText::new(ChromeTextSize::default(), 1.));
-        let style = label.style();
-        assert_eq!(style.text.white_space, Some(gpui::WhiteSpace::Nowrap));
-        assert!(matches!(style.text.text_overflow, Some(gpui::TextOverflow::Truncate(_))));
-    }
-
-    #[test]
     fn marquee_starts_at_four_pixels_and_selects_intersections_only_inside_the_canvas() {
         let viewport = canvas(180., 144., false, FOOTER);
         let camera = Camera::default();
@@ -7404,39 +7420,10 @@ mod tests {
     }
 
     #[test]
-    fn first_visit_fits_the_board() {
-        let fixture = |id| {
-            let snapshot = json!({
-                "board": id, "root": "/fixture", "revision": 1,
-                "objects": [{
-                    "id": "obj_note", "type": "note", "rev": 1, "z": 0,
-                    "frame": {"x": 200, "y": 300, "w": 1000, "h": 600},
-                    "props": {"text": "fixture"}
-                }]
-            });
-            Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
-        };
-        let board = fixture("brd_a");
-        let viewport = canvas(960., 660., false, FOOTER);
-        let mut camera = Camera::default();
-        Viewer::fit_camera(&mut camera, &board, viewport);
-        assert_eq!(camera.zoom(), 0.5);
-    }
-
-    #[test]
     fn a_tile_without_its_title_shows_an_edge_at_3_to_1_on_any_ground() {
         use crate::palette::contrast;
-        // Screen frames: a fitted overview, the 25% preset, just under `BODY_ZOOM`, and a tile too
-        // small for its title at 100%.
         let tile = |w, h| Frame { x: 0., y: 0., w, h };
-        for (zoom, frame) in [
-            (0.08, tile(24., 16.)),
-            (0.1, tile(36., 24.)),
-            (0.25, tile(90., 60.)),
-            (0.34, tile(122., 82.)),
-            (1., tile(60., 120.)),
-            (1., tile(200., 18.)),
-        ] {
+        for (zoom, frame) in [(0.25, tile(15., 30.)), (1., tile(60., 120.)), (1., tile(200., 18.))] {
             assert!(!titled(frame, zoom), "{zoom} {frame:?}");
             let line = edge(false, titled(frame, zoom));
             // What a tile can sit on: the board, a group, or a tile it overlaps.
@@ -7465,33 +7452,27 @@ mod tests {
             h: 60.,
         };
         let corner = [0.5, 0.5];
-        // Without its title, at 25%, a tile is square; with it, at 100%, its corner is rounded off.
-        assert!(in_card(frame, false, 0.25, corner));
+        // A tile without room for its title is square; the corner of one with it is rounded off at any zoom.
+        assert!(in_card(Frame { w: 15., ..frame }, false, 0.25, corner));
+        assert!(!in_card(frame, false, 0.25, corner));
         assert!(!in_card(frame, false, 1., corner));
         // A group keeps its rounded corners.
         assert!(!in_card(frame, true, 0.25, corner));
     }
 
     #[test]
-    fn a_painted_tile_has_an_edge_as_wide_as_gpuis_border_on_every_side_or_none() {
+    fn a_painted_tile_has_an_edge_as_wide_as_gpuis_border_on_every_side() {
         use Surface::*;
         // At whole and fractional display scales, for tiles whose sides fall on each phase of the
-        // device pixel grid that GPUI lays them out on, with an edge and, as under a selected
-        // tile's ring, without one.
-        let cases = [1_f32, 1.25, 1.5, 2.].map(|scale| [(scale, true), (scale, false)]);
-        for (scale, edged) in cases.into_iter().flatten() {
-            // How many device pixels wide GPUI draws a 1 px border. Without an edge, the header band
-            // and the body reach the tile's sides.
-            let line = if edged {
-                device_pixel(1., scale).max(1.) as i32
-            } else {
-                0
-            };
+        // device pixel grid that GPUI lays them out on.
+        for scale in [1_f32, 1.25, 1.5, 2.] {
+            // How many device pixels wide GPUI draws a 1 px border.
+            let line = device_pixel(1., scale).max(1.) as i32;
             for n in 0..4 {
                 let (l, t) = (40 + n, 30 + n);
                 let (r, b) = (l + 300 + n, t + 150 + n);
                 let bounds = [l, t, r, b].map(|device| device as f32 / scale);
-                let (corners, rects) = surface(bounds, [8., TILE_HEADER as f32], scale, edged);
+                let (corners, rects) = surface(bounds, [8., TILE_HEADER as f32], scale);
                 let snap = |logical| device_pixel(logical, scale) as i32;
                 let (arc_l, arc_t) = (snap(bounds[0] + 8.), snap(bounds[1] + 8.));
                 let (arc_r, arc_b) = (snap(bounds[2] - 8.), snap(bounds[3] - 8.));
@@ -7508,10 +7489,11 @@ mod tests {
                         let pixel = painted[(y - t) as usize][(x - l) as usize];
                         // Only a corner's quad paints its arc.
                         if (x < arc_l || x >= arc_r) && (y < arc_t || y >= arc_b) {
-                            assert_eq!(pixel, None, "{scale}x {edged}: ({x}, {y}) over an arc");
+                            assert_eq!(pixel, None, "{scale}x: ({x}, {y}) over an arc");
                             continue;
                         }
-                        let edge = x < l + line || x >= r - line || y < t + line || y >= b - line;
+                        let edge = x < l + line || x >= r - line || y < t + line || y >= b - line
+                            || (band - line..band).contains(&y);
                         let expected = if edge {
                             Edge
                         } else if y < band {
@@ -7522,7 +7504,7 @@ mod tests {
                         assert_eq!(
                             pixel,
                             Some(expected),
-                            "{scale}x {edged}: ({x}, {y}) in {bounds:?}"
+                            "{scale}x: ({x}, {y}) in {bounds:?}"
                         );
                     }
                 }
@@ -7536,7 +7518,7 @@ mod tests {
                     let [left, top, right, bottom] = quad.map(|device| device as i32);
                     assert!(
                         left <= x0 && top <= y0 && right >= x1 && bottom >= y1,
-                        "{scale}x {edged}: corner {quad:?} misses its arc"
+                        "{scale}x: corner {quad:?} misses its arc"
                     );
                 }
             }
@@ -8318,10 +8300,6 @@ mod tests {
         assert!(text_block(&text, 1., at([0., 0., 120., 24.]), 1., INK).is_some());
         assert!(text_block(&text, 0.5, at([0., 0., 120., 11.9]), 1., INK).is_none());
         assert!(text_block(&text, 0.5, at([0., 0., 120., 12.]), 1., INK).is_some());
-        // Nor does any frame of the overview below an 8 px font.
-        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), 0.34, INK).is_none());
-        assert!(text_block(&text, 1., at([0., 0., 120., 100.]), BODY_ZOOM, INK).is_some());
-        assert!(text_block(&text, 2., at([0., 0., 120., 100.]), 0.34, INK).is_some());
     }
 
     #[test]
@@ -8501,7 +8479,7 @@ mod tests {
         focus(&mut camera, tile, viewport);
         assert_eq!(camera.zoom(), 0.5);
         assert!(centered(camera, tile));
-        // A group too wide for the canvas left of the drawer at 100% is fitted to a preset.
+        // A group too wide for the canvas left of the drawer at 100% is fitted to it.
         let group = Frame {
             x: 0.,
             y: 0.,
@@ -8510,7 +8488,7 @@ mod tests {
         };
         camera.zoom_to(1., [0., 0.]);
         focus(&mut camera, group, viewport);
-        assert_eq!(camera.zoom(), 0.1);
+        assert_eq!(camera.zoom(), (viewport.w - 48.) / group.w);
         assert!(centered(camera, group));
     }
 }

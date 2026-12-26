@@ -53,6 +53,8 @@ struct Scroll {
     options: usize,
     /// How large the tile was drawn as it scrolled there.
     zoom: f32,
+    /// How far under its top it stays where it is as that changes. None: at its top.
+    held: Option<f64>,
 }
 
 impl Questions {
@@ -64,6 +66,20 @@ impl Questions {
         let to = (at.y - pixels(rows * PREVIEW_LINE)).clamp(-handle.max_offset().y, px(0.));
         handle.set_offset(point(at.x, to));
         to != at.y
+    }
+
+    /// Has the tile of `id` keep what is `y` pixels under its title where it is as its text gets another size.
+    pub(super) fn hold(&self, id: &str, y: f64) {
+        if let Some(scroll) = self.scrolls.borrow_mut().get_mut(id) {
+            scroll.held = Some(y);
+        }
+    }
+
+    /// How much more there is of the question of `id` than its tile shows, at 100%.
+    pub(super) fn overflow(&self, id: &str) -> f64 {
+        self.scrolls.borrow().get(id).map_or(0., |scroll| {
+            f64::from(f32::from(scroll.handle.max_offset().y)) / f64::from(scroll.zoom.max(f32::EPSILON))
+        })
     }
 
     fn slides(&self, id: &str, place: Place) -> bool {
@@ -243,10 +259,10 @@ impl Card<'_, '_> {
         act: impl Fn(&mut Viewer, &str, &mut Window, &mut Context<Viewer>) + 'static,
     ) -> Stateful<Div> {
         let (label, sizes) = (label.into(), self.sizes);
-        let (surface, ink) = match (primary, enabled) {
-            (true, true) => (INK, BOARD),
-            (_, true) => (RAISED, INK),
-            (_, false) => (RAISED, MUTED),
+        let ink = match (primary, enabled) {
+            (true, true) => BOARD,
+            (false, true) => INK,
+            (_, false) => MUTED,
         };
         let button = sizes
             .text(div().id(if primary { "primary" } else { "secondary" }), 13., 20., ink)
@@ -260,7 +276,8 @@ impl Card<'_, '_> {
             .px(sizes.px(12.))
             .py(sizes.px(4.))
             .rounded(sizes.px(6.))
-            .bg(rgb(surface))
+            // Only the one that sends has a surface of its own.
+            .when(primary, |button| button.bg(rgb(if enabled { INK } else { RAISED })))
             .font_weight(FontWeight::MEDIUM)
             .child(sizes.words(label));
         if enabled {
@@ -621,6 +638,16 @@ impl Card<'_, '_> {
             ))
     }
 
+    /// Who asks, and what the title bar of the question's tile says at the right.
+    fn asker(sizes: Sizes, asked: &Asked<'_>, right: Option<AnyElement>) -> (SharedString, Option<AnyElement>) {
+        let model = asked.model.map(|model| div().min_w_0().truncate().child(sizes.words(short_line(model))));
+        let words = (model.is_some() || right.is_some()).then(|| {
+            sizes.text(div(), 11., 16., MUTED).flex().items_center().gap(px(8. * sizes.zoom))
+                .children(model).children(right.map(|right| div().flex_none().child(right))).into_any_element()
+        });
+        (asked.asker.map_or_else(|| "Question".into(), short_line).into(), words)
+    }
+
     /// Who asks, and at the right how the question stands.
     fn heading(sizes: Sizes, asked: &Asked<'_>, right: Option<AnyElement>) -> Div {
         let natural = sizes.chrome.px(12.);
@@ -692,16 +719,6 @@ fn context_chip(scene: &Scene, item: &AskContext) -> (String, bool) {
         AskContext::Path(path, Some((first, last))) if first == last => (format!("{}:{first}", short_line(path)), true),
         AskContext::Path(path, Some((first, last))) => (format!("{}:{first}-{last}", short_line(path)), true),
     }
-}
-
-/// What a tile too small for its title says: the question, after how it closed. An open one has the
-/// dot that every tile waiting for the user has.
-pub(super) fn overview(scene: &Scene, object: &BoardObject) -> Option<String> {
-    let question = short_line(object.preview()?);
-    Some(match scene.asked(object)?.outcome {
-        None => question,
-        Some(outcome) => format!("{} · {question}", ending(outcome).1),
-    })
 }
 
 /// How a question closed, as a mark, a word and a color.
@@ -779,51 +796,57 @@ impl Viewer {
         })
     }
 
-    /// What the tile of the question `object` shows, drawn at `frame` on screen: over the whole
-    /// tile, its title bar included. None where the tile is too small.
+    /// What the tile of the question `object` shows under its title bar, drawn at `frame` on screen,
+    /// and what the bar says: who asks, and how the question stands. None where the tile is too small.
     pub(super) fn question_tile(
         &self, scene: &Scene, object: &BoardObject, frame: Frame, zoom: f64, cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    ) -> Option<(Div, (SharedString, Option<AnyElement>))> {
         if !bodied(frame, zoom) {
             return None;
         }
         let title = Sizes { chrome: self.chrome_text(), zoom: zoom as f32 };
         let sizes = Sizes { zoom: (zoom * object.content_zoom) as f32, ..title };
-        let pad = if frame.w / zoom < 300. - 1e-6 { 12. } else { 16. };
-        let room = pixels((frame.w / zoom - 2.) / object.content_zoom) - sizes.chrome.px(2. * pad);
+        let natural_pad = if frame.w / zoom < 300. - 1e-6 { 12. } else { 16. };
+        let room = pixels((frame.w / zoom - 2.) / object.content_zoom) - sizes.chrome.px(2. * natural_pad);
         let card = Card { id: object.id.clone().into(), place: Place::Tile, sizes, room: Some(room), cx };
         let ask = scene.asks.iter().find(|ask| ask.id == object.id);
         let (heading, items, first, footer) = if let Some(ask) = ask {
             let (items, first) = self.question_items(&card, scene, ask);
             let footer = self.can_answer().then(|| card.footer(self, ask, self.answering.draft(&ask.id)));
-            (Card::heading(title, &Asked::from(ask), self.time_left(ask, title)), items, first, footer)
+            let asked = Asked::from(ask);
+            (Card::asker(title, &asked, self.time_left(ask, title)), items, first, footer)
         } else {
             let asked = scene.asked(object)?;
             let outcome = asked.outcome?;
             let (items, footer) = self.closed_items(&card, scene, object, &asked, outcome);
-            (Card::heading(title, &asked, Some(self.closed_mark(outcome, title))), items, 0, footer)
+            (Card::asker(title, &asked, Some(self.closed_mark(outcome, title))), items, 0, footer)
         };
         let scroll = {
             let mut scrolls = self.questions.scrolls.borrow_mut();
             let scroll = scrolls.entry(object.id.clone()).or_default();
             scroll.options = first;
             // It stays at the same part of the question as the tile grows and shrinks.
-            if scroll.zoom != sizes.zoom {
+            let before = std::mem::replace(&mut scroll.zoom, sizes.zoom);
+            let held = px(scroll.held.take().unwrap_or_default() as f32);
+            if before != sizes.zoom && before != 0. {
                 let at = scroll.handle.offset();
-                if at.y != px(0.) {
-                    scroll.handle.set_offset(point(at.x, at.y * (sizes.zoom / scroll.zoom)));
+                if self.answering.typing_at(&object.id, Place::Tile) && at.y <= px(1.) - scroll.handle.max_offset().y {
+                    // The note is at the end, and stays in view while it is typed.
+                    scroll.handle.scroll_to_bottom();
+                } else {
+                    let y = (at.y - held) * (sizes.zoom / before) + held;
+                    scroll.handle.set_offset(point(at.x, y.min(px(0.))));
                 }
-                scroll.zoom = sizes.zoom;
             }
             scroll.handle.clone()
         };
-        let pad = sizes.px(pad);
+        let pad = sizes.px(natural_pad);
         // The buttons stay in view while there is room for some of the question above them.
         let (pinned, last) = if pixels(frame.h) >= sizes.px(144.) { (footer, None) } else { (None, footer) };
-        Some(
+        Some((
             div()
                 .absolute()
-                .top(px(1.))
+                .top(pixels(1. + TILE_HEADER * zoom))
                 .left(px(1.))
                 .right(px(1.))
                 .bottom(px(1.))
@@ -833,7 +856,6 @@ impl Viewer {
                         .size_full()
                         .flex()
                         .flex_col()
-                        .child(heading.flex_none().h(pixels(TILE_HEADER * zoom)).px(pad))
                         .child(
                             div()
                                 .id("body")
@@ -851,7 +873,8 @@ impl Viewer {
                         .children(pinned.map(|footer| footer.flex_none().px(pad).pt(sizes.px(8.)).pb(sizes.px(12.))))
                         .child(overflow(scroll, zoom as f32)),
                 ),
-        )
+            heading,
+        ))
     }
 
     /// How a question closed, and when.
@@ -1087,13 +1110,17 @@ impl Viewer {
     ) -> Task<()> {
         let answers = self.answers.clone();
         let view = self.answering.view();
+        let step = self.edits.question_step();
         cx.spawn_in(window, async move |this, cx| {
             let id = closing.ask.clone();
             let result = match answers {
-                Some(answers) => answers.close(closing).await,
+                Some(answers) => answers.close(closing, step.clone()).await,
                 None => Err(easl_desktop::TransportError::Unsent),
             };
             let _ = this.update_in(cx, |viewer, _, cx| {
+                if result.is_ok() {
+                    viewer.edits.question_landed(&step);
+                }
                 let outcome = result.map(drop).map_err(|error| {
                     eprintln!("closing {id} failed: {error}");
                     viewer.failure(&error, view)
@@ -1182,6 +1209,52 @@ mod tests {
         ]);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_note_stays_in_view_while_it_is_typed_and_its_question_zooms() {
+        use super::super::tests::{press_viewer_key, with_keyboard_board};
+
+        with_keyboard_board(json!([{
+            "id": "obj_ask", "type": "question", "rev": 1, "z": 0,
+            "frame": {"x": 20, "y": 80, "w": 420, "h": 300},
+            "props": {"question": "Ship the new checkout to everyone, or to 10% first?", "options": [
+                {"id": "some", "label": "10% first", "why": "Rolls back in a minute"},
+                {"id": "all", "label": "Everyone", "why": "No second deploy"},
+            ]},
+        }]), |cx, handle| {
+            let window: gpui::AnyWindowHandle = handle.into();
+            // How far the tile is scrolled once it is drawn at `level`, and how far it can be.
+            let drawn = |cx: &mut gpui::App, level: f64| {
+                handle.update(cx, |viewer, _, _| {
+                    viewer.scene.as_mut().unwrap().objects[0].show_level(Some(level));
+                }).unwrap();
+                window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+                handle.update(cx, |viewer, _, _| {
+                    let scroll = &viewer.questions.scrolls.borrow()["obj_ask"].handle;
+                    (-scroll.offset().y, scroll.max_offset().y)
+                }).unwrap()
+            };
+            drawn(cx, 1.);
+            handle.update(cx, |viewer, window, cx| {
+                let (answers, _requests) = easl_desktop::answer_channel();
+                viewer.answers = Some(answers);
+                viewer.selection.select("obj_ask");
+                press_viewer_key(viewer, window, cx, "tab");
+                assert!(viewer.answering.typing_at("obj_ask", Place::Tile));
+            }).unwrap();
+            for level in [1., 1.5, 2.2, 1.7] {
+                let (at, end) = drawn(cx, level);
+                assert!(at == end && (end > px(0.) || level == 1.), "{level}: {at:?} of {end:?}");
+            }
+
+            // Whoever scrolled up to read the question again stays there.
+            handle.update(cx, |viewer, _, _| {
+                viewer.questions.scrolls.borrow()["obj_ask"].handle.set_offset(point(px(0.), px(0.)));
+            }).unwrap();
+            assert_eq!([1.7, 2.].map(|level| drawn(cx, level).0), [px(0.); 2]);
+        });
+    }
+
     #[test]
     fn a_countdown_shows_under_an_hour_and_wakes_the_window_only_when_it_reads_otherwise() {
         assert_eq!(left(7200, 0), (None, Some(3601)));
@@ -1229,12 +1302,6 @@ mod tests {
             question("obj_late", json!({"status": "expired", "expiresAt": "2026-12-25T08:00:00Z"})),
         ]));
         let outcome = |id: &str| scene.asked(scene.object(id).unwrap()).unwrap().outcome.unwrap();
-        let word = |id: &str| overview(&scene, scene.object(id).unwrap()).unwrap();
-        assert_eq!(word("obj_plain"), "Answered · Ship it?");
-        assert_eq!(word("obj_right"), "Right · Ship it?");
-        assert_eq!(word("obj_wrong"), "Wrong · Ship it?");
-        assert_eq!(word("obj_back"), "Cancelled · Ship it?");
-        assert_eq!(word("obj_late"), "Expired · Ship it?");
         let right = outcome("obj_right");
         assert_eq!((right.confidence, right.by.as_deref(), right.at), (Some(85), Some("obj_term"), Some(1_798_187_371)));
         // A confidence that is no share, and a time that is none, are left out: the host's own

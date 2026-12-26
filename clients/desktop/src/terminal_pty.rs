@@ -56,10 +56,38 @@ esac
 
 // `zmx list` includes unescaped command and directory text. Only `get` returns exclusively
 // the daemon's labels, so a lookalike field in a listing cannot authorize an attach.
+//
+// zmx gives a session the size of the viewer that typed last, and says nothing of it to the others. So
+// `tell` writes that size between the bytes of the attach client, for `terminal_size.rs`. It opens the
+// terminal anew, as the client makes the one that both have nonblocking, where a write could stop
+// halfway. The loop holds no terminal open, so that nothing waits for it once the client has ended.
+// `zmx list` asks every session in its directory, one after the other, which takes a second on a busy
+// host with many: so it gets a directory with this one.
 const GUARD: &str = guard_script!(
     r#"
 mode=$1 path=$2 session=$3 tile=$4 home=$5
 shift 5
+tell() {
+    size=$(stty size <"$tty") && printf '\033]7717;easl %s\007' "$size" >/dev/tty
+} 2>/dev/null
+tell_sizes() {
+    set --
+    one=$(mktemp -d) && ln -s "$ZMX_DIR/$session" "$one" && set -- $(
+        ZMX_DIR=$one "$z" list | awk -v name="name=$session" '
+            $1 == name { print substr($2, 5), substr($3, 9); exit }')
+    rm -rf "$one"
+    viewers=${2:-0}
+    # The process is the first of the session's programs.
+    set -- $(ps -o tty= -p "${1:-0}")
+    tty=/dev/${1:-null/}
+    [ -c "$tty" ] || return
+    pause=3
+    # Without viewers it gets the size of this one.
+    [ "$viewers" = 0 ] || { tell; pause=.5; }
+    while sleep $pause && kill -0 $$ && tell; do
+        case $pause in .5) pause=1 ;; *) pause=3 ;; esac
+    done </dev/null >/dev/null &
+} 2>/dev/null
 case "$mode" in
     hosted)
         ZMX_DIR=$HOME/.local/state/easl/zmx
@@ -101,6 +129,7 @@ if [ "$have_home" = "$home" ] && [ "$have_tile" = "$tile" ]; then
     for board in "$@"; do
         if [ "$have_board" = "$board" ]; then
             printf '\n%s%s\n' EASL- OWNED
+            tell_sizes
             SHELL=/bin/false ZMX_TRACK_ENV= ZMX_NO_DETACH_KEY=1 exec "$z" attach "$session"
         fi
     done
@@ -975,6 +1004,7 @@ case "$1" in
         if [ -f "$ZMX_DIR/warning" ]; then cat "$ZMX_DIR/warning" >&2; fi
         exec cat "$ZMX_DIR/$2.labels"
         ;;
+    list) exec cat "$ZMX_DIR"/canvas-* ;;
     attach)
         if [ -f "$HOME/keep-pty-open" ]; then
             sleep 60 &
@@ -1932,6 +1962,43 @@ while :; do printf '%1024s' x >&"$2"; done
             assert!(start.elapsed() < Duration::from_secs(3));
             eprintln!("fd {fd}: terminated and reaped in {:?}", start.elapsed());
         }
+    }
+
+    #[test]
+    fn the_guard_script_tells_the_size_of_the_session_before_its_screen_and_whenever_it_changes() {
+        #[cfg(target_os = "linux")]
+        close_board_relay();
+        let fixture = Fixture::new();
+        let path = fixture.board_home();
+        fixture.labels("board", BOARD, &home_label(path.as_os_str().as_encoded_bytes()), TILE);
+        // The session's program, on a terminal that another viewer gave its size.
+        let size = |rows, cols| PtySize { rows, cols, ..PtySize::default() };
+        let theirs = portable_pty::native_pty_system().openpty(size(30, 100)).unwrap();
+        let mut program = CommandBuilder::new("sleep");
+        program.arg("60");
+        let mut program = theirs.slave.spawn_command(program).unwrap();
+        let line = |name: &str, pid, clients| format!("name=canvas-{name}\tpid={pid}\tclients={clients}\tcreated=1\tcmd=x\n");
+        let list = [
+            line("obj_terminal2", 1, 1), line(TILE, program.process_id().unwrap(), 1), line(TILE, 1, 1),
+        ].concat();
+        fs::write(path.join(format!("zmx/canvas-{TILE}")), list).unwrap();
+
+        let (session, receive) = start(fixture.host("board").attach(BOARD, TILE, None, &[], path.to_str()).unwrap());
+        let first = wait_for(&session, &receive, |s| s.screen.contents().contains("initial"));
+        assert_eq!((first.screen.size(), first.guest), ((30, 100), true));
+        assert!(!session.misdrawn());
+        theirs.master.resize(size(40, 90)).unwrap();
+        wait_for(&session, &receive, |s| s.screen.size() == (40, 90));
+        assert!(session.misdrawn());
+        session.write(b"a".to_vec());
+        assert!(!wait_for(&session, &receive, |s| s.screen.size() == (24, 80)).guest);
+
+        // Nothing of the script holds the terminal open once the attach client has ended.
+        let attach = fixture.pid("board/attached");
+        unsafe { libc::kill(attach, libc::SIGKILL); }
+        wait_for(&session, &receive, |_| session.is_finished());
+        program.kill().unwrap();
+        program.wait().unwrap();
     }
 
     #[test]

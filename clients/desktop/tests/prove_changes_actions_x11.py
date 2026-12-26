@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Prove Stage, Unstage and Discard on changes tiles in the real viewer, on private X11 and easld, by button and by
-key, on a local board and over SSH. A mirror repository says what git must report after every step."""
+"""Prove what a person does in a changes tile in the real viewer, on private X11 and easld: Stage, Unstage and
+Discard by button and by key, on a local board and over SSH, and reading a diff: folding, Viewed, the filter, the
+keys, and the code behind a line. A mirror repository says what git must report after every step."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -13,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 
@@ -25,9 +27,12 @@ from prove_x11 import (config_dir,
     software_display, until,
 )
 
-ROW = 16
-BUTTON, GAP, EDGE = 58, 4, 8
-HIGHLIGHT, ERROR, ACCENT = (0x2e,) * 3, (0xff, 0x69, 0x61), (0xa4, 0xc9, 0xff)
+# The heights of a tile's strip and rows, and the widths at the right of its headers.
+STRIP, LISTED, FILE, HUNK, LINE = 28, 20, 28, 24, 16
+BUTTON, GAP, EDGE, VIEWED = 56, 4, 10, 64
+WIDTH = 560
+TILE, RAISED, ERROR, ACCENT = (0x17,) * 3, (0x26,) * 3, (0xff, 0x66, 0x5c), (0x5c, 0x9d, 0xff)
+ADDED = (0x15, 0x30, 0x1f)
 ODD = "it's \"odd\" $HOME.txt"
 EDITS = {5: "five", 30: "thirty\nand more", 55: "fifty-five"}
 BASE = {"alpha.txt": None, "gone.txt": "was here\n", ODD: "one\r\ntwo\r\n"}
@@ -105,53 +110,78 @@ class Repo:
         proof.steps[step] = proof.wait(step, same)
         proof.save()
 
-    def rows(self, paths):
-        """The rows of the diff of `paths`, as git prints them."""
+    def files(self, paths):
+        """The files of the diff of `paths` in git's order, each with how many lines its hunks show."""
         text = self.git(self.root, "diff", "-M", "-U3", "HEAD", "--", *paths)
         for path in sorted(self.git(self.root, "ls-files", "-z", "--others", "--exclude-standard", "--", *paths).decode().split("\0")[:-1]):
             done = subprocess.run(("git", "diff", "--no-index", "--", "/dev/null", path), cwd=self.root, env=self.box.env,
                                   capture_output=True, timeout=10)
             text += done.stdout
-        return text.decode().split("\n")[:-1]
+        files = []
+        for line in text.decode().split("\n"):
+            if line.startswith("diff --git "):
+                files.append((next(path for path in paths if path in line.replace("\\", "")), []))
+            elif line.startswith("@@ "):
+                files[-1][1].append(0)
+            elif files and files[-1][1] and line[:1] in ("+", "-", " "):
+                files[-1][1][-1] += 1
+        return files
 
 
 class Tile:
     def __init__(self, proof, repo, x, *paths):
         self.proof, self.repo, self.paths = proof, repo, paths
-        self.id = proof.create("changes", (x, 0, 560, 640), base="HEAD", title="Changes", paths=list(paths))
+        self.id = proof.create("changes", (x, 0, WIDTH, 640), base="HEAD", title="Changes", paths=list(paths))
 
     def header(self, path, hunk=None):
-        """The row of a file's header, or of its hunk's counted from 1."""
-        found = None
-        for row, line in enumerate(self.repo.rows(self.paths)):
-            if line.startswith("diff --git "):
-                found = row if path in line.replace("\\", "") else None
-                left = hunk
-            if found is not None and hunk is None:
-                return found
-            if found is not None and line.startswith("@@ "):
-                left -= 1
-                if left == 0:
-                    return row
+        """The middle of a file's header, or of its hunk's counted from 1, below the tile's strip, and whether it is
+        a file's."""
+        files = self.repo.files(self.paths)
+        top = LISTED * len(files) if len(files) > 1 else 0
+        for name, hunks in files:
+            if name == path and hunk is None:
+                return top + FILE / 2, True
+            top += FILE
+            # A deleted file shows its name alone.
+            if name == "gone.txt":
+                continue
+            for n, lines in enumerate(hunks, 1):
+                if name == path and n == hunk:
+                    return top + HUNK / 2, False
+                top += HUNK + LINE * lines
         raise AssertionError(f"no header for {path} {hunk}")
 
+    def line(self, path, hunk, line):
+        """The middle of a line of a hunk, counted from 1."""
+        return self.header(path, hunk)[0] + HUNK / 2 + (line - .5) * LINE, False
+
     def spot(self, row, slot=None):
-        """The middle of a header row, or of its Discard (0) or Stage (1) button."""
+        """The middle of a header, or of its Discard (0) or Stage (1) button."""
         x, y, w, h = self.proof.rect(self.id)
-        top = y + 1 + TILE_HEADER + 4 + ROW
-        at = top + (row + .5) * ROW
+        scale = w / WIDTH
+        top = y + 1 + (TILE_HEADER + STRIP) * scale
+        at = top + row[0] * scale
         require(top < at < y + h, f"row {row} is outside the tile")
-        return (x + w / 3 if slot is None else x + w - 1 - EDGE - BUTTON / 2 - slot * (BUTTON + GAP)), at
+        left = EDGE + (VIEWED if row[1] else 0) + BUTTON / 2 + (slot or 0) * (BUTTON + GAP)
+        return x + (w / 3 if slot is None else w - 1 - left * scale), at
+
+    def viewed_box(self, path):
+        x, _, w, _ = self.proof.rect(self.id)
+        return x + w - 1 - (EDGE + VIEWED - 12) * w / WIDTH, self.spot(self.header(path))[1]
+
+    def number(self, row):
+        return self.proof.rect(self.id)[0] + 24, self.spot(row)[1]
 
     def button(self, im, row, slot):
         x, y = self.spot(row, slot)
-        return im.getpixel((round(x - BUTTON / 2 + 5), round(y)))[:3]
+        # Over its label.
+        return im.getpixel((round(x), round(y - 7)))[:3]
 
     def offers(self, row, *, stage=True, discard=True, asked=False):
         def check(im):
             seen = [self.button(im, row, slot) for slot in (0, 1)]
-            require((seen[0] == (ERROR if asked else HIGHLIGHT)) == discard, f"Discard on row {row}: {seen}")
-            require((seen[1] == HIGHLIGHT) == stage, f"Stage on row {row}: {seen}")
+            require((seen[0] == (ERROR if asked else RAISED)) == discard, f"Discard on row {row}: {seen}")
+            require((seen[1] == RAISED) == stage, f"Stage on row {row}: {seen}")
             return dict(row=row, colors=seen)
         return check
 
@@ -164,7 +194,7 @@ class Tile:
         # has been read again.
         self.proof.move(tuple(map(round, self.spot(row))))
         self.proof.wait(f"a button on row {row}", lambda: require(
-            self.button(self.proof.window.capture(), row, slot or 0) in (HIGHLIGHT, ERROR), "it does not show"))
+            self.button(self.proof.window.capture(), row, slot or 0) in (RAISED, ERROR), "it does not show"))
         self.proof.click(*self.spot(row, slot))
         # Off the button, still on its row.
         self.proof.move(tuple(map(round, self.spot(row))))
@@ -174,19 +204,31 @@ class Tile:
             x, y = self.proof.rect(self.id)[0], self.spot(row)[1]
             # Past the outline of the selected tile, which has the same color.
             bar = im.getpixel((round(x + 2), round(y)))[:3]
-            require(bar == ACCENT, f"row {row} is not the current hunk: {bar}")
+            require(bar == ACCENT, f"row {row} is not the current one: {bar}")
             return dict(current=row)
+        return check
+
+    def surface(self, row, color):
+        """What is behind the end of a line."""
+        def check(im):
+            x, y, w, _ = self.proof.rect(self.id)
+            seen = im.getpixel((round(x + w - 12), round(self.spot(row)[1])))[:3]
+            require(seen == color, f"row {row} is on {seen}, not {color}")
+            return dict(row=row, surface=seen)
         return check
 
     def says(self, row, *texts):
         def check(im):
             x, y, w, _ = self.proof.rect(self.id)
             _, at = self.spot(row)
-            crop = tuple(map(round, (x + w / 2, at - 9, x + w - 2, at + 9)))
+            crop = tuple(map(round, (x + 8, at - 9, x + w - 2, at + 9)))
             for text in texts:
                 m11.words(im, crop, text)
             return dict(texts=texts)
         return check
+
+    def viewed(self):
+        return self.proof.objects()[self.id]["props"].get("viewed")
 
 
 def notice(proof, text):
@@ -295,14 +337,123 @@ def prove_buttons(proof, repo, tile, others):
         proof.shot(f"undone-{name}-file", notice(proof, "Undone."))
 
 
+def prove_lines(proof, repo, tile):
+    """The second hunk takes `line 30` away and adds `thirty` and `and more`."""
+    second = tile.header("alpha.txt", 2)
+    tile.click(second)
+    proof.press("shift+Down", "shift+Down")
+    proof.shot("two-lines", tile.says(second, "2 lines"))
+    proof.press("s")
+    repo.check(proof, "stage_two_lines", index={"alpha.txt": numbered(extra=[(30, "thirty")])})
+    proof.shot("two-lines-staged", tile.says(second, "partly staged"))
+    proof.press("shift+Up")
+    proof.shot("last-line", tile.says(second, "1 line"))
+    proof.press("r")
+    proof.shot("discard-line-asked", tile.offers(second, asked=True))
+    tile.click(second, 0)
+    repo.check(proof, "discard_one_line", tree={"alpha.txt": numbered(5, 55, extra=[(30, "thirty")])})
+    proof.press("ctrl+z")
+    repo.check(proof, "undo_discard_one_line", tree={"alpha.txt": numbered(*EDITS)})
+    proof.press("ctrl+z")
+    repo.check(proof, "undo_stage_two_lines", index={"alpha.txt": numbered()})
+
+
+def prove_base(proof, tile):
+    def compares(base):
+        return proof.wait(f"the tile compares with {base}", lambda: require(
+            proof.objects()[tile.id]["props"]["base"] == base, proof.objects()[tile.id]["props"]))
+
+    tile.click(tile.header(ODD, 1))
+    proof.press("b")
+    proof.shot("base-menu")
+    proof.press("Down", "Down", "Return")
+    compares("merge-base")
+    proof.press("ctrl+z")
+    compares("HEAD")
+    proof.press("b", "Up", "Return")
+    proof.shot("base-field")
+    proof.press("m", "a", "i", "n", "Return")
+    compares("main")
+    proof.shot("base-main")
+    proof.press("ctrl+z")
+    compares("HEAD")
+
+
+def prove_reading(proof, repo, tile):
+    """In a tile of three files: `gone.txt` with one line, the odd one, and an untracked one with one line."""
+    new = "zed new.txt"
+    odd, last, added = tile.header(ODD, 1), tile.header(new, 1), tile.line(new, 1, 1)
+    tile.click(odd)
+    proof.press("bracketright")
+    proof.shot("next-file", lambda im: {**tile.current(last)(im), **tile.surface(added, ADDED)(im)})
+    proof.press("v")
+    mark = proof.wait("the board has the mark", lambda: (require(list(tile.viewed() or {}) == [new], tile.viewed()), tile.viewed())[1])
+    require(re.fullmatch("[0-9a-f]{16}", mark[new]), f"the Mac app cannot read this mark: {mark}")
+    proof.shot("viewed-folds", tile.surface(added, TILE))
+    # A file that changes opens again, by itself.
+    repo.write(repo.root, new, "untracked, and edited\n")
+    proof.shot("edited-opens", tile.surface(added, ADDED))
+    require(tile.viewed() == mark, "only the user marks a file")
+    repo.write(repo.root, new, repo.tree[new])
+    proof.shot("back-folds", tile.surface(added, TILE))
+    proof.click(*tile.viewed_box(new))
+    # The box's tip has a shadow, which would lie on the line.
+    proof.move(tuple(map(round, tile.spot(last))))
+    proof.wait("the mark is gone", lambda: require(tile.viewed() is None, tile.viewed()))
+    proof.shot("unmarked-opens", tile.surface(added, ADDED))
+
+    proof.press("Left")
+    proof.shot("folded-by-key", tile.surface(added, TILE))
+    proof.press("Right")
+    proof.shot("unfolded-by-key", tile.surface(added, ADDED))
+
+    # With `zed` in the filter the list has one file, and its lines come right after.
+    alone = LISTED + FILE + HUNK + LINE / 2, False
+    before = proof.objects().keys()
+    proof.press("slash", "z", "e", "d")
+    proof.shot("filtered", tile.surface(alone, ADDED))
+    unchanged_objects(proof, before)
+    proof.press("Escape")
+    proof.shot("unfiltered", tile.surface(added, ADDED))
+
+    # The number of a line opens the code there.
+    line = tile.line(ODD, 1, 4)
+    proof.click(*tile.number(line))
+
+    def opened():
+        code = [object for id, object in proof.objects().items() if id not in before]
+        require([object["type"] for object in code] == ["code"], f"no code tile: {code}")
+        require(code[0]["props"]["path"] == os.path.realpath(repo.root / ODD), code[0]["props"])
+        require(code[0]["props"]["range"]["start"] == 3, code[0]["props"])
+        return code[0]["id"]
+
+    proof.call("object.delete", id=proof.wait("a number opens its line", opened))
+    proof.press("Escape")
+    proof.home()
+
+
+@contextmanager
+def unwatched(proof):
+    """Keeps the viewer from seeing that files changed until it has done what follows."""
+    hold, held = proof.box.scratch / "hold-looks", proof.box.scratch / "a-look-waits"
+    held.unlink(missing_ok=True)
+    hold.touch()
+    try:
+        proof.wait("a look at the files waits", lambda: require(held.exists(), "none yet"))
+        yield
+    finally:
+        hold.unlink()
+
+
 def prove_stale(proof, repo, tile, label):
     first = tile.header("alpha.txt", 1)
     tile.click(first)
     proof.shot(f"{label}-before-stale", lambda im: {**tile.offers(first)(im), **tile.current(first)(im)})
     changed = numbered(*EDITS, extra=[(12, "an agent's line")])
-    repo.write(repo.root, "alpha.txt", changed)
-    proof.press("s")
-    proof.shot(f"{label}-stale-refused", notice(proof, "File changed. Reloaded."))
+    with unwatched(proof):
+        repo.write(repo.root, "alpha.txt", changed)
+        proof.press("s")
+        proof.shot(f"{label}-stale-refused", notice(proof, "File changed. Reloaded."))
     repo.check(proof, f"{label}_stale", tree={"alpha.txt": changed})
     # The tile read the file again: the same key now stages what shows.
     proof.shot(f"{label}-reloaded", tile.offers(first))
@@ -311,6 +462,8 @@ def prove_stale(proof, repo, tile, label):
     repo.check(proof, f"{label}_stage_after_reload", index={"alpha.txt": both})
     proof.press("ctrl+z")
     repo.check(proof, f"{label}_undo_after_reload", index={"alpha.txt": numbered()})
+    # Git is done before the viewer is, which takes no other action until then.
+    proof.shot(f"{label}-undone-after-reload", notice(proof, "Undone."))
 
     # Staging is undone after the file has gone on.
     tile.click(first)
@@ -321,11 +474,13 @@ def prove_stale(proof, repo, tile, label):
     proof.shot(f"{label}-staged-before-edit", notice(proof, "Staged."))
     proof.press("ctrl+z")
     repo.check(proof, f"{label}_undo_stage_after_edit", index={"alpha.txt": numbered()}, tree={"alpha.txt": edited})
+    proof.shot(f"{label}-undone-after-edit", notice(proof, "Undone."))
 
     # The undo of a discard over newer work is refused, then gone past, and still there for later, after the
     # undo of an older stage in the same file.
     tile.click(tile.header("alpha.txt", 2), 1)
     repo.check(proof, f"{label}_stage_older", index={"alpha.txt": numbered(30)})
+    proof.shot(f"{label}-staged-older", notice(proof, "Staged."))
     tile.click(first)
     proof.press("r")
     proof.shot(f"{label}-asked-before-newer", tile.offers(first, asked=True))
@@ -392,7 +547,16 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         _, endpoint, board, namespace, _ = host
         display, env = software_display(box, stack, screen=(1280, 880))
-        env = dict(env, PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", ZMX_DIR=str(namespace), EASL_DESKTOP_CONFIG_DIR=str(config))
+        # Only a look at whether files changed lists the refs.
+        shims = box.scratch / "shims"
+        shims.mkdir()
+        hold, held = box.scratch / "hold-looks", box.scratch / "a-look-waits"
+        (shims / "git").write_text(f"""#!/bin/sh
+case " $* " in *" for-each-ref "*) while [ -e {shlex.quote(str(hold))} ]; do : > {shlex.quote(str(held))}; sleep .05; done;; esac
+exec {shlex.quote(shutil.which("git", path=env["PATH"]))} "$@"
+""")
+        (shims / "git").chmod(0o700)
+        env = dict(env, PATH=f"{shims}{os.pathsep}{bin_dir}{os.pathsep}{env['PATH']}", ZMX_DIR=str(namespace), EASL_DESKTOP_CONFIG_DIR=str(config))
         proof = m12.Replay(box, endpoint, board, None, receipt, save)
         proof.steps = receipt["steps"]
 
@@ -415,10 +579,15 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         with launch("changes-local", "--socket", endpoint):
             prove_keys(proof, repo, tile)
             prove_buttons(proof, repo, tile, others)
+            prove_lines(proof, repo, tile)
+            prove_base(proof, others)
+            prove_reading(proof, repo, others)
             prove_stale(proof, repo, tile, "local")
             proof.press("Escape", "Escape")
             proof.move((6, 125))
             proof.home()
+            # The last notice ends by itself, which draws once.
+            time.sleep(5)
             receipt["cases"]["idle"] = m14.idle(proof)
 
         remote, calls = box.scratch / "remote", box.scratch / "ssh-calls"

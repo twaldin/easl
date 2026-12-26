@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Prove the Linux package in a private home: installing, starting from the desktop entry, coming back to the last
-host and tabs over SSH, one window for every launch, updating from a stand-in for GitHub, and uninstalling."""
+"""Prove the Linux package in a private home that has no easld and no zmx: installing, a board there with a terminal that
+outlives the app, starting from the desktop entry, coming back to the last host and tabs over SSH, one window for every
+launch, updating from a stand-in for GitHub, and uninstalling. Then prove it in a home whose own easld runs."""
 
 import argparse
 from contextlib import ExitStack
@@ -112,11 +113,11 @@ class Proof:
     def shot(self, name, check=lambda image: None, timeout=15):
         def probe():
             image = self.window.capture()
+            image.save(self.box.out / f"{name}.png")  # The last one says why a check failed.
             check(image)
             return image
 
         image = until(name, self.proc, probe, timeout=timeout)
-        image.save(self.box.out / f"{name}.png")
         self.receipt["frames"][name] = f"{name}.png"
         self.save()
         return image
@@ -164,6 +165,26 @@ def tree(root):
     return found
 
 
+def running(program, below):
+    """The IDs of the processes that run a file named `program` below `below`, also one that is deleted since."""
+    found = []
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            exe = Path(os.readlink(proc / "exe").removesuffix(" (deleted)"))
+        except OSError:
+            continue
+        if exe.name == program and below in exe.parents:
+            found.append(int(proc.name))
+    return found
+
+
+def end_left(box):
+    """Ends an easld whose app did not quit by itself, and the terminals, which outlive both."""
+    for program in ("easld", "zmx"):
+        for pid in running(program, box.scratch):
+            os.kill(pid, signal.SIGKILL)
+
+
 def same_board(before, window):
     def check(image):
         box = (0, 0, window.width, window.canvas_height - 90)
@@ -174,7 +195,7 @@ def same_board(before, window):
     return check
 
 
-def journey(box, viewer, easld, receipt, save):
+def journey(box, viewer, easld, receipt, save, *, zmx):
     for key in ("PATH", "TESSDATA_PREFIX"):
         if key in os.environ:
             box.env[key] = os.environ[key]
@@ -188,7 +209,8 @@ def journey(box, viewer, easld, receipt, save):
         directory.mkdir()
         slim = directory / "easl-desktop"
         slim.write_bytes(binary)
-        subprocess.run([PACKAGING / "package-linux.sh", slim, directory], check=True, capture_output=True, timeout=120)
+        subprocess.run([PACKAGING / "package-linux.sh", slim, easld, zmx, directory], check=True, capture_output=True,
+                       timeout=120)
         slim.unlink()
         return directory / ARCHIVE
 
@@ -212,17 +234,26 @@ def journey(box, viewer, easld, receipt, save):
     for path in (*by_hand, *foreign):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(path.name)
-    installed = subprocess.run([unpacked / "install-linux.sh"], capture_output=True, text=True, timeout=60)
+    bare = dict(box.env, PATH="/usr/bin:/bin")
+    require(not any(shutil.which(name, path=bare["PATH"]) for name in ("easld", "zmx")),
+            "this machine has easld or zmx in /usr/bin")
+    (box.home / ".bun/bin").mkdir(parents=True)
+    (box.home / ".bun/bin/bun").symlink_to(shutil.which("bun"))
+    installed = subprocess.run([unpacked / "install-linux.sh"], env=bare, capture_output=True, text=True, timeout=60)
     require(installed.returncode == 0, f"the installer failed: {installed.stderr}")
     root = data / "easl-desktop"
-    require(os.readlink(root / "current") == version and os.readlink(link) == str(root / "current/easl-desktop"),
-            "the links do not lead to the installed version")
+    companions = {link.with_name("easld"): "easld", link.with_name("zmx"): "zmx", link.with_name("easl"): "easl",
+                  box.home / ".local/share/easl": "resources"}
+    require(os.readlink(root / "current") == version and all(
+        os.readlink(path) == str(root / "current" / name) for path, name in {link: "easl-desktop", **companions}.items()),
+        "the links do not lead to the installed version")
     for path in by_hand:
         require(path.with_name(f"{path.name}.before-{version}").read_text() == path.name, f"{path.name} was lost")
-    again = subprocess.run([unpacked / "install-linux.sh"], capture_output=True, text=True, timeout=60)
-    require(again.returncode == 0 and "Moved" not in again.stdout, f"installing again moved its own files: {again.stdout}")
-    running = os.readlink(root / "current")
-    require(running != version and (root / version / "easl-desktop").is_file(), "installing again took the open app's files")
+    again = subprocess.run([unpacked / "install-linux.sh"], env=bare, capture_output=True, text=True, timeout=60)
+    require(again.returncode == 0 and "Moved" not in again.stdout and "Kept" not in again.stdout,
+            f"installing again took its own files for another's: {again.stdout}")
+    first = os.readlink(root / "current")
+    require(first != version and (root / version / "easl-desktop").is_file(), "installing again took the open app's files")
     require(all(path.read_text() == text for path, text in foreign.items()), "a file it does not know changed")
     entry = (data / "applications/easl-desktop.desktop").read_text()
     if validate:
@@ -247,51 +278,89 @@ def journey(box, viewer, easld, receipt, save):
     require(boards == [board_id(path) for path in roots], "unexpected board IDs")
 
     with ExitStack() as stack:
+        stack.callback(end_left, box)
         endpoint = box.home / "host.sock"
         stack.enter_context(box.daemon("easld", easld, endpoint))
         for path in roots:
             rpc(endpoint, "board.open", root=str(path))
         releases = Releases(stack)
         display, env = software_display(box, stack)
-        env = dict(env, PATH=f"{bindir}:/usr/bin:/bin", EASL_DESKTOP_RELEASES_URL=f"{releases.url}/releases")
-        require(not any(shutil.which(name, path=env["PATH"]) for name in ("easld", "zmx")),
-                "this machine has easld or zmx in /usr/bin")
+        env = dict(env, PATH=f"{bindir}:/usr/bin:/bin", SHELL="/bin/bash",
+                   EASL_DESKTOP_RELEASES_URL=f"{releases.url}/releases")
         proof = Proof(box, display, env, receipt, save)
         remote = ("--ssh", HOST, "--host-socket", str(endpoint))
 
-        # A fresh system without easld and zmx: straight to another host, by keyboard.
-        proof.launch(stack, "first", *command)
-
-        def says(*expected):
+        def says(*expected, box=(245, 60, 725, 280)):
             def check(image):
-                text = " ".join(word for word, _ in words(image, (200, 40, 760, 520)))
-                require(all(part in text for part in expected), f"the launcher says: {text}")
+                text = " ".join(word for word, _ in words(image, box))
+                require(all(part in text for part in expected), f"it says: {text}")
 
             return check
 
-        image = proof.shot("00-fresh", says("SSH target"))
-        proof.click(*next(at for text, at in words(image, (240, 90, 400, 160)) if text.startswith("easl")))
-        proof.shot("00-local", says("Needs easld", "zmx"))
+        # A new user, who has nothing: a board on this machine, and a terminal on it.
+        local, project = box.home / ".local/state/easl/easl.sock", box.home / "Project"
+        proof.launch(stack, "local", *command)
+        card_box = (20, 20, 290, 150)
+        image = proof.shot("00-local", says("open", "boards", "New", box=card_box))
+        require(running("easld", root / first), "not the easld that came with the app")
+        proof.click(*next(at for text, at in words(image, card_box) if text == "New"))
+        proof.shot("00-new-board", says("Create"))
+        proof.window.xdo("type", "--delay", 20, project.name)
+        proof.window.xdo("key", "Return")
+        until("the board", proof.proc, lambda: require(proof.session()["tabs"][0]["title"] == project.name, "not open"))
+        (box.home / ".bash_profile").write_text('PS1="ready " HISTFILE=\n')
+        prompt = says("ready", box=(20, 90, 800, 500))
+        proof.window.xdo("key", "ctrl+t")
+        proof.shot("00-terminal", prompt)
+        require(running("zmx", root / first), "not the zmx that came with the app")
+
+        def enter(line, made):
+            proof.click(proof.window.width // 2, proof.window.canvas_height // 2)
+            proof.window.xdo("type", "--delay", 20, line)
+            proof.window.xdo("key", "Return")
+            path = project / made
+            until(made, proof.proc, lambda: require(path.is_file() and path.read_text().endswith("\n"), f"no {made}"))
+            return path.read_text().split()
+
+        shell, found = enter("echo $$ $(command -v easl) >shell", "shell")
+        require(found == str(box.home / ".local/share/easl/bin/easl"), f"the terminal's easl is {found}")
+        enter("easl board.list >boards", "boards")
+        require(proof.session()["tabs"][0]["board"] in (project / "boards").read_text(), "the easl command did not answer")
+        proof.window.xdo("key", "ctrl+shift+Escape")
+        proof.quit()
+        require(not running("easld", root) and Path(f"/proc/{shell}").is_dir(), "quitting left easld or ended the terminal")
+        receipt["cases"]["local"] = dict(easld="own", terminal="kept", easl=found.replace(str(box.scratch), "<scratch>"))
+        save()
+
+        # Boards on another host beside it, by keyboard.
+        proof.launch(stack, "first", *command)
+        proof.shot("00-terminal-back", prompt)
+        proof.click(*proof.footer(20, "Local"))
+        image = proof.shot("00-connect", says("SSH"))
         proof.click(*next(at for text, at in words(image, (400, 90, 560, 160)) if text == "SSH"))
         proof.window.xdo("type", "--delay", 20, HOST)
         proof.window.xdo("key", "Tab")
         proof.window.xdo("type", "--delay", 20, str(endpoint))
         proof.window.xdo("key", "Return")
-        until("first board", proof.proc, lambda: require(proof.session()["active"] == 0, "not open"))
-        first = proof.session()["tabs"][0]["board"]
-        boards.sort(key=lambda board: board != first)
+        host = dict(kind="ssh", target=HOST, socket=str(endpoint))
+
+        def remote_tabs():
+            return [tab["board"] for tab in proof.session()["tabs"] if tab["host"] == host]
+
+        until("first board", proof.proc, lambda: require(remote_tabs(), "not open"))
+        opened = remote_tabs()
+        boards.sort(key=lambda board: board not in opened)
         for count, board in enumerate(boards[1:], 2):
             second = subprocess.run([link, *remote, "--board", board], env=env, capture_output=True, timeout=20)
             require(second.returncode == 0, f"the second launch failed: {second.stderr}")
-            until("handed over", proof.proc, lambda: require(len(proof.session()["tabs"]) == count, "no tab for it"))
+            until("handed over", proof.proc, lambda: require(len(remote_tabs()) == count, "no tab for it"))
         again = subprocess.run([link, *remote, "--board", boards[1]], env=env, capture_output=True, timeout=20)
         require(again.returncode == 0, "launching for an open tab failed")
-        until("its tab", proof.proc, lambda: require(proof.session()["active"] == 1, "the tab did not come forward"))
+        until("its tab", proof.proc, lambda: require(proof.session()["active"] == 2, "the tab did not come forward"))
         Window(box, display, proof.proc)  # Still the one window.
         session = proof.session()
-        host = dict(kind="ssh", target=HOST, socket=str(endpoint))
-        require(session["host"] == host and [(tab["host"], tab["board"]) for tab in session["tabs"]]
-                == [(host, board) for board in boards], f"unexpected session: {session}")
+        require(session["host"] == host and remote_tabs() == boards and len(session["tabs"]) == 1 + len(boards),
+                f"unexpected session: {session}")
         proof.window.xdo("mousemove", "--window", proof.window.id, 480, 300, "keydown", "ctrl", "click", 5, "keyup", "ctrl")
         proof.window.drag((480, 300), (560, 340))
         proof.window.xdo("mousemove", "--window", proof.window.id, 5, 5)
@@ -330,43 +399,104 @@ def journey(box, viewer, easld, receipt, save):
         at = proof.footer(60, "Update", "failed")
         proof.shot("06-checksum-refused")
         require(f"/desktop-v{newer}/{ARCHIVE}" in releases.requests, "the archive was not even fetched")
-        require(os.readlink(root / "current") == running and sorted(path.name for path in root.iterdir())
-                == sorted((version, running, "current")), "a refused archive left files")
+        require(os.readlink(root / "current") == first and sorted(path.name for path in root.iterdir())
+                == sorted((version, first, "current")), "a refused archive left files")
         releases.publish(newer, update, good)
         proof.click(*at)
         at = proof.footer(60, "Restart", "for", newer)
         proof.shot("07-restart-offered")
-        require(os.readlink(root / "current") == newer and (root / running).is_dir(), "not installed beside the old one")
-        require(os.readlink(f"/proc/{proof.proc.pid}/exe") == str(root / running / "easl-desktop"), "replaced too early")
+        require(os.readlink(root / "current") == newer and (root / first).is_dir(), "not installed beside the old one")
+        require(os.readlink(f"/proc/{proof.proc.pid}/exe") == str(root / first / "easl-desktop"), "replaced too early")
         proof.click(*at)
         until("the new version runs", proof.proc, lambda: require(
             os.readlink(f"/proc/{proof.proc.pid}/exe") == str(root / newer / "easl-desktop"), "still the old one"), timeout=15)
         proof.window = until("its window", proof.proc, lambda: Window(box, display, proof.proc))
         proof.shot("08-updated", same_board(left, proof.window))
         require(proof.session() == session, "the update lost the tabs")
+
+        # The terminal ran all the time, and the new version's easld has it now.
+        proof.window.xdo("key", "ctrl+1")
+        proof.shot("09-terminal-after-the-update", prompt)
+        require(running("easld", root / newer) and not running("easld", root / first), "not the new version's easld")
+        require(enter("echo $$ >after", "after") == [shell], "the terminal is another one")
+        proof.window.xdo("key", "ctrl+shift+Escape")
         proof.quit()
-        receipt["cases"]["update"] = dict(refused=True, installed=newer, requests=len(releases.requests))
+        receipt["cases"]["update"] = dict(refused=True, installed=newer, requests=len(releases.requests), terminal="kept")
 
     before = tree(box.home)
     removed = subprocess.run([root / "current/install-linux.sh", "--uninstall"], capture_output=True, text=True, timeout=30)
     require(removed.returncode == 0, f"uninstalling failed: {removed.stderr}")
     after = tree(box.home)
+    made = {str(path.relative_to(box.home)) for path in (link, data / "applications/easl-desktop.desktop", *companions)}
     kept = {path: text for path, text in before.items() if not path.startswith(".local/share/easl-desktop/")
-            and path not in (".local/bin/easl-desktop", ".local/share/applications/easl-desktop.desktop")
+            and path not in made
             and not (path.startswith(".local/share/icons/") and "easl-desktop" in path)}
     require(after == kept and not root.exists(), f"left or lost: {sorted(set(after) ^ set(kept))}")
     receipt["cases"]["uninstall"] = dict(kept=sorted(path for path in after if path.startswith(".local")))
+    save()
+    own_easld(box, unpacked, box.scratch / "next" / ARCHIVE, easld, zmx, receipt, save)
+
+
+def own_easld(box, unpacked, update, easld, zmx, receipt, save):
+    """A home whose own easld runs, as a service's does, with a zmx elsewhere on PATH and its own files for agents:
+    installing, updating, and uninstalling leave them alone, and the app uses that easld."""
+    home, state = box.scratch / "own", box.scratch / "own/.local/state/easl"
+    daemon, tool, files = home / ".local/bin/easld", home / "tools/zmx", home / ".local/share/easl/bin/easl"
+    for path, source in ((daemon, easld), (tool, zmx), (files, PACKAGING / "easl")):
+        path.parent.mkdir(parents=True)
+        shutil.copy(source, path)
+    own = {path: path.stat() for path in (daemon, tool, files)}
+    env = dict(box.env, HOME=str(home), PATH=f"{tool.parent}:/usr/bin:/bin")
+
+    def installer(directory, *args):
+        done = subprocess.run([directory / "install-linux.sh", *args], env=env, capture_output=True, text=True, timeout=60)
+        require(done.returncode == 0, f"the installer failed: {done.stderr}")
+        require(service.poll() is None and os.readlink(f"/proc/{service.pid}/exe") == str(daemon),
+                "the easld that ran was stopped or replaced")
+        for path, was in own.items():
+            now = path.stat()
+            require((now.st_ino, now.st_mtime_ns) == (was.st_ino, was.st_mtime_ns), f"{path} is another file")
+        return done.stdout
+
+    with ExitStack() as stack:
+        stack.callback(end_left, box)
+        service, _ = stack.enter_context(box.child("own-easld", daemon, "--home", state, env=env))
+        until("its easld", service, lambda: require((state / "easl.sock").is_socket(), "no socket"))
+        said = installer(unpacked)
+        require(all(f"Kept {path}\n" in said for path in (daemon, tool, files.parents[1])), f"the installer said: {said}")
+        require(sorted(path.name for path in daemon.parent.iterdir()) == ["easl", "easl-desktop", "easld"],
+                "the installer linked over a zmx on PATH")
+
+        display, shown = software_display(box, stack, name="own-xvfb")
+        proof = Proof(box, display, dict(shown, HOME=env["HOME"], PATH=env["PATH"]), receipt, save)
+
+        def connected(image):
+            text = " ".join(word for word, _ in words(image, (20, 20, 290, 150)))
+            require("open boards" in text, f"it says: {text}")
+
+        proof.launch(stack, "own", home / ".local/bin/easl-desktop")
+        proof.shot("10-own-easld", connected)
+        require(running("easld", box.scratch) == [service.pid], "the app started another easld")
+        proof.quit()
+
+        newer = box.scratch / "unpacked-next"
+        with tarfile.open(update) as tar:
+            tar.extractall(newer, filter="data")
+        installer(newer, "--quiet")
+        installer(newer, "--uninstall")
+        require([path.name for path in daemon.parent.iterdir()] == ["easld"], "uninstalling left or took a command")
+    receipt["cases"]["own_easld"] = dict(installed="kept", updated="kept", uninstalled="kept", used=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("viewer", "easld", "out"):
+    for name in ("viewer", "easld", "zmx", "out"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--scratch-parent", type=Path, default=Path("/tmp"))
     parser.set_defaults(terminal=False, terminal_regressions=False, notes_only=False, changes_only=False,
                         browser_only=False, html_video=False)
     args = parser.parse_args()
-    for name in ("viewer", "easld", "out", "scratch_parent"):
+    for name in ("viewer", "easld", "zmx", "out", "scratch_parent"):
         if not getattr(args, name).is_absolute():
             parser.error(f"--{name.replace('_', '-')} must be absolute")
     for signum in SIGNALS:
@@ -374,7 +504,8 @@ def main():
     try:
         isolate()
         loopback()
-        record(args, journey, "Install and update on private X11", dict(ok=False, frames={}, cases={}), "receipt.json")
+        record(args, lambda *call: journey(*call, zmx=args.zmx.resolve(strict=True)), "Install and update on private X11",
+               dict(ok=False, frames={}, cases={}), "receipt.json")
     finally:
         interrupts.commit()
 

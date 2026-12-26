@@ -1,10 +1,10 @@
 use super::shortcuts_config::{Action, Shortcuts};
 use super::canvas_edit::{Arrange, ContentZoom, Edge};
 use super::{
-    ACCENT, Drag, GroupCommand, HAIRLINE, HIGHLIGHT, Keys, MUTED, PANEL, Replay, ShapeTool, Tool, Viewer,
-    center, lifecycle, pixels, shortcut,
+    Drag, GroupCommand, HIGHLIGHT, INK, Keys, MUTED, Replay, ShapeTool, Tool, Viewer, center, icons, lifecycle, pixels,
+    shortcut, style::{control, INSET, floating},
 };
-use crate::palette::rgb;
+use crate::palette::{OUTLINE, rgb};
 use gpui::{
     App, Bounds, Context, Div, Menu, MenuItem, MouseButton, MouseDownEvent, Pixels, ScrollHandle,
     Window, div, point, prelude::*, px, size,
@@ -50,9 +50,6 @@ fn arrangement(action: Action) -> Option<Arrange> {
 
 pub(super) const MENUS: &[&str] = &["Easl", "File", "Edit", "View", "Board", "Object", "Code", "Window"];
 
-/// A menu scrolled to its first item.
-pub(super) const TOP: gpui::Point<Pixels> = gpui::Point { x: Pixels::ZERO, y: Pixels::ZERO };
-
 fn actions(menu: &str) -> impl Iterator<Item = Action> + '_ {
     Action::ALL
         .iter()
@@ -68,8 +65,7 @@ pub(super) fn scroll_cue(scroll: ScrollHandle) -> impl IntoElement {
             let thumb = (h * (h / (h + max))).max(px(8.)).min(h);
             let top = track.top() + (h - thumb) * (-scroll.offset().y / max).clamp(0., 1.);
             let bounds = Bounds::new(point(track.left(), top), size(track.size.width, thumb));
-            window.paint_quad(gpui::fill(track, rgb(HAIRLINE)));
-            window.paint_quad(gpui::fill(bounds, rgb(MUTED)));
+            window.paint_quad(gpui::fill(bounds, rgb(OUTLINE)).corner_radii(track.size.width / 2.));
         }
     }).absolute().right_0().top_0().bottom_0().w(px(3.))
 }
@@ -176,6 +172,9 @@ impl Viewer {
             self.step_walkthrough(heading, window, cx);
             return;
         }
+        if self.text_action(action, window, cx) {
+            return;
+        }
         let viewport = self.viewport(window);
         let typing = asked != Asked::Context
             && (self.terminals.typing().is_some() || self.browsers.typing(self.selection.single()));
@@ -193,7 +192,7 @@ impl Viewer {
         match action {
             Action::Settings => {
                 self.release_composer();
-                self.show_settings_tab(super::settings_window::Tab::Appearance);
+                self.show_settings_tab(super::settings_window::Tab::Theme);
                 self.keyboard.focus(window, cx);
                 self.space_down = false;
                 self.drag = None;
@@ -205,6 +204,15 @@ impl Viewer {
             Action::NewBoard if browse => self.board_action(lifecycle::Action::New, window, cx),
             Action::OpenBoardFolder if browse => {
                 self.board_action(lifecycle::Action::Open, window, cx)
+            }
+            Action::CloseTile if browse && self.drag.is_none() => {
+                if self.drawer {
+                    self.toggle_work(cx);
+                } else if self.selection.len() == 0 {
+                    self.close_shown_tab(window, cx);
+                } else {
+                    self.close_tiles(true, window, cx);
+                }
             }
             Action::CloseBoard if browse => self.board_action(lifecycle::Action::Close, window, cx),
             Action::OpenBoard if browse => self.open_switcher(window, cx),
@@ -221,11 +229,18 @@ impl Viewer {
             Action::ReviewChanges if browse && self.drag.is_none() => {
                 self.review_changes("HEAD", window, cx);
             }
-            Action::ReviewBranch if browse && self.drag.is_none() => self.review_branch(window, cx),
+            Action::ReviewBranch if browse && self.drag.is_none() => self.review_branch(None, window, cx),
             Action::FollowFiles if browse && self.drag.is_none() => self.toggle_follow_files(),
-            Action::ZoomContentIn if browse && self.drag.is_none() => self.zoom_content(ContentZoom::In),
-            Action::ZoomContentOut if browse && self.drag.is_none() => self.zoom_content(ContentZoom::Out),
-            Action::ResetContentZoom if browse && self.drag.is_none() => self.zoom_content(ContentZoom::To(1000)),
+            // Also while an answer is written in its own tile.
+            Action::ZoomContentIn | Action::ZoomContentOut | Action::ResetContentZoom
+                if self.drag.is_none() && (browse || self.answering.place == crate::answering::Place::Tile) =>
+            {
+                self.zoom_content(match action {
+                    Action::ZoomContentIn => ContentZoom::In,
+                    Action::ZoomContentOut => ContentZoom::Out,
+                    _ => ContentZoom::To(1000),
+                });
+            }
             Action::GoToDefinition | Action::OpenDefinitionInNewTile | Action::FindReferences | Action::ShowOutline
                 if canvas =>
             {
@@ -247,11 +262,7 @@ impl Viewer {
             Action::LeaveTile => self.leave_tile(window, cx),
             Action::NewBrowser if browse && self.drag.is_none() => self.new_browser(window, cx),
             Action::NewHtml if browse && self.drag.is_none() => self.new_html_tile(window, cx),
-            Action::NewTerminal if browse && self.drag.is_none() => {
-                let [x, y] = self.new_tile_middle(viewport, [660., 400.]);
-                let middle = self.camera.screen_frame(super::Frame { x, y, w: 0., h: 0. });
-                self.create_terminal(middle);
-            }
+            Action::NewTerminal if browse && self.drag.is_none() => self.create_terminal(window, cx),
             Action::NewNote if browse && self.drag.is_none() => self.new_note(window, cx),
             Action::Address => self.focus_browser_address(window, cx),
             Action::ReloadPage => self.reload_browser(window, cx),
@@ -273,6 +284,7 @@ impl Viewer {
             Action::Duplicate if canvas => self.duplicate_canvas_objects(window, cx),
             Action::CopyNoteMarkdown => self.copy_note_markdown(cx),
             Action::CopyObjectIDs => self.copy_object_ids(cx),
+            Action::Inspect if canvas => self.inspect_selection(),
             Action::MentionCurrent => self.stage_selection_mentions(cx),
             Action::RemoveLastMention => self.remove_last_staged_mention(cx),
             Action::ClearMentions => self.clear_staged_mentions(cx),
@@ -280,7 +292,7 @@ impl Viewer {
             Action::EnterGroup if canvas => self.enter_selected_group(window),
             Action::ExitGroup => self.entered_group = None,
             Action::Delete if browse && !typing && self.drag.is_none() && !self.drawer => {
-                self.delete_selection()
+                self.close_tiles(false, window, cx);
             }
             Action::Group | Action::Ungroup
                 if browse && !typing && self.drag.is_none() && !self.drawer =>
@@ -360,21 +372,46 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(name) = shortcut(key) {
-            match name {
-                "escape" => self.open_menu = None,
-                "left" | "right" => {
-                    if let Some(index) = self.open_menu.as_mut() {
-                        *index = (*index + if name == "right" { 1 } else { MENUS.len() - 1 })
-                            % MENUS.len();
-                        self.menu_scroll.set_offset(point(px(0.), px(0.)));
-                    }
+        let (Some(name), Some(index)) = (shortcut(key), self.open_menu) else { return };
+        match name {
+            "escape" => self.open_menu = None,
+            "left" => self.open_menu_at((index + MENUS.len() - 1) % MENUS.len()),
+            "right" => self.open_menu_at((index + 1) % MENUS.len()),
+            "up" | "down" => {
+                let items: Vec<_> = actions(MENUS[index]).collect();
+                let enabled = |row: &usize| self.menu_enabled(items[*row]);
+                let row = match (name, self.menu_cursor) {
+                    ("down", at) => (at.map_or(0, |at| at + 1)..items.len()).find(enabled),
+                    (_, at) => (0..at.unwrap_or(items.len())).rev().find(enabled),
+                };
+                if let Some(row) = row {
+                    self.menu_cursor = Some(row);
+                    self.menu_scroll.scroll_to_item(row);
                 }
-                _ => return,
             }
-            self.keyboard.focus(window, cx);
-            cx.notify();
+            "enter" => {
+                let action = self.menu_cursor.and_then(|row| actions(MENUS[index]).nth(row));
+                if let Some(action) = action.filter(|&action| self.menu_enabled(action)) {
+                    self.menu_invoke(&Invoke(action), window, cx);
+                    return cx.notify();
+                }
+            }
+            _ => return,
         }
+        self.keyboard.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Opens menu `index` at its first item.
+    pub(super) fn open_menu_at(&mut self, index: usize) {
+        self.open_menu = Some(index);
+        self.menu_cursor = None;
+        self.menu_scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    fn menu_enabled(&self, action: Action) -> bool {
+        arrangement(action).is_none_or(|command| self.arrange_count() >= command.minimum())
+            && (action != Action::FollowFiles || self.follow_terminal().is_some())
     }
 
     // GPUI publishes menus but does not display a system menu bar on Linux or Windows.
@@ -393,13 +430,9 @@ impl Viewer {
                         .when(compact, |button| button.flex_none().px_1().whitespace_nowrap())
                         .when(!compact, |button| button.w(item))
                         .text_center()
-                        .rounded(px(3.))
+                        .rounded(control())
                         .cursor_pointer()
-                        .text_color(rgb(if self.open_menu == Some(index) {
-                            ACCENT
-                        } else {
-                            MUTED
-                        }))
+                        .text_color(rgb(if self.open_menu == Some(index) { INK } else { MUTED }))
                         .hover(|button| button.bg(rgb(HIGHLIGHT)))
                         .child(name)
                         .on_mouse_down(
@@ -410,10 +443,10 @@ impl Viewer {
                                     && (viewer.open_menu.is_some()
                                         || !viewer.dialogs().into_iter().any(|open| open))
                                 {
-                                    viewer.open_menu =
-                                        (viewer.open_menu != Some(index)).then_some(index);
-                                    if viewer.open_menu.is_some() {
-                                        viewer.menu_scroll.set_offset(point(px(0.), px(0.)));
+                                    if viewer.open_menu == Some(index) {
+                                        viewer.open_menu = None;
+                                    } else {
+                                        viewer.open_menu_at(index);
                                         viewer.keyboard.focus(window, cx);
                                     }
                                     cx.notify();
@@ -424,96 +457,72 @@ impl Viewer {
         )
     }
 
-    pub(super) fn menu_popup(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn menu_popup(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
         let index = self.open_menu?;
-        let movable = if MENUS[index] == "Edit" { self.arrange_count() } else { 0 };
-        let follow = self.follow_terminal().map(|tile| tile.terminal_follows);
-        let size = window.viewport_size();
-        let available = size.width;
-        let margin = px(12.).min(available / 2.);
+        let follow = self.follow_terminal().is_some_and(|tile| tile.terminal_follows);
+        let space = window.viewport_size();
         let chrome = self.chrome_text();
-        let footer = pixels(self.footer_height(available));
-        let width = chrome.px(384.).min(available - margin * 2.);
-        // The slim footer has one button for all menus, so their names go below the open one's items.
-        let slim = self.slim_footer();
-        let names = slim.then(|| self.menu_strip(available, cx)).flatten();
-        let left = if slim { px(8.) } else { (px(12.) + chrome.px(44.) * index as f32).min(available - width - margin) };
-        let strip = if slim { chrome.px(30.) } else { px(0.) };
-        let mut height = (size.height - footer - strip).max(px(0.));
         let row_height = chrome.px(26.);
-        let whole_rows = width == chrome.px(384.) && height >= row_height + px(10.);
-        if whole_rows {
-            // Match the panel's 4 px padding and 1 px border at each end.
-            height = row_height * ((height - px(10.)) / row_height).floor() + px(10.);
-        }
-        let rows = div()
-            .id(("app-menu", index))
-            .max_h((height - px(2.)).max(px(0.)))
-            .overflow_y_scroll()
-            .track_scroll(&self.menu_scroll)
-            .p_1()
-            .text_size(chrome.px(12.))
-            .children(
-                actions(MENUS[index]).map(|action| {
-                    let enabled = arrangement(action).is_none_or(|command| movable >= command.minimum());
-                    let enabled = enabled && (action != Action::FollowFiles || follow.is_some());
-                    div()
-                        .flex_none()
-                        .px_2()
-                        .when(whole_rows, |row| row.h(row_height).items_center())
-                        .when(!whole_rows, |row| row.py_1())
-                        .flex()
-                        .justify_between()
-                        .gap_2()
-                        .when(enabled, |row| row.cursor_pointer().hover(|row| row.bg(rgb(HIGHLIGHT))))
-                        .when(!enabled, |row| row.text_color(rgb(MUTED)))
-                        .rounded(px(3.))
-                        .child(div().min_w_0().child(format!(
-                            "{}{}",
-                            if (action == Action::FollowFiles && follow == Some(true))
-                                || checked(action, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(), self.lasso_selection())
-                            {
-                                "✓ "
-                            } else {
-                                ""
-                            },
-                            action.label()
-                        )))
-                        .children(
-                            self.shortcuts
-                                .display(action)
-                                .map(|key| div().flex_none().text_color(rgb(MUTED)).child(key)),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                if enabled && event.click_count == 1 {
-                                    viewer.menu_invoke(&Invoke(action), window, cx);
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                }),
-            );
-        Some(
-            div()
-                .absolute()
-                .bottom(footer)
-                .left(left)
-                .w(width)
-                .rounded(px(5.))
-                .border_1()
-                .border_color(rgb(HAIRLINE))
-                .bg(rgb(PANEL))
-                .child(rows)
-                .child(div().absolute().right_1().top_1().bottom(strip + px(4.)).w(px(3.))
-                    .child(scroll_cue(self.menu_scroll.clone())))
-                .children(names.map(|names| {
-                    div().h(strip).flex().items_center().justify_center().border_t_1().border_color(rgb(HAIRLINE))
-                        .text_size(chrome.px(11.)).child(names)
-                })),
-        )
+        let around = px(2. * (1. + INSET));
+        let above = pixels(self.footer_height(space.width)) + px(INSET);
+        let most = (space.height - above - px(INSET)).max(px(0.));
+        let row = |row: Div| {
+            row.flex_none().h(row_height).px_2().flex().items_center().justify_between().gap_4().rounded(control())
+        };
+        // Paste Mentions into Terminal shows whole, beside its keys, also in a wide font as DejaVu Sans.
+        let width = chrome.px(384.);
+        // The slim footer has one button for all menus, so their names show beside the open one's items.
+        let (names, left, bottom) = if self.slim_footer() {
+            let wide = chrome.px(132.);
+            let names = floating(div()).occlude().absolute().left(px(8.)).bottom(above).w(wide).p(px(INSET)).text_size(chrome.px(13.))
+                .children(MENUS.iter().enumerate().map(|(at, &name)| {
+                    row(div()).cursor_pointer().child(name)
+                        .when(at == index, |name| name.bg(rgb(HIGHLIGHT)))
+                        .child(icons::RIGHT.draw(chrome.px(16.), MUTED))
+                        .on_mouse_move(cx.listener(move |viewer, _: &gpui::MouseMoveEvent, _, cx| {
+                            if viewer.open_menu.is_some_and(|open| open != at) {
+                                viewer.open_menu_at(at);
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                }));
+            // The items start beside the name, or as far down as they all show.
+            let below = row_height * (MENUS.len() - index) as f32;
+            let items = row_height * actions(MENUS[index]).count() as f32;
+            (Some(names), px(8.) + wide + px(INSET), above + (below - items).max(px(0.)))
+        } else {
+            (None, (px(8.) + chrome.px(44.) * index as f32).min(space.width - width - px(8.)).max(px(8.)), above)
+        };
+        // Whole rows, so that the last one is not cut in half.
+        let rows = ((most - around) / row_height).floor().max(1.);
+        let items = div().id(("app-menu", index)).size_full().overflow_y_scroll().track_scroll(&self.menu_scroll)
+            .children(actions(MENUS[index]).enumerate().map(|(at, action)| {
+                let enabled = self.menu_enabled(action);
+                let on = action == Action::FollowFiles && follow
+                    || checked(action, self.expanded_zoom(), self.hide_board_chrome, self.diagonal_scrolling(), self.lasso_selection());
+                row(div())
+                    .when(enabled, |row| row.cursor_pointer().hover(|row| row.bg(rgb(HIGHLIGHT))))
+                    .when(!enabled, |row| row.text_color(rgb(MUTED)))
+                    .when(self.menu_cursor == Some(at), |row| row.bg(rgb(HIGHLIGHT)))
+                    .child(div().min_w_0().flex_1().truncate().child(action.label()))
+                    .children(on.then(|| icons::CHECK.draw(chrome.px(16.), INK)))
+                    .children(self.shortcuts.display(action).map(|key| {
+                        div().flex_none().text_size(chrome.px(12.)).text_color(rgb(MUTED)).child(key)
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        if enabled && event.click_count == 1 {
+                            viewer.menu_invoke(&Invoke(action), window, cx);
+                            cx.notify();
+                        }
+                    }))
+            }));
+        let items = floating(div()).occlude().absolute().left(left).bottom(bottom)
+            .w(width.min(space.width - left - px(8.))).max_h(row_height * rows + around).p(px(INSET)).flex().flex_col()
+            .text_size(chrome.px(13.)).child(items)
+            .child(div().absolute().right(px(1.)).top(px(INSET)).bottom(px(INSET)).w(px(3.)).child(scroll_cue(self.menu_scroll.clone())));
+        Some(div().absolute().inset_0().children(names).child(items))
     }
 }
 
@@ -521,6 +530,37 @@ impl Viewer {
 mod tests {
     use super::*;
     use easl_desktop::Camera;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_keys_walk_an_open_menu_past_what_cannot_run_and_enter_runs_it() {
+        super::super::tests::with_keyboard_board(serde_json::json!([]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let menu = MENUS.iter().position(|&menu| menu == "View").unwrap();
+                let items: Vec<_> = actions("View").collect();
+                viewer.open_menu_at(menu);
+                let mut press = |viewer: &mut Viewer, key| viewer.menu_key(&gpui::Keystroke::parse(key).unwrap(), window, cx);
+                press(viewer, "down");
+                assert_eq!(viewer.menu_cursor, Some(0));
+                press(viewer, "up");
+                assert_eq!(viewer.menu_cursor, Some(0));
+                let row = items.iter().position(|&action| action == Action::AllowDiagonalBoardScrolling).unwrap();
+                for _ in 0..row {
+                    press(viewer, "down");
+                }
+                press(viewer, "enter");
+                assert!(viewer.diagonal_scrolling() && viewer.open_menu.is_none());
+
+                // Nothing is selected, so nothing aligns.
+                viewer.open_menu_at(MENUS.iter().position(|&menu| menu == "Edit").unwrap());
+                for _ in actions("Edit") {
+                    press(viewer, "down");
+                    let row = viewer.menu_cursor.unwrap();
+                    assert!(arrangement(actions("Edit").nth(row).unwrap()).is_none());
+                }
+            }).unwrap();
+        });
+    }
 
     #[test]
     fn zoom_menu_starts_unchecked_and_tracks_the_camera_limit() {
