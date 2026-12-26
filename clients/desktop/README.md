@@ -373,7 +373,9 @@ On Linux, selected text goes to the primary selection and a middle click pastes 
 
 Keys, colors, and the cursor work as in Ghostty. Programs can tell Shift+Enter and Ctrl+Enter from Enter, and can ask for the kitty keyboard protocol. Input methods, dead keys, and the Compose key type at the cursor. The font, its size, the cursor, and the colors come from `terminal` in the settings and change at once. Prompts and status lines get their icons on Linux from the Nerd Fonts symbols that the app brings, and elsewhere from an installed Nerd Font. Box and block characters are drawn to meet without gaps.
 
-A program can set the clipboard (OSC 52), also over SSH, unless `clipboardWrite` is `false`. It can never read it. When a program rings the bell, its tile shows a bell in the title for two seconds.
+A program can set the clipboard (OSC 52), also over SSH, unless `clipboardWrite` is `false`. It can never read it.
+
+A terminal notification (OSC 9 or 777) or bell can mark the tile for attention, including on a board over SSH. An agent without hooks, such as aider, turns green when it says it is waiting. Looking at the tile clears the marker; sending another prompt or pressing Enter clears the agent's waiting state. An agent with hooks keeps reporting its own state. A bell that answers a key you just pressed never turns the program into an agent.
 
 Paste an image, or drop image files on a live terminal, to give them to the program in it. The viewer copies each image to a private folder on the terminal's host, over SSH if the terminal is remote, and pastes the path. What you type meanwhile lands after the path. The copies expire after seven days. Image paste is not available on Windows.
 

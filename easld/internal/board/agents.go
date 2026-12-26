@@ -599,6 +599,68 @@ func (b *Board) MessageIntegrationDied(tile string) {
 	b.emit(EventAgentLifecycle, map[string]any{"tile": tile, "lifecycle": model.Clone(lifecycle)})
 }
 
+// TerminalNotice records a terminal's own notification. At a shell prompt it is an ordinary
+// marker; with a foreground program it tells when an agent without hooks is awaiting a reply.
+func (b *Board) TerminalNotice(tile, message, program string, watched, bell, answersKey bool) error {
+	terminal, ok := b.objects[tile]
+	if !ok || terminal.Type != model.Terminal {
+		return nil
+	}
+	if state := LifecycleState(terminal); state != "" && state != "unknown" && !NotifyingReports(terminal) {
+		return nil
+	}
+	if program != "" && !(bell && answersKey) {
+		kind := program
+		if NotifyingReports(terminal) {
+			agent, _ := terminal.Props["agent"].(map[string]any)
+			if before, ok := agent["kind"].(string); ok {
+				kind = before
+			}
+		}
+		state := "done"
+		if watched {
+			state = "idle"
+		}
+		lifecycle := map[string]any{"state": state, "seen": watched, "message": message, "via": NotifyingVia}
+		agent := map[string]any{"kind": kind}
+		if !b.relaunchedAgents[tile] && model.Equal(terminal.Props["lifecycle"], lifecycle) && model.Equal(terminal.Props["agent"], agent) {
+			return nil
+		}
+		keep(b, b.seenSinceWorking, tile)
+		b.seenSinceWorking[tile] = watched
+		if _, err := b.Update(tile, nil, nil, nil, map[string]any{"lifecycle": lifecycle, "agent": agent}, tile, SystemActor); err != nil {
+			return err
+		}
+		forget(b, b.relaunchedAgents, tile)
+		forget(b, b.exitedAgents, tile)
+		b.emit(EventAgentLifecycle, map[string]any{"tile": tile, "lifecycle": model.Clone(lifecycle)})
+		return nil
+	}
+	if watched {
+		return nil
+	}
+	if marker, exists := b.attention[tile]; exists && (bell || marker.Message != nil && *marker.Message == message) {
+		return nil
+	}
+	_, _, err := b.RaiseAttention(tile, &message, "")
+	return err
+}
+
+// TerminalAtPrompt ends the lifecycle of a program once its shell owns the terminal again.
+func (b *Board) TerminalAtPrompt(tile string) error {
+	terminal, ok := b.objects[tile]
+	if !ok || terminal.Type != model.Terminal {
+		return nil
+	}
+	b.DropComposerPrompts(tile)
+	state := LifecycleState(terminal)
+	if NotifyingReports(terminal) || state == "working" || state == "blocked" {
+		return b.ReleaseAgent(tile)
+	}
+	b.MessageIntegrationDied(tile)
+	return nil
+}
+
 // NotifyingAgentSubmitted: Return was pressed in a terminal whose agent reports by
 // notification; its state is unknown until its next notification.
 func (b *Board) NotifyingAgentSubmitted(tile string) error {

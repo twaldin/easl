@@ -35,6 +35,8 @@ mod input;
 mod line;
 #[path = "terminal_picture.rs"]
 mod picture;
+#[path = "terminal_signals.rs"]
+mod signals;
 use line::Line;
 use picture::{Cells, Face, Grid, Picture};
 
@@ -153,6 +155,7 @@ struct LiveLink {
     host: Option<TerminalHost>,
     wake: smol::channel::Sender<()>,
     _updates: Task<()>,
+    signals: signals::Signals,
 }
 
 struct Attached {
@@ -168,6 +171,7 @@ struct Attached {
     fresh: bool,
     /// Whether its program thinks that it has the keys, if it asked to hear of that.
     told: Option<bool>,
+    ready: bool,
     /// Until when its title shows the bell.
     bell: Option<Instant>,
     /// When the user last typed into it.
@@ -176,7 +180,7 @@ struct Attached {
 
 impl Attached {
     fn new(session: TerminalSession, size: PtySize) -> Self {
-        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, bell: None, typed: None }
+        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, ready: false, bell: None, typed: None }
     }
     fn write(&mut self, bytes: Vec<u8>) {
         self.typed = Some(Instant::now());
@@ -566,8 +570,9 @@ enum ScrollRoute {
 impl Terminals {
     pub(super) fn set_link(&mut self, link: &Link, cx: &Context<Viewer>) {
         let host = TerminalHost::from_link(link);
-        if let Some(link) = &mut self.link {
-            link.host = host;
+        if let Some(current) = &mut self.link {
+            current.host = host;
+            current.signals = signals::Signals::new(link.clone(), cx);
             return;
         }
         let Some(host) = host else { return };
@@ -594,6 +599,7 @@ impl Terminals {
             host: Some(host),
             wake,
             _updates: updates,
+            signals: signals::Signals::new(link.clone(), cx),
         });
     }
 
@@ -926,6 +932,7 @@ impl Terminals {
     }
 
     fn detach(&mut self, browsers: &Browsers, remember: bool) {
+        if let Some(link) = &mut self.link { link.signals.clear(); }
         self.blur();
         self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
         self.failed.clear();
@@ -1281,7 +1288,8 @@ impl Viewer {
                     retry_at = Some(retry_at.map_or(again, |earliest| earliest.min(again)));
                 }
                 let snapshot = entry.session.snapshot();
-                if snapshot.status == Status::Ready {
+                entry.ready = snapshot.status == Status::Ready;
+                if entry.ready {
                     terms.failed.remove(&object.id);
                     terms.suspended.remove(&object.id);
                     let rang = snapshot.bell.map(|rang| rang + BELL).filter(|until| *until > now);
@@ -1368,7 +1376,12 @@ impl Viewer {
                 }
             }
         }
-        terms.tell_focus(window.is_window_active());
+        let active = window.is_window_active();
+        terms.tell_focus(active);
+        let watched = terms.typing.as_ref().filter(|_| active).map(|(id, _)| id.as_str());
+        if let Some(link) = &mut terms.link {
+            link.signals.sync(board, &terms.attached, watched);
+        }
         if retry_at != terms.attach_wake.as_ref().map(|(at, _)| *at) {
             terms.attach_wake = retry_at.map(|at| {
                 let timer = cx.background_executor().timer(at.saturating_duration_since(now));
@@ -1837,6 +1850,12 @@ impl Viewer {
         let Some(id) = self.terminals.typing().map(str::to_owned) else { return };
         self.note_line(&id, means);
         let Some(entry) = self.terminals.attached.get_mut(&id) else { return };
+        if means == "\r" && let Some(link) = &self.terminals.link
+            && self.scene.as_ref().and_then(|board| board.terminal(&id))
+                .is_some_and(|terminal| terminal.runs_agent() && !terminal.takes_mentions())
+        {
+            link.signals.submit(&id);
+        }
         entry.write(bytes);
         if entry.selection.take().is_some() { cx.notify(); }
         self.acknowledge_selection(true, cx);

@@ -133,7 +133,8 @@ type Conn interface {
 type Router struct {
 	reg *board.Registry
 	// clients are the attached Mac clients, which serve the delegated methods and measure text.
-	clients *clients.Registry
+	clients         *clients.Registry
+	terminalViewers []*terminalViewer
 	// surfaces are the browser streams easld relays from a tile's drawing Mac to their viewers.
 	surfaces *surfaces.Registry
 
@@ -474,6 +475,8 @@ func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool, wo
 		return r.textMeasure(p)
 	case "code.validate_location":
 		return r.validateCodeLocation(p, c, work)
+	case "terminal.signals":
+		return r.terminalSignals(id, p, c)
 	case "events.subscribe":
 		boardID := ""
 		if s, ok := p["board"].(string); ok {
@@ -592,6 +595,9 @@ func checkParams(method string, raw any) error {
 			Accepted: []string{"board", "opening", "path", "line", "endLine"},
 			Required: []string{"board", "opening", "path"},
 		}, true
+	}
+	if method == "terminal.signals" {
+		spec, ok = api.ParamSpec{Accepted: []string{"watch", "reports"}}, true
 	}
 	given, isObject := raw.(map[string]any)
 	if !ok || !isObject {

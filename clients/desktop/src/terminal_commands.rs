@@ -18,6 +18,22 @@ pub(crate) struct Command {
     pub(crate) took: Duration,
 }
 
+impl Command {
+    pub(super) fn short_name(&self) -> Option<String> {
+        let name = self.line.as_deref()?;
+        let mut chars = name.chars();
+        let mut short: String = chars.by_ref().take(60).collect();
+        if chars.next().is_some() { short.push('…'); }
+        Some(short)
+    }
+
+    pub(super) fn notice(&self) -> String {
+        let name = self.short_name().unwrap_or_else(|| "Command".into());
+        let outcome = self.exit.filter(|&code| code != 0).map_or_else(|| "finished".into(), |code| format!("exited {code}"));
+        format!("{name} {outcome} · {} s", self.took.as_secs())
+    }
+}
+
 struct Running {
     /// None: of a program that marks what it does as a shell would, but shows no prompt.
     command: Option<Command>,
@@ -68,15 +84,20 @@ fn holds(line: &str, command: &str) -> bool {
 }
 
 impl Commands {
-    pub(super) fn mark(&mut self, screen: &mut Screen, mark: &[u8], params: &[&[u8]], history: usize) {
+    pub(super) fn last(&self) -> Option<&Command> { self.finished.back() }
+
+    pub(super) fn at_prompt(&self) -> bool { self.running.is_empty() }
+
+    pub(super) fn mark(&mut self, screen: &mut Screen, mark: &[u8], params: &[&[u8]], history: usize) -> bool {
         // The cursor is on the screen itself, wherever the user has scrolled to.
         let scrolled = screen.scrollback();
         screen.set_scrollback(0);
-        self.note(screen, mark, params, history);
+        let finished = self.note(screen, mark, params, history);
         screen.set_scrollback(scrolled);
+        finished
     }
 
-    fn note(&mut self, screen: &mut Screen, mark: &[u8], params: &[&[u8]], history: usize) {
+    fn note(&mut self, screen: &mut Screen, mark: &[u8], params: &[&[u8]], history: usize) -> bool {
         match mark {
             b"A" => self.prompt = place(screen, history),
             b"B" => {
@@ -98,10 +119,12 @@ impl Commands {
                     }
                     let exit = params.first().and_then(|exit| std::str::from_utf8(exit).ok()?.parse().ok());
                     self.finished.push_back(Command { exit, took: since.elapsed(), ..command });
+                    return true;
                 }
             }
             _ => {}
         }
+        false
     }
 
     /// What stands above the cursor since the last row that starts with `prompt`.

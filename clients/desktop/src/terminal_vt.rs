@@ -31,6 +31,7 @@ const LINK_BYTES: usize = 4096;
 /// The longest control string, which is text for the clipboard. A longer one is dropped.
 const STRING_BYTES: usize = 8 << 20;
 const SEQUENCE_BYTES: usize = 1024;
+const NOTICE_BYTES: usize = 1024;
 /// How long a synchronized update holds the screen back, as in Ghostty, if it does not end.
 const UPDATE: Duration = Duration::from_secs(1);
 
@@ -234,6 +235,7 @@ enum Scan {
     Control,
     /// An OSC string.
     Command,
+    CommandEnd,
     /// A DCS, SOS, PM or APC string, which no part of this terminal takes.
     Ignored,
 }
@@ -326,6 +328,10 @@ impl Emulator {
         std::mem::take(&mut self.parser.callbacks_mut().copied)
     }
 
+    pub(super) fn take_signals(&mut self) -> Signals {
+        std::mem::take(&mut self.parser.callbacks_mut().signals)
+    }
+
     /// The screen to show: during a synchronized update the one before it, once, and then none.
     pub(super) fn frame(&mut self, now: Instant) -> Option<Snapshot> {
         if self.overdue().is_some_and(|until| now < until) {
@@ -406,9 +412,14 @@ impl Emulator {
                 _ => self.set = usize::from(byte == 0x0e),
             },
             Scan::Command => {
-                self.scan = if byte == 0x1b { Scan::Escape } else { Scan::Text };
-                self.command(byte == 0x07);
+                self.scan = if byte == 0x1b { Scan::CommandEnd } else { Scan::Text };
+                if byte == 0x07 { self.command(true); }
             }
+            Scan::CommandEnd if byte == b'\\' => {
+                self.scan = Scan::Text;
+                self.command(false);
+            }
+            Scan::CommandEnd => self.escape(byte),
             Scan::Ignored => self.scan = if byte == 0x1b { Scan::Escape } else { Scan::Text },
             Scan::Escape => self.escape(byte),
             Scan::Rest => if byte >= 0x30 { self.scan = Scan::Text },
@@ -565,7 +576,7 @@ impl Emulator {
                 self.style.link = uri.map(Arc::from);
                 self.restyle();
             }
-        } else {
+        } else if !self.parser.callbacks_mut().notification(&self.sequence[2..]) {
             self.parser.callbacks_mut().bel = bel;
             self.sequence.push(0x07);
             self.parser.process(&self.sequence);
@@ -819,11 +830,44 @@ impl Flags {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Signal {
+    Bell(Option<String>),
+    Notice(String),
+    Prompt,
+    Command(String),
+}
+
+#[derive(Default)]
+pub(super) struct Signals(std::collections::VecDeque<(Instant, Signal)>);
+
+impl Signals {
+    const MAX: usize = 16;
+
+    fn push(&mut self, at: Instant, signal: Signal) {
+        if self.0.back().is_some_and(|(_, last)| *last == signal) {
+            return;
+        }
+        if self.0.len() == Self::MAX { self.0.pop_front(); }
+        self.0.push_back((at, signal));
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        for (at, signal) in other.0 { self.push(at, signal); }
+    }
+
+    pub(super) fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    pub(super) fn into_events(self) -> impl Iterator<Item = (Instant, Signal)> { self.0.into_iter() }
+}
+
 pub(super) struct Host {
     input: InputSender,
     pub(super) cwd: Option<Arc<str>>,
     title: Option<Arc<str>>,
     bell: Option<Instant>,
+    signals: Signals,
+    last_command: Option<Instant>,
     copied: Copied,
     kitty: [Flags; 2],
     modify_other: bool,
@@ -848,6 +892,8 @@ impl Host {
             cwd: None,
             title: None,
             bell: None,
+            signals: Signals::default(),
+            last_command: None,
             copied: Copied::default(),
             kitty: Default::default(),
             modify_other: false,
@@ -870,10 +916,40 @@ impl Host {
             cwd: self.cwd.take(),
             title: self.title.take(),
             bell: self.bell,
+            signals: std::mem::take(&mut self.signals),
+            last_command: self.last_command,
             copied: std::mem::take(&mut self.copied),
             commands: std::mem::take(&mut self.commands),
             ..fresh
         };
+    }
+
+    fn notification(&mut self, bytes: &[u8]) -> bool {
+        let (title, body) = if let Some(body) = bytes.strip_prefix(b"9;") {
+            // OSC 9;4 and the other ConEmu operations are not notifications.
+            if let Some(op) = body.iter().position(|&byte| byte == b';').map(|at| &body[..at])
+                && matches!(op, b"1" | b"2" | b"3" | b"4" | b"5" | b"6" | b"7" | b"8" | b"9" | b"10" | b"11")
+            {
+                return true;
+            }
+            (&[][..], body)
+        } else if let Some(parts) = bytes.strip_prefix(b"777;notify;") {
+            let Some(at) = parts.iter().position(|&byte| byte == b';') else { return true };
+            (&parts[..at], &parts[at + 1..])
+        } else {
+            return false;
+        };
+        if title.len() + body.len() <= NOTICE_BYTES
+            && let (Ok(title), Ok(body)) = (std::str::from_utf8(title), std::str::from_utf8(body))
+        {
+            let message = match (title.trim(), body.trim()) {
+                ("", "") => "Notification".to_owned(),
+                ("", text) | (text, "") => text.to_owned(),
+                (title, body) => format!("{title}: {body}"),
+            };
+            self.signals.push(Instant::now(), Signal::Notice(message));
+        }
+        true
     }
 
     fn modes(&self, screen: &Screen) -> Modes {
@@ -940,7 +1016,11 @@ fn title_of(title: &str) -> Option<&str> {
 
 impl vt100::Callbacks for Host {
     fn audible_bell(&mut self, _: &mut Screen) {
-        self.bell = Some(Instant::now());
+        let at = Instant::now();
+        self.bell = Some(at);
+        let recent = self.last_command.filter(|finished| at.duration_since(*finished) <= Duration::from_secs(5))
+            .and_then(|_| self.commands.last()?.short_name());
+        self.signals.push(at, Signal::Bell(recent));
     }
 
     fn set_window_title(&mut self, _: &mut Screen, title: &[u8]) {
@@ -973,7 +1053,19 @@ impl vt100::Callbacks for Host {
 
     fn unhandled_osc(&mut self, screen: &mut Screen, params: &[&[u8]]) {
         match params {
-            [b"133", mark, params @ ..] => self.commands.mark(screen, mark, params, self.history),
+            [b"133", mark, params @ ..] => {
+                let finished = self.commands.mark(screen, mark, params, self.history);
+                if finished {
+                    let at = Instant::now();
+                    self.last_command = Some(at);
+                    if let Some(command) = self.commands.last().filter(|command| command.took >= Duration::from_secs(30)) {
+                        self.signals.push(at, Signal::Command(command.notice()));
+                    }
+                }
+                if *mark == b"A" && self.commands.at_prompt() {
+                    self.signals.push(Instant::now(), Signal::Prompt);
+                }
+            }
             [b"7", url] => {
                 if let Some(path) = url_path(url)
                     && self.cwd.as_deref() != Some(path.as_ref())
@@ -1116,6 +1208,16 @@ mod tests {
 
     fn sent(sent: &InputReceiver) -> String {
         String::from_utf8(std::iter::from_fn(|| sent.try_recv()).flatten().collect()).unwrap()
+    }
+
+    #[test]
+    fn a_fragmented_osc_keeps_its_message_and_its_terminator_is_not_a_bell() {
+        let mut term = after("\x1b]9;Ready; details\x07\x1b]9;4;1;50\x07\x1b]777;notify;aider;waiting; retry\x1b");
+        assert_eq!(term.take_signals().into_events().map(|(_, signal)| signal).collect::<Vec<_>>(),
+            [Signal::Notice("Ready; details".into())]);
+        term.process(b"\\\x1b]9;cancelled\x18\x07");
+        assert_eq!(term.take_signals().into_events().map(|(_, signal)| signal).collect::<Vec<_>>(),
+            [Signal::Notice("aider: waiting; retry".into()), Signal::Bell(None)]);
     }
 
     #[test]

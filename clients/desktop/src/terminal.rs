@@ -41,8 +41,8 @@ mod size;
 #[path = "terminal_vt.rs"]
 mod vt;
 pub(crate) use keys::{KeyModes, Press, encode as key, unshifted};
-pub(crate) use vt::{Copied, Line, url_path};
-use vt::{DA1_REPLY, Emulator};
+pub(crate) use vt::{Copied, Line, Signal, url_path};
+use vt::{DA1_REPLY, Emulator, Signals};
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
 const MAX_SCROLLBACK: usize = 100_000;
@@ -180,6 +180,7 @@ mod scroll_tests {
                 misdrawn: AtomicBool::new(false),
                 paste_activity: Mutex::new(PasteActivity::default()),
                 copied: Mutex::new(Copied::default()),
+                signals: Mutex::new(Signals::default()),
             }),
             input,
             stop,
@@ -261,6 +262,7 @@ struct Shared {
     paste_activity: Mutex<PasteActivity>,
     /// What the program put on the clipboard, for the UI thread to take.
     copied: Mutex<Copied>,
+    signals: Mutex<Signals>,
 }
 
 impl Shared {
@@ -288,6 +290,7 @@ impl Worker<'_> {
         let mut state = self.state.lock().unwrap();
         state.ready |= became_ready;
         let mut copied = Copied::default();
+        let mut signals = Signals::default();
         if !bytes.is_empty() {
             state.parser.process(bytes);
             state.size.heard(Instant::now());
@@ -295,6 +298,7 @@ impl Worker<'_> {
                 self.shared.misdrawn.store(true, Ordering::Relaxed);
             }
             copied = state.parser.take_copied();
+            signals = state.parser.take_signals();
         }
         if let Some(arrival) = &mut state.arrives {
             arrival.heard(bytes.is_empty());
@@ -302,6 +306,10 @@ impl Worker<'_> {
         drop(state);
         if !copied.is_empty() {
             self.shared.copied.lock().unwrap().merge(copied);
+            self.shared.wake();
+        }
+        if !signals.is_empty() {
+            self.shared.signals.lock().unwrap().merge(signals);
             self.shared.wake();
         }
         if became_ready || self.shared.preview.load(Ordering::Relaxed) {
@@ -946,6 +954,7 @@ impl TerminalSession {
             misdrawn: AtomicBool::new(false),
             paste_activity: Mutex::new(PasteActivity::default()),
             copied: Mutex::new(Copied::default()),
+            signals: Mutex::new(Signals::default()),
         });
         let worker_state = shared.clone();
         let replies = input.clone();
@@ -1070,6 +1079,10 @@ impl TerminalSession {
     pub(crate) fn take_copied(&self) -> Option<Copied> {
         let copied = std::mem::take(&mut *self.shared.copied.lock().unwrap());
         (!copied.is_empty()).then_some(copied)
+    }
+
+    pub(crate) fn take_signals(&self) -> impl Iterator<Item = (Instant, Signal)> + use<> {
+        std::mem::take(&mut *self.shared.signals.lock().unwrap()).into_events()
     }
 
     /// The end of its text, at most `lines` of it. Nothing comes if it ends first.
@@ -2054,6 +2067,7 @@ mod tests {
             misdrawn: AtomicBool::new(false),
             paste_activity: Mutex::new(PasteActivity::default()),
             copied: Mutex::new(Copied::default()),
+            signals: Mutex::new(Signals::default()),
         };
         (shared, input, writes)
     }
