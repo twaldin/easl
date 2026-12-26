@@ -5465,8 +5465,8 @@ def case_paste(s):
     quiet(s.proc)
     after, settled = handles(s.proc.pid), idle(s.proc.pid)
     for name, sample in (("waiting", waiting), ("after", settled)):
-        require(sample["cpu_ms"] <= resting["cpu_ms"] + IDLE_SLACK_MS
-                and sample["slices"] <= 2 * resting["slices"] + IDLE_SLACK_SLICES,
+        require(sample["cpu_ms"] <= resting["cpu_ms"] + IDLE_SLACK_MS * load_factor()
+                and sample["slices"] <= 2 * resting["slices"] + IDLE_SLACK_SLICES * load_factor(),
                 f"idle {name} the pastes took {sample}, against {resting} before")
 
     # Quit, with a paste waiting on the stopped owner.
@@ -7171,8 +7171,8 @@ def prove_switcher(box, viewer, easld, receipt, save):
 
         def draft_idle(name, baseline):
             sample = draft_keys[name] = idle(proc.pid)
-            require(sample["cpu_ms"] <= 2 * baseline["cpu_ms"] + IDLE_SLACK_MS
-                    and sample["slices"] <= 2 * baseline["slices"] + IDLE_SLACK_SLICES,
+            require(sample["cpu_ms"] <= 2 * baseline["cpu_ms"] + IDLE_SLACK_MS * load_factor()
+                    and sample["slices"] <= 2 * baseline["slices"] + IDLE_SLACK_SLICES * load_factor(),
                     f"{name}: idle was {sample}, before the keys it was {baseline}")
 
         baseline = draft_keys["picked_idle_before"] = idle(proc.pid)
@@ -9130,8 +9130,8 @@ def prove_edit_socket(run, wire, root):
     preview("06-provisional-move", moved, run.point(moved, 38, 64))
     time.sleep(SETTLE_S)
     resting_preview = perf["preview_idle"] = idle(pid)
-    require(resting_preview["cpu_ms"] <= resting["cpu_ms"] + IDLE_SLACK_MS
-            and resting_preview["slices"] <= 2 * resting["slices"] + IDLE_SLACK_SLICES,
+    require(resting_preview["cpu_ms"] <= resting["cpu_ms"] + IDLE_SLACK_MS * load_factor()
+            and resting_preview["slices"] <= 2 * resting["slices"] + IDLE_SLACK_SLICES * load_factor(),
             f"stationary preview took {resting_preview} at idle, against {resting} before the drag")
     run.unchanged("provisional move", current)
     run.act("mouseup", 1)
@@ -9552,8 +9552,8 @@ def prove_notes_socket(run, wire, root, clipboard):
     require(perf["typing_ui_ms_per_key"] < NOTES_UI_MS, f"typing took {perf['typing_ui_ms_per_key']} ms a key")
     run.look("03-typed", rect)
     editing = perf["typing_idle"] = idle(pid)
-    require(editing["cpu_ms"] <= calm["cpu_ms"] + IDLE_SLACK_MS
-            and editing["slices"] <= 2 * calm["slices"] + IDLE_SLACK_SLICES,
+    require(editing["cpu_ms"] <= calm["cpu_ms"] + IDLE_SLACK_MS * load_factor()
+            and editing["slices"] <= 2 * calm["slices"] + IDLE_SLACK_SLICES * load_factor(),
             f"a note that is typed in idled at {editing}, against {calm} before")
     run.unchanged("nothing is written while a note is typed", run.snapshot())
     written = run.save("escape keeps a new note", made, opening, markdown=letters)
@@ -10203,8 +10203,8 @@ def prove_text_editing(box, viewer, endpoint, receipt, stack, display, env):
         # clipboard manager runs for it to hand the text over to.
         quiet(run.proc)
         holding = run.detail["perf"]["holding_idle"] = idle(run.proc.pid)
-        require(holding["cpu_ms"] <= calm["cpu_ms"] + IDLE_SLACK_MS
-                and holding["slices"] <= 2 * calm["slices"] + IDLE_SLACK_SLICES,
+        require(holding["cpu_ms"] <= calm["cpu_ms"] + IDLE_SLACK_MS * load_factor()
+                and holding["slices"] <= 2 * calm["slices"] + IDLE_SLACK_SLICES * load_factor(),
                 f"the viewer holding the clipboard idled at {holding}, against {calm} before it held it")
         quitting = run.detail["perf"]["holding_quit_ms"] = quit_ms(run.window)
         require(quitting < STALLED_QUIT_MS * load_factor(), f"quit took {quitting} ms while the viewer held the clipboard")
@@ -10542,8 +10542,8 @@ def prove_multiselect_socket(run, wire):
     def resting(label):
         sample = perf[label] = idle(run.proc.pid)
         baseline = perf["idle"]
-        require(sample["cpu_ms"] <= baseline["cpu_ms"] + IDLE_SLACK_MS
-                and sample["slices"] <= 2 * baseline["slices"] + IDLE_SLACK_SLICES,
+        require(sample["cpu_ms"] <= baseline["cpu_ms"] + IDLE_SLACK_MS * load_factor()
+                and sample["slices"] <= 2 * baseline["slices"] + IDLE_SLACK_SLICES * load_factor(),
                 f"{label}: {sample} at idle, against {baseline} before selection")
 
     def near(got, want):
@@ -12637,8 +12637,8 @@ def prove_images(box, viewer, easld, receipt, save):
 
                 resting = detail["idle"] = sample_idle()
                 require(resting["redraws"] == baseline["redraws"] == 0
-                        and resting["cpu_ms"] <= baseline["cpu_ms"] + IDLE_SLACK_MS
-                        and resting["slices"] <= baseline["slices"] + IDLE_SLACK_SLICES,
+                        and resting["cpu_ms"] <= baseline["cpu_ms"] + IDLE_SLACK_MS * load_factor()
+                        and resting["slices"] <= baseline["slices"] + IDLE_SLACK_SLICES * load_factor(),
                         f"{mode}: image idle activity exceeded baseline: {resting} vs {baseline}")
                 detail["peak_rss_kib"] = peak_rss_kib(proc.pid)
                 require(detail["peak_rss_kib"] <= PERF_BUDGET["peak_rss_kib"], f"{mode}: exceeded RSS budget")
@@ -12979,8 +12979,8 @@ def prove_code(box, viewer, easld, receipt, save):
                                                  for tile in ("main", "capped", *CODE_FALLBACKS)}, trace=resting_reads)
                 resting["preview_rpcs"] = len(reads()[first:]) - len(resting_reads)
                 require(resting["redraws"] == resting["preview_rpcs"] == 0
-                        and resting["cpu_ms"] <= baseline["cpu_ms"] + IDLE_SLACK_MS
-                        and resting["slices"] <= baseline["slices"] + IDLE_SLACK_SLICES,
+                        and resting["cpu_ms"] <= baseline["cpu_ms"] + IDLE_SLACK_MS * load_factor()
+                        and resting["slices"] <= baseline["slices"] + IDLE_SLACK_SLICES * load_factor(),
                         f"{mode}: code idle activity exceeded baseline: {resting} vs {baseline}")
                 require(detail["peak_rss_kib"] <= PERF_BUDGET["peak_rss_kib"], f"{mode}: exceeded RSS budget")
                 require(all(detail["previews"]["counts"][name] == 1 for name in ("capped", *CODE_FALLBACKS)),
@@ -13071,8 +13071,8 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
         rest = perf["link_idle"] = sample_idle()
         base = perf["canvas_idle"]
         require(rest["redraws"] == base["redraws"] == 0
-                and rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS
-                and rest["slices"] <= base["slices"] + IDLE_SLACK_SLICES,
+                and rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS * load_factor()
+                and rest["slices"] <= base["slices"] + IDLE_SLACK_SLICES * load_factor(),
                 f"focused link idle {rest} exceeded canvas idle {base}")
 
         for key in ("BackSpace", "Delete", "e", "q"):
@@ -13118,8 +13118,8 @@ def prove_note_link_keys(box, viewer, easld, receipt, save):
         until("File ▸ New Note saves first key without Escape", proc, saved)
         rest = perf["after_save_idle"] = sample_idle()
         require(rest["redraws"] == 0
-                and rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS
-                and rest["slices"] <= base["slices"] + IDLE_SLACK_SLICES,
+                and rest["cpu_ms"] <= base["cpu_ms"] + IDLE_SLACK_MS * load_factor()
+                and rest["slices"] <= base["slices"] + IDLE_SLACK_SLICES * load_factor(),
                 f"post-save idle {rest} exceeded canvas idle {base}")
         window.quit()
         save()

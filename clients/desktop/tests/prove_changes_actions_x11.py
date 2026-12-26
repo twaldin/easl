@@ -326,6 +326,8 @@ def prove_buttons(proof, repo, tile, others):
         proof.shot(f"staged-{name}-file", tile.says(row, "Unstage"))
         tile.click(row, 1)
         repo.check(proof, f"unstage_{name}_file", index={path: before})
+        # The tile can show it before git has ended, and takes no other change until then.
+        proof.shot(f"unstaged-{name}-file-said", notice(proof, "Unstaged."))
         proof.shot(f"unstaged-{name}-file", tile.says(row, "Stage"))
         tile.click(row, 0)
         proof.shot(f"discard-{name}-file-asked", tile.offers(row, asked=True))
