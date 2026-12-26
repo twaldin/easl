@@ -221,7 +221,16 @@ func TestUndoEndsNoTerminalUnasked(t *testing.T) {
 	if r := replayBoard(t, b, false); !reflect.DeepEqual(r.Ends, []string{worker.ID}) || r.Did != "created a terminal" || len(b.Objects()) != 1 || len(ended) != 0 {
 		t.Fatalf("%+v", r)
 	}
-	if r, err := b.ReplayLatest(false, viewerA, 0, AnyRevision, []string{worker.ID}); err != nil || len(r.Ends) != 0 || !reflect.DeepEqual(ended, []string{worker.ID}) {
+	// Who agreed to end it meant that change: with another one before it, nothing is undone.
+	at := replayBoard(t, b, false).At
+	note, _ := b.Create(model.Note, nil, frame(500, 0, 200, 100), "", agentTile)
+	if r, err := b.ReplayLatest(false, viewerA, at-1, at, []string{worker.ID}); err != nil || r.At != 0 || len(b.Objects()) != 2 {
+		t.Fatalf("%+v, %v", r, err)
+	}
+	if replayBoard(t, b, false); b.Objects()[note.ID].ID != "" {
+		t.Fatal("the note is still there")
+	}
+	if r, err := b.ReplayLatest(false, viewerA, at-1, at, []string{worker.ID}); err != nil || len(r.Ends) != 0 || !reflect.DeepEqual(ended, []string{worker.ID}) {
 		t.Fatalf("%+v, %v, ended %v", r, err, ended)
 	}
 	created = nil

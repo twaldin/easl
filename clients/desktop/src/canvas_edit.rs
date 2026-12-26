@@ -22,6 +22,7 @@ const HANDLE_HIT: f64 = 5.;
 const HANDLE_ROOM: f64 = 28.;
 const HISTORY_LIMIT: usize = 200;
 const REPLAY_LIMIT: usize = 16;
+const NEWER_KEPT: &str = "The host kept newer changes. Nothing was replayed.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Handle(i8, i8);
@@ -1278,8 +1279,8 @@ pub(super) struct Edits {
     made_at: HashMap<u64, u64>,
     /// The host has no change to replay before this window's own step.
     own_next: bool,
-    /// The terminals that the next replay may end.
-    ends: Vec<String>,
+    /// The terminals that the next replay may end, and the revision of the change that ends them.
+    ends: Option<(u64, Vec<String>)>,
     /// Keep the confirmed part of an interrupted restack until the next snapshot names its opening.
     resume_restack: Option<(String, String)>,
     pending: Option<Pending>,
@@ -1417,7 +1418,8 @@ enum PendingAction {
     Ungroup(Selection),
     Restack { board: String, opening: String, front: bool },
     Replay(Replay),
-    Latest(Replay),
+    /// `agreed`: only the change that the user was asked about.
+    Latest { direction: Replay, agreed: bool },
 }
 
 /// Selection and editor effects of an edit's verdict.
@@ -1439,7 +1441,7 @@ pub(super) enum Finished {
     /// What was typed made this object.
     Typed(String),
     /// Nothing yet: the change to replay ends these terminals.
-    Ends { direction: Replay, terminals: Vec<String> },
+    Ends { direction: Replay, at: u64, terminals: Vec<String> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1491,7 +1493,7 @@ impl Edits {
         self.changed.clear();
         self.passed.clear();
         self.own_next = false;
-        self.ends.clear();
+        self.ends = None;
         if self.resume_restack.is_some() {
             return;
         }
@@ -2102,21 +2104,28 @@ impl Edits {
     /// Asks the host for the board's latest change after this window's own latest step, and to redo,
     /// for one from before the step that it would redo.
     fn replay_latest(&mut self, epoch: u64, direction: Replay, scene: Option<&Scene>) -> Edit {
+        let ends = self.ends.take();
+        let agreed = ends.is_some();
         let made_at = |step: Option<&u64>| self.made_at.get(step?).copied();
         let here = |step: &&u64| self.here(**step, &self.passed, scene);
-        let change = LatestChange {
-            redo: direction == Replay::Redo,
-            after: made_at(self.undo.iter().rev().find(here)).unwrap_or(0),
-            until: made_at(self.redo.iter().rev().find(here)).filter(|_| direction == Replay::Redo),
-            ends: std::mem::take(&mut self.ends),
+        let redo = direction == Replay::Redo;
+        let change = match ends {
+            Some((at, ends)) => LatestChange { redo, after: at - 1, until: Some(at), ends },
+            None => LatestChange {
+                redo,
+                after: made_at(self.undo.iter().rev().find(here)).unwrap_or(0),
+                until: made_at(self.redo.iter().rev().find(here)).filter(|_| redo),
+                ends: Vec::new(),
+            },
         };
         self.next += 1;
-        self.request(epoch, self.next, EditAction::Latest(change), PendingAction::Latest(direction))
+        self.request(epoch, self.next, EditAction::Latest(change), PendingAction::Latest { direction, agreed })
     }
 
-    /// Replays the change that ends `terminals`, which the user agreed to.
-    pub fn replay_ending(&mut self, direction: Replay, terminals: Vec<String>) {
-        self.ends = terminals;
+    /// Replays the change made `at` that revision, which ends `terminals`, as the user agreed to, if it is still
+    /// the next one.
+    pub fn replay_ending(&mut self, direction: Replay, at: u64, terminals: Vec<String>) {
+        self.ends = Some((at, terminals));
         self.queued.push_front((QueuedEdit::Replay(direction), self.stroke_failure));
     }
 
@@ -2405,7 +2414,7 @@ impl Edits {
                 if retired {
                     "That edit is no longer in host history."
                 } else if kept && !pushed {
-                    "The host kept newer changes. Nothing was replayed."
+                    NEWER_KEPT
                 } else if kept {
                     "Replayed the edit and kept newer host changes."
                 } else if step.is_some() {
@@ -2420,15 +2429,16 @@ impl Edits {
                     }
                 }
             }
-            (PendingAction::Latest(direction), Ok(EditOutcome::Latest(None))) => {
+            (PendingAction::Latest { agreed: true, .. }, Ok(EditOutcome::Latest(None))) => NEWER_KEPT,
+            (PendingAction::Latest { direction, .. }, Ok(EditOutcome::Latest(None))) => {
                 self.own_next = true;
                 self.queued.push_front((QueuedEdit::Replay(direction), self.stroke_failure));
                 return Finished::Edit;
             }
-            (PendingAction::Latest(direction), Ok(EditOutcome::Latest(Some(LatestReplay { did, by, kept, ends })))) => {
+            (PendingAction::Latest { direction, .. }, Ok(EditOutcome::Latest(Some(LatestReplay { at, did, by, kept, ends })))) => {
                 if !ends.is_empty() {
                     self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Replay(_)));
-                    return Finished::Ends { direction, terminals: ends };
+                    return Finished::Ends { direction, at, terminals: ends };
                 }
                 self.passed.clear();
                 let done = match direction {
@@ -2927,7 +2937,7 @@ mod tests {
     /// The host's reply to an undo or redo of the board's latest change.
     fn replayed(did: &str, by: Option<&str>, ends: &[&str]) -> Result<EditOutcome, TransportError> {
         Ok(EditOutcome::Latest(Some(LatestReplay {
-            did: did.into(), by: by.map(Into::into), kept: 0, ends: ends.iter().map(|&id| id.into()).collect(),
+            at: 7, did: did.into(), by: by.map(Into::into), kept: 0, ends: ends.iter().map(|&id| id.into()).collect(),
         })))
     }
 
@@ -2963,10 +2973,18 @@ mod tests {
         edits.queue_replay(Replay::Undo);
         edits.next_queued_edit(&board).unwrap();
         let ends = edits.finish(replayed("created a terminal", Some("api"), &["obj_worker"]));
-        assert_eq!(ends, Finished::Ends { direction: Replay::Undo, terminals: vec!["obj_worker".into()] });
+        assert_eq!(ends, Finished::Ends { direction: Replay::Undo, at: 7, terminals: vec!["obj_worker".into()] });
         assert!(edits.notice.is_none() && edits.next_queued_edit(&board).is_none());
-        edits.replay_ending(Replay::Undo, vec!["obj_worker".into()]);
-        assert_eq!(edits.next_queued_edit(&board).unwrap().action, latest(false, &["obj_worker"]));
+        // The answer is about that change alone: with another one before it, nothing is undone.
+        edits.replay_ending(Replay::Undo, 7, vec!["obj_worker".into()]);
+        assert_eq!(edits.next_queued_edit(&board).unwrap().action,
+            EditAction::Latest(LatestChange { redo: false, after: 6, until: Some(7), ends: vec!["obj_worker".into()] }));
+        edits.finish(Ok(EditOutcome::Latest(None)));
+        assert_eq!(edits.notice.as_deref(), Some(NEWER_KEPT));
+        assert!(edits.next_queued_edit(&board).is_none());
+
+        edits.queue_replay(Replay::Undo);
+        assert_eq!(edits.next_queued_edit(&board).unwrap().action, latest(false, &[]));
         edits.finish(Ok(EditOutcome::Latest(None)));
         assert!(edits.next_queued_edit(&board).is_none());
         assert_eq!(edits.notice.as_deref(), Some("Nothing to undo."));

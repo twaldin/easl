@@ -386,6 +386,8 @@ pub enum EditOutcome {
 
 #[derive(Debug, PartialEq)]
 pub struct LatestReplay {
+    /// The board's revision when the change was made.
+    pub at: u64,
     /// What the change did, `moved 3 notes`, and who made it, if not this window.
     pub did: String,
     pub by: Option<String>,
@@ -1943,8 +1945,8 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
             if at.as_ref().is_some_and(|at| !within(at)) {
                 return Err(TransportError::InvalidReply("the host replayed another change than was asked for"));
             }
-            return Ok(EditOutcome::Latest(at.map(|_| LatestReplay {
-                did, by, kept: kept.len(), ends: ends.into_iter().map(|id| id.0.into_owned()).collect(),
+            return Ok(EditOutcome::Latest(at.map(|at| LatestReplay {
+                at: at.get(), did, by, kept: kept.len(), ends: ends.into_iter().map(|id| id.0.into_owned()).collect(),
             })));
         }
         EditAction::Undo | EditAction::Redo => {}
@@ -2162,7 +2164,7 @@ mod drawing_tests {
             reply
         };
         assert_eq!(decode(&undo, reply(json!({"at": 6, "did": "moved 3 notes", "by": "api"}))).unwrap(),
-            EditOutcome::Latest(Some(LatestReplay { did: "moved 3 notes".into(), by: Some("api".into()), kept: 1, ends: Vec::new() })));
+            EditOutcome::Latest(Some(LatestReplay { at: 6, did: "moved 3 notes".into(), by: Some("api".into()), kept: 1, ends: Vec::new() })));
         assert_eq!(decode(&redo, reply(json!({}))).unwrap(), EditOutcome::Latest(None));
         for (edit, at) in [(&undo, 4), (&redo, 10)] {
             assert!(decode(edit, reply(json!({"at": at, "did": "moved a note"}))).is_err(), "revision {at} was not asked for");

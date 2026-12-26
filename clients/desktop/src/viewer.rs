@@ -2629,8 +2629,8 @@ impl Viewer {
                                         Finished::Code(id) => viewer.code_opened(id, window),
                                         Finished::Editor(id) => viewer.editor_opened(id, window),
                                         Finished::Closed(after) => viewer.tiles_closed(after, window),
-                                        Finished::Ends { direction, terminals } => {
-                                            viewer.ask_to_end(*direction, terminals.clone(), window, cx);
+                                        Finished::Ends { direction, at, terminals } => {
+                                            viewer.ask_to_end(*direction, *at, terminals.clone(), window, cx);
                                         }
                                         _ => viewer.finish_edit(finished),
                                     }

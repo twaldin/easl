@@ -743,9 +743,9 @@ class BoardApi:
         params = {"board": board, "viewer": viewer, "since": since, "cursor": cursor, "routes": routes, "branch": branch}
         return self._call("board.get", params, ["board"])
 
-    def undo(self, *, viewer: "ViewerId", board: "Id" | None = None, step: int | None = None, after: int | None = None, ends: list["Id"] | None = None) -> dict[str, Any]:
+    def undo(self, *, viewer: "ViewerId", board: "Id" | None = None, step: int | None = None, after: int | None = None, until: int | None = None, ends: list["Id"] | None = None) -> dict[str, Any]:
         """Undo this remote viewer's latest host-accepted step at or before step. Only fields still equal to the values that step wrote are reverted; concurrent edits remain and their objects appear in kept. The host retains up to 200 steps per viewer in memory. Nothing from another viewer or agent enters this viewer's history. Without `step` (easld only, when events.subscribe answered `boardUndo`): undo the board's latest change, whoever made it, an agent or any window. An API write is one step, as are the writes of one viewer step unless another change came between them on the same objects; what no one chose (a terminal's lifecycle, a page's title, what a follow tile shows, what the host writes itself) is none. The host keeps the latest 200 in memory."""
-        params = {"board": board, "viewer": viewer, "step": step, "after": after, "ends": ends}
+        params = {"board": board, "viewer": viewer, "step": step, "after": after, "until": until, "ends": ends}
         return self._call("board.undo", params, ["board"])
 
     def redo(self, *, viewer: "ViewerId", board: "Id" | None = None, step: int | None = None, after: int | None = None, until: int | None = None, ends: list["Id"] | None = None) -> dict[str, Any]:
