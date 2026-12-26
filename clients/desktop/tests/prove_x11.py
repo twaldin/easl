@@ -7422,7 +7422,7 @@ INSPECT_UI_MS = 25
 # first key a viewer takes, which GPUI draws twice for as its input turns to the keyboard, grows the viewer's resident
 # memory by some 4.5 MiB even when it changes nothing on screen, as Home does: lavapipe pages in a third window-sized
 # buffer, 2,476 KiB of shared memory, and some 1.6 MiB of anonymous memory. Home takes that key and draws the board the
-# same.
+# same. That frame draws the tiles a few at a time, as they have a new zoom, and the next ones all at once, as Find's do.
 CONVOY_BOARD = "brd_c0ffee00000000000000"
 CONVOY_TITLE = "W" * (128 * 1024) + " convoy"
 CONVOY_MEMBERS = [f"obj_m{n:03d}" for n in range(599)]
@@ -7432,13 +7432,12 @@ CONVOY_CARDS = [
       for n, id in enumerate(CONVOY_MEMBERS)),
 ]
 FIND_RSS_KIB = 4 * 1024
-VOYAGER_RSS_KIB = 8 * 1024
 # As the review of Find found it: 599 cancelled asks that name one terminal, whose name is 128 KiB, by `asker.tile`, and
 # no name of their own. Find copied the terminal's name into each ask's entry, and the viewer's resident memory grew by
-# 78 MiB as Find opened. It may grow by VOYAGER_RSS_KIB at most here: it grew by 5.1 to 5.6 MiB on 2026-12-26, more than
-# FIND_RSS_KIB, of what has not been traced. Each ask is 10 px taller than the one before it,
-# by tens, so that the selection ring's height tells which one Enter selects once Page Down and Page Up have moved the
-# cursor FIND_PAGE rows at a time, the rows that Find's list shows whole, as src/find.rs has it: 336 px of 46 px rows.
+# 78 MiB as Find opened. Each ask is 10 px taller than the one before it, by tens, so that the selection ring's height
+# tells which one Enter selects once Page Down and Page Up have moved the cursor FIND_PAGE rows at a time, the rows that
+# Find's list shows whole, as src/find.rs has it: 336 px of 46 px rows. The viewer drew all the asks anew for each key,
+# which took the window's thread 98 to 161 ms; it may take VOYAGER_UI_MS.
 VOYAGER_BOARD = "brd_5a11ed00000000000000"
 VOYAGER_NAME = "W" * (128 * 1024) + " voyager"
 VOYAGER_CARDS = [
@@ -7449,6 +7448,7 @@ VOYAGER_CARDS = [
       for n in range(599)),
 ]
 FIND_PAGE = 7
+VOYAGER_UI_MS = 20
 # As the review of the inspector found it: once the host cancelled and archived an ask under the sheet, the sheet lost
 # who asked it, and Copy took only its question, though board.get still had its asker, option and reason. The sheet
 # keeps them, and only the answer goes.
@@ -7499,6 +7499,17 @@ def inked_columns(image, box):
 def rss_kib(pid):
     """The process's resident memory, in KiB."""
     return int(re.search(r"^VmRSS:\s+(\d+) kB$", Path(f"/proc/{pid}/status").read_text(), re.M)[1])
+
+
+def least_rss_kib(proc, press, key):
+    """The least resident memory of the viewer after each of 5 frames that `key` asks for, which changes nothing it keeps:
+    after some of them lavapipe has a buffer of 12.6 MiB more."""
+    seen = []
+    for _ in range(5):
+        press(key)
+        quiet(proc)
+        seen.append(rss_kib(proc.pid))
+    return min(seen)
 
 
 def inspector_state(window, image):
@@ -7865,6 +7876,8 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         width, height, canvas_height = window.width, window.height, window.canvas_height
         act("windowsize", "--sync", window.id, 220, 310)
         window.width, window.height, window.canvas_height = 220, 310, canvas_height + 310 - height
+        # The click on the menu's button is for the window as it is now.
+        quiet(proc)
         menus = MenuBar(window)
         menus.open("View")
 
@@ -8130,9 +8143,11 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         press("i")
         top = inspecting("find-12-i-inspects-the-checklist")
         press("Down", "Down", "Down")
-        inspecting("find-13-down-scrolls", other_text=top)
+        # A frame of one of the three is not yet where End finds the text.
+        quiet(proc)
+        down = inspecting("find-13-down-scrolls", other_text=top)
         press("End")
-        end = inspecting("find-14-end", other_text=top)
+        end = inspecting("find-14-end", other_text=down)
         press("End")
         inspecting("find-15-end-again-stays", same_text=end)
         press("Home")
@@ -8705,19 +8720,19 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         press("Home")
         board_view("find-60a-home-takes-the-first-key-and-draws-it-the-same")
         quiet(proc)
-        rss["board"] = rss_kib(pid)
+        rss["board"] = least_rss_kib(proc, press, "Home")
         before = ui_cpu_ms(pid)
         press("slash")
         quiet(proc)
         convoy_ms = {"open": round(ui_cpu_ms(pid) - before, 1), "keys": []}
-        rss["open"] = rss_kib(pid)
+        rss["open"] = least_rss_kib(proc, press, "Left")
         finding("find-61-find-on-599-members", rows=None, filtered=False)
         for key in "convoy":
             before = ui_cpu_ms(pid)
             press(key)
             quiet(proc)
             convoy_ms["keys"].append(round(ui_cpu_ms(pid) - before, 1))
-        rss["typed"] = rss_kib(pid)
+        rss["typed"] = least_rss_kib(proc, press, "Left")
 
         def every_member(image):
             """Find lists the group and, after it, the members that only its title matches."""
@@ -8738,8 +8753,8 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         require(not failures, f"unexpected viewer diagnostics: {failures}")
 
         # On 599 cancelled asks that name one terminal whose name is 128 KiB, Find holds the name once: the viewer's
-        # resident memory grows by at most VOYAGER_RSS_KIB as Find opens and as the name's last word matches the terminal and
-        # every ask, and the window's thread takes at most FIND_UI_MS of CPU to open Find and for each key. Page Down
+        # resident memory grows by at most FIND_RSS_KIB as Find opens and as the name's last word matches the terminal and
+        # every ask, and the window's thread takes at most VOYAGER_UI_MS of CPU to open Find and for each key. Page Down
         # twice and Page Up move the cursor FIND_PAGE rows at a time, to the last row in view, then the first, and Enter
         # selects the ask on its row, the terminal's being the first.
         voyager = box.scratch / "voyager.ndjson"
@@ -8757,19 +8772,19 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         press("Home")
         board_view("find-70a-home-takes-the-first-key-and-draws-it-the-same")
         quiet(proc)
-        voyager_rss["board"] = rss_kib(pid)
+        voyager_rss["board"] = least_rss_kib(proc, press, "Home")
         before = ui_cpu_ms(pid)
         press("slash")
         quiet(proc)
         voyager_ms = {"open": round(ui_cpu_ms(pid) - before, 1), "keys": []}
-        voyager_rss["open"] = rss_kib(pid)
+        voyager_rss["open"] = least_rss_kib(proc, press, "Left")
         finding("find-71-find-on-599-asks", rows=None, filtered=False)
         for key in "voyager":
             before = ui_cpu_ms(pid)
             press(key)
             quiet(proc)
             voyager_ms["keys"].append(round(ui_cpu_ms(pid) - before, 1))
-        voyager_rss["typed"] = rss_kib(pid)
+        voyager_rss["typed"] = least_rss_kib(proc, press, "Left")
 
         def paged(row):
             """Find lists more rows than it shows, with typed text, and the cursor on the row in view of index `row`,
@@ -8785,10 +8800,10 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
 
         shot("find-72-voyager-lists-the-terminal-and-its-asks", paged(0))
         voyager_grown = max(voyager_rss["open"], voyager_rss["typed"]) - voyager_rss["board"]
-        require(voyager_grown <= VOYAGER_RSS_KIB,
+        require(voyager_grown <= FIND_RSS_KIB,
                 f"the viewer's resident memory grew by {voyager_grown} KiB with Find open on 599 asks: {voyager_rss}")
-        require(max([voyager_ms["open"], *voyager_ms["keys"]]) <= FIND_UI_MS * load_factor(),
-                f"Find took {voyager_ms} ms of the window thread's CPU on 599 asks, over {FIND_UI_MS}")
+        require(max([voyager_ms["open"], *voyager_ms["keys"]]) <= VOYAGER_UI_MS * load_factor(),
+                f"Find took {voyager_ms} ms of the window thread's CPU on 599 asks, over {VOYAGER_UI_MS}")
         press("Page_Down")
         shot("find-73-page-down-moves-a-page", paged(-1))
         press("Page_Down")
@@ -8802,8 +8817,9 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         _, failures = status(log, voyager_stats)
         require(not failures, f"unexpected viewer diagnostics: {failures}")
 
-        # On OVERLAP_CARDS, `go go` finds `2 mango go go` first, and Enter selects it, 320 × 180 at 50%; and the
-        # window's thread takes at most FIND_UI_MS of CPU for each of five U+0301 typed into Find, which a title holds.
+        # On OVERLAP_CARDS, `go go` finds `2 mango go go` first, and Enter selects it, at the zoom that the board opened
+        # with, all of it in view; and the window's thread takes at most FIND_UI_MS of CPU for each of five U+0301 typed
+        # into Find, which a title holds.
         overlap = box.scratch / "overlap.ndjson"
         overlap.write_text(json.dumps(dict(id="easl-viewer-board", ok=True, result=dict(
             board=OVERLAP_BOARD, root="/synthetic", revision=1, objects=OVERLAP_CARDS))) + "\n", encoding="utf-8")
@@ -8818,7 +8834,8 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         typed("go go")
         finding("find-91-go-go", rows=2)
         press("Return")
-        board_view("find-92-enter-selects-2-mango-go-go", selected=(160, 90))
+        zoom = PerfBoard(OVERLAP_CARDS).opens(window)[0]
+        board_view("find-92-enter-selects-2-mango-go-go", selected=(round(320 * zoom), round(180 * zoom)))
         press("slash")
         finding("find-93-find-over-the-marks", rows=len(OVERLAP_CARDS), filtered=False)
         marks_ms = []
@@ -8866,7 +8883,7 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
                         find_ui_ms=dict(convoy_ms, budget=FIND_UI_MS)),
             voyager=dict(asks=len(VOYAGER_CARDS) - 1, name_bytes=len(VOYAGER_NAME), rss_kib=voyager_rss,
                          first_key_kib=voyager_rss["board"] - voyager_rss["started"], grown_kib=voyager_grown,
-                         budget_kib=VOYAGER_RSS_KIB, find_ui_ms=dict(voyager_ms, budget=FIND_UI_MS),
+                         budget_kib=FIND_RSS_KIB, find_ui_ms=dict(voyager_ms, budget=VOYAGER_UI_MS),
                          page_rows=FIND_PAGE, page_keys=["Page_Down", "Page_Down", "Page_Up", "Return"],
                          selected=f"obj_a{FIND_PAGE - 1:03d}"),
             overlap=dict(go_go_selects="obj_mango", marks=8192, find_ui_ms=dict(keys=marks_ms, budget=FIND_UI_MS))))))
