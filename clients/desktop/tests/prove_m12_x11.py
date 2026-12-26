@@ -788,7 +788,7 @@ def prove_notices(proof, launch, config):
 
                     def check(im):
                         crop = (0, 0, im.width, 250 if failed else win.canvas_height)
-                        toolbar = surface_box(im, crop, "floating")
+                        toolbar = surface_box(im, (0, 0, im.width, 250), "floating")
                         notice = surface_box(im, crop, color)
                         require((toolbar is None) == failed, f"{label}: wrong toolbar visibility: {toolbar}")
                         require(notice is not None and 12 <= notice[0] < notice[2] <= im.width - 12
