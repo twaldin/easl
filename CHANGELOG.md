@@ -11,6 +11,7 @@ Each version's section is its GitHub release's notes.
 - An HTML tile in Easl Desktop is drawn once its fonts and images are there. On a busy machine text could be missing for good. A page that takes too long is tried again a few times before its tile says so.
 - Easl Desktop comes to rest with a browser tile zoomed out whose site cannot be reached. Its page started over and over there, and kept Chrome busy.
 - An HTML tile in Easl Desktop that waits for something that never comes no longer keeps Chrome busy. It runs once you click it.
+- A page in Easl Desktop on X11 hears at once that you let go of a key. On a busy machine it could take the last one for held until you pressed another.
 - A video tile in Easl Desktop always shows its picture. On a busy machine it could stay black.
 - The wheel in Easl Desktop scrolls what is under the pointer from its first turn, also in a page that you never clicked, and the board only moves once you turn it again at the end. Up to eight pages in view run at once, so that they scroll and take a click without a wait.
 - The scroll bars of notes, questions, and reviews in Easl Desktop can be dragged, also in a tile that is not selected, and a drag over a note's text selects it instead of moving the note.

@@ -733,6 +733,11 @@ impl X11Keys {
     pub fn settle(&mut self) -> Result<(), ConnectionError> {
         self.read()?;
         self.log.settle();
+        // GPUI can read a release before the server has sent it here, and no later key may bring it.
+        if self.log.down != Keycodes::default() {
+            self.sync()?;
+            self.log.settle();
+        }
         Ok(())
     }
 
