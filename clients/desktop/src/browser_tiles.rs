@@ -25,8 +25,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[path = "browser_find.rs"]
 mod browser_find;
-#[path = "browser_inspector.rs"]
-mod browser_inspector;
 
 const STREAMS: usize = 4;
 /// The slots after the host's streams are for the HTML tiles and the video that run, and for those before

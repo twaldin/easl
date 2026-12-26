@@ -2108,12 +2108,6 @@ struct Question {
 mod browser_find_host;
 pub(super) use browser_find_host::Found;
 
-#[derive(Deserialize)]
-pub(super) struct Inspected {
-    pub(super) markup: String,
-    pub(super) styles: Vec<(String, String)>,
-}
-
 /// One open page.
 pub(super) struct Live {
     pub(super) page: Page,
@@ -2134,30 +2128,6 @@ pub(super) struct Live {
 }
 
 impl Live {
-    pub(super) async fn inspect(&self, point: [f64; 2]) -> Option<Inspected> {
-        const SCRIPT: &str = r#"([x, y]) => {
-          let element = document.elementFromPoint(x, y) ?? document.documentElement;
-          while (element?.contentDocument) {
-            const rect = element.getBoundingClientRect();
-            x -= rect.left + element.clientLeft;
-            y -= rect.top + element.clientTop;
-            const child = element.contentDocument.elementFromPoint(x, y);
-            if (!child) break;
-            element = child;
-          }
-          const style = element.ownerDocument.defaultView.getComputedStyle(element);
-          const fields = ['display', 'position', 'width', 'height', 'margin', 'padding', 'font-family',
-                          'font-size', 'color', 'background-color', 'border', 'overflow'];
-          const html = element.outerHTML;
-          return { markup: html.length <= 8192 ? html : html.slice(0, 8192) + '…',
-                   styles: fields.map(name => [name, style.getPropertyValue(name)]) };
-        }"#;
-        let expression = format!("({SCRIPT})({})", json!(point));
-        let value = self.eval(World::Ours, None, &expression, Run::Copy { awaits: false },
-            Instant::now() + Duration::from_secs(2)).await.ok()?;
-        serde_json::from_value(value).ok()
-    }
-
     /// `adopted` is of a page that the browser opened, which may have a document already.
     fn start(shared: &Arc<Shared>, profile: &Arc<Profile>, page: Page, opener: Option<String>, adopted: bool) -> Arc<Self> {
         let live = Arc::new(Self {

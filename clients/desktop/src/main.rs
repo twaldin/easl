@@ -261,10 +261,7 @@ fn main() -> ExitCode {
         // Quit once the window closes and the viewer's link has ended, with any relay it ran
         // killed and reaped, never before.
         cx.set_quit_mode(QuitMode::Explicit);
-        cx.on_window_closed(move |cx, closed| {
-            if closed != gpui::AnyWindowHandle::from(window).window_id() {
-                return;
-            }
+        cx.on_window_closed(move |cx, _| {
             let stopped = viewer.update(cx, Viewer::stop);
             #[cfg(unix)]
             let instance = instance.take();
