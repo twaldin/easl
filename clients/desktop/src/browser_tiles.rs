@@ -800,6 +800,16 @@ impl Browsers {
         true
     }
 
+    /// Loads the page of `object` again if this app draws it. False while it still loads, as it may have read some of its
+    /// files before they changed.
+    pub(super) fn load_again(&mut self, object: &BoardObject) -> bool {
+        if self.page(object).is_some_and(|page| page.loading) {
+            return false;
+        }
+        self.go(object, Go::Reload);
+        true
+    }
+
     /// Whether the page of a tile that this app draws has been there since before `saved`.
     pub(super) fn loaded_before(&self, object: &BoardObject, saved: SystemTime) -> bool {
         self.host.as_ref().zip(self.place.as_ref()).is_some_and(|(host, place)| host.loaded_before(place, &object.id, saved))

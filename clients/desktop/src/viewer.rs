@@ -5884,6 +5884,7 @@ impl Viewer {
         }
         self.miniatures.sleep(cx);
         self.kept.catch_up(window, cx);
+        files_in_view |= browsers.iter().any(|(object, _)| object.page.as_deref().is_some_and(|page| page.reloads));
         let watch_files = files_in_view && matches!(self.availability, Availability::Live) && self.picture.is_none();
         let browser_dialog = self.picture.is_none() && self.browsers.visible(&board.board, &browsers, window, cx);
         if matches!(self.availability, Availability::Live) && !board.closed {

@@ -171,7 +171,7 @@ pub struct CodeRef {
     pub sha: Option<String>,
 }
 
-/// What a user sets of a changes tile, or of a call graph.
+/// What a user sets of a changes tile, of a call graph, or of a browser tile.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReviewChange {
     /// The files marked as viewed, each with what its diff was then.
@@ -180,6 +180,10 @@ pub enum ReviewChange {
     Base(String),
     /// The nodes of a call graph that show one level more than the others.
     Expanded(Vec<String>),
+    /// Whose cookies and logins a page has: a name, or the ones that all tiles without one share.
+    Profile(Option<String>),
+    /// Whether a page is loaded again when the files behind it change.
+    Reload(bool),
 }
 
 #[derive(Debug, PartialEq)]
@@ -1526,6 +1530,8 @@ fn edit_request(
                     ReviewChange::Viewed(viewed) => serde_json::json!({"viewed": (!viewed.is_empty()).then_some(viewed)}),
                     ReviewChange::Base(base) => serde_json::json!({"base": base}),
                     ReviewChange::Expanded(nodes) => serde_json::json!({"expanded": nodes}),
+                    ReviewChange::Profile(name) => serde_json::json!({"profile": name}),
+                    ReviewChange::Reload(on) => serde_json::json!({"reloadOnChange": on.then_some(true)}),
                 },
             },
         ),

@@ -216,6 +216,8 @@ pub struct WebPage {
     pub url: String,
     /// The cookies and sign-ins that it has. None: the default ones.
     pub profile: Option<String>,
+    /// It is loaded again when the files behind it change.
+    pub reloads: bool,
     pub intent: Option<PageIntent>,
     /// The name of the machine that draws it.
     pub drawer: Option<String>,
@@ -802,6 +804,7 @@ impl<'de> Deserialize<'de> for BoardObject {
         let page = (kind == Kind::Browser).then(|| Box::new(WebPage {
             url: text(props.url).unwrap_or_default(),
             profile: text(props.profile).filter(|name| !name.trim().is_empty()),
+            reloads: parse(props.reload_on_change).unwrap_or_default(),
             intent: parse::<Intent>(props.url_intent).map(|intent| PageIntent {
                 url: intent.url,
                 rev: intent.rev,
@@ -1001,6 +1004,9 @@ struct Props<'a> {
     #[cfg(feature = "viewer")]
     #[serde(borrow)]
     profile: Option<&'a RawValue>,
+    #[cfg(feature = "viewer")]
+    #[serde(borrow, rename = "reloadOnChange")]
+    reload_on_change: Option<&'a RawValue>,
     #[cfg(feature = "viewer")]
     #[serde(borrow, rename = "urlIntent")]
     url_intent: Option<&'a RawValue>,

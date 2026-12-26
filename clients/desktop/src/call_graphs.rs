@@ -151,7 +151,7 @@ impl CallSource for Files {
     }
 
     async fn texts(&self, paths: &[String]) -> Result<Vec<Option<Arc<str>>>, String> {
-        let stamps = file_watch::stamps(&self.desk.host, paths.to_vec()).await.unwrap_or_default();
+        let (stamps, _) = file_watch::stamps(&self.desk.host, paths.to_vec()).await.unwrap_or_default();
         self.stamps.lock().unwrap().extend(paths.iter().cloned().zip(stamps));
         let output = self.run("read the files", TEXTS, &[], told(paths).as_bytes(), SYMBOLS).await?;
         parse_texts(&output, paths.len()).ok_or_else(|| "could not read the files on the board's host".into())

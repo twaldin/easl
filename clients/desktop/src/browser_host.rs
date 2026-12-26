@@ -170,7 +170,7 @@ pub(super) enum Ask {
     Return { board: BoardKey, closed: String, opener: String },
     /// Puts this on the system's clipboard.
     Clip(Clip),
-    /// Opens a link that is another app's.
+    /// Opens a link that is another app's, or that the user wants in their own browser.
     Open(String),
 }
 
@@ -2636,6 +2636,22 @@ impl Live {
             "menu" | "cursor" => {
                 let Some(output) = lock(&tab.show).local.as_ref().map(|local| local.output.clone()) else { return };
                 push(&output, if kind == "menu" { Output::Menu } else { Output::Cursor(value.as_str().unwrap_or_default().to_owned()) });
+            }
+            "elsewhere" => {
+                let url = value.as_str().unwrap_or_default();
+                if !matches!(&*scheme_of(url), "http" | "https") {
+                    return;
+                }
+                // Another machine's viewer opens no browser here.
+                match tab.asker() {
+                    Some(Asker::Local(..)) => if let Some(shared) = self.shared.upgrade() {
+                        let _ = shared.ask.try_send(Ask::Open(url.to_owned()));
+                    },
+                    Some(Asker::Stream(stream)) => {
+                        stream.notice(&SurfaceNotice { kind: "refused".into(), reason: Some("external link".into()), ..Default::default() });
+                    }
+                    None => {}
+                }
             }
             "title" => {
                 let title = {

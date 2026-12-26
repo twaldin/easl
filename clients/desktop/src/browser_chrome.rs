@@ -9,7 +9,7 @@ use crate::palette::{ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, 
 use crate::text_input::{self, Composition, Key, LINE, TextInput, Waiting, utf16_bytes};
 use easl_desktop::browser_surface::PageState;
 use easl_desktop::{
-    BoardObject, BrowserCommand, EditAction, Frame, Kind, TransportError, browser_call,
+    BoardObject, BrowserCommand, EditAction, Frame, Kind, ReviewChange, TransportError, browser_call,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Div, ElementInputHandler, Entity,
@@ -43,6 +43,8 @@ enum Destination {
     New(Frame, u64),
     /// For a new changes tile, or for the one that then compares with it.
     ReviewBranch(u64, Option<String>),
+    /// The name of a new profile for the tile.
+    Profile(u64, String),
     Tile { id: String, popup: bool },
 }
 
@@ -268,10 +270,10 @@ fn render_address(field: &Field, keyboard: &gpui::FocusHandle, cx: &Context<View
             &input.text,
             input.composing.composing(),
             true,
-            if matches!(field.target, Destination::ReviewBranch(..)) {
-                "Default branch"
-            } else {
-                "https://example.com"
+            match field.target {
+                Destination::ReviewBranch(..) => "Default branch",
+                Destination::Profile(..) => "Work",
+                Destination::New(..) | Destination::Tile { .. } => "https://example.com",
             },
         ))
         .child(
@@ -391,6 +393,7 @@ impl Viewer {
             .as_ref()
             .is_some_and(|field| match &field.target {
                 Destination::New(_, epoch) | Destination::ReviewBranch(epoch, _) => *epoch != scene.epoch,
+                Destination::Profile(epoch, id) => *epoch != scene.epoch || !has_browser(id),
                 Destination::Tile { id, .. } => !has_browser(id),
             })
         {
@@ -416,6 +419,22 @@ impl Viewer {
         if let Some(epoch) = self.review_epoch() {
             self.open_browser_field(Destination::ReviewBranch(epoch, tile), String::new(), window, cx);
         } else {
+            cx.notify();
+        }
+    }
+
+    /// Asks for the name of a profile that no tile has yet, and has the page of `tile` in it.
+    pub(super) fn new_profile(&mut self, tile: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) {
+            self.open_browser_field(Destination::Profile(epoch, tile), String::new(), window, cx);
+        }
+    }
+
+    /// Has the board keep what the user set of the page of `tile`.
+    pub(super) fn set_page(&mut self, tile: &str, change: ReviewChange, cx: &mut Context<Self>) {
+        if self.edit_scene().is_some() {
+            self.edits.queue_review(tile, change);
+            self.drain_edits();
             cx.notify();
         }
     }
@@ -534,18 +553,20 @@ impl Viewer {
                 return None;
             }
             let text = input.text.text();
-            if matches!(field.target, Destination::ReviewBranch(..)) {
-                Some(text.trim().to_owned())
-            } else {
-                address(text, matches!(field.target, Destination::New(..)))
+            match field.target {
+                Destination::ReviewBranch(..) => Some(text.trim().to_owned()),
+                Destination::Profile(..) => Some(text.trim().to_owned()).filter(|name| !name.is_empty()),
+                Destination::New(..) => address(text, true),
+                Destination::Tile { .. } => address(text, false),
             }
         });
         let Some(value) = value else {
-            if !matches!(field.target, Destination::ReviewBranch(..)) {
-                field.error = Some(INVALID_URL);
-                cx.notify();
-            }
-            return;
+            field.error = match field.target {
+                Destination::ReviewBranch(..) => return,
+                Destination::Profile(..) => Some("Enter a name."),
+                Destination::New(..) | Destination::Tile { .. } => Some(INVALID_URL),
+            };
+            return cx.notify();
         };
         let field = self.browser_chrome.field.take().unwrap();
         window.notify_text_input_changed(&self.keyboard);
@@ -562,6 +583,11 @@ impl Viewer {
             }
             Destination::Tile { id, .. } => {
                 self.run_browser_command(id, BrowserCommand::Navigate(value), cx)
+            }
+            Destination::Profile(epoch, tile) => {
+                if self.edit_scene().is_some_and(|scene| scene.epoch == epoch && !scene.closed) {
+                    self.set_page(&tile, ReviewChange::Profile(Some(value)), cx);
+                }
             }
             Destination::ReviewBranch(epoch, tile) => {
                 if self.edit_scene().is_some_and(|scene| scene.epoch == epoch && !scene.closed) {
@@ -675,10 +701,10 @@ impl Viewer {
                 .came(&mut input.text, id, text, keep.as_mut_slice());
             input.composing.moved(&input.text, keep);
             if heard.is_some_and(|heard| heard.full) {
-                field.error = Some(if matches!(field.target, Destination::ReviewBranch(..)) {
-                    "The ref is too long."
-                } else {
-                    "The URL is too long."
+                field.error = Some(match field.target {
+                    Destination::ReviewBranch(..) => "The ref is too long.",
+                    Destination::Profile(..) => "The name is too long.",
+                    Destination::New(..) | Destination::Tile { .. } => "The URL is too long.",
                 });
             }
             input.waiting.is_empty()
@@ -921,6 +947,7 @@ impl Viewer {
             Destination::Tile { popup: true, .. } => {
                 ("Browser Address", "Go", "Enter the page URL.")
             }
+            Destination::Profile(..) => ("New Profile", "Use Profile", "Its own cookies and logins."),
             Destination::ReviewBranch(_, None) => ("Review Branch", "Review", ""),
             Destination::ReviewBranch(_, Some(_)) => ("Compare With", "Compare", "A commit, branch, or tag."),
             _ => return None,
@@ -960,7 +987,7 @@ impl Viewer {
 mod tests {
     use super::super::browser_tiles::tests::{next_event, with_page};
     use super::*;
-    use easl_desktop::{EditOutcome, ReviewChange, Scene};
+    use easl_desktop::{EditOutcome, Scene};
     use gpui::{Modifiers, point};
     use serde_json::json;
 

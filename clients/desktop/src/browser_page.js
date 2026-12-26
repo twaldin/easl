@@ -57,6 +57,20 @@
     addEventListener('contextmenu', menuless);
   }, true);
 
+  // Alt opens a link in the user's own browser, where this one would download it.
+  const link = (event) => event.composedPath().find((el) => el instanceof Element && el.matches('a[href], area[href]'))?.href;
+  const elsewhere = (event) => {
+    const href = link(event);
+    if (!event.altKey || event.defaultPrevented || typeof href !== 'string' || !/^https?:/.test(href) || href.length > 8192) return;
+    event.preventDefault();
+    say('elsewhere', href);
+  };
+  addEventListener('click', (event) => {
+    if (!event.isTrusted || !event.altKey || event.ctrlKey || event.metaKey) return;
+    removeEventListener('click', elsewhere);
+    addEventListener('click', elsewhere);
+  }, true);
+
   // A menu of the browser is a window of its own, which no frame shows.
   let select = null, token = 0;
   const choices = (el) => [...el.options].map((option) => {

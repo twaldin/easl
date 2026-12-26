@@ -9,8 +9,10 @@ use super::icons;
 use super::menu::{Anchor, Does, Mark, Menu, Rows};
 use super::shortcuts_config::Action;
 use super::{BODY_ZOOM, CanvasHit, TILE_HEADER, Tool, Viewer, center, pixels, xy};
-use easl_desktop::{Arrow, BoardObject, DrawingChange, Fill, Kind, Opens, Shape, ShapeKind};
+use super::browser_verbs::is_served_here;
+use easl_desktop::{Arrow, BoardObject, DrawingChange, Fill, Kind, Opens, ReviewChange, Shape, ShapeKind};
 use gpui::{Context, Keystroke, MouseDownEvent, Pixels, Point, Window, point};
+use std::collections::BTreeSet;
 
 /// What the items depend on.
 #[derive(Default)]
@@ -47,6 +49,10 @@ struct Facts<'a> {
     attention: bool,
     /// The branch that a changes tile's branch goes into.
     default_branch: Option<&'a str>,
+    /// The profiles of the board's browser tiles.
+    profiles: BTreeSet<&'a str>,
+    /// The board's files are on this machine.
+    here: bool,
 }
 
 fn drawn_as(object: &BoardObject) -> (Option<&Shape>, Option<&Arrow>) {
@@ -190,6 +196,16 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
             if object.full_text().is_some_and(web) {
                 rows.add("Open in Browser", Does::OpenPage).icon(icons::EXTERNAL);
             }
+            if editable && let Some(page) = object.page.as_deref() {
+                rows.rule();
+                let name = page.profile.as_deref().map_or_else(|| "Profile".into(), |name| format!("Profile ({name})"));
+                rows.more(name, profiles(facts, object, page.profile.as_deref()));
+                if page.reloads || facts.here && (page.url.starts_with("file:") || is_served_here(&page.url)) {
+                    let (id, on) = (object.id.clone(), !page.reloads);
+                    rows.call("Reload When Files Change", move |viewer, _, cx| viewer.set_page(&id, ReviewChange::Reload(on), cx))
+                        .check(page.reloads);
+                }
+            }
         }
         Kind::Group => {
             rows.run(EnterGroup);
@@ -235,6 +251,21 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
         rows.rule();
         rows.run(LeaveTile);
     }
+}
+
+/// Whose cookies and logins the page of `object` can have, which has those of `now`.
+fn profiles(facts: &Facts<'_>, object: &BoardObject, now: Option<&str>) -> Rows {
+    let mut rows = Rows::default();
+    for name in std::iter::once(None).chain(facts.profiles.iter().copied().map(Some)) {
+        let (id, to) = (object.id.clone(), name.map(str::to_owned));
+        rows.call(name.unwrap_or("Default").to_owned(), move |viewer, _, cx| {
+            viewer.set_page(&id, ReviewChange::Profile(to.clone()), cx);
+        }).check(name == now);
+    }
+    rows.rule();
+    let id = object.id.clone();
+    rows.call("New Profile…", move |viewer, window, cx| viewer.new_profile(id.clone(), window, cx));
+    rows
 }
 
 /// What a changes tile can be compared with.
@@ -417,6 +448,8 @@ impl Viewer {
             entered: self.entered_group.is_some(),
             attention: !scene.attention().is_empty(),
             default_branch: one.and_then(|object| self.changes.default_branch(&object.id)),
+            profiles: scene.objects.iter().filter_map(|object| object.page.as_deref()?.profile.as_deref()).collect(),
+            here: self.connection.local(),
             selected,
         };
         let mut menu = Menu::new(menu(&facts), Anchor::Pointer(at), Asked::Context);

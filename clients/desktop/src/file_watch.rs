@@ -1,11 +1,13 @@
 //! Shows what an image or a code tile's file, or a call graph's files hold when they are saved again, and that they
-//! are gone. The host does not say so: while such a tile is in view in a window that shows, the viewer looks at the
-//! files' times and sizes, all of them at once.
+//! are gone, and loads a page of this machine again that is set so when what it is made of changes. The host does not
+//! say so: while such a tile is in view in a window that shows, the viewer looks at the files' times and sizes, all of
+//! them at once.
 
-use super::{Availability, Viewer, bodied, content_links::resolved, graph_body};
-use easl_desktop::{CodeHost, Kind, Link, media_file};
+use super::{Availability, Viewer, bodied, browser_verbs::is_served_here, content_links::resolved, graph_body};
+use crate::terminal::url_path;
+use easl_desktop::{CodeHost, Kind, Link, WebPage, media_file};
 use gpui::{Context, Task, Window};
-use std::{collections::{HashMap, hash_map::Entry}, time::Duration};
+use std::{collections::{HashMap, VecDeque, hash_map::Entry}, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 const EVERY: Duration = Duration::from_secs(2);
 /// Over SSH a look is a process on both ends.
@@ -47,18 +49,59 @@ impl FileWatch {
     }
 }
 
-pub(super) async fn stamps(host: &CodeHost, paths: Vec<String>) -> Option<Vec<String>> {
+/// What each of `paths` is now, and how long it took to look.
+pub(super) async fn stamps(host: &CodeHost, paths: Vec<String>) -> Option<(Vec<String>, Duration)> {
     if host.here() {
-        return Some(smol::unblock(move || paths.iter().map(|path| {
-            std::fs::metadata(path).ok()
-                .and_then(|file| Some(format!("{:?} {}", file.modified().ok()?, file.len())))
-                .unwrap_or_default()
-        }).collect()).await);
+        return Some(smol::unblock(move || {
+            let began = Instant::now();
+            let look = |path: &String| {
+                let file = fs::metadata(path).ok()?;
+                Some(if file.is_dir() { folder(path.into()) } else { format!("{:?} {}", file.modified().ok()?, file.len()) })
+            };
+            (paths.iter().map(|path| look(path).unwrap_or_default()).collect(), began.elapsed())
+        }).await);
     }
     let args: Vec<&str> = paths.iter().map(String::as_str).collect();
     let reply = host.run("look at files", SCRIPT, &args, &[], LINE * args.len(), Duration::from_secs(10)).await.ok()?;
     let lines: Vec<_> = std::str::from_utf8(&reply).ok()?.lines().map(str::to_owned).collect();
-    (lines.len() == paths.len()).then_some(lines)
+    (lines.len() == paths.len()).then_some((lines, Duration::ZERO))
+}
+
+/// The newest time of the files in `dir`, how many there are and how large, but for hidden ones and dependencies: those
+/// change all the time, and the page does not.
+/// shortcut: reads the time of each file at every look, so a large folder is looked at less often, and of the `MOST`
+/// nearest only; use the system's file events once that is too late or too few for someone.
+fn folder(dir: PathBuf) -> String {
+    const MOST: u64 = 200_000;
+    let (mut newest, mut count, mut size) = (None, 0, 0);
+    let mut dirs = VecDeque::from([dir]);
+    while let Some(dir) = dirs.pop_front().filter(|_| count < MOST) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if name.as_encoded_bytes().starts_with(b".") || name == "node_modules" {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(kind) if kind.is_dir() => dirs.push_back(entry.path()),
+                Ok(file) => {
+                    newest = newest.max(file.modified().ok());
+                    count += 1;
+                    size += file.len();
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    format!("{newest:?} {count} {size}")
+}
+
+/// The folder whose files are behind `page` of this machine: a file's own, else the board's, which the server serves.
+fn behind(page: &WebPage, root: &str) -> Option<String> {
+    let file = url_path(page.url.split(['?', '#']).next()?.as_bytes());
+    match file {
+        Some(file) => Some(Path::new(&*file).parent()?.to_str()?.to_owned()),
+        None => is_served_here(&page.url).then(|| root.to_owned()),
+    }
 }
 
 impl Viewer {
@@ -78,19 +121,23 @@ impl Viewer {
                 }) else { return };
                 let Some(host) = CodeHost::of(&link) else { return };
                 let paths = files.iter().map(|(_, path)| path.clone()).collect();
-                if let Some(stamps) = stamps(&host, paths).await {
+                let mut pause = if host.here() { EVERY } else { EVERY_REMOTE };
+                if let Some((stamps, took)) = stamps(&host, paths).await {
+                    pause = pause.max(took * 10);
                     let _ = this.update(cx, |viewer, cx| {
                         let (images, code, graphs) = (&mut viewer.images, &mut viewer.code, &mut viewer.graphs.calls);
+                        let (scene, browsers) = (&viewer.scene, &mut viewer.browsers);
                         let reread = |id: &str| {
                             graphs.again(id);
-                            images.reread(id) && code.reread(id)
+                            let page = scene.as_ref().and_then(|scene| scene.object(id)).filter(|object| object.page.is_some());
+                            images.reread(id) && code.reread(id) && page.is_none_or(|page| browsers.load_again(page))
                         };
                         if viewer.file_watch.changed(files, stamps, reread) {
                             cx.notify();
                         }
                     });
                 }
-                cx.background_executor().timer(if host.here() { EVERY } else { EVERY_REMOTE }).await;
+                cx.background_executor().timer(pause).await;
             }
         }));
     }
@@ -104,8 +151,10 @@ impl Viewer {
         let link = self.images.link.clone()?;
         let scene = self.scene.as_ref().filter(|scene| !scene.closed)?;
         let viewport = self.viewport(window);
+        let here = self.connection.local();
         let files: Vec<_> = scene.objects.iter()
-            .filter(|object| object.kind == Kind::Image || object.live_code_source || object.calls().is_some())
+            .filter(|object| object.kind == Kind::Image || object.live_code_source || object.calls().is_some()
+                || here && object.page.as_deref().is_some_and(|page| page.reloads))
             .filter(|object| object.drawable_frame().is_some_and(|frame| {
                 let frame = self.camera.screen_frame(frame);
                 bodied(frame, self.camera.zoom()) && graph_body(frame, self.camera.zoom()).intersects(viewport)
@@ -114,6 +163,7 @@ impl Viewer {
                 let paths: Vec<_> = match object.kind {
                     Kind::Diagram => object.calls().map_or_else(Vec::new, |calls| super::call_graphs::files(calls, &scene.root).collect()),
                     Kind::Code => vec![resolved(object.title(), &scene.root).into_owned()],
+                    Kind::Browser => object.page.as_deref().and_then(|page| behind(page, &scene.root)).into_iter().collect(),
                     _ => object.media_path.as_deref().and_then(media_file)
                         .map(|path| resolved(&path, &scene.root).into_owned()).into_iter().collect(),
                 };
@@ -164,5 +214,35 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], "");
         assert!(lines[1].ends_with(" 5"), "{out}");
+    }
+
+    #[test]
+    fn a_folder_is_another_once_a_file_in_it_is_but_for_what_no_page_is_made_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let file = dir.path().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write("css/a.css", "a");
+        let look = || folder(dir.path().into());
+        let first = look();
+        for name in [".git/index", "node_modules/x/a.js", "css/.a.css.swp"] {
+            write(name, "x");
+        }
+        assert_eq!(look(), first);
+        write("css/a.css", "ab");
+        let second = look();
+        assert_ne!(second, first);
+        write("b.html", "");
+        assert_ne!(look(), second);
+    }
+
+    #[test]
+    fn a_page_is_made_of_its_folder_or_of_what_the_board_serves() {
+        let page = |url: &str| WebPage { url: url.into(), ..WebPage::default() };
+        assert_eq!(behind(&page("file:///a%20b/c.html?x#y"), "/board").as_deref(), Some("/a b"));
+        assert_eq!(behind(&page("http://localhost:3000/x"), "/board").as_deref(), Some("/board"));
+        assert_eq!(behind(&page("https://example.com/"), "/board"), None);
     }
 }
