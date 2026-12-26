@@ -455,11 +455,11 @@ class Replay:
         tile = until(label, self.window.process, lambda: self.tile("changes", lambda p: p.get("base") == base))
 
         def notice(image):
-            left, top, right, _ = self.selected_tile(image, tile)
+            left, top, right, bottom = self.selected_tile(image, tile)
             require(any(rep.get("error", {}).get("message") == message
                         for rep in replies(self.wire, "changes.preview", tile["id"])),
                     f"host did not refuse the diff: {message}")
-            require(bright_pixels(image, (left + 8, top + 27, right - 8, top + 48)) >= 16,
+            require(bright_pixels(image, (left + 8, top + 27, right - 8, bottom - 8)) >= 16,
                     "no refusal text inside the Changes tile")
             return dict(notice=message)
 

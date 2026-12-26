@@ -1053,10 +1053,12 @@ def prove_fidelity(box, display, viewer, endpoint, receipt):
 
         def check(image):
             problems.clear()
-            # Only the open question has colors, and its ring.
+            # Only the open question has colors, and its ring, and the mark of the code tile whose file is not there.
             gray = image.crop((0, 0, window.width, window.canvas_height))
             x, y, w, h = tile("obj_ask")
             gray.paste(COLORS["body"], (x - 6, y - 6, x + w + 6, y + h + 6))
+            x, y, *_ = tile("obj_code")
+            gray.paste(COLORS["header"], (x + 4, y + 4, x + 28, y + TILE_HEADER - 2))
             if count := tinted(gray, (0, 0, *gray.size)):
                 problems.append(f"{count} canvas pixels are tinted")
 
@@ -12140,8 +12142,8 @@ os.execv(argv[0], argv)
                     window.xdo("mousemove", "--window", window.id, x + w // 2, y + TILE_HEADER // 2, "click", 1)
 
                 def check(image):
-                    require(bright_pixels(image, (x + w - 110, y + 4, x + w - 6, y + TILE_HEADER - 1)) >= 10,
-                            "no retry label ink in the terminal header")
+                    require(bright_pixels(image, (x + w // 2 - 40, y + h // 2, x + w // 2 + 40, y + h // 2 + 50)) >= 10,
+                            "no Retry at the middle of the terminal")
                     require(bright_pixels(image, (x + 3, y + TILE_HEADER, x + w - 3, y + TILE_HEADER + 75)) >= 80,
                             "no diagnostic line ink under the terminal header")
                     if selected:
