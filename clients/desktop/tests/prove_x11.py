@@ -4712,9 +4712,10 @@ CLIPBOARD_WAIT_S = 4.3
 # How long the viewer takes to hear that the clipboard never took a Cut's text, from an owner that never answers its
 # read back: the 2 s that a write has, with some margin.
 CUT_REFUSED_S = 2.8
-# One data worker, its X connection and its cancellation bell. The ownership watcher is already in the idle baseline.
+# One data worker, its X connection and its cancellation bell, and a thread that reads or writes a file at the same time
+# and ends by itself. The ownership watcher is already in the idle baseline.
 RAPID_PASTES = 16
-PASTE_HANDLES = (1, 2)
+PASTE_HANDLES = (2, 2)
 # What an idle viewer may take over and above its calm idle, in CPU ms and scheduling slices, per sample.
 IDLE_SLACK_MS = 3
 IDLE_SLACK_SLICES = 20
