@@ -263,6 +263,8 @@ fn render_address(field: &Field, keyboard: &gpui::FocusHandle, cx: &Context<View
     div()
         .relative()
         .size_full()
+        .flex()
+        .items_center()
         .min_w_0()
         .overflow_hidden()
         .cursor(CursorStyle::IBeam)
@@ -945,9 +947,9 @@ impl Viewer {
                 "Leave empty to open a blank page.",
             ),
             Destination::Tile { popup: true, .. } => {
-                ("Browser Address", "Go", "Enter the page URL.")
+                ("Browser Address", "Go", "")
             }
-            Destination::Profile(..) => ("New Profile", "Use Profile", "Its own cookies and logins."),
+            Destination::Profile(..) => ("New Profile", "Use Profile", ""),
             Destination::ReviewBranch(_, None) => ("Review Branch", "Review", ""),
             Destination::ReviewBranch(_, Some(_)) => ("Compare With", "Compare", "A commit, branch, or tag."),
             _ => return None,
