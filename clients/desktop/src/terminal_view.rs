@@ -1413,9 +1413,10 @@ impl Viewer {
         self.tool = super::Tool::Select;
         self.leave_tile(window, cx);
         self.terminals.early = Some((None, Vec::new()));
+        let cwd = self.board_tabs.worktree().map(|worktree| worktree.path.clone());
         let edit = self
             .edits
-            .author(epoch, EditAction::CreateTerminal { frame });
+            .author(epoch, EditAction::CreateTerminal { frame, cwd });
         self.send_edit(edit);
     }
 

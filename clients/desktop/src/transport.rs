@@ -105,6 +105,32 @@ pub struct OpenBoard {
     pub objects: Option<u64>,
 }
 
+/// A board that a folder opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub board: OpenBoard,
+    /// The worktree that the folder is in, if that is not the repository's main checkout, where its
+    /// board is.
+    pub worktree: Option<Worktree>,
+    /// The group that the board has for that worktree's branch.
+    pub region: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Worktree {
+    pub path: String,
+    /// None on a detached HEAD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+impl Worktree {
+    /// Its folder's name, which stays when its branch does not.
+    pub fn name(&self) -> &str {
+        self.path.trim_end_matches('/').rsplit('/').next().unwrap_or(&self.path)
+    }
+}
+
 /// A note whole, as `object.get` reads it: `board.get` lists only the start of a long note.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NoteText {
@@ -195,6 +221,8 @@ pub enum EditAction {
     },
     CreateTerminal {
         frame: Frame,
+        /// Absent, the host picks the directory.
+        cwd: Option<String>,
     },
     /// A terminal whose login shell runs `command`, an argument list, before it prompts.
     RunTerminal {
@@ -213,6 +241,8 @@ pub enum EditAction {
     CreateChanges {
         frame: Frame,
         base: String,
+        /// The checkout that it reviews, if not the board's own.
+        root: Option<String>,
     },
     CreateCode {
         frame: Frame,
@@ -276,6 +306,23 @@ pub enum EditAction {
     Restack(Vec<(String, u64, i64)>),
     Undo,
     Redo,
+    /// The board's latest change, whoever made it, on a host that keeps them ([`Scene::shared_undo`]).
+    Latest(LatestChange),
+}
+
+/// Which change of the board to take back, or with `redo` to make again.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct LatestChange {
+    #[serde(skip)]
+    pub redo: bool,
+    /// One made after this board revision.
+    pub after: u64,
+    /// One made by this board revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// The terminals that may end with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -299,23 +346,6 @@ pub enum ArrowEndpoint {
 
 /// A gesture at one board revision, including any group members the host moves or refits.
 #[derive(Debug, PartialEq)]
-    /// The board's latest change, whoever made it, on a host that keeps them ([`Scene::shared_undo`]).
-    Latest(LatestChange),
-}
-
-/// Which change of the board to take back, or with `redo` to make again.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct LatestChange {
-    #[serde(skip)]
-    pub redo: bool,
-    /// One made after this board revision.
-    pub after: u64,
-    /// One made by this board revision.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub until: Option<u64>,
-    /// The terminals that may end with it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub ends: Vec<String>,
 pub enum BatchEdit {
     Move { ids: Vec<String>, dx: f64, dy: f64 },
     Arrange { moves: Vec<(String, [f64; 2])> },
@@ -350,6 +380,19 @@ pub enum EditOutcome {
         retired: bool,
         kept: bool,
     },
+    /// What [`EditAction::Latest`] did, or None without such a change.
+    Latest(Option<LatestReplay>),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct LatestReplay {
+    /// What the change did, `moved 3 notes`, and who made it, if not this window.
+    pub did: String,
+    pub by: Option<String>,
+    /// How many of its objects stay as they are.
+    pub kept: usize,
+    /// The terminals that it would end, which nobody agreed to: nothing was replayed.
+    pub ends: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -373,19 +416,6 @@ pub enum BoardUpdate {
     Closed,
     Unavailable(TransportError),
     #[cfg(feature = "viewer")]
-    /// What [`EditAction::Latest`] did, or None without such a change.
-    Latest(Option<LatestReplay>),
-}
-
-#[derive(Debug, PartialEq)]
-pub struct LatestReplay {
-    /// What the change did, `moved 3 notes`, and who made it, if not this window.
-    pub did: String,
-    pub by: Option<String>,
-    /// How many of its objects stay as they are.
-    pub kept: usize,
-    /// The terminals that it would end, which nobody agreed to: nothing was replayed.
-    pub ends: Vec<String>,
     BrowserDrawers {
         board: String,
         drawers: Vec<(String, String)>,
@@ -1162,6 +1192,14 @@ fn edit_request(
     }
 
     #[derive(Serialize)]
+    struct Latest<'a> {
+        board: &'a str,
+        viewer: &'a str,
+        #[serde(flatten)]
+        change: &'a LatestChange,
+    }
+
+    #[derive(Serialize)]
     struct Move<'a> {
         #[serde(flatten)]
         replay: Replay<'a>,
@@ -1184,14 +1222,6 @@ fn edit_request(
         #[serde(rename = "requireLocation", skip_serializing_if = "Option::is_none")]
         require_location: Option<bool>,
     }
-    #[derive(Serialize)]
-    struct Latest<'a> {
-        board: &'a str,
-        viewer: &'a str,
-        #[serde(flatten)]
-        change: &'a LatestChange,
-    }
-
 
     #[derive(Serialize)]
     #[serde(untagged)]
@@ -1363,13 +1393,13 @@ fn edit_request(
                 overlap: "allow",
             },
         ),
-        EditAction::CreateTerminal { frame } => encode(
+        EditAction::CreateTerminal { frame, cwd } => encode(
             method,
             Create {
                 replay: params,
                 opening,
                 kind: "terminal",
-                props: BTreeMap::<&str, &str>::new(),
+                props: BTreeMap::from_iter(cwd.as_ref().map(|cwd| ("cwd", cwd))),
                 frame,
                 require_location: None,
             },
@@ -1388,20 +1418,16 @@ fn edit_request(
             }
             encode(method, Create { replay: params, opening, kind: "browser", props, frame, require_location: None })
         }
-        EditAction::CreateChanges { frame, base } => encode(
-            method,
-            Create {
-                replay: params,
-                opening,
-                kind: "changes",
-                props: serde_json::json!({
-                    "base": base,
-                    "title": if base == "HEAD" { "Changes" } else { "Branch Changes" },
-                }),
-                frame,
-                require_location: None,
-            },
-        ),
+        EditAction::CreateChanges { frame, base, root } => {
+            let mut props = serde_json::json!({
+                "base": base,
+                "title": if base == "HEAD" { "Changes" } else { "Branch Changes" },
+            });
+            if let Some(root) = root {
+                props["root"] = root.as_str().into();
+            }
+            encode(method, Create { replay: params, opening, kind: "changes", props, frame, require_location: None })
+        }
         EditAction::CreateCode {
             frame,
             path,
@@ -1652,6 +1678,7 @@ fn edit_request(
         }
         EditAction::Restack(_) => unreachable!("restacking writes each layer separately"),
         EditAction::Undo | EditAction::Redo => encode(method, params),
+        EditAction::Latest(change) => encode(method, Latest { board, viewer: &edit.viewer, change }),
     }
     .map_err(TransportError::Json)?;
     if line.len() >= MAX_REPLY_BYTES && matches!(&edit.action, EditAction::Batch { edit: BatchEdit::Paste { .. }, .. }) {
@@ -1671,7 +1698,6 @@ fn stack_request(
     (id, rev, z): &(String, u64, i64),
 ) -> Result<Vec<u8>, TransportError> {
     #[derive(Serialize)]
-        EditAction::Latest(change) => encode(method, Latest { board, viewer: &edit.viewer, change }),
     struct Stack<'a> {
         board: &'a str,
         opening: &'a str,
@@ -1900,25 +1926,6 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
             };
         }
         EditAction::Restack(_) => unreachable!("restacking checks each layer separately"),
-        EditAction::Undo | EditAction::Redo => {}
-    }
-
-    fn replay_step<'de, D: serde::Deserializer<'de>>(
-        de: D,
-    ) -> Result<Option<NonZeroU64>, D::Error> {
-        NonZeroU64::deserialize(de).map(Some)
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Replayed<'a> {
-        #[serde(default, deserialize_with = "replay_step")]
-        step: Option<NonZeroU64>,
-        pushed: bool,
-        #[serde(default)]
-        retired: bool,
-        #[serde(borrow)]
-        changed: Vec<&'a RawValue>,
         EditAction::Latest(change) => {
             #[derive(Deserialize)]
             struct Replayed<'a> {
@@ -1940,6 +1947,25 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
                 did, by, kept: kept.len(), ends: ends.into_iter().map(|id| id.0.into_owned()).collect(),
             })));
         }
+        EditAction::Undo | EditAction::Redo => {}
+    }
+
+    fn replay_step<'de, D: serde::Deserializer<'de>>(
+        de: D,
+    ) -> Result<Option<NonZeroU64>, D::Error> {
+        NonZeroU64::deserialize(de).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Replayed<'a> {
+        #[serde(default, deserialize_with = "replay_step")]
+        step: Option<NonZeroU64>,
+        pushed: bool,
+        #[serde(default)]
+        retired: bool,
+        #[serde(borrow)]
+        changed: Vec<&'a RawValue>,
         #[serde(borrow)]
         deleted: Vec<WireString<'a>>,
         #[serde(borrow)]
@@ -2113,25 +2139,6 @@ mod drawing_tests {
     use serde_json::json;
 
     #[test]
-    fn restyle_batches_guard_every_object_and_only_patch_the_edited_prop() {
-        let edit = Edit {
-            epoch: 2,
-            viewer: "v_drawing".into(),
-            step: 3,
-            action: EditAction::Batch {
-                rev: 20,
-                edit: BatchEdit::Restyle {
-                    changes: vec![
-                        ("obj_a".into(), 4, DrawingChange::Color(DrawingColor::Hex(0x00feaa))),
-                        ("obj_b".into(), 5, DrawingChange::Color(DrawingColor::Default)),
-                        ("obj_c".into(), 6, DrawingChange::Fill(Fill::Solid)),
-                        ("obj_d".into(), 7, DrawingChange::Fill(Fill::None)),
-                    ],
-                },
-            },
-        };
-        let (_, line) = edit_request(&edit, "brd_drawing", "open_current").unwrap();
-    #[test]
     fn the_latest_change_of_the_board_is_asked_for_within_revisions_and_named_by_its_maker() {
         let ask = |change| {
             let edit = Edit { epoch: 2, viewer: "vw_window".into(), step: 3, action: EditAction::Latest(change) };
@@ -2162,6 +2169,25 @@ mod drawing_tests {
         }
     }
 
+    #[test]
+    fn restyle_batches_guard_every_object_and_only_patch_the_edited_prop() {
+        let edit = Edit {
+            epoch: 2,
+            viewer: "v_drawing".into(),
+            step: 3,
+            action: EditAction::Batch {
+                rev: 20,
+                edit: BatchEdit::Restyle {
+                    changes: vec![
+                        ("obj_a".into(), 4, DrawingChange::Color(DrawingColor::Hex(0x00feaa))),
+                        ("obj_b".into(), 5, DrawingChange::Color(DrawingColor::Default)),
+                        ("obj_c".into(), 6, DrawingChange::Fill(Fill::Solid)),
+                        ("obj_d".into(), 7, DrawingChange::Fill(Fill::None)),
+                    ],
+                },
+            },
+        };
+        let (_, line) = edit_request(&edit, "brd_drawing", "open_current").unwrap();
         let request: Value = serde_json::from_slice(&line).unwrap();
         let op = |id, rev, props| json!({
             "method": "object.update",

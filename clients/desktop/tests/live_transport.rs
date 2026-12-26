@@ -2,7 +2,7 @@
 
 use easl_desktop::{
     Answer, Answered, Answers, BoardTarget, BoardUpdate, Closing, CodeLocation, Follower, Host, Link,
-    NoteText, OpenBoard, QuestionStep, Scene, Seen, TransportError, answer_channel, follow_board,
+    NoteText, OpenBoard, Opened, QuestionStep, Scene, Seen, TransportError, Worktree, answer_channel, follow_board,
 };
 use serde_json::{Value, json};
 use smol::{
@@ -1888,8 +1888,8 @@ fn a_new_board_opens_on_the_existing_link_but_selection_is_explicit() {
             "board": BOARD, "root": ROOT, "objects": 0
         }}))
         .await;
-        let board = opened.await.unwrap();
-        assert_eq!(board, open_board(BOARD, "New Board", Some(0)));
+        let Opened { board, worktree, region } = opened.await.unwrap();
+        assert_eq!((&board, worktree, region), (&open_board(BOARD, "New Board", Some(0)), None, None));
 
         let mut listed = Box::pin(host.list());
         assert!(future::poll_once(&mut listed).await.is_none());
@@ -1975,10 +1975,15 @@ fn restore_refusals_precede_selection_and_a_refused_open_can_be_retried() {
         peer.event("board.opened", OTHER).await;
         peer.event("object.updated", BOARD).await;
         peer.send(json!({"id": id, "ok": true, "result": {
-            "board": OTHER, "root": ROOT, "objects": 3
+            "board": OTHER, "root": ROOT, "objects": 3,
+            "worktree": {"path": "/scratch/fees", "main": false, "region": "obj_fees"}
         }}))
         .await;
-        assert_eq!(repaired.await.unwrap(), open_board(OTHER, "unreadable", Some(3)));
+        assert_eq!(repaired.await.unwrap(), Opened {
+            board: open_board(OTHER, "unreadable", Some(3)),
+            worktree: Some(Worktree { path: "/scratch/fees".into(), branch: None }),
+            region: Some("obj_fees".into()),
+        });
         peer.expect_get().await;
         peer.snapshot(BOARD, 2, false).await;
         assert_eq!(next_scene(&updates).await.revision, 2);
@@ -4059,6 +4064,7 @@ with socket.socket(socket.AF_UNIX) as stream:
                     action: EditAction::CreateChanges {
                         frame: Frame { x: 0., y: 0., w: 400., h: 250. },
                         base: base.into(),
+                        root: None,
                     },
                 }).unwrap();
                 let id = loop {

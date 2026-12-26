@@ -37,6 +37,6 @@ pub use transport::{ClipboardObject, PasteObject};
 pub use transport::{
     Answer, AnswerRequests, Answered, Answers, ArrowEndpoint, BatchEdit, BoardTarget, BoardUpdate, Closing,
     CodeLocation, CodeRef, ComposerReceipt, Drawing, DrawingChange, Edit, EditAction, EditOutcome,
-    Follower, Host, LatestChange, LatestReplay, Link, NoteText, OpenBoard, PromptLink, QuestionStep, Relay, ReviewChange, Seen, SeenReport, TransportError,
+    Follower, Host, LatestChange, LatestReplay, Link, NoteText, OpenBoard, Opened, PromptLink, QuestionStep, Relay, ReviewChange, Seen, SeenReport, TransportError, Worktree,
     answer_channel, decode_reply, encode_rpc, follow_board, read_reply, spawn_prompt, write_edits,
 };

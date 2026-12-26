@@ -53,10 +53,12 @@ const FILTERS: f64 = 400.;
 /// `props.viewed`: files marked as viewed, each with what its diff was then.
 pub(super) type Viewed = BTreeMap<String, String>;
 
-fn matching_review<'a>(scene: &'a Scene, base: &str) -> Option<(&'a str, Frame)> {
+fn matching_review<'a>(scene: &'a Scene, base: &str, checkout: Option<&str>) -> Option<(&'a str, Frame)> {
+    let checkout = checkout.unwrap_or(&scene.root);
     scene.on_board().find_map(|object| {
+        let root = object.file_root.as_deref().filter(|root| !matches!(*root, "" | ".")).unwrap_or(&scene.root);
         if object.review_base.as_deref() != Some(base)
-            || object.file_root.as_deref().is_some_and(|root| !matches!(root, "" | ".") && root != scene.root)
+            || root != checkout
             || object.archived()
         {
             return None;
@@ -81,7 +83,8 @@ impl Viewer {
         let Some(epoch) = self.review_epoch() else { return };
         let base = if base == "head" { "HEAD" } else { base };
         self.leave_tile(window, cx);
-        if let Some((id, frame)) = matching_review(self.scene.as_ref().unwrap(), base) {
+        let root = self.board_tabs.worktree().map(|worktree| worktree.path.clone());
+        if let Some((id, frame)) = matching_review(self.scene.as_ref().unwrap(), base, root.as_deref()) {
             let id = id.to_owned();
             self.edits.notice = None;
             self.show_link_target_in(&id, frame, self.navigation_viewport(window));
@@ -89,7 +92,7 @@ impl Viewer {
             return;
         }
         let frame = self.new_tile_frame([600., 380.], window);
-        let edit = self.edits.author(epoch, EditAction::CreateChanges { frame, base: base.to_owned() });
+        let edit = self.edits.author(epoch, EditAction::CreateChanges { frame, base: base.to_owned(), root });
         self.send_edit(edit);
     }
 }

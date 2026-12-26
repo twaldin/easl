@@ -1,7 +1,7 @@
 use super::{
     AnswerRequests, Answers, BoardTarget, BoardUpdate, ClipboardObject, Edit, EditAction, EditOutcome, Link, Listing,
-    NOTE_ID, NoteText, OpenBoard, READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString,
-    WriteReply, answer_channel, answer_request, check_line, decode_answered, decode_changes, decode_edit,
+    NOTE_ID, NoteText, OpenBoard, Opened, READ_LIMIT, REQUEST_ID, Reply, SEEN_ID, Seen, Submission, TransportError, WireString,
+    Worktree, WriteReply, answer_channel, answer_request, check_line, decode_answered, decode_changes, decode_edit,
     decode_clipboard_object, decode_note, decode_stack, edit_request, io_error,
     note_request, seen_request, stack_request,
 };
@@ -407,7 +407,7 @@ enum SeenReply {
 
 enum Command {
     List(Sender<Result<Vec<OpenBoard>, TransportError>>),
-    Open(String, WriteReply<OpenBoard>),
+    Open(String, WriteReply<Opened>),
     Close(u64, String, WriteReply<()>),
     Switch(OpenBoard, AnswerRequests),
     Note(u64, String, Sender<Result<NoteText, TransportError>>),
@@ -439,7 +439,7 @@ impl Host {
 
     /// Opens a board at `root` on the host, creating one there if none is saved. The link's
     /// selection is unchanged. A host refusal, including recovery information, is returned as is.
-    pub async fn open_board(&self, root: String) -> Result<OpenBoard, TransportError> {
+    pub async fn open_board(&self, root: String) -> Result<Opened, TransportError> {
         let (reply, opened) = WriteReply::channel();
         let _ = self.commands.send(Command::Open(root, reply)).await;
         opened.recv().await.unwrap_or(Err(TransportError::Unsent))
@@ -2569,13 +2569,28 @@ fn decode_boards(reply: Reply<'_>, discover: bool) -> Result<BoardListing, Trans
     Ok(BoardListing { boards, refused })
 }
 
-fn decode_opened(reply: Reply<'_>, _: &str) -> Result<OpenBoard, TransportError> {
-    let opened: BoardInfo =
-        parse_object(reply.rpc_result(OPEN_ID)?.get().as_bytes()).map_err(TransportError::Json)?;
+fn decode_opened(reply: Reply<'_>, _: &str) -> Result<Opened, TransportError> {
+    #[derive(Deserialize)]
+    struct Visit {
+        worktree: Option<Checkout>,
+    }
+    #[derive(Deserialize)]
+    struct Checkout {
+        main: bool,
+        region: Option<String>,
+        #[serde(flatten)]
+        worktree: Worktree,
+    }
+
+    let result = reply.rpc_result(OPEN_ID)?.get().as_bytes();
+    let opened: BoardInfo = parse_object(result).map_err(TransportError::Json)?;
     if opened.board.is_empty() {
         return Err(TransportError::InvalidReply("missing opened board id"));
     }
-    Ok(opened.into_open_board())
+    let Visit { worktree } = parse_object(result).map_err(TransportError::Json)?;
+    let (worktree, region) = worktree.filter(|checkout| !checkout.main)
+        .map(|checkout| (checkout.worktree, checkout.region)).unzip();
+    Ok(Opened { board: opened.into_open_board(), worktree, region: region.flatten() })
 }
 
 fn decode_closed(reply: Reply<'_>, expected: &str) -> Result<(), TransportError> {

@@ -13,7 +13,7 @@ use super::notifications;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{HIGHLIGHT, INK, MUTED, RAISED, rgb};
-use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Scene, TransportError, WorkItem, follow_board_attention};
+use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Opened, Scene, TransportError, WorkItem, Worktree, follow_board_attention};
 use gpui::{
     Bounds, Context, Div, Keystroke, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Size, Task, Window, div,
     prelude::*, px,
@@ -78,6 +78,8 @@ struct Tab {
     key: BoardKey,
     host: Option<HostKey>,
     title: String,
+    /// The worktree of its repository that the user opened the board from.
+    worktree: Option<Worktree>,
     explicit: bool,
     attention: TabAttention,
     scope: Arc<Mutex<TabScope>>,
@@ -87,7 +89,7 @@ struct Tab {
 
 impl Tab {
     fn new(key: BoardKey, host: Option<HostKey>, title: String, explicit: bool) -> Self {
-        Self { key, host, title, explicit, attention: TabAttention::default(), scope: Arc::default(), watch: None, last: None }
+        Self { key, host, title, worktree: None, explicit, attention: TabAttention::default(), scope: Arc::default(), watch: None, last: None }
     }
 
     fn listed(&self) -> BoardTarget {
@@ -409,12 +411,14 @@ struct SavedTab {
     host: HostKey,
     board: String,
     title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<Worktree>,
 }
 
 /// The host and the tabs of the last session, and where its board was.
 pub(super) struct Last {
     host: HostKey,
-    tabs: Vec<(BoardKey, HostKey, String)>,
+    tabs: Vec<(BoardKey, SavedTab)>,
     active: Option<usize>,
     view: Option<(u64, SavedViewport)>,
 }
@@ -426,12 +430,12 @@ impl Last {
         fs::File::open(dir.join(SESSION)).ok()?.take(SESSION_BYTES).read_to_end(&mut bytes).ok()?;
         let Session { host, tabs: saved, active: last } = serde_json::from_slice(&bytes).ok()?;
         let (mut tabs, mut active) = (Vec::with_capacity(saved.len()), None);
-        for (index, SavedTab { host, board, title }) in saved.into_iter().enumerate() {
-            let Ok(link) = host.build("") else { continue };
+        for (index, tab) in saved.into_iter().enumerate() {
+            let Ok(link) = tab.host.build("") else { continue };
             if last == Some(index) {
                 active = Some(tabs.len());
             }
-            tabs.push((BoardKey::new(link, board), host, title));
+            tabs.push((BoardKey::new(link, tab.board.clone()), tab));
         }
         let view = active.and_then(|index| {
             let id = tabs[index].0.viewport_id();
@@ -565,6 +569,8 @@ pub(super) struct BoardTabs {
     failures: u32,
     retry: Option<Task<()>>,
     pub(super) landing: Option<Task<()>>,
+    /// What the folder that the user opened is of the board that comes up next.
+    pub(super) visit: Option<Opened>,
 }
 
 impl BoardTabs {
@@ -588,7 +594,18 @@ impl BoardTabs {
             failures: 0,
             retry: None,
             landing: None,
+            visit: None,
         }
+    }
+
+    /// The worktree that the user opened the board from, where its new terminals start and what a
+    /// review shows, unless it is gone: a branch that is merged leaves its board behind.
+    pub(super) fn worktree(&mut self) -> Option<&Worktree> {
+        let tab = &mut self.tabs[self.active?];
+        if !matches!(tab.key.link, Link::Relay(_)) {
+            tab.worktree.take_if(|worktree| !Path::new(&worktree.path).is_dir());
+        }
+        tab.worktree.as_ref()
     }
 
     fn activate(&mut self, key: BoardKey, host: Option<HostKey>, title: String, explicit: bool) -> Option<Parked> {
@@ -614,7 +631,9 @@ impl BoardTabs {
 
     /// Puts back the tabs of the `last` session, and returns the board to open.
     pub(super) fn reopen(&mut self, last: Last) -> BoardTarget {
-        self.tabs = last.tabs.into_iter().map(|(key, host, title)| Tab::new(key, Some(host), title, false)).collect();
+        self.tabs = last.tabs.into_iter().map(|(key, SavedTab { host, title, worktree, .. })| Tab {
+            worktree, ..Tab::new(key, Some(host), title, false)
+        }).collect();
         self.active = last.active;
         self.first_view = last.view;
         self.reopening = true;
@@ -642,7 +661,9 @@ impl BoardTabs {
             if shown == Some(index) {
                 active = Some(tabs.len());
             }
-            tabs.push(SavedTab { host: host.clone(), board: tab.key.board.clone(), title: tab.title.clone() });
+            tabs.push(SavedTab {
+                host: host.clone(), board: tab.key.board.clone(), title: tab.title.clone(), worktree: tab.worktree.clone(),
+            });
         }
         let session = Session { host: host.clone(), tabs, active };
         if self.saved.as_ref() != Some(&session) {
@@ -868,14 +889,22 @@ impl Viewer {
                     let active = self.board_tabs.active == Some(index);
                     let needs = tab.attention.needs().filter(|items| !items.is_empty());
                     let key = (index < 9).then(|| if cfg!(target_os = "macos") { format!("⌘{}", index + 1) } else { format!("Ctrl+{}", index + 1) }.into());
-                    self.bar_tip(div().id(("board-tab", index)), tab.title.clone(), key).group("board-tab").relative()
-                        .flex_none().max_w(chrome.px(180.)).h(chrome.px(24.)).px_2().gap(px(6.)).rounded(control())
+                    let worktree = tab.worktree.as_ref();
+                    let tip = worktree.map_or_else(|| tab.title.clone(), |worktree| {
+                        format!("{} · {}", worktree.path, worktree.branch.as_deref().unwrap_or("detached HEAD"))
+                    });
+                    self.bar_tip(div().id(("board-tab", index)), tip, key).group("board-tab").relative()
+                        .flex_none().max_w(chrome.px(if worktree.is_some() { 260. } else { 180. })).h(chrome.px(24.)).px_2().gap(px(6.)).rounded(control())
                         .when(compact, |tab| tab.flex_1().min_w(chrome.px(54.)))
                         .flex().items_center().cursor_pointer().text_size(chrome.px(13.))
                         .text_color(rgb(if active { INK } else { MUTED }))
                         .when(active, |tab| tab.bg(rgb(RAISED)).font_weight(gpui::FontWeight::MEDIUM))
                         .hover(|tab| tab.bg(rgb(HIGHLIGHT)).text_color(rgb(INK)))
-                        .child(div().min_w_0().truncate().when(compact, |title| title.flex_1()).child(short_line(&tab.title)))
+                        .child(div().min_w_0().truncate().when(compact && worktree.is_none(), |title| title.flex_1()).child(short_line(&tab.title)))
+                        .children(worktree.map(|worktree| {
+                            div().min_w_0().truncate().when(compact, |name| name.flex_1())
+                                .text_color(rgb(MUTED)).font_weight(gpui::FontWeight::NORMAL).child(short_line(worktree.name()))
+                        }))
                         .children(needs.map(|items| {
                             div().flex_none().flex().items_center().gap_1().text_size(chrome.px(11.)).font_weight(gpui::FontWeight::NORMAL)
                                 .child(attention::dot(items[0].reason))
@@ -1384,6 +1413,8 @@ impl Viewer {
 
     fn finish_draining_board(&mut self, link: u64) {
         let mut board = self.board_tabs.draining.remove(&link).unwrap();
+        // Both counted this window's steps, and no step may be another's.
+        self.edits.count_from(&board.edits);
         // What the host did not take is still there when its board is.
         board.edits.texts.lost();
         let left = std::mem::take(&mut board.edits.texts.left);
@@ -1405,8 +1436,6 @@ impl Viewer {
             } else {
                 notice
             };
-        // Both counted this window's steps, and no step may be another's.
-        self.edits.count_from(&board.edits);
             self.edits.warn_stroke(notice);
         }
         drop(board.updates);
@@ -1469,6 +1498,7 @@ impl Viewer {
         let mut cached = None;
         let mut fitted = None;
         let mut viewport_id = None;
+        let visit = self.board_tabs.visit.take().filter(|visit| visit.board.id == scene.board);
         if let Some(live) = &self.live {
             let key = BoardKey::new(live.link().clone(), scene.board.clone());
             let title = if let BoardTarget::Listed(board) = &self.target {
@@ -1484,6 +1514,9 @@ impl Viewer {
                 (cached, fitted) = (parked.camera, parked.fitted);
                 self.answering.restore_drafts(parked.drafts);
                 self.edits.texts = parked.texts;
+            }
+            if let (Some(visit), Some(index)) = (&visit, self.board_tabs.active) {
+                self.board_tabs.tabs[index].worktree = visit.worktree.clone();
             }
             self.board_tabs.reopening = false;
             self.board_tabs.save_session(self.connection.host.as_ref(), self.board_tabs.active);
@@ -1504,6 +1537,9 @@ impl Viewer {
             (cached.is_none() && last.is_none())
                 .then(|| Fitted { shows: Shows::Work, view: SavedViewport::of(self.camera), viewport, room: None })
         });
+        if let Some(region) = visit.and_then(|visit| scene.object(&visit.region?)?.drawable_frame()) {
+            self.camera = super::nav_history::reveal(self.camera, region, self.clear_of_chrome_on(Some(scene), viewport));
+        }
         self.board_tabs.viewport = viewport_id.map(|id| Viewport { id, last: SavedViewport::of(self.camera) });
     }
 
@@ -1681,6 +1717,9 @@ mod tests {
                         let boards = ["a", "b", "c"].map(|name| json!({"board": format!("brd_{name}"), "title": name, "open": true}));
                         json!({"ok": true, "result": {"boards": boards}})
                     }
+                    "board.open" => json!({"ok": true, "result": {"board": "brd_c", "root": "/shop", "worktree": {
+                        "path": request["params"]["root"], "main": false, "branch": "feature/fees", "region": "obj",
+                    }}}),
                     _ => json!({"ok": false, "error": {"code": "not_found", "message": "Closed"}}),
                 };
                 reply["id"] = request["id"].clone();
@@ -1707,7 +1746,7 @@ mod tests {
         let host = HostKey::Local { socket: socket.to_owned() };
         let store = ViewportStore::new(dir.to_owned());
         let tabs = ["brd_a", "brd_b", "brd_c", "brd_d"].map(|board| SavedTab {
-            host: host.clone(), board: board.into(), title: board.to_uppercase(),
+            host: host.clone(), board: board.into(), title: board.to_uppercase(), worktree: None,
         });
         store.send.try_send(Write::Session(Session { host, tabs: tabs.into(), active: Some(1) })).unwrap();
         smol::block_on(store.stop());
@@ -1795,6 +1834,46 @@ mod tests {
         }, |viewer, _, _| viewer.board_tabs.tabs.len() > 1, |viewer| {
             assert_eq!(strip(viewer), (vec!["a", "b", "c"], Some("brd_a")));
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_of_a_worktree_opens_its_repositorys_board_at_its_region_and_names_it_while_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, folder) = (dir.path().join("s"), dir.path().join("fees"));
+        fs::create_dir(&folder).unwrap();
+        serve_boards(&socket, &[]);
+        let key = BoardKey { link: Link::Socket(socket.clone()), board: "brd_c".into() };
+        // The user left the board far from the region.
+        let view = SavedViewport { zoom: 0.5, offset: [-9000., 9000.] };
+        write_viewports(&dir.path().join(VIEWPORTS), HashMap::from([(key.viewport_id(), view)])).unwrap();
+        let worktree = Worktree { path: folder.to_str().unwrap().to_owned(), branch: Some("feature/fees".into()) };
+        let (mut asked, opened) = (false, worktree.clone());
+        with_reopened_in(dir.path(), &socket, move |viewer, window, cx| {
+            if viewer.scene.is_some() && !std::mem::replace(&mut asked, true) {
+                viewer.open_root(opened.path.clone(), false, cx);
+            }
+            viewer.scene.as_ref().is_some_and(|scene| scene.board == "brd_c") && {
+                let scene = viewer.scene.as_ref().unwrap();
+                let region = viewer.camera.screen_frame(scene.object("obj").unwrap().frame);
+                let view = viewer.viewport(window);
+                assert!(region.x >= view.x && region.x + region.w <= view.x + view.w, "{region:?} in {view:?}");
+                true
+            }
+        }, {
+            let worktree = worktree.clone();
+            move |viewer| {
+                assert_eq!(strip(viewer).0.len(), 4, "the board has one tab");
+                assert_eq!(viewer.board_tabs.worktree(), Some(&worktree));
+                viewer.board_tabs.active = Some(1);
+                assert_eq!(viewer.board_tabs.worktree(), None);
+                viewer.board_tabs.active = Some(2);
+                fs::remove_dir(&folder).unwrap();
+                assert_eq!(viewer.board_tabs.worktree(), None, "terminals can't start there any more");
+            }
+        });
+        let saved = Last::read(dir.path()).unwrap().tabs;
+        assert_eq!(saved.iter().map(|(_, tab)| tab.worktree.as_ref()).collect::<Vec<_>>(), [None, None, Some(&worktree), None]);
     }
 
     #[cfg(target_os = "linux")]

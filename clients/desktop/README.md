@@ -278,6 +278,8 @@ Use **+** in the board tab strip or press `b` to open the board picker. Click an
 - **Open Board** (Ctrl+Alt+O, or Option+Cmd+O on macOS) shows recent folders. Select one with ↑/↓ and Enter, type an absolute path or `~/folder`, or choose **Browse**. Choose a directory, not an exported JSON file. `board.open` creates a board if none exists.
 - **Close Board** closes the current board on the host for all viewers, so it asks first. It keeps terminal sessions and the saved board. If the host refuses, the app shows the reason. On success, the app shows the next open board or the empty host.
 
+A Git repository has one board, whichever of its worktrees or branches you open. Open a worktree's folder and the tab names it after the board, as in **shop fees**; point at the tab for its path and branch. New terminals start in that worktree, and **Review Changes** and **Review Branch** show it. If the board has a region for its branch, the view goes there. The tab keeps the worktree through a restart, until you open the main checkout or remove the worktree.
+
 The same commands are in **File**. **Close Window** (Shift+Cmd+W on macOS) closes the app window without closing the board on the host, as Ctrl+Q does.
 
 Ctrl+W (Cmd+W) with nothing selected closes the board's tab in this window alone. With tiles selected it [closes those](#close-tiles).
