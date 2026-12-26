@@ -1929,7 +1929,12 @@ mod tests {
             within(Duration::from_secs(5), engine.stop()).await.expect("stopping waits for the browser to answer");
             assert!(!private.exists());
             assert_eq!(std::fs::read_to_string(profile.join("cookies")).unwrap(), "signed in");
-            assert!(lock.try_lock().is_ok(), "the profile stays taken");
+            // A child that another test forks meanwhile holds the lock too, until it starts its program.
+            within(Duration::from_secs(5), async {
+                while lock.try_lock().is_err() {
+                    Timer::after(Duration::from_millis(10)).await;
+                }
+            }).await.expect("the profile stays taken");
         });
     }
 
