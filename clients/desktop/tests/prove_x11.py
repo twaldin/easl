@@ -12456,7 +12456,7 @@ def prove_large_images(box, stack, viewer, endpoint, reads, receipt):
             frame(window, receipt, f"images-large-{step}-tile-{i}", painted, started)
 
         with terminal_damage(window) as damage:
-            quiet(proc)
+            jump_faded(proc)
             damage()
             sample = idle(proc.pid, seconds=1)
             detail["idle"] = dict(sample, redraws=damage())
