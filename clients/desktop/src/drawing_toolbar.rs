@@ -1,7 +1,7 @@
 use super::{Action, ChromeTextSize, Frame, Tool, Viewer, app_menu, pixels};
 use super::app_menu::Asked;
 use super::icons::{self, Icon};
-use super::style::{self, control, INSET, floating, icon_button};
+use super::style::{self, control, INSET, floating_bar, icon_button};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, TILE, drawing_color, rgb};
 use easl_desktop::{DrawingChange, DrawingColor, DrawingStyle, Fill, Kind};
 use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, prelude::*, px, quad, size, transparent_black};
@@ -190,7 +190,7 @@ impl Viewer {
 
 /// A bar of buttons that takes every press on it.
 fn bar() -> Div {
-    floating(div()).size_full().flex().items_center().p(px(INSET))
+    floating_bar(div()).size_full().flex().items_center().p(px(INSET))
         .block_mouse_except_scroll()
         .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_: &MouseDownEvent, _, cx| cx.stop_propagation())

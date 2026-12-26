@@ -1,8 +1,7 @@
-use super::super::{Viewer, ZoomText, icons, style::floating, tile_frame::control, xy};
+use super::super::{Viewer, icons, style::TileFindBar, tile_frame::control, xy};
 use super::super::browser_host::{Found, Live};
-use crate::{palette::{INK, MUTED, SELECTED_TEXT, rgb}, settings};
 use easl_desktop::{BoardObject, Frame};
-use gpui::{Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, Stateful, Task, Window, div, prelude::*, px};
+use gpui::{Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, Stateful, Task, Window, prelude::*, px};
 use std::{sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -146,8 +145,7 @@ impl Viewer {
         }
         let top = super::body(frame, zoom)?.y - frame.y;
         let ticket = find.ticket;
-        let zoom = zoom as f32;
-        let size = |at: f32| px(at * zoom);
+        let bar = TileFindBar::new(frame.w, zoom);
         let press = |act: fn(&mut Viewer, &mut Context<Viewer>)| {
             cx.listener(move |viewer: &mut Viewer, event: &MouseDownEvent, _, cx| {
                 if viewer.browser_at(xy(event.position), false).is_some_and(|target| target.ticket == ticket) {
@@ -157,28 +155,13 @@ impl Viewer {
                 }
             })
         };
-        let button = |id: &str, icon, title: &str, act| {
-            control(id.to_owned().into(), icon, title.to_owned().into(), zoom, px(11.)).on_mouse_down(MouseButton::Left, press(act))
+        let button = |id: &'static str, icon, title: &'static str, act| {
+            control(id.into(), icon, title.into(), bar.zoom, px(11.)).on_mouse_down(MouseButton::Left, press(act))
         };
-        let wide = (frame.w as f32 / zoom - 16.).min(300.);
-        if wide < 150. { return None; }
-        let field = div().min_w_0().flex_1().flex().items_center().overflow_hidden()
-            .when(find.query.chars().count() as f32 * 7. > wide - 145., |field| field.justify_end())
-            .font_family(settings::mono());
-        let field = if find.query.is_empty() {
-            field.child("▏").child(div().text_color(rgb(MUTED)).child(ZoomText::new("Find", zoom)))
-        } else {
-            field.child(div().flex_none().when(find.replace, |text| text.bg(rgb(SELECTED_TEXT)))
-                .child(ZoomText::new(find.query.clone(), zoom)))
-                .when(!find.replace, |field| field.child("▏"))
-        };
-        Some(floating(div()).id("browser-find").occlude().absolute()
-            .top(px(top as f32) + size(4.)).right(size(8.)).w(size(wide)).h(size(30.))
-            .rounded(size(6.)).pl(size(10.)).pr(size(4.)).flex().items_center()
-            .font_family(settings::ui_font()).text_size(size(12.)).text_color(rgb(INK))
+        Some(bar.surface().id("browser-find").top(px(top as f32 + 4. * bar.zoom))
             .on_mouse_down(MouseButton::Left, press(|_, _| {}))
-            .child(field)
-            .child(div().flex_none().px(size(6.)).text_color(rgb(MUTED)).child(ZoomText::new(find.status(), zoom)))
+            .child(bar.field(&find.query, find.replace))
+            .child(bar.count(find.status()))
             .child(button("browser-find-previous", icons::UP, "Previous Match   Shift+Enter", |viewer, cx| viewer.step_browser_find(true, cx)))
             .child(button("browser-find-next", icons::DOWN, "Next Match   Enter", |viewer, cx| viewer.step_browser_find(false, cx)))
             .child(button("browser-find-close", icons::CLOSE, "Close   Esc", |viewer, _| viewer.browsers.find = None)))
