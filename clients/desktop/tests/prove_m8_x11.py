@@ -92,6 +92,8 @@ class Replay(m7.Replay):
             any(revision in line for line in reversed(self.log.read_text().splitlines())
                 if line.startswith("board.get loaded ")), f"no board.get with {revision.rstrip()}"))
         self.initial = {o["id"]: o for o in snapshot["objects"]}
+        # It has read it and may have yet to show it, and Home is about what it shows.
+        quiet(self.window.process)
         self.press("Home")
         quiet(self.window.process)
         try:
