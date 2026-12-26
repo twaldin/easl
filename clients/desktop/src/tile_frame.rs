@@ -3,9 +3,9 @@
 //! A title bar says what the tile is and how it does at the left, and more about it, quietly, at the
 //! right. Its controls lie over the right end while the pointer is there, so that nothing moves.
 use super::{
-    CardText, DETAIL, Viewer, ZoomText, drawing_toolbar::Tip, icons::{self, Icon}, pixels, terminal_view,
+    CardText, DETAIL, Handle, Viewer, ZoomText, drawing_toolbar::Tip, icons::{self, Icon}, pixels, terminal_view,
 };
-use crate::palette::{HEADER, HIGHLIGHT, MUTED, rgb};
+use crate::palette::{ACCENT, HEADER, HIGHLIGHT, MUTED, rgb};
 use easl_desktop::{BoardObject, Frame, Kind, ShapeKind};
 use gpui::{AnyElement, Context, Div, Pixels, SharedString, Stateful, div, prelude::*, px, relative};
 use std::borrow::Cow;
@@ -116,6 +116,23 @@ pub(super) fn ring(frame: Frame, radius: f64, color: u32) -> Div {
         .rounded(pixels(if radius > 0. { radius + 1. } else { 0. }))
         .border_2()
         .border_color(rgb(color))
+}
+
+/// The handles at the corners of the selected tile at `frame`, over its ring and under what covers it. A side
+/// resizes as well, which the pointer says there.
+pub(super) fn handles(frame: Frame) -> impl Iterator<Item = AnyElement> {
+    Handle::points(frame).filter(|(handle, _)| handle.corner()).map(|(_, [x, y])| {
+        div()
+            .absolute()
+            .left(pixels(x.round() - 4.))
+            .top(pixels(y.round() - 4.))
+            .size(px(8.))
+            .rounded(px(2.))
+            .bg(gpui::white())
+            .border_1()
+            .border_color(rgb(ACCENT))
+            .into_any_element()
+    })
 }
 
 impl Viewer {

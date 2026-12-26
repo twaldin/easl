@@ -78,6 +78,7 @@ Each version's section is its GitHub release's notes.
 - A copy of a tile in Easl Desktop, pasted or duplicated, goes into the next free place as a new tile does. It lay on top of the original.
 - The right-click menu of a Code tile in Easl Desktop has **Open Definition in New Tile**.
 - The Prompt in Easl Desktop shows the question of the agent that it writes to, and no other's.
+- The handles of a selected tile in Easl Desktop do not show over a tile that covers it, and a press there goes to that tile.
 
 ## 0.3.14
 

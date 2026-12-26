@@ -4376,6 +4376,14 @@ impl Viewer {
         self.edits.stroke_notice = None;
     }
 
+    /// Whether a tile that is over `object` covers `at` on screen, and the handle of `object` there.
+    fn covered(&self, scene: &Scene, object: &BoardObject, at: [f64; 2]) -> bool {
+        scene.objects.iter().rev().take_while(|over| over.id != object.id).any(|over| {
+            !drawing(&over.kind) && over.kind != Kind::Group
+                && over.drawable_frame().is_some_and(|frame| in_card(self.camera.screen_frame(frame), false, self.camera.zoom(), at))
+        })
+    }
+
     /// The object at `point` where the viewer draws it: moved by `preview`, a move commit's
     /// gesture until the host's snapshot has it.
     fn object_at<'a>(
@@ -4619,6 +4627,7 @@ impl Viewer {
             && !object.archived()
             && in_group_scope(members, &object.id)
             && let Some(handle) = Handle::at(self.camera.screen_frame(object.frame), position)
+            && !self.covered(scene, object, position)
         {
             return Some(Drag::Object(Gesture::new(
                 scene,
@@ -5376,7 +5385,7 @@ impl Viewer {
         let mut in_view = 0;
         let mut files_in_view = false;
         let mut graphs = Vec::new();
-        let (mut handles, mut aims) = (None, None);
+        let mut aims = None;
         let marquee = match &self.drag {
             Some(Drag::Marquee(pointer)) => pointer.bounds(viewport),
             _ => None,
@@ -5479,9 +5488,7 @@ impl Viewer {
             } else {
                 self.selection.contains(&object.id)
             };
-            if is_selected && resize && resizable(object) {
-                handles = Some(frame);
-            }
+            let handles = is_selected && resize && resizable(object);
             in_view += usize::from(viewport.intersects(frame));
             if let Some(calls) = object.calls().filter(|_| self.picture.is_none() && viewport.intersects(frame)) {
                 files_in_view |= bodied(frame, zoom);
@@ -5572,6 +5579,9 @@ impl Viewer {
                     if is_selected {
                         overview.flush(&mut children);
                         children.push(tile_frame::ring(frame, corner, ACCENT).into_any_element());
+                    }
+                    if handles {
+                        children.extend(tile_frame::handles(frame));
                     }
                     continue;
                 }
@@ -5669,6 +5679,9 @@ impl Viewer {
                         overview.flush(&mut children);
                         children.push(text.into_any_element());
                     }
+                    if handles {
+                        children.extend(tile_frame::handles(frame));
+                    }
                     continue;
                 }
             }
@@ -5724,7 +5737,7 @@ impl Viewer {
                     Some(div())
                 } else {
                     body.map(|body| body.mt(pixels(self.text_bar(&object.id)))
-                        .when(is_selected && handles.is_some(), |body| body.cursor(gpui::CursorStyle::IBeam)))
+                        .when(handles, |body| body.cursor(gpui::CursorStyle::IBeam)))
                 };
                 if wanted && can_read_notes {
                     notes.push(object);
@@ -5814,6 +5827,9 @@ impl Viewer {
                 // Two versions of a text are to be chosen from, so no tile covers that.
                 let over = if self.edits.texts.split(&object.id) { &mut choices } else { &mut children };
                 over.extend(self.text_overlay(&object.id, frame, cx).map(IntoElement::into_any_element));
+                if handles {
+                    children.extend(tile_frame::handles(frame));
+                }
             }
         }
         overview.flush(&mut children);
@@ -5893,20 +5909,6 @@ impl Viewer {
         }
         scene = scene.children(self.callouts(board, index, preview, viewport, window, cx));
         scene = scene.children(self.far_name(board, viewport).filter(|_| self.picture.is_none()));
-        if let Some(frame) = handles {
-            // A side resizes as well, which the pointer says there.
-            scene = scene.children(Handle::points(frame).filter(|(handle, _)| handle.corner()).map(|(_, [x, y])| {
-                div()
-                    .absolute()
-                    .left(pixels(x.round() - 4.))
-                    .top(pixels(y.round() - 4.))
-                    .size(px(8.))
-                    .rounded(px(2.))
-                    .bg(gpui::white())
-                    .border_1()
-                    .border_color(rgb(ACCENT))
-            }));
-        }
         let bind = match &self.drag {
             Some(Drag::Aim(aim)) => self.aimed(board, aim, viewport).and_then(|(_, object)| object),
             Some(Drag::Draw(gesture)) => gesture.binds().and_then(|at| self.bind_at(board, at)),
