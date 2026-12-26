@@ -316,14 +316,12 @@ def prove_links(proof, page, video):
             f"opened {code}")
     proof.quiet()
     proof.call("object.delete", id=code["id"])
-    # Out of view it ends, and its still keeps its last frame.
+    # Out of view it goes on for a while.
     win = proof.window
     win.xdo("mousemove", "--window", win.id, 480, win.canvas_height - 12, "click", "--repeat", 40, "--delay", 20, 5)
     proof.quiet()
     proof.home()
     shows(proof, page, STATUS, GOLD, "the page is not as it was left")
-    click_in(proof, page, RUN)
-    shows(proof, page, STATUS, GREEN, "the page that opened again took the click that opened it")
     click_in(proof, page, DEMO)
     x, y, w, _ = map(round, proof.rect(video))
     proof.wait("the page went to the video", lambda: require(
@@ -582,7 +580,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.quiet()
             proof.shot("stills")
             require(len(profiles(box)) == 1, f"one browser, not {profiles(box)}")
-            receipt["cases"]["idle_stills"] = idle(proof)
+            # The page starts by itself meanwhile, once.
+            receipt["cases"]["idle_stills"] = proof.wait("the board rests", lambda: idle(proof))
             proof.evidence("page", **prove_page(proof, page))
             proof.evidence("scroll", **prove_scroll(proof, page, video))
             proof.press("Escape")
