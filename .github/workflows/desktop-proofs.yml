@@ -69,10 +69,9 @@ jobs:
           path: clients/desktop
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool xinput xclip x11-xkb-utils ffmpeg \
-            tesseract-ocr mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 dbus python3-pil python3-numpy
-          rustup toolchain install
-          rustup component add rust-analyzer rust-src
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool xinput xclip x11-utils x11-xkb-utils ffmpeg \
+            tesseract-ocr mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 dbus python3-pil python3-numpy sway xwayland
+          rustup component add --toolchain stable rust-analyzer rust-src
           # The proofs run in namespaces of their own, which Ubuntu keeps from programs without a profile.
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
           mkdir -p -m 1777 /tmp/.X11-unix
