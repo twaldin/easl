@@ -627,10 +627,11 @@ impl Browsers {
                     return;
                 }
             }
-            let _ = viewer.update_in(cx, |viewer, window, cx| {
+            let Ok(id) = viewer.update_in(cx, |viewer, window, cx| {
                 ended(viewer, window);
                 let browsers = &mut viewer.browsers;
                 let job = browsers.jobs[slot].as_mut().unwrap();
+                let id = job.id.clone();
                 let own = (LOCAL..OWN).contains(&slot);
                 let shown = if own { job.clear_picture(window) } else { job.set_aside(&mut browsers.last, window) };
                 if !own && job.input.is_some() {
@@ -647,14 +648,17 @@ impl Browsers {
                     viewer.sync_browser_dialog(window, cx);
                 }
                 if shown || dialog || notice {
-                    cx.notify();
+                    viewer.kept.redraw_tile(&id, cx);
                 }
-            });
+                id
+            }) else {
+                return;
+            };
             let _ = done.recv().await;
             let _ = viewer.update_in(cx, |viewer, _, cx| {
                 viewer.browsers.jobs[slot] = None;
                 if viewer.browsers.scope.is_some() {
-                    cx.notify();
+                    viewer.kept.redraw_tile(&id, cx);
                 }
             });
         })

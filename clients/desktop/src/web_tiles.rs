@@ -924,7 +924,7 @@ impl Viewer {
                 let _ = viewer.update_in(cx, |viewer, window, cx| {
                     viewer.web.resting = None;
                     viewer.warm_pages(viewer.viewport(window), window, cx);
-                    cx.notify();
+                    viewer.redraw(cx);
                 });
             }));
         } else if self.web.resting.is_none() {
