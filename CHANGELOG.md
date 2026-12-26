@@ -51,6 +51,7 @@ Each version's section is its GitHub release's notes.
 - A full board in Easl Desktop pans and zooms several times faster. It draws again only the tiles that changed and the one that you use, and shows the others as they were, sharp as soon as the zoom rests. Scrolling in one tile no longer draws all the others.
 - In Easl Desktop a drag right after the Shift+click that adds a note or a shape to the selection moves all that is selected. It opened the note's text before.
 - A board in Easl Desktop with hundreds of closed questions answers each key and each pan at once.
+- With large text, the sheet that connects Easl Desktop to a machine keeps its buttons and its list inside it in a small window.
 
 ## 0.3.14
 
