@@ -375,9 +375,10 @@ impl Document {
 }
 
 /// What of a note's Markdown a click is on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Hit {
-    Text(usize),
+    /// Its place in the Markdown, and how far below the top of the text the row is that shows it.
+    Text(usize, f32),
     /// The box of the task whose text starts here.
     Task(usize),
 }
@@ -399,6 +400,7 @@ impl Document {
             if at == 0 && block.marker.task.is_some() && (left - 24. ..left - 1.).contains(&x) {
                 return Hit::Task(block.at);
             }
+            let top = rows[at].slots.start as f32;
             let end = self.blocks[index..].iter().map(|next| next.at).find(|&next| next > block.at).unwrap_or(markdown.len());
             let source = &markdown[block.at..end];
             let place = if let Art::Table { cells, .. } = &rows[at].art {
@@ -407,18 +409,19 @@ impl Document {
                 let cell = &cells[column];
                 let line = source.lines().next().unwrap_or_default();
                 let Some(source) = rich::cells(line).and_then(|parts| parts.get(column).copied()) else {
-                    return Hit::Text(block.at + line.len());
+                    return Hit::Text(block.at + line.len(), top);
                 };
-                let y = y - rows[at].slots.start as f32;
+                let y = y - top;
                 let at = cell.rows.iter().position(|shown| shown.slots.end as f32 > y).unwrap_or(cell.rows.len().max(1) - 1);
                 offset_in(markdown, source).unwrap_or(block.at)
                     + place_in(source, &cell.rows, at, x - f32::from(cell.left), window)
             } else {
                 block.at + place_in(source, rows, at, x, window)
             };
-            return Hit::Text(place);
+            return Hit::Text(place, top);
         }
-        Hit::Text(markdown.trim_end_matches('\n').len())
+        let top = flow.rows.items.last().map_or(0, |last| last.slots.start);
+        Hit::Text(markdown.trim_end_matches('\n').len(), top as f32)
     }
 
     /// The first row of what the byte `at` of the Markdown is in.

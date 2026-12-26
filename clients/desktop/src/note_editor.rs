@@ -1118,7 +1118,7 @@ impl Viewer {
         let spot = (object.kind == Kind::Note && !self.notes.shows_all(&object.id)).then(|| {
             let layout = NoteLayout::new(self.camera.screen_frame(object.frame), self.camera.zoom(), object.content_zoom)?;
             match self.notes.hit(&object, layout, [layout.rows.x + 8., layout.rows.y + 1.], window)? {
-                Hit::Text(at) | Hit::Task(at) => Some(Spot { id: object.id.clone(), at, y: 0. }),
+                Hit::Text(at, _) | Hit::Task(at) => Some(Spot { id: object.id.clone(), at, y: 0. }),
             }
         }).flatten();
         if self.edit_text(&object, spot, window, cx) {
@@ -1437,10 +1437,8 @@ impl Viewer {
                 cx.notify();
                 true
             }
-            Some(Hit::Text(at)) => {
-                // The row under the pointer stays there.
-                let half = f64::from(Style::of(NoteKind::Prose).line) / 2.;
-                let y = ((position[1] - layout.rows.y) / layout.scale - half).max(0.) as f32;
+            Some(Hit::Text(at, y)) => {
+                // The row under the pointer stays where it is.
                 let spot = Spot { id: object.id.clone(), at, y };
                 if clicks == 2 && self.edit_text(&object, Some(spot.clone()), window, cx) {
                     if let Some(editor) = &mut self.edits.texts.open {

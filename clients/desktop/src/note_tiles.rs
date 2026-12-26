@@ -639,7 +639,10 @@ impl NoteTiles {
         let y = first as f64 + (y - layout.rows.y) / layout.scale;
         // The space beside the text is the tile's, whatever its content zoom.
         let x = (x - layout.rows.x - SIDE * layout.scale / object.content_zoom) / layout.scale;
-        Some(content.document.hit(markdown, content.width, &content.diagrams, [x as f32, y as f32], window))
+        Some(match content.document.hit(markdown, content.width, &content.diagrams, [x as f32, y as f32], window) {
+            Hit::Text(at, top) => Hit::Text(at, top - first as f32),
+            task => task,
+        })
     }
 
     /// The whole Markdown of `object`, if the board lists it or it was read.
