@@ -1,7 +1,7 @@
 //! Files that the user drops on the board or opens by a link or by name, each in a tile of its kind.
 
 use super::{
-    Viewer, browser_chrome::NEW_BROWSER, browser_host::Go, placement::{Near, free_slot, taken}, xy,
+    Viewer, browser_chrome::NEW_BROWSER, browser_host::Go, placement::{Near, free_slot, taken}, web_engine, xy,
 };
 use crate::terminal::url_path;
 pub(super) use easl_desktop::{Media, media};
@@ -274,9 +274,13 @@ impl Viewer {
 
     /// Shows the page at `url`: in the nearest tile that has it, which loads it again if it is of a file that was
     /// `saved` since, else in a new one, beside the tile `beside` if it is a link in one.
+    /// Where no browser can draw it in a tile, the system shows it.
     pub(super) fn open_web_page(
         &mut self, url: &str, saved: Option<SystemTime>, beside: Option<&str>, window: &mut Window, cx: &mut Context<Self>,
     ) {
+        if web_engine::find_browser().is_err() {
+            return cx.open_url(url);
+        }
         let Some(scene) = self.edit_scene().filter(|scene| !scene.closed) else {
             return self.say("Board editing is unavailable.", cx);
         };
@@ -353,6 +357,7 @@ mod tests {
         assert_eq!(dropped(root.to_str().unwrap(), &paths), [inside]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_page_shows_as_a_browser_does_only_where_that_is_safe() {
         let dir = tempfile::tempdir().unwrap();
