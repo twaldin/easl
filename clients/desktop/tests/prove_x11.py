@@ -3992,7 +3992,11 @@ def prove_answers_socket(box, viewer, easld, receipt):
         rows -= 1
         run.look("19-both-answers", rows)
 
-        # An ask the host cancelled first. The viewer is kept from the host's events, so it still shows it open.
+        # An ask the host cancelled first. The viewer is kept from the host's events, so it still shows it open. A read
+        # that an earlier event asked for would tell it, too.
+        until("the viewer has read the board", proc, lambda: require(
+            f"board.get loaded board={board} revision={rpc(endpoint, 'board.get', board=board)['revision']} "
+            in log.read_text(), "not yet"))
         wire.mute_events(True)
         rpc(endpoint, "object.update", id="obj_cancelled", props=dict(status="cancelled"))
         run.look("20-stale-view-still-shows-the-ask", rows)
