@@ -4706,9 +4706,10 @@ def case_closed_six(s):
 
 CLIPBOARD_TEXT = "pasted words"
 # While the clipboard's owner stalls, a paste must leave the window's keys alone; GPUI's own X11 read holds them for 4 s.
-# Esc is timed to the first capture that shows it, and each capture and its check take a few hundred ms. Quit is timed
-# after xdotool returns until the viewer exits, with no capture in the way. A quit that waits for the owner takes
-# seconds; one that does not takes some 30 ms, and several times that on a busy machine.
+# Esc is timed to the first capture that shows it, against one with no paste waiting, as captures and their checks can
+# take a second on a slow machine. Quit is timed after xdotool returns until the viewer exits, with no capture in the
+# way. A quit that waits for the owner takes seconds; one that does not takes some 30 ms, and several times that on a
+# busy machine.
 STALLED_ESCAPE_MS = 1000
 STALLED_QUIT_MS = 500
 # How long the viewer's X11 read waits for the clipboard's owner, with some margin.
@@ -5441,7 +5442,7 @@ def case_paste(s):
     run.look("08-escape-while-the-owner-stalls", rows, focused=2, picked=-1, note=True, typing=False)
     calm, stalled = (frames[f"{s.name}-{name}"]["first_verified_capture_ms"]
                      for name in ("06-escape", "08-escape-while-the-owner-stalls"))
-    require(stalled < STALLED_ESCAPE_MS * load_factor(), f"Esc took {stalled} ms behind a stalled paste, against {calm} ms without")
+    require(stalled < calm + STALLED_ESCAPE_MS * load_factor(), f"Esc took {stalled} ms behind a stalled paste, against {calm} ms without")
     # Esc ended the stretch of typing that the paste was for, and its read with it. The owner goes on, and answers a
     # read whose window has gone, which xclip takes for an error and exits on: its text lands nowhere, and another owner
     # takes the clipboard. The note typed into again is the user's.
