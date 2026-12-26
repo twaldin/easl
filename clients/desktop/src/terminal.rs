@@ -252,7 +252,7 @@ struct Shared {
     wake: Sender<()>,
     finished: AtomicBool,
     preview: AtomicBool,
-    /// Some of the screen was drawn for another size than the emulator had.
+    /// Some of the screen was drawn for another size than the emulator had, or lines are missing.
     misdrawn: AtomicBool,
     paste_activity: Mutex<PasteActivity>,
     /// What the program put on the clipboard, for the UI thread to take.
@@ -285,6 +285,9 @@ impl Worker<'_> {
         if !bytes.is_empty() {
             state.parser.process(bytes);
             state.size.heard(Instant::now());
+            if state.parser.lacks_lines() {
+                self.shared.misdrawn.store(true, Ordering::Relaxed);
+            }
             copied = state.parser.take_copied();
         }
         if let Some(arrival) = &mut state.arrives {
