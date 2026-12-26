@@ -539,6 +539,8 @@ impl ViewportStore {
 pub(super) struct BoardTabs {
     tabs: Vec<Tab>,
     active: Option<usize>,
+    /// The tab that was asked for last while the view was on its way to another.
+    asked: Option<BoardKey>,
     scroll: ScrollHandle,
     compact_layout: Cell<Option<(Pixels, ChromeTextSize)>>,
     parked: HashMap<BoardKey, Parked>,
@@ -563,6 +565,7 @@ impl BoardTabs {
         Self {
             tabs: Vec::new(),
             active: None,
+            asked: None,
             scroll: ScrollHandle::new(),
             compact_layout: Cell::default(),
             parked: HashMap::new(),
@@ -1232,11 +1235,26 @@ impl Viewer {
         true
     }
 
-    fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.board_tabs.active == Some(index) || !self.can_change_tab() {
+    /// Goes to the tab that was asked for on the way to the one that is there now.
+    pub(super) fn follow_asked_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_tab() {
             return;
         }
+        let Some(asked) = self.board_tabs.asked.take() else { return };
+        if let Some(index) = self.board_tabs.tabs.iter().position(|tab| tab.key == asked) {
+            self.activate_tab(index, window, cx);
+        }
+    }
+
+    fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.board_tabs.tabs.get(index) else { return };
+        if !self.can_change_tab() {
+            self.board_tabs.asked = Some(tab.key.clone());
+            return;
+        }
+        if self.board_tabs.active == Some(index) {
+            return;
+        }
         let link = tab.key.link.clone();
         let host = tab.host.clone();
         let board = OpenBoard { id: tab.key.board.clone(), title: tab.title.clone(), objects: None };
@@ -1516,7 +1534,7 @@ impl Viewer {
     }
 
     pub(super) fn clear_active_tab(&mut self) {
-        self.board_tabs.active = None;
+        (self.board_tabs.active, self.board_tabs.asked) = (None, None);
     }
 
     pub(super) fn settle_board_answer(&mut self, key: Option<&BoardKey>, id: &str, outcome: Result<(), String>) -> bool {
@@ -1738,6 +1756,25 @@ mod tests {
             // A view that came later was lost if the window got its size in between.
             viewer.scene.is_some() && { assert_eq!(SavedViewport::of(viewer.camera), view); true }
         }, |_| {});
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn of_the_tabs_asked_for_during_a_switch_the_last_one_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        serve_boards(&socket, &[]);
+        let mut asked = false;
+        with_reopened_in(dir.path(), &socket, move |viewer, window, cx| {
+            let Some(board) = viewer.scene.as_ref().map(|scene| scene.board.clone()) else { return false };
+            if !asked {
+                asked = true;
+                for index in [0, 2, 3] {
+                    viewer.activate_tab(index, window, cx);
+                }
+            }
+            board == "brd_d" && viewer.can_change_tab()
+        }, |viewer| assert_eq!(strip(viewer).1, Some("brd_d")));
     }
 
     #[cfg(target_os = "linux")]

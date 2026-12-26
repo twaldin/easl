@@ -2622,6 +2622,7 @@ impl Viewer {
                                 return;
                             }
                         };
+                        viewer.follow_asked_tab(window, cx);
                         viewer.sync_attention_tabs(window, cx);
                         viewer.sync_work(cx);
                         viewer.resume_prompts(cx);
