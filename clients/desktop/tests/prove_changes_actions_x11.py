@@ -492,11 +492,12 @@ def prove_stale(proof, repo, tile, label):
     tile.click(first)
     proof.shot(f"{label}-before-stale", lambda im: {**tile.offers(first)(im), **tile.current(first)(im)})
     changed = numbered(*EDITS, extra=[(12, "an agent's line")])
-    # The viewer does not see that the file changed.
+    # The viewer does not see that the file changed until git refuses, and then reads it again itself.
     with held(proof, "for-each-ref"):
         repo.write(repo.root, "alpha.txt", changed)
         proof.press("s")
-        proof.shot(f"{label}-stale-refused", notice(proof, "File changed. Reloaded."))
+        proof.shot(f"{label}-stale-asked", tile.says(first, "Staging"))
+    proof.shot(f"{label}-stale-refused", notice(proof, "File changed. Reloaded."))
     repo.check(proof, f"{label}_stale", tree={"alpha.txt": changed})
     # The tile read the file again: the same key now stages what shows.
     proof.shot(f"{label}-reloaded", tile.offers(first))
