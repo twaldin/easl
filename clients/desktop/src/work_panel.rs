@@ -1330,7 +1330,7 @@ impl Viewer {
             }
         }
         let title = item.title.clone();
-        rows.call("Copy Title", move |viewer, _, cx| viewer.press_work(Default::default(), Button::Copy(title.clone().into()), cx));
+        rows.call("Copy Title", move |viewer, _, cx| viewer.press_work(Default::default(), Button::Copy(title.clone()), cx));
         rows
     }
 
