@@ -21,7 +21,7 @@ mod avoid;
 #[cfg(feature = "viewer")]
 mod note_block;
 #[cfg(feature = "viewer")]
-pub use note_block::{NoteBlock, NotePlace, note_place, source_lines};
+pub use note_block::{NoteBlock, NoteLines, NotePlace};
 
 #[derive(Debug, Deserialize)]
 pub struct BoardSnapshot {

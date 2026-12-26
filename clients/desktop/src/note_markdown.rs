@@ -6,7 +6,7 @@ use super::note_mermaid::{self, Diagram, Failure};
 use super::{content_links, file_open};
 use crate::settings;
 use crate::palette::{ACCENT, ADDED_SURFACE, BOARD, HAIRLINE, HIGHLIGHT, INK, MUTED, OUTLINE, PANEL, RAISED, REMOVED_SURFACE, TILE, is_gray, resolve, rgb};
-use easl_desktop::{FenceLine, Frame, MERMAID, NoteExcerpt, NoteKind, note_lines, source_lines};
+use easl_desktop::{FenceLine, Frame, MERMAID, NoteExcerpt, NoteKind, NoteLines, note_lines};
 use gpui::{
     ClickEvent, Context, Div, FontFeatures, FontWeight, HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
     Point, Role, SharedString, Window, div, prelude::*, px, };
@@ -455,20 +455,18 @@ impl Document {
         Hit::Text(markdown.trim_end_matches('\n').len(), top as f32)
     }
 
-    /// The line of `markdown`, counted from 1, that shows `y` pixels under its top in `rows`, which are
+    /// The one of `lines`, counted from 1, that shows `y` pixels under the top of `rows`, which are both
     /// this document's. The space over a block is the block's.
-    pub(super) fn line_at(&self, markdown: &str, rows: &[Row], y: f64) -> Option<usize> {
+    pub(super) fn line_at(&self, lines: &NoteLines, rows: &[Row], y: f64) -> Option<usize> {
         // The footer is of no block, and there is none if all that it follows shows nothing.
         let row = rows.get(rows.partition_point(|row| row.slots.end as f64 <= y)).filter(|row| y >= 0. && !row.is_footer())?;
-        let at = self.blocks[row.block].at;
-        Some(source_lines(markdown).take_while(|line| offset_in(markdown, line).is_some_and(|start| start <= at)).count())
+        Some(lines.holding(self.blocks[row.block].at))
     }
 
-    /// From where to where `lines` of `markdown` show in `rows`, which are this document's.
-    pub(super) fn span(&self, markdown: &str, rows: &[Row], lines: &RangeInclusive<usize>) -> Option<Range<usize>> {
-        let mut starts = source_lines(markdown).skip(lines.start() - 1).filter_map(|line| offset_in(markdown, line));
-        let start = starts.next()?;
-        let end = starts.nth(lines.end() - lines.start()).unwrap_or(markdown.len() + 1);
+    /// From where to where those of `lines` in `shown` show in `rows`, which are both this document's.
+    pub(super) fn span(&self, lines: &NoteLines, rows: &[Row], shown: &RangeInclusive<usize>) -> Option<Range<usize>> {
+        let start = lines.start(*shown.start())?;
+        let end = lines.start(shown.end() + 1).unwrap_or(usize::MAX);
         let [first, last] = [start, end].map(|at| {
             let block = self.blocks.partition_point(|block| block.at < at);
             rows.partition_point(|row| row.block < block && !row.is_footer())
@@ -2565,6 +2563,6 @@ mod tests {
         let document = Document::new(&markdown);
         let rows = document.wrap(200);
         assert!(rows.len() == 1 && rows[0].is_footer());
-        assert_eq!(document.line_at(&markdown, &rows, rows[0].slots.start as f64 + 1.), None);
+        assert_eq!(document.line_at(&NoteLines::new(&markdown, heads_table), &rows, rows[0].slots.start as f64 + 1.), None);
     }
 }

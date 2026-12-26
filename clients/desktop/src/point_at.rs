@@ -10,7 +10,7 @@ use super::note_tiles::Layout as NoteLayout;
 use super::{BODY_ZOOM, CanvasHit, IMAGE_CAPTION, Pointer, Viewer, composer, drawing, graph_body, in_card, marquee_hits, pixels, radius, xy};
 use crate::palette::{ACCENT, rgb, tint};
 use crate::terminal::Block;
-use easl_desktop::{BoardObject, Fill, Frame, Kind, Scene, ShapeKind, note_place};
+use easl_desktop::{BoardObject, Fill, Frame, Kind, NoteLines, Scene, ShapeKind};
 use gpui::{Context, Div, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, Window, div, prelude::*};
 use serde_json::Value;
 use smol::{channel::Receiver, future};
@@ -550,9 +550,9 @@ impl Viewer {
                 if self.edits.texts.typing(&tile.id).is_some() {
                     return None;
                 }
-                let (markdown, place) = self.notes.block_at(tile, layout, at)?;
+                let (markdown, lines, place) = self.notes.block_at(tile, layout, at)?;
                 let frame = self.notes.frame_of(tile, layout, &place.lines)?;
-                Some(Thing::lines(Mention::note(tile, markdown, &place), frame))
+                Some(Thing::lines(Mention::note(tile, markdown, lines, &place), frame))
             }
             Kind::Terminal => {
                 let (row, _) = self.terminal_row(tile, at)?;
@@ -664,7 +664,8 @@ impl Viewer {
             Kind::Note => {
                 let editor = self.edits.texts.typing(&object.id)?;
                 let markdown = editor.draft().0;
-                Some(Mention::note(object, markdown, &note_place(markdown, editor.line(), heads_table)?))
+                let lines = NoteLines::new(markdown, heads_table);
+                Some(Mention::note(object, markdown, &lines, &lines.place(editor.line())?))
             }
             Kind::Diagram => Some(Mention::node(object, self.picked_code()?.1, None)),
             Kind::Changes => {

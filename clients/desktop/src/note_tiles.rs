@@ -6,11 +6,12 @@ use super::note_markdown::{self, DiagramResult, DiagramState, Document, Hit, Row
 use super::note_style::{self, SIDE, TOP};
 use super::miniature::{Pen, Small, whole};
 use super::note_mermaid::{Renderer, Theme};
-use easl_desktop::{BoardObject, Frame, Kind, Link, NoteExcerpt, NoteKind, NotePlace, PreviewError, Scene, TransportError, note_excerpts, note_place, note_preview};
+use easl_desktop::{BoardObject, Frame, Kind, Link, NoteExcerpt, NoteKind, NoteLines, NotePlace, PreviewError, Scene, TransportError, note_excerpts, note_preview};
 use gpui::{Context, Div, Window, div, prelude::*};
 use smol::channel::{self, Receiver};
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
@@ -70,6 +71,8 @@ impl Layout {
 struct Content {
     /// The Markdown that the board does not list whole.
     whole: Option<Box<str>>,
+    /// The lines of its Markdown, from when one is first pointed at.
+    lines: OnceCell<NoteLines>,
     document: Arc<Document>,
     width: u16,
     /// The fonts that it is wrapped for.
@@ -94,7 +97,12 @@ impl Content {
         let diagrams = document.diagrams(width).map(|_| DiagramState::Source).collect();
         let fonts = note_style::widths().version;
         let quotes = document.quotes();
-        Self { whole: None, document: Arc::new(document), width, fonts, rows, diagrams, quotes, quoted: false, rendering: None }
+        Self { whole: None, lines: OnceCell::new(), document: Arc::new(document), width, fonts, rows, diagrams, quotes, quoted: false, rendering: None }
+    }
+
+    /// The lines of `markdown`, which this shows.
+    fn lines(&self, markdown: &str) -> &NoteLines {
+        self.lines.get_or_init(|| NoteLines::new(markdown, note_markdown::heads_table))
     }
 
     fn quote(&mut self, excerpts: &[Arc<NoteExcerpt>]) {
@@ -804,19 +812,23 @@ impl NoteTiles {
         })
     }
 
-    /// The block of `object` at `at` on screen, where `layout` shows it, with the Markdown that it is in.
-    pub(super) fn block_at<'a>(&'a self, object: &'a BoardObject, layout: Layout, at: [f64; 2]) -> Option<(&'a str, NotePlace)> {
+    /// The block of `object` at `at` on screen, where `layout` shows it, with the Markdown that it is in and
+    /// the lines of that.
+    pub(super) fn block_at<'a>(
+        &'a self, object: &'a BoardObject, layout: Layout, at: [f64; 2],
+    ) -> Option<(&'a str, &'a NoteLines, NotePlace)> {
         let (content, markdown) = self.shown(object).filter(|_| layout.rows.contains(at))?;
         let y = self.entries[&object.id].offset.floor() + (at[1] - layout.rows.y) / layout.scale;
-        let line = content.document.line_at(markdown, &content.rows, y)?;
-        Some((markdown, note_place(markdown, line, note_markdown::heads_table)?))
+        let lines = content.lines(markdown);
+        let line = content.document.line_at(lines, &content.rows, y)?;
+        Some((markdown, lines, lines.place(line)?))
     }
 
     /// Where of `lines` of its Markdown those that show are on screen.
     pub(super) fn frame_of(&self, object: &BoardObject, layout: Layout, lines: &RangeInclusive<usize>) -> Option<Frame> {
         const EDGE: f64 = 6.;
         let (content, markdown) = self.shown(object)?;
-        let span = content.document.span(markdown, &content.rows, lines)?;
+        let span = content.document.span(content.lines(markdown), &content.rows, lines)?;
         let first = self.entries[&object.id].offset.floor();
         let [top, bottom] = [span.start as f64 - 2., span.end as f64 + 2.]
             .map(|at| ((at - first) * layout.scale).clamp(0., layout.rows.h));
@@ -895,6 +907,7 @@ impl NoteTiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use easl_desktop::NoteBlock;
     use serde_json::json;
 
     fn scene(markdown: &str, count: usize, rev: u64, opening: &str) -> Scene {
@@ -1190,6 +1203,27 @@ mod tests {
         assert_eq!(rows(&tiles), before);
         tiles.prepare(note, layout(330., 80.));
         assert!(rows(&tiles).1 < before.1);
+    }
+
+    #[test]
+    fn the_lines_of_a_note_are_read_once_while_it_is_pointed_at_and_again_when_it_changed() {
+        let mut tiles = NoteTiles::default();
+        let bounds = layout(300., 300.);
+        let mut point = |markdown: &str, rev| {
+            let board = scene(markdown, 1, rev, "one");
+            let note = &board.objects[0];
+            tiles.sync(1, rev, Some(&board));
+            tiles.begin(1, board.objects.iter(), |_| true);
+            tiles.prepare(note, bounds);
+            let [first, again] = [30., 32.].map(|x| {
+                let (_, lines, place) = tiles.block_at(note, bounds, [bounds.rows.x + x, bounds.rows.y + 8.]).unwrap();
+                (std::ptr::from_ref(lines), place)
+            });
+            assert_eq!(first, again);
+            first.1.block
+        };
+        assert_eq!(point("One", 1), NoteBlock::Paragraph);
+        assert_eq!(point("# One", 2), NoteBlock::Heading);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use super::changes_actions::{DiffFile, DiffHunk, Line, Model};
 use super::{code_search, composer};
 use super::content_links::resolved;
 use super::note_markdown::{cell_texts, plain_text};
-use easl_desktop::{BoardObject, Frame, Kind, NodeCode, NoteBlock, NotePlace, Scene, source_lines};
+use easl_desktop::{BoardObject, Frame, Kind, NodeCode, NoteBlock, NoteLines, NotePlace, Scene};
 use crate::terminal::Command;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -237,8 +237,8 @@ impl Mention {
         })
     }
 
-    /// The block of the note `note` that is at `place` in its `markdown`.
-    pub(super) fn note(note: &BoardObject, markdown: &str, place: &NotePlace) -> Self {
+    /// The block of the note `note` that is at `place` in its `markdown`, which has `lines`.
+    pub(super) fn note(note: &BoardObject, markdown: &str, lines: &NoteLines, place: &NotePlace) -> Self {
         let (kind, noun) = match place.block {
             NoteBlock::Paragraph => ("paragraph", "paragraph"),
             NoteBlock::Item => ("item", "list item"),
@@ -247,10 +247,9 @@ impl Mention {
             NoteBlock::Code => ("code", "code block"),
             NoteBlock::Row => ("row", "table row"),
         };
-        let lines = |lines: &RangeInclusive<usize>| source_lines(markdown).skip(lines.start() - 1).take(lines.end() + 1 - lines.start());
         let headings: Vec<_> = place.headings.iter()
-            .map(|heading| plain_text(&lines(heading).collect::<Vec<_>>().join("\n")).unwrap_or_default()).collect();
-        let text = excerpt(&lines(&place.lines).collect::<Vec<_>>());
+            .map(|heading| plain_text(&lines.text(markdown, heading).collect::<Vec<_>>().join("\n")).unwrap_or_default()).collect();
+        let text = excerpt(lines.text(markdown, &place.lines));
         let summary = match place.block {
             NoteBlock::Row => cell_texts(&text).join(" · "),
             NoteBlock::Code => text.lines().skip(1).map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().to_owned(),
@@ -375,14 +374,16 @@ pub(super) fn symbol<'a>(path: &str, lines: &RangeInclusive<usize>, text: impl F
 }
 
 /// The lines of a block without the indent that all of them have: a mention carries a block, not a chapter.
-fn excerpt(lines: &[&str]) -> String {
+fn excerpt<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> String {
     const LINES: usize = 40;
     const CHARACTERS: usize = 2000;
     let indent = |line: &str| line.bytes().take_while(|byte| matches!(byte, b' ' | b'\t')).count();
-    let common = lines.iter().filter(|line| !line.trim().is_empty()).map(|line| indent(line)).min().unwrap_or(0);
+    // The lines can be all of a long note's, but one without an indent settles it.
+    let common = lines.clone().filter(|line| !line.trim().is_empty()).map(indent)
+        .try_fold(usize::MAX, |common, indent| (indent > 0).then(|| common.min(indent))).unwrap_or(0);
     let mut kept = String::new();
     let mut count = 0;
-    for (index, line) in lines.iter().take(LINES).enumerate() {
+    for (index, line) in lines.take(LINES).enumerate() {
         let line = &line[common.min(indent(line))..];
         let length = line.graphemes(true).take(CHARACTERS + 1).count();
         if count + length > CHARACTERS {
@@ -414,7 +415,6 @@ pub(super) fn clip(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use crate::viewer::note_markdown::heads_table;
-    use easl_desktop::note_place;
 
     fn scene(objects: Value) -> Scene {
         let snapshot = json!({"board": "brd_a", "root": "/repo", "revision": 1, "objects": objects});
@@ -423,7 +423,8 @@ mod tests {
 
     fn note(markdown: &str, line: usize) -> Mention {
         let scene = scene(json!([{"id": "obj_a", "type": "note", "rev": 1, "z": 0, "frame": {"x": 0, "y": 0, "w": 9, "h": 9}, "props": {"markdown": markdown}}]));
-        Mention::note(&scene.objects[0], markdown, &note_place(markdown, line, heads_table).unwrap())
+        let lines = NoteLines::new(markdown, heads_table);
+        Mention::note(&scene.objects[0], markdown, &lines, &lines.place(line).unwrap())
     }
 
     // The note, and what of it is mentioned, are those of easl.app's tests.
@@ -455,7 +456,7 @@ mod tests {
         assert!(section.target["text"].as_str().unwrap().starts_with("## Leads\n\n1. Session secret fallback"));
         assert_eq!((section.name.as_str(), section.detail.as_str()), ("Leads", audit));
         for line in [2, 5, 99] {
-            assert_eq!(note_place(AUDIT, line, heads_table), None, "line {line}");
+            assert_eq!(NoteLines::new(AUDIT, heads_table).place(line), None, "line {line}");
         }
 
         let escaped = "# a\\_b\n\n| key | value |\n|---|---|\n| max\\_depth | a \\| b |\n\nUse \\_\\_init\\_\\_ or `x\\_y`.";
