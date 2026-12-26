@@ -295,10 +295,15 @@ impl Action {
         matches!(self, Self::NewTerminal | Self::NewNote | Self::CloseTile)
     }
 
-    /// A chord that works beside the default one: the keys of a tile's zoom on a Mac, and those that
-    /// a terminal leaves to the app, so that they mean the same on the board.
+    /// A chord that works beside the default one: vim's keys for a step to another tile, the keys of a
+    /// tile's zoom on a Mac, and those that a terminal leaves to the app, so that they mean the same on
+    /// the board.
     fn second_binding(self) -> Option<Binding<&'static str>> {
         let (key, modifiers) = match self {
+            Self::StepLeft => ("h", PRIMARY_ALT),
+            Self::StepDown => ("j", PRIMARY_ALT),
+            Self::StepUp => ("k", PRIMARY_ALT),
+            Self::StepRight => ("l", PRIMARY_ALT),
             Self::ZoomContentIn => ("=", CONTROL_COMMAND),
             Self::ZoomContentOut => ("-", CONTROL_COMMAND),
             Self::ResetContentZoom => ("0", CONTROL_COMMAND),
@@ -307,7 +312,7 @@ impl Action {
             Self::CloseTile => ("w", PRIMARY_SHIFT),
             _ => return None,
         };
-        (!MAC).then_some(binding(key, modifiers))
+        (!MAC || self.walk_heading().is_some()).then_some(binding(key, modifiers))
     }
 
     fn validate(self, chord: Option<Binding<&str>>) -> Result<(), &'static str> {
@@ -370,7 +375,7 @@ impl Action {
             return Err("This shortcut is reserved for leaving a terminal.");
         }
         if system_reserved(key, m)
-            && !(self.walk_heading().is_some() && self.default_binding() == chord)
+            && !(self.walk_heading().is_some() && [self.default_binding(), self.second_binding()].contains(&chord))
         {
             return Err("This keyboard shortcut is reserved by the system.");
         }
@@ -772,7 +777,10 @@ impl Shortcuts {
         let key = key_name(&stroke.key);
         let mut modifiers = event_modifiers(&key, stroke.modifiers, MAC);
         let key = bracket_key(&key, &mut modifiers);
-        let chord = binding(key, modifiers);
+        self.bound(binding(key, modifiers))
+    }
+
+    fn bound(&self, chord: Binding<&str>) -> Option<Action> {
         let find = |has: &dyn Fn(Action) -> bool| Action::ALL.iter().copied().find(|&action| has(action));
         find(&|action| assigned(self.overrides(), action) == Some(chord))
             .or_else(|| find(&|action| action.second_binding() == Some(chord) && self.is_default(action)))
@@ -808,7 +816,13 @@ impl Shortcuts {
     }
 
     pub(super) fn display(&self, action: Action) -> Option<String> {
-        assigned(self.overrides(), action).map(Binding::display)
+        let chord = assigned(self.overrides(), action)?.display();
+        // The keys of a step differ in the key alone.
+        let second = action.second_binding().filter(|&second| action.walk_heading().is_some() && self.bound(second) == Some(action));
+        Some(match second {
+            Some(second) if self.is_default(action) => format!("{chord} or {}", second.key.to_uppercase()),
+            _ => chord,
+        })
     }
 
     pub(crate) fn is_default(&self, action: Action) -> bool {
@@ -1041,8 +1055,7 @@ impl Shortcuts {
                             ].map(|(label, command)| control(label, false, command, cx).h(chrome.px(24.)).px_2().text_size(chrome.px(12.))))
                     }))
                     .child(hint(
-                        assigned(self.overrides(), action)
-                            .map_or_else(|| "None".into(), Binding::display),
+                        self.display(action).unwrap_or_else(|| "None".into()),
                         chrome,
                     ))
                     .when(action == Action::Address, |row| row.child(hint("Fixed", chrome)));

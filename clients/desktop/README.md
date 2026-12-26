@@ -294,6 +294,7 @@ Open **Easl ▸ Settings…** to record, clear, or reset a binding. If two actio
 | File | Review Changes | Shift+Primary+R |
 | File | Review Branch | Ctrl+Alt+Cmd+R on macOS, Ctrl+Alt+Super+R on Linux, Ctrl+Alt+Win+R on Windows |
 | File | New HTML Tile | Shift+Primary+H |
+| View | Step Left, Step Down, Step Up, Step Right | Ctrl+Alt+←, ↓, ↑, → or Ctrl+Alt+H, J, K, L; Cmd+Option on macOS |
 | View | Hide Board Chrome | Ctrl+Alt+Y on Linux, Alt+Primary+T on macOS and Windows |
 | View | Increase, Decrease, Reset Chrome Text Size | Cmd+Option+=, Cmd+Option+−, Cmd+Option+0 on macOS; unbound on Linux and Windows |
 | Object | Zoom Content In, Zoom Content Out, Reset Content Zoom | Ctrl+Cmd+=, Ctrl+Cmd+−, Ctrl+Cmd+0 on macOS; Ctrl+Alt+=, Ctrl+Alt+−, Ctrl+Alt+0 on Linux and Windows, where Super or Win instead of Alt also works |
@@ -500,7 +501,7 @@ Multi-object moves and deletes, grouping, and ungrouping each use one undoable `
 
 ### Step through a board
 
-Press Ctrl+Alt+Arrow (Cmd+Option+Arrow on macOS), or choose **View ▸ Step Left**, **Step Right**, **Step Up**, or **Step Down**. Left and Right follow `next_step` arrows backward and forward. Step Right from a group starts its walkthrough. With nothing selected, it starts the walkthrough nearest the center of the view. At either end, the view stays put.
+Press Ctrl+Alt+Arrow, or Ctrl+Alt+H, J, K, or L for left, down, up, or right (Cmd+Option on macOS), from the board or from inside a tile, or choose **View ▸ Step Left**, **Step Right**, **Step Up**, or **Step Down**. Left and Right follow `next_step` arrows backward and forward. Step Right from a group starts its walkthrough. With nothing selected, it starts the walkthrough nearest the center of the view. At either end, the view stays put.
 
 Without a walkthrough in that direction, the step picks a tile by position and prefers tiles in the same row or column. The opposite arrow reverses a geometric step unless an authored edge or boundary takes priority. A step selects its destination and gives typing to a live terminal or browser that is ready. Back and Forward restore the selection without giving a tile typing.
 

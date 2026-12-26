@@ -168,6 +168,7 @@ impl Viewer {
         if self.dialogs().into_iter().any(|open| open) {
             return;
         }
+        self.finish_glide();
         if let Some(heading) = action.walk_heading() {
             self.step_walkthrough(heading, window, cx);
             return;

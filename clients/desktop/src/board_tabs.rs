@@ -1329,6 +1329,7 @@ impl Viewer {
     }
 
     fn park_board_state(&mut self) -> Option<Scene> {
+        self.finish_glide();
         self.save_board_viewport();
         self.leave_text();
         let mut texts = std::mem::take(&mut self.edits.texts);
@@ -1499,7 +1500,7 @@ impl Viewer {
 
     pub(super) fn save_board_viewport(&mut self) {
         let (Some(store), Some(viewport)) = (&self.board_tabs.store, &mut self.board_tabs.viewport) else { return };
-        let saved = SavedViewport::of(self.camera);
+        let saved = SavedViewport::of(self.glide.map_or(self.camera, |glide| glide.to));
         if saved != viewport.last && saved.valid() {
             // A movement during the async read wins over the disk copy.
             viewport.loading = false;

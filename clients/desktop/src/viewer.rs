@@ -330,6 +330,7 @@ pub(crate) struct Viewer {
     hovered_title: Option<String>,
     wheel_zoom: Option<tile_zoom::WheelZoom>,
     zoom_clamp: Option<(Instant, f64)>,
+    glide: Option<nav_history::Glide>,
     chrome_text: Option<ChromeTextSize>,
     diagonal_scroll: Option<bool>,
     lasso_selection: Option<bool>,
@@ -723,6 +724,7 @@ impl Viewer {
             wheel_zoom: None,
             menu_cursor: None,
             zoom_clamp: None,
+            glide: None,
             chrome_text: None,
             diagonal_scroll: None,
             lasso_selection: None,
@@ -3078,6 +3080,13 @@ impl Viewer {
         }
     }
 
+    /// What a key or a command does counts from where the last step leads.
+    pub(super) fn finish_glide(&mut self) {
+        if let Some(glide) = self.glide.take() {
+            glide.finish(&mut self.camera);
+        }
+    }
+
     fn step_walkthrough(
         &mut self,
         heading: walkthrough::Heading,
@@ -3124,6 +3133,7 @@ impl Viewer {
             return true;
         };
         self.terminals.cancel_scroll(&self.browsers);
+        self.glide = nav_history::Glide::new(self.camera, destination, viewport);
         self.navigation.jump(&mut self.camera, &mut self.selection, destination, &object.id, true);
         self.reconcile_group_selection();
         self.leave_tile(window, cx);
@@ -3454,6 +3464,7 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_glide();
         let Some(held) = self.held(event) else {
             if self.step_keys.contains(&StepKeyId::new(event.native_key_code, &event.keystroke.key))
                 || self.dialogs().into_iter().any(|open| open)
@@ -5667,6 +5678,13 @@ impl Render for Viewer {
                 window.request_animation_frame();
             }
         }
+        if let Some(glide) = &mut self.glide {
+            if glide.advance(&mut self.camera) {
+                window.request_animation_frame();
+            } else {
+                self.glide = None;
+            }
+        }
         self.save_board_viewport();
         self.settle_wheel_zoom();
         self.sync_terminals(viewport, window, cx);
@@ -5800,6 +5818,7 @@ impl Render for Viewer {
                 }
             }))
             .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, _| {
+                viewer.glide = None;
                 viewer.turn_to_panel(event, window);
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {

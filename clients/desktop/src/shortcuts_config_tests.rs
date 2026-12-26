@@ -368,9 +368,33 @@ fn existing_alt_arrow_binding_stays_with_its_command() {
     fs::write(config.path(), &original).unwrap();
     let shortcuts = config.open();
     assert_eq!(shortcuts.lookup(&stroke("right", PRIMARY_ALT)), Some(Action::Move));
-    assert_eq!(shortcuts.display(Action::StepRight), None);
+    assert_eq!(shortcuts.display(Action::StepRight).as_deref(), Some("Ctrl+Alt+L"));
     assert_eq!(shortcuts.lookup(&stroke("left", PRIMARY_ALT)), Some(Action::StepLeft));
     assert_eq!(fs::read(config.path()).unwrap(), original);
+}
+
+#[test]
+fn the_keys_of_vim_step_beside_the_arrows_unless_the_user_gave_them_away() {
+    let config = Config::new();
+    let shortcuts = config.open();
+    for (key, action, shown) in [
+        ("h", Action::StepLeft, if MAC { "⌥⌘← or H" } else { "Ctrl+Alt+← or H" }),
+        ("j", Action::StepDown, if MAC { "⌥⌘↓ or J" } else { "Ctrl+Alt+↓ or J" }),
+        ("k", Action::StepUp, if MAC { "⌥⌘↑ or K" } else { "Ctrl+Alt+↑ or K" }),
+        ("l", Action::StepRight, if MAC { "⌥⌘→ or L" } else { "Ctrl+Alt+→ or L" }),
+    ] {
+        assert_eq!(shortcuts.lookup(&stroke(key, PRIMARY_ALT)), Some(action));
+        assert_eq!(shortcuts.lookup_from_terminal(&stroke(key, PRIMARY_ALT)), Some(action));
+        assert_eq!(shortcuts.display(action).as_deref(), Some(shown));
+    }
+
+    fs::write(config.path(), serde_json::to_vec(&serde_json::json!({
+        "overrides": { "moveTool": binding("h", PRIMARY_ALT), "stepDown": binding("f9", PRIMARY) }
+    })).unwrap()).unwrap();
+    let shortcuts = config.open();
+    assert_eq!(shortcuts.lookup(&stroke("h", PRIMARY_ALT)), Some(Action::Move));
+    assert_eq!(shortcuts.display(Action::StepLeft).as_deref(), Some(if MAC { "⌥⌘←" } else { "Ctrl+Alt+←" }));
+    assert_eq!(shortcuts.lookup(&stroke("j", PRIMARY_ALT)), None);
 }
 
 #[test]

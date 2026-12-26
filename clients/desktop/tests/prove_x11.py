@@ -14951,13 +14951,8 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
                 require(not identical(image.crop(canvas), before_jump), "the camera has not moved")
                 return image
 
-            first_jump = until("first changed frame after the offscreen step", proc, changed, interval=.002)
-            dock_top = prompt_dock_top(first_jump, window.canvas_height)
-            stop = centered(last, dock_top)
-            receipt["walkthrough"]["first_offscreen_frame"] = {
-                **selection(first_jump, stop), **walkthrough_stop_pixels(first_jump, stop, dock_top),
-            }
-            first_jump.save(box.out / "walkthrough-first-offscreen-frame.png")
+            until("first changed frame after the offscreen step", proc, changed, interval=.002).save(
+                box.out / "walkthrough-first-offscreen-frame.png")
         end = look("authored-arrow-goes-left", last)
         press("ctrl+alt+Right")
         look("last-step-ignores-caption", last, notice_after=end)
@@ -14977,9 +14972,10 @@ def prove_walkthrough(box, viewer, easld, receipt, save):
         receipt["walkthrough"]["browser_keys"] = sorted(page_keys())
 
         moves = (("Down", below), ("Right", across), ("Left", below), ("Up", entry))
-        for direction, tile in moves:
-            press(f"ctrl+alt+{direction}")
-            look(f"key-{direction.lower()}-{tile}", tile, typing=None if tile == entry else False)
+        for keys in (("Down", "Right", "Left", "Up"), ("j", "l", "h", "k")):
+            for key, (_, tile) in zip(keys, moves):
+                press(f"ctrl+alt+{key}")
+                look(f"key-{key.lower()}-{tile}", tile, typing=None if tile == entry else False)
         for index, (direction, tile) in enumerate(moves):
             act(*move, 166, window.height - 10, "click", 1)
             if index == 0:
