@@ -26,7 +26,8 @@ CHROME = "google-chrome|google-chrome-stable|chromium|chromium-browser"
 # The programs that a proof needs past those that all of them do; `|` is between ones of which either will do.
 NEEDS = {"x11:find-inspect": ["xdpyinfo"], "browser_host": ["bun", CHROME, "dbus-daemon"], "call_graphs": ["rust-analyzer"],
          "client_link": ["bun"], "code_nav": ["rust-analyzer"], "install": ["bun", "readelf"], "live_web": [CHROME],
-         "scroll": [CHROME], "m13": ["xinput"], "notifications": ["dbus-daemon"], "pictures": ["bun", CHROME]}
+         "scroll": [CHROME], "m13": ["xinput"], "notifications": ["dbus-daemon"], "pictures": ["bun", CHROME],
+         "point_at": [CHROME]}
 COMMON = ("Xvfb", "xauth", "xdotool", "setxkbmap", "ffmpeg", "xclip", "tesseract", "git")
 # No proof takes this long on a machine that has time for it.
 LIMIT_S = 600

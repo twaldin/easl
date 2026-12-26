@@ -13,16 +13,21 @@ use crate::terminal::Block;
 use easl_desktop::{BoardObject, Fill, Frame, Kind, Scene, ShapeKind, note_place};
 use gpui::{Context, Div, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, Window, div, prelude::*};
 use serde_json::Value;
-use smol::channel::Receiver;
+use smol::{channel::Receiver, future};
 use std::ops::{Range, RangeInclusive};
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::Duration;
 
 /// How long the chord is held over a pointer at rest before the outline shows: it is also the start of
 /// shortcuts, which should not flash it.
 const REST: Duration = Duration::from_millis(150);
+/// How long a page may take to say what is under the pointer before its whole tile has the outline.
+const SOON: Duration = Duration::from_millis(80);
 /// How soon a page that did not say what is under the pointer is asked again.
 const AGAIN: Duration = Duration::from_millis(250);
+/// How thick an outline is.
+const LINE: f64 = 2.;
 /// How far a pointer may be from a line that is drawn, and still be on it.
 const SLACK: f64 = 5.;
 
@@ -32,7 +37,20 @@ const ELEMENT: &str = include_str!("point_at.js");
 /// The keys that point: Ctrl+Alt, and on macOS, where shortcuts have those, Command with them.
 fn chord(modifiers: Modifiers) -> bool {
     let mac = cfg!(target_os = "macos");
-    modifiers.control && modifiers.alt && modifiers.platform == mac && (mac || !modifiers.shift)
+    modifiers.control && modifiers.alt && modifiers.platform == mac && (mac || !modifiers.shift) && !types()
+}
+
+/// Whether Ctrl and Alt are down only as AltGr is, which types a character: Windows reports it as both.
+#[cfg(windows)]
+fn types() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_RMENU};
+    // SAFETY: it reads the state of a key, and takes no pointer.
+    unsafe { GetKeyState(VK_RMENU.into()) < 0 }
+}
+
+#[cfg(not(windows))]
+fn types() -> bool {
+    false
 }
 
 /// Whether a page shows in a tile of this kind, with elements to name. A video is no more than itself.
@@ -46,6 +64,17 @@ struct Thing {
     /// Where it is on screen, and how round its corners are there.
     frame: Frame,
     radius: f64,
+}
+
+impl Thing {
+    /// Lines of a tile, or an element of its page. The outline is over and under them, not over their words.
+    fn lines(mention: Mention, frame: Frame) -> Self {
+        Self::known(Rc::new(mention), frame)
+    }
+
+    fn known(mention: Rc<Mention>, frame: Frame) -> Self {
+        Self { mention, frame: Frame { y: frame.y - LINE, h: frame.h + 2. * LINE, ..frame }, radius: 3. }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -64,6 +93,8 @@ enum Press {
     Area(Pointer),
     /// On this, while the pointer stays on it.
     Thing(Option<Rc<Mention>>),
+    /// On this page or terminal, which is asked what is there as the button comes up.
+    Inside(String),
 }
 
 #[derive(Default)]
@@ -208,9 +239,15 @@ impl Viewer {
         self.point.held = Held::Points;
         self.point_to(at, window, cx);
         let Some(scene) = &self.scene else { return false };
-        self.point.press = Some(match &self.point.thing {
-            None if self.point.look.is_none() => Press::Area(Pointer::new(at)),
-            thing => thing.as_ref().and_then(|thing| scene.object(thing.mention.tile())).and_then(|tile| {
+        let asked = self.tile_at(scene, at).filter(|tile| {
+            // A drawing over it is what the pointer is on.
+            self.point.thing.as_ref().is_none_or(|thing| thing.mention.tile() == tile.id)
+                && (paged(&tile.kind) || self.point.look.is_some())
+        });
+        self.point.press = Some(match (&self.point.thing, asked) {
+            (_, Some(tile)) => Press::Inside(tile.id.clone()),
+            (None, None) => Press::Area(Pointer::new(at)),
+            (thing, None) => thing.as_ref().and_then(|thing| scene.object(thing.mention.tile())).and_then(|tile| {
                 let first = self.code_line(tile, at)?;
                 Some(Press::Lines { tile: tile.id.clone(), first })
             }).unwrap_or_else(|| Press::Thing(thing.as_ref().map(|thing| thing.mention.clone()))),
@@ -245,18 +282,18 @@ impl Viewer {
             return false;
         }
         self.point_to(at, window, cx);
-        let mention = match self.point.press.take() {
-            Some(Press::Thing(mention)) => mention,
-            _ => self.point.thing.as_ref().map(|thing| thing.mention.clone()),
+        let asked = match self.point.press.take() {
+            Some(Press::Thing(mention)) => mention.map(Asked::Known),
+            Some(Press::Inside(id)) => self.scene.as_ref()
+                .and_then(|scene| self.tile_at(scene, at).filter(|tile| tile.id == id))
+                .and_then(|tile| self.asked_at(tile, at)),
+            _ => self.point.thing.as_ref().map(|thing| Asked::Known(thing.mention.clone())),
         };
         if self.point.held == Held::No {
             self.point.thing = None;
         }
-        if let Some(mention) = mention {
-            // A page is asked again: a click also names the pixel of a picture that it is on.
-            let page = self.scene.as_ref().and_then(|scene| scene.object(mention.tile())).filter(|tile| paged(&tile.kind))
-                .and_then(|tile| self.asked_at(tile, at));
-            self.mention(page.unwrap_or(Asked::Known(mention)), cx);
+        if let Some(asked) = asked {
+            self.mention(asked, cx);
         }
         cx.notify();
         true
@@ -285,6 +322,7 @@ impl Viewer {
                     Some(Thing { mention: Rc::new(mentions::of(&within)?), frame: area, radius: 0. })
                 })
             }
+            Some(Press::Inside(tile)) => self.thing_at(at).filter(|thing| thing.mention.tile() == tile),
             Some(Press::Thing(pressed)) => {
                 let thing = self.thing_at(at).filter(|thing| Some(&thing.mention) == pressed.as_ref());
                 if thing.is_none() {
@@ -313,7 +351,7 @@ impl Viewer {
         self.point.thing.as_ref().map(|Thing { frame, radius, .. }| {
             div().absolute()
                 .left(pixels(frame.x)).top(pixels(frame.y)).w(pixels(frame.w)).h(pixels(frame.h))
-                .rounded(pixels(*radius)).border_2().border_color(rgb(ACCENT)).bg(tint(ACCENT, 0x1c))
+                .rounded(pixels(*radius)).border(pixels(LINE)).border_color(rgb(ACCENT)).bg(tint(ACCENT, 0x1c))
         })
     }
 
@@ -356,9 +394,28 @@ impl Viewer {
         let (id, said) = (tile.id.clone(), before.and_then(|look| look.said.clone()));
         self.point.look = Some(Look { tile: id.clone(), spot: Some(spot), asks: true, said });
         cx.spawn_in(window, async move |viewer, cx| {
-            let said = match answer {
-                Some(answer) => answer.said().await,
-                None => None,
+            let mut answer = pin!(async {
+                match answer {
+                    Some(answer) => answer.said().await,
+                    None => None,
+                }
+            });
+            let soon = future::or(async { Some(answer.as_mut().await) }, async {
+                cx.background_executor().timer(SOON).await;
+                None
+            }).await;
+            let said = match soon {
+                Some(said) => said,
+                None => {
+                    // The tile as a whole has the outline until then.
+                    let _ = viewer.update_in(cx, |viewer, window, cx| {
+                        if let Some(look) = viewer.point.look.as_mut().filter(|look| look.tile == id) {
+                            look.said.get_or_insert(None);
+                            viewer.point_on(window, cx);
+                        }
+                    });
+                    answer.await
+                }
             };
             let silent = said.is_none();
             let _ = viewer.update_in(cx, |viewer, window, cx| {
@@ -391,10 +448,10 @@ impl Viewer {
 
     /// What Mention adds for `tile` with the pointer at `at` on screen.
     pub(super) fn asked_at(&self, tile: &BoardObject, at: [f64; 2]) -> Option<Asked> {
-        if let Some(spot) = self.spot(tile, at).filter(|_| paged(&tile.kind)) {
-            return Some(Asked::Tile { id: tile.id.clone(), at: Some(spot) });
-        }
-        self.thing_at(at).map(|thing| thing.mention).filter(|mention| mention.tile() == tile.id).map(Asked::Known)
+        // A click on a page also names the pixel of a picture that it is on.
+        let ask = || Some(Asked::Tile { id: tile.id.clone(), at: Some(self.spot(tile, at)?) });
+        let known = || self.thing_at(at).map(|thing| thing.mention).filter(|mention| mention.tile() == tile.id).map(Asked::Known);
+        if paged(&tile.kind) { ask().or_else(known) } else { known().or_else(ask) }
     }
 
     /// Adds what is `asked` for to the prompt, or takes it out if it is there.
@@ -413,8 +470,12 @@ impl Viewer {
             let _ = viewer.update(cx, |viewer, cx| {
                 let tile = viewer.scene.as_ref().filter(|_| viewer.link == link).and_then(|scene| scene.object(&id));
                 if let Some(tile) = tile {
-                    let thing = said.flatten().and_then(|said| said.thing(tile));
-                    let mention = thing.map_or_else(|| composer::whole(tile), |(mention, _)| Rc::unwrap_or_clone(mention));
+                    let thing = said.flatten().and_then(|said| said.thing(tile)).map(|(mention, _)| Rc::unwrap_or_clone(mention));
+                    let row = || match at {
+                        Some(Spot::Row(row, _)) => Some(Mention::rows(tile, &viewer.terminal_rows(tile)?, row.into())),
+                        _ => None,
+                    };
+                    let mention = thing.or_else(row).unwrap_or_else(|| composer::whole(tile));
                     viewer.toggle_mention(mention, cx);
                 }
             });
@@ -491,7 +552,7 @@ impl Viewer {
                 }
                 let (markdown, place) = self.notes.block_at(tile, layout, at)?;
                 let frame = self.notes.frame_of(tile, layout, &place.lines)?;
-                Some(Thing { mention: Rc::new(Mention::note(tile, markdown, &place)), frame, radius: 4. })
+                Some(Thing::lines(Mention::note(tile, markdown, &place), frame))
             }
             Kind::Terminal => {
                 let (row, _) = self.terminal_row(tile, at)?;
@@ -503,7 +564,7 @@ impl Viewer {
                 } else {
                     (Rc::new(Mention::rows(tile, &self.terminal_rows(tile)?, row.into())), row..row + 1)
                 };
-                Some(Thing { mention, frame: self.terminal_area(tile, &rows)?, radius: 3. })
+                Some(Thing::known(mention, self.terminal_area(tile, &rows)?))
             }
             Kind::Image => {
                 let zoom = self.camera.zoom();
@@ -516,17 +577,20 @@ impl Viewer {
             }
             Kind::Diagram => {
                 let (code, line, frame) = self.code_node(tile, at)?;
-                Some(Thing { mention: Rc::new(Mention::node(tile, code, line)), frame, radius: if line.is_some() { 3. } else { 6. * self.camera.zoom() } })
+                let mention = Mention::node(tile, code, line);
+                Some(if line.is_some() { Thing::lines(mention, frame) } else {
+                    Thing { mention: Rc::new(mention), frame, radius: 6. * self.camera.zoom() }
+                })
             }
             Kind::Changes => {
                 let layout = self.changes_layout(&tile.id)?;
                 let (hunk, line) = self.changes.hunk_at(&tile.id, layout, at)?;
                 let frame = self.changes.hunk_area(&tile.id, layout, hunk, line)?;
-                Some(Thing { mention: Rc::new(self.change_mention(tile, hunk, line.map(|line| line..line + 1))?), frame, radius: 3. })
+                Some(Thing::lines(self.change_mention(tile, hunk, line.map(|line| line..line + 1))?, frame))
             }
             _ if paged(&tile.kind) => {
                 let Some((mention, Part::Page(area))) = self.said_of(tile) else { return None };
-                Some(Thing { mention, frame: self.page_area(tile, area)?, radius: 3. })
+                Some(Thing::known(mention, self.page_area(tile, area)?))
             }
             _ => None,
         }
@@ -551,7 +615,7 @@ impl Viewer {
 
     fn code_thing(&self, scene: &Scene, tile: &BoardObject, layout: CodeLayout, lines: RangeInclusive<usize>) -> Option<Thing> {
         let frame = self.code.frame_of(&tile.id, layout, &lines)?;
-        Some(Thing { mention: Rc::new(self.code_mention(scene, tile, &lines)), frame, radius: 3. })
+        Some(Thing::lines(self.code_mention(scene, tile, &lines), frame))
     }
 
     fn code_mention(&self, scene: &Scene, tile: &BoardObject, lines: &RangeInclusive<usize>) -> Mention {

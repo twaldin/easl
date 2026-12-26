@@ -425,7 +425,7 @@ In a terminal on the board, `open` and `xdg-open` show a web address, a web page
 
 ### Point at things
 
-Show an agent what you mean. Hold Ctrl+Alt (Ctrl+Option+Cmd on macOS, with or without Shift) and move the pointer: the thing under it gets an outline. Click to add it to your next prompt, and click it again to take it out. The click does nothing to what is under it. Release the keys, or press Esc, to end it.
+Show an agent what you mean. Hold Ctrl+Alt (Ctrl+Option+Cmd on macOS, with or without Shift; the left Alt on Windows, as AltGr types there) and move the pointer: the thing under it gets an outline. Click to add it to your next prompt, and click it again to take it out. The click does nothing to what is under it. Release the keys, or press Esc, to end it.
 
 | Where | What you point at |
 | --- | --- |
@@ -779,7 +779,7 @@ Run `tests/prove_m13_x11.py` with the same viewer and daemon, plus `--zmx /absol
 
 Run `tests/prove_m14_x11.py` with the same arguments. It checks image files that the host leaves to the viewer, dropped files, Open File, and images pasted and dropped into a live terminal, on a local socket and through a fake `ssh`. It fails if a pan key takes 50 ms or more to redraw, also while twelve 24-megapixel images decode, or if the idle board redraws. The 50 ms leaves out time the viewer's main thread waited for a busy host to run it. Add `--baseline /absolute/path/to/viewer` to capture and time an earlier build on the same board.
 
-These take the same arguments and check one feature each: `tests/prove_notifications_x11.py` (needs `dbus-daemon`), `tests/prove_follow_files_x11.py`, `tests/prove_terminal_x11.py` (needs `xclip`), `tests/prove_changes_actions_x11.py`, `tests/prove_code_nav_x11.py` and `tests/prove_call_graphs_x11.py` (need `rust-analyzer`), `tests/prove_client_link_x11.py` (needs `bun`), `tests/prove_pictures_x11.py` (needs `bun`, Git, and Chrome), `tests/prove_browser_host_x11.py` (needs `bun`, Chrome, `dbus-daemon`, and `python3-dbus`), `tests/prove_menus_x11.py` (needs `xclip`), `tests/prove_live_web_x11.py` (needs Chrome and FFmpeg), and `tests/prove_scroll_x11.py` (needs Chrome, Git, and `xclip`).
+These take the same arguments and check one feature each: `tests/prove_notifications_x11.py` (needs `dbus-daemon`), `tests/prove_follow_files_x11.py`, `tests/prove_terminal_x11.py` (needs `xclip`), `tests/prove_changes_actions_x11.py`, `tests/prove_code_nav_x11.py` and `tests/prove_call_graphs_x11.py` (need `rust-analyzer`), `tests/prove_client_link_x11.py` (needs `bun`), `tests/prove_pictures_x11.py` (needs `bun`, Git, and Chrome), `tests/prove_browser_host_x11.py` (needs `bun`, Chrome, `dbus-daemon`, and `python3-dbus`), `tests/prove_menus_x11.py` (needs `xclip`), `tests/prove_point_at_x11.py` (needs Chrome), `tests/prove_live_web_x11.py` (needs Chrome and FFmpeg), and `tests/prove_scroll_x11.py` (needs Chrome, Git, and `xclip`).
 
 Run `tests/prove_work_panel_x11.py` with `--viewer`, `--easld`, `--out`, and `--scratch-parent`. It needs Tesseract. It answers a question in the work panel, runs an action once, and checks that an open panel redraws once a minute at most. It also checks that every command ends when the panel closes, the connection drops, or the app quits, on this machine, through a stand-in for `ssh`, and, if `sshd` is installed, through one of its own on a private loopback.
 
