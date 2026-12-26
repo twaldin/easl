@@ -73,16 +73,16 @@ fn original_only_blocks_its_tier_and_never_hides_a_preview() {
     cache.finish("image", 512, Ok(None), drop);
     assert!(matches!(
         cache.observe(object, 512),
-        (Art::Fallback("No image preview"), false)
+        (Art::Failed, false)
     ));
     assert!(matches!(
         cache.observe(object, 256),
-        (Art::Fallback("No image preview"), true)
+        (Art::Failed, true)
     ));
     assert!(cache.admit(object, 0, 256 * 256 * 4, drop));
     assert!(matches!(
         cache.observe(object, 256),
-        (Art::Fallback("No image preview"), false)
+        (Art::Failed, false)
     ));
     let low = pixels(256);
     cache.finish("image", 256, Ok(Some(low.clone())), drop);
@@ -114,7 +114,7 @@ fn a_failed_large_tier_does_not_block_a_smaller_preview() {
     );
     assert!(matches!(
         cache.observe(object, 2048),
-        (Art::Failed("Image preview unavailable"), false)
+        (Art::Failed, false)
     ));
     assert!(matches!(cache.observe(object, 1024), (Art::Static, true)));
     assert!(cache.admit(object, 0, 1024 * 1024 * 4, drop));
@@ -217,7 +217,7 @@ fn negative_cache_is_quiet_until_path_revision_deletion_or_opening_changes() {
         cache.sync(scope, frame, Some(&first), discard);
         assert!(matches!(
             cache.observe(object, 2048),
-            (Art::Failed("Image file not found"), false)
+            (Art::Failed, false)
         ));
     }
     let path = scene(vec![tile("image", "b.png", 1)]);
@@ -315,7 +315,7 @@ fn a_closed_outcome_releases_its_slot_but_only_marks_a_current_job_unavailable()
         if invalidate {
             assert!(matches!(art, Art::Static) && wanted);
         } else {
-            assert!(matches!(art, Art::Failed("Image preview unavailable")) && !wanted);
+            assert!(matches!(art, Art::Failed) && !wanted);
         }
     }
 }
@@ -327,14 +327,15 @@ fn a_failed_preview_names_what_the_host_found_wrong_for_that_size_only() {
     for (code, label) in [
         ("unreadable", "Image file unreadable"),
         ("too_large", "Image file too large"),
-        ("refused", "Image path refused"),
+        ("refused", "Not a file in the board's folder"),
         ("unavailable", "Image preview unavailable"),
     ] {
         let mut cache = Cache::default();
         assert!(cache.admit(object, 0, 256 * 256 * 4, drop));
         let error = TransportError::Server { code: code.into(), message: "fixture".into() };
         cache.finish("image", 256, Err(error.into()), drop);
-        assert!(matches!(cache.observe(object, 256), (Art::Failed(shown), false) if shown == label), "{code}");
+        assert!(matches!(cache.observe(object, 256), (Art::Failed, false)), "{code}");
+        assert_eq!(cache.entries["image"].trouble(), Some(label), "{code}");
         // Another size can still load, and shows the static body while it is read.
         assert!(matches!(cache.observe(object, 512), (Art::Static, true)), "{code}");
     }
@@ -581,7 +582,7 @@ fn a_board_that_the_user_comes_back_to_shows_its_images_until_they_are_read_agai
     visit(&mut images, Some(&a), "a b");
     assert_eq!(state(&mut images, &a), (true, true));
     read(&mut images, &a, Err(TransportError::Server { code: "not_found".into(), message: String::new() }.into()));
-    assert!(matches!(images.observe(a.object("image").unwrap(), 512), (Art::Failed("Image file not found"), false)));
+    assert!(matches!(images.observe(a.object("image").unwrap(), 512), (Art::Failed, false)));
 
     // Neither a tile that changed nor a closed tab keeps its image.
     for (next, open) in [(board("a", 2), "a b"), (board("b", 1), "b")] {

@@ -107,8 +107,8 @@ mod get_around;
 mod graph_tiles;
 #[path = "image_tiles.rs"]
 mod image_tiles;
-#[path = "image_watch.rs"]
-mod image_watch;
+#[path = "file_watch.rs"]
+mod file_watch;
 #[path = "inspector.rs"]
 mod inspector;
 #[path = "lifecycle.rs"]
@@ -159,6 +159,8 @@ mod text_measure;
 mod text_page;
 #[path = "tile_frame.rs"]
 mod tile_frame;
+#[path = "tile_notice.rs"]
+mod tile_notice;
 #[path = "tile_zoom.rs"]
 mod tile_zoom;
 #[path = "update.rs"]
@@ -331,7 +333,7 @@ pub(crate) struct Viewer {
     context_menu: Option<context_menu::ContextMenu>,
     /// Where on the board an item of a context menu creates its tile.
     here: std::cell::Cell<Option<[f64; 2]>>,
-    image_watch: image_watch::ImageWatch,
+    file_watch: file_watch::FileWatch,
     /// What this viewer leaves out, if it only draws pictures.
     picture: Option<board_picture::Picture>,
     /// The folder of the last save.
@@ -733,7 +735,7 @@ impl Viewer {
             open_menu: None,
             context_menu: None,
             here: Default::default(),
-            image_watch: Default::default(),
+            file_watch: Default::default(),
             picture: None,
             saved_in: None,
             #[cfg(target_os = "macos")]
@@ -1453,9 +1455,11 @@ struct CardContent<'a> {
     title: Option<&'a str>,
     /// What a question's title bar says at the right.
     words: Option<AnyElement>,
-    controls: Option<tile_frame::Controls>,
-    /// What the tile showed last, for as long as it has nothing else to show.
-    stand_in: Option<miniature::Shot>,
+    controls: tile_frame::Controls,
+    /// What the tile says in place of what it holds, or over it.
+    notice: Option<tile_notice::Drawn>,
+    /// What it shows until it has that.
+    waits: Option<AnyElement>,
 }
 
 fn card(
@@ -1463,7 +1467,7 @@ fn card(
     frame: Frame,
     zoom: f64,
     text: &CardText,
-    CardContent { terminal, image, preview, author, title, words, controls, stand_in }: CardContent<'_>,
+    CardContent { terminal, image, preview, author, title, words, controls, notice, waits }: CardContent<'_>,
     window: &Window,
 ) -> Div {
     let group = object.kind == Kind::Group;
@@ -1507,8 +1511,8 @@ fn card(
     if titled {
         let title: SharedString = short_line(&tile_frame::name(object, title)).into();
         let snapshot: Option<SharedString> = match &image {
+            _ if notice.is_some() || waits.is_some() || !image_tiles::rendered(&object.kind) => None,
             ImageArt::Local(_, label) => label.clone(),
-            _ if !image_tiles::rendered(&object.kind) => None,
             ImageArt::Preview(..) => Some("Snapshot".into()),
             _ => Some("Snapshot unavailable".into()),
         };
@@ -1528,8 +1532,8 @@ fn card(
                 window.text_system().layout_line(label, detail, &[run], None).width.ceil() * (size / detail)
             };
             let mut space = pixels(frame.w - sides * zoom - 2.);
-            if let Some(controls) = &controls {
-                space -= controls.kept;
+            if controls.level.is_some() {
+                space -= gap + measure("200%".into(), text.detail.0, &style);
             }
             if let Some(snapshot) = &snapshot {
                 space -= gap + measure(snapshot.clone(), text.detail.0, &style);
@@ -1579,16 +1583,24 @@ fn card(
                     div().flex().items_center().children(snapshot.map(|label| text.words(label).when(author.is_some(), |label| label.flex_none())))
                         .children(author).into_any_element()
                 }));
-            tile_frame::bar(tile_frame::mark(object, terminal.as_ref()), title, words, controls, text, pixels(header))
+            let mut mark = tile_frame::mark(object, terminal.as_ref());
+            if notice.as_ref().is_some_and(|notice| notice.broken) {
+                mark.1 = ERROR;
+            }
+            tile_frame::bar(mark, title, words, controls, text, pixels(header))
         });
         if shows_body {
-            card = if let Some(content) = terminal.as_ref().and_then(|card| card.content(body_corner(zoom), frame, zoom)) {
+            let strip = notice.as_ref().map_or(0., |notice| notice.strip);
+            let below = |body: Frame| Frame { y: body.y + strip, h: (body.h - strip).max(0.), ..body };
+            let (alone, over) = notice.map_or((None, None), |notice| {
+                if notice.over { (None, Some(notice.element)) } else { (Some(notice.element), None) }
+            });
+            card = if let Some(notice) = alone {
+                card.child(notice)
+            } else if let Some(content) = terminal.as_ref().and_then(|card| card.content(body_corner(zoom), frame, zoom, strip)) {
                 card.child(content)
-            } else if let Some(reason) = terminal.as_ref().and_then(terminal_view::Card::reason) {
-                card.child(div().px(gap).pt(gap).text_size(px(12. * text.zoom)).text_color(rgb(MUTED))
-                    .child(ZoomText::new(reason.to_owned(), text.zoom).room((frame.w / zoom - 18.) as f32)))
             } else if let ImageArt::Preview(image, span) = image {
-                let mut body = image_body(frame, zoom);
+                let mut body = below(image_body(frame, zoom));
                 let caption = object.image_caption.as_deref()
                     .filter(|_| body.h >= 2. * IMAGE_CAPTION * zoom)
                     .map(|caption| {
@@ -1600,18 +1612,19 @@ fn card(
                     });
                 card.child(image_tiles::paint(image, body, body_corner(zoom), span * zoom as f32)).children(caption)
             } else if let Some(preview) = preview {
-                card.child(preview)
+                card.child(if strip == 0. { preview } else {
+                    div().absolute().top(pixels(strip)).left_0().right_0().bottom_0().overflow_hidden().child(preview)
+                })
             } else if let ImageArt::Local(Some(image), _) = image {
-                let body = image_body(frame, zoom);
+                let body = below(image_body(frame, zoom));
                 card.child(web_tiles::backdrop(&object.kind, &image, body, body_corner(zoom)))
                     .child(image_tiles::paint(image, body, body_corner(zoom), f32::INFINITY))
-            } else if let Some(picture) = stand_in.filter(|_| {
-                object.problem().is_none() && matches!(image, ImageArt::Static | ImageArt::Local(None, _))
-            }) {
-                card.child(overview::stand_in(picture, frame, zoom))
+            } else if let Some(waits) = waits {
+                card.child(waits)
             } else {
-                card.child(body(object, frame, zoom, notice(object, &image)))
-            };
+                card.child(body(object, frame, zoom))
+            }
+            .children(over);
         }
     }
     card
@@ -1663,32 +1676,9 @@ fn placeholder(object: &BoardObject) -> Option<&str> {
     (object.kind != Kind::Note && !image_tiles::rendered(&object.kind)).then(|| object.kind.as_str())
 }
 
-/// What a tile's body says in place of what it cannot show.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Notice {
-    /// Why it shows no picture, though nothing is wrong: a quiet line after what its props give.
-    Hint(&'static str),
-    /// What is wrong with it: what its kind shows is missing or unreadable.
-    Broken(&'static str),
-}
-
-/// What a tile's body says in place of what it cannot show, if anything: what its props lack, else
-/// why its image does not show.
-fn notice(object: &BoardObject, image: &ImageArt) -> Option<Notice> {
-    if let Some(problem) = object.problem() {
-        return Some(Notice::Broken(problem.label()));
-    }
-    match *image {
-        ImageArt::Failed(label) => Some(Notice::Broken(label)),
-        ImageArt::Fallback(label) => Some(Notice::Hint(label)),
-        _ => None,
-    }
-}
-
 /// A tile's lines under its header. They stay inside its edge, 8 px in from each side, so that
-/// they never reach a rounded corner, and end on a whole row so that none is cut in half. A broken
-/// tile's diagnostic takes the first row.
-fn body(object: &BoardObject, frame: Frame, zoom: f64, notice: Option<Notice>) -> Div {
+/// they never reach a rounded corner, and end on a whole row so that none is cut in half.
+fn body(object: &BoardObject, frame: Frame, zoom: f64) -> Div {
     let rows = body_rows(frame.h, zoom);
     let room = Room { width: (frame.w / zoom - 18.) as f32, zoom: zoom as f32 };
     let text = div()
@@ -1697,23 +1687,10 @@ fn body(object: &BoardObject, frame: Frame, zoom: f64, notice: Option<Notice>) -
         .text_size(pixels(12. * zoom))
         .line_height(pixels(PREVIEW_LINE * zoom))
         .text_color(rgb(MUTED));
-    let hint: Option<&str> = match notice {
-        Some(Notice::Broken(label)) => {
-            let text = text.child(diagnostic(label, room));
-            return match object.body().filter(|_| rows > 1) {
-                Some(body) => text.child(lines(body, rows - 1, room)),
-                None => text,
-            };
-        }
-        Some(Notice::Hint(label)) => Some(label),
-        None => None,
-    };
     let Some(body) = object.body() else {
-        return text
-            .truncate()
-            .children(hint.or_else(|| placeholder(object)).map(|hint| room.text(hint)));
+        return text.truncate().children(placeholder(object).map(|hint| room.text(hint)));
     };
-    let hint = hint.or(body.hint.as_deref()).filter(|_| rows > 1);
+    let hint = body.hint.as_deref().filter(|_| rows > 1);
     let budget = rows - usize::from(hint.is_some());
     text.child(lines(body, budget, room)).children(hint.map(|hint| {
         div()
@@ -1758,24 +1735,6 @@ fn lines(body: &Body, budget: usize, room: Room) -> Div {
                 .children(body.lines.iter().take(budget).map(|line| div().min_h(room.rows(1)).child(room.text(line))))
         }
     }
-}
-
-/// A broken tile's diagnostic, a row high: what is wrong, in the error ink on its own surface, so
-/// that it reads as a fault and not as what the tile holds. The surface reaches 4 px into the side
-/// padding, so its text has the room of a body line and starts where the lines below it do.
-fn diagnostic(label: &'static str, room: Room) -> Div {
-    let px = |length: f32| px(length * room.zoom);
-    div().h(room.rows(1)).mx(px(-4.)).flex().child(
-        div()
-            .min_w_0()
-            .px(px(4.))
-            .rounded(px(3.))
-            .bg(rgb(ERROR_SURFACE))
-            .truncate()
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(rgb(ERROR))
-            .child(room.text(label)),
-    )
 }
 
 /// The strokes of an arrow, in screen pixels from the top left of its frame.
@@ -5357,7 +5316,7 @@ impl Viewer {
         let changes_keys = self.changes_keys().map(str::to_owned);
         let mut changes_in_view = false;
         let mut in_view = 0;
-        let mut images_in_view = false;
+        let mut files_in_view = false;
         let (mut handles, mut aims) = (None, None);
         let marquee = match &self.drag {
             Some(Drag::Marquee(pointer)) => pointer.bounds(viewport),
@@ -5453,8 +5412,10 @@ impl Viewer {
             let terminal = (object.kind == Kind::Terminal)
                 .then(|| self.terminals.card(&object.id))
                 .flatten();
-            // A question changes with what the user picks and types, and a board has few of them.
-            if is_tile && self.picture.is_none() && object.kind != Kind::Question && viewport.intersects(frame) && (far || bodied(frame, zoom)) {
+            let notice = if is_tile { self.tile_notice(object, terminal.as_ref()) } else { None };
+            // A question changes with what the user picks and types, and a board has few of them. Of what
+            // a tile says in place of its contents there is no picture.
+            if is_tile && self.picture.is_none() && object.kind != Kind::Question && notice.is_none() && viewport.intersects(frame) && (far || bodied(frame, zoom)) {
                 // As it is where it can be read, there from the start when the board is zoomed out.
                 let at = if far { zoom } else { BODY_ZOOM };
                 let bar = Bar {
@@ -5463,7 +5424,6 @@ impl Viewer {
                     says: (object.kind == Kind::Terminal).then(|| {
                         terminal_view::says(object, terminal.as_ref(), terminal.as_ref().and_then(terminal_view::Card::standing))
                     }),
-                    ended: terminal.as_ref().is_some_and(|card| card.reason().is_some()),
                     author: object.author_name(board).filter(|_| !self.hide_board_chrome),
                     percent: self.shown_zoom(object, object.frame.w),
                 };
@@ -5532,7 +5492,7 @@ impl Viewer {
                     let tier = image_tiles::tier(body, scale);
                     let (shown, wanted) = self.images.observe(object, tier);
                     art = shown;
-                    images_in_view |= !rendered;
+                    files_in_view |= !rendered;
                     if can_fetch && wanted && !rendered && board.opening.is_some()
                         && matches!(self.availability, Availability::Live) && !board.closed
                     {
@@ -5562,24 +5522,23 @@ impl Viewer {
                     }
                 }
             }
-            let mut notice = None;
+            let mut line = None;
             if object.kind == Kind::Browser
                 && let Some(body) = browser_tiles::body(frame, zoom)
                 && viewport.intersects(body)
             {
                 browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
                 let body = browser_tiles::local_body(frame, zoom);
-                if let Some(painted) = self.browsers.paint(object, body, body_corner(zoom)) {
+                if !self.browsers.comes(object) && let Some(painted) = self.browsers.paint(object, body, body_corner(zoom)) {
                     content = Some(div().absolute().top_0().left_0().size_full().cursor(self.browsers.cursor(object)).child(painted));
-                } else {
-                    content = self.browser_blank(object, body, zoom, cx);
                 }
-                notice = self.browser_notice(object, zoom, cx);
+                line = self.browser_notice(object, zoom, cx);
             }
             if object.kind == Kind::Code
                 && let Some(layout) = CodeLayout::new(object, frame, zoom)
                 && viewport.intersects(layout.rows)
             {
+                files_in_view |= object.live_code_source;
                 let (body, wanted) = self.code.observe_code(object, layout, &self.code_input, Some(cx));
                 content = body;
                 if can_read_notes && let Some(wanted) = wanted {
@@ -5634,7 +5593,7 @@ impl Viewer {
             }
             if let Some((id, message)) = &self.link_notice && id == &object.id {
                 let px = |length: f32| px(length * zoom as f32);
-                notice = Some(div().absolute().left(px(4.)).right(px(4.)).bottom(px(3.))
+                line = Some(div().absolute().left(px(4.)).right(px(4.)).bottom(px(3.))
                     .px(px(4.)).rounded(px(3.)).bg(rgb(PANEL)).text_size(px(11.))
                     .truncate().child(ZoomText::new(*message, zoom as f32)));
             }
@@ -5665,22 +5624,32 @@ impl Viewer {
                         holds(frame, zoom, 160. + sides + 2., header + 2.)
                     })
                 }).flatten();
-                let controls = (titled(frame, zoom) && object.kind != Kind::Group)
-                    .then(|| self.tile_controls(object, terminal.as_ref(), frame, zoom, cx)).flatten();
+                let controls = if titled(frame, zoom) && object.kind != Kind::Group {
+                    self.tile_controls(object, terminal.as_ref(), frame, zoom, cx)
+                } else {
+                    Default::default()
+                };
                 let typing = is_selected && (browser_typing || terminal.as_ref().is_some_and(terminal_view::Card::typing));
                 ring = (is_selected || self.previewed() == Some(object.id.as_str())).then(|| {
                     let radius = radius(frame, object.kind == Kind::Group, zoom);
                     tile_frame::ring(frame, radius, if typing { FOCUS_RING } else { ACCENT }).into_any_element()
                 });
                 let (asker, words) = asked.unzip();
+                let shows_body = is_tile && bodied(frame, zoom);
+                let waits = (shows_body && notice.is_none() && content.is_none() && can_read_notes)
+                    .then(|| self.tile_progress(object, &art, frame, zoom)).flatten()
+                    .map(|says| match self.miniatures.stand_in(object).filter(|_| !self.browsers.comes(object)) {
+                        Some(picture) => overview::stand_in(picture, frame, zoom).into_any_element(),
+                        None => tile_notice::progress(object, says, image_body(frame, zoom), zoom, chrome),
+                    });
                 Some(card(object, frame, zoom, &card_text, CardContent {
                     terminal, image: art, preview: content, author,
                     title: asker.as_deref().or_else(|| self.code.follow_title(object)).or_else(|| self.terminals.name(object)),
-                    words: words.flatten(), controls,
-                    stand_in: if is_tile { self.miniatures.stand_in(&object.id) } else { None },
+                    words: words.flatten(), controls, waits,
+                    notice: notice.filter(|_| shows_body).map(|notice| notice.draw(object, frame, zoom, chrome, cx)),
                 }, window)
                     .children(self.browser_chrome_tile(object, frame, zoom, cx))
-                    .children(notice)
+                    .children(line)
                     .into_any_element())
             };
             if let Some(tile) = tile {
@@ -5709,7 +5678,7 @@ impl Viewer {
             window.request_animation_frame();
         }
         self.miniatures.sleep(cx);
-        let watch_images = images_in_view && matches!(self.availability, Availability::Live) && self.picture.is_none();
+        let watch_files = files_in_view && matches!(self.availability, Availability::Live) && self.picture.is_none();
         let browser_dialog = self.picture.is_none() && self.browsers.visible(&board.board, &browsers, window, cx);
         if matches!(self.availability, Availability::Live) && !board.closed {
             self.web.draw(board, window, cx);
@@ -5840,8 +5809,8 @@ impl Viewer {
         if browser_dialog {
             self.sync_browser_dialog(window, cx);
         }
-        if watch_images {
-            self.watch_images(window, cx);
+        if watch_files {
+            self.watch_files(window, cx);
         }
         (scene, status)
     }
@@ -8608,65 +8577,26 @@ mod tests {
                 tile("obj_word", "note", json!({"markdown": "note"}), "agent"),
                 tile("obj_empty", "note", json!({"markdown": ""}), "user"),
                 tile("obj_spaces", "note", json!({"markdown": " \n\t"}), "user"),
-                tile("obj_none", "note", json!({}), "user"),
-                tile("obj_legacy", "note", json!({"title": "Legacy", "text": "kept in text"}), "agent"),
-                tile("obj_null", "note", json!({"markdown": null}), "user"),
-                tile("obj_agent_empty", "note", json!({"markdown": ""}), "agent"),
-                tile("obj_agent_spaces", "note", json!({"markdown": " \n\u{3000}"}), "agent"),
                 tile("obj_term", "terminal", json!({}), "user"),
                 tile("obj_src", "image", json!({"src": "chart.png", "caption": "Chart"}), "agent"),
                 tile("obj_blank_path", "image", json!({"path": " \t"}), "agent"),
                 tile("obj_number_path", "image", json!({"title": "Numbered", "path": 7}), "agent"),
-                tile("obj_image", "image", json!({"path": "chart.png"}), "agent"),
-                tile("obj_video", "video", json!({"src": "clip.mp4"}), "agent"),
-                tile("obj_clip", "video", json!({"path": "clip.mp4"}), "agent"),
-                tile("obj_html", "html", json!({"title": "Page"}), "agent"),
-                tile("obj_blank_html", "html", json!({"html": "\n "}), "agent"),
-                tile("obj_page", "html", json!({"html": "<p>Page</p>"}), "agent"),
             ],
         });
         let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
         let find = |id: &str| scene.objects.iter().find(|object| object.id == id).unwrap();
-        let says = |id: &str| notice(find(id), &ImageArt::Static);
         // A note shows its Markdown, and so nothing where that shows nothing: a fence left blank on
         // purpose, or a note the viewer saved with just a title.
         for id in ["obj_blank", "obj_agent_fence", "obj_empty", "obj_spaces"] {
             let object = find(id);
-            assert_eq!((says(id), object.body(), placeholder(object)), (None, None, None), "{id}");
+            assert_eq!((object.problem(), object.body(), placeholder(object)), (None, None, None), "{id}");
         }
         assert_eq!(find("obj_word").body().unwrap().lines[..], [Box::<str>::from("note")]);
         assert_eq!(placeholder(find("obj_term")), Some("terminal"));
-        // Without Markdown, or with none to show from an agent, which easld no longer takes, it
-        // says so instead.
-        for (id, label) in [
-            ("obj_none", "Missing markdown"),
-            ("obj_legacy", "Missing markdown"),
-            ("obj_null", "Missing markdown"),
-            ("obj_agent_empty", "Empty markdown"),
-            ("obj_agent_spaces", "Empty markdown"),
-            ("obj_src", "Missing image path"),
-            ("obj_blank_path", "Missing image path"),
-            ("obj_number_path", "Missing image path"),
-            ("obj_video", "Missing video path"),
-            ("obj_html", "Missing html"),
-            ("obj_blank_html", "Missing html"),
-        ] {
-            assert_eq!(says(id), Some(Notice::Broken(label)), "{id}");
+        // An image without a path reads nothing.
+        for id in ["obj_src", "obj_blank_path", "obj_number_path"] {
+            assert_eq!((find(id).media_path.as_deref(), find(id).problem()), (None, Some(easl_desktop::Problem::NoImagePath)), "{id}");
         }
-        for id in ["obj_image", "obj_clip", "obj_page"] {
-            assert_eq!(says(id), None, "{id}");
-        }
-        // An image without a path reads nothing, and keeps its caption under the diagnostic.
-        let broken = find("obj_src");
-        assert_eq!((broken.media_path.as_deref(), &broken.body().unwrap().lines[..]), (None, &[Box::<str>::from("Chart")][..]));
-        assert_eq!(find("obj_blank_path").media_path, None);
-        // What the props lack comes first; else the image's own failure is a diagnostic, and a
-        // preview the host chose not to send only a hint.
-        assert_eq!(notice(broken, &ImageArt::Fallback("No image preview")), Some(Notice::Broken("Missing image path")));
-        let image = find("obj_image");
-        assert_eq!(notice(image, &ImageArt::Failed("Image file unreadable")),
-                   Some(Notice::Broken("Image file unreadable")));
-        assert_eq!(notice(image, &ImageArt::Fallback("No image preview")), Some(Notice::Hint("No image preview")));
     }
 
     #[test]

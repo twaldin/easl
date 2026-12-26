@@ -8,7 +8,7 @@ use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
 use super::web_message::Target;
 use super::web_page::{self, Act, Control, Drawn, Left, Memory, Scroller, Source, Start, Wires};
 use super::{
-    Availability, BODY_ZOOM, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, graph_body, image_tiles::{Art, rendered}, xy,
+    Availability, BODY_ZOOM, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, graph_body, image_tiles::{Art, rendered}, tile_notice::{INSTALL, NEEDS_BROWSER, Notice}, xy,
 };
 use easl_desktop::browser_surface::Picture;
 use easl_desktop::{BatchEdit, BoardObject, EditAction, Frame, Kind, Link, PasteObject, Scene};
@@ -60,6 +60,8 @@ struct Entry {
     key: Option<u64>,
     still: Option<Still>,
     label: Option<SharedString>,
+    /// `label` is why it could not be drawn.
+    failed: bool,
     memory: Memory,
     /// What a wheel can scroll in the page as `still` shows it.
     scrollers: Vec<Scroller>,
@@ -185,7 +187,7 @@ fn tier([w, h]: [f64; 2], wanted: f64) -> f64 {
 
 pub(super) fn trouble(fault: &Fault) -> SharedString {
     match fault {
-        Fault::NoBrowser => "Needs Chrome".into(),
+        Fault::NoBrowser => NEEDS_BROWSER.into(),
         Fault::Unsupported => "Snapshot unavailable".into(),
         Fault::Gone => "Page stopped".into(),
         Fault::Slow => "Page not responding".into(),
@@ -463,6 +465,7 @@ impl WebTiles {
         let room = self.room(id);
         let Some(entry) = self.entries.get_mut(id) else { return };
         (entry.size, entry.memory, entry.label, entry.again) = (size, drawn.memory, drawn.label, false);
+        entry.failed = false;
         (entry.rev, entry.key) = (drawn.rev, Some(drawn.key));
         let Some(image) = drawn.image else { return };
         entry.scrollers = drawn.scrollers;
@@ -538,7 +541,31 @@ impl WebTiles {
             self.absent = Some(trouble(fault));
         } else if let Some(entry) = self.entries.get_mut(id) {
             (entry.rev, entry.size, entry.key, entry.again) = (rev, size, None, false);
-            entry.label = Some(trouble(fault));
+            (entry.label, entry.failed) = (Some(trouble(fault)), true);
+        }
+    }
+
+    /// Why the tile of `object` does not show its page or its video, or still shows what that was.
+    pub(super) fn notice(&self, object: &BoardObject) -> Option<Notice> {
+        if self.pictured.contains_key(&object.id) || self.live.iter().chain(&self.ending).any(|live| live.id == object.id) {
+            return None;
+        }
+        let entry = self.entries.get(&object.id)?;
+        let shown = entry.still.is_some();
+        let says = match &self.absent {
+            Some(absent) if !shown => absent,
+            _ => entry.label.as_ref().filter(|_| entry.failed && entry.rev == object.rev)?,
+        };
+        let about = if says == NEEDS_BROWSER { Some(INSTALL.into()) } else { object.media_path.clone().filter(|_| object.kind == Kind::Video) };
+        Some(Notice::broken(says.clone()).about(about).retry().over(shown))
+    }
+
+    /// How far the page or the video of `object` got, which is on its way.
+    pub(super) fn progress(&self, object: &BoardObject) -> Option<SharedString> {
+        let live = self.live.iter().chain(&self.ending).find(|live| live.id == object.id);
+        match live {
+            Some(live) => live.label.clone(),
+            None => self.entries.get(&object.id).and_then(|entry| entry.label.clone()),
         }
     }
 
@@ -566,10 +593,19 @@ impl WebTiles {
     pub(super) fn retry(&mut self) -> bool {
         let mut retry = self.absent.take().is_some();
         for entry in self.entries.values_mut().filter(|entry| entry.label.is_some()) {
-            (entry.rev, entry.label) = (0, None);
+            (entry.rev, entry.label, entry.failed) = (0, None, false);
             retry = true;
         }
         retry
+    }
+
+    /// The same for one tile, and for all of them where no page can run here.
+    pub(super) fn retry_tile(&mut self, id: &str) {
+        if self.absent.is_some() {
+            self.retry();
+        } else if let Some(entry) = self.entries.get_mut(id) {
+            (entry.rev, entry.label, entry.failed) = (0, None, false);
+        }
     }
 
     /// Ends every page and the browser. Resolves once no process or file of theirs is left.

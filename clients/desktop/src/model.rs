@@ -1132,6 +1132,7 @@ impl Props<'_> {
             Kind::Image => (!filled(self.path)).then_some(Problem::NoImagePath),
             Kind::Video => (!filled(self.path)).then_some(Problem::NoVideoPath),
             Kind::Html => (!filled(self.html)).then_some(Problem::NoHtml),
+            Kind::Code => (!filled(self.path) && !filled(self.follow_of)).then_some(Problem::NoCodePath),
             _ => None,
         }
     }
@@ -2057,6 +2058,8 @@ pub enum Problem {
     NoImagePath,
     /// A video without a `path` that names its file.
     NoVideoPath,
+    /// A code tile that follows nobody, without a `path` that names its file.
+    NoCodePath,
     /// An HTML tile without the `html` of its page.
     NoHtml,
 }
@@ -2069,6 +2072,7 @@ impl Problem {
             Self::EmptyMarkdown => "Empty markdown",
             Self::NoImagePath => "Missing image path",
             Self::NoVideoPath => "Missing video path",
+            Self::NoCodePath => "Missing code path",
             Self::NoHtml => "Missing html",
         }
     }

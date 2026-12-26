@@ -4,9 +4,9 @@
 //! paints it, scaled while the zoom moves.
 
 use super::{TILE_HEADER, Viewer, device_pixel, icons::Icon, image_tiles::rendered, terminal_view::Screen, zoom_text::step};
-use super::tile_frame::{GAP, INSET, LEFT, RIGHT};
-use crate::{palette::{self, HAIRLINE, HEADER, MUTED, OUTLINE, TILE, resolve}, settings};
-use easl_desktop::{BoardObject, Frame};
+use super::tile_frame::{GAP, LEFT, RIGHT, SAYS, TITLE};
+use crate::{palette::{self, HAIRLINE, HEADER, OUTLINE, TILE, resolve}, settings};
+use easl_desktop::{BoardObject, Frame, Kind};
 use gpui::{
     Context, FontId, FontRun, FontStyle, FontWeight, GlyphId, LineLayout, PlatformTextSystem, RenderGlyphParams, RenderImage,
     SharedString, SvgRenderer, Task, TextRun, TruncateFrom, WindowTextSystem, font, get_gamma_correction_ratios, point, px,
@@ -82,19 +82,12 @@ enum Mark {
 pub(super) struct TitleBar {
     pub(super) mark: (Icon, u32),
     pub(super) title: (SharedString, Type),
+    /// The zoom of the tile's contents, after its title.
+    pub(super) level: Option<(SharedString, Type)>,
     /// The sizes of the title and the words at 100%, below which they do not shrink with the tile.
     pub(super) natural: [f64; 2],
     /// At its right, and how wide they are if that is not as wide as they need.
     pub(super) words: Vec<(SharedString, Type, Option<f64>)>,
-    /// What stays at its right end while the pointer is elsewhere, from the end on.
-    pub(super) controls: Vec<Control>,
-}
-
-pub(super) enum Control {
-    Space(f64),
-    Icon(Icon, f64),
-    /// Text in the middle of a place as wide as this.
-    Text(SharedString, Type, f64),
 }
 
 /// What a picture is made of, in the lengths of its tile at 100%, from the tile's left top.
@@ -531,26 +524,7 @@ impl Paper<'_> {
             line: (TILE_HEADER as f32 * scale - edge) / scale, at: [0.; 2], room: 0., lines: 1, lead: 0.,
         };
         let middle = |side: f32| device_pixel(edge + (height - edge - side) / 2., 1.);
-        let mut right = end - self.length(INSET);
-        for control in &bar.controls {
-            match control {
-                Control::Space(space) => right -= self.length(*space as f32),
-                Control::Icon(icon, side) => {
-                    let (place, side) = (self.length(*side as f32), self.length(*side as f32 * 0.7));
-                    let left = device_pixel(right - (place + side) / 2., 1.);
-                    self.icon(*icon, [left, middle(side)], side, MUTED, svg);
-                    right -= place;
-                }
-                Control::Text(text, style, place) => {
-                    let mut words = line(style, 1.);
-                    self.cut(&mut words, text, f32::INFINITY);
-                    let place = self.length(*place as f32);
-                    self.words_at(&words, [right - (place + (words.room * scale).ceil()) / 2., edge]);
-                    right -= place;
-                }
-            }
-        }
-        let right = right.min(end - self.length(RIGHT));
+        let right = end - self.length(RIGHT);
         let (side, left) = (self.length(bar.title.1.size as f32 * (14. / 13.)), edge + self.length(LEFT));
         self.icon(bar.mark.0, [left, middle(side)], side, bar.mark.1, svg);
         let start = left + side + self.length(GAP);
@@ -559,21 +533,34 @@ impl Paper<'_> {
         let words: Vec<f32> = bar.words.iter().map(|(text, style, width)| {
             width.map_or_else(|| wide(self, text, style), |width| self.length(width as f32))
         }).collect();
-        // What does not fit is cut off both, in proportion to what each needs.
-        let gap = if words.is_empty() { 0. } else { self.length(GAP) };
-        let need = title + gap + words.iter().sum::<f32>();
-        let fits = ((right - start) / need).min(1.);
+        let gap = self.length(GAP);
+        let (room, need) = (right - start, words.iter().sum::<f32>());
+        // As `tile_frame::bar` has it: where the words have no room beside a short title, they are not there.
+        let says = need.min(room * SAYS);
         let mut at = right;
-        for ((text, style, _), width) in bar.words.iter().zip(words).rev() {
-            let width = if fits < 1. { width * fits } else { width };
-            at -= width;
-            let mut words = line(style, parts[1]);
-            self.cut(&mut words, text, width / scale);
-            self.words_at(&words, [at, edge]);
+        if need > 0. && self.length(TITLE) + gap + says <= room {
+            for ((text, style, _), width) in bar.words.iter().zip(words).rev() {
+                let width = if says < need { width * says / need } else { width };
+                at -= width;
+                let mut words = line(style, parts[1]);
+                self.cut(&mut words, text, width / scale);
+                self.words_at(&words, [at, edge]);
+            }
+            at -= gap;
         }
+        let level = bar.level.as_ref().map(|(text, style)| {
+            let mut words = line(style, parts[1]);
+            self.cut(&mut words, text, f32::INFINITY);
+            words
+        });
+        let taken = level.as_ref().map_or(0., |words| gap + (words.room * scale).ceil());
         let mut words = line(&bar.title.1, parts[0]);
-        self.cut(&mut words, &bar.title.0, title * fits / scale);
+        self.cut(&mut words, &bar.title.0, title.min(at - start - taken).max(0.) / scale);
+        let after = start + (words.room * scale).ceil() + gap;
         self.words_at(&words, [start, edge]);
+        if let Some(level) = level {
+            self.words_at(&level, [after, edge]);
+        }
     }
 
     /// How wide `text` is on one line, in lengths of 100%.
@@ -1141,9 +1128,13 @@ impl Miniatures {
         })
     }
 
-    /// What there is of the tile, of whatever it showed last.
-    pub(super) fn stand_in(&mut self, id: &str) -> Option<Shot> {
-        let made = self.entries.get_mut(id)?.made.as_mut()?;
+    /// What there is of the tile as it is now, but for what it holds, which can have changed.
+    pub(super) fn stand_in(&mut self, object: &BoardObject) -> Option<Shot> {
+        let made = self.entries.get_mut(&object.id)?.made.as_mut().filter(|made| made.key.rev == object.rev)?;
+        if object.kind == Kind::Browser && made.version == 0 {
+            // Its page had not come yet.
+            return None;
+        }
         made.loaded |= 1;
         Some(Shot { image: made.image.clone(), level: 0 })
     }

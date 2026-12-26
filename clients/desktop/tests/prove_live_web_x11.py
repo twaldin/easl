@@ -224,9 +224,11 @@ def click_in(proof, tile, point):
     proof.click(*page_point(proof, tile, point))
 
 
-def header(proof, tile, text):
-    x, y, w, _ = proof.rect(tile)
-    return lambda im: m11.reading(im, (round(x + w / 2), round(y + 2), round(x + w - 4), round(y + TILE_HEADER)), text)
+def notice(proof, tile, text):
+    """What a tile without a page says at its middle, over what may help and its Retry button."""
+    x, y, w, h = tile_body(proof.rect(tile))
+    middle = y + h / 2
+    return lambda im: m11.reading(im, tuple(map(round, (x + w / 4, middle - 38, x + 3 * w / 4, middle - 16))), text)
 
 
 def says(proof, page, text):
@@ -639,9 +641,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
         with launch("live-web-no-browser", env=dict(env, EASL_BROWSER=str(box.scratch / "none"))):
             proof.home()
-            # Over a tile, its controls have the place of what it says.
-            proof.move((480, 600))
-            proof.shot("needs-chrome", header(proof, page, "Needs Chrome"))
+            proof.shot("needs-chrome", notice(proof, page, "Needs Chrome"))
             quit_with(lambda: proof.window.xdo("key", "q"))
 
         remote, calls, ssh_bin = (box.scratch / name for name in ("remote", "ssh-calls", "ssh-bin"))

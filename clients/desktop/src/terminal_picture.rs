@@ -333,6 +333,10 @@ struct Row {
 }
 
 impl Row {
+    fn is_blank(&self) -> bool {
+        self.backgrounds.is_empty() && self.rects.is_empty() && self.curved.is_empty() && self.curly.is_empty() && self.glyphs.is_empty()
+    }
+
     fn rect(&mut self, [left, top, right, bottom]: glyphs::Rect, color: u32) {
         // A line of box characters is one rectangle, or two for a double one.
         let recent = self.rects.len().saturating_sub(3);
@@ -431,6 +435,12 @@ impl Picture {
             }
         });
         Self { cells, scrollback, cols: screen.size().1, rows: Vec::new(), caret, place: screen.place, colors: colors.clone() }
+    }
+
+    /// How high the rows are below the last one that has something on it, at 100%.
+    pub(super) fn free(&self) -> f32 {
+        let used = self.rows.iter().rposition(|row| !row.is_blank()).map_or(0, |last| last + 1);
+        (self.rows.len() - used) as f32 * self.cells.height() * self.cells.drawn
     }
 
     /// Draws the screen in the picture of its tile, over `body` and with the grid's left top at

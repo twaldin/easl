@@ -1678,8 +1678,7 @@ impl Tab {
                 if !same || !lock(&tab.show).seen() {
                     break;
                 }
-                let place = url.split("//").nth(1).and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or_default();
-                let place = place.rsplit('@').next().unwrap_or_default();
+                let place = server_of(&url);
                 let port = if url.starts_with("https:") { 443 } else { 80 };
                 let place = if place.ends_with(']') || !place.contains(':') { format!("{place}:{port}") } else { place.to_owned() };
                 if within(Duration::from_secs(2), smol::net::TcpStream::connect(&place)).await.is_some_and(|open| open.is_ok()) {
@@ -1962,6 +1961,8 @@ struct State {
     document: u64,
     /// The browser shows its own page about an address that did not load; and why, once it is known.
     failed: Option<Option<String>>,
+    /// Why the last address that it was sent to does not load, until the browser shows its page about that.
+    refused: Option<String>,
     retrying: bool,
     back: bool,
     forward: bool,
@@ -2223,6 +2224,11 @@ impl Live {
             back: state.back,
             forward: state.forward,
             loading: state.loading || state.navigating != 0,
+            blank: state.commits == 0,
+            trouble: state.failed.as_ref().map(|reason| match reason {
+                _ if state.navigating != 0 => "trying again…".into(),
+                reason => reason.clone().unwrap_or_default(),
+            }),
         }
     }
 
@@ -2282,6 +2288,9 @@ impl Live {
         let failed = frame["unreachableUrl"].as_str();
         {
             let mut state = lock(&self.state);
+            let refused = state.refused.take();
+            // One that is tried again keeps its reason until it has another.
+            let before = state.failed.take().flatten().filter(|_| failed == Some(&state.url));
             state.url = failed.map_or_else(|| format!("{}{}", text("url"), text("urlFragment")), str::to_owned);
             state.commits += 1;
             state.document = next_document();
@@ -2291,7 +2300,7 @@ impl Live {
             }
             state.navigating = 0;
             state.ready = ready;
-            state.failed = failed.map(|_| None);
+            state.failed = failed.map(|_| refused.or(before));
             state.title = None;
             state.composing.clear();
         }
@@ -2352,8 +2361,22 @@ impl Live {
                 let ready = if event.method == "Page.loadEventFired" { Ready::Complete } else { Ready::Interactive };
                 let mut state = lock(&self.state);
                 state.ready = state.ready.max(ready);
+                let failed = (ready == Ready::Complete && state.failed.is_some()).then_some(state.document);
                 drop(state);
                 self.changed.wake();
+                if let Some(document) = failed {
+                    let live = self.clone();
+                    smol::spawn(async move {
+                        let said = live.host("failure()").await;
+                        let code = said.as_ref().and_then(Value::as_str).unwrap_or_default();
+                        let mut state = lock(&live.state);
+                        if state.document == document && (!code.is_empty() || state.failed == Some(None)) {
+                            state.failed = Some(Some(failure_words(code)));
+                            drop(state);
+                            live.tell();
+                        }
+                    }).detach();
+                }
             }
             "Runtime.executionContextCreated" => {
                 let context = &said["context"];
@@ -2839,11 +2862,14 @@ impl Live {
             if url.is_none() {
                 return;
             }
-            if let Some(error) = said["errorText"].as_str() {
+            if let Some(error) = said["errorText"].as_str().filter(|error| *error != "net::ERR_ABORTED") {
                 let mut state = lock(&live.state);
-                if let Some(failed) = &mut state.failed {
-                    *failed = Some(failure_words(error));
+                match &mut state.failed {
+                    Some(failed) => *failed = Some(failure_words(error)),
+                    None => state.refused = Some(failure_words(error)),
                 }
+                drop(state);
+                live.tell();
             }
             live.arrived(went);
         }).detach();
@@ -3304,6 +3330,12 @@ fn origin(url: &str) -> String {
     format!("{scheme}://{}", place.rsplit('@').next().unwrap_or_default())
 }
 
+/// The host and the port that `url` names.
+pub(super) fn server_of(url: &str) -> &str {
+    let place = url.split("//").nth(1).and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or_default();
+    place.rsplit('@').next().unwrap_or_default()
+}
+
 /// The browser's name for why a page did not load, in a few words.
 fn failure_words(code: &str) -> String {
     let code = code.trim().trim_start_matches("net::").trim_start_matches("ERR_");
@@ -3312,7 +3344,7 @@ fn failure_words(code: &str) -> String {
         "CONNECTION_REFUSED" | "ADDRESS_UNREACHABLE" => "connection refused".into(),
         "CONNECTION_RESET" | "CONNECTION_CLOSED" | "EMPTY_RESPONSE" => "connection lost".into(),
         "CONNECTION_TIMED_OUT" | "TIMED_OUT" => "timed out".into(),
-        "NAME_NOT_RESOLVED" => "server not found".into(),
+        "NAME_NOT_RESOLVED" | "DNS_PROBE_FINISHED_NXDOMAIN" => "server not found".into(),
         "INTERNET_DISCONNECTED" => "offline".into(),
         "FILE_NOT_FOUND" => "file not found".into(),
         _ if code.starts_with("CERT_") || code.starts_with("SSL_") => "secure connection failed".into(),

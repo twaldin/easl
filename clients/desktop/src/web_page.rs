@@ -1074,7 +1074,13 @@ pub(super) async fn still(
         Ok((image, if html { Scrolled::read(page).await?.parts } else { Vec::new() }))
     };
     let Some(((image, scrollers), ready)) = shot(&session, SETTLE, looks, take).await? else { return Ok(None) };
-    let label = label.or(ready.is_some_and(|ready| ready.failed).then(|| NO_VIDEO.into()));
+    if ready.is_some_and(|ready| ready.failed) {
+        return Err(Fault::Refused(NO_VIDEO.into()));
+    }
+    if !html && ready.is_none() {
+        // There is no more than its black ground.
+        return Err(Fault::Slow);
+    }
     Ok(Some(Drawn { rev, key, image: Some(image), size, label, memory, scrollers }))
 }
 

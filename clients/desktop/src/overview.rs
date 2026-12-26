@@ -5,18 +5,18 @@ use super::browser_tiles::{self, Browsers};
 use super::changes_tiles::ChangesTiles;
 use super::code_tiles::{CodeTiles, Request};
 use super::graph_tiles::GraphTiles;
-use super::icons::{self, Icon};
+use super::icons::Icon;
 use super::image_tiles::{self, Art, Images};
-use super::miniature::{Control, Pen, Shot, Sketch, Small, TitleBar, Type, whole};
+use super::miniature::{Pen, Shot, Sketch, Small, TitleBar, Type, whole};
 use super::note_tiles::NoteTiles;
 use super::terminal_view::Terminals;
-use super::tile_frame::{CONTROL, GAP, LEFT, RIGHT};
+use super::tile_frame::{GAP, LEFT, RIGHT};
 use super::web_tiles::{self, WebTiles};
 use super::{
-    BODY_ZOOM, CardText, ChromeTextSize, DETAIL, IMAGE_CAPTION, Notice, PREVIEW_GAP, PREVIEW_LINE, TILE_HEADER, TILE_TITLE,
-    author_width, browser_chrome, device_pixel, graph_body, pixels, short_line, tile_zoom, titled,
+    BODY_ZOOM, CardText, ChromeTextSize, DETAIL, IMAGE_CAPTION, PREVIEW_GAP, PREVIEW_LINE, TILE_HEADER, TILE_TITLE,
+    author_width, browser_chrome, device_pixel, graph_body, pixels, short_line, titled,
 };
-use crate::palette::{ERROR, INK, MUTED, TILE, rgb};
+use crate::palette::{INK, MUTED, TILE, rgb};
 use easl_desktop::{BoardObject, BodyFont, Frame, Kind};
 use gpui::{
     AnyElement, Bounds, Corners, FontWeight, IntoElement, Pixels, SharedString, Styled, Window, canvas, fill, point, px,
@@ -86,8 +86,6 @@ pub(super) struct Bar<'a> {
     pub(super) mark: (Icon, u32),
     /// How a terminal's program does.
     pub(super) says: Option<(SharedString, u32)>,
-    /// Whether that has ended, and so Restart stays.
-    pub(super) ended: bool,
     pub(super) author: Option<&'a str>,
     /// The content zoom, unless that is 100%.
     pub(super) percent: Option<u32>,
@@ -107,22 +105,8 @@ impl Bar<'_> {
         let style = |pen: &Pen<'_>, weight, size: Pixels, color| pen.style(false, weight, [f64::from(f32::from(size)) / zoom, TILE_HEADER], color);
         let title = (SharedString::from(short_line(&self.title)), style(pen, FontWeight::MEDIUM, text.title.0, INK));
         let detail = style(pen, FontWeight::NORMAL, text.detail.0, MUTED);
-        let mut controls = Vec::new();
-        let mut kept = 0.;
-        if self.ended || self.percent.is_some() {
-            let side = f64::from(CONTROL);
-            controls.push(Control::Space(side));
-            if object.kind == Kind::Terminal {
-                controls.push(if self.ended { Control::Icon(icons::RESTART, side) } else { Control::Space(side) });
-            }
-            kept = side * controls.len() as f64;
-            if let Some(percent) = self.percent {
-                let [value, step] = [tile_zoom::VALUE, tile_zoom::STEP].map(|width| f64::from(f32::from(chrome.px(width))));
-                let small = pen.style(false, FontWeight::NORMAL, [f64::from(f32::from(chrome.px(11.))), TILE_HEADER], MUTED);
-                controls.extend([Control::Space(step), Control::Text(format!("{percent}%").into(), small, value)]);
-                kept += value + step;
-            }
-        }
+        let level = self.percent.map(|percent| (SharedString::from(format!("{percent}%")), detail));
+        let kept = level.as_ref().map_or(0., |(text, style)| f64::from(GAP) + pen.width(text, *style));
         let mut words = Vec::new();
         if let Some((says, color)) = self.says.clone().filter(|(says, _)| !says.is_empty()) {
             words.push((says, Type { color, ..detail }, None));
@@ -137,7 +121,7 @@ impl Bar<'_> {
             }
         }
         let natural = [TILE_TITLE, DETAIL].map(|size| f64::from(f32::from(chrome.px(size))));
-        pen.bar(TitleBar { mark: self.mark, title, natural, words, controls });
+        pen.bar(TitleBar { mark: self.mark, title, level, natural, words });
     }
 }
 
@@ -148,6 +132,9 @@ pub(super) fn stand_in(Shot { image, level }: Shot, frame: Frame, zoom: f64) -> 
     canvas(|_, _, _| {}, move |bounds, (), window, _| {
         let origin = bounds.origin - point(pixels(body.x), pixels(body.y));
         let whole = Bounds::new(origin, size(pixels(frame.w), pixels(frame.h)));
+        // The line under the title bar is in the picture's row above the body, which spreads into it.
+        let row = whole.size.height / image.size(level).height.0.max(1) as f32;
+        let bounds = Bounds::from_corners(point(bounds.left(), bounds.top() + row), bounds.bottom_right());
         let _ = window.paint_image(bounds, whole, Corners::default(), image, level, false);
     }).absolute().left(pixels(body.x)).top(pixels(body.y)).w(pixels(body.w)).h(pixels(body.h))
 }
@@ -205,23 +192,12 @@ impl Contents<'_> {
         let body = graph_body(whole(object), 1.);
         let body = Frame { w: body.w - edges, h: body.h - edges, ..body };
         let left = match object.kind {
-            _ if object.problem().is_some() => {
-                plain(object, None, &mut pen);
-                None
-            }
             Kind::Terminal => match self.terminals.screen(object) {
                 Some(screen) => {
                     pen.screen(screen);
                     None
                 }
-                None => match self.terminals.trouble(&object.id) {
-                    Some(reason) => {
-                        let style = pen.style(false, FontWeight::NORMAL, [12., PREVIEW_LINE], MUTED);
-                        pen.paragraph(reason, style, [9., 1. + TILE_HEADER + 8.], object.frame.w - 18.);
-                        None
-                    }
-                    None => Some(None),
-                },
+                None => Some(None),
             },
             Kind::Note => match self.notes.draw_small(object, &mut pen) {
                 Small::Drawn => None,
@@ -242,7 +218,7 @@ impl Contents<'_> {
                 None
             }
             _ => {
-                plain(object, None, &mut pen);
+                plain(object, &mut pen);
                 None
             }
         };
@@ -301,8 +277,8 @@ impl Contents<'_> {
                 None
             }
             Art::Static if wanted || self.images.waits(&object.id) => Some(wanted.then_some(Needs::Image(tier))),
-            art => {
-                plain(object, super::notice(object, &art), pen);
+            _ => {
+                plain(object, pen);
                 None
             }
         }
@@ -322,20 +298,10 @@ impl Contents<'_> {
 }
 
 /// Draws what the tile's own properties say of it.
-fn plain(object: &BoardObject, notice: Option<Notice>, pen: &mut Pen<'_>) {
+fn plain(object: &BoardObject, pen: &mut Pen<'_>) {
     let room = object.frame.w - 18.;
     let line = |n: usize| 1. + TILE_HEADER + PREVIEW_GAP + n as f64 * PREVIEW_LINE;
     let mut rows = 0;
-    let notice = notice.or_else(|| object.problem().map(|problem| Notice::Broken(problem.label())));
-    if let Some(notice) = notice {
-        let (label, color) = match notice {
-            Notice::Hint(label) => (label, INK),
-            Notice::Broken(label) => (label, ERROR),
-        };
-        let style = pen.style(false, FontWeight::MEDIUM, [12., PREVIEW_LINE], color);
-        pen.words(label, style, [9., line(0)], room, 1);
-        rows = 1;
-    }
     let Some(body) = object.body() else { return };
     let mono = body.font == BodyFont::Mono;
     let style = pen.style(mono, FontWeight::NORMAL, [if mono { 11. } else { 12. }, PREVIEW_LINE], MUTED);

@@ -1,10 +1,11 @@
 use super::board_picture::Lent;
 use super::board_tabs::BoardKey;
 use super::browser_dialog::PageDialog;
-use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile};
+use super::browser_host::{Ask, BrowserHost, Go, INSTALLED, Shape, Tile, server_of};
 use super::canvas_edit::{ContentZoom, Replay};
+use super::tile_notice::{INSTALL, NEEDS_BROWSER, Notice, sentence};
 use super::{
-    BODY_ZOOM, CanvasHit, HIGHLIGHT, INK, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
+    BODY_ZOOM, CanvasHit, HIGHLIGHT, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
 };
 use crate::answering::typed_key;
 use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, Input, Output, PageState, Picture, stream};
@@ -182,11 +183,6 @@ impl Look {
     }
 }
 
-fn centered(body: Frame, card: gpui::Div) -> gpui::Div {
-    div().absolute().left(super::pixels(body.x)).top(super::pixels(body.y)).w(super::pixels(body.w)).h(super::pixels(body.h))
-        .flex().items_center().justify_center().overflow_hidden().child(card)
-}
-
 fn fit(body: Frame, [w, h]: [f64; 2]) -> Frame {
     let scale = (body.w / w).min(body.h / h);
     let (w, h) = (w * scale, h * scale);
@@ -350,6 +346,20 @@ impl Browsers {
         let dialog = self.prune_dialogs();
         self.let_go();
         (redraw, dialog)
+    }
+
+    /// Has the tile `id` try again.
+    pub(super) fn retry_tile(&mut self, object: &BoardObject) {
+        self.failed.remove(&object.id);
+        self.troubles.remove(&object.id);
+        if self.page(object).is_some_and(|page| page.trouble.is_some()) {
+            self.go(object, Go::Reload);
+        }
+    }
+
+    /// Whether the page of `object` is on its way and has shown nothing before.
+    pub(super) fn comes(&self, object: &BoardObject) -> bool {
+        self.page(object).is_some_and(|page| page.blank && page.loading)
     }
 
     pub(super) fn retry(&mut self) -> bool {
@@ -1189,47 +1199,36 @@ impl Viewer {
     }
 
     /// Why a browser tile shows no page, and what the user can do about it.
-    pub(super) fn browser_blank(&self, object: &BoardObject, body: Frame, zoom: f64, cx: &Context<Self>) -> Option<gpui::Div> {
-        if self.browsers.picture(object).is_some() || !matches!(self.availability, super::Availability::Live) {
+    pub(super) fn browser_trouble(&self, object: &BoardObject) -> Option<Notice> {
+        if let Some((page, reason)) = self.browsers.page(object).and_then(|page| Some((page, page.trouble.as_ref()?))) {
+            let url = page.url.as_deref().unwrap_or_default();
+            let says = match url.strip_prefix("file:") {
+                Some(path) => format!("Can't open {}", path.rsplit('/').next().unwrap_or_default()),
+                None => format!("Can't reach {}", server_of(url)),
+            };
+            return Some(Notice::broken(says).about((!reason.is_empty()).then(|| sentence(reason))).retry());
+        }
+        if self.browsers.pictured.contains_key(&object.id) || self.browsers.picture(object).is_some()
+            || !matches!(self.availability, super::Availability::Live)
+        {
             return None;
         }
         let away = self.browsers.away(object);
         let trouble = self.browsers.troubles.get(&object.id).cloned();
-        let install = if cfg!(target_os = "macos") { "Install Google Chrome" } else { "Install chromium" };
-        let line: SharedString = match (&trouble, away) {
-            (Some(_), _) if !*INSTALLED => install.into(),
-            (Some(trouble), _) => trouble.clone(),
-            (None, Some(Some(name))) => format!("{name} offline").into(),
-            (None, Some(None)) => "No machine draws this".into(),
-            (None, None) => return None,
-        };
-        let (chrome, zoom) = (self.chrome_text(), zoom as f32);
-        let sized = |base: f32| chrome.px(base * zoom);
-        let mut card = div().flex().flex_col().items_center().gap(sized(8.))
-            .child(div().max_w_full().truncate().text_size(sized(13.)).text_color(rgb(MUTED)).child(ZoomText::new(line, zoom)));
-        let button = |label: &'static str| super::connect::button(label, true, true)
-            .h(sized(28.)).px(sized(12.)).rounded(sized(6.)).text_size(sized(12.));
-        if trouble.is_some() {
-            if !*INSTALLED {
-                return Some(centered(body, card));
+        Some(match (trouble, away) {
+            (Some(_), _) | (None, Some(None)) if !*INSTALLED => Notice::broken(NEEDS_BROWSER).about(Some(INSTALL)),
+            (Some(trouble), _) => Notice::broken(sentence(&trouble)).retry(),
+            (None, Some(name)) => {
+                let says = name.map_or_else(|| "No machine draws this".into(), |name| format!("{name} offline"));
+                let help = self.browsers.machine().is_some();
+                Notice {
+                    help: help.then_some(("Draw Here", |viewer, id, _, cx| viewer.draw_here(id.to_owned(), cx))),
+                    ..Notice::empty(says).about((!help && !*INSTALLED).then_some(INSTALL))
+                }
             }
-            let id = object.id.clone();
-            card = card.child(button("Reload").on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                viewer.browsers.failed.remove(&id);
-                viewer.browsers.troubles.remove(&id);
-                cx.notify();
-            })));
-        } else if self.browsers.machine().is_some() {
-            let id = object.id.clone();
-            card = card.child(button("Draw Here").on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                viewer.draw_here(id.clone(), cx);
-            })));
-        } else if !*INSTALLED {
-            card = card.child(div().text_size(sized(12.)).text_color(rgb(INK)).child(ZoomText::new(install, zoom)));
-        }
-        Some(centered(body, card))
+            (None, None) if self.browsers.failed.contains_key(&object.id) => Notice::broken("Page unavailable").retry(),
+            (None, None) => return None,
+        })
     }
 
     fn draw_here(&mut self, id: String, cx: &mut Context<Self>) {

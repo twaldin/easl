@@ -12158,64 +12158,30 @@ def image_tile_pixels(image, rect, zoom):
     return samples
 
 
-IMAGE_HINTS = {"No image preview": (15, 36, 46), "Image file not found": (36, 17, 19, 33),
-               "Image file unreadable": (36, 17, 67)}
-# A failure is a diagnostic in the body's first row: error ink on the error surface, in the hint's 12 px medium face, so
-# its words keep their widths. ERROR text reaches a red of 143 on its surface at the coverage where INK reaches 125 on a
-# tile: 43 + (125 - 25) / (237 - 25) * (255 - 43).
-IMAGE_FAILURES = {"Image file not found", "Image file unreadable"}
-DIAGNOSTIC_RED = 143
+# How wide what a tile without its picture says is at 100%.
+IMAGE_NOTICES = {"No image preview": 117, "Image file not found": 131, "Image file unreadable": 143}
 
 
-def image_caption_pixels(image, rect, zoom, *, hint, dock_top):
+def image_notice_pixels(image, rect, zoom, *, notice, dock_top):
+    """What the tile says in place of its picture: one line at its middle, over what that is about."""
     x, y, w, h = map(round, rect)
     header = round(TILE_HEADER * zoom)
     title = bright_pixels(image, (x + 8, y + 2, x + w - 8, y + header))
     require(title >= 8, f"missing image tile title at {rect}")
     crop = image.crop((x + 4, y + header + 2, x + w - 4, min(y + h - 4, dock_top)))
-    band = None
-    if hint in IMAGE_FAILURES:
-        surface = [j for j in range(crop.height) if any(
-            max(abs(a - b) for a, b in zip(crop.getpixel((i, j)), COLORS["error"])) <= 2 for i in range(crop.width))]
-        require(surface and surface[-1] - surface[0] < 17 * zoom, f"missing {hint!r} diagnostic row at {rect}: {surface}")
-        band = (0, surface[0], crop.width, surface[-1] + 1)
-    plain = crop.copy()
-    if band:
-        plain.paste(COLORS["body"], band)
-    red, green, blue = plain.split()
+    red, green, blue = crop.split()
     require(not ImageChops.difference(red, green).getbbox() and not ImageChops.difference(green, blue).getbbox(),
-            f"unexpected picture in text-only image tile at {rect}")
-    ink = bright_pixels(plain, (0, 0, *plain.size))
-    if band:
-        line = crop.crop(band).getchannel("R").point(lambda value: 255 if value >= DIAGNOSTIC_RED else 0)
-        require(line.getbbox(), f"missing {hint!r} diagnostic text at {rect}")
-    else:
-        mask = red.point(lambda value: 255 if value >= 125 else 0)
-        require(mask.getbbox(), f"missing image body text at {rect}")
-        _, rows = mask.getprojection()
-        bottom = mask.getbbox()[3]
-        top = max((y + 1 for y in range(bottom) if not rows[y]), default=0)
-        line = mask.crop((0, top, mask.width, bottom))
-    left, _, right, _ = line.getbbox()
-    expected = IMAGE_HINTS[hint]
-    if zoom < 1:
-        # The gaps between small words are as narrow as those in them: compare the width of the whole line.
-        full = (sum(expected) + 4 * (len(expected) - 1)) * zoom
-        require(abs(right - left - full) <= 4, f"expected {hint!r} {full:g} px wide at {rect}, got {right - left}")
-        return dict(title_ink=title, body_ink=ink, hint=hint, hint_width=right - left, diagnostic=band is not None)
-    columns, _ = line.getprojection()
-    # Compare the hint's word widths, not its caption, path, antialiasing, or absolute position.
-    widths = []
-    start = left
-    for inked, span in groupby(range(left, right), key=columns.__getitem__):
-        gap = list(span)
-        if not inked and len(gap) >= 3:
-            widths.append(gap[0] - start)
-            start = gap[-1] + 1
-    widths.append(right - start)
-    require(len(widths) == len(expected) and all(abs(a - b) <= 2 for a, b in zip(widths, expected)),
-            f"expected {hint!r} at {rect}, got word widths {widths} (expected {expected})")
-    return dict(title_ink=title, body_ink=ink, hint=hint, hint_word_widths=widths, diagnostic=band is not None)
+            f"unexpected picture in the image tile at {rect}")
+    mask = red.point(lambda value: 255 if value >= 100 else 0)
+    require(mask.getbbox(), f"the image tile at {rect} says nothing")
+    top = mask.getbbox()[1]
+    _, rows = mask.getprojection()
+    bottom = next((row for row in range(top, mask.height) if not any(rows[row:row + 2])), mask.height)
+    left, _, right, _ = mask.crop((0, top, mask.width, bottom)).getbbox()
+    full = IMAGE_NOTICES[notice] * zoom
+    require(abs(right - left - full) <= 4, f"expected {notice!r} {full:g} px wide at {rect}, got {right - left}")
+    require(abs(left + right - crop.width) <= 4, f"{notice!r} is not at the middle of {rect}: {left}-{right} of {crop.width}")
+    return dict(title_ink=title, notice=notice, width=right - left)
 
 
 def prove_large_images(box, stack, viewer, endpoint, reads, receipt):
@@ -12357,8 +12323,8 @@ def prove_images(box, viewer, easld, receipt, save):
                         for name, state in states.items():
                             target = rect if name == "main" else project(tiles[name][0], zoom, pan)
                             observations[name] = (image_tile_pixels(image, target, zoom) if state == "pixels"
-                                                  else image_caption_pixels(image, target, zoom, dock_top=dock_top,
-                                                                            hint=state))
+                                                  else image_notice_pixels(image, target, zoom, dock_top=dock_top,
+                                                                            notice=state))
                         if selected:
                             x, y, w, h = rect
                             ring = canvas_outline(image, window.width, window.canvas_height)
@@ -12565,10 +12531,11 @@ CODE_INK = [0] * 125 + [255] * 131
 def code_fallback_pixels(image, rect):
     x, y, w, h = rect
     title = bright_pixels(image, (x + 6, y + 5, x + w - 8, y + TILE_HEADER - 2))
-    metadata = bright_pixels(image, (x + 6, y + TILE_HEADER + 1, x + w - 8, y + TILE_HEADER + 38))
-    below = bright_pixels(image, (x + 5, y + TILE_HEADER + 38, x + w - 5, y + h - 5))
-    require(title >= 15 and metadata >= 35 and not below, f"missing static code metadata at {rect}")
-    return dict(title_ink=title, metadata_ink=metadata, unexpected_source_ink=below)
+    body = image.crop((x + 5, y + TILE_HEADER + 1, x + w - 5, y + h - 5)).getchannel("R").point(CODE_INK)
+    says = body.getbbox()
+    require(title >= 15 and says and abs(says[0] + says[2] - body.width) <= 6 and says[1] >= 8,
+            f"the code tile at {rect} does not say at its middle why it is empty: {says}")
+    return dict(title_ink=title, says=says)
 
 
 @contextmanager
@@ -14260,10 +14227,10 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 def fallback_pixels(image):
                     bar = y + TILE_HEADER + 1
                     metadata = bright_pixels(image, (x + 84, bar, x + w - 8, bar + BROWSER_TOOLBAR))
-                    below = bright_pixels(image, (x + 6, bar + BROWSER_TOOLBAR, x + w - 8, y + h - 5))
-                    require(metadata >= 35 and not below and match(image.getpixel((x + w - 12, y + 115)), "body"),
-                            f"no static browser URL preview: {metadata} metadata pixels, {below} below")
-                    return dict(metadata_ink=metadata, unexpected_ink=below)
+                    # Under it the tile says that nobody draws its page.
+                    require(metadata >= 35 and match(image.getpixel((x + w - 12, y + 115)), "body"),
+                            f"no static browser URL preview: {metadata} metadata pixels")
+                    return dict(metadata_ink=metadata)
 
                 frame(window, receipt, f"browser-{mode}-no-drawer-fallback", fallback_pixels, started)
                 stopped("offscreen")
@@ -14284,8 +14251,8 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 fallback_pixels(window.capture())
                 zoom_toggle = (*move, window.width - 44, window.canvas_height + 12, "click", 1)
                 window.xdo(*zoom_toggle, "key", "equal")
-                zx = round(window.width / 2 + (x - window.width / 2) * 1.25)
-                zy = round(window.canvas_height / 2 + (y - window.canvas_height / 2) * 1.25)
+                zx = round(window.width / 2 + (x - window.width / 2) * 1.1)
+                zy = round(window.canvas_height / 2 + (y - window.canvas_height / 2) * 1.1)
                 until("zoom above 100%", proc, lambda: require(
                     match(window.capture().getpixel((zx + 20, zy + 4)), "header"),
                     "the footer toggle did not let the zoom key enlarge the board"))

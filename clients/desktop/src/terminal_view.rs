@@ -1012,7 +1012,7 @@ impl Terminals {
         if let Some(pictured) = self.pictured.get(id) {
             let phase = match pictured {
                 Ok(picture) => CardPhase::Live { picture, typing: false, selection: None, preedit: None },
-                Err(reason) => CardPhase::Unavailable(reason),
+                Err(reason) => CardPhase::Unavailable(reason, None),
             };
             return Some(Card { phase, restarting: false, bell: false });
         }
@@ -1031,7 +1031,7 @@ impl Terminals {
                 None => cached(),
             }
         } else if let Some(failure) = self.failed.get(id) {
-            CardPhase::Unavailable(&failure.reason)
+            CardPhase::Unavailable(&failure.reason, self.suspended.get(id))
         } else if restarting || self.suspended.contains_key(id) {
             cached()
         } else {
@@ -1056,11 +1056,6 @@ impl Terminals {
             Some((_, _, count)) => Some(count),
             None => self.suspended.contains_key(id).then_some(0),
         }
-    }
-
-    /// Why the terminal has no screen to show.
-    pub(super) fn trouble(&self, id: &str) -> Option<&str> {
-        self.failed.get(id).filter(|_| !self.attached.contains_key(id)).map(|failure| &*failure.reason)
     }
 
     pub(super) fn screen(&self, object: &BoardObject) -> Option<Screen> {
@@ -1130,6 +1125,9 @@ impl Viewer {
                 clipboard::abandon(stamp);
             }
             if board.terminal(&id).is_some() {
+                if let Some((_, picture)) = entry.picture {
+                    terms.suspended.insert(id.clone(), picture);
+                }
                 Terminals::record_exit(&mut terms.failed, id, &entry.session, now);
             }
         }
@@ -1682,21 +1680,31 @@ impl Viewer {
             "Restart terminal?", "Stops the current session and starts a fresh one.", "Restart", window, cx,
         );
         cx.spawn(async move |this, cx| {
-            if answer.recv().await.is_err() {
-                return;
+            if answer.recv().await.is_ok() {
+                let _ = this.update(cx, |viewer, cx| {
+                    if viewer.link == link_id && viewer.edit_scene().is_some_and(|scene| scene.epoch == epoch) {
+                        viewer.start_terminal_again(id, link, cx);
+                    }
+                });
             }
-            let Ok(Some(ticket)) = this.update(cx, |viewer, cx| {
-                if viewer.link != link_id || viewer.terminals.restarting.contains_key(&id)
-                    || !viewer.edit_scene().is_some_and(|scene| scene.epoch == epoch && scene.terminal(&id).is_some())
-                {
-                    return None;
-                }
-                let terms = &mut viewer.terminals;
-                let ticket = terms.stamp();
-                terms.restarting.insert(id.clone(), ticket);
-                cx.notify();
-                Some(ticket)
-            }) else { return };
+        }).detach();
+    }
+
+    /// Starts the terminal `id` afresh, whose program has ended, so that nothing is lost.
+    pub(super) fn revive_terminal(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(link) = self.live.as_ref().map(|live| live.link().clone()) {
+            self.start_terminal_again(id.to_owned(), link, cx);
+        }
+    }
+
+    fn start_terminal_again(&mut self, id: String, link: Link, cx: &mut Context<Self>) {
+        if self.terminals.restarting.contains_key(&id) || self.edit_scene().is_none_or(|scene| scene.terminal(&id).is_none()) {
+            return;
+        }
+        let ticket = self.terminals.stamp();
+        self.terminals.restarting.insert(id.clone(), ticket);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
             let (prompt, worker) = easl_desktop::spawn_prompt(link);
             cx.background_executor().spawn(worker).detach();
             let result = prompt.call(
@@ -2303,7 +2311,8 @@ enum CardPhase<'a> {
     Cached(&'a Arc<Picture>),
     Connecting,
     Live { picture: &'a Arc<Picture>, typing: bool, selection: Option<&'a TextRange>, preedit: Option<&'a str> },
-    Unavailable(&'a str),
+    /// Why it has no program, and what that showed last.
+    Unavailable(&'a str, Option<&'a Arc<Picture>>),
 }
 
 /// How the program of a terminal does, in the marks and colors of the work panel.
@@ -2312,7 +2321,7 @@ pub(super) fn mark(object: &BoardObject, terminal: Option<&Card<'_>>) -> (icons:
         Some("working") => (icons::WORKING, ACCENT),
         Some("blocked") => (icons::NEEDS_YOU, STALE),
         Some("done") if object.terminal_needs_seen() => (icons::CHECK, DONE),
-        None if terminal.is_some_and(|card| card.reason().is_some()) => (icons::FAILED, ERROR),
+        None if terminal.is_some_and(|card| card.reason().is_some() && !card.ended()) => (icons::TERMINAL, ERROR),
         _ => (icons::TERMINAL, MUTED),
     }
 }
@@ -2375,39 +2384,54 @@ impl Card<'_> {
 
     pub(super) fn label(&self) -> Option<SharedString> {
         match &self.phase {
-            CardPhase::Connecting => (!self.restarting).then(|| "Connecting…".into()),
+            CardPhase::Connecting => None,
             CardPhase::Cached(_) => Some("Reconnecting…".into()),
-            CardPhase::Unavailable(_) => Some("R: Retry".into()),
             CardPhase::Live { picture, typing, .. } if picture.scrollback != 0 => Some(
                 format!("↑ {}{}", picture.scrollback, if *typing { " · Typing" } else { "" }).into(),
             ),
             CardPhase::Live { typing: true, .. } => Some("Typing".into()),
-            CardPhase::Live { .. } => None,
+            CardPhase::Live { .. } | CardPhase::Unavailable(..) => None,
         }
     }
 
     /// What its title bar says from afar, where terminals take turns to be attached.
     pub(super) fn standing(&self) -> Option<SharedString> {
-        self.label().filter(|_| !matches!(self.phase, CardPhase::Connecting | CardPhase::Cached(_)))
+        self.label().filter(|_| !matches!(self.phase, CardPhase::Cached(_)))
+    }
+
+    /// Whether it has nothing to show yet.
+    pub(super) fn connecting(&self) -> bool {
+        matches!(self.phase, CardPhase::Connecting)
     }
 
     pub(super) fn reason(&self) -> Option<&str> {
         match self.phase {
-            CardPhase::Unavailable(reason) => Some(reason),
+            CardPhase::Unavailable(reason, _) => Some(reason),
             _ => None,
         }
     }
 
+    /// Whether its program has ended: the host has no session of it.
+    pub(super) fn ended(&self) -> bool {
+        self.reason().is_some_and(|reason| reason.ends_with("not found or unresponsive"))
+    }
+
+    /// Whether it still shows what was on its screen before.
+    pub(super) fn stale(&self) -> bool {
+        matches!(self.phase, CardPhase::Unavailable(_, Some(_)))
+    }
+
     /// The body of the tile whose `frame` on screen is at `zoom`, and whose lower corners are rounded
-    /// by `corner`.
-    pub(super) fn content(&self, corner: Pixels, frame: Frame, zoom: f64) -> Option<Canvas<()>> {
+    /// by `corner`. A notice as high as `strip` is over its top: its rows go down as far as there is room.
+    pub(super) fn content(&self, corner: Pixels, frame: Frame, zoom: f64, strip: f64) -> Option<Canvas<()>> {
         let (picture, typing, selection, preedit) = match &self.phase {
             CardPhase::Live { picture, typing, selection, preedit } => {
                 (Arc::clone(picture), *typing, selection.cloned(), preedit.map(str::to_owned))
             }
-            CardPhase::Cached(picture) => (Arc::clone(picture), false, None, None),
+            CardPhase::Cached(picture) | CardPhase::Unavailable(_, Some(picture)) => (Arc::clone(picture), false, None, None),
             _ => return None,
         };
+        let frame = Frame { y: frame.y + strip.min(f64::from(picture.free()) * zoom), ..frame };
         Some(
             gpui::canvas(
                 |_, _, _| (),
@@ -3543,7 +3567,7 @@ pub(super) mod tests {
         Terminals::record_exit(&mut terms.failed, id.into(), &session, now);
         session.join();
         assert_eq!(terms.card(id).unwrap().reason(), Some("Terminal session belongs to another Easl board, instance, or tile"));
-        assert_eq!(terms.card(id).unwrap().label().as_deref(), Some("R: Retry"));
+        assert!(terms.card(id).unwrap().reason().is_some());
         assert_eq!(terms.failed[id].retry, Retry::Manual);
         for visible in [true, false, true] {
             let retry = &mut terms.failed.get_mut(id).unwrap().retry;
