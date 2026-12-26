@@ -3,7 +3,7 @@ use super::app_menu::Asked;
 use super::icons::{self, Icon};
 use super::style::{self, control, INSET, floating, icon_button};
 use crate::palette::{HAIRLINE, HIGHLIGHT, INK, MUTED, TILE, drawing_color, rgb};
-use easl_desktop::{DrawingChange, DrawingColor, Fill, Kind};
+use easl_desktop::{DrawingChange, DrawingColor, DrawingStyle, Fill, Kind};
 use gpui::{AnyElement, AvailableSpace, Bounds, Canvas, Context, Div, MouseButton, MouseDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, prelude::*, px, quad, size, transparent_black};
 
 const TOOLS: [(Action, Icon); 7] = [
@@ -228,6 +228,18 @@ impl Viewer {
         }))
     }
 
+    /// The style of the first drawing that is selected, or else that of the next one.
+    fn shown_style(&self) -> DrawingStyle {
+        let selected = self.scene.as_ref().filter(|_| self.tool == Tool::Select).and_then(|scene| {
+            self.selection.objects(scene).find_map(|object| match (object.shape(), object.arrow()) {
+                (Some(shape), _) => Some(DrawingStyle { color: shape.color, fill: shape.fill }),
+                (_, Some(arrow)) => Some(DrawingStyle { color: arrow.color, ..self.drawing_style }),
+                _ => None,
+            })
+        });
+        selected.unwrap_or(self.drawing_style)
+    }
+
     fn styles(&self, chrome: ChromeTextSize, cx: &Context<Self>) -> Div {
         let button = |id: usize, label: &'static str, change: fn(&Self, usize) -> DrawingChange| {
             div().id(("drawing-style", id)).size(chrome.px(STYLE)).flex_none().flex().items_center().justify_center()
@@ -239,15 +251,15 @@ impl Viewer {
                     viewer.choose_drawing_style(change, window, cx);
                 }))
         };
-        let fill = self.drawing_style.fill;
+        let DrawingStyle { color: shown, fill } = self.shown_style();
         let fill_label = match fill { Fill::None => "Fill: None", Fill::Semi => "Fill: Tint", Fill::Solid => "Fill: Solid" };
         bar()
             .children(SWATCHES.into_iter().enumerate().map(|(i, (color, label))| {
                 button(i, label, |_, i| DrawingChange::Color(SWATCHES[i].0))
-                    .child(swatch(color, self.drawing_style.color == color, chrome.px(16.)))
+                    .child(swatch(color, shown == color, chrome.px(16.)))
             }))
             .child(div().w(px(1.)).h(chrome.px(14.)).mx(px(INSET)).bg(rgb(HAIRLINE)))
-            .child(button(SWATCHES.len(), fill_label, |viewer, _| DrawingChange::Fill(viewer.drawing_style.fill.next()))
+            .child(button(SWATCHES.len(), fill_label, |viewer, _| DrawingChange::Fill(viewer.shown_style().fill.next()))
                 .child(fill_icon(fill).draw(chrome.px(16.), MUTED)))
     }
 
