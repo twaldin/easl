@@ -167,7 +167,7 @@ def with_keys(proof):
     stored = proof.answered(id, option="later", note="after 4 more tests")
     # The controls of a title bar lie over what it says at the right.
     proof.window.xdo("mousemove", "--window", proof.window.id, left + 230, top + 60)
-    proof.tile(id, "Answered", "Wait for Friday", without=["Ship it tonight"])
+    proof.tile(id, "Answered by you", "Wait for Friday", without=["Ship it tonight"])
     proof.shot("answered")
     require(len(proof.writes()) == before + 1, "one answer went more than once")
     proof.case("keyboard", answer=stored)
