@@ -8846,10 +8846,8 @@ def prove_find_inspect(box, viewer, easld, receipt, save):
         board_view("find-92-enter-selects-2-mango-go-go", selected=(round(320 * zoom), round(180 * zoom)))
         press("slash")
         finding("find-93-find-over-the-marks", rows=len(OVERLAP_CARDS), filtered=False)
-        # The first one that a viewer draws alone has it look for a font, among all that the machine has.
-        press("U0301")
-        quiet(proc)
-        press("BackSpace")
+        # The mark of the jump behind Find would count for the first key.
+        jump_faded(proc)
         marks_ms = []
         for step in range(5):
             quiet(proc)
