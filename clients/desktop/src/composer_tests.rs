@@ -496,28 +496,31 @@ fn history_is_per_target_and_up_down_walk_it() {
 }
 
 #[cfg(unix)]
+fn persistent_prompt(dir: &std::path::Path, link: &easl_desktop::Link, stored: bool) -> Composer {
+    use super::composer_disk::{Archive, Disk};
+
+    let mut c = Composer::at(CLOCK);
+    c.disk = Disk::new(Some(dir));
+    c.switch_scope("brd_desk", "/repo", Some(link));
+    if stored {
+        let archive = Archive::read(&c.disk.file(&c.board).unwrap()).unwrap();
+        let baseline = archive.baseline().unwrap();
+        c.restore_archive(c.board.clone(), archive, baseline);
+    }
+    c.install_items(board().items.clone(), None);
+    c.open();
+    c
+}
+
+#[cfg(unix)]
 #[test]
 fn drafts_and_sent_mentions_survive_quit_without_overwriting_another_window() {
-    use super::composer_disk::{Archive, Disk};
     use easl_desktop::Link;
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let link = Link::Socket(dir.path().join("daemon.sock"));
-    let items = board().items.clone();
-    let open = |stored: bool| {
-        let mut c = Composer::at(CLOCK);
-        c.disk = Disk::new(Some(dir.path()));
-        c.switch_scope("brd_desk", "/repo", Some(&link));
-        if stored {
-            let archive = Archive::read(&c.disk.file(&c.board).unwrap()).unwrap();
-            let baseline = archive.baseline().unwrap();
-            c.restore_archive(c.board.clone(), archive, baseline);
-        }
-        c.install_items(items.clone(), None);
-        c.open();
-        c
-    };
+    let open = |stored| persistent_prompt(dir.path(), &link, stored);
 
     let mut first = open(false);
     first.commit_text(None, "Sent prompt for @au");
@@ -551,6 +554,53 @@ fn drafts_and_sent_mentions_survive_quit_without_overwriting_another_window() {
     restored.switch_scope("brd_other", "/other", Some(&link));
     restored.press(&key("up"));
     assert!(restored.text().is_empty() && restored.tokens().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn competing_windows_keep_the_other_draft_as_the_newest_history_entry() {
+    use easl_desktop::Link;
+
+    for stored in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::Socket(dir.path().join("daemon.sock"));
+        let open = |stored| persistent_prompt(dir.path(), &link, stored);
+        if stored {
+            let mut initial = open(false);
+            initial.commit_text(None, "Shared draft");
+            smol::block_on(initial.save_archives());
+        }
+        let mut first = open(stored);
+        let mut last = open(stored);
+        let clear = |c: &mut Composer| {
+            c.press(&key("ctrl-a"));
+            c.press(&key("backspace"));
+        };
+
+        clear(&mut first);
+        first.commit_text(None, "First draft for @au");
+        first.press(&key("enter"));
+        clear(&mut last);
+        last.commit_text(None, "Already sent");
+        let (ticket, calls) = send_ready(&mut last);
+        deliver(&mut last, ticket, &calls);
+        last.commit_text(None, "Last draft for @app");
+        last.press(&key("enter"));
+
+        smol::block_on(first.save_archives());
+        smol::block_on(last.save_archives());
+
+        let mut restored = open(true);
+        assert!(restored.text().starts_with("Last draft"));
+        assert_eq!(restored.tokens()[0].mention.tile(), "obj_code");
+        clear(&mut restored);
+        restored.press(&key("up"));
+        assert!(restored.text().starts_with("First draft"));
+        assert_eq!(restored.tokens()[0].mention.tile(), "obj_note");
+        restored.press(&key("up"));
+        assert_eq!(restored.text(), "Already sent");
+        assert!(restored.tokens().is_empty());
+    }
 }
 
 #[test]

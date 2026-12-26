@@ -24,7 +24,7 @@ impl Disk {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
 struct Content {
     text: String,
     tokens: Vec<Staged>,
@@ -63,6 +63,7 @@ impl Archive {
 
     fn merge(memory: BoardMemory, previous: Option<Self>, baseline: Option<&[u8; 32]>) -> io::Result<Self> {
         let draft = Content { text: memory.draft.input.into_text(), tokens: memory.draft.tokens };
+        let mut displaced = None;
         let mut next = if let Some(mut previous) = previous {
             // Closing a window that never changed its draft must not undo another window's edit.
             let unchanged = match baseline {
@@ -76,6 +77,15 @@ impl Archive {
                 }
                 previous
             } else {
+                // When both windows edited the draft, keep the first to close in the other's history.
+                if !previous.draft.is_empty() && previous.draft != draft
+                    && match baseline {
+                        Some(hash) => previous.draft.digest()? != *hash,
+                        None => true,
+                    }
+                {
+                    displaced = Some(previous.draft);
+                }
                 Self { draft, history: previous.history, targets: memory.targets, targets_chosen: memory.targets_chosen }
             }
         } else {
@@ -90,6 +100,11 @@ impl Archive {
                 history.push(Content { text, tokens });
             }
             history.drain(..history.len().saturating_sub(HISTORY_LIMIT));
+        }
+        if let Some(draft) = displaced {
+            let history = next.history.entry(next.targets.first().cloned().unwrap_or_default()).or_default();
+            if history.len() == HISTORY_LIMIT { history.remove(0); }
+            history.push(draft);
         }
         Ok(next)
     }
