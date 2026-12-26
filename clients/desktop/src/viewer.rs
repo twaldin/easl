@@ -4231,6 +4231,7 @@ impl Viewer {
             key @ ("1" | "2" | "3" | "4") if self.zoom_clamp.is_none() => {
                 self.zoom_level(Camera::ZOOM_PRESETS[usize::from(key.as_bytes()[0] - b'1')], viewport);
             }
+            "home" => self.fit_board(viewport),
             key @ ("left" | "right") if self.drawer && !repeats && self.work.highlighted() => self.fold_work(key == "left", cx),
             "left" | "right" => {
                 self.camera.pan([if key == "left" { 64. } else { -64. }, 0.]);
@@ -6967,6 +6968,25 @@ mod tests {
                     }, window, cx);
                     assert_eq!(viewer.selection.single(), expected, "{motions:?} -> {end:?}, shift={shift}");
                     assert_eq!(viewer.edits.stroke_notice, None);
+                }
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn home_brings_all_of_the_board_back_into_view() {
+        with_keyboard_board(json!([
+            {"id":"obj_one", "type":"note", "rev":1, "z":0, "frame":{"x":0, "y":0, "w":300, "h":200}, "props":{}},
+            {"id":"obj_two", "type":"note", "rev":1, "z":1, "frame":{"x":2400, "y":900, "w":300, "h":200}, "props":{}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.camera.pan([9000., 0.]);
+                press_viewer_key(viewer, window, cx, "home");
+                let viewport = viewer.viewport(window);
+                for object in &viewer.scene.as_ref().unwrap().objects {
+                    let Frame { x, y, w, h } = viewer.camera.screen_frame(object.frame);
+                    assert!(viewport.contains([x, y]) && viewport.contains([x + w, y + h]), "{} is at {x}, {y}", object.id);
                 }
             }).unwrap();
         });
