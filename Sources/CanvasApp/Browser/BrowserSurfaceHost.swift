@@ -203,8 +203,6 @@ final class BrowserSurface {
     /// How long a page is drawn again and again after input or a scroll. WebKit scrolls without
     /// saying so, and the process that draws the page hears of it a little later.
     static let followTime: TimeInterval = 1
-    /// How often a page is asked whether it scrolled without a viewer's input.
-    static let scrollInterval: TimeInterval = 0.1
     /// How often a page WebKit says didn't change is drawn all the same, in case it did.
     static let recheckInterval: TimeInterval = 10
     /// Longest wait for input a viewer sent before it acknowledged the last frame to reach the page.
@@ -244,6 +242,7 @@ final class BrowserSurface {
     private var seen: PageMark?
     private var noticed: PageMark?
     private var layers: PageLayers?
+    private var lookedAt: TimeInterval = 0
     private var follows: TimeInterval = 0
     private var observer: CFRunLoopObserver?
     private var download: (name: String, state: String)?
@@ -402,6 +401,7 @@ final class BrowserSurface {
     /// The page's layers as they are now; one that scrolled since the last look is followed.
     private func look(at webView: WKWebView) -> PageLayers {
         let now = PageLayers(webView)
+        lookedAt = ProcessInfo.processInfo.systemUptime
         if let layers, layers.offsets != now.offsets {
             interval = Self.frameInterval
             follow()
@@ -414,14 +414,16 @@ final class BrowserSurface {
         follows = ProcessInfo.processInfo.systemUptime + Self.followTime
     }
 
-    /// Looks at the page's mark after every event this app handles, WebKit's commits among them,
-    /// so a capture that waits goes as soon as the page changes.
+    /// Looks at the page after every event this app handles, WebKit's commits and scrolls among
+    /// them, so a capture that waits goes as soon as the page changes.
     private func watchPage() {
         guard observer == nil else { return }
         observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeTimers.rawValue, true, 0) { [weak self] _, _ in
             MainActor.assumeIsolated {
-                guard let self, self.pacing != nil, let webView = self.tile?.webView,
-                      let mark = PageMark(webView), mark != self.noticed else { return }
+                guard let self, self.pacing != nil, let webView = self.tile?.webView, let mark = PageMark(webView) else { return }
+                let followed = self.follows
+                if ProcessInfo.processInfo.systemUptime >= self.lookedAt + Self.frameInterval { _ = self.look(at: webView) }
+                guard mark != self.noticed || self.follows != followed else { return }
                 self.noticed = mark
                 self.wake()
             }
@@ -443,7 +445,8 @@ final class BrowserSurface {
         if still, ready.contains(where: { $0.picture != picture }) { return 0 }
         let due = still ? max(soonest, min(drawn.at + Self.recheckInterval, ready.compactMap(\.revisit).min() ?? .infinity))
             : lastCapture + interval
-        return min(due - now, Self.scrollInterval)
+        // The last step of a scroll can come right after a look.
+        return min(due - now, Self.idleInterval)
     }
 
     private func capture() async {

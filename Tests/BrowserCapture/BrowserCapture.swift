@@ -149,6 +149,17 @@ private actor Viewer {
         zip(shown.dropFirst(max(0, count - 1)), shown.dropFirst(max(1, count))).count { difference($0.thumb, $1.thumb, by: 6) > 0 }
     }
 
+    /// The first frame after `count` earlier ones that shows another picture than the last of them.
+    func first(after count: Int, within limit: Duration) async -> Shown? {
+        let deadline = ContinuousClock.now + limit
+        guard let before = shown.prefix(count).last else { return nil }
+        while ContinuousClock.now < deadline {
+            if let found = shown.dropFirst(count).first(where: { difference($0.thumb, before.thumb, by: 6) > 0 }) { return found }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return nil
+    }
+
     /// The first frame after `count` earlier ones that shows `colour`.
     func first(_ colour: Int, after count: Int, within limit: Duration) async -> Shown? {
         let deadline = ContinuousClock.now + limit
@@ -394,6 +405,11 @@ private enum BrowserCapture {
             _ = try await change(mode, "clickQuiet", host, viewer, colour: next()) { try await viewer.send(press) }
             try await Task.sleep(for: .milliseconds(Int.random(in: 2500...3500)))
             _ = try await change(mode, "quiet", host, viewer, colour: next()) { try await host.script("apply(); 1") }
+            try await Task.sleep(for: .milliseconds(Int.random(in: 2500...3500)))
+            let count = await viewer.shown.count, sent = wallMs()
+            try host.wheel(-30)
+            guard let shown = await viewer.first(after: count, within: .seconds(8)) else { throw Failure(description: "\(mode): this Mac's own wheel was never shown") }
+            report(["mode": mode, "case": "ownWheel", "changeToFrame": shown.at - sent, "startToFrame": shown.at - sent])
         }
         for name in ["canvas", "transform", "colour", "video"] {
             try await host.script("start('\(name)'); 1")
