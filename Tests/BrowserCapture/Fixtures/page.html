@@ -22,6 +22,8 @@
   @keyframes turn { to { transform: translateX(80px); } }
   @keyframes tint { from { background: rgb(200, 60, 20); } to { background: rgb(20, 60, 200); } }
   #transform.on { display: block; width: 100px; background: teal; animation: turn .7s linear infinite alternate; }
+  #unseen { position: absolute; left: 0; top: 5900px; width: 100px; height: 60px; background: teal; }
+  #unseen.on { animation: turn .7s linear infinite alternate; }
   #framed { border: 0; }
   #colour.on { display: block; animation: tint .4s linear infinite alternate; }
   #canvas.on, #video.on, #framed.on { display: block; }
@@ -40,6 +42,7 @@
   <div id="colour"></div>
   <video id="video" src="video.mp4" muted loop playsinline></video>
 </div>
+<div id="unseen"></div>
 <div id="scroller"><div></div></div>
 <div id="strip"></div>
 <main></main>

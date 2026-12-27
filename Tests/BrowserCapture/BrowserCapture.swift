@@ -424,7 +424,7 @@ private enum BrowserCapture {
             }
             try await host.script("stop(); 1")
         }
-        for name in ["canvas", "transform", "framed", "colour", "video"] where wanted(name) {
+        for name in ["canvas", "transform", "framed", "unseen", "colour", "video"] where wanted(name) {
             try await host.script("start('\(name)'); 1")
             try await Task.sleep(for: .seconds(1))
             _ = try await interval(mode, name, host, viewer, seconds: 5)
