@@ -502,8 +502,9 @@ python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-s
 The capture regression streams a real page to a viewer on a real socket, once as JPEG and once
 as video. An unchanged page must not be drawn, and a change made by style, canvas, frame, shadow
 root, scrolling or a transition, in a click's own frame or 800 ms later, must reach the viewer
-within 5 seconds, well before the 10-second recheck would find it. Canvas and style animations and
-a video must keep streaming, and a reload must end as loaded:
+within 5 seconds, well before the 10-second recheck would find it. Canvas and style animations, a
+video, and `transform` and `opacity` animations, one of them in a frame, must keep streaming, the
+last two at a capped rate and unnoticed by the page. A reload must end as loaded:
 
 ```sh
 python3 Tests/BrowserCapture/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)"

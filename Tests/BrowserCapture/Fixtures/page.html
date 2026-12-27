@@ -36,7 +36,7 @@
 <div id="stage">
   <canvas id="canvas" width="200" height="120"></canvas>
   <div id="transform"></div>
-  <iframe id="framed" srcdoc="<style>body { margin: 0; } div { width: 100px; height: 120px; background: purple; animation: fade .7s linear infinite alternate; } @keyframes fade { to { opacity: 0; } }</style><div></div>"></iframe>
+  <iframe id="framed" srcdoc="<style>body { margin: 0; } div { width: 100px; height: 120px; background: purple; } .on { animation: fade .7s linear infinite alternate; } @keyframes fade { to { opacity: 0; } }</style><div></div>"></iframe>
   <div id="colour"></div>
   <video id="video" src="video.mp4" muted loop playsinline></video>
 </div>
@@ -77,11 +77,14 @@
     page.getAnimations().map((a) => [a.playState, a.pending, a.startTime, a.playbackRate, a.effect.getTiming()])));
   function watch() { noticed = 0; animated = animations(); }
   const undisturbed = () => Number(noticed === 0 && animated !== '[]' && animated === animations());
+  const framed = (on) => document.getElementById('framed').contentDocument.querySelector('div').classList.toggle('on', on);
   function start(name) {
     running = name;
     const el = document.getElementById(name);
     el.classList.add('on');
     if (name === 'video') el.play();
+    // Only once it shows: WebKit itself runs an animation that starts in a hidden frame.
+    if (name === 'framed') requestAnimationFrame(() => framed(true));
     if (name === 'canvas') {
       const context = pen(el);
       requestAnimationFrame(function draw(at) {
@@ -94,6 +97,7 @@
   }
   function stop() {
     document.getElementById('video').pause();
+    framed(false);
     document.getElementById(running)?.classList.remove('on');
     running = '';
   }
