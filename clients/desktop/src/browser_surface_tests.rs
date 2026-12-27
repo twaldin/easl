@@ -473,9 +473,11 @@ fn the_next_page_opens_over_the_connection_of_the_one_before() {
         peer.left(input, done).await;
         assert!(shown.recv().await.is_err(), "a page shows the picture of another");
 
-        // That of another board has to hear of its own first.
+        // One of another board has its own: a host may have the same tile on both, and never forgets a subscription.
         let (_input, _shown, _done) = streamed(&connections, &link, "brd_other");
-        assert_eq!(peer.call("events.subscribe").await["params"]["board"], "brd_other");
+        assert_eq!(accepted(&host).await.call("events.subscribe").await["params"]["board"], "brd_other");
+        let (_input, _shown, _done) = streamed(&connections, &link, BOARD);
+        peer.call("surface.stream").await;
     });
 }
 

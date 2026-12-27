@@ -296,13 +296,15 @@ pub struct Request {
     pub finish: Sender<()>,
 }
 
-/// The connections whose stream ended and that wait for another: a new one over SSH takes about ten round
-/// trips. Nothing goes over one that waits, and no page is open for it.
+/// The connections whose stream ended and that wait for another of the same board: a new one over SSH takes
+/// about ten round trips. Nothing goes over one that waits, and no page is open for it.
 #[derive(Clone, Default)]
 pub struct Connections(Arc<Mutex<Vec<Waiting>>>);
 
 struct Waiting {
     link: Link,
+    /// It is subscribed to this one, and nothing ends a subscription but its connection.
+    board: String,
     next: Sender<Request>,
     /// Closed once nothing of the connection is left.
     ended: Receiver<()>,
@@ -333,7 +335,7 @@ impl Connections {
     /// Gives `request` to the connection that waits since the least time, or back.
     fn hand(&self, link: &Link, mut request: Request) -> Option<Request> {
         let mut waiting = self.0.lock().unwrap();
-        while let Some(at) = waiting.iter().rposition(|waiting| waiting.link == *link) {
+        while let Some(at) = waiting.iter().rposition(|waiting| waiting.link == *link && waiting.board == request.board) {
             match waiting.remove(at).next.try_send(request) {
                 Ok(()) => return None,
                 Err(error) => request = error.into_inner(),
@@ -373,7 +375,7 @@ impl Connections {
         let mut wire = Wire::new(io);
         let mut waited = false;
         *held = Some(first);
-        while let Some(request) = held {
+        while let Some(request) = held.as_ref() {
             let mut inputs = Inputs::new(&request.input, &request.sender);
             let opening = wire.open(&request.board, &request.tile, request.scale.min(2.0), subscribe_timeout);
             let opened = inputs.until(opening).await.transpose();
@@ -391,7 +393,9 @@ impl Connections {
                 return Ok(());
             }
             waited = true;
-            *held = self.next(link, &mut wire, held.take(), ended).await;
+            if let Some(last) = held.take() {
+                *held = self.next(link, &mut wire, last, ended).await;
+            }
         }
         Ok(())
     }
@@ -402,7 +406,7 @@ impl Connections {
         &self,
         link: &Link,
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
-        last: Option<Request>,
+        last: Request,
         ended: &Receiver<()>,
     ) -> Option<Request> {
         let (next, given) = bounded(1);
@@ -412,7 +416,7 @@ impl Connections {
             if waiting.len() == WAITING {
                 waiting.remove(0);
             }
-            waiting.push(Waiting { link: link.clone(), next, ended: ended.clone() });
+            waiting.push(Waiting { link: link.clone(), board: last.board.clone(), next, ended: ended.clone() });
         }
         drop(last);
         future::or(async { given.recv().await.ok() }, async {
@@ -595,8 +599,8 @@ struct Opened {
 }
 
 struct Wire<S> {
-    /// The board whose events come.
-    board: Option<String>,
+    /// The events of its board come.
+    subscribed: bool,
     stream: BufReader<S>,
     line: Vec<u8>,
     next_id: u64,
@@ -607,7 +611,7 @@ struct Wire<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     fn new(stream: S) -> Self {
         Self {
-            board: None,
+            subscribed: false,
             stream: BufReader::new(stream),
             line: Vec::new(),
             next_id: 0,
@@ -697,14 +701,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         scale: f64,
         subscribe_timeout: Duration,
     ) -> Result<Opened> {
-        if self.board.as_deref() != Some(board) {
+        if !self.subscribed {
             let subscribe = self.write(
                 "events.subscribe",
                 json!({"board": board, "events": ["surface.frame", "surface.notice", "surface.dialog", "surface.scrollUnhandled"]}),
                 subscribe_timeout,
             ).await?;
             self.reply(&subscribe).await?;
-            self.board = Some(board.into());
+            self.subscribed = true;
         }
         let open = self.write(
             "surface.stream",

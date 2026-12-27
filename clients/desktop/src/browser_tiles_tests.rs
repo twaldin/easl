@@ -343,6 +343,8 @@ fn every_tile_in_view_has_a_turn_and_the_selected_one_its_page() {
             assert_eq!(opens(viewer, all, None), [0, 1, 2, 5, 6, 8]);
             ended(viewer);
             assert_eq!(opens(viewer, all, None), [0, 1, 2, 6, 7, 8]);
+            // What waits for these streams would look for the slots that were emptied here.
+            window.remove_window();
         }).unwrap();
     });
 }
