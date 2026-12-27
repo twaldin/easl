@@ -113,6 +113,7 @@ func code(err error) string {
 // Mac that draws its tiles.
 type relay struct {
 	t      *testing.T
+	schema string
 	macs   *clients.Registry
 	reg    *Registry
 	lock   sync.Mutex // the board lock
@@ -122,9 +123,12 @@ type relay struct {
 	mac    *clients.Client
 }
 
-func newRelay(t *testing.T) *relay {
+func newRelay(t *testing.T) *relay { return newRelayTo(t, api.SchemaHash) }
+
+// newRelayTo is newRelay for a drawer that attaches as schema.
+func newRelayTo(t *testing.T, schema string) *relay {
 	b := board.New("brd_a", t.TempDir())
-	r := &relay{t: t, macs: clients.New(), truth: map[Key]Ended{}, page: Key{Board: b, Tile: "obj_page", Machine: "mch_drawer"}}
+	r := &relay{t: t, schema: schema, macs: clients.New(), truth: map[Key]Ended{}, page: Key{Board: b, Tile: "obj_page", Machine: "mch_drawer"}}
 	r.reg = New(r.macs, func(k Key, _ *clients.Client) Ended { return r.truth[k] })
 	r.drawer, r.mac = r.attach("mch_drawer")
 	return r
@@ -133,7 +137,7 @@ func newRelay(t *testing.T) *relay {
 func (r *relay) attach(identity string) (*link, *clients.Client) {
 	r.t.Helper()
 	l := newLink(r.t)
-	c, _, err := r.macs.Attach(l, clients.Attachment{Version: api.SchemaVersion, Schema: api.SchemaHash, Host: "mac", Identity: identity,
+	c, _, err := r.macs.Attach(l, clients.Attachment{Version: api.SchemaVersion, Schema: r.schema, Host: "mac", Identity: identity,
 		Serves: []string{"surface.stream"}, Boards: []string{"brd_a"}})
 	if err != nil {
 		r.t.Fatal(err)
@@ -174,14 +178,25 @@ func (r *relay) live(viewer *link, k Key, id string, hears ...string) {
 	}
 }
 
+// start is viewer's method with params on its way to the Mac, and what waits for its answer.
+func (r *relay) start(viewer *link, method string, params map[string]any) func() outcome {
+	answer, _, err := r.reg.Forward(viewer, method, params, 0)
+	if err != nil {
+		return func() outcome { return outcome{nil, err} }
+	}
+	return func() outcome {
+		result, err := answer()
+		return outcome{result, err}
+	}
+}
+
 // forward is viewer's method with params, answered by the Mac when it is asked: the request the
 // Mac got (nil: none) and what the viewer got.
 func (r *relay) forward(viewer *link, method string, params map[string]any, answer any) (map[string]any, outcome) {
 	r.t.Helper()
 	done := make(chan outcome, 1)
 	go func() {
-		result, _, err := r.reg.Forward(viewer, method, params)
-		done <- outcome{result, err}
+		done <- r.start(viewer, method, params)()
 	}()
 	select {
 	case got := <-done:
@@ -267,6 +282,117 @@ func TestOnlyTheOpeningViewerDrivesItsStreamThroughItsLink(t *testing.T) {
 
 // A pushed line reaches the one viewer of the live stream it names, as sent, only from the link
 // that stream was opened on, on its board, and only an event that viewer heard.
+// A round trip to the Mac is a tenth of a second and more on a slow link. An acknowledgement and a
+// click that come together reach it together, in their order, as do the calls after them.
+func TestACallDoesNotWaitForTheAnswersToThoseBeforeIt(t *testing.T) {
+	r := newRelayTo(t, "easl-desktop 0.3.3")
+	viewer := newLink(t)
+	r.live(viewer, r.page, "str_1", Events...)
+	calls := []struct {
+		method string
+		params map[string]any
+	}{
+		{"surface.ack", map[string]any{"stream": "str_1", "frame": 1.0}},
+		{"surface.input", map[string]any{"stream": "str_1", "events": "click"}},
+		{"surface.answer", map[string]any{"stream": "str_1", "dialog": "dlg_1"}},
+		{"surface.ack", map[string]any{"stream": "str_1", "frame": 2.0}},
+		{"surface.input", map[string]any{"stream": "str_1", "events": "release"}},
+		{"surface.stop", map[string]any{"stream": "str_1"}},
+	}
+	answers := make(chan (func() outcome), len(calls))
+	go func() {
+		for _, call := range calls {
+			answers <- r.start(viewer, call.method, call.params)
+		}
+	}()
+	var asked []map[string]any
+	for _, call := range calls {
+		request := r.drawer.request(t)
+		if request["method"] != call.method || !reflect.DeepEqual(request["params"], call.params) {
+			t.Fatalf("the Mac was asked %v, want %s %v", request, call.method, call.params)
+		}
+		asked = append(asked, request)
+	}
+	// Each gets its own answer, whichever comes first.
+	for i := len(asked) - 1; i >= 0; i-- {
+		r.answer(asked[i], map[string]any{"answer": i})
+	}
+	for i, call := range calls {
+		if got := (<-answers)(); got.err != nil || !reflect.DeepEqual(got.result, map[string]any{"answer": i}) {
+			t.Fatalf("%s got %+v, want answer %d", call.method, got, i)
+		}
+	}
+}
+
+// A Mac app runs calls that arrive together in any order, and drops a batch of input that it takes up
+// after a later one.
+func TestInputWaitsForTheAnswerToTheInputBeforeIt(t *testing.T) {
+	r := newRelay(t)
+	viewer := newLink(t)
+	r.live(viewer, r.page, "str_1", Events...)
+	input := func(batch int) map[string]any { return map[string]any{"stream": "str_1", "events": batch} }
+	first := r.start(viewer, "surface.input", input(1))
+	asked := r.drawer.request(t)
+	second := make(chan func() outcome, 1)
+	go func() { second <- r.start(viewer, "surface.input", input(2)) }()
+	select {
+	case early := <-r.drawer.sent:
+		t.Fatalf("the Mac was asked %v before it had the batch before", early)
+	case <-time.After(50 * time.Millisecond):
+	}
+	r.answer(asked, map[string]any{"accepted": 1})
+	if got := first(); got.err != nil {
+		t.Fatalf("the first batch got %+v", got)
+	}
+	if asked = r.drawer.request(t); !reflect.DeepEqual(asked["params"], input(2)) {
+		t.Fatalf("the Mac was asked %v, want the second batch", asked)
+	}
+	r.answer(asked, map[string]any{"accepted": 1})
+	if got := (<-second)(); got.err != nil {
+		t.Fatalf("the second batch got %+v", got)
+	}
+}
+
+func TestAStreamWithManyUnansweredCallsWaits(t *testing.T) {
+	for name, limit := range map[string]struct{ calls, size int }{"calls": {maxCalls, 0}, "bytes": {2, maxCallBytes / 2}} {
+		t.Run(name, func(t *testing.T) {
+			r := newRelay(t)
+			viewer := newLink(t)
+			r.live(viewer, r.page, "str_1", Events...)
+			ack := func() func() (any, error) {
+				answer, _, err := r.reg.Forward(viewer, "surface.ack", map[string]any{"stream": "str_1", "frame": 0.0}, limit.size)
+				if err != nil {
+					t.Error(err)
+				}
+				return answer
+			}
+			first := ack()
+			oldest := r.drawer.request(t)
+			for range limit.calls - 1 {
+				ack()
+				r.drawer.request(t)
+			}
+			// One byte is too many, too.
+			limit.size = max(limit.size, 1)
+			next := make(chan func() (any, error), 1)
+			go func() { next <- ack() }()
+			select {
+			case early := <-r.drawer.sent:
+				t.Fatalf("the Mac was asked %v on top of what it owes", early)
+			case <-time.After(50 * time.Millisecond):
+			}
+			r.answer(oldest, map[string]any{})
+			if _, err := first(); err != nil {
+				t.Fatal(err)
+			}
+			r.answer(r.drawer.request(t), map[string]any{})
+			if _, err := (<-next)(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestAPushReachesOnlyItsViewerFromItsOwnLink(t *testing.T) {
 	r := newRelay(t)
 	forger, _ := r.attach("mch_forger")
@@ -310,6 +436,28 @@ func TestAPushReachesOnlyItsViewerFromItsOwnLink(t *testing.T) {
 	}
 }
 
+// Easld doesn't read through a picture, wherever it is in the line.
+func TestAPushWithALargePictureIsRelayedAsItIs(t *testing.T) {
+	r := newRelay(t)
+	viewer := newLink(t)
+	r.live(viewer, r.page, "str_1", Events...)
+	picture := strings.Repeat(`iVBORw0K\/Gg=`, 1<<12)
+	for _, line := range []string{
+		`{"event":"surface.frame","board":"brd_a","data":{"stream":"str_1","seq":1,"data":"` + picture + `","width":8}}`,
+		`{"event":"surface.frame","data":{"data":"` + picture + `","seq":1,"stream":"str_1"},"board":"brd_a"}`,
+		`{"event":"surface.frame","board":"brd_a","data":{"data":"` + picture + `\"","stream":"str_1"}}`,
+	} {
+		for _, wrong := range []string{strings.Replace(line, "str_1", "str_2", 1), strings.Replace(line, "brd_a", "brd_b", 1)} {
+			r.reg.Push(r.drawer, []byte(wrong))
+		}
+		sent := []byte(line)
+		r.reg.Push(r.drawer, sent)
+		if got := viewer.relayed(); string(sent) != line || !reflect.DeepEqual(got, []string{line}) {
+			t.Fatalf("%.100s: relayed %d lines", line, len(got))
+		}
+	}
+}
+
 // A stream the Mac closes, or its viewer stops, is over: nothing the Mac pushes for it after
 // reaches the viewer, and the viewer's controls for it are not_found. A stop the Mac fails is
 // sent again.
@@ -330,8 +478,7 @@ func TestAnEndedStreamHearsAndTakesNothingMore(t *testing.T) {
 
 	stopped := make(chan outcome, 1)
 	go func() {
-		result, _, err := r.reg.Forward(viewer, "surface.stop", map[string]any{"stream": "str_2"})
-		stopped <- outcome{result, err}
+		stopped <- r.start(viewer, "surface.stop", map[string]any{"stream": "str_2"})()
 	}()
 	request := r.drawer.request(t)
 	if request["method"] != "surface.stop" {
