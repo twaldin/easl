@@ -14,6 +14,10 @@ fn streamed_scene(popups: &[(&str, f64, &str, &str, &str)]) -> Scene {
         "props": {"url": "https://example.test", "drawingMachine": {"id": machine}, "profile": profile}
     });
     let mut objects = vec![
+        json!({
+            "id": "obj_group", "type": "group", "rev": 1, "z": 0,
+            "frame": {"x": -24, "y": -24, "w": 348, "h": 248}, "props": {"members": ["obj_page"]},
+        }),
         tile("obj_page", 0., 1, "user", "mch_drawer", "work"),
         tile("obj_other", 2000., 2, "user", "mch_drawer", "work"),
     ];
@@ -46,12 +50,14 @@ fn a_streamed_click_reveals_its_popup_with_the_least_pan_and_returns_when_it_clo
     with_page(|cx, handle, _| {
         handle.update(cx, |viewer, window, cx| {
             streamed_board(viewer);
+            viewer.entered_group = Some("obj_group".into());
             let view = viewer.viewport(window);
             viewer.camera.offset = [view.right()-160., view.y+30.];
             let before = viewer.camera.offset;
             streamed_click(viewer, cx);
             viewer.install(streamed_scene(&[POPUP]), view);
             assert_eq!(viewer.selection.single(), Some("obj_popup"));
+            assert!(viewer.entered_group.is_none(), "the popup is outside the old group");
             assert_eq!(viewer.camera.zoom(), 1.);
             let shown = viewer.camera.screen_frame(viewer.scene.as_ref().unwrap().object("obj_popup").unwrap().frame);
             assert_eq!(shown.right(), view.right()-24.);
@@ -80,6 +86,10 @@ fn one_streamed_key_selects_just_one_popup_and_a_visible_popup_does_not_pan() {
             assert_eq!(next_event(&events)["action"], "down");
             viewer.install(streamed_scene(&[popup]), view);
             assert_eq!(viewer.selection.single(), Some("obj_popup"));
+            let release = next_event(&events);
+            assert_eq!(release["action"], "up", "the opener lost the Enter release");
+            assert_eq!(release["code"], 36);
+            assert_eq!(next_event(&events), json!({"kind":"focus", "on":false}));
             assert_eq!(viewer.camera.offset, before);
             let another = ("obj_later", 324., "user", "mch_drawer", "work");
             viewer.selection.select("obj_page");
@@ -102,6 +112,7 @@ fn a_streamed_popup_does_not_steal_an_unrelated_view() {
         (("obj_wrong_drawer", 324., "user", "mch_elsewhere", "work"), true, false),
         (("obj_wrong_profile", 324., "user", "mch_drawer", "other"), true, false),
         (("obj_other_popup", 2324., "user", "mch_drawer", "work"), true, false),
+        (("obj_far_browser", -9000., "user", "mch_drawer", "work"), true, false),
     ] {
         with_page(move |cx, handle, _| {
             handle.update(cx, |viewer, window, cx| {
@@ -140,6 +151,26 @@ fn a_streamed_press_expires_and_local_presses_leave_revealing_to_the_drawer() {
             streamed_click(viewer, cx);
             viewer.install(streamed_scene(&[POPUP]), view);
             assert_eq!(viewer.selection.single(), Some("obj_page"), "the viewer handled the local drawer's popup");
+        }).unwrap();
+    });
+}
+
+#[test]
+fn a_modified_streamed_click_can_open_a_tab_aside_without_foregrounding_it() {
+    with_page(|cx, handle, _| {
+        handle.update(cx, |viewer, window, cx| {
+            streamed_board(viewer);
+            viewer.camera.offset = [24., 32.];
+            streamed_click(viewer, cx);
+            let position = point(px(124.), px(132.));
+            let modifiers = Modifiers { control: true, ..Default::default() };
+            assert!(viewer.browser_press(&MouseDownEvent { modifiers, ..press(MouseButton::Left, position) }));
+            assert!(viewer.browser_release(&MouseUpEvent {
+                position, modifiers, button: MouseButton::Left, click_count: 1,
+            }, cx));
+            viewer.install(streamed_scene(&[POPUP]), viewer.viewport(window));
+            assert_eq!(viewer.selection.single(), Some("obj_page"));
+            assert_eq!(viewer.camera.offset, [24., 32.]);
         }).unwrap();
     });
 }

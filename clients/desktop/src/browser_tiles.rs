@@ -1450,8 +1450,10 @@ impl Viewer {
         self.reveal_browser(window, cx);
     }
 
-    fn remember_popup_press(&mut self, ticket: u64) {
-        self.browsers.popup_press = self.browsers.jobs[..LOCAL].iter().flatten().any(|job| job.ticket == ticket)
+    fn remember_popup_press(&mut self, ticket: u64, modifiers: Modifiers) {
+        // The drawer can interpret Ctrl or Command as open aside, which must not change focus.
+        self.browsers.popup_press = (!modifiers.control && !modifiers.platform
+            && self.browsers.jobs[..LOCAL].iter().flatten().any(|job| job.ticket == ticket))
             .then(|| PopupPress { ticket, camera: self.camera, at: Instant::now() });
     }
 
@@ -1500,8 +1502,10 @@ impl Viewer {
             return;
         }
         let distance = popup_distance(tile.frame, opener.frame);
-        if old.objects.iter().filter(|other| other.id != opener.id && same_profile(other))
-            .any(|other| popup_distance(tile.frame, other.frame) <= distance)
+        // Leave room for a diagonal placement, but don't follow a new tile across the board.
+        if distance > 2. * super::placement::GAP
+            || old.objects.iter().filter(|other| other.id != opener.id && same_profile(other))
+                .any(|other| popup_distance(tile.frame, other.frame) <= distance)
         {
             return;
         }
@@ -1535,8 +1539,10 @@ impl Viewer {
     }
 
     fn focus_browser(&mut self, tile: String, frame: Frame, viewport: Frame) {
+        self.browsers.release_page_keys();
         self.browsers.blur();
         self.selection.select(&tile);
+        self.reconcile_group_selection();
         let shown = self.camera.screen_frame(frame);
         // No further than it must, so that the user sees where the page came from.
         let nearer = |at: f64, side: f64, start: f64, room: f64| {
@@ -1820,7 +1826,7 @@ impl Viewer {
             self.browsers.pressed = (event.button == MouseButton::Right).then(|| event.clone());
             let captured = self.capture_browser_press(target, event.button, at, event.click_count);
             if left {
-                self.remember_popup_press(target.ticket);
+                self.remember_popup_press(target.ticket, event.modifiers);
             }
             captured
         } else {
@@ -2034,13 +2040,13 @@ impl Viewer {
                             {
                                 self.browsers.releases.insert(code, (ticket, up));
                             }
-                            if !held { self.remember_popup_press(ticket); }
+                            if !held { self.remember_popup_press(ticket, stroke.modifiers); }
                             self.clear_browser_notice(ticket, cx);
                         }
                         return;
                     }
                     if self.browsers.fallback_down(ticket, &stroke, event) {
-                        if !held { self.remember_popup_press(ticket); }
+                        if !held { self.remember_popup_press(ticket, stroke.modifiers); }
                         self.clear_browser_notice(ticket, cx);
                     }
                 }
@@ -2057,10 +2063,9 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(ticket) = self.browser_typing(window) else { return false };
+        self.browsers.popup_press = None;
         for down in [true, false] {
-            if self.browsers.send(ticket, replay_key(replay, down, held && down)) && down && !held {
-                self.remember_popup_press(ticket);
-            }
+            self.browsers.send(ticket, replay_key(replay, down, held && down));
         }
         self.clear_browser_notice(ticket, cx);
         true
