@@ -49,6 +49,10 @@ use std::{
 const DRIVEN: Duration = Duration::from_secs(60);
 /// How long a page that nobody uses is kept.
 const RELEASE: Duration = Duration::from_secs(120);
+/// The same for one that would lose what the user did in it, and the most pages that this is for: those
+/// that they typed into last.
+const UNDONE: Duration = Duration::from_secs(30 * 60);
+const UNDONE_PAGES: usize = 8;
 /// How long whoever acted last is who a page's next address is credited to.
 const CREDIT: Duration = Duration::from_secs(10);
 /// How long after the user acts in a page what it copies is meant for their clipboard, and a link
@@ -1081,6 +1085,8 @@ struct Show {
     /// An agent uses it until then.
     driven: Option<Instant>,
     /// Since when nobody does.
+    left: Option<Instant>,
+    /// The same, but later if the page was busy when its time was up.
     idle: Option<Instant>,
     /// Whether something waits for the next of those times.
     kept: bool,
@@ -1651,7 +1657,7 @@ impl Tab {
             if visible {
                 show.idle = None;
             } else if show.idle.is_none() {
-                show.idle = Some(now);
+                (show.left, show.idle) = (Some(now), Some(now));
             }
             let keep = !show.kept && show.due().is_some();
             show.kept |= keep;
@@ -1691,7 +1697,9 @@ impl Tab {
             let open = self.shared.upgrade().is_some_and(|shared| {
                 shared.link(&self.key.0).is_some() || lock(&shared.shown).as_ref() == Some(&self.key.0)
             });
-            let busy = live.opened_others() || open && live.host("playing()").await.is_some_and(|playing| playing == true);
+            let left = lock(&self.show).left;
+            let undone = open && left.is_some_and(|left| left.elapsed() < UNDONE) && live.is_undone();
+            let busy = undone || live.opened_others() || open && live.host("playing()").await.is_some_and(|playing| playing == true);
             let mut show = lock(&self.show);
             if busy {
                 show.idle = show.idle.map(|_| Instant::now());
@@ -2096,6 +2104,9 @@ struct State {
     opens: Option<Opens>,
     /// The text that an input method composes.
     composing: String,
+    /// When the user last typed into it, or a page opened it, as for a sign-in. Loaded again, it would
+    /// have lost what they typed, and the page that waits for it.
+    undone: Option<Instant>,
     crashed: bool,
     /// The browser has it no more.
     destroyed: bool,
@@ -2343,13 +2354,14 @@ impl Live {
 impl Live {
     /// `adopted` is of a page that the browser opened, which may have a document already.
     fn start(shared: &Arc<Shared>, profile: &Arc<Profile>, page: Page, opener: Option<String>, adopted: bool) -> Arc<Self> {
+        let undone = opener.is_some().then(Instant::now);
         let live = Arc::new(Self {
             page,
             shared: Arc::downgrade(shared),
             profile: profile.clone(),
             tab: Mutex::default(),
             opener,
-            state: Mutex::new(State { visible: true, told_shown: true, ..State::default() }),
+            state: Mutex::new(State { visible: true, told_shown: true, undone, ..State::default() }),
             changed: Signal::default(),
             cast: Mutex::default(),
             fresh: Signal::default(),
@@ -2513,6 +2525,13 @@ impl Live {
         let Some(shared) = self.shared.upgrade() else { return false };
         let pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).collect();
         pages.iter().any(|live| live.opener.as_ref() == Some(&self.page.frame) && !live.is_over())
+    }
+
+    /// Whether it is one of the last pages in which the user left something that loading it again loses.
+    fn is_undone(&self) -> bool {
+        let (Some(at), Some(shared)) = (lock(&self.state).undone, self.shared.upgrade()) else { return false };
+        let pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).collect();
+        pages.iter().filter(|live| !live.is_over() && lock(&live.state).undone.is_some_and(|other| other > at)).count() < UNDONE_PAGES
     }
 
     pub(super) fn url(&self) -> String {
@@ -2894,6 +2913,8 @@ impl Live {
         if kind == "title" {
             // A pop-up has one before it has a tile.
             lock(&self.state).title = value.as_str().map(str::trim).filter(|title| !title.is_empty()).map(str::to_owned);
+        } else if kind == "input" {
+            lock(&self.state).undone = Some(Instant::now());
         }
         let Some(tab) = self.tab() else { return };
         match kind {

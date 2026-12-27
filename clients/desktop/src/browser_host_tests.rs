@@ -502,6 +502,47 @@ fn a_page_is_hidden_after_its_agent_and_gone_a_while_later_but_not_under_a_viewe
     assert_eq!(turned(), [] as [Value; 0], "an agent still uses it");
 }
 
+/// Whether the page of `tab` is still there when it is looked after `long` out of view.
+fn stays(tab: &Arc<Tab>, long: Duration) -> bool {
+    let then = Instant::now().checked_sub(long).unwrap();
+    // Nothing else looks after it.
+    *lock(&tab.show) = Show { left: Some(then), idle: Instant::now().checked_sub(RELEASE), kept: true, ..Show::default() };
+    // A page that stays is looked at again only two minutes later.
+    smol::block_on(future::or(tab.clone().keep(), async { Timer::after(Duration::from_secs(3)).await; }));
+    tab.live().is_some()
+}
+
+#[test]
+fn a_half_filled_form_is_there_after_two_minutes_out_of_view() {
+    let (_host, tab, _live, _queued) = open();
+    assert!(!stays(&tab, RELEASE), "a page that was only looked at takes memory for good");
+
+    let (host, tab, live, _queued) = open();
+    live.told("input", Value::Null, 0);
+    // What was typed is also kept on the way through a sign-in.
+    go_to(&live, "https://example.com/code");
+    assert!(stays(&tab, RELEASE), "what the user typed is gone");
+
+    // Only so many pages stay.
+    let newer: Vec<_> = (0..UNDONE_PAGES).map(|index| {
+        let (other, _) = page(&host, None);
+        lock(&host.0.pages).insert(index.to_string(), Arc::downgrade(&other));
+        other.told("input", Value::Null, 0);
+        other
+    }).collect();
+    assert!(!live.is_undone());
+    drop(newer);
+    assert!(live.is_undone());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_page_that_the_user_typed_into_does_not_stay_for_good() {
+    let (_host, tab, live, _queued) = open();
+    live.told("input", Value::Null, 0);
+    assert!(!stays(&tab, UNDONE));
+}
+
 /// Two tabs of one window: the one behind would stop, though both tiles are in view.
 #[test]
 fn pages_that_share_a_window_both_run() {

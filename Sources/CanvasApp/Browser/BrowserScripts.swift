@@ -10,6 +10,20 @@ enum BrowserScripts {
     /// Message handler (in `world`) for a select menu a streamed page relays (`BrowserSurface`).
     static let selectMessageName = "canvasSelect"
     static let fileMessageName = "canvasFile"
+    /// Message handler (in `world`) for the user having put something into a page (`inputSource`).
+    static let inputMessageName = "canvasInput"
+
+    /// For every frame: a sign-in is often in one of its own.
+    static let inputSource = """
+    (() => {
+      let put = -Infinity;
+      addEventListener('input', (event) => {
+        if (!event.isTrusted || event.timeStamp - put < 1000) return;
+        put = event.timeStamp;
+        try { window.webkit.messageHandlers.\(inputMessageName).postMessage(null); } catch {}
+      }, { capture: true, passive: true });
+    })();
+    """
 
     /// Prefix for calls into the helper: installs it first on documents that loaded before the
     /// user script could run (the initial about:blank, pages restored from the back cache).

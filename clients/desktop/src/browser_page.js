@@ -25,6 +25,14 @@
     setTimeout(() => say('wheel', used || event.defaultPrevented));
   }, { capture: true, passive: true });
 
+  // What the user put into the page is gone once it loads again.
+  let put = -Infinity;
+  addEventListener('input', (event) => {
+    if (!event.isTrusted || event.timeStamp - put < 1000) return;
+    put = event.timeStamp;
+    say('input', null);
+  }, { capture: true, passive: true });
+
   // The browser's own shortcuts are for its window, which nobody sees. The page hears each first:
   // a listener added during the capture phase runs after all of the page's own.
   const own = (event) => {
