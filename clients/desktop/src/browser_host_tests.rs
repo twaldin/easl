@@ -537,6 +537,52 @@ fn a_half_filled_form_is_there_after_two_minutes_out_of_view() {
 
 #[cfg(unix)]
 #[test]
+fn what_the_user_types_into_a_frame_of_another_site_counts() {
+    let (_host, tab, live, _queued) = open();
+    let text = json!({"kind": "text", "text": "a"});
+    live.act(&text);
+    assert!(!live.is_undone(), "a key that no field took");
+    live.told("framed", true.into(), 0);
+    live.act(&text);
+    assert!(stays(&tab, RELEASE));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
+    let (host, tab, live, _queued) = open();
+    let (window, _) = page(&host, None);
+    let mut window = Arc::into_inner(window).unwrap();
+    window.opener = Some(live.page.frame.clone());
+    let (window, beside) = (Arc::new(window), host.0.put(&tab.key.0, "obj_b", tile()));
+    *lock(&window.tab) = Arc::downgrade(&beside);
+    *lock(&beside.live) = Some(window.clone());
+    let show = |id: &str, page: &Arc<Live>| lock(&host.0.pages).insert(id.into(), Arc::downgrade(page));
+    show("window", &window);
+    show("opener", &live);
+
+    let left = |ago| Show { left: Instant::now().checked_sub(ago), idle: Some(Instant::now()), ..Show::default() };
+    *lock(&beside.show) = left(Duration::ZERO);
+    assert!(live.opened_others());
+    *lock(&beside.show) = left(RELEASE);
+    assert!(!live.opened_others(), "a page that is only kept keeps another one");
+
+    window.signs_in(&live);
+    let _newer: Vec<_> = (1..UNDONE_PAGES).map(|index| {
+        let (other, _) = page(&host, None);
+        show(&index.to_string(), &other);
+        other.told("input", Value::Null, 0);
+        other
+    }).collect();
+    assert!(!window.is_undone(), "more pages stay than may");
+    // The window has closed.
+    *lock(&beside.live) = None;
+    drop(window);
+    assert!(stays(&tab, RELEASE), "what the sign-in was for is gone");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_page_that_the_user_typed_into_does_not_stay_for_good() {
     let (_host, tab, live, _queued) = open();
     live.told("input", Value::Null, 0);

@@ -625,6 +625,9 @@ impl Shared {
         }
         // What it said of itself before it had a tile.
         lock(&tab.report).title = lock(&live.state).title.clone().map(Some);
+        if known {
+            live.signs_in(&opener);
+        }
         if live.is_over() {
             tab.ended(&live);
         } else {
@@ -2104,9 +2107,11 @@ struct State {
     opens: Option<Opens>,
     /// The text that an input method composes.
     composing: String,
-    /// When the user last typed into it, or a page opened it, as for a sign-in. Loaded again, it would
-    /// have lost what they typed, and the page that waits for it.
+    /// When the user last put something into it, or it opened a window or was opened as one, as for a sign-in.
+    /// Loaded again, it would have lost what they typed, or the page at the other end.
     undone: Option<Instant>,
+    /// The user types into a frame of it, which may be a page of its own to the browser.
+    framed: bool,
     crashed: bool,
     /// The browser has it no more.
     destroyed: bool,
@@ -2354,14 +2359,13 @@ impl Live {
 impl Live {
     /// `adopted` is of a page that the browser opened, which may have a document already.
     fn start(shared: &Arc<Shared>, profile: &Arc<Profile>, page: Page, opener: Option<String>, adopted: bool) -> Arc<Self> {
-        let undone = opener.is_some().then(Instant::now);
         let live = Arc::new(Self {
             page,
             shared: Arc::downgrade(shared),
             profile: profile.clone(),
             tab: Mutex::default(),
             opener,
-            state: Mutex::new(State { visible: true, told_shown: true, undone, ..State::default() }),
+            state: Mutex::new(State { visible: true, told_shown: true, ..State::default() }),
             changed: Signal::default(),
             cast: Mutex::default(),
             fresh: Signal::default(),
@@ -2521,10 +2525,33 @@ impl Live {
         state.destroyed && !state.crashed && self.left.get().is_none() && !self.page.browser().is_over()
     }
 
+    /// Whether a window that it opened may still report back to it. One that is itself only there for what the
+    /// user left in it does not keep this one: both count among the [`UNDONE_PAGES`].
     fn opened_others(&self) -> bool {
         let Some(shared) = self.shared.upgrade() else { return false };
         let pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).collect();
-        pages.iter().any(|live| live.opener.as_ref() == Some(&self.page.frame) && !live.is_over())
+        pages.iter().any(|live| {
+            live.opener.as_ref() == Some(&self.page.frame) && !live.is_over() && live.tab().is_none_or(|tab| {
+                let show = lock(&tab.show);
+                show.idle.is_none() || show.left.is_some_and(|left| left.elapsed() < RELEASE)
+            })
+        })
+    }
+
+    /// It is a window that `opener` opened, and which may report back to it.
+    fn signs_in(&self, opener: &Self) {
+        for page in [self, opener] {
+            lock(&page.state).undone = Some(Instant::now());
+        }
+    }
+
+    /// The user's text goes to the page, which says itself when a field took it, but not of a frame that is a
+    /// page of its own.
+    fn takes_text(&self) {
+        let mut state = lock(&self.state);
+        if state.framed {
+            state.undone = Some(Instant::now());
+        }
     }
 
     /// Whether it is one of the last pages in which the user left something that loading it again loses.
@@ -2640,6 +2667,7 @@ impl Live {
             let port = local_port(&state.url);
             state.ports.retain(|held, _| Some(*held) == port);
             state.title = None;
+            state.framed = false;
             state.composing.clear();
             port.filter(|port| failed.is_none() && !state.ports.contains_key(port))
         };
@@ -2915,6 +2943,8 @@ impl Live {
             lock(&self.state).title = value.as_str().map(str::trim).filter(|title| !title.is_empty()).map(str::to_owned);
         } else if kind == "input" {
             lock(&self.state).undone = Some(Instant::now());
+        } else if kind == "framed" {
+            lock(&self.state).framed = value == true;
         }
         let Some(tab) = self.tab() else { return };
         match kind {
@@ -3567,7 +3597,10 @@ impl Live {
                         "type": "rawKeyDown", "code": "KeyA", "key": "a", "windowsVirtualKeyCode": 65, "commands": ["selectAll"],
                         "modifiers": if cfg!(target_os = "macos") { 4 } else { 2 },
                     }))),
-                    "paste" => return Some(self.page.send("Input.insertText", json!({"text": event["text"]}))),
+                    "paste" => {
+                        self.takes_text();
+                        return Some(self.page.send("Input.insertText", json!({"text": event["text"]})));
+                    }
                     _ => {}
                 }
                 None
@@ -3606,6 +3639,9 @@ impl Live {
                     return None;
                 }
                 let (method, mut params) = web_engine::input(event)?;
+                if method == "Input.insertText" || method == "Input.imeSetComposition" || params["text"].is_string() {
+                    self.takes_text();
+                }
                 for key in ["x", "y", "deltaX", "deltaY"] {
                     if let Some(at) = params[key].as_f64() {
                         params[key] = (at * density).into();

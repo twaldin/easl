@@ -15,14 +15,9 @@ enum BrowserScripts {
 
     /// For every frame: a sign-in is often in one of its own.
     static let inputSource = """
-    (() => {
-      let put = -Infinity;
-      addEventListener('input', (event) => {
-        if (!event.isTrusted || event.timeStamp - put < 1000) return;
-        put = event.timeStamp;
-        try { window.webkit.messageHandlers.\(inputMessageName).postMessage(null); } catch {}
-      }, { capture: true, passive: true });
-    })();
+    addEventListener('input', (event) => {
+      if (event.isTrusted) try { window.webkit.messageHandlers.\(inputMessageName).postMessage(null); } catch {}
+    }, { capture: true, passive: true });
     """
 
     /// Prefix for calls into the helper: installs it first on documents that loaded before the
