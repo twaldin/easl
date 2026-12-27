@@ -11,6 +11,10 @@
   #lamp-slide { transform: translateX(-120px); transition: transform .3s; }
   #stage { position: fixed; left: 140px; top: 0; width: 200px; height: 120px; }
   #stage > * { display: none; width: 200px; height: 120px; }
+  #scroller { position: fixed; left: 360px; top: 0; width: 500px; height: 120px; overflow: auto; }
+  #scroller > div { height: 4000px; }
+  /* Blocks of colour far larger than what a small picture blurs, so that every scroll shows. */
+  main, #scroller > div { background: repeating-linear-gradient(rgb(250, 210, 90) 0 70px, rgb(90, 170, 250) 70px 140px, rgb(250, 120, 160) 140px 210px, rgb(120, 230, 150) 210px 280px, white 280px 350px); }
   main { margin: 140px 20px 0; columns: 3; }
   @keyframes turn { to { transform: translateX(80px); } }
   @keyframes tint { from { background: rgb(200, 60, 20); } to { background: rgb(20, 60, 200); } }
@@ -31,6 +35,7 @@
   <div id="colour"></div>
   <video id="video" src="video.mp4" muted loop playsinline></video>
 </div>
+<div id="scroller"><div></div></div>
 <main></main>
 <script>
   let next = 0, mode = 'click', changedAt = 0, running = '';

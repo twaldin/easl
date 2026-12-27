@@ -22,6 +22,22 @@ private func lamp(_ image: CGImage, pageWidth: Double) -> Int? {
     return (pixel[0] > 128 ? 1 : 0) + (pixel[1] > 128 ? 2 : 0) + (pixel[2] > 128 ? 4 : 0)
 }
 
+/// A picture small enough to compare: 100 by 68 points of colour.
+private func thumb(_ image: CGImage) -> [UInt8] {
+    var pixels = [UInt8](repeating: 0, count: 100 * 68 * 4)
+    let context = CGContext(data: &pixels, width: 100, height: 68, bitsPerComponent: 8, bytesPerRow: 400,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.interpolationQuality = .medium
+    context.draw(image, in: CGRect(x: 0, y: 0, width: 100, height: 68))
+    return pixels
+}
+
+/// How many of their points differ by more than an encoder makes them.
+private func difference(_ a: [UInt8], _ b: [UInt8]) -> Int {
+    guard a.count == b.count else { return .max }
+    return stride(from: 0, to: a.count, by: 4).count { at in (at..<at + 3).contains { abs(Int(a[$0]) - Int(b[$0])) > 40 } }
+}
+
 /// A viewer on the host's real socket. It decodes every frame and acknowledges it after `delay`,
 /// the way back of its link: the first three choose JPEG (fast) or video.
 private actor Viewer {
@@ -32,6 +48,7 @@ private actor Viewer {
         let format: String
         let refresh: Bool
         let loading: Bool
+        let thumb: [UInt8]
     }
 
     private let connection: EaslConnection
@@ -114,7 +131,7 @@ private actor Viewer {
             }
             let image = try SurfaceImageDecoder.decode(frame.data, format: format, width: width, height: height,
                 canvas: frame.canvas ?? CGSize(width: width, height: height), video: video, refinement: frame.refresh)
-            shown.append(Shown(at: at, input: input, lamp: lamp(image, pageWidth: pageWidth), format: name, refresh: frame.refresh, loading: loading))
+            shown.append(Shown(at: at, input: input, lamp: lamp(image, pageWidth: pageWidth), format: name, refresh: frame.refresh, loading: loading, thumb: thumb(image)))
             let delay = delay
             Task {
                 if delay > .zero { try? await Task.sleep(for: delay) }
@@ -123,6 +140,11 @@ private actor Viewer {
         } catch {
             problem = "\(error)"
         }
+    }
+
+    /// How many pictures after the first `count` differ from the one before.
+    func pictures(after count: Int) -> Int {
+        zip(shown.dropFirst(max(0, count - 1)), shown.dropFirst(max(1, count))).count { difference($0.thumb, $1.thumb) > 0 }
     }
 
     /// The first frame after `count` earlier ones that shows `colour`.
@@ -193,6 +215,27 @@ private final class Host {
                 else { continuation.resume(returning: (value as? NSNumber)?.doubleValue ?? 0) }
             }
         }
+    }
+
+    /// A wheel event of this Mac's own user over the page.
+    func wheel(_ dy: Int32) throws {
+        guard let webView = tile.webView, let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: 0, wheel3: 0) else {
+            throw Failure(description: "no wheel event")
+        }
+        let point = webView.convert(NSPoint(x: 500, y: webView.isFlipped ? 400 : webView.bounds.height - 400), to: nil)
+        cg.timestamp = CGEventTimestamp(ProcessInfo.processInfo.systemUptime * 1_000_000_000)
+        cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        cg.location = CGPoint(x: point.x, y: (NSScreen.screens.first?.frame.height ?? 0) - point.y)
+        guard let event = NSEvent(cgEvent: cg) else { throw Failure(description: "no wheel event") }
+        webView.scrollWheel(with: event)
+    }
+
+    /// The page as it is, drawn for this alone.
+    func picture() async throws -> [UInt8] {
+        guard let webView = tile.webView, let image = try await webView.takeSnapshot(configuration: nil).cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            throw Failure(description: "the page can't be drawn")
+        }
+        return thumb(image)
     }
 
     /// CPU seconds so far of this process and the page's WebKit processes.
@@ -293,15 +336,16 @@ private enum BrowserCapture {
     }
 
     /// Counts what an interval of `seconds` costs and how many pictures the viewer got.
-    private static func interval(_ mode: String, _ name: String, _ host: Host, _ viewer: Viewer, seconds: Double) async throws -> (captures: Int, frames: Int) {
+    private static func interval(_ mode: String, _ name: String, _ host: Host, _ viewer: Viewer, seconds: Double) async throws -> (captures: Int, pictures: Int) {
         let cpu = host.cpu(), captured = captures(), frames = await viewer.shown.count
         try await Task.sleep(for: .seconds(seconds))
         let after = host.cpu(), now = captures(), got = await viewer.shown.count
         var fields: [String: Any] = ["mode": mode, "case": name, "seconds": seconds, "captures": now.n - captured.n,
-                                     "captureMs": now.ms - captured.ms, "frames": got - frames]
+                                     "captureMs": now.ms - captured.ms, "frames": got - frames,
+                                     "pictures": await viewer.pictures(after: frames)]
         for (key, value) in after { if let before = cpu[key], value.isFinite, before.isFinite { fields["cpu_" + key] = value - before } }
         report(fields)
-        return (now.n - captured.n, got - frames)
+        return (now.n - captured.n, fields["pictures"] as! Int)
     }
 
     /// Changes the lamp and answers how long after the page did it the viewer had the frame.
@@ -368,6 +412,29 @@ private enum BrowserCapture {
         }
     }
 
+    /// The viewer's last picture must become the page as it is, well before the 10-second recheck.
+    private static func agree(_ mode: String, _ name: String, _ host: Host, _ viewer: Viewer) async throws {
+        // Long enough for the scroll to have started.
+        try await Task.sleep(for: .milliseconds(300))
+        var apart = Int.max, last: [UInt8]?
+        let started = ContinuousClock.now
+        while ContinuousClock.now - started < .seconds(4) {
+            let page = try await host.picture()
+            apart = difference(page, await viewer.shown.last?.thumb ?? [])
+            if apart <= 20, page == last {
+                report(["mode": mode, "case": "agree", "after": name, "apart": apart])
+                return
+            }
+            last = page
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        throw Failure(description: "\(mode): after \(name) the viewer's picture stays \(apart) points of 6800 apart from the page")
+    }
+
+    private static func wheel(_ dy: Double, y: Double = 400) -> [String: JSONValue] {
+        ["kind": .string("scroll"), "x": .number(500), "y": .number(y), "dx": .number(0), "dy": .number(dy), "precise": .bool(true)]
+    }
+
     /// Mouse moves at 60 a second over a page that doesn't answer them.
     private static func hover(_ viewer: Viewer, seconds: Double) async throws {
         for step in 0..<Int(seconds * 60) {
@@ -379,8 +446,7 @@ private enum BrowserCapture {
     /// Wheel events at 60 a second, down and up again.
     private static func scroll(_ viewer: Viewer, seconds: Double) async throws {
         for step in 0..<Int(seconds * 60) {
-            try await viewer.send([["kind": .string("scroll"), "x": .number(500), "y": .number(400), "dx": .number(0),
-                                    "dy": .number(step / 60 % 2 == 0 ? -12 : 12), "precise": .bool(true)]])
+            try await viewer.send([wheel(step / 60 % 2 == 0 ? -12 : 12)])
             try await Task.sleep(for: .milliseconds(16))
         }
     }
@@ -389,7 +455,7 @@ private enum BrowserCapture {
         // The first pictures and the sharp one a second later.
         try await Task.sleep(for: .seconds(4))
         let still = try await interval(mode, "unchanged", host, viewer, seconds: 5)
-        guard still.captures <= 1, still.frames == 0 else { throw Failure(description: "\(mode): an unchanged page was drawn \(still.captures) times and sent \(still.frames) times in 5 s") }
+        guard still.captures <= 1, still.pictures == 0 else { throw Failure(description: "\(mode): an unchanged page was drawn \(still.captures) times and sent as \(still.pictures) pictures in 5 s") }
 
         var colour = 0
         func next() -> Int { colour = colour % 6 + 1; return colour }
@@ -407,9 +473,27 @@ private enum BrowserCapture {
             try await host.script("start('\(name)'); 1")
             try await Task.sleep(for: .seconds(1))
             let moving = try await interval(mode, name, host, viewer, seconds: 3)
-            guard moving.frames >= 6 else { throw Failure(description: "\(mode): a moving \(name) was sent \(moving.frames) times in 3 s") }
+            guard moving.pictures >= 6 else { throw Failure(description: "\(mode): a moving \(name) was sent as \(moving.pictures) pictures in 3 s") }
             try await host.script("stop(); 1")
         }
+        // WebKit scrolls in this process, without a paint to tell of it.
+        async let scrolling: Void = scroll(viewer, seconds: 4)
+        try await Task.sleep(for: .seconds(0.5))
+        let scrolled = try await interval(mode, "scroll", host, viewer, seconds: 3)
+        guard scrolled.pictures >= 6 else { throw Failure(description: "\(mode): a scrolling page was sent as \(scrolled.pictures) pictures in 3 s") }
+        try await scrolling
+        try await agree(mode, "scroll", host, viewer)
+        try await viewer.send([wheel(-300)])
+        try await agree(mode, "one wheel event", host, viewer)
+        try await viewer.send([wheel(-300, y: 60)])
+        try await agree(mode, "a wheel event in a scroller", host, viewer)
+        // Nobody's input here: the page does it, or this Mac's own user.
+        try await Task.sleep(for: .seconds(1.5))
+        try await host.script("scrollBy({ top: 900, behavior: 'smooth' }); 1")
+        try await agree(mode, "smooth scrolling", host, viewer)
+        try await Task.sleep(for: .seconds(1.5))
+        try await host.wheel(-300)
+        try await agree(mode, "this Mac's own wheel", host, viewer)
         // The page's state is news too, and a reload ends with one.
         try await host.script("setTimeout(() => location.reload(), 50); 1")
         try await until("\(mode): the reloaded page arrives as loaded", within: .seconds(5)) {
