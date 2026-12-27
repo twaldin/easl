@@ -413,10 +413,11 @@ final class BrowserSurface {
         let paced = lastCapture + interval - now
         guard !asked, let drawn, let webView = tile?.webView, let mark = PageMark(webView),
               !ready.contains(where: { $0.pending || $0.owesInput }) else { return paced }
-        guard mark == seen else { return lastCapture + min(interval, Self.changeInterval) - now }
+        let soonest = lastCapture + min(interval, Self.changeInterval)
+        guard mark == seen else { return soonest - now }
         guard motion(of: webView, marked: mark) == .none else { return paced }
         if ready.contains(where: { $0.picture != picture }) { return 0 }
-        return min(drawn.at + Self.recheckInterval, ready.compactMap(\.revisit).min() ?? .infinity) - now
+        return max(soonest, min(drawn.at + Self.recheckInterval, ready.compactMap(\.revisit).min() ?? .infinity)) - now
     }
 
     private func capture() async {
@@ -480,15 +481,20 @@ final class BrowserSurface {
             let input = presented ? fence : stream.fence
             var frame = SurfaceEvent.Frame(stream: stream.id, seq: seq, input: input, size: size, scale: targetScale, format: stream.format,
                                            data: Data(), width: raster.width, height: raster.height, back: back, forward: forward, loading: loading)
-            guard stream.picture != picture || stream.pageStateChanged(frame) || stream.revisit.map({ $0 <= started }) == true else { continue }
+            let news = stream.pageStateChanged(frame)
+            guard news || stream.picture != picture || stream.revisit.map({ $0 <= started }) == true else { continue }
             stream.picture = picture
             if stream.format == .h264 {
                 let accepted = stream.accepted
                 do {
                     let (encoded, delay) = try await stream.encode(pixels, width: raster.width, height: raster.height,
-                        forceState: stream.pageStateChanged(frame), at: ProcessInfo.processInfo.systemUptime)
+                        forceState: news, at: ProcessInfo.processInfo.systemUptime)
                     nextDelay = min(nextDelay, delay)
-                    guard let encoded else { continue }
+                    guard let encoded else {
+                        // The codec dropped it.
+                        if news { stream.revisit = 0 }
+                        continue
+                    }
                     guard !encoded.refresh || stream.accepted == accepted else {
                         stream.revisit = 0
                         continue

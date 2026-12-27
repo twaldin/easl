@@ -499,6 +499,19 @@ It runs WebKit and the actual remote tile through the native application event l
 python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --case remote-wheel
 ```
 
+The capture regression streams a real page to a viewer on a real socket, once as JPEG and once
+as video. An unchanged page must not be drawn, and a change made by style, canvas, frame, shadow
+root, scrolling or a transition, in a click's own frame or 800 ms later, must reach the viewer
+within 5 seconds, well before the 10-second recheck would find it. Canvas, compositor and style
+animations and a video must keep streaming, and a reload must end as loaded:
+
+```sh
+python3 Tests/BrowserCapture/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)"
+```
+
+`--measure N` prints drawings, CPU seconds and delays instead, about 12 minutes with N at 30.
+Compare builds with `--link-only PATH` for each and `--executable PATH` in turns.
+
 ```sh
 scripts/bundle.sh
 python3 Tests/BrowserScrolling/run.py --app .build/easl.app --out /tmp/easl-browser-scrolling
