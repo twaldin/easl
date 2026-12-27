@@ -458,6 +458,43 @@ fn what_was_typed_before_a_page_did_not_load_does_not_reach_the_one_that_loads_a
 }
 
 #[test]
+fn a_paste_does_not_reach_a_page_that_did_not_load_while_its_picture_waits() {
+    exercise(|mut peer, send, pictures| async move {
+        let zero = peer.open(&pictures).await;
+        peer.reply(zero, json!({})).await;
+        peer.frame(png(1)).await;
+        let shown = picture(&pictures).await;
+        let (clipboard, read) = smol::channel::bounded::<()>(1);
+        send.try_send(Input::Paste(Box::pin(async move {
+            read.recv().await.ok()?;
+            Some(Clip { text: Some("pasted".into()), ..Clip::default() })
+        }))).unwrap();
+        while !send.is_empty() {
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        let mut failed = png(2);
+        failed["failed"] = json!({"url": "http://localhost:54545/callback", "reason": "connection refused"});
+        peer.frame(failed).await;
+        // What comes after the frame has arrived, so the frame has too.
+        peer.dialog("dlg_after", "confirm", None).await;
+        shown_dialog(&pictures, "dlg_after", DialogKind::Confirm).await;
+        peer.event("surface.notice", BOARD, json!({"stream": STREAM, "kind": "dialogClosed", "dialog": "dlg_after"})).await;
+        assert!(matches!(pictures.recv().await, Ok(Output::DialogClosed(_))));
+        let _ = clipboard.try_send(());
+        send.try_send(Input::Event(json!({"kind": "command", "name": "stop"}))).unwrap();
+        let call = peer.call("surface.input").await;
+        assert_eq!(call["params"]["events"], json!([{"seq": 1, "kind": "command", "name": "stop"}]));
+        peer.reply(call, json!({"accepted": 1})).await;
+        shown.painted.send(true).await.unwrap();
+        let ack = peer.ack(1).await;
+        peer.reply(ack, json!({})).await;
+        drop(picture(&pictures).await);
+        send.close();
+        peer.stop().await;
+    }).unwrap();
+}
+
+#[test]
 fn a_sign_in_code_stays_on_the_machine_that_draws_the_page() {
     for (url, bare) in [
         ("http://localhost:54545/callback?code=secret&state=secret#secret", "http://localhost:54545/callback"),

@@ -1274,7 +1274,8 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
             let unanswered = self.unanswered_input();
-            input.hide(self.failed.is_some());
+            // From when it is known, and until the picture of the page that loaded shows.
+            input.hide(self.failed.is_some() || self.next.as_ref().is_some_and(|(.., failed)| failed.is_some()));
             let read_or_paint = future::or(
                 async { wire.read().await.map(|()| Wake::Wire) },
                 async { Ok(Wake::Painted(self.credit.paint_receipt().await)) },

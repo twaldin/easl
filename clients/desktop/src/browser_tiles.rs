@@ -85,7 +85,7 @@ pub(super) struct Browsers {
     /// Pages that had not loaded when others got their turn, by tile, with the machine that draws each. They wait like
     /// those that have a last picture.
     unloaded: HashMap<String, (Option<String>, PageState)>,
-    /// The tile that is to load again once its page is open.
+    /// The tile that is to load again if its page, once open, still has not loaded.
     reload: Option<String>,
     drawers: Vec<(String, String)>,
     /// Which machines draw is known since the board opened.
@@ -683,9 +683,6 @@ impl Browsers {
             .detach();
         self.watch(slot, shown, |_, _| {}, window, cx);
         self.unloaded.remove(&object.id);
-        if self.reload.take_if(|id| *id == object.id).is_some() {
-            self.command(object, "reload");
-        }
     }
 
     pub(super) fn occupy(&mut self, slot: usize, object: &BoardObject) -> Opening {
@@ -1347,6 +1344,10 @@ impl Viewer {
                     job.picture = Some(picture);
                     return self.redraw(cx);
                 }
+                if job.picture.is_some() {
+                    // The stream said right after the picture before this one if its page had not loaded.
+                    self.browsers.reload.take_if(|id| *id == job.id);
+                }
                 let since = job.early.take().and_then(|(_, since)| since);
                 job.early = Some((picture, since));
                 self.browser_arrives(slot, window, cx);
@@ -1406,8 +1407,12 @@ impl Viewer {
             }
             Output::Page(page) => {
                 if job.page != page {
+                    let again = self.browsers.reload.take_if(|id| *id == job.id).is_some();
                     if page.trouble.is_some() && job.page.trouble.is_none() {
                         self.browsers.release_page(ticket);
+                        if again {
+                            self.browsers.send(ticket, json!({"kind":"command", "name":"reload"}));
+                        }
                     }
                     self.browsers.jobs[slot].as_mut().unwrap().page = page;
                     self.browser_arrives(slot, window, cx);
