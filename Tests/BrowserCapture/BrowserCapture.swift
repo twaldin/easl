@@ -308,6 +308,8 @@ func easlBrowserCaptureMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMu
 @MainActor
 private enum BrowserCapture {
     static func main() {
+        // A run that is ended for taking too long still shows how far it came.
+        setvbuf(stdout, nil, _IOLBF, 0)
         let app = CanvasApplication.shared
         Task { @MainActor in
             do {
@@ -537,7 +539,7 @@ private enum BrowserCapture {
             let compositor = name == "transform" || name == "framed"
             guard compositor && mode == "video" ? moving.pictures <= 2 : moving.pictures >= 6 else { throw Failure(description: "\(mode): a moving \(name) was sent as \(moving.pictures) pictures in 3 s") }
             if compositor {
-                guard moving.captures <= 20 else { throw Failure(description: "\(mode): a moving \(name) was drawn \(moving.captures) times in 3 s") }
+                guard moving.captures <= 40 else { throw Failure(description: "\(mode): a moving \(name) was drawn \(moving.captures) times in 3 s") }
                 guard try await host.script("undisturbed()") == 1 else { throw Failure(description: "\(mode): the page can tell that its \(name) was drawn") }
             }
             try await host.script("stop(); 1")

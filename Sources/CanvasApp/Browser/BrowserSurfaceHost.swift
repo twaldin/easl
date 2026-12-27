@@ -196,10 +196,9 @@ final class BrowserSurface {
     /// A page with a video, which plays without WebKit saying so, is drawn less and less often
     /// while its picture stays the same, down to once a second.
     static let idleInterval: TimeInterval = 1
-    /// The same for a page that keeps painting the same picture, since a real change says so too.
+    /// The same for a page that keeps painting the same picture, since a real change says so too,
+    /// and how often one is drawn for an animation the compositor runs.
     static let changeInterval: TimeInterval = 0.1
-    /// How often a page is drawn for an animation the compositor runs.
-    static let animationInterval: TimeInterval = 0.2
     /// Such an animation can go on for good (a dot that pulses), so it is drawn at this rate once
     /// no viewer has used the page for `useTime`.
     static let unusedInterval: TimeInterval = 0.5
@@ -441,12 +440,11 @@ final class BrowserSurface {
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
 
-    /// When the page may next be drawn for an animation the compositor runs. Hardly ever over a
-    /// slow link: one frame at a time is on its way, and the answer to a click would wait for this
-    /// one. That it is drawn at all tells when the link is fast again.
+    /// When the page may next be drawn for an animation the compositor runs. Never over a slow
+    /// link: one frame at a time is on its way, and the answer to a click would wait for this one.
     private var nextTick: TimeInterval {
-        guard streams.allSatisfy(\.isFast) else { return ticked + Self.recheckInterval }
-        return ticked + (ProcessInfo.processInfo.systemUptime < usedAt + Self.useTime ? Self.animationInterval : Self.unusedInterval)
+        guard streams.allSatisfy(\.isFast) else { return .infinity }
+        return ticked + (ProcessInfo.processInfo.systemUptime < usedAt + Self.useTime ? Self.changeInterval : Self.unusedInterval)
     }
 
     /// How long until a stream that may have a frame could have something new to show.

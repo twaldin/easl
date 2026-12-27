@@ -74,7 +74,7 @@ struct SurfaceFrameFlowTests {
         var flow = SurfaceFrameFlow(adaptive: true)
         _ = flow.acknowledge(0, at: 0)
         var frame = 0
-        func fast(after elapsed: TimeInterval, refinement: Bool = false) -> Bool {
+        func fast(after elapsed: Double, refinement: Bool = false) -> Bool {
             frame += 1
             _ = flow.publish(frame, refinement: refinement, at: Double(frame))
             _ = flow.acknowledge(frame, at: Double(frame) + elapsed)

@@ -504,7 +504,7 @@ as video. An unchanged page must not be drawn, and a change made by style, canva
 root, scrolling or a transition, in a click's own frame or 800 ms later, must reach the viewer
 within 5 seconds, well before the 10-second recheck would find it. Canvas and style animations, a
 video, and `transform` animations, in the page and in a frame, must keep streaming, the last two at
-a capped rate, unnoticed by the page and hardly at all over a slow link. A reload must end as loaded:
+a capped rate, unnoticed by the page and not at all over a slow link. A reload must end as loaded:
 
 ```sh
 python3 Tests/BrowserCapture/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)"

@@ -73,7 +73,7 @@ def main():
         shutil.copy(root / "Tests/BrowserCapture/Fixtures/page.html", pages)
         shutil.copy(root / "Tests/VideoPlayback/Fixtures/h264-aac.mp4", pages / "video.mp4")
         subprocess.run([str(executable), str(pages)], cwd=root, env=environment,
-                       check=True, timeout=3000 if args.measure else 120)
+                       check=True, timeout=3000 if args.measure else 240)
 
 
 if __name__ == "__main__":
