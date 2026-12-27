@@ -71,6 +71,16 @@ const RETRIES: [u64; 6] = [1, 2, 4, 8, 15, 5];
 const LARGE: usize = 900 * 1024;
 const MOVING: Duration = Duration::from_millis(250);
 const SETTLED: Duration = Duration::from_millis(400);
+/// `SETTLED` for a page that goes over a connection, whose frames are cheap.
+const STILL: Duration = Duration::from_millis(120);
+/// How long after its user did something a page is drawn once more each time it comes to rest, and how much
+/// time is between two such times later: a caret blinks for hours.
+const USED: Duration = Duration::from_secs(10);
+const CALM: Duration = Duration::from_secs(2);
+/// How many frames that nobody took the browser draws past. It says nothing of the page at one more.
+const AHEAD: usize = 2;
+/// How much of an image in base64 says its size, with room for a color profile.
+const HEAD: usize = 8 * 1024;
 /// The most pixels of a page that this machine shows, and of one that goes over a connection.
 const PIXELS: f64 = 3840. * 2160.;
 const STREAMED_PIXELS: f64 = 3_900_000.;
@@ -2028,12 +2038,27 @@ impl Drawn {
         self.event.params::<Said>().map(|said| said.data)
     }
 
+    fn looks_like(&self, other: &Self) -> bool {
+        (self.size, self.density, self.pixels) == (other.size, other.density, other.pixels) && self.data() == other.data()
+    }
+
     fn format(data: &str) -> ImageFormat {
         if data.starts_with("iVBOR") { ImageFormat::Png } else { ImageFormat::Jpeg }
     }
 
     pub(super) fn is_png(data: &str) -> bool {
         Self::format(data) == ImageFormat::Png
+    }
+
+    /// How many pixels the image in `data` has. The browser sends some frames of the size that a page had
+    /// before, scaled to fit the size that they say.
+    pub(super) fn raster(&self, data: &str) -> [u32; 2] {
+        let size = || {
+            let head = STANDARD.decode(data.get(..HEAD.min(data.len()))?).ok()?;
+            let (width, height) = image::ImageReader::with_format(io::Cursor::new(head), Self::format(data)).into_dimensions().ok()?;
+            Some([width, height])
+        };
+        size().unwrap_or(self.pixels)
     }
 }
 
@@ -2042,11 +2067,18 @@ struct Cast {
     want: Option<Format>,
     now: Option<Format>,
     latest: Option<Arc<Drawn>>,
-    /// The frames that the browser has not heard are taken. It draws two ahead at most, so a page
-    /// draws no faster than somebody takes its frames.
+    /// The frames that the browser has not heard are taken. It draws `AHEAD` at most, so a page draws no
+    /// faster than somebody takes its frames.
     owed: Vec<i64>,
     number: u64,
     last: Option<Instant>,
+    /// `settled` waits for the page to come to rest.
+    settling: bool,
+    /// The next frame is of the page at rest.
+    rests: bool,
+    /// When that was so last, and when the user last did something in the page.
+    rested: Option<Instant>,
+    acted: Option<Instant>,
     /// How many large frames came one after the other.
     fast: usize,
 }
@@ -3399,6 +3431,8 @@ impl Live {
         cast.owed.clear();
         cast.fast = 0;
         cast.last = None;
+        cast.rests = false;
+        self.fresh.wake();
         self.page.post("Page.stopScreencast", json!({}));
         // Without `sendLastFrame`, Chrome drops what it draws while three frames wait to be painted, and the
         // tile stays at the one before if that was the last.
@@ -3434,21 +3468,31 @@ impl Live {
             return;
         }
         let now = Instant::now();
+        let drawn = Drawn { event, number: cast.number + 1, size, density, pixels };
+        let rests = std::mem::take(&mut cast.rests);
+        if rests {
+            cast.rested = Some(now);
+            if cast.latest.as_ref().is_some_and(|latest| latest.looks_like(&drawn)) {
+                self.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
+                return;
+            }
+        }
         let soon = cast.last.is_some_and(|last| now - last < MOVING);
         cast.last = Some(now);
         cast.owed.push(id);
         cast.number += 1;
         if cast.now == Some(Format::Still) && cast.want == Some(Format::Still) {
-            cast.fast = if soon && event.json().len() > LARGE { cast.fast + 1 } else { 0 };
+            cast.fast = if soon && drawn.event.json().len() > LARGE { cast.fast + 1 } else { 0 };
             if cast.fast >= 2 {
                 cast.now = Some(Format::Moving);
-                cast.owed.clear();
                 self.start_cast(&mut cast);
                 cast.last = Some(now);
-                smol::spawn(self.clone().settled()).detach();
             }
         }
-        cast.latest = Some(Arc::new(Drawn { event, number: cast.number, size, density, pixels }));
+        cast.latest = Some(Arc::new(drawn));
+        if !rests && !std::mem::replace(&mut cast.settling, true) {
+            smol::spawn(self.clone().settled()).detach();
+        }
         drop(cast);
         self.fresh.wake();
         if let Some(tab) = self.tab() {
@@ -3459,23 +3503,37 @@ impl Live {
         }
     }
 
-    /// Draws a page that moved exactly again once it is still.
+    /// Draws a page once more when it comes to rest: exactly, if it moved, and because Chrome drops the last
+    /// frame of some that do, which would show what was before a click for as long as nothing else changes.
     async fn settled(self: Arc<Self>) {
         loop {
-            let last = {
+            let fresh = self.fresh.listen();
+            let due = {
                 let mut cast = lock(&self.cast);
-                if cast.now != Some(Format::Moving) || self.is_over() {
+                let Some(last) = cast.last.filter(|_| cast.now.is_some() && !self.is_over()) else {
+                    cast.settling = false;
                     return;
-                }
-                let last = cast.last.unwrap_or_else(Instant::now);
-                if last.elapsed() >= SETTLED {
+                };
+                let still = last + if cast.now == Some(Format::Streamed) { STILL } else { SETTLED };
+                let used = cast.acted.is_some_and(|acted| acted.elapsed() < USED) || cast.now != cast.want;
+                let due = cast.rested.filter(|_| !used).map_or(still, |rested| still.max(rested + CALM));
+                if cast.owed.len() > AHEAD {
+                    None
+                } else if Instant::now() < due {
+                    Some(due)
+                } else {
                     cast.now = cast.want;
                     self.start_cast(&mut cast);
+                    (cast.rests, cast.settling) = (true, false);
                     return;
                 }
-                last
             };
-            Timer::at(last + SETTLED).await;
+            future::or(async { let _ = fresh.recv().await; }, async {
+                match due {
+                    Some(due) => { Timer::at(due).await; }
+                    None => future::pending().await,
+                }
+            }).await;
         }
     }
 
@@ -3483,10 +3541,35 @@ impl Live {
     pub(super) fn frame(&self, seen: u64) -> Option<Arc<Drawn>> {
         let mut cast = lock(&self.cast);
         let frame = cast.latest.clone().filter(|frame| frame.number > seen)?;
+        self.take(&mut cast);
+        Some(frame)
+    }
+
+    /// Has the browser draw on if it stopped because nobody took the page's frames. True: it did, and says
+    /// what the page looks like now.
+    pub(super) fn goes_on(&self) -> bool {
+        let mut cast = lock(&self.cast);
+        let stopped = cast.owed.len() > AHEAD;
+        if stopped {
+            self.take(&mut cast);
+        }
+        stopped
+    }
+
+    fn take(&self, cast: &mut Cast) {
+        if cast.owed.len() > AHEAD {
+            // It is at rest from now on at the earliest.
+            cast.last = Some(Instant::now());
+            self.fresh.wake();
+        }
         for id in cast.owed.drain(..) {
             self.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
         }
-        Some(frame)
+    }
+
+    /// The number of the newest frame.
+    pub(super) fn drawn(&self) -> u64 {
+        lock(&self.cast).number
     }
 
     /// Hands the tile the page's frames, each once it has painted the one before.
@@ -3535,6 +3618,7 @@ impl Live {
 
     /// Hands the page an input event, and returns what tells that it has it.
     pub(super) fn act(self: &Arc<Self>, event: &Value) -> Option<Receiver<Answer>> {
+        lock(&self.cast).acted = Some(Instant::now());
         match event["kind"].as_str()? {
             "command" => {
                 match event["name"].as_str()? {

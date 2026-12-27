@@ -14,11 +14,12 @@ use easl_desktop::client_link::{Call, Failure, Pusher, Reply};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smol::{
+    Timer,
     channel::{self, Receiver, Sender},
     future,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::{BuildHasher, RandomState},
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
@@ -32,6 +33,8 @@ const EARLY: usize = 32;
 const EARLY_BYTES: usize = 256 * 1024;
 /// How long the page has to take a batch, and to say what is selected in it.
 const DELIVERY: Duration = Duration::from_secs(2);
+/// How long the browser has to say what a page looks like now.
+const FRESH: Duration = Duration::from_millis(32);
 const FILES: usize = 32;
 const FILE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -54,7 +57,8 @@ pub(super) struct Stream {
     shared: Weak<Shared>,
     tab: Weak<Tab>,
     flow: Mutex<Flow>,
-    batches: Sender<Batch>,
+    /// Has something for `deliver` once a batch waits, and is closed once no more may come.
+    woken: Sender<()>,
 }
 
 #[derive(Default)]
@@ -64,12 +68,18 @@ struct Flow {
     closed: bool,
     early: Vec<(&'static str, Value)>,
     early_bytes: usize,
-    /// The last frame that went out, and whether the viewer has not shown it yet.
+    /// The last frame that went out, and the last that the viewer has shown.
     sent: u64,
-    waits: bool,
+    shown: u64,
+    /// The viewer takes a second frame while it shows one. One goes out when the user did something that the
+    /// page has, if it was drawn after this one of the page's.
+    pair: bool,
+    spare: Option<u64>,
     /// The page's own number of it, and what the page's controls said then.
     drawn: u64,
     page: Option<PageState>,
+    /// The input that waits for the page.
+    queue: VecDeque<Batch>,
     /// The last input event that was taken, and that the page has.
     accepted: u64,
     delivered: u64,
@@ -78,14 +88,14 @@ struct Flow {
 }
 
 impl Flow {
-    /// The viewer has shown a frame, or, with 0, is ready for the first. True: it is there now.
+    /// The viewer has shown a frame, or, with 0, is ready for the first, and with 0 again for two at once.
+    /// True: it is there now.
     fn shown(&mut self, frame: u64) -> Result<bool, Failure> {
         if frame > self.sent {
             return Err(invalid(format!("frame {frame} wasn't sent")));
         }
-        if frame == self.sent {
-            self.waits = false;
-        }
+        self.shown = self.shown.max(frame);
+        self.pair |= self.started && frame == 0;
         Ok(!std::mem::replace(&mut self.started, true))
     }
 
@@ -105,7 +115,37 @@ struct Batch {
     copy: Option<Reply>,
 }
 
+/// Whether an event is only where the pointer passes, which comes faster than a page draws.
+fn passes(event: &Value) -> bool {
+    event["kind"] == "mouse" && !acts(event)
+}
+
 impl Batch {
+    /// Whether `events` can go along with those that wait here, as they go the same way to the page. A
+    /// page that is behind then has no more to wait for than its last batch.
+    fn joins(&self, events: &[Value], seen: Option<&(Weak<Live>, u64)>) -> bool {
+        let all = |events: &[Value], of: fn(&Value) -> bool| events.iter().all(of);
+        self.events.len() + events.len() <= BATCH
+            && (all(&self.events, passes) && all(events, |event| event["kind"] == "mouse")
+                || all(&self.events, |event| event["kind"] == "scroll") && all(events, |event| event["kind"] == "scroll"))
+            && match (&self.seen, seen) {
+                (Some((page, document)), Some((live, now))) => Weak::ptr_eq(page, live) && document == now,
+                (page, live) => page.is_none() && live.is_none(),
+            }
+    }
+
+    fn join(&mut self, events: Vec<Value>, last: u64) {
+        // Where the pointer was says nothing once it is elsewhere, unless it draws with its button down.
+        while events[0]["action"] == "move" && self.events.pop_if(|event| event["action"] == "move").is_some() {}
+        self.events.extend(events);
+        self.last = last;
+    }
+
+    /// Whether the user presses or lets go of a button in it, and nothing else goes before that.
+    fn presses(&self) -> bool {
+        self.events[0]["kind"] == "mouse" && self.events.iter().any(acts)
+    }
+
     /// Those of its events that are for the document in `live`, as it is when each one's turn comes.
     fn meant<'a>(&'a self, live: &'a Arc<Live>) -> impl Iterator<Item = &'a Value> {
         let (page, document) = self.seen.as_ref().map_or_else(|| (true, live.document()), |(page, document)| {
@@ -201,7 +241,7 @@ impl Streams {
         }
         let tab = shared.asked(&call.link, &wanted.id).await?;
         tab.driven().await?;
-        let (batches, queue) = channel::bounded(QUEUE);
+        let (woken, wakes) = channel::bounded(1);
         let stream = Arc::new(Stream {
             id: stream_id(),
             link: call.link.clone(),
@@ -211,7 +251,7 @@ impl Streams {
             shared: Arc::downgrade(shared),
             tab: Arc::downgrade(&tab),
             flow: Mutex::default(),
-            batches,
+            woken,
         });
         lock(&self.0).insert(stream.id.clone(), stream.clone());
         let live = tab.live().filter(|_| tab.attach(stream.clone()));
@@ -219,7 +259,7 @@ impl Streams {
             stream.end(None);
             return Err(Failure::unavailable(format!("browser tile {} closed while its stream opened", wanted.id)));
         };
-        smol::spawn(stream.clone().deliver(queue)).detach();
+        smol::spawn(stream.clone().deliver(wakes)).detach();
         let ([w, h], density) = live.size();
         Ok(json!({
             "stream": stream.id, "size": {"w": w, "h": h}, "scale": density,
@@ -256,7 +296,7 @@ impl Stream {
             self.link.event(event, self.link.board(), data);
             return;
         }
-        if self.batches.is_closed() {
+        if self.woken.is_closed() {
             return;
         }
         flow.early_bytes += data.to_string().len();
@@ -268,7 +308,7 @@ impl Stream {
         // tile may be locked here, so `deliver` ends the stream.
         let closed = json!({"stream": self.id, "kind": "closed", "reason": "the page said too much at once"});
         flow.early = vec![("surface.notice", closed)];
-        self.batches.close();
+        self.woken.close();
     }
 
     pub(super) fn dialog(&self, dialog: &Dialog) {
@@ -339,21 +379,40 @@ impl Stream {
 
     /// Sends the page's newest frame if the viewer has shown the one before, and the page has drawn
     /// since or its controls changed.
-    pub(super) fn offer(&self, live: &Live) {
+    pub(super) fn offer(self: &Arc<Self>, live: &Arc<Live>) {
         let page = live.state();
         let mut flow = lock(&self.flow);
-        if !flow.started || flow.waits || flow.closed {
+        if !flow.started || flow.closed {
             return;
         }
         let changed = flow.page.as_ref().is_none_or(|told| {
             (told.back, told.forward, told.loading) != (page.back, page.forward, page.loading)
         });
-        let Some(frame) = live.frame(if changed { 0 } else { flow.drawn }) else { return };
+        let seen = match (flow.sent - flow.shown, flow.spare) {
+            (0, _) if changed => 0,
+            (0, _) => flow.drawn,
+            // What the user did would show a round trip later, once a frame from before it is acknowledged.
+            (1, Some(before)) => before.max(flow.drawn),
+            _ => return,
+        };
+        if live.goes_on() {
+            // What it drew before it stopped is as old as the viewer's round trip.
+            let (stream, live) = (self.clone(), live.clone());
+            smol::spawn(async move {
+                Timer::after(FRESH).await;
+                stream.offer(&live);
+            }).detach();
+            return;
+        }
+        let Some(frame) = live.frame(seen) else { return };
         let Some(data) = frame.data() else { return };
+        if flow.sent > flow.shown {
+            flow.spare = None;
+        }
         flow.sent += 1;
-        flow.waits = true;
         flow.drawn = frame.number;
         let [w, h] = frame.size;
+        let [width, height] = frame.raster(data);
         let line = FrameLine {
             stream: &self.id,
             seq: flow.sent,
@@ -362,8 +421,8 @@ impl Stream {
             scale: frame.density,
             format: if Drawn::is_png(data) { "png" } else { "jpeg" },
             data,
-            width: frame.pixels[0],
-            height: frame.pixels[1],
+            width,
+            height,
             back: page.back,
             forward: page.forward,
             loading: page.loading,
@@ -373,7 +432,7 @@ impl Stream {
         self.link.event("surface.frame", self.link.board(), line);
     }
 
-    fn ack(&self, call: &Call) -> Result<(), Failure> {
+    fn ack(self: &Arc<Self>, call: &Call) -> Result<(), Failure> {
         #[derive(Deserialize)]
         struct Shown {
             frame: u64,
@@ -407,7 +466,7 @@ impl Stream {
         };
         let mut flow = lock(&self.flow);
         // It may have ended since the call found it.
-        if flow.closed || self.batches.is_closed() {
+        if flow.closed || self.woken.is_closed() {
             drop(flow);
             return reply.error("not_found", format!("stream {} has ended; nothing in this batch was accepted", self.id));
         }
@@ -416,7 +475,9 @@ impl Stream {
             drop(flow);
             return reply.ok(json!({"accepted": 0}));
         };
-        if self.batches.is_full() {
+        let seen = self.tab.upgrade().and_then(|tab| tab.live()).map(|live| (Arc::downgrade(&live), live.document()));
+        let joins = flow.queue.back().is_some_and(|waiting| waiting.joins(&events, seen.as_ref()));
+        if !joins && flow.queue.len() == QUEUE {
             drop(flow);
             return reply.error("unavailable", format!(
                 "the page hasn't taken the stream's last {QUEUE} batches yet; nothing in this batch was accepted",
@@ -429,26 +490,30 @@ impl Stream {
         let accepted = events.len();
         let copies = events.iter().any(|event| event["kind"] == "command" && event["name"] == "copy");
         let (copy, reply) = if copies { (Some(reply), None) } else { (None, Some(reply)) };
-        let seen = self.tab.upgrade().and_then(|tab| tab.live()).map(|live| (Arc::downgrade(&live), live.document()));
-        // It has room, as only this connection fills it, and is open while this holds the flow.
-        let _ = self.batches.try_send(Batch { events, last, seen, copy });
+        match flow.queue.back_mut() {
+            Some(waiting) if joins => waiting.join(events, last),
+            _ => flow.queue.push_back(Batch { events, last, seen, copy }),
+        }
         drop(flow);
+        // It has been woken already if this is full.
+        let _ = self.woken.try_send(());
         if let Some(reply) = reply {
             reply.ok(json!({"accepted": accepted}));
         }
     }
 
     /// Hands the page the viewer's input in its order, until the stream or its connection ends.
-    async fn deliver(self: Arc<Self>, batches: Receiver<Batch>) {
+    async fn deliver(self: Arc<Self>, wakes: Receiver<()>) {
         let mut held = Held::default();
         loop {
-            let next = future::or(async { batches.recv().await.ok() }, async {
+            let next = future::or(self.next(&wakes), async {
                 self.link.closed().await;
                 None
             }).await;
             let Some(batch) = next else { break };
             let live = self.tab.upgrade().and_then(|tab| Some((tab.live()?, tab)));
             let mut selected = None;
+            let mut overtaken = false;
             if let Some((live, tab)) = &live {
                 let mut taken = None;
                 for event in batch.meant(live) {
@@ -466,10 +531,30 @@ impl Stream {
                     }
                 }
                 if let Some(taken) = taken {
-                    let _ = within(DELIVERY, taken.recv()).await;
+                    let passed = batch.events.iter().all(passes);
+                    overtaken = within(DELIVERY, future::or(async {
+                        let _ = taken.recv().await;
+                        false
+                    }, async {
+                        // The browser itself keeps the order of what a mouse does, so a click needn't wait for
+                        // the page to draw what the pointer passed on its way.
+                        while !passed || !lock(&self.flow).queue.front().is_some_and(Batch::presses) {
+                            if wakes.recv().await.is_err() {
+                                future::pending::<()>().await;
+                            }
+                        }
+                        true
+                    })).await == Some(true);
                 }
             }
-            lock(&self.flow).delivered = batch.last;
+            if !overtaken {
+                let mut flow = lock(&self.flow);
+                flow.delivered = batch.last;
+                if flow.pair && batch.events.iter().any(acts) && let Some((live, _)) = &live {
+                    live.goes_on();
+                    flow.spare = Some(live.drawn());
+                }
+            }
             if let Some(reply) = batch.copy {
                 match selected {
                     Some(text) => reply.ok(json!({"accepted": batch.events.len(), "text": text})),
@@ -483,6 +568,20 @@ impl Stream {
             }
         }
         self.end(None);
+    }
+
+    /// The next input, or none once the stream has ended and the page has what came before that.
+    async fn next(&self, wakes: &Receiver<()>) -> Option<Batch> {
+        loop {
+            let over = wakes.is_closed();
+            if let Some(batch) = lock(&self.flow).queue.pop_front() {
+                return Some(batch);
+            }
+            if over {
+                return None;
+            }
+            let _ = wakes.recv().await;
+        }
     }
 
     async fn answer(&self, call: &Call) -> Result<(), Failure> {
@@ -507,7 +606,7 @@ impl Stream {
         if let Some(reason) = reason {
             self.tell("surface.notice", json!({"kind": "closed", "reason": reason}));
         }
-        self.batches.close();
+        self.woken.close();
         if let Some(shared) = self.shared.upgrade() {
             lock(&shared.streams.0).remove(&self.id);
         }
