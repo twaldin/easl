@@ -193,10 +193,12 @@ final class BrowserSurfaceHost: NSObject {
 final class BrowserSurface {
     /// About 30 frames a second at most.
     static let frameInterval: TimeInterval = 1.0 / 30
-    /// A page that keeps changing layers, animating or playing without its picture changing is
-    /// drawn less and less often, down to once a second.
+    /// A page that may move without a sign of it (`PageMotion`) is drawn less and less often while
+    /// its picture stays the same, down to once a second.
     static let idleInterval: TimeInterval = 1
-    /// How often WebKit is asked whether a page's video plays, which changes no layer.
+    /// The same for a page that keeps painting the same picture: a real change is among its signs.
+    static let changeInterval: TimeInterval = 0.1
+    /// How often WebKit is asked whether a page's first video started, which changes no layer.
     static let mediaInterval: TimeInterval = 0.25
     /// How often a page WebKit says didn't change is drawn all the same, in case it did.
     static let recheckInterval: TimeInterval = 10
@@ -409,9 +411,10 @@ final class BrowserSurface {
         let ready = streams.filter { $0.next != nil }
         guard !ready.isEmpty else { return 0 }
         let paced = lastCapture + interval - now
-        guard !asked, let drawn, let webView = tile?.webView, let mark = PageMark(webView), mark == seen,
-              !ready.contains(where: { $0.pending || $0.owesInput }),
-              motion(of: webView, marked: mark) == .none else { return paced }
+        guard !asked, let drawn, let webView = tile?.webView, let mark = PageMark(webView),
+              !ready.contains(where: { $0.pending || $0.owesInput }) else { return paced }
+        guard mark == seen else { return lastCapture + min(interval, Self.changeInterval) - now }
+        guard motion(of: webView, marked: mark) == .none else { return paced }
         if ready.contains(where: { $0.picture != picture }) { return 0 }
         return min(drawn.at + Self.recheckInterval, ready.compactMap(\.revisit).min() ?? .infinity) - now
     }
@@ -439,15 +442,18 @@ final class BrowserSurface {
         let started = ProcessInfo.processInfo.systemUptime
         let mark = PageMark(webView)
         let current = drawn.map { started < $0.at + Self.recheckInterval } ?? false
-        var nextDelay = Self.idleInterval
+        var nextDelay = Self.idleInterval, paused = false
         var draws = !presented || mark == nil || mark != seen || !current
         if !draws, let mark {
             switch motion(of: webView, marked: mark) {
             case .none: break
             case .animation: draws = true
             case .media:
-                nextDelay = Self.mediaInterval
-                draws = await webView.requestMediaPlaybackState() == .playing
+                // One paused video makes WebKit say so of a page where another plays.
+                let playback = await webView.requestMediaPlaybackState()
+                draws = playback != .none
+                paused = playback == .paused
+                if !draws { nextDelay = Self.mediaInterval }
             }
         }
         if draws {
@@ -516,7 +522,7 @@ final class BrowserSurface {
             if stream.send(frame) { active = true }
         }
         if draws { Metrics.shared.record("surface.capture", ms: (ProcessInfo.processInfo.systemUptime - started) * 1000) }
-        interval = active ? Self.frameInterval : min(interval * 2, Self.idleInterval, nextDelay)
+        interval = active ? Self.frameInterval : min(interval * 2, paused ? Self.idleInterval : nextDelay)
     }
 
     /// A snapshot's pixels, in the page's colours: the conversion can take tens of milliseconds
@@ -528,7 +534,7 @@ final class BrowserSurface {
     }
 
     private func idle() {
-        seen = nil
+        drawn = nil
         interval = min(interval * 2, Self.idleInterval)
     }
 
