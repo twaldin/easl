@@ -32,8 +32,8 @@ private func thumb(_ image: CGImage) -> [UInt8] {
     return pixels
 }
 
-/// How many of their points differ by more than `levels` of 255: 6 is more than encoding the same
-/// picture again makes, 40 more than encoding a picture at all does.
+/// How many of their points differ by more than `levels` of 255: 6 is more than coding the same
+/// picture twice makes, 40 more than coding it as video and as JPEG does.
 private func difference(_ a: [UInt8], _ b: [UInt8], by levels: Int) -> Int {
     guard a.count == b.count else { return .max }
     return stride(from: 0, to: a.count, by: 4).count { at in (at..<at + 3).contains { abs(Int(a[$0]) - Int(b[$0])) > levels } }
@@ -49,6 +49,7 @@ private actor Viewer {
         let format: String
         let refresh: Bool
         let loading: Bool
+        let width: Int
         let thumb: [UInt8]
     }
 
@@ -132,7 +133,7 @@ private actor Viewer {
             }
             let image = try SurfaceImageDecoder.decode(frame.data, format: format, width: width, height: height,
                 canvas: frame.canvas ?? CGSize(width: width, height: height), video: video, refinement: frame.refresh)
-            shown.append(Shown(at: at, input: input, lamp: lamp(image, pageWidth: pageWidth), format: name, refresh: frame.refresh, loading: loading, thumb: thumb(image)))
+            shown.append(Shown(at: at, input: input, lamp: lamp(image, pageWidth: pageWidth), format: name, refresh: frame.refresh, loading: loading, width: image.width, thumb: thumb(image)))
             let delay = delay
             Task {
                 if delay > .zero { try? await Task.sleep(for: delay) }
@@ -231,12 +232,20 @@ private final class Host {
         webView.scrollWheel(with: event)
     }
 
-    /// The page as it is, drawn for this alone.
-    func picture() async throws -> [UInt8] {
-        guard let webView = tile.webView, let image = try await webView.takeSnapshot(configuration: nil).cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    /// The page as it is, drawn for this alone, `width` pixels wide and coded as the viewer's picture is.
+    func picture(width: Int) async throws -> [UInt8] {
+        let configuration = WKSnapshotConfiguration()
+        configuration.snapshotWidth = NSNumber(value: Double(width) / window.backingScaleFactor)
+        guard let webView = tile.webView,
+              let image = try await webView.takeSnapshot(configuration: configuration).cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             throw Failure(description: "the page can't be drawn")
         }
-        return thumb(image)
+        guard image.width == width, let coded = SurfaceImageEncoder.jpeg(image),
+              let decoded = try? SurfaceImageDecoder.decode(coded.data, format: .jpeg, width: width, height: image.height,
+                  canvas: CGSize(width: width, height: image.height), video: SurfaceVideoDecoder(), refinement: false) else {
+            throw Failure(description: "the page can't be drawn \(width) pixels wide")
+        }
+        return thumb(decoded)
     }
 
     /// CPU seconds so far of this process and the page's WebKit processes.
@@ -310,6 +319,7 @@ private enum BrowserCapture {
             let viewer = Viewer(path: host.path, delay: delay)
             defer { host.close() }
             try await viewer.open(board: host.board.id, tile: host.id)
+            // The link probe's three, then the first of the kind it chose.
             try await until("\(mode) frames arrive") { await viewer.shown.count >= 4 }
             if samples > 0 {
                 try await measure(mode, host, viewer, samples: samples)
@@ -420,9 +430,11 @@ private enum BrowserCapture {
         var apart = Int.max, last: [UInt8]?
         let started = ContinuousClock.now
         while ContinuousClock.now - started < .seconds(4) {
-            let page = try await host.picture()
-            apart = difference(page, await viewer.shown.last?.thumb ?? [], by: 40)
-            if apart <= 20, page == last {
+            guard let shown = await viewer.shown.last else { throw Failure(description: "\(mode): no picture") }
+            let page = try await host.picture(width: shown.width)
+            // The same JPEG of the same page is the same to the last bit.
+            apart = difference(page, shown.thumb, by: shown.format == "jpeg" ? 0 : 40)
+            if apart <= (shown.format == "jpeg" ? 0 : 20), page == last {
                 report(["mode": mode, "case": "agree", "after": name, "apart": apart])
                 return
             }
