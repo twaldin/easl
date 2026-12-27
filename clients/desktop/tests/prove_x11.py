@@ -14018,8 +14018,7 @@ def browser_drawer(endpoint, board, ids, *, handoff_tile=None):
                         events = set(req["surfaceEvents"])
                         require({"surface.frame", "surface.dialog", "surface.scrollUnhandled"} <= events,
                                 f"missing private browser subscriptions: {req}")
-                        # No two machines give a stream the same name.
-                        stream = f"str_{board.removeprefix('brd_')}x{len(streams) + 1}"
+                        stream = f"str_{len(streams) + 1}"
                         state = streams[stream] = SimpleNamespace(
                             sent=0, ack=-1, input=0, scrolls=0, wheels=0, first_gesture=None, declined=None,
                             handoff=params["id"] == handoff_tile, stopped=False)
@@ -14272,9 +14271,13 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
 
                     return until(f"ack through {last}", proc, credited, interval=.002)
 
-                def kept(tile):
-                    """Out of view, its stream waits for the tile, with nothing going over it."""
-                    require(not seen("surface.stop", began[tile]), f"the stream of {tile} ended as its tile left the view")
+                def stopped(tile):
+                    stream = began[tile]
+                    request = {"stream": stream}
+                    until(f"stop {tile} stream", proc, lambda: require(
+                        traffic("surface.stop").count(request) == 1 and
+                        seen("surface.stop", stream) == [(request, stream)],
+                        f"no single explicit viewer stop for {tile}: {traffic('surface.stop')}"))
 
                 main = open_stream("main")
                 look("initial", rect, 1)
@@ -14464,8 +14467,8 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 other = open_stream("offscreen")
                 look("panned-in", translated(BROWSER_OFFSCREEN, (dx + shift, dy - travel)), 1)
                 detail["panned_in_acks"] = ack(other, 1)
-                kept("main")
-                detail["offscreen_stream_kept"] = True
+                stopped("main")
+                detail["offscreen_stop"] = True
 
                 window.xdo("key", "b")
 
@@ -14488,8 +14491,8 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                     return dict(metadata_ink=metadata)
 
                 frame(window, receipt, f"browser-{mode}-no-drawer-fallback", fallback_pixels, started)
-                kept("offscreen")
-                detail["board_switch_stream_kept"] = True
+                stopped("offscreen")
+                detail["board_switch_stop"] = True
                 detail["fallback_idle"] = browser_idle(window, total_rpcs)
                 opens = [params["id"] for params in traffic("surface.stream")]
                 require(opens in ([ids["main"], ids["offscreen"]], [ids["main"], ids["offscreen"], unavailable]),

@@ -8,6 +8,7 @@ use gpui::RenderImage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use smol::{
+    Timer,
     channel::{Receiver, Send, Sender, TrySendError, bounded},
     future,
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -17,7 +18,7 @@ use std::{
     future::{Future, pending},
     io,
     pin::{Pin, pin},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -39,6 +40,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 // A frame or chunk can precede the reply that released it. Bound replies even on a broken host.
 const MAX_PENDING: usize = 4;
 const MAX_CONTROL_QUEUE: usize = 32;
+/// How long a connection waits for its next stream, and how many do at most.
+const WAITS: Duration = Duration::from_secs(60);
+const WAITING: usize = 6;
 
 type Result<T, E = TransportError> = std::result::Result<T, E>;
 type PasteClip = Pin<Box<dyn Future<Output = Option<Clip>> + std::marker::Send>>;
@@ -280,88 +284,167 @@ impl SurfaceNotice {
     }
 }
 
-/// Run on a background executor. The stream owns this connection until the input closes, the
-/// host closes the stream, or a protocol error ends it. Signal `Picture::painted` after painting.
-pub async fn stream(
-    link: &Link,
-    board: &str,
-    tile: &str,
-    scale: f64,
-    input: Receiver<Input>,
-    sender: Sender<Input>,
-    output: Sender<Output>,
-) -> Result<()> {
-    let result = async {
-        if board.is_empty() {
-            return Err(TransportError::InvalidBoard);
-        }
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(invalid("invalid requested surface scale"));
-        }
-        let scale = scale.min(2.0);
-        let mut inputs = Inputs::new(&input, &sender);
-        if input.is_closed() {
-            return Ok(());
-        }
-        match link {
-            #[cfg(unix)]
-            Link::Socket(socket) => {
-                let Some(socket) = inputs.until(open_socket(socket, RPC_TIMEOUT)).await else {
-                    return Ok(());
-                };
-                serve(socket?, board, tile, scale, &mut inputs, &output, RPC_TIMEOUT).await
-            }
-            Link::Relay(relay) => {
-                relay
-                    .run(|pipe| {
-                        serve(
-                            pipe,
-                            board,
-                            tile,
-                            scale,
-                            &mut inputs,
-                            &output,
-                            RELAY_SUBSCRIBE_TIMEOUT,
-                        )
-                    })
-                    .await
-            }
-        }
-    }
-    .await;
-    output.close();
-    result
+/// A page to stream, and the ends of the tile that shows it.
+pub struct Request {
+    pub board: String,
+    pub tile: String,
+    pub scale: f64,
+    pub input: Receiver<Input>,
+    pub sender: Sender<Input>,
+    pub output: Sender<Output>,
+    /// Dropped once nothing of the stream is left, but for a connection that waits.
+    pub finish: Sender<()>,
 }
 
+/// The connections whose stream ended and that wait for another: a new one over SSH takes about ten round
+/// trips. Nothing goes over one that waits, and no page is open for it.
+#[derive(Clone, Default)]
+pub struct Connections(Arc<Mutex<Vec<Waiting>>>);
+
+struct Waiting {
+    link: Link,
+    next: Sender<Request>,
+    /// Closed once nothing of the connection is left.
+    ended: Receiver<()>,
+}
+
+impl Connections {
+    /// Run on a background executor. The stream of `request` lasts until its input closes, the host closes
+    /// it, or a protocol error ends it. Signal `Picture::painted` after painting.
+    pub async fn stream(&self, link: &Link, request: Request) {
+        if request.input.is_closed() {
+            return;
+        }
+        let mut next = self.hand(link, request);
+        while let Some(request) = next {
+            next = self.connect(link, request).await;
+        }
+    }
+
+    /// Ends those that wait.
+    pub async fn end(&self) {
+        let waiting = std::mem::take(&mut *self.0.lock().unwrap());
+        for Waiting { next, ended, .. } in waiting {
+            drop(next);
+            let _ = ended.recv().await;
+        }
+    }
+
+    /// Gives `request` to the connection that waits since the least time, or back.
+    fn hand(&self, link: &Link, mut request: Request) -> Option<Request> {
+        let mut waiting = self.0.lock().unwrap();
+        while let Some(at) = waiting.iter().rposition(|waiting| waiting.link == *link) {
+            match waiting.remove(at).next.try_send(request) {
+                Ok(()) => return None,
+                Err(error) => request = error.into_inner(),
+            }
+        }
+        Some(request)
+    }
+
+    /// Runs the stream of `request` over a new connection, and then those that it is given. Returns one that it
+    /// could not open: the connection had ended while it waited, or its host had closed the board.
+    async fn connect(&self, link: &Link, request: Request) -> Option<Request> {
+        let (_open, ended) = bounded(1);
+        let mut held = None;
+        let _ = match link {
+            #[cfg(unix)]
+            Link::Socket(socket) => async {
+                let io = open_socket(socket, RPC_TIMEOUT).await?;
+                self.serve(io, link, request, &mut held, &ended, RPC_TIMEOUT).await
+            }.await,
+            Link::Relay(relay) => {
+                relay.run(|pipe| self.serve(pipe, link, request, &mut held, &ended, RELAY_SUBSCRIBE_TIMEOUT)).await
+            }
+        };
+        held.filter(|request| !request.output.is_closed())
+    }
+
+    /// Leaves in `held` what ended it, whose output is open if it is to have another connection.
+    async fn serve(
+        &self,
+        io: impl AsyncRead + AsyncWrite + Unpin,
+        link: &Link,
+        first: Request,
+        held: &mut Option<Request>,
+        ended: &Receiver<()>,
+        subscribe_timeout: Duration,
+    ) -> Result<()> {
+        let mut wire = Wire::new(io);
+        let mut waited = false;
+        *held = Some(first);
+        while let Some(request) = held {
+            let mut inputs = Inputs::new(&request.input, &request.sender);
+            let opening = wire.open(&request.board, &request.tile, request.scale.min(2.0), subscribe_timeout);
+            let opened = inputs.until(opening).await.transpose();
+            // Another connection is told the same, but for a board that this one no longer hears of.
+            let refused = matches!(&opened, Err(TransportError::Server { code, .. }) if code != "invalid_params");
+            if waited && opened.is_err() && !refused {
+                return Ok(());
+            }
+            let served = match opened {
+                Ok(Some(opened)) => serve(&mut wire, &request.board, opened, &mut inputs, &request.output).await,
+                other => other.map(|_| false),
+            };
+            request.output.close();
+            if !served? {
+                return Ok(());
+            }
+            waited = true;
+            *held = self.next(link, &mut wire, held.take(), ended).await;
+        }
+        Ok(())
+    }
+
+    /// What `wire` is given to stream before it has waited too long. The slot of the `last` stream is free once
+    /// it can be given something.
+    async fn next(
+        &self,
+        link: &Link,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        last: Option<Request>,
+        ended: &Receiver<()>,
+    ) -> Option<Request> {
+        let (next, given) = bounded(1);
+        {
+            let mut waiting = self.0.lock().unwrap();
+            waiting.retain(|waiting| !waiting.next.is_closed());
+            if waiting.len() == WAITING {
+                waiting.remove(0);
+            }
+            waiting.push(Waiting { link: link.clone(), next, ended: ended.clone() });
+        }
+        drop(last);
+        future::or(async { given.recv().await.ok() }, async {
+            // What still comes is for a stream that ended.
+            future::or(async { while wire.read().await.is_ok() {} }, async { Timer::after(WAITS).await; }).await;
+            given.close();
+            given.try_recv().ok()
+        }).await
+    }
+}
+
+/// Whether another stream can go over `wire` after it.
 async fn serve(
-    io: impl AsyncRead + AsyncWrite + Unpin,
+    wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
     board: &str,
-    tile: &str,
-    scale: f64,
+    opened: Opened,
     input: &mut Inputs<'_>,
     output: &Sender<Output>,
-    subscribe_timeout: Duration,
-) -> Result<()> {
-    let mut wire = Wire::new(io);
-    let opened = match input.until(wire.open(board, tile, scale, subscribe_timeout)).await {
-        Some(Ok(opened)) => opened,
-        other => {
-            output.close();
-            return other.transpose().map(|_| ());
-        }
-    };
+) -> Result<bool> {
     let mut session = Session { scroll_gestures: opened.scroll_gestures, ..Session::default() };
     let sender = input.sender;
     let result = future::or(
-        session.run(&mut wire, board, &opened.stream, opened.early, input, output),
+        session.run(wire, board, &opened.stream, opened.early, input, output),
         async {
             future::or(sender.closed(), output.closed()).await;
             Ok(())
         },
     ).await;
+    let calls = std::mem::take(&mut session.calls);
     drop(session);
     output.close();
-    let stopped = wire.stop(&opened.stream).await;
+    let stopped = wire.stop(&opened.stream, calls).await;
     result.and(stopped)
 }
 
@@ -512,6 +595,8 @@ struct Opened {
 }
 
 struct Wire<S> {
+    /// The board whose events come.
+    board: Option<String>,
     stream: BufReader<S>,
     line: Vec<u8>,
     next_id: u64,
@@ -522,6 +607,7 @@ struct Wire<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     fn new(stream: S) -> Self {
         Self {
+            board: None,
             stream: BufReader::new(stream),
             line: Vec::new(),
             next_id: 0,
@@ -611,12 +697,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         scale: f64,
         subscribe_timeout: Duration,
     ) -> Result<Opened> {
-        let subscribe = self.write(
-            "events.subscribe",
-            json!({"board": board, "events": ["surface.frame", "surface.notice", "surface.dialog", "surface.scrollUnhandled"]}),
-            subscribe_timeout,
-        ).await?;
-        self.reply(&subscribe).await?;
+        if self.board.as_deref() != Some(board) {
+            let subscribe = self.write(
+                "events.subscribe",
+                json!({"board": board, "events": ["surface.frame", "surface.notice", "surface.dialog", "surface.scrollUnhandled"]}),
+                subscribe_timeout,
+            ).await?;
+            self.reply(&subscribe).await?;
+            self.board = Some(board.into());
+        }
         let open = self.write(
             "surface.stream",
             json!({"id": tile, "scale": scale, "format": "h264"}),
@@ -666,24 +755,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         }).await
     }
 
-    async fn stop(&mut self, stream: &str) -> Result<()> {
+    /// Whether all of `calls` were answered too, so that no late reply is taken for that of another stream.
+    async fn stop(&mut self, stream: &str, mut calls: Vec<Call>) -> Result<bool> {
         // A failed write can leave part of a line on the socket. Disconnect instead of appending
         // a stop request to it; easld stops streams owned by the disconnected receiver.
         if self.writing {
-            return Ok(());
+            return Ok(false);
         }
         let stop = self.write("surface.stop", json!({"stream": stream}), STOP_TIMEOUT).await?;
         before_deadline(stop.deadline, stop.method, async {
             loop {
-                self.read().await?;
-                if let Ok(reply) = parse_object::<Reply<'_>>(&self.line)
-                    && reply.id.0 == stop.id
-                {
-                    return match reply.rpc_result(&stop.id) {
-                        Err(TransportError::Server { code, .. }) if code == "not_found" => Ok(()),
-                        result => result.map(|_| ()),
-                    };
+                // The first may have come just as the viewer left.
+                if let Ok(reply) = parse_object::<Reply<'_>>(&self.line) {
+                    if reply.id.0 == stop.id {
+                        return match reply.rpc_result(&stop.id) {
+                            Err(TransportError::Server { code, .. }) if code == "not_found" => Ok(calls.is_empty()),
+                            result => result.map(|_| calls.is_empty()),
+                        };
+                    }
+                    calls.retain(|call| reply.id.0 != call.id);
                 }
+                self.read().await?;
             }
         }).await
     }

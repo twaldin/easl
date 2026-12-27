@@ -10,7 +10,7 @@ use super::{
     BODY_ZOOM, CanvasHit, HIGHLIGHT, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
 };
 use crate::answering::typed_key;
-use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, Input, Output, PageState, Picture, stream};
+use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, Connections, DialogKind, Input, Output, PageState, Picture, Request};
 use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
 use crate::palette::rgb;
 use gpui::{
@@ -19,7 +19,7 @@ use gpui::{
     prelude::*, px, };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -27,15 +27,10 @@ use std::time::{Duration, Instant, SystemTime};
 #[path = "browser_find.rs"]
 mod browser_find;
 
-/// The most pages of other machines that are open at once, with those that are only [`Job::left`].
+/// The most pages of other machines that are open at once.
 const OPEN: usize = 6;
 /// As many, and those before them that are still ending.
 const STREAMS: usize = OPEN + 2;
-/// How long the stream of a tile that left the view stays open. Nothing goes over it then, but for at
-/// most one picture.
-const STAYS: Duration = Duration::from_secs(60);
-/// How much sharper a tile that comes back must be than its stream to have a new one.
-const SHARPER: f64 = 1.2;
 /// The slots after the host's streams are for the HTML tiles and the video that run, and for those before
 /// them that are still ending.
 pub(super) const LOCAL: usize = STREAMS;
@@ -60,6 +55,8 @@ pub(super) struct Browsers {
     next: u64,
     next_gesture: u64,
     jobs: [Option<Job>; SLOTS],
+    /// Those to the machines that draw pages, and to those that lead there.
+    connections: Connections,
     /// Draws the pages of the tiles that name this app.
     host: Option<BrowserHost>,
     /// The board that the app shows, and what its pictures are kept under.
@@ -74,10 +71,6 @@ pub(super) struct Browsers {
     /// Pages that this viewer only shows a picture of.
     pictured: HashMap<String, Arc<RenderImage>>,
     reshaping: Option<Task<()>>,
-    /// Ends the streams that nobody came back to.
-    resting: Option<Task<()>>,
-    /// The tiles whose page another machine streamed since the board shows.
-    opened: HashSet<String>,
     /// What an input method composes in the page that the user types into: how long it is.
     composing: usize,
     /// The tile to go to once the board has it.
@@ -132,13 +125,6 @@ struct Job {
     id: String,
     drawer: Option<String>,
     input: Option<Sender<Input>>,
-    /// Since when its tile is out of view. The stream waits for it to come back: the newest picture is
-    /// not painted, so its host sends no other.
-    left: Option<Instant>,
-    /// What its host scales the pictures by.
-    scale: f64,
-    /// Whether it said anything since its tile came back. One that had ended meanwhile did not fail.
-    heard: bool,
     picture: Option<Picture>,
     /// What the page shows while it loads, if its last picture is there to stay until it is done, and
     /// since when there is something in it.
@@ -162,16 +148,6 @@ impl Job {
 
     fn shows(&self, object: &BoardObject) -> bool {
         self.input.is_some() && self.id == object.id && self.drawer == object.drawing_machine
-    }
-
-    /// Whether its stream is worth keeping while its tile is out of view.
-    fn stays(&self) -> bool {
-        self.active() && self.picture.is_some()
-    }
-
-    /// Whether its end is one that the tile tells of, and does not open the page again after.
-    fn failed(&self) -> bool {
-        self.input.is_some() && self.left.is_none() && self.heard
     }
 
     fn clear_picture(&mut self, window: &mut Window) -> bool {
@@ -372,25 +348,15 @@ pub(super) fn scale(object: &BoardObject, body: Frame, density: f32) -> f64 {
 impl Browsers {
     pub(super) fn sync(&mut self, scope: Option<(u64, u64)>, window: &mut Window) -> bool {
         if self.scope != scope {
-            // The user may come back to a board, whose streams are its own, but not to one that opened anew.
-            let anew = self.scope.zip(scope).is_some_and(|(old, new)| old.0 == new.0);
             self.scope = scope;
-            self.opened.clear();
             self.failed.clear();
             self.troubles.clear();
             self.drawers.clear();
             self.drawers_known = false;
             let dialog = !self.dialogs.is_empty();
-            if self.typing.is_some_and(|ticket| !self.is_local(ticket)) {
-                self.suspend();
-            }
-            let asks: Vec<_> = self.dialogs.drain(..).map(|dialog| dialog.ticket).collect();
+            self.dialogs.clear();
             for (slot, job) in self.jobs.iter_mut().enumerate() {
                 let Some(job) = job else { continue };
-                if slot < STREAMS && !anew && job.stays() && !asks.contains(&job.ticket) {
-                    job.left.get_or_insert_with(Instant::now);
-                    continue;
-                }
                 job.cancel();
                 if (LOCAL..OWN).contains(&slot) { job.clear_picture(window) } else { job.set_aside(&mut self.last, window) };
             }
@@ -499,34 +465,19 @@ impl Browsers {
         if self.scope.is_none() {
             return false;
         }
-        let here = self.board;
-        let in_view = |job: &Job| visible.iter().find(|(object, _)| job.board == here && job.id == object.id);
-        if self.typing.is_some_and(|ticket| !self.is_local(ticket) && self.active(ticket).is_some_and(|job| in_view(job).is_none())) {
-            self.suspend();
-        }
         let mut reshaped = false;
         for (slot, job) in self.jobs.iter_mut().enumerate() {
             let Some(job) = job.as_mut().filter(|job| !(LOCAL..OWN).contains(&slot) && job.input.is_some()) else { continue };
-            match in_view(job) {
-                Some((object, look)) if job.shows(object) && (job.left.is_none() || look.scale <= job.scale * SHARPER) => {
-                    if job.left.take().is_some() {
-                        job.heard = false;
-                    }
-                    if slot >= OWN && job.shape != Some(look.shape) {
-                        job.shape = Some(look.shape);
-                        reshaped = true;
-                    }
+            if let Some((_, look)) = visible.iter().find(|(object, _)| job.shows(object)) {
+                if slot >= OWN && job.shape != Some(look.shape) {
+                    job.shape = Some(look.shape);
+                    reshaped = true;
                 }
-                None if slot < STREAMS && job.stays() && !self.dialogs.iter().any(|dialog| dialog.ticket == job.ticket) => {
-                    job.left.get_or_insert_with(Instant::now);
-                }
-                _ => {
-                    job.cancel();
-                    job.set_aside(&mut self.last, window);
-                }
+            } else {
+                job.cancel();
+                job.set_aside(&mut self.last, window);
             }
         }
-        self.rest(window, cx);
         if reshaped {
             self.reshape(cx);
         }
@@ -534,17 +485,16 @@ impl Browsers {
         self.let_go();
         for &(object, look) in visible.iter().rev() {
             let own = self.draws(object);
-            if self.gave_up(object)
-                // A page of this app's own ends before it shows again.
-                || self.jobs.iter().flatten().any(|job| job.id == object.id && (own || job.input.is_some()))
-            {
-                continue;
-            }
             let slots = if own { OWN..SLOTS } else { 0..STREAMS };
             let start = slots.start;
             let Some(slot) = self.jobs[slots].iter().position(Option::is_none).map(|slot| slot + start) else {
                 continue;
             };
+            if self.gave_up(object)
+                || self.jobs.iter().flatten().any(|job| job.id == object.id)
+            {
+                continue;
+            }
             if own {
                 self.draw(slot, object, look.shape, window, cx);
             } else if self.make_room(object, selected, window) {
@@ -565,44 +515,28 @@ impl Browsers {
         dialog
     }
 
-    /// Whether the page of `object` may open now. The stream whose tile left the view first ends for it. One in
-    /// view ends only for the tile that the user `selected`, or for one that shows nothing and had no turn yet.
+    /// Whether the page of `object` may open now. One in view ends only for the tile that the user `selected`,
+    /// or for one that shows nothing yet, and goes on with its picture.
     fn make_room(&mut self, object: &BoardObject, selected: Option<&str>, window: &mut Window) -> bool {
         let open = self.jobs[..STREAMS].iter().flatten().filter(|job| job.input.is_some());
         if open.count() < OPEN {
             return true;
         }
         let wanted = selected == Some(&*object.id);
-        let first = !self.opened.contains(&object.id) && self.last(object).is_none();
-        let typing = self.typing;
-        let oldest = self.jobs[..STREAMS].iter_mut().flatten()
-            .filter(|job| job.input.is_some() && (job.left.is_some()
-                || (wanted || first && job.stays() && !job.page.loading) && typing != Some(job.ticket) && selected != Some(&*job.id)))
-            .min_by_key(|job| (job.left.is_none(), job.left, job.ticket));
-        let Some(job) = oldest else { return false };
+        if !wanted && self.last(object).is_some() {
+            return false;
+        }
+        let used = |job: &Job| self.typing == Some(job.ticket) || selected == Some(&*job.id)
+            || self.dialogs.iter().any(|dialog| dialog.ticket == job.ticket);
+        let oldest = self.jobs[..STREAMS].iter().enumerate()
+            .filter_map(|(slot, job)| Some((slot, job.as_ref()?)))
+            .filter(|(_, job)| job.active() && !used(job) && (wanted || job.picture.is_some() && !job.page.loading))
+            .min_by_key(|(_, job)| job.ticket)
+            .map(|(slot, _)| slot);
+        let Some(job) = oldest.and_then(|slot| self.jobs[slot].as_mut()) else { return false };
         job.cancel();
         job.set_aside(&mut self.last, window);
         true
-    }
-
-    /// Ends the streams whose tiles left the view a while ago, now and as their time comes.
-    pub(super) fn rest(&mut self, window: &mut Window, cx: &mut Context<Viewer>) {
-        for job in self.jobs[..STREAMS].iter_mut().flatten() {
-            if job.input.is_some() && job.left.is_some_and(|left| left.elapsed() >= STAYS) {
-                job.cancel();
-                job.set_aside(&mut self.last, window);
-            }
-        }
-        let next = self.jobs[..STREAMS].iter().flatten().filter(|job| job.input.is_some()).filter_map(|job| job.left).min();
-        if self.resting.is_none() && let Some(left) = next {
-            self.resting = Some(cx.spawn_in(window, async move |viewer, cx| {
-                cx.background_executor().timer((left + STAYS).saturating_duration_since(Instant::now())).await;
-                let _ = viewer.update_in(cx, |viewer, window, cx| {
-                    viewer.browsers.resting = None;
-                    viewer.browsers.rest(window, cx);
-                });
-            }));
-        }
     }
 
     /// The last picture of the page of `object`, while there is none of now.
@@ -627,14 +561,8 @@ impl Browsers {
         }
     }
 
-    /// Forgets the pictures of tiles that the board has no more, and the streams that wait for them.
+    /// Forgets the pictures of tiles that the board has no more.
     pub(super) fn forget(&mut self, scene: &Scene, window: &mut Window) {
-        for job in self.jobs[..STREAMS].iter_mut().flatten() {
-            if job.left.is_some() && job.board == self.board && !scene.object(&job.id).is_some_and(|object| job.shows(object)) {
-                job.cancel();
-                job.set_aside(&mut self.last, window);
-            }
-        }
         self.last.retain(|(board, id, picture)| {
             let kept = *board != self.board || scene.object(id).is_some();
             if !kept {
@@ -704,12 +632,10 @@ impl Browsers {
         let board = board.to_owned();
         let id = object.id.clone();
         let Opening { input, sender, output, shown, finish, .. } = self.occupy(slot, object);
-        self.jobs[slot].as_mut().unwrap().scale = scale;
-        self.opened.insert(id.clone());
+        let connections = self.connections.clone();
         cx.background_executor()
             .spawn(async move {
-                let _ = stream(&link, &board, &id, scale, input, sender, output).await;
-                drop(finish);
+                connections.stream(&link, Request { board, tile: id, scale, input, sender, output, finish }).await;
             })
             .detach();
         self.watch(slot, shown, |_, _| {}, window, cx);
@@ -726,9 +652,6 @@ impl Browsers {
             id: object.id.clone(),
             drawer: object.drawing_machine.clone(),
             input: Some(sender.clone()),
-            left: None,
-            scale: f64::INFINITY,
-            heard: true,
             picture: None,
             early: None,
             notice: None,
@@ -771,7 +694,7 @@ impl Browsers {
                 let id = job.id.clone();
                 let own = (LOCAL..OWN).contains(&slot);
                 let shown = if own { job.clear_picture(window) } else { job.set_aside(&mut browsers.last, window) };
-                if !own && job.failed() {
+                if !own && job.input.is_some() {
                     browsers
                         .failed
                         .insert(std::mem::take(&mut job.id), job.drawer.take());
@@ -812,10 +735,12 @@ impl Browsers {
         });
         self.dialogs.clear();
         let host = self.host.as_ref().map(BrowserHost::stop);
+        let connections = self.connections.clone();
         async move {
             for done in jobs.into_iter().flatten() {
                 let _ = done.recv().await;
             }
+            connections.end().await;
             if let Some(host) = host {
                 host.await;
             }
@@ -961,12 +886,11 @@ impl Browsers {
         self.send(ticket, json!({"kind":"focus", "on":true}));
     }
 
-    /// The page of `ticket`, if it is open and in view.
     fn active(&self, ticket: u64) -> Option<&Job> {
         self.jobs
             .iter()
             .flatten()
-            .find(|job| job.ticket == ticket && job.active() && job.left.is_none())
+            .find(|job| job.ticket == ticket && job.active())
     }
 
     fn prune_dialogs(&mut self) -> bool {
@@ -1349,14 +1273,7 @@ impl Viewer {
         if !job.active() {
             return;
         }
-        job.heard = true;
         let ticket = job.ticket;
-        if job.left.is_some() && matches!(output, Output::Dialog(_)) {
-            // Its host answers what nobody sees, as without a stream.
-            job.cancel();
-            job.set_aside(&mut self.browsers.last, window);
-            return;
-        }
         match output {
             Output::Picture(picture) if !picture.painted.is_closed() => {
                 if (LOCAL..OWN).contains(&slot) {
@@ -2360,8 +2277,7 @@ pub(crate) mod tests {
         let (_, done) = channel::bounded(1);
         let page = PageState::default();
         (Job {
-            ticket, board: 0, id: id.into(), drawer: None, input: Some(input), left: None, scale: f64::INFINITY, heard: true,
-            picture: None, early: None, notice: None, page, scroll_gestures: false,
+            ticket, board: 0, id: id.into(), drawer: None, input: Some(input), picture: None, early: None, notice: None, page, scroll_gestures: false,
             shape: None, told: None, caret: None, cursor: CursorStyle::Arrow, done,
         }, events)
     }
@@ -2406,9 +2322,6 @@ pub(crate) mod tests {
                                 id: id.into(),
                                 drawer: None,
                                 input: Some(input),
-                                left: None,
-                                scale: f64::INFINITY,
-                                heard: true,
                                 picture: None,
                                 early: None,
                                 notice: None,
@@ -2596,7 +2509,7 @@ pub(crate) mod tests {
                 // It had failed on another machine, before it was given to the one that draws it.
                 viewer.browsers.failed.insert(object.id.clone(), Some("mch_other".into()));
                 viewer.browsers.visible("brd_page", &[], None, window, cx);
-                assert!(viewer.browsers.jobs[0].as_ref().unwrap().left.is_some(), "zoomed out, its picture is enough");
+                assert!(viewer.browsers.jobs[0].as_ref().unwrap().input.is_none(), "zoomed out, its picture is enough");
                 viewer.browsers.jobs[0] = None;
                 assert!(viewer.browser_trouble(&object).is_none(), "it says that it failed, and opens its page to show what is new");
 
@@ -2865,9 +2778,8 @@ pub(crate) mod tests {
                 assert!(notice(viewer).is_none(), "a page press did not clear its notice");
 
                 viewer.browsers.set_notice(1, line.into());
-                // The host opens the board anew.
-                viewer.browsers.sync(Some((7, 1)), window);
-                viewer.browsers.sync(Some((7, 2)), window);
+                viewer.availability = super::super::Availability::Switching;
+                viewer.sync_browser_streams(window, cx);
                 assert!(notice(viewer).is_none());
                 assert!(!viewer.browsers.set_notice(1, line.into()), "a stopped stream can set a notice");
             }).unwrap();

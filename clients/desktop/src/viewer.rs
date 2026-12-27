@@ -2899,7 +2899,6 @@ impl Viewer {
         if self.browsers.sync(scene.map(|scene| (self.link, scene.epoch)), window) {
             self.sync_browser_dialog(window, cx);
         }
-        self.browsers.rest(window, cx);
         if let Some(scene) = &self.scene {
             self.browsers.forget(scene, window);
         }

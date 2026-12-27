@@ -4,7 +4,8 @@ use image::{
     ExtendedColorType, ImageEncoder,
     codecs::{jpeg::JpegEncoder, png::PngEncoder},
 };
-use smol::{Timer, net::unix::UnixStream};
+use smol::net::unix::{UnixListener, UnixStream};
+use std::os::unix::fs::PermissionsExt;
 
 const BOARD: &str = "brd_browser";
 const TILE: &str = "obj_browser";
@@ -144,15 +145,16 @@ fn exercise<F: Future<Output = ()>>(
         future::or(
             async {
                 future::zip(
-                    serve(
-                        client,
-                        BOARD,
-                        TILE,
-                        1.5,
-                        &mut inputs,
-                        &pictures,
-                        Duration::from_secs(1),
-                    ),
+                    async {
+                        let mut wire = Wire::new(client);
+                        let opened = inputs.until(wire.open(BOARD, TILE, 1.5, Duration::from_secs(1))).await.transpose();
+                        let served = match opened {
+                            Ok(Some(opened)) => serve(&mut wire, BOARD, opened, &mut inputs, &pictures).await.map(|_| ()),
+                            other => other.map(|_| ()),
+                        };
+                        pictures.close();
+                        served
+                    },
                     peer(Peer(BufReader::new(server)), send, receive),
                 )
                 .await
@@ -410,6 +412,140 @@ fn clipboard_commands_use_local_text_and_return_the_page_selection() {
         send.close();
         peer.stop().await;
     }).unwrap();
+}
+
+/// Runs `test` with the link to a host, and what it accepts.
+fn hosting<F: Future<Output = ()>>(test: impl FnOnce(Link, UnixListener) -> F) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("easl.sock");
+    let host = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    smol::block_on(future::or(test(Link::Socket(socket), host.try_into().unwrap()), async {
+        Timer::after(Duration::from_secs(4)).await;
+        panic!("the streams did not get on");
+    }));
+}
+
+/// Has a tile of `board` stream over `connections`. Its way in, what it is sent, and what ends once its slot is free.
+fn streamed(connections: &Connections, link: &Link, board: &str) -> (Sender<Input>, Receiver<Output>, Receiver<()>) {
+    let (sender, input) = bounded(256);
+    let (output, shown) = bounded(4);
+    let (finish, done) = bounded(1);
+    let request = Request { board: board.into(), tile: TILE.into(), scale: 1.5, input, sender: sender.clone(), output, finish };
+    let (connections, link) = (connections.clone(), link.clone());
+    smol::spawn(async move { connections.stream(&link, request).await }).detach();
+    (sender, shown, done)
+}
+
+async fn accepted(host: &UnixListener) -> Peer {
+    Peer(BufReader::new(host.accept().await.unwrap().0))
+}
+
+impl Peer {
+    /// Its viewer leaves the page whose way in is `input`.
+    async fn left(&mut self, input: Sender<Input>, done: Receiver<()>) {
+        input.close();
+        let stop = self.call("surface.stop").await;
+        self.reply(stop, json!({"stopped": true})).await;
+        assert!(done.recv().await.is_err());
+    }
+}
+
+#[test]
+fn the_next_page_opens_over_the_connection_of_the_one_before() {
+    hosting(|link, host| async move {
+        let connections = Connections::default();
+        let (input, shown, done) = streamed(&connections, &link, BOARD);
+        let mut peer = accepted(&host).await;
+        let zero = peer.open(&shown).await;
+        peer.reply(zero, json!({})).await;
+        peer.left(input, done).await;
+
+        // One of the same board opens at once, and what comes late of the one before is not its own.
+        let (input, shown, done) = streamed(&connections, &link, BOARD);
+        let open = peer.call("surface.stream").await;
+        peer.frame(png(1)).await;
+        peer.reply(open, json!({"stream": "str_second", "size": {"w": 80, "h": 40}, "scale": 1.5})).await;
+        let zero = peer.call("surface.ack").await;
+        assert_eq!(zero["params"], json!({"stream": "str_second", "frame": 0}));
+        peer.reply(zero, json!({})).await;
+        assert!(matches!(shown.recv().await, Ok(Output::ScrollGestures(false))));
+        peer.left(input, done).await;
+        assert!(shown.recv().await.is_err(), "a page shows the picture of another");
+
+        // That of another board has to hear of its own first.
+        let (_input, _shown, _done) = streamed(&connections, &link, "brd_other");
+        assert_eq!(peer.call("events.subscribe").await["params"]["board"], "brd_other");
+    });
+}
+
+#[test]
+fn a_page_that_a_waiting_connection_cannot_open_has_a_new_one() {
+    hosting(|link, host| async move {
+        let connections = Connections::default();
+        let (input, shown, done) = streamed(&connections, &link, BOARD);
+        let mut peer = accepted(&host).await;
+        let zero = peer.open(&shown).await;
+        peer.reply(zero, json!({})).await;
+        peer.left(input, done).await;
+
+        let refusal = |open: Value, code: &str| json!({"id": open["id"], "ok": false, "error": {"code": code, "message": "no"}});
+        // The host has opened the board anew, which this connection does not hear.
+        let (input, shown, done) = streamed(&connections, &link, BOARD);
+        let open = peer.call("surface.stream").await;
+        peer.send(refusal(open, "invalid_params")).await;
+        peer.eof().await;
+        let mut peer = accepted(&host).await;
+        let zero = peer.open(&shown).await;
+        peer.reply(zero, json!({})).await;
+        peer.left(input, done).await;
+
+        // The connection has gone.
+        drop(peer);
+        let (input, shown, done) = streamed(&connections, &link, BOARD);
+        let mut peer = accepted(&host).await;
+        let zero = peer.open(&shown).await;
+        peer.reply(zero, json!({})).await;
+        peer.left(input, done).await;
+
+        // No machine draws the page: nobody is asked twice.
+        let (_input, shown, _done) = streamed(&connections, &link, BOARD);
+        let open = peer.call("surface.stream").await;
+        peer.send(refusal(open, "unavailable")).await;
+        assert!(shown.recv().await.is_err());
+    });
+}
+
+#[test]
+fn a_connection_that_owes_an_answer_or_is_not_needed_ends() {
+    hosting(|link, host| async move {
+        let connections = Connections::default();
+        let (input, shown, done) = streamed(&connections, &link, BOARD);
+        let mut peer = accepted(&host).await;
+        let _unanswered = peer.open(&shown).await;
+        peer.left(input, done).await;
+        peer.eof().await;
+
+        let mut peers = Vec::new();
+        for _ in 0..=WAITING {
+            let page = streamed(&connections, &link, BOARD);
+            let mut peer = accepted(&host).await;
+            let zero = peer.open(&page.1).await;
+            peer.reply(zero, json!({})).await;
+            peers.push((peer, page));
+        }
+        let mut waiting = Vec::new();
+        for (mut peer, (input, _, done)) in peers {
+            peer.left(input, done).await;
+            waiting.push(peer);
+        }
+        waiting[0].eof().await;
+        assert_eq!(connections.0.lock().unwrap().iter().filter(|waiting| !waiting.next.is_closed()).count(), WAITING);
+        connections.end().await;
+        for mut peer in waiting {
+            peer.eof().await;
+        }
+    });
 }
 
 #[test]
