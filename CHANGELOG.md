@@ -16,7 +16,7 @@ Browser tiles answer at once, and never sit there looking frozen.
 
 **Better**
 - **A click shows as fast as the connection allows.** It no longer waits behind the moves of the pointer: 279 ms instead of 430 over a connection with a 100 ms round trip, and 12 instead of 373 on one without delay.
-- **A tile you come back to goes on where it was.** Its connection stays open for a minute after it leaves the view, also in another tab, so the first click works after 0.3 s instead of 1.7.
+- **A tile you come back to goes on where it was.** Its connection stays open for a minute after it leaves the view, also in another tab, so the first click works after 0.4 s instead of 1.5.
 
 Update every machine of a board: the one with `easld`, the one that draws the page and the one you look at each have a part in this. Older ones still work together with new ones.
 
