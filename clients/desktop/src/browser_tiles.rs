@@ -20,7 +20,7 @@ use gpui::{
     prelude::*, px, };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -85,8 +85,8 @@ pub(super) struct Browsers {
     /// Pages that had not loaded when others got their turn, by tile, with the machine that draws each. They wait like
     /// those that have a last picture.
     unloaded: HashMap<String, (Option<String>, PageState)>,
-    /// The tile that is to load again if its page, once open, still has not loaded.
-    reload: Option<String>,
+    /// The tiles that are to load again if their page, once open, still has not loaded.
+    reload: HashSet<String>,
     drawers: Vec<(String, String)>,
     /// Which machines draw is known since the board opened.
     drawers_known: bool,
@@ -383,7 +383,7 @@ impl Browsers {
             self.popup_openers.clear();
             self.failed.clear();
             self.unloaded.clear();
-            self.reload = None;
+            self.reload.clear();
             self.troubles.clear();
             self.drawers.clear();
             self.drawers_known = false;
@@ -466,7 +466,7 @@ impl Browsers {
         self.troubles.remove(&object.id);
         if self.page(object).is_some_and(|page| page.trouble.is_some()) && !self.go(object, Go::Reload) {
             if self.unloaded.remove(&object.id).is_some() {
-                self.reload = Some(object.id.clone());
+                self.reload.insert(object.id.clone());
             } else {
                 self.command(object, "reload");
             }
@@ -560,7 +560,7 @@ impl Browsers {
         if open.count() < OPEN {
             return true;
         }
-        let wanted = selected == Some(&*object.id) || self.reload.as_ref() == Some(&object.id);
+        let wanted = selected == Some(&*object.id) || self.reload.contains(&object.id);
         if !wanted && (self.last(object).is_some() || self.unloaded(object).is_some()) {
             return false;
         }
@@ -1346,7 +1346,7 @@ impl Viewer {
                 }
                 if job.picture.is_some() {
                     // The stream said right after the picture before this one if its page had not loaded.
-                    self.browsers.reload.take_if(|id| *id == job.id);
+                    self.browsers.reload.remove(&job.id);
                 }
                 let since = job.early.take().and_then(|(_, since)| since);
                 job.early = Some((picture, since));
@@ -1407,7 +1407,7 @@ impl Viewer {
             }
             Output::Page(page) => {
                 if job.page != page {
-                    let again = self.browsers.reload.take_if(|id| *id == job.id).is_some();
+                    let again = self.browsers.reload.remove(&job.id);
                     if page.trouble.is_some() && job.page.trouble.is_none() {
                         self.browsers.release_page(ticket);
                         if again {

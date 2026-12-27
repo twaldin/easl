@@ -640,10 +640,10 @@ fn every_tile_in_view_has_a_turn_and_the_selected_one_its_page() {
             assert_eq!(opens(viewer, all, None), [0, 4, 5, 6, 7, 8], "Retry opens no page");
             // The page may have gone elsewhere since: only one that still has not loaded is loaded again.
             for (trouble, commands) in [(None, 0), (Some("timed out".to_owned()), 1)] {
-                viewer.browsers.reload = Some("obj_0".into());
+                viewer.browsers.reload.extend(["obj_0".to_owned(), "obj_1".to_owned()]);
                 let input = viewer.browsers.occupy(0, &tiles[0]).input;
                 viewer.browser_output(0, Output::Page(PageState { loading: true, trouble, ..Default::default() }), window, cx);
-                assert_eq!((input.len(), &viewer.browsers.reload), (commands, &None));
+                assert_eq!((input.len(), &viewer.browsers.reload), (commands, &["obj_1".to_owned()].into()));
             }
             // What waits for these streams would look for the slots that were emptied here.
             window.remove_window();
