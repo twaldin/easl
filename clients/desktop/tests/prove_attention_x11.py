@@ -552,9 +552,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             return [event for params, _ in seen("surface.input", stream) for event in params["events"]
                     if event["kind"] in ("text", "key", "compose", "unmark")]
 
-        def page_takes(label, key, *, previous=None):
+        def page_takes(label, key):
             streams = [link for _, link in seen("surface.stream")]
-            require(streams and streams[-1] != previous, f"{label}: did not get a fresh picture stream: {streams}")
+            require(streams, f"{label}: no picture stream")
             stream = streams[-1]
             before = len(typing(stream))
             press(key)
@@ -643,12 +643,12 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         ask_landed("36-tour-from-browser-to-middle-tab", 1, count=3)
         press(back)
         landed("37-cross-tab-back-restores-browser-typing", browser, original=browser_rect, count=3)
-        stream = page_takes("typing after cross-tab Back", "u", previous=stream)
+        page_takes("typing after cross-tab Back", "u")
         press(forward)
         ask_landed("38-forward-from-typing-browser-to-middle-tab", 1, count=3)
         press(back)
         landed("39-back-from-middle-tab-again", browser, original=browser_rect, count=3)
-        stream = page_takes("typing after second cross-tab Back", "i", previous=stream)
+        page_takes("typing after second cross-tab Back", "i")
 
         new_ask(history, "This last stop stays open")
         shot("40-last-tab-needs-you", lambda image: active_ask_badge(image, 2))
@@ -666,7 +666,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         require(tile(middle["id"], review)["props"]["status"] == "open", "closing the tab changed its host ask")
         press(back)
         landed("44-back-skips-closed-tab-and-restores-browser", browser, original=browser_rect)
-        page_takes("typing after skipping closed tab", "o", previous=stream)
+        page_takes("typing after skipping closed tab", "o")
         press(forward)
         ask_landed("45-forward-skips-closed-tab-to-last", 1)
 

@@ -281,3 +281,123 @@ fn browser_space_drag_and_typing_keep_their_key_down_owner() {
         }).unwrap();
     });
 }
+
+/// The page of `with_page`, how its tile shows it, and a picture that its host sends with what hears that it was painted.
+fn seen(viewer: &Viewer) -> (BoardObject, Look) {
+    let object = viewer.scene.as_ref().unwrap().object("obj_page").unwrap().clone();
+    let look = Look::of(&object, [viewer.camera.screen_frame(object.frame); 2], 1., 1.);
+    (object, look)
+}
+
+fn picture() -> (Picture, Receiver<bool>) {
+    let (painted, heard) = channel::bounded(1);
+    let image = Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(8, 8))]));
+    (Picture { image, size: [8.; 2], painted }, heard)
+}
+
+#[test]
+fn a_tile_that_comes_back_has_its_page_at_once() {
+    with_page(|cx, handle, events| {
+        handle.update(cx, |viewer, window, cx| {
+            let (object, look) = seen(viewer);
+            viewer.browsers.visible("brd_page", &[], None, window, cx);
+            assert!(!events.is_closed(), "the way to the page is given up at once");
+            assert_eq!(next_event(&events), json!({"kind":"focus", "on":false}), "the page keeps the keys");
+            assert!(!viewer.browsers.send(1, json!({"kind":"text", "text":"a"})), "a page out of view takes input");
+
+            // Its host hears nothing of the one picture that comes, and so sends no other.
+            let (newest, painted) = picture();
+            let image = newest.image.clone();
+            viewer.browser_output(0, Output::Picture(newest), window, cx);
+            let opened = viewer.browsers.next;
+            viewer.browsers.visible("brd_page", &[(&object, look)], None, window, cx);
+            assert!(painted.is_empty() && !painted.is_closed());
+            assert!(Arc::ptr_eq(viewer.browsers.still(&object).unwrap(), &image), "the tile shows an older picture");
+            assert_eq!(viewer.browsers.next, opened, "the page has a second stream");
+            assert!(viewer.browsers.send(1, json!({"kind":"text", "text":"a"})), "the page takes no input");
+
+            // Another board shows, and this one again.
+            viewer.browsers.sync(Some((7, 1)), window);
+            assert!(!events.is_closed());
+            viewer.browsers.visible("brd_page", &[(&object, look)], None, window, cx);
+            assert_eq!(viewer.browsers.next, opened);
+            // Its host closed the board and opened it anew.
+            viewer.browsers.sync(Some((7, 2)), window);
+            assert!(events.is_closed());
+        }).unwrap();
+    });
+}
+
+#[test]
+fn a_stream_that_nobody_comes_back_to_ends_and_its_end_is_no_failure() {
+    with_page(|cx, handle, events| {
+        handle.update(cx, |viewer, window, cx| {
+            let (object, look) = seen(viewer);
+            viewer.browsers.visible("brd_page", &[], None, window, cx);
+            viewer.browsers.jobs[0].as_mut().unwrap().left = Instant::now().checked_sub(STAYS);
+            viewer.browsers.rest(window, cx);
+            assert!(events.is_closed(), "the connection stays for good");
+            assert!(viewer.browsers.last(&object).is_some(), "the tile comes back empty");
+
+            // One that its host ended out of view opens again.
+            let Opening { input: _input, .. } = viewer.browsers.occupy(1, &object);
+            viewer.browsers.jobs[1].as_mut().unwrap().picture = Some(picture().0);
+            assert!(viewer.browsers.jobs[1].as_ref().unwrap().failed(), "the tile does not say that its page never came");
+            viewer.browsers.visible("brd_page", &[], None, window, cx);
+            assert!(!viewer.browsers.jobs[1].as_ref().unwrap().failed());
+            viewer.browsers.visible("brd_page", &[(&object, look)], None, window, cx);
+            assert!(!viewer.browsers.jobs[1].as_ref().unwrap().failed(), "the tile says that its page failed");
+            viewer.browser_output(1, Output::Page(PageState::default()), window, cx);
+            assert!(viewer.browsers.jobs[1].as_ref().unwrap().failed());
+        }).unwrap();
+    });
+}
+
+#[test]
+fn every_tile_in_view_has_a_turn_and_the_selected_one_its_page() {
+    with_page(|cx, handle, _events| {
+        handle.update(cx, |viewer, window, cx| {
+            let tiles: Vec<BoardObject> = (0..OPEN + 4).map(|index| serde_json::from_str(&json!({
+                "id": format!("obj_{index}"), "type": "browser", "rev": 1, "z": index,
+                "frame": {"x": 0, "y": 0, "w": 300, "h": 200}, "props": {},
+            }).to_string()).unwrap()).collect();
+            let look = seen(viewer).1;
+            viewer.browsers.typing = None;
+            let all: Vec<_> = tiles[..=OPEN].iter().map(|tile| (tile, look)).collect();
+            let mut inputs = Vec::new();
+            for (slot, tile) in tiles[..OPEN].iter().enumerate() {
+                inputs.push(viewer.browsers.occupy(slot, tile).input);
+                viewer.browsers.jobs[slot].as_mut().unwrap().picture = Some(picture().0);
+                viewer.browsers.opened.insert(tile.id.clone());
+            }
+            viewer.browsers.link = Some(easl_desktop::Link::Socket("/dev/null".into()));
+            let mut shows = |viewer: &mut Viewer, visible: &[(&BoardObject, Look)], selected: Option<&str>| {
+                viewer.browsers.visible("brd_page", visible, selected, window, cx);
+                let mut open: Vec<_> = viewer.browsers.jobs[..STREAMS].iter().flatten().filter(|job| job.input.is_some())
+                    .map(|job| job.id.as_bytes()[4] - b'0').collect();
+                open.sort_unstable();
+                open
+            };
+            let ended = |viewer: &mut Viewer| {
+                for job in viewer.browsers.jobs.iter_mut().filter(|job| job.as_ref().is_some_and(|job| job.input.is_none())) {
+                    *job = None;
+                }
+            };
+            // The last tile showed nothing yet, and the first one goes on with its picture.
+            assert_eq!(shows(viewer, &all, None), [1, 2, 3, 4, 5, 6]);
+            assert!(viewer.browsers.last(&tiles[0]).is_some());
+            assert_eq!(shows(viewer, &all, None), [1, 2, 3, 4, 5, 6], "tiles in view go on taking turns");
+            assert_eq!(shows(viewer, &all, Some("obj_0")), [0, 2, 3, 4, 5, 6], "the user clicks a picture");
+            ended(viewer);
+            // The tile that left the view makes room, not one in view.
+            let without = [&all[..5], &all[6..]].concat();
+            assert_eq!(shows(viewer, &[&without[..], &[(&tiles[7], look)]].concat(), None), [0, 2, 3, 4, 6, 7]);
+            // The second of two new ones waits until a stream has ended, and until then nobody loses theirs for it.
+            let new = [&without[..], &[(&tiles[7], look), (&tiles[8], look), (&tiles[9], look)]].concat();
+            assert_eq!(shows(viewer, &new, None), [0, 3, 4, 6, 7, 9]);
+            assert_eq!(shows(viewer, &new, None), [0, 3, 4, 6, 7, 9]);
+            ended(viewer);
+            assert_eq!(shows(viewer, &new, None), [0, 4, 6, 7, 8, 9]);
+        }).unwrap();
+    });
+}

@@ -2899,6 +2899,7 @@ impl Viewer {
         if self.browsers.sync(scene.map(|scene| (self.link, scene.epoch)), window) {
             self.sync_browser_dialog(window, cx);
         }
+        self.browsers.rest(window, cx);
         if let Some(scene) = &self.scene {
             self.browsers.forget(scene, window);
         }
@@ -5903,7 +5904,8 @@ impl Viewer {
         self.kept.catch_up(window, cx);
         files_in_view |= browsers.iter().any(|(object, _)| object.page.as_deref().is_some_and(|page| page.reloads));
         let watch_files = files_in_view && matches!(self.availability, Availability::Live) && self.picture.is_none();
-        let browser_dialog = self.picture.is_none() && self.browsers.visible(&board.board, &browsers, window, cx);
+        let browser_dialog = self.picture.is_none()
+            && self.browsers.visible(&board.board, &browsers, self.selection.single(), window, cx);
         if matches!(self.availability, Availability::Live) && !board.closed {
             self.web.draw(board, window, cx);
         }
