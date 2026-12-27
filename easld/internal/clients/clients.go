@@ -103,6 +103,14 @@ func (c *Client) Done() <-chan struct{} { return c.conn.Done() }
 // Is reports whether conn is the connection c is attached on.
 func (c *Client) Is(conn Conn) bool { return c.conn == conn }
 
+// InOrder reports whether c takes up its calls in the order they come, as Easl Desktop does on its
+// connection's one worker. The Mac app starts a task for each, and any may be the first to run.
+func (r *Registry) InOrder(c *Client) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.HasPrefix(c.schema, "easl-desktop ")
+}
+
 // Name is how messages name the client: `easl 0.2.0 on studio (client cli_…)`.
 func (c *Client) Name() string {
 	who := ""
@@ -473,6 +481,18 @@ func (r *Registry) Call(ctx context.Context, c *Client, board, method string, pa
 	return r.call(ctx, c, board, method, params, deadline, nil)
 }
 
+// Start is Call for a caller that has more to send meanwhile: once it returns, the request is queued on
+// c's connection, after those started before it. answer waits for its answer, and must be called.
+func (r *Registry) Start(c *Client, method string, params map[string]any, deadline time.Duration) (answer func() (any, *Failure)) {
+	wait, failure := r.send(c, "", method, params, nil)
+	return func() (any, *Failure) {
+		if failure != nil {
+			return nil, failure
+		}
+		return wait(context.Background(), deadline)
+	}
+}
+
 type opening struct {
 	identity, board string
 	events          []string
@@ -500,6 +520,15 @@ func (r *Registry) call(ctx context.Context, c *Client, board, method string, pa
 	if ctx.Err() != nil {
 		return nil, &Failure{Code: api.CodeUnavailable, Message: method + " was cancelled"}
 	}
+	wait, failure := r.send(c, board, method, params, open)
+	if failure != nil {
+		return nil, failure
+	}
+	return wait(ctx, deadline)
+}
+
+// send queues a call on c's connection, and returns what waits for its answer.
+func (r *Registry) send(c *Client, board, method string, params map[string]any, open *opening) (func(context.Context, time.Duration) (any, *Failure), *Failure) {
 	r.mu.Lock()
 	if board != "" && !c.boards[board] {
 		r.mu.Unlock()
@@ -534,7 +563,21 @@ func (r *Registry) call(ctx context.Context, c *Client, board, method string, pa
 	name := c.Name()
 	// Capability removal must not reject this call before its request is queued.
 	sent := c.conn.Send(request)
+	if !sent {
+		delete(r.pending, id)
+	}
 	r.mu.Unlock()
+	disconnected := &Failure{Code: api.CodeUnavailable, Message: name + " disconnected before answering " + method, Transport: true}
+	if !sent {
+		return nil, &Failure{Code: disconnected.Code, Message: disconnected.Message}
+	}
+	return func(ctx context.Context, deadline time.Duration) (any, *Failure) {
+		return r.wait(ctx, c, id, name, pending, deadline, open, disconnected)
+	}, nil
+}
+
+func (r *Registry) wait(ctx context.Context, c *Client, id, name string, pending *call, deadline time.Duration, open *opening, disconnected *Failure) (any, *Failure) {
+	method := pending.method
 	defer func() {
 		r.mu.Lock()
 		if pending.late == nil {
@@ -542,10 +585,6 @@ func (r *Registry) call(ctx context.Context, c *Client, board, method string, pa
 		}
 		r.mu.Unlock()
 	}()
-	disconnected := &Failure{Code: api.CodeUnavailable, Message: name + " disconnected before answering " + method, Transport: true}
-	if !sent {
-		return nil, &Failure{Code: disconnected.Code, Message: disconnected.Message}
-	}
 	var expired <-chan time.Time
 	if deadline != untilClosed {
 		timer := time.NewTimer(deadline)

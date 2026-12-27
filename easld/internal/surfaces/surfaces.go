@@ -12,7 +12,7 @@
 package surfaces
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"slices"
 	"sync"
@@ -27,6 +27,13 @@ import (
 var Events = []string{"surface.frame", "surface.dialog", "surface.notice", "surface.scrollUnhandled"}
 
 const forwardDeadline = 6 * time.Second
+
+// What of a stream's calls may wait for the drawing Mac's answers at once: the rest wait on their viewer's
+// connection, which then reads no more, so a slow link has a bounded queue.
+const (
+	maxCalls     = 8
+	maxCallBytes = 1 << 20
+)
 
 // Viewer is the connection that opens a stream, the only one its events reach.
 type Viewer interface {
@@ -68,9 +75,23 @@ type stream struct {
 	hears  []string
 	id     string
 	doomed Ended
+	// inOrder: the drawer takes up calls in the order they come.
+	inOrder bool
+
+	// calls, bytes and inputs are of its unanswered calls. answered has something once one is answered.
+	calls, bytes, inputs int
+	answered             chan struct{}
 }
 
 func (st *stream) heard(event string) bool { return slices.Contains(st.hears, event) }
+
+// takes reports whether the drawing Mac may be sent a call of method, of size bytes, while it still owes
+// answers. One that takes calls up in any order can't have input that waits for input: it drops a batch
+// that comes after a later one.
+func (st *stream) takes(method string, size int) bool {
+	return st.calls == 0 || method == "surface.stop" ||
+		st.calls < maxCalls && st.bytes+size <= maxCallBytes && (st.inOrder || method != "surface.input" || st.inputs == 0)
+}
 
 // Registry is the streams easld relays: each opening until its drawing Mac answers, then live
 // until it ends. An ended stream is gone; nothing revives it.
@@ -101,7 +122,7 @@ func New(c *clients.Registry, why Why) *Registry {
 // answers after OpenDeadline is stopped. The result is the Mac's, unchanged. Called, and
 // returns, with lock held.
 func (s *Registry) Open(lock sync.Locker, k Key, viewer Viewer, hears []string, drawer *clients.Client, params map[string]any) (any, error) {
-	st := &stream{key: k, viewer: viewer, drawer: drawer, hears: hears}
+	st := &stream{key: k, viewer: viewer, drawer: drawer, hears: hears, inOrder: s.clients.InOrder(drawer), answered: make(chan struct{}, 1)}
 	s.mu.Lock()
 	s.opening[st] = struct{}{}
 	s.watch(viewer)
@@ -140,42 +161,64 @@ func (s *Registry) Open(lock sync.Locker, k Key, viewer Viewer, hears []string, 
 	return result, nil
 }
 
-// Forward is surface.ack, .progress, .input, .answer or .stop from viewer, with params unchanged, to the
-// link its stream was opened on, never another link of the same Mac; the result is the Mac's,
-// with the board the stream was opened on, whose line its caller answers within (nil for a stream
-// viewer didn't open). A stream viewer didn't open, or that ended, is not_found, as on a Mac
+// Forward is surface.ack, .progress, .input, .answer or .stop from viewer, with params unchanged (size
+// bytes of them), to the link its stream was opened on, never another link of the same Mac. Once it
+// returns, the request is on its way, after the viewer's earlier ones, so that its next one needn't wait
+// a round trip to the Mac: a click goes past the acknowledgement of a frame. It waits first while the
+// Mac owes too many answers. A viewer's calls come one at a time.
+//
+// answer waits for the Mac's result, and must be called. on is the board the stream was opened on, whose
+// line its caller answers within. A stream viewer didn't open, or that ended, is not_found, as on a Mac
 // host, and so is one the Mac answers not_found for. A stop ends the stream before it is sent, so
-// nothing the Mac pushes afterwards reaches the viewer, and is {stopped: true} even when the Mac
-// fails it: the stop is sent again, until the Mac answers or its link closes.
-func (s *Registry) Forward(viewer Viewer, method string, params map[string]any) (any, *board.Board, error) {
+// nothing the Mac pushes afterwards reaches the viewer, and is {stopped: true} even when the Mac fails
+// it: the stop is sent again, until the Mac answers or its link closes.
+func (s *Registry) Forward(viewer Viewer, method string, params map[string]any, size int) (answer func() (any, error), on *board.Board, err error) {
 	id, _ := params["stream"].(string)
 	s.mu.Lock()
 	st := s.live[id]
-	owned := st != nil && st.viewer == viewer
-	if owned && method == "surface.stop" {
-		delete(s.live, id)
+	for st != nil && st.viewer == viewer && !st.takes(method, size) {
+		s.mu.Unlock()
+		<-st.answered
+		s.mu.Lock()
+		st = s.live[id]
 	}
-	s.mu.Unlock()
-	if !owned {
+	if st == nil || st.viewer != viewer {
+		s.mu.Unlock()
 		return nil, nil, &clients.Failure{Code: api.CodeNotFound, Message: "stream " + id + " is not open on this connection"}
 	}
-	result, failure := s.clients.Call(context.Background(), st.drawer, "", method, params, forwardDeadline)
-	switch {
-	case failure == nil:
-		return result, st.key.Board, nil
-	case method == "surface.stop":
-		if failure.Code != api.CodeNotFound {
-			go s.stop(st.drawer, st.key.Board.ID(), id)
-		}
-		return map[string]any{"stopped": true}, st.key.Board, nil
-	case failure.Code == api.CodeNotFound && method != "surface.answer":
+	if method == "surface.stop" {
+		delete(s.live, id)
+	}
+	inputs := 0
+	if method == "surface.input" {
+		inputs = 1
+	}
+	st.calls, st.bytes, st.inputs = st.calls+1, st.bytes+size, st.inputs+inputs
+	s.mu.Unlock()
+	wait := s.clients.Start(st.drawer, method, params, forwardDeadline)
+	return func() (any, error) {
+		result, failure := wait()
 		s.mu.Lock()
-		if s.live[id] == st {
+		st.calls, st.bytes, st.inputs = st.calls-1, st.bytes-size, st.inputs-inputs
+		if failure != nil && failure.Code == api.CodeNotFound && method != "surface.answer" && s.live[id] == st {
 			delete(s.live, id)
 		}
 		s.mu.Unlock()
-	}
-	return nil, st.key.Board, failure
+		select {
+		case st.answered <- struct{}{}:
+		default:
+		}
+		if failure == nil {
+			return result, nil
+		}
+		if method == "surface.stop" {
+			if failure.Code != api.CodeNotFound {
+				go s.stop(st.drawer, st.key.Board.ID(), id)
+			}
+			return map[string]any{"stopped": true}, nil
+		}
+		return nil, failure
+	}, st.key.Board, nil
 }
 
 // Recheck ends the streams of board boardID that why no longer holds for. A live one's viewer
@@ -240,7 +283,7 @@ func (s *Registry) Push(from clients.Conn, line []byte) {
 			Kind   string `json:"kind"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(line, &head) != nil {
+	if json.Unmarshal(withoutPicture(line), &head) != nil {
 		return
 	}
 	s.mu.Lock()
@@ -255,6 +298,22 @@ func (s *Registry) Push(from clients.Conn, line []byte) {
 	if st.heard(head.Event) {
 		st.viewer.SendLine(line)
 	}
+}
+
+// withoutPicture is an event line without its picture, whose 200 KB take a millisecond to decode.
+func withoutPicture(line []byte) []byte {
+	key := []byte(`"data":"`)
+	start := bytes.Index(line, key)
+	if start < 0 {
+		return line
+	}
+	start += len(key)
+	size := bytes.IndexByte(line[start:], '"')
+	// Base64 has no quotes.
+	if size < 1<<10 || line[start+size-1] == '\\' {
+		return line
+	}
+	return append(line[:start:start], line[start+size:]...)
 }
 
 func (s *Registry) watch(viewer Viewer) {

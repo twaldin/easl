@@ -154,6 +154,103 @@ fn command(method: &str, params: Value) -> Command {
     Command::parse(method, &params).unwrap_or_else(|_| panic!("{method} is a command"))
 }
 
+/// A page of 8 by 8 pixels that goes over a connection.
+fn streamed() -> (BrowserHost, Arc<Live>, Receiver<web_engine::Queued>) {
+    let (host, _, live, queued) = open();
+    live.lay([8., 8.], 1.);
+    live.cast(Some(Format::Streamed));
+    calls(&queued);
+    (host, live, queued)
+}
+
+pub(in crate::viewer) fn draws(live: &Arc<Live>, id: i64, data: &str) {
+    let [width, height] = lock(&live.state).pixels;
+    hear(live, "Page.screencastFrame", json!({"sessionId": id, "data": data, "metadata": {"deviceWidth": width, "deviceHeight": height}}));
+}
+
+/// Whether the browser is asked for the page as it is now.
+fn asked_again(queued: &Receiver<web_engine::Queued>, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        if calls(queued).iter().any(|(method, _)| method == "Page.startScreencast") {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+const SOON: Duration = Duration::from_secs(20);
+const NEVER: Duration = Duration::from_millis(400);
+
+/// Chrome drops the last frame of some pages that come to rest: a click then showed nothing, for good.
+#[test]
+fn what_a_page_at_rest_looks_like_is_shown_though_the_browser_dropped_its_last_frame() {
+    let (_host, live, queued) = streamed();
+    draws(&live, 1, "before");
+    let shown = live.frame(0).unwrap();
+    assert!(asked_again(&queued, SOON), "nobody looked at the page at rest");
+    draws(&live, 2, "after");
+    let after = live.frame(shown.number).expect("the page looks otherwise now");
+    assert_eq!(after.data(), Some("after"));
+    assert!(!asked_again(&queued, NEVER), "a page at rest is drawn without end");
+
+    // Its user does something, and the browser drops nothing.
+    live.act(&json!({"kind": "mouse", "action": "down", "x": 1, "y": 1}));
+    draws(&live, 3, "moved");
+    let moved = live.frame(after.number).unwrap();
+    assert!(asked_again(&queued, SOON));
+    draws(&live, 4, "moved");
+    assert!(live.frame(moved.number).is_none(), "a viewer gets a picture that it has");
+    assert!(calls(&queued).contains(&("Page.screencastFrameAck".into(), json!({"sessionId": 4}))), "the browser waits for it");
+}
+
+/// The one frame of what a click did, or of a page that loaded, may be the one that is dropped. The page was
+/// drawn once more before that.
+#[test]
+fn a_page_that_was_used_or_loaded_is_drawn_again_though_the_browser_says_nothing() {
+    for loads in [true, false] {
+        let (_host, live, queued) = streamed();
+        draws(&live, 1, "before");
+        assert!(asked_again(&queued, SOON));
+        draws(&live, 2, "before");
+        if loads {
+            hear(&live, "Page.frameStoppedLoading", json!({"frameId": "T"}));
+        } else {
+            live.act(&json!({"kind": "mouse", "action": "down", "x": 1, "y": 1}));
+        }
+        // It took a while.
+        for id in 3..5 {
+            assert!(asked_again(&queued, SOON), "what came of it is never shown");
+            draws(&live, id, "before");
+        }
+        lock(&live.cast).acted = Instant::now().checked_sub(USED);
+        asked_again(&queued, CALM);
+        assert!(!asked_again(&queued, CALM + NEVER), "a page that nobody uses is drawn without end");
+    }
+}
+
+#[test]
+fn a_page_whose_frames_nobody_takes_is_not_taken_for_one_at_rest() {
+    let (_host, live, queued) = streamed();
+    for id in 1..=3 {
+        draws(&live, id, &format!("frame {id}"));
+    }
+    assert!(!asked_again(&queued, NEVER), "a slow viewer has the page drawn again and again");
+    assert_eq!(live.frame(0).unwrap().data(), Some("frame 3"));
+    assert!(asked_again(&queued, SOON), "what the browser dropped meanwhile is never shown");
+}
+
+#[test]
+fn a_caret_that_blinks_has_its_page_drawn_again_only_now_and_then() {
+    let (_host, live, queued) = streamed();
+    draws(&live, 1, "on");
+    assert!(asked_again(&queued, SOON));
+    draws(&live, 2, "on");
+    draws(&live, 3, "off");
+    assert!(!asked_again(&queued, NEVER));
+}
+
 #[test]
 fn only_a_local_middle_click_can_paste_the_desktops_selection() {
     let (_host, tab, live, _queued) = open();

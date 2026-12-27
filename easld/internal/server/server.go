@@ -129,6 +129,10 @@ type surfaceFrame struct {
 }
 
 func queuedSurfaceFrame(line []byte) *surfaceFrame {
+	// The other formats have no refresh, and a picture of 200 KB takes a millisecond to decode here.
+	if !bytes.Contains(line, []byte(`"h264"`)) {
+		return nil
+	}
 	var head struct {
 		Event string `json:"event"`
 		Board string `json:"board"`

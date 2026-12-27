@@ -36,9 +36,11 @@ const MAX_INPUT: usize = 128;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
-// A frame or chunk can precede the reply that released it. Bound replies even on a broken host.
-const MAX_PENDING: usize = 4;
+// Frames and chunks can precede the replies that released them. Bound replies even on a broken host.
+const MAX_PENDING: usize = 8;
 const MAX_CONTROL_QUEUE: usize = 32;
+// Batches of input that may wait for their answers: a slow link holds back the rest, which then goes as one.
+const MAX_UNANSWERED: usize = 4;
 
 type Result<T, E = TransportError> = std::result::Result<T, E>;
 type PasteClip = Pin<Box<dyn Future<Output = Option<Clip>> + std::marker::Send>>;
@@ -406,6 +408,18 @@ impl<'a> Inputs<'a> {
         None
     }
 
+    /// Whether the batch may go while `unanswered` others wait for their answers. What a hand does all the time
+    /// leaves room for a click or a key, which goes at once, with all that came before it.
+    fn may_go(&self, unanswered: usize) -> bool {
+        self.batch.iter().any(|event| {
+            unanswered < match event["kind"].as_str() {
+                Some("mouse") if matches!(event["action"].as_str(), Some("move" | "drag")) => 1,
+                Some("scroll") => 2,
+                _ => MAX_UNANSWERED,
+            }
+        })
+    }
+
     fn batch_full(&self) -> bool {
         self.batch.len() == MAX_INPUT
             || (self.batch.len() == MAX_INPUT - 1
@@ -601,7 +615,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             self.stream.get_mut().write_all(&line.bytes).await.map_err(io_error(method))
         }).await?;
         self.writing = false;
-        Ok(Call { id, method, deadline, dialog: None })
+        Ok(Call { id, method, deadline, dialog: None, input: None })
     }
 
     async fn open(
@@ -694,6 +708,8 @@ struct Call {
     method: &'static str,
     deadline: Instant,
     dialog: Option<String>,
+    /// How many events it brings, and who waits for the text that they copy.
+    input: Option<(usize, Option<Sender<String>>)>,
 }
 
 #[derive(Deserialize)]
@@ -1023,11 +1039,12 @@ enum WheelDelivery {
 struct Session<'a> {
     decoder: Decoder,
     credit: Credit<'a>,
+    /// A frame that came while the one before is shown.
+    next: Option<(FrameInfo, Arc<RenderImage>)>,
     acknowledged: u64,
     // An ACK sent just after input may be stale. Only a refresh can be superseded in that race.
     may_supersede_from: u64,
     calls: Vec<Call>,
-    input_sent: Option<(usize, Option<Sender<String>>)>,
     scroll_gestures: bool,
     wheel: Option<WheelDelivery>,
     controls: Controls<'a>,
@@ -1058,6 +1075,8 @@ impl<'a> Session<'a> {
         self.controls.push(output, Output::ScrollGestures(self.scroll_gestures))?;
         self.may_supersede_from = 1;
         self.ack(wire, stream, 0).await?;
+        // For two frames at once: an older host takes no notice of it.
+        self.ack(wire, stream, 0).await?;
         for line in early {
             self.message(Message::read(&line, board, self.scroll_gestures)?, wire, stream, output).await?;
         }
@@ -1065,11 +1084,11 @@ impl<'a> Session<'a> {
             if input.queue.is_closed() || output.is_closed() {
                 return Ok(());
             }
+            let unanswered = self.unanswered_input();
             let read_or_paint = future::or(
                 async { wire.read().await.map(|()| Wake::Wire) },
                 async { Ok(Wake::Painted(self.credit.paint_receipt().await)) },
             );
-            let input_pending = self.input_sent.is_some();
             let modal = !self.dialogs.is_empty();
             let wake = future::or(
                 read_or_paint,
@@ -1077,10 +1096,10 @@ impl<'a> Session<'a> {
                     async {
                         let answer = if modal {
                             input.modal_answer().await?
-                        } else if input_pending || input.batch.is_empty() {
-                            input.fill().await
-                        } else {
+                        } else if input.may_go(unanswered) {
                             None
+                        } else {
+                            input.fill().await
                         };
                         Ok(Wake::Input(answer))
                     },
@@ -1123,14 +1142,17 @@ impl<'a> Session<'a> {
                         _ => {}
                     }
                 }
-                Wake::Input(None) if !modal && self.input_sent.is_none() && !input.batch.is_empty() => {
+                Wake::Input(None) if !modal && input.may_go(unanswered) => {
                     self.send_input(wire, stream, input).await?;
                 }
                 Wake::Input(None) | Wake::Delivered => {}
                 Wake::Painted(None) => return Ok(()),
                 Wake::Painted(Some(frame)) => {
                     self.ack(wire, stream, frame.seq).await?;
-                    self.credit = Credit::Granted;
+                    self.credit = match self.next.take() {
+                        Some((info, image)) => Credit::present(info, image, output),
+                        None => Credit::Granted,
+                    };
                     self.acknowledged = frame.seq;
                     self.may_supersede_from = if frame.refresh {
                         frame.supersedes.unwrap_or(frame.seq)
@@ -1142,13 +1164,17 @@ impl<'a> Session<'a> {
         }
     }
 
+    fn unanswered_input(&self) -> usize {
+        self.calls.iter().filter(|call| call.input.is_some()).count()
+    }
+
     async fn request(
         &mut self,
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
         method: &'static str,
         params: impl Serialize,
     ) -> Result<()> {
-        if self.calls.iter().filter(|call| call.method != "surface.answer").count() == MAX_PENDING {
+        if self.calls.iter().filter(|call| call.method != "surface.answer" && call.input.is_none()).count() == MAX_PENDING {
             return Err(invalid("too many unanswered surface requests"));
         }
         self.calls.push(wire.write(method, params, CALL_TIMEOUT).await?);
@@ -1216,10 +1242,10 @@ impl<'a> Session<'a> {
             return;
         }
         // The page can hold an input reply while waiting for its dialog to be answered.
-        if self.dialogs.is_empty()
-            && let Some(call) = self.calls.iter_mut().find(|call| call.method == "surface.input")
-        {
-            call.deadline = Instant::now() + CALL_TIMEOUT;
+        if self.dialogs.is_empty() {
+            for call in self.calls.iter_mut().filter(|call| call.input.is_some()) {
+                call.deadline = Instant::now() + CALL_TIMEOUT;
+            }
         }
     }
 
@@ -1258,8 +1284,9 @@ impl<'a> Session<'a> {
         if let Some((seq, true)) = self.credit.current() {
             self.credit = Credit::Abandoned(seq);
         }
-        self.request(wire, "surface.input", Batch { stream, events: &input.batch }).await?;
-        self.input_sent = Some((input.batch.len(), input.copy.take()));
+        let mut call = wire.write("surface.input", Batch { stream, events: &input.batch }, CALL_TIMEOUT).await?;
+        call.input = Some((input.batch.len(), input.copy.take()));
+        self.calls.push(call);
         input.batch.clear();
         Ok(())
     }
@@ -1281,13 +1308,10 @@ impl<'a> Session<'a> {
                     return self.answer_result(call.dialog, result, output);
                 }
                 let result = result?;
-                if call.method == "surface.input" {
+                if let Some((sent, copied)) = call.input {
                     #[derive(Deserialize)]
                     struct Accepted { accepted: usize, text: Option<String> }
                     let Accepted { accepted, text } = object(result)?;
-                    let Some((sent, copied)) = self.input_sent.take() else {
-                        return Err(invalid("unexpected surface input reply"));
-                    };
                     if sent != accepted {
                         return Err(invalid("surface input batch was not accepted"));
                     }
@@ -1384,7 +1408,8 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         let continuing = matches!(&self.credit, Credit::Refresh(assembly) if assembly.info.seq == info.seq);
-        if !continuing {
+        let follows = current == Some((info.seq - 1, false)) && !info.refresh && info.supersedes.is_none();
+        if !continuing && !follows {
             let next = self.acknowledged + 1;
             if info.seq < next
                 || info.supersedes.is_some_and(|first| first < self.may_supersede_from || first > next)
@@ -1431,7 +1456,11 @@ impl<'a> Session<'a> {
             _ => return Err(invalid("invalid surface refresh transport")),
         };
         let image = self.decoder.decode(info.format, &bytes, info.raster, info.canvas, info.supersedes.is_some())?;
-        self.credit = Credit::present(info, image, output);
+        if follows {
+            self.next = Some((info, image));
+        } else {
+            self.credit = Credit::present(info, image, output);
+        }
         if self.navigation != info.navigation {
             self.navigation = info.navigation;
             let [back, forward, loading] = info.navigation;

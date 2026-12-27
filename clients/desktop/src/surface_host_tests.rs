@@ -76,6 +76,7 @@ fn input_that_waits_does_not_reach_another_page() {
 #[cfg(unix)]
 mod early {
     use super::*;
+    use crate::viewer::web_engine;
     use easl_desktop::{Link, client_link::{ClientLink, Identity, Service}};
     use std::{io::{BufRead, BufReader, Write}, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}};
 
@@ -106,47 +107,309 @@ mod early {
         }
     }
 
+    struct Viewer {
+        host: crate::viewer::browser_host::BrowserHost,
+        tab: Arc<Tab>,
+        live: Arc<Live>,
+        /// What the browser was asked.
+        queued: Receiver<web_engine::Queued>,
+        wire: Wire,
+        asked: Receiver<(Call, Reply)>,
+        id: String,
+        stream: Arc<Stream>,
+        _held: (tempfile::TempDir, ClientLink, smol::Task<()>),
+    }
+
+    impl Viewer {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("easl.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = Link::Socket(socket);
+            let (host, tab, live, queued) = pages::open_on(link.clone());
+            let (send, asked) = channel::unbounded();
+            let (client, worker) = ClientLink::new(link, "brd_a", Arc::new(Identity::claim(None)), vec![Arc::new(Calls(send))]);
+            let worker = smol::spawn(worker);
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut wire = Wire(BufReader::new(stream));
+            let attach = wire.read();
+            wire.write(json!({"id": attach["id"], "ok": true, "result": {}}));
+
+            let events = ["surface.frame", "surface.dialog", "surface.notice"];
+            wire.write(json!({"id": "1", "method": "surface.stream", "params": {"id": "obj_a"}, "surfaceEvents": events}));
+            let (call, reply) = smol::block_on(asked.recv()).unwrap();
+            host.0.streams.call(&host.0, call, reply);
+            let id = wire.read()["result"]["stream"].as_str().unwrap().to_owned();
+            let stream = lock(&host.0.streams.0).get(&id).unwrap().clone();
+            Self { host, tab, live, queued, wire, asked, id, stream, _held: (dir, client, worker) }
+        }
+
+        fn call(&mut self, method: &str, mut params: Value) -> (Call, Reply) {
+            params["stream"] = self.id.clone().into();
+            self.wire.write(json!({"id": "2", "method": method, "params": params}));
+            smol::block_on(self.asked.recv()).unwrap()
+        }
+
+        /// What the viewer hears of `events`.
+        fn input(&mut self, events: Value) -> Value {
+            let (call, reply) = self.call("surface.input", json!({"events": events}));
+            self.stream.input(&call, reply);
+            self.wire.read()
+        }
+
+        /// The viewer has shown `frame`, or is ready for one with 0.
+        fn shows(&mut self, frame: u64) {
+            let (call, reply) = self.call("surface.ack", json!({"frame": frame}));
+            self.host.0.streams.call(&self.host.0, call, reply);
+        }
+
+        /// The data of the next frame that the viewer gets.
+        fn frame(&mut self) -> Value {
+            self.whole_frame()["data"].take()
+        }
+
+        fn whole_frame(&mut self) -> Value {
+            loop {
+                let mut line = self.wire.read();
+                if line["event"] == "surface.frame" {
+                    return line["data"].take();
+                }
+            }
+        }
+
+        fn sent(&self) -> u64 {
+            lock(&self.stream.flow).sent
+        }
+
+        /// The next input that the browser gets.
+        fn taken(&self) -> Value {
+            let soon = Instant::now() + Duration::from_secs(10);
+            loop {
+                match self.queued.try_recv().map(|call| web_engine::sent(&call)) {
+                    Ok(call) if call["method"].as_str().unwrap().starts_with("Input.") => return call,
+                    Ok(_) => {}
+                    Err(_) => {
+                        assert!(Instant::now() < soon, "the page got no more input");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+    }
+
+    fn mouse(action: &str, seq: u64) -> Value {
+        json!({"kind": "mouse", "action": action, "seq": seq, "x": seq, "y": 1, "clicks": 1})
+    }
+
     #[test]
     fn a_stream_that_loses_what_its_page_said_ends_and_takes_no_input() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("easl.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let link = Link::Socket(socket);
-        let (host, tab, live, queued) = pages::open_on(link.clone());
-        let (send, asked) = channel::unbounded();
-        let (_client, worker) = ClientLink::new(link, "brd_a", Arc::new(Identity::claim(None)), vec![Arc::new(Calls(send))]);
-        let _worker = smol::spawn(worker);
-        let (stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        let mut wire = Wire(BufReader::new(stream));
-        let attach = wire.read();
-        wire.write(json!({"id": attach["id"], "ok": true, "result": {}}));
-
-        let events = ["surface.frame", "surface.dialog", "surface.notice"];
-        wire.write(json!({"id": "1", "method": "surface.stream", "params": {"id": "obj_a"}, "surfaceEvents": events}));
-        let (call, reply) = smol::block_on(asked.recv()).unwrap();
-        host.0.streams.call(&host.0, call, reply);
-        let id = wire.read()["result"]["stream"].as_str().unwrap().to_owned();
-        let stream = lock(&host.0.streams.0).get(&id).unwrap().clone();
-
-        wire.write(json!({"id": "2", "method": "surface.input", "params": {"stream": id, "events": [{"kind": "text", "seq": 1, "text": "a"}]}}));
-        let (input, reply) = smol::block_on(asked.recv()).unwrap();
-        pages::go_to(&live, "https://example.com/");
-        pages::calls(&queued);
+        let mut viewer = Viewer::new();
+        let (input, reply) = viewer.call("surface.input", json!({"events": [{"kind": "text", "seq": 1, "text": "a"}]}));
+        pages::go_to(&viewer.live, "https://example.com/");
+        pages::calls(&viewer.queued);
         let message = "x".repeat(EARLY_BYTES);
-        pages::hear(&live, "Page.javascriptDialogOpening", json!({"type": "confirm", "url": "https://example.com/", "message": message}));
+        pages::hear(&viewer.live, "Page.javascriptDialogOpening", json!({"type": "confirm", "url": "https://example.com/", "message": message}));
         // It ends at the same moment.
-        stream.input(&input, reply);
-        assert_eq!(wire.read()["error"]["code"], "not_found", "input was accepted that nobody takes");
+        viewer.stream.input(&input, reply);
+        assert_eq!(viewer.wire.read()["error"]["code"], "not_found", "input was accepted that nobody takes");
 
         let soon = Instant::now() + Duration::from_secs(10);
-        let answered = || pages::calls(&queued).iter().any(|(method, _)| method == "Page.handleJavaScriptDialog");
+        let answered = || pages::calls(&viewer.queued).iter().any(|(method, _)| method == "Page.handleJavaScriptDialog");
         while !answered() {
             assert!(Instant::now() < soon, "the page waits for a dialog that nobody was shown");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(lock(&host.0.streams.0).is_empty() && tab.live().is_some(), "only the stream ends");
+        assert!(lock(&viewer.host.0.streams.0).is_empty() && viewer.tab.live().is_some(), "only the stream ends");
+    }
+
+    /// A hand moves faster than a busy page draws.
+    #[test]
+    fn a_click_on_a_page_that_is_behind_waits_for_no_moves_and_ends_no_stream() {
+        let mut viewer = Viewer::new();
+        for seq in 1..=300 {
+            assert_eq!(viewer.input(json!([mouse("move", seq)]))["result"], json!({"accepted": 1}));
+        }
+        assert_eq!(viewer.input(json!([mouse("move", 301), mouse("down", 302)]))["result"], json!({"accepted": 2}));
+        // The page has answered none of it.
+        let mut moves = 0;
+        let pressed = loop {
+            let call = viewer.taken();
+            if call["params"]["type"] == "mousePressed" {
+                break call;
+            }
+            moves += 1;
+            assert_eq!(call["params"]["type"], "mouseMoved");
+            assert!(call["params"]["x"] == 301. || moves < 3, "the page was handed every move that it was too slow for: {call}");
+        };
+        assert_eq!(pressed["params"]["x"], 302.);
+        assert_eq!(lock(&viewer.stream.flow).delivered, 0, "the page has none of it yet");
+
+        // A key goes another way in the browser, so it could come before the click.
+        viewer.input(json!([{"kind": "text", "seq": 303, "text": "a"}]));
+        viewer.input(json!([mouse("up", 304)]));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(viewer.queued.is_empty(), "the page was typed into before it had the click");
+        viewer.live.page.reply(&pressed, json!({}));
+        let typed = viewer.taken();
+        assert_eq!(typed["method"], "Input.insertText");
+        viewer.live.page.reply(&typed, json!({}));
+        assert_eq!(viewer.taken()["params"]["type"], "mouseReleased");
+    }
+
+    #[test]
+    fn a_click_on_a_new_page_does_not_go_with_the_moves_over_the_one_before() {
+        let mut viewer = Viewer::new();
+        viewer.input(json!([mouse("move", 1)]));
+        let slow = viewer.taken();
+        viewer.input(json!([mouse("move", 2)]));
+        pages::go_to(&viewer.live, "https://other.example/");
+        viewer.input(json!([mouse("down", 3), mouse("up", 4)]));
+        viewer.live.page.reply(&slow, json!({}));
+        let pressed = viewer.taken();
+        assert_eq!((&pressed["params"]["type"], &pressed["params"]["x"]), (&json!("mousePressed"), &json!(3.)));
+        assert_eq!(viewer.taken()["params"]["type"], "mouseReleased");
+    }
+
+    /// The browser keeps the order of what a mouse does, but not of that and a key.
+    #[test]
+    fn a_key_with_a_move_before_it_waits_for_the_moves_that_the_page_has_not_taken() {
+        let mut viewer = Viewer::new();
+        viewer.input(json!([mouse("move", 1)]));
+        let slow = viewer.taken();
+        viewer.input(json!([mouse("move", 2), {"kind": "text", "seq": 3, "text": "a"}]));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(viewer.queued.is_empty(), "the page was typed into before it had the move");
+        viewer.live.page.reply(&slow, json!({}));
+        assert_eq!(viewer.taken()["params"]["x"], 2.);
+        assert_eq!(viewer.taken()["method"], "Input.insertText");
+    }
+
+    #[test]
+    fn a_stroke_and_a_scroll_on_a_page_that_is_behind_lose_nothing() {
+        for (first, rest) in [(mouse("down", 1), "drag"), (json!({"kind": "text", "seq": 1, "text": "a"}), "scroll")] {
+            let mut viewer = Viewer::new();
+            viewer.input(json!([first]));
+            let taken = viewer.taken();
+            for seq in 2..=1000 {
+                let event = match rest {
+                    "drag" => mouse("drag", seq),
+                    _ => json!({"kind": "scroll", "seq": seq, "x": seq, "y": 1, "dx": 0, "dy": -1, "precise": true}),
+                };
+                assert_eq!(viewer.input(json!([event]))["result"], json!({"accepted": 1}));
+            }
+            viewer.live.page.reply(&taken, json!({}));
+            for seq in 2..=1000 {
+                let call = viewer.taken();
+                assert_eq!(call["params"]["x"], f64::from(seq), "after {rest}");
+                viewer.live.page.reply(&call, json!({}));
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_click_does_shows_before_the_frame_from_before_it_is_acknowledged() {
+        for pair in [true, false] {
+            let mut viewer = Viewer::new();
+            viewer.shows(0);
+            if pair {
+                viewer.shows(0);
+            }
+            pages::draws(&viewer.live, 1, "one");
+            assert_eq!(viewer.frame(), "one");
+            pages::draws(&viewer.live, 2, "two");
+            viewer.input(json!([mouse("down", 1), mouse("up", 2)]));
+            viewer.taken();
+            let up = viewer.taken();
+            assert_eq!(viewer.sent(), 1, "a frame went out though nobody did anything");
+            viewer.live.page.reply(&up, json!({}));
+            let soon = Instant::now() + Duration::from_secs(10);
+            while lock(&viewer.stream.flow).delivered != 2 {
+                assert!(Instant::now() < soon);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // As when the page says that it loads.
+            viewer.stream.offer(&viewer.live);
+            assert_eq!(viewer.sent(), 1, "what was drawn before the click went out for it");
+            pages::draws(&viewer.live, 3, "clicked");
+            if pair {
+                assert_eq!(viewer.frame(), "clicked");
+                pages::draws(&viewer.live, 4, "four");
+                assert_eq!(viewer.sent(), 2, "a click let every frame go");
+            } else {
+                assert_eq!(viewer.sent(), 1, "a viewer that takes one frame at a time got two");
+                viewer.shows(1);
+                assert_eq!(viewer.frame(), "clicked");
+            }
+        }
+    }
+
+    /// A viewer ends a stream whose frames skip one.
+    #[test]
+    fn a_frame_does_not_go_out_before_a_large_one_from_another_thread() {
+        let mut viewer = Viewer::new();
+        viewer.shows(0);
+        viewer.shows(0);
+        let live = viewer.live.clone();
+        // It takes a while to write.
+        let large = std::thread::spawn(move || pages::draws(&live, 1, &"a".repeat(32 << 20)));
+        while viewer.sent() == 0 {
+            std::hint::spin_loop();
+        }
+        lock(&viewer.stream.flow).spare = Some(1);
+        pages::draws(&viewer.live, 2, "small");
+        large.join().unwrap();
+        assert_eq!([viewer.whole_frame(), viewer.whole_frame()].map(|frame| frame["seq"].clone()), [json!(1), json!(2)]);
+    }
+
+    /// Chrome's first frame of a page that was sized anew may be of the size before, scaled to fit. A viewer
+    /// ends a stream whose picture is not as large as it is said to be, and its tile then stays without a page.
+    #[test]
+    fn a_picture_is_said_to_be_as_large_as_it_is() {
+        for format in [image::ImageFormat::Jpeg, image::ImageFormat::Png] {
+            let mut viewer = Viewer::new();
+            viewer.shows(0);
+            let mut file = std::io::Cursor::new(Vec::new());
+            // More than the part that is read for the size.
+            image::RgbImage::from_fn(301, 203, |x, y| image::Rgb([(x * 7) as u8, (y * 11) as u8, (x * y) as u8])).write_to(&mut file, format).unwrap();
+            pages::draws(&viewer.live, 1, &STANDARD.encode(file.into_inner()));
+            let frame = viewer.whole_frame();
+            assert_eq!((&frame["width"], &frame["height"]), (&json!(301), &json!(203)), "{format:?}");
+        }
+    }
+
+    /// Chrome stops at the third frame that nobody takes, while a slow connection carries the first.
+    #[test]
+    fn a_viewer_on_a_slow_connection_gets_what_the_page_looks_like_now() {
+        for draws_on in [true, false] {
+            let mut viewer = Viewer::new();
+            viewer.shows(0);
+            for (id, data) in (1..).zip(["shown", "old", "older", "stopped"]) {
+                pages::draws(&viewer.live, id, data);
+            }
+            assert_eq!(viewer.frame(), "shown");
+            pages::calls(&viewer.queued);
+            viewer.shows(1);
+            if draws_on {
+                assert!(pages::calls(&viewer.queued).iter().any(|(method, _)| method == "Page.screencastFrameAck"), "the browser was not let go on");
+                pages::draws(&viewer.live, 5, "now");
+            }
+            assert_eq!(viewer.frame(), if draws_on { "now" } else { "stopped" });
+        }
+    }
+
+    #[test]
+    fn what_a_page_that_takes_nothing_may_have_waiting_is_bounded() {
+        let mut viewer = Viewer::new();
+        let typed = |seq: u64| json!([{"kind": "text", "seq": seq, "text": "a"}]);
+        viewer.input(typed(1));
+        viewer.taken();
+        for seq in 2..QUEUE as u64 + 2 {
+            assert_eq!(viewer.input(typed(seq))["ok"], true);
+        }
+        assert_eq!(viewer.input(typed(QUEUE as u64 + 2))["error"]["code"], "unavailable");
+        assert_eq!(lock(&viewer.stream.flow).accepted, QUEUE as u64 + 1, "refused input was taken");
     }
 }
 
@@ -154,12 +417,11 @@ mod early {
 fn each_frame_waits_for_the_one_before_to_be_shown() {
     let mut flow = Flow::default();
     assert_eq!(flow.shown(0), Ok(true), "the viewer is there with its first call");
-    (flow.sent, flow.waits) = (1, true);
-    assert_eq!(flow.shown(0), Ok(false));
-    assert!(flow.waits, "an old acknowledgement let a frame go");
-    assert_eq!(message(flow.shown(2)), "frame 2 wasn't sent");
+    flow.sent = 2;
     assert_eq!(flow.shown(1), Ok(false));
-    assert!(!flow.waits);
+    assert_eq!(flow.shown(0), Ok(false));
+    assert_eq!(flow.shown, 1, "an old acknowledgement let a frame go");
+    assert_eq!(message(flow.shown(3)), "frame 3 wasn't sent");
 }
 
 #[test]

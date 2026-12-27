@@ -472,13 +472,6 @@ func TestEveryRelayedRefusalIsCutToTheLine(t *testing.T) {
 			t.Fatalf("relayed a %d-byte line against %d: %s %q", n, limit, code, got)
 		}
 	}
-	surfaceAs := func(f *fixture, v *surfaceViewer, method string, params map[string]any) <-chan map[string]any {
-		done := make(chan map[string]any, 1)
-		go func() {
-			done <- f.router.HandleConn(map[string]any{"id": replyID, "method": method, "params": params}, v).(map[string]any)
-		}()
-		return done
-	}
 	for _, method := range []string{"surface.stream", "surface.ack"} {
 		t.Run(method, func(t *testing.T) {
 			f := newFixture(t)
@@ -492,7 +485,7 @@ func TestEveryRelayedRefusalIsCutToTheLine(t *testing.T) {
 				params = map[string]any{"stream": "str_1", "frame": 0.0}
 			}
 			f.limited(f.board.ID(), limit)
-			answered := surfaceAs(f, viewer, method, params)
+			answered := f.onSurfaceAs(viewer, replyID, method, params)
 			request := diagramMessage(t, drawer.incoming)
 			f.router.clients.Answer(drawer, map[string]any{"id": request["id"], "ok": false, "error": refusal})
 			requireCut(t, surfaceReply(t, answered), "")
