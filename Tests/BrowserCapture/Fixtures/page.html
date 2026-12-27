@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>capture</title>
+<style>
+  body { margin: 0; font: 15px -apple-system; height: 6000px; }
+  #lamp { position: fixed; left: 0; top: 0; width: 120px; height: 120px; background: rgb(0, 0, 0); }
+  #stage { position: fixed; left: 140px; top: 0; width: 200px; height: 120px; }
+  #stage > * { display: none; width: 200px; height: 120px; }
+  main { margin: 140px 20px 0; columns: 3; }
+  @keyframes turn { to { transform: translateX(80px); } }
+  @keyframes tint { from { background: rgb(200, 60, 20); } to { background: rgb(20, 60, 200); } }
+  #transform.on { display: block; width: 100px; background: teal; animation: turn .7s linear infinite alternate; }
+  #colour.on { display: block; animation: tint .7s linear infinite alternate; }
+  #canvas.on, #video.on { display: block; }
+</style>
+<div id="lamp"></div>
+<div id="stage">
+  <canvas id="canvas" width="200" height="120"></canvas>
+  <div id="transform"></div>
+  <div id="colour"></div>
+  <video id="video" src="../../VideoPlayback/Fixtures/h264-aac.mp4" muted loop playsinline></video>
+</div>
+<main></main>
+<script>
+  let next = 0, mode = 'click', changedAt = 0, running = '';
+  const lamp = document.getElementById('lamp');
+  function apply() {
+    lamp.style.background = `rgb(${next & 1 ? 255 : 0}, ${next & 2 ? 255 : 0}, ${next & 4 ? 255 : 0})`;
+    changedAt = Date.now();
+  }
+  lamp.addEventListener('click', () => { if (mode === 'late') setTimeout(apply, 800); else apply(); });
+  function start(name) {
+    running = name;
+    const el = document.getElementById(name);
+    el.classList.add('on');
+    if (name === 'video') el.play();
+    if (name === 'canvas') {
+      const context = el.getContext('2d');
+      requestAnimationFrame(function draw(at) {
+        if (running !== 'canvas') return;
+        context.fillStyle = `hsl(${at / 5 % 360} 90% 50%)`;
+        context.fillRect(0, 0, 200, 120);
+        requestAnimationFrame(draw);
+      });
+    }
+  }
+  function stop() {
+    document.getElementById('video').pause();
+    document.getElementById(running)?.classList.remove('on');
+    running = '';
+  }
+  document.querySelector('main').innerHTML = Array.from({ length: 160 }, (_, i) =>
+    `<p>${i}. The page on this Mac is drawn once and sent as pictures to whoever looks at it from somewhere else.</p>`).join('');
+</script>
