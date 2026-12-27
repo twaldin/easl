@@ -42,9 +42,11 @@
 <div id="strip"></div>
 <main></main>
 <script>
-  let next = 0, mode = 'click', changedAt = 0, running = '';
+  let next = 0, answersAfter = 0, changedAt = 0, running = '';
   const lamp = document.getElementById('lamp');
   const part = (name) => document.getElementById('lamp-' + name);
+  // Kept in memory: WebKit on macOS 27 leaves a canvas the GPU draws out of its snapshots.
+  const pen = (canvas) => canvas.getContext('2d', { willReadFrequently: true });
   const colour = (n) => `rgb(${n & 1 ? 255 : 0}, ${n & 2 ? 255 : 0}, ${n & 4 ? 255 : 0})`;
   function apply() {
     lamp.style.background = colour(next);
@@ -57,7 +59,7 @@
   }
   const paint = {
     style: apply,
-    canvas() { const context = part('canvas').getContext('2d'); context.fillStyle = colour(next); context.fillRect(0, 0, 120, 120); changedAt = Date.now(); },
+    canvas() { const context = pen(part('canvas')); context.fillStyle = colour(next); context.fillRect(0, 0, 120, 120); changedAt = Date.now(); },
     frame() { part('frame').contentDocument.body.style.background = colour(next); changedAt = Date.now(); },
     shadow() { part('shadow').shadowRoot.firstChild.style.background = colour(next); changedAt = Date.now(); },
     scroll() { part('scroll').scrollTop = next * 120; changedAt = Date.now(); },
@@ -65,14 +67,14 @@
   };
   part('shadow').attachShadow({ mode: 'open' }).innerHTML = '<div style="height:120px"></div>';
   part('scroll').innerHTML = Array.from({ length: 7 }, (_, n) => `<div style="background:${colour(n)}"></div>`).join('');
-  lamp.addEventListener('click', () => { if (mode === 'late') setTimeout(apply, 800); else apply(); });
+  lamp.addEventListener('click', () => { if (answersAfter) setTimeout(apply, answersAfter); else apply(); });
   function start(name) {
     running = name;
     const el = document.getElementById(name);
     el.classList.add('on');
     if (name === 'video') el.play();
     if (name === 'canvas') {
-      const context = el.getContext('2d');
+      const context = pen(el);
       requestAnimationFrame(function draw(at) {
         if (running !== 'canvas') return;
         context.fillStyle = `hsl(${at / 5 % 360} 90% 50%)`;

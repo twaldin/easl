@@ -379,59 +379,67 @@ private enum BrowserCapture {
             throw Failure(description: "\(mode) \(name): the page changed but no frame showed it")
         }
         let changed = try await host.script("changedAt")
-        report(["mode": mode, "case": name, "changeToFrame": shown.at - changed, "startToFrame": shown.at - sent, "format": shown.format])
+        let earlier = await viewer.shown.dropFirst(count).count { $0.at < shown.at }
+        report(["mode": mode, "case": name, "changeToFrame": shown.at - changed, "startToFrame": shown.at - sent, "format": shown.format, "framesBefore": earlier])
         return shown.at - changed
     }
 
+    /// Costs and delays, only of the cases EASL_CAPTURE_CASES names, if it names any.
     private static func measure(_ mode: String, _ host: Host, _ viewer: Viewer, samples: Int) async throws {
+        let cases = (ProcessInfo.processInfo.environment["EASL_CAPTURE_CASES"] ?? "").split(separator: ",").map(String.init)
+        func wanted(_ name: String) -> Bool { cases.isEmpty || cases.contains(name) }
+        func rest(_ range: ClosedRange<Int>) async throws { try await Task.sleep(for: .milliseconds(Int.random(in: range))) }
         var colour = 0
         func next() -> Int { colour = colour % 6 + 1; return colour }
         try await Task.sleep(for: .seconds(4))
-        _ = try await interval(mode, "unchanged", host, viewer, seconds: 30)
-        for _ in 0..<samples {
-            try await host.script("mode = 'click'; 1")
-            _ = try await change(mode, "click", host, viewer, colour: next()) { try await viewer.send(press) }
-            try await Task.sleep(for: .milliseconds(Int.random(in: 300...900)))
+        if wanted("unchanged") { _ = try await interval(mode, "unchanged", host, viewer, seconds: 30) }
+        // `clickQuiet` and what follows it come after a pause long enough for the last picture's sharp refresh.
+        for (name, pause) in [("click", 300...900), ("late800", 300...900), ("lateAny", 300...900), ("clickQuiet", 2500...3500), ("quiet", 2500...3500), ("ownWheel", 2500...3500)] where wanted(name) {
+            for _ in 0..<samples {
+                try await rest(pause)
+                switch name {
+                case "ownWheel":
+                    let count = await viewer.shown.count, sent = wallMs()
+                    try host.wheel(-30)
+                    guard let shown = await viewer.first(after: count, within: .seconds(8)) else { throw Failure(description: "\(mode): this Mac's own wheel was never shown") }
+                    report(["mode": mode, "case": name, "changeToFrame": shown.at - sent, "startToFrame": shown.at - sent])
+                case "quiet":
+                    _ = try await change(mode, name, host, viewer, colour: next()) { try await host.script("apply(); 1") }
+                default:
+                    // A page answers a click at once, or after a network's round trip.
+                    let delay = name == "late800" ? 800 : name == "lateAny" ? Int.random(in: 300...3000) : 0
+                    try await host.script("answersAfter = \(delay); 1")
+                    _ = try await change(mode, name, host, viewer, colour: next()) { try await viewer.send(press) }
+                }
+            }
         }
-        for _ in 0..<samples {
-            try await host.script("mode = 'late'; 1")
-            _ = try await change(mode, "late800", host, viewer, colour: next()) { try await viewer.send(press) }
-            try await Task.sleep(for: .milliseconds(Int.random(in: 300...900)))
-        }
-        try await host.script("mode = 'click'; 1")
-        // After a pause long enough for the sharp refresh of the last picture.
-        for _ in 0..<samples {
-            try await Task.sleep(for: .milliseconds(Int.random(in: 2500...3500)))
-            _ = try await change(mode, "clickQuiet", host, viewer, colour: next()) { try await viewer.send(press) }
-            try await Task.sleep(for: .milliseconds(Int.random(in: 2500...3500)))
-            _ = try await change(mode, "quiet", host, viewer, colour: next()) { try await host.script("apply(); 1") }
-            try await Task.sleep(for: .milliseconds(Int.random(in: 2500...3500)))
-            let count = await viewer.shown.count, sent = wallMs()
-            try host.wheel(-30)
-            guard let shown = await viewer.first(after: count, within: .seconds(8)) else { throw Failure(description: "\(mode): this Mac's own wheel was never shown") }
-            report(["mode": mode, "case": "ownWheel", "changeToFrame": shown.at - sent, "startToFrame": shown.at - sent])
-        }
-        for name in ["canvas", "transform", "colour", "video"] {
+        for name in ["canvas", "transform", "colour", "video"] where wanted(name) {
             try await host.script("start('\(name)'); 1")
             try await Task.sleep(for: .seconds(1))
             _ = try await interval(mode, name, host, viewer, seconds: 5)
             try await host.script("stop(); 1")
             try await Task.sleep(for: .seconds(1))
         }
-        async let hovering: Void = hover(viewer, seconds: 6)
-        _ = try await interval(mode, "hover", host, viewer, seconds: 5)
-        try await hovering
-        async let scrolling: Void = scroll(viewer, seconds: 6)
-        _ = try await interval(mode, "scroll", host, viewer, seconds: 5)
-        try await scrolling
-        try await Task.sleep(for: .seconds(3))
-        _ = try await interval(mode, "unchangedAfter", host, viewer, seconds: 20)
+        if wanted("hover") {
+            async let hovering: Void = hover(viewer, seconds: 6)
+            _ = try await interval(mode, "hover", host, viewer, seconds: 5)
+            try await hovering
+        }
+        if wanted("scroll") {
+            async let scrolling: Void = scroll(viewer, seconds: 6)
+            _ = try await interval(mode, "scroll", host, viewer, seconds: 5)
+            try await scrolling
+        }
+        if wanted("unchangedAfter") {
+            try await Task.sleep(for: .seconds(3))
+            _ = try await interval(mode, "unchangedAfter", host, viewer, seconds: 20)
+        }
         // Whether a click after a key press is ever reported as reached (`surface.frame`'s input).
-        for name in ["clickFence", "clickFenceAfterKey"] {
+        for name in ["clickFence", "clickFenceAfterKey"] where wanted(name) {
             if name == "clickFenceAfterKey" {
                 try await viewer.send(["down", "up"].map { ["kind": .string("key"), "action": .string($0), "code": .number(0), "chars": .string("a"), "plain": .string("a")] })
             }
-            try await host.script("mode = 'click'; next = \(next()); 1")
+            try await host.script("answersAfter = 0; next = \(next()); 1")
             let sent = wallMs(), last = try await viewer.send(press)
             try await Task.sleep(for: .seconds(4))
             let covering = await viewer.shown.first { $0.input >= last }
@@ -489,7 +497,7 @@ private enum BrowserCapture {
         var colour = 0
         func next() -> Int { colour = colour % 6 + 1; return colour }
         _ = try await change(mode, "click", host, viewer, colour: next()) { try await viewer.send(press) }
-        try await host.script("mode = 'late'; 1")
+        try await host.script("answersAfter = 800; 1")
         _ = try await change(mode, "late", host, viewer, colour: next()) { try await viewer.send(press) }
         // Each of these paints the lamp in a way of its own, without input.
         for name in ["style", "canvas", "frame", "shadow", "scroll", "slide"] {
@@ -521,7 +529,7 @@ private enum BrowserCapture {
         try await host.script("scrollBy({ top: 900, behavior: 'smooth' }); 1")
         try await agree(mode, "smooth scrolling", host, viewer)
         try await Task.sleep(for: .seconds(1.5))
-        try await host.wheel(-300)
+        try host.wheel(-300)
         try await agree(mode, "this Mac's own wheel", host, viewer)
         // The page's state is news too, and a reload ends with one.
         try await host.script("setTimeout(() => location.reload(), 50); 1")
