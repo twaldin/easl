@@ -413,7 +413,18 @@ private enum BrowserCapture {
                 }
             }
         }
-        for name in ["canvas", "transform", "colour", "video"] where wanted(name) {
+        // The same while the compositor runs an animation, which has the page drawn all along.
+        for name in ["clickSpinning", "quietSpinning"] where wanted(name) {
+            try await host.script("answersAfter = 0; start('transform'); 1")
+            for _ in 0..<samples {
+                try await rest(1500...2500)
+                _ = try await change(mode, name, host, viewer, colour: next()) {
+                    if name == "clickSpinning" { try await viewer.send(press) } else { try await host.script("apply(); 1") }
+                }
+            }
+            try await host.script("stop(); 1")
+        }
+        for name in ["canvas", "transform", "framed", "colour", "video"] where wanted(name) {
             try await host.script("start('\(name)'); 1")
             try await Task.sleep(for: .seconds(1))
             _ = try await interval(mode, name, host, viewer, seconds: 5)
@@ -505,12 +516,17 @@ private enum BrowserCapture {
             try await Task.sleep(for: .seconds(1.5))
             _ = try await change(mode, name, host, viewer, colour: next()) { try await host.script("paint['\(name)'](); 1") }
         }
-        // Not `transform`: a compositor's animation stands still in WebKit's snapshots.
-        for name in ["canvas", "colour", "video"] {
+        for name in ["canvas", "colour", "video", "transform", "framed"] {
             try await host.script("start('\(name)'); 1")
             try await Task.sleep(for: .seconds(1))
+            try await host.script("watch(); 1")
             let moving = try await interval(mode, name, host, viewer, seconds: 3)
             guard moving.pictures >= 6 else { throw Failure(description: "\(mode): a moving \(name) was sent as \(moving.pictures) pictures in 3 s") }
+            // Animations the compositor runs: WebKit is asked where they are, at a rate of our own.
+            if name == "transform" || name == "framed" {
+                guard moving.captures <= 40 else { throw Failure(description: "\(mode): a moving \(name) was drawn \(moving.captures) times in 3 s") }
+                guard try await host.script("undisturbed()") == 1 else { throw Failure(description: "\(mode): the page can tell that its \(name) was drawn") }
+            }
             try await host.script("stop(); 1")
         }
         // WebKit scrolls in this process, without a paint to tell of it.

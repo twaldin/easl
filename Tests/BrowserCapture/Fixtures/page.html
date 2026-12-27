@@ -22,8 +22,9 @@
   @keyframes turn { to { transform: translateX(80px); } }
   @keyframes tint { from { background: rgb(200, 60, 20); } to { background: rgb(20, 60, 200); } }
   #transform.on { display: block; width: 100px; background: teal; animation: turn .7s linear infinite alternate; }
+  #framed { border: 0; }
   #colour.on { display: block; animation: tint .4s linear infinite alternate; }
-  #canvas.on, #video.on { display: block; }
+  #canvas.on, #video.on, #framed.on { display: block; }
 </style>
 <div id="lamp">
   <canvas id="lamp-canvas" width="120" height="120"></canvas>
@@ -35,6 +36,7 @@
 <div id="stage">
   <canvas id="canvas" width="200" height="120"></canvas>
   <div id="transform"></div>
+  <iframe id="framed" srcdoc="<style>body { margin: 0; } div { width: 100px; height: 120px; background: purple; animation: fade .7s linear infinite alternate; } @keyframes fade { to { opacity: 0; } }</style><div></div>"></iframe>
   <div id="colour"></div>
   <video id="video" src="video.mp4" muted loop playsinline></video>
 </div>
@@ -68,6 +70,13 @@
   part('shadow').attachShadow({ mode: 'open' }).innerHTML = '<div style="height:120px"></div>';
   part('scroll').innerHTML = Array.from({ length: 7 }, (_, n) => `<div style="background:${colour(n)}"></div>`).join('');
   lamp.addEventListener('click', () => { if (answersAfter) setTimeout(apply, answersAfter); else apply(); });
+  // What the page could notice of having its animations drawn.
+  let noticed = 0, animated = '';
+  new MutationObserver(() => noticed++).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  const animations = () => JSON.stringify([document, document.getElementById('framed').contentDocument].flatMap((page) =>
+    page.getAnimations().map((a) => [a.playState, a.pending, a.startTime, a.playbackRate, a.effect.getTiming()])));
+  function watch() { noticed = 0; animated = animations(); }
+  const undisturbed = () => Number(noticed === 0 && animated !== '[]' && animated === animations());
   function start(name) {
     running = name;
     const el = document.getElementById(name);
