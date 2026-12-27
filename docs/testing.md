@@ -509,8 +509,13 @@ a video must keep streaming, and a reload must end as loaded:
 python3 Tests/BrowserCapture/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)"
 ```
 
-`--measure N` prints drawings, CPU seconds and delays instead, about 7 minutes with N at 10.
-Compare builds with `--link-only PATH` for each and `--executable PATH` in turns.
+The viewer's last picture must also become the page as it is after a wheel event, smooth
+scrolling and a wheel event of this Mac's own user, to the last bit as JPEG.
+
+`--measure N` prints drawings, CPU seconds and delays instead, about 9 minutes with N at 10;
+`--cases click,quiet` measures only those. Compare builds with `--link-only PATH` for each and
+`--executable PATH` in turns. A frame count alone proves nothing: input is reported with a frame
+even when the picture is an old one, so look at `pictures`.
 
 ```sh
 scripts/bundle.sh
