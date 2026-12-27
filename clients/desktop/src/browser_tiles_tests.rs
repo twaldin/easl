@@ -617,6 +617,27 @@ fn every_tile_in_view_has_a_turn_and_the_selected_one_its_page() {
             assert_eq!(opens(viewer, all, None), [0, 1, 2, 5, 6, 8]);
             ended(viewer);
             assert_eq!(opens(viewer, all, None), [0, 1, 2, 6, 7, 8]);
+
+            // No page loads: a tile says so after another one took its place too, and nobody takes turns.
+            viewer.browsers.jobs[..STREAMS].fill_with(|| None);
+            viewer.browsers.dialogs.clear();
+            viewer.browsers.last.clear();
+            for (slot, tile) in tiles[..OPEN].iter().enumerate() {
+                inputs.push(viewer.browsers.occupy(slot, tile).input);
+            }
+            let reason = "connection refused · trying again in 4 s";
+            for open in [[2, 3, 4, 5, 7, 8], [3, 4, 5, 6, 7, 8], [3, 4, 5, 6, 7, 8]] {
+                for job in viewer.browsers.jobs[..STREAMS].iter_mut().flatten() {
+                    job.picture = Some(picture());
+                    job.page.trouble = Some(reason.into());
+                }
+                assert_eq!(opens(viewer, all, None), open);
+                ended(viewer);
+            }
+            let says = tiles[..OPEN].iter().map(|tile| viewer.browsers.page(tile)?.trouble.as_deref()).collect::<Vec<_>>();
+            assert_eq!(says, [Some(""), Some(""), Some(""), Some(reason), Some(reason), Some(reason)]);
+            viewer.browsers.retry_tile(&tiles[0]);
+            assert_eq!(opens(viewer, all, None), [0, 4, 5, 6, 7, 8], "Retry opens no page");
             // What waits for these streams would look for the slots that were emptied here.
             window.remove_window();
         }).unwrap();

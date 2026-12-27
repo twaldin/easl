@@ -82,6 +82,11 @@ pub(super) struct Browsers {
     /// The right press that the page has not said yet that it leaves to the tile's menu.
     pressed: Option<MouseDownEvent>,
     failed: HashMap<String, Option<String>>,
+    /// Pages that had not loaded when others got their turn, by tile, with the machine that draws each. They wait like
+    /// those that have a last picture.
+    unloaded: HashMap<String, (Option<String>, PageState)>,
+    /// The tile that is to load again once its page is open.
+    reload: Option<String>,
     drawers: Vec<(String, String)>,
     /// Which machines draw is known since the board opened.
     drawers_known: bool,
@@ -377,6 +382,8 @@ impl Browsers {
             self.popup_press = None;
             self.popup_openers.clear();
             self.failed.clear();
+            self.unloaded.clear();
+            self.reload = None;
             self.troubles.clear();
             self.drawers.clear();
             self.drawers_known = false;
@@ -417,11 +424,9 @@ impl Browsers {
         if let (Some(host), Some(place)) = (&self.host, &self.place) {
             host.sync(place, &scene.objects, true);
         }
-        self.failed.retain(|id, _| {
-            scene
-                .object(id)
-                .is_some_and(|object| object.kind == Kind::Browser)
-        });
+        let browser = |id: &str| scene.object(id).is_some_and(|object| object.kind == Kind::Browser);
+        self.failed.retain(|id, _| browser(id));
+        self.unloaded.retain(|id, _| browser(id));
     }
 
     pub(super) fn drawers(&mut self, next: Vec<(String, String)>, window: &mut Window) -> (bool, bool) {
@@ -437,6 +442,7 @@ impl Browsers {
         };
         let count = self.failed.len();
         self.failed.retain(|_, drawer| !changed(drawer));
+        self.unloaded.retain(|_, (drawer, _)| !changed(drawer));
         let mut redraw = self.failed.len() != count;
         // The first list is no news to a page that streams already.
         let known = self.drawers_known;
@@ -459,7 +465,11 @@ impl Browsers {
         self.failed.remove(&object.id);
         self.troubles.remove(&object.id);
         if self.page(object).is_some_and(|page| page.trouble.is_some()) && !self.go(object, Go::Reload) {
-            self.command(object, "reload");
+            if self.unloaded.remove(&object.id).is_some() {
+                self.reload = Some(object.id.clone());
+            } else {
+                self.command(object, "reload");
+            }
         }
     }
 
@@ -550,8 +560,8 @@ impl Browsers {
         if open.count() < OPEN {
             return true;
         }
-        let wanted = selected == Some(&*object.id);
-        if !wanted && self.last(object).is_some() {
+        let wanted = selected == Some(&*object.id) || self.reload.as_ref() == Some(&object.id);
+        if !wanted && (self.last(object).is_some() || self.unloaded(object).is_some()) {
             return false;
         }
         let used = |job: &Job| self.typing == Some(job.ticket) || selected == Some(&*job.id)
@@ -562,6 +572,11 @@ impl Browsers {
             .min_by_key(|(_, job)| job.ticket)
             .map(|(slot, _)| slot);
         let Some(job) = oldest.and_then(|slot| self.jobs[slot].as_mut()) else { return false };
+        if job.page.trouble.is_some() {
+            // Not why: nobody hears here of the next try.
+            let page = PageState { url: job.page.url.take(), trouble: Some(String::new()), ..Default::default() };
+            self.unloaded.insert(job.id.clone(), (job.drawer.clone(), page));
+        }
         job.cancel();
         job.set_aside(&mut self.last, window);
         true
@@ -667,6 +682,10 @@ impl Browsers {
             })
             .detach();
         self.watch(slot, shown, |_, _| {}, window, cx);
+        self.unloaded.remove(&object.id);
+        if self.reload.take_if(|id| *id == object.id).is_some() {
+            self.command(object, "reload");
+        }
     }
 
     pub(super) fn occupy(&mut self, slot: usize, object: &BoardObject) -> Opening {
@@ -851,8 +870,14 @@ impl Browsers {
 
     /// What the page's own controls say of the page that `object` shows.
     pub(super) fn page(&self, object: &BoardObject) -> Option<&PageState> {
-        let job = self.jobs.iter().flatten().find(|job| job.shows(object) && job.active())?;
+        let Some(job) = self.jobs.iter().flatten().find(|job| job.shows(object) && job.active()) else {
+            return self.unloaded(object);
+        };
         (job.shape.is_some() || job.picture.is_some()).then_some(&job.page)
+    }
+
+    fn unloaded(&self, object: &BoardObject) -> Option<&PageState> {
+        self.unloaded.get(&object.id).filter(|(drawer, _)| *drawer == object.drawing_machine).map(|(_, page)| page)
     }
 
     /// Whether this app draws the page of the tile `object`.

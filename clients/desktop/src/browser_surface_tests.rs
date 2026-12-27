@@ -415,6 +415,49 @@ fn a_page_that_did_not_load_is_told_with_the_same_picture_and_hosts_and_viewers_
 }
 
 #[test]
+fn what_was_typed_before_a_page_did_not_load_does_not_reach_the_one_that_loads_at_once_after_it() {
+    exercise(|mut peer, send, pictures| async move {
+        let zero = peer.open(&pictures).await;
+        peer.reply(zero, json!({})).await;
+        let first = unanswered(&mut peer, &send).await;
+        // Nobody answers what is pasted, so what is typed after it waits.
+        send.try_send(Input::Paste(Box::pin(std::future::pending()))).unwrap();
+        while !send.is_empty() {
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        send.try_send(Input::Event(json!({"kind": "text", "text": "typed"}))).unwrap();
+        let mut failed = png(1);
+        failed["failed"] = json!({"url": "http://localhost:54545/callback", "reason": "connection refused"});
+        peer.frame(failed).await;
+        peer.frame(png(2)).await;
+        let trouble = async |shown: bool| {
+            let picture = picture(&pictures).await;
+            let Ok(Output::Page(page)) = pictures.recv().await else { panic!("a picture came without what its page is") };
+            assert_eq!(page.trouble.is_none(), shown);
+            picture
+        };
+        let hidden = trouble(false).await;
+        for call in first {
+            peer.reply(call, json!({"accepted": 1})).await;
+        }
+        assert!(future::or(async { Some(pictures.recv().await) }, async { Timer::after(Duration::from_millis(50)).await; None }).await.is_none(),
+            "the message goes before the page is there");
+        hidden.painted.send(true).await.unwrap();
+        let ack = peer.ack(1).await;
+        peer.reply(ack, json!({})).await;
+        trouble(true).await.painted.send(true).await.unwrap();
+        let ack = peer.ack(2).await;
+        peer.reply(ack, json!({})).await;
+        send.try_send(Input::Event(json!({"kind": "command", "name": "stop"}))).unwrap();
+        let call = peer.call("surface.input").await;
+        assert_eq!(call["params"]["events"], json!([{"seq": MAX_UNANSWERED + 1, "kind": "command", "name": "stop"}]));
+        peer.reply(call, json!({"accepted": 1})).await;
+        send.close();
+        peer.stop().await;
+    }).unwrap();
+}
+
+#[test]
 fn a_sign_in_code_stays_on_the_machine_that_draws_the_page() {
     for (url, bare) in [
         ("http://localhost:54545/callback?code=secret&state=secret#secret", "http://localhost:54545/callback"),

@@ -531,17 +531,20 @@ impl<'a> Inputs<'a> {
     /// What is typed, pasted or copied and has not left when a message hides the page goes nowhere, and
     /// neither does more of it until the page is back.
     fn hide(&mut self, hidden: bool) {
-        if hidden && !self.hidden {
+        if hidden != self.hidden {
             (self.copy, self.paste) = (None, None);
             self.batch.retain(|event| !types(event));
+            self.deferred.extend(std::iter::from_fn(|| self.queue.try_recv().ok()));
+            self.deferred.retain(|input| !for_the_page(input));
         }
         self.hidden = hidden;
     }
 
     fn stage(&mut self, event: Input) -> Option<Answer> {
+        if self.hidden && for_the_page(&event) {
+            return None;
+        }
         match event {
-            Input::Event(event) if self.hidden && types(&event) => {}
-            Input::Copy(_) | Input::Paste(_) if self.hidden => {}
             Input::Event(event) => self.batch.push(event),
             Input::ScrollEnd(events) if self.batch.len() == MAX_INPUT - 1 => {
                 self.deferred.push_front(Input::ScrollEnd(events));
@@ -614,6 +617,11 @@ impl<'a> Inputs<'a> {
     }
 
     async fn modal_answer(&mut self) -> Result<Option<Answer>> {
+        if let Some(at) = self.deferred.iter().position(|input| matches!(input, Input::Answer(_)))
+            && let Some(Input::Answer(answer)) = self.deferred.remove(at)
+        {
+            return Ok(Some(answer));
+        }
         let Ok(event) = self.queue.recv().await else {
             return Ok(None);
         };
@@ -666,6 +674,15 @@ impl<'a> Inputs<'a> {
             event.insert("seq".into(), self.sent.into());
         }
         Ok(())
+    }
+}
+
+/// Whether `input` types into the page, pastes into it or copies from it.
+fn for_the_page(input: &Input) -> bool {
+    match input {
+        Input::Event(event) => types(event),
+        Input::Copy(_) | Input::Paste(_) => true,
+        _ => false,
     }
 }
 
@@ -1211,7 +1228,7 @@ struct Session<'a> {
     decoder: Decoder,
     credit: Credit<'a>,
     /// A frame that came while the one before is shown.
-    next: Option<(FrameInfo, Arc<RenderImage>)>,
+    next: Option<(FrameInfo, Arc<RenderImage>, Option<Failed>)>,
     acknowledged: u64,
     // An ACK sent just after input may be stale. Only a refresh can be superseded in that race.
     may_supersede_from: u64,
@@ -1322,10 +1339,10 @@ impl<'a> Session<'a> {
                 Wake::Painted(None) => return Ok(()),
                 Wake::Painted(Some(frame)) => {
                     self.ack(wire, stream, frame.seq).await?;
-                    self.credit = match self.next.take() {
-                        Some((info, image)) => Credit::present(info, image, output),
-                        None => Credit::Granted,
-                    };
+                    self.credit = Credit::Granted;
+                    if let Some((info, image, failed)) = self.next.take() {
+                        self.show(info, image, failed, output)?;
+                    }
                     self.acknowledged = frame.seq;
                     self.may_supersede_from = if frame.refresh {
                         frame.supersedes.unwrap_or(frame.seq)
@@ -1630,12 +1647,19 @@ impl<'a> Session<'a> {
         };
         let image = self.decoder.decode(info.format, &bytes, info.raster, info.canvas, info.supersedes.is_some())?;
         if follows {
-            self.next = Some((info, image));
-        } else {
-            self.credit = Credit::present(info, image, output);
+            self.next = Some((info, image, frame.failed));
+            return Ok(());
         }
-        if self.navigation != info.navigation || self.failed != frame.failed {
-            (self.navigation, self.failed) = (info.navigation, frame.failed);
+        self.show(info, image, frame.failed, output)
+    }
+
+    /// Hands over a picture with what its frame says of the page: neither is news before the other.
+    fn show(
+        &mut self, info: FrameInfo, image: Arc<RenderImage>, failed: Option<Failed>, output: &'a Sender<Output>,
+    ) -> Result<()> {
+        self.credit = Credit::present(info, image, output);
+        if self.navigation != info.navigation || self.failed != failed {
+            (self.navigation, self.failed) = (info.navigation, failed);
             let [back, forward, loading] = info.navigation;
             let (url, trouble) = self.failed.as_ref().map(|failed| (failed.url.clone(), failed.trouble(loading))).unzip();
             self.controls.push(output, Output::Page(PageState { url, back, forward, loading, trouble, ..Default::default() }))?;
