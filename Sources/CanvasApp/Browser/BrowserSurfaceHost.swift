@@ -349,11 +349,10 @@ final class BrowserSurface {
         pump()
     }
 
-    /// Input reached the page: a look that waits goes now, to report it.
+    /// Input reached the page, which a look that waits for something new reports.
     private func inputDelivered(_ seq: Int, by stream: SurfaceStream) {
         stream.markDelivered(seq)
-        interval = Self.frameInterval
-        wake()
+        inputArrived()
     }
 
     /// What tells a page that changed from one that didn't, without drawing it: WebKit changes a
@@ -553,7 +552,8 @@ final class BrowserSurface {
             if stream.send(frame) { active = true }
         }
         if draws { Metrics.shared.record("surface.capture", ms: (ProcessInfo.processInfo.systemUptime - started) * 1000) }
-        interval = active ? Self.frameInterval : min(interval * 2, paused ? Self.idleInterval : nextDelay)
+        // Input that came meanwhile waits for one frame at most, not for a longer pause.
+        interval = active || asked ? Self.frameInterval : min(interval * 2, paused ? Self.idleInterval : nextDelay)
     }
 
     /// A snapshot's pixels. Reading them can convert the whole picture's colours, which has held
