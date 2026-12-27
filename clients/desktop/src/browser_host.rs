@@ -50,7 +50,7 @@ const DRIVEN: Duration = Duration::from_secs(60);
 /// How long a page that nobody uses is kept.
 const RELEASE: Duration = Duration::from_secs(120);
 /// The same for one that would lose what the user did in it, and the most pages that this is for: those
-/// that they typed into last.
+/// that they put something into last, and the two of a sign-in among them.
 const UNDONE: Duration = Duration::from_secs(30 * 60);
 const UNDONE_PAGES: usize = 8;
 /// How long whoever acted last is who a page's next address is credited to.
@@ -582,7 +582,7 @@ impl Shared {
         };
         // However soon the window closes again, it may have told the page something by then.
         if known && let Some(opener) = &opener {
-            lock(&opener.state).undone = Some(Instant::now());
+            opener.mark();
         }
         // Any page of the profile has its browser.
         let any = opener.clone().or_else(|| {
@@ -630,7 +630,8 @@ impl Shared {
         // What it said of itself before it had a tile.
         lock(&tab.report).title = lock(&live.state).title.clone().map(Some);
         if known {
-            live.signs_in(&opener);
+            live.mark();
+            opener.mark();
         }
         if live.is_over() {
             tab.ended(&live);
@@ -1091,7 +1092,7 @@ struct Show {
     calls: usize,
     /// An agent uses it until then.
     driven: Option<Instant>,
-    /// Since when nobody does, or it last played or had a window that it opened in use.
+    /// Since when nobody does.
     left: Option<Instant>,
     /// The same, but later if the page was busy when its time was up.
     idle: Option<Instant>,
@@ -1671,9 +1672,6 @@ impl Tab {
             (visible, keep)
         };
         if let Some(live) = self.live() {
-            if !visible && lock(&live.state).framed {
-                live.ask_frames(true);
-            }
             live.see(visible);
             self.lay(&live);
         }
@@ -1709,14 +1707,14 @@ impl Tab {
             });
             let left = lock(&self.show).left;
             let undone = open && left.is_some_and(|left| left.elapsed() < UNDONE) && live.is_undone();
-            let used = live.opened_others() || open && live.host("playing()").await.is_some_and(|playing| playing == true);
-            let busy = undone || used;
+            let used = if undone || open && live.plays().await {
+                Some(Instant::now())
+            } else {
+                live.others_used().await.filter(|at| at.elapsed() < RELEASE)
+            };
             let mut show = lock(&self.show);
-            if used {
-                show.left = show.left.map(|_| Instant::now());
-            }
-            if busy {
-                show.idle = show.idle.map(|_| Instant::now());
+            if used.is_some() {
+                show.idle = show.idle.and(used);
             } else if show.idle.is_some() {
                 drop(show);
                 live.leave();
@@ -2121,8 +2119,6 @@ struct State {
     /// When the user last put something into it, or it opened a window or was opened as one, as for a sign-in.
     /// Loaded again, it would have lost what they typed, or the page at the other end.
     undone: Option<Instant>,
-    /// A frame of it has the focus, which may be a page of its own to the browser.
-    framed: bool,
     crashed: bool,
     /// The browser has it no more.
     destroyed: bool,
@@ -2249,8 +2245,6 @@ pub(super) struct Live {
     search: AsyncMutex<browser_find_host::Search>,
     file_drag: AsyncMutex<()>,
     file_over: AtomicI64,
-    /// Held while [`Live::ask_frames`] does.
-    asking: AsyncMutex<()>,
     /// Whether this app let go of it.
     left: OnceLock<()>,
     over: (Sender<()>, Receiver<()>),
@@ -2331,6 +2325,7 @@ impl Live {
                     if let Some(tab) = self.tab() {
                         tab.acted();
                     }
+                    self.mark();
                     // Once we dispatch the drop, don't also make tiles if Chrome goes away.
                     drag(payload("drop", at, files)).await;
                     let _ = answer.try_send(true);
@@ -2386,7 +2381,6 @@ impl Live {
             search: AsyncMutex::default(),
             file_drag: AsyncMutex::default(),
             file_over: AtomicI64::new(0),
-            asking: AsyncMutex::default(),
             left: OnceLock::new(),
             over: channel::bounded(1),
         });
@@ -2539,50 +2533,35 @@ impl Live {
         state.destroyed && !state.crashed && self.left.get().is_none() && !self.page.browser().is_over()
     }
 
-    /// Whether a window that it opened may still report back to it. One that is itself only there for what the
-    /// user left in it does not keep this one: both count among the [`UNDONE_PAGES`].
-    fn opened_others(&self) -> bool {
-        let Some(shared) = self.shared.upgrade() else { return false };
-        let pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).collect();
-        pages.iter().any(|live| {
-            live.opener.as_ref() == Some(&self.page.frame) && !live.is_over() && live.tab().is_none_or(|tab| {
-                let show = lock(&tab.show);
-                // One that plays is looked at every so often.
-                show.idle.is_none() || show.left.is_some_and(|left| left.elapsed() < 2 * RELEASE)
-            })
-        })
+    async fn plays(&self) -> bool {
+        self.host("playing()").await.is_some_and(|playing| playing == true)
     }
 
-    /// It is a window that `opener` opened, and which may report back to it.
-    fn signs_in(&self, opener: &Self) {
-        for page in [self, opener] {
-            lock(&page.state).undone = Some(Instant::now());
+    /// When a window that it opened, or one of theirs, was last in use: it may still report back to this page.
+    /// One that is only there for what the user left in it was not since: both count among the [`UNDONE_PAGES`].
+    async fn others_used(&self) -> Option<Instant> {
+        let shared = self.shared.upgrade()?;
+        let pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).filter(|live| !live.is_over()).collect();
+        let (mut openers, mut last) = (vec![&self.page.frame], None);
+        while let Some(opener) = openers.pop() {
+            for live in pages.iter().filter(|live| live.opener.as_ref() == Some(opener)) {
+                let left = live.tab().and_then(|tab| {
+                    let show = lock(&tab.show);
+                    show.idle.and(show.left)
+                });
+                if left.is_none() || live.plays().await {
+                    return Some(Instant::now());
+                }
+                last = last.max(left);
+                openers.push(&live.page.frame);
+            }
         }
+        last
     }
 
-    /// Learns when the user last put something into a frame of another site, which does not run
-    /// `browser_page.js`, and has each listen from now on. The `last` time, it is not left to a call that is
-    /// on its way.
-    fn ask_frames(self: &Arc<Self>, last: bool) {
-        const PUT: &str = "(() => {
-            if (globalThis.easlPut === undefined) {
-                globalThis.easlPut = 0;
-                addEventListener('input', (event) => { if (event.isTrusted) easlPut = Date.now(); }, { capture: true, passive: true });
-            }
-            return { ago: easlPut ? Math.max(0, Date.now() - easlPut) : null };
-        })()";
-        let live = self.clone();
-        smol::spawn(async move {
-            let _turn = if last { live.asking.lock().await } else { live.asking.try_lock()? };
-            for frame in live.page.subframes().await {
-                let Some(context) = live.page.frame_world(&frame).await else { continue };
-                let said = live.page.eval_frame(&frame, context, PUT).await;
-                let put = said.and_then(|said| Instant::now().checked_sub(Duration::from_millis(said["ago"].as_u64()?)));
-                let mut state = lock(&live.state);
-                state.undone = state.undone.max(put);
-            }
-            Some(())
-        }).detach();
+    /// The user gave it something, or it is part of a sign-in.
+    fn mark(&self) {
+        lock(&self.state).undone = Some(Instant::now());
     }
 
     /// Whether it is one of the last pages in which the user left something that loading it again loses.
@@ -2698,7 +2677,6 @@ impl Live {
             let port = local_port(&state.url);
             state.ports.retain(|held, _| Some(*held) == port);
             state.title = None;
-            state.framed = false;
             state.composing.clear();
             port.filter(|port| failed.is_none() && !state.ports.contains_key(port))
         };
@@ -2972,13 +2950,6 @@ impl Live {
         if kind == "title" {
             // A pop-up has one before it has a tile.
             lock(&self.state).title = value.as_str().map(str::trim).filter(|title| !title.is_empty()).map(str::to_owned);
-        } else if kind == "input" {
-            lock(&self.state).undone = Some(Instant::now());
-        } else if kind == "framed" {
-            let framed = value == true;
-            if std::mem::replace(&mut lock(&self.state).framed, framed) || framed {
-                self.ask_frames(true);
-            }
         }
         let Some(tab) = self.tab() else { return };
         match kind {
@@ -3284,6 +3255,7 @@ impl Live {
             Pending::File { node } => match (value, files) {
                 (AnswerValue::Paths(paths), _) => {
                     self.page.call("DOM.setFileInputFiles", json!({"files": paths, "backendNodeId": node})).await.map_err(|_| upload())?;
+                    self.mark();
                 }
                 (_, Some(files)) => {
                     let put = self.on_node(node, r#"function (files) {
@@ -3302,6 +3274,7 @@ impl Live {
                     if put != Some(Value::Bool(true)) {
                         return Err(upload());
                     }
+                    self.mark();
                 }
                 _ => {
                     self.on_node(node, "function () { this.dispatchEvent(new Event('cancel', { bubbles: true })); }", Vec::new()).await;
@@ -3631,7 +3604,10 @@ impl Live {
                         "type": "rawKeyDown", "code": "KeyA", "key": "a", "windowsVirtualKeyCode": 65, "commands": ["selectAll"],
                         "modifiers": if cfg!(target_os = "macos") { 4 } else { 2 },
                     }))),
-                    "paste" => return Some(self.page.send("Input.insertText", json!({"text": event["text"]}))),
+                    "paste" => {
+                        self.mark();
+                        return Some(self.page.send("Input.insertText", json!({"text": event["text"]})));
+                    }
                     _ => {}
                 }
                 None
@@ -3654,15 +3630,14 @@ impl Live {
             // What was composed stays, as on a Mac. Nothing is left of it if it was cancelled.
             "unmark" => {
                 let text = std::mem::take(&mut lock(&self.state).composing);
-                (!text.is_empty()).then(|| self.page.send("Input.insertText", json!({"text": text})))
+                (!text.is_empty()).then(|| {
+                    self.mark();
+                    self.page.send("Input.insertText", json!({"text": text}))
+                })
             }
             kind => {
                 let density = {
                     let mut state = lock(&self.state);
-                    // The frame may have another document by now.
-                    if state.framed && (kind == "key" || kind == "text" || event["action"] == "up") {
-                        self.ask_frames(false);
-                    }
                     if kind == "compose" {
                         state.composing = event["text"].as_str().unwrap_or_default().to_owned();
                     } else if kind == "text" {
@@ -3678,6 +3653,10 @@ impl Live {
                     if let Some(at) = params[key].as_f64() {
                         params[key] = (at * density).into();
                     }
+                }
+                // Whichever frame has the focus, and whether or not a field took it.
+                if kind == "text" || kind == "key" && event["action"] == "down" {
+                    self.mark();
                 }
                 let answer = self.page.send(method, params);
                 if kind == "compose" {

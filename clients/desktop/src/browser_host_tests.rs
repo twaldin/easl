@@ -88,7 +88,6 @@ fn page(host: &BrowserHost, profile: Option<&str>) -> (Arc<Live>, Receiver<web_e
         search: AsyncMutex::default(),
         file_drag: AsyncMutex::default(),
         file_over: AtomicI64::new(0),
-        asking: AsyncMutex::default(),
         left: OnceLock::new(),
         over: channel::bounded(1),
     };
@@ -518,8 +517,22 @@ fn a_half_filled_form_is_there_after_two_minutes_out_of_view() {
     let (_host, tab, _live, _queued) = open();
     assert!(!stays(&tab, RELEASE), "a page that was only looked at takes memory for good");
 
+    for (event, counts) in [
+        (json!({"kind": "key", "action": "down", "code": 0, "chars": "a", "plain": "a"}), true),
+        (json!({"kind": "key", "action": "up", "code": 0, "chars": "a", "plain": "a"}), false),
+        (json!({"kind": "text", "text": "a"}), true),
+        (json!({"kind": "command", "name": "paste", "text": "a"}), true),
+        (json!({"kind": "command", "name": "selectAll"}), false),
+        (json!({"kind": "unmark"}), false),
+        (json!({"kind": "focus", "on": true}), false),
+    ] {
+        let (_host, _tab, live, _queued) = open();
+        live.act(&event);
+        assert_eq!(live.is_undone(), counts, "{event}");
+    }
+
     let (host, tab, live, _queued) = open();
-    live.told("input", Value::Null, 0);
+    live.act(&json!({"kind": "text", "text": "half"}));
     // What was typed is also kept on the way through a sign-in.
     go_to(&live, "https://example.com/code");
     assert!(stays(&tab, RELEASE), "what the user typed is gone");
@@ -528,7 +541,7 @@ fn a_half_filled_form_is_there_after_two_minutes_out_of_view() {
     let newer: Vec<_> = (0..UNDONE_PAGES).map(|index| {
         let (other, _) = page(&host, None);
         lock(&host.0.pages).insert(index.to_string(), Arc::downgrade(&other));
-        other.told("input", Value::Null, 0);
+        other.mark();
         other
     }).collect();
     assert!(!live.is_undone());
@@ -538,40 +551,34 @@ fn a_half_filled_form_is_there_after_two_minutes_out_of_view() {
 
 #[cfg(unix)]
 #[test]
-fn what_the_user_puts_into_a_frame_of_another_site_counts() {
-    let (_host, tab, live, queued) = open();
-    // The page has one, in which the user put something so many milliseconds ago.
-    let answer = |ago: Value| smol::block_on(async {
-        let mut asked = false;
-        while !asked {
-            let call = sent(&within(Duration::from_secs(3), queued.recv()).await.expect("nobody asks the frame").unwrap());
-            live.page.reply(&call, match call["method"].as_str().unwrap() {
-                "Target.setAutoAttach" if call["sessionId"] == "S" => {
-                    live.page.feed("Target.detachedFromTarget", json!({"sessionId": "F"}));
-                    live.page.feed("Target.attachedToTarget", json!({"sessionId": "F", "targetInfo": {"targetId": "TF", "type": "iframe"}}));
-                    json!({})
-                }
-                "Page.createIsolatedWorld" => json!({"executionContextId": 7}),
-                "Runtime.evaluate" if call["sessionId"] == "F" => {
-                    asked = true;
-                    json!({"result": {"value": {"ago": ago}}})
-                }
-                _ => json!({}),
-            });
-        }
-        drop(live.asking.lock().await);
-    });
-    live.told("framed", true.into(), 0);
-    answer(Value::Null);
-    live.act(&json!({"kind": "text", "text": "a"}));
-    answer(Value::Null);
-    assert!(!live.is_undone(), "a key that no field took");
-    // It is asked once more as the user leaves.
-    tab.settle();
-    answer(30_000.into());
-    let put = lock(&live.state).undone.unwrap().elapsed();
-    assert!(put >= Duration::from_secs(30) && put < Duration::from_secs(40), "{put:?}");
-    assert!(stays(&tab, RELEASE));
+fn no_more_pages_stay_when_each_has_opened_a_window() {
+    let (host, tab, _live, _queued) = open();
+    // The windows left the view a moment after the pages that opened them.
+    let hidden = |id: &str, opener: Option<&str>, ago: Duration| {
+        let mut live = Arc::into_inner(page(&host, None).0).unwrap();
+        live.page.frame = id.into();
+        live.opener = opener.map(str::to_owned);
+        let (live, tab) = (Arc::new(live), host.0.put(&tab.key.0, id, tile()));
+        *lock(&live.tab) = Arc::downgrade(&tab);
+        *lock(&tab.live) = Some(live.clone());
+        lock(&host.0.pages).insert(id.into(), Arc::downgrade(&live));
+        let left = Instant::now().checked_sub(ago);
+        *lock(&tab.show) = Show { left, idle: left, kept: true, ..Show::default() };
+        live.mark();
+        tab
+    };
+    let tabs: Vec<_> = (0..=UNDONE_PAGES).flat_map(|index| {
+        let opener = format!("page {index}");
+        [hidden(&opener, None, RELEASE), hidden(&format!("window {index}"), Some(&opener), RELEASE - Duration::from_millis(300))]
+    }).collect();
+    let _keeps: Vec<_> = tabs.iter().map(|tab| smol::spawn(tab.clone().keep())).collect();
+    let there = || tabs.iter().map(|tab| tab.live().is_some()).collect::<Vec<_>>();
+    let last = [vec![false; tabs.len() - UNDONE_PAGES], vec![true; UNDONE_PAGES]].concat();
+    let end = Instant::now() + Duration::from_secs(20);
+    while there() != last && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(there(), last, "those marked last stay, and no others");
 }
 
 #[cfg(unix)]
@@ -580,6 +587,7 @@ fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
     let (host, tab, live, _queued) = open();
     let (window, played) = page(&host, None);
     let mut window = Arc::into_inner(window).unwrap();
+    window.page.frame = "W".into();
     window.opener = Some(live.page.frame.clone());
     let (window, beside) = (Arc::new(window), host.0.put(&tab.key.0, "obj_b", tile()));
     *lock(&window.tab) = Arc::downgrade(&beside);
@@ -588,12 +596,15 @@ fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
     show("window", &window);
     show("opener", &live);
 
+    let used = || smol::block_on(live.others_used()).is_some_and(|at| at.elapsed() < RELEASE);
     let left = |ago| Show { left: Instant::now().checked_sub(ago), idle: Some(Instant::now()), ..Show::default() };
-    *lock(&beside.show) = left(Duration::ZERO);
-    assert!(live.opened_others());
-    *lock(&beside.show) = left(2 * RELEASE);
-    assert!(!live.opened_others(), "a page that is only kept keeps another one");
-    context(&window, "C");
+    *lock(&beside.show) = Show::default();
+    assert!(used(), "the window is in view");
+    *lock(&beside.show) = left(RELEASE / 2);
+    assert!(used(), "the window has not been left for long");
+    *lock(&beside.show) = left(RELEASE);
+    assert!(!used(), "a page that is only kept keeps another one");
+    hear(&window, "Runtime.executionContextCreated", json!({"context": {"uniqueId": "C", "name": WORLD, "auxData": {"frameId": "W"}}}));
     let plays = smol::spawn({
         let window = window.clone();
         async move {
@@ -603,14 +614,15 @@ fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
         }
     });
     assert!(stays(&beside, 3 * RELEASE));
-    assert!(live.opened_others(), "the window that still plays lost its page");
+    assert!(stays(&tab, RELEASE), "the window that still plays lost its page");
     smol::block_on(plays.cancel());
 
-    window.signs_in(&live);
+    window.mark();
+    live.mark();
     let _newer: Vec<_> = (1..UNDONE_PAGES).map(|index| {
         let (other, _) = page(&host, None);
         show(&index.to_string(), &other);
-        other.told("input", Value::Null, 0);
+        other.mark();
         other
     }).collect();
     assert!(!window.is_undone(), "more pages stay than may");
@@ -634,7 +646,7 @@ fn a_sign_in_window_that_closes_at_once_has_kept_its_page() {
 #[test]
 fn a_page_that_the_user_typed_into_does_not_stay_for_good() {
     let (_host, tab, live, _queued) = open();
-    live.told("input", Value::Null, 0);
+    live.mark();
     assert!(!stays(&tab, UNDONE));
 }
 

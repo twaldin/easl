@@ -25,13 +25,6 @@
     setTimeout(() => say('wheel', used || event.defaultPrevented));
   }, { capture: true, passive: true });
 
-  // What the user put into the page is gone once it loads again.
-  addEventListener('input', (event) => { if (event.isTrusted) say('input', null); }, { capture: true, passive: true });
-  // A frame of another site does not run this.
-  for (const turn of ['focus', 'blur']) addEventListener(turn, (event) => {
-    if (event.target === window) say('framed', turn === 'blur' && deep(document) instanceof HTMLIFrameElement);
-  }, true);
-
   // The browser's own shortcuts are for its window, which nobody sees. The page hears each first:
   // a listener added during the capture phase runs after all of the page's own.
   const own = (event) => {
