@@ -436,8 +436,12 @@ final class BrowserSurface {
         guard let webView = tile.webView, let window = webView.window, webView.bounds.width >= 1, webView.bounds.height >= 1, !targets.isEmpty else { return idle() }
         // Copied before the presentation wait: input WebKit takes during it may miss this image.
         let fences = targets.map(\.delivered)
-        // A changed mark says that WebKit presented the change. Input needs the callback: its change may still come.
-        let presented = targets.contains(where: \.owesInput) || PageMark(webView) == nil ? await Self.presented(webView) : true
+        // A changed mark says that WebKit presented the change. Input needs the callback, since its change
+        // may still come, and so does an animation the compositor runs: a snapshot has it as of the page's
+        // last rendering update, which the callback asks for.
+        let before = PageMark(webView)
+        let animates = before.map { motion(of: webView, marked: $0) == .animation } ?? true
+        let presented = animates || targets.contains(where: \.owesInput) ? await Self.presented(webView) : true
         let size = webView.bounds.size
         let fitted = Self.fittedScale(for: size)
         let started = ProcessInfo.processInfo.systemUptime
