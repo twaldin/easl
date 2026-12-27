@@ -272,7 +272,6 @@ final class BrowserSurface {
 
     func add(_ stream: SurfaceStream) {
         streams.append(stream)
-        usedAt = ProcessInfo.processInfo.systemUptime
         watchPage()
     }
 
