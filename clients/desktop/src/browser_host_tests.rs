@@ -197,6 +197,24 @@ fn a_second_retry_waits_for_the_first_one() {
 }
 
 #[test]
+fn two_retries_at_the_same_moment_are_one() {
+    let (_host, _tab, live, queued) = open();
+    let start = std::sync::Barrier::new(4);
+    for _ in 0..2000 {
+        fails(&live, "http://localhost:54545/callback?code=secret");
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    live.go(Go::Reload);
+                });
+            }
+        });
+        assert_eq!(calls(&queued).iter().filter(|(method, _)| method == "Page.reload").count(), 1, "a sign-in code was used twice");
+    }
+}
+
+#[test]
 fn only_a_local_middle_click_can_paste_the_desktops_selection() {
     let (_host, tab, live, _queued) = open();
     let outputs = local(&tab);

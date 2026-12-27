@@ -420,6 +420,8 @@ struct Inputs<'a> {
     deferred: VecDeque<Input>,
     copy: Option<Sender<String>>,
     paste: Option<PasteClip>,
+    /// Whether a message hides the page.
+    hidden: bool,
     sent: u64,
 }
 
@@ -432,12 +434,25 @@ impl<'a> Inputs<'a> {
             deferred: VecDeque::new(),
             copy: None,
             paste: None,
+            hidden: false,
             sent: 0,
         }
     }
 
+    /// What is typed, pasted or copied and has not left when a message hides the page goes nowhere, and
+    /// neither does more of it until the page is back.
+    fn hide(&mut self, hidden: bool) {
+        if hidden && !self.hidden {
+            (self.copy, self.paste) = (None, None);
+            self.batch.retain(|event| !types(event));
+        }
+        self.hidden = hidden;
+    }
+
     fn stage(&mut self, event: Input) -> Option<Answer> {
         match event {
+            Input::Event(event) if self.hidden && types(&event) => {}
+            Input::Copy(_) | Input::Paste(_) if self.hidden => {}
             Input::Event(event) => self.batch.push(event),
             Input::ScrollEnd(events) if self.batch.len() == MAX_INPUT - 1 => {
                 self.deferred.push_front(Input::ScrollEnd(events));
@@ -452,16 +467,6 @@ impl<'a> Inputs<'a> {
             Input::Answer(answer) => return Some(answer),
         }
         None
-    }
-
-    /// Drops what was typed or pasted and has not left yet: a message hides the page that it was for.
-    fn drop_typed(&mut self) {
-        self.paste = None;
-        self.batch.retain(|event| match event["kind"].as_str() {
-            Some("key") => event["action"] == "up",
-            Some("command") => event["name"] != "paste",
-            kind => !matches!(kind, Some("text" | "compose" | "unmark")),
-        });
     }
 
     fn batch_full(&self) -> bool {
@@ -560,6 +565,17 @@ impl<'a> Inputs<'a> {
             event.insert("seq".into(), self.sent.into());
         }
         Ok(())
+    }
+}
+
+/// Whether `event` types, pastes or copies. One that lets go of a key or drops what was composed does not.
+fn types(event: &Value) -> bool {
+    match event["kind"].as_str() {
+        Some("key") => event["action"] != "up",
+        Some("compose") => event["text"] != "",
+        Some("text" | "unmark") => true,
+        Some("command") => event["name"] == "paste" || event["name"] == "copy",
+        _ => false,
     }
 }
 
@@ -1125,6 +1141,7 @@ impl<'a> Session<'a> {
             if input.queue.is_closed() || output.is_closed() {
                 return Ok(());
             }
+            input.hide(self.failed.is_some());
             let read_or_paint = future::or(
                 async { wire.read().await.map(|()| Wake::Wire) },
                 async { Ok(Wake::Painted(self.credit.paint_receipt().await)) },
@@ -1165,15 +1182,11 @@ impl<'a> Session<'a> {
                 Wake::Wire => {
                     // Parsing borrows the read buffer; reuse it after handling the message.
                     let line = std::mem::take(&mut wire.line);
-                    let hidden = self.failed.is_some();
                     let result = self
                         .message(Message::read(&line, board, self.scroll_gestures)?, wire, stream, output)
                         .await;
                     wire.line = line;
                     result?;
-                    if self.failed.is_some() && !hidden {
-                        input.drop_typed();
-                    }
                 }
                 Wake::Input(Some(answer)) => {
                     match self.dialogs.get(&answer.dialog) {

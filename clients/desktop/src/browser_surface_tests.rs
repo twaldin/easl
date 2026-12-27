@@ -363,11 +363,14 @@ fn what_was_typed_and_not_sent_yet_does_not_reach_a_page_that_did_not_load() {
         send.try_send(Input::Event(json!({"kind": "text", "text": "1"}))).unwrap();
         let first = input(&mut peer, 1, 1).await;
         let (clipboard, read) = smol::channel::bounded::<()>(1);
-        let (up, stop) = (json!({"kind": "key", "action": "up", "code": 0}), json!({"kind": "command", "name": "stop"}));
+        let up = |code| json!({"kind": "key", "action": "up", "code": code});
+        let (cancel, stop) = (json!({"kind": "compose", "text": "", "start": 0, "length": 0}), json!({"kind": "command", "name": "stop"}));
+        let (copied, copy) = smol::channel::bounded(1);
         for event in [
             Input::Event(json!({"kind": "key", "action": "down", "code": 0})),
             Input::Event(json!({"kind": "text", "text": "typed"})),
-            Input::Event(up.clone()),
+            Input::Event(up(0)),
+            Input::Copy(copied.clone()),
             Input::Paste(Box::pin(async move {
                 let _ = read.recv().await;
                 Some(Clip { text: Some("pasted".into()), ..Clip::default() })
@@ -377,6 +380,17 @@ fn what_was_typed_and_not_sent_yet_does_not_reach_a_page_that_did_not_load() {
         }
         while !send.is_empty() {
             Timer::after(Duration::from_millis(5)).await;
+        }
+        // The paste holds up what comes now, until after the page did not load.
+        for event in [
+            Input::Event(json!({"kind": "key", "action": "down", "code": 1})),
+            Input::Event(json!({"kind": "compose", "text": "late", "start": 0, "length": 4})),
+            Input::Copy(copied),
+            Input::Paste(Box::pin(async { Some(Clip { text: Some("late".into()), ..Clip::default() }) })),
+            Input::Event(cancel.clone()),
+            Input::Event(up(1)),
+        ] {
+            send.try_send(event).unwrap();
         }
         let mut frame = png(1);
         frame["failed"] = json!({"url": "http://localhost:54545/callback", "reason": "connection refused"});
@@ -388,7 +402,7 @@ fn what_was_typed_and_not_sent_yet_does_not_reach_a_page_that_did_not_load() {
         send.try_send(Input::Event(stop.clone())).unwrap();
         peer.reply(first, json!({"accepted": 1})).await;
         let mut sent = Vec::new();
-        while sent.last().is_none_or(|event: &Value| event["kind"] != "command") {
+        while sent.last().is_none_or(|event: &Value| event["name"] != "stop") {
             let call = peer.call("surface.input").await;
             let events = call["params"]["events"].as_array().unwrap().clone();
             peer.reply(call, json!({"accepted": events.len()})).await;
@@ -397,7 +411,8 @@ fn what_was_typed_and_not_sent_yet_does_not_reach_a_page_that_did_not_load() {
         for event in &mut sent {
             event.as_object_mut().unwrap().remove("seq");
         }
-        assert_eq!(sent, [up, stop]);
+        assert_eq!(sent, [up(0), cancel, up(1), stop]);
+        assert!(copy.recv().await.is_err(), "a page that nobody sees was copied from");
         send.close();
         peer.stop().await;
     }).unwrap();

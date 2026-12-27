@@ -2110,6 +2110,13 @@ enum Ready {
 }
 
 impl State {
+    /// Somebody sends the page elsewhere, or has it load again.
+    fn goes(&mut self) -> u64 {
+        self.next += 1;
+        (self.navigating, self.sent) = (self.next, true);
+        self.next
+    }
+
     /// The page itself goes elsewhere.
     fn leaves(&mut self) {
         if self.navigating == 0 {
@@ -3259,10 +3266,16 @@ impl Live {
                 lock(&self.state).navigating = 0;
                 self.tell();
             }
-            // Someone's Retry is on its way already, and a sign-in code works once.
-            Go::Reload if { let state = lock(&self.state); state.failed.is_some() && state.navigating != 0 } => {}
             Go::Reload => {
-                let went = self.going();
+                let went = {
+                    let mut state = lock(&self.state);
+                    // Someone's Retry is on its way already, and a sign-in code works once.
+                    if state.failed.is_some() && state.navigating != 0 {
+                        return;
+                    }
+                    state.goes()
+                };
+                self.tell();
                 self.arrive(went, self.page.send("Page.reload", json!({})), None);
             }
             Go::To(url) => {
@@ -3303,13 +3316,7 @@ impl Live {
     }
 
     fn going(self: &Arc<Self>) -> u64 {
-        let went = {
-            let mut state = lock(&self.state);
-            state.next += 1;
-            state.navigating = state.next;
-            state.sent = true;
-            state.next
-        };
+        let went = lock(&self.state).goes();
         self.tell();
         went
     }
