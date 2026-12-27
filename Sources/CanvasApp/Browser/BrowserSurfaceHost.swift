@@ -238,7 +238,7 @@ final class BrowserSurface {
     private var asked = false
     /// The page as last drawn, `picture` counting them, and its mark from just before.
     private var drawn: (image: CGImage, scale: Double, at: TimeInterval)?
-    private(set) var picture = 0
+    private var picture = 0
     private var seen: PageMark?
     private var noticed: PageMark?
     private var layers: PageLayers?
