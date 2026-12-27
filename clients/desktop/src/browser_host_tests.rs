@@ -581,19 +581,55 @@ fn no_more_pages_stay_when_each_has_opened_a_window() {
     assert_eq!(there(), last, "those marked last stay, and no others");
 }
 
+/// A window that the page of `tab` opened, and its tile.
+#[cfg(unix)]
+fn window(host: &BrowserHost, tab: &Tab) -> (Arc<Live>, Arc<Tab>, Receiver<web_engine::Queued>) {
+    let (window, queued) = page(host, None);
+    let mut window = Arc::into_inner(window).unwrap();
+    window.page.frame = "W".into();
+    window.opener = Some(tab.live().unwrap().page.frame.clone());
+    let (window, beside) = (Arc::new(window), host.0.put(&tab.key.0, "obj_b", tile()));
+    *lock(&window.tab) = Arc::downgrade(&beside);
+    *lock(&beside.live) = Some(window.clone());
+    lock(&host.0.pages).insert("window".into(), Arc::downgrade(&window));
+    hear(&window, "Runtime.executionContextCreated", json!({"context": {"uniqueId": "C", "name": WORLD, "auxData": {"frameId": "W"}}}));
+    (window, beside, queued)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_page_stays_if_it_or_its_window_is_used_while_that_says_whether_it_plays() {
+    for its_window in [true, false] {
+        let (host, tab, _live, _queued) = open();
+        let (window, beside, asked) = window(&host, &tab);
+        *lock(&beside.show) = Show { left: Instant::now().checked_sub(3 * RELEASE), idle: Some(Instant::now()), ..Show::default() };
+        let answers = smol::spawn({
+            let tab = tab.clone();
+            async move {
+                let call = script(&asked).await;
+                if its_window {
+                    *lock(&beside.show) = Show::default();
+                } else {
+                    // It came into view, and left it again.
+                    let now = Some(Instant::now());
+                    let mut show = lock(&tab.show);
+                    (show.left, show.idle) = (now, now);
+                }
+                window.page.reply(&call, json!({"result": {"type": "boolean", "value": false}}));
+                (window, beside)
+            }
+        });
+        assert!(stays(&tab, RELEASE), "its window: {its_window}");
+        smol::block_on(answers);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
     let (host, tab, live, _queued) = open();
-    let (window, played) = page(&host, None);
-    let mut window = Arc::into_inner(window).unwrap();
-    window.page.frame = "W".into();
-    window.opener = Some(live.page.frame.clone());
-    let (window, beside) = (Arc::new(window), host.0.put(&tab.key.0, "obj_b", tile()));
-    *lock(&window.tab) = Arc::downgrade(&beside);
-    *lock(&beside.live) = Some(window.clone());
+    let (window, beside, played) = window(&host, &tab);
     let show = |id: &str, page: &Arc<Live>| lock(&host.0.pages).insert(id.into(), Arc::downgrade(page));
-    show("window", &window);
     show("opener", &live);
 
     let used = || smol::block_on(live.others_used()).is_some_and(|at| at.elapsed() < RELEASE);
@@ -604,7 +640,6 @@ fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
     assert!(used(), "the window has not been left for long");
     *lock(&beside.show) = left(RELEASE);
     assert!(!used(), "a page that is only kept keeps another one");
-    hear(&window, "Runtime.executionContextCreated", json!({"context": {"uniqueId": "C", "name": WORLD, "auxData": {"frameId": "W"}}}));
     let plays = smol::spawn({
         let window = window.clone();
         async move {

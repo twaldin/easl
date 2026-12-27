@@ -1694,8 +1694,8 @@ impl Tab {
                 Timer::at(due).await;
                 continue;
             }
-            let idle = lock(&self.show).idle.is_some_and(|since| since.elapsed() >= RELEASE);
-            if !idle {
+            let idle = lock(&self.show).idle.filter(|since| since.elapsed() >= RELEASE);
+            if idle.is_none() {
                 self.settle();
                 continue;
             }
@@ -1713,9 +1713,11 @@ impl Tab {
                 live.others_used().await.filter(|at| at.elapsed() < RELEASE)
             };
             let mut show = lock(&self.show);
-            if used.is_some() {
-                show.idle = show.idle.and(used);
-            } else if show.idle.is_some() {
+            if show.idle != idle {
+                // Someone came by while the pages answered.
+            } else if used.is_some() {
+                show.idle = used;
+            } else {
                 drop(show);
                 live.leave();
                 self.ended(&live);
@@ -2540,23 +2542,31 @@ impl Live {
     /// When a window that it opened, or one of theirs, was last in use: it may still report back to this page.
     /// One that is only there for what the user left in it was not since: both count among the [`UNDONE_PAGES`].
     async fn others_used(&self) -> Option<Instant> {
-        let shared = self.shared.upgrade()?;
-        let pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).filter(|live| !live.is_over()).collect();
-        let (mut openers, mut last) = (vec![&self.page.frame], None);
-        while let Some(opener) = openers.pop() {
-            for live in pages.iter().filter(|live| live.opener.as_ref() == Some(opener)) {
-                let left = live.tab().and_then(|tab| {
-                    let show = lock(&tab.show);
-                    show.idle.and(show.left)
-                });
-                if left.is_none() || live.plays().await {
-                    return Some(Instant::now());
-                }
-                last = last.max(left);
-                openers.push(&live.page.frame);
+        for live in self.opened() {
+            if live.plays().await {
+                return Some(Instant::now());
             }
         }
-        last
+        // Only now, as one may have come into view while they answered.
+        let left = |live: Arc<Self>| live.tab().and_then(|tab| {
+            let show = lock(&tab.show);
+            show.idle.and(show.left)
+        });
+        self.opened().into_iter().map(|live| left(live).unwrap_or_else(Instant::now)).max()
+    }
+
+    /// The windows that it opened, and those that they did.
+    fn opened(&self) -> Vec<Arc<Self>> {
+        let Some(shared) = self.shared.upgrade() else { return Vec::new() };
+        let mut pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).filter(|live| !live.is_over()).collect();
+        let (mut opened, mut openers) = (Vec::new(), vec![self.page.frame.clone()]);
+        while let Some(opener) = openers.pop() {
+            for live in pages.extract_if(.., |live| live.opener.as_ref() == Some(&opener)) {
+                openers.push(live.page.frame.clone());
+                opened.push(live);
+            }
+        }
+        opened
     }
 
     /// The user gave it something, or it is part of a sign-in.
