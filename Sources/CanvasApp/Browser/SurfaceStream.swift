@@ -204,7 +204,7 @@ final class SurfaceStream {
 
     private func samePageState(_ frame: SurfaceEvent.Frame, _ last: SurfaceEvent.Frame) -> Bool {
         frame.size == last.size && frame.scale == last.scale &&
-        frame.back == last.back && frame.forward == last.forward && frame.loading == last.loading
+        frame.back == last.back && frame.forward == last.forward && frame.loading == last.loading && frame.failed == last.failed
     }
 
     private func sameState(_ frame: SurfaceEvent.Frame, _ last: SurfaceEvent.Frame) -> Bool {

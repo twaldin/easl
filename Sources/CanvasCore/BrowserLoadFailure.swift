@@ -58,15 +58,15 @@ public struct BrowserLoadFailure: Equatable, Sendable {
         retries = transient && Self.isLocal(url)
     }
 
-    /// "localhost:5391", "example.com", or the file's name.
-    public var place: String {
-        if url.isFileURL { return url.lastPathComponent }
-        guard let host = url.host else { return url.absoluteString }
-        return url.port.map { "\(host):\($0)" } ?? host
-    }
-
     /// The tile's headline: "Can't reach localhost:5391".
-    public var headline: String { url.isFileURL ? "Can't open \(place)" : "Can't reach \(place)" }
+    public var headline: String { Self.headline(for: url) }
+
+    /// It names "localhost:5391", "example.com", or the file.
+    static func headline(for url: URL) -> String {
+        if url.isFileURL { return "Can't open \(url.lastPathComponent)" }
+        guard let host = url.host else { return "Can't reach \(url.absoluteString)" }
+        return "Can't reach \(url.port.map { "\(host):\($0)" } ?? host)"
+    }
 
     /// Seconds until the tile tries again by itself; nil when it won't (a remote address, an
     /// error retrying can't fix, or the retries are spent).

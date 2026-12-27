@@ -281,3 +281,58 @@ fn browser_space_drag_and_typing_keep_their_key_down_owner() {
         }).unwrap();
     });
 }
+
+#[test]
+fn a_streamed_page_that_did_not_load_says_so_in_place_of_the_page_before() {
+    with_page(|cx, handle, events| {
+        let window: gpui::AnyWindowHandle = handle.into();
+        let click = |cx: &mut gpui::App| {
+            let at = point(px(20.), px(120.));
+            window.update(cx, |_, window, cx| {
+                window.dispatch_event(PlatformInput::MouseDown(press(MouseButton::Left, at)), cx);
+                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1,
+                }), cx);
+            }).unwrap();
+        };
+        let shows = |cx: &mut gpui::App, trouble: Option<&str>| {
+            let seen = handle.update(cx, |viewer, window, cx| {
+                let scene = viewer.scene.as_mut().unwrap();
+                let object = scene.objects.iter_mut().find(|object| object.id == "obj_page").unwrap();
+                object.page.as_mut().unwrap().drawer = Some("studio".into());
+                let (painted, seen) = channel::bounded(1);
+                let picture = viewer.browsers.jobs[0].as_ref().unwrap().picture.as_ref().unwrap();
+                let picture = Picture { image: picture.image.clone(), size: picture.size, painted };
+                viewer.browser_output(0, Output::Picture(picture), window, cx);
+                viewer.browser_output(0, Output::Page(PageState {
+                    url: trouble.map(|_| "http://localhost:54545/callback".into()), trouble: trouble.map(str::to_owned), ..Default::default()
+                }), window, cx);
+                seen
+            }).unwrap();
+            window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+            seen
+        };
+        let page = |viewer: &Viewer| viewer.scene.as_ref().unwrap().object("obj_page").unwrap().clone();
+
+        let seen = shows(cx, Some("connection refused"));
+        assert_eq!(seen.try_recv(), Ok(true), "the host waits for the viewer, and never tells that the page is back");
+        click(cx);
+        handle.update(cx, |viewer, _, _| {
+            assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|input| matches!(input, Input::Event(event) if event["kind"] == "mouse")),
+                "a page that nobody sees was clicked");
+            let object = page(viewer);
+            let notice = viewer.browser_trouble(&object).unwrap();
+            assert_eq!((&*notice.says, notice.about.as_deref(), notice.over), ("Can't reach localhost:54545 on studio", Some("Connection refused"), false));
+            viewer.browsers.retry_tile(&object);
+            let retried = next_event(&events);
+            assert_eq!((&retried["kind"], &retried["name"]), (&json!("command"), &json!("reload")));
+        }).unwrap();
+
+        shows(cx, None);
+        click(cx);
+        handle.update(cx, |viewer, _, _| {
+            assert!(viewer.browser_trouble(&page(viewer)).is_none());
+            assert_eq!(next_event(&events)["kind"], "mouse", "the page is back and takes no click");
+        }).unwrap();
+    });
+}

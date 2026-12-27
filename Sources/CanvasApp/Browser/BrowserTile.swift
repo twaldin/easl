@@ -100,8 +100,11 @@ final class BrowserTile: NSView, TileContent {
     var onOpenedCode: ((ObjectID, _ existing: Bool) -> Void)?
     /// The page that didn't load, shown in place of a blank page (`BrowserLoadFailure`), its
     /// address's failed loads in a row since the last fresh round of retries, and the pending
-    /// automatic retry or watch.
-    private(set) var loadFailure: BrowserLoadFailure?
+    /// automatic retry or watch. Viewers of the page hear of a change at once: what they have is a
+    /// picture of the page, which may not change with it.
+    private(set) var loadFailure: BrowserLoadFailure? {
+        didSet { if loadFailure != oldValue { surface?.inputArrived() } }
+    }
     private let failureView = BrowserFailureView()
     private var failedInRow = 0
     private var retryTask: Task<Void, Never>?
@@ -724,7 +727,7 @@ final class BrowserTile: NSView, TileContent {
         guard let failure = BrowserLoadFailure(url: url, domain: error.domain, code: error.code, description: error.localizedDescription, attempt: count) else { return }
         failedInRow = count
         loadFailure = failure
-        failureView.show(failure)
+        failureView.show(failure.headline, failure.detail, address: failure.url.absoluteString)
         failureView.isHidden = false
         if !chrome.isEditing { chrome.setAddress(url.absoluteString) }
         if object.props["pageTitle"] != nil { try? board.reportPage(objectID, .title(nil)) }
@@ -1929,11 +1932,11 @@ extension BrowserTile {
     }
 }
 
-/// What a browser tile's page area shows when its page didn't load (`BrowserLoadFailure`):
-/// "Can't reach localhost:5391", the reason and the automatic retry under it, and Retry. Quiet,
-/// like the blank page it replaces: no icon, no alert colour.
+/// What a browser tile's page area shows when its page didn't load (`BrowserLoadFailure`), here or
+/// on the Mac that streams it: "Can't reach localhost:5391", the reason and the automatic retry
+/// under it, and Retry. Quiet, like the blank page it replaces: no icon, no alert colour.
 @MainActor
-private final class BrowserFailureView: NSView {
+final class BrowserFailureView: NSView {
     var onRetry: (() -> Void)?
     private let headline = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")
@@ -1969,10 +1972,10 @@ private final class BrowserFailureView: NSView {
         dirtyRect.fill()
     }
 
-    func show(_ failure: BrowserLoadFailure) {
-        headline.stringValue = failure.headline
-        detail.stringValue = failure.detail
-        toolTip = failure.url.absoluteString
+    func show(_ headline: String, _ detail: String, address: String) {
+        self.headline.stringValue = headline
+        self.detail.stringValue = detail
+        toolTip = address
         needsLayout = true
         resizeSubviews(withOldSize: bounds.size)
     }

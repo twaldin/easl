@@ -289,6 +289,58 @@ fn direct_frame_waits_for_paint_and_input_is_batched_in_order() {
 }
 
 #[test]
+fn a_page_that_did_not_load_is_told_with_the_same_picture_and_hosts_and_viewers_may_differ_in_age() {
+    exercise(|mut peer, send, pictures| async move {
+        let zero = peer.open(&pictures).await;
+        peer.reply(zero, json!({})).await;
+        let failed = json!({"url": "http://localhost:54545/callback", "reason": "connection refused", "retry": 4});
+        let state = |trouble: Option<&str>, loading| PageState {
+            url: trouble.map(|_| "http://localhost:54545/callback".into()), trouble: trouble.map(str::to_owned), loading, ..Default::default()
+        };
+        // A host before the field sends the first one, and one after it something that this viewer does not know.
+        for (index, (failed, loading, page)) in [
+            (None, false, None),
+            (Some(&failed), false, Some(state(Some("connection refused · trying again in 4 s"), false))),
+            (Some(&failed), true, Some(state(Some("trying again…"), true))),
+            (Some(&json!({"url": "http://localhost:54545/callback", "reason": "timed out", "since": 3})), false, Some(state(Some("timed out"), false))),
+            (None, false, Some(state(None, false))),
+        ].into_iter().enumerate() {
+            let seq = index as u64 + 1;
+            let mut frame = png(seq);
+            frame["loading"] = json!(loading);
+            frame["later"] = json!({"than": "this viewer"});
+            if let Some(failed) = failed {
+                frame["failed"] = failed.clone();
+            }
+            peer.frame(frame).await;
+            picture(&pictures).await.painted.send(true).await.unwrap();
+            if let Some(page) = page {
+                assert!(matches!(pictures.recv().await, Ok(Output::Page(told)) if told == page), "frame {seq} did not tell of {page:?}");
+            }
+            let ack = peer.ack(seq).await;
+            peer.reply(ack, json!({})).await;
+        }
+        send.close();
+        peer.stop().await;
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_sign_in_code_stays_on_the_machine_that_draws_the_page() {
+    for (url, bare) in [
+        ("http://localhost:54545/callback?code=secret&state=secret#secret", "http://localhost:54545/callback"),
+        ("https://secret:secret@example.com:8443?code=secret", "https://example.com:8443"),
+        ("https://example.com/a@b/#secret", "https://example.com/a@b/"),
+        ("http://[::1]:3000/", "http://[::1]:3000/"),
+        ("file:///srv/plan.html?secret", "file:///srv/plan.html"),
+        ("data:text/html,secret", "data:"),
+    ] {
+        assert_eq!(Failed::new(url, String::new()).url, bare);
+    }
+}
+
+#[test]
 fn refresh_receipts_include_final_chunk_and_do_not_grant_frame_credit() {
     exercise(|mut peer, send, pictures| async move {
         let zero = peer.open(&pictures).await;

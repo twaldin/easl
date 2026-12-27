@@ -105,6 +105,39 @@ pub struct PageState {
     pub trouble: Option<String>,
 }
 
+/// A page that did not load, as the frames of its stream tell. The picture may still be the page before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    pub url: String,
+    pub reason: String,
+    /// The whole seconds from then until the machine that draws the page tries again by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<u64>,
+}
+
+impl Failed {
+    /// Without the user, the query and the fragment of `url`: a sign-in code stays on the machine that draws the page.
+    pub fn new(url: &str, reason: String) -> Self {
+        let bare = url.split(['?', '#']).next().unwrap_or_default();
+        let url = if let Some((scheme, rest)) = bare.split_once("://") {
+            let (place, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            format!("{scheme}://{}{path}", place.rsplit('@').next().unwrap_or_default())
+        } else {
+            // One without a host, such as a data: address, is all content.
+            format!("{}:", bare.split(':').next().unwrap_or_default())
+        };
+        Self { url, reason, retry: None }
+    }
+
+    fn trouble(&self, loading: bool) -> String {
+        match self.retry {
+            _ if loading => "trying again…".into(),
+            Some(seconds) => format!("{} · trying again in {seconds} s", self.reason),
+            None => self.reason.clone(),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dialog {
     pub id: String,
@@ -845,6 +878,7 @@ struct Frame<'a> {
     canvas: Option<Size<u32>>,
     offset: Option<usize>,
     total: Option<usize>,
+    failed: Option<Failed>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1033,6 +1067,7 @@ struct Session<'a> {
     controls: Controls<'a>,
     dialogs: HashMap<String, bool>,
     navigation: [bool; 3],
+    failed: Option<Failed>,
 }
 
 enum Wake {
@@ -1432,10 +1467,11 @@ impl<'a> Session<'a> {
         };
         let image = self.decoder.decode(info.format, &bytes, info.raster, info.canvas, info.supersedes.is_some())?;
         self.credit = Credit::present(info, image, output);
-        if self.navigation != info.navigation {
-            self.navigation = info.navigation;
+        if self.navigation != info.navigation || self.failed != frame.failed {
+            (self.navigation, self.failed) = (info.navigation, frame.failed);
             let [back, forward, loading] = info.navigation;
-            self.controls.push(output, Output::Page(PageState { back, forward, loading, ..Default::default() }))?;
+            let (url, trouble) = self.failed.as_ref().map(|failed| (failed.url.clone(), failed.trouble(loading))).unzip();
+            self.controls.push(output, Output::Page(PageState { url, back, forward, loading, trouble, ..Default::default() }))?;
         }
         Ok(())
     }

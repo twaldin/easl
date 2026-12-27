@@ -9,7 +9,7 @@ use super::{
     web_page::Wheels,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use easl_desktop::browser_surface::{AnswerValue, Dialog, DialogKind, PageState, Secret, SurfaceNotice};
+use easl_desktop::browser_surface::{AnswerValue, Dialog, DialogKind, Failed, PageState, Secret, SurfaceNotice};
 use easl_desktop::client_link::{Call, Failure, Pusher, Reply};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -70,6 +70,7 @@ struct Flow {
     /// The page's own number of it, and what the page's controls said then.
     drawn: u64,
     page: Option<PageState>,
+    failed: Option<Failed>,
     /// The last input event that was taken, and that the page has.
     accepted: u64,
     delivered: u64,
@@ -129,6 +130,8 @@ struct FrameLine<'a> {
     back: bool,
     forward: bool,
     loading: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed: Option<&'a Failed>,
 }
 
 #[derive(Serialize)]
@@ -340,12 +343,12 @@ impl Stream {
     /// Sends the page's newest frame if the viewer has shown the one before, and the page has drawn
     /// since or its controls changed.
     pub(super) fn offer(&self, live: &Live) {
-        let page = live.state();
+        let (page, failed) = (live.state(), live.failed());
         let mut flow = lock(&self.flow);
         if !flow.started || flow.waits || flow.closed {
             return;
         }
-        let changed = flow.page.as_ref().is_none_or(|told| {
+        let changed = flow.failed != failed || flow.page.as_ref().is_none_or(|told| {
             (told.back, told.forward, told.loading) != (page.back, page.forward, page.loading)
         });
         let Some(frame) = live.frame(if changed { 0 } else { flow.drawn }) else { return };
@@ -367,8 +370,9 @@ impl Stream {
             back: page.back,
             forward: page.forward,
             loading: page.loading,
+            failed: failed.as_ref(),
         };
-        flow.page = Some(page);
+        (flow.page, flow.failed) = (Some(page), failed.clone());
         drop(flow);
         self.link.event("surface.frame", self.link.board(), line);
     }

@@ -11,9 +11,9 @@ import tempfile
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run native browser admission or remote wheel negotiation against an existing Easl build.")
+    parser = argparse.ArgumentParser(description="Run native browser admission, remote wheel negotiation or a streamed page that does not load against an existing Easl build.")
     parser.add_argument("--bin-path", required=True, type=pathlib.Path)
-    parser.add_argument("--case", choices=("initial-admission", "remote-wheel"), default="initial-admission")
+    parser.add_argument("--case", choices=("initial-admission", "remote-wheel", "failed-load"), default="initial-admission")
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("This AppKit regression requires macOS.")
@@ -58,7 +58,7 @@ def main():
         environment["EASL_NO_ACTIVATE"] = "1"
         environment.pop("EASL_ROOT", None)
         case_arguments = []
-        if args.case == "remote-wheel":
+        if args.case != "initial-admission":
             relay = pathlib.Path(temporary) / "ssh-unix-relay"
             relay.write_text(
                 f"#!{sys.executable}\n"
@@ -68,7 +68,7 @@ def main():
             )
             relay.chmod(0o700)
             environment["EASL_DEV_SSH"] = str(relay)
-            case_arguments.append("remote-wheel")
+            case_arguments.append(args.case)
         subprocess.run([str(executable), *case_arguments], cwd=root, env=environment,
                        check=True, timeout=120 if case_arguments else 45)
 

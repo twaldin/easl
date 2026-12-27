@@ -135,6 +135,19 @@ pub(in crate::viewer) fn go_to(live: &Arc<Live>, url: &str) {
     hear(live, "Page.frameNavigated", json!({"type": "Navigation", "frame": {"id": "T", "url": url}}));
 }
 
+/// The browser shows its own page about `url`, which does not load.
+pub(in crate::viewer) fn fails(live: &Arc<Live>, url: &str) {
+    hear(live, "Page.frameNavigated", json!({
+        "type": "Navigation", "frame": {"id": "T", "url": "chrome-error://chromewebdata/", "unreachableUrl": url},
+    }));
+}
+
+/// The page looks like the picture `data`, for someone who sees it.
+pub(in crate::viewer) fn draws(live: &Arc<Live>, data: &str) {
+    let [w, h] = lock(&live.state).pixels;
+    hear(live, "Page.screencastFrame", json!({"sessionId": 1, "data": data, "metadata": {"deviceWidth": w, "deviceHeight": h}}));
+}
+
 /// The page's own script world is there, in the document that came last.
 fn context(live: &Arc<Live>, id: &str) {
     hear(live, "Runtime.executionContextCreated", json!({"context": {"uniqueId": id, "name": WORLD, "auxData": {"frameId": "T"}}}));
@@ -152,6 +165,18 @@ async fn script(queued: &Receiver<web_engine::Queued>) -> Value {
 
 fn command(method: &str, params: Value) -> Command {
     Command::parse(method, &params).unwrap_or_else(|_| panic!("{method} is a command"))
+}
+
+#[test]
+fn the_board_is_not_told_where_a_page_went_that_did_not_load() {
+    let (_host, tab, live, _queued) = open();
+    go_to(&live, "https://example.com/approve");
+    fails(&live, "http://localhost:54545/callback?code=secret");
+    let told = lock(&tab.report).url.as_ref().map(|(url, _)| url.clone());
+    assert_eq!(told.as_deref(), Some("https://example.com/approve"));
+    go_to(&live, "http://localhost:54545/done");
+    let told = lock(&tab.report).url.as_ref().map(|(url, _)| url.clone());
+    assert_eq!(told.as_deref(), Some("http://localhost:54545/done"));
 }
 
 #[test]

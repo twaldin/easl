@@ -15,7 +15,7 @@ use super::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::browser_surface::{
-    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, Input, Output, PageState, Picture, SelectMenu,
+    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, Failed, Input, Output, PageState, Picture, SelectMenu,
     SurfaceNotice, Take,
 };
 use easl_desktop::{
@@ -2543,6 +2543,12 @@ impl Live {
         }
     }
 
+    /// The page that did not load, as other viewers are told of it.
+    pub(super) fn failed(&self) -> Option<Failed> {
+        let state = lock(&self.state);
+        Some(Failed::new(&state.url, state.failed.clone()?.unwrap_or_default()))
+    }
+
     /// Why the page did not load.
     async fn failure(&self) -> Option<String> {
         if let Some(reason) = lock(&self.state).failed.clone()? {
@@ -2841,7 +2847,9 @@ impl Live {
     fn moved(self: &Arc<Self>) {
         self.changed.wake();
         if let Some(tab) = self.tab() {
-            let url = lock(&self.state).url.clone();
+            // The board keeps the last page that there was: the address of one that did not load may hold a sign-in
+            // code that nobody took.
+            let url = { let state = lock(&self.state); state.failed.is_none().then(|| state.url.clone()).unwrap_or_default() };
             let known = lock(&tab.tile).url == url;
             let mut report = lock(&tab.report);
             if !url.is_empty() && !(known && report.url.is_none()) {

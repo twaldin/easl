@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "a1e2bfef24d069c6"
+const SchemaHash = "af3550e8899a72f8"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -485,7 +485,18 @@ type SurfaceFrame struct {
 	// Refresh transport chunk byte offset. Only with refresh=true, format=h264 and total. The first chunk starts at zero; chunks are ordered.
 	Offset *int `json:"offset,omitempty"`
 	// Whole encoded refresh size. Each chunk contains exactly min(16384,total-offset) decoded bytes, with constant frame metadata.
-	Total *int `json:"total,omitempty"`
+	Total  *int           `json:"total,omitempty"`
+	Failed *SurfaceFailed `json:"failed,omitempty"`
+}
+
+// SurfaceFailed: The page's last load failed. It is on every frame while that holds, and a change of it sends a frame at once, also with the same picture, which may still be the page before. Absent: the page is fine, or the host is too old to say.
+type SurfaceFailed struct {
+	// The address, without its query, fragment and userinfo: a sign-in code stays on the drawing machine.
+	URL string `json:"url"`
+	// A few lower-case words, such as `connection refused`. Empty until the browser says why.
+	Reason string `json:"reason"`
+	// Whole seconds from the failure until the host tries again by itself. Absent: it does not, or only once the server answers.
+	Retry *int `json:"retry,omitempty"`
 }
 
 // SurfaceFile: A viewer-picked file held only in memory. All files in one answer total at most 8 MiB decoded, including empty files. No viewer path or drawing-machine staging file is sent.

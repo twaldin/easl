@@ -143,6 +143,13 @@ class SurfaceFrame(TypedDict):
     canvas: NotRequired["SurfaceSize"]
     offset: NotRequired[int]
     total: NotRequired[int]
+    failed: NotRequired["SurfaceFailed"]
+
+class SurfaceFailed(TypedDict):
+    """The page's last load failed. It is on every frame while that holds, and a change of it sends a frame at once, also with the same picture, which may still be the page before. Absent: the page is fine, or the host is too old to say."""
+    url: Required[str]
+    reason: Required[str]
+    retry: NotRequired[int]
 
 class SurfaceFile(TypedDict):
     """A viewer-picked file held only in memory. All files in one answer total at most 8 MiB decoded, including empty files. No viewer path or drawing-machine staging file is sent."""

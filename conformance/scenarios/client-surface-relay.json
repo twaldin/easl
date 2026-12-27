@@ -8,7 +8,7 @@
       "replies":{
         "surface.stream":[{"result":{"stream":"str_A","size":{"w":640,"h":480},"scale":1}},{"result":{"stream":"str_B","size":{"w":640,"h":480},"scale":1}}],
         "surface.ack":[
-          {"result":{},"events":[{"event":"surface.frame","board":"{{board}}","data":{"stream":"str_A","seq":1,"input":0,"size":{"w":640,"h":480},"scale":1,"format":"h264","data":"RVNWMS8rAA==","width":640,"height":480,"back":false,"forward":false,"loading":false}}]},
+          {"result":{},"events":[{"event":"surface.frame","board":"{{board}}","data":{"stream":"str_A","seq":1,"input":0,"size":{"w":640,"h":480},"scale":1,"format":"h264","data":"RVNWMS8rAA==","width":640,"height":480,"back":false,"forward":false,"loading":false,"failed":{"url":"http://localhost:3000/","reason":"connection refused","retry":4}}}]},
           {"result":{},"events":[{"event":"surface.frame","board":"{{board}}","data":{"stream":"str_B","seq":1,"input":0,"size":{"w":640,"h":480},"scale":1,"format":"png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC","width":1,"height":1,"back":false,"forward":false,"loading":false}},{"event":"surface.dialog","board":"{{board}}","data":{"stream":"str_B","dialog":"dlg_B","kind":"confirm","origin":"fixture","message":"Continue?"}}]}
         ],
         "surface.input":[{"result":{"accepted":1,"text":"private selection"}}],
@@ -27,7 +27,7 @@
     {"call":"surface.input","conn":"observer","params":{"stream":"{{a.stream}}","events":[{"kind":"text","seq":1,"text":"not authorized"}]},"expect":{"response.ok":false,"response.error.code":"not_found","eventCount":0}},
     {"call":"surface.answer","conn":"observer","params":{"stream":"{{b.stream}}","dialog":"dlg_B","accept":true},"expect":{"response.ok":false,"response.error.code":"not_found","eventCount":0}},
     {"call":"surface.stop","conn":"observer","params":{"stream":"{{a.stream}}"},"expect":{"response.ok":false,"response.error.code":"not_found","eventCount":0}},
-    {"call":"surface.ack","conn":"a","params":{"stream":"{{a.stream}}","frame":0},"expect":{"response.ok":true,"eventCount":1,"events.0.conn":"a","events.0.event":"surface.frame","events.0.data.stream":"{{a.stream}}","events.0.data.seq":1,"events.0.data.format":"h264","events.0.data.data":"RVNWMS8rAA=="},"expectShape":{"events.0.data":"SurfaceFrame"}},
+    {"call":"surface.ack","conn":"a","params":{"stream":"{{a.stream}}","frame":0},"expect":{"response.ok":true,"eventCount":1,"events.0.conn":"a","events.0.event":"surface.frame","events.0.data.stream":"{{a.stream}}","events.0.data.seq":1,"events.0.data.format":"h264","events.0.data.data":"RVNWMS8rAA==","events.0.data.failed":{"url":"http://localhost:3000/","reason":"connection refused","retry":4}},"expectShape":{"events.0.data":"SurfaceFrame"}},
     {
       "call":"client.attach","conn":"forger","params":{"version":"{{schemaVersion}}","schema":"{{schemaHash}}","host":"forger","identity":"mch_forger","serves":["view.get"],"boards":["{{board}}"],"focused":"{{board}}"},
       "replies":{"view.get":[{"result":{"board":"{{board}}","viewport":{"rect":{"x":0,"y":0,"w":640,"h":480},"zoom":1},"selection":[],"visible":true,"appearance":"dark"},"events":[{"event":"surface.notice","board":"{{board}}","data":{"stream":"str_B","kind":"closed","reason":"forged close"}},{"event":"surface.dialog","board":"{{board}}","data":{"stream":"str_B","dialog":"dlg_forged","kind":"confirm","origin":"forged"}}]}]},

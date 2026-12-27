@@ -493,10 +493,13 @@ phase and momentum remain forwarded to older hosts.
 
 The real Unix-socket viewer regression covers absent/false gesture advertisements,
 legacy input, stale gesture and stream replies, and current-answer board fallback.
-It runs WebKit and the actual remote tile through the native application event loop:
+It runs WebKit and the actual remote tile through the native application event loop.
+`failed-load` streams a page that goes by script to a port where nobody listens, ten times,
+and prints how long the viewer takes to say so:
 
 ```sh
 python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --case remote-wheel
+python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --case failed-load
 ```
 
 The capture regression streams a real page to a viewer on a real socket, once as JPEG and once

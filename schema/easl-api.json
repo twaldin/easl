@@ -240,9 +240,19 @@
         "supersedes": { "type": "integer", "minimum": 1, "description": "First sequence in a consecutive range of canceled refreshes ending immediately before this frame. The next H264 frame resets prediction with an independent keyframe. Published motion frames cannot be skipped." },
         "canvas": { "$ref": "#/definitions/SurfaceSize", "description": "Original raster dimensions. Native-size H264 rounds each dimension up to an even number with a minimum of 16, pads the bottom and right edges, and crops decoded output to this canvas." },
         "offset": { "type": "integer", "minimum": 0, "maximum": 573440, "multipleOf": 16384, "description": "Refresh transport chunk byte offset. Only with refresh=true, format=h264 and total. The first chunk starts at zero; chunks are ordered." },
-        "total": { "type": "integer", "minimum": 1, "maximum": 589824, "description": "Whole encoded refresh size. Each chunk contains exactly min(16384,total-offset) decoded bytes, with constant frame metadata." }
+        "total": { "type": "integer", "minimum": 1, "maximum": 589824, "description": "Whole encoded refresh size. Each chunk contains exactly min(16384,total-offset) decoded bytes, with constant frame metadata." },
+        "failed": { "$ref": "#/definitions/SurfaceFailed" }
       }, "additionalProperties": false,
       "description": "Private in-memory surface frame. JPEG and explicit PNG retain full images up to 16 MiB. Native h264 streams measure the first three decoded motion acknowledgements, then use one full-size quality-0.8 JPEG encode on fast links or bounded predicted ESV1 video on constrained links, regardless of topology. H264 motion is bounded to 48 KiB. After one second without input or a change to more than 1% of consecutive-capture pixels, a stream may send one native-size high-quality H264 refresh bounded to 576 KiB. Small later changes predict from that sharp reference. Large active input resumes warm motion with an independent keyframe. Periodic keyframe scheduling is disabled. Every sharp IDR uses refresh transport and never retries at motion quality. Cumulative changes beyond 1% rearm settling. Real-page RGB gates are in docs/testing.md. Refresh uses ordered 16 KiB chunks with one outstanding chunk. Each validated surface.progress receipt releases at most one next chunk, never frame credit. Chunks share one frame sequence and metadata and assemble into one complete ESV1 packet before decoding. They are not images or pixel regions. surface.ack follows complete decode and presentation. Input cancels refresh without waiting. The next frame declares the canceled range and independently resets prediction. Source writers skip untouched canceled refresh lines. Easld removes only queued same-board and same-stream refresh chunks in that range. Partial lines finish intact. No published motion reference is skipped. Decode failure or any other sequence gap requires a fresh stream without input replay."
+    },
+    "SurfaceFailed": {
+      "type": "object", "required": ["url", "reason"],
+      "properties": {
+        "url": { "type": "string", "description": "The address, without its query, fragment and userinfo: a sign-in code stays on the drawing machine." },
+        "reason": { "type": "string", "description": "A few lower-case words, such as `connection refused`. Empty until the browser says why." },
+        "retry": { "type": "integer", "minimum": 0, "description": "Whole seconds from the failure until the host tries again by itself. Absent: it does not, or only once the server answers." }
+      }, "additionalProperties": false,
+      "description": "The page's last load failed. It is on every frame while that holds, and a change of it sends a frame at once, also with the same picture, which may still be the page before. Absent: the page is fine, or the host is too old to say."
     },
     "SurfaceFile": {
       "type": "object", "required": ["name", "type", "data"],
