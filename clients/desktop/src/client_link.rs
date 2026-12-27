@@ -573,7 +573,7 @@ impl Worker {
                     "client.attach",
                     Attach {
                         version: SCHEMA_VERSION,
-                        // `easld` only logs it.
+                        // By this name `easld` knows that calls are taken up in the order they come.
                         schema: concat!("easl-desktop ", env!("CARGO_PKG_VERSION")),
                         app: env!("CARGO_PKG_VERSION"),
                         host: &host,

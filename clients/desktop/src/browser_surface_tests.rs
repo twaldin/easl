@@ -63,7 +63,10 @@ impl Peer {
             result["scrollGestures"] = json!(gestures);
         }
         self.reply(open, result).await;
-        self.ack(0).await
+        let first = self.ack(0).await;
+        let second = self.ack(0).await;
+        self.reply(second, json!({})).await;
+        first
     }
 
     async fn ack(&mut self, seq: u64) -> Value {
@@ -255,6 +258,57 @@ async fn input(peer: &mut Peer, start: u64, count: usize) -> Value {
     call
 }
 
+/// As many batches as may wait for their answers, of one event each.
+async fn unanswered(peer: &mut Peer, send: &Sender<Input>) -> VecDeque<Value> {
+    let mut calls = VecDeque::new();
+    for seq in 1..=MAX_UNANSWERED {
+        send.try_send(Input::Event(json!({"kind": "text", "text": seq.to_string()}))).unwrap();
+        calls.push_back(input(peer, seq as u64, 1).await);
+    }
+    calls
+}
+
+#[test]
+fn a_click_goes_at_once_and_after_the_moves_before_it() {
+    exercise(|mut peer, send, output| async move {
+        let zero = peer.open(&output).await;
+        peer.reply(zero, json!({})).await;
+        let mouse = |action: &str, x: u64| json!({"kind":"mouse", "action":action, "x":x, "y":0, "clicks":1, "mods":0});
+        let put = |event| send.try_send(Input::Event(event)).unwrap();
+        put(mouse("move", 1));
+        let moved = peer.call("surface.input").await;
+        put(mouse("move", 2));
+        put(mouse("move", 3));
+        while !send.is_empty() {
+            future::yield_now().await;
+        }
+        put(mouse("down", 3));
+        let xs = |call: &Value| call["params"]["events"].as_array().unwrap().iter()
+            .map(|event| (event["seq"].as_u64().unwrap(), event["action"].as_str().unwrap().to_owned(), event["x"].as_u64().unwrap()))
+            .collect::<Vec<_>>();
+        let down = peer.call("surface.input").await;
+        assert_eq!(xs(&down), [(2, "move".into(), 2), (3, "move".into(), 3), (4, "down".into(), 3)], "the moves were not held for it");
+        put(mouse("up", 3));
+        let up = peer.call("surface.input").await;
+        assert_eq!(xs(&up), [(5, "up".into(), 3)]);
+
+        // Moves alone wait for all of it.
+        put(mouse("move", 4));
+        for (call, accepted) in [(moved, 1), (down, 3)] {
+            peer.reply(call, json!({"accepted": accepted})).await;
+        }
+        put(mouse("move", 5));
+        while !send.is_empty() {
+            future::yield_now().await;
+        }
+        peer.reply(up, json!({"accepted": 1})).await;
+        let moved = peer.call("surface.input").await;
+        assert_eq!(xs(&moved), [(6, "move".into(), 4), (7, "move".into(), 5)]);
+        send.close();
+        peer.stop().await;
+    }).unwrap();
+}
+
 #[test]
 fn direct_frame_waits_for_paint_and_input_is_batched_in_order() {
     exercise(|mut peer, send, pictures| async move {
@@ -264,21 +318,20 @@ fn direct_frame_waits_for_paint_and_input_is_batched_in_order() {
         assert_eq!(picture.size, [80.0, 40.0]);
         let pixel = &picture.image.as_bytes(0).unwrap()[..4];
         assert!(pixel[0] < 50 && pixel[2] > 180);
-        send.try_send(Input::Event(json!({"seq": 900, "kind": "text", "text": "1"})))
-            .unwrap();
-        let first = input(&mut peer, 1, 1).await;
+        let mut sent = unanswered(&mut peer, &send).await;
         peer.reply(zero, json!({})).await;
         picture.painted.send(true).await.unwrap();
         let ack = peer.ack(1).await;
-        for seq in 2..=130 {
-            send.try_send(Input::Event(json!({"kind": "text", "text": seq.to_string()})))
+        // However much comes meanwhile waits for one of them.
+        for seq in 5..=133 {
+            send.try_send(Input::Event(json!({"seq": 900, "kind": "text", "text": seq.to_string()})))
                 .unwrap();
         }
-        peer.reply(first, json!({"accepted": 1})).await;
+        peer.reply(sent.pop_front().unwrap(), json!({"accepted": 1})).await;
         peer.reply(ack, json!({})).await;
-        let full = input(&mut peer, 2, 128).await;
+        let full = input(&mut peer, 5, 128).await;
         peer.reply(full, json!({"accepted": 128})).await;
-        let last = input(&mut peer, 130, 1).await;
+        let last = input(&mut peer, 133, 1).await;
         send.try_send(Input::Event(json!({"kind": "text", "text": "never send"})))
             .unwrap();
         send.close();
@@ -286,6 +339,39 @@ fn direct_frame_waits_for_paint_and_input_is_batched_in_order() {
         peer.stop().await;
     })
     .unwrap();
+}
+
+#[test]
+fn a_second_frame_waits_for_the_first_to_be_painted_and_a_third_is_too_many() {
+    let error = exercise(|mut peer, _send, pictures| async move {
+        let zero = peer.open(&pictures).await;
+        peer.reply(zero, json!({})).await;
+        peer.frame(jpeg(1)).await;
+        peer.frame(png(2)).await;
+        let first = picture(&pictures).await;
+        assert_eq!(first.image.size(0).width, DevicePixels(8));
+        // It has read the second one, or it would not answer this.
+        peer.dialog("unknown", "unknown", None).await;
+        let dismissed = peer.answer("unknown", false, None).await;
+        peer.reply(dismissed, json!({})).await;
+        assert!(pictures.is_empty(), "a picture took the place of one that was not painted yet");
+        first.painted.send(true).await.unwrap();
+        let ack = peer.ack(1).await;
+        peer.reply(ack, json!({})).await;
+        let second = picture(&pictures).await;
+        assert_eq!(second.image.size(0).width, DevicePixels(1));
+        peer.frame(png(3)).await;
+        second.painted.send(true).await.unwrap();
+        let ack = peer.ack(2).await;
+        peer.reply(ack, json!({})).await;
+        let _third = picture(&pictures).await;
+        peer.frame(png(4)).await;
+        peer.frame(png(5)).await;
+        let stop = peer.stopping(&pictures).await;
+        peer.reply(stop, json!({"stopped": true})).await;
+        peer.eof().await;
+    }).unwrap_err();
+    assert!(matches!(error, TransportError::InvalidReply(_)), "{error}");
 }
 
 #[test]
@@ -417,8 +503,7 @@ fn closing_with_a_full_batch_stops_even_without_the_outstanding_input_reply() {
     exercise(|mut peer, send, pictures| async move {
         let zero = peer.open(&pictures).await;
         peer.reply(zero, json!({})).await;
-        send.try_send(Input::Event(json!({"kind":"text", "text":"1"}))).unwrap();
-        let _unanswered = input(&mut peer, 1, 1).await;
+        let _sent = unanswered(&mut peer, &send).await;
         for _ in 0..MAX_INPUT {
             send.try_send(Input::Event(json!({"kind":"text", "text":"never send"}))).unwrap();
         }
@@ -550,9 +635,9 @@ fn scroll_end_pair_stays_adjacent_at_the_wire_batch_boundary() {
             let open = peer.open_with(capability).await;
             peer.reply(open, json!({})).await;
             assert!(matches!(output.recv().await, Ok(Output::ScrollGestures(_))));
-            send.try_send(Input::Event(json!({"kind":"text", "text":"1"}))).unwrap();
-            let inflight = input(&mut peer, 1, 1).await;
-            for seq in 2..=MAX_INPUT {
+            let mut sent = unanswered(&mut peer, &send).await;
+            let last = MAX_UNANSWERED + MAX_INPUT - 1;
+            for seq in MAX_UNANSWERED + 1..=last {
                 send.try_send(Input::Event(json!({"kind":"text", "text":seq.to_string()}))).unwrap();
             }
             let pair = [(4, -3), (8, 0)].map(|(phase, dy)| json!({
@@ -562,19 +647,19 @@ fn scroll_end_pair_stays_adjacent_at_the_wire_batch_boundary() {
             send.try_send(Input::ScrollEnd(pair.clone())).unwrap();
             send.try_send(Input::Event(json!({"kind":"text", "text":"after"}))).unwrap();
 
-            peer.reply(inflight, json!({"accepted":1})).await;
-            let prefix = input(&mut peer, 2, MAX_INPUT - 1).await;
+            peer.reply(sent.pop_front().unwrap(), json!({"accepted":1})).await;
+            let prefix = input(&mut peer, MAX_UNANSWERED as u64 + 1, MAX_INPUT - 1).await;
             peer.reply(prefix, json!({"accepted": MAX_INPUT - 1})).await;
             let end = peer.call("surface.input").await;
             let [motion, terminal] = pair.map(|mut event| {
-                event["seq"] = json!(MAX_INPUT + if event["phase"] == 4 { 1 } else { 2 });
+                event["seq"] = json!(last + if event["phase"] == 4 { 1 } else { 2 });
                 if capability.is_none() {
                     event.as_object_mut().unwrap().remove("gesture");
                 }
                 event
             });
             assert_eq!(end["params"], json!({"stream": STREAM, "events": [
-                motion, terminal, {"kind":"text", "text":"after", "seq":MAX_INPUT + 3}
+                motion, terminal, {"kind":"text", "text":"after", "seq":last + 3}
             ]}));
             peer.reply(end, json!({"accepted":3})).await;
             send.close();
@@ -588,9 +673,8 @@ fn dialog_answer_passes_a_blocked_input_reply_and_preserves_queued_input() {
     exercise(|mut peer, send, output| async move {
         let zero = peer.open(&output).await;
         peer.reply(zero, json!({})).await;
-        send.try_send(Input::Event(json!({"kind":"text", "text":"1"}))).unwrap();
-        let blocked = input(&mut peer, 1, 1).await;
-        for seq in 2..=129 {
+        let mut blocked = unanswered(&mut peer, &send).await;
+        for seq in 5..=132 {
             send.try_send(Input::Event(json!({"kind":"text", "text":seq.to_string()}))).unwrap();
         }
         while !send.is_empty() {
@@ -598,15 +682,15 @@ fn dialog_answer_passes_a_blocked_input_reply_and_preserves_queued_input() {
         }
         peer.dialog("dlg_alert", "alert", None).await;
         shown_dialog(&output, "dlg_alert", DialogKind::Alert).await;
-        send.try_send(Input::Event(json!({"kind":"text", "text":"130"}))).unwrap();
+        send.try_send(Input::Event(json!({"kind":"text", "text":"133"}))).unwrap();
         answer(&send, "dlg_stale", true, None);
         answer(&send, "dlg_alert", true, None);
         let reply = peer.answer("dlg_alert", true, None).await;
         peer.reply(reply, json!({})).await;
-        peer.reply(blocked, json!({"accepted": 1})).await;
-        let full = input(&mut peer, 2, 128).await;
+        peer.reply(blocked.pop_front().unwrap(), json!({"accepted": 1})).await;
+        let full = input(&mut peer, 5, 128).await;
         peer.reply(full, json!({"accepted": 128})).await;
-        let last = input(&mut peer, 130, 1).await;
+        let last = input(&mut peer, 133, 1).await;
         peer.reply(last, json!({"accepted": 1})).await;
         send.close();
         peer.stop().await;
@@ -620,8 +704,10 @@ fn dialog_scope_close_race_and_prompt_cancellation_keep_the_stream_usable() {
         peer.event("surface.dialog", BOARD, dialog_data("str_stale", "dlg_wrong", "alert")).await;
         peer.dialog("dlg_confirm", "confirm", None).await;
         peer.reply(open, json!({"stream": STREAM, "scrollGestures": true})).await;
-        let zero = peer.ack(0).await;
-        peer.reply(zero, json!({})).await;
+        for _ in 0..2 {
+            let zero = peer.ack(0).await;
+            peer.reply(zero, json!({})).await;
+        }
         assert!(matches!(output.recv().await, Ok(Output::ScrollGestures(true))));
         shown_dialog(&output, "dlg_confirm", DialogKind::Confirm).await;
         for (board, stream) in [("brd_other", STREAM), (BOARD, "str_stale")] {
