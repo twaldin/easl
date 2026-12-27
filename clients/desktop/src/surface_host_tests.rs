@@ -272,6 +272,20 @@ mod early {
         assert_eq!(viewer.taken()["params"]["type"], "mouseReleased");
     }
 
+    /// The browser keeps the order of what a mouse does, but not of that and a key.
+    #[test]
+    fn a_key_with_a_move_before_it_waits_for_the_moves_that_the_page_has_not_taken() {
+        let mut viewer = Viewer::new();
+        viewer.input(json!([mouse("move", 1)]));
+        let slow = viewer.taken();
+        viewer.input(json!([mouse("move", 2), {"kind": "text", "seq": 3, "text": "a"}]));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(viewer.queued.is_empty(), "the page was typed into before it had the move");
+        viewer.live.page.reply(&slow, json!({}));
+        assert_eq!(viewer.taken()["params"]["x"], 2.);
+        assert_eq!(viewer.taken()["method"], "Input.insertText");
+    }
+
     #[test]
     fn a_stroke_and_a_scroll_on_a_page_that_is_behind_lose_nothing() {
         for (first, rest) in [(mouse("down", 1), "drag"), (json!({"kind": "text", "seq": 1, "text": "a"}), "scroll")] {
@@ -329,6 +343,24 @@ mod early {
                 assert_eq!(viewer.frame(), "clicked");
             }
         }
+    }
+
+    /// A viewer ends a stream whose frames skip one.
+    #[test]
+    fn a_frame_does_not_go_out_before_a_large_one_from_another_thread() {
+        let mut viewer = Viewer::new();
+        viewer.shows(0);
+        viewer.shows(0);
+        let live = viewer.live.clone();
+        // It takes a while to write.
+        let large = std::thread::spawn(move || pages::draws(&live, 1, &"a".repeat(32 << 20)));
+        while viewer.sent() == 0 {
+            std::hint::spin_loop();
+        }
+        lock(&viewer.stream.flow).spare = Some(1);
+        pages::draws(&viewer.live, 2, "small");
+        large.join().unwrap();
+        assert_eq!([viewer.whole_frame(), viewer.whole_frame()].map(|frame| frame["seq"].clone()), [json!(1), json!(2)]);
     }
 
     /// Chrome's first frame of a page that was sized anew may be of the size before, scaled to fit. A viewer

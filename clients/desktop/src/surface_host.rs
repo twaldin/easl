@@ -141,9 +141,9 @@ impl Batch {
         self.last = last;
     }
 
-    /// Whether the user presses or lets go of a button in it, and nothing else goes before that.
+    /// Whether the user presses or lets go of a button in it, and does nothing but with the mouse.
     fn presses(&self) -> bool {
-        self.events[0]["kind"] == "mouse" && self.events.iter().any(acts)
+        self.events.iter().all(|event| event["kind"] == "mouse") && self.events.iter().any(acts)
     }
 
     /// Those of its events that are for the document in `live`, as it is when each one's turn comes.
@@ -428,7 +428,7 @@ impl Stream {
             loading: page.loading,
         };
         flow.page = Some(page);
-        drop(flow);
+        // While this holds the flow, as another thread may offer the next one already.
         self.link.event("surface.frame", self.link.board(), line);
     }
 
