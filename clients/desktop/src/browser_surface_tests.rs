@@ -447,9 +447,8 @@ fn what_was_typed_and_not_sent_yet_does_not_reach_a_page_that_did_not_load() {
     exercise(|mut peer, send, pictures| async move {
         let zero = peer.open(&pictures).await;
         peer.reply(zero, json!({})).await;
-        // The first batch has no answer yet, so what comes after it waits.
-        send.try_send(Input::Event(json!({"kind": "text", "text": "1"}))).unwrap();
-        let first = input(&mut peer, 1, 1).await;
+        // As many batches as may go have no answer yet, so what comes after them waits.
+        let first = unanswered(&mut peer, &send).await;
         let (clipboard, read) = smol::channel::bounded::<()>(1);
         let up = |code| json!({"kind": "key", "action": "up", "code": code});
         let (cancel, stop) = (json!({"kind": "compose", "text": "", "start": 0, "length": 0}), json!({"kind": "command", "name": "stop"}));
@@ -488,7 +487,9 @@ fn what_was_typed_and_not_sent_yet_does_not_reach_a_page_that_did_not_load() {
         peer.reply(shown, json!({})).await;
         let _ = clipboard.try_send(());
         send.try_send(Input::Event(stop.clone())).unwrap();
-        peer.reply(first, json!({"accepted": 1})).await;
+        for call in first {
+            peer.reply(call, json!({"accepted": 1})).await;
+        }
         let mut sent = Vec::new();
         while sent.last().is_none_or(|event: &Value| event["name"] != "stop") {
             let call = peer.call("surface.input").await;
@@ -682,9 +683,11 @@ fn the_next_page_opens_over_the_connection_of_the_one_before() {
         let open = peer.call("surface.stream").await;
         peer.frame(png(1)).await;
         peer.reply(open, json!({"stream": "str_second", "size": {"w": 80, "h": 40}, "scale": 1.5})).await;
-        let zero = peer.call("surface.ack").await;
-        assert_eq!(zero["params"], json!({"stream": "str_second", "frame": 0}));
-        peer.reply(zero, json!({})).await;
+        for _ in 0..2 {
+            let zero = peer.call("surface.ack").await;
+            assert_eq!(zero["params"], json!({"stream": "str_second", "frame": 0}));
+            peer.reply(zero, json!({})).await;
+        }
         assert!(matches!(shown.recv().await, Ok(Output::ScrollGestures(false))));
         peer.left(input, done).await;
         assert!(shown.recv().await.is_err(), "a page shows the picture of another");
