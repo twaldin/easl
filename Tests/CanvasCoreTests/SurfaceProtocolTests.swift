@@ -90,13 +90,25 @@ struct SurfaceProtocolTests {
         for (address, bare) in [
             ("http://localhost:54545/callback?code=secret&state=secret#secret", "http://localhost:54545/callback"),
             ("https://secret:secret@example.com:8443?code=secret", "https://example.com:8443"),
-            ("file:///srv/plan.html?secret", "file:///srv/plan.html"),
+            ("file:///Users/secret/plan%201.html?secret", "file:///plan%201.html"),
             ("data:text/html,secret", "data:"),
+            ("data:text/plain;base64,bad://secret", "data:"),
+            ("data://secret/secret", "data:"),
+            ("blob:https://example.com/secret", "blob:"),
         ] {
             let sent = frame(try failure(address))
             #expect(sent.failed?.url == bare)
             #expect(sent.json["failed"]?["reason"] == "connection refused")
             #expect(SurfaceEvent.Frame(sent.json) == sent)
+        }
+    }
+
+    @Test func onlyKnownWordsLeaveTheDrawingMachine() throws {
+        let url = try #require(URL(string: "http://localhost:3000/"))
+        for (code, reason) in [(NSURLErrorTimedOut, "timed out"), (NSURLErrorHTTPTooManyRedirects, "did not load")] {
+            let failure = try #require(BrowserLoadFailure(url: url, domain: NSURLErrorDomain, code: code,
+                                                          description: "Can't open /Users/secret/plan.html", attempt: 1))
+            #expect(SurfaceEvent.Failed(failure).reason == reason)
         }
     }
 

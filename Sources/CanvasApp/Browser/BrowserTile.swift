@@ -767,6 +767,8 @@ final class BrowserTile: NSView, TileContent {
     private func retryFailedLoad(restart: Bool) {
         guard let failure = loadFailure else { return }
         if restart { failedInRow = 0 }
+        // Someone's Retry is on its way already, and a sign-in code works once.
+        guard webView?.isLoading != true else { return }
         retryTask?.cancel()
         retryTask = nil
         failureView.showRetrying()

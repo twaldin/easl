@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import WebKit
 import CanvasCore
 
@@ -173,6 +174,8 @@ private enum BrowserInitialAdmission {
         var viewerWindow: CanvasWindow?
         var streams: [(id: String, connection: SocketServer.Connection)] = []
         var wheels: [Wheel] = []
+        /// What viewers did in the page and with it, without where their pointer and their keys are.
+        var inputs: [String] = []
         var errors: [String] = []
         var advertised: [Bool?] = []
         var acknowledgements = 0
@@ -239,6 +242,9 @@ private enum BrowserInitialAdmission {
             if reply?["ok"]?.bool == true {
                 if method == "surface.ack" { acknowledgements += 1 }
                 if method == "surface.input", let stream = request["params"]?["stream"]?.string {
+                    for event in events where event["kind"]?.string != "focus" && event["action"]?.string != "move" {
+                        inputs.append(["kind", "action", "name", "text"].compactMap { event[$0]?.string }.joined(separator: " "))
+                    }
                     for event in events where event["kind"]?.string == "scroll" {
                         wheels.append(Wheel(stream: stream, gesture: event["gesture"]?.int))
                     }
@@ -377,10 +383,101 @@ private enum BrowserInitialAdmission {
             try expect(window.contentView?.hitTest(point) !== tile, "nothing in the picture of the page before can be clicked")
             hostTile.load(page.absoluteString)
         }
-        try await until("the viewer must show the page again") { notice.isHidden }
+        try await until("the viewer must show the page again") {
+            guard let web = hostTile.webView, notice.isHidden else { return false }
+            return await pageMatches(web, "document.querySelector('button') !== null")
+        }
+
+        func key(_ type: NSEvent.EventType, _ text: String, _ code: UInt16, _ mods: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: mods, timestamp: ProcessInfo.processInfo.systemUptime,
+                             windowNumber: window.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
+                             isARepeat: false, keyCode: code)!
+        }
+        func button(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: tile.convert(NSPoint(x: 150, y: tile.headerHeight + 300), to: nil), modifierFlags: [],
+                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                               eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        let none = NSRange(location: NSNotFound, length: 0)
+        fixture.inputs.removeAll()
+        tile.mouseDown(with: button(.leftMouseDown))
+        tile.keyDown(with: key(.keyDown, "a", 0))
+        tile.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+        let held = ["mouse down", "key down", "compose か"]
+        try await until("the page must get what is typed in it") { fixture.inputs.count >= held.count }
+        _ = await pageMatches(hostTile.webView!, "document.querySelector('button').click(); true")
+        try await until("the page must hear that everything held was let go") { fixture.inputs.count >= held.count + 3 }
+        try expect(fixture.inputs == held + ["compose ", "mouse up", "key up"], "the page got \(fixture.inputs)")
+
+        fixture.inputs.removeAll()
+        let copied = NSPasteboard.general.string(forType: .string)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("pasted", forType: .string)
+        tile.mouseUp(with: button(.leftMouseUp))
+        tile.keyUp(with: key(.keyUp, "a", 0))
+        tile.keyDown(with: key(.keyDown, "b", 11))
+        tile.keyUp(with: key(.keyUp, "b", 11))
+        tile.insertText("c", replacementRange: none)
+        tile.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0), replacementRange: none)
+        tile.paste(nil)
+        NSPasteboard.general.clearContents()
+        if let copied { NSPasteboard.general.setString(copied, forType: .string) }
+        tile.keyDown(with: key(.keyDown, ".", 47, .command))
+        try await until("Stop must still reach the page") { fixture.inputs.last == "command stop" }
+        try expect(fixture.inputs == ["command stop"], "a page that nobody sees got \(fixture.inputs)")
+        try expect(!tile.hasMarkedText(), "nothing is composed in a page that nobody sees")
+
+        let slow = try SlowServer(port: closed)
+        defer { slow.stop() }
+        notice.onRetry?()
+        try await until("the page must be asked for again") { slow.asked > 0 }
+        notice.onRetry?()
+        try await until("both Retries must reach the page") { fixture.inputs.filter { $0 == "command reload" }.count == 2 }
+        try await Task.sleep(for: .milliseconds(500))
+        try expect(slow.asked == 1, "a sign-in code was used \(slow.asked) times")
+
         try expect(fixture.errors.isEmpty, "real surface transport must have no protocol errors: \(fixture.errors)")
+        try expect(!notice.isHidden, "the message stays while the page is tried again")
+        tile.update(fixture.board.create(type: .browser, props: .object(["url": .string(page.absoluteString)]),
+                                         frame: Frame(x: 650, y: 30, w: 200, h: 200)))
+        let address = tile.subviews.compactMap { $0 as? BrowserChrome }.first?.subviews.compactMap { $0 as? NSTextField }.first { $0.isEditable }
+        try expect(notice.isHidden && address?.stringValue == page.absoluteString,
+                   "another page keeps the message of the one before, at \(address?.stringValue ?? "no address")")
         waits.sort()
         print("PASS failed-load: click to notice in the viewer, ms: median \(Int(waits[5])), worst \(Int(waits[9])), n \(waits.count)")
+    }
+
+    /// Takes requests for a page and never answers.
+    @MainActor
+    private final class SlowServer {
+        private(set) var asked = 0
+        private let listener: NWListener
+        private var connections: [NWConnection] = []
+
+        init(port: UInt16) throws {
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
+            listener = try NWListener(using: parameters)
+            listener.newConnectionHandler = { [weak self] connection in
+                MainActor.assumeIsolated { self?.take(connection) }
+            }
+            listener.start(queue: .main)
+        }
+
+        private func take(_ connection: NWConnection) {
+            connections.append(connection)
+            connection.start(queue: .main)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+                let asks = data?.starts(with: Data("GET /callback".utf8)) == true
+                MainActor.assumeIsolated { if asks { self?.asked += 1 } }
+            }
+        }
+
+        func stop() {
+            listener.cancel()
+            connections.forEach { $0.cancel() }
+        }
     }
 
     /// A port of this machine that was free a moment ago.

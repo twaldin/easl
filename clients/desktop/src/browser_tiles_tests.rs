@@ -336,3 +336,53 @@ fn a_streamed_page_that_did_not_load_says_so_in_place_of_the_page_before() {
         }).unwrap();
     });
 }
+
+#[test]
+fn what_is_typed_while_a_message_hides_the_page_does_not_reach_it() {
+    with_page(|cx, handle, events| {
+        handle.update(cx, |viewer, window, cx| {
+            let at = point(px(20.), px(120.));
+            let key = |stroke: &'static str| KeyDownEvent {
+                native_key_code: None, keystroke: Keystroke::parse(stroke).unwrap(), is_held: false, prefer_character_input: false,
+            };
+            let up = MouseUpEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1 };
+            let sent = || std::iter::from_fn(|| events.try_recv().ok()).map(|input| {
+                let Input::Event(event) = input else { panic!("the page was pasted into or copied from") };
+                let said = ["kind", "action", "name", "text"].map(|field| event[field].as_str().unwrap_or_default());
+                said.join(" ").trim().to_owned()
+            }).collect::<Vec<_>>();
+            let shows = |viewer: &mut Viewer, trouble: Option<&str>, window: &mut Window, cx: &mut Context<Viewer>| {
+                let trouble = trouble.map(str::to_owned);
+                viewer.browser_output(0, Output::Page(PageState { trouble, ..Default::default() }), window, cx);
+            };
+
+            assert!(viewer.browser_press(&press(MouseButton::Left, at)));
+            viewer.browser_page_key(1, &key("a"), false, cx);
+            viewer.browsers.compose("n", 0, 1);
+            assert_eq!(sent(), ["mouse down", "key down", "compose   n"]);
+
+            shows(viewer, Some(""), window, cx);
+            assert_eq!(sent(), ["compose", "key up", "mouse up"], "the page keeps what was held");
+            shows(viewer, Some("connection refused"), window, cx);
+            viewer.browsers.fallback_release(Some(1), "a");
+            viewer.browser_release(&up, cx);
+            for stroke in ["b", "enter", "space", "ctrl-c", "ctrl-v"] {
+                viewer.browser_page_key(1, &key(stroke), false, cx);
+                viewer.browsers.fallback_release(Some(1), &key(stroke).keystroke.key);
+            }
+            viewer.browsers.compose("n", 0, 1);
+            assert_eq!(viewer.browsers.composing(), 0);
+            viewer.browsers.composed(0, json!({"kind": "text", "text": "ni"}));
+            assert_eq!(sent(), [""; 0], "a page that nobody sees was typed into");
+
+            let object = viewer.scene.as_ref().unwrap().object("obj_page").unwrap().clone();
+            viewer.browsers.retry_tile(&object);
+            viewer.browsers.halt(&object);
+            assert_eq!(sent(), ["command  reload", "command  stop"]);
+
+            shows(viewer, None, window, cx);
+            viewer.browser_page_key(1, &key("b"), false, cx);
+            assert_eq!(sent(), ["key down"], "the page is back and takes no key");
+        }).unwrap();
+    });
+}

@@ -401,7 +401,8 @@ public enum SurfaceEvent {
     /// A page that didn't load (`BrowserLoadFailure`), as the viewers of its stream are told: the
     /// picture they have may still be the page before.
     public struct Failed: Sendable, Equatable {
-        /// Without its query, fragment and user: a sign-in code stays on the drawing machine.
+        /// A web address without its query, fragment and user, the name of a file, and of any other
+        /// address its scheme: a sign-in code stays on the drawing machine.
         public let url: String
         public let reason: String
         /// Whole seconds from the failure until the host tries again by itself.
@@ -412,14 +413,15 @@ public enum SurfaceEvent {
         }
 
         public init(_ failure: BrowserLoadFailure) {
-            let url = failure.url
-            // One without a host, such as a data: URL, is all content.
-            var bare = url.isFileURL || url.host != nil ? URLComponents(url: url, resolvingAgainstBaseURL: true) : nil
+            let url = failure.url, scheme = url.scheme?.lowercased() ?? ""
+            var bare = ["http", "https"].contains(scheme) && url.host != nil ? URLComponents(url: url, resolvingAgainstBaseURL: true) : nil
             bare?.query = nil
             bare?.fragment = nil
             bare?.user = nil
             bare?.password = nil
-            self.init(url: bare?.string ?? "\(url.scheme ?? ""):", reason: failure.reason, retry: failure.retryDelay.map { Int($0) })
+            // A data: URL is all content.
+            let said = url.isFileURL ? URL(fileURLWithPath: "/\(url.lastPathComponent)", isDirectory: false).absoluteString : bare?.string ?? "\(scheme):"
+            self.init(url: said, reason: failure.isKnown ? failure.reason : "did not load", retry: failure.retryDelay.map { Int($0) })
         }
 
         var json: JSONValue {

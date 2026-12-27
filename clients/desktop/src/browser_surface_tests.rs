@@ -333,11 +333,74 @@ fn a_sign_in_code_stays_on_the_machine_that_draws_the_page() {
         ("https://secret:secret@example.com:8443?code=secret", "https://example.com:8443"),
         ("https://example.com/a@b/#secret", "https://example.com/a@b/"),
         ("http://[::1]:3000/", "http://[::1]:3000/"),
-        ("file:///srv/plan.html?secret", "file:///srv/plan.html"),
+        ("file:///home/secret/plan.html?secret", "file:///plan.html"),
+        ("file:///home/secret/plans/", "file:///plans"),
         ("data:text/html,secret", "data:"),
+        ("data:text/plain;base64,bad://secret", "data:"),
+        ("data://secret/secret", "data:"),
+        ("blob:https://example.com/secret", "blob:"),
     ] {
-        assert_eq!(Failed::new(url, String::new()).url, bare);
+        assert_eq!(Failed::new(url, "").url, bare);
     }
+}
+
+#[test]
+fn only_known_words_leave_the_machine_that_draws_the_page() {
+    for known in ["", "connection refused", "timed out", ELSEWHERE] {
+        assert_eq!(Failed::new("http://localhost/", known).reason, known);
+    }
+    for own in ["Warning: Identity file /home/secret/.ssh/key not accessible", "too many redirects"] {
+        assert_eq!(Failed::new("http://localhost/", own).reason, "did not load");
+    }
+}
+
+#[test]
+fn what_was_typed_and_not_sent_yet_does_not_reach_a_page_that_did_not_load() {
+    exercise(|mut peer, send, pictures| async move {
+        let zero = peer.open(&pictures).await;
+        peer.reply(zero, json!({})).await;
+        // The first batch has no answer yet, so what comes after it waits.
+        send.try_send(Input::Event(json!({"kind": "text", "text": "1"}))).unwrap();
+        let first = input(&mut peer, 1, 1).await;
+        let (clipboard, read) = smol::channel::bounded::<()>(1);
+        let (up, stop) = (json!({"kind": "key", "action": "up", "code": 0}), json!({"kind": "command", "name": "stop"}));
+        for event in [
+            Input::Event(json!({"kind": "key", "action": "down", "code": 0})),
+            Input::Event(json!({"kind": "text", "text": "typed"})),
+            Input::Event(up.clone()),
+            Input::Paste(Box::pin(async move {
+                let _ = read.recv().await;
+                Some(Clip { text: Some("pasted".into()), ..Clip::default() })
+            })),
+        ] {
+            send.try_send(event).unwrap();
+        }
+        while !send.is_empty() {
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        let mut frame = png(1);
+        frame["failed"] = json!({"url": "http://localhost:54545/callback", "reason": "connection refused"});
+        peer.frame(frame).await;
+        picture(&pictures).await.painted.send(true).await.unwrap();
+        let shown = peer.call("surface.ack").await;
+        peer.reply(shown, json!({})).await;
+        let _ = clipboard.try_send(());
+        send.try_send(Input::Event(stop.clone())).unwrap();
+        peer.reply(first, json!({"accepted": 1})).await;
+        let mut sent = Vec::new();
+        while sent.last().is_none_or(|event: &Value| event["kind"] != "command") {
+            let call = peer.call("surface.input").await;
+            let events = call["params"]["events"].as_array().unwrap().clone();
+            peer.reply(call, json!({"accepted": events.len()})).await;
+            sent.extend(events);
+        }
+        for event in &mut sent {
+            event.as_object_mut().unwrap().remove("seq");
+        }
+        assert_eq!(sent, [up, stop]);
+        send.close();
+        peer.stop().await;
+    }).unwrap();
 }
 
 #[test]

@@ -495,7 +495,8 @@ The real Unix-socket viewer regression covers absent/false gesture advertisement
 legacy input, stale gesture and stream replies, and current-answer board fallback.
 It runs WebKit and the actual remote tile through the native application event loop.
 `failed-load` streams a page that goes by script to a port where nobody listens, ten times,
-and prints how long the viewer takes to say so:
+and prints how long the viewer takes to say so. It then holds input as the message comes, types and
+pastes behind it, presses Retry twice, and gives the viewer's tile another page:
 
 ```sh
 python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --case remote-wheel

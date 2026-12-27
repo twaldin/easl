@@ -10,6 +10,8 @@ public struct BrowserLoadFailure: Equatable, Sendable {
     public let url: URL
     /// What went wrong, in a few lowercase words ("connection refused").
     public let reason: String
+    /// Whether `reason` is one of the words below. The system's own text may hold a path or an address.
+    let isKnown: Bool
     /// Failed loads of this address in a row, this one included (1 for the first).
     public let attempt: Int
     let retries: Bool
@@ -24,7 +26,7 @@ public struct BrowserLoadFailure: Equatable, Sendable {
     /// response the page handed to a download, a policy decision.
     public init?(url: URL, domain: String, code: Int, description: String, attempt: Int) {
         let reason: String
-        var transient = false
+        var transient = false, known = true
         switch (domain, code) {
         case (NSURLErrorDomain, NSURLErrorCancelled): return nil
         // WebKit: "frame load interrupted" (a download or a policy change), plug-in handled.
@@ -49,11 +51,13 @@ public struct BrowserLoadFailure: Equatable, Sendable {
              (NSURLErrorDomain, NSURLErrorServerCertificateNotYetValid):
             reason = "secure connection failed"
         default:
+            known = false
             let text = description.trimmingCharacters(in: CharacterSet(charactersIn: ". ").union(.whitespacesAndNewlines))
             reason = text.isEmpty ? "error \(code)" : text.prefix(1).lowercased() + text.dropFirst()
         }
         self.url = url
         self.reason = reason
+        isKnown = known
         self.attempt = attempt
         retries = transient && Self.isLocal(url)
     }

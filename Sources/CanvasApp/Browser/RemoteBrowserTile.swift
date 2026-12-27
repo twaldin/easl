@@ -345,6 +345,12 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         mouseIsDown = false
         keysDown.removeAll()
         focusSent = false
+        if failed != nil {
+            // Its Retry was for the page of that stream, and so is the picture that it hides.
+            show(nil, loading: false)
+            image = nil
+            picture.image = nil
+        }
         wakeInput()
     }
 
@@ -675,9 +681,25 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
             failureView.show(failed.headline(on: machine), failed.detail(loading: loading), address: failed.url)
         }
         guard failed != self.failed else { return }
+        if self.failed == nil { releasePage() }
         self.failed = failed
         failureView.isHidden = failed == nil
         if !chrome.isEditing { chrome.setAddress(failed?.url ?? object.props["url"]?.string ?? "") }
+    }
+
+    /// Lets go of what is held in the page, which a message is about to hide. What was typed or pasted
+    /// and has not left yet was for that page, and goes nowhere.
+    private func releasePage() {
+        outbound.removeAll {
+            if case .key(.up, _, _, _, _, _) = $0.event { return false }
+            return $0.event.isTyped
+        }
+        if marked != nil {
+            marked = nil
+            inputContext?.discardMarkedText()
+            enqueue(.compose("", start: 0, length: 0))
+        }
+        heldEvents().forEach { enqueue($0) }
     }
 
     /// One sample per mouse-up. `input` is the delivered fence, not the input reply.
@@ -697,7 +719,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
 
     @discardableResult
     private func enqueue(_ event: SurfaceInput, preservingWheelBoundary: Bool = false) -> Int? {
-        guard streamID != nil else { return nil }
+        guard streamID != nil, failed == nil || !event.isTyped else { return nil }
         if decodingRefinement != nil || assemblingRefinement != nil {
             video = SurfaceVideoDecoder()
         }
@@ -844,7 +866,8 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         }
     }
 
-    private func releaseEvents() -> [JSONValue] {
+    /// What lets go of the button and the keys that are held in the page.
+    private func heldEvents() -> [SurfaceInput] {
         var events: [SurfaceInput] = []
         if mouseIsDown, let point = lastHost {
             events.append(.mouse(.up, x: point.x, y: point.y, clicks: 1, mods: 0))
@@ -852,9 +875,14 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         for code in keysDown.sorted() {
             events.append(.key(.up, code: Int(code), chars: "", plain: "", repeating: false, mods: 0))
         }
-        if focusSent { events.append(.focus(false)) }
         mouseIsDown = false
         keysDown.removeAll()
+        return events
+    }
+
+    private func releaseEvents() -> [JSONValue] {
+        var events = heldEvents()
+        if focusSent { events.append(.focus(false)) }
         focusSent = false
         return events.map { event in
             nextSeq += 1
@@ -1064,6 +1092,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
     }
 
     private func sendKey(_ action: SurfaceInput.KeyAction, _ event: NSEvent) {
+        guard failed == nil else { return }
         if action == .down {
             // insertText and doCommand can both run for one key. Send that down once.
             if sentKeyDown, keyDownEvent != nil { return }
@@ -1128,6 +1157,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         keyHandled = true
+        guard failed == nil else { return }
         let text = SurfaceWire.plain(string)
         guard !text.isEmpty else {
             marked = nil
@@ -1659,6 +1689,15 @@ private enum SurfaceInput {
     case focus(Bool)
     case command(Command, text: String?)
     case navigate(String)
+
+    /// Whether the user types or pastes it, or takes it from what the page has. Nothing of that is for a
+    /// page that a message hides.
+    var isTyped: Bool {
+        switch self {
+        case .key, .text, .compose, .unmark, .command(.copy, _), .command(.paste, _), .command(.selectAll, _): true
+        case .mouse, .scroll, .focus, .command, .navigate: false
+        }
+    }
 
     var readsSelection: Bool {
         if case .command(let name, _) = self { return name == .copy }

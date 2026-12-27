@@ -15,7 +15,7 @@ use super::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::browser_surface::{
-    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, Failed, Input, Output, PageState, Picture, SelectMenu,
+    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, ELSEWHERE, Failed, Input, Output, PageState, Picture, SelectMenu,
     SurfaceNotice, Take,
 };
 use easl_desktop::{
@@ -2546,7 +2546,7 @@ impl Live {
     /// The page that did not load, as other viewers are told of it.
     pub(super) fn failed(&self) -> Option<Failed> {
         let state = lock(&self.state);
-        Some(Failed::new(&state.url, state.failed.clone()?.unwrap_or_default()))
+        Some(Failed::new(&state.url, state.failed.as_ref()?.as_deref().unwrap_or_default()))
     }
 
     /// Why the page did not load.
@@ -3259,6 +3259,8 @@ impl Live {
                 lock(&self.state).navigating = 0;
                 self.tell();
             }
+            // Someone's Retry is on its way already, and a sign-in code works once.
+            Go::Reload if { let state = lock(&self.state); state.failed.is_some() && state.navigating != 0 } => {}
             Go::Reload => {
                 let went = self.going();
                 self.arrive(went, self.page.send("Page.reload", json!({})), None);
@@ -3837,9 +3839,6 @@ pub(super) fn server_of(url: &str) -> &str {
     let place = url.split("//").nth(1).and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or_default();
     place.rsplit('@').next().unwrap_or_default()
 }
-
-/// Why a file does not load that a board on another machine names.
-pub(super) const ELSEWHERE: &str = "the file is on another machine";
 
 /// The browser's name for why a page did not load, in a few words.
 fn failure_words(code: &str) -> String {

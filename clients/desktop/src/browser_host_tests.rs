@@ -180,6 +180,23 @@ fn the_board_is_not_told_where_a_page_went_that_did_not_load() {
 }
 
 #[test]
+fn a_second_retry_waits_for_the_first_one() {
+    let (_host, _tab, live, queued) = open();
+    let retried = || {
+        live.go(Go::Reload);
+        live.go(Go::Reload);
+        calls(&queued).iter().filter(|(method, _)| method == "Page.reload").count()
+    };
+    fails(&live, "http://localhost:54545/callback?code=secret");
+    calls(&queued);
+    assert_eq!(retried(), 1, "a sign-in code was used twice");
+    fails(&live, "http://localhost:54545/callback?code=secret");
+    assert_eq!(retried(), 1, "it is not tried again after it failed again");
+    go_to(&live, "http://localhost:54545/done");
+    assert_eq!(retried(), 2, "a page that is there loads as often as it is asked to");
+}
+
+#[test]
 fn only_a_local_middle_click_can_paste_the_desktops_selection() {
     let (_host, tab, live, _queued) = open();
     let outputs = local(&tab);

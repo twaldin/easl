@@ -1,7 +1,7 @@
 use super::board_picture::Lent;
 use super::board_tabs::BoardKey;
 use super::browser_dialog::PageDialog;
-use super::browser_host::{Ask, BrowserHost, ELSEWHERE, FileDrag, Go, INSTALLED, Live, Shape, Tile, server_of};
+use super::browser_host::{Ask, BrowserHost, FileDrag, Go, INSTALLED, Live, Shape, Tile, server_of};
 use super::browser_verbs::is_served_here;
 use super::canvas_edit::{ContentZoom, Replay};
 use super::tile_notice::{INSTALL, NEEDS_BROWSER, Notice, sentence};
@@ -11,7 +11,7 @@ use super::{
     BODY_ZOOM, CanvasHit, HIGHLIGHT, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
 };
 use crate::answering::typed_key;
-use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, Input, Output, PageState, Picture, stream};
+use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, ELSEWHERE, Input, Output, PageState, Picture, stream};
 use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
 use crate::palette::rgb;
 use gpui::{
@@ -997,9 +997,10 @@ impl Browsers {
     }
 
     pub(super) fn enqueue(&self, ticket: u64, event: Input) -> bool {
-        let Some(input) = self.active(ticket).and_then(|job| job.input.as_ref()) else {
+        let Some(job) = self.active(ticket).filter(|job| job.page.trouble.is_none() || !typed(&event)) else {
             return false;
         };
+        let Some(input) = &job.input else { return false };
         match input.try_send(event) {
             Ok(()) => true,
             Err(TrySendError::Full(Input::Event(event)))
@@ -1050,6 +1051,17 @@ impl Browsers {
                 self.send(ticket, up);
             }
             self.releases = releases;
+        }
+    }
+
+    /// Lets go of what is held in the page of `ticket`, which a message is about to hide.
+    fn release_page(&mut self, ticket: u64) {
+        if self.typing == Some(ticket) {
+            self.compose("", 0, 0);
+            self.release_page_keys();
+        }
+        if self.drag.as_ref().is_some_and(|drag| drag.target.ticket == ticket) {
+            self.release_page_drag();
         }
     }
 
@@ -1115,12 +1127,8 @@ impl Browsers {
     }
 
     pub(super) fn composed(&mut self, units: usize, event: Value) {
-        if let Some(ticket) = self.typing {
-            self.composing = units;
-            self.send(ticket, event);
-        } else {
-            self.composing = 0;
-        }
+        let sent = self.typing.is_some_and(|ticket| self.send(ticket, event));
+        self.composing = if sent { units } else { 0 };
     }
 
     /// The pointer is over the page of `over` now. Whether another one heard that it left.
@@ -1317,7 +1325,10 @@ impl Viewer {
             }
             Output::Page(page) => {
                 if job.page != page {
-                    job.page = page;
+                    if page.trouble.is_some() && job.page.trouble.is_none() {
+                        self.browsers.release_page(ticket);
+                    }
+                    self.browsers.jobs[slot].as_mut().unwrap().page = page;
                     self.browser_arrives(slot, window, cx);
                     self.browsers.keep(slot);
                     cx.notify();
@@ -2147,6 +2158,16 @@ pub(super) fn editing_shortcut(stroke: &Keystroke) -> bool {
         || clipboard_chord(stroke, macos).is_some()
         || page_replay(stroke, macos).is_some()
         || stroke.key == "a" && m.platform != m.control && !m.alt && !m.shift && !m.function
+}
+
+/// Whether the user typed or pasted `input`, or takes it out of the page. Nothing of that is for a page
+/// that a message hides.
+fn typed(input: &Input) -> bool {
+    match input {
+        Input::Event(event) => matches!(event["kind"].as_str(), Some("key" | "text" | "compose" | "unmark")),
+        Input::Copy(_) | Input::Cut | Input::Paste(_) | Input::PastePrimary { .. } => true,
+        Input::ScrollEnd(_) | Input::Answer(_) | Input::Ask { .. } => false,
+    }
 }
 
 fn page_key_down(stroke: &Keystroke, held: bool, macos: bool) -> Result<Option<Value>, ClipboardChord> {

@@ -105,6 +105,16 @@ pub struct PageState {
     pub trouble: Option<String>,
 }
 
+/// Why a page of a file does not load on a machine that does not have the file.
+pub const ELSEWHERE: &str = "the file is on another machine";
+
+/// What a frame says of why its page did not load. Empty: the browser has not said it yet. Any other
+/// text may hold a path or a name of the machine that draws the page.
+const REASONS: [&str; 9] = [
+    "", "connection refused", "connection lost", "timed out", "server not found", "offline", "file not found",
+    "secure connection failed", ELSEWHERE,
+];
+
 /// A page that did not load, as the frames of its stream tell. The picture may still be the page before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failed {
@@ -116,17 +126,22 @@ pub struct Failed {
 }
 
 impl Failed {
-    /// Without the user, the query and the fragment of `url`: a sign-in code stays on the machine that draws the page.
-    pub fn new(url: &str, reason: String) -> Self {
+    /// A web address without its user, query and fragment, the name of a file, and of any other address
+    /// its scheme: a sign-in code stays on the machine that draws the page.
+    pub fn new(url: &str, reason: &str) -> Self {
         let bare = url.split(['?', '#']).next().unwrap_or_default();
-        let url = if let Some((scheme, rest)) = bare.split_once("://") {
-            let (place, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            format!("{scheme}://{}{path}", place.rsplit('@').next().unwrap_or_default())
-        } else {
-            // One without a host, such as a data: address, is all content.
-            format!("{}:", bare.split(':').next().unwrap_or_default())
+        let (scheme, rest) = bare.split_once(':').unwrap_or_default();
+        let url = match (scheme, rest.strip_prefix("//")) {
+            ("http" | "https", Some(rest)) => {
+                let (place, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                format!("{scheme}://{}{path}", place.rsplit('@').next().unwrap_or_default())
+            }
+            ("file", _) => format!("file:///{}", rest.trim_end_matches('/').rsplit('/').next().unwrap_or_default()),
+            // A data: address is all content.
+            _ => format!("{scheme}:"),
         };
-        Self { url, reason, retry: None }
+        let reason = if REASONS.contains(&reason) { reason } else { "did not load" };
+        Self { url, reason: reason.into(), retry: None }
     }
 
     fn trouble(&self, loading: bool) -> String {
@@ -437,6 +452,16 @@ impl<'a> Inputs<'a> {
             Input::Answer(answer) => return Some(answer),
         }
         None
+    }
+
+    /// Drops what was typed or pasted and has not left yet: a message hides the page that it was for.
+    fn drop_typed(&mut self) {
+        self.paste = None;
+        self.batch.retain(|event| match event["kind"].as_str() {
+            Some("key") => event["action"] == "up",
+            Some("command") => event["name"] != "paste",
+            kind => !matches!(kind, Some("text" | "compose" | "unmark")),
+        });
     }
 
     fn batch_full(&self) -> bool {
@@ -1140,11 +1165,15 @@ impl<'a> Session<'a> {
                 Wake::Wire => {
                     // Parsing borrows the read buffer; reuse it after handling the message.
                     let line = std::mem::take(&mut wire.line);
+                    let hidden = self.failed.is_some();
                     let result = self
                         .message(Message::read(&line, board, self.scroll_gestures)?, wire, stream, output)
                         .await;
                     wire.line = line;
                     result?;
+                    if self.failed.is_some() && !hidden {
+                        input.drop_typed();
+                    }
                 }
                 Wake::Input(Some(answer)) => {
                     match self.dialogs.get(&answer.dialog) {
