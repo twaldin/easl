@@ -321,7 +321,7 @@ private enum BrowserCapture {
         var colour = 0
         func next() -> Int { colour = colour % 6 + 1; return colour }
         try await Task.sleep(for: .seconds(4))
-        _ = try await interval(mode, "unchanged", host, viewer, seconds: 60)
+        _ = try await interval(mode, "unchanged", host, viewer, seconds: 30)
         for _ in 0..<samples {
             try await host.script("mode = 'click'; 1")
             _ = try await change(mode, "click", host, viewer, colour: next()) { try await viewer.send(press) }
@@ -332,14 +332,18 @@ private enum BrowserCapture {
             _ = try await change(mode, "late800", host, viewer, colour: next()) { try await viewer.send(press) }
             try await Task.sleep(for: .milliseconds(Int.random(in: 300...900)))
         }
+        try await host.script("mode = 'click'; 1")
+        // After a pause long enough for the sharp refresh of the last picture.
         for _ in 0..<samples {
+            try await Task.sleep(for: .milliseconds(Int.random(in: 2500...3500)))
+            _ = try await change(mode, "clickQuiet", host, viewer, colour: next()) { try await viewer.send(press) }
             try await Task.sleep(for: .milliseconds(Int.random(in: 2500...3500)))
             _ = try await change(mode, "quiet", host, viewer, colour: next()) { try await host.script("apply(); 1") }
         }
         for name in ["canvas", "transform", "colour", "video"] {
             try await host.script("start('\(name)'); 1")
             try await Task.sleep(for: .seconds(1))
-            _ = try await interval(mode, name, host, viewer, seconds: 10)
+            _ = try await interval(mode, name, host, viewer, seconds: 5)
             try await host.script("stop(); 1")
             try await Task.sleep(for: .seconds(1))
         }
@@ -350,7 +354,7 @@ private enum BrowserCapture {
         _ = try await interval(mode, "scroll", host, viewer, seconds: 5)
         try await scrolling
         try await Task.sleep(for: .seconds(3))
-        _ = try await interval(mode, "unchangedAfter", host, viewer, seconds: 30)
+        _ = try await interval(mode, "unchangedAfter", host, viewer, seconds: 20)
         // Whether a click after a key press is ever reported as reached (`surface.frame`'s input).
         for name in ["clickFence", "clickFenceAfterKey"] {
             if name == "clickFenceAfterKey" {

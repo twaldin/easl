@@ -260,8 +260,6 @@ final class BrowserSurface {
 
     func add(_ stream: SurfaceStream) {
         streams.append(stream)
-        // It may ask for more pixels than the last picture has.
-        seen = nil
         watchPage()
     }
 
@@ -344,6 +342,13 @@ final class BrowserSurface {
         interval = Self.frameInterval
         asked = true
         pump()
+    }
+
+    /// Input reached the page: a look that waits goes now, to report it.
+    private func inputDelivered(_ seq: Int, by stream: SurfaceStream) {
+        stream.markDelivered(seq)
+        interval = Self.frameInterval
+        wake()
     }
 
     /// What tells a page that changed from one that didn't, without drawing it: WebKit changes a
@@ -430,7 +435,8 @@ final class BrowserSurface {
         let fitted = Self.fittedScale(for: size)
         let started = ProcessInfo.processInfo.systemUptime
         let mark = PageMark(webView)
-        let current = drawn.map { started < $0.at + Self.recheckInterval } ?? false
+        let scale = min(streams.lazy.map(\.scale).max() ?? 1, fitted)
+        let current = drawn.map { $0.scale >= scale && started < $0.at + Self.recheckInterval } ?? false
         var nextDelay = Self.idleInterval, paused = false
         var draws = !presented || mark == nil || mark != seen || !current
         if !draws, let mark, hasVideo(webView, marked: mark) {
@@ -441,7 +447,6 @@ final class BrowserSurface {
             if !draws { nextDelay = Self.mediaInterval }
         }
         if draws {
-            let scale = min(streams.lazy.map(\.scale).max() ?? 1, fitted)
             let configuration = WKSnapshotConfiguration()
             configuration.afterScreenUpdates = false
             configuration.snapshotWidth = NSNumber(value: Double(size.width * scale / window.backingScaleFactor))
@@ -451,7 +456,7 @@ final class BrowserSurface {
             picture += 1
             seen = mark
         }
-        guard let (pixels, scale, _) = drawn else { return idle() }
+        guard let (pixels, drawnScale, _) = drawn else { return idle() }
         let back = webView.canGoBack, forward = webView.canGoForward, loading = webView.isLoading
         var images: [Variant: Data] = [:]
         var active = false
@@ -459,7 +464,7 @@ final class BrowserSurface {
             guard !stream.closed, let seq = stream.next else { continue }
             let targetScale = min(stream.scale, fitted)
             let raster = SurfaceEvent.Frame.fittedPixels(width: pixels.width, height: pixels.height,
-                ratio: targetScale / scale, format: stream.captureFormat)
+                ratio: targetScale / drawnScale, format: stream.captureFormat)
             // A timeout is not evidence that WebKit presented the delivered input.
             let input = presented ? fence : stream.fence
             var frame = SurfaceEvent.Frame(stream: stream.id, seq: seq, input: input, size: size, scale: targetScale, format: stream.format,
@@ -514,8 +519,8 @@ final class BrowserSurface {
         interval = active ? Self.frameInterval : min(interval * 2, paused ? Self.idleInterval : nextDelay)
     }
 
-    /// A snapshot's pixels, in the page's colours: the conversion can take tens of milliseconds
-    /// on a wide-gamut display, so it doesn't run on the main thread.
+    /// A snapshot's pixels. Reading them can convert the whole picture's colours, which has held
+    /// up the main thread, so it doesn't happen there.
     private static func pixels(of snapshot: NSImage) async -> CGImage? {
         // WebKit made the image for this call alone.
         nonisolated(unsafe) let snapshot = snapshot
@@ -599,13 +604,13 @@ final class BrowserSurface {
                await native(for: stream, mouse: natives.contains(where: \.queuedAsMouse), key: natives.contains(where: \.queuedAsKey), { surface, tile, webView in
                    for event in natives { surface.perform(event.action, by: stream, tile: tile, on: webView) }
                }) {
-                stream.markDelivered(lastNative.seq)
+                inputDelivered(lastNative.seq, by: stream)
             }
             if case .command(let command) = events[last].action, command.readsSelection {
                 guard !stream.closed, let webView = self.tile?.webView else { return nil }
                 // Selection has its own bounded page read; unavailable input telemetry must not disable copy.
                 text = await Self.selection(in: webView)
-                stream.markDelivered(events[last].seq)
+                inputDelivered(events[last].seq, by: stream)
             }
             start = last + 1
         }

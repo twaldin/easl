@@ -509,7 +509,7 @@ a video must keep streaming, and a reload must end as loaded:
 python3 Tests/BrowserCapture/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)"
 ```
 
-`--measure N` prints drawings, CPU seconds and delays instead, about 12 minutes with N at 30.
+`--measure N` prints drawings, CPU seconds and delays instead, about 7 minutes with N at 10.
 Compare builds with `--link-only PATH` for each and `--executable PATH` in turns.
 
 ```sh
