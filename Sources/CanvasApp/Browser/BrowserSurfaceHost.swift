@@ -196,9 +196,10 @@ final class BrowserSurface {
     /// A page with a video, which plays without WebKit saying so, is drawn less and less often
     /// while its picture stays the same, down to once a second.
     static let idleInterval: TimeInterval = 1
-    /// The same for a page that keeps painting the same picture, since a real change says so too,
-    /// and how often one is drawn for an animation the compositor runs.
+    /// The same for a page that keeps painting the same picture, since a real change says so too.
     static let changeInterval: TimeInterval = 0.1
+    /// How often a page is drawn for an animation the compositor runs.
+    static let animationInterval: TimeInterval = 0.2
     /// Such an animation can go on for good (a dot that pulses), so it is drawn at this rate once
     /// no viewer has used the page for `useTime`.
     static let unusedInterval: TimeInterval = 0.5
@@ -440,9 +441,11 @@ final class BrowserSurface {
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
 
-    /// How often the page is drawn for an animation the compositor runs.
-    private var tickInterval: TimeInterval {
-        ProcessInfo.processInfo.systemUptime < usedAt + Self.useTime ? Self.changeInterval : Self.unusedInterval
+    /// When the page may next be drawn for an animation the compositor runs. Never over a slow
+    /// link: one frame at a time is on its way, and the answer to a click would wait for this one.
+    private var nextTick: TimeInterval {
+        guard streams.allSatisfy(\.isFast) else { return .infinity }
+        return ticked + (ProcessInfo.processInfo.systemUptime < usedAt + Self.useTime ? Self.animationInterval : Self.unusedInterval)
     }
 
     /// How long until a stream that may have a frame could have something new to show.
@@ -460,7 +463,7 @@ final class BrowserSurface {
         if still, ready.contains(where: { $0.picture != picture }) { return 0 }
         var due = still ? max(soonest, min(drawn.at + Self.recheckInterval, ready.compactMap(\.revisit).min() ?? .infinity))
             : lastCapture + interval
-        if page.animates { due = min(due, max(lastCapture + interval, ticked + tickInterval)) }
+        if page.animates { due = min(due, max(lastCapture + interval, nextTick)) }
         // The last step of a scroll can come right after a look.
         return min(due - now, Self.idleInterval)
     }
@@ -481,13 +484,15 @@ final class BrowserSurface {
         guard let webView = tile.webView, let window = webView.window, webView.bounds.width >= 1, webView.bounds.height >= 1, !targets.isEmpty else { return idle() }
         // Copied before the presentation wait: input WebKit takes during it may miss this image.
         let fences = targets.map(\.delivered)
-        let ticks = lastCapture >= ticked + tickInterval && look(at: webView).animates
+        let owesInput = targets.contains(where: \.owesInput), before = PageMark(webView)
+        let ticks = !owesInput && lastCapture >= nextTick && look(at: webView).animates
         if ticks {
             ticked = lastCapture
             PageScript.call(BrowserScripts.tick, in: BrowserScripts.world, on: webView)
         }
-        // A changed mark says that WebKit presented the change. Input needs the callback: its change may still come.
-        let presented = ticks || targets.contains(where: \.owesInput) || PageMark(webView) == nil ? await Self.presented(webView) : true
+        // A changed mark says that WebKit presented the change, which then doesn't wait for a tick.
+        // Input needs the callback: its change may still come.
+        let presented = owesInput || before == nil || (ticks && before == seen) ? await Self.presented(webView) : true
         let size = webView.bounds.size
         let fitted = Self.fittedScale(for: size)
         let started = ProcessInfo.processInfo.systemUptime

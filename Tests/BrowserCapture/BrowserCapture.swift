@@ -325,7 +325,8 @@ private enum BrowserCapture {
         NSApplication.shared.finishLaunching()
         let page = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("page.html")
         let samples = Int(environment["EASL_CAPTURE_SAMPLES"] ?? "") ?? 0
-        for (mode, delay) in [("jpeg", Duration.zero), ("video", .milliseconds(60))] {
+        let fast = Duration.milliseconds(Int(environment["EASL_CAPTURE_ACK"] ?? "") ?? 0)
+        for (mode, delay) in [("jpeg", fast), ("video", .milliseconds(60))] {
             let host = try await Host(root: URL(fileURLWithPath: home).appendingPathComponent(mode), page: page)
             let viewer = Viewer(path: host.path, delay: delay)
             defer { host.close() }
@@ -527,10 +528,12 @@ private enum BrowserCapture {
             try await Task.sleep(for: .seconds(1))
             try await host.script("watch(); 1")
             let moving = try await interval(mode, name, host, viewer, seconds: 3)
-            guard moving.pictures >= 6 else { throw Failure(description: "\(mode): a moving \(name) was sent as \(moving.pictures) pictures in 3 s") }
-            // Animations the compositor runs: WebKit is asked where they are, at a rate of our own.
-            if name == "transform" || name == "framed" {
-                guard moving.captures <= 40 else { throw Failure(description: "\(mode): a moving \(name) was drawn \(moving.captures) times in 3 s") }
+            // Animations the compositor runs: WebKit is asked where they are, at a rate of our own,
+            // and only for a viewer whose link has room for it.
+            let compositor = name == "transform" || name == "framed"
+            guard compositor && mode == "video" ? moving.pictures <= 2 : moving.pictures >= 6 else { throw Failure(description: "\(mode): a moving \(name) was sent as \(moving.pictures) pictures in 3 s") }
+            if compositor {
+                guard moving.captures <= 20 else { throw Failure(description: "\(mode): a moving \(name) was drawn \(moving.captures) times in 3 s") }
                 guard try await host.script("undisturbed()") == 1 else { throw Failure(description: "\(mode): the page can tell that its \(name) was drawn") }
             }
             try await host.script("stop(); 1")
