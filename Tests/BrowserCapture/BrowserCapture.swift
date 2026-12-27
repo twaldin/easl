@@ -431,6 +431,12 @@ private enum BrowserCapture {
             try await host.script("stop(); 1")
             try await Task.sleep(for: .seconds(1))
         }
+        if wanted("transformUnused") {
+            try await host.script("start('transform'); 1")
+            try await Task.sleep(for: .seconds(62))
+            _ = try await interval(mode, "transformUnused", host, viewer, seconds: 10)
+            try await host.script("stop(); 1")
+        }
         if wanted("hover") {
             async let hovering: Void = hover(viewer, seconds: 6)
             _ = try await interval(mode, "hover", host, viewer, seconds: 5)

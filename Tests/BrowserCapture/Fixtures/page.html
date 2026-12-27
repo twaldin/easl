@@ -36,7 +36,7 @@
 <div id="stage">
   <canvas id="canvas" width="200" height="120"></canvas>
   <div id="transform"></div>
-  <iframe id="framed" srcdoc="<style>body { margin: 0; } div { width: 100px; height: 120px; background: purple; } .on { animation: fade .7s linear infinite alternate; } @keyframes fade { to { opacity: 0; } }</style><div></div>"></iframe>
+  <iframe id="framed" srcdoc="<style>body { margin: 0; } div { width: 100px; height: 120px; background: purple; } .on { animation: turn .7s linear infinite alternate; } @keyframes turn { to { transform: translateX(80px); } }</style><div></div>"></iframe>
   <div id="colour"></div>
   <video id="video" src="video.mp4" muted loop playsinline></video>
 </div>

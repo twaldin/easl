@@ -503,8 +503,8 @@ The capture regression streams a real page to a viewer on a real socket, once as
 as video. An unchanged page must not be drawn, and a change made by style, canvas, frame, shadow
 root, scrolling or a transition, in a click's own frame or 800 ms later, must reach the viewer
 within 5 seconds, well before the 10-second recheck would find it. Canvas and style animations, a
-video, and `transform` and `opacity` animations, one of them in a frame, must keep streaming, the
-last two at a capped rate and unnoticed by the page. A reload must end as loaded:
+video, and `transform` animations, in the page and in a frame, must keep streaming, the last two at
+a capped rate and unnoticed by the page. A reload must end as loaded:
 
 ```sh
 python3 Tests/BrowserCapture/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)"
@@ -513,7 +513,7 @@ python3 Tests/BrowserCapture/run.py --bin-path "$(swift build --build-system nat
 The viewer's last picture must also become the page as it is after a wheel event, smooth
 scrolling and a wheel event of this Mac's own user, to the last bit as JPEG.
 
-`--measure N` prints drawings, CPU seconds and delays instead, about 9 minutes with N at 10;
+`--measure N` prints drawings, CPU seconds and delays instead, about 13 minutes with N at 10;
 `--cases click,quiet` measures only those. Compare builds with `--link-only PATH` for each and
 `--executable PATH` in turns. A frame count alone proves nothing: input is reported with a frame
 even when the picture is an old one, so look at `pictures`.

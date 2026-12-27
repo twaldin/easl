@@ -199,6 +199,10 @@ final class BrowserSurface {
     /// The same for a page that keeps painting the same picture, since a real change says so too,
     /// and how often one is drawn for an animation the compositor runs.
     static let changeInterval: TimeInterval = 0.1
+    /// Such an animation can go on for good (a dot that pulses), so it is drawn at this rate once
+    /// no viewer has used the page for `useTime`.
+    static let unusedInterval: TimeInterval = 0.5
+    static let useTime: TimeInterval = 60
     /// How often WebKit is asked whether a page's first video started, which changes no layer.
     static let mediaInterval: TimeInterval = 0.25
     /// How long a page is drawn again and again after input or a scroll. WebKit scrolls without
@@ -245,6 +249,7 @@ final class BrowserSurface {
     private var layers: PageLayers?
     private var lookedAt: TimeInterval = 0
     private var ticked: TimeInterval = 0
+    private var usedAt: TimeInterval = 0
     private var follows: TimeInterval = 0
     private var observer: CFRunLoopObserver?
     private var download: (name: String, state: String)?
@@ -267,6 +272,7 @@ final class BrowserSurface {
 
     func add(_ stream: SurfaceStream) {
         streams.append(stream)
+        usedAt = ProcessInfo.processInfo.systemUptime
         watchPage()
     }
 
@@ -348,6 +354,7 @@ final class BrowserSurface {
     func inputArrived() {
         interval = Self.frameInterval
         asked = true
+        usedAt = ProcessInfo.processInfo.systemUptime
         pump()
     }
 
@@ -434,6 +441,11 @@ final class BrowserSurface {
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
 
+    /// How often the page is drawn for an animation the compositor runs.
+    private var tickInterval: TimeInterval {
+        ProcessInfo.processInfo.systemUptime < usedAt + Self.useTime ? Self.changeInterval : Self.unusedInterval
+    }
+
     /// How long until a stream that may have a frame could have something new to show.
     private func delay() -> TimeInterval {
         let now = ProcessInfo.processInfo.systemUptime
@@ -449,7 +461,7 @@ final class BrowserSurface {
         if still, ready.contains(where: { $0.picture != picture }) { return 0 }
         var due = still ? max(soonest, min(drawn.at + Self.recheckInterval, ready.compactMap(\.revisit).min() ?? .infinity))
             : lastCapture + interval
-        if page.animates { due = min(due, max(lastCapture + interval, ticked + Self.changeInterval)) }
+        if page.animates { due = min(due, max(lastCapture + interval, ticked + tickInterval)) }
         // The last step of a scroll can come right after a look.
         return min(due - now, Self.idleInterval)
     }
@@ -470,7 +482,7 @@ final class BrowserSurface {
         guard let webView = tile.webView, let window = webView.window, webView.bounds.width >= 1, webView.bounds.height >= 1, !targets.isEmpty else { return idle() }
         // Copied before the presentation wait: input WebKit takes during it may miss this image.
         let fences = targets.map(\.delivered)
-        let ticks = lastCapture >= ticked + Self.changeInterval && look(at: webView).animates
+        let ticks = lastCapture >= ticked + tickInterval && look(at: webView).animates
         if ticks {
             ticked = lastCapture
             PageScript.call(BrowserScripts.tick, in: BrowserScripts.world, on: webView)
