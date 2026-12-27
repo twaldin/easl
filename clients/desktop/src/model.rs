@@ -214,6 +214,7 @@ pub struct BoardObject {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WebPage {
     pub url: String,
+    pub user_created: bool,
     /// The cookies and sign-ins that it has. None: the default ones.
     pub profile: Option<String>,
     /// It is loaded again when the files behind it change.
@@ -685,8 +686,10 @@ impl<'de> Deserialize<'de> for BoardObject {
             parse_object(props.get().as_bytes()).map_err(<D::Error as de::Error>::custom)?;
         let (title, preview, archived, ink) = props.display(&kind);
         #[cfg(feature = "viewer")]
+        let creator = parse::<Creator>(created_by);
+        #[cfg(feature = "viewer")]
         let problem = props.problem(&kind, preview.as_deref(), || {
-            matches!(parse(created_by), Some(Creator::Agent { .. }))
+            matches!(creator, Some(Creator::Agent { .. }))
         });
         let (ask, agent) = props.needs_you(&kind, archived, updated_at);
         let knowledge = (kind == Kind::Diagram
@@ -702,8 +705,10 @@ impl<'de> Deserialize<'de> for BoardObject {
             None
         };
         #[cfg(feature = "viewer")]
+        let user_created = matches!(creator, Some(Creator::User));
+        #[cfg(feature = "viewer")]
         let author_tile = if kind != Kind::Terminal && props.follow_of.is_none() {
-            match parse(created_by) {
+            match creator {
                 Some(Creator::Agent { tile }) => Some(tile),
                 _ => None,
             }
@@ -803,6 +808,7 @@ impl<'de> Deserialize<'de> for BoardObject {
         #[cfg(feature = "viewer")]
         let page = (kind == Kind::Browser).then(|| Box::new(WebPage {
             url: text(props.url).unwrap_or_default(),
+            user_created,
             profile: text(props.profile).filter(|name| !name.trim().is_empty()),
             reloads: parse(props.reload_on_change).unwrap_or_default(),
             intent: parse::<Intent>(props.url_intent).map(|intent| PageIntent {

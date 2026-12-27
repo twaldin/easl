@@ -12,7 +12,7 @@ use super::{
 };
 use crate::answering::typed_key;
 use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, Connections, DialogKind, ELSEWHERE, Input, Output, PageState, Picture, Request};
-use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
+use easl_desktop::{BoardObject, Camera, Frame, Kind, Link, Scene};
 use crate::palette::rgb;
 use gpui::{
     Canvas, Context, CursorStyle, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
@@ -47,6 +47,7 @@ const DIALOGS: usize = 16;
 const LAST_BYTES: usize = 96 * 1024 * 1024;
 /// How long the last picture of a page stays over one that has something to show but still loads.
 const LATE: Duration = Duration::from_secs(3);
+const POPUP_WINDOW: Duration = Duration::from_secs(3);
 pub(super) const PROMPT_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
@@ -76,6 +77,8 @@ pub(super) struct Browsers {
     composing: usize,
     /// The tile to go to once the board has it.
     revealing: Option<Revealing>,
+    popup_press: Option<PopupPress>,
+    popup_openers: HashMap<String, String>,
     /// The right press that the page has not said yet that it leaves to the tile's menu.
     pressed: Option<MouseDownEvent>,
     failed: HashMap<String, Option<String>>,
@@ -94,6 +97,23 @@ pub(super) struct Browsers {
     releases: HashMap<u8, (u64, Value)>,
     fallback_releases: HashMap<String, (u64, Value)>,
     dialogs: VecDeque<PageDialog>,
+}
+
+#[derive(Clone, Copy)]
+struct PopupPress {
+    ticket: u64,
+    camera: Camera,
+    at: Instant,
+}
+
+fn popup_distance(popup: Frame, opener: Frame) -> f64 {
+    // Desktop places a popup just to the right. WebKit can use another side when there isn't room.
+    if (popup.x - opener.right() - super::placement::GAP).abs() < 1. && (popup.y - opener.y).abs() < 1. {
+        return -1.;
+    }
+    let x = (popup.x - opener.right()).max(opener.x - popup.right()).max(0.);
+    let y = (popup.y - opener.bottom()).max(opener.y - popup.bottom()).max(0.);
+    x.hypot(y)
 }
 
 struct Revealing {
@@ -354,6 +374,8 @@ impl Browsers {
     pub(super) fn sync(&mut self, scope: Option<(u64, u64)>, window: &mut Window) -> bool {
         if self.scope != scope {
             self.scope = scope;
+            self.popup_press = None;
+            self.popup_openers.clear();
             self.failed.clear();
             self.troubles.clear();
             self.drawers.clear();
@@ -1139,6 +1161,7 @@ impl Browsers {
     }
 
     pub(super) fn blur(&mut self) -> bool {
+        self.popup_press = None;
         self.find = None;
         self.stray = false;
         self.fallback_releases.clear();
@@ -1483,8 +1506,72 @@ impl Viewer {
         self.reveal_browser(window, cx);
     }
 
+    fn remember_popup_press(&mut self, ticket: u64, modifiers: Modifiers) {
+        // The drawer can interpret Ctrl or Command as open aside, which must not change focus.
+        self.browsers.popup_press = (!modifiers.control && !modifiers.platform
+            && self.browsers.jobs[..LOCAL].iter().flatten().any(|job| job.ticket == ticket))
+            .then(|| PopupPress { ticket, camera: self.camera, at: Instant::now() });
+    }
+
+    fn forget_stale_popup_press(&mut self) {
+        self.browsers.popup_press.take_if(|press| press.at.elapsed() >= POPUP_WINDOW
+            || self.camera.offset != press.camera.offset || self.camera.zoom() != press.camera.zoom());
+    }
+
+    /// Before selection is pruned, see whether a streamed popup opened or closed.
+    pub(super) fn follow_streamed_popup(&mut self, scene: &Scene, viewport: Frame) {
+        self.forget_stale_popup_press();
+        if self.browsers.popup_press.is_none() && self.browsers.popup_openers.is_empty() {
+            return;
+        }
+        let Some(old) = self.scene.as_ref().filter(|old| !scene.closed && old.board == scene.board && old.epoch == scene.epoch) else {
+            self.browsers.popup_press = None;
+            self.browsers.popup_openers.clear();
+            return;
+        };
+        let openers = &mut self.browsers.popup_openers;
+        let returning = self.selection.single().filter(|id| scene.object(id).is_none())
+            .and_then(|id| openers.remove(id));
+        openers.retain(|popup, opener| scene.object(popup).is_some() && scene.object(opener).is_some());
+        if let Some(opener) = returning && let Some(object) = scene.object(&opener) {
+            self.focus_browser(opener, object.frame, viewport);
+            return;
+        }
+
+        let Some(press) = self.browsers.popup_press else { return };
+        let Some(id) = self.browsers.active(press.ticket).map(|job| job.id.as_str())
+            .filter(|id| self.selection.single() == Some(*id)) else { return };
+        let Some(opener) = scene.object(id) else { return };
+        let (Some(drawer), Some(page)) = (&opener.drawing_machine, &opener.page) else { return };
+        let same_profile = |object: &BoardObject| {
+            object.drawing_machine.as_ref() == Some(drawer)
+                && object.page.as_ref().is_some_and(|other| other.profile == page.profile)
+        };
+        // A guess: old drawers put a popup beside its opener but don't put that relationship on the board.
+        // Match a new user tile to the last streamed press, not to a bystander's existing picture.
+        let mut arrivals = scene.objects.iter().filter(|tile| {
+            tile.page.as_ref().is_some_and(|page| page.user_created)
+                && same_profile(tile) && old.object(&tile.id).is_none()
+        });
+        let Some(tile) = arrivals.next() else { return };
+        if arrivals.next().is_some() {
+            return;
+        }
+        let distance = popup_distance(tile.frame, opener.frame);
+        // Leave room for a diagonal placement, but don't follow a new tile across the board.
+        if distance > 2. * super::placement::GAP
+            || old.objects.iter().filter(|other| other.id != opener.id && same_profile(other))
+                .any(|other| popup_distance(tile.frame, other.frame) <= distance)
+        {
+            return;
+        }
+        self.browsers.popup_openers.insert(tile.id.clone(), opener.id.clone());
+        self.focus_browser(tile.id.clone(), tile.frame, viewport);
+    }
+
     /// Goes to the tile that a page of the user's opened, or shows the one that an agent did, once the board has it.
     pub(super) fn reveal_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_stale_popup_press();
         let Some(Revealing { board, tile, agent }) = &self.browsers.revealing else { return };
         let Some(scene) = self.scene.as_ref().filter(|_| self.browsers.place.as_ref() == Some(board)) else {
             self.browsers.revealing = None;
@@ -1503,9 +1590,15 @@ impl Viewer {
             return;
         }
         let Revealing { tile, .. } = self.browsers.revealing.take().unwrap();
+        self.focus_browser(tile, frame, self.viewport(window));
+        cx.notify();
+    }
+
+    fn focus_browser(&mut self, tile: String, frame: Frame, viewport: Frame) {
+        self.browsers.release_page_keys();
         self.browsers.blur();
         self.selection.select(&tile);
-        let viewport = self.viewport(window);
+        self.reconcile_group_selection();
         let shown = self.camera.screen_frame(frame);
         // No further than it must, so that the user sees where the page came from.
         let nearer = |at: f64, side: f64, start: f64, room: f64| {
@@ -1515,7 +1608,6 @@ impl Viewer {
         };
         self.camera.pan([nearer(shown.x, shown.w, viewport.x, viewport.w), nearer(shown.y, shown.h, viewport.y, viewport.h)]);
         self.attention.focus_tile = Some(tile);
-        cx.notify();
     }
 
     /// Why a browser tile shows no page, and what the user can do about it.
@@ -1796,7 +1888,11 @@ impl Viewer {
             )
         {
             self.browsers.pressed = (event.button == MouseButton::Right).then(|| event.clone());
-            self.capture_browser_press(target, event.button, at, event.click_count)
+            let captured = self.capture_browser_press(target, event.button, at, event.click_count);
+            if left {
+                self.remember_popup_press(target.ticket, event.modifiers);
+            }
+            captured
         } else {
             if left {
                 self.browsers.blur();
@@ -2008,11 +2104,13 @@ impl Viewer {
                             {
                                 self.browsers.releases.insert(code, (ticket, up));
                             }
+                            if !held { self.remember_popup_press(ticket, stroke.modifiers); }
                             self.clear_browser_notice(ticket, cx);
                         }
                         return;
                     }
                     if self.browsers.fallback_down(ticket, &stroke, event) {
+                        if !held { self.remember_popup_press(ticket, stroke.modifiers); }
                         self.clear_browser_notice(ticket, cx);
                     }
                 }
@@ -2029,6 +2127,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(ticket) = self.browser_typing(window) else { return false };
+        self.browsers.popup_press = None;
         for down in [true, false] {
             self.browsers.send(ticket, replay_key(replay, down, held && down));
         }
