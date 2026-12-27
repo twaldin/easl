@@ -60,6 +60,19 @@ enum WebStage {
         unsafeBitCast(webView.method(for: selector), to: Setter.self)(webView, selector, enabled)
     }
 
+    /// How often the page changed what it shows since it opened (WebKit SPI
+    /// `-[WKWebView _countOfUpdatesWithLayerChanges]`): asking costs well under a microsecond and
+    /// draws nothing. Nil without the SPI, and while WebKit counts nothing (no picture yet, or a
+    /// page it draws another way). An animation the compositor runs and a playing video change the
+    /// picture without counting.
+    static func layerChanges(_ webView: WKWebView) -> UInt? {
+        let selector = NSSelectorFromString("_countOfUpdatesWithLayerChanges")
+        guard webView.responds(to: selector) else { return nil }
+        typealias Getter = @convention(c) (AnyObject, Selector) -> UInt
+        let count = unsafeBitCast(webView.method(for: selector), to: Getter.self)(webView, selector)
+        return count > 0 ? count : nil
+    }
+
     /// Runs `body` once the UI process has shown the page's next committed frame (WebKit SPI
     /// `-[WKWebView _doAfterNextPresentationUpdate:]`), so what the page drew is on screen;
     /// after a short delay when the SPI is absent.

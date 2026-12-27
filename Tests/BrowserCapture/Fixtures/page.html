@@ -4,6 +4,11 @@
 <style>
   body { margin: 0; font: 15px -apple-system; height: 6000px; }
   #lamp { position: fixed; left: 0; top: 0; width: 120px; height: 120px; background: rgb(0, 0, 0); }
+  #lamp > * { display: none; position: absolute; left: 0; top: 0; width: 120px; height: 120px; border: 0; pointer-events: none; }
+  #lamp > .on { display: block; }
+  #lamp-scroll { overflow: hidden; }
+  #lamp-scroll > div { height: 120px; }
+  #lamp-slide { transform: translateX(-120px); transition: transform .3s; }
   #stage { position: fixed; left: 140px; top: 0; width: 200px; height: 120px; }
   #stage > * { display: none; width: 200px; height: 120px; }
   main { margin: 140px 20px 0; columns: 3; }
@@ -13,7 +18,13 @@
   #colour.on { display: block; animation: tint .7s linear infinite alternate; }
   #canvas.on, #video.on { display: block; }
 </style>
-<div id="lamp"></div>
+<div id="lamp">
+  <canvas id="lamp-canvas" width="120" height="120"></canvas>
+  <iframe id="lamp-frame" srcdoc="<body>"></iframe>
+  <div id="lamp-shadow"></div>
+  <div id="lamp-scroll"></div>
+  <div id="lamp-slide"></div>
+</div>
 <div id="stage">
   <canvas id="canvas" width="200" height="120"></canvas>
   <div id="transform"></div>
@@ -24,10 +35,27 @@
 <script>
   let next = 0, mode = 'click', changedAt = 0, running = '';
   const lamp = document.getElementById('lamp');
+  const part = (name) => document.getElementById('lamp-' + name);
+  const colour = (n) => `rgb(${n & 1 ? 255 : 0}, ${n & 2 ? 255 : 0}, ${n & 4 ? 255 : 0})`;
   function apply() {
-    lamp.style.background = `rgb(${next & 1 ? 255 : 0}, ${next & 2 ? 255 : 0}, ${next & 4 ? 255 : 0})`;
+    lamp.style.background = colour(next);
     changedAt = Date.now();
   }
+  // The lamp painted in other ways: `prepare` lays the part that will change over it, still black.
+  function prepare(name) {
+    lamp.style.background = colour(0);
+    for (const el of lamp.children) el.classList.toggle('on', el.id === 'lamp-' + name);
+  }
+  const paint = {
+    style: apply,
+    canvas() { const context = part('canvas').getContext('2d'); context.fillStyle = colour(next); context.fillRect(0, 0, 120, 120); changedAt = Date.now(); },
+    frame() { part('frame').contentDocument.body.style.background = colour(next); changedAt = Date.now(); },
+    shadow() { part('shadow').shadowRoot.firstChild.style.background = colour(next); changedAt = Date.now(); },
+    scroll() { part('scroll').scrollTop = next * 120; changedAt = Date.now(); },
+    slide() { part('slide').style.background = colour(next); part('slide').style.transform = 'none'; changedAt = Date.now(); },
+  };
+  part('shadow').attachShadow({ mode: 'open' }).innerHTML = '<div style="height:120px"></div>';
+  part('scroll').innerHTML = Array.from({ length: 7 }, (_, n) => `<div style="background:${colour(n)}"></div>`).join('');
   lamp.addEventListener('click', () => { if (mode === 'late') setTimeout(apply, 800); else apply(); });
   function start(name) {
     running = name;

@@ -230,7 +230,14 @@ private func until(_ what: String, within limit: Duration = .seconds(20), _ cond
     }
 }
 
-@main
+/// The app's own `main` stays in the link; this is the entry point instead (`run.py`).
+@MainActor
+@_cdecl("EaslBrowserCaptureMain")
+func easlBrowserCaptureMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32 {
+    BrowserCapture.main()
+    return 0
+}
+
 @MainActor
 private enum BrowserCapture {
     static func main() {
@@ -302,7 +309,7 @@ private enum BrowserCapture {
         let count = await viewer.shown.count, sent = wallMs()
         try await host.script("next = \(colour); changedAt = 0; 1")
         try await start()
-        guard let shown = await viewer.first(colour, after: count, within: .seconds(8)) else {
+        guard let shown = await viewer.first(colour, after: count, within: .seconds(5)) else {
             throw Failure(description: "\(mode) \(name): the page changed but no frame showed it")
         }
         let changed = try await host.script("changedAt")
@@ -336,11 +343,33 @@ private enum BrowserCapture {
             try await host.script("stop(); 1")
             try await Task.sleep(for: .seconds(1))
         }
+        async let hovering: Void = hover(viewer, seconds: 6)
+        _ = try await interval(mode, "hover", host, viewer, seconds: 5)
+        try await hovering
         async let scrolling: Void = scroll(viewer, seconds: 6)
         _ = try await interval(mode, "scroll", host, viewer, seconds: 5)
         try await scrolling
         try await Task.sleep(for: .seconds(3))
         _ = try await interval(mode, "unchangedAfter", host, viewer, seconds: 30)
+        // Whether a click after a key press is ever reported as reached (`surface.frame`'s input).
+        for name in ["clickFence", "clickFenceAfterKey"] {
+            if name == "clickFenceAfterKey" {
+                try await viewer.send(["down", "up"].map { ["kind": .string("key"), "action": .string($0), "code": .number(0), "chars": .string("a"), "plain": .string("a")] })
+            }
+            try await host.script("mode = 'click'; next = \(next()); 1")
+            let sent = wallMs(), last = try await viewer.send(press)
+            try await Task.sleep(for: .seconds(4))
+            let covering = await viewer.shown.first { $0.input >= last }
+            report(["mode": mode, "case": name, "covered": covering != nil, "ms": covering.map { $0.at - sent } ?? -1])
+        }
+    }
+
+    /// Mouse moves at 60 a second over a page that doesn't answer them.
+    private static func hover(_ viewer: Viewer, seconds: Double) async throws {
+        for step in 0..<Int(seconds * 60) {
+            try await viewer.send([["kind": .string("mouse"), "action": .string("move"), "x": .number(Double(300 + step % 200)), "y": .number(400)]])
+            try await Task.sleep(for: .milliseconds(16))
+        }
     }
 
     /// Wheel events at 60 a second, down and up again.
@@ -353,5 +382,33 @@ private enum BrowserCapture {
     }
 
     private static func regress(_ mode: String, _ host: Host, _ viewer: Viewer) async throws {
+        // The first pictures and the sharp one a second later.
+        try await Task.sleep(for: .seconds(4))
+        let still = try await interval(mode, "unchanged", host, viewer, seconds: 5)
+        guard still.captures <= 1, still.frames == 0 else { throw Failure(description: "\(mode): an unchanged page was drawn \(still.captures) times and sent \(still.frames) times in 5 s") }
+
+        var colour = 0
+        func next() -> Int { colour = colour % 6 + 1; return colour }
+        _ = try await change(mode, "click", host, viewer, colour: next()) { try await viewer.send(press) }
+        try await host.script("mode = 'late'; 1")
+        _ = try await change(mode, "late", host, viewer, colour: next()) { try await viewer.send(press) }
+        // Each of these paints the lamp in a way of its own, without input.
+        for name in ["style", "canvas", "frame", "shadow", "scroll", "slide"] {
+            try await host.script("prepare('\(name)'); 1")
+            try await Task.sleep(for: .seconds(1.5))
+            _ = try await change(mode, name, host, viewer, colour: next()) { try await host.script("paint['\(name)'](); 1") }
+        }
+        for name in ["canvas", "transform", "colour", "video"] {
+            try await host.script("start('\(name)'); 1")
+            try await Task.sleep(for: .seconds(1))
+            let moving = try await interval(mode, name, host, viewer, seconds: 3)
+            guard moving.frames >= 6 else { throw Failure(description: "\(mode): a moving \(name) was sent \(moving.frames) times in 3 s") }
+            try await host.script("stop(); 1")
+        }
+        // The page's state is news too, and a reload ends with one.
+        try await host.script("setTimeout(() => location.reload(), 50); 1")
+        try await until("\(mode): the reloaded page arrives as loaded", within: .seconds(5)) {
+            await viewer.shown.last.map { $0.lamp == 0 && !$0.loading } ?? false
+        }
     }
 }

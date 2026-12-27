@@ -193,8 +193,13 @@ final class BrowserSurfaceHost: NSObject {
 final class BrowserSurface {
     /// About 30 frames a second at most.
     static let frameInterval: TimeInterval = 1.0 / 30
-    /// An unchanged page is looked at again less and less often, down to once a second.
+    /// A page that keeps changing layers, animating or playing without its picture changing is
+    /// drawn less and less often, down to once a second.
     static let idleInterval: TimeInterval = 1
+    /// How often WebKit is asked whether a page's video plays, which changes no layer.
+    static let mediaInterval: TimeInterval = 0.25
+    /// How often a page WebKit says didn't change is drawn all the same, in case it did.
+    static let recheckInterval: TimeInterval = 10
     /// Longest wait for input a viewer sent before it acknowledged the last frame to reach the page.
     static let inputSettle: TimeInterval = 0.25
     /// Longest wait for the page to present before a snapshot; past it the frame credits no new input.
@@ -223,8 +228,16 @@ final class BrowserSurface {
     private var capturing = false
     private var lastCapture: TimeInterval = 0
     private var interval = BrowserSurface.frameInterval
-    private var pacing: (token: Int, continuation: CheckedContinuation<Void, Never>)?
-    private var pacingToken = 0
+    private var pacing: (timer: DispatchWorkItem, continuation: CheckedContinuation<Void, Never>)?
+    /// Input or a changed page state wants a frame, whatever the page's mark says.
+    private var asked = false
+    /// The page as last drawn, `picture` counting them, and its mark from just before.
+    private var drawn: (image: CGImage, scale: Double, at: TimeInterval)?
+    private(set) var picture = 0
+    private var seen: PageMark?
+    private var noticed: PageMark?
+    private var motion = (mark: PageMark?.none, kind: PageMotion.none)
+    private var observer: CFRunLoopObserver?
     private var download: (name: String, state: String)?
     /// When a viewer last pressed the button or a key on the page (system uptime), until this
     /// Mac's own user does (`BrowserWebView.onUserInput`).
@@ -245,6 +258,9 @@ final class BrowserSurface {
 
     func add(_ stream: SurfaceStream) {
         streams.append(stream)
+        // It may ask for more pixels than the last picture has.
+        seen = nil
+        watchPage()
     }
 
     /// `stream` is over: its dialogs get a dismissed dialog's answer, and the button and keys it
@@ -252,6 +268,7 @@ final class BrowserSurface {
     func remove(_ stream: SurfaceStream) {
         stream.closed = true
         streams.removeAll { $0 === stream }
+        wake()
         for (id, pending) in dialogs where pending.stream === stream {
             dialogs[id] = nil
             pending.dialog.dismiss()
@@ -262,6 +279,8 @@ final class BrowserSurface {
 
     /// The last stream ended: the page is the tile's own again.
     func detach() {
+        observer.map(CFRunLoopObserverInvalidate)
+        observer = nil
         guard let tile, tile.surface === self else { return }
         tile.surface = nil
         guard let webView = tile.webView else { return }
@@ -321,17 +340,91 @@ final class BrowserSurface {
     /// New input: the next frame comes at full rate.
     func inputArrived() {
         interval = Self.frameInterval
+        asked = true
         pump()
     }
 
+    /// What tells a page that changed from one that didn't, without drawing it: WebKit changes a
+    /// layer whenever the page paints or scrolls, in its DOM, a canvas or a frame alike.
+    private struct PageMark: Equatable {
+        let page: ObjectIdentifier
+        let layers: UInt
+        let size: CGSize
+        let back: Bool
+        let forward: Bool
+        let loading: Bool
+
+        /// Nil when this WebKit doesn't count its layer changes: every look then draws the page.
+        @MainActor init?(_ webView: WKWebView) {
+            guard let layers = WebStage.layerChanges(webView) else { return nil }
+            (page, self.layers, size) = (ObjectIdentifier(webView), layers, webView.bounds.size)
+            (back, forward, loading) = (webView.canGoBack, webView.canGoForward, webView.isLoading)
+        }
+    }
+
+    /// What may change a page's picture while its layers stay as they are.
+    private enum PageMotion {
+        case none, media, animation
+
+        private static let hosted: AnyClass? = NSClassFromString("CALayerHost")
+
+        /// An animation the compositor runs is on its layer. A video's player draws in a layer
+        /// hosted from another process, playing or not.
+        @MainActor init(in layer: CALayer) {
+            self = Self.hosted.map(layer.isKind(of:)) == true ? .media : .none
+            if layer.animationKeys()?.isEmpty == false { self = .animation }
+            for child in layer.sublayers ?? [] where self != .animation {
+                let inside = PageMotion(in: child)
+                if inside != .none { self = inside }
+            }
+        }
+    }
+
+    /// The page's motion. Only a change of layers starts one, so a page without any isn't searched again.
+    private func motion(of webView: WKWebView, marked mark: PageMark) -> PageMotion {
+        if motion.mark != mark || motion.kind != .none {
+            motion = (mark, webView.layer.map(PageMotion.init(in:)) ?? .none)
+        }
+        return motion.kind
+    }
+
+    /// Looks at the page's mark after every event this app handles, WebKit's commits among them,
+    /// so a capture that waits goes as soon as the page changes.
+    private func watchPage() {
+        guard observer == nil else { return }
+        observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeTimers.rawValue, true, 0) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.pacing != nil, let webView = self.tile?.webView,
+                      let mark = PageMark(webView), mark != self.noticed else { return }
+                self.noticed = mark
+                self.wake()
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+
+    /// How long until a stream that may have a frame could have something new to show.
+    private func delay() -> TimeInterval {
+        let now = ProcessInfo.processInfo.systemUptime
+        let ready = streams.filter { $0.next != nil }
+        guard !ready.isEmpty else { return 0 }
+        let paced = lastCapture + interval - now
+        guard !asked, let drawn, let webView = tile?.webView, let mark = PageMark(webView), mark == seen,
+              !ready.contains(where: { $0.pending || $0.owesInput }),
+              motion(of: webView, marked: mark) == .none else { return paced }
+        if ready.contains(where: { $0.picture != picture }) { return 0 }
+        return min(drawn.at + Self.recheckInterval, ready.compactMap(\.revisit).min() ?? .infinity) - now
+    }
+
     private func capture() async {
-        var wait = lastCapture + interval - ProcessInfo.processInfo.systemUptime
+        var wait = delay()
         while wait > 0 {
             await pause(wait)
-            wait = lastCapture + interval - ProcessInfo.processInfo.systemUptime
+            wait = delay()
         }
         guard let tile, streams.contains(where: { $0.next != nil }) else { return }
         lastCapture = ProcessInfo.processInfo.systemUptime
+        asked = false
         await tile.markDriven()
         var targets = streams.filter { $0.next != nil }
         for stream in targets where stream.pending { await stream.settle(within: Self.inputSettle) }
@@ -339,20 +432,39 @@ final class BrowserSurface {
         guard let webView = tile.webView, let window = webView.window, webView.bounds.width >= 1, webView.bounds.height >= 1, !targets.isEmpty else { return idle() }
         // Copied before the presentation wait: input WebKit takes during it may miss this image.
         let fences = targets.map(\.delivered)
-        let presented = await Self.presented(webView)
+        // A changed mark says that WebKit presented the change. Input needs the callback: its change may still come.
+        let presented = targets.contains(where: \.owesInput) || PageMark(webView) == nil ? await Self.presented(webView) : true
         let size = webView.bounds.size
         let fitted = Self.fittedScale(for: size)
-        let scale = min(streams.lazy.map(\.scale).max() ?? 1, fitted)
-        let configuration = WKSnapshotConfiguration()
-        configuration.afterScreenUpdates = false
-        configuration.snapshotWidth = NSNumber(value: Double(size.width * scale / window.backingScaleFactor))
         let started = ProcessInfo.processInfo.systemUptime
-        guard tile.webView === webView, let image = try? await webView.takeSnapshot(configuration: configuration),
-              let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return idle() }
+        let mark = PageMark(webView)
+        let current = drawn.map { started < $0.at + Self.recheckInterval } ?? false
+        var nextDelay = Self.idleInterval
+        var draws = !presented || mark == nil || mark != seen || !current
+        if !draws, let mark {
+            switch motion(of: webView, marked: mark) {
+            case .none: break
+            case .animation: draws = true
+            case .media:
+                nextDelay = Self.mediaInterval
+                draws = await webView.requestMediaPlaybackState() == .playing
+            }
+        }
+        if draws {
+            let scale = min(streams.lazy.map(\.scale).max() ?? 1, fitted)
+            let configuration = WKSnapshotConfiguration()
+            configuration.afterScreenUpdates = false
+            configuration.snapshotWidth = NSNumber(value: Double(size.width * scale / window.backingScaleFactor))
+            guard tile.webView === webView, let snapshot = try? await webView.takeSnapshot(configuration: configuration),
+                  let image = await Self.pixels(of: snapshot) else { return idle() }
+            drawn = (image, scale, started)
+            picture += 1
+            seen = mark
+        }
+        guard let (pixels, scale, _) = drawn else { return idle() }
         let back = webView.canGoBack, forward = webView.canGoForward, loading = webView.isLoading
         var images: [Variant: Data] = [:]
         var active = false
-        var nextDelay = Self.idleInterval
         for (stream, fence) in zip(targets, fences) {
             guard !stream.closed, let seq = stream.next else { continue }
             let targetScale = min(stream.scale, fitted)
@@ -362,6 +474,8 @@ final class BrowserSurface {
             let input = presented ? fence : stream.fence
             var frame = SurfaceEvent.Frame(stream: stream.id, seq: seq, input: input, size: size, scale: targetScale, format: stream.format,
                                            data: Data(), width: raster.width, height: raster.height, back: back, forward: forward, loading: loading)
+            guard stream.picture != picture || stream.pageStateChanged(frame) || stream.revisit.map({ $0 <= started }) == true else { continue }
+            stream.picture = picture
             if stream.format == .h264 {
                 let accepted = stream.accepted
                 do {
@@ -369,7 +483,10 @@ final class BrowserSurface {
                         forceState: stream.pageStateChanged(frame), at: ProcessInfo.processInfo.systemUptime)
                     nextDelay = min(nextDelay, delay)
                     guard let encoded else { continue }
-                    guard !encoded.refresh || stream.accepted == accepted else { continue }
+                    guard !encoded.refresh || stream.accepted == accepted else {
+                        stream.revisit = 0
+                        continue
+                    }
                     frame.format = encoded.format
                     frame.data = encoded.data
                     frame.width = encoded.width
@@ -398,11 +515,20 @@ final class BrowserSurface {
             }
             if stream.send(frame) { active = true }
         }
-        Metrics.shared.record("surface.capture", ms: (ProcessInfo.processInfo.systemUptime - started) * 1000)
+        if draws { Metrics.shared.record("surface.capture", ms: (ProcessInfo.processInfo.systemUptime - started) * 1000) }
         interval = active ? Self.frameInterval : min(interval * 2, Self.idleInterval, nextDelay)
     }
 
+    /// A snapshot's pixels, in the page's colours: the conversion can take tens of milliseconds
+    /// on a wide-gamut display, so it doesn't run on the main thread.
+    private static func pixels(of snapshot: NSImage) async -> CGImage? {
+        // WebKit made the image for this call alone.
+        nonisolated(unsafe) let snapshot = snapshot
+        return await offPool { snapshot.cgImage(forProposedRect: nil, context: nil, hints: nil) }
+    }
+
     private func idle() {
+        seen = nil
         interval = min(interval * 2, Self.idleInterval)
     }
 
@@ -414,19 +540,17 @@ final class BrowserSurface {
     }
 
     private func pause(_ seconds: TimeInterval) async {
-        pacingToken += 1
-        let token = pacingToken
         await withCheckedContinuation { continuation in
-            pacing = (token, continuation)
-            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-                MainActor.assumeIsolated { self?.wake(token) }
-            }
+            let timer = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.wake() } }
+            pacing = (timer, continuation)
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: timer)
         }
     }
 
-    private func wake(_ token: Int? = nil) {
-        guard let pacing, token == nil || token == pacing.token else { return }
+    private func wake() {
+        guard let pacing else { return }
         self.pacing = nil
+        pacing.timer.cancel()
         pacing.continuation.resume()
     }
 

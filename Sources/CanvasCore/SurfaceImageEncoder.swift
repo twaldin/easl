@@ -224,6 +224,17 @@ private final class SurfaceImageRefresh: @unchecked Sendable {
         state = .delivered
         lock.unlock()
     }
+
+    /// Whether `epoch`'s refresh went out, or can't be made small enough to.
+    func isSettled(epoch: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        switch state {
+        case .delivered: return true
+        case .refused(let refused): return refused == epoch
+        case .idle, .pending, .ready: return false
+        }
+    }
 }
 
 /// Callers serialize captures and wait for presentation credit before using a returned reference.
@@ -232,6 +243,10 @@ public final class SurfaceImageEncoder: @unchecked Sendable {
     public static let refinementBytes = 576 * 1024
     public static let settle: TimeInterval = 1
     public private(set) var captureDelay: TimeInterval = 0.1
+    /// When it needs the same picture again though the page didn't change (the time `capture` is
+    /// given): for the link probe's next frame, a picture not sent yet, or a sharp refresh that is
+    /// due or being encoded. Nil once an unchanged picture has nothing more to send.
+    public private(set) var revisit: TimeInterval?
 
     private var video = SurfaceVideoEncoder()
     private let refresh: SurfaceImageRefresh
@@ -244,6 +259,7 @@ public final class SurfaceImageEncoder: @unchecked Sendable {
     private var motionVersion: UInt64?
     private var changedAt: TimeInterval = 0
     private var lastJPEG: Data?
+    private var lastJPEGSource: CGImage?
     private var lastJPEGCanvas: CGSize?
 
     public convenience init() {
@@ -261,6 +277,7 @@ public final class SurfaceImageEncoder: @unchecked Sendable {
                         revision: SurfaceInputRevision,
                         at now: TimeInterval) throws -> SurfaceImageEncoding? {
         captureDelay = inputActive ? 1.0 / 30 : 0.1
+        defer { revisit = nextVisit(mode: mode, lastInput: lastInput, at: now) }
         guard let source = Self.sized(image, width: width, height: height) else { throw SurfaceImageEncodingError.invalidImage }
         let canvas = CGSize(width: width, height: height)
         if mode == .jpeg {
@@ -273,15 +290,17 @@ public final class SurfaceImageEncoder: @unchecked Sendable {
             sharp = nil
             refreshArmed = false
             motionVersion = nil
-            guard let jpeg = Self.jpeg(source) else { throw SurfaceImageEncodingError.missingOutput }
-            guard jpeg.data != lastJPEG || canvas != lastJPEGCanvas || forceState else {
+            let known = image === lastJPEGSource && canvas == lastJPEGCanvas ? lastJPEG : nil
+            guard let jpeg = known ?? Self.jpeg(source)?.data else { throw SurfaceImageEncodingError.missingOutput }
+            lastJPEGSource = image
+            guard jpeg != lastJPEG || canvas != lastJPEGCanvas || forceState else {
                 if !inputActive { captureDelay = 1 }
                 return nil
             }
-            lastJPEG = jpeg.data
+            lastJPEG = jpeg
             lastJPEGCanvas = canvas
             captureDelay = 1.0 / 30
-            return SurfaceImageEncoding(format: .jpeg, data: jpeg.data, width: jpeg.width, height: jpeg.height,
+            return SurfaceImageEncoding(format: .jpeg, data: jpeg, width: source.width, height: source.height,
                                         canvas: canvas, refresh: false)
         }
         guard let identity = SurfaceImageIdentity(source) else { throw SurfaceImageEncodingError.invalidImage }
@@ -349,6 +368,7 @@ public final class SurfaceImageEncoder: @unchecked Sendable {
             }
             motionVersion = imageVersion
             lastJPEG = nil
+            lastJPEGSource = nil
             lastJPEGCanvas = nil
             captureDelay = 1.0 / 30
             return SurfaceImageEncoding(format: .h264, data: encoded.data, width: encoded.width, height: encoded.height,
@@ -358,6 +378,17 @@ public final class SurfaceImageEncoder: @unchecked Sendable {
             captureDelay = min(captureDelay, max(1.0 / 30, due - now))
         }
         return nil
+    }
+
+    private func nextVisit(mode: SurfaceLinkMode, lastInput: TimeInterval, at now: TimeInterval) -> TimeInterval? {
+        let soon = now + 1.0 / 30
+        switch mode {
+        case .jpeg: return nil
+        case .probing: return soon
+        case .video:
+            if motionVersion != imageVersion { return soon }
+            return refresh.isSettled(epoch: refreshEpoch) ? nil : max(soon, max(changedAt, lastInput) + Self.settle)
+        }
     }
 
     public static func sized(_ image: CGImage, width: Int, height: Int) -> CGImage? {

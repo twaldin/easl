@@ -14,7 +14,6 @@ def compile(root, build, executable):
     if not link_file.is_file() or not (build / "description.json").is_file():
         raise SystemExit("Build Easl with --build-system native and testing enabled first. This runner never rebuilds the app.")
     objects = [pathlib.Path(p) for p in shlex.split(link_file.read_text())]
-    objects = [p for p in objects if p.name not in {"main.swift.o", "main.o"}]
     missing = [str(p) for p in objects if not p.is_file()]
     if missing:
         raise SystemExit(f"Missing compiled objects: {missing}")
@@ -35,7 +34,7 @@ def compile(root, build, executable):
     command.extend(str(p) for p in objects)
     command.extend(["-F", str(build), "-L", str(build), "-lghostty",
                     "-framework", "AppKit", "-framework", "QuartzCore", "-framework", "Carbon", "-lc++",
-                    "-o", str(executable)])
+                    "-Xlinker", "-e", "-Xlinker", "_EaslBrowserCaptureMain", "-o", str(executable)])
     subprocess.run(command, cwd=root, check=True)
 
 
