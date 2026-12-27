@@ -200,6 +200,11 @@ final class BrowserSurface {
     static let changeInterval: TimeInterval = 0.1
     /// How often WebKit is asked whether a page's first video started, which changes no layer.
     static let mediaInterval: TimeInterval = 0.25
+    /// How long a page is drawn again and again after input or a scroll. WebKit scrolls without
+    /// saying so, and the process that draws the page hears of it a little later.
+    static let followTime: TimeInterval = 1
+    /// How often a page is asked whether it scrolled without a viewer's input.
+    static let scrollInterval: TimeInterval = 0.1
     /// How often a page WebKit says didn't change is drawn all the same, in case it did.
     static let recheckInterval: TimeInterval = 10
     /// Longest wait for input a viewer sent before it acknowledged the last frame to reach the page.
@@ -238,7 +243,8 @@ final class BrowserSurface {
     private(set) var picture = 0
     private var seen: PageMark?
     private var noticed: PageMark?
-    private var video = (mark: PageMark?.none, found: false)
+    private var layers: PageLayers?
+    private var follows: TimeInterval = 0
     private var observer: CFRunLoopObserver?
     private var download: (name: String, state: String)?
     /// When a viewer last pressed the button or a key on the page (system uptime), until this
@@ -369,18 +375,43 @@ final class BrowserSurface {
         }
     }
 
-    /// Whether a video may change the page's picture while its layers stay as they are: its player
-    /// draws in a layer hosted from another process, playing or not. An animation the compositor
-    /// runs changes no layer either, but WebKit's snapshots never show how far it is.
-    private func hasVideo(_ webView: WKWebView, marked mark: PageMark) -> Bool {
-        if video.mark != mark { video = (mark, webView.layer.map(Self.hostsVideo) ?? false) }
-        return video.found
+    /// What WebKit changes on the page's layers without counting it: how far each is scrolled.
+    /// A video changes nothing at all, since its player draws in a layer hosted from another
+    /// process, playing or not. An animation the compositor runs isn't told of either, but
+    /// WebKit's snapshots never show how far it is.
+    private struct PageLayers {
+        private(set) var offsets = 0
+        private(set) var hasVideo = false
+
+        private static let hosted: AnyClass? = NSClassFromString("CALayerHost")
+
+        @MainActor init(_ webView: WKWebView) {
+            var hasher = Hasher()
+            for layer in webView.layer?.sublayers ?? [] { visit(layer, &hasher) }
+            offsets = hasher.finalize()
+        }
+
+        private mutating func visit(_ layer: CALayer, _ hasher: inout Hasher) {
+            let position = layer.position, origin = layer.bounds.origin
+            for value in [position.x, position.y, origin.x, origin.y] { hasher.combine(value) }
+            if Self.hosted.map(layer.isKind(of:)) == true { hasVideo = true }
+            for child in layer.sublayers ?? [] { visit(child, &hasher) }
+        }
     }
 
-    private static let hostedLayer: AnyClass? = NSClassFromString("CALayerHost")
+    /// The page's layers as they are now; one that scrolled since the last look is followed.
+    private func look(at webView: WKWebView) -> PageLayers {
+        let now = PageLayers(webView)
+        if let layers, layers.offsets != now.offsets {
+            interval = Self.frameInterval
+            follow()
+        }
+        layers = now
+        return now
+    }
 
-    private static func hostsVideo(_ layer: CALayer) -> Bool {
-        hostedLayer.map(layer.isKind(of:)) == true || layer.sublayers?.contains(where: hostsVideo) == true
+    private func follow() {
+        follows = ProcessInfo.processInfo.systemUptime + Self.followTime
     }
 
     /// Looks at the page's mark after every event this app handles, WebKit's commits among them,
@@ -408,9 +439,11 @@ final class BrowserSurface {
               !ready.contains(where: { $0.pending || $0.owesInput }) else { return paced }
         let soonest = lastCapture + min(interval, Self.changeInterval)
         guard mark == seen else { return soonest - now }
-        guard !hasVideo(webView, marked: mark) else { return paced }
-        if ready.contains(where: { $0.picture != picture }) { return 0 }
-        return max(soonest, min(drawn.at + Self.recheckInterval, ready.compactMap(\.revisit).min() ?? .infinity)) - now
+        let still = !look(at: webView).hasVideo && now >= follows
+        if still, ready.contains(where: { $0.picture != picture }) { return 0 }
+        let due = still ? max(soonest, min(drawn.at + Self.recheckInterval, ready.compactMap(\.revisit).min() ?? .infinity))
+            : lastCapture + interval
+        return min(due - now, Self.scrollInterval)
     }
 
     private func capture() async {
@@ -438,8 +471,9 @@ final class BrowserSurface {
         let scale = min(streams.lazy.map(\.scale).max() ?? 1, fitted)
         let current = drawn.map { $0.scale >= scale && started < $0.at + Self.recheckInterval } ?? false
         var nextDelay = Self.idleInterval, paused = false
-        var draws = !presented || mark == nil || mark != seen || !current
-        if !draws, let mark, hasVideo(webView, marked: mark) {
+        let hasVideo = look(at: webView).hasVideo
+        var draws = !presented || mark == nil || mark != seen || !current || started < follows
+        if !draws, hasVideo {
             // One paused video makes WebKit say so of a page where another plays.
             let playback = await webView.requestMediaPlaybackState()
             draws = playback != .none
@@ -670,6 +704,8 @@ final class BrowserSurface {
     }
 
     fileprivate func perform(_ action: SurfaceAction, by stream: SurfaceStream, tile: BrowserTile, on webView: WKWebView) {
+        // A pointer that only moves scrolls nothing.
+        if case .mouse(let mouse) = action, mouse.phase == .move {} else { follow() }
         switch action {
         case .mouse(let mouse):
             let point = Self.point(mouse.x, mouse.y, in: webView)

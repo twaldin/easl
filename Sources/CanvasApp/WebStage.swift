@@ -63,7 +63,8 @@ enum WebStage {
     /// How often the page changed what it shows since it opened (WebKit SPI
     /// `-[WKWebView _countOfUpdatesWithLayerChanges]`): asking costs well under a microsecond and
     /// draws nothing. Nil without the SPI, and while WebKit counts nothing (no picture yet, or a
-    /// page it draws another way). A playing video and an animation the compositor runs don't count.
+    /// page it draws another way). Scrolling mostly doesn't count, nor do a playing video and an
+    /// animation the compositor runs.
     static func layerChanges(_ webView: WKWebView) -> UInt? {
         let selector = NSSelectorFromString("_countOfUpdatesWithLayerChanges")
         guard webView.responds(to: selector) else { return nil }

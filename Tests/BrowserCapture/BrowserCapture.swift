@@ -32,10 +32,11 @@ private func thumb(_ image: CGImage) -> [UInt8] {
     return pixels
 }
 
-/// How many of their points differ by more than an encoder makes them.
-private func difference(_ a: [UInt8], _ b: [UInt8]) -> Int {
+/// How many of their points differ by more than `levels` of 255: 6 is more than encoding the same
+/// picture again makes, 40 more than encoding a picture at all does.
+private func difference(_ a: [UInt8], _ b: [UInt8], by levels: Int) -> Int {
     guard a.count == b.count else { return .max }
-    return stride(from: 0, to: a.count, by: 4).count { at in (at..<at + 3).contains { abs(Int(a[$0]) - Int(b[$0])) > 40 } }
+    return stride(from: 0, to: a.count, by: 4).count { at in (at..<at + 3).contains { abs(Int(a[$0]) - Int(b[$0])) > levels } }
 }
 
 /// A viewer on the host's real socket. It decodes every frame and acknowledges it after `delay`,
@@ -144,7 +145,7 @@ private actor Viewer {
 
     /// How many pictures after the first `count` differ from the one before.
     func pictures(after count: Int) -> Int {
-        zip(shown.dropFirst(max(0, count - 1)), shown.dropFirst(max(1, count))).count { difference($0.thumb, $1.thumb) > 0 }
+        zip(shown.dropFirst(max(0, count - 1)), shown.dropFirst(max(1, count))).count { difference($0.thumb, $1.thumb, by: 6) > 0 }
     }
 
     /// The first frame after `count` earlier ones that shows `colour`.
@@ -420,7 +421,7 @@ private enum BrowserCapture {
         let started = ContinuousClock.now
         while ContinuousClock.now - started < .seconds(4) {
             let page = try await host.picture()
-            apart = difference(page, await viewer.shown.last?.thumb ?? [])
+            apart = difference(page, await viewer.shown.last?.thumb ?? [], by: 40)
             if apart <= 20, page == last {
                 report(["mode": mode, "case": "agree", "after": name, "apart": apart])
                 return
