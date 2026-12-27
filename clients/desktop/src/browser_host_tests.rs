@@ -196,13 +196,38 @@ fn what_a_page_at_rest_looks_like_is_shown_though_the_browser_dropped_its_last_f
     assert!(!asked_again(&queued, NEVER), "a page at rest is drawn without end");
 
     // Its user does something, and the browser drops nothing.
-    live.act(&json!({"kind": "mouse", "action": "move", "x": 1, "y": 1}));
+    live.act(&json!({"kind": "mouse", "action": "down", "x": 1, "y": 1}));
     draws(&live, 3, "moved");
     let moved = live.frame(after.number).unwrap();
     assert!(asked_again(&queued, SOON));
     draws(&live, 4, "moved");
     assert!(live.frame(moved.number).is_none(), "a viewer gets a picture that it has");
     assert!(calls(&queued).contains(&("Page.screencastFrameAck".into(), json!({"sessionId": 4}))), "the browser waits for it");
+}
+
+/// The one frame of what a click did, or of a page that loaded, may be the one that is dropped. The page was
+/// drawn once more before that.
+#[test]
+fn a_page_that_was_used_or_loaded_is_drawn_again_though_the_browser_says_nothing() {
+    for loads in [true, false] {
+        let (_host, live, queued) = streamed();
+        draws(&live, 1, "before");
+        assert!(asked_again(&queued, SOON));
+        draws(&live, 2, "before");
+        if loads {
+            hear(&live, "Page.frameStoppedLoading", json!({"frameId": "T"}));
+        } else {
+            live.act(&json!({"kind": "mouse", "action": "down", "x": 1, "y": 1}));
+        }
+        // It took a while.
+        for id in 3..5 {
+            assert!(asked_again(&queued, SOON), "what came of it is never shown");
+            draws(&live, id, "before");
+        }
+        lock(&live.cast).acted = Instant::now().checked_sub(USED);
+        asked_again(&queued, CALM);
+        assert!(!asked_again(&queued, CALM + NEVER), "a page that nobody uses is drawn without end");
+    }
 }
 
 #[test]

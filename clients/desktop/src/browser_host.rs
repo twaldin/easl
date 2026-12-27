@@ -73,8 +73,9 @@ const MOVING: Duration = Duration::from_millis(250);
 const SETTLED: Duration = Duration::from_millis(400);
 /// `SETTLED` for a page that goes over a connection, whose frames are cheap.
 const STILL: Duration = Duration::from_millis(120);
-/// How long after its user did something a page is drawn once more each time it comes to rest, and how much
-/// time is between two such times later: a caret blinks for hours.
+/// How long after its user did something or it loaded a page is drawn once more each time it comes to rest,
+/// and also while it draws nothing. How much time is between two such times then, and later: a caret blinks
+/// for hours.
 const USED: Duration = Duration::from_secs(10);
 const CALM: Duration = Duration::from_secs(2);
 /// How many frames that nobody took the browser draws past. It says nothing of the page at one more.
@@ -2076,7 +2077,7 @@ struct Cast {
     settling: bool,
     /// The next frame is of the page at rest.
     rests: bool,
-    /// When that was so last, and when the user last did something in the page.
+    /// When the page was last drawn for that, and when its user last did something in it or it loaded.
     rested: Option<Instant>,
     acted: Option<Instant>,
     /// How many large frames came one after the other.
@@ -2711,6 +2712,9 @@ impl Live {
                         // the page that is left, though, which says nothing of where it was sent.
                         state.navigating = 0;
                     }
+                }
+                if event.method == "Page.frameStoppedLoading" {
+                    self.stirs();
                 }
                 self.tell();
             }
@@ -3470,15 +3474,12 @@ impl Live {
         let now = Instant::now();
         let drawn = Drawn { event, number: cast.number + 1, size, density, pixels };
         let rests = std::mem::take(&mut cast.rests);
-        if rests {
-            cast.rested = Some(now);
-            if cast.latest.as_ref().is_some_and(|latest| latest.looks_like(&drawn)) {
-                self.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
-                return;
-            }
+        if rests && cast.latest.as_ref().is_some_and(|latest| latest.looks_like(&drawn)) {
+            self.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
+            return;
         }
         let soon = cast.last.is_some_and(|last| now - last < MOVING);
-        cast.last = Some(now);
+        cast.last = (!rests).then_some(now);
         cast.owed.push(id);
         cast.number += 1;
         if cast.now == Some(Format::Still) && cast.want == Some(Format::Still) {
@@ -3490,9 +3491,7 @@ impl Live {
             }
         }
         cast.latest = Some(Arc::new(drawn));
-        if !rests && !std::mem::replace(&mut cast.settling, true) {
-            smol::spawn(self.clone().settled()).detach();
-        }
+        self.settle(&mut cast);
         drop(cast);
         self.fresh.wake();
         if let Some(tab) = self.tab() {
@@ -3503,6 +3502,19 @@ impl Live {
         }
     }
 
+    /// The page may look otherwise from now on, and the browser drop the frame that shows it.
+    fn stirs(self: &Arc<Self>) {
+        let mut cast = lock(&self.cast);
+        cast.acted = Some(Instant::now());
+        self.settle(&mut cast);
+    }
+
+    fn settle(self: &Arc<Self>, cast: &mut Cast) {
+        if !std::mem::replace(&mut cast.settling, true) {
+            smol::spawn(self.clone().settled()).detach();
+        }
+    }
+
     /// Draws a page once more when it comes to rest: exactly, if it moved, and because Chrome drops the last
     /// frame of some that do, which would show what was before a click for as long as nothing else changes.
     async fn settled(self: Arc<Self>) {
@@ -3510,13 +3522,17 @@ impl Live {
             let fresh = self.fresh.listen();
             let due = {
                 let mut cast = lock(&self.cast);
-                let Some(last) = cast.last.filter(|_| cast.now.is_some() && !self.is_over()) else {
+                let moved = cast.now != cast.want;
+                let used = cast.acted.is_some_and(|acted| acted.elapsed() < USED);
+                let quiet = cast.last.map(|last| last + if cast.now == Some(Format::Streamed) { STILL } else { SETTLED });
+                let since = cast.rested.max(cast.acted);
+                // With no frame since, the page may still be at it.
+                let due = if moved || used && cast.last > since { quiet } else { quiet.max(since.map(|since| since + CALM)) };
+                let news = moved || used || cast.last > cast.rested;
+                let Some(due) = due.filter(|_| news && cast.now.is_some() && !self.is_over()) else {
                     cast.settling = false;
                     return;
                 };
-                let still = last + if cast.now == Some(Format::Streamed) { STILL } else { SETTLED };
-                let used = cast.acted.is_some_and(|acted| acted.elapsed() < USED) || cast.now != cast.want;
-                let due = cast.rested.filter(|_| !used).map_or(still, |rested| still.max(rested + CALM));
                 if cast.owed.len() > AHEAD {
                     None
                 } else if Instant::now() < due {
@@ -3524,8 +3540,8 @@ impl Live {
                 } else {
                     cast.now = cast.want;
                     self.start_cast(&mut cast);
-                    (cast.rests, cast.settling) = (true, false);
-                    return;
+                    (cast.rests, cast.rested) = (true, Some(Instant::now()));
+                    continue;
                 }
             };
             future::or(async { let _ = fresh.recv().await; }, async {
@@ -3618,7 +3634,9 @@ impl Live {
 
     /// Hands the page an input event, and returns what tells that it has it.
     pub(super) fn act(self: &Arc<Self>, event: &Value) -> Option<Receiver<Answer>> {
-        lock(&self.cast).acted = Some(Instant::now());
+        if acts(event) {
+            self.stirs();
+        }
         match event["kind"].as_str()? {
             "command" => {
                 match event["name"].as_str()? {
