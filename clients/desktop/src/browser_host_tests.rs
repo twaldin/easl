@@ -653,6 +653,154 @@ fn a_page_is_hidden_after_its_agent_and_gone_a_while_later_but_not_under_a_viewe
     assert_eq!(turned(), [] as [Value; 0], "an agent still uses it");
 }
 
+/// Whether the page of `tab` is still there when it is looked after `long` out of view.
+fn stays(tab: &Arc<Tab>, long: Duration) -> bool {
+    let then = Instant::now().checked_sub(long).unwrap();
+    // Nothing else looks after it.
+    *lock(&tab.show) = Show { left: Some(then), idle: Instant::now().checked_sub(RELEASE), kept: true, ..Show::default() };
+    // A page that stays is looked at again only two minutes later.
+    smol::block_on(future::or(tab.clone().keep(), async { Timer::after(Duration::from_secs(3)).await; }));
+    tab.live().is_some()
+}
+
+#[test]
+fn a_half_filled_form_is_there_after_two_minutes_out_of_view() {
+    let (_host, tab, _live, _queued) = open();
+    assert!(!stays(&tab, RELEASE), "a page that was only looked at takes memory for good");
+
+    for (event, counts) in [
+        (json!({"kind": "key", "action": "down", "code": 0, "chars": "a", "plain": "a"}), true),
+        (json!({"kind": "key", "action": "up", "code": 0, "chars": "a", "plain": "a"}), false),
+        (json!({"kind": "text", "text": "a"}), true),
+        (json!({"kind": "command", "name": "paste", "text": "a"}), true),
+        (json!({"kind": "command", "name": "selectAll"}), false),
+        (json!({"kind": "unmark"}), false),
+        (json!({"kind": "focus", "on": true}), false),
+    ] {
+        let (_host, _tab, live, _queued) = open();
+        live.act(&event);
+        assert_eq!(live.is_undone(), counts, "{event}");
+    }
+
+    let (host, tab, live, _queued) = open();
+    live.act(&json!({"kind": "text", "text": "half"}));
+    // What was typed is also kept on the way through a sign-in.
+    go_to(&live, "https://example.com/code");
+    assert!(stays(&tab, RELEASE), "what the user typed is gone");
+
+    // Only so many pages stay.
+    let newer: Vec<_> = (0..UNDONE_PAGES).map(|index| {
+        let (other, _) = page(&host, None);
+        lock(&host.0.pages).insert(index.to_string(), Arc::downgrade(&other));
+        other.mark();
+        other
+    }).collect();
+    assert!(!live.is_undone());
+    drop(newer);
+    assert!(live.is_undone());
+}
+
+#[cfg(unix)]
+#[test]
+fn no_more_pages_stay_when_each_has_opened_a_window() {
+    let (host, tab, _live, _queued) = open();
+    // The windows left the view a moment after the pages that opened them.
+    let hidden = |id: &str, opener: Option<&str>, ago: Duration| {
+        let mut live = Arc::into_inner(page(&host, None).0).unwrap();
+        live.page.frame = id.into();
+        live.opener = opener.map(str::to_owned);
+        let (live, tab) = (Arc::new(live), host.0.put(&tab.key.0, id, tile()));
+        *lock(&live.tab) = Arc::downgrade(&tab);
+        *lock(&tab.live) = Some(live.clone());
+        lock(&host.0.pages).insert(id.into(), Arc::downgrade(&live));
+        let left = Instant::now().checked_sub(ago);
+        *lock(&tab.show) = Show { left, idle: left, kept: true, ..Show::default() };
+        live.mark();
+        tab
+    };
+    let tabs: Vec<_> = (0..=UNDONE_PAGES).flat_map(|index| {
+        let opener = format!("page {index}");
+        [hidden(&opener, None, RELEASE), hidden(&format!("window {index}"), Some(&opener), RELEASE - Duration::from_millis(300))]
+    }).collect();
+    let _keeps: Vec<_> = tabs.iter().map(|tab| smol::spawn(tab.clone().keep())).collect();
+    let there = || tabs.iter().map(|tab| tab.live().is_some()).collect::<Vec<_>>();
+    let last = [vec![false; tabs.len() - UNDONE_PAGES], vec![true; UNDONE_PAGES]].concat();
+    let end = Instant::now() + Duration::from_secs(20);
+    while there() != last && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(there(), last, "those marked last stay, and no others");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
+    let (host, tab, live, _queued) = open();
+    let (window, played) = page(&host, None);
+    let mut window = Arc::into_inner(window).unwrap();
+    window.page.frame = "W".into();
+    window.opener = Some(live.page.frame.clone());
+    let (window, beside) = (Arc::new(window), host.0.put(&tab.key.0, "obj_b", tile()));
+    *lock(&window.tab) = Arc::downgrade(&beside);
+    *lock(&beside.live) = Some(window.clone());
+    let show = |id: &str, page: &Arc<Live>| lock(&host.0.pages).insert(id.into(), Arc::downgrade(page));
+    show("window", &window);
+    show("opener", &live);
+
+    let used = || smol::block_on(live.others_used()).is_some_and(|at| at.elapsed() < RELEASE);
+    let left = |ago| Show { left: Instant::now().checked_sub(ago), idle: Some(Instant::now()), ..Show::default() };
+    *lock(&beside.show) = Show::default();
+    assert!(used(), "the window is in view");
+    *lock(&beside.show) = left(RELEASE / 2);
+    assert!(used(), "the window has not been left for long");
+    *lock(&beside.show) = left(RELEASE);
+    assert!(!used(), "a page that is only kept keeps another one");
+    hear(&window, "Runtime.executionContextCreated", json!({"context": {"uniqueId": "C", "name": WORLD, "auxData": {"frameId": "W"}}}));
+    let plays = smol::spawn({
+        let window = window.clone();
+        async move {
+            loop {
+                window.page.reply(&script(&played).await, json!({"result": {"type": "boolean", "value": true}}));
+            }
+        }
+    });
+    assert!(stays(&beside, 3 * RELEASE));
+    assert!(stays(&tab, RELEASE), "the window that still plays lost its page");
+    smol::block_on(plays.cancel());
+
+    window.mark();
+    live.mark();
+    let _newer: Vec<_> = (1..UNDONE_PAGES).map(|index| {
+        let (other, _) = page(&host, None);
+        show(&index.to_string(), &other);
+        other.mark();
+        other
+    }).collect();
+    assert!(!window.is_undone(), "more pages stay than may");
+    // The window has closed.
+    *lock(&beside.live) = None;
+    drop(window);
+    assert!(stays(&tab, RELEASE), "what the sign-in was for is gone");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_in_window_that_closes_at_once_has_kept_its_page() {
+    let (host, tab, live, _queued) = open();
+    lock(&host.0.pages).insert(live.page.frame.clone(), Arc::downgrade(&live));
+    let popup = web_engine::Popup::closed(&live.page.frame);
+    smol::block_on(host.0.clone().adopt(live.profile.clone(), popup));
+    assert!(stays(&tab, RELEASE));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_page_that_the_user_typed_into_does_not_stay_for_good() {
+    let (_host, tab, live, _queued) = open();
+    live.mark();
+    assert!(!stays(&tab, UNDONE));
+}
+
 /// Two tabs of one window: the one behind would stop, though both tiles are in view.
 #[test]
 fn pages_that_share_a_window_both_run() {

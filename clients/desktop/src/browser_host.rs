@@ -49,6 +49,10 @@ use std::{
 const DRIVEN: Duration = Duration::from_secs(60);
 /// How long a page that nobody uses is kept.
 const RELEASE: Duration = Duration::from_secs(120);
+/// The same for one that would lose what the user did in it, and the most pages that this is for: those
+/// that they put something into last, and the two of a sign-in among them.
+const UNDONE: Duration = Duration::from_secs(30 * 60);
+const UNDONE_PAGES: usize = 8;
 /// How long whoever acted last is who a page's next address is credited to.
 const CREDIT: Duration = Duration::from_secs(10);
 /// How long after the user acts in a page what it copies is meant for their clipboard, and a link
@@ -587,6 +591,10 @@ impl Shared {
             Some(opener) => (self.page(opener), None),
             None => profile.aside().await.map_or((None, None), |(from, opens)| (from.upgrade(), Some(opens))),
         };
+        // However soon the window closes again, it may have told the page something by then.
+        if known && let Some(opener) = &opener {
+            opener.mark();
+        }
         // Any page of the profile has its browser.
         let any = opener.clone().or_else(|| {
             lock(&self.pages).values().filter_map(Weak::upgrade).find(|live| Arc::ptr_eq(&live.profile, &profile) && !live.is_over())
@@ -632,6 +640,10 @@ impl Shared {
         }
         // What it said of itself before it had a tile.
         lock(&tab.report).title = lock(&live.state).title.clone().map(Some);
+        if known {
+            live.mark();
+            opener.mark();
+        }
         if live.is_over() {
             tab.ended(&live);
         } else {
@@ -1092,6 +1104,8 @@ struct Show {
     /// An agent uses it until then.
     driven: Option<Instant>,
     /// Since when nobody does.
+    left: Option<Instant>,
+    /// The same, but later if the page was busy when its time was up.
     idle: Option<Instant>,
     /// Whether something waits for the next of those times.
     kept: bool,
@@ -1662,7 +1676,7 @@ impl Tab {
             if visible {
                 show.idle = None;
             } else if show.idle.is_none() {
-                show.idle = Some(now);
+                (show.left, show.idle) = (Some(now), Some(now));
             }
             let keep = !show.kept && show.due().is_some();
             show.kept |= keep;
@@ -1702,10 +1716,16 @@ impl Tab {
             let open = self.shared.upgrade().is_some_and(|shared| {
                 shared.link(&self.key.0).is_some() || lock(&shared.shown).as_ref() == Some(&self.key.0)
             });
-            let busy = live.opened_others() || open && live.host("playing()").await.is_some_and(|playing| playing == true);
+            let left = lock(&self.show).left;
+            let undone = open && left.is_some_and(|left| left.elapsed() < UNDONE) && live.is_undone();
+            let used = if undone || open && live.plays().await {
+                Some(Instant::now())
+            } else {
+                live.others_used().await.filter(|at| at.elapsed() < RELEASE)
+            };
             let mut show = lock(&self.show);
-            if busy {
-                show.idle = show.idle.map(|_| Instant::now());
+            if used.is_some() {
+                show.idle = show.idle.and(used);
             } else if show.idle.is_some() {
                 drop(show);
                 live.leave();
@@ -2129,6 +2149,9 @@ struct State {
     opens: Option<Opens>,
     /// The text that an input method composes.
     composing: String,
+    /// When the user last put something into it, or it opened a window or was opened as one, as for a sign-in.
+    /// Loaded again, it would have lost what they typed, or the page at the other end.
+    undone: Option<Instant>,
     crashed: bool,
     /// The browser has it no more.
     destroyed: bool,
@@ -2342,6 +2365,7 @@ impl Live {
                     if let Some(tab) = self.tab() {
                         tab.acted();
                     }
+                    self.mark();
                     // Once we dispatch the drop, don't also make tiles if Chrome goes away.
                     drag(payload("drop", at, files)).await;
                     let _ = answer.try_send(true);
@@ -2549,10 +2573,42 @@ impl Live {
         state.destroyed && !state.crashed && self.left.get().is_none() && !self.page.browser().is_over()
     }
 
-    fn opened_others(&self) -> bool {
-        let Some(shared) = self.shared.upgrade() else { return false };
+    async fn plays(&self) -> bool {
+        self.host("playing()").await.is_some_and(|playing| playing == true)
+    }
+
+    /// When a window that it opened, or one of theirs, was last in use: it may still report back to this page.
+    /// One that is only there for what the user left in it was not since: both count among the [`UNDONE_PAGES`].
+    async fn others_used(&self) -> Option<Instant> {
+        let shared = self.shared.upgrade()?;
+        let pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).filter(|live| !live.is_over()).collect();
+        let (mut openers, mut last) = (vec![&self.page.frame], None);
+        while let Some(opener) = openers.pop() {
+            for live in pages.iter().filter(|live| live.opener.as_ref() == Some(opener)) {
+                let left = live.tab().and_then(|tab| {
+                    let show = lock(&tab.show);
+                    show.idle.and(show.left)
+                });
+                if left.is_none() || live.plays().await {
+                    return Some(Instant::now());
+                }
+                last = last.max(left);
+                openers.push(&live.page.frame);
+            }
+        }
+        last
+    }
+
+    /// The user gave it something, or it is part of a sign-in.
+    fn mark(&self) {
+        lock(&self.state).undone = Some(Instant::now());
+    }
+
+    /// Whether it is one of the last pages in which the user left something that loading it again loses.
+    fn is_undone(&self) -> bool {
+        let (Some(at), Some(shared)) = (lock(&self.state).undone, self.shared.upgrade()) else { return false };
         let pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).collect();
-        pages.iter().any(|live| live.opener.as_ref() == Some(&self.page.frame) && !live.is_over())
+        pages.iter().filter(|live| !live.is_over() && lock(&live.state).undone.is_some_and(|other| other > at)).count() < UNDONE_PAGES
     }
 
     pub(super) fn url(&self) -> String {
@@ -3250,6 +3306,7 @@ impl Live {
             Pending::File { node } => match (value, files) {
                 (AnswerValue::Paths(paths), _) => {
                     self.page.call("DOM.setFileInputFiles", json!({"files": paths, "backendNodeId": node})).await.map_err(|_| upload())?;
+                    self.mark();
                 }
                 (_, Some(files)) => {
                     let put = self.on_node(node, r#"function (files) {
@@ -3268,6 +3325,7 @@ impl Live {
                     if put != Some(Value::Bool(true)) {
                         return Err(upload());
                     }
+                    self.mark();
                 }
                 _ => {
                     self.on_node(node, "function () { this.dispatchEvent(new Event('cancel', { bubbles: true })); }", Vec::new()).await;
@@ -3665,7 +3723,10 @@ impl Live {
                         "type": "rawKeyDown", "code": "KeyA", "key": "a", "windowsVirtualKeyCode": 65, "commands": ["selectAll"],
                         "modifiers": if cfg!(target_os = "macos") { 4 } else { 2 },
                     }))),
-                    "paste" => return Some(self.page.send("Input.insertText", json!({"text": event["text"]}))),
+                    "paste" => {
+                        self.mark();
+                        return Some(self.page.send("Input.insertText", json!({"text": event["text"]})));
+                    }
                     _ => {}
                 }
                 None
@@ -3688,7 +3749,10 @@ impl Live {
             // What was composed stays, as on a Mac. Nothing is left of it if it was cancelled.
             "unmark" => {
                 let text = std::mem::take(&mut lock(&self.state).composing);
-                (!text.is_empty()).then(|| self.page.send("Input.insertText", json!({"text": text})))
+                (!text.is_empty()).then(|| {
+                    self.mark();
+                    self.page.send("Input.insertText", json!({"text": text}))
+                })
             }
             kind => {
                 let density = {
@@ -3708,6 +3772,10 @@ impl Live {
                     if let Some(at) = params[key].as_f64() {
                         params[key] = (at * density).into();
                     }
+                }
+                // Whichever frame has the focus, and whether or not a field took it.
+                if kind == "text" || kind == "key" && event["action"] == "down" {
+                    self.mark();
                 }
                 let answer = self.page.send(method, params);
                 if kind == "compose" {
