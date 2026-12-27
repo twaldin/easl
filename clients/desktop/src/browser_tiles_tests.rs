@@ -386,3 +386,70 @@ fn what_is_typed_while_a_message_hides_the_page_does_not_reach_it() {
         }).unwrap();
     });
 }
+
+#[test]
+fn every_tile_in_view_has_a_turn_and_the_selected_one_its_page() {
+    with_page(|cx, handle, _events| {
+        handle.update(cx, |viewer, window, cx| {
+            let tiles: Vec<BoardObject> = (0..OPEN + 3).map(|index| serde_json::from_str(&json!({
+                "id": format!("obj_{index}"), "type": "browser", "rev": 1, "z": index,
+                "frame": {"x": 0, "y": 0, "w": 300, "h": 200}, "props": {},
+            }).to_string()).unwrap()).collect();
+            let picture = || {
+                let image = Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(8, 8))]));
+                Picture { image, size: [8.; 2], painted: channel::bounded(1).0 }
+            };
+            let object = viewer.scene.as_ref().unwrap().object("obj_page").unwrap();
+            let look = Look::of(object, [viewer.camera.screen_frame(object.frame); 2], 1., 1.);
+            viewer.browsers.typing = None;
+            viewer.browsers.link = Some(easl_desktop::Link::Socket("/dev/null".into()));
+            let mut inputs = Vec::new();
+            for (slot, tile) in tiles[..OPEN].iter().enumerate() {
+                inputs.push(viewer.browsers.occupy(slot, tile).input);
+                viewer.browsers.jobs[slot].as_mut().unwrap().picture = Some(picture());
+            }
+            let mut opens = |viewer: &mut Viewer, visible: &[usize], selected: Option<&str>| {
+                let visible: Vec<_> = visible.iter().map(|&index| (&tiles[index], look)).collect();
+                viewer.browsers.visible("brd_page", &visible, selected, window, cx);
+                let mut open: Vec<_> = viewer.browsers.jobs[..STREAMS].iter().flatten().filter(|job| job.input.is_some())
+                    .map(|job| job.id.as_bytes()[4] - b'0').collect();
+                open.sort_unstable();
+                open
+            };
+            let ended = |viewer: &mut Viewer| {
+                for job in viewer.browsers.jobs.iter_mut().filter(|job| job.as_ref().is_some_and(|job| job.input.is_none())) {
+                    *job = None;
+                }
+            };
+            // The last tile shows nothing yet, and the first one goes on with its picture.
+            assert_eq!(opens(viewer, &[0, 1, 2, 3, 4, 5, 6], None), [1, 2, 3, 4, 5, 6]);
+            assert!(viewer.browsers.last(&tiles[0]).is_some());
+            ended(viewer);
+            assert_eq!(opens(viewer, &[0, 1, 2, 3, 4, 5, 6], None), [1, 2, 3, 4, 5, 6], "tiles in view go on taking turns");
+            assert_eq!(opens(viewer, &[0, 1, 2, 3, 4, 5, 6], Some("obj_0")), [0, 2, 3, 4, 5, 6], "the user clicks a picture");
+            ended(viewer);
+
+            // One that left the view before its page showed anything still has its turn.
+            assert_eq!(opens(viewer, &[0, 1, 2, 3, 4, 5], None), [0, 1, 2, 3, 4, 5]);
+            ended(viewer);
+            for job in viewer.browsers.jobs[..STREAMS].iter_mut().flatten() {
+                job.picture = Some(picture());
+            }
+            // The user is asked something by the page that is open the longest.
+            let asked = viewer.browsers.jobs[..STREAMS].iter().flatten().find(|job| job.id == "obj_2").unwrap().ticket;
+            viewer.browsers.dialogs.push_back(PageDialog::new(asked, easl_desktop::browser_surface::Dialog {
+                id: "dlg_1".into(), origin: "https://example.test".into(), message: "Sure?".into(), kind: DialogKind::Confirm,
+            }, 1));
+            assert_eq!(opens(viewer, &[0, 1, 2, 3, 4, 5, 6], None), [0, 1, 2, 4, 5, 6]);
+
+            // The second of two new ones waits until a stream has ended, and until then nobody loses theirs for it.
+            let all = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
+            assert_eq!(opens(viewer, all, None), [0, 1, 2, 5, 6, 8]);
+            assert_eq!(opens(viewer, all, None), [0, 1, 2, 5, 6, 8]);
+            ended(viewer);
+            assert_eq!(opens(viewer, all, None), [0, 1, 2, 6, 7, 8]);
+            // What waits for these streams would look for the slots that were emptied here.
+            window.remove_window();
+        }).unwrap();
+    });
+}

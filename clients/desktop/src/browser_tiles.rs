@@ -11,7 +11,7 @@ use super::{
     BODY_ZOOM, CanvasHit, HIGHLIGHT, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
 };
 use crate::answering::typed_key;
-use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, ELSEWHERE, Input, Output, PageState, Picture, stream};
+use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, Connections, DialogKind, ELSEWHERE, Input, Output, PageState, Picture, Request};
 use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
 use crate::palette::rgb;
 use gpui::{
@@ -28,7 +28,10 @@ use std::time::{Duration, Instant, SystemTime};
 #[path = "browser_find.rs"]
 mod browser_find;
 
-const STREAMS: usize = 4;
+/// The most pages of other machines that are open at once.
+const OPEN: usize = 6;
+/// As many, and those before them that are still ending.
+const STREAMS: usize = OPEN + 2;
 /// The slots after the host's streams are for the HTML tiles and the video that run, and for those before
 /// them that are still ending.
 pub(super) const LOCAL: usize = STREAMS;
@@ -53,6 +56,8 @@ pub(super) struct Browsers {
     next: u64,
     next_gesture: u64,
     jobs: [Option<Job>; SLOTS],
+    /// Those to the machines that draw pages, and to those that lead there.
+    connections: Connections,
     /// Draws the pages of the tiles that name this app.
     host: Option<BrowserHost>,
     /// The board that the app shows, and what its pictures are kept under.
@@ -454,10 +459,12 @@ impl Browsers {
         retry
     }
 
+    /// `selected` is the one tile that the user has selected: its page is open, whatever else is in view.
     pub(super) fn visible(
         &mut self,
         board: &str,
         visible: &[(&BoardObject, Look)],
+        selected: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Viewer>,
     ) -> bool {
@@ -496,7 +503,7 @@ impl Browsers {
             }
             if own {
                 self.draw(slot, object, look.shape, window, cx);
-            } else {
+            } else if self.make_room(object, selected, window) {
                 self.start(slot, board, object, look.scale, window, cx);
             }
         }
@@ -512,6 +519,30 @@ impl Browsers {
             }).detach();
         }
         dialog
+    }
+
+    /// Whether the page of `object` may open now. One in view ends only for the tile that the user `selected`,
+    /// or for one that shows nothing yet, and goes on with its picture.
+    fn make_room(&mut self, object: &BoardObject, selected: Option<&str>, window: &mut Window) -> bool {
+        let open = self.jobs[..STREAMS].iter().flatten().filter(|job| job.input.is_some());
+        if open.count() < OPEN {
+            return true;
+        }
+        let wanted = selected == Some(&*object.id);
+        if !wanted && self.last(object).is_some() {
+            return false;
+        }
+        let used = |job: &Job| self.typing == Some(job.ticket) || selected == Some(&*job.id)
+            || self.dialogs.iter().any(|dialog| dialog.ticket == job.ticket);
+        let oldest = self.jobs[..STREAMS].iter().enumerate()
+            .filter_map(|(slot, job)| Some((slot, job.as_ref()?)))
+            .filter(|(_, job)| job.active() && !used(job) && (wanted || job.picture.is_some() && !job.page.loading))
+            .min_by_key(|(_, job)| job.ticket)
+            .map(|(slot, _)| slot);
+        let Some(job) = oldest.and_then(|slot| self.jobs[slot].as_mut()) else { return false };
+        job.cancel();
+        job.set_aside(&mut self.last, window);
+        true
     }
 
     /// The last picture of the page of `object`, while there is none of now.
@@ -607,10 +638,10 @@ impl Browsers {
         let board = board.to_owned();
         let id = object.id.clone();
         let Opening { input, sender, output, shown, finish, .. } = self.occupy(slot, object);
+        let connections = self.connections.clone();
         cx.background_executor()
             .spawn(async move {
-                let _ = stream(&link, &board, &id, scale, input, sender, output).await;
-                drop(finish);
+                connections.stream(&link, Request { board, tile: id, scale, input, sender, output, finish }).await;
             })
             .detach();
         self.watch(slot, shown, |_, _| {}, window, cx);
@@ -710,10 +741,12 @@ impl Browsers {
         });
         self.dialogs.clear();
         let host = self.host.as_ref().map(BrowserHost::stop);
+        let connections = self.connections.clone();
         async move {
             for done in jobs.into_iter().flatten() {
                 let _ = done.recv().await;
             }
+            connections.end().await;
             if let Some(host) = host {
                 host.await;
             }
@@ -2356,7 +2389,7 @@ pub(crate) mod tests {
                             id: id.into(), origin: String::new(), message: String::new(), kind: DialogKind::Confirm,
                         }, ticket));
                     }
-                    browsers.visible("brd_preview", &[(&tile, Look::of(&tile, [tile.frame; 2], 1., 1.))], window, cx);
+                    browsers.visible("brd_preview", &[(&tile, Look::of(&tile, [tile.frame; 2], 1., 1.))], None, window, cx);
                     assert!(
                         hidden.is_closed(),
                         "an offscreen stream still accepts input"
@@ -2516,7 +2549,7 @@ pub(crate) mod tests {
                 let starts = |viewer: &Viewer| viewer.browsers.next;
                 // It had failed on another machine, before it was given to the one that draws it.
                 viewer.browsers.failed.insert(object.id.clone(), Some("mch_other".into()));
-                viewer.browsers.visible("brd_page", &[], window, cx);
+                viewer.browsers.visible("brd_page", &[], None, window, cx);
                 assert!(viewer.browsers.jobs[0].as_ref().unwrap().input.is_none(), "zoomed out, its picture is enough");
                 viewer.browsers.jobs[0] = None;
                 assert!(viewer.browser_trouble(&object).is_none(), "it says that it failed, and opens its page to show what is new");
@@ -2526,7 +2559,7 @@ pub(crate) mod tests {
                 assert!(viewer.browser_trouble(&object).is_some());
                 let before = starts(viewer);
                 for _ in 0..3 {
-                    viewer.browsers.visible("brd_page", &[(&object, look)], window, cx);
+                    viewer.browsers.visible("brd_page", &[(&object, look)], None, window, cx);
                 }
                 assert_eq!(starts(viewer), before);
             }).unwrap();
@@ -2849,7 +2882,7 @@ pub(crate) mod tests {
                 assert!(!key(viewer, "q", window, cx), "Esc did not leave");
                 // A frame is drawn before the viewer has heard of the end.
                 drop(enter(viewer));
-                viewer.browsers.visible("brd", &[], window, cx);
+                viewer.browsers.visible("brd", &[], None, window, cx);
                 viewer.browsers.jobs[LOCAL] = None;
                 assert!(key(viewer, "q", window, cx), "a frame gave the board the page's keys");
                 viewer.browsers.blur();
