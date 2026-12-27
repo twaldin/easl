@@ -88,6 +88,7 @@ fn page(host: &BrowserHost, profile: Option<&str>) -> (Arc<Live>, Receiver<web_e
         search: AsyncMutex::default(),
         file_drag: AsyncMutex::default(),
         file_over: AtomicI64::new(0),
+        asking: AsyncMutex::default(),
         left: OnceLock::new(),
         over: channel::bounded(1),
     };
@@ -537,13 +538,39 @@ fn a_half_filled_form_is_there_after_two_minutes_out_of_view() {
 
 #[cfg(unix)]
 #[test]
-fn what_the_user_types_into_a_frame_of_another_site_counts() {
-    let (_host, tab, live, _queued) = open();
-    let text = json!({"kind": "text", "text": "a"});
-    live.act(&text);
-    assert!(!live.is_undone(), "a key that no field took");
+fn what_the_user_puts_into_a_frame_of_another_site_counts() {
+    let (_host, tab, live, queued) = open();
+    // The page has one, in which the user put something so many milliseconds ago.
+    let answer = |ago: Value| smol::block_on(async {
+        let mut asked = false;
+        while !asked {
+            let call = sent(&within(Duration::from_secs(3), queued.recv()).await.expect("nobody asks the frame").unwrap());
+            live.page.reply(&call, match call["method"].as_str().unwrap() {
+                "Target.setAutoAttach" if call["sessionId"] == "S" => {
+                    live.page.feed("Target.detachedFromTarget", json!({"sessionId": "F"}));
+                    live.page.feed("Target.attachedToTarget", json!({"sessionId": "F", "targetInfo": {"targetId": "TF", "type": "iframe"}}));
+                    json!({})
+                }
+                "Page.createIsolatedWorld" => json!({"executionContextId": 7}),
+                "Runtime.evaluate" if call["sessionId"] == "F" => {
+                    asked = true;
+                    json!({"result": {"value": {"ago": ago}}})
+                }
+                _ => json!({}),
+            });
+        }
+        drop(live.asking.lock().await);
+    });
     live.told("framed", true.into(), 0);
-    live.act(&text);
+    answer(Value::Null);
+    live.act(&json!({"kind": "text", "text": "a"}));
+    answer(Value::Null);
+    assert!(!live.is_undone(), "a key that no field took");
+    // It is asked once more as the user leaves.
+    tab.settle();
+    answer(30_000.into());
+    let put = lock(&live.state).undone.unwrap().elapsed();
+    assert!(put >= Duration::from_secs(30) && put < Duration::from_secs(40), "{put:?}");
     assert!(stays(&tab, RELEASE));
 }
 
@@ -551,7 +578,7 @@ fn what_the_user_types_into_a_frame_of_another_site_counts() {
 #[test]
 fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
     let (host, tab, live, _queued) = open();
-    let (window, _) = page(&host, None);
+    let (window, played) = page(&host, None);
     let mut window = Arc::into_inner(window).unwrap();
     window.opener = Some(live.page.frame.clone());
     let (window, beside) = (Arc::new(window), host.0.put(&tab.key.0, "obj_b", tile()));
@@ -564,8 +591,20 @@ fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
     let left = |ago| Show { left: Instant::now().checked_sub(ago), idle: Some(Instant::now()), ..Show::default() };
     *lock(&beside.show) = left(Duration::ZERO);
     assert!(live.opened_others());
-    *lock(&beside.show) = left(RELEASE);
+    *lock(&beside.show) = left(2 * RELEASE);
     assert!(!live.opened_others(), "a page that is only kept keeps another one");
+    context(&window, "C");
+    let plays = smol::spawn({
+        let window = window.clone();
+        async move {
+            loop {
+                window.page.reply(&script(&played).await, json!({"result": {"type": "boolean", "value": true}}));
+            }
+        }
+    });
+    assert!(stays(&beside, 3 * RELEASE));
+    assert!(live.opened_others(), "the window that still plays lost its page");
+    smol::block_on(plays.cancel());
 
     window.signs_in(&live);
     let _newer: Vec<_> = (1..UNDONE_PAGES).map(|index| {
@@ -579,6 +618,16 @@ fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
     *lock(&beside.live) = None;
     drop(window);
     assert!(stays(&tab, RELEASE), "what the sign-in was for is gone");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_in_window_that_closes_at_once_has_kept_its_page() {
+    let (host, tab, live, _queued) = open();
+    lock(&host.0.pages).insert(live.page.frame.clone(), Arc::downgrade(&live));
+    let popup = web_engine::Popup::closed(&live.page.frame);
+    smol::block_on(host.0.clone().adopt(live.profile.clone(), popup));
+    assert!(stays(&tab, RELEASE));
 }
 
 #[cfg(unix)]

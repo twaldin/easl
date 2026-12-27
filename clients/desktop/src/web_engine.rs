@@ -1831,6 +1831,14 @@ impl Lease {
 }
 
 #[cfg(test)]
+impl Popup {
+    /// A window of `opener` that is gone again.
+    pub(super) fn closed(opener: &str) -> Self {
+        Self { session: "W".into(), target: "TW".into(), events: channel::bounded(1).1, opener: Some(opener.into()) }
+    }
+}
+
+#[cfg(test)]
 impl Page {
     pub(super) fn fake() -> (Self, Receiver<Queued>) {
         let (lease, outgoing) = Lease::fake(Path::new(""));
