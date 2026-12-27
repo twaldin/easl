@@ -76,7 +76,7 @@ fn input_that_waits_does_not_reach_another_page() {
 #[cfg(unix)]
 mod early {
     use super::*;
-    use crate::viewer::web_engine;
+    use crate::viewer::{browser_host::BrowserHost, web_engine};
     use easl_desktop::{Link, client_link::{ClientLink, Identity, Service}};
     use std::{io::{BufRead, BufReader, Write}, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}};
 
@@ -105,10 +105,95 @@ mod early {
         fn write(&mut self, line: Value) {
             self.0.get_mut().write_all(format!("{line}\n").as_bytes()).unwrap();
         }
+
+        /// The app's side of a link of the board "brd_a" at `socket`, once it is there.
+        fn attached(socket: &std::path::Path, listener: UnixListener) -> (Self, Receiver<(Call, Reply)>, (ClientLink, smol::Task<()>)) {
+            let (send, asked) = channel::unbounded();
+            let (client, worker) =
+                ClientLink::new(Link::Socket(socket.into()), "brd_a", Arc::new(Identity::claim(None)), vec![Arc::new(Calls(send))]);
+            let worker = smol::spawn(worker);
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut wire = Self(BufReader::new(stream));
+            let attach = wire.read();
+            wire.write(json!({"id": attach["id"], "ok": true, "result": {}}));
+            (wire, asked, (client, worker))
+        }
+
+        fn open(&mut self, host: &BrowserHost, asked: &Receiver<(Call, Reply)>) -> String {
+            let events = ["surface.frame", "surface.dialog", "surface.notice"];
+            self.write(json!({"id": "1", "method": "surface.stream", "params": {"id": "obj_a"}, "surfaceEvents": events}));
+            let (call, reply) = smol::block_on(asked.recv()).unwrap();
+            host.0.streams.call(&host.0, call, reply);
+            loop {
+                let line = self.read();
+                if line["id"] == "1" {
+                    return line["result"]["stream"].as_str().unwrap().to_owned();
+                }
+            }
+        }
+
+        /// Tells the app that the viewer of `stream` shows its frame `seq`.
+        fn shows(&mut self, host: &BrowserHost, asked: &Receiver<(Call, Reply)>, stream: &str, seq: u64) {
+            self.write(json!({"id": "2", "method": "surface.ack", "params": {"stream": stream, "frame": seq}}));
+            let (call, reply) = smol::block_on(asked.recv()).unwrap();
+            host.0.streams.call(&host.0, call, reply);
+        }
+
+        fn frame(&mut self) -> Value {
+            loop {
+                let mut line = self.read();
+                if line["event"] == "surface.frame" {
+                    return line["data"].take();
+                }
+            }
+        }
+    }
+
+    fn socket(dir: &tempfile::TempDir) -> (std::path::PathBuf, UnixListener) {
+        let socket = dir.path().join("easl.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (socket, listener)
+    }
+
+    #[test]
+    fn every_viewer_hears_at_once_that_a_page_did_not_load_and_that_it_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, listener) = socket(&dir);
+        let (host, _tab, live, _queued) = pages::open_on(Link::Socket(socket.clone()));
+        let (mut wire, asked, _link) = Wire::attached(&socket, listener);
+        let first = wire.open(&host, &asked);
+        pages::go_to(&live, "https://example.com/approve");
+        pages::draws(&live, 1, "YQ==");
+        wire.shows(&host, &asked, &first, 0);
+        let approve = wire.frame();
+        assert!(approve.get("failed").is_none(), "{approve}");
+        wire.shows(&host, &asked, &first, 1);
+
+        // The browser has drawn nothing since.
+        pages::fails(&live, "http://ada:secret@localhost:54545/callback?code=secret#secret");
+        let failed = json!({"url": "http://localhost:54545/callback", "reason": ""});
+        let told = wire.frame();
+        assert_eq!((&told["seq"], &told["data"], &told["failed"]), (&json!(2), &json!("YQ=="), &failed));
+        assert!(!told.to_string().contains("secret"), "{told}");
+
+        let later = wire.open(&host, &asked);
+        wire.shows(&host, &asked, &later, 0);
+        let told = wire.frame();
+        assert_eq!((&told["stream"], &told["seq"], &told["failed"]), (&json!(later), &json!(1), &failed));
+
+        wire.shows(&host, &asked, &first, 2);
+        wire.shows(&host, &asked, &later, 1);
+        pages::go_to(&live, "http://localhost:54545/callback");
+        for _ in 0..2 {
+            let back = wire.frame();
+            assert!(back.get("failed").is_none(), "{back}");
+        }
     }
 
     struct Viewer {
-        host: crate::viewer::browser_host::BrowserHost,
+        host: BrowserHost,
         tab: Arc<Tab>,
         live: Arc<Live>,
         /// What the browser was asked.
@@ -117,33 +202,18 @@ mod early {
         asked: Receiver<(Call, Reply)>,
         id: String,
         stream: Arc<Stream>,
-        _held: (tempfile::TempDir, ClientLink, smol::Task<()>),
+        _held: (tempfile::TempDir, (ClientLink, smol::Task<()>)),
     }
 
     impl Viewer {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("easl.sock");
-            let listener = UnixListener::bind(&socket).unwrap();
-            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let link = Link::Socket(socket);
-            let (host, tab, live, queued) = pages::open_on(link.clone());
-            let (send, asked) = channel::unbounded();
-            let (client, worker) = ClientLink::new(link, "brd_a", Arc::new(Identity::claim(None)), vec![Arc::new(Calls(send))]);
-            let worker = smol::spawn(worker);
-            let (stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-            let mut wire = Wire(BufReader::new(stream));
-            let attach = wire.read();
-            wire.write(json!({"id": attach["id"], "ok": true, "result": {}}));
-
-            let events = ["surface.frame", "surface.dialog", "surface.notice"];
-            wire.write(json!({"id": "1", "method": "surface.stream", "params": {"id": "obj_a"}, "surfaceEvents": events}));
-            let (call, reply) = smol::block_on(asked.recv()).unwrap();
-            host.0.streams.call(&host.0, call, reply);
-            let id = wire.read()["result"]["stream"].as_str().unwrap().to_owned();
+            let (socket, listener) = socket(&dir);
+            let (host, tab, live, queued) = pages::open_on(Link::Socket(socket.clone()));
+            let (mut wire, asked, held) = Wire::attached(&socket, listener);
+            let id = wire.open(&host, &asked);
             let stream = lock(&host.0.streams.0).get(&id).unwrap().clone();
-            Self { host, tab, live, queued, wire, asked, id, stream, _held: (dir, client, worker) }
+            Self { host, tab, live, queued, wire, asked, id, stream, _held: (dir, held) }
         }
 
         fn call(&mut self, method: &str, mut params: Value) -> (Call, Reply) {

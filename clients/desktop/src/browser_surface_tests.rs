@@ -375,6 +375,136 @@ fn a_second_frame_waits_for_the_first_to_be_painted_and_a_third_is_too_many() {
 }
 
 #[test]
+fn a_page_that_did_not_load_is_told_with_the_same_picture_and_hosts_and_viewers_may_differ_in_age() {
+    exercise(|mut peer, send, pictures| async move {
+        let zero = peer.open(&pictures).await;
+        peer.reply(zero, json!({})).await;
+        let failed = json!({"url": "http://localhost:54545/callback", "reason": "connection refused", "retry": 4});
+        let state = |trouble: Option<&str>, loading| PageState {
+            url: trouble.map(|_| "http://localhost:54545/callback".into()), trouble: trouble.map(str::to_owned), loading, ..Default::default()
+        };
+        // A host before the field sends the first one, and one after it something that this viewer does not know.
+        for (index, (failed, loading, page)) in [
+            (None, false, None),
+            (Some(&failed), false, Some(state(Some("connection refused · trying again in 4 s"), false))),
+            (Some(&failed), true, Some(state(Some("trying again…"), true))),
+            (Some(&json!({"url": "http://localhost:54545/callback", "reason": "timed out", "since": 3})), false, Some(state(Some("timed out"), false))),
+            (None, false, Some(state(None, false))),
+        ].into_iter().enumerate() {
+            let seq = index as u64 + 1;
+            let mut frame = png(seq);
+            frame["loading"] = json!(loading);
+            frame["later"] = json!({"than": "this viewer"});
+            if let Some(failed) = failed {
+                frame["failed"] = failed.clone();
+            }
+            peer.frame(frame).await;
+            picture(&pictures).await.painted.send(true).await.unwrap();
+            if let Some(page) = page {
+                assert!(matches!(pictures.recv().await, Ok(Output::Page(told)) if told == page), "frame {seq} did not tell of {page:?}");
+            }
+            let ack = peer.ack(seq).await;
+            peer.reply(ack, json!({})).await;
+        }
+        send.close();
+        peer.stop().await;
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_sign_in_code_stays_on_the_machine_that_draws_the_page() {
+    for (url, bare) in [
+        ("http://localhost:54545/callback?code=secret&state=secret#secret", "http://localhost:54545/callback"),
+        ("https://secret:secret@example.com:8443?code=secret", "https://example.com:8443"),
+        ("https://example.com/a@b/#secret", "https://example.com/a@b/"),
+        ("http://[::1]:3000/", "http://[::1]:3000/"),
+        ("file:///home/secret/plan.html?secret", "file:///plan.html"),
+        ("file:///home/secret/plans/", "file:///plans"),
+        ("data:text/html,secret", "data:"),
+        ("data:text/plain;base64,bad://secret", "data:"),
+        ("data://secret/secret", "data:"),
+        ("blob:https://example.com/secret", "blob:"),
+    ] {
+        assert_eq!(Failed::new(url, "").url, bare);
+    }
+}
+
+#[test]
+fn only_known_words_leave_the_machine_that_draws_the_page() {
+    for known in ["", "connection refused", "timed out", ELSEWHERE] {
+        assert_eq!(Failed::new("http://localhost/", known).reason, known);
+    }
+    for own in ["Warning: Identity file /home/secret/.ssh/key not accessible", "too many redirects"] {
+        assert_eq!(Failed::new("http://localhost/", own).reason, "did not load");
+    }
+}
+
+#[test]
+fn what_was_typed_and_not_sent_yet_does_not_reach_a_page_that_did_not_load() {
+    exercise(|mut peer, send, pictures| async move {
+        let zero = peer.open(&pictures).await;
+        peer.reply(zero, json!({})).await;
+        // The first batch has no answer yet, so what comes after it waits.
+        send.try_send(Input::Event(json!({"kind": "text", "text": "1"}))).unwrap();
+        let first = input(&mut peer, 1, 1).await;
+        let (clipboard, read) = smol::channel::bounded::<()>(1);
+        let up = |code| json!({"kind": "key", "action": "up", "code": code});
+        let (cancel, stop) = (json!({"kind": "compose", "text": "", "start": 0, "length": 0}), json!({"kind": "command", "name": "stop"}));
+        let (copied, copy) = smol::channel::bounded(1);
+        for event in [
+            Input::Event(json!({"kind": "key", "action": "down", "code": 0})),
+            Input::Event(json!({"kind": "text", "text": "typed"})),
+            Input::Event(up(0)),
+            Input::Copy(copied.clone()),
+            Input::Paste(Box::pin(async move {
+                let _ = read.recv().await;
+                Some(Clip { text: Some("pasted".into()), ..Clip::default() })
+            })),
+        ] {
+            send.try_send(event).unwrap();
+        }
+        while !send.is_empty() {
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        // The paste holds up what comes now, until after the page did not load.
+        for event in [
+            Input::Event(json!({"kind": "key", "action": "down", "code": 1})),
+            Input::Event(json!({"kind": "compose", "text": "late", "start": 0, "length": 4})),
+            Input::Copy(copied),
+            Input::Paste(Box::pin(async { Some(Clip { text: Some("late".into()), ..Clip::default() }) })),
+            Input::Event(cancel.clone()),
+            Input::Event(up(1)),
+        ] {
+            send.try_send(event).unwrap();
+        }
+        let mut frame = png(1);
+        frame["failed"] = json!({"url": "http://localhost:54545/callback", "reason": "connection refused"});
+        peer.frame(frame).await;
+        picture(&pictures).await.painted.send(true).await.unwrap();
+        let shown = peer.call("surface.ack").await;
+        peer.reply(shown, json!({})).await;
+        let _ = clipboard.try_send(());
+        send.try_send(Input::Event(stop.clone())).unwrap();
+        peer.reply(first, json!({"accepted": 1})).await;
+        let mut sent = Vec::new();
+        while sent.last().is_none_or(|event: &Value| event["name"] != "stop") {
+            let call = peer.call("surface.input").await;
+            let events = call["params"]["events"].as_array().unwrap().clone();
+            peer.reply(call, json!({"accepted": events.len()})).await;
+            sent.extend(events);
+        }
+        for event in &mut sent {
+            event.as_object_mut().unwrap().remove("seq");
+        }
+        assert_eq!(sent, [up(0), cancel, up(1), stop]);
+        assert!(copy.recv().await.is_err(), "a page that nobody sees was copied from");
+        send.close();
+        peer.stop().await;
+    }).unwrap();
+}
+
+#[test]
 fn refresh_receipts_include_final_chunk_and_do_not_grant_frame_credit() {
     exercise(|mut peer, send, pictures| async move {
         let zero = peer.open(&pictures).await;

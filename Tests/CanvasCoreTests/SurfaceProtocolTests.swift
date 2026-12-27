@@ -73,6 +73,67 @@ struct SurfaceProtocolTests {
         }
     }
 
+    private func frame(_ failed: SurfaceEvent.Failed? = nil) -> SurfaceEvent.Frame {
+        var frame = SurfaceEvent.Frame(stream: "str_page", seq: 2, input: 1, size: CGSize(width: 64, height: 48), scale: 1, format: .jpeg,
+                                       data: Data([0xFF, 0xD8]), width: 64, height: 48, back: true, forward: false, loading: false)
+        frame.failed = failed
+        return frame
+    }
+
+    private func failure(_ address: String, attempt: Int = 1) throws -> SurfaceEvent.Failed {
+        let url = try #require(URL(string: address))
+        return try .init(#require(BrowserLoadFailure(url: url, domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost,
+                                                     description: "", attempt: attempt)))
+    }
+
+    @Test func aPageThatDidNotLoadReachesItsViewersWithoutTheSignInCode() throws {
+        for (address, bare) in [
+            ("http://localhost:54545/callback?code=secret&state=secret#secret", "http://localhost:54545/callback"),
+            ("https://secret:secret@example.com:8443?code=secret", "https://example.com:8443"),
+            ("file:///Users/secret/plan%201.html?secret", "file:///plan%201.html"),
+            ("data:text/html,secret", "data:"),
+            ("data:text/plain;base64,bad://secret", "data:"),
+            ("data://secret/secret", "data:"),
+            ("blob:https://example.com/secret", "blob:"),
+        ] {
+            let sent = frame(try failure(address))
+            #expect(sent.failed?.url == bare)
+            #expect(sent.json["failed"]?["reason"] == "connection refused")
+            #expect(SurfaceEvent.Frame(sent.json) == sent)
+        }
+    }
+
+    @Test func onlyKnownWordsLeaveTheDrawingMachine() throws {
+        let url = try #require(URL(string: "http://localhost:3000/"))
+        for (code, reason) in [(NSURLErrorTimedOut, "timed out"), (NSURLErrorHTTPTooManyRedirects, "did not load")] {
+            let failure = try #require(BrowserLoadFailure(url: url, domain: NSURLErrorDomain, code: code,
+                                                          description: "Can't open /Users/secret/plan.html", attempt: 1))
+            #expect(SurfaceEvent.Failed(failure).reason == reason)
+        }
+    }
+
+    @Test func hostsAndViewersOfDifferentAgesShareAStream() {
+        #expect(frame().json["failed"] == nil && SurfaceEvent.Frame(frame().json) == frame(), "a host before the field")
+        guard case .object(var newer) = frame().json else { return }
+        newer["later"] = .object(["than": "this viewer"])
+        #expect(SurfaceEvent.Frame(.object(newer)) == frame(), "a host after a field that this viewer doesn't know")
+        for wrong in ["failed", .object(["url": "http://localhost/"]), .object(["url": "http://localhost/", "reason": "offline", "retry": .number(0.5)])] as [JSONValue] {
+            newer["failed"] = wrong
+            #expect(SurfaceEvent.Frame(.object(newer)) == nil)
+        }
+    }
+
+    @Test func aViewerNamesTheMachineWhoseLocalServerDidNotAnswer() throws {
+        let local = try failure("http://localhost:54545/callback", attempt: 3)
+        #expect(local.headline(on: "studio") == "Can't reach localhost:54545 on studio")
+        #expect(local.headline(on: nil) == "Can't reach localhost:54545")
+        #expect(local.detail(loading: false) == "Connection refused · trying again in 4 s")
+        #expect(local.detail(loading: true) == "Trying again…")
+        let remote = try failure("https://example.com/")
+        #expect(remote.headline(on: "studio") == "Can't reach example.com", "the same everywhere")
+        #expect(remote.detail(loading: false) == "Connection refused")
+    }
+
     @Test func removedRegionFormatIsNotNegotiated() throws {
         #expect(SurfaceFormat(rawValue: "patch") == nil)
         #expect(throws: ApiRouter.Failure.self) {

@@ -1,7 +1,8 @@
 use super::board_picture::Lent;
 use super::board_tabs::BoardKey;
 use super::browser_dialog::PageDialog;
-use super::browser_host::{Ask, BrowserHost, ELSEWHERE, FileDrag, Go, INSTALLED, Live, Shape, Tile, server_of};
+use super::browser_host::{Ask, BrowserHost, FileDrag, Go, INSTALLED, Live, Shape, Tile, server_of};
+use super::browser_verbs::is_served_here;
 use super::canvas_edit::{ContentZoom, Replay};
 use super::tile_notice::{INSTALL, NEEDS_BROWSER, Notice, sentence};
 use super::web_engine::LIVE;
@@ -10,7 +11,7 @@ use super::{
     BODY_ZOOM, CanvasHit, HIGHLIGHT, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
 };
 use crate::answering::typed_key;
-use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, Input, Output, PageState, Picture, stream};
+use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, DialogKind, ELSEWHERE, Input, Output, PageState, Picture, stream};
 use easl_desktop::{BoardObject, Frame, Kind, Link, Scene};
 use crate::palette::rgb;
 use gpui::{
@@ -155,6 +156,10 @@ impl Job {
     /// Takes the picture for the tile to show until there is another.
     fn set_aside(&mut self, last: &mut Vec<(u64, String, Picture)>, window: &mut Window) -> bool {
         self.early = None;
+        // One that did not load may look like the page before it.
+        if self.page.trouble.is_some() {
+            return self.clear_picture(window);
+        }
         self.picture.take().is_some_and(|picture| {
             last.push((self.board, self.id.clone(), picture));
             let bytes = |picture: &Picture| picture.image.as_bytes(0).map_or(0, <[u8]>::len);
@@ -365,6 +370,7 @@ impl Browsers {
     fn keep(&self, slot: usize) {
         if let Some(job) = self.jobs[slot].as_ref().filter(|job| !job.page.loading && !(LOCAL..OWN).contains(&slot))
             && let Some(Picture { image, size, .. }) = &job.picture
+            && job.page.trouble.is_none()
             && !self.host.as_ref().zip(self.place.as_ref()).is_some_and(|(host, place)| host.failed(place, &job.id))
         {
             let taken = Taken { browser: true, size: *size, body: *size, scale: None };
@@ -425,8 +431,8 @@ impl Browsers {
     pub(super) fn retry_tile(&mut self, object: &BoardObject) {
         self.failed.remove(&object.id);
         self.troubles.remove(&object.id);
-        if self.page(object).is_some_and(|page| page.trouble.is_some()) {
-            self.go(object, Go::Reload);
+        if self.page(object).is_some_and(|page| page.trouble.is_some()) && !self.go(object, Go::Reload) {
+            self.command(object, "reload");
         }
     }
 
@@ -829,8 +835,12 @@ impl Browsers {
 
     /// Stops the page that `object` shows from loading, wherever it runs.
     pub(super) fn halt(&self, object: &BoardObject) {
+        self.command(object, "stop");
+    }
+
+    fn command(&self, object: &BoardObject, name: &str) {
         if let Some(job) = self.jobs.iter().flatten().find(|job| job.shows(object)) {
-            self.send(job.ticket, json!({"kind":"command", "name":"stop"}));
+            self.send(job.ticket, json!({"kind":"command", "name":name}));
         }
     }
 
@@ -987,9 +997,10 @@ impl Browsers {
     }
 
     pub(super) fn enqueue(&self, ticket: u64, event: Input) -> bool {
-        let Some(input) = self.active(ticket).and_then(|job| job.input.as_ref()) else {
+        let Some(job) = self.active(ticket).filter(|job| job.page.trouble.is_none() || !typed(&event)) else {
             return false;
         };
+        let Some(input) = &job.input else { return false };
         match input.try_send(event) {
             Ok(()) => true,
             Err(TrySendError::Full(Input::Event(event)))
@@ -1040,6 +1051,17 @@ impl Browsers {
                 self.send(ticket, up);
             }
             self.releases = releases;
+        }
+    }
+
+    /// Lets go of what is held in the page of `ticket`, which a message is about to hide.
+    fn release_page(&mut self, ticket: u64) {
+        if self.typing == Some(ticket) {
+            self.compose("", 0, 0);
+            self.release_page_keys();
+        }
+        if self.drag.as_ref().is_some_and(|drag| drag.target.ticket == ticket) {
+            self.release_page_drag();
         }
     }
 
@@ -1105,12 +1127,8 @@ impl Browsers {
     }
 
     pub(super) fn composed(&mut self, units: usize, event: Value) {
-        if let Some(ticket) = self.typing {
-            self.composing = units;
-            self.send(ticket, event);
-        } else {
-            self.composing = 0;
-        }
+        let sent = self.typing.is_some_and(|ticket| self.send(ticket, event));
+        self.composing = if sent { units } else { 0 };
     }
 
     /// The pointer is over the page of `over` now. Whether another one heard that it left.
@@ -1307,7 +1325,10 @@ impl Viewer {
             }
             Output::Page(page) => {
                 if job.page != page {
-                    job.page = page;
+                    if page.trouble.is_some() && job.page.trouble.is_none() {
+                        self.browsers.release_page(ticket);
+                    }
+                    self.browsers.jobs[slot].as_mut().unwrap().page = page;
                     self.browser_arrives(slot, window, cx);
                     self.browsers.keep(slot);
                     cx.notify();
@@ -1360,12 +1381,14 @@ impl Viewer {
             let empty = super::web_page::empty(&picture.image);
             // The page draws on meanwhile.
             let _ = picture.painted.try_send(true);
-            if empty && job.page.loading {
+            // Nothing more comes of one that did not load.
+            let comes = job.page.trouble.is_none();
+            if comes && empty && job.page.loading {
                 return;
             }
             let ticket = job.ticket;
             let new = since.is_none();
-            if (empty || job.page.loading) && since.get_or_insert_with(Instant::now).elapsed() < LATE {
+            if comes && (empty || job.page.loading) && since.get_or_insert_with(Instant::now).elapsed() < LATE {
                 if new {
                     cx.spawn_in(window, async move |viewer, cx| {
                         cx.background_executor().timer(LATE).await;
@@ -1466,10 +1489,17 @@ impl Viewer {
     pub(super) fn browser_trouble(&self, object: &BoardObject) -> Option<Notice> {
         if let Some((page, reason)) = self.browsers.page(object).and_then(|page| Some((page, page.trouble.as_ref()?))) {
             let url = page.url.as_deref().unwrap_or_default();
-            let says = match url.strip_prefix("file:") {
+            let file = url.strip_prefix("file:");
+            let mut says = match file {
                 Some(path) => format!("Can't open {}", path.rsplit('/').next().unwrap_or_default()),
                 None => format!("Can't reach {}", server_of(url)),
             };
+            // The user may well have a server at the same address here.
+            if (file.is_some() || is_served_here(url)) && !self.browsers.draws(object)
+                && let Some(drawer) = object.page.as_ref().and_then(|page| page.drawer.as_deref())
+            {
+                says += &format!(" on {drawer}");
+            }
             let notice = Notice::broken(says).about((!reason.is_empty()).then(|| sentence(reason)));
             return Some(if reason == ELSEWHERE { notice } else { notice.retry() });
         }
@@ -1609,7 +1639,8 @@ impl Viewer {
             position,
             if in_image { self.active_group(scene).map(BoardObject::members) } else { None },
         )?;
-        let (job, picture) = self.browsers.picture(object)?;
+        // Its tile does not show the picture of one that did not load.
+        let (job, picture) = self.browsers.picture(object).filter(|(job, _)| job.page.trouble.is_none())?;
         let frame = moved.map_or(object.frame, |moved| moved.shown(object, object.frame));
         let frame = self.camera.screen_frame(frame);
         if in_image
@@ -2127,6 +2158,16 @@ pub(super) fn editing_shortcut(stroke: &Keystroke) -> bool {
         || clipboard_chord(stroke, macos).is_some()
         || page_replay(stroke, macos).is_some()
         || stroke.key == "a" && m.platform != m.control && !m.alt && !m.shift && !m.function
+}
+
+/// Whether the user typed or pasted `input`, or takes it out of the page. Nothing of that is for a page
+/// that a message hides.
+fn typed(input: &Input) -> bool {
+    match input {
+        Input::Event(event) => matches!(event["kind"].as_str(), Some("key" | "text" | "compose" | "unmark")),
+        Input::Copy(_) | Input::Cut | Input::Paste(_) | Input::PastePrimary { .. } => true,
+        Input::ScrollEnd(_) | Input::Answer(_) | Input::Ask { .. } => false,
+    }
 }
 
 fn page_key_down(stroke: &Keystroke, held: bool, macos: bool) -> Result<Option<Value>, ClipboardChord> {

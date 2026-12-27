@@ -20,6 +20,10 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
     private let chrome = BrowserChrome()
     private let picture = NSImageView()
     private let status = NSTextField(wrappingLabelWithString: "")
+    /// Over the picture while the page's last load failed (`SurfaceEvent.Failed`): the picture is of
+    /// the page before, and takes no input then.
+    private let failureView = BrowserFailureView()
+    private var failed: SurfaceEvent.Failed?
     private let owned = OwnedLink()
 
     /// Live as the tile frame last asked. Starts true because `TileFrameView` does not call
@@ -131,8 +135,11 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         status.font = .systemFont(ofSize: 12)
         status.maximumNumberOfLines = 3
         status.isHidden = true
+        failureView.isHidden = true
+        failureView.onRetry = { [weak self] in self?.sendCommand(.reload) }
         addSubview(chrome)
         addSubview(picture)
+        addSubview(failureView)
         addSubview(status)
         layoutParts()
         refreshStatus()
@@ -197,6 +204,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
             chrome.resizeSubviews(withOldSize: chrome.frame.size)
         }
         picture.frame = imageRect
+        failureView.frame = pageFrame
         let width = min(pageFrame.width - 16, 420)
         status.frame = NSRect(x: pageFrame.midX - width / 2, y: pageFrame.maxY - 52, width: max(0, width), height: 44)
         updateTracking()
@@ -213,7 +221,8 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         let local = convert(point, from: superview)
         guard bounds.contains(local) else { return nil }
         if chrome.frame.contains(local) { return chrome.hitTest(local) }
-        return pageFrame.contains(local) ? self : nil
+        guard pageFrame.contains(local) else { return nil }
+        return failed == nil ? self : failureView.hitTest(local)
     }
 
     // MARK: Link
@@ -336,6 +345,12 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         mouseIsDown = false
         keysDown.removeAll()
         focusSent = false
+        if failed != nil {
+            // Its Retry was for the page of that stream, and so is the picture that it hides.
+            show(nil, loading: false)
+            image = nil
+            picture.image = nil
+        }
         wakeInput()
     }
 
@@ -376,7 +391,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
             guard event.board == subscribedBoard else { continue }
             switch event.name {
             case "surface.frame":
-                if let frame = SurfaceWire.frame(event.data) {
+                if let frame = HostFrame(event.data) {
                     receive(frame)
                 } else if streamID != nil, event.data["stream"]?.string == streamID {
                     restartStream(reason: "Couldn't read a frame from \(remote.host.name)", cause: .invalid_frame)
@@ -637,6 +652,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         if chrome.canGoForward != frame.forward { chrome.canGoForward = frame.forward }
         if chrome.isLoading != frame.loading { chrome.isLoading = frame.loading }
         linkStatus = nil
+        show(frame.failed, loading: frame.loading)
         let shown = NSImage(cgImage: cg, size: frame.size)
         image = shown
         retryDelay = 1
@@ -658,6 +674,34 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         sendAck(frame.seq, stream: stream, connection: connection, generation: streamEpoch)
     }
 
+    /// Says that the page didn't load, or shows the page again.
+    private func show(_ failed: SurfaceEvent.Failed?, loading: Bool) {
+        if let failed {
+            let machine = relayed ? DrawingMachine(object.props)?.host : remote.host.name
+            failureView.show(failed.headline(on: machine), failed.detail(loading: loading), address: failed.url)
+        }
+        guard failed != self.failed else { return }
+        if self.failed == nil { releasePage() }
+        self.failed = failed
+        failureView.isHidden = failed == nil
+        if !chrome.isEditing { chrome.setAddress(failed?.url ?? object.props["url"]?.string ?? "") }
+    }
+
+    /// Lets go of what is held in the page, which a message is about to hide. What was typed or pasted
+    /// and has not left yet was for that page, and goes nowhere.
+    private func releasePage() {
+        outbound.removeAll {
+            if case .key(.up, _, _, _, _, _) = $0.event { return false }
+            return $0.event.isTyped
+        }
+        if marked != nil {
+            marked = nil
+            inputContext?.discardMarkedText()
+            enqueue(.compose("", start: 0, length: 0))
+        }
+        heldEvents().forEach { enqueue($0) }
+    }
+
     /// One sample per mouse-up. `input` is the delivered fence, not the input reply.
     /// A sample still in the outbound buffer has not been sent, so a frame cannot cover it yet.
     private func recordClicks(coveredBy input: Int) {
@@ -675,7 +719,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
 
     @discardableResult
     private func enqueue(_ event: SurfaceInput, preservingWheelBoundary: Bool = false) -> Int? {
-        guard streamID != nil else { return nil }
+        guard streamID != nil, failed == nil || !event.isTyped else { return nil }
         if decodingRefinement != nil || assemblingRefinement != nil {
             video = SurfaceVideoDecoder()
         }
@@ -822,7 +866,8 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         }
     }
 
-    private func releaseEvents() -> [JSONValue] {
+    /// What lets go of the button and the keys that are held in the page.
+    private func heldEvents() -> [SurfaceInput] {
         var events: [SurfaceInput] = []
         if mouseIsDown, let point = lastHost {
             events.append(.mouse(.up, x: point.x, y: point.y, clicks: 1, mods: 0))
@@ -830,9 +875,14 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         for code in keysDown.sorted() {
             events.append(.key(.up, code: Int(code), chars: "", plain: "", repeating: false, mods: 0))
         }
-        if focusSent { events.append(.focus(false)) }
         mouseIsDown = false
         keysDown.removeAll()
+        return events
+    }
+
+    private func releaseEvents() -> [JSONValue] {
+        var events = heldEvents()
+        if focusSent { events.append(.focus(false)) }
         focusSent = false
         return events.map { event in
             nextSeq += 1
@@ -841,7 +891,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
     }
 
     private func hostPoint(_ local: NSPoint, clamp: Bool) -> (x: Double, y: Double)? {
-        guard let size = pageSize, size.width > 0, size.height > 0 else { return nil }
+        guard failed == nil, let size = pageSize, size.width > 0, size.height > 0 else { return nil }
         let rect = imageRect
         guard rect.width > 0, rect.height > 0 else { return nil }
         var point = local
@@ -958,6 +1008,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard failed == nil else { return super.scrollWheel(with: event) }
         let at: NSPoint
         if event.window == nil, let cg = event.cgEvent, let window {
             let screen = NSPoint(x: cg.location.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - cg.location.y)
@@ -1041,6 +1092,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
     }
 
     private func sendKey(_ action: SurfaceInput.KeyAction, _ event: NSEvent) {
+        guard failed == nil else { return }
         if action == .down {
             // insertText and doCommand can both run for one key. Send that down once.
             if sentKeyDown, keyDownEvent != nil { return }
@@ -1105,6 +1157,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         keyHandled = true
+        guard failed == nil else { return }
         let text = SurfaceWire.plain(string)
         guard !text.isEmpty else {
             marked = nil
@@ -1501,7 +1554,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
             closingRecord = nil
         }
         self.object = object
-        if !chrome.isEditing { chrome.setAddress(object.props["url"]?.string ?? "") }
+        if !chrome.isEditing { chrome.setAddress(failed?.url ?? object.props["url"]?.string ?? "") }
         if zoomChanged { layoutParts() }
         refreshStatus()
         guard idChanged || moved, wantsLive else { return }
@@ -1585,11 +1638,13 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
 
     private func draw(_ image: NSImage, request: TileRenderRequest) -> NSImage? {
         let pageSize = self.pageSize
+        let failure = failed.flatMap { _ in request.image(of: failureView) }
         return request.image { bounds in
             NSColor.controlBackgroundColor.setFill()
             bounds.fill()
             let bar = min(BrowserTile.chromeHeight, bounds.height)
             let page = NSRect(x: 0, y: bar, width: bounds.width, height: max(0, bounds.height - bar))
+            if let failure { return failure.drawUpright(in: page) }
             image.drawUpright(in: Self.fitted(pageSize ?? image.size, in: page))
         }
     }
@@ -1634,6 +1689,15 @@ private enum SurfaceInput {
     case focus(Bool)
     case command(Command, text: String?)
     case navigate(String)
+
+    /// Whether the user types or pastes it, or takes it from what the page has. Nothing of that is for a
+    /// page that a message hides.
+    var isTyped: Bool {
+        switch self {
+        case .key, .text, .compose, .unmark, .command(.copy, _), .command(.paste, _), .command(.selectAll, _): true
+        case .mouse, .scroll, .focus, .command, .navigate: false
+        }
+    }
 
     var readsSelection: Bool {
         if case .command(let name, _) = self { return name == .copy }
@@ -1738,53 +1802,6 @@ private enum SurfaceWire {
     static func integer(_ value: JSONValue?) -> Int? {
         guard let number = value?.number else { return nil }
         return Int(exactly: number)
-    }
-
-    static func frame(_ data: JSONValue) -> HostFrame? {
-        guard let stream = data["stream"]?.string, stream.hasPrefix("str_"),
-              let seq = integer(data["seq"]), seq > 0,
-              let input = integer(data["input"]), input >= 0,
-              let w = data["size"]?["w"]?.number, let h = data["size"]?["h"]?.number, w.isFinite, h.isFinite, w > 0, h > 0,
-              let scale = data["scale"]?.number, scale.isFinite, scale > 0, scale <= SurfaceRequest.maxScale,
-              let payload = data["data"]?.string, !payload.isEmpty,
-              let formatName = data["format"]?.string, let format = SurfaceFormat(rawValue: formatName),
-              let width = integer(data["width"]), let height = integer(data["height"]),
-              width > 0, height > 0, width <= SurfaceEvent.Frame.maxPixels / height,
-              let back = data["back"]?.bool, let forward = data["forward"]?.bool, let loading = data["loading"]?.bool else { return nil }
-        let refresh = data["refresh"]?.bool ?? false
-        guard data["refresh"] == nil || data["refresh"]?.bool != nil, !refresh || format == .h264 else { return nil }
-        let supersedes = integer(data["supersedes"])
-        guard data["supersedes"] == nil || supersedes.map({ $0 > 0 && $0 < seq }) == true else { return nil }
-        let offset = integer(data["offset"]), total = integer(data["total"])
-        guard (data["offset"] == nil && data["total"] == nil) ||
-              (refresh && offset != nil && total != nil) else { return nil }
-        let limit: Int
-        if refresh {
-            guard let offset, let total, total > 0, total <= SurfaceImageEncoder.refinementBytes,
-                  offset >= 0, offset < total, offset % SurfaceRefreshTransmission.chunkBytes == 0 else { return nil }
-            limit = min(SurfaceRefreshTransmission.chunkBytes, total - offset)
-        } else {
-            switch format {
-            case .h264: limit = 48 * 1024
-            case .jpeg, .png: limit = 16 << 20
-            }
-        }
-        guard payload.utf8.count <= (limit + 2) / 3 * 4,
-              let bytes = Data(base64Encoded: payload), !bytes.isEmpty, bytes.count <= limit,
-              !refresh || bytes.count == limit else { return nil }
-        var frame = HostFrame(stream: stream, seq: seq, input: input, size: CGSize(width: w, height: h),
-                              scale: scale, format: format, data: bytes, width: width, height: height,
-                              back: back, forward: forward, loading: loading)
-        frame.refresh = refresh
-        frame.supersedes = supersedes
-        frame.offset = offset
-        frame.total = total
-        if let value = data["canvas"] {
-            guard let cw = integer(value["w"]), let ch = integer(value["h"]),
-                  cw > 0, ch > 0, cw <= SurfaceEvent.Frame.maxPixels / ch else { return nil }
-            frame.canvas = CGSize(width: cw, height: ch)
-        }
-        return frame
     }
 
     static func dialog(_ data: JSONValue) -> HostDialog? {

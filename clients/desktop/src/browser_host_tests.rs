@@ -135,6 +135,13 @@ pub(in crate::viewer) fn go_to(live: &Arc<Live>, url: &str) {
     hear(live, "Page.frameNavigated", json!({"type": "Navigation", "frame": {"id": "T", "url": url}}));
 }
 
+/// The browser shows its own page about `url`, which does not load.
+pub(in crate::viewer) fn fails(live: &Arc<Live>, url: &str) {
+    hear(live, "Page.frameNavigated", json!({
+        "type": "Navigation", "frame": {"id": "T", "url": "chrome-error://chromewebdata/", "unreachableUrl": url},
+    }));
+}
+
 /// The page's own script world is there, in the document that came last.
 fn context(live: &Arc<Live>, id: &str) {
     hear(live, "Runtime.executionContextCreated", json!({"context": {"uniqueId": id, "name": WORLD, "auxData": {"frameId": "T"}}}));
@@ -249,6 +256,53 @@ fn a_caret_that_blinks_has_its_page_drawn_again_only_now_and_then() {
     draws(&live, 2, "on");
     draws(&live, 3, "off");
     assert!(!asked_again(&queued, NEVER));
+}
+
+#[test]
+fn the_board_is_not_told_where_a_page_went_that_did_not_load() {
+    let (_host, tab, live, _queued) = open();
+    go_to(&live, "https://example.com/approve");
+    fails(&live, "http://localhost:54545/callback?code=secret");
+    let told = lock(&tab.report).url.as_ref().map(|(url, _)| url.clone());
+    assert_eq!(told.as_deref(), Some("https://example.com/approve"));
+    go_to(&live, "http://localhost:54545/done");
+    let told = lock(&tab.report).url.as_ref().map(|(url, _)| url.clone());
+    assert_eq!(told.as_deref(), Some("http://localhost:54545/done"));
+}
+
+#[test]
+fn a_second_retry_waits_for_the_first_one() {
+    let (_host, _tab, live, queued) = open();
+    let retried = || {
+        live.go(Go::Reload);
+        live.go(Go::Reload);
+        calls(&queued).iter().filter(|(method, _)| method == "Page.reload").count()
+    };
+    fails(&live, "http://localhost:54545/callback?code=secret");
+    calls(&queued);
+    assert_eq!(retried(), 1, "a sign-in code was used twice");
+    fails(&live, "http://localhost:54545/callback?code=secret");
+    assert_eq!(retried(), 1, "it is not tried again after it failed again");
+    go_to(&live, "http://localhost:54545/done");
+    assert_eq!(retried(), 2, "a page that is there loads as often as it is asked to");
+}
+
+#[test]
+fn two_retries_at_the_same_moment_are_one() {
+    let (_host, _tab, live, queued) = open();
+    let start = std::sync::Barrier::new(4);
+    for _ in 0..2000 {
+        fails(&live, "http://localhost:54545/callback?code=secret");
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    live.go(Go::Reload);
+                });
+            }
+        });
+        assert_eq!(calls(&queued).iter().filter(|(method, _)| method == "Page.reload").count(), 1, "a sign-in code was used twice");
+    }
 }
 
 #[test]

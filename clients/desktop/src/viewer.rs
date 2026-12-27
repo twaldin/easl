@@ -5547,6 +5547,10 @@ impl Viewer {
                 || self.types_in(&object.id) || self.answering.composing_at(&object.id, Place::Tile));
             let ring_color = if typing { FOCUS_RING } else { ACCENT };
             let notice = if is_tile { self.tile_notice(object, terminal.as_ref()) } else { None };
+            if object.kind == Kind::Browser && notice.as_ref().is_some_and(|notice| !notice.over) {
+                // Or a page that another machine draws would wait with the news that it is there again.
+                self.browsers.draw_on(object);
+            }
             // A question changes with what the user picks and types, and a board has few of them. Of what
             // a tile says in place of its contents there is no picture.
             if is_tile && self.picture.is_none() && object.kind != Kind::Question && notice.is_none() && viewport.intersects(frame) && (far || bodied(frame, zoom)) {

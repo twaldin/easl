@@ -228,6 +228,17 @@ export type SurfaceFrame = {
   offset?: number;
   /** Whole encoded refresh size. Each chunk contains exactly min(16384,total-offset) decoded bytes, with constant frame metadata. */
   total?: number;
+  failed?: SurfaceFailed;
+};
+
+/** The page's last load failed. It is on every frame while that holds, and a change of it sends a frame at once, also with the same picture, which may still be the page before. Absent: the page is fine, or the host is too old to say. */
+export type SurfaceFailed = {
+  /** A web address without its query, fragment and userinfo, `file:///` and the name of a file, or the scheme alone of any other address: a sign-in code stays on the drawing machine. */
+  url: string;
+  /** One of a few known texts, such as `connection refused`, or `did not load`: the system's own text may hold a path. Empty until the browser says why. */
+  reason: string;
+  /** Whole seconds from the failure until the host tries again by itself. Absent: it does not, or only once the server answers. */
+  retry?: number;
 };
 
 /** A viewer-picked file held only in memory. All files in one answer total at most 8 MiB decoded, including empty files. No viewer path or drawing-machine staging file is sent. */

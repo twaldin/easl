@@ -107,6 +107,54 @@ pub struct PageState {
     pub trouble: Option<String>,
 }
 
+/// Why a page of a file does not load on a machine that does not have the file.
+pub const ELSEWHERE: &str = "the file is on another machine";
+
+/// What a frame says of why its page did not load. Empty: the browser has not said it yet. Any other
+/// text may hold a path or a name of the machine that draws the page.
+const REASONS: [&str; 9] = [
+    "", "connection refused", "connection lost", "timed out", "server not found", "offline", "file not found",
+    "secure connection failed", ELSEWHERE,
+];
+
+/// A page that did not load, as the frames of its stream tell. The picture may still be the page before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    pub url: String,
+    pub reason: String,
+    /// The whole seconds from then until the machine that draws the page tries again by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<u64>,
+}
+
+impl Failed {
+    /// A web address without its user, query and fragment, the name of a file, and of any other address
+    /// its scheme: a sign-in code stays on the machine that draws the page.
+    pub fn new(url: &str, reason: &str) -> Self {
+        let bare = url.split(['?', '#']).next().unwrap_or_default();
+        let (scheme, rest) = bare.split_once(':').unwrap_or_default();
+        let url = match (scheme, rest.strip_prefix("//")) {
+            ("http" | "https", Some(rest)) => {
+                let (place, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                format!("{scheme}://{}{path}", place.rsplit('@').next().unwrap_or_default())
+            }
+            ("file", _) => format!("file:///{}", rest.trim_end_matches('/').rsplit('/').next().unwrap_or_default()),
+            // A data: address is all content.
+            _ => format!("{scheme}:"),
+        };
+        let reason = if REASONS.contains(&reason) { reason } else { "did not load" };
+        Self { url, reason: reason.into(), retry: None }
+    }
+
+    fn trouble(&self, loading: bool) -> String {
+        match self.retry {
+            _ if loading => "trying again…".into(),
+            Some(seconds) => format!("{} · trying again in {seconds} s", self.reason),
+            None => self.reason.clone(),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dialog {
     pub id: String,
@@ -374,6 +422,8 @@ struct Inputs<'a> {
     deferred: VecDeque<Input>,
     copy: Option<Sender<String>>,
     paste: Option<PasteClip>,
+    /// Whether a message hides the page.
+    hidden: bool,
     sent: u64,
 }
 
@@ -386,12 +436,25 @@ impl<'a> Inputs<'a> {
             deferred: VecDeque::new(),
             copy: None,
             paste: None,
+            hidden: false,
             sent: 0,
         }
     }
 
+    /// What is typed, pasted or copied and has not left when a message hides the page goes nowhere, and
+    /// neither does more of it until the page is back.
+    fn hide(&mut self, hidden: bool) {
+        if hidden && !self.hidden {
+            (self.copy, self.paste) = (None, None);
+            self.batch.retain(|event| !types(event));
+        }
+        self.hidden = hidden;
+    }
+
     fn stage(&mut self, event: Input) -> Option<Answer> {
         match event {
+            Input::Event(event) if self.hidden && types(&event) => {}
+            Input::Copy(_) | Input::Paste(_) if self.hidden => {}
             Input::Event(event) => self.batch.push(event),
             Input::ScrollEnd(events) if self.batch.len() == MAX_INPUT - 1 => {
                 self.deferred.push_front(Input::ScrollEnd(events));
@@ -516,6 +579,17 @@ impl<'a> Inputs<'a> {
             event.insert("seq".into(), self.sent.into());
         }
         Ok(())
+    }
+}
+
+/// Whether `event` types, pastes or copies. One that lets go of a key or drops what was composed does not.
+fn types(event: &Value) -> bool {
+    match event["kind"].as_str() {
+        Some("key") => event["action"] != "up",
+        Some("compose") => event["text"] != "",
+        Some("text" | "unmark") => true,
+        Some("command") => event["name"] == "paste" || event["name"] == "copy",
+        _ => false,
     }
 }
 
@@ -861,6 +935,7 @@ struct Frame<'a> {
     canvas: Option<Size<u32>>,
     offset: Option<usize>,
     total: Option<usize>,
+    failed: Option<Failed>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1050,6 +1125,7 @@ struct Session<'a> {
     controls: Controls<'a>,
     dialogs: HashMap<String, bool>,
     navigation: [bool; 3],
+    failed: Option<Failed>,
 }
 
 enum Wake {
@@ -1085,6 +1161,7 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
             let unanswered = self.unanswered_input();
+            input.hide(self.failed.is_some());
             let read_or_paint = future::or(
                 async { wire.read().await.map(|()| Wake::Wire) },
                 async { Ok(Wake::Painted(self.credit.paint_receipt().await)) },
@@ -1461,10 +1538,11 @@ impl<'a> Session<'a> {
         } else {
             self.credit = Credit::present(info, image, output);
         }
-        if self.navigation != info.navigation {
-            self.navigation = info.navigation;
+        if self.navigation != info.navigation || self.failed != frame.failed {
+            (self.navigation, self.failed) = (info.navigation, frame.failed);
             let [back, forward, loading] = info.navigation;
-            self.controls.push(output, Output::Page(PageState { back, forward, loading, ..Default::default() }))?;
+            let (url, trouble) = self.failed.as_ref().map(|failed| (failed.url.clone(), failed.trouble(loading))).unzip();
+            self.controls.push(output, Output::Page(PageState { url, back, forward, loading, trouble, ..Default::default() }))?;
         }
         Ok(())
     }

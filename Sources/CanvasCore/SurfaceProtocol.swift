@@ -320,6 +320,7 @@ public enum SurfaceEvent {
         public var canvas: CGSize?
         public var offset: Int?
         public var total: Int?
+        public var failed: Failed?
 
         public init(stream: String, seq: Int, input: Int, size: CGSize, scale: Double, format: SurfaceFormat, data: Data, width: Int, height: Int,
                     back: Bool, forward: Bool, loading: Bool) {
@@ -339,7 +340,110 @@ public enum SurfaceEvent {
             if let canvas { value["canvas"] = SurfaceEvent.size(canvas) }
             if let offset { value["offset"] = .number(Double(offset)) }
             if let total { value["total"] = .number(Double(total)) }
+            if let failed { value["failed"] = failed.json }
             return .object(value)
+        }
+
+        /// A frame as a viewer reads it: nil for one it can't show. Fields it doesn't know are a newer host's.
+        public init?(_ data: JSONValue) {
+            func integer(_ value: JSONValue?) -> Int? { value?.number.flatMap { Int(exactly: $0) } }
+            guard let stream = data["stream"]?.string, stream.hasPrefix("str_"),
+                  let seq = integer(data["seq"]), seq > 0,
+                  let input = integer(data["input"]), input >= 0,
+                  let w = data["size"]?["w"]?.number, let h = data["size"]?["h"]?.number, w.isFinite, h.isFinite, w > 0, h > 0,
+                  let scale = data["scale"]?.number, scale.isFinite, scale > 0, scale <= SurfaceRequest.maxScale,
+                  let payload = data["data"]?.string, !payload.isEmpty,
+                  let formatName = data["format"]?.string, let format = SurfaceFormat(rawValue: formatName),
+                  let width = integer(data["width"]), let height = integer(data["height"]),
+                  width > 0, height > 0, width <= Self.maxPixels / height,
+                  let back = data["back"]?.bool, let forward = data["forward"]?.bool, let loading = data["loading"]?.bool else { return nil }
+            let refresh = data["refresh"]?.bool ?? false
+            guard data["refresh"] == nil || data["refresh"]?.bool != nil, !refresh || format == .h264 else { return nil }
+            let supersedes = integer(data["supersedes"])
+            guard data["supersedes"] == nil || supersedes.map({ $0 > 0 && $0 < seq }) == true else { return nil }
+            let offset = integer(data["offset"]), total = integer(data["total"])
+            guard (data["offset"] == nil && data["total"] == nil) ||
+                  (refresh && offset != nil && total != nil) else { return nil }
+            let limit: Int
+            if refresh {
+                guard let offset, let total, total > 0, total <= SurfaceImageEncoder.refinementBytes,
+                      offset >= 0, offset < total, offset % SurfaceRefreshTransmission.chunkBytes == 0 else { return nil }
+                limit = min(SurfaceRefreshTransmission.chunkBytes, total - offset)
+            } else {
+                switch format {
+                case .h264: limit = 48 * 1024
+                case .jpeg, .png: limit = 16 << 20
+                }
+            }
+            guard payload.utf8.count <= (limit + 2) / 3 * 4,
+                  let bytes = Data(base64Encoded: payload), !bytes.isEmpty, bytes.count <= limit,
+                  !refresh || bytes.count == limit else { return nil }
+            self.init(stream: stream, seq: seq, input: input, size: CGSize(width: w, height: h),
+                      scale: scale, format: format, data: bytes, width: width, height: height,
+                      back: back, forward: forward, loading: loading)
+            self.refresh = refresh
+            self.supersedes = supersedes
+            self.offset = offset
+            self.total = total
+            if let value = data["canvas"] {
+                guard let cw = integer(value["w"]), let ch = integer(value["h"]),
+                      cw > 0, ch > 0, cw <= Self.maxPixels / ch else { return nil }
+                canvas = CGSize(width: cw, height: ch)
+            }
+            if let value = data["failed"] {
+                guard let url = value["url"]?.string, let reason = value["reason"]?.string,
+                      value["retry"] == nil || integer(value["retry"]) != nil else { return nil }
+                failed = Failed(url: url, reason: reason, retry: integer(value["retry"]))
+            }
+        }
+    }
+
+    /// A page that didn't load (`BrowserLoadFailure`), as the viewers of its stream are told: the
+    /// picture they have may still be the page before.
+    public struct Failed: Sendable, Equatable {
+        /// A web address without its query, fragment and user, the name of a file, and of any other
+        /// address its scheme: a sign-in code stays on the drawing machine.
+        public let url: String
+        public let reason: String
+        /// Whole seconds from the failure until the host tries again by itself.
+        public let retry: Int?
+
+        init(url: String, reason: String, retry: Int?) {
+            (self.url, self.reason, self.retry) = (url, reason, retry)
+        }
+
+        public init(_ failure: BrowserLoadFailure) {
+            let url = failure.url, scheme = url.scheme?.lowercased() ?? ""
+            var bare = ["http", "https"].contains(scheme) && url.host != nil ? URLComponents(url: url, resolvingAgainstBaseURL: true) : nil
+            bare?.query = nil
+            bare?.fragment = nil
+            bare?.user = nil
+            bare?.password = nil
+            // A data: URL is all content.
+            let said = url.isFileURL ? URL(fileURLWithPath: "/\(url.lastPathComponent)", isDirectory: false).absoluteString : bare?.string ?? "\(scheme):"
+            self.init(url: said, reason: failure.isKnown ? failure.reason : "did not load", retry: failure.retryDelay.map { Int($0) })
+        }
+
+        var json: JSONValue {
+            var value: [String: JSONValue] = ["url": .string(url), "reason": .string(reason)]
+            if let retry { value["retry"] = .number(Double(retry)) }
+            return .object(value)
+        }
+
+        /// The viewer's headline: "Can't reach localhost:5391 on studio". `machine` drew the page, and is
+        /// named for an address that only means something there.
+        public func headline(on machine: String?) -> String {
+            guard let address = URL(string: url) else { return "Can't reach \(url)" }
+            let headline = BrowserLoadFailure.headline(for: address)
+            guard let machine, !machine.isEmpty, address.isFileURL || BrowserLoadFailure.isLocal(address) else { return headline }
+            return "\(headline) on \(machine)"
+        }
+
+        /// The line under it, while the page is `loading` again or not.
+        public func detail(loading: Bool) -> String {
+            if loading { return "Trying again…" }
+            let reason = reason.prefix(1).uppercased() + reason.dropFirst()
+            return retry.map { "\(reason) · trying again in \($0) s" } ?? reason
         }
     }
 

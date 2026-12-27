@@ -15,7 +15,7 @@ use super::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::browser_surface::{
-    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, Input, Output, PageState, Picture, SelectMenu,
+    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, ELSEWHERE, Failed, Input, Output, PageState, Picture, SelectMenu,
     SurfaceNotice, Take,
 };
 use easl_desktop::{
@@ -2143,6 +2143,13 @@ enum Ready {
 }
 
 impl State {
+    /// Somebody sends the page elsewhere, or has it load again.
+    fn goes(&mut self) -> u64 {
+        self.next += 1;
+        (self.navigating, self.sent) = (self.next, true);
+        self.next
+    }
+
     /// The page itself goes elsewhere.
     fn leaves(&mut self) {
         if self.navigating == 0 {
@@ -2576,6 +2583,12 @@ impl Live {
         }
     }
 
+    /// The page that did not load, as other viewers are told of it.
+    pub(super) fn failed(&self) -> Option<Failed> {
+        let state = lock(&self.state);
+        Some(Failed::new(&state.url, state.failed.as_ref()?.as_deref().unwrap_or_default()))
+    }
+
     /// Why the page did not load.
     async fn failure(&self) -> Option<String> {
         if let Some(reason) = lock(&self.state).failed.clone()? {
@@ -2877,7 +2890,9 @@ impl Live {
     fn moved(self: &Arc<Self>) {
         self.changed.wake();
         if let Some(tab) = self.tab() {
-            let url = lock(&self.state).url.clone();
+            // The board keeps the last page that there was: the address of one that did not load may hold a sign-in
+            // code that nobody took.
+            let url = { let state = lock(&self.state); state.failed.is_none().then(|| state.url.clone()).unwrap_or_default() };
             let known = lock(&tab.tile).url == url;
             let mut report = lock(&tab.report);
             if !url.is_empty() && !(known && report.url.is_none()) {
@@ -3288,7 +3303,15 @@ impl Live {
                 self.tell();
             }
             Go::Reload => {
-                let went = self.going();
+                let went = {
+                    let mut state = lock(&self.state);
+                    // Someone's Retry is on its way already, and a sign-in code works once.
+                    if state.failed.is_some() && state.navigating != 0 {
+                        return;
+                    }
+                    state.goes()
+                };
+                self.tell();
                 self.arrive(went, self.page.send("Page.reload", json!({})), None);
             }
             Go::To(url) => {
@@ -3329,13 +3352,7 @@ impl Live {
     }
 
     fn going(self: &Arc<Self>) -> u64 {
-        let went = {
-            let mut state = lock(&self.state);
-            state.next += 1;
-            state.navigating = state.next;
-            state.sent = true;
-            state.next
-        };
+        let went = lock(&self.state).goes();
         self.tell();
         went
     }
@@ -3931,9 +3948,6 @@ pub(super) fn server_of(url: &str) -> &str {
     let place = url.split("//").nth(1).and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or_default();
     place.rsplit('@').next().unwrap_or_default()
 }
-
-/// Why a file does not load that a board on another machine names.
-pub(super) const ELSEWHERE: &str = "the file is on another machine";
 
 /// The browser's name for why a page did not load, in a few words.
 fn failure_words(code: &str) -> String {
