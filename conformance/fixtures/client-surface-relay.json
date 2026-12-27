@@ -383,6 +383,11 @@
           "data": {
             "back": false,
             "data": "RVNWMS8rAA==",
+            "failed": {
+              "reason": "connection refused",
+              "retry": 4,
+              "url": "http://localhost:3000/"
+            },
             "format": "h264",
             "forward": false,
             "height": 480,

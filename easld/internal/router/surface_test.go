@@ -1,6 +1,7 @@
 package router
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -79,9 +80,22 @@ func surfaceTile(f *fixture, machine string) string {
 
 // onSurface is v's surface call, answered once it is.
 func (f *fixture) onSurface(v *surfaceViewer, method string, params map[string]any) <-chan map[string]any {
+	f.seq++
+	return f.onSurfaceAs(v, fmt.Sprintf("s%d", f.seq), method, params)
+}
+
+func (f *fixture) onSurfaceAs(v *surfaceViewer, id any, method string, params map[string]any) <-chan map[string]any {
 	done := make(chan map[string]any, 1)
 	go func() {
-		done <- f.router.HandleConn(map[string]any{"id": method, "method": method, "params": params}, v).(map[string]any)
+		reply := f.router.HandleConn(map[string]any{"id": id, "method": method, "params": params}, v)
+		for ; reply == nil; time.Sleep(time.Millisecond) {
+			for _, sent := range v.messages() {
+				if reflect.DeepEqual(sent["id"], id) {
+					reply = sent
+				}
+			}
+		}
+		done <- reply.(map[string]any)
 	}()
 	return done
 }
@@ -288,6 +302,41 @@ func TestDeletingATileEndsItsStream(t *testing.T) {
 	}
 	if code, _ := errorOf(f.as(viewer, "surface.ack", map[string]any{"stream": "str_1", "frame": 0.0})); code != "not_found" {
 		t.Fatalf("an ack of the deleted tile's stream: %s", code)
+	}
+}
+
+// A connection reads its next request once this one is handled. The click after an acknowledgement goes to the
+// Mac before the Mac has answered that, and each reply comes under its own request.
+func TestTheNextSurfaceCallOfAConnectionWaitsForNoAnswer(t *testing.T) {
+	f := newFixture(t)
+	drawer := attachDrawer(t, f, "mch_home")
+	viewer := newSurfaceViewer(t, f, allSurfaceEvents...)
+	liveSurface(t, f, viewer, drawer, surfaceTile(f, "mch_home"), "str_1")
+	click := []any{map[string]any{"seq": 1.0, "kind": "mouse", "action": "down", "x": 1.0, "y": 1.0}}
+	go func() {
+		f.router.HandleConn(map[string]any{"id": "ack", "method": "surface.ack", "params": map[string]any{"stream": "str_1", "frame": 0.0}}, viewer)
+		f.router.HandleConn(map[string]any{"id": "click", "method": "surface.input", "params": map[string]any{"stream": "str_1", "events": click}}, viewer)
+	}()
+	acked, clicked := diagramMessage(t, drawer.incoming), diagramMessage(t, drawer.incoming)
+	if acked["method"] != "surface.ack" || clicked["method"] != "surface.input" {
+		t.Fatalf("the drawing Mac was asked %v, then %v", acked, clicked)
+	}
+	replies := func() map[any]any {
+		out := map[any]any{}
+		for _, m := range viewer.messages() {
+			if m["id"] == "ack" || m["id"] == "click" {
+				out[m["id"]] = m["result"]
+			}
+		}
+		return out
+	}
+	answerSurface(f, drawer, clicked, map[string]any{"accepted": 1.0})
+	answerSurface(f, drawer, acked, map[string]any{"ok": true})
+	want := map[any]any{"ack": map[string]any{"ok": true}, "click": map[string]any{"accepted": 1.0}}
+	for deadline := time.Now().Add(5 * time.Second); !reflect.DeepEqual(replies(), want); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the viewer got %v, want %v", replies(), want)
+		}
 	}
 }
 

@@ -135,6 +135,13 @@ pub(in crate::viewer) fn go_to(live: &Arc<Live>, url: &str) {
     hear(live, "Page.frameNavigated", json!({"type": "Navigation", "frame": {"id": "T", "url": url}}));
 }
 
+/// The browser shows its own page about `url`, which does not load.
+pub(in crate::viewer) fn fails(live: &Arc<Live>, url: &str) {
+    hear(live, "Page.frameNavigated", json!({
+        "type": "Navigation", "frame": {"id": "T", "url": "chrome-error://chromewebdata/", "unreachableUrl": url},
+    }));
+}
+
 /// The page's own script world is there, in the document that came last.
 fn context(live: &Arc<Live>, id: &str) {
     hear(live, "Runtime.executionContextCreated", json!({"context": {"uniqueId": id, "name": WORLD, "auxData": {"frameId": "T"}}}));
@@ -152,6 +159,150 @@ async fn script(queued: &Receiver<web_engine::Queued>) -> Value {
 
 fn command(method: &str, params: Value) -> Command {
     Command::parse(method, &params).unwrap_or_else(|_| panic!("{method} is a command"))
+}
+
+/// A page of 8 by 8 pixels that goes over a connection.
+fn streamed() -> (BrowserHost, Arc<Live>, Receiver<web_engine::Queued>) {
+    let (host, _, live, queued) = open();
+    live.lay([8., 8.], 1.);
+    live.cast(Some(Format::Streamed));
+    calls(&queued);
+    (host, live, queued)
+}
+
+pub(in crate::viewer) fn draws(live: &Arc<Live>, id: i64, data: &str) {
+    let [width, height] = lock(&live.state).pixels;
+    hear(live, "Page.screencastFrame", json!({"sessionId": id, "data": data, "metadata": {"deviceWidth": width, "deviceHeight": height}}));
+}
+
+/// Whether the browser is asked for the page as it is now.
+fn asked_again(queued: &Receiver<web_engine::Queued>, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        if calls(queued).iter().any(|(method, _)| method == "Page.startScreencast") {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+const SOON: Duration = Duration::from_secs(20);
+const NEVER: Duration = Duration::from_millis(400);
+
+/// Chrome drops the last frame of some pages that come to rest: a click then showed nothing, for good.
+#[test]
+fn what_a_page_at_rest_looks_like_is_shown_though_the_browser_dropped_its_last_frame() {
+    let (_host, live, queued) = streamed();
+    draws(&live, 1, "before");
+    let shown = live.frame(0).unwrap();
+    assert!(asked_again(&queued, SOON), "nobody looked at the page at rest");
+    draws(&live, 2, "after");
+    let after = live.frame(shown.number).expect("the page looks otherwise now");
+    assert_eq!(after.data(), Some("after"));
+    assert!(!asked_again(&queued, NEVER), "a page at rest is drawn without end");
+
+    // Its user does something, and the browser drops nothing.
+    live.act(&json!({"kind": "mouse", "action": "down", "x": 1, "y": 1}));
+    draws(&live, 3, "moved");
+    let moved = live.frame(after.number).unwrap();
+    assert!(asked_again(&queued, SOON));
+    draws(&live, 4, "moved");
+    assert!(live.frame(moved.number).is_none(), "a viewer gets a picture that it has");
+    assert!(calls(&queued).contains(&("Page.screencastFrameAck".into(), json!({"sessionId": 4}))), "the browser waits for it");
+}
+
+/// The one frame of what a click did, or of a page that loaded, may be the one that is dropped. The page was
+/// drawn once more before that.
+#[test]
+fn a_page_that_was_used_or_loaded_is_drawn_again_though_the_browser_says_nothing() {
+    for loads in [true, false] {
+        let (_host, live, queued) = streamed();
+        draws(&live, 1, "before");
+        assert!(asked_again(&queued, SOON));
+        draws(&live, 2, "before");
+        if loads {
+            hear(&live, "Page.frameStoppedLoading", json!({"frameId": "T"}));
+        } else {
+            live.act(&json!({"kind": "mouse", "action": "down", "x": 1, "y": 1}));
+        }
+        // It took a while.
+        for id in 3..5 {
+            assert!(asked_again(&queued, SOON), "what came of it is never shown");
+            draws(&live, id, "before");
+        }
+        lock(&live.cast).acted = Instant::now().checked_sub(USED);
+        asked_again(&queued, CALM);
+        assert!(!asked_again(&queued, CALM + NEVER), "a page that nobody uses is drawn without end");
+    }
+}
+
+#[test]
+fn a_page_whose_frames_nobody_takes_is_not_taken_for_one_at_rest() {
+    let (_host, live, queued) = streamed();
+    for id in 1..=3 {
+        draws(&live, id, &format!("frame {id}"));
+    }
+    assert!(!asked_again(&queued, NEVER), "a slow viewer has the page drawn again and again");
+    assert_eq!(live.frame(0).unwrap().data(), Some("frame 3"));
+    assert!(asked_again(&queued, SOON), "what the browser dropped meanwhile is never shown");
+}
+
+#[test]
+fn a_caret_that_blinks_has_its_page_drawn_again_only_now_and_then() {
+    let (_host, live, queued) = streamed();
+    draws(&live, 1, "on");
+    assert!(asked_again(&queued, SOON));
+    draws(&live, 2, "on");
+    draws(&live, 3, "off");
+    assert!(!asked_again(&queued, NEVER));
+}
+
+#[test]
+fn the_board_is_not_told_where_a_page_went_that_did_not_load() {
+    let (_host, tab, live, _queued) = open();
+    go_to(&live, "https://example.com/approve");
+    fails(&live, "http://localhost:54545/callback?code=secret");
+    let told = lock(&tab.report).url.as_ref().map(|(url, _)| url.clone());
+    assert_eq!(told.as_deref(), Some("https://example.com/approve"));
+    go_to(&live, "http://localhost:54545/done");
+    let told = lock(&tab.report).url.as_ref().map(|(url, _)| url.clone());
+    assert_eq!(told.as_deref(), Some("http://localhost:54545/done"));
+}
+
+#[test]
+fn a_second_retry_waits_for_the_first_one() {
+    let (_host, _tab, live, queued) = open();
+    let retried = || {
+        live.go(Go::Reload);
+        live.go(Go::Reload);
+        calls(&queued).iter().filter(|(method, _)| method == "Page.reload").count()
+    };
+    fails(&live, "http://localhost:54545/callback?code=secret");
+    calls(&queued);
+    assert_eq!(retried(), 1, "a sign-in code was used twice");
+    fails(&live, "http://localhost:54545/callback?code=secret");
+    assert_eq!(retried(), 1, "it is not tried again after it failed again");
+    go_to(&live, "http://localhost:54545/done");
+    assert_eq!(retried(), 2, "a page that is there loads as often as it is asked to");
+}
+
+#[test]
+fn two_retries_at_the_same_moment_are_one() {
+    let (_host, _tab, live, queued) = open();
+    let start = std::sync::Barrier::new(4);
+    for _ in 0..2000 {
+        fails(&live, "http://localhost:54545/callback?code=secret");
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    live.go(Go::Reload);
+                });
+            }
+        });
+        assert_eq!(calls(&queued).iter().filter(|(method, _)| method == "Page.reload").count(), 1, "a sign-in code was used twice");
+    }
 }
 
 #[test]
@@ -500,6 +651,189 @@ fn a_page_is_hidden_after_its_agent_and_gone_a_while_later_but_not_under_a_viewe
     lock(&tab.show).local = None;
     tab.settle();
     assert_eq!(turned(), [] as [Value; 0], "an agent still uses it");
+}
+
+/// Whether the page of `tab` is still there when it is looked after `long` out of view.
+fn stays(tab: &Arc<Tab>, long: Duration) -> bool {
+    let then = Instant::now().checked_sub(long).unwrap();
+    // Nothing else looks after it.
+    *lock(&tab.show) = Show { left: Some(then), idle: Instant::now().checked_sub(RELEASE), kept: true, ..Show::default() };
+    // A page that stays is looked at again only two minutes later.
+    smol::block_on(future::or(tab.clone().keep(), async { Timer::after(Duration::from_secs(3)).await; }));
+    tab.live().is_some()
+}
+
+#[test]
+fn a_half_filled_form_is_there_after_two_minutes_out_of_view() {
+    let (_host, tab, _live, _queued) = open();
+    assert!(!stays(&tab, RELEASE), "a page that was only looked at takes memory for good");
+
+    for (event, counts) in [
+        (json!({"kind": "key", "action": "down", "code": 0, "chars": "a", "plain": "a"}), true),
+        (json!({"kind": "key", "action": "up", "code": 0, "chars": "a", "plain": "a"}), false),
+        (json!({"kind": "text", "text": "a"}), true),
+        (json!({"kind": "command", "name": "paste", "text": "a"}), true),
+        (json!({"kind": "command", "name": "selectAll"}), false),
+        (json!({"kind": "unmark"}), false),
+        (json!({"kind": "focus", "on": true}), false),
+    ] {
+        let (_host, _tab, live, _queued) = open();
+        live.act(&event);
+        assert_eq!(live.is_undone(), counts, "{event}");
+    }
+
+    let (host, tab, live, _queued) = open();
+    live.act(&json!({"kind": "text", "text": "half"}));
+    // What was typed is also kept on the way through a sign-in.
+    go_to(&live, "https://example.com/code");
+    assert!(stays(&tab, RELEASE), "what the user typed is gone");
+
+    // Only so many pages stay.
+    let newer: Vec<_> = (0..UNDONE_PAGES).map(|index| {
+        let (other, _) = page(&host, None);
+        lock(&host.0.pages).insert(index.to_string(), Arc::downgrade(&other));
+        other.mark();
+        other
+    }).collect();
+    assert!(!live.is_undone());
+    drop(newer);
+    assert!(live.is_undone());
+}
+
+#[cfg(unix)]
+#[test]
+fn no_more_pages_stay_when_each_has_opened_a_window() {
+    let (host, tab, _live, _queued) = open();
+    // The windows left the view a moment after the pages that opened them.
+    let hidden = |id: &str, opener: Option<&str>, ago: Duration| {
+        let mut live = Arc::into_inner(page(&host, None).0).unwrap();
+        live.page.frame = id.into();
+        live.opener = opener.map(str::to_owned);
+        let (live, tab) = (Arc::new(live), host.0.put(&tab.key.0, id, tile()));
+        *lock(&live.tab) = Arc::downgrade(&tab);
+        *lock(&tab.live) = Some(live.clone());
+        lock(&host.0.pages).insert(id.into(), Arc::downgrade(&live));
+        let left = Instant::now().checked_sub(ago);
+        *lock(&tab.show) = Show { left, idle: left, kept: true, ..Show::default() };
+        live.mark();
+        tab
+    };
+    let tabs: Vec<_> = (0..=UNDONE_PAGES).flat_map(|index| {
+        let opener = format!("page {index}");
+        [hidden(&opener, None, RELEASE), hidden(&format!("window {index}"), Some(&opener), RELEASE - Duration::from_millis(300))]
+    }).collect();
+    let _keeps: Vec<_> = tabs.iter().map(|tab| smol::spawn(tab.clone().keep())).collect();
+    let there = || tabs.iter().map(|tab| tab.live().is_some()).collect::<Vec<_>>();
+    let last = [vec![false; tabs.len() - UNDONE_PAGES], vec![true; UNDONE_PAGES]].concat();
+    let end = Instant::now() + Duration::from_secs(20);
+    while there() != last && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(there(), last, "those marked last stay, and no others");
+}
+
+/// A window that the page of `tab` opened, and its tile.
+#[cfg(unix)]
+fn window(host: &BrowserHost, tab: &Tab) -> (Arc<Live>, Arc<Tab>, Receiver<web_engine::Queued>) {
+    let (window, queued) = page(host, None);
+    let mut window = Arc::into_inner(window).unwrap();
+    window.page.frame = "W".into();
+    window.opener = Some(tab.live().unwrap().page.frame.clone());
+    let (window, beside) = (Arc::new(window), host.0.put(&tab.key.0, "obj_b", tile()));
+    *lock(&window.tab) = Arc::downgrade(&beside);
+    *lock(&beside.live) = Some(window.clone());
+    lock(&host.0.pages).insert("window".into(), Arc::downgrade(&window));
+    hear(&window, "Runtime.executionContextCreated", json!({"context": {"uniqueId": "C", "name": WORLD, "auxData": {"frameId": "W"}}}));
+    (window, beside, queued)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_page_stays_if_it_or_its_window_is_used_while_that_says_whether_it_plays() {
+    for its_window in [true, false] {
+        let (host, tab, _live, _queued) = open();
+        let (window, beside, asked) = window(&host, &tab);
+        *lock(&beside.show) = Show { left: Instant::now().checked_sub(3 * RELEASE), idle: Some(Instant::now()), ..Show::default() };
+        let answers = smol::spawn({
+            let tab = tab.clone();
+            async move {
+                let call = script(&asked).await;
+                if its_window {
+                    *lock(&beside.show) = Show::default();
+                } else {
+                    // It came into view, and left it again.
+                    let now = Some(Instant::now());
+                    let mut show = lock(&tab.show);
+                    (show.left, show.idle) = (now, now);
+                }
+                window.page.reply(&call, json!({"result": {"type": "boolean", "value": false}}));
+                (window, beside)
+            }
+        });
+        assert!(stays(&tab, RELEASE), "its window: {its_window}");
+        smol::block_on(answers);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_in_keeps_the_page_that_waits_for_it_and_both_count() {
+    let (host, tab, live, _queued) = open();
+    let (window, beside, played) = window(&host, &tab);
+    let show = |id: &str, page: &Arc<Live>| lock(&host.0.pages).insert(id.into(), Arc::downgrade(page));
+    show("opener", &live);
+
+    let used = || smol::block_on(live.others_used()).is_some_and(|at| at.elapsed() < RELEASE);
+    let left = |ago| Show { left: Instant::now().checked_sub(ago), idle: Some(Instant::now()), ..Show::default() };
+    *lock(&beside.show) = Show::default();
+    assert!(used(), "the window is in view");
+    *lock(&beside.show) = left(RELEASE / 2);
+    assert!(used(), "the window has not been left for long");
+    *lock(&beside.show) = left(RELEASE);
+    assert!(!used(), "a page that is only kept keeps another one");
+    let plays = smol::spawn({
+        let window = window.clone();
+        async move {
+            loop {
+                window.page.reply(&script(&played).await, json!({"result": {"type": "boolean", "value": true}}));
+            }
+        }
+    });
+    assert!(stays(&beside, 3 * RELEASE));
+    assert!(stays(&tab, RELEASE), "the window that still plays lost its page");
+    smol::block_on(plays.cancel());
+
+    window.mark();
+    live.mark();
+    let _newer: Vec<_> = (1..UNDONE_PAGES).map(|index| {
+        let (other, _) = page(&host, None);
+        show(&index.to_string(), &other);
+        other.mark();
+        other
+    }).collect();
+    assert!(!window.is_undone(), "more pages stay than may");
+    // The window has closed.
+    *lock(&beside.live) = None;
+    drop(window);
+    assert!(stays(&tab, RELEASE), "what the sign-in was for is gone");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_in_window_that_closes_at_once_has_kept_its_page() {
+    let (host, tab, live, _queued) = open();
+    lock(&host.0.pages).insert(live.page.frame.clone(), Arc::downgrade(&live));
+    let popup = web_engine::Popup::closed(&live.page.frame);
+    smol::block_on(host.0.clone().adopt(live.profile.clone(), popup));
+    assert!(stays(&tab, RELEASE));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_page_that_the_user_typed_into_does_not_stay_for_good() {
+    let (_host, tab, live, _queued) = open();
+    live.mark();
+    assert!(!stays(&tab, UNDONE));
 }
 
 /// Two tabs of one window: the one behind would stop, though both tiles are in view.

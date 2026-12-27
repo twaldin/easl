@@ -39,37 +39,52 @@ func (r *Router) surfaceCall(req any, c Conn) (any, bool) {
 	if !present || params == nil {
 		params = map[string]any{}
 	}
-	result, err := r.surface(method, params, c)
+	p, size, err := surfaceParams(method, params)
 	if err != nil {
 		return failureReply(id, err), true
 	}
-	return okReply(id, result), true
+	viewer, _ := c.(surfaces.Viewer)
+	if method == "surface.stream" {
+		result, err := r.openSurface(p, viewer)
+		if err != nil {
+			return failureReply(id, err), true
+		}
+		return okReply(id, result), true
+	}
+	answer, on, err := r.surfaces.Forward(viewer, method, p, size)
+	if err != nil {
+		return failureReply(id, err), true
+	}
+	reply := func() any {
+		result, err := answer()
+		if err != nil {
+			// A failure the drawing Mac answers goes to the caller as await relays a client's: with its code
+			// and as much of its message as the line easld can send on the stream's board has room for.
+			// MaxLine is set as the board opens, before any stream of it is.
+			return failureReply(id, &bounded{err, on.MaxLine})
+		}
+		return okReply(id, result)
+	}
+	if c.Go(func() { c.Send(reply()) }) {
+		return nil, true
+	}
+	return reply(), true
 }
 
-// surface is a surface.* call from c. A failure the drawing Mac answers goes to the caller as
-// await relays a client's (bounded): with its code and as much of its message as the line easld
-// can send on the stream's board has room for.
-func (r *Router) surface(method string, raw any, c Conn) (any, error) {
+// surfaceParams is a surface.* call's params once they are checked, and about how many bytes they take.
+func surfaceParams(method string, raw any) (map[string]any, int, error) {
 	if err := checkParams(method, raw); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	p, ok := raw.(map[string]any)
 	if !ok {
-		return nil, invalid("params must be an object")
+		return nil, 0, invalid("params must be an object")
 	}
-	if err := checkSurface(method, p); err != nil {
-		return nil, err
+	budget := maxSurfacePayload
+	if !surfaceFits(p, &budget) {
+		return nil, 0, invalid("surface payload exceeds the 24 MiB encoded limit")
 	}
-	viewer, _ := c.(surfaces.Viewer)
-	if method == "surface.stream" {
-		return r.openSurface(p, viewer)
-	}
-	result, on, err := r.surfaces.Forward(viewer, method, p)
-	if err != nil && on != nil {
-		// MaxLine is set as the board opens, before any stream of it is.
-		return nil, &bounded{err, on.MaxLine}
-	}
-	return result, err
+	return p, maxSurfacePayload - budget, checkSurface(method, p)
 }
 
 func (r *Router) openSurface(p map[string]any, viewer surfaces.Viewer) (any, error) {
@@ -133,10 +148,6 @@ func (r *Router) observeSurfaces(b *board.Board, e model.Event) {
 }
 
 func checkSurface(method string, p map[string]any) error {
-	budget := maxSurfacePayload
-	if !surfaceFits(p, &budget) {
-		return invalid("surface payload exceeds the 24 MiB encoded limit")
-	}
 	switch method {
 	case "surface.stream":
 		id, err := surfaceString(p, "id")

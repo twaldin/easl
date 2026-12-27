@@ -2,6 +2,24 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.4
+
+Browser tiles answer at once, and never sit there looking frozen.
+
+**Fixed**
+- **A page that does not load says so**, on every machine that shows it: "Can't reach localhost:3000 on studio", the reason, and **Retry**. Before, only the machine that draws the page knew, and yours went on showing the page before. A sign-in whose last step went to a server that was gone looked frozen for good.
+- **A tile no longer dies or stays blank as it opens.** On a busy machine that happened to one start in ten.
+- **Every browser tile in view takes clicks.** With more than four in view, the others showed an old picture and took none.
+- **A half-filled form is still there when you come back.** A page you typed in, or a sign-in with its window, is kept for 30 minutes, the last eight of them. Before, it loaded again from the start after about three.
+- **A sign-in window comes to you.** When your click in a streamed page opens a window outside what you see, the board moves just enough to show it, and goes back when it closes. Other viewers stay where they are.
+- What you type while a message covers the page does not reach the page under it, and an address with a sign-in code never lands on the board.
+
+**Better**
+- **A click shows as fast as the connection allows.** It no longer waits behind the moves of the pointer: 279 ms instead of 430 over a connection with a 100 ms round trip, and 12 instead of 373 on one without delay.
+- **A tile you come back to goes on where it was.** Its connection stays open for a minute after it leaves the view, also in another tab, so the first click works after 0.4 s instead of 1.5.
+
+Update every machine of a board: the one with `easld`, the one that draws the page and the one you look at each have a part in this. Older ones still work together with new ones.
+
 ## desktop-v0.3.3
 
 Easl Desktop is now the main easl app. You download it once, and it keeps itself up to date.
@@ -112,6 +130,12 @@ Everything up to this version.
 - A board in Easl Desktop with hundreds of closed questions answers each key and each pan at once.
 - With large text, the sheet that connects Easl Desktop to a machine keeps its buttons and its list inside it in a small window.
 - **Stage**, **Unstage** and **Discard** in a Changes tile of Easl Desktop can be clicked in one file right after another. Git does them in turn, and a header says **Staging…** until its own is done. Before, a click while Git was busy did nothing.
+
+## 0.3.16
+
+- Another machine that shows a page this Mac draws sees a change the page makes by itself, such as a sign-in that finishes, after about 50 ms. It took half a second, and up to a second. A page that nobody touches costs a seventh of the CPU time.
+- A page that does not load says so on every machine that shows it, with the reason and **Retry**. Before, the others went on showing the page before, as if it were frozen.
+- A page you typed in, or a sign-in with its window, stays loaded for 30 minutes after you leave it, the last eight of them.
 
 ## 0.3.15
 

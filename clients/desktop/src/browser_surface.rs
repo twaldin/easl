@@ -8,6 +8,7 @@ use gpui::RenderImage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use smol::{
+    Timer,
     channel::{Receiver, Send, Sender, TrySendError, bounded},
     future,
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -17,7 +18,7 @@ use std::{
     future::{Future, pending},
     io,
     pin::{Pin, pin},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -36,9 +37,14 @@ const MAX_INPUT: usize = 128;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
-// A frame or chunk can precede the reply that released it. Bound replies even on a broken host.
-const MAX_PENDING: usize = 4;
+// Frames and chunks can precede the replies that released them. Bound replies even on a broken host.
+const MAX_PENDING: usize = 8;
 const MAX_CONTROL_QUEUE: usize = 32;
+// Batches of input that may wait for their answers: a slow link holds back the rest, which then goes as one.
+const MAX_UNANSWERED: usize = 4;
+/// How long a connection waits for its next stream, and how many do at most.
+const WAITS: Duration = Duration::from_secs(60);
+const WAITING: usize = 6;
 
 type Result<T, E = TransportError> = std::result::Result<T, E>;
 type PasteClip = Pin<Box<dyn Future<Output = Option<Clip>> + std::marker::Send>>;
@@ -103,6 +109,54 @@ pub struct PageState {
     pub blank: bool,
     /// Why the page did not load, which is empty until that is known.
     pub trouble: Option<String>,
+}
+
+/// Why a page of a file does not load on a machine that does not have the file.
+pub const ELSEWHERE: &str = "the file is on another machine";
+
+/// What a frame says of why its page did not load. Empty: the browser has not said it yet. Any other
+/// text may hold a path or a name of the machine that draws the page.
+const REASONS: [&str; 9] = [
+    "", "connection refused", "connection lost", "timed out", "server not found", "offline", "file not found",
+    "secure connection failed", ELSEWHERE,
+];
+
+/// A page that did not load, as the frames of its stream tell. The picture may still be the page before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    pub url: String,
+    pub reason: String,
+    /// The whole seconds from then until the machine that draws the page tries again by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<u64>,
+}
+
+impl Failed {
+    /// A web address without its user, query and fragment, the name of a file, and of any other address
+    /// its scheme: a sign-in code stays on the machine that draws the page.
+    pub fn new(url: &str, reason: &str) -> Self {
+        let bare = url.split(['?', '#']).next().unwrap_or_default();
+        let (scheme, rest) = bare.split_once(':').unwrap_or_default();
+        let url = match (scheme, rest.strip_prefix("//")) {
+            ("http" | "https", Some(rest)) => {
+                let (place, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                format!("{scheme}://{}{path}", place.rsplit('@').next().unwrap_or_default())
+            }
+            ("file", _) => format!("file:///{}", rest.trim_end_matches('/').rsplit('/').next().unwrap_or_default()),
+            // A data: address is all content.
+            _ => format!("{scheme}:"),
+        };
+        let reason = if REASONS.contains(&reason) { reason } else { "did not load" };
+        Self { url, reason: reason.into(), retry: None }
+    }
+
+    fn trouble(&self, loading: bool) -> String {
+        match self.retry {
+            _ if loading => "trying again…".into(),
+            Some(seconds) => format!("{} · trying again in {seconds} s", self.reason),
+            None => self.reason.clone(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -280,88 +334,171 @@ impl SurfaceNotice {
     }
 }
 
-/// Run on a background executor. The stream owns this connection until the input closes, the
-/// host closes the stream, or a protocol error ends it. Signal `Picture::painted` after painting.
-pub async fn stream(
-    link: &Link,
-    board: &str,
-    tile: &str,
-    scale: f64,
-    input: Receiver<Input>,
-    sender: Sender<Input>,
-    output: Sender<Output>,
-) -> Result<()> {
-    let result = async {
-        if board.is_empty() {
-            return Err(TransportError::InvalidBoard);
-        }
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(invalid("invalid requested surface scale"));
-        }
-        let scale = scale.min(2.0);
-        let mut inputs = Inputs::new(&input, &sender);
-        if input.is_closed() {
-            return Ok(());
-        }
-        match link {
-            #[cfg(unix)]
-            Link::Socket(socket) => {
-                let Some(socket) = inputs.until(open_socket(socket, RPC_TIMEOUT)).await else {
-                    return Ok(());
-                };
-                serve(socket?, board, tile, scale, &mut inputs, &output, RPC_TIMEOUT).await
-            }
-            Link::Relay(relay) => {
-                relay
-                    .run(|pipe| {
-                        serve(
-                            pipe,
-                            board,
-                            tile,
-                            scale,
-                            &mut inputs,
-                            &output,
-                            RELAY_SUBSCRIBE_TIMEOUT,
-                        )
-                    })
-                    .await
-            }
-        }
-    }
-    .await;
-    output.close();
-    result
+/// A page to stream, and the ends of the tile that shows it.
+pub struct Request {
+    pub board: String,
+    pub tile: String,
+    pub scale: f64,
+    pub input: Receiver<Input>,
+    pub sender: Sender<Input>,
+    pub output: Sender<Output>,
+    /// Dropped once nothing of the stream is left, but for a connection that waits.
+    pub finish: Sender<()>,
 }
 
+/// The connections whose stream ended and that wait for another of the same board: a new one over SSH takes
+/// about ten round trips. Nothing goes over one that waits, and no page is open for it.
+#[derive(Clone, Default)]
+pub struct Connections(Arc<Mutex<Vec<Waiting>>>);
+
+struct Waiting {
+    link: Link,
+    /// It is subscribed to this one, and nothing ends a subscription but its connection.
+    board: String,
+    next: Sender<Request>,
+    /// Closed once nothing of the connection is left.
+    ended: Receiver<()>,
+}
+
+impl Connections {
+    /// Run on a background executor. The stream of `request` lasts until its input closes, the host closes
+    /// it, or a protocol error ends it. Signal `Picture::painted` after painting.
+    pub async fn stream(&self, link: &Link, request: Request) {
+        if request.input.is_closed() {
+            return;
+        }
+        let mut next = self.hand(link, request);
+        while let Some(request) = next {
+            next = self.connect(link, request).await;
+        }
+    }
+
+    /// Ends those that wait.
+    pub async fn end(&self) {
+        let waiting = std::mem::take(&mut *self.0.lock().unwrap());
+        for Waiting { next, ended, .. } in waiting {
+            drop(next);
+            let _ = ended.recv().await;
+        }
+    }
+
+    /// Gives `request` to the connection that waits since the least time, or back.
+    fn hand(&self, link: &Link, mut request: Request) -> Option<Request> {
+        let mut waiting = self.0.lock().unwrap();
+        while let Some(at) = waiting.iter().rposition(|waiting| waiting.link == *link && waiting.board == request.board) {
+            match waiting.remove(at).next.try_send(request) {
+                Ok(()) => return None,
+                Err(error) => request = error.into_inner(),
+            }
+        }
+        Some(request)
+    }
+
+    /// Runs the stream of `request` over a new connection, and then those that it is given. Returns one that it
+    /// could not open: the connection had ended while it waited, or its host had closed the board.
+    async fn connect(&self, link: &Link, request: Request) -> Option<Request> {
+        let (_open, ended) = bounded(1);
+        let mut held = None;
+        let _ = match link {
+            #[cfg(unix)]
+            Link::Socket(socket) => async {
+                let io = open_socket(socket, RPC_TIMEOUT).await?;
+                self.serve(io, link, request, &mut held, &ended, RPC_TIMEOUT).await
+            }.await,
+            Link::Relay(relay) => {
+                relay.run(|pipe| self.serve(pipe, link, request, &mut held, &ended, RELAY_SUBSCRIBE_TIMEOUT)).await
+            }
+        };
+        held.filter(|request| !request.output.is_closed())
+    }
+
+    /// Leaves in `held` what ended it, whose output is open if it is to have another connection.
+    async fn serve(
+        &self,
+        io: impl AsyncRead + AsyncWrite + Unpin,
+        link: &Link,
+        first: Request,
+        held: &mut Option<Request>,
+        ended: &Receiver<()>,
+        subscribe_timeout: Duration,
+    ) -> Result<()> {
+        let mut wire = Wire::new(io);
+        let mut waited = false;
+        *held = Some(first);
+        while let Some(request) = held.as_ref() {
+            let mut inputs = Inputs::new(&request.input, &request.sender);
+            let opening = wire.open(&request.board, &request.tile, request.scale.min(2.0), subscribe_timeout);
+            let opened = inputs.until(opening).await.transpose();
+            // Another connection is told the same, but for a board that this one no longer hears of.
+            let refused = matches!(&opened, Err(TransportError::Server { code, .. }) if code != "invalid_params");
+            if waited && opened.is_err() && !refused {
+                return Ok(());
+            }
+            let served = match opened {
+                Ok(Some(opened)) => serve(&mut wire, &request.board, opened, &mut inputs, &request.output).await,
+                other => other.map(|_| false),
+            };
+            request.output.close();
+            if !served? {
+                return Ok(());
+            }
+            waited = true;
+            if let Some(last) = held.take() {
+                *held = self.next(link, &mut wire, last, ended).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// What `wire` is given to stream before it has waited too long. The slot of the `last` stream is free once
+    /// it can be given something.
+    async fn next(
+        &self,
+        link: &Link,
+        wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+        last: Request,
+        ended: &Receiver<()>,
+    ) -> Option<Request> {
+        let (next, given) = bounded(1);
+        {
+            let mut waiting = self.0.lock().unwrap();
+            waiting.retain(|waiting| !waiting.next.is_closed());
+            if waiting.len() == WAITING {
+                waiting.remove(0);
+            }
+            waiting.push(Waiting { link: link.clone(), board: last.board.clone(), next, ended: ended.clone() });
+        }
+        drop(last);
+        future::or(async { given.recv().await.ok() }, async {
+            // What still comes is for a stream that ended.
+            future::or(async { while wire.read().await.is_ok() {} }, async { Timer::after(WAITS).await; }).await;
+            given.close();
+            given.try_recv().ok()
+        }).await
+    }
+}
+
+/// Whether another stream can go over `wire` after it.
 async fn serve(
-    io: impl AsyncRead + AsyncWrite + Unpin,
+    wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
     board: &str,
-    tile: &str,
-    scale: f64,
+    opened: Opened,
     input: &mut Inputs<'_>,
     output: &Sender<Output>,
-    subscribe_timeout: Duration,
-) -> Result<()> {
-    let mut wire = Wire::new(io);
-    let opened = match input.until(wire.open(board, tile, scale, subscribe_timeout)).await {
-        Some(Ok(opened)) => opened,
-        other => {
-            output.close();
-            return other.transpose().map(|_| ());
-        }
-    };
+) -> Result<bool> {
     let mut session = Session { scroll_gestures: opened.scroll_gestures, ..Session::default() };
     let sender = input.sender;
     let result = future::or(
-        session.run(&mut wire, board, &opened.stream, opened.early, input, output),
+        session.run(wire, board, &opened.stream, opened.early, input, output),
         async {
             future::or(sender.closed(), output.closed()).await;
             Ok(())
         },
     ).await;
+    let calls = std::mem::take(&mut session.calls);
     drop(session);
     output.close();
-    let stopped = wire.stop(&opened.stream).await;
+    let stopped = wire.stop(&opened.stream, calls).await;
     result.and(stopped)
 }
 
@@ -372,6 +509,8 @@ struct Inputs<'a> {
     deferred: VecDeque<Input>,
     copy: Option<Sender<String>>,
     paste: Option<PasteClip>,
+    /// Whether a message hides the page.
+    hidden: bool,
     sent: u64,
 }
 
@@ -384,11 +523,27 @@ impl<'a> Inputs<'a> {
             deferred: VecDeque::new(),
             copy: None,
             paste: None,
+            hidden: false,
             sent: 0,
         }
     }
 
+    /// What is typed, pasted or copied and has not left when a message hides the page goes nowhere, and
+    /// neither does more of it until the page is back.
+    fn hide(&mut self, hidden: bool) {
+        if hidden != self.hidden {
+            (self.copy, self.paste) = (None, None);
+            self.batch.retain(|event| !types(event));
+            self.deferred.extend(std::iter::from_fn(|| self.queue.try_recv().ok()));
+            self.deferred.retain(|input| !for_the_page(input));
+        }
+        self.hidden = hidden;
+    }
+
     fn stage(&mut self, event: Input) -> Option<Answer> {
+        if self.hidden && for_the_page(&event) {
+            return None;
+        }
         match event {
             Input::Event(event) => self.batch.push(event),
             Input::ScrollEnd(events) if self.batch.len() == MAX_INPUT - 1 => {
@@ -404,6 +559,18 @@ impl<'a> Inputs<'a> {
             Input::Answer(answer) => return Some(answer),
         }
         None
+    }
+
+    /// Whether the batch may go while `unanswered` others wait for their answers. What a hand does all the time
+    /// leaves room for a click or a key, which goes at once, with all that came before it.
+    fn may_go(&self, unanswered: usize) -> bool {
+        self.batch.iter().any(|event| {
+            unanswered < match event["kind"].as_str() {
+                Some("mouse") if matches!(event["action"].as_str(), Some("move" | "drag")) => 1,
+                Some("scroll") => 2,
+                _ => MAX_UNANSWERED,
+            }
+        })
     }
 
     fn batch_full(&self) -> bool {
@@ -450,6 +617,11 @@ impl<'a> Inputs<'a> {
     }
 
     async fn modal_answer(&mut self) -> Result<Option<Answer>> {
+        if let Some(at) = self.deferred.iter().position(|input| matches!(input, Input::Answer(_)))
+            && let Some(Input::Answer(answer)) = self.deferred.remove(at)
+        {
+            return Ok(Some(answer));
+        }
         let Ok(event) = self.queue.recv().await else {
             return Ok(None);
         };
@@ -505,6 +677,26 @@ impl<'a> Inputs<'a> {
     }
 }
 
+/// Whether `input` types into the page, pastes into it or copies from it.
+fn for_the_page(input: &Input) -> bool {
+    match input {
+        Input::Event(event) => types(event),
+        Input::Copy(_) | Input::Paste(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `event` types, pastes or copies. One that lets go of a key or drops what was composed does not.
+fn types(event: &Value) -> bool {
+    match event["kind"].as_str() {
+        Some("key") => event["action"] != "up",
+        Some("compose") => event["text"] != "",
+        Some("text" | "unmark") => true,
+        Some("command") => event["name"] == "paste" || event["name"] == "copy",
+        _ => false,
+    }
+}
+
 struct Opened {
     stream: String,
     scroll_gestures: bool,
@@ -512,6 +704,8 @@ struct Opened {
 }
 
 struct Wire<S> {
+    /// The events of its board come.
+    subscribed: bool,
     stream: BufReader<S>,
     line: Vec<u8>,
     next_id: u64,
@@ -522,6 +716,7 @@ struct Wire<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     fn new(stream: S) -> Self {
         Self {
+            subscribed: false,
             stream: BufReader::new(stream),
             line: Vec::new(),
             next_id: 0,
@@ -601,7 +796,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             self.stream.get_mut().write_all(&line.bytes).await.map_err(io_error(method))
         }).await?;
         self.writing = false;
-        Ok(Call { id, method, deadline, dialog: None })
+        Ok(Call { id, method, deadline, dialog: None, input: None })
     }
 
     async fn open(
@@ -611,12 +806,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         scale: f64,
         subscribe_timeout: Duration,
     ) -> Result<Opened> {
-        let subscribe = self.write(
-            "events.subscribe",
-            json!({"board": board, "events": ["surface.frame", "surface.notice", "surface.dialog", "surface.scrollUnhandled"]}),
-            subscribe_timeout,
-        ).await?;
-        self.reply(&subscribe).await?;
+        if !self.subscribed {
+            let subscribe = self.write(
+                "events.subscribe",
+                json!({"board": board, "events": ["surface.frame", "surface.notice", "surface.dialog", "surface.scrollUnhandled"]}),
+                subscribe_timeout,
+            ).await?;
+            self.reply(&subscribe).await?;
+            self.subscribed = true;
+        }
         let open = self.write(
             "surface.stream",
             json!({"id": tile, "scale": scale, "format": "h264"}),
@@ -666,24 +864,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         }).await
     }
 
-    async fn stop(&mut self, stream: &str) -> Result<()> {
+    /// Whether all of `calls` were answered too, so that no late reply is taken for that of another stream.
+    async fn stop(&mut self, stream: &str, mut calls: Vec<Call>) -> Result<bool> {
         // A failed write can leave part of a line on the socket. Disconnect instead of appending
         // a stop request to it; easld stops streams owned by the disconnected receiver.
         if self.writing {
-            return Ok(());
+            return Ok(false);
         }
         let stop = self.write("surface.stop", json!({"stream": stream}), STOP_TIMEOUT).await?;
         before_deadline(stop.deadline, stop.method, async {
             loop {
-                self.read().await?;
-                if let Ok(reply) = parse_object::<Reply<'_>>(&self.line)
-                    && reply.id.0 == stop.id
-                {
-                    return match reply.rpc_result(&stop.id) {
-                        Err(TransportError::Server { code, .. }) if code == "not_found" => Ok(()),
-                        result => result.map(|_| ()),
-                    };
+                // The first may have come just as the viewer left.
+                if let Ok(reply) = parse_object::<Reply<'_>>(&self.line) {
+                    if reply.id.0 == stop.id {
+                        return match reply.rpc_result(&stop.id) {
+                            Err(TransportError::Server { code, .. }) if code == "not_found" => Ok(calls.is_empty()),
+                            result => result.map(|_| calls.is_empty()),
+                        };
+                    }
+                    calls.retain(|call| reply.id.0 != call.id);
                 }
+                self.read().await?;
             }
         }).await
     }
@@ -694,6 +895,8 @@ struct Call {
     method: &'static str,
     deadline: Instant,
     dialog: Option<String>,
+    /// How many events it brings, and who waits for the text that they copy.
+    input: Option<(usize, Option<Sender<String>>)>,
 }
 
 #[derive(Deserialize)]
@@ -845,6 +1048,7 @@ struct Frame<'a> {
     canvas: Option<Size<u32>>,
     offset: Option<usize>,
     total: Option<usize>,
+    failed: Option<Failed>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1023,16 +1227,18 @@ enum WheelDelivery {
 struct Session<'a> {
     decoder: Decoder,
     credit: Credit<'a>,
+    /// A frame that came while the one before is shown.
+    next: Option<(FrameInfo, Arc<RenderImage>, Option<Failed>)>,
     acknowledged: u64,
     // An ACK sent just after input may be stale. Only a refresh can be superseded in that race.
     may_supersede_from: u64,
     calls: Vec<Call>,
-    input_sent: Option<(usize, Option<Sender<String>>)>,
     scroll_gestures: bool,
     wheel: Option<WheelDelivery>,
     controls: Controls<'a>,
     dialogs: HashMap<String, bool>,
     navigation: [bool; 3],
+    failed: Option<Failed>,
 }
 
 enum Wake {
@@ -1058,6 +1264,8 @@ impl<'a> Session<'a> {
         self.controls.push(output, Output::ScrollGestures(self.scroll_gestures))?;
         self.may_supersede_from = 1;
         self.ack(wire, stream, 0).await?;
+        // For two frames at once: an older host takes no notice of it.
+        self.ack(wire, stream, 0).await?;
         for line in early {
             self.message(Message::read(&line, board, self.scroll_gestures)?, wire, stream, output).await?;
         }
@@ -1065,11 +1273,13 @@ impl<'a> Session<'a> {
             if input.queue.is_closed() || output.is_closed() {
                 return Ok(());
             }
+            let unanswered = self.unanswered_input();
+            // From when it is known, and until the picture of the page that loaded shows.
+            input.hide(self.failed.is_some() || self.next.as_ref().is_some_and(|(.., failed)| failed.is_some()));
             let read_or_paint = future::or(
                 async { wire.read().await.map(|()| Wake::Wire) },
                 async { Ok(Wake::Painted(self.credit.paint_receipt().await)) },
             );
-            let input_pending = self.input_sent.is_some();
             let modal = !self.dialogs.is_empty();
             let wake = future::or(
                 read_or_paint,
@@ -1077,10 +1287,10 @@ impl<'a> Session<'a> {
                     async {
                         let answer = if modal {
                             input.modal_answer().await?
-                        } else if input_pending || input.batch.is_empty() {
-                            input.fill().await
-                        } else {
+                        } else if input.may_go(unanswered) {
                             None
+                        } else {
+                            input.fill().await
                         };
                         Ok(Wake::Input(answer))
                     },
@@ -1123,7 +1333,7 @@ impl<'a> Session<'a> {
                         _ => {}
                     }
                 }
-                Wake::Input(None) if !modal && self.input_sent.is_none() && !input.batch.is_empty() => {
+                Wake::Input(None) if !modal && input.may_go(unanswered) => {
                     self.send_input(wire, stream, input).await?;
                 }
                 Wake::Input(None) | Wake::Delivered => {}
@@ -1131,6 +1341,9 @@ impl<'a> Session<'a> {
                 Wake::Painted(Some(frame)) => {
                     self.ack(wire, stream, frame.seq).await?;
                     self.credit = Credit::Granted;
+                    if let Some((info, image, failed)) = self.next.take() {
+                        self.show(info, image, failed, output)?;
+                    }
                     self.acknowledged = frame.seq;
                     self.may_supersede_from = if frame.refresh {
                         frame.supersedes.unwrap_or(frame.seq)
@@ -1142,13 +1355,17 @@ impl<'a> Session<'a> {
         }
     }
 
+    fn unanswered_input(&self) -> usize {
+        self.calls.iter().filter(|call| call.input.is_some()).count()
+    }
+
     async fn request(
         &mut self,
         wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
         method: &'static str,
         params: impl Serialize,
     ) -> Result<()> {
-        if self.calls.iter().filter(|call| call.method != "surface.answer").count() == MAX_PENDING {
+        if self.calls.iter().filter(|call| call.method != "surface.answer" && call.input.is_none()).count() == MAX_PENDING {
             return Err(invalid("too many unanswered surface requests"));
         }
         self.calls.push(wire.write(method, params, CALL_TIMEOUT).await?);
@@ -1216,10 +1433,10 @@ impl<'a> Session<'a> {
             return;
         }
         // The page can hold an input reply while waiting for its dialog to be answered.
-        if self.dialogs.is_empty()
-            && let Some(call) = self.calls.iter_mut().find(|call| call.method == "surface.input")
-        {
-            call.deadline = Instant::now() + CALL_TIMEOUT;
+        if self.dialogs.is_empty() {
+            for call in self.calls.iter_mut().filter(|call| call.input.is_some()) {
+                call.deadline = Instant::now() + CALL_TIMEOUT;
+            }
         }
     }
 
@@ -1258,8 +1475,9 @@ impl<'a> Session<'a> {
         if let Some((seq, true)) = self.credit.current() {
             self.credit = Credit::Abandoned(seq);
         }
-        self.request(wire, "surface.input", Batch { stream, events: &input.batch }).await?;
-        self.input_sent = Some((input.batch.len(), input.copy.take()));
+        let mut call = wire.write("surface.input", Batch { stream, events: &input.batch }, CALL_TIMEOUT).await?;
+        call.input = Some((input.batch.len(), input.copy.take()));
+        self.calls.push(call);
         input.batch.clear();
         Ok(())
     }
@@ -1281,13 +1499,10 @@ impl<'a> Session<'a> {
                     return self.answer_result(call.dialog, result, output);
                 }
                 let result = result?;
-                if call.method == "surface.input" {
+                if let Some((sent, copied)) = call.input {
                     #[derive(Deserialize)]
                     struct Accepted { accepted: usize, text: Option<String> }
                     let Accepted { accepted, text } = object(result)?;
-                    let Some((sent, copied)) = self.input_sent.take() else {
-                        return Err(invalid("unexpected surface input reply"));
-                    };
                     if sent != accepted {
                         return Err(invalid("surface input batch was not accepted"));
                     }
@@ -1384,7 +1599,8 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         let continuing = matches!(&self.credit, Credit::Refresh(assembly) if assembly.info.seq == info.seq);
-        if !continuing {
+        let follows = current == Some((info.seq - 1, false)) && !info.refresh && info.supersedes.is_none();
+        if !continuing && !follows {
             let next = self.acknowledged + 1;
             if info.seq < next
                 || info.supersedes.is_some_and(|first| first < self.may_supersede_from || first > next)
@@ -1431,11 +1647,23 @@ impl<'a> Session<'a> {
             _ => return Err(invalid("invalid surface refresh transport")),
         };
         let image = self.decoder.decode(info.format, &bytes, info.raster, info.canvas, info.supersedes.is_some())?;
+        if follows {
+            self.next = Some((info, image, frame.failed));
+            return Ok(());
+        }
+        self.show(info, image, frame.failed, output)
+    }
+
+    /// Hands over a picture with what its frame says of the page: neither is news before the other.
+    fn show(
+        &mut self, info: FrameInfo, image: Arc<RenderImage>, failed: Option<Failed>, output: &'a Sender<Output>,
+    ) -> Result<()> {
         self.credit = Credit::present(info, image, output);
-        if self.navigation != info.navigation {
-            self.navigation = info.navigation;
+        if self.navigation != info.navigation || self.failed != failed {
+            (self.navigation, self.failed) = (info.navigation, failed);
             let [back, forward, loading] = info.navigation;
-            self.controls.push(output, Output::Page(PageState { back, forward, loading, ..Default::default() }))?;
+            let (url, trouble) = self.failed.as_ref().map(|failed| (failed.url.clone(), failed.trouble(loading))).unzip();
+            self.controls.push(output, Output::Page(PageState { url, back, forward, loading, trouble, ..Default::default() }))?;
         }
         Ok(())
     }

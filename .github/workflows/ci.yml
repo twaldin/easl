@@ -116,12 +116,16 @@ jobs:
         run: python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native remote browser wheel negotiation regression
         run: python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native --show-bin-path)" --case remote-wheel
+      - name: Native streamed browser page that does not load
+        run: python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native --show-bin-path)" --case failed-load
       - name: Native clear browsing data regression
         run: python3 Tests/ClearBrowsingData/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native browser wait navigation regression
         run: python3 Tests/BrowserWait/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native opened page reload regression
         run: python3 Tests/OpenedPageReload/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Native half-filled form regression
+        run: python3 Tests/BrowserKeep/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native cold browser first-command regression
         run: python3 Tests/BrowserColdCommands/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native held cold browser response regression

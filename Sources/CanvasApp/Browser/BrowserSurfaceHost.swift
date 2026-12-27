@@ -342,7 +342,7 @@ final class BrowserSurface {
         }
     }
 
-    /// New input: the next frame comes at full rate.
+    /// New input, or a page that did not load or is there again: the next frame comes at full rate.
     func inputArrived() {
         interval = Self.frameInterval
         asked = true
@@ -494,6 +494,8 @@ final class BrowserSurface {
         }
         guard let (pixels, drawnScale, _) = drawn else { return idle() }
         let back = webView.canGoBack, forward = webView.canGoForward, loading = webView.isLoading
+        // The tile says it in a view of its own, which the snapshot doesn't have.
+        let failed = tile.loadFailure.map(SurfaceEvent.Failed.init)
         var images: [Variant: Data] = [:]
         var active = false
         for (stream, fence) in zip(targets, fences) {
@@ -505,6 +507,7 @@ final class BrowserSurface {
             let input = presented ? fence : stream.fence
             var frame = SurfaceEvent.Frame(stream: stream.id, seq: seq, input: input, size: size, scale: targetScale, format: stream.format,
                                            data: Data(), width: raster.width, height: raster.height, back: back, forward: forward, loading: loading)
+            frame.failed = failed
             let news = stream.pageStateChanged(frame)
             guard news || stream.picture != picture || stream.revisit.map({ $0 <= started }) == true else { continue }
             stream.picture = picture

@@ -2911,6 +2911,7 @@ impl Viewer {
 
     fn install(&mut self, mut scene: Scene, viewport: Frame) {
         self.keep_wheel_zoom(&mut scene);
+        self.follow_streamed_popup(&scene, viewport);
         self.terminals.install(&scene);
         self.browsers.prune(&scene);
         if scene.closed {
@@ -5547,6 +5548,10 @@ impl Viewer {
                 || self.types_in(&object.id) || self.answering.composing_at(&object.id, Place::Tile));
             let ring_color = if typing { FOCUS_RING } else { ACCENT };
             let notice = if is_tile { self.tile_notice(object, terminal.as_ref()) } else { None };
+            if object.kind == Kind::Browser && notice.as_ref().is_some_and(|notice| !notice.over) {
+                // Or a page that another machine draws would wait with the news that it is there again.
+                self.browsers.draw_on(object);
+            }
             // A question changes with what the user picks and types, and a board has few of them. Of what
             // a tile says in place of its contents there is no picture.
             if is_tile && self.picture.is_none() && object.kind != Kind::Question && notice.is_none() && viewport.intersects(frame) && (far || bodied(frame, zoom)) {
@@ -5903,7 +5908,8 @@ impl Viewer {
         self.kept.catch_up(window, cx);
         files_in_view |= browsers.iter().any(|(object, _)| object.page.as_deref().is_some_and(|page| page.reloads));
         let watch_files = files_in_view && matches!(self.availability, Availability::Live) && self.picture.is_none();
-        let browser_dialog = self.picture.is_none() && self.browsers.visible(&board.board, &browsers, window, cx);
+        let browser_dialog = self.picture.is_none()
+            && self.browsers.visible(&board.board, &browsers, self.selection.single(), window, cx);
         if matches!(self.availability, Availability::Live) && !board.closed {
             self.web.draw(board, window, cx);
         }

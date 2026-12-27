@@ -15,7 +15,7 @@ use super::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::browser_surface::{
-    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, Input, Output, PageState, Picture, SelectMenu,
+    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, ELSEWHERE, Failed, Input, Output, PageState, Picture, SelectMenu,
     SurfaceNotice, Take,
 };
 use easl_desktop::{
@@ -49,6 +49,10 @@ use std::{
 const DRIVEN: Duration = Duration::from_secs(60);
 /// How long a page that nobody uses is kept.
 const RELEASE: Duration = Duration::from_secs(120);
+/// The same for one that would lose what the user did in it, and the most pages that this is for: those
+/// that they put something into last, and the two of a sign-in among them.
+const UNDONE: Duration = Duration::from_secs(30 * 60);
+const UNDONE_PAGES: usize = 8;
 /// How long whoever acted last is who a page's next address is credited to.
 const CREDIT: Duration = Duration::from_secs(10);
 /// How long after the user acts in a page what it copies is meant for their clipboard, and a link
@@ -71,6 +75,17 @@ const RETRIES: [u64; 6] = [1, 2, 4, 8, 15, 5];
 const LARGE: usize = 900 * 1024;
 const MOVING: Duration = Duration::from_millis(250);
 const SETTLED: Duration = Duration::from_millis(400);
+/// `SETTLED` for a page that goes over a connection, whose frames are cheap.
+const STILL: Duration = Duration::from_millis(120);
+/// How long after its user did something or it loaded a page is drawn once more each time it comes to rest,
+/// and also while it draws nothing. How much time is between two such times then, and later: a caret blinks
+/// for hours.
+const USED: Duration = Duration::from_secs(10);
+const CALM: Duration = Duration::from_secs(2);
+/// How many frames that nobody took the browser draws past. It says nothing of the page at one more.
+const AHEAD: usize = 2;
+/// How much of an image in base64 says its size, with room for a color profile.
+const HEAD: usize = 8 * 1024;
 /// The most pixels of a page that this machine shows, and of one that goes over a connection.
 const PIXELS: f64 = 3840. * 2160.;
 const STREAMED_PIXELS: f64 = 3_900_000.;
@@ -576,6 +591,10 @@ impl Shared {
             Some(opener) => (self.page(opener), None),
             None => profile.aside().await.map_or((None, None), |(from, opens)| (from.upgrade(), Some(opens))),
         };
+        // However soon the window closes again, it may have told the page something by then.
+        if known && let Some(opener) = &opener {
+            opener.mark();
+        }
         // Any page of the profile has its browser.
         let any = opener.clone().or_else(|| {
             lock(&self.pages).values().filter_map(Weak::upgrade).find(|live| Arc::ptr_eq(&live.profile, &profile) && !live.is_over())
@@ -621,6 +640,10 @@ impl Shared {
         }
         // What it said of itself before it had a tile.
         lock(&tab.report).title = lock(&live.state).title.clone().map(Some);
+        if known {
+            live.mark();
+            opener.mark();
+        }
         if live.is_over() {
             tab.ended(&live);
         } else {
@@ -1081,6 +1104,8 @@ struct Show {
     /// An agent uses it until then.
     driven: Option<Instant>,
     /// Since when nobody does.
+    left: Option<Instant>,
+    /// The same, but later if the page was busy when its time was up.
     idle: Option<Instant>,
     /// Whether something waits for the next of those times.
     kept: bool,
@@ -1651,7 +1676,7 @@ impl Tab {
             if visible {
                 show.idle = None;
             } else if show.idle.is_none() {
-                show.idle = Some(now);
+                (show.left, show.idle) = (Some(now), Some(now));
             }
             let keep = !show.kept && show.due().is_some();
             show.kept |= keep;
@@ -1680,8 +1705,8 @@ impl Tab {
                 Timer::at(due).await;
                 continue;
             }
-            let idle = lock(&self.show).idle.is_some_and(|since| since.elapsed() >= RELEASE);
-            if !idle {
+            let idle = lock(&self.show).idle.filter(|since| since.elapsed() >= RELEASE);
+            if idle.is_none() {
                 self.settle();
                 continue;
             }
@@ -1691,11 +1716,19 @@ impl Tab {
             let open = self.shared.upgrade().is_some_and(|shared| {
                 shared.link(&self.key.0).is_some() || lock(&shared.shown).as_ref() == Some(&self.key.0)
             });
-            let busy = live.opened_others() || open && live.host("playing()").await.is_some_and(|playing| playing == true);
+            let left = lock(&self.show).left;
+            let undone = open && left.is_some_and(|left| left.elapsed() < UNDONE) && live.is_undone();
+            let used = if undone || open && live.plays().await {
+                Some(Instant::now())
+            } else {
+                live.others_used().await.filter(|at| at.elapsed() < RELEASE)
+            };
             let mut show = lock(&self.show);
-            if busy {
-                show.idle = show.idle.map(|_| Instant::now());
-            } else if show.idle.is_some() {
+            if show.idle != idle {
+                // Someone came by while the pages answered.
+            } else if used.is_some() {
+                show.idle = used;
+            } else {
                 drop(show);
                 live.leave();
                 self.ended(&live);
@@ -2028,12 +2061,27 @@ impl Drawn {
         self.event.params::<Said>().map(|said| said.data)
     }
 
+    fn looks_like(&self, other: &Self) -> bool {
+        (self.size, self.density, self.pixels) == (other.size, other.density, other.pixels) && self.data() == other.data()
+    }
+
     fn format(data: &str) -> ImageFormat {
         if data.starts_with("iVBOR") { ImageFormat::Png } else { ImageFormat::Jpeg }
     }
 
     pub(super) fn is_png(data: &str) -> bool {
         Self::format(data) == ImageFormat::Png
+    }
+
+    /// How many pixels the image in `data` has. The browser sends some frames of the size that a page had
+    /// before, scaled to fit the size that they say.
+    pub(super) fn raster(&self, data: &str) -> [u32; 2] {
+        let size = || {
+            let head = STANDARD.decode(data.get(..HEAD.min(data.len()))?).ok()?;
+            let (width, height) = image::ImageReader::with_format(io::Cursor::new(head), Self::format(data)).into_dimensions().ok()?;
+            Some([width, height])
+        };
+        size().unwrap_or(self.pixels)
     }
 }
 
@@ -2042,11 +2090,18 @@ struct Cast {
     want: Option<Format>,
     now: Option<Format>,
     latest: Option<Arc<Drawn>>,
-    /// The frames that the browser has not heard are taken. It draws two ahead at most, so a page
-    /// draws no faster than somebody takes its frames.
+    /// The frames that the browser has not heard are taken. It draws `AHEAD` at most, so a page draws no
+    /// faster than somebody takes its frames.
     owed: Vec<i64>,
     number: u64,
     last: Option<Instant>,
+    /// `settled` waits for the page to come to rest.
+    settling: bool,
+    /// The next frame is of the page at rest.
+    rests: bool,
+    /// When the page was last drawn for that, and when its user last did something in it or it loaded.
+    rested: Option<Instant>,
+    acted: Option<Instant>,
     /// How many large frames came one after the other.
     fast: usize,
 }
@@ -2096,6 +2151,9 @@ struct State {
     opens: Option<Opens>,
     /// The text that an input method composes.
     composing: String,
+    /// When the user last put something into it, or it opened a window or was opened as one, as for a sign-in.
+    /// Loaded again, it would have lost what they typed, or the page at the other end.
+    undone: Option<Instant>,
     crashed: bool,
     /// The browser has it no more.
     destroyed: bool,
@@ -2110,6 +2168,13 @@ enum Ready {
 }
 
 impl State {
+    /// Somebody sends the page elsewhere, or has it load again.
+    fn goes(&mut self) -> u64 {
+        self.next += 1;
+        (self.navigating, self.sent) = (self.next, true);
+        self.next
+    }
+
     /// The page itself goes elsewhere.
     fn leaves(&mut self) {
         if self.navigating == 0 {
@@ -2302,6 +2367,7 @@ impl Live {
                     if let Some(tab) = self.tab() {
                         tab.acted();
                     }
+                    self.mark();
                     // Once we dispatch the drop, don't also make tiles if Chrome goes away.
                     drag(payload("drop", at, files)).await;
                     let _ = answer.try_send(true);
@@ -2509,10 +2575,50 @@ impl Live {
         state.destroyed && !state.crashed && self.left.get().is_none() && !self.page.browser().is_over()
     }
 
-    fn opened_others(&self) -> bool {
-        let Some(shared) = self.shared.upgrade() else { return false };
+    async fn plays(&self) -> bool {
+        self.host("playing()").await.is_some_and(|playing| playing == true)
+    }
+
+    /// When a window that it opened, or one of theirs, was last in use: it may still report back to this page.
+    /// One that is only there for what the user left in it was not since: both count among the [`UNDONE_PAGES`].
+    async fn others_used(&self) -> Option<Instant> {
+        for live in self.opened() {
+            if live.plays().await {
+                return Some(Instant::now());
+            }
+        }
+        // Only now, as one may have come into view while they answered.
+        let left = |live: Arc<Self>| live.tab().and_then(|tab| {
+            let show = lock(&tab.show);
+            show.idle.and(show.left)
+        });
+        self.opened().into_iter().map(|live| left(live).unwrap_or_else(Instant::now)).max()
+    }
+
+    /// The windows that it opened, and those that they did.
+    fn opened(&self) -> Vec<Arc<Self>> {
+        let Some(shared) = self.shared.upgrade() else { return Vec::new() };
+        let mut pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).filter(|live| !live.is_over()).collect();
+        let (mut opened, mut openers) = (Vec::new(), vec![self.page.frame.clone()]);
+        while let Some(opener) = openers.pop() {
+            for live in pages.extract_if(.., |live| live.opener.as_ref() == Some(&opener)) {
+                openers.push(live.page.frame.clone());
+                opened.push(live);
+            }
+        }
+        opened
+    }
+
+    /// The user gave it something, or it is part of a sign-in.
+    fn mark(&self) {
+        lock(&self.state).undone = Some(Instant::now());
+    }
+
+    /// Whether it is one of the last pages in which the user left something that loading it again loses.
+    fn is_undone(&self) -> bool {
+        let (Some(at), Some(shared)) = (lock(&self.state).undone, self.shared.upgrade()) else { return false };
         let pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).collect();
-        pages.iter().any(|live| live.opener.as_ref() == Some(&self.page.frame) && !live.is_over())
+        pages.iter().filter(|live| !live.is_over() && lock(&live.state).undone.is_some_and(|other| other > at)).count() < UNDONE_PAGES
     }
 
     pub(super) fn url(&self) -> String {
@@ -2541,6 +2647,12 @@ impl Live {
                 reason => reason.clone().unwrap_or_default(),
             }),
         }
+    }
+
+    /// The page that did not load, as other viewers are told of it.
+    pub(super) fn failed(&self) -> Option<Failed> {
+        let state = lock(&self.state);
+        Some(Failed::new(&state.url, state.failed.as_ref()?.as_deref().unwrap_or_default()))
     }
 
     /// Why the page did not load.
@@ -2679,6 +2791,9 @@ impl Live {
                         // the page that is left, though, which says nothing of where it was sent.
                         state.navigating = 0;
                     }
+                }
+                if event.method == "Page.frameStoppedLoading" {
+                    self.stirs();
                 }
                 self.tell();
             }
@@ -2841,7 +2956,9 @@ impl Live {
     fn moved(self: &Arc<Self>) {
         self.changed.wake();
         if let Some(tab) = self.tab() {
-            let url = lock(&self.state).url.clone();
+            // The board keeps the last page that there was: the address of one that did not load may hold a sign-in
+            // code that nobody took.
+            let url = { let state = lock(&self.state); state.failed.is_none().then(|| state.url.clone()).unwrap_or_default() };
             let known = lock(&tab.tile).url == url;
             let mut report = lock(&tab.report);
             if !url.is_empty() && !(known && report.url.is_none()) {
@@ -3199,6 +3316,7 @@ impl Live {
             Pending::File { node } => match (value, files) {
                 (AnswerValue::Paths(paths), _) => {
                     self.page.call("DOM.setFileInputFiles", json!({"files": paths, "backendNodeId": node})).await.map_err(|_| upload())?;
+                    self.mark();
                 }
                 (_, Some(files)) => {
                     let put = self.on_node(node, r#"function (files) {
@@ -3217,6 +3335,7 @@ impl Live {
                     if put != Some(Value::Bool(true)) {
                         return Err(upload());
                     }
+                    self.mark();
                 }
                 _ => {
                     self.on_node(node, "function () { this.dispatchEvent(new Event('cancel', { bubbles: true })); }", Vec::new()).await;
@@ -3252,7 +3371,15 @@ impl Live {
                 self.tell();
             }
             Go::Reload => {
-                let went = self.going();
+                let went = {
+                    let mut state = lock(&self.state);
+                    // Someone's Retry is on its way already, and a sign-in code works once.
+                    if state.failed.is_some() && state.navigating != 0 {
+                        return;
+                    }
+                    state.goes()
+                };
+                self.tell();
                 self.arrive(went, self.page.send("Page.reload", json!({})), None);
             }
             Go::To(url) => {
@@ -3293,13 +3420,7 @@ impl Live {
     }
 
     fn going(self: &Arc<Self>) -> u64 {
-        let went = {
-            let mut state = lock(&self.state);
-            state.next += 1;
-            state.navigating = state.next;
-            state.sent = true;
-            state.next
-        };
+        let went = lock(&self.state).goes();
         self.tell();
         went
     }
@@ -3399,6 +3520,8 @@ impl Live {
         cast.owed.clear();
         cast.fast = 0;
         cast.last = None;
+        cast.rests = false;
+        self.fresh.wake();
         self.page.post("Page.stopScreencast", json!({}));
         // Without `sendLastFrame`, Chrome drops what it draws while three frames wait to be painted, and the
         // tile stays at the one before if that was the last.
@@ -3434,21 +3557,26 @@ impl Live {
             return;
         }
         let now = Instant::now();
+        let drawn = Drawn { event, number: cast.number + 1, size, density, pixels };
+        let rests = std::mem::take(&mut cast.rests);
+        if rests && cast.latest.as_ref().is_some_and(|latest| latest.looks_like(&drawn)) {
+            self.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
+            return;
+        }
         let soon = cast.last.is_some_and(|last| now - last < MOVING);
-        cast.last = Some(now);
+        cast.last = (!rests).then_some(now);
         cast.owed.push(id);
         cast.number += 1;
         if cast.now == Some(Format::Still) && cast.want == Some(Format::Still) {
-            cast.fast = if soon && event.json().len() > LARGE { cast.fast + 1 } else { 0 };
+            cast.fast = if soon && drawn.event.json().len() > LARGE { cast.fast + 1 } else { 0 };
             if cast.fast >= 2 {
                 cast.now = Some(Format::Moving);
-                cast.owed.clear();
                 self.start_cast(&mut cast);
                 cast.last = Some(now);
-                smol::spawn(self.clone().settled()).detach();
             }
         }
-        cast.latest = Some(Arc::new(Drawn { event, number: cast.number, size, density, pixels }));
+        cast.latest = Some(Arc::new(drawn));
+        self.settle(&mut cast);
         drop(cast);
         self.fresh.wake();
         if let Some(tab) = self.tab() {
@@ -3459,23 +3587,54 @@ impl Live {
         }
     }
 
-    /// Draws a page that moved exactly again once it is still.
+    /// The page may look otherwise from now on, and the browser drop the frame that shows it.
+    fn stirs(self: &Arc<Self>) {
+        let mut cast = lock(&self.cast);
+        cast.acted = Some(Instant::now());
+        self.settle(&mut cast);
+    }
+
+    fn settle(self: &Arc<Self>, cast: &mut Cast) {
+        if !std::mem::replace(&mut cast.settling, true) {
+            smol::spawn(self.clone().settled()).detach();
+        }
+    }
+
+    /// Draws a page once more when it comes to rest: exactly, if it moved, and because Chrome drops the last
+    /// frame of some that do, which would show what was before a click for as long as nothing else changes.
     async fn settled(self: Arc<Self>) {
         loop {
-            let last = {
+            let fresh = self.fresh.listen();
+            let due = {
                 let mut cast = lock(&self.cast);
-                if cast.now != Some(Format::Moving) || self.is_over() {
+                let moved = cast.now != cast.want;
+                let used = cast.acted.is_some_and(|acted| acted.elapsed() < USED);
+                let quiet = cast.last.map(|last| last + if cast.now == Some(Format::Streamed) { STILL } else { SETTLED });
+                let since = cast.rested.max(cast.acted);
+                // With no frame since, the page may still be at it.
+                let due = if moved || used && cast.last > since { quiet } else { quiet.max(since.map(|since| since + CALM)) };
+                let news = moved || used || cast.last > cast.rested;
+                let Some(due) = due.filter(|_| news && cast.now.is_some() && !self.is_over()) else {
+                    cast.settling = false;
                     return;
-                }
-                let last = cast.last.unwrap_or_else(Instant::now);
-                if last.elapsed() >= SETTLED {
+                };
+                if cast.owed.len() > AHEAD {
+                    None
+                } else if Instant::now() < due {
+                    Some(due)
+                } else {
                     cast.now = cast.want;
                     self.start_cast(&mut cast);
-                    return;
+                    (cast.rests, cast.rested) = (true, Some(Instant::now()));
+                    continue;
                 }
-                last
             };
-            Timer::at(last + SETTLED).await;
+            future::or(async { let _ = fresh.recv().await; }, async {
+                match due {
+                    Some(due) => { Timer::at(due).await; }
+                    None => future::pending().await,
+                }
+            }).await;
         }
     }
 
@@ -3483,10 +3642,35 @@ impl Live {
     pub(super) fn frame(&self, seen: u64) -> Option<Arc<Drawn>> {
         let mut cast = lock(&self.cast);
         let frame = cast.latest.clone().filter(|frame| frame.number > seen)?;
+        self.take(&mut cast);
+        Some(frame)
+    }
+
+    /// Has the browser draw on if it stopped because nobody took the page's frames. True: it did, and says
+    /// what the page looks like now.
+    pub(super) fn goes_on(&self) -> bool {
+        let mut cast = lock(&self.cast);
+        let stopped = cast.owed.len() > AHEAD;
+        if stopped {
+            self.take(&mut cast);
+        }
+        stopped
+    }
+
+    fn take(&self, cast: &mut Cast) {
+        if cast.owed.len() > AHEAD {
+            // It is at rest from now on at the earliest.
+            cast.last = Some(Instant::now());
+            self.fresh.wake();
+        }
         for id in cast.owed.drain(..) {
             self.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
         }
-        Some(frame)
+    }
+
+    /// The number of the newest frame.
+    pub(super) fn drawn(&self) -> u64 {
+        lock(&self.cast).number
     }
 
     /// Hands the tile the page's frames, each once it has painted the one before.
@@ -3535,6 +3719,9 @@ impl Live {
 
     /// Hands the page an input event, and returns what tells that it has it.
     pub(super) fn act(self: &Arc<Self>, event: &Value) -> Option<Receiver<Answer>> {
+        if acts(event) {
+            self.stirs();
+        }
         match event["kind"].as_str()? {
             "command" => {
                 match event["name"].as_str()? {
@@ -3546,7 +3733,10 @@ impl Live {
                         "type": "rawKeyDown", "code": "KeyA", "key": "a", "windowsVirtualKeyCode": 65, "commands": ["selectAll"],
                         "modifiers": if cfg!(target_os = "macos") { 4 } else { 2 },
                     }))),
-                    "paste" => return Some(self.page.send("Input.insertText", json!({"text": event["text"]}))),
+                    "paste" => {
+                        self.mark();
+                        return Some(self.page.send("Input.insertText", json!({"text": event["text"]})));
+                    }
                     _ => {}
                 }
                 None
@@ -3569,7 +3759,10 @@ impl Live {
             // What was composed stays, as on a Mac. Nothing is left of it if it was cancelled.
             "unmark" => {
                 let text = std::mem::take(&mut lock(&self.state).composing);
-                (!text.is_empty()).then(|| self.page.send("Input.insertText", json!({"text": text})))
+                (!text.is_empty()).then(|| {
+                    self.mark();
+                    self.page.send("Input.insertText", json!({"text": text}))
+                })
             }
             kind => {
                 let density = {
@@ -3589,6 +3782,10 @@ impl Live {
                     if let Some(at) = params[key].as_f64() {
                         params[key] = (at * density).into();
                     }
+                }
+                // Whichever frame has the focus, and whether or not a field took it.
+                if kind == "text" || kind == "key" && event["action"] == "down" {
+                    self.mark();
                 }
                 let answer = self.page.send(method, params);
                 if kind == "compose" {
@@ -3829,9 +4026,6 @@ pub(super) fn server_of(url: &str) -> &str {
     let place = url.split("//").nth(1).and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or_default();
     place.rsplit('@').next().unwrap_or_default()
 }
-
-/// Why a file does not load that a board on another machine names.
-pub(super) const ELSEWHERE: &str = "the file is on another machine";
 
 /// The browser's name for why a page did not load, in a few words.
 fn failure_words(code: &str) -> String {

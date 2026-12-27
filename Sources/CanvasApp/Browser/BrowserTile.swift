@@ -22,6 +22,10 @@ final class BrowserTile: NSView, TileContent {
     /// Cap on the cached page image (zoomed-out cards, `view.snapshot` covers), in pixels.
     static let snapshotPixelBudget: CGFloat = 1_500_000
     static let releaseDelay: TimeInterval = 120
+    /// The same for a page that would lose what the user did in it (`isUndone`), and the most
+    /// pages this is for: those the user typed into last.
+    static let undoneDelay: TimeInterval = 30 * 60
+    static let undonePages = 8
     /// Minimum spacing between background snapshot refreshes of a busy page.
     static let refreshInterval: TimeInterval = 1
     /// How long a page counts as agent-driven after the last cmux command.
@@ -48,6 +52,13 @@ final class BrowserTile: NSView, TileContent {
     private var cachedImage: NSImage?
     private var isLive = true
     private var releaseTimer: Timer?
+    /// Since when nobody can see the page and no agent drives it.
+    private var leftAt: Date?
+    /// When the user last put something into the page, or it opened a popup or was opened as one
+    /// (a sign-in). Loaded again, it would have lost what they typed, or its `window.opener`.
+    private var undoneAt: Date?
+    /// The tiles whose page had an `undoneAt`.
+    private static let undone = NSHashTable<BrowserTile>.weakObjects()
     private enum Drive {
         case idle, agent(Timer), surface
 
@@ -100,8 +111,11 @@ final class BrowserTile: NSView, TileContent {
     var onOpenedCode: ((ObjectID, _ existing: Bool) -> Void)?
     /// The page that didn't load, shown in place of a blank page (`BrowserLoadFailure`), its
     /// address's failed loads in a row since the last fresh round of retries, and the pending
-    /// automatic retry or watch.
-    private(set) var loadFailure: BrowserLoadFailure?
+    /// automatic retry or watch. Viewers of the page hear of a change at once: what they have is a
+    /// picture of the page, which may not change with it.
+    private(set) var loadFailure: BrowserLoadFailure? {
+        didSet { if loadFailure != oldValue { surface?.inputArrived() } }
+    }
     private let failureView = BrowserFailureView()
     private var failedInRow = 0
     private var retryTask: Task<Void, Never>?
@@ -341,6 +355,8 @@ final class BrowserTile: NSView, TileContent {
             guard let self, message.frameInfo.isMainFrame, let webView = message.webView else { return }
             self.surface?.uploadRequested(message.body, in: webView, origin: Self.host(of: message.frameInfo.securityOrigin))
         }, contentWorld: BrowserScripts.world, name: BrowserScripts.fileMessageName)
+        controller.addUserScript(WKUserScript(source: BrowserScripts.inputSource, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: BrowserScripts.world))
+        controller.add(PageMessages { [weak self] _ in self?.markUndone() }, contentWorld: BrowserScripts.world, name: BrowserScripts.inputMessageName)
         // The page's console, errors and requests from its first line on (`PageLog`).
         controller.addUserScript(WKUserScript(source: PageCapture.source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
         controller.add(PageMessages { [weak self] message in
@@ -430,7 +446,23 @@ final class BrowserTile: NSView, TileContent {
     func adoptPopup(_ configuration: WKWebViewConfiguration, opener: ObjectID, returnsToOpener: Bool) -> WKWebView? {
         guard webView == nil else { return nil }
         popupOpener = returnsToOpener ? browserTile?(opener) : nil
-        return makeWebView(popup: configuration)
+        let view = makeWebView(popup: configuration)
+        markUndone()
+        browserTile?(opener)?.markUndone()
+        return view
+    }
+
+    private func markUndone() {
+        undoneAt = Date()
+        Self.undone.add(self)
+    }
+
+    /// Whether the page is one of the last in which the user left something that a reload loses,
+    /// and they left it a while ago at most.
+    private var isUndone: Bool {
+        guard let undoneAt, let leftAt, Date().timeIntervalSince(leftAt) < Self.undoneDelay else { return false }
+        let newer = Self.undone.allObjects.filter { $0.webView != nil && $0.undoneAt.map { $0 > undoneAt } == true }
+        return newer.count < Self.undonePages
     }
 
     /// Shows the web view in the tile, creating it on first use.
@@ -450,8 +482,7 @@ final class BrowserTile: NSView, TileContent {
         guard let webView else { return }
         let shown = isLive && window?.isVisible == true
         if isDriven, !shown {
-            releaseTimer?.invalidate()
-            releaseTimer = nil
+            cancelRelease()
             webView.isHidden = false
             if !WebStage.isParked(webView) { WebStage.park(webView, frame: webViewFrame) }
         } else {
@@ -461,8 +492,7 @@ final class BrowserTile: NSView, TileContent {
             }
             webView.isHidden = visibility == .hidden
             if isLive {
-                releaseTimer?.invalidate()
-                releaseTimer = nil
+                cancelRelease()
             } else if releaseTimer == nil, !isDriven {
                 scheduleRelease()
             }
@@ -510,8 +540,8 @@ final class BrowserTile: NSView, TileContent {
     /// and the page's log (`previousLoad`, read from the page as it goes), so what it logged
     /// stays readable through `object.get` and the error list after the page is gone.
     private func release() {
-        releaseTimer?.invalidate()
-        releaseTimer = nil
+        cancelRelease()
+        undoneAt = nil
         setDrive(.idle)
         // A failed page stays failed until the web view comes back and tries again.
         retryTask?.cancel()
@@ -555,14 +585,21 @@ final class BrowserTile: NSView, TileContent {
         signalChange()
     }
 
+    private func cancelRelease() {
+        releaseTimer?.invalidate()
+        releaseTimer = nil
+        leftAt = nil
+    }
+
     private func scheduleRelease() {
         releaseTimer?.invalidate()
+        leftAt = leftAt ?? Date()
         releaseTimer = Timer.scheduledTimer(withTimeInterval: Self.releaseDelay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.releaseTimer = nil
                 guard !self.isLive, !self.isDriven else { return }
-                self.release()
+                if self.isUndone { self.scheduleRelease() } else { self.release() }
             }
         }
     }
@@ -724,7 +761,7 @@ final class BrowserTile: NSView, TileContent {
         guard let failure = BrowserLoadFailure(url: url, domain: error.domain, code: error.code, description: error.localizedDescription, attempt: count) else { return }
         failedInRow = count
         loadFailure = failure
-        failureView.show(failure)
+        failureView.show(failure.headline, failure.detail, address: failure.url.absoluteString)
         failureView.isHidden = false
         if !chrome.isEditing { chrome.setAddress(url.absoluteString) }
         if object.props["pageTitle"] != nil { try? board.reportPage(objectID, .title(nil)) }
@@ -764,6 +801,8 @@ final class BrowserTile: NSView, TileContent {
     private func retryFailedLoad(restart: Bool) {
         guard let failure = loadFailure else { return }
         if restart { failedInRow = 0 }
+        // Someone's Retry is on its way already, and a sign-in code works once.
+        guard webView?.isLoading != true else { return }
         retryTask?.cancel()
         retryTask = nil
         failureView.showRetrying()
@@ -1606,7 +1645,7 @@ final class BrowserChrome: NSView, NSTextFieldDelegate {
                 releaseNote.attributedTitle = NSAttributedString(string: word + before, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
                 let time = DateFormatter.localizedString(from: released.at, dateStyle: .none, timeStyle: .short)
                 let again = released.reloaded ? ", and loaded it again when it came back" : "; it loads again when the tile comes back into view"
-                releaseNote.toolTip = "easl released this page at \(time), \(Int(BrowserTile.releaseDelay / 60)) minutes after it left the view, to save energy\(again). Click for what it logged before."
+                releaseNote.toolTip = "easl released this page at \(time), a while after it left the view, to save energy\(again). Click for what it logged before."
                 releaseNote.setAccessibilityLabel("Page \(word.lowercased()) after being released\(before)")
             }
             resizeSubviews(withOldSize: bounds.size)
@@ -1929,11 +1968,11 @@ extension BrowserTile {
     }
 }
 
-/// What a browser tile's page area shows when its page didn't load (`BrowserLoadFailure`):
-/// "Can't reach localhost:5391", the reason and the automatic retry under it, and Retry. Quiet,
-/// like the blank page it replaces: no icon, no alert colour.
+/// What a browser tile's page area shows when its page didn't load (`BrowserLoadFailure`), here or
+/// on the Mac that streams it: "Can't reach localhost:5391", the reason and the automatic retry
+/// under it, and Retry. Quiet, like the blank page it replaces: no icon, no alert colour.
 @MainActor
-private final class BrowserFailureView: NSView {
+final class BrowserFailureView: NSView {
     var onRetry: (() -> Void)?
     private let headline = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")
@@ -1969,10 +2008,10 @@ private final class BrowserFailureView: NSView {
         dirtyRect.fill()
     }
 
-    func show(_ failure: BrowserLoadFailure) {
-        headline.stringValue = failure.headline
-        detail.stringValue = failure.detail
-        toolTip = failure.url.absoluteString
+    func show(_ headline: String, _ detail: String, address: String) {
+        self.headline.stringValue = headline
+        self.detail.stringValue = detail
+        toolTip = address
         needsLayout = true
         resizeSubviews(withOldSize: bounds.size)
     }
