@@ -1,0 +1,93 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>capture</title>
+<style>
+  body { margin: 0; font: 15px -apple-system; height: 6000px; }
+  #lamp { position: fixed; left: 0; top: 0; width: 120px; height: 120px; background: rgb(0, 0, 0); }
+  #lamp > * { display: none; position: absolute; left: 0; top: 0; width: 120px; height: 120px; border: 0; pointer-events: none; }
+  #lamp > .on { display: block; }
+  #lamp-scroll { overflow: hidden; }
+  #lamp-scroll > div { height: 120px; }
+  #lamp-slide { transform: translateX(-120px); transition: transform .3s; }
+  #stage { position: fixed; left: 140px; top: 0; width: 200px; height: 120px; }
+  #stage > * { display: none; width: 200px; height: 120px; }
+  #scroller { position: fixed; left: 360px; top: 0; width: 500px; height: 120px; overflow: auto; }
+  #scroller > div { height: 4000px; }
+  /* Blocks of colour, so that every scroll shows in a small picture. Behind text they would make
+     the page too big for the sharp picture a viewer gets once the page rests. */
+  #strip, #scroller > div { background: repeating-linear-gradient(rgb(250, 210, 90) 0 70px, rgb(90, 170, 250) 70px 140px, rgb(250, 120, 160) 140px 210px, rgb(120, 230, 150) 210px 280px, white 280px 350px); }
+  #lamp, #stage, #scroller { z-index: 1; }
+  #strip { position: absolute; left: 0; top: 140px; width: 160px; height: 5800px; }
+  main { margin: 140px 20px 0 180px; columns: 2; }
+  @keyframes turn { to { transform: translateX(80px); } }
+  @keyframes tint { from { background: rgb(200, 60, 20); } to { background: rgb(20, 60, 200); } }
+  #transform.on { display: block; width: 100px; background: teal; animation: turn .7s linear infinite alternate; }
+  #colour.on { display: block; animation: tint .4s linear infinite alternate; }
+  #canvas.on, #video.on { display: block; }
+</style>
+<div id="lamp">
+  <canvas id="lamp-canvas" width="120" height="120"></canvas>
+  <iframe id="lamp-frame" srcdoc="<body>"></iframe>
+  <div id="lamp-shadow"></div>
+  <div id="lamp-scroll"></div>
+  <div id="lamp-slide"></div>
+</div>
+<div id="stage">
+  <canvas id="canvas" width="200" height="120"></canvas>
+  <div id="transform"></div>
+  <div id="colour"></div>
+  <video id="video" src="video.mp4" muted loop playsinline></video>
+</div>
+<div id="scroller"><div></div></div>
+<div id="strip"></div>
+<main></main>
+<script>
+  let next = 0, answersAfter = 0, changedAt = 0, running = '';
+  const lamp = document.getElementById('lamp');
+  const part = (name) => document.getElementById('lamp-' + name);
+  // Kept in memory: WebKit on macOS 27 leaves a canvas the GPU draws out of its snapshots.
+  const pen = (canvas) => canvas.getContext('2d', { willReadFrequently: true });
+  const colour = (n) => `rgb(${n & 1 ? 255 : 0}, ${n & 2 ? 255 : 0}, ${n & 4 ? 255 : 0})`;
+  function apply() {
+    lamp.style.background = colour(next);
+    changedAt = Date.now();
+  }
+  // The lamp painted in other ways: `prepare` lays the part that will change over it, still black.
+  function prepare(name) {
+    lamp.style.background = colour(0);
+    for (const el of lamp.children) el.classList.toggle('on', el.id === 'lamp-' + name);
+  }
+  const paint = {
+    style: apply,
+    canvas() { const context = pen(part('canvas')); context.fillStyle = colour(next); context.fillRect(0, 0, 120, 120); changedAt = Date.now(); },
+    frame() { part('frame').contentDocument.body.style.background = colour(next); changedAt = Date.now(); },
+    shadow() { part('shadow').shadowRoot.firstChild.style.background = colour(next); changedAt = Date.now(); },
+    scroll() { part('scroll').scrollTop = next * 120; changedAt = Date.now(); },
+    slide() { part('slide').style.background = colour(next); part('slide').style.transform = 'none'; changedAt = Date.now(); },
+  };
+  part('shadow').attachShadow({ mode: 'open' }).innerHTML = '<div style="height:120px"></div>';
+  part('scroll').innerHTML = Array.from({ length: 7 }, (_, n) => `<div style="background:${colour(n)}"></div>`).join('');
+  lamp.addEventListener('click', () => { if (answersAfter) setTimeout(apply, answersAfter); else apply(); });
+  function start(name) {
+    running = name;
+    const el = document.getElementById(name);
+    el.classList.add('on');
+    if (name === 'video') el.play();
+    if (name === 'canvas') {
+      const context = pen(el);
+      requestAnimationFrame(function draw(at) {
+        if (running !== 'canvas') return;
+        context.fillStyle = `hsl(${at / 5 % 360} 90% 50%)`;
+        context.fillRect(0, 0, 200, 120);
+        requestAnimationFrame(draw);
+      });
+    }
+  }
+  function stop() {
+    document.getElementById('video').pause();
+    document.getElementById(running)?.classList.remove('on');
+    running = '';
+  }
+  document.querySelector('main').innerHTML = Array.from({ length: 110 }, (_, i) =>
+    `<p>${i}. The page on this Mac is drawn once and sent as pictures to whoever looks at it from somewhere else.</p>`).join('');
+</script>

@@ -28,6 +28,10 @@ final class SurfaceStream {
     /// The last frame's delivered input and full page state.
     private(set) var fence = 0
     private var lastSent: SurfaceEvent.Frame?
+    /// The picture it was last given (`BrowserSurface.picture`), and when it needs that one again
+    /// though the page didn't change (`SurfaceImageEncoder.revisit`).
+    var picture = 0
+    var revisit: TimeInterval?
     private let encoder = SurfaceImageEncoder()
     private let inputRevision = SurfaceInputRevision()
     private let delivery = DispatchQueue(label: "easl.surface.frames", qos: .userInitiated)
@@ -91,6 +95,9 @@ final class SurfaceStream {
     /// Input accepted that hasn't reached the page yet.
     var pending: Bool { queued > 0 }
 
+    /// Input the page has that no frame reported yet.
+    var owesInput: Bool { delivered > fence }
+
     func encode(_ image: CGImage, width: Int, height: Int, forceState: Bool, at now: TimeInterval) async throws -> (SurfaceImageEncoding?, TimeInterval) {
         let mode = flow.mode
         let active = pending || delivered > fence || now - lastInput < 0.35
@@ -100,10 +107,12 @@ final class SurfaceStream {
             Result {
                 let frame = try encoder.capture(image, width: width, height: height, mode: mode, inputActive: active,
                     lastInput: lastInput, forceState: mode == .probing || forceState, revision: revision, at: now)
-                return (frame, encoder.captureDelay)
+                return (frame, encoder.captureDelay, encoder.revisit)
             }
         }
-        return try result.get()
+        let (frame, delay, revisit) = try result.get()
+        self.revisit = revisit
+        return (frame, delay)
     }
 
     /// The outstanding frame acknowledged grants exactly one more; an older ack changes nothing.
@@ -140,7 +149,8 @@ final class SurfaceStream {
         accepted = last.seq
         recordInput()
         inputRevision.advance()
-        _ = flow.supersedeRefinement()
+        // The viewer drops what it has of that refresh, so it needs the picture again.
+        if flow.supersedeRefinement() { revisit = 0 }
         refinementTransfer = nil
         let batch = enqueue(fresh)
         surface.inputArrived()

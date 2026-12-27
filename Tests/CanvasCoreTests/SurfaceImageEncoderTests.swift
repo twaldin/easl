@@ -257,6 +257,28 @@ struct SurfaceImageEncoderTests {
         #expect(try capture(encoder, changed, at: 10, revision: revision, lastInput: 1.1) == nil)
     }
 
+    @Test func anUnchangedPictureIsWantedAgainOnlyUntilItsSharpRefreshIsOut() throws {
+        let work = RefreshQueue()
+        let encoder = SurfaceImageEncoder(refreshQueue: work.queue)
+        let revision = SurfaceInputRevision()
+        let source = try fixture()
+        _ = try #require(try capture(encoder, source, at: 0, revision: revision, mode: .probing, forceState: true))
+        #expect(try #require(encoder.revisit) < 0.1)
+        _ = try capture(encoder, source, at: 0.1, revision: revision)
+        #expect(encoder.revisit == SurfaceImageEncoder.settle)
+        #expect(try capture(encoder, source, at: 1, revision: revision) == nil)
+        #expect(try #require(encoder.revisit) < 1.1)
+        work.finish()
+        let sharp = try #require(try capture(encoder, source, at: 1.1, revision: revision))
+        #expect(sharp.refresh && encoder.revisit == nil)
+        // Input cancels a refresh, so its picture is owed again once the input settles.
+        revision.advance()
+        _ = try capture(encoder, source, at: 5, revision: revision, input: true, lastInput: 5, forceState: true)
+        #expect(encoder.revisit == 5 + SurfaceImageEncoder.settle)
+        _ = try #require(try capture(encoder, source, at: 5.1, revision: revision, mode: .jpeg))
+        #expect(encoder.revisit == nil)
+    }
+
     @Test func aReadyRefreshCannotCrossANewerLargeChange() throws {
         let work = RefreshQueue()
         let encoder = SurfaceImageEncoder(refreshQueue: work.queue)

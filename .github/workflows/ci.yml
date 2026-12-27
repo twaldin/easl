@@ -215,6 +215,9 @@ jobs:
           name: tile-scrolling
           path: ${{ runner.temp }}/tile-scrolling
           if-no-files-found: error
+      - name: Native streamed page capture regression
+        if: ${{ !cancelled() && steps.selection-typing-build.outcome == 'success' }}
+        run: python3 Tests/BrowserCapture/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)"
       - name: Native main-thread stall capture regression
         run: python3 Tests/StallSampler/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --output "${{ runner.temp }}/stall-sampler" --ci-timing-report-only
       - name: Native board save responsiveness and atomic crash regression
