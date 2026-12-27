@@ -193,10 +193,10 @@ final class BrowserSurfaceHost: NSObject {
 final class BrowserSurface {
     /// About 30 frames a second at most.
     static let frameInterval: TimeInterval = 1.0 / 30
-    /// A page that may move without a sign of it (`PageMotion`) is drawn less and less often while
-    /// its picture stays the same, down to once a second.
+    /// A page with a video, which plays without WebKit saying so, is drawn less and less often
+    /// while its picture stays the same, down to once a second.
     static let idleInterval: TimeInterval = 1
-    /// The same for a page that keeps painting the same picture: a real change is among its signs.
+    /// The same for a page that keeps painting the same picture, since a real change says so too.
     static let changeInterval: TimeInterval = 0.1
     /// How often WebKit is asked whether a page's first video started, which changes no layer.
     static let mediaInterval: TimeInterval = 0.25
@@ -238,7 +238,7 @@ final class BrowserSurface {
     private(set) var picture = 0
     private var seen: PageMark?
     private var noticed: PageMark?
-    private var motion = (mark: PageMark?.none, kind: PageMotion.none)
+    private var video = (mark: PageMark?.none, found: false)
     private var observer: CFRunLoopObserver?
     private var download: (name: String, state: String)?
     /// When a viewer last pressed the button or a key on the page (system uptime), until this
@@ -364,30 +364,18 @@ final class BrowserSurface {
         }
     }
 
-    /// What may change a page's picture while its layers stay as they are.
-    private enum PageMotion {
-        case none, media, animation
-
-        private static let hosted: AnyClass? = NSClassFromString("CALayerHost")
-
-        /// An animation the compositor runs is on its layer. A video's player draws in a layer
-        /// hosted from another process, playing or not.
-        @MainActor init(in layer: CALayer) {
-            self = Self.hosted.map(layer.isKind(of:)) == true ? .media : .none
-            if layer.animationKeys()?.isEmpty == false { self = .animation }
-            for child in layer.sublayers ?? [] where self != .animation {
-                let inside = PageMotion(in: child)
-                if inside != .none { self = inside }
-            }
-        }
+    /// Whether a video may change the page's picture while its layers stay as they are: its player
+    /// draws in a layer hosted from another process, playing or not. An animation the compositor
+    /// runs changes no layer either, but WebKit's snapshots never show how far it is.
+    private func hasVideo(_ webView: WKWebView, marked mark: PageMark) -> Bool {
+        if video.mark != mark { video = (mark, webView.layer.map(Self.hostsVideo) ?? false) }
+        return video.found
     }
 
-    /// The page's motion. Only a change of layers starts one, so a page without any isn't searched again.
-    private func motion(of webView: WKWebView, marked mark: PageMark) -> PageMotion {
-        if motion.mark != mark || motion.kind != .none {
-            motion = (mark, webView.layer.map(PageMotion.init(in:)) ?? .none)
-        }
-        return motion.kind
+    private static let hostedLayer: AnyClass? = NSClassFromString("CALayerHost")
+
+    private static func hostsVideo(_ layer: CALayer) -> Bool {
+        hostedLayer.map(layer.isKind(of:)) == true || layer.sublayers?.contains(where: hostsVideo) == true
     }
 
     /// Looks at the page's mark after every event this app handles, WebKit's commits among them,
@@ -415,7 +403,7 @@ final class BrowserSurface {
               !ready.contains(where: { $0.pending || $0.owesInput }) else { return paced }
         let soonest = lastCapture + min(interval, Self.changeInterval)
         guard mark == seen else { return soonest - now }
-        guard motion(of: webView, marked: mark) == .none else { return paced }
+        guard !hasVideo(webView, marked: mark) else { return paced }
         if ready.contains(where: { $0.picture != picture }) { return 0 }
         return max(soonest, min(drawn.at + Self.recheckInterval, ready.compactMap(\.revisit).min() ?? .infinity)) - now
     }
@@ -436,12 +424,8 @@ final class BrowserSurface {
         guard let webView = tile.webView, let window = webView.window, webView.bounds.width >= 1, webView.bounds.height >= 1, !targets.isEmpty else { return idle() }
         // Copied before the presentation wait: input WebKit takes during it may miss this image.
         let fences = targets.map(\.delivered)
-        // A changed mark says that WebKit presented the change. Input needs the callback, since its change
-        // may still come, and so does an animation the compositor runs: a snapshot has it as of the page's
-        // last rendering update, which the callback asks for.
-        let before = PageMark(webView)
-        let animates = before.map { motion(of: webView, marked: $0) == .animation } ?? true
-        let presented = animates || targets.contains(where: \.owesInput) ? await Self.presented(webView) : true
+        // A changed mark says that WebKit presented the change. Input needs the callback: its change may still come.
+        let presented = targets.contains(where: \.owesInput) || PageMark(webView) == nil ? await Self.presented(webView) : true
         let size = webView.bounds.size
         let fitted = Self.fittedScale(for: size)
         let started = ProcessInfo.processInfo.systemUptime
@@ -449,17 +433,12 @@ final class BrowserSurface {
         let current = drawn.map { started < $0.at + Self.recheckInterval } ?? false
         var nextDelay = Self.idleInterval, paused = false
         var draws = !presented || mark == nil || mark != seen || !current
-        if !draws, let mark {
-            switch motion(of: webView, marked: mark) {
-            case .none: break
-            case .animation: draws = true
-            case .media:
-                // One paused video makes WebKit say so of a page where another plays.
-                let playback = await webView.requestMediaPlaybackState()
-                draws = playback != .none
-                paused = playback == .paused
-                if !draws { nextDelay = Self.mediaInterval }
-            }
+        if !draws, let mark, hasVideo(webView, marked: mark) {
+            // One paused video makes WebKit say so of a page where another plays.
+            let playback = await webView.requestMediaPlaybackState()
+            draws = playback != .none
+            paused = playback == .paused
+            if !draws { nextDelay = Self.mediaInterval }
         }
         if draws {
             let scale = min(streams.lazy.map(\.scale).max() ?? 1, fitted)

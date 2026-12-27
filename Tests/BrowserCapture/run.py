@@ -5,6 +5,7 @@ import os
 import pathlib
 import platform
 import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -62,7 +63,12 @@ def main():
         environment["EASL_NO_ACTIVATE"] = "1"
         environment["EASL_CAPTURE_SAMPLES"] = str(args.measure)
         environment.pop("EASL_ROOT", None)
-        subprocess.run([str(executable), str(root / "Tests/BrowserCapture/Fixtures")], cwd=root, env=environment,
+        # WebKit reads files beside the page only.
+        pages = pathlib.Path(temporary) / "pages"
+        pages.mkdir()
+        shutil.copy(root / "Tests/BrowserCapture/Fixtures/page.html", pages)
+        shutil.copy(root / "Tests/VideoPlayback/Fixtures/h264-aac.mp4", pages / "video.mp4")
+        subprocess.run([str(executable), str(pages)], cwd=root, env=environment,
                        check=True, timeout=3000 if args.measure else 120)
 
 

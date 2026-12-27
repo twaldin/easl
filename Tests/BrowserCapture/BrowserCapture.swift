@@ -398,7 +398,8 @@ private enum BrowserCapture {
             try await Task.sleep(for: .seconds(1.5))
             _ = try await change(mode, name, host, viewer, colour: next()) { try await host.script("paint['\(name)'](); 1") }
         }
-        for name in ["canvas", "transform", "colour", "video"] {
+        // Not `transform`: a compositor's animation stands still in WebKit's snapshots.
+        for name in ["canvas", "colour", "video"] {
             try await host.script("start('\(name)'); 1")
             try await Task.sleep(for: .seconds(1))
             let moving = try await interval(mode, name, host, viewer, seconds: 3)
