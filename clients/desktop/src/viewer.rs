@@ -2911,6 +2911,7 @@ impl Viewer {
 
     fn install(&mut self, mut scene: Scene, viewport: Frame) {
         self.keep_wheel_zoom(&mut scene);
+        self.follow_streamed_popup(&scene, viewport);
         self.terminals.install(&scene);
         self.browsers.prune(&scene);
         if scene.closed {
