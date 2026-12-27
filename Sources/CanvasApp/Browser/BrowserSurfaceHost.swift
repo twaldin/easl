@@ -441,10 +441,11 @@ final class BrowserSurface {
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
 
-    /// When the page may next be drawn for an animation the compositor runs. Never over a slow
-    /// link: one frame at a time is on its way, and the answer to a click would wait for this one.
+    /// When the page may next be drawn for an animation the compositor runs. Hardly ever over a
+    /// slow link: one frame at a time is on its way, and the answer to a click would wait for this
+    /// one. That it is drawn at all tells when the link is fast again.
     private var nextTick: TimeInterval {
-        guard streams.allSatisfy(\.isFast) else { return .infinity }
+        guard streams.allSatisfy(\.isFast) else { return ticked + Self.recheckInterval }
         return ticked + (ProcessInfo.processInfo.systemUptime < usedAt + Self.useTime ? Self.animationInterval : Self.unusedInterval)
     }
 

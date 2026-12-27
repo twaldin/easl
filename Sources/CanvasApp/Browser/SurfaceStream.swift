@@ -85,8 +85,7 @@ final class SurfaceStream {
 
     var captureFormat: SurfaceFormat { format == .h264 && flow.mode == .jpeg ? .jpeg : format }
 
-    /// Whether its viewer acknowledges a frame almost at once.
-    var isFast: Bool { flow.mode == .jpeg }
+    var isFast: Bool { flow.isFast }
 
     var holdsInput: Bool { heldButton != nil || !heldKeys.isEmpty }
 

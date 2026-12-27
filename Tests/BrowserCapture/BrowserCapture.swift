@@ -54,7 +54,7 @@ private actor Viewer {
     }
 
     private let connection: EaslConnection
-    private let delay: Duration
+    private var delay: Duration
     private var stream = ""
     private var pageWidth = 1.0
     private var video = SurfaceVideoDecoder()
@@ -68,6 +68,9 @@ private actor Viewer {
         connection = EaslConnection(.unixSocket(path))
         self.delay = delay
     }
+
+    /// The link changes under the stream, which keeps the coding it chose at first.
+    func acknowledge(after delay: Duration) { self.delay = delay }
 
     func open(board: BoardID, tile: ObjectID) async throws {
         let events = connection.events()
@@ -325,8 +328,8 @@ private enum BrowserCapture {
         NSApplication.shared.finishLaunching()
         let page = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("page.html")
         let samples = Int(environment["EASL_CAPTURE_SAMPLES"] ?? "") ?? 0
-        let fast = Duration.milliseconds(Int(environment["EASL_CAPTURE_ACK"] ?? "") ?? 0)
-        for (mode, delay) in [("jpeg", fast), ("video", .milliseconds(60))] {
+        let later = Duration.milliseconds(Int(environment["EASL_CAPTURE_ACK"] ?? "") ?? 0)
+        for (mode, delay) in [("jpeg", Duration.zero), ("video", .milliseconds(60))] {
             let host = try await Host(root: URL(fileURLWithPath: home).appendingPathComponent(mode), page: page)
             let viewer = Viewer(path: host.path, delay: delay)
             defer { host.close() }
@@ -334,6 +337,7 @@ private enum BrowserCapture {
             // The link probe's three, then the first of the kind it chose.
             try await until("\(mode) frames arrive") { await viewer.shown.count >= 4 }
             if samples > 0 {
+                if mode == "jpeg" { await viewer.acknowledge(after: later) }
                 try await measure(mode, host, viewer, samples: samples)
             } else {
                 try await regress(mode, host, viewer)
@@ -537,6 +541,16 @@ private enum BrowserCapture {
                 guard try await host.script("undisturbed()") == 1 else { throw Failure(description: "\(mode): the page can tell that its \(name) was drawn") }
             }
             try await host.script("stop(); 1")
+        }
+        if mode == "jpeg" {
+            // A link that was fast when the stream opened and isn't any more.
+            await viewer.acknowledge(after: .milliseconds(80))
+            try await host.script("start('transform'); 1")
+            try await Task.sleep(for: .seconds(2))
+            let congested = try await interval(mode, "congested", host, viewer, seconds: 3)
+            guard congested.pictures <= 2 else { throw Failure(description: "\(mode): a moving transform took \(congested.pictures) frames of a slow link in 3 s") }
+            try await host.script("stop(); 1")
+            await viewer.acknowledge(after: .zero)
         }
         // WebKit scrolls in this process, without a paint to tell of it.
         async let scrolling: Void = scroll(viewer, seconds: 4)
