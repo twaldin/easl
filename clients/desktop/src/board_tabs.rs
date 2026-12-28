@@ -10,6 +10,7 @@ use super::menu::{Anchor, Menu, Rows};
 use super::shortcuts_config::Action;
 use super::style::{control, icon_button};
 use super::notifications;
+use super::terminal_view::Screens;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{HIGHLIGHT, INK, MUTED, RAISED, rgb};
@@ -314,6 +315,7 @@ struct Parked {
     fitted: Option<Fitted>,
     drafts: HashMap<String, Draft>,
     texts: Texts,
+    screens: Screens,
 }
 
 struct DrainingBoard {
@@ -1460,6 +1462,7 @@ impl Viewer {
         if self.scene.is_some() {
             self.edits.stroke_notice = None;
         }
+        let screens = self.terminals.park(&self.browsers);
         self.reset_edits("Board switched");
         self.board_tabs.landing = None;
         self.attention.reset();
@@ -1474,6 +1477,7 @@ impl Viewer {
                 fitted: self.board_tabs.fitted.filter(|_| scene.is_some()),
                 drafts: self.answering.take_drafts(),
                 texts,
+                screens,
             });
         } else {
             for session in self.answering.leave_board() {
@@ -1515,6 +1519,7 @@ impl Viewer {
                 (cached, fitted) = (parked.camera, parked.fitted);
                 self.answering.restore_drafts(parked.drafts);
                 self.edits.texts = parked.texts;
+                self.terminals.arrive(parked.screens);
             }
             if let (Some(visit), Some(index)) = (&visit, self.board_tabs.active) {
                 self.board_tabs.tabs[index].worktree = visit.worktree.clone();
@@ -1980,7 +1985,7 @@ mod tests {
         }
         let mut saved = Camera::default();
         saved.pan([120., 140.]);
-        tabs.parked.insert(a.clone(), Parked { camera: Some(saved), fitted: None, drafts: HashMap::new(), texts: Texts::default() });
+        tabs.parked.insert(a.clone(), Parked { camera: Some(saved), fitted: None, drafts: HashMap::new(), texts: Texts::default(), screens: Screens::default() });
         assert_eq!(tabs.remove(0), None);
         assert_eq!(tabs.active_key(), Some(&b));
         assert_eq!(tabs.remove(0), Some(0));
@@ -2374,7 +2379,7 @@ mod tests {
         let mut camera = Camera::default();
         camera.pan([-521., 12.]);
         camera.zoom_to(0.25, [40., 50.]);
-        tabs.parked.insert(a.clone(), Parked { camera: Some(camera), fitted: None, drafts: HashMap::new(), texts: Texts::default() });
+        tabs.parked.insert(a.clone(), Parked { camera: Some(camera), fitted: None, drafts: HashMap::new(), texts: Texts::default(), screens: Screens::default() });
         assert!(tabs.activate(b, None, "Different host".into(), false).is_none());
         let restored = tabs.activate(a, None, "Same host".into(), false).unwrap().camera.unwrap();
         assert_eq!(SavedViewport::of(restored), SavedViewport::of(camera));
@@ -2426,6 +2431,7 @@ mod tests {
                 fitted: None,
                 drafts: answering.take_drafts(),
                 texts: Texts::default(),
+                screens: Screens::default(),
             });
             tabs.activate(b.clone(), None, "B".into(), false);
             answering.install(std::slice::from_ref(&other), (2, 0));

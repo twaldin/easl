@@ -104,6 +104,10 @@ pub(super) struct Terminals {
     pictured: HashMap<String, Result<Arc<Picture>, String>>,
 }
 
+/// The last screens of a board's terminals, for when its tab shows again.
+#[derive(Default)]
+pub(super) struct Screens(HashMap<String, Arc<Picture>>);
+
 /// What a terminal shows, for a picture of its board, and the cells that it has on its tile.
 #[derive(Clone)]
 pub(super) struct LentScreen {
@@ -937,8 +941,18 @@ impl Terminals {
     }
 
     pub(super) fn reset(&mut self, browsers: &Browsers) {
-        self.suspended.clear();
         self.detach(browsers, false);
+        self.suspended.clear();
+    }
+
+    /// Detaches the terminals of a board that the window leaves.
+    pub(super) fn park(&mut self, browsers: &Browsers) -> Screens {
+        self.detach(browsers, true);
+        Screens(std::mem::take(&mut self.suspended))
+    }
+
+    pub(super) fn arrive(&mut self, screens: Screens) {
+        self.suspended = screens.0;
     }
 
     pub(super) fn suspend(&mut self, browsers: &Browsers) {
@@ -3064,6 +3078,12 @@ pub(super) mod tests {
                 viewer.terminals.attached.get_mut("obj_term").unwrap().left = Instant::now().checked_sub(LINGER);
                 viewer.sync_terminals(view, window, cx);
                 assert!(stopped.is_closed() && viewer.terminals.attached.is_empty());
+                assert!(Arc::ptr_eq(&shown(viewer), &picture));
+
+                // Also after a visit to another board.
+                let screens = viewer.terminals.park(&viewer.browsers);
+                assert!(viewer.terminals.card("obj_term").is_none());
+                viewer.terminals.arrive(screens);
                 assert!(Arc::ptr_eq(&shown(viewer), &picture));
             }).unwrap();
         });
