@@ -43,6 +43,8 @@ const MAX_LINE: usize = 64 << 20;
 const MAX_RETRY: Duration = Duration::from_secs(60);
 /// A connection that lasted this long was a good one: the next failure starts the delays over.
 const SETTLED: Duration = Duration::from_secs(30);
+/// How long after the host heard where the user is it hears that they still are.
+const AGAIN: Duration = Duration::from_secs(60);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -413,8 +415,10 @@ pub fn machine_name() -> String {
 struct State {
     /// The user looks at the board now.
     focused: bool,
-    /// The user has come to the board since the last attach that said so.
+    /// The user has come to the board, or still did something there, since the last attach that said so.
     refocused: bool,
+    /// When that was last to be said.
+    told: Option<Instant>,
     /// The host has the board open again since the last attach.
     reopened: bool,
 }
@@ -447,11 +451,24 @@ impl ClientLink {
         let mut state = lock(&self.state);
         if state.focused != focused {
             state.focused = focused;
-            state.refocused = focused;
             if focused {
-                self.wake();
+                self.came(&mut state);
             }
         }
+    }
+
+    /// The user did something in the window. They may come back to it from another machine without its
+    /// focus changing, so the host hears of them again, at most once in [`AGAIN`].
+    pub fn acted(&self) {
+        let mut state = lock(&self.state);
+        if state.focused && state.told.is_none_or(|told| told.elapsed() >= AGAIN) {
+            self.came(&mut state);
+        }
+    }
+
+    fn came(&self, state: &mut State) {
+        (state.refocused, state.told) = (true, Some(Instant::now()));
+        self.wake();
     }
 
     /// Attaches again if the services' methods changed.
@@ -566,7 +583,7 @@ impl Worker {
             let (focused, reopened) = {
                 let mut state = lock(&self.state);
                 let reopened = std::mem::take(&mut state.reopened);
-                (std::mem::take(&mut state.refocused) || (first || reopened) && state.focused, reopened)
+                (state.refocused || (first || reopened) && state.focused, reopened)
             };
             if focused || reopened || told.as_ref() != Some(&serves) {
                 let attached = link.request(
@@ -584,6 +601,8 @@ impl Worker {
                     },
                 );
                 before_deadline(Instant::now() + timeout, "client.attach", attached).await?;
+                // Not before: the user's coming would go with a connection that ends.
+                lock(&self.state).refocused &= !focused;
                 told = Some(serves);
                 if first {
                     for service in &self.services {
@@ -835,6 +854,42 @@ mod tests {
         drop(link);
         smol::block_on(worker);
         assert_eq!(wire.0.read(&mut [0]).unwrap(), 0, "dropping the link detaches");
+    }
+
+    #[test]
+    fn the_host_hears_of_a_user_who_is_back_also_without_a_new_focus_and_over_a_lost_attach() {
+        let host = Host::new();
+        let echo = Arc::new(Echo::default());
+        let (link, worker) = host.link(echo.clone());
+        link.set_focused(true);
+        let mut wire = host.accept();
+        assert_eq!(wire.attach()["focused"], "brd_one");
+        // Its answer shows that the attach has been heard.
+        wire.call("easld-1", "agent.prompt", json!({}));
+
+        // Keys and clicks one after the other are one coming.
+        link.acted();
+        assert!(!lock(&link.state).refocused);
+        // Back at a window that kept the focus all along.
+        lock(&link.state).told = Instant::now().checked_sub(AGAIN);
+        link.acted();
+        let coming = wire.read();
+        assert_eq!((&coming["method"], &coming["params"]["focused"]), (&json!("client.attach"), &json!("brd_one")));
+        // The connection ends before the host has heard it, and the user goes elsewhere.
+        link.set_focused(false);
+        drop(wire);
+        link.reopened();
+        let mut wire = host.accept();
+        assert_eq!(wire.attach()["focused"], "brd_one");
+
+        wire.call("easld-1", "agent.prompt", json!({}));
+        lock(&link.state).told = None;
+        link.acted();
+        echo.reads.store(true, Ordering::Relaxed);
+        link.refresh();
+        assert!(wire.attach().get("focused").is_none(), "a window that the user is not in reported them");
+        drop(link);
+        smol::block_on(worker);
     }
 
     #[test]

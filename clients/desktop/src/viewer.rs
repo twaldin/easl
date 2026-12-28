@@ -26,6 +26,8 @@ mod notifications;
 mod browser_chrome;
 #[path = "callouts.rs"]
 mod callouts;
+#[path = "draws_on.rs"]
+mod draws_on;
 #[path = "scroll_bars.rs"]
 mod scroll_bars;
 #[path = "settings_window.rs"]
@@ -1483,6 +1485,8 @@ struct CardContent<'a> {
     terminal: Option<terminal_view::Card<'a>>,
     image: ImageArt,
     author: Option<&'a str>,
+    /// The other machine that draws its page.
+    place: Option<&'a str>,
     preview: Option<Div>,
     title: Option<&'a str>,
     /// What a question's title bar says at the right.
@@ -1499,7 +1503,7 @@ fn card(
     frame: Frame,
     zoom: f64,
     text: &CardText,
-    CardContent { terminal, image, preview, author, title, words, controls, notice, waits }: CardContent<'_>,
+    CardContent { terminal, image, preview, author, place, title, words, controls, notice, waits }: CardContent<'_>,
     window: &Window,
 ) -> Div {
     let group = object.kind == Kind::Group;
@@ -1543,6 +1547,7 @@ fn card(
     if titled {
         let title: SharedString = short_line(&tile_frame::name(object, title)).into();
         let snapshot: Option<SharedString> = match &image {
+            _ if place.is_some() => place.map(overview::drawn_on),
             _ if notice.is_some() || waits.is_some() || !image_tiles::rendered(&object.kind) => None,
             ImageArt::Local(_, label) => label.clone(),
             ImageArt::Preview(..) => Some("Snapshot".into()),
@@ -1612,7 +1617,7 @@ fn card(
             let words = words
                 .or_else(|| if object.kind == Kind::Terminal { terminal_view::words(object, terminal.as_ref(), text) } else { None })
                 .or_else(|| (snapshot.is_some() || author.is_some()).then(|| {
-                    div().flex().items_center().children(snapshot.map(|label| text.words(label).when(author.is_some(), |label| label.flex_none())))
+                    div().flex().items_center().gap(gap).children(snapshot.map(|label| text.words(label).when(author.is_some(), |label| label.flex_none())))
                         .children(author).into_any_element()
                 }));
             let mut mark = tile_frame::mark(object, terminal.as_ref());
@@ -2486,8 +2491,7 @@ impl Viewer {
                             return;
                         }
                         if let BoardUpdate::Late(late) = update {
-                            viewer.late = late;
-                            cx.notify();
+                            viewer.host_is_late(late, cx);
                             return;
                         }
                         if matches!(viewer.availability, Availability::Switching)
@@ -3566,6 +3570,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.finish_glide();
+        self.agent_calls.acted();
         if self.point_key(&event.keystroke.key, cx) {
             return cx.stop_propagation();
         }
@@ -5569,6 +5574,7 @@ impl Viewer {
                         terminal_view::says(object, terminal.as_ref(), terminal.as_ref().and_then(terminal_view::Card::standing))
                     }),
                     author: object.author_name(board).filter(|_| !self.hide_board_chrome),
+                    place: self.browsers.elsewhere(object).filter(|_| !self.hide_board_chrome),
                     percent: self.shown_zoom(object, object.frame.w),
                 };
                 let mut contents = Contents {
@@ -5869,6 +5875,7 @@ impl Viewer {
                     });
                 Some(card(object, frame, zoom, &card_text, CardContent {
                     terminal, image: art, preview: content, author,
+                    place: self.browsers.elsewhere(object).filter(|_| !self.hide_board_chrome),
                     title: asker.as_deref().or_else(|| self.file_titles.title(&self.code, object)).or_else(|| self.terminals.name(object)),
                     words: words.flatten(), controls, waits,
                     notice: notice.filter(|_| shows_body).map(|notice| notice.draw(object, frame, zoom, chrome, cx)),
@@ -6287,6 +6294,7 @@ impl Render for Viewer {
                 }
             }))
             .capture_any_mouse_down(cx.listener(|viewer, event: &gpui::MouseDownEvent, window, cx| {
+                viewer.agent_calls.acted();
                 if viewer.point_press(event, window, cx) || viewer.press_again(event, window, cx) {
                     return cx.stop_propagation();
                 }

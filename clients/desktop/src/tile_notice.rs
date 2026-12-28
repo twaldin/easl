@@ -35,6 +35,8 @@ pub(super) struct Notice {
     pub(super) about: Option<SharedString>,
     pub(super) broken: bool,
     pub(super) help: Option<Help>,
+    /// What may help as well, beside it.
+    pub(super) also: Option<Help>,
     /// The tile still shows what it showed before.
     pub(super) over: bool,
 }
@@ -53,6 +55,9 @@ pub(super) const RETRY: Help = ("Retry", |viewer, id, _, cx| {
     cx.notify();
 });
 
+/// Has this app draw a page that another machine draws.
+pub(super) const DRAW_HERE: Help = ("Draw Here", |viewer, id, window, cx| viewer.draw_here(id, window, cx));
+
 const RESTART: Help = ("Restart", |viewer, id, _, cx| viewer.revive_terminal(id, cx));
 
 /// A reason that others give in the middle of a line, as a line of its own.
@@ -64,7 +69,7 @@ pub(super) fn sentence(reason: &str) -> String {
 impl Notice {
     /// There is nothing to show, and nothing wrong with that.
     pub(super) fn empty(says: impl Into<SharedString>) -> Self {
-        Self { says: says.into(), about: None, broken: false, help: None, over: false }
+        Self { says: says.into(), about: None, broken: false, help: None, also: None, over: false }
     }
 
     pub(super) fn broken(says: impl Into<SharedString>) -> Self {
@@ -77,6 +82,10 @@ impl Notice {
 
     pub(super) fn retry(self) -> Self {
         Self { help: Some(RETRY), ..self }
+    }
+
+    pub(super) fn also(self, also: Option<Help>) -> Self {
+        Self { also, ..self }
     }
 
     pub(super) fn over(self, over: bool) -> Self {
@@ -107,7 +116,7 @@ impl Notice {
             says.whitespace_normal().text_center().line_height(relative(1.3)).child(words.rows(if room >= MORE { 3 } else { 2 }))
         };
         let about = self.about.map(|about| line(12., MUTED).text_ellipsis_start().child(ZoomText::new(short_line(&about), scale)));
-        let help = self.help.map(|help| button(object, help, scale, chrome, cx));
+        let help: Vec<_> = self.help.into_iter().chain(self.also).map(|help| button(object, help, scale, chrome, cx)).collect();
         let place = div().absolute().left(pixels(body.x)).top(pixels(body.y)).w(pixels(body.w)).h(pixels(body.h.max(0.))).overflow_hidden();
         let element = if self.over {
             place.bg(tint(TILE, 0x90)).rounded_b(body_corner(zoom)).child(
@@ -119,7 +128,9 @@ impl Notice {
             place.flex().flex_col().items_center().justify_center().px(px(12.)).gap(px(4.))
                 .child(says)
                 .children(about.filter(|_| room >= ABOUT))
-                .children(help.filter(|_| room >= HELP).map(|help| div().flex_none().pt(px(6.)).child(help)))
+                .when(room >= HELP && !help.is_empty(), |place| {
+                    place.child(div().flex_none().pt(px(6.)).flex().gap(px(8.)).children(help))
+                })
         };
         Drawn { element, over: self.over || strip > 0., strip: over, broken: self.broken }
     }
@@ -140,7 +151,7 @@ fn button(
 ) -> Stateful<Div> {
     let px = |length: f32| chrome.px(length * scale);
     let id = object.id.clone();
-    div().id(SharedString::from(format!("help:{id}"))).flex_none().h(px(22.)).px(px(10.)).flex().items_center()
+    div().id(SharedString::from(format!("help:{id}:{label}"))).flex_none().h(px(22.)).px(px(10.)).flex().items_center()
         .rounded(control() * scale).bg(rgb(RAISED)).text_size(px(12.)).text_color(rgb(INK)).cursor_pointer()
         .hover(|button| button.bg(rgb(HIGHLIGHT))).active(|button| button.opacity(0.7))
         .child(ZoomText::new(label, scale))

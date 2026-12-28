@@ -66,7 +66,7 @@ pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_boar
 #[cfg(feature = "viewer")]
 pub use live::{AttentionLifecycle, follow_board_attention};
 #[cfg(feature = "viewer")]
-pub use live::{BrowserCommand, browser_call};
+pub use live::{BrowserCommand, browser_call, browser_look};
 pub use relay::Relay;
 #[cfg(feature = "viewer")]
 pub use relay::HostFile;
@@ -200,6 +200,18 @@ pub struct CodeRef {
     pub sha: Option<String>,
 }
 
+/// An app attached to a board that draws browser tiles, also for the others.
+#[cfg(feature = "viewer")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Drawer {
+    /// What a tile's `drawingMachine` names.
+    pub identity: String,
+    /// The app's connection, which is another one once it was away.
+    pub client: String,
+    /// Its machine's name.
+    pub host: String,
+}
+
 /// What a user sets of a changes tile, of a call graph, or of a browser tile.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReviewChange {
@@ -213,6 +225,8 @@ pub enum ReviewChange {
     Profile(Option<String>),
     /// Whether a page is loaded again when the files behind it change.
     Reload(bool),
+    /// The `drawingMachine` that draws a page from now on, and where the page goes on there.
+    Draws { machine: serde_json::Value, url: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -424,7 +438,7 @@ pub enum BoardUpdate {
     #[cfg(feature = "viewer")]
     BrowserDrawers {
         board: String,
-        drawers: Vec<(String, String)>,
+        drawers: Vec<Drawer>,
     },
     /// A code location verdict, after the board sample from any requested refresh.
     CodeLocation {
@@ -1605,6 +1619,7 @@ fn edit_request(
                     ReviewChange::Expanded(nodes) => serde_json::json!({"expanded": nodes}),
                     ReviewChange::Profile(name) => serde_json::json!({"profile": name}),
                     ReviewChange::Reload(on) => serde_json::json!({"reloadOnChange": on.then_some(true)}),
+                    ReviewChange::Draws { machine, url } => serde_json::json!({"drawingMachine": machine, "url": url}),
                 },
             },
         ),

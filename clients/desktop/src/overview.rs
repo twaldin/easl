@@ -103,8 +103,15 @@ pub(super) struct Bar<'a> {
     /// How a terminal's program does.
     pub(super) says: Option<(SharedString, u32)>,
     pub(super) author: Option<&'a str>,
+    /// The other machine that draws its page.
+    pub(super) place: Option<&'a str>,
     /// The content zoom, unless that is 100%.
     pub(super) percent: Option<u32>,
+}
+
+/// What a title bar says of a page that the machine `host` draws.
+pub(super) fn drawn_on(host: &str) -> SharedString {
+    format!("on {}", short_line(host)).into()
 }
 
 impl Bar<'_> {
@@ -122,6 +129,7 @@ impl Bar<'_> {
         let title = (SharedString::from(short_line(&self.title)), style(pen, FontWeight::MEDIUM, text.title.0, INK));
         let detail = style(pen, FontWeight::NORMAL, text.detail.0, MUTED);
         let level = self.percent.map(|percent| (SharedString::from(format!("{percent}%")), detail));
+        let snapshot = snapshot.or_else(|| self.place.map(drawn_on));
         let kept = level.as_ref().map_or(0., |(text, style)| f64::from(GAP) + pen.width(text, *style));
         let mut words = Vec::new();
         if let Some((says, color)) = self.says.clone().filter(|(says, _)| !says.is_empty()) {

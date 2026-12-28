@@ -739,6 +739,13 @@ The drawing Mac keeps its own browser profile, cookies, page state and network r
 
 Every browser title bar shows its drawing machine. On easld boards its menu offers attached drawing Macs. After confirmation, an online move reads the current URL from the exact drawing Mac, revalidates the page and board incarnation, and writes URL plus `drawingMachine` together as an explicit update. An offline move explicitly confirms reloading the last saved URL. A failed online read aborts; it never silently uses stale metadata. The new Mac reloads in its own profile without copying cookies, logins, or unsaved state, and old streams end. Other tiles, including child pages, keep their assignments. Mac-hosted boards show their host but do not yet support moving drawing to a viewer.
 
+Easl Desktop attaches again with `focused` when its user comes to a board, and at most once a minute while they press keys or buttons there: they may have used another machine meanwhile without its window losing the focus. Its title bar names the drawing machine if that is another one. **Draws On** in the tile's menu, and **Draw Here** where that machine is offline or has not opened the page for five seconds while the host did answer, move a page as above, with these differences (`draws_on.rs`):
+- It reads the current URL over a connection of its own, for up to five seconds. The last saved URL is used if the machine is offline or gives no answer in that time, or if the page did not load, as such an address may hold a sign-in code. Any other refusal leaves the tile as it is.
+- It confirms only what the move loses: a form that is filled in, a page that another one opened and that can report back to it, or one with such a window open. A script asks the page (`draws_on::LEFT`). After a yes it reads the URL again.
+- The move is refused if the tile meanwhile names another machine or has another `urlIntent`, or if the new machine is no longer attached.
+- URL and `drawingMachine` are one undo step of the board.
+- A `file:` page moves only to this app, on a board of its own machine.
+
 ### Remote browser streams
 
 The drawing Mac owns the existing `WKWebView`, its network requests, and its browser profile. The viewer and agents act on that same page. Cookies, credentials, storage, and profile files stay on the drawing Mac. No profile is synchronized or recreated on a streaming viewer. A Mac host serves directly; easld relays the same methods and private event envelopes to and from its exact attached drawing Mac.

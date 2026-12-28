@@ -4,15 +4,16 @@ use super::browser_dialog::PageDialog;
 use super::browser_host::{Ask, BrowserHost, FileDrag, Go, INSTALLED, Live, Shape, Tile, server_of};
 use super::browser_verbs::is_served_here;
 use super::canvas_edit::{ContentZoom, Replay};
-use super::tile_notice::{INSTALL, NEEDS_BROWSER, Notice, sentence};
-use super::web_engine::LIVE;
+use super::draws_on::{self, Own, Seen};
+use super::tile_notice::{DRAW_HERE, INSTALL, NEEDS_BROWSER, Notice, sentence};
+use super::web_engine::{LIVE, within};
 use super::web_pictures::{Kept, Store, Taken};
 use super::{
     BODY_ZOOM, CanvasHit, HIGHLIGHT, MUTED, PANEL, Tool, Viewer, ZoomText, bodied, graph_body, image_body, image_tiles, xy,
 };
 use crate::answering::typed_key;
 use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, Connections, DialogKind, ELSEWHERE, Input, Output, PageState, Picture, Request};
-use easl_desktop::{BoardObject, Camera, Frame, Kind, Link, Scene};
+use easl_desktop::{BoardObject, Camera, Drawer, Frame, Kind, Link, Scene, browser_look};
 use crate::palette::rgb;
 use gpui::{
     Canvas, Context, CursorStyle, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
@@ -20,6 +21,7 @@ use gpui::{
     prelude::*, px, };
 use serde_json::{Value, json};
 use smol::channel::{self, Receiver, Sender, TrySendError};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,6 +50,8 @@ const LAST_BYTES: usize = 96 * 1024 * 1024;
 /// How long the last picture of a page stays over one that has something to show but still loads.
 const LATE: Duration = Duration::from_secs(3);
 const POPUP_WINDOW: Duration = Duration::from_secs(3);
+/// How long the machine that draws a page has to open it here before its tile says that it does not answer.
+const SILENT: Duration = Duration::from_secs(5);
 pub(super) const PROMPT_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
@@ -81,15 +85,18 @@ pub(super) struct Browsers {
     popup_openers: HashMap<String, String>,
     /// The right press that the page has not said yet that it leaves to the tile's menu.
     pressed: Option<MouseDownEvent>,
-    failed: HashMap<String, Option<String>>,
+    /// The tiles whose page ended by itself, with the machine that drew each and whether it never opened it.
+    failed: HashMap<String, (Option<String>, bool)>,
     /// Pages that had not loaded when others got their turn, by tile, with the machine that draws each. They wait like
     /// those that have a last picture.
     unloaded: HashMap<String, (Option<String>, PageState)>,
     /// The tiles that are to load again if their page, once open, still has not loaded.
     reload: HashSet<String>,
-    drawers: Vec<(String, String)>,
+    drawers: Vec<Drawer>,
     /// Which machines draw is known since the board opened.
     drawers_known: bool,
+    /// The tiles whose page the user typed into since it loaded.
+    written: RefCell<HashSet<String>>,
     typing: Option<u64>,
     find: Option<browser_find::Find>,
     /// The page that the pointer is over.
@@ -150,6 +157,8 @@ struct Job {
     board: u64,
     id: String,
     drawer: Option<String>,
+    /// Since when another machine is to open it, until it has.
+    opening: Option<Instant>,
     input: Option<Sender<Input>>,
     picture: Option<Picture>,
     /// What the page shows while it loads, if its last picture is there to stay until it is done, and
@@ -170,6 +179,11 @@ struct Job {
 impl Job {
     fn active(&self) -> bool {
         self.input.as_ref().is_some_and(|input| !input.is_closed())
+    }
+
+    /// Another machine has had some time to open it.
+    fn is_silent(&self) -> bool {
+        self.opening.is_some_and(|since| since.elapsed() >= SILENT)
     }
 
     fn shows(&self, object: &BoardObject) -> bool {
@@ -375,6 +389,18 @@ pub(super) fn scale(object: &BoardObject, body: Frame, density: f32) -> f64 {
     .min(2.)
 }
 
+/// Draws the tile `id` again if its page still is not open once that has taken too long.
+fn expect(id: String, cx: &mut Context<Viewer>) {
+    cx.spawn(async move |viewer, cx| {
+        cx.background_executor().timer(SILENT).await;
+        let _ = viewer.update(cx, |viewer, cx| {
+            if viewer.browsers.jobs[..STREAMS].iter().flatten().any(|job| job.id == id && job.is_silent()) {
+                viewer.kept.redraw_tile(&id, cx);
+            }
+        });
+    }).detach();
+}
+
 impl Browsers {
     pub(super) fn sync(&mut self, scope: Option<(u64, u64)>, window: &mut Window) -> bool {
         if self.scope != scope {
@@ -427,13 +453,14 @@ impl Browsers {
         let browser = |id: &str| scene.object(id).is_some_and(|object| object.kind == Kind::Browser);
         self.failed.retain(|id, _| browser(id));
         self.unloaded.retain(|id, _| browser(id));
+        self.written.get_mut().retain(|id| browser(id));
     }
 
-    pub(super) fn drawers(&mut self, next: Vec<(String, String)>, window: &mut Window) -> (bool, bool) {
+    pub(super) fn drawers(&mut self, next: Vec<Drawer>, window: &mut Window) -> (bool, bool) {
         let changed = |drawer: &Option<String>| {
             drawer.as_ref().is_some_and(|drawer| {
-                let for_drawer = |row: &&(String, String)| row.0 == *drawer;
-                next.iter().any(|(identity, _)| identity == drawer)
+                let for_drawer = |row: &&Drawer| row.identity == *drawer;
+                next.iter().any(|row| for_drawer(&row))
                     && !next
                         .iter()
                         .filter(for_drawer)
@@ -441,7 +468,7 @@ impl Browsers {
             })
         };
         let count = self.failed.len();
-        self.failed.retain(|_, drawer| !changed(drawer));
+        self.failed.retain(|_, (drawer, _)| !changed(drawer));
         self.unloaded.retain(|_, (drawer, _)| !changed(drawer));
         let mut redraw = self.failed.len() != count;
         // The first list is no news to a page that streams already.
@@ -462,6 +489,11 @@ impl Browsers {
 
     /// Has the tile `id` try again.
     pub(super) fn retry_tile(&mut self, object: &BoardObject) {
+        if self.silent(object)
+            && let Some(job) = self.jobs.iter_mut().flatten().find(|job| job.shows(object))
+        {
+            job.cancel();
+        }
         self.failed.remove(&object.id);
         self.troubles.remove(&object.id);
         if self.page(object).is_some_and(|page| page.trouble.is_some()) && !self.go(object, Go::Reload) {
@@ -476,7 +508,7 @@ impl Browsers {
     /// Whether the page of `object` ended by itself, and is not started again. What it did while another
     /// machine drew it says nothing of it now: a tile that said so would have its page start over and over.
     fn gave_up(&self, object: &BoardObject) -> bool {
-        self.failed.get(&object.id) == Some(&object.drawing_machine)
+        self.failed.get(&object.id).is_some_and(|(drawer, _)| *drawer == object.drawing_machine)
     }
 
     /// Whether the page of `object` is on its way and has shown nothing before.
@@ -683,6 +715,7 @@ impl Browsers {
             .detach();
         self.watch(slot, shown, |_, _| {}, window, cx);
         self.unloaded.remove(&object.id);
+        expect(object.id.clone(), cx);
     }
 
     pub(super) fn occupy(&mut self, slot: usize, object: &BoardObject) -> Opening {
@@ -695,6 +728,7 @@ impl Browsers {
             board: self.board,
             id: object.id.clone(),
             drawer: object.drawing_machine.clone(),
+            opening: (slot < STREAMS).then(Instant::now),
             input: Some(sender.clone()),
             picture: None,
             early: None,
@@ -739,9 +773,8 @@ impl Browsers {
                 let own = (LOCAL..OWN).contains(&slot);
                 let shown = if own { job.clear_picture(window) } else { job.set_aside(&mut browsers.last, window) };
                 if !own && job.input.is_some() {
-                    browsers
-                        .failed
-                        .insert(std::mem::take(&mut job.id), job.drawer.take());
+                    let silent = job.is_silent() && !viewer.late;
+                    browsers.failed.insert(std::mem::take(&mut job.id), (job.drawer.take(), silent));
                 }
                 let ticket = job.ticket;
                 let notice = job.notice.is_some();
@@ -925,9 +958,66 @@ impl Browsers {
     /// machine.
     fn away<'a>(&self, object: &'a BoardObject) -> Option<Option<&'a str>> {
         let machine = object.drawing_machine.as_deref();
-        let there = machine.is_some_and(|machine| self.drawers.iter().any(|(identity, _)| identity == machine));
+        let there = machine.is_some_and(|machine| self.drawers.iter().any(|drawer| drawer.identity == machine));
         let own = self.host.as_ref().is_some_and(|host| host.draws(machine));
         (self.drawers_known && !there && !own).then(|| object.page.as_ref()?.drawer.as_deref().filter(|_| machine.is_some()))
+    }
+
+    /// Whether the machine that draws the page of `object` is attached, and has not opened it for a while.
+    fn silent(&self, object: &BoardObject) -> bool {
+        self.jobs[..STREAMS].iter().flatten()
+            .any(|job| job.shows(object) && job.is_silent())
+            || self.gave_up(object) && self.failed[&object.id].1
+    }
+
+    /// The name of the machine that draws the page of `object`, if that is another one.
+    pub(super) fn elsewhere<'a>(&self, object: &'a BoardObject) -> Option<&'a str> {
+        let machine = object.drawing_machine.as_deref().filter(|machine| self.host.as_ref().is_some_and(|host| host.leaves(machine)))?;
+        let host = object.page.as_ref()?.drawer.as_deref().filter(|host| !host.is_empty()).unwrap_or(machine);
+        host.split('.').next()
+    }
+
+    pub(super) fn own(&self) -> Option<Own> {
+        self.host.as_ref()?.own()
+    }
+
+    /// The apps attached to the board that draw pages, if its host tells.
+    pub(super) fn attached(&self) -> Option<&[Drawer]> {
+        self.drawers_known.then_some(&self.drawers)
+    }
+
+    /// Whether `machine` can take over a page now.
+    pub(super) fn reaches(&self, machine: &str) -> bool {
+        self.drawers.iter().any(|drawer| drawer.identity == machine) || self.own().is_some_and(|own| own.machine.id == machine)
+    }
+
+    pub(super) fn typed_into(&self, id: &str) -> bool {
+        self.written.borrow().contains(id)
+    }
+
+    pub(super) fn forget_trouble(&mut self, id: &str) {
+        self.troubles.remove(id);
+    }
+
+    /// Asks the machine that draws the page of `object` where the page is and what is in it. One that is away or
+    /// does not answer has nothing to say.
+    pub(super) fn look(&self, object: &BoardObject) -> impl Future<Output = Result<Seen, SharedString>> + Send + use<> {
+        let id = object.id.clone();
+        let own = self.host.clone().zip(self.place.clone()).filter(|_| self.draws(object));
+        let answers = object.drawing_machine.is_some() && self.away(object).is_none() && !self.silent(object) && !self.gave_up(object);
+        let link = self.link.clone().filter(|_| answers);
+        let opened = self.popup_openers.values().any(|opener| *opener == id);
+        let failed = self.page(object).is_some_and(|page| page.trouble.is_some());
+        async move {
+            if let Some((host, place)) = own {
+                return Ok(host.look(&place, &id, draws_on::LEFT).await);
+            }
+            let Some(link) = link else { return Ok(Seen::default()) };
+            let answer = within(draws_on::ANSWERS, browser_look(&link, &id, draws_on::LEFT)).await;
+            draws_on::heard(answer.map(|answer| answer.map(|(url, left)| Seen {
+                url: (!failed).then_some(url), left: left.and_then(|left| left.as_str().map(str::to_owned)), opened,
+            })))
+        }
     }
 
     /// The `drawingMachine` of a tile that is made here, if its page can run here.
@@ -1078,8 +1168,14 @@ impl Browsers {
             return false;
         };
         let Some(input) = &job.input else { return false };
+        let writes = typed(&event);
         match input.try_send(event) {
-            Ok(()) => true,
+            Ok(()) => {
+                if writes && !self.written.borrow().contains(&job.id) {
+                    self.written.borrow_mut().insert(job.id.clone());
+                }
+                true
+            }
             Err(TrySendError::Full(Input::Event(event)))
                 if (event["kind"] == "scroll"
                     && event["phase"] != 8 && event["momentum"] != 8
@@ -1353,7 +1449,13 @@ impl Viewer {
                 self.browser_arrives(slot, window, cx);
             }
             Output::Picture(_) => {}
-            Output::ScrollGestures(supported) => job.scroll_gestures = supported,
+            Output::ScrollGestures(supported) => {
+                job.scroll_gestures = supported;
+                // The first that comes of a page that the other machine has opened.
+                if job.opening.take().is_some_and(|since| since.elapsed() >= SILENT) {
+                    self.redraw(cx);
+                }
+            }
             Output::ScrollUnhandled(gesture) if job.scroll_gestures => {
                 if self.scene.as_ref().and_then(|scene| scene.object(&job.id)).is_some_and(|object| job.shows(object))
                     && matches!(self.availability, super::Availability::Live)
@@ -1407,6 +1509,9 @@ impl Viewer {
             }
             Output::Page(page) => {
                 if job.page != page {
+                    if page.loading && !job.page.loading {
+                        self.browsers.written.get_mut().remove(&job.id);
+                    }
                     let again = self.browsers.reload.remove(&job.id);
                     if page.trouble.is_some() && job.page.trouble.is_none() {
                         self.browsers.release_page(ticket);
@@ -1640,6 +1745,18 @@ impl Viewer {
         self.attention.focus_tile = Some(tile);
     }
 
+    /// The board's host stands still, or goes on. What it was late with says nothing of the machines behind it:
+    /// each has its time to open a page from here on.
+    pub(super) fn host_is_late(&mut self, late: bool, cx: &mut Context<Self>) {
+        self.late = late;
+        for job in self.browsers.jobs[..STREAMS].iter_mut().flatten().filter(|job| job.opening.is_some()) {
+            job.opening = Some(Instant::now());
+            self.kept.redraw_tile(&job.id, cx);
+            expect(job.id.clone(), cx);
+        }
+        cx.notify();
+    }
+
     /// Why a browser tile shows no page, and what the user can do about it.
     pub(super) fn browser_trouble(&self, object: &BoardObject) -> Option<Notice> {
         if let Some((page, reason)) = self.browsers.page(object).and_then(|page| Some((page, page.trouble.as_ref()?))) {
@@ -1669,33 +1786,21 @@ impl Viewer {
             (Some(_), _) | (None, Some(None)) if !*INSTALLED => Notice::broken(NEEDS_BROWSER).about(Some(INSTALL)),
             (Some(trouble), _) => Notice::broken(sentence(&trouble)).retry(),
             (None, Some(name)) => {
-                let says = name.map_or_else(|| "No machine draws this".into(), |name| format!("{name} offline"));
-                // This app would keep the tile and never have its file.
                 let theirs = !self.connection.local() && object.page.as_deref().is_some_and(|page| page.url.starts_with("file:"));
-                let help = !theirs && self.browsers.machine().is_some();
-                let about = if theirs { Some(sentence(ELSEWHERE)) } else { (!help && !*INSTALLED).then(|| INSTALL.into()) };
-                Notice {
-                    help: help.then_some(("Draw Here", |viewer, id, _, cx| viewer.draw_here(id.to_owned(), cx))),
-                    ..Notice::empty(says).about(about)
+                let about = if theirs { Some(sentence(ELSEWHERE)) } else { (!*INSTALLED).then(|| INSTALL.into()) };
+                match name {
+                    Some(name) => Notice::empty(format!("{name} offline")).about(about).retry(),
+                    None => Notice::empty("No machine draws this").about(about),
                 }
+            }
+            (None, None) if self.browsers.silent(object) && !self.late => {
+                Notice::broken(format!("{} does not answer", self.browsers.elsewhere(object).unwrap_or("The other machine"))).retry()
             }
             (None, None) if self.browsers.gave_up(object) => Notice::broken("Page unavailable").retry(),
             (None, None) => return None,
         };
-        Some(notice.over(self.browsers.last(object).is_some()))
-    }
-
-    fn draw_here(&mut self, id: String, cx: &mut Context<Self>) {
-        let (Some(host), Some(place)) = (self.browsers.host.clone(), self.browsers.place.clone()) else { return };
-        let taking = host.take(place, id.clone());
-        cx.spawn(async move |viewer, cx| {
-            if let Err(failure) = taking.await {
-                let _ = viewer.update(cx, |viewer, cx| {
-                    viewer.browsers.troubles.insert(id, failure.message.into());
-                    cx.notify();
-                });
-            }
-        }).detach();
+        let here = self.can_draw_here(object).then_some(DRAW_HERE);
+        Some(notice.also(here).over(self.browsers.last(object).is_some()))
     }
 
     /// Where the caret of the page that the user types into is, or else the page.
@@ -2446,7 +2551,7 @@ pub(crate) mod tests {
         let (_, done) = channel::bounded(1);
         let page = PageState::default();
         (Job {
-            ticket, board: 0, id: id.into(), drawer: None, input: Some(input), picture: None, early: None, notice: None, page, scroll_gestures: false,
+            ticket, board: 0, id: id.into(), drawer: None, opening: None, input: Some(input), picture: None, early: None, notice: None, page, scroll_gestures: false,
             shape: None, told: None, caret: None, cursor: CursorStyle::Arrow, done,
         }, events)
     }
@@ -2490,6 +2595,7 @@ pub(crate) mod tests {
                                 board: 0,
                                 id: id.into(),
                                 drawer: None,
+                                opening: None,
                                 input: Some(input),
                                 picture: None,
                                 early: None,
@@ -2533,13 +2639,10 @@ pub(crate) mod tests {
                     assert!(browsers.dialog().is_none());
 
                     browsers.drawers_known = true;
-                    browsers.failed.insert(tile.id, Some("mch_drawer".into()));
-                    assert!(
-                        !browsers.drawers(vec![("mch_unrelated".into(), "cli_new".into())], window).0
-                    );
-                    assert!(
-                        browsers.drawers(vec![("mch_drawer".into(), "cli_new".into())], window).0
-                    );
+                    browsers.failed.insert(tile.id, (Some("mch_drawer".into()), false));
+                    let attached = |identity: &str| vec![Drawer { identity: identity.into(), client: "cli_new".into(), host: String::new() }];
+                    assert!(!browsers.drawers(attached("mch_unrelated"), window).0);
+                    assert!(browsers.drawers(attached("mch_drawer"), window).0);
                     assert!(
                         !browsers.retry(),
                         "a recovered drawer is still marked unavailable"
@@ -2676,14 +2779,14 @@ pub(crate) mod tests {
                 let look = Look::of(&object, [frame, frame], 0.25, 1.);
                 let starts = |viewer: &Viewer| viewer.browsers.next;
                 // It had failed on another machine, before it was given to the one that draws it.
-                viewer.browsers.failed.insert(object.id.clone(), Some("mch_other".into()));
+                viewer.browsers.failed.insert(object.id.clone(), (Some("mch_other".into()), false));
                 viewer.browsers.visible("brd_page", &[], None, window, cx);
                 assert!(viewer.browsers.jobs[0].as_ref().unwrap().input.is_none(), "zoomed out, its picture is enough");
                 viewer.browsers.jobs[0] = None;
                 assert!(viewer.browser_trouble(&object).is_none(), "it says that it failed, and opens its page to show what is new");
 
                 // One that did fail says so, and stays as it is however often the board is drawn.
-                viewer.browsers.failed.insert(object.id.clone(), object.drawing_machine.clone());
+                viewer.browsers.failed.insert(object.id.clone(), (object.drawing_machine.clone(), false));
                 assert!(viewer.browser_trouble(&object).is_some());
                 let before = starts(viewer);
                 for _ in 0..3 {

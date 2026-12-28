@@ -1047,6 +1047,9 @@ pub enum BrowserCommand {
 
 #[cfg(feature = "viewer")]
 const BROWSER_ID: &str = "easl-viewer-browser";
+/// How long a page's scripts have to answer once the app that draws it has said where the page is.
+#[cfg(feature = "viewer")]
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A page command can wait for its drawing Mac, so it must not stop the board follower
 /// from reading lifecycle events. Dropping the cancel sender closes this request's link.
@@ -1071,7 +1074,7 @@ pub async fn browser_call(
             },
             async {
                 let stream = open_socket(socket, RPC_TIMEOUT).await?;
-                browser_rpc(stream, &line).await?
+                browser_rpc(&mut Wire::new(stream), &line).await?.and_then(located).map(drop)
             },
         ).await,
         Link::Relay(relay) => {
@@ -1082,12 +1085,59 @@ pub async fn browser_call(
                     Ok(())
                 },
                 async {
-                    result = browser_rpc(pipe, &line).await?;
+                    result = browser_rpc(&mut Wire::new(pipe), &line).await?.and_then(located).map(drop);
                     Ok(())
                 },
             )).await?;
             result
         }
+    }
+}
+
+/// Where the page of `tile` is now, as the app that draws it says, and what `script` finds in it, if its
+/// scripts answer. Over a connection of its own, which closes when this is dropped: an app that does not
+/// answer would hold back every other request.
+#[cfg(feature = "viewer")]
+pub async fn browser_look(
+    link: &Link, tile: &str, script: &str,
+) -> Result<(String, Option<serde_json::Value>), TransportError> {
+    use serde_json::json;
+    let at = page_request(tile, "browser.url.get", json!({}))?;
+    let find = page_request(tile, "browser.eval", json!({"script": script}))?;
+    async fn look(
+        stream: impl AsyncRead + AsyncWrite + Unpin, at: &[u8], find: &[u8],
+    ) -> Result<(String, Option<serde_json::Value>), TransportError> {
+        let mut wire = Wire::new(stream);
+        let url = located(browser_rpc(&mut wire, at).await??)?;
+        let found = future::or(
+            async { browser_rpc(&mut wire, find).await.ok()?.ok()?.get_mut("value").map(serde_json::Value::take) },
+            async {
+                Timer::after(SCRIPT_TIMEOUT).await;
+                None
+            },
+        ).await;
+        Ok((url, found))
+    }
+    match link {
+        #[cfg(unix)]
+        Link::Socket(socket) => look(open_socket(socket, RPC_TIMEOUT).await?, &at, &find).await,
+        Link::Relay(relay) => {
+            let mut seen = Err(TransportError::Unconfirmed);
+            relay.run(async |pipe| {
+                seen = look(pipe, &at, &find).await;
+                Ok(())
+            }).await?;
+            seen
+        }
+    }
+}
+
+/// The address in the answer to a page command.
+#[cfg(feature = "viewer")]
+fn located(mut result: serde_json::Value) -> Result<String, TransportError> {
+    match result["url"].take() {
+        serde_json::Value::String(url) => Ok(url),
+        _ => Err(TransportError::InvalidReply("the page has no address")),
     }
 }
 
@@ -1100,7 +1150,12 @@ fn browser_request(tile: &str, command: BrowserCommand) -> Result<Vec<u8>, Trans
         BrowserCommand::Forward => ("browser.forward", json!({})),
         BrowserCommand::Reload => ("browser.reload", json!({})),
     };
-    let mut line = serde_json::to_vec(&json!({
+    page_request(tile, method, params)
+}
+
+#[cfg(feature = "viewer")]
+fn page_request(tile: &str, method: &str, params: serde_json::Value) -> Result<Vec<u8>, TransportError> {
+    let mut line = serde_json::to_vec(&serde_json::json!({
         "id": BROWSER_ID, "method": "browser.call",
         "params": {"id": tile, "method": method, "params": params}
     })).map_err(TransportError::Json)?;
@@ -1110,10 +1165,9 @@ fn browser_request(tile: &str, command: BrowserCommand) -> Result<Vec<u8>, Trans
 
 #[cfg(feature = "viewer")]
 async fn browser_rpc(
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+    wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
     request: &[u8],
-) -> Result<Result<(), TransportError>, TransportError> {
-    let mut wire = Wire { stream: BufReader::new(stream), line: Vec::new(), batch: 0 };
+) -> Result<Result<serde_json::Value, TransportError>, TransportError> {
     // easld allows 30 seconds for delegation, plus its grace period.
     wire.preview_rpc("", request, "browser.call", Duration::from_secs(40), |reply| {
         let result = match reply.rpc_result(BROWSER_ID) {
@@ -1121,13 +1175,7 @@ async fn browser_rpc(
             Err(refusal @ TransportError::Server { .. }) => return Ok(Err(refusal)),
             Err(error) => return Err(error),
         };
-        #[derive(Deserialize)]
-        struct Location<'a> {
-            #[serde(borrow, rename = "url")]
-            _url: WireString<'a>,
-        }
-        parse_object::<Location<'_>>(result.get().as_bytes()).map_err(TransportError::Json)?;
-        Ok(Ok(()))
+        serde_json::from_str(result.get()).map(Ok).map_err(TransportError::Json)
     }).await
 }
 
@@ -1284,6 +1332,11 @@ struct Wire<S> {
 }
 
 impl<S: AsyncRead + Unpin> Wire<S> {
+    #[cfg(feature = "viewer")]
+    fn new(stream: S) -> Self {
+        Self { stream: BufReader::new(stream), line: Vec::new(), batch: 0 }
+    }
+
     /// The next message; an event of a board other than `board` as [`Event::Ignore`], but for its
     /// opening, [`Event::OpenedElsewhere`].
     async fn message(&mut self, board: Option<&str>) -> Result<Message<'_>, TransportError> {
@@ -1448,14 +1501,14 @@ enum Event {
     Opened,
     OpenedElsewhere,
     #[cfg(feature = "viewer")]
-    BrowserDrawers(String, Vec<(String, String)>),
+    BrowserDrawers(String, Vec<super::Drawer>),
     #[cfg(feature = "viewer")]
     Composer(super::ComposerReceipt),
     Ignore,
 }
 
 #[cfg(feature = "viewer")]
-fn browser_drawers(data: Option<&RawValue>) -> Vec<(String, String)> {
+fn browser_drawers(data: Option<&RawValue>) -> Vec<super::Drawer> {
     #[derive(Deserialize)]
     struct Clients {
         clients: Vec<Client>,
@@ -1464,6 +1517,8 @@ fn browser_drawers(data: Option<&RawValue>) -> Vec<(String, String)> {
     struct Client {
         id: String,
         identity: Option<String>,
+        #[serde(default)]
+        host: String,
         serves: Vec<String>,
     }
     let Some(clients) = data.and_then(|raw| parse_object::<Clients>(raw.get().as_bytes()).ok()) else {
@@ -1472,7 +1527,7 @@ fn browser_drawers(data: Option<&RawValue>) -> Vec<(String, String)> {
     let mut drawers: Vec<_> = clients.clients.into_iter().filter_map(|client| {
         let identity = client.identity?;
         client.serves.iter().any(|method| method == "surface.stream")
-            .then_some((identity, client.id))
+            .then_some(super::Drawer { identity, client: client.id, host: client.host })
     }).collect();
     drawers.sort_unstable();
     drawers
@@ -2697,7 +2752,7 @@ mod tests {
             let mut peer = BufReader::new(Async::new(peer).unwrap());
             let bytes = browser_request("obj_page", command).unwrap();
             smol::block_on(future::or(async move {
-                let call = smol::spawn(async move { browser_rpc(Async::new(client).unwrap(), &bytes).await });
+                let call = smol::spawn(async move { browser_rpc(&mut Wire::new(Async::new(client).unwrap()), &bytes).await });
                 let mut line = String::new();
                 peer.read_line(&mut line).await.unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
@@ -2714,12 +2769,58 @@ mod tests {
                 if refusing {
                     assert!(matches!(result, Err(TransportError::Server { code, message }) if code == "unavailable" && message == "The drawing Mac is offline"));
                 } else {
-                    result.unwrap();
+                    assert_eq!(located(result.unwrap()).unwrap(), url);
                 }
             }, async {
                 Timer::after(Duration::from_secs(1)).await;
                 panic!("browser.call stalled");
             }));
+        }
+    }
+
+    #[cfg(all(feature = "viewer", unix))]
+    #[test]
+    fn a_look_at_a_page_tells_its_address_also_where_its_scripts_do_not_answer() {
+        use std::{io::{BufRead as _, Write as _}, os::unix::{fs::PermissionsExt as _, net::UnixListener}};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("easl.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let refusal = |code: &str| json!({"ok":false,"error":{"code":code,"message":"no"}});
+        let found = |value: Value| json!({"ok":true,"result":{"value":value}});
+        let at = json!({"ok":true,"result":{"url":"https://example.com/now"}});
+        for (answers, want) in [
+            (vec![at.clone(), found(json!("changed"))], Ok(Some(json!("changed")))),
+            (vec![at.clone(), refusal("invalid_params")], Ok(None)),
+            (vec![at, Value::Null], Ok(None)),
+            (vec![refusal("unavailable")], Err("unavailable")),
+        ] {
+            let listener = listener.try_clone().unwrap();
+            let host = std::thread::spawn(move || {
+                let mut peer = std::io::BufReader::new(listener.accept().unwrap().0);
+                peer.get_ref().set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                let mut asked = Vec::new();
+                for mut answer in answers {
+                    let mut line = String::new();
+                    peer.read_line(&mut line).unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    asked.push(request["params"]["method"].as_str().unwrap().to_owned());
+                    if !answer.is_null() {
+                        answer["id"] = request["id"].clone();
+                        peer.get_mut().write_all(format!("{answer}\n").as_bytes()).unwrap();
+                    }
+                }
+                assert_eq!(peer.read_line(&mut String::new()).unwrap(), 0, "the connection outlives the look");
+                asked
+            });
+            let link = Link::Socket(socket.clone());
+            match (smol::block_on(browser_look(&link, "obj_page", "left()")), want) {
+                (Ok((url, value)), Ok(want)) => assert_eq!((&*url, value), ("https://example.com/now", want)),
+                (Err(TransportError::Server { code, .. }), Err(want)) => assert_eq!(code, want),
+                (got, _) => panic!("{got:?}"),
+            }
+            let asked = host.join().unwrap();
+            assert!(["browser.url.get", "browser.eval"].starts_with(&asked.iter().map(String::as_str).collect::<Vec<_>>()), "{asked:?}");
         }
     }
 

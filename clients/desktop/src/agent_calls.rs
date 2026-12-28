@@ -231,6 +231,11 @@ impl AgentCalls {
         self.window_active = active;
     }
 
+    /// The user did something in the window.
+    pub(super) fn acted(&self) {
+        self.boards.values().for_each(|board| board.link.acted());
+    }
+
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
         self.calls = None;
         self.sweep = None;
@@ -357,7 +362,8 @@ impl Viewer {
             let (identity, browser) = smol::unblock(move || (Identity::claim(dir.as_deref()), find_browser().is_ok())).await;
             let _ = pages.set(browser);
             let _ = slot.set(Arc::new(identity));
-            let _ = this.update(cx, Self::sync_agent_calls);
+            // The tiles say who draws them, and the links start.
+            let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
     }

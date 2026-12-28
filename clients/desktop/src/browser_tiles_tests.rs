@@ -507,6 +507,43 @@ fn a_streamed_page_that_did_not_load_says_so_in_place_of_the_page_before() {
 }
 
 #[test]
+fn a_machine_that_does_not_open_its_page_for_a_while_is_named_until_it_does() {
+    with_page(|cx, handle, _events| {
+        handle.update(cx, |viewer, window, cx| {
+            viewer.browsers.drawers(vec![Drawer { identity: "mch_studio".into(), client: "cli_a".into(), host: "studio".into() }], window);
+            let object = viewer.scene.as_mut().unwrap().objects.iter_mut().find(|object| object.id == "obj_page").unwrap();
+            object.drawing_machine = Some("mch_studio".into());
+            object.page.as_mut().unwrap().drawer = Some("studio".into());
+            let object = object.clone();
+            let job = viewer.browsers.jobs[0].as_mut().unwrap();
+            (job.drawer, job.picture) = (object.drawing_machine.clone(), None);
+            let says = |viewer: &Viewer| viewer.browser_trouble(&object).map(|notice| (notice.says, notice.help.is_some()));
+            assert_eq!(says(viewer), None);
+            viewer.browsers.jobs[0].as_mut().unwrap().opening = Some(Instant::now());
+            assert_eq!(says(viewer), None, "a page needs a moment");
+            viewer.browsers.jobs[0].as_mut().unwrap().opening = Instant::now().checked_sub(SILENT);
+            let (line, retries) = says(viewer).unwrap();
+            assert!(line.ends_with("does not answer") && retries, "{line}");
+            viewer.host_is_late(true, cx);
+            viewer.browsers.jobs[0].as_mut().unwrap().opening = Instant::now().checked_sub(SILENT);
+            assert_eq!(says(viewer), None, "it is blamed for what the host is late with");
+            viewer.host_is_late(false, cx);
+            assert_eq!(says(viewer), None, "it has had no time since the host goes on");
+            viewer.browsers.jobs[0].as_mut().unwrap().opening = Instant::now().checked_sub(SILENT);
+            assert_eq!(says(viewer).unwrap().0, line);
+            viewer.browser_output(0, Output::ScrollGestures(true), window, cx);
+            assert_eq!(says(viewer), None, "it answers after all");
+            // The stream to it was given up.
+            viewer.browsers.jobs[0] = None;
+            viewer.browsers.failed.insert(object.id.clone(), (object.drawing_machine.clone(), true));
+            assert_eq!(says(viewer).unwrap().0, line, "the reason was lost with the stream");
+            viewer.browsers.retry_tile(&object);
+            assert_eq!(says(viewer), None);
+        }).unwrap();
+    });
+}
+
+#[test]
 fn what_is_typed_while_a_message_hides_the_page_does_not_reach_it() {
     with_page(|cx, handle, events| {
         handle.update(cx, |viewer, window, cx| {

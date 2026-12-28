@@ -9,6 +9,7 @@
 use super::{
     board_tabs::BoardKey,
     browser_verbs::{self as verbs, Command, Until, is_served_here},
+    draws_on::{Machine, Own, Seen},
     surface_host::{Stream, Streams},
     web_engine::{self, Answer, Engine, Event, Fault, Lease, Page, Popup, REDRAWN, RESIZED, Told, within},
     web_page::Wheels,
@@ -313,16 +314,36 @@ impl BrowserHost {
         machine.is_some() && self.0.identity.get().map(|identity| identity.id()) == machine
     }
 
-    /// What names this app on a tile that it is to draw, if it can.
-    pub(super) fn machine(&self) -> Option<Value> {
-        let identity = self.0.identity.get().filter(|identity| *INSTALLED && identity.lasting())?;
-        Some(json!({"id": identity.id(), "host": machine_name()}))
+    /// Whether another app draws the pages of the tiles that name `machine`, once this one knows its own name.
+    pub(super) fn leaves(&self, machine: &str) -> bool {
+        self.0.identity.get().is_some_and(|identity| identity.id() != machine)
     }
 
-    /// Has this app draw a tile from now on.
-    pub(super) async fn take(self, board: BoardKey, tile: String) -> Result<(), Failure> {
-        let machine = self.machine().ok_or_else(|| Failure::unavailable("this app draws no pages"))?;
-        self.0.request(&board, "object.update", json!({"id": tile, "props": {"drawingMachine": machine}})).await.map(drop)
+    /// This app as the tiles name it, once that is known.
+    pub(super) fn own(&self) -> Option<Own> {
+        let identity = self.0.identity.get()?;
+        let machine = Machine { id: identity.id().to_owned(), host: machine_name() };
+        Some(Own { machine, draws: *INSTALLED && identity.lasting() })
+    }
+
+    /// What names this app on a tile that it is to draw, if it can.
+    pub(super) fn machine(&self) -> Option<Value> {
+        let Own { machine, .. } = self.own().filter(|own| own.draws)?;
+        Some(json!({"id": machine.id, "host": machine.host}))
+    }
+
+    /// Where the page of `tile` is, and what `script` finds in it. Nothing of one that is not open.
+    pub(super) async fn look(&self, board: &BoardKey, tile: &str, script: &str) -> Seen {
+        let Some(live) = self.live_page(board, tile) else { return Seen::default() };
+        let soon = Instant::now() + Duration::from_secs(1);
+        let left = live.eval(World::Ours, None, script, Run::Copy { awaits: false }, soon).await.ok();
+        // The board does not keep the address of one that did not load either ([`Live::moved`]).
+        let url = { let state = lock(&live.state); state.failed.is_none().then(|| state.url.clone()) };
+        Seen {
+            url,
+            left: left.and_then(|left| left.as_str().map(str::to_owned)),
+            opened: !live.opened().is_empty(),
+        }
     }
 
     /// Shows the page of a tile until `input` closes.

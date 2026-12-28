@@ -10,6 +10,7 @@ use super::menu::{Anchor, Does, Mark, Menu, Rows};
 use super::shortcuts_config::Action;
 use super::{BODY_ZOOM, CanvasHit, TILE_HEADER, Tool, Viewer, center, pixels, xy};
 use super::browser_verbs::is_served_here;
+use super::draws_on::{self, Machine};
 use easl_desktop::{Arrow, BoardObject, DrawingChange, Fill, Kind, Opens, ReviewChange, Shape, ShapeKind};
 use gpui::{Context, Keystroke, MouseDownEvent, Pixels, Point, Window, point};
 use std::collections::BTreeSet;
@@ -50,6 +51,8 @@ struct Facts<'a> {
     default_branch: Option<&'a str>,
     /// The profiles of the board's browser tiles.
     profiles: BTreeSet<&'a str>,
+    /// The machines that can draw its page, by their labels, and whether each does now.
+    machines: Vec<(String, Machine, bool)>,
     /// The board's files are on this machine.
     here: bool,
 }
@@ -195,6 +198,9 @@ fn single(rows: &mut Rows, facts: &Facts<'_>, object: &BoardObject) {
                 rows.rule();
                 let name = page.profile.as_deref().map_or_else(|| "Profile".into(), |name| format!("Profile ({name})"));
                 rows.more(name, profiles(facts, object, page.profile.as_deref()));
+                if facts.machines.iter().any(|(.., drawn)| !drawn) {
+                    rows.more("Draws On", draws_on::rows(&object.id, facts.machines.clone()));
+                }
                 if page.reloads || facts.here && (page.url.starts_with("file:") || is_served_here(&page.url)) {
                     let (id, on) = (object.id.clone(), !page.reloads);
                     rows.call("Reload When Files Change", move |viewer, _, cx| viewer.set_page(&id, ReviewChange::Reload(on), cx))
@@ -444,6 +450,9 @@ impl Viewer {
             attention: !scene.attention().is_empty(),
             default_branch: one.and_then(|object| self.changes.default_branch(&object.id)),
             profiles: scene.objects.iter().filter_map(|object| object.page.as_deref()?.profile.as_deref()).collect(),
+            machines: one.map(|object| {
+                draws_on::machines(object, self.browsers.own().as_ref(), self.browsers.attached(), self.connection.local())
+            }).unwrap_or_default(),
             here: self.connection.local(),
             selected,
         };
