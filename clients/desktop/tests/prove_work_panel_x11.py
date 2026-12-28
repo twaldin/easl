@@ -90,9 +90,17 @@ def feed(home, *, todo=True):
         dict(id="go", label=label, command=[str(home / "work-bin/release"), label.lower()])])
         for title, label in (("Version 2.1 is built", "Deploy"), ("Version 2.0 still runs", "Rollback"))]
     invoice = item("todo:invoice", "Reply about the invoice", "needs_you", status="to-do", at=ago(1500))
+    # An agent with no tile, whose row opens.
+    harbor = item("owner:harbor", "harbor", "working", detail="Moves the nightly backups", at=ago(2), since=ago(200),
+                  facts=["7 volumes"], said="The first volume is copied.", sections=[
+                      dict(id="volumes", title="Volumes", total=7, items=[
+                          item(f"volume:{name}", name, "working", at=ago(3), detail=f"Copies {name.lower()}",
+                               task=f"Copy the {name.lower()} volume and restore one file from it")
+                          for name in ("Alpha", "Bravo", "Delta", "Golf", "Hotel", "Kilo", "Lima")])])
     return dict(version=1, sections=[
         dict(id="needs_you", title="Needs you", total=2 if todo else 1, items=[*[rotate] * todo, invoice]),
-        dict(id="agents", title="Agents", total=1, items=[
+        dict(id="agents", title="Agents", total=2, items=[
+            harbor,
             item("owner:atlas", "atlas", "working", object="obj_atlas", project="search",
                  detail="Copying shard 14 of 32", progress=dict(done=14, total=32), at=ago(42))]),
         dict(id="review", title="To look at", total=3, items=[
@@ -408,6 +416,20 @@ def journey(box, viewer, easld, receipt, save):
             proof.wait("the fold", lambda: require(
                 json.loads(settings.read_text())["workPanel"]["folded"] == ["tickets"], "not saved"))
             proof.shot("folded")
+            # An agent's row opens to a list, which shows its first rows, and a row in it to what it was asked to do.
+            [agent] = proof.reads("Moves the nightly backups")
+            proof.click(m10.center(agent))
+            proof.reads("The first volume is copied", without=["Copies lima"])
+            [rest_of_it] = proof.reads("2 more")
+            proof.click(m10.center(rest_of_it))
+            [volume] = proof.reads("Copies lima")
+            proof.click(m10.center(volume))
+            proof.reads("restore one file from it")
+            proof.shot("agent")
+            [agent] = proof.reads("Moves the nightly backups")
+            proof.click(m10.center(agent))
+            proof.reads("Moves the nightly backups", without=["Copies alpha"])
+            proof.case("agent", opened=True)
             # An agent that works is in view, and costs nothing either.
             proof.reads("Copying shard 14 of 32")
             proof.window.xdo("mousemove", "--window", proof.window.id, 300, 1000)
