@@ -1010,6 +1010,13 @@ impl Viewer {
             && (!matches!(self.availability, Availability::Connecting) || self.board_tabs.reconnecting())
     }
 
+    /// Whether a tab of `link`'s can show now. A board on its way holds back the tabs of its own host
+    /// alone, which can take a minute to answer, unless edits of the board that shows still wait.
+    fn can_go_to(&self, link: &Link) -> bool {
+        self.can_change_tab()
+            || !self.edits.waiting() && self.live.as_ref().is_some_and(|live| live.link() != link)
+    }
+
     pub(super) fn land_on_tab(&mut self, key: BoardKey, landing: Landing, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(landing, Landing::Notification(_)) {
             self.board_tabs.landing = None;
@@ -1256,7 +1263,7 @@ impl Viewer {
             return true;
         }
         self.connection.sheet = None;
-        let ready = self.can_change_tab();
+        let ready = self.can_go_to(link);
         self.activate_tab(index, window, cx);
         ready
     }
@@ -1291,7 +1298,7 @@ impl Viewer {
 
     fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.board_tabs.tabs.get(index) else { return };
-        if !self.can_change_tab() {
+        if !self.can_go_to(&tab.key.link) {
             self.board_tabs.asked = Some(tab.key.clone());
             return;
         }
@@ -1705,6 +1712,12 @@ mod tests {
     /// A host on a socket that has every board but the `closed` ones, until the test ends.
     #[cfg(target_os = "linux")]
     fn serve_boards(socket: &Path, closed: &'static [&'static str]) {
+        serve_boards_that_answer(socket, closed, |_, _| true);
+    }
+
+    /// The same, but silent on each request whose method and board `answers` refuses.
+    #[cfg(target_os = "linux")]
+    fn serve_boards_that_answer(socket: &Path, closed: &'static [&'static str], answers: fn(&str, &str) -> bool) {
         use serde_json::json;
         use std::{io::{BufRead, BufReader, Write as _}, os::unix::{fs::PermissionsExt, net::UnixListener}, thread};
 
@@ -1719,7 +1732,9 @@ mod tests {
                 let Ok(line) = line else { return };
                 let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let board = request["params"]["board"].as_str().unwrap_or_default();
-                let mut reply = match request["method"].as_str().unwrap() {
+                let method = request["method"].as_str().unwrap();
+                if !answers(method, board) { continue }
+                let mut reply = match method {
                     "events.subscribe" => json!({"ok": true, "result": {}}),
                     "board.get" if !closed.contains(&board) => {
                         let key = BoardKey { link: Link::Socket(PathBuf::new()), board: board.into() };
@@ -1923,6 +1938,45 @@ mod tests {
             }
             board == "brd_d" && viewer.can_change_tab()
         }, |viewer| assert_eq!(strip(viewer).1, Some("brd_d")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tab_of_another_host_opens_while_a_switch_waits_for_a_host_that_stands_still() {
+        for queued in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (still, well) = (dir.path().join("still"), dir.path().join("well"));
+            serve_boards_that_answer(&still, &[], |method, board| method == "events.subscribe" || (method, board) == ("board.get", "brd_a"));
+            serve_boards(&well, &[]);
+            let keys = [(&still, "brd_a"), (&still, "brd_b"), (&well, "brd_c")]
+                .map(|(socket, board)| BoardKey { link: Link::Socket(socket.clone()), board: board.into() });
+            let mut left = false;
+            with_tabs_of(dir.path(), move |viewer, window, cx| {
+                viewer.target = BoardTarget::Listed(OpenBoard { id: "brd_a".into(), title: "A".into(), objects: None });
+                let link = keys[0].link.clone();
+                viewer.board_tabs.tabs = keys.map(|key| Tab::new(key, None, String::new(), false)).into();
+                viewer.connect_link(link, window, cx);
+            }, move |viewer, window, cx| {
+                if viewer.scene.is_some() && !left {
+                    left = true;
+                    // The link waits for this answer, and what comes after waits for the link.
+                    let host = viewer.host.clone().unwrap();
+                    assert!(smol::block_on(smol::future::poll_once(host.list())).is_none());
+                    if queued {
+                        let frame = Frame { x: 0., y: 0., w: 640., h: 400. };
+                        viewer.edits.queue_author(easl_desktop::EditAction::CreateTerminal { frame, cwd: None });
+                    }
+                    viewer.activate_tab(1, window, cx);
+                    assert!(viewer.scene.is_none() && !viewer.can_change_tab());
+                    viewer.activate_tab(2, window, cx);
+                }
+                viewer.scene.as_ref().is_some_and(|scene| scene.board == "brd_c")
+            }, move |viewer| {
+                assert_eq!(viewer.board_tabs.active, Some(2));
+                let sending: Vec<_> = viewer.board_tabs.draining.values().map(|board| (&*board.key.board, board.edits.busy())).collect();
+                assert_eq!(sending, if queued { vec![("brd_a", true)] } else { vec![] }, "the edit still waits for its host");
+            });
+        }
     }
 
     #[cfg(target_os = "linux")]
