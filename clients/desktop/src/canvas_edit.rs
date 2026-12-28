@@ -1001,6 +1001,11 @@ impl Drag {
         !matches!(self, Self::Pan(_))
     }
 
+    /// Whether it moves the object `id`.
+    pub fn moves(&self, id: &str) -> bool {
+        matches!(self, Self::Object(gesture) if gesture.moves(id))
+    }
+
     pub fn cancel_canvas(drag: &mut Option<Self>) -> Option<[f64; 2]> {
         if drag.as_ref().is_some_and(Self::canvas) {
             match drag.take().unwrap() {
@@ -1060,6 +1065,7 @@ pub(super) struct Gesture {
 #[derive(Clone)]
 struct Along {
     board: String,
+    opening: Option<String>,
     // Shared descendants of nested groups translate once, as on the host.
     members: HashSet<String>,
     followers: Followers,
@@ -1213,7 +1219,7 @@ impl Gesture {
             handle,
             preview: None,
             batch,
-            along: Box::new(Along { board: scene.board.clone(), members, followers }),
+            along: Box::new(Along { board: scene.board.clone(), opening: scene.opening.clone(), members, followers }),
             moves_ink,
             whole: object.kind == Kind::Group,
             unsure: false,
@@ -1227,25 +1233,43 @@ impl Gesture {
     }
 
     /// Goes on from the board as it is now, after `moves`: what others write to the object meanwhile, as an agent
-    /// its status, takes nothing from the pointer. Returns whether there still is something to move.
-    fn rebase(&mut self, scene: &Scene, moves: Option<Moves<'_>>) -> bool {
+    /// its status, takes nothing from the pointer. Or says why there is nothing to move any more.
+    fn rebase(&mut self, scene: &Scene, moves: Option<Moves<'_>>) -> Result<(), &'static str> {
+        if (&scene.board, &scene.opening) != (&self.along.board, &self.along.opening) {
+            return Err("Not moved: the board was opened again.");
+        }
         let object = scene.object(&self.id).filter(|object| {
-            scene.board == self.along.board && !object.archived() && if self.handle.is_some() { resizable(object) } else { movable(object) }
+            !object.archived() && if self.handle.is_some() { resizable(object) } else { movable(object) }
         });
-        let Some(object) = object else { return false };
-        if std::mem::take(&mut self.unsure) && self.landed(scene) {
-            self.pointer = Pointer::new(self.pointer.at);
+        let object = object.ok_or(GONE)?;
+        if std::mem::take(&mut self.unsure) {
+            if self.landed(scene) {
+                self.pointer = Pointer::new(self.pointer.at);
+            } else if object.frame != self.frame {
+                // Someone else moved it too, before or after.
+                return Err(UNKNOWN_EDIT);
+            }
         }
         let selection = self.batch.take().map(|(_, ids)| Selection(ids.into_iter().collect()));
         let now = Self::start(scene, object, self.pointer.start, self.zoom, self.handle, selection.as_ref()).after(moves, object);
         *self = Self { pointer: self.pointer, unsure: self.unsure, ..now };
         self.preview = self.place();
-        true
+        Ok(())
     }
 
-    /// Whether the board shows the object elsewhere than before the move.
+    /// Whether the board shows the object where this puts it.
     fn landed(&self, scene: &Scene) -> bool {
-        scene.object(&self.id).is_none_or(|object| object.archived() || object.frame != self.frame)
+        let Some(object) = scene.object(&self.id).filter(|object| !object.archived()) else { return true };
+        let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+        let (at, to) = (object.frame, self.preview.map_or(self.frame, |preview| match preview {
+            Preview::Frame(frame) => frame,
+            Preview::Translate(delta) => translated(self.frame, delta),
+        }));
+        // The host fits a group to what is in it.
+        if self.whole {
+            return at != self.frame;
+        }
+        near(at.x, to.x) && near(at.y, to.y) && (self.handle.is_none() || near(at.w, to.w) && near(at.h, to.h))
     }
 
     /// How far it moves the objects that it moves, on the board.
@@ -1330,12 +1354,13 @@ impl Gesture {
     }
 }
 
-/// Where `action` makes a tile.
-fn tile_of(action: &EditAction) -> Option<Frame> {
+/// Where `action` makes tiles.
+fn tiles_of(action: &EditAction) -> Vec<Frame> {
     match action {
         EditAction::CreateTerminal { frame, .. } | EditAction::RunTerminal { frame, .. } | EditAction::CreateBrowser { frame, .. }
-        | EditAction::CreateChanges { frame, .. } | EditAction::CreateCode { frame, .. } | EditAction::CreateNote { frame, .. } => Some(*frame),
-        _ => None,
+        | EditAction::CreateChanges { frame, .. } | EditAction::CreateCode { frame, .. } | EditAction::CreateNote { frame, .. } => vec![*frame],
+        EditAction::Batch { edit: BatchEdit::Paste { objects, .. }, .. } => objects.iter().map(|object| object.frame).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -1388,7 +1413,7 @@ pub(super) struct Edits {
     resume_restack: Option<(String, String)>,
     pending: Option<Pending>,
     /// Where the host makes a tile now.
-    making: Option<Frame>,
+    making: Vec<Frame>,
     queued: VecDeque<(QueuedEdit, u64)>,
     // API v2 accepts prop updates only in ordinary batches, not viewer-scoped history.
     styles: HashMap<u64, Vec<StyleTarget>>,
@@ -1406,8 +1431,8 @@ pub(super) struct Edits {
     pub(super) stroke_failure: u64,
     /// Its value at the last press on the board.
     pub(super) stroke_pressed: u64,
-    /// How often the edit first in the queue was refused as made on an older board than the host has, and on which.
-    refused: Option<(u8, u64)>,
+    /// How often the edit first in the queue was refused as made on an older board than the host has.
+    refused: u8,
     pub stroke_notice: Option<SharedString>,
     pub notice: Option<SharedString>,
 }
@@ -1452,6 +1477,8 @@ enum QueuedEdit {
     Style(Selection, DrawingChange),
     Zoom(Selection, ContentZoom),
     Review { tile: String, change: ReviewChange },
+    /// A page goes on on another machine, unless it is no longer the one that it was.
+    Draws { was: Box<BoardObject>, change: ReviewChange },
     /// The terminal starts to follow its files, or stops.
     Follow(String, bool),
     /// Git's, which does one at a time.
@@ -1642,13 +1669,15 @@ impl Edits {
         self.texts.lost();
         if pending.is_some_and(|pending| !matches!(pending.action, PendingAction::Ink(_) | PendingAction::Text)) {
             self.notice = Some(format!("{reason}. {UNKNOWN_EDIT}").into());
+        } else if self.queued.iter().any(|(edit, _)| !matches!(edit, QueuedEdit::Change(_) | QueuedEdit::Ink(_) | QueuedEdit::Replay(_))) {
+            self.notice = Some(format!("{reason}. Queued edits not saved.").into());
         }
         self.queued.retain(|(edit, _)| matches!(edit, QueuedEdit::Change(_)));
         self.changed.clear();
         self.passed.clear();
         self.own_next = false;
         self.ends = None;
-        self.refused = None;
+        self.refused = 0;
         if self.resume_restack.is_some() {
             return;
         }
@@ -1807,10 +1836,10 @@ impl Edits {
     }
 
     /// `drag` goes on from the board as it is now in `scene`. Returns whether what it moves is still there.
-    pub fn rebase(&self, drag: &mut Drag, scene: &Scene) -> bool {
+    pub fn rebase(&self, drag: &mut Drag, scene: &Scene) -> Result<(), &'static str> {
         match drag {
             Drag::Object(gesture) => gesture.rebase(scene, self.preview()),
-            _ => true,
+            _ => Ok(()),
         }
     }
 
@@ -1853,9 +1882,9 @@ impl Edits {
 
     /// Where the tiles go that the host is still to make.
     pub fn awaited(&self) -> impl Iterator<Item = Frame> {
-        self.making.into_iter().chain(self.queued.iter().filter_map(|(edit, _)| match edit {
-            QueuedEdit::Author(action) => tile_of(action),
-            _ => None,
+        self.making.iter().copied().chain(self.queued.iter().flat_map(|(edit, _)| match edit {
+            QueuedEdit::Author(action) => tiles_of(action),
+            _ => Vec::new(),
         }))
     }
 
@@ -1864,14 +1893,19 @@ impl Edits {
         if !self.queued.iter().any(|(edit, _)| matches!(edit, QueuedEdit::Move(_))) {
             return;
         }
+        let mut lost = false;
         for (mut edit, failure) in std::mem::take(&mut self.queued) {
             if let QueuedEdit::Move(gesture) = &mut edit
-                && !gesture.rebase(scene, self.preview())
+                && let Err(notice) = gesture.rebase(scene, self.preview())
             {
-                self.notice = Some(GONE.into());
+                self.notice = Some(notice.into());
+                lost = true;
                 continue;
             }
-            self.queued.push_back((edit, failure));
+            // An undo behind it was for it, not for what came before.
+            if !(lost && matches!(edit, QueuedEdit::Replay(_))) {
+                self.queued.push_back((edit, failure));
+            }
         }
     }
 
@@ -1981,7 +2015,7 @@ impl Edits {
         pending: PendingAction,
     ) -> Edit {
         self.name_viewer();
-        self.making = tile_of(&action);
+        self.making = tiles_of(&action);
         self.pending = Some(Pending {
             step,
             action: pending,
@@ -2005,6 +2039,7 @@ impl Edits {
                 id: gesture.id.clone(),
                 rev: gesture.whole.then_some(gesture.rev),
                 frame,
+                sized: gesture.handle.is_some(),
             },
             Preview::Translate([dx, dy]) => {
                 let (rev, ids) = gesture.batch.as_ref().unwrap();
@@ -2159,6 +2194,10 @@ impl Edits {
         }
     }
 
+    pub fn queue_draws(&mut self, was: &BoardObject, change: ReviewChange) {
+        self.queue(QueuedEdit::Draws { was: Box::new(was.clone()), change });
+    }
+
     /// Has the board keep what the user set of a changes tile or a call graph, in place of what it does not have yet.
     pub fn queue_review(&mut self, tile: &str, change: ReviewChange) {
         self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Review { tile: other, change: old }
@@ -2215,14 +2254,16 @@ impl Edits {
             if (self.reviewing || at > 0) && matches!(self.queued[at].0, QueuedEdit::Replay(_)) {
                 return None;
             }
-            // What the host refused as too old waits for the board that it has.
-            if self.refused.is_some_and(|(_, at)| scene.revision <= at) {
-                return None;
-            }
             let (queued, stroke_failure) = self.queued.remove(at)?;
             let again = queued.again();
             let next = match queued {
-                QueuedEdit::Move(mut gesture) => gesture.rebase(scene, None).then(|| self.frame(scene.epoch, gesture)).flatten(),
+                QueuedEdit::Move(mut gesture) => match gesture.rebase(scene, None) {
+                    Ok(()) => self.frame(scene.epoch, gesture),
+                    Err(notice) => {
+                        self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Replay(_)));
+                        self.refuse(notice)
+                    }
+                },
                 QueuedEdit::Aim(aim, to) => {
                     scene.object(&aim.id).map(|arrow| self.aim(scene.epoch, Aim { rev: arrow.rev, ..aim }, to))
                 }
@@ -2269,6 +2310,14 @@ impl Edits {
                     let action = EditAction::Review { id: tile.clone(), rev: object.rev, change: change.clone() };
                     self.request(scene.epoch, self.next, action, PendingAction::Review { tile, change })
                 }),
+                QueuedEdit::Draws { was, change } => match scene.object(&was.id).filter(|object| object.same_page(&was)) {
+                    Some(object) => {
+                        self.next += 1;
+                        let action = EditAction::Review { id: was.id.clone(), rev: object.rev, change: change.clone() };
+                        Some(self.request(scene.epoch, self.next, action, PendingAction::Review { tile: was.id, change }))
+                    }
+                    None => self.refuse("Not moved: the page changed meanwhile."),
+                },
                 QueuedEdit::Follow(id, enabled) => scene.terminal(&id).filter(|terminal| terminal.terminal_follows != enabled).map(|terminal| {
                     // easld closes the terminal's follow mode in the same undo step when its tile is deleted.
                     let action = if enabled { None } else { super::code_tiles::follow_deletion(scene, &id) }
@@ -2431,13 +2480,24 @@ impl Edits {
         }
     }
 
+    /// The next write of what one step takes several for, if the last one landed.
+    pub fn goes_on(&mut self, result: &Result<EditOutcome, TransportError>, scene: &Scene) -> Option<Edit> {
+        match result {
+            Ok(EditOutcome::Updated) => self.follow_cleanup(scene),
+            Ok(EditOutcome::Deleted) => self.close_next(scene),
+            _ => None,
+        }
+    }
+
     pub fn finish(&mut self, result: Result<EditOutcome, TransportError>) -> Finished {
         let Some(mut pending) = self.pending.take() else {
             return Finished::Edit;
         };
-        self.making = None;
-        let tries = self.refused.take().map_or(0, |(tries, _)| tries);
-        let stale = tries < TRIES && matches!(&result, Err(TransportError::Server { code, .. }) if code == "conflict");
+        self.making.clear();
+        let tries = std::mem::take(&mut self.refused);
+        // The newer board is here before the answer. Without one, the host refuses it for another reason.
+        let stale = tries < TRIES && self.revision > pending.on
+            && matches!(&result, Err(TransportError::Server { code, .. }) if code == "conflict");
         if stale || matches!(result, Err(TransportError::Unsent | TransportError::Unconfirmed)) {
             let again = match pending.action {
                 PendingAction::Frame(mut gesture) => {
@@ -2449,7 +2509,7 @@ impl Edits {
             };
             match again {
                 Ok(edit) => {
-                    self.refused = stale.then_some((tries + 1, pending.on));
+                    self.refused = if stale { tries + 1 } else { 0 };
                     self.queued.push_front((edit, pending.stroke_failure));
                     return Finished::Edit;
                 }
@@ -3773,7 +3833,7 @@ mod tests {
         // An agent writes to the board while the button is down.
         let next = many(18);
         edits.install(&next);
-        assert!(edits.rebase(&mut drag, &next));
+        edits.rebase(&mut drag, &next).unwrap();
         let Drag::Object(mut gesture) = drag else { unreachable!() };
         gesture.motion([110., 60.]);
         edits.queue_move(gesture);
@@ -3787,14 +3847,18 @@ mod tests {
         });
         assert_eq!(sent(&mut edits, &next), Some((waits.step + 1, 18, 10., 10., 2)));
 
-        // The host has a newer board: once that is here, the same move goes from there.
-        edits.finish(Err(conflict()));
-        assert_eq!(x(&edits), Some(110.));
-        assert!(edits.notice.is_none() && edits.next_queued_edit(&next).is_none());
+        // The host has a newer board, which comes before its answer: the same move goes from there.
         let newer = many(19);
         edits.install(&newer);
+        edits.finish(Err(conflict()));
+        assert_eq!(x(&edits), Some(110.));
+        assert!(edits.notice.is_none());
         assert_eq!(sent(&mut edits, &newer), Some((waits.step + 2, 19, 10., 10., 2)));
-        edits.install(&with_note(20, 110.));
+        let mut moved = with_note(20, 110.);
+        edits.install(&moved);
+        assert!(edits.preview().is_some(), "someone else moved it");
+        moved.objects.iter_mut().find(|object| object.id == "obj_note").unwrap().frame.y += 10.;
+        edits.install(&moved);
         assert!(edits.preview().is_none(), "the board has it");
         edits.finish(Ok(EditOutcome::Updated));
         assert!(edits.next_queued_edit(&many(20)).is_none());
@@ -3809,15 +3873,21 @@ mod tests {
         for revision in 17..17 + u64::from(TRIES) {
             let edit = edits.next_queued_edit(&many(revision)).unwrap();
             assert!(matches!(edit.action, EditAction::Batch { rev, edit: BatchEdit::Restyle { .. } } if rev == revision));
+            edits.install(&many(revision + 1));
             edits.finish(Err(conflict()));
-            assert!(edits.zooming() && edits.notice.is_none() && edits.next_queued_edit(&many(revision)).is_none());
+            assert!(edits.zooming() && edits.notice.is_none());
         }
         // It ends some time.
         edits.next_queued_edit(&many(40)).unwrap();
+        edits.install(&many(41));
         edits.finish(Err(conflict()));
         assert!(!edits.zooming() && edits.notice.is_some());
 
-        // Not what is refused for another reason.
+        // Not what is refused for another reason, on the same board.
+        edits.queue_zoom(&selection, ContentZoom::In);
+        edits.next_queued_edit(&many(41)).unwrap();
+        edits.finish(Err(conflict()));
+        assert!(!edits.zooming() && edits.notice.is_some());
         edits.queue_close(vec!["obj_term".into()], Closed { next_to: None, typing: false });
         edits.next_queued_edit(&scene).unwrap();
         edits.finish(Err(conflict()));
@@ -3881,7 +3951,7 @@ mod tests {
         assert!(edits.next_queued_edit(&scene).is_none() && edits.preview().is_none());
 
         let mut drag = Drag::Object(Gesture::new(&many(17), many(17).object("obj_note").unwrap(), [0., 0.], 1., None));
-        assert!(!edits.rebase(&mut drag, &scene));
+        assert!(edits.rebase(&mut drag, &scene).is_err());
     }
 
     fn close(edits: &mut Edits, scene: &Scene, ids: &[&str]) -> Option<Edit> {

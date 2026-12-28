@@ -1,7 +1,7 @@
 //! Where a new tile goes: in the free slot nearest what the user works on, by the host's rule
 //! (`Board.place`). The host knows no window, so what opens here is placed here.
 
-use super::{Viewer, nav_history};
+use super::{Viewer, canvas_edit::Drag, nav_history};
 use easl_desktop::{Frame, Kind, Scene};
 use gpui::Window;
 
@@ -185,6 +185,10 @@ impl Viewer {
     /// Selects the new tile `id` and moves no further than it takes to show it, as a step that Back
     /// undoes. From where no tile can be read, it goes up to it.
     pub(super) fn show_new(&mut self, id: &str, window: &Window) {
+        // The board stays under a hand that drags something on it.
+        if self.drag.as_ref().is_some_and(Drag::canvas) {
+            return;
+        }
         let frame = self.scene.as_ref().and_then(|scene| scene.object(id)?.drawable_frame());
         let Some(frame) = frame else { return self.selection.select(id) };
         let view = self.clear_of_chrome(self.viewport(window));

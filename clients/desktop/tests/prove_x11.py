@@ -9035,7 +9035,8 @@ class CanvasEdits:
         rev = {"rev"} if row["type"] == "group" else set()
         require(params.get("rev") == (row["rev"] if rev else None) and
                 set(params) == {"board", "opening", "id", "frame", "overlap", "viewer", "step"} | rev
-                and params["overlap"] == "allow" and near_frame(params["frame"], rect),
+                and params["overlap"] == "allow" and near_frame({**dict(zip("xywh", rect)), **params["frame"]}, rect)
+                and set(params["frame"]) == set("xy" if near_frame({**row["frame"], "x": rect[0], "y": rect[1]}, rect) else "xywh"),
                 f"edit did not request the gesture's frame: {req}")
         require(isinstance(params.get("viewer"), str) and params["viewer"] and
                 type(params.get("step")) is int and params["step"] > 0, f"edit did not name a viewer step: {req}")

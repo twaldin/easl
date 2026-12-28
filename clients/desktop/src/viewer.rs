@@ -205,7 +205,7 @@ use overview::{Bar, Contents, Face, Needs, Overview};
 use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
-    Aim, Draft as DrawingDraft, Drag, DrawGesture, Edits, Finished, Freehand, GONE, Gesture, GroupCommand,
+    Aim, Draft as DrawingDraft, Drag, DrawGesture, Edits, Finished, Freehand, Gesture, GroupCommand,
     Handle, Lasso, Moves, Pointer, Polygon, Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
 use changes_tiles::{ChangesTiles, Layout as ChangesLayout};
@@ -2615,16 +2615,7 @@ impl Viewer {
                                     .as_ref()
                                     .is_some_and(|scene| scene.epoch == epoch);
                                 if current && viewer.edits.busy() {
-                                    if matches!(result, Ok(easl_desktop::EditOutcome::Updated))
-                                        && let Some(edit) = viewer.scene.as_ref().and_then(|scene| viewer.edits.follow_cleanup(scene))
-                                    {
-                                        viewer.send_edit(edit);
-                                        cx.notify();
-                                        return;
-                                    }
-                                    if matches!(result, Ok(easl_desktop::EditOutcome::Deleted))
-                                        && let Some(edit) = viewer.scene.as_ref().and_then(|scene| viewer.edits.close_next(scene))
-                                    {
+                                    if let Some(edit) = viewer.scene.as_ref().and_then(|scene| viewer.edits.goes_on(&result, scene)) {
                                         viewer.send_edit(edit);
                                         cx.notify();
                                         return;
@@ -2934,9 +2925,9 @@ impl Viewer {
             self.reset_input("Board reopened", matches!(self.availability, Availability::Connecting));
         }
         self.edits.install(&scene);
-        if self.drag.as_mut().is_some_and(|drag| !self.edits.rebase(drag, &scene)) {
+        if let Some(Err(notice)) = self.drag.as_mut().map(|drag| self.edits.rebase(drag, &scene)) {
             self.drag = None;
-            self.edits.notice = Some(GONE.into());
+            self.edits.notice = Some(notice.into());
         }
         if self.scene.is_none() {
             self.arrive_board(&scene, viewport);
@@ -4736,11 +4727,13 @@ impl Viewer {
     /// hardly away.
     fn bind_at<'a>(&self, scene: &'a Scene, at: [f64; 2]) -> Option<&'a BoardObject> {
         let members = self.active_group(scene).map(BoardObject::members);
-        Self::object_at(scene, self.camera, CanvasHit::Bind, None, at, members).or_else(|| {
+        let moves = self.edits.preview();
+        Self::object_at(scene, self.camera, CanvasHit::Bind, moves, at, members).or_else(|| {
             scene.objects.iter().filter(|object| {
                 !matches!(object.kind, Kind::Group | Kind::Arrow | Kind::Unknown(_)) && !object.is_ink() && in_group_scope(members, &object.id)
             }).filter_map(|object| {
-                let Frame { x, y, w, h } = self.camera.screen_frame(object.drawable_frame()?);
+                let frame = object.drawable_frame()?;
+                let Frame { x, y, w, h } = self.camera.screen_frame(moves.map_or(frame, |moves| moves.shown(object, frame)));
                 let away = (x - at[0]).max(at[0] - x - w).max(0.).hypot((y - at[1]).max(at[1] - y - h).max(0.));
                 (away <= ARROW_SNAP).then_some((object, away))
             }).min_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(object, _)| object)
@@ -5110,13 +5103,14 @@ impl Viewer {
             return;
         }
         let end = xy(event.position);
-        if let Some(Drag::Control(pointer, ..)) = &mut self.drag {
+        if let Some(Drag::Control(pointer, id, _)) = &mut self.drag {
             if !pointer.motion(end) {
                 return;
             }
-            let start = pointer.start();
+            let (start, id) = (pointer.start(), std::mem::take(id));
             self.leave_tile(window, cx);
-            self.drag = self.pick_drag(start, 1, false);
+            // Not another tile, if someone moved this one away just now.
+            self.drag = self.pick_drag(start, 1, false).filter(|drag| drag.moves(&id));
         }
         let freehand_viewport = matches!(self.drag, Some(Drag::Ink(_) | Drag::Lasso(_)))
             .then(|| self.viewport(window));

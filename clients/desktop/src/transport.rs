@@ -236,6 +236,8 @@ pub enum EditAction {
         /// The one that the object has to have still, if it matters.
         rev: Option<u64>,
         frame: Frame,
+        /// Its size is new too.
+        sized: bool,
     },
     CreateTerminal {
         frame: Frame,
@@ -1229,8 +1231,23 @@ fn edit_request(
         opening: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         rev: Option<u64>,
-        frame: &'a Frame,
+        frame: Place,
         overlap: &'static str,
+    }
+
+    /// Where a tile goes, and its size only if that is what the user changed: someone else can have changed it meanwhile.
+    #[derive(Serialize)]
+    struct Place {
+        x: f64,
+        y: f64,
+        #[serde(flatten)]
+        size: Option<Size>,
+    }
+
+    #[derive(Serialize)]
+    struct Size {
+        w: f64,
+        h: f64,
     }
 
     #[derive(Serialize)]
@@ -1405,14 +1422,14 @@ fn edit_request(
         EditAction::Redo | EditAction::Latest(LatestChange { redo: true, .. }) => "board.redo",
     };
     let mut line = match &edit.action {
-        EditAction::Frame { id, rev, frame } => encode(
+        EditAction::Frame { id, rev, frame, sized } => encode(
             method,
             Move {
                 replay: params,
                 id,
                 opening,
                 rev: *rev,
-                frame,
+                frame: Place { x: frame.x, y: frame.y, size: sized.then_some(Size { w: frame.w, h: frame.h }) },
                 overlap: "allow",
             },
         ),

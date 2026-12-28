@@ -1022,6 +1022,7 @@ fn frame_edit(epoch: u64) -> Edit {
                 w: 600.0,
                 h: 320.0,
             },
+            sized: true,
         },
     )
 }

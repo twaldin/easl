@@ -9,7 +9,7 @@ The board answers your hand, whatever the host and the agents on it are doing.
 **Fixed**
 - **A drag always takes the tile.** While an agent worked in a terminal or wrote to a note, dragging that tile did nothing, and with the Move tool a second quick drag could pan the whole board instead. A tile now follows the pointer and stays where you let go, also when agents write to it, the host is slow or the connection drops for a moment.
 - **A click no longer gets lost while the host is busy.** Closing a tile, new terminals, browsers and notes, zoom, colors, stacking, grouping, pasting and opened files wait their turn. They used to do nothing, or say that another edit was still being saved.
-- **A host that stands still for a while no longer ends the connection.** The footer says "Waiting for the host…", you keep your tools and terminals, and everything goes on when it answers.
+- **A host that stands still for a while no longer ends the connection.** The footer says "Waiting for the host…", you keep your tools and terminals, and everything goes on when it answers. Meanwhile you can switch to a tab of another machine.
 - **A page that an agent opens is drawn on the machine where you used the board last**, not on the one that connected first.
 - **Menus that open under the pointer work in web pages on Linux.** Pages were told that there is no mouse. They also see a screen and a window that fit them now, and pages that you draw on feel the mouse button.
 - **The buttons in a title bar act when you let go.** Press one and drag, and the tile moves. Before, a drag that began on × closed the tile.

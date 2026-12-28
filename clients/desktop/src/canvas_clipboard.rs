@@ -1191,7 +1191,7 @@ impl Viewer {
 
     pub(super) fn reveal_canvas_paste(&mut self, finished: &super::canvas_edit::Finished, window: &Window) {
         if let super::canvas_edit::Finished::Pasted { group, bounds, first, ids } = finished
-            && self.entered_group == *group
+            && self.entered_group == *group && !self.drag.as_ref().is_some_and(super::canvas_edit::Drag::canvas)
         {
             let viewport = self.navigation_viewport(window);
             let mut after = super::nav_history::reveal(self.camera, *bounds, viewport);

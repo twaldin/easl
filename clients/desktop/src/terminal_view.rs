@@ -906,7 +906,10 @@ impl Terminals {
     pub(super) fn focus(&mut self, id: String) {
         if self.typing() != Some(&id) {
             self.blur();
-            if !self.is_early(&id) && !self.attached.get(&id).is_some_and(|entry| entry.session.ready()) {
+            if self.attached.get(&id).is_some_and(|entry| entry.session.ready()) {
+                // What is typed now is for this one, not for one that the host still makes.
+                self.early.take_if(|(early, _)| early.is_none());
+            } else if !self.is_early(&id) {
                 self.early = Some((Some(id.clone()), Vec::new()));
             }
             self.typing = Some((id, self.stamp()));
@@ -1459,10 +1462,11 @@ impl Viewer {
             self.terminals.early = None;
             return;
         }
-        if let Some((early, _)) = &mut self.terminals.early {
+        // Without it, the user went on to another terminal.
+        if let Some((early @ None, _)) = &mut self.terminals.early {
             *early = Some(id.to_owned());
+            self.terminals.focus(id.to_owned());
         }
-        self.terminals.focus(id.to_owned());
     }
 
     /// Keeps a key for the terminal that the host still makes.

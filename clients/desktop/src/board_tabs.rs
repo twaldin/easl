@@ -14,7 +14,7 @@ use super::terminal_view::Screens;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{HIGHLIGHT, INK, MUTED, RAISED, rgb};
-use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Opened, Scene, TransportError, WorkItem, Worktree, follow_board_attention};
+use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Edit, Follower, Frame, Host, Link, OpenBoard, Opened, Scene, TransportError, WorkItem, Worktree, follow_board_attention};
 use gpui::{
     Bounds, Context, Div, Keystroke, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Size, Task, Window, div,
     prelude::*, px,
@@ -340,6 +340,9 @@ impl DrainingBoard {
             BoardUpdate::Unavailable(_) => "Board unavailable",
             BoardUpdate::Ended(_) => "Disconnected",
             BoardUpdate::Edited { epoch, result } if epoch == self.scene.epoch => {
+                if let Some(edit) = self.edits.goes_on(&result, &self.scene) {
+                    return self.send(edit);
+                }
                 let disconnected = matches!(result, Err(TransportError::Unconfirmed | TransportError::Unsent));
                 self.edits.finish(result);
                 if !disconnected {
@@ -355,7 +358,10 @@ impl DrainingBoard {
 
     /// Sends the next edit that waits. Returns whether there was one.
     fn send_next(&mut self) -> bool {
-        let Some(edit) = self.edits.next_queued_edit(&self.scene) else { return false };
+        self.edits.next_queued_edit(&self.scene).is_some_and(|edit| self.send(edit))
+    }
+
+    fn send(&mut self, edit: Edit) -> bool {
         if let Err(error) = self.host.edit(edit) {
             self.edits.finish(Err(error));
             self.edits.reset("Disconnected");

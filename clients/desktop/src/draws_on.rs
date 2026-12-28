@@ -195,7 +195,7 @@ impl Viewer {
             return Err("Not moved: the tile is gone.".into());
         };
         // Someone moved it, or sent it elsewhere.
-        if object.drawing_machine != was.drawing_machine || page.intent != was.page.as_ref().and_then(|page| page.intent.clone()) {
+        if !object.same_page(was) {
             return Err("Not moved: the page changed meanwhile.".into());
         }
         if !self.browsers.reaches(&to.id) {
@@ -203,7 +203,7 @@ impl Viewer {
         }
         let url = seen.url.filter(|url| !url.is_empty()).unwrap_or_else(|| page.url.clone());
         self.browsers.forget_trouble(&was.id);
-        self.edits.queue_review(&was.id, ReviewChange::Draws { machine: json!({"id": to.id, "host": to.host}), url });
+        self.edits.queue_draws(object, ReviewChange::Draws { machine: json!({"id": to.id, "host": to.host}), url });
         self.drain_edits();
         Ok(())
     }
