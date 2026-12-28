@@ -49,22 +49,6 @@ jobs:
           path: clients/desktop/bin.tar
           retention-days: 3
 
-  test:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: clients/desktop
-      - run: |
-          cargo test --locked --release -j 4 --no-fail-fast -- draws_on client_link browser_tiles browser_host browser_chrome live:: context_menu kept_tiles agent_calls tile_notice transport overview canvas_edit
-
   prove:
     needs: build
     name: prove ${{ matrix.part }}
@@ -73,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [0]
+        part: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -96,11 +80,11 @@ jobs:
       - name: Prove
         run: |
           tar -xf bin.tar
-          names="draws_on"
+          names=$(cd tests && /usr/bin/python3 -c 'import sys, prove_all_x11 as all; print(*list(all.proofs())[int(sys.argv[1])::6])' ${{ matrix.part }})
           /usr/bin/python3 tests/prove_all_x11.py --viewer bin/easl-desktop --easld bin/easld --zmx bin/zmx \
             --out "$RUNNER_TEMP/proofs" --jobs 1 $names
       - uses: actions/upload-artifact@v6
-        if: always()
+        if: failure()
         with:
           name: proofs-${{ matrix.part }}
           path: ${{ runner.temp }}/proofs
