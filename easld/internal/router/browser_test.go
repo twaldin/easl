@@ -76,20 +76,32 @@ func TestCreatorStampsItsDrawingMachineAndALaterGetKeepsIt(t *testing.T) {
 	}
 }
 
-func TestHeadlessCreateUsesTheEarliestEligibleMac(t *testing.T) {
+func TestHeadlessCreateGoesWhereTheUserIsAndStaysThere(t *testing.T) {
 	f := newFixture(t)
 	first := &scriptedClient{router: f.router}
 	later := &scriptedClient{router: f.router, replies: []map[string]any{{"ok": true, "result": map[string]any{"loaded": true}}}}
-	attachDrawing(f, first, "mch_first", "studio", false, "browser.call")
-	attachDrawing(f, later, "mch_later", "laptop", true, "browser.call", "object.reload")
-	created := f.result("object.create", map[string]any{
-		"type": "browser", "props": map[string]any{"url": "https://example.com/"}, "frame": browserFrame(),
-	})
-	id, host := drawingOfResult(t, created["object"].(map[string]any))
-	if id != "mch_first" || host != "studio" {
-		t.Fatalf("headless create drew on %s %s, want the earliest", id, host)
+	create := func() string {
+		t.Helper()
+		return f.result("object.create", map[string]any{
+			"type": "browser", "props": map[string]any{"url": "https://example.com/"}, "frame": browserFrame(),
+		})["object"].(map[string]any)["id"].(string)
 	}
-	page := created["object"].(map[string]any)["id"].(string)
+	expect := func(page, want string) {
+		t.Helper()
+		if id, host, _ := drawingOf(f.board.Objects()[page]); id != "mch_"+want || host != want {
+			t.Fatalf("%s is drawn on %s %s, want %s", page, id, host, want)
+		}
+	}
+	unattended := create()
+	attachDrawing(f, first, "mch_studio", "studio", false, "browser.call")
+	attachDrawing(f, later, "mch_laptop", "laptop", false, "browser.call", "object.reload")
+	page := create()
+	expect(unattended, "studio")
+	expect(page, "studio")
+	attachDrawing(f, later, "mch_laptop", "laptop", true, "browser.call", "object.reload")
+	expect(create(), "laptop")
+	expect(unattended, "studio")
+	expect(page, "studio")
 	code, message := errorOf(f.call("object.reload", map[string]any{"id": page}))
 	if code != "unavailable" || message != "draws on studio, which does not serve object.reload" {
 		t.Fatalf("reload followed focus or the wrong Mac: %s %q", code, message)
@@ -109,10 +121,11 @@ func TestReloadAndBrowserCallStayOnTheDrawingIdentity(t *testing.T) {
 		{"ok": true, "result": map[string]any{"url": "https://wrong.example/"}},
 	}}
 	attachDrawing(f, home, "mch_home", "home", false, "browser.call", "object.reload")
-	attachDrawing(f, other, "mch_other", "work", true, "browser.call", "object.reload")
+	attachDrawing(f, other, "mch_other", "work", false, "browser.call", "object.reload")
 	page := f.result("object.create", map[string]any{
 		"type": "browser", "props": map[string]any{"url": "https://example.com/"}, "frame": browserFrame(),
 	})["object"].(map[string]any)["id"].(string)
+	attachDrawing(f, other, "mch_other", "work", true, "browser.call", "object.reload")
 	called := f.result("browser.call", map[string]any{
 		"id": page, "method": "browser.navigate", "params": map[string]any{"url": "https://example.com/now"},
 	})
@@ -142,10 +155,11 @@ func TestOfflineDrawingMachineIsNotRetriedOnAnotherClient(t *testing.T) {
 	if attached["ok"] != true {
 		t.Fatalf("attach: %v", attached)
 	}
-	attachDrawing(f, other, "mch_other", "work", true, "browser.call", "object.reload", "view.render")
+	attachDrawing(f, other, "mch_other", "work", false, "browser.call", "object.reload", "view.render")
 	page := f.result("object.create", map[string]any{
 		"type": "browser", "props": map[string]any{"url": "https://example.com/"}, "frame": browserFrame(),
 	})["object"].(map[string]any)["id"].(string)
+	attachDrawing(f, other, "mch_other", "work", true, "browser.call", "object.reload", "view.render")
 	home.close()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && f.router.clients.HasIdentity("mch_home", f.board.ID()) {

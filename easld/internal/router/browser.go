@@ -83,9 +83,9 @@ func clientEntries(listed []clients.ListedClient, board string) []any {
 	return out
 }
 
-// fillMissingOwners has each browser tile on boards that names no drawing Mac drawn by the board's
-// earliest client that can (drawingOwner), each fill an API write (Board.Sending): one easld couldn't
-// send is left unmade.
+// fillMissingOwners has each browser tile on boards that names no drawing Mac drawn by the client that
+// draws a new one there (drawingOwner), and leaves the others where they are. Each fill is an API write
+// (Board.Sending): one easld couldn't send is left unmade.
 func (r *Router) fillMissingOwners(boards []string) {
 	for _, id := range boards {
 		b, ok := r.reg.Board(id)
@@ -109,20 +109,21 @@ func (r *Router) fillMissingOwners(boards []string) {
 	}
 }
 
-// drawingOwner is the app that draws a new page at url on b: the one that asks, else the earliest. A
-// file is this machine's, and an app on another would show its own of that name, or none.
+// drawingOwner is the app that draws a new page at url on b: the one that asks, else the one whose user
+// focused b last, else the earliest (clients.Registry.Drawer). A file is this machine's, and an app on
+// another would show its own of that name, or none.
 func (r *Router) drawingOwner(b *board.Board, url any, from Conn) (clients.Owner, bool) {
 	at, _ := url.(string)
 	if len(at) >= 5 && strings.EqualFold(at[:5], "file:") {
 		here, _ := os.Hostname()
-		return r.clients.EarliestOn(here, b.ID())
+		return r.clients.DrawerOn(here, b.ID())
 	}
 	if from != nil {
 		if owner, ok := r.clients.Eligible(from, b.ID()); ok {
 			return owner, true
 		}
 	}
-	return r.clients.Earliest(b.ID())
+	return r.clients.Drawer(b.ID())
 }
 
 func (r *Router) withDrawing(b *board.Board, props map[string]any, from Conn) (map[string]any, error) {

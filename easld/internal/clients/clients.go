@@ -9,8 +9,10 @@
 package clients
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -77,7 +79,8 @@ type Attachment struct {
 	Identity string
 	Serves   []string
 	Boards   []string
-	// Focused is the board the user is looking at; "" leaves the client's last focus.
+	// Focused is the board the user is looking at; "" leaves the client's last focus, which a new
+	// connection has from the ones before it by its identity.
 	Focused string
 }
 
@@ -129,6 +132,9 @@ func (c *Client) Name() string {
 	return who + " (client " + c.ID + ")"
 }
 
+// looked is a board that the user of an app with this identity focused.
+type looked struct{ identity, board string }
+
 type answer struct {
 	result  any
 	failure *Failure
@@ -151,6 +157,8 @@ type Registry struct {
 	pending map[string]*call
 	seq     uint64 // orders attaches and focuses
 	request uint64
+	// focuses is when each app's user last focused each board, for the app's next connection.
+	focuses map[looked]uint64
 	// labels are exact arrow caption chips by caption, as clients measured them.
 	labels map[string]measure.TextSize
 	// approximate are the glyph table's chips, by caption, for those no client measures.
@@ -162,7 +170,7 @@ type Registry struct {
 
 // New is a registry with no clients.
 func New() *Registry {
-	return &Registry{clients: map[Conn]*Client{}, pending: map[string]*call{}, labels: map[string]measure.TextSize{}, approximate: map[string]measure.TextSize{}, MeasureDeadline: MeasureDeadline}
+	return &Registry{clients: map[Conn]*Client{}, pending: map[string]*call{}, focuses: map[looked]uint64{}, labels: map[string]measure.TextSize{}, approximate: map[string]measure.TextSize{}, MeasureDeadline: MeasureDeadline}
 }
 
 // OnPresence sets the detach hook. It runs without the registry lock, after the client is
@@ -218,6 +226,15 @@ func (r *Registry) Attach(conn Conn, a Attachment) (*Client, []string, error) {
 	if a.Focused != "" {
 		r.seq++
 		c.focused, c.focusedAt = a.Focused, r.seq
+		if a.Identity != "" {
+			r.focuses[looked{a.Identity, a.Focused}] = r.seq
+		}
+	} else if !known {
+		for _, b := range a.Boards {
+			if at := r.focuses[looked{a.Identity, b}]; at > c.focusedAt {
+				c.focused, c.focusedAt = b, at
+			}
+		}
 	}
 	return c, unionIDs(before, boardIDs(c.boards)), nil
 }
@@ -282,6 +299,7 @@ func (r *Registry) RemoveBoard(board string) []string {
 			c.focused, c.focusedAt = "", 0
 		}
 	}
+	maps.DeleteFunc(r.focuses, func(l looked, _ uint64) bool { return l.board == board })
 	for id, pending := range r.pending {
 		if pending.board == board {
 			delete(r.pending, id)
@@ -306,18 +324,21 @@ func (r *Registry) Choose(method, board string) *Client {
 	if len(candidates) == 0 {
 		return nil
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		a, b := candidates[i], candidates[j]
-		af, bf := board != "" && a.focused == board, board != "" && b.focused == board
-		if af != bf {
-			return af
-		}
-		if a.focusedAt != b.focusedAt {
-			return a.focusedAt > b.focusedAt
-		}
-		return a.attachedAt > b.attachedAt
+	return slices.MinFunc(candidates, func(a, b *Client) int {
+		return cmp.Or(byFocus(board, a, b), cmp.Compare(b.attachedAt, a.attachedAt))
 	})
-	return candidates[0]
+}
+
+// byFocus orders the client first whose user focused board last, then the one focused most recently:
+// 0 when neither ever was.
+func byFocus(board string, a, b *Client) int {
+	if af, bf := a.focused == board, b.focused == board; board != "" && af != bf {
+		if af {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Compare(b.focusedAt, a.focusedAt)
 }
 
 // Owner is a drawing machine copied out of the registry lock.
@@ -399,15 +420,16 @@ func (r *Registry) Reporter(conn Conn) (identity string, boards map[string]bool,
 	return c.identity, boards, true
 }
 
-// Earliest is the eligible client that attached first on board: a persistent identity, serving
-// browser.call. The zero Owner and false when none.
-func (r *Registry) Earliest(board string) (Owner, bool) {
-	return r.earliest(board, func(string) bool { return true })
+// Drawer is the eligible client (a persistent identity, serving browser.call) that draws a new page on
+// board: the first by focus (byFocus), else the one that attached first. The zero Owner and false when
+// none.
+func (r *Registry) Drawer(board string) (Owner, bool) {
+	return r.drawer(board, func(string) bool { return true })
 }
 
-// EarliestOn is Earliest of the clients on the machine named host.
-func (r *Registry) EarliestOn(host, board string) (Owner, bool) {
-	return r.earliest(board, func(on string) bool { return strings.EqualFold(short(on), short(host)) })
+// DrawerOn is Drawer of the clients on the machine named host.
+func (r *Registry) DrawerOn(host, board string) (Owner, bool) {
+	return r.drawer(board, func(on string) bool { return strings.EqualFold(short(on), short(host)) })
 }
 
 // short is a machine's name without its domain, as an app gives it.
@@ -416,7 +438,7 @@ func short(host string) string {
 	return name
 }
 
-func (r *Registry) earliest(board string, on func(host string) bool) (Owner, bool) {
+func (r *Registry) drawer(board string, on func(host string) bool) (Owner, bool) {
 	if board == "" {
 		return Owner{}, false
 	}
@@ -427,7 +449,7 @@ func (r *Registry) earliest(board string, on func(host string) bool) (Owner, boo
 		if c.identity == "" || !c.serves["browser.call"] || !c.boards[board] || !on(c.host) {
 			continue
 		}
-		if best == nil || c.attachedAt < best.attachedAt {
+		if best == nil || cmp.Or(byFocus(board, c, best), cmp.Compare(c.attachedAt, best.attachedAt)) < 0 {
 			best = c
 		}
 	}
