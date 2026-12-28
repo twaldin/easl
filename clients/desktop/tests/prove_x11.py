@@ -14020,8 +14020,8 @@ def browser_drawer(endpoint, board, ids, *, handoff_tile=None):
                                 f"missing private browser subscriptions: {req}")
                         stream = f"str_{len(streams) + 1}"
                         state = streams[stream] = SimpleNamespace(
-                            sent=0, ack=-1, input=0, scrolls=0, wheels=0, first_gesture=None, declined=None,
-                            handoff=params["id"] == handoff_tile, stopped=False)
+                            sent=0, ack=-1, asked_for_two=False, input=0, scrolls=0, wheels=0, first_gesture=None,
+                            declined=None, handoff=params["id"] == handoff_tile, stopped=False)
                         result = dict(stream=stream, size=size, scale=1)
                         if handoff_tile is not None:
                             result["scrollGestures"] = True
@@ -14031,9 +14031,13 @@ def browser_drawer(endpoint, board, ids, *, handoff_tile=None):
                         require(not state.stopped, f"request after stop: {req}")
                         if method == "surface.ack":
                             ack = params["frame"]
-                            require(ack == state.sent == state.ack + 1, f"{stream}: unexpected frame credit {ack}")
-                            state.ack = ack
-                            repaint = ack == 0 or state.scrolls > 0
+                            if ack == state.ack == 0 and not state.asked_for_two:
+                                # The app would take two frames at once. This is an older host, which draws one.
+                                state.asked_for_two = True
+                            else:
+                                require(ack == state.sent == state.ack + 1, f"{stream}: unexpected frame credit {ack}")
+                                state.ack = ack
+                                repaint = ack == 0 or state.scrolls > 0
                         elif method == "surface.input":
                             for event in params["events"]:
                                 seq = event["seq"]
@@ -14266,7 +14270,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 def ack(stream, last):
                     def credited():
                         frames = [params["frame"] for params, _ in seen("surface.ack", stream)]
-                        require(frames == list(range(last + 1)), f"{stream} frame credits: {frames}")
+                        require(frames == [0, *range(last + 1)], f"{stream} frame credits: {frames}")
                         return frames
 
                     return until(f"ack through {last}", proc, credited, interval=.002)
