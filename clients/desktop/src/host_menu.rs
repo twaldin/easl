@@ -112,7 +112,7 @@ impl Viewer {
         add.key = self.shortcuts.display(Action::OpenRemote).map(Into::into);
 
         rows.rule();
-        if !matches!(self.availability, Availability::Live | Availability::EmptyHost | Availability::Switching) && self.live.is_some() {
+        if (self.late || !matches!(self.availability, Availability::Live | Availability::EmptyHost | Availability::Switching)) && self.live.is_some() {
             rows.call("Reconnect", |viewer, window, cx| viewer.connect(window, cx)).key = Some("R".into());
         }
         if let Some(host) = host {

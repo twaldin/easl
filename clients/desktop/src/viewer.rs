@@ -296,6 +296,8 @@ pub(crate) struct Viewer {
     miniatures: Miniatures,
     kept: KeptTiles,
     availability: Availability,
+    /// The host has not answered the link for a while.
+    late: bool,
     live: Option<Follower>,
     terminals: Terminals,
     images: Images,
@@ -718,6 +720,7 @@ impl Viewer {
             point: point_at::PointAt::default(),
             kept: KeptTiles::default(),
             availability: Availability::Connecting,
+            late: false,
             live: None,
             terminals: Terminals::default(),
             images: Images::default(),
@@ -2434,6 +2437,7 @@ impl Viewer {
         };
         live.set_viewer(self.composer.viewer());
         self.availability = Availability::Connecting;
+        self.late = false;
         // Closes the last link's updates, which ends its worker; the next link waits for that.
         self.updates = None;
         let (receive, host, answers, worker) = live.connect(self.target.clone());
@@ -2481,6 +2485,11 @@ impl Viewer {
                             }
                             return;
                         }
+                        if let BoardUpdate::Late(late) = update {
+                            viewer.late = late;
+                            cx.notify();
+                            return;
+                        }
                         if matches!(viewer.availability, Availability::Switching)
                             && !matches!(
                                 &update,
@@ -2504,7 +2513,7 @@ impl Viewer {
                                 return;
                             }
                             BoardUpdate::Sample(scene) => viewer.install_board_sample(scene, window, cx),
-                            BoardUpdate::AttentionSample(_) => return,
+                            BoardUpdate::AttentionSample(_) | BoardUpdate::Late(_) => return,
                             BoardUpdate::Revalidated => viewer.revalidate_board(),
                             BoardUpdate::Closed => {
                                 viewer.forget_active_notifications();
@@ -6119,6 +6128,8 @@ impl Render for Viewer {
         self.feed_go_to(window, cx);
         let (label, status_color) = if self.board_tabs.reconnecting() {
             ("Reconnecting… · R: Retry now", STALE)
+        } else if self.late && matches!(self.availability, Availability::Live) {
+            ("Waiting for the host…", STALE)
         } else {
             self.availability.badge(self.scene.as_ref())
         };

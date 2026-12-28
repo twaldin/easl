@@ -1140,6 +1140,7 @@ impl Viewer {
             live.retire(old);
         }
         self.live = Some(live);
+        self.late = false;
         self.link += 1;
         self.host = Some(host);
         self.answers = Some(answers);

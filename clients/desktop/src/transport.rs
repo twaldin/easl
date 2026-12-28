@@ -436,6 +436,8 @@ pub enum BoardUpdate {
         epoch: u64,
         result: Result<EditOutcome, TransportError>,
     },
+    /// The host has not answered the link for a while, or now has.
+    Late(bool),
     /// The link failed. A [`Follower`] link's last update.
     Ended(TransportError),
     /// IDs-only composer outcomes for this viewer. Applied even while the board is closed.

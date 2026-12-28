@@ -21,6 +21,7 @@ use std::{
     future::Future,
     io,
     ops::RangeInclusive,
+    pin::pin,
     time::{Duration, Instant},
 };
 
@@ -34,6 +35,12 @@ pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 // ssh gives up on an unreachable host after 10 s; the rest is for its login and the host's first
 // reply.
 pub(super) const RELAY_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(20);
+// How long a link that stands waits for an answer. A host with too much to do can stand still for
+// seconds, and a new link would only stand in the same line, and start every terminal again. A host
+// that is gone ends its link itself: the socket closes, or ssh gives up after 30 s.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an answer can take before the viewer says that it waits for one.
+const LATE: Duration = Duration::from_secs(3);
 const COALESCE: Duration = Duration::from_millis(40);
 // easld answers every request under one lock, and a large board with arrows can take tens of
 // milliseconds to read. Resting three times as long as the last read, up to a second, keeps the
@@ -1018,7 +1025,7 @@ async fn follow_stream(
                 if epoch == follow.epoch || params.get("watch").is_some_and(serde_json::Value::is_null) {
                     const ID: &str = "easl-viewer-terminal-signals";
                     let request = rpc_request(ID, "terminal.signals", params)?;
-                    match follow.rpc(&mut wire, &request, "terminal.signals", RPC_TIMEOUT, |got, _| got.rpc_result(ID).map(drop)).await {
+                    match follow.rpc(&mut wire, &request, "terminal.signals", ANSWER_TIMEOUT, |got, _| got.rpc_result(ID).map(drop)).await {
                         Ok(()) => {}
                         Err(TransportError::Server { message, .. }) => supported = !message.starts_with("unknown method "),
                         Err(error) => return Err(error),
@@ -1566,7 +1573,8 @@ impl Follow<'_> {
         decode: impl FnOnce(Reply<'_>, &str) -> Result<T, TransportError>,
     ) -> Result<T, TransportError> {
         let deadline = Instant::now() + timeout;
-        before_deadline(deadline, action, async {
+        let updates = self.updates;
+        let mut answer = pin!(before_deadline(deadline, action, async {
             let mut rest = request;
             while !rest.is_empty() {
                 let sent = wire
@@ -1592,8 +1600,18 @@ impl Follow<'_> {
                     Message::Event(event) => self.event(event).await,
                 }
             }
-        })
-        .await
+        }));
+        let in_time = future::or(async { Some(answer.as_mut().await) }, async {
+            Timer::after(LATE).await;
+            None
+        });
+        if let Some(answer) = in_time.await {
+            return answer;
+        }
+        let _ = updates.send(BoardUpdate::Late(true)).await;
+        let answer = answer.await;
+        let _ = updates.send(BoardUpdate::Late(false)).await;
+        answer
     }
 
     async fn board_write<T>(
@@ -1609,7 +1627,7 @@ impl Follow<'_> {
                 wire,
                 request,
                 action,
-                RPC_TIMEOUT,
+                ANSWER_TIMEOUT,
                 &mut pending.written,
                 decode,
             )
@@ -1659,7 +1677,7 @@ impl Follow<'_> {
                 wire,
                 &request,
                 "object.update",
-                RPC_TIMEOUT,
+                ANSWER_TIMEOUT,
                 &mut submission.reply.written,
                 |reply, _| decode_answered(reply, &submission.write),
             )
@@ -1724,7 +1742,7 @@ impl Follow<'_> {
         let request = seen_request(&seen, scope)?;
         let scoped = scope.is_some();
         let outcome = self
-            .exchange(wire, &request, "view.seen", RPC_TIMEOUT, &mut pending.written, |reply, _| {
+            .exchange(wire, &request, "view.seen", ANSWER_TIMEOUT, &mut pending.written, |reply, _| {
                 #[derive(Deserialize)]
                 struct Acknowledged {
                     cleared: bool,
@@ -1804,7 +1822,7 @@ impl Follow<'_> {
                 wire,
                 &request,
                 method,
-                RPC_TIMEOUT,
+                ANSWER_TIMEOUT,
                 &mut written,
                 |reply, _| decode_edit(reply, &edit),
             )
@@ -1865,7 +1883,7 @@ impl Follow<'_> {
                 written = false;
                 let request = stack_request(edit, board, opening, layer)?;
                 self.exchange(
-                    wire, &request, "object.update", RPC_TIMEOUT, &mut written,
+                    wire, &request, "object.update", ANSWER_TIMEOUT, &mut written,
                     |reply, _| decode_stack(reply, layer),
                 ).await?;
                 applied = true;
@@ -1952,7 +1970,7 @@ impl Follow<'_> {
         // A switch waits its turn, so the listing can be lent out to the exchange.
         let mut listing = self.listing.take();
         let mut snapshot = self
-            .rpc(wire, &get, "board.get", RPC_TIMEOUT, |reply, board| {
+            .rpc(wire, &get, "board.get", ANSWER_TIMEOUT, |reply, board| {
                 decode_changes(reply, board, &mut listing)
             })
             .await;
@@ -2089,7 +2107,7 @@ impl Follow<'_> {
         discover: bool,
     ) -> Result<BoardListing, TransportError> {
         let list = request(LIST_ID, "board.list", None, None)?;
-        self.rpc(wire, &list, "board.list", RPC_TIMEOUT, |reply, _| {
+        self.rpc(wire, &list, "board.list", ANSWER_TIMEOUT, |reply, _| {
             decode_boards(reply, discover)
         })
         .await
@@ -2128,7 +2146,7 @@ impl Follow<'_> {
         let end_line = range.filter(|range| range.start() != range.end()).map(|range| *range.end());
         let request = rpc_request(CODE_LOCATION_ID, method, Params { board, opening, path: &path, line, end_line })?;
         match self
-            .rpc(wire, &request, method, RPC_TIMEOUT, |reply, _| {
+            .rpc(wire, &request, method, ANSWER_TIMEOUT, |reply, _| {
                 #[derive(Deserialize)]
                 struct Location {
                     path: Option<String>,
@@ -2169,7 +2187,7 @@ impl Follow<'_> {
             return Ok(Err(TransportError::Unsent));
         }
         let request = note_request(NOTE_ID, id, Some(board))?;
-        let read = self.rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
+        let read = self.rpc(wire, &request, "object.get", ANSWER_TIMEOUT, |got, _| {
             decode_clipboard_object(got, id, rev)
         }).await?;
         Ok(if epoch == self.epoch { read } else { Err(TransportError::Unsent) })
@@ -2191,7 +2209,7 @@ impl Follow<'_> {
         }
         let request = note_request(NOTE_ID, id, Some(board))?;
         let read = match self
-            .rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
+            .rpc(wire, &request, "object.get", ANSWER_TIMEOUT, |got, _| {
                 decode_note(got, NOTE_ID, id)
             })
             .await?
@@ -2235,7 +2253,7 @@ impl Follow<'_> {
         let method = "tray.render";
         let request = rpc_request(MENTIONS_ID, method, Params { board, staged, caller })?;
         let read = match self
-            .rpc(wire, &request, method, RPC_TIMEOUT, |reply, _| {
+            .rpc(wire, &request, method, ANSWER_TIMEOUT, |reply, _| {
                 #[derive(Deserialize)]
                 struct Rendered {
                     context: String,
@@ -2274,7 +2292,7 @@ impl Follow<'_> {
         }
         let request = note_request(NOTE_ID, id, None)?;
         let note = match self
-            .rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
+            .rpc(wire, &request, "object.get", ANSWER_TIMEOUT, |got, _| {
                 decode_note(got, NOTE_ID, id)
             })
             .await?
@@ -2298,7 +2316,7 @@ impl Follow<'_> {
     ) -> Result<Result<(), TransportError>, TransportError> {
         let list = request(LIST_ID, "board.list", None, None)?;
         match self
-            .rpc(wire, &list, "board.list", RPC_TIMEOUT, decode_alone)
+            .rpc(wire, &list, "board.list", ANSWER_TIMEOUT, decode_alone)
             .await
         {
             Ok(true) => Ok(Ok(())),
