@@ -405,7 +405,11 @@ impl Viewer {
                 board.link.reopened();
             }
             board.live = live;
-            board.link.set_focused(calls.window_active && tab.shown && live);
+            // A link that comes back is not the user who comes back.
+            let there = calls.window_active && tab.shown;
+            if live || !there {
+                board.link.set_focused(there);
+            }
         }
         if kept != calls.boards.len() {
             let open: Vec<_> = self.board_tabs.open_tabs().map(|tab| tab.key).collect();

@@ -1,9 +1,10 @@
 //! Which machine draws a browser tile: what its menu lists, and how its page goes to another one. The page
 //! goes on there at the address where it is, with the sign-ins of that machine.
 
+use super::board_tabs::BoardKey;
 use super::menu::Rows;
 use super::{Availability, Viewer, editable, short_line};
-use easl_desktop::{BoardObject, Drawer, ReviewChange, TransportError};
+use easl_desktop::{BoardObject, Drawer, ReviewChange, PageLook, TransportError};
 use gpui::{Context, SharedString, Window};
 use serde_json::json;
 use smol::future;
@@ -19,9 +20,16 @@ const MOVING: &str = "Moving the page…";
 /// form is filled in, or there is something in its fields, which may have been there from the start.
 pub(super) const LEFT: &str = r#"(() => {
   if (window.opener && !window.opener.closed) return 'opener';
-  const fields = [...document.querySelectorAll('input:not([type=range], [type=color]), textarea')]
-    .filter((field) => field.getClientRects().length);
-  if (fields.some((field) => field.value !== field.defaultValue || field.checked !== field.defaultChecked)) return 'changed';
+  const shown = (fields) => [...document.querySelectorAll(fields)].filter((field) => field.getClientRects().length);
+  const fields = shown('input:not([type=range], [type=color]), textarea');
+  const chosen = (field) => {
+    if (field.multiple) return [...field.options].some((option) => option.selected !== option.defaultSelected);
+    const first = [...field.options].findLast((option) => option.defaultSelected)
+      ?? (field.size > 1 ? null : field.querySelector('option:not(:disabled)'));
+    return (field.selectedOptions[0] ?? null) !== first;
+  };
+  if (fields.some((field) => field.value !== field.defaultValue || field.checked !== field.defaultChecked)
+    || shown('select:enabled').some(chosen)) return 'changed';
   const at = document.activeElement;
   const holds = at && (at.tagName === 'IFRAME' || at.isContentEditable && at.textContent.trim())
     || fields.some((field) => field.value && !/^(checkbox|radio|submit|button|reset|image)$/.test(field.type));
@@ -36,21 +44,25 @@ pub(super) struct Machine {
     pub(super) host: String,
 }
 
-/// What the machine that draws a page says of it.
-#[derive(Default)]
-pub(super) struct Seen {
-    /// Where it is. None: the machine did not say.
-    pub(super) url: Option<String>,
-    /// What [`LEFT`] found.
-    pub(super) left: Option<String>,
-    /// A window that it opened is still there.
-    pub(super) opened: bool,
+/// A tile that the user moves, as it was when they chose where.
+struct Moved {
+    on: Shown,
+    was: BoardObject,
+    to: Machine,
+}
+
+/// The board that the window shows, in its tab and since it was opened.
+#[derive(PartialEq)]
+struct Shown {
+    tab: Option<BoardKey>,
+    board: String,
+    opening: Option<String>,
 }
 
 /// This app, as the tiles name it.
 pub(super) struct Own {
     pub(super) machine: Machine,
-    /// It has a browser, and a name that lasts.
+    /// It has a browser and a name that lasts, and the board's host reaches it.
     pub(super) draws: bool,
 }
 
@@ -60,7 +72,7 @@ pub(super) struct Own {
 pub(super) fn machines(object: &BoardObject, own: Option<&Own>, drawers: Option<&[Drawer]>, local: bool) -> Vec<(String, Machine, bool)> {
     let Some(page) = object.page.as_deref() else { return Vec::new() };
     let now = object.drawing_machine.as_deref();
-    let file = page.url.starts_with("file:");
+    let file = is_file(&page.url);
     let mut listed = Vec::new();
     if let Some(own) = own.filter(|own| now == Some(&own.machine.id) || own.draws && (!file || local)) {
         listed.push(("This Computer".to_owned(), own.machine.clone(), now == Some(&own.machine.id)));
@@ -92,6 +104,10 @@ pub(super) fn machines(object: &BoardObject, own: Option<&Own>, drawers: Option<
     listed
 }
 
+fn is_file(url: &str) -> bool {
+    url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+}
+
 /// The items of the menu of the tile `id` for its `machines`.
 pub(super) fn rows(id: &str, machines: Vec<(String, Machine, bool)>) -> Rows {
     let mut rows = Rows::default();
@@ -103,7 +119,7 @@ pub(super) fn rows(id: &str, machines: Vec<(String, Machine, bool)>) -> Rows {
 }
 
 /// What the user is asked before a page moves that `seen` says would lose something. `typed`: they typed into it here.
-fn question(seen: &Seen, typed: bool) -> Option<&'static str> {
+fn question(seen: &PageLook, typed: bool) -> Option<&'static str> {
     match seen.left.as_deref() {
         _ if seen.opened => Some("The sign-in in its other window will be lost."),
         Some("opener") => Some("The sign-in in this window will be lost."),
@@ -115,13 +131,13 @@ fn question(seen: &Seen, typed: bool) -> Option<&'static str> {
 
 /// What the machine that draws a page said of it, or none where it did not say: the page then goes on at the
 /// last address that the board has. An error is a reason to leave the page where it is.
-pub(super) fn heard(answer: Option<Result<Seen, TransportError>>) -> Result<Seen, SharedString> {
+pub(super) fn heard(answer: Option<Result<PageLook, TransportError>>) -> Result<PageLook, SharedString> {
     match answer {
         Some(Ok(seen)) => Ok(seen),
         Some(Err(TransportError::Server { code, message })) if code != "unavailable" => {
             Err(format!("Not moved: {}", short_line(&message)).into())
         }
-        Some(Err(_)) | None => Ok(Seen::default()),
+        Some(Err(_)) | None => Ok(PageLook::default()),
     }
 }
 
@@ -143,7 +159,9 @@ impl Viewer {
             return;
         }
         let was = object.clone();
-        let look = cx.background_executor().spawn(self.browsers.look(object));
+        let Some(on) = self.shown() else { return };
+        let look = cx.background_executor().spawn(self.browsers.look(&was, on.opening.as_deref()));
+        let moved = Moved { on, was, to };
         cx.spawn_in(window, async move |viewer, cx| {
             let slow = async {
                 cx.background_executor().timer(PATIENCE).await;
@@ -156,22 +174,35 @@ impl Viewer {
             let mut seen = future::or(look, slow).await;
             let asked = viewer.update_in(cx, |viewer, window, cx| {
                 viewer.end_moving(cx);
-                let detail = question(seen.as_ref().ok()?, viewer.browsers.typed_into(&was.id))?;
-                let here = viewer.browsers.own().is_some_and(|own| own.machine == to);
-                let place = if here { "this computer".into() } else { short_line(&to.host) };
-                Some(viewer.ask_first(format!("Move this page to {place}?"), detail, "Move", window, cx))
+                viewer.still(&moved)?;
+                let Some(detail) = seen.as_ref().ok().and_then(|seen| question(seen, viewer.browsers.typed_into(&moved.was.id))) else {
+                    return Ok(None);
+                };
+                let here = viewer.browsers.own().is_some_and(|own| own.machine == moved.to);
+                let place = if here { "this computer".into() } else { short_line(&moved.to.host) };
+                Ok(Some(viewer.ask_first(format!("Move this page to {place}?"), detail, "Move", window, cx)))
             });
             let Ok(asked) = asked else { return };
-            if let Some(answer) = asked {
-                if answer.recv().await.is_err() {
-                    return;
+            match asked {
+                Ok(None) => {}
+                Ok(Some(answer)) => {
+                    if answer.recv().await.is_err() {
+                        return;
+                    }
+                    // The page may have gone on while the question was there.
+                    let look = viewer.update(cx, |viewer, _| {
+                        viewer.still(&moved).map(|tile| viewer.browsers.look(tile, moved.on.opening.as_deref()))
+                    });
+                    let Ok(look) = look else { return };
+                    seen = match look {
+                        Ok(look) => cx.background_executor().spawn(look).await,
+                        Err(notice) => Err(notice),
+                    };
                 }
-                // The page may have gone on while the question was there.
-                let Ok(look) = viewer.update(cx, |viewer, _| viewer.browsers.look(&was)) else { return };
-                seen = cx.background_executor().spawn(look).await;
+                Err(notice) => seen = Err(notice),
             }
             let _ = viewer.update(cx, |viewer, cx| {
-                if let Err(notice) = seen.and_then(|seen| viewer.move_page(&was, &to, seen)) {
+                if let Err(notice) = seen.and_then(|seen| viewer.move_page(&moved, seen)) {
                     viewer.edits.notice = Some(notice);
                 }
                 cx.notify();
@@ -186,12 +217,19 @@ impl Viewer {
         }
     }
 
-    /// Writes where the page of `was` goes on, if it is still the tile that the user moved. `was` is the tile as
-    /// it was then, and `seen` where its page is.
-    fn move_page(&mut self, was: &BoardObject, to: &Machine, seen: Seen) -> Result<(), SharedString> {
+    fn shown(&self) -> Option<Shown> {
+        let scene = self.scene.as_ref()?;
+        Some(Shown { tab: self.board_tabs.active_key().cloned(), board: scene.board.clone(), opening: scene.opening.clone() })
+    }
+
+    /// The tile as it is now, if the user can still move it as they chose to.
+    fn still(&self, Moved { on, was, to }: &Moved) -> Result<&BoardObject, SharedString> {
         // Whatever the user has opened over the board by now.
         let Some(scene) = editable(&self.availability, &self.scene) else { return Err("Not moved: the board is not connected.".into()) };
-        let Some((object, page)) = scene.object(&was.id).and_then(|object| Some((object, object.page.as_deref()?))) else {
+        if self.shown().as_ref() != Some(on) {
+            return Err("Not moved: the board changed meanwhile.".into());
+        }
+        let Some(object) = scene.object(&was.id).filter(|object| object.page.is_some()) else {
             return Err("Not moved: the tile is gone.".into());
         };
         // Someone moved it, or sent it elsewhere.
@@ -201,9 +239,20 @@ impl Viewer {
         if !self.browsers.reaches(&to.id) {
             return Err(format!("Not moved: {} is offline.", short_line(&to.host)).into());
         }
-        let url = seen.url.filter(|url| !url.is_empty()).unwrap_or_else(|| page.url.clone());
-        self.browsers.forget_trouble(&was.id);
-        self.edits.queue_draws(object, ReviewChange::Draws { machine: json!({"id": to.id, "host": to.host}), url });
+        Ok(object)
+    }
+
+    /// Writes where the page goes on, if it is still the one that the user moved. `seen` is where it is.
+    fn move_page(&mut self, moved: &Moved, seen: PageLook) -> Result<(), SharedString> {
+        let object = self.still(moved)?.clone();
+        let to = &moved.to;
+        let saved = || object.page.as_ref().map(|page| page.url.clone()).unwrap_or_default();
+        let url = seen.url.filter(|url| !url.is_empty()).unwrap_or_else(saved);
+        if is_file(&url) && !(self.connection.local() && self.browsers.own().is_some_and(|own| own.machine.id == to.id)) {
+            return Err(format!("Not moved: {} does not have the file.", short_line(&to.host)).into());
+        }
+        self.edits.queue_draws(&object, ReviewChange::Draws { machine: json!({"id": to.id, "host": to.host}), url });
+        self.browsers.forget_trouble(&moved.was.id);
         self.drain_edits();
         Ok(())
     }
@@ -213,7 +262,7 @@ impl Viewer {
     pub(super) fn can_draw_here(&self, object: &BoardObject) -> bool {
         matches!(self.availability, Availability::Live)
             && self.browsers.own().is_some_and(|own| own.draws && object.drawing_machine.as_deref() != Some(&own.machine.id))
-            && (self.connection.local() || !object.page.as_deref().is_some_and(|page| page.url.starts_with("file:")))
+            && (self.connection.local() || !object.page.as_deref().is_some_and(|page| is_file(&page.url)))
     }
 }
 
@@ -264,16 +313,17 @@ mod tests {
         assert_eq!(listed(None, WEB, None, Some(&twins), false), ["studio · first1", "studio · other2"]);
         // No other machine has the file.
         assert_eq!(listed(studio, "file:///a.html", Some(&own(true)), Some(&attached), false), ["✓ studio"]);
+        assert_eq!(listed(studio, "FILE:///a.html", Some(&own(true)), Some(&attached), false), ["✓ studio"]);
         assert_eq!(listed(studio, "file:///a.html", Some(&own(true)), Some(&attached), true), ["This Computer", "✓ studio"]);
     }
 
     #[test]
     fn a_move_asks_only_where_it_loses_something() {
-        let asks = |left: &str, opened, typed| question(&Seen { url: None, left: Some(left.into()), opened }, typed).is_some();
+        let asks = |left: &str, opened, typed| question(&PageLook { url: None, left: Some(left.into()), opened }, typed).is_some();
         assert!(!asks("", false, false) && !asks("", false, true), "a page with nothing in it");
         assert!(asks("changed", false, false) && asks("opener", false, false) && asks("", true, false));
         assert!(asks("holds", false, true) && !asks("holds", false, false), "a field that the page came with was taken for the user's");
-        assert!(question(&Seen::default(), true).is_none(), "a machine that does not answer has nothing to lose any more");
+        assert!(question(&PageLook::default(), true).is_none(), "a machine that does not answer has nothing to lose any more");
     }
 
     #[test]
@@ -287,7 +337,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_page_goes_on_where_it_is_unless_it_was_moved_meanwhile_or_the_machine_is_gone() {
+    fn a_page_goes_on_where_it_is_unless_its_tile_its_board_or_the_machine_changed_meanwhile() {
         use super::super::browser_tiles::tests::with_page;
         use easl_desktop::{EditAction, EditOutcome, Scene};
 
@@ -304,15 +354,19 @@ mod tests {
                     viewer.scene.as_ref().unwrap().object("obj_page").unwrap().clone()
                 };
                 let on = |machine: &str, url: &str| json!({"url": url, "drawingMachine": {"id": machine, "host": machine}});
-                let seen = |url: Option<&str>| Seen { url: url.map(str::to_owned), ..Seen::default() };
+                let seen = |url: Option<&str>| PageLook { url: url.map(str::to_owned), ..PageLook::default() };
                 viewer.browsers.drawers(vec![drawer("mch_studio", "cli_a", "studio")], window);
 
                 let was = show(viewer, on("mch_attic", "https://example.com/saved"));
+                let moves = |on: Shown, viewer: &mut Viewer, to: &Machine, url: Option<&str>| {
+                    viewer.move_page(&Moved { on, was: was.clone(), to: to.clone() }, seen(url))
+                };
+                let here = |viewer: &Viewer| viewer.shown().unwrap();
                 for (now, goes) in [(Some("https://example.com/now"), "https://example.com/now"), (None, "https://example.com/saved"), (Some(""), "https://example.com/saved")] {
                     viewer.edits = Default::default();
                     let scene = scene(on("mch_attic", "https://example.com/saved"));
                     let _ = viewer.edits.author(scene.epoch, EditAction::Delete { id: "obj_other".into() });
-                    viewer.move_page(&was, &studio, seen(now)).unwrap();
+                    moves(here(viewer), viewer, &studio, now).unwrap();
                     viewer.edits.finish(Ok(EditOutcome::Updated));
                     let sent = viewer.edits.next_queued_edit(&scene).unwrap();
                     let EditAction::Review { rev: 7, change: ReviewChange::Draws { machine, url }, .. } = sent.action else {
@@ -323,15 +377,23 @@ mod tests {
 
                 viewer.edits = Default::default();
                 let gone = Machine { id: "mch_gone".into(), host: "attic".into() };
-                assert_eq!(viewer.move_page(&was, &gone, seen(None)).unwrap_err(), "Not moved: attic is offline.");
+                assert_eq!(moves(here(viewer), viewer, &gone, None).unwrap_err(), "Not moved: attic is offline.");
+                let tab = Some(BoardKey::new(easl_desktop::Link::Socket("/other".into()), "brd_page".into()));
+                for elsewhere in [
+                    Shown { board: "brd_other".into(), ..here(viewer) }, Shown { opening: Some("opn_0".into()), ..here(viewer) },
+                    Shown { tab, ..here(viewer) },
+                ] {
+                    assert_eq!(moves(elsewhere, viewer, &studio, None).unwrap_err(), "Not moved: the board changed meanwhile.");
+                }
+                assert_eq!(moves(here(viewer), viewer, &studio, Some("File:///etc/hosts")).unwrap_err(), "Not moved: studio does not have the file.");
                 show(viewer, on("mch_laptop", "https://example.com/saved"));
-                assert_eq!(viewer.move_page(&was, &studio, seen(None)).unwrap_err(), "Not moved: the page changed meanwhile.");
+                assert_eq!(moves(here(viewer), viewer, &studio, None).unwrap_err(), "Not moved: the page changed meanwhile.");
                 let mut sent = on("mch_attic", "https://example.com/asked");
                 sent["urlIntent"] = json!({"url": "https://example.com/asked", "rev": 8, "actor": {"kind": "user"}});
                 show(viewer, sent);
-                assert_eq!(viewer.move_page(&was, &studio, seen(None)).unwrap_err(), "Not moved: the page changed meanwhile.");
+                assert_eq!(moves(here(viewer), viewer, &studio, None).unwrap_err(), "Not moved: the page changed meanwhile.");
                 viewer.scene.as_mut().unwrap().objects.clear();
-                assert_eq!(viewer.move_page(&was, &studio, seen(None)).unwrap_err(), "Not moved: the tile is gone.");
+                assert_eq!(moves(here(viewer), viewer, &studio, None).unwrap_err(), "Not moved: the tile is gone.");
                 assert!(!viewer.edits.busy(), "a refused move was written");
             }).unwrap();
         });

@@ -3,6 +3,7 @@ package router
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -410,5 +411,47 @@ func TestInvalidPageReportDoesNotCommitItsURL(t *testing.T) {
 	object := f.result("object.get", map[string]any{"id": page})["object"].(map[string]any)
 	if object["props"].(map[string]any)["url"] != "https://example.com/" || object["rev"] != 1.0 {
 		t.Fatalf("invalid report changed the page: %v", object)
+	}
+}
+
+// A board restored from another's file holds its tiles at the same ids. What the page of one is asked must
+// not be answered by the page of the other, whichever board sorts first.
+func TestABrowserCallGoesToTheTileOnTheBoardItNames(t *testing.T) {
+	f := newFixture(t)
+	own := f.board.ID()
+	machine := map[string]any{"id": "mch_home", "host": "home"}
+	id := f.result("object.create", map[string]any{
+		"type": "browser", "props": map[string]any{"url": "https://example.com/", "drawingMachine": machine}, "frame": browserFrame(),
+	})["object"].(map[string]any)["id"].(string)
+	root := filepath.Join(t.TempDir(), "restored")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	copied := f.restored(root, f.questionOn(own, id), "")
+	f.result("board.open", map[string]any{"root": root})
+	apps := map[string]*scriptedClient{}
+	for _, board := range []string{own, copied} {
+		app := &scriptedClient{router: f.router, replies: []map[string]any{{"ok": true, "result": map[string]any{"url": "https://" + board}}}}
+		if reply := f.as(app, "client.attach", map[string]any{
+			"version": float64(api.SchemaVersion), "schema": api.SchemaHash, "identity": "mch_home", "host": "home",
+			"serves": []any{"browser.call"}, "boards": []any{board},
+		}); reply["ok"] != true {
+			t.Fatalf("client.attach: %v", reply)
+		}
+		apps[board] = app
+	}
+	ask := func(board, opening string) map[string]any {
+		return map[string]any{"id": id, "board": board, "opening": opening, "method": "browser.url.get", "params": map[string]any{}}
+	}
+	for _, board := range []string{own, copied} {
+		if got := f.result("browser.call", ask(board, f.openOn(board))); got["url"] != "https://"+board {
+			t.Fatalf("the page on %s answered %v", board, got)
+		}
+		if _, named := apps[board].asked[0]["params"].(map[string]any)["board"]; named {
+			t.Fatalf("an older app was sent a param that it does not know: %v", apps[board].asked)
+		}
+	}
+	if code, message := errorOf(f.call("browser.call", ask(own, "opn_before"))); code != "conflict" {
+		t.Fatalf("a call for an earlier opening: %s: %s", code, message)
 	}
 }

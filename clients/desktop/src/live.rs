@@ -38,7 +38,7 @@ pub(super) const RELAY_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(20);
 // How long a link that stands waits for an answer. A host with too much to do can stand still for
 // seconds, and a new link would only stand in the same line, and start every terminal again. A host
 // that is gone ends its link itself: the socket closes, or ssh gives up after 30 s.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an answer can take before the viewer says that it waits for one.
 const LATE: Duration = Duration::from_secs(3);
 const COALESCE: Duration = Duration::from_millis(40);
@@ -1094,37 +1094,61 @@ pub async fn browser_call(
     }
 }
 
-/// Where the page of `tile` is now, as the app that draws it says, and what `script` finds in it, if its
-/// scripts answer. Over a connection of its own, which closes when this is dropped: an app that does not
-/// answer would hold back every other request.
+/// What the app that draws a page says of it.
+#[cfg(feature = "viewer")]
+#[derive(Debug, Default)]
+pub struct PageLook {
+    /// Its address, if that is known to have loaded: any other may hold a sign-in code that nobody took.
+    pub url: Option<String>,
+    /// What the script that was asked for found, if the page's scripts answer.
+    pub left: Option<String>,
+    /// A window that it opened is still there.
+    pub opened: bool,
+}
+
+/// Asks the app that draws the page of `tile` about it, and runs `script` in it. Over a connection of its own, which
+/// closes when this is dropped: an app that does not answer would hold back every other request.
 #[cfg(feature = "viewer")]
 pub async fn browser_look(
-    link: &Link, tile: &str, script: &str,
-) -> Result<(String, Option<serde_json::Value>), TransportError> {
+    link: &Link, board: &str, opening: Option<&str>, tile: &str, script: &str,
+) -> Result<PageLook, TransportError> {
     use serde_json::json;
-    let at = page_request(tile, "browser.url.get", json!({}))?;
-    let find = page_request(tile, "browser.eval", json!({"script": script}))?;
     async fn look(
-        stream: impl AsyncRead + AsyncWrite + Unpin, at: &[u8], find: &[u8],
-    ) -> Result<(String, Option<serde_json::Value>), TransportError> {
+        stream: impl AsyncRead + AsyncWrite + Unpin, tile: &str, scope: &[(&str, &str)], script: &str,
+    ) -> Result<PageLook, TransportError> {
         let mut wire = Wire::new(stream);
-        let url = located(browser_rpc(&mut wire, at).await??)?;
+        let ask = |scope: &[_], method, params| page_request(tile, scope, method, params);
+        let at = |scope: &[_]| ask(scope, "browser.url.get", json!({}));
+        let (page, scope) = match browser_rpc(&mut wire, &at(scope)?).await? {
+            // An older host takes the first tile of that id on any board, so the address may be of another.
+            Err(TransportError::Server { code, .. }) if code == "invalid_params" => {
+                (browser_rpc(&mut wire, &at(&[])?).await??, &[][..])
+            }
+            page => (page?, scope),
+        };
+        let find = ask(scope, "browser.eval", json!({"script": script}))?;
         let found = future::or(
-            async { browser_rpc(&mut wire, find).await.ok()?.ok()?.get_mut("value").map(serde_json::Value::take) },
+            async { browser_rpc(&mut wire, &find).await.ok()?.ok() },
             async {
                 Timer::after(SCRIPT_TIMEOUT).await;
                 None
             },
         ).await;
-        Ok((url, found))
+        Ok(PageLook {
+            url: page["url"].as_str().filter(|_| !scope.is_empty() && page["loaded"] == true).map(str::to_owned),
+            left: found.and_then(|found| found["value"].as_str().map(str::to_owned)),
+            opened: page["popups"] == true,
+        })
     }
+    let mut scope = vec![("board", board)];
+    scope.extend(opening.map(|opening| ("opening", opening)));
     match link {
         #[cfg(unix)]
-        Link::Socket(socket) => look(open_socket(socket, RPC_TIMEOUT).await?, &at, &find).await,
+        Link::Socket(socket) => look(open_socket(socket, RPC_TIMEOUT).await?, tile, &scope, script).await,
         Link::Relay(relay) => {
             let mut seen = Err(TransportError::Unconfirmed);
             relay.run(async |pipe| {
-                seen = look(pipe, &at, &find).await;
+                seen = look(pipe, tile, &scope, script).await;
                 Ok(())
             }).await?;
             seen
@@ -1150,17 +1174,18 @@ fn browser_request(tile: &str, command: BrowserCommand) -> Result<Vec<u8>, Trans
         BrowserCommand::Forward => ("browser.forward", json!({})),
         BrowserCommand::Reload => ("browser.reload", json!({})),
     };
-    page_request(tile, method, params)
+    page_request(tile, &[], method, params)
 }
 
 #[cfg(feature = "viewer")]
-fn page_request(tile: &str, method: &str, params: serde_json::Value) -> Result<Vec<u8>, TransportError> {
-    let mut line = serde_json::to_vec(&serde_json::json!({
-        "id": BROWSER_ID, "method": "browser.call",
-        "params": {"id": tile, "method": method, "params": params}
-    })).map_err(TransportError::Json)?;
-    line.push(b'\n');
-    Ok(line)
+fn page_request(
+    tile: &str, scope: &[(&str, &str)], method: &str, params: serde_json::Value,
+) -> Result<Vec<u8>, TransportError> {
+    let mut call = serde_json::json!({"id": tile, "method": method, "params": params});
+    for &(key, value) in scope {
+        call[key] = value.into();
+    }
+    rpc_request(BROWSER_ID, "browser.call", call)
 }
 
 #[cfg(feature = "viewer")]
@@ -2780,47 +2805,53 @@ mod tests {
 
     #[cfg(all(feature = "viewer", unix))]
     #[test]
-    fn a_look_at_a_page_tells_its_address_also_where_its_scripts_do_not_answer() {
+    fn a_look_at_a_page_names_its_board_and_tells_only_an_address_that_loaded() {
         use std::{io::{BufRead as _, Write as _}, os::unix::{fs::PermissionsExt as _, net::UnixListener}};
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("easl.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         let refusal = |code: &str| json!({"ok":false,"error":{"code":code,"message":"no"}});
-        let found = |value: Value| json!({"ok":true,"result":{"value":value}});
-        let at = json!({"ok":true,"result":{"url":"https://example.com/now"}});
+        let found = json!({"ok":true,"result":{"value":"changed"}});
+        const URL: &str = "https://example.com/now?code=1";
+        let at = |loaded: bool| json!({"ok":true,"result":{"url":URL,"loaded":loaded,"popups":loaded}});
+        // Whether each question names the board, what the host answers, and what is made of it.
+        let (on, any) = (true, false);
         for (answers, want) in [
-            (vec![at.clone(), found(json!("changed"))], Ok(Some(json!("changed")))),
-            (vec![at.clone(), refusal("invalid_params")], Ok(None)),
-            (vec![at, Value::Null], Ok(None)),
-            (vec![refusal("unavailable")], Err("unavailable")),
+            (vec![(on, at(true)), (on, found.clone())], Ok((Some(URL), Some("changed"), true))),
+            (vec![(on, at(false)), (on, found.clone())], Ok((None, Some("changed"), false))),
+            // An app from before this one says neither.
+            (vec![(on, json!({"ok":true,"result":{"url":URL}})), (on, refusal("invalid_params"))], Ok((None, None, false))),
+            (vec![(on, at(true)), (on, Value::Null)], Ok((Some(URL), None, true))),
+            // A host from before this one knows no boards here, and may mean the tile of another.
+            (vec![(on, refusal("invalid_params")), (any, at(true)), (any, found)], Ok((None, Some("changed"), true))),
+            (vec![(on, refusal("unavailable"))], Err("unavailable")),
+            (vec![(on, refusal("conflict"))], Err("conflict")),
         ] {
             let listener = listener.try_clone().unwrap();
             let host = std::thread::spawn(move || {
                 let mut peer = std::io::BufReader::new(listener.accept().unwrap().0);
                 peer.get_ref().set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-                let mut asked = Vec::new();
-                for mut answer in answers {
+                for (scoped, mut answer) in answers {
                     let mut line = String::new();
                     peer.read_line(&mut line).unwrap();
                     let request: Value = serde_json::from_str(&line).unwrap();
-                    asked.push(request["params"]["method"].as_str().unwrap().to_owned());
+                    let scope = if scoped { json!(["brd_live", "opn_1"]) } else { json!([null, null]) };
+                    assert_eq!(json!([request["params"]["board"], request["params"]["opening"]]), scope);
                     if !answer.is_null() {
                         answer["id"] = request["id"].clone();
                         peer.get_mut().write_all(format!("{answer}\n").as_bytes()).unwrap();
                     }
                 }
                 assert_eq!(peer.read_line(&mut String::new()).unwrap(), 0, "the connection outlives the look");
-                asked
             });
             let link = Link::Socket(socket.clone());
-            match (smol::block_on(browser_look(&link, "obj_page", "left()")), want) {
-                (Ok((url, value)), Ok(want)) => assert_eq!((&*url, value), ("https://example.com/now", want)),
+            match (smol::block_on(browser_look(&link, "brd_live", Some("opn_1"), "obj_page", "left()")), want) {
+                (Ok(seen), Ok(want)) => assert_eq!((seen.url.as_deref(), seen.left.as_deref(), seen.opened), want),
                 (Err(TransportError::Server { code, .. }), Err(want)) => assert_eq!(code, want),
                 (got, _) => panic!("{got:?}"),
             }
-            let asked = host.join().unwrap();
-            assert!(["browser.url.get", "browser.eval"].starts_with(&asked.iter().map(String::as_str).collect::<Vec<_>>()), "{asked:?}");
+            host.join().unwrap();
         }
     }
 

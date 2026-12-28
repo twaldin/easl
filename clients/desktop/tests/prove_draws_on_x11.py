@@ -8,6 +8,7 @@ import argparse
 from contextlib import ExitStack
 import ctypes
 import http.server
+import json
 import os
 from pathlib import Path
 import shutil
@@ -19,7 +20,8 @@ from urllib.parse import urlparse
 
 sys.dont_write_bytecode = True
 
-from prove_browser_host_x11 import Browsing, Site, quiet_enough
+from prove_browser_host_x11 import PAGES, Browsing, Site, quiet_enough
+from prove_host_ports_x11 import ask
 from prove_install_x11 import loopback
 from prove_m10_x11 import center, text_lines
 from prove_x11 import (
@@ -27,6 +29,7 @@ from prove_x11 import (
 )
 
 FAR = "studio"
+PAGES["/plan"] = "<!doctype html><title>Plan</title><h1>Plan</h1><select id=size><option>Small<option>Large</select>"
 
 
 def on_studio():
@@ -90,6 +93,15 @@ class Moving(Browsing):
             self.shot(shot)
         self.type(machine.split()[0].lower())
         self.key("Return")
+
+    def asks(self, tile, machine, about):
+        """The menu asks before it moves the page to `machine`, and a no keeps the page."""
+        drawer = self.drawer(tile)
+        self.menu(tile, machine)
+        self.reads("the question", "Move this page to", about)
+        self.key("Escape")
+        quiet_enough(self)
+        require(self.drawer(tile) == drawer, "the page moved after a no")
 
     def press_help(self, label):
         """Presses the button of a tile's notice."""
@@ -169,13 +181,41 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
         proof.passed("opened_where_the_user_is", first_attached=FAR)
 
         # Away and back by the menu, from the address where the page is.
-        proof.browse("navigate", tile, "--url", f"{site}other")
-        proof.browse("wait", tile, "--url_contains", "/other")
+        proof.browse("navigate", tile, "--url", f"{site}plan")
+        proof.browse("wait", tile, "--url_contains", "/plan")
         proof.menu(tile, FAR, "menu-here", ("This Computer",))
-        proof.drawn_by(tile, studio, "/other")
+        proof.drawn_by(tile, studio, "/plan")
         _, title = proof.bar(tile)
         proof.reads("the title names the machine", f"on {FAR}", crop=title)
+        proof.wait("the plan on the studio", lambda: require(proof.eval(tile, "document.title") == "Plan", "not there"), 20)
+        proof.eval(tile, "document.querySelector('#size').selectedIndex = 1")
+        proof.asks(tile, "This Computer", "What is filled in will be lost.")
+
+        # A window that nobody opened by hand here.
         proof.browse("navigate", tile, "--url", site)
+        proof.wait("the page with a sign-in", lambda: require(proof.eval(tile, "document.title") == "Orders", "not there"), 20)
+        proof.browse("click", tile, "--selector", "#sign")
+        popup, = proof.wait("the sign-in window", lambda: (
+            others := proof.browsers().keys() - {tile}, require(len(others) == 1, f"{others}"))[0], 20)
+        proof.key("ctrl+9")
+        quiet_enough(proof)
+        proof.asks(tile, "This Computer", "The sign-in in its other window will be lost.")
+        proof.browse("click", popup, "--selector", "#ok")
+        proof.wait("the sign-in is done", lambda: require(proof.browsers().keys() == {tile}, "its window is there"), 20)
+        proof.key("ctrl+9")
+        quiet_enough(proof)
+
+        # The address of a page that did not load may hold a sign-in code.
+        proof.browse("navigate", tile, "--url", "http://127.0.0.1:9/callback?code=secret")
+        where = dict(id=tile, board=board, method="browser.url.get", params={})
+        proof.wait("the studio's page does not load", lambda: require(
+            not (now := ask(endpoint, "browser.call", where))["loaded"]
+            and now["url"].endswith("secret"), f"{now}"), 20)
+        proof.menu(tile, "This Computer")
+        proof.drawn_by(tile, here, "/")
+        require("secret" not in json.dumps(proof.call("board.get", board=board)), "the code is on the board")
+        proof.menu(tile, FAR)
+        proof.drawn_by(tile, studio, "/")
         proof.wait("the page is back at its form", lambda: require(proof.eval(tile, "document.title") == "Orders", "not there"), 20)
         proof.emptied(tile, "#name")
         quiet_enough(proof)
@@ -208,7 +248,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
         _, title = proof.bar(tile)
         require(not any(FAR in line for line, _ in text_lines(proof.window.capture(), title)), "the title still names the studio")
         proof.shot("drawn-here")
-        proof.passed("moved_by_the_menu", asks_for_a_filled_form=True, click_and_keys_with_the_other_machine_gone=True)
+        proof.passed("moved_by_the_menu", asks_for_a_filled_form=True, asks_for_a_window=True, keeps_a_code_to_itself=True,
+                     click_and_keys_with_the_other_machine_gone=True)
 
         # Undo puts it back, and Draw Here takes it from a machine that is away.
         proof.leave()

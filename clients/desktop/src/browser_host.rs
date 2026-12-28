@@ -9,7 +9,7 @@
 use super::{
     board_tabs::BoardKey,
     browser_verbs::{self as verbs, Command, Until, is_served_here},
-    draws_on::{Machine, Own, Seen},
+    draws_on::{Machine, Own},
     surface_host::{Stream, Streams},
     web_engine::{self, Answer, Engine, Event, Fault, Lease, Page, Popup, REDRAWN, RESIZED, Told, within},
     web_page::Wheels,
@@ -20,7 +20,7 @@ use easl_desktop::browser_surface::{
     SurfaceNotice, Take,
 };
 use easl_desktop::{
-    BoardObject, CodeHost, Frame, Kind, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
+    BoardObject, CodeHost, Frame, Kind, PageLook, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
     host_ports::{Hold, HostPorts, local_port},
 };
 use image::ImageFormat;
@@ -333,14 +333,12 @@ impl BrowserHost {
     }
 
     /// Where the page of `tile` is, and what `script` finds in it. Nothing of one that is not open.
-    pub(super) async fn look(&self, board: &BoardKey, tile: &str, script: &str) -> Seen {
-        let Some(live) = self.live_page(board, tile) else { return Seen::default() };
+    pub(super) async fn look(&self, board: &BoardKey, tile: &str, script: &str) -> PageLook {
+        let Some(live) = self.live_page(board, tile) else { return PageLook::default() };
         let soon = Instant::now() + Duration::from_secs(1);
         let left = live.eval(World::Ours, None, script, Run::Copy { awaits: false }, soon).await.ok();
-        // The board does not keep the address of one that did not load either ([`Live::moved`]).
-        let url = { let state = lock(&live.state); state.failed.is_none().then(|| state.url.clone()) };
-        Seen {
-            url,
+        PageLook {
+            url: live.loaded_url(),
             left: left.and_then(|left| left.as_str().map(str::to_owned)),
             opened: !live.opened().is_empty(),
         }
@@ -1431,7 +1429,10 @@ impl Tab {
                 let title = live.eval(World::Ours, None, "document.title", Run::Copy { awaits: false }, soon).await.ok()
                     .and_then(|title| title.as_str().map(str::to_owned))
                     .or_else(|| lock(&live.state).title.clone());
-                json!({"url": live.url(), "title": title.unwrap_or_default()})
+                json!({
+                    "url": live.url(), "title": title.unwrap_or_default(),
+                    "loaded": live.loaded_url().is_some(), "popups": !live.opened().is_empty(),
+                })
             }
             Command::Eval(script) => json!({"value": live.script(&script, document, deadline).await?}),
             Command::Act(call) | Command::Look(call) => live.agent(&call, document, deadline).await?,
@@ -2648,6 +2649,12 @@ impl Live {
             return lock(&tab.tile).url.clone();
         }
         state.url.clone()
+    }
+
+    /// Its address, if there is a page at it: the board keeps no other either ([`Self::moved`]).
+    fn loaded_url(&self) -> Option<String> {
+        let state = lock(&self.state);
+        (state.commits > 0 && state.failed.is_none()).then(|| state.url.clone())
     }
 
     pub(super) fn size(&self) -> ([f64; 2], f64) {

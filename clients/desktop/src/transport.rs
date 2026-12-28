@@ -66,7 +66,7 @@ pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_boar
 #[cfg(feature = "viewer")]
 pub use live::{AttentionLifecycle, follow_board_attention};
 #[cfg(feature = "viewer")]
-pub use live::{BrowserCommand, browser_call, browser_look};
+pub use live::{BrowserCommand, PageLook, browser_call, browser_look};
 pub use relay::Relay;
 #[cfg(feature = "viewer")]
 pub use relay::HostFile;

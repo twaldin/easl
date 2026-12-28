@@ -507,6 +507,26 @@ fn a_streamed_page_that_did_not_load_says_so_in_place_of_the_page_before() {
 }
 
 #[test]
+fn an_app_that_the_host_does_not_reach_takes_over_no_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Arc::new(easl_desktop::client_link::Identity::claim(Some(dir.path())));
+    with_page(move |cx, handle, _events| {
+        handle.update(cx, |viewer, window, _| {
+            let slot = Arc::<std::sync::OnceLock<_>>::default();
+            slot.set(identity.clone()).unwrap_or_else(|_| panic!("it is new"));
+            let (host, _asks) = super::super::browser_host::BrowserHost::new(slot, Some("/dev/null".into()));
+            let draws = host.own().unwrap().draws;
+            viewer.browsers.host = Some(host);
+            let own = |viewer: &Viewer| (viewer.browsers.reaches(identity.id()), viewer.browsers.own().unwrap().draws);
+            assert_eq!(own(viewer), (false, false), "nobody else would see the page");
+            viewer.browsers.drawers(vec![Drawer { identity: identity.id().into(), client: "cli_a".into(), host: "desk".into() }], window);
+            assert_eq!(own(viewer), (true, draws));
+        }).unwrap();
+        drop(dir);
+    });
+}
+
+#[test]
 fn a_machine_that_does_not_open_its_page_for_a_while_is_named_until_it_does() {
     with_page(|cx, handle, _events| {
         handle.update(cx, |viewer, window, cx| {

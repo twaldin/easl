@@ -4,7 +4,7 @@ use super::browser_dialog::PageDialog;
 use super::browser_host::{Ask, BrowserHost, FileDrag, Go, INSTALLED, Live, Shape, Tile, server_of};
 use super::browser_verbs::is_served_here;
 use super::canvas_edit::{ContentZoom, Replay};
-use super::draws_on::{self, Own, Seen};
+use super::draws_on::{self, Own};
 use super::tile_notice::{DRAW_HERE, INSTALL, NEEDS_BROWSER, Notice, sentence};
 use super::web_engine::{LIVE, within};
 use super::web_pictures::{Kept, Store, Taken};
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::answering::typed_key;
 use easl_desktop::browser_surface::{Answer, AnswerValue, Clip, Connections, DialogKind, ELSEWHERE, Input, Output, PageState, Picture, Request};
-use easl_desktop::{BoardObject, Camera, Drawer, Frame, Kind, Link, Scene, browser_look};
+use easl_desktop::{BoardObject, Camera, Drawer, Frame, Kind, Link, Scene, PageLook, browser_look};
 use crate::palette::rgb;
 use gpui::{
     Canvas, Context, CursorStyle, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
@@ -978,7 +978,9 @@ impl Browsers {
     }
 
     pub(super) fn own(&self) -> Option<Own> {
-        self.host.as_ref()?.own()
+        let own = self.host.as_ref()?.own()?;
+        // Without `serveAgents`, nobody else would see the page or drive it.
+        Some(Own { draws: own.draws && self.reaches(&own.machine.id), ..own })
     }
 
     /// The apps attached to the board that draw pages, if its host tells.
@@ -988,7 +990,7 @@ impl Browsers {
 
     /// Whether `machine` can take over a page now.
     pub(super) fn reaches(&self, machine: &str) -> bool {
-        self.drawers.iter().any(|drawer| drawer.identity == machine) || self.own().is_some_and(|own| own.machine.id == machine)
+        self.drawers.iter().any(|drawer| drawer.identity == machine)
     }
 
     pub(super) fn typed_into(&self, id: &str) -> bool {
@@ -999,24 +1001,24 @@ impl Browsers {
         self.troubles.remove(id);
     }
 
-    /// Asks the machine that draws the page of `object` where the page is and what is in it. One that is away or
-    /// does not answer has nothing to say.
-    pub(super) fn look(&self, object: &BoardObject) -> impl Future<Output = Result<Seen, SharedString>> + Send + use<> {
-        let id = object.id.clone();
-        let own = self.host.clone().zip(self.place.clone()).filter(|_| self.draws(object));
-        let answers = object.drawing_machine.is_some() && self.away(object).is_none() && !self.silent(object) && !self.gave_up(object);
-        let link = self.link.clone().filter(|_| answers);
+    /// Asks the machine that draws the page of `object`, on the board in its `opening`, where the page is and what is
+    /// in it. One that is away has nothing to say.
+    pub(super) fn look(
+        &self, object: &BoardObject, opening: Option<&str>,
+    ) -> impl Future<Output = Result<PageLook, SharedString>> + Send + use<> {
+        let (id, opening) = (object.id.clone(), opening.map(str::to_owned));
+        let place = self.place.clone().filter(|_| object.drawing_machine.is_some() && self.away(object).is_none());
+        let own = self.host.clone().filter(|_| self.draws(object));
+        // An app from before this one does not tell of its windows.
         let opened = self.popup_openers.values().any(|opener| *opener == id);
-        let failed = self.page(object).is_some_and(|page| page.trouble.is_some());
         async move {
-            if let Some((host, place)) = own {
+            let Some(place) = place else { return Ok(PageLook::default()) };
+            if let Some(host) = own {
                 return Ok(host.look(&place, &id, draws_on::LEFT).await);
             }
-            let Some(link) = link else { return Ok(Seen::default()) };
-            let answer = within(draws_on::ANSWERS, browser_look(&link, &id, draws_on::LEFT)).await;
-            draws_on::heard(answer.map(|answer| answer.map(|(url, left)| Seen {
-                url: (!failed).then_some(url), left: left.and_then(|left| left.as_str().map(str::to_owned)), opened,
-            })))
+            let look = browser_look(place.link(), place.board(), opening.as_deref(), &id, draws_on::LEFT);
+            let seen = draws_on::heard(within(draws_on::ANSWERS, look).await)?;
+            Ok(PageLook { opened: seen.opened || opened, ..seen })
         }
     }
 

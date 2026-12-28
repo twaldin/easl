@@ -198,8 +198,9 @@ func (r *Router) drawingUnavailable(id, host, board, method string) error {
 	return fail(api.CodeUnavailable, "draws on %s, which is offline", label)
 }
 
-func (r *Router) browserTile(id string) (*board.Board, model.Object, error) {
-	b, err := r.boardForObject(id)
+// browserTile is the browser tile id, on the board that params p name (heldBoard).
+func (r *Router) browserTile(p map[string]any, id string) (*board.Board, model.Object, error) {
+	b, err := r.heldBoard(p, id)
 	if err != nil {
 		return nil, model.Object{}, err
 	}
@@ -239,7 +240,7 @@ func (r *Router) browserCall(p map[string]any) (any, error) {
 	if !ok || params == nil {
 		return nil, invalid("params must be an object")
 	}
-	b, o, err := r.browserTile(id)
+	b, o, err := r.browserTile(p, id)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +266,7 @@ func (r *Router) browserReport(rid any, p map[string]any, c Conn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, o, err := r.browserTile(id)
+	b, o, err := r.browserTile(p, id)
 	if err != nil {
 		return nil, err
 	}
