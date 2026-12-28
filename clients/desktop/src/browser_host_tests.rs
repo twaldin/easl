@@ -504,7 +504,7 @@ fn a_page_that_is_only_looked_at_does_not_take_it_for_the_user() {
 
 /// The address of a page that did not load may hold a sign-in code, and who moves the page writes it to the board.
 #[test]
-fn a_page_says_whether_it_is_at_the_address_that_it_tells() {
+fn a_page_that_did_not_load_tells_the_address_that_its_board_has() {
     let (_host, tab, live, queued) = open();
     let tells = || {
         let answers = async {
@@ -522,9 +522,10 @@ fn a_page_says_whether_it_is_at_the_address_that_it_tells() {
     go_to(&live, "https://example.com/approve");
     ready();
     assert_eq!(tells(), ("https://example.com/approve".into(), json!(true), json!(false)));
+    let saved = lock(&tab.tile).url.clone();
     fails(&live, "http://localhost:54545/callback?code=secret");
     ready();
-    assert_eq!(tells(), ("http://localhost:54545/callback?code=secret".into(), json!(false), json!(false)));
+    assert_eq!(tells(), (saved, json!(false), json!(false)));
 }
 
 /// The browser would open these itself, without a question.

@@ -118,26 +118,30 @@ pub(super) fn rows(id: &str, machines: Vec<(String, Machine, bool)>) -> Rows {
     rows
 }
 
-/// What the user is asked before a page moves that `seen` says would lose something. `typed`: they typed into it here.
+/// What the user is asked before a page moves that would lose something, or may as far as `seen` tells. `typed`: they
+/// typed into it here.
 fn question(seen: &PageLook, typed: bool) -> Option<&'static str> {
-    match seen.left.as_deref() {
-        _ if seen.opened => Some("The sign-in in its other window will be lost."),
-        Some("opener") => Some("The sign-in in this window will be lost."),
-        Some("changed") => Some("What is filled in will be lost."),
-        Some("holds") if typed => Some("What is filled in will be lost."),
+    match (seen.opened, seen.left.as_deref()) {
+        (Some(true), _) => Some("The sign-in in its other window will be lost."),
+        (_, Some("opener")) => Some("The sign-in in this window will be lost."),
+        (_, Some("changed")) => Some("What is filled in will be lost."),
+        (_, Some("holds")) if typed => Some("What is filled in will be lost."),
+        // An app or a host from before this one.
+        (None, None) => Some("An open form or sign-in may be lost."),
+        (None, _) => Some("A sign-in in another window may be lost."),
         _ => None,
     }
 }
 
-/// What the machine that draws a page said of it, or none where it did not say: the page then goes on at the
+/// What the machine that draws a page said of it, or none where it did not answer: the page then goes on at the
 /// last address that the board has. An error is a reason to leave the page where it is.
-pub(super) fn heard(answer: Option<Result<PageLook, TransportError>>) -> Result<PageLook, SharedString> {
+pub(super) fn heard(answer: Option<Result<PageLook, TransportError>>) -> Result<Option<PageLook>, SharedString> {
     match answer {
-        Some(Ok(seen)) => Ok(seen),
+        Some(Ok(seen)) => Ok(Some(seen)),
         Some(Err(TransportError::Server { code, message })) if code != "unavailable" => {
             Err(format!("Not moved: {}", short_line(&message)).into())
         }
-        Some(Err(_)) | None => Ok(PageLook::default()),
+        Some(Err(_)) | None => Ok(None),
     }
 }
 
@@ -175,7 +179,9 @@ impl Viewer {
             let asked = viewer.update_in(cx, |viewer, window, cx| {
                 viewer.end_moving(cx);
                 viewer.still(&moved)?;
-                let Some(detail) = seen.as_ref().ok().and_then(|seen| question(seen, viewer.browsers.typed_into(&moved.was.id))) else {
+                let Some(detail) = seen.as_ref().ok().and_then(Option::as_ref)
+                    .and_then(|seen| question(seen, viewer.browsers.typed_into(&moved.was.id)))
+                else {
                     return Ok(None);
                 };
                 let here = viewer.browsers.own().is_some_and(|own| own.machine == moved.to);
@@ -243,11 +249,11 @@ impl Viewer {
     }
 
     /// Writes where the page goes on, if it is still the one that the user moved. `seen` is where it is.
-    fn move_page(&mut self, moved: &Moved, seen: PageLook) -> Result<(), SharedString> {
+    fn move_page(&mut self, moved: &Moved, seen: Option<PageLook>) -> Result<(), SharedString> {
         let object = self.still(moved)?.clone();
         let to = &moved.to;
         let saved = || object.page.as_ref().map(|page| page.url.clone()).unwrap_or_default();
-        let url = seen.url.filter(|url| !url.is_empty()).unwrap_or_else(saved);
+        let url = seen.and_then(|seen| seen.url).filter(|url| !url.is_empty()).unwrap_or_else(saved);
         if is_file(&url) && !(self.connection.local() && self.browsers.own().is_some_and(|own| own.machine.id == to.id)) {
             return Err(format!("Not moved: {} does not have the file.", short_line(&to.host)).into());
         }
@@ -319,18 +325,22 @@ mod tests {
 
     #[test]
     fn a_move_asks_only_where_it_loses_something() {
-        let asks = |left: &str, opened, typed| question(&PageLook { url: None, left: Some(left.into()), opened }, typed).is_some();
+        let asks = |left: &str, opened, typed| {
+            question(&PageLook { url: None, left: Some(left.into()), opened: Some(opened) }, typed).is_some()
+        };
         assert!(!asks("", false, false) && !asks("", false, true), "a page with nothing in it");
         assert!(asks("changed", false, false) && asks("opener", false, false) && asks("", true, false));
         assert!(asks("holds", false, true) && !asks("holds", false, false), "a field that the page came with was taken for the user's");
-        assert!(question(&PageLook::default(), true).is_none(), "a machine that does not answer has nothing to lose any more");
+        let tells = |left: Option<&str>| question(&PageLook { url: None, left: left.map(str::to_owned), opened: None }, false).unwrap();
+        assert_eq!(tells(Some("changed")), "What is filled in will be lost.");
+        assert!([Some(""), None].iter().all(|left| tells(*left).contains("may be lost")), "what nobody knows was taken for none");
     }
 
     #[test]
     fn a_machine_that_is_away_or_silent_leaves_the_saved_address_and_a_refusal_leaves_the_page() {
         let server = |code: &str| Some(Err(TransportError::Server { code: code.into(), message: "no".into() }));
         for answer in [None, server("unavailable"), Some(Err(TransportError::Unconfirmed))] {
-            assert_eq!(heard(answer).unwrap().url, None);
+            assert!(heard(answer).unwrap().is_none());
         }
         assert_eq!(heard(server("not_found")).err().unwrap(), "Not moved: no");
     }
@@ -354,7 +364,7 @@ mod tests {
                     viewer.scene.as_ref().unwrap().object("obj_page").unwrap().clone()
                 };
                 let on = |machine: &str, url: &str| json!({"url": url, "drawingMachine": {"id": machine, "host": machine}});
-                let seen = |url: Option<&str>| PageLook { url: url.map(str::to_owned), ..PageLook::default() };
+                let seen = |url: Option<&str>| Some(PageLook { url: url.map(str::to_owned), ..PageLook::default() });
                 viewer.browsers.drawers(vec![drawer("mch_studio", "cli_a", "studio")], window);
 
                 let was = show(viewer, on("mch_attic", "https://example.com/saved"));

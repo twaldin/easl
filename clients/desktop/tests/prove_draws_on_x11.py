@@ -209,8 +209,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
         proof.browse("navigate", tile, "--url", "http://127.0.0.1:9/callback?code=secret")
         where = dict(id=tile, board=board, method="browser.url.get", params={})
         proof.wait("the studio's page does not load", lambda: require(
-            not (now := ask(endpoint, "browser.call", where))["loaded"]
-            and now["url"].endswith("secret"), f"{now}"), 20)
+            not (now := ask(endpoint, "browser.call", where))["loaded"] and "secret" not in now["url"], f"{now}"), 20)
         proof.menu(tile, "This Computer")
         proof.drawn_by(tile, here, "/")
         require("secret" not in json.dumps(proof.call("board.get", board=board)), "the code is on the board")

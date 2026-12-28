@@ -76,7 +76,7 @@ fn input_that_waits_does_not_reach_another_page() {
 #[cfg(unix)]
 mod early {
     use super::*;
-    use crate::viewer::{browser_host::BrowserHost, web_engine};
+    use crate::viewer::{board_tabs::BoardKey, browser_host::BrowserHost, web_engine};
     use easl_desktop::{Link, client_link::{ClientLink, Identity, Service}};
     use std::{io::{BufRead, BufReader, Write}, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}};
 
@@ -158,6 +158,41 @@ mod early {
         let listener = UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         (socket, listener)
+    }
+
+    #[test]
+    fn a_tile_is_read_from_the_board_that_asks_and_another_boards_does_not_close_its_page() {
+        // A board restored from another's file has its tiles at the same ids.
+        let other = json!({"object": {
+            "id": "obj_a", "type": "browser", "frame": {"x": 0, "y": 0, "w": 720, "h": 460}, "z": 0, "rev": 1,
+            "props": {"url": "https://example.com/", "profile": "work"},
+        }});
+        for older in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (socket, listener) = socket(&dir);
+            let link = Link::Socket(socket.clone());
+            let (host, tab, _live, _queued) = pages::open_on(link.clone());
+            // Its tab is behind, so the app reads the tile each time.
+            host.leave(&BoardKey::new(link, "brd_a".into()));
+            let (mut wire, asked, _link) = Wire::attached(&socket, listener);
+            wire.write(json!({"id": "1", "method": "surface.stream", "params": {}}));
+            let (call, _reply) = smol::block_on(asked.recv()).unwrap();
+            let app = host.clone();
+            let read = smol::spawn(async move { app.0.asked(&call.link, "obj_a").await.is_ok() });
+            let asked = wire.read();
+            assert_eq!((&asked["method"], &asked["params"]), (&json!("object.get"), &json!({"id": "obj_a", "board": "brd_a"})));
+            if older {
+                wire.write(json!({"id": asked["id"], "ok": false, "error": {"code": "invalid_params", "message": "unknown param board"}}));
+                let asked = wire.read();
+                assert_eq!(asked["params"], json!({"id": "obj_a"}));
+                wire.write(json!({"id": asked["id"], "ok": true, "result": other}));
+            } else {
+                wire.write(json!({"id": asked["id"], "ok": true, "result": other}));
+            }
+            assert!(smol::block_on(read));
+            // The tile of the board that was named has another profile by now. Of the other one nobody knows whose it is.
+            assert_eq!(tab.live().is_some(), older);
+        }
     }
 
     #[test]

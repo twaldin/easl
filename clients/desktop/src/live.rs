@@ -1094,7 +1094,7 @@ pub async fn browser_call(
     }
 }
 
-/// What the app that draws a page says of it.
+/// What the app that draws a page says of it. None: it does not say.
 #[cfg(feature = "viewer")]
 #[derive(Debug, Default)]
 pub struct PageLook {
@@ -1102,8 +1102,8 @@ pub struct PageLook {
     pub url: Option<String>,
     /// What the script that was asked for found, if the page's scripts answer.
     pub left: Option<String>,
-    /// A window that it opened is still there.
-    pub opened: bool,
+    /// Whether a window that it opened is still there.
+    pub opened: Option<bool>,
 }
 
 /// Asks the app that draws the page of `tile` about it, and runs `script` in it. Over a connection of its own, which
@@ -1117,16 +1117,13 @@ pub async fn browser_look(
         stream: impl AsyncRead + AsyncWrite + Unpin, tile: &str, scope: &[(&str, &str)], script: &str,
     ) -> Result<PageLook, TransportError> {
         let mut wire = Wire::new(stream);
-        let ask = |scope: &[_], method, params| page_request(tile, scope, method, params);
-        let at = |scope: &[_]| ask(scope, "browser.url.get", json!({}));
-        let (page, scope) = match browser_rpc(&mut wire, &at(scope)?).await? {
-            // An older host takes the first tile of that id on any board, so the address may be of another.
-            Err(TransportError::Server { code, .. }) if code == "invalid_params" => {
-                (browser_rpc(&mut wire, &at(&[])?).await??, &[][..])
-            }
-            page => (page?, scope),
+        let ask = |method, params| page_request(tile, scope, method, params);
+        let page = match browser_rpc(&mut wire, &ask("browser.url.get", json!({}))?).await? {
+            // An older host takes no board, and would ask the page of the first tile of that id on any.
+            Err(TransportError::Server { code, .. }) if code == "invalid_params" => return Ok(PageLook::default()),
+            page => page?,
         };
-        let find = ask(scope, "browser.eval", json!({"script": script}))?;
+        let find = ask("browser.eval", json!({"script": script}))?;
         let found = future::or(
             async { browser_rpc(&mut wire, &find).await.ok()?.ok() },
             async {
@@ -1135,9 +1132,9 @@ pub async fn browser_look(
             },
         ).await;
         Ok(PageLook {
-            url: page["url"].as_str().filter(|_| !scope.is_empty() && page["loaded"] == true).map(str::to_owned),
+            url: page["url"].as_str().filter(|_| page["loaded"] == true).map(str::to_owned),
             left: found.and_then(|found| found["value"].as_str().map(str::to_owned)),
-            opened: page["popups"] == true,
+            opened: page["popups"].as_bool(),
         })
     }
     let mut scope = vec![("board", board)];
@@ -2817,29 +2814,27 @@ mod tests {
         let found = json!({"ok":true,"result":{"value":"changed"}});
         const URL: &str = "https://example.com/now?code=1";
         let at = |loaded: bool| json!({"ok":true,"result":{"url":URL,"loaded":loaded,"popups":loaded}});
-        // Whether each question names the board, what the host answers, and what is made of it.
-        let (on, any) = (true, false);
+        // What the host answers, and what is made of it.
         for (answers, want) in [
-            (vec![(on, at(true)), (on, found.clone())], Ok((Some(URL), Some("changed"), true))),
-            (vec![(on, at(false)), (on, found.clone())], Ok((None, Some("changed"), false))),
+            (vec![at(true), found.clone()], Ok((Some(URL), Some("changed"), Some(true)))),
+            (vec![at(false), found.clone()], Ok((None, Some("changed"), Some(false)))),
             // An app from before this one says neither.
-            (vec![(on, json!({"ok":true,"result":{"url":URL}})), (on, refusal("invalid_params"))], Ok((None, None, false))),
-            (vec![(on, at(true)), (on, Value::Null)], Ok((Some(URL), None, true))),
-            // A host from before this one knows no boards here, and may mean the tile of another.
-            (vec![(on, refusal("invalid_params")), (any, at(true)), (any, found)], Ok((None, Some("changed"), true))),
-            (vec![(on, refusal("unavailable"))], Err("unavailable")),
-            (vec![(on, refusal("conflict"))], Err("conflict")),
+            (vec![json!({"ok":true,"result":{"url":URL}}), found], Ok((None, Some("changed"), None))),
+            (vec![at(true), Value::Null], Ok((Some(URL), None, Some(true)))),
+            // A host from before this one knows no boards here, and is asked nothing that another's tile could answer.
+            (vec![refusal("invalid_params")], Ok((None, None, None))),
+            (vec![refusal("unavailable")], Err("unavailable")),
+            (vec![refusal("conflict")], Err("conflict")),
         ] {
             let listener = listener.try_clone().unwrap();
             let host = std::thread::spawn(move || {
                 let mut peer = std::io::BufReader::new(listener.accept().unwrap().0);
                 peer.get_ref().set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-                for (scoped, mut answer) in answers {
+                for mut answer in answers {
                     let mut line = String::new();
                     peer.read_line(&mut line).unwrap();
                     let request: Value = serde_json::from_str(&line).unwrap();
-                    let scope = if scoped { json!(["brd_live", "opn_1"]) } else { json!([null, null]) };
-                    assert_eq!(json!([request["params"]["board"], request["params"]["opening"]]), scope);
+                    assert_eq!((&request["params"]["board"], &request["params"]["opening"]), (&json!("brd_live"), &json!("opn_1")));
                     if !answer.is_null() {
                         answer["id"] = request["id"].clone();
                         peer.get_mut().write_all(format!("{answer}\n").as_bytes()).unwrap();

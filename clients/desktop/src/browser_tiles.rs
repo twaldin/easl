@@ -1002,23 +1002,23 @@ impl Browsers {
     }
 
     /// Asks the machine that draws the page of `object`, on the board in its `opening`, where the page is and what is
-    /// in it. One that is away has nothing to say.
+    /// in it. None: it is away, or does not answer.
     pub(super) fn look(
         &self, object: &BoardObject, opening: Option<&str>,
-    ) -> impl Future<Output = Result<PageLook, SharedString>> + Send + use<> {
+    ) -> impl Future<Output = Result<Option<PageLook>, SharedString>> + Send + use<> {
         let (id, opening) = (object.id.clone(), opening.map(str::to_owned));
         let place = self.place.clone().filter(|_| object.drawing_machine.is_some() && self.away(object).is_none());
         let own = self.host.clone().filter(|_| self.draws(object));
         // An app from before this one does not tell of its windows.
         let opened = self.popup_openers.values().any(|opener| *opener == id);
         async move {
-            let Some(place) = place else { return Ok(PageLook::default()) };
+            let Some(place) = place else { return Ok(None) };
             if let Some(host) = own {
                 return Ok(host.look(&place, &id, draws_on::LEFT).await);
             }
             let look = browser_look(place.link(), place.board(), opening.as_deref(), &id, draws_on::LEFT);
             let seen = draws_on::heard(within(draws_on::ANSWERS, look).await)?;
-            Ok(PageLook { opened: seen.opened || opened, ..seen })
+            Ok(seen.map(|seen| PageLook { opened: seen.opened.or(opened.then_some(true)), ..seen }))
         }
     }
 

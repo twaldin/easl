@@ -333,15 +333,15 @@ impl BrowserHost {
     }
 
     /// Where the page of `tile` is, and what `script` finds in it. Nothing of one that is not open.
-    pub(super) async fn look(&self, board: &BoardKey, tile: &str, script: &str) -> PageLook {
-        let Some(live) = self.live_page(board, tile) else { return PageLook::default() };
+    pub(super) async fn look(&self, board: &BoardKey, tile: &str, script: &str) -> Option<PageLook> {
+        let live = self.live_page(board, tile)?;
         let soon = Instant::now() + Duration::from_secs(1);
         let left = live.eval(World::Ours, None, script, Run::Copy { awaits: false }, soon).await.ok();
-        PageLook {
+        Some(PageLook {
             url: live.loaded_url(),
             left: left.and_then(|left| left.as_str().map(str::to_owned)),
-            opened: !live.opened().is_empty(),
-        }
+            opened: Some(!live.opened().is_empty()),
+        })
     }
 
     /// Shows the page of a tile until `input` closes.
@@ -486,19 +486,36 @@ impl Shared {
         {
             return Ok(tab.clone());
         }
-        let got = within(HOST, link.request("object.get", json!({"id": id}))).await
+        let (got, its) = Self::read(link, id).await
             .and_then(Result::ok)
             .ok_or_else(|| Failure::unavailable(format!("browser tile {id} could not be read from its board")))?;
+        // Another board's tile may name another profile, which would close the page of this one.
+        if !its && let Some(tab) = lock(&self.tabs).get(&key) {
+            return Ok(tab.clone());
+        }
         let tile = Tile::read(got.get("object").unwrap_or(&got))
             .ok_or_else(|| Failure::new("not_found", format!("{id} is not a browser tile")))?;
         Ok(self.put(&key.0, id, tile))
     }
 
+    /// The tile `id` as its host has it, and whether it is surely the one on the board of `link`: a host from before
+    /// `object.get` took a board reads the first of that id on any.
+    async fn read(link: &Pusher, id: &str) -> Option<Result<(Value, bool), TransportError>> {
+        within(HOST, async {
+            match link.request("object.get", json!({"id": id, "board": link.board()})).await {
+                Err(TransportError::Server { code, .. }) if code == "invalid_params" => {
+                    Ok((link.request("object.get", json!({"id": id})).await?, false))
+                }
+                got => Ok((got?, true)),
+            }
+        }).await
+    }
+
     /// Closes a tile that no board of the app has had, unless its host still has it for this app.
     async fn confirm(self: Arc<Self>, tab: Arc<Tab>) {
         let Some(link) = self.link(&tab.key.0) else { return };
-        let object = match within(HOST, link.request("object.get", json!({"id": tab.key.1}))).await {
-            Some(Ok(got)) => got,
+        let object = match Self::read(&link, &tab.key.1).await {
+            Some(Ok((got, _))) => got,
             Some(Err(TransportError::Server { code, .. })) if code == "not_found" => Value::Null,
             _ => return,
         };
@@ -1429,10 +1446,11 @@ impl Tab {
                 let title = live.eval(World::Ours, None, "document.title", Run::Copy { awaits: false }, soon).await.ok()
                     .and_then(|title| title.as_str().map(str::to_owned))
                     .or_else(|| lock(&live.state).title.clone());
-                json!({
-                    "url": live.url(), "title": title.unwrap_or_default(),
-                    "loaded": live.loaded_url().is_some(), "popups": !live.opened().is_empty(),
-                })
+                // Who asks may write it to the board, as the Mac app does.
+                let there = live.loaded_url();
+                let loaded = there.is_some();
+                let url = there.unwrap_or_else(|| lock(&self.tile).url.clone());
+                json!({"url": url, "title": title.unwrap_or_default(), "loaded": loaded, "popups": !live.opened().is_empty()})
             }
             Command::Eval(script) => json!({"value": live.script(&script, document, deadline).await?}),
             Command::Act(call) | Command::Look(call) => live.agent(&call, document, deadline).await?,
