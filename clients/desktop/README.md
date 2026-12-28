@@ -619,10 +619,10 @@ Press `i`, or choose **Object ▸ Inspect** or **Inspect** in a tile's menu, to 
 Press `h`, or click **Work** in the footer, to open the work panel beside the board. Press `h` again to close it. It stays open while you work on the board, and it is there again at the next start.
 
 - **Needs you** lists the open questions, blocked terminals, and marked tiles of every open tab. What needs you stands out in every section, and what is done or idle steps back. Highlight a question of this board to answer it in the panel.
-- **Agents** lists every terminal with an agent: what it does, and for how long. Who has waited longest for you comes first. Idle agents come last.
+- **Agents** lists every terminal with an agent: what it does, and for how long. Who has waited longest for you comes first. Idle agents come last. An agent that your own commands list can say more: click it to see its tasks, its subagents, and what it last said.
 - **Pull requests** lists your open pull requests, if the board's host has `gh` and you are signed in.
 
-Click a row, or highlight it with ↑/↓ or `k`/`j` and press Enter, to go to its tile or open its page. ←/→ fold a section or a group. Tab moves through a row's buttons, and Enter presses one. Esc closes the panel. A click on the board gives it the keys back, and a click in the panel takes them again. Right-click a section's title, or click **…** in it, to move or hide the section, and right-click a row for what you can do with it. Drag the panel's edge to resize it, and double-click the edge for the default width.
+Click a row, or highlight it with ↑/↓ or `k`/`j` and press Enter, to go to its tile or open its page. ←/→ fold a section or a row that opens. Tab moves through a row's buttons, and Enter presses one. Esc closes the panel. A click on the board gives it the keys back, and a click in the panel takes them again. Right-click a section's title, or click **…** in it, to move or hide the section, and right-click a row for what you can do with it. Drag the panel's edge to resize it, and double-click the edge for the default width.
 
 A highlighted question shows all that its tile does. See [Answer a question](#answer-a-question). A context chip for a tile that is gone says so. Press `n` or Shift+`n` to select the next or previous open question without the panel.
 
@@ -672,6 +672,8 @@ A command prints its sections:
 - `status`, `detail`, `project`, `at`, and `progress` (`{"done": 2, "total": 5}`) add to the row.
 - `object` is a tile to go to, and `url` a page to open. `image` and `video` are files on the board's host: a picture (`png`, `jpg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `heic`) or a video (`mp4`, `m4v`, `mov`). The app ignores any other file. An absolute path or one from `~/` can be in any folder. A relative path starts at the `root` that the command prints beside `version`, an absolute path, or else at the folder of the board that you see, and `..` cannot leave that folder. `copy` is text for a **Copy** button.
 - `items` makes the item a group that folds.
+- For something at work, such as an agent, `at` is when it last did something and `since` when it began. Rows of one state go by `since`, so that they keep their place. `facts` are a few words each below the title (`["3 subagents"]`).
+- What a click on the row then shows: `said`, the last thing it said, `task`, what it was asked to do, and `sections`, lists of its own in the same shape as the panel's, such as its tasks. They hold 100 rows at most, and no `sections` inside them.
 - An action runs once per press. The app then reads the command again.
 - The sections `needs_you` and `agents` join the panel's own. An item whose `object` is a question or terminal on an open board shares that tile's row.
 - If a source is down, print its last items with `error` and `asOf`, the time they are from.

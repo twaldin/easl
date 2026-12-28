@@ -53,6 +53,12 @@ const THUMBS: usize = 64;
 const READS: usize = 2;
 /// The side of a row's mark, and where its text starts.
 const MARK: f32 = 16.;
+/// How much further in the rows inside a row start.
+const INDENT: f32 = 16.;
+/// How many rows of a list inside an open row show at first.
+const FEW: usize = 5;
+/// The longest title that shares its line, inside an open row.
+const LONG: usize = 32;
 /// The most buttons for a row's own actions.
 const ACTIONS: usize = 3;
 
@@ -121,40 +127,66 @@ struct Row {
     spot: Spot,
     feed: Option<Arc<[String]>>,
     depth: u8,
+    /// Whether it shows what it holds.
+    open: bool,
 }
 
 struct Head {
     id: SharedString,
     title: SharedString,
     total: usize,
+    /// How many of its rows are at work, if others are not.
+    working: Option<usize>,
     /// Why its rows are old, and how old they are.
     error: Option<(SharedString, SharedString)>,
     folded: bool,
+}
+
+/// The title of a section inside an open row.
+struct Part {
+    key: SharedString,
+    title: SharedString,
+    total: usize,
+    folded: bool,
+    depth: u8,
 }
 
 enum Line {
     Problem(SharedString),
     Head(Head),
     Row(Row),
-    More(usize),
+    Part(Part),
+    /// How many rows its feed did not print.
+    More(usize, u8),
+    /// The rest of a long list inside an open row, or the way back to its first rows.
+    Rest { key: SharedString, count: Option<usize>, depth: u8 },
     Hidden(Vec<(SharedString, SharedString)>),
 }
 
 impl Line {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Problem(_), Self::Problem(_)) | (Self::More(_), Self::More(_)) | (Self::Hidden(_), Self::Hidden(_)) => true,
+            (Self::Problem(_), Self::Problem(_)) | (Self::More(..), Self::More(..)) | (Self::Hidden(_), Self::Hidden(_)) => true,
             (Self::Head(a), Self::Head(b)) => a.id == b.id,
+            (Self::Part(a), Self::Part(b)) => a.key == b.key,
+            (Self::Rest { key: a, .. }, Self::Rest { key: b, .. }) => a == b,
             (Self::Row(a), Self::Row(b)) => a.key == b.key,
             _ => false,
         }
     }
 
-    /// What the highlight knows it by, if it can be highlighted: a row, or a folded section.
+    /// Whether it is a line of an open row.
+    fn inside(&self) -> bool {
+        matches!(self, Self::Part(_) | Self::Row(Row { depth: 1.., .. }) | Self::More(_, 1..) | Self::Rest { .. })
+    }
+
+    /// What the highlight knows it by, if it can be highlighted: a row, or what more rows are behind.
     fn key(&self) -> Option<&SharedString> {
         match self {
             Self::Row(row) => Some(&row.key),
             Self::Head(head) if head.folded => Some(&head.id),
+            Self::Part(part) if part.folded => Some(&part.key),
+            Self::Rest { key, .. } => Some(key),
             _ => None,
         }
     }
@@ -218,6 +250,11 @@ fn age(at: i64, now: i64) -> SharedString {
         minutes => format!("{}w", minutes / (7 * 24 * 60)),
     };
     if minutes < 0 { format!("in {span}").into() } else { span.into() }
+}
+
+/// Whether `title` begins with the name of `project`.
+fn names(title: &str, project: &str) -> bool {
+    title.strip_prefix(project).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
 }
 
 fn leaves(items: &[Arc<WorkItem>]) -> usize {
@@ -345,7 +382,7 @@ fn build(boards: &[Board<'_>], work: &HostWork, prefs: &WorkPanel, now: i64, ans
                 let rows = section.items.iter().map(|item| told(item, feed, &agents)).collect();
                 let head = Head {
                     id: section.id.clone(), title: section.title.clone(), total: section.total,
-                    error: error(feed, section), folded: false,
+                    working: None, error: error(feed, section), folded: false,
                 };
                 sections.push((head, rows));
             }
@@ -353,15 +390,18 @@ fn build(boards: &[Board<'_>], work: &HostWork, prefs: &WorkPanel, now: i64, ans
     }
     agents.sort_by(|a, b| {
         let since = |item: &WorkItem| {
-            let at = item.at.unwrap_or(now);
+            let at = item.since.or(item.at).unwrap_or(now);
             if item.state < WorkState::Ready { at } else { -at }
         };
         (a.item.state, since(&a.item), &a.item.title).cmp(&(b.item.state, since(&b.item), &b.item.title))
     });
-    let head = |id: &'static str, title: &'static str, total, error| Head { id: id.into(), title: title.into(), total, error, folded: false };
+    let head = |id: &'static str, title: &'static str, total, working, error| {
+        Head { id: id.into(), title: title.into(), total, working, error, folded: false }
+    };
+    let working = Some(agents.iter().filter(|agent| agent.item.state == WorkState::Working).count()).filter(|working| *working < listed);
     sections.splice(0..0, [
-        (head(NEEDS, "Needs you", waiting, needs_error), needs),
-        (head(AGENTS, "Agents", listed, agents_error), agents),
+        (head(NEEDS, "Needs you", waiting, None, needs_error), needs),
+        (head(AGENTS, "Agents", listed, working, agents_error), agents),
     ]);
     let place = |id: &str| prefs.order.iter().position(|known| known == id).unwrap_or(usize::MAX);
     sections.sort_by_key(|(head, _)| place(&head.id));
@@ -382,11 +422,7 @@ fn build(boards: &[Board<'_>], work: &HostWork, prefs: &WorkPanel, now: i64, ans
         if folded {
             continue;
         }
-        let count: usize = rows.iter().map(|row| leaves(std::slice::from_ref(&row.item))).sum();
-        shown.arrange(&id, None, rows, 0);
-        if total > count {
-            shown.lines.push(Line::More(total - count));
-        }
+        shown.arrange_all(&id, None, rows, total, 0);
     }
     if !hidden.is_empty() {
         shown.lines.push(Line::Hidden(hidden));
@@ -403,11 +439,20 @@ struct Shown<'a> {
 }
 
 impl Shown<'_> {
-    /// Adds `rows` and those of unfolded groups. What `parent` says already, they do not repeat.
+    /// Adds the `rows` of a section that has `total` in all.
+    fn arrange_all(&mut self, prefix: &str, parent: Option<&str>, rows: Vec<Source>, total: usize, depth: u8) {
+        let count: usize = rows.iter().map(|row| leaves(std::slice::from_ref(&row.item))).sum();
+        self.arrange(prefix, parent, rows, depth);
+        if total > count {
+            self.lines.push(Line::More(total - count, depth));
+        }
+    }
+
+    /// Adds `rows` and what the open ones hold. What `parent` says already, they do not repeat.
     fn arrange(&mut self, prefix: &str, parent: Option<&str>, rows: Vec<Source>, depth: u8) {
         for Source { item, spot, color: mark, feed, board } in rows {
             let project = board.as_ref().or(item.project.as_ref())
-                .filter(|project| **project != item.title && Some(project.as_ref()) != parent
+                .filter(|project| !names(&item.title, project) && parent.is_none_or(|parent| !names(parent, project))
                     && ![&item.status, &item.detail].contains(&&Some((*project).clone())));
             let mut about = String::new();
             let status = item.status.as_ref().filter(|status| !shown(item.state, status));
@@ -423,19 +468,42 @@ impl Shown<'_> {
             if *known > 1 {
                 key = format!("{key}\u{1f}{known}").into();
             }
-            let unfolded = !item.items.is_empty() && self.prefs.unfolded.iter().any(|open| *open == key);
-            let children: Vec<_> = item.items.iter().filter(|_| unfolded).map(|item| Source {
+            let open = item.folds() && self.prefs.unfolded.iter().any(|open| *open == key);
+            let rows = |items: &[Arc<WorkItem>]| items.iter().map(|item| Source {
                 item: item.clone(), spot: Spot::Feed, color: color(item.state), feed: feed.clone(), board: None,
-            }).collect();
-            let title = item.title.clone();
+            }).collect::<Vec<_>>();
             self.lines.push(Line::Row(Row {
                 key: key.clone(),
                 about: about.into(),
                 time: item.at.map_or_else(SharedString::default, |at| age(at, self.now)),
                 color: mark,
-                item, spot, feed, depth,
+                item: item.clone(), spot, feed: feed.clone(), depth, open,
             }));
-            self.arrange(&key, Some(&title), children, depth + 1);
+            if !open {
+                continue;
+            }
+            self.arrange(&key, Some(&item.title), rows(&item.items), depth + 1);
+            for section in &item.sections {
+                let key = SharedString::from(format!("{key}/{}", section.id));
+                let folded = self.prefs.folded.iter().any(|folded| *folded == key);
+                let (title, total) = (section.title.clone(), section.total);
+                self.lines.push(Line::Part(Part { key: key.clone(), title, total, folded, depth: depth + 1 }));
+                if folded {
+                    continue;
+                }
+                let more = SharedString::from(format!("{key}/more"));
+                let long = section.items.len() > FEW + 1;
+                let whole = !long || self.prefs.unfolded.iter().any(|open| *open == more);
+                if whole {
+                    self.arrange_all(&key, Some(&item.title), rows(&section.items), total, depth + 1);
+                } else {
+                    self.arrange(&key, Some(&item.title), rows(&section.items[..FEW]), depth + 1);
+                }
+                if long {
+                    let count = (!whole).then(|| total - leaves(&section.items[..FEW]));
+                    self.lines.push(Line::Rest { key: more, count, depth: depth + 1 });
+                }
+            }
         }
     }
 }
@@ -523,6 +591,12 @@ impl Work {
 
     fn line(&self, key: &str) -> Option<usize> {
         self.lines.iter().position(|line| line.key().is_some_and(|known| known.as_ref() == key))
+    }
+
+    /// Which list of the settings has the line `key`, if that is no row.
+    fn listed(&self, key: &str) -> Listed {
+        let rest = self.line(key).is_some_and(|line| matches!(self.lines[line], Line::Rest { .. }));
+        if rest { Listed::Unfolded } else { Listed::Folded }
     }
 
     fn row(&self, key: &str) -> Option<&Row> {
@@ -698,7 +772,7 @@ fn buttons(row: &Row) -> impl Iterator<Item = Button> {
     actions.chain(copy).chain(open)
 }
 
-/// Whether a row has more to show below its lines.
+/// Whether a row has more to show below its lines while it is highlighted.
 fn unfolds(item: &WorkItem) -> bool {
     !item.steps.is_empty() || item.image.is_some() || item.video.is_some()
 }
@@ -928,10 +1002,21 @@ impl Viewer {
     pub(super) fn fold_work(&mut self, fold: bool, cx: &mut Context<Self>) {
         self.refresh_work();
         let Some(key) = self.work.cursor.clone() else { return };
-        let unfolded = self.work.prefs.unfolded.iter().any(|known| *known == key);
         match self.work.row(&key) {
-            None if !fold => self.toggle_in(Listed::Folded, &key, cx),
-            Some(row) if !row.item.items.is_empty() && unfolded == fold => self.toggle_in(Listed::Unfolded, &key, cx),
+            None if !fold => self.toggle_in(self.work.listed(&key), &key, cx),
+            Some(row) if row.item.folds() && row.open == fold => self.toggle_in(Listed::Unfolded, &key, cx),
+            // First the open row that it is in, then the section.
+            Some(Row { depth: 1.., .. }) if fold => {
+                let above = self.work.lines[..self.work.at].iter().rev();
+                let depth = self.work.row(&key).map_or(0, |row| row.depth);
+                let parent = above.filter_map(|line| if let Line::Row(row) = line { Some(row) } else { None })
+                    .find(|row| row.depth < depth).map(|row| row.key.clone());
+                if let Some(parent) = parent {
+                    self.toggle_in(Listed::Unfolded, &parent, cx);
+                    self.refresh_work();
+                    self.highlight_work(Some(parent));
+                }
+            }
             Some(_) if fold => {
                 let above = self.work.lines[..self.work.at].iter().rev();
                 let section = above.filter_map(|line| if let Line::Head(head) = line { Some(head.id.clone()) } else { None }).next();
@@ -958,7 +1043,7 @@ impl Viewer {
             return cx.notify();
         }
         let Some(row) = self.work.row(&key) else {
-            return self.toggle_in(Listed::Folded, &key, cx);
+            return self.toggle_in(self.work.listed(&key), &key, cx);
         };
         let item = row.item.clone();
         let object = item.object.as_deref();
@@ -970,7 +1055,7 @@ impl Viewer {
             }
             Spot::Ask(Some(board)) => self.land_on_tab(board, Landing::Visit(item.id.to_string()), window, cx),
             Spot::Tile(board) => self.go_to_tile(board, object.unwrap_or_default(), window, cx),
-            Spot::Feed if !item.items.is_empty() => self.toggle_in(Listed::Unfolded, &key, cx),
+            Spot::Feed if item.folds() => self.toggle_in(Listed::Unfolded, &key, cx),
             Spot::Feed => {
                 let here = object.filter(|id| self.scene.as_ref().is_some_and(|scene| scene.object(id).is_some()));
                 let there = object.and_then(|id| {
@@ -1071,7 +1156,7 @@ impl Viewer {
         self.highlight_work(Some(key.clone()));
         self.work.button = None;
         let opens = self.work.row(&key).is_some_and(|row| {
-            first && unfolds(&row.item) && row.item.object.is_none() && row.item.items.is_empty()
+            first && unfolds(&row.item) && row.item.object.is_none() && !row.item.folds()
         });
         if !opens {
             self.activate_work(window, cx);
@@ -1194,8 +1279,30 @@ impl Viewer {
                 .child(icons::FAILED.draw(chrome.px(MARK), ERROR))
                 .child(div().min_w_0().text_color(rgb(ERROR)).child(problem.clone()))
                 .into_any_element(),
-            Some(Line::More(count)) => {
-                small(div(), chrome).pl(px(12.) + chrome.px(MARK) + px(8.)).py(px(4.)).child(format!("{count} more")).into_any_element()
+            Some(Line::Part(part)) => self.work_part(line, part, cx).into_any_element(),
+            Some(Line::More(count, depth)) => small(div(), chrome)
+                .pl(px(12. + INDENT * f32::from(*depth)) + chrome.px(MARK) + px(8.))
+                .py(px(4.))
+                .child(format!("{count} more"))
+                .into_any_element(),
+            Some(Line::Rest { key, count, depth }) => {
+                let pressed = key.clone();
+                small(div(), chrome)
+                    .id(("work-rest", line))
+                    .mx(px(6.))
+                    .pl(px(6. + INDENT * f32::from(*depth)) + chrome.px(MARK) + px(8.))
+                    .py(px(4.))
+                    .rounded(control())
+                    .cursor_pointer()
+                    .when(self.work.cursor.as_ref() == Some(key), |row| row.bg(rgb(HIGHLIGHT)))
+                    .hover(|row| row.bg(rgb(HIGHLIGHT)))
+                    .child(count.map_or_else(|| "Show fewer".to_owned(), |count| format!("{count} more")))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
+                        if viewer.press_panel(event, window, cx) {
+                            viewer.toggle_in(Listed::Unfolded, &pressed, cx);
+                        }
+                    }))
+                    .into_any_element()
             }
             Some(Line::Hidden(sections)) => div()
                 .flex()
@@ -1254,6 +1361,9 @@ impl Viewer {
             .when(focused, |row| row.bg(rgb(HIGHLIGHT)))
             .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(head.title.clone()))
             .child(div().flex_none().text_color(rgb(MUTED)).child(head.total.to_string()))
+            .children(head.working.filter(|working| *working > 0).map(|working| {
+                small(div(), chrome).flex_none().child(format!("{working} working"))
+            }))
             .children(head.folded.then(|| icons::RIGHT.draw(chrome.px(14.), MUTED)))
             .children(head.error.as_ref().map(|(error, since)| {
                 let error = error.clone();
@@ -1277,6 +1387,33 @@ impl Viewer {
             )
             .hover(|row| row.bg(rgb(HIGHLIGHT)))
             .on_mouse_down(right, open_there)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
+                if viewer.press_panel(event, window, cx) {
+                    viewer.toggle_in(Listed::Folded, &key, cx);
+                }
+            }))
+    }
+
+    fn work_part(&self, line: usize, part: &Part, cx: &Context<Self>) -> Stateful<Div> {
+        let chrome = self.chrome_text();
+        let key = part.key.clone();
+        small(div(), chrome)
+            .id(("work-part", line))
+            .mx(px(6.))
+            .mt(px(4.))
+            .pl(px(6. + INDENT * f32::from(part.depth)))
+            .pr(px(6.))
+            .h(chrome.px(22.))
+            .rounded(control())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .when(self.work.cursor.as_ref() == Some(&part.key), |row| row.bg(rgb(HIGHLIGHT)))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(part.title.clone()))
+            .child(div().flex_none().child(part.total.to_string()))
+            .children(part.folded.then(|| icons::RIGHT.draw(chrome.px(14.), MUTED)))
+            .hover(|row| row.bg(rgb(HIGHLIGHT)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
                 if viewer.press_panel(event, window, cx) {
                     viewer.toggle_in(Listed::Folded, &key, cx);
@@ -1310,7 +1447,8 @@ impl Viewer {
         let Some(row) = self.work.row(key) else { return rows };
         let item = &row.item;
         let (label, icon) = match row.spot {
-            Spot::Feed if !item.items.is_empty() => ("Show What Is in It", icons::RIGHT),
+            Spot::Feed if row.open => ("Hide What Is in It", icons::DOWN),
+            Spot::Feed if item.folds() => ("Show What Is in It", icons::RIGHT),
             Spot::Feed if item.object.is_none() => ("Open in Browser", icons::EXTERNAL),
             _ => ("Go to Tile", icons::ARROW),
         };
@@ -1349,7 +1487,7 @@ impl Viewer {
             .group("work-row")
             .relative()
             .mx(px(6.))
-            .pl(px(6. + 16. * f32::from(row.depth)))
+            .pl(px(6. + INDENT * f32::from(row.depth)))
             .pr(px(6.))
             .rounded(control())
             .cursor_pointer()
@@ -1374,16 +1512,20 @@ impl Viewer {
         let host = self.live.as_ref().and_then(|live| self.work.hosts.get(live.link()));
         let pending = host.and_then(|host| host.pending.get(&row.key));
         let refused = host.and_then(|host| host.refused.get(&row.key));
-        let group = !item.items.is_empty();
-        let unfolded = group && self.work.prefs.unfolded.iter().any(|key| *key == row.key);
         let (state, mark) = if pending.is_some() { (WorkState::Working, INK) } else { (item.state, row.color) };
         let opened = focused && unfolds(item);
         let needs = item.state == WorkState::NeedsYou;
         let quiet = matches!(item.state, WorkState::Done | WorkState::Idle) || pending.is_some();
         let picture = item.image.is_some() || item.video.is_some();
-        // What waits for its user, or is there to be looked at, has room for all it says. Any other row is one line.
-        let roomy = needs || picture || focused || refused.is_some();
+        // What waits for its user, is there to be looked at, or tells of its work has room for it. Any other row is
+        // one line, unless that would cut a title inside an open row short.
+        let works = item.since.is_some() && matches!(item.state, WorkState::Working | WorkState::Waiting);
+        let told = row.open || row.depth == 0 && (works || !item.facts.is_empty());
+        let long = row.depth > 0 && item.title.chars().count() > LONG;
+        let roomy = needs || picture || focused || told || long || refused.is_some();
         let two = roomy && (!row.about.is_empty() || refused.is_some());
+        // The time is at the end of the last line, but beside the progress of a row that tells more.
+        let below = two && !told;
         // A press on a button moves no row: what its row waits for shows in the place of the time.
         let end = pending.map_or_else(|| row.time.clone(), |(_, label)| format!("{label}…").into());
         let end = || (!end.is_empty()).then(|| small(div(), chrome).flex_none().child(end.clone()));
@@ -1403,7 +1545,7 @@ impl Viewer {
                             .when(needs, |title| title.font_weight(FontWeight::MEDIUM))
                             .map(|title| match (focused, roomy) {
                                 (true, _) => title.flex_1(),
-                                (false, true) => title.flex_1().line_clamp(2),
+                                (false, true) => title.flex_1().line_clamp(2).text_ellipsis(),
                                 (false, false) => title.truncate(),
                             })
                             .child(item.title.clone()),
@@ -1422,11 +1564,21 @@ impl Viewer {
                                 .child(div().h_full().w(gpui::relative(part)).rounded_full().bg(rgb(MUTED))))
                             .child(format!("{}/{}", progress.done, progress.total))
                     }))
-                    .children(group.then(|| {
-                        small(div(), chrome).flex_none().flex().items_center().gap(px(2.)).child(leaves(&item.items).to_string())
-                            .child((if unfolded { icons::DOWN } else { icons::RIGHT }).draw(chrome.px(14.), MUTED))
+                    .children((!item.items.is_empty()).then(|| {
+                        small(div(), chrome).flex_none().line_height(chrome.px(18.)).child(leaves(&item.items).to_string())
                     }))
-                    .children((!two).then(end).flatten().map(|end| end.line_height(chrome.px(18.)))),
+                    .children((!below).then(end).flatten().map(|end| end.line_height(chrome.px(18.))))
+                    .children(item.folds().then(|| {
+                        let key = row.key.clone();
+                        div().id(("work-fold", line)).flex_none().h(chrome.px(18.)).flex().items_center().ml(px(-4.))
+                            .child((if row.open { icons::DOWN } else { icons::RIGHT }).draw(chrome.px(14.), MUTED))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
+                                if viewer.press_panel(event, window, cx) {
+                                    viewer.highlight_work(Some(key.clone()));
+                                    viewer.toggle_in(Listed::Unfolded, &key, cx);
+                                }
+                            }))
+                    })),
             )
             .when(two, |text| {
                 text.child(
@@ -1436,11 +1588,25 @@ impl Viewer {
                         .pt(px(1.))
                         .child(match refused {
                             Some(refused) => div().flex_1().min_w_0().truncate().text_color(rgb(ERROR)).child(refused.clone()),
-                            None => div().flex_1().min_w_0().when(!focused, |about| about.truncate()).child(row.about.clone()),
+                            None => div().flex_1().min_w_0()
+                                .when(!focused && !row.open, |about| about.truncate())
+                                .when(told && !quiet, |about| about.text_color(rgb(INK)))
+                                .child(row.about.clone()),
                         })
-                        .children(end()),
+                        .children(below.then(end).flatten()),
                 )
             })
+            .when(told && !item.facts.is_empty(), |text| {
+                let began = item.since.filter(|_| row.open).map(|since| match age(since, now()) {
+                    now if now == "now" => "just started".to_owned(),
+                    age => format!("started {age} ago"),
+                });
+                let facts: Vec<_> = item.facts.iter().map(|fact| fact.as_ref()).chain(began.as_deref()).collect();
+                text.child(small(div(), chrome).pt(px(1.)).when(!row.open, |facts| facts.truncate()).child(facts.join("  ·  ")))
+            })
+            .children(item.task.iter().chain(item.says()).filter(|_| row.open).map(|text| {
+                small(div(), chrome).mt(px(6.)).pl(px(8.)).border_l_2().border_color(rgb(OUTLINE)).child(text.clone())
+            }))
             .when(opened, |text| text.children(self.work_details(item, cx)));
         // Buttons that wait for one of them keep their place, so that no other row moves under the pointer.
         let buttons = (focused || pending.is_none()).then(|| {
@@ -1473,7 +1639,8 @@ impl Viewer {
             .flex()
             .gap(px(8.))
             .mb(px(if roomy { 2. } else { 0. }))
-            .py(px(if needs { 8. } else if roomy { 6. } else { 4. }))
+            .when(row.depth == 0 && self.work.lines[..line].last().is_some_and(Line::inside), |row| row.mt(px(10.)))
+            .py(px(if needs { 8. } else if roomy && row.depth == 0 { 6. } else { 4. }))
             .when(ground != PANEL, |row| row.bg(rgb(ground)))
             .hover(|row| row.bg(rgb(HIGHLIGHT)))
             .map(|row| match thumb {
@@ -1706,7 +1873,10 @@ mod tests {
             Line::Head(head) if head.folded => format!("[{} {}]", head.id, head.total),
             Line::Head(head) => format!("{} {}", head.id, head.total),
             Line::Row(row) => format!("{}{}", " ".repeat(1 + usize::from(row.depth)), row.item.id),
-            Line::More(count) => format!(" +{count}"),
+            Line::Part(part) if part.folded => format!("{}[{} {}]", " ".repeat(1 + usize::from(part.depth)), part.title, part.total),
+            Line::Part(part) => format!("{}{} {}", " ".repeat(1 + usize::from(part.depth)), part.title, part.total),
+            Line::More(count, depth) => format!("{}+{count}", " ".repeat(1 + usize::from(*depth))),
+            Line::Rest { count, depth, .. } => format!("{}more {count:?}", " ".repeat(1 + usize::from(*depth))),
             Line::Hidden(sections) => format!("hidden {}", sections.len()),
         }).collect()
     }
@@ -1757,6 +1927,56 @@ mod tests {
         assert_eq!(lines(&prefs), ["! broken: not found", "tickets 1", " u", "prs 9", " repo", " +7", "needs_you 0", "[agents 0]", "hidden 1"]);
         prefs.unfolded = list(&["prs/repo"]);
         assert_eq!(lines(&prefs)[3..8], ["prs 9", " repo", "  one", "  two", " +7"]);
+    }
+
+    #[test]
+    fn an_open_agent_lists_what_it_is_made_of_and_keeps_its_place_while_it_works() {
+        let agent = |id: &str, since, at| WorkItem {
+            since: Some(since),
+            at: Some(at),
+            facts: vec!["2 subagents".into()],
+            sections: vec![
+                WorkSection { total: 5, ..section("tasks", vec![item("now", WorkState::Working), WorkItem {
+                    items: vec![Arc::new(item("old", WorkState::Done)), Arc::new(item("older", WorkState::Done))],
+                    ..item("done", WorkState::Done)
+                }]) },
+                section("subagents", vec![item("one", WorkState::Working)]),
+            ],
+            ..item(id, WorkState::Working)
+        };
+        let work = |first, second| {
+            host(vec![section("agents", vec![agent("a", 10, first), agent("b", 20, second), item("c", WorkState::Done)])])
+        };
+        let list = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let mut prefs = WorkPanel { hidden: list(&["needs_you"]), ..WorkPanel::default() };
+        let lines = |work: &HostWork, prefs: &WorkPanel| text(&build(&[], work, prefs, 100, |_| false).lines);
+        for (first, second) in [(90, 80), (80, 90)] {
+            assert_eq!(lines(&work(first, second), &prefs), ["agents 3", " a", " b", " c", "hidden 1"]);
+        }
+        let work = work(90, 80);
+        let Line::Head(head) = &build(&[], &work, &prefs, 100, |_| false).lines[0] else { panic!() };
+        assert_eq!(head.working, Some(2));
+        prefs.unfolded = list(&["agents/a", "agents/a/tasks/done"]);
+        prefs.folded = list(&["agents/a/subagents"]);
+        assert_eq!(
+            lines(&work, &prefs),
+            ["agents 3", " a", "  tasks 5", "  now", "  done", "   old", "   older", "  +2", "  [subagents 1]", " b", " c", "hidden 1"]
+        );
+    }
+
+    #[test]
+    fn a_long_list_inside_an_open_row_shows_its_first_rows_until_the_rest_is_asked_for() {
+        let list = |count: usize| (0..count).map(|id| item(&id.to_string(), WorkState::Waiting)).collect::<Vec<_>>();
+        let lines = |count, open: &[&str]| {
+            let agent = WorkItem { sections: vec![section("tasks", list(count))], ..item("a", WorkState::Working) };
+            let unfolded = ["agents/a"].iter().chain(open).map(|key| (*key).to_owned()).collect();
+            let prefs = WorkPanel { hidden: vec![NEEDS.to_owned()], unfolded, ..WorkPanel::default() };
+            text(&build(&[], &host(vec![section("agents", vec![agent])]), &prefs, 0, |_| false).lines)[2..].to_vec()
+        };
+        // One row alone is not worth a line that says so.
+        assert_eq!(lines(6, &[]), ["  tasks 6", "  0", "  1", "  2", "  3", "  4", "  5", "hidden 1"]);
+        assert_eq!(lines(9, &[]), ["  tasks 9", "  0", "  1", "  2", "  3", "  4", "  more Some(4)", "hidden 1"]);
+        assert_eq!(lines(9, &["agents/a/tasks/more"])[9..], ["  8", "  more None", "hidden 1"]);
     }
 
     fn offers(id: &str, label: &str) -> WorkItem {

@@ -32,7 +32,11 @@ const LAST: Duration = Duration::from_secs(5);
 const OUTPUT: usize = 1 << 20;
 /// The most rows a section keeps, those inside groups included.
 const ROWS: usize = 200;
+/// The most rows of a section inside an item.
+const PART: usize = 100;
 const TEXT: usize = 500;
+/// The most that an item says.
+const SAID: usize = 2000;
 const FEEDS: usize = 16;
 const DEPTH: usize = 3;
 const EVERY: u64 = 10;
@@ -146,11 +150,23 @@ pub struct WorkItem {
     pub detail: Option<SharedString>,
     #[serde(default)]
     pub project: Option<SharedString>,
-    /// Since when it is so, or when it is due: seconds since 1970.
+    /// Since when it is so, when it last did something, or when it is due: seconds since 1970.
     #[serde(default, deserialize_with = "seconds")]
     pub at: Option<i64>,
+    /// When it began, for what goes on. Its row keeps its place by this while `at` moves.
+    #[serde(default, deserialize_with = "seconds")]
+    pub since: Option<i64>,
     #[serde(default)]
     pub progress: Option<WorkProgress>,
+    /// A few words each, below the title.
+    #[serde(default)]
+    pub facts: Vec<SharedString>,
+    /// What it last said, which its open row shows.
+    #[serde(default)]
+    pub said: Option<SharedString>,
+    /// What it was asked to do, which its open row shows.
+    #[serde(default)]
+    pub task: Option<SharedString>,
     #[serde(default)]
     pub url: Option<SharedString>,
     /// An object on a board.
@@ -170,6 +186,21 @@ pub struct WorkItem {
     /// What a group holds.
     #[serde(default, deserialize_with = "shared")]
     pub items: Vec<Arc<WorkItem>>,
+    /// What it is made of, such as its tasks, by kind. They are no rows of the section that it is in.
+    #[serde(default)]
+    pub sections: Vec<WorkSection>,
+}
+
+impl WorkItem {
+    /// Whether its row opens to show more rows or text.
+    pub fn folds(&self) -> bool {
+        !self.items.is_empty() || !self.sections.is_empty() || self.says().is_some() || self.task.is_some()
+    }
+
+    /// What it said, if its row does not show that already.
+    pub fn says(&self) -> Option<&SharedString> {
+        self.said.as_ref().filter(|said| **said != self.title && self.detail.as_ref() != Some(said))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -247,6 +278,12 @@ fn one_line(text: &mut SharedString) {
     }
 }
 
+/// Keeps the lines of `text`, for a paragraph.
+fn lines(text: &mut SharedString) {
+    let kept = text.chars().filter(|c| *c == '\n' || !c.is_control());
+    *text = kept.take(SAID).collect::<String>().trim().to_owned().into();
+}
+
 /// The folders on the host that a feed's paths count from.
 #[derive(Clone, Copy, Default)]
 struct Folders<'a> {
@@ -304,6 +341,12 @@ fn tidy(items: &mut Vec<Arc<WorkItem>>, left: &mut usize, depth: usize, folders:
             text.iter_mut().for_each(one_line);
             text.take_if(|text| text.is_empty());
         }
+        for text in [&mut item.said, &mut item.task] {
+            text.iter_mut().for_each(lines);
+            text.take_if(|text| text.is_empty());
+        }
+        item.facts.iter_mut().for_each(one_line);
+        item.facts.retain(|fact| !fact.is_empty());
         item.steps.truncate(ROWS);
         item.steps.iter_mut().for_each(one_line);
         item.actions.iter_mut().for_each(|action| one_line(&mut action.label));
@@ -319,9 +362,31 @@ fn tidy(items: &mut Vec<Arc<WorkItem>>, left: &mut usize, depth: usize, folders:
         } else {
             leaves += tidy(&mut item.items, left, depth - 1, folders);
         }
+        // What is in a section of an item has none of its own.
+        if depth < DEPTH {
+            item.sections.clear();
+        }
+        item.sections.retain_mut(|section| {
+            tidy_section(section, PART, DEPTH - 1, folders);
+            !section.items.is_empty()
+        });
         kept
     });
     leaves
+}
+
+fn tidy_section(section: &mut WorkSection, rows: usize, depth: usize, folders: Folders) {
+    let leaves = tidy(&mut section.items, &mut { rows }, depth, folders);
+    section.total = section.total.max(leaves);
+    one_line(&mut section.title);
+    if section.title.is_empty() {
+        section.title = section.id.clone();
+    }
+    section.error.iter_mut().for_each(one_line);
+    // An age is shown only beside an error. Without one it would make every read a change.
+    if section.error.is_none() {
+        section.as_of = None;
+    }
 }
 
 /// Whether `folder` is one on its own, wherever the board's is.
@@ -373,17 +438,7 @@ fn read_sections(bytes: &[u8], home: Option<&str>) -> Result<Vec<WorkSection>, S
     let folders = Folders { root: output.root.as_deref().filter(|root| whole(root)), home };
     let mut sections = output.sections;
     for section in &mut sections {
-        let leaves = tidy(&mut section.items, &mut { ROWS }, DEPTH, folders);
-        section.total = section.total.max(leaves);
-        one_line(&mut section.title);
-        if section.title.is_empty() {
-            section.title = section.id.clone();
-        }
-        section.error.iter_mut().for_each(one_line);
-        // An age is shown only beside an error. Without one it would make every read a change.
-        if section.error.is_none() {
-            section.as_of = None;
-        }
+        tidy_section(section, ROWS, DEPTH, folders);
     }
     Ok(sections)
 }
@@ -980,6 +1035,28 @@ mod tests {
         assert_eq!((a.title.as_ref(), a.state, a.at, a.url.as_ref()), ("First line", WorkState::NeedsYou, Some(1767323045), None));
         assert_eq!(a.actions[0].command[..], ["finish", "a"]);
         assert_eq!((b.state, b.at, b.items[0].state), (WorkState::Idle, None, WorkState::Failed));
+    }
+
+    #[test]
+    fn an_item_has_sections_of_its_own_but_they_are_no_rows_of_its_section() {
+        let sections = read_sections(
+            br#"{"version":1,"sections":[{"id":"agents","total":1,"items":[
+                {"id":"a","title":"A","state":"working","since":"2026-01-02T03:04:05Z","detail":"Reads","said":" One.\r\nTwo\u0007. ",
+                 "facts":["2 subagents",""],"sections":[
+                    {"id":"tasks","total":4,"asOf":"2026-01-02T03:04:05Z","items":[
+                        {"id":"t","title":"T","state":"working","sections":[{"id":"deeper","items":[{"id":"d","title":"D"}]}]}]},
+                    {"id":"commits","title":"Commits","items":[]}]},
+                {"id":"b","title":"B","detail":"Same.","said":"Same."}]}]}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sections[0].total, 2);
+        let [a, b] = &sections[0].items[..] else { panic!("{sections:?}") };
+        assert_eq!((a.since, a.says().map(|said| said.as_ref())), (Some(1767323045), Some("One.\nTwo.")));
+        assert_eq!(a.facts, ["2 subagents"]);
+        let [tasks] = &a.sections[..] else { panic!("{:?}", a.sections) };
+        assert_eq!((tasks.title.as_ref(), tasks.total, tasks.as_of, tasks.items[0].sections.len()), ("tasks", 4, None, 0));
+        assert!(a.folds() && !b.folds());
     }
 
     /// The panel reads these files, and hands them to the desktop's own viewer.

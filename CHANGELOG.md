@@ -2,6 +2,17 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.6
+
+Agents that run outside a terminal tile can now show in the work panel what they are doing, not only that they run.
+
+**New**
+- **A row from your own command in `work.json` can open.** For an agent it says what it is on, how far it is, and how many subagents it has. Click it to see what it last said, its tasks, each subagent with what it does, and its commits, or whatever lists your command prints. Click a subagent to see what it was asked to do. Rows stay open until you close them, so you can watch several agents at once. [Add your own work](https://github.com/twaldin/easl/blob/main/clients/desktop/README.md#add-your-own-work) has the new fields: `since`, `facts`, `said`, `task` and `sections`.
+- The **Agents** title says how many are working.
+
+**Better**
+- ← on a row inside an open one closes that one, not the whole section.
+
 ## desktop-v0.3.5
 
 The board answers your hand, whatever the host and the agents on it are doing.
