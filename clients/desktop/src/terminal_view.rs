@@ -53,6 +53,11 @@ const FAR_INTERVAL: Duration = Duration::from_millis(400);
 const SETTLE: Duration = Duration::from_millis(800);
 const SCROLL_GAP: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How long a terminal out of view keeps its attachment. Another takes a login on its host, and all of
+/// its history, which is seconds where the host has too much to do.
+const LINGER: Duration = Duration::from_secs(300);
+/// The rank of one of those, after all that show.
+const OUT_OF_VIEW: u8 = 7;
 /// How long a key can take to its program.
 const LANDS: Duration = Duration::from_secs(1);
 /// A new terminal's size, as Swift has it.
@@ -177,11 +182,13 @@ struct Attached {
     bell: Option<Instant>,
     /// When the user last typed into it.
     typed: Option<Instant>,
+    /// When it went out of view.
+    left: Option<Instant>,
 }
 
 impl Attached {
     fn new(session: TerminalSession, size: PtySize) -> Self {
-        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, ready: false, bell: None, typed: None }
+        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, ready: false, bell: None, typed: None, left: None }
     }
     fn write(&mut self, bytes: Vec<u8>) {
         self.typed = Some(Instant::now());
@@ -1194,12 +1201,21 @@ impl Viewer {
             {
                 continue;
             }
-            let Some(size) = visible(object) else {
+            let size = visible(object);
+            let lingers = || {
+                let entry = terms.attached.get(&object.id).filter(|entry| entry.ready)?;
+                let until = entry.left.unwrap_or(now) + LINGER;
+                (now < until).then_some((entry.size, until))
+            };
+            let Some((size, until)) = size.map(|size| (size, None)).or_else(|| lingers().map(|(size, until)| (size, Some(until)))) else {
                 continue;
             };
-            in_view += 1;
+            in_view += usize::from(until.is_none());
             let attached = terms.attached.contains_key(&object.id);
-            let rank = if terms.typing() == Some(&object.id) {
+            let rank = if let Some(until) = until {
+                retry_at = Some(retry_at.map_or(until, |earliest: Instant| earliest.min(until)));
+                OUT_OF_VIEW
+            } else if terms.typing() == Some(&object.id) {
                 0
             } else if self.selection.contains(&object.id) {
                 1
@@ -1236,7 +1252,9 @@ impl Viewer {
         }
         let (pointer, typing) = (&mut terms.pointer, &mut terms.typing);
         for (id, entry) in terms.attached.extract_if(|id, entry| {
-            if candidates[..count].iter().flatten().any(|(object, _, _)| object.id == *id) {
+            let rank = candidates[..count].iter().flatten().find_map(|(object, _, rank)| (object.id == *id).then_some(*rank));
+            if rank.is_some_and(|rank| rank != OUT_OF_VIEW) {
+                entry.left = None;
                 return false;
             }
             if pointer.as_ref().is_some_and(|active| active.id == *id) {
@@ -1246,6 +1264,12 @@ impl Viewer {
                 && let Some((_, stamp)) = typing.take()
             {
                 clipboard::abandon(stamp);
+            }
+            if rank.is_some() {
+                entry.left.get_or_insert(now);
+                entry.session.set_preview(false);
+                entry.selection = None;
+                return false;
             }
             if board.terminal(id).is_some() {
                 // Until its image's copy ends, a terminal holds what the user typed since.
@@ -1271,9 +1295,12 @@ impl Viewer {
             true
         }) {
             entry.session.stop();
+            if let Some((_, picture)) = entry.picture {
+                terms.suspended.insert(id.clone(), picture);
+            }
             terms.retiring.push((id, entry.session));
         }
-        terms.renewals.retire(&mut terms.retiring, |id| !terms.attached.contains_key(id));
+        terms.renewals.retire(&mut terms.retiring, |id| terms.attached.get(id).is_none_or(|entry| entry.left.is_some()));
         terms.drive_mention_paste(board, paste_size);
         if let Some(paste) = &terms.mention_paste {
             retry_at = Some(retry_at.map_or(paste.deadline, |earliest: Instant| earliest.min(paste.deadline)));
@@ -1281,7 +1308,10 @@ impl Viewer {
         let Some(link) = &terms.link else { return };
         let Some(host) = &link.host else { return };
         // A stopping worker still counts against the limit until it has reaped its child.
-        for (object, size, _) in candidates[..count].iter().flatten().copied() {
+        for (object, size, rank) in candidates[..count].iter().flatten().copied() {
+            if rank == OUT_OF_VIEW {
+                continue;
+            }
             if let Some(entry) = terms.attached.get_mut(&object.id) {
                 if entry.size != size {
                     entry.session.resize(size);
@@ -3017,6 +3047,43 @@ pub(super) mod tests {
                     position: cell(viewer, 9.), modifiers: Modifiers::default(), pressed_button: Some(MouseButton::Left),
                 }, cx);
                 assert_eq!(viewer.terminal_selected_text("obj_term").as_deref(), Some("alpha beta"));
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_out_of_view_keeps_its_attachment_for_a_while_and_then_its_last_screen() {
+        use super::super::tests::with_keyboard_board;
+
+        with_keyboard_board(two_terminals(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.terminals.set_link(&Link::Socket("/fixture/host.sock".into()), cx);
+                let (_keys, stopped) = record_terminal_with_modes(viewer, "obj_term", b"alpha");
+                let view = viewer.viewport(window);
+                viewer.sync_terminals(view, window, cx);
+                viewer.terminals.focus("obj_term".into());
+                let shown = |viewer: &Viewer| match viewer.terminals.card("obj_term").unwrap().phase {
+                    CardPhase::Live { picture, .. } | CardPhase::Cached(picture) => Arc::clone(picture),
+                    _ => panic!("nothing to show"),
+                };
+                let picture = shown(viewer);
+
+                viewer.camera.pan([9000., 0.]);
+                viewer.sync_terminals(view, window, cx);
+                assert_eq!(viewer.terminals.typing(), None);
+                assert!(!stopped.is_closed() && !viewer.terminals.attached["obj_term"].session.preview());
+                viewer.camera.pan([-9000., 0.]);
+                viewer.sync_terminals(view, window, cx);
+                assert!(viewer.terminals.attached["obj_term"].session.preview());
+                assert!(Arc::ptr_eq(&shown(viewer), &picture));
+
+                viewer.camera.pan([9000., 0.]);
+                viewer.sync_terminals(view, window, cx);
+                viewer.terminals.attached.get_mut("obj_term").unwrap().left = Instant::now().checked_sub(LINGER);
+                viewer.sync_terminals(view, window, cx);
+                assert!(stopped.is_closed() && viewer.terminals.attached.is_empty());
+                assert!(Arc::ptr_eq(&shown(viewer), &picture));
             }).unwrap();
         });
     }
