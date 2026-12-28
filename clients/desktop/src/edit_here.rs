@@ -80,23 +80,17 @@ impl Viewer {
             self.edits.notice = Some("Board editing is unavailable.".into());
             return;
         };
-        if self.edits.busy() {
-            self.edits.notice = Some("Another edit is still saving.".into());
-            return;
-        }
         let Some(tile) = scene.object(&target.tile) else { return };
         let from = tile.frame;
-        let edit = EditAction::RunTerminal {
+        let action = EditAction::RunTerminal {
             frame: self.frame_beside(from, [720., from.h.clamp(400., 800.)], window),
             title: target.path.rsplit('/').next().unwrap_or_default().to_owned(),
             command: command(&target.path, target.line),
             cwd: tile.file_root.as_deref().filter(|root| !root.is_empty())
                 .map(|root| resolved(root, &scene.root).into_owned()),
         };
-        let epoch = scene.epoch;
         self.leave_tile(window, cx);
-        let edit = self.edits.author(epoch, edit);
-        self.send_edit(edit);
+        self.author(action);
     }
 
     /// The host made the terminal: it comes whole into view with the keys, unless the user went on

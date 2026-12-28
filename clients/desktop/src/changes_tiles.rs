@@ -77,10 +77,9 @@ impl Viewer {
     }
 
     pub(super) fn review_changes(&mut self, base: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edits.busy() {
+        if self.review_epoch().is_none() {
             return;
         }
-        let Some(epoch) = self.review_epoch() else { return };
         let base = if base == "head" { "HEAD" } else { base };
         self.leave_tile(window, cx);
         let root = self.board_tabs.worktree().map(|worktree| worktree.path.clone());
@@ -92,8 +91,7 @@ impl Viewer {
             return;
         }
         let frame = self.new_tile_frame([600., 380.], window);
-        let edit = self.edits.author(epoch, EditAction::CreateChanges { frame, base: base.to_owned(), root });
-        self.send_edit(edit);
+        self.author(EditAction::CreateChanges { frame, base: base.to_owned(), root });
     }
 }
 

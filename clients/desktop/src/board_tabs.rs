@@ -1372,7 +1372,7 @@ impl Viewer {
     pub(super) fn park_stroke_queue(&mut self) -> bool {
         self.leave_text();
         self.edits.texts.park();
-        if self.edits.ink_previews().next().is_none() && !self.edits.texts.saving()
+        if self.edits.ink_previews().next().is_none() && !self.edits.waiting() && !self.edits.texts.saving()
             || super::editable(&self.availability, &self.scene).is_none()
         {
             return false;

@@ -701,8 +701,6 @@ impl Viewer {
             if std::mem::take(&mut self.code_nav.by_text) {
                 self.edits.notice = Some(BY_TEXT.into());
             }
-        } else if self.edits.busy() {
-            self.edits.notice = Some("Another edit is still saving.".into());
         } else {
             let from = scene.object(tile).map_or(Frame { x: 0., y: 0., w: 0., h: 0. }, |tile| tile.frame);
             let action = EditAction::CreateCode {
@@ -712,9 +710,8 @@ impl Viewer {
                 reference: None,
                 require_location: false,
             };
-            let edit = self.edits.author(scene.epoch, action);
             self.leave_tile(window, cx);
-            self.send_edit(edit);
+            self.author(action);
         }
         cx.notify();
     }

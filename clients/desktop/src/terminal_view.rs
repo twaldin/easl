@@ -1137,14 +1137,7 @@ impl Viewer {
             return;
         };
         if terms.link.as_ref().and_then(|link| link.host.as_ref()).is_none() { return; }
-        let preview = self
-            .drag
-            .as_ref()
-            .and_then(|drag| match drag {
-                super::Drag::Object(gesture) => gesture.preview(),
-                _ => None,
-            })
-            .or_else(|| self.edits.preview());
+        let preview = self.edits.preview_with(self.drag.as_ref());
         let now = Instant::now();
         terms.validate_mention_paste(board, self.link, now);
         for (id, entry) in terms.attached.extract_if(|_, entry| entry.session.is_finished()) {
@@ -1433,21 +1426,15 @@ impl Viewer {
 
     /// Makes a terminal, which has the keys from here on.
     pub(super) fn create_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edits.busy() {
+        if self.edits.making_terminal() || self.edit_scene().is_none() {
             return;
         }
-        let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else {
-            return;
-        };
         let frame = self.new_tile_frame(NEW_TERMINAL, window);
         self.tool = super::Tool::Select;
         self.leave_tile(window, cx);
         self.terminals.early = Some((None, Vec::new()));
         let cwd = self.board_tabs.worktree().map(|worktree| worktree.path.clone());
-        let edit = self
-            .edits
-            .author(epoch, EditAction::CreateTerminal { frame, cwd });
-        self.send_edit(edit);
+        self.author(EditAction::CreateTerminal { frame, cwd });
     }
 
     /// The host made the terminal: it shows, with the keys unless the user went on to something
@@ -1528,7 +1515,7 @@ impl Viewer {
     /// Whether a press at `position` resizes the selected terminal `id`, which is at `frame` on screen.
     fn resizes_terminal(&self, id: &str, frame: Frame, position: [f64; 2]) -> bool {
         self.selection.single() == Some(id) && self.terminals.typing().is_none() && self.edit_scene().is_some()
-            && !self.edits.busy() && super::Handle::at(frame, position).is_some()
+            && super::Handle::at(frame, position).is_some()
     }
 
     pub(super) fn terminal_press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
@@ -1726,17 +1713,11 @@ impl Viewer {
 
     /// The control in a terminal's title bar that starts it afresh.
     pub(super) fn restart(&self, id: &str, scale: f32, cx: &Context<Self>) -> Stateful<Div> {
-        let id = id.to_owned();
         super::tile_frame::control(format!("restart:{id}").into(), icons::RESTART, "Restart".into(), scale, self.chrome_text().px(11.))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                if viewer.chrome_press(&id, event) {
-                    cx.stop_propagation();
-                    viewer.restart_terminal(id.clone(), window, cx);
-                }
-            }))
+            .on_mouse_down(MouseButton::Left, self.title_press(id, super::canvas_edit::TitleControl::Restart, cx))
     }
 
-    fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.terminals.restarting.contains_key(&id) || self.confirmation.is_some() {
             return;
         }

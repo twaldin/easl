@@ -1015,7 +1015,7 @@ fn frame_edit(epoch: u64) -> Edit {
         1,
         EditAction::Frame {
             id: "obj_a".into(),
-            rev: 2,
+            rev: Some(2),
             frame: Frame {
                 x: 80.0,
                 y: 12.0,

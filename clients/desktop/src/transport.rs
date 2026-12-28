@@ -158,7 +158,7 @@ pub struct ClipboardObject {
     pub wire_bytes: usize,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PasteObject {
     #[serde(skip)]
     pub source: String,
@@ -215,11 +215,12 @@ pub enum ReviewChange {
     Reload(bool),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum EditAction {
     Frame {
         id: String,
-        rev: u64,
+        /// The one that the object has to have still, if it matters.
+        rev: Option<u64>,
         frame: Frame,
     },
     CreateTerminal {
@@ -348,7 +349,7 @@ pub enum ArrowEndpoint {
 }
 
 /// A gesture at one board revision, including any group members the host moves or refits.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BatchEdit {
     Move { ids: Vec<String>, dx: f64, dy: f64 },
     Arrange { moves: Vec<(String, [f64; 2])> },
@@ -1212,7 +1213,8 @@ fn edit_request(
         replay: Replay<'a>,
         id: &'a str,
         opening: &'a str,
-        rev: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rev: Option<u64>,
         frame: &'a Frame,
         overlap: &'static str,
     }
@@ -1794,14 +1796,20 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
 
     let result = reply.rpc_result(EDIT_ID).map_err(|error| paste_error(error, edit))?.get().as_bytes();
     match &edit.action {
-        EditAction::Frame { id, rev, .. }
-        | EditAction::Note { id, rev, .. }
-        | EditAction::Label { id, rev, .. }
-        | EditAction::Aim { id, rev, .. }
-        | EditAction::FollowFiles { id, rev, .. }
-        | EditAction::Review { id, rev, .. } => {
+        EditAction::Frame { id, .. }
+        | EditAction::Note { id, .. }
+        | EditAction::Label { id, .. }
+        | EditAction::Aim { id, .. }
+        | EditAction::FollowFiles { id, .. }
+        | EditAction::Review { id, .. } => {
+            let rev = match &edit.action {
+                EditAction::Frame { rev, .. } => rev.unwrap_or_default(),
+                EditAction::Note { rev, .. } | EditAction::Label { rev, .. } | EditAction::Aim { rev, .. }
+                | EditAction::FollowFiles { rev, .. } | EditAction::Review { rev, .. } => *rev,
+                _ => unreachable!("matched above"),
+            };
             let object = written(result)?;
-            if object.id.0 != id.as_str() || object.rev.get() < *rev {
+            if object.id.0 != id.as_str() || object.rev.get() < rev {
                 return Err(TransportError::InvalidReply(
                     "object.update acknowledged the wrong object or revision",
                 ));

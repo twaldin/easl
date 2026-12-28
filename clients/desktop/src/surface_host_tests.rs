@@ -95,6 +95,9 @@ mod early {
 
     struct Wire(BufReader<UnixStream>);
 
+    /// What keeps the app's side of a link going.
+    type Kept = (ClientLink, smol::Task<()>);
+
     impl Wire {
         fn read(&mut self) -> Value {
             let mut line = String::new();
@@ -107,7 +110,7 @@ mod early {
         }
 
         /// The app's side of a link of the board "brd_a" at `socket`, once it is there.
-        fn attached(socket: &std::path::Path, listener: UnixListener) -> (Self, Receiver<(Call, Reply)>, (ClientLink, smol::Task<()>)) {
+        fn attached(socket: &std::path::Path, listener: UnixListener) -> (Self, Receiver<(Call, Reply)>, Kept) {
             let (send, asked) = channel::unbounded();
             let (client, worker) =
                 ClientLink::new(Link::Socket(socket.into()), "brd_a", Arc::new(Identity::claim(None)), vec![Arc::new(Calls(send))]);

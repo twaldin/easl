@@ -1,12 +1,12 @@
 //! What goes along with the tiles that a gesture moves or sizes, before the host has them there: the
 //! arrows bound to them, and the groups around them.
 
-use super::canvas_edit::Gesture;
+use super::canvas_edit::Moves;
 use easl_desktop::{BoardObject, Frame, Kind, Reroute, Scene, Shown, reroute};
 use std::collections::{HashMap, HashSet};
 
 /// The objects that follow a gesture, which it does not move itself.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Followers {
     arrows: Vec<String>,
     groups: HashSet<String>,
@@ -30,6 +30,16 @@ impl Followers {
             }
             groups.extend(found);
         }
+    }
+
+    pub(super) fn and(mut self, more: &Self) -> Self {
+        for arrow in &more.arrows {
+            if !self.arrows.contains(arrow) {
+                self.arrows.push(arrow.clone());
+            }
+        }
+        self.groups.extend(more.groups.iter().cloned());
+        self
     }
 }
 
@@ -64,17 +74,16 @@ pub(super) fn union(a: Frame, b: Frame) -> Frame {
 impl<'a> Following<'a> {
     /// `find` has an object of the scene by its ID, and `row_y` where a code tile shows a line.
     pub(super) fn new(
-        gesture: &Gesture, scene: &'a Scene, find: impl Fn(&str) -> Option<&'a BoardObject>,
+        moves: Moves<'_>, scene: &'a Scene, find: impl Fn(&str) -> Option<&'a BoardObject>,
         mut row_y: impl FnMut(Shown<'a>, f64) -> Option<f64>,
     ) -> Self {
-        let followers = gesture.followers();
-        let shown = |object: &'a BoardObject| Shown { object, frame: gesture.shown(object, object.frame) };
+        let followers = moves.followers();
+        let shown = |object: &'a BoardObject| Shown { object, frame: moves.shown(object, object.frame) };
         let mut following = Self::default();
         let (mut live, mut whole): (Vec<Reroute>, Vec<_>) = (Vec::new(), Vec::new());
         for id in &followers.arrows {
             let Some(arrow) = find(id) else { continue };
-            let carried = if gesture.moves(id) { gesture.delta() } else { [0.; 2] };
-            match arrow.shown_between(carried, |id| find(id).map(shown), &mut row_y) {
+            match arrow.shown_between(moves.delta(id), |id| find(id).map(shown), &mut row_y) {
                 Some(Ok(reroute)) => live.push(reroute),
                 Some(Err(points)) => whole.push((arrow.id.as_str(), points)),
                 None => {}
@@ -96,7 +105,7 @@ impl<'a> Following<'a> {
         }
         for id in &followers.groups {
             if let Some(group) = find(id)
-                && let Some(frame) = fitted(group, followers, &find, &|object| shown(object).frame, 0)
+                && let Some(frame) = fitted(group, &followers, &find, &|object| shown(object).frame, 0)
             {
                 following.groups.insert(&group.id, frame);
             }
@@ -166,7 +175,7 @@ mod tests {
     }
 
     fn follow<'a>(scene: &'a Scene, gesture: &Gesture) -> Following<'a> {
-        Following::new(gesture, scene, |id| scene.object(id), |_, _| None)
+        Following::new(gesture.preview().unwrap(), scene, |id| scene.object(id), |_, _| None)
     }
 
     #[test]

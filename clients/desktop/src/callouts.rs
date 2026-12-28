@@ -4,7 +4,7 @@
 
 use super::attention::{Item, Reason};
 use super::board_view::{BoardView, Bounds as Area};
-use super::canvas_edit::Gesture;
+use super::canvas_edit::Moves;
 use super::drawing_toolbar::Tip;
 use super::{GROUP_HEADER, TILE_HEADER, Viewer, drawing, pixels, radius, short_line, titled};
 use crate::palette::{BOARD, DONE, FLOATING, HAIRLINE, INK, MUTED, rgb, tint};
@@ -161,7 +161,7 @@ fn told(callout: Stateful<Div>, text: Option<SharedString>, size: Pixels) -> Sta
 impl Viewer {
     /// The callouts of `board`, whose tiles `preview` has moved as they show.
     pub(super) fn callouts(
-        &self, board: &Scene, index: &BoardView, preview: Option<&Gesture>, viewport: Frame, window: &Window, cx: &Context<Self>,
+        &self, board: &Scene, index: &BoardView, preview: Option<Moves<'_>>, viewport: Frame, window: &Window, cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let items = self.board_tabs.active_attention();
         if items.is_empty() || self.picture.is_some() {

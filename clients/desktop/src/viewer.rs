@@ -203,8 +203,8 @@ use overview::{Bar, Contents, Face, Needs, Overview};
 use board_view::{BoardView, Bounds as PaintBounds, Paint, paint_order};
 use browser_tiles::Browsers;
 use canvas_edit::{
-    Aim, Draft as DrawingDraft, Drag, DrawGesture, Edits, Finished, Freehand, Gesture, GroupCommand,
-    Handle, Lasso, Pointer, Polygon, Replay, Selection, ShapeTool, Tool, movable, resizable,
+    Aim, Draft as DrawingDraft, Drag, DrawGesture, Edits, Finished, Freehand, GONE, Gesture, GroupCommand,
+    Handle, Lasso, Moves, Pointer, Polygon, Replay, Selection, ShapeTool, Tool, movable, resizable,
 };
 use changes_tiles::{ChangesTiles, Layout as ChangesLayout};
 use code_tiles::{CodeInput, CodeTiles, Layout as CodeLayout};
@@ -2644,7 +2644,7 @@ impl Viewer {
                                         _ => viewer.finish_edit(finished),
                                     }
                                     if disconnected {
-                                        viewer.edits.reset("Disconnected");
+                                        viewer.edits.pause("Disconnected");
                                     } else {
                                         viewer.drain_edits();
                                     }
@@ -2873,10 +2873,7 @@ impl Viewer {
         let viewport = self.viewport(window);
         let scale = window.scale_factor();
         let camera = self.camera;
-        let preview = match &self.drag {
-            Some(Drag::Object(gesture)) => gesture.preview(),
-            _ => self.edits.preview(),
-        };
+        let preview = self.edits.preview_with(self.drag.as_ref());
         let drawn_here = self.web.draws();
         let miniatures = &self.miniatures;
         self.images.refresh(scene, |object| {
@@ -2931,11 +2928,12 @@ impl Viewer {
             .is_some_and(|old| old.epoch != scene.epoch)
         {
             self.reset_input("Board reopened", matches!(self.availability, Availability::Connecting));
-        } else if matches!(&self.drag, Some(Drag::Object(gesture)) if gesture.changed(&scene)) {
-            self.drag = None;
-            self.edits.notice = Some("Object changed on the host. Drag canceled.".into());
         }
         self.edits.install(&scene);
+        if self.drag.as_mut().is_some_and(|drag| !self.edits.rebase(drag, &scene)) {
+            self.drag = None;
+            self.edits.notice = Some(GONE.into());
+        }
         if self.scene.is_none() {
             self.arrive_board(&scene, viewport);
         }
@@ -4425,7 +4423,7 @@ impl Viewer {
         scene: &'a Scene,
         camera: Camera,
         hit: CanvasHit,
-        preview: Option<&Gesture>,
+        preview: Option<Moves<'_>>,
         point: [f64; 2],
         members: Option<&[String]>,
     ) -> Option<&'a BoardObject> {
@@ -4538,10 +4536,15 @@ impl Viewer {
         self.browser_chrome.reset();
         self.menu = None;
         self.tool = Tool::Select;
-        if self.drag.take().is_some_and(|drag| drag.canvas()) {
+        // A tile stays under the pointer while the link comes back.
+        if !(reconnecting && matches!(self.drag, Some(Drag::Object(_)))) && self.drag.take().is_some_and(|drag| drag.canvas()) {
             self.edits.notice = Some(format!("{reason}. Drag canceled.").into());
         }
-        self.edits.reset(reason);
+        if reconnecting {
+            self.edits.pause(reason);
+        } else {
+            self.edits.reset(reason);
+        }
     }
 
     fn replay_board_edit(&mut self, replay: Replay) {
@@ -4596,27 +4599,15 @@ impl Viewer {
             .and_then(|host| host.edit(edit));
         if let Err(error) = result {
             let finished = self.edits.finish(Err(error));
-            self.edits.reset("Disconnected");
+            self.edits.pause("Disconnected");
             self.finish_edit(finished);
         }
     }
 
-    fn group_selection(&mut self, command: GroupCommand) {
-        if self.edits.busy() {
-            return;
-        }
-        let Some(scene) = self.edit_scene() else {
-            self.edits.notice = Some("Board editing is unavailable.".into());
-            return;
-        };
-        let epoch = scene.epoch;
-        match command.action(&self.selection, scene) {
-            Ok(group) => {
-                let edit = self.edits.group(epoch, group);
-                self.send_edit(edit);
-            }
-            Err(notice) => self.edits.notice = Some(notice.into()),
-        }
+    /// Has the host do `action`, after what it does now and what waits for that.
+    fn author(&mut self, action: easl_desktop::EditAction) {
+        self.edits.queue_author(action);
+        self.drain_edits();
     }
 
     fn pick_drag(&mut self, position: [f64; 2], clicks: usize, shift: bool) -> Option<Drag> {
@@ -4624,22 +4615,24 @@ impl Viewer {
         let browse = matches!(self.answering.keys(), Keys::Browse);
         let shift = shift && browse;
         let members = self.active_group(board).map(BoardObject::members);
-        let editable = self.edit_scene();
-        let scene = editable.filter(|_| !self.edits.busy());
+        let scene = self.edit_scene();
+        let moves = self.edits.preview();
+        let shown = |object: &BoardObject| moves.map_or(object.frame, |moves| moves.shown(object, object.frame));
         let zoom = self.camera.zoom();
         match self.tool {
             Tool::Select => {}
             Tool::Move => {
                 let scene = scene?;
-                let object = Self::object_at(scene, self.camera, CanvasHit::Move, None, position, members)?;
+                let object = Self::object_at(scene, self.camera, CanvasHit::Move, moves, position, members)?;
                 if !movable(object) {
                     return None;
                 }
-                return Some(Drag::Object(if self.selection.len() > 1 && self.selection.contains(&object.id) {
+                let gesture = if self.selection.len() > 1 && self.selection.contains(&object.id) {
                     Gesture::multi(scene, &self.selection, object, position, zoom)
                 } else {
                     Gesture::new(scene, object, position, zoom, None)
-                }));
+                };
+                return Some(Drag::Object(gesture.after(moves, object)));
             }
             Tool::Shape(kind) => {
                 scene?;
@@ -4650,7 +4643,7 @@ impl Viewer {
                 return Some(Drag::Draw(DrawGesture::arrow(position, object)));
             }
             Tool::Draw => {
-                editable?;
+                scene?;
                 self.edits.begin_ink();
                 return Some(Drag::Ink(Freehand::new(position)));
             }
@@ -4661,7 +4654,7 @@ impl Viewer {
             && resizable(object)
             && !object.archived()
             && in_group_scope(members, &object.id)
-            && let Some(handle) = Handle::at(self.camera.screen_frame(object.frame), position)
+            && let Some(handle) = Handle::at(self.camera.screen_frame(shown(object)), position)
             && !self.covered(scene, object, position)
         {
             return Some(Drag::Object(Gesture::new(
@@ -4670,7 +4663,7 @@ impl Viewer {
                 position,
                 zoom,
                 Some(handle),
-            )));
+            ).after(moves, object)));
         }
         if !shift && let Some((arrow, end)) = scene.and_then(|scene| self.aim_at(scene, position)) {
             return Some(Drag::Aim(Aim { id: arrow.id.clone(), rev: arrow.rev, end, pointer: Pointer::new(position) }));
@@ -4679,9 +4672,9 @@ impl Viewer {
             board,
             self.camera,
             CanvasHit::Select {
-                shapes: editable.is_some(),
+                shapes: scene.is_some(),
             },
-            self.edits.preview(),
+            moves,
             position,
             members,
         ));
@@ -4710,12 +4703,12 @@ impl Viewer {
                     object,
                     position,
                     zoom,
-                )),
-                None => Drag::Click(Pointer::new(position), object.id.clone(), self.edits.stroke_failure),
+                ).after(moves, object)),
+                None => Drag::Click(Pointer::new(position), object.id.clone()),
             });
         }
         let drag =
-            writable.map(|scene| Drag::Object(Gesture::new(scene, object, position, zoom, None)));
+            writable.map(|scene| Drag::Object(Gesture::new(scene, object, position, zoom, None).after(moves, object)));
         self.selection.select(&object.id);
         if clicks == 1 {
             self.edits.stroke_notice = None;
@@ -4827,6 +4820,7 @@ impl Viewer {
 
     fn press_board(&mut self, event: &MouseDownEvent, position: [f64; 2], window: &mut Window, cx: &mut Context<Self>) {
         self.attention.focus_tile = None;
+        self.edits.stroke_pressed = self.edits.stroke_failure;
         if !self.space_down && self.tool == Tool::Select {
             self.clear_walk();
         }
@@ -4956,35 +4950,30 @@ impl Viewer {
                 if let Some(id) = gesture.clicked() {
                     if self.tool == Tool::Select {
                         self.selection.select(id);
-                        self.edits.stroke_notice = None;
+                        if self.edits.stroke_failure == self.edits.stroke_pressed {
+                            self.edits.stroke_notice = None;
+                        }
                     }
                 } else if gesture.still() {
                     self.text_click(window, cx);
-                } else if let Some(scene) = self.edit_scene() {
-                    if gesture.changed(scene) {
-                        self.edits.notice =
-                            Some("Object changed on the host. Drag canceled.".into());
-                    } else if let Some(edit) = self.edits.frame(scene.epoch, gesture) {
-                        self.send_edit(edit);
-                    }
+                } else {
+                    self.edits.queue_move(gesture);
+                    self.drain_edits();
                 }
             }
             Some(Drag::Draw(mut gesture)) => {
                 gesture.pointer.motion(at);
                 let viewport = self.viewport(window);
                 if viewport.contains(at)
-                    && !self.edits.busy()
                     && let Some(scene) = self.edit_scene()
                     && let Some(draft) = self.drawing_draft(&gesture, scene, viewport)
                 {
-                    let epoch = scene.epoch;
                     if let DrawingDraft::Shape(ShapeTool::Text, frame) = draft {
                         self.tool = Tool::Select;
                         self.new_shape_text(frame, !gesture.pointer.clicked(), window, cx);
                     } else if let Some(action) = draft.action(self.drawing_style) {
                         self.tool = Tool::Select;
-                        let edit = self.edits.author(epoch, action);
-                        self.send_edit(edit);
+                        self.author(action);
                     }
                 }
             }
@@ -4992,13 +4981,12 @@ impl Viewer {
                 aim.pointer.motion(at);
                 let viewport = self.viewport(window);
                 if !aim.pointer.clicked()
-                    && !self.edits.busy()
                     && let Some(scene) = self.edit_scene()
                     && let Some((_, object)) = self.aimed(scene, &aim, viewport)
                 {
                     let to = aim.binding(object, self.camera.world(clip_point(viewport, at)));
-                    let edit = self.edits.aim(scene.epoch, aim, to);
-                    self.send_edit(edit);
+                    self.edits.queue_aim(aim, to);
+                    self.drain_edits();
                 }
             }
             Some(Drag::Ink(mut path)) => {
@@ -5042,11 +5030,17 @@ impl Viewer {
                     self.acknowledge_selection(false, cx);
                 }
             }
-            Some(Drag::Click(mut pointer, id, stroke_failure)) => {
+            Some(Drag::Control(mut pointer, id, control)) => {
+                pointer.motion(at);
+                if pointer.clicked() {
+                    self.title_control(id, control, window, cx);
+                }
+            }
+            Some(Drag::Click(mut pointer, id)) => {
                 pointer.motion(at);
                 if pointer.clicked() && self.selection.contains(&id) {
                     self.selection.select(&id);
-                    if self.edits.stroke_failure == stroke_failure {
+                    if self.edits.stroke_failure == self.edits.stroke_pressed {
                         self.edits.stroke_notice = None;
                     }
                 }
@@ -5111,6 +5105,14 @@ impl Viewer {
             return;
         }
         let end = xy(event.position);
+        if let Some(Drag::Control(pointer, ..)) = &mut self.drag {
+            if !pointer.motion(end) {
+                return;
+            }
+            let start = pointer.start();
+            self.leave_tile(window, cx);
+            self.drag = self.pick_drag(start, 1, false);
+        }
         let freehand_viewport = matches!(self.drag, Some(Drag::Ink(_) | Drag::Lasso(_)))
             .then(|| self.viewport(window));
         match &mut self.drag {
@@ -5340,12 +5342,9 @@ impl Viewer {
     /// The board's ink in `viewport`, as much as one frame draws.
     fn show_ink(&mut self, viewport: Frame, window: &mut Window) -> ink::Shown<Arc<RenderImage>> {
         let Some(scene) = &self.scene else { return ink::Shown { layers: Vec::new(), pending: false } };
-        let preview = match &self.drag {
-            Some(Drag::Object(gesture)) => gesture.preview(),
-            _ => self.edits.preview(),
-        };
+        let preview = self.edits.preview_with(self.drag.as_ref());
         let hidden = self.picture.iter().flat_map(|picture| picture.hidden.iter().map(String::as_str));
-        self.ink.exclude(preview.into_iter().flat_map(Gesture::moving_ink).chain(hidden));
+        self.ink.exclude(preview.into_iter().flat_map(Moves::moving_ink).chain(hidden));
         self.ink.show(
             ink::InkScene {
                 objects: &scene.objects,
@@ -5455,10 +5454,7 @@ impl Viewer {
             && matches!(self.answering.keys(), Keys::Browse)
             && self.edits.texts.open.is_none()
             && self.edit_scene().is_some();
-        let preview = match &self.drag {
-            Some(Drag::Object(gesture)) => gesture.preview(),
-            _ => self.edits.preview(),
-        };
+        let preview = self.edits.preview_with(self.drag.as_ref());
         let following = match &self.drag {
             Some(Drag::Aim(aim)) => self.aimed(board, aim, viewport).map(|(reroute, _)| Following::aimed(&reroute, board)),
             _ => None,
@@ -5831,7 +5827,7 @@ impl Viewer {
             let labeled = self.edits.texts.labeled(object);
             let object = labeled.as_ref().unwrap_or(object);
             let tile = if drawing(&object.kind) {
-                let moving = object.is_ink() && preview.is_some_and(|drag| drag.moves(&object.id));
+                let moving = object.is_ink() && preview.is_some_and(|moves| moves.moves(&object.id));
                 Some(match object.arrow() {
                     Some(arrow) => {
                         let path = live_path.as_deref().unwrap_or(arrow.path());
@@ -7110,6 +7106,63 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_press_on_a_tile_takes_the_tile_whatever_the_host_does_and_a_title_control_acts_on_release() {
+        use canvas_edit::{ContentZoom, TitleControl};
+        use gpui::{Modifiers, MouseMoveEvent, point};
+
+        with_keyboard_board(json!([
+            {"id":"obj_tile", "type":"note", "rev":1, "z":0, "frame":{"x":100, "y":100, "w":200, "h":160}, "props":{"markdown":"a"}},
+        ]), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let position = |[x, y]: [f64; 2]| point(pixels(x), pixels(y));
+                let modifiers = Modifiers::default();
+                let press = |viewer: &mut Viewer, at, window: &mut Window, cx: &mut Context<Viewer>| viewer.press_board(&MouseDownEvent {
+                    button: MouseButton::Left, position: position(at), modifiers, click_count: 1, first_mouse: false,
+                }, at, window, cx);
+                let go = |viewer: &mut Viewer, at, window: &mut Window, cx: &mut Context<Viewer>| viewer.move_drag(&MouseMoveEvent {
+                    position: position(at), modifiers, pressed_button: Some(MouseButton::Left),
+                }, window, cx);
+                let release = |viewer: &mut Viewer, at, window: &mut Window, cx: &mut Context<Viewer>| viewer.release_drag(&MouseUpEvent {
+                    button: MouseButton::Left, position: position(at), modifiers, click_count: 1,
+                }, window, cx);
+                let shows = |viewer: &Viewer| {
+                    let tile = viewer.scene.as_ref().unwrap().object("obj_tile").unwrap();
+                    viewer.edits.preview_with(viewer.drag.as_ref()).map_or(tile.frame, |moves| moves.shown(tile, tile.frame)).x
+                };
+                let camera = viewer.camera.offset;
+                for (tool, x) in [(Tool::Select, 100.), (Tool::Move, 150.)] {
+                    // The host still does something else.
+                    let _ = viewer.edits.author(1, easl_desktop::EditAction::Delete { id: "obj_gone".into() });
+                    viewer.tool = tool;
+                    press(viewer, [x + 20., 110.], window, cx);
+                    go(viewer, [x + 60., 110.], window, cx);
+                    go(viewer, [x + 70., 110.], window, cx);
+                    assert_eq!(shows(viewer), x + 50., "{tool:?}");
+                    release(viewer, [x + 70., 110.], window, cx);
+                    assert_eq!((shows(viewer), viewer.camera.offset), (x + 50., camera), "{tool:?}");
+                    viewer.edits.finish(Ok(easl_desktop::EditOutcome::Deleted));
+                }
+
+                viewer.tool = Tool::Select;
+                let _ = viewer.edits.author(1, easl_desktop::EditAction::Delete { id: "obj_gone".into() });
+                let control = |at: [f64; 2]| Some(Drag::Control(Pointer::new(at), "obj_tile".into(), TitleControl::Zoom(ContentZoom::In)));
+                viewer.drag = control([240., 110.]);
+                go(viewer, [242., 110.], window, cx);
+                release(viewer, [242., 110.], window, cx);
+                assert!(viewer.edits.zooming() && viewer.drag.is_none());
+                viewer.edits.reset("Board closed");
+                viewer.drag = control([240., 110.]);
+                go(viewer, [270., 110.], window, cx);
+                assert_eq!(shows(viewer), 130., "it takes the tile along");
+                release(viewer, [270., 110.], window, cx);
+                assert!(!viewer.edits.zooming());
+                assert_eq!(shows(viewer), 130.);
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn home_brings_all_of_the_board_back_into_view() {
         with_keyboard_board(json!([
             {"id":"obj_one", "type":"note", "rev":1, "z":0, "frame":{"x":0, "y":0, "w":300, "h":200}, "props":{}},
@@ -7184,6 +7237,7 @@ mod tests {
                 viewer.edits.next_queued_edit(viewer.scene.as_ref().unwrap()).unwrap();
                 viewer.press_board(&MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false },
                                    at, window, cx);
+                assert!(matches!(viewer.drag, Some(Drag::Object(_))), "a drag does not wait for the stroke");
                 viewer.edits.finish(Err(TransportError::Unsent));
                 viewer.release_drag(&MouseUpEvent { button, position, modifiers, click_count: 1 }, window, cx);
                 assert_eq!(viewer.selection.single(), Some("obj_note"));
@@ -8222,8 +8276,8 @@ mod tests {
         });
         let scene = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
         let refusal = TransportError::Server {
-            code: "conflict".into(),
-            message: "object revision changed".into(),
+            code: "refused".into(),
+            message: "the board is read only".into(),
         };
         for (result, notice, combined) in [
             (
@@ -8233,8 +8287,8 @@ mod tests {
             ),
             (
                 Err(refusal),
-                "Host refused edit: host rejected request (conflict): object revision changed",
-                "Move · Esc · Host refused edit: host rejected request (conflict): object revision changed",
+                "Host refused edit: host rejected request (refused): the board is read only",
+                "Move · Esc · Host refused edit: host rejected request (refused): the board is read only",
             ),
         ] {
             let mut drag = Gesture::new(

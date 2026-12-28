@@ -1,7 +1,7 @@
 //! A tile's content zoom from its title bar and from the wheel.
 use super::{
     BODY_ZOOM, CanvasHit, TILE_HEADER, Tool, Viewer, ZoomText,
-    canvas_edit::{ContentZoom, Selection},
+    canvas_edit::{ContentZoom, Selection, TitleControl},
     code_tiles::Layout as CodeLayout,
     callouts::NAMED,
     drawing_toolbar::Tip,
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::palette::{HIGHLIGHT, INK, MUTED, rgb};
 use easl_desktop::{BoardObject, Frame, Kind, Scene};
-use gpui::{AnyElement, Context, Div, MouseButton, MouseDownEvent, Pixels, ScrollEvent, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, MouseButton, Pixels, ScrollEvent, SharedString, Task, Window, div, prelude::*, px};
 use std::time::Duration;
 
 /// How wide the percents are in a title bar, and each of the signs beside them, at 100%.
@@ -122,15 +122,8 @@ impl Viewer {
             let part = div().id(SharedString::from(format!("{name}:{}", object.id)))
                 .w(width * scale).h(px(20. * scale)).flex_none().flex().items_center().justify_center()
                 .rounded(px(4. * scale)).child(label);
-            let id = object.id.clone();
             // A quick click comes before the frame that shows the pointer there.
-            let part = part.on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
-                if viewer.chrome_press(&id, event) {
-                    cx.stop_propagation();
-                    viewer.zoom_tile(&id, to);
-                    cx.notify();
-                }
-            }));
+            let part = part.on_mouse_down(MouseButton::Left, self.title_press(&object.id, TitleControl::Zoom(to), cx));
             let tip = SharedString::from(match self.shortcuts.display(tip) {
                 Some(keys) => format!("{}   {keys}", tip.label()),
                 None => tip.label().to_owned(),
@@ -149,7 +142,7 @@ impl Viewer {
     }
 
     /// Zooms the tile `id`, and those that are selected with it.
-    fn zoom_tile(&mut self, id: &str, zoom: ContentZoom) {
+    pub(super) fn zoom_tile(&mut self, id: &str, zoom: ContentZoom) {
         if self.selection.contains(id) {
             return self.zoom_content(zoom);
         }

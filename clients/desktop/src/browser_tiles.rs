@@ -1801,7 +1801,6 @@ impl Viewer {
         if in_image
             && self.selection.single() == Some(&object.id)
             && !self.browsers.typing(Some(&object.id))
-            && !self.edits.busy()
             && self.edit_scene().is_some()
             && super::Handle::at(frame, position).is_some()
         {

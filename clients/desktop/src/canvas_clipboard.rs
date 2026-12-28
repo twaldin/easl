@@ -1040,9 +1040,6 @@ impl Viewer {
     fn canvas_paste_context(
         &mut self, copy_sequence: Option<u64>, window: &Window, cx: &mut Context<Self>,
     ) -> Option<PasteContext> {
-        if self.edits.busy() {
-            return None;
-        }
         let Some(scene) = self.edit_scene() else {
             self.edits.notice = Some(UNAVAILABLE.into());
             cx.notify();
@@ -1070,7 +1067,7 @@ impl Viewer {
     fn canvas_paste_scope_current(&self, context: &PasteContext) -> bool {
         self.link == context.scope.0
             && self.board_tabs.active_key() == context.board_key.as_ref()
-            && self.entered_group == context.group && !self.edits.busy()
+            && self.entered_group == context.group
             && self.edit_scene().is_some_and(|scene| scene.epoch == context.scope.1 && scene.board == context.board)
     }
 
@@ -1179,13 +1176,9 @@ impl Viewer {
         if !self.canvas_paste_scope_current(&context) {
             return;
         }
-        let epoch = context.scope.1;
         let revision = self.scene.as_ref().unwrap().revision;
         match self.canvas_paste.complete(context, prepared, revision, latest) {
-            Some(PasteCompletion::Edit(action)) => {
-                let edit = self.edits.author(epoch, action);
-                self.send_edit(edit);
-            }
+            Some(PasteCompletion::Edit(action)) => self.author(action),
             Some(PasteCompletion::Notice(notice)) => self.edits.notice = Some(notice),
             Some(PasteCompletion::Superseded(sequence)) => {
                 self.report_superseded_paste(sequence, cx);

@@ -170,12 +170,15 @@ impl Viewer {
                 (selected.takes_room() && selected.frame.intersects(view)).then_some(Near::Tile(selected.frame))
             })
             .unwrap_or(Near::Corner([view.x + (view.w - size[0]) / 2., view.y + (view.h - size[1]) / 2.]));
-        free_slot(size, near, &taken(scene, self.entered_group.as_deref(), here), Some(view))
+        let mut taken = taken(scene, self.entered_group.as_deref(), here);
+        taken.extend(self.edits.awaited());
+        free_slot(size, near, &taken, Some(view))
     }
 
     /// Where a new tile of `size` goes that belongs beside `tile`.
     pub(super) fn frame_beside(&self, tile: Frame, size: [f64; 2], window: &Window) -> Frame {
-        let taken = self.scene.as_ref().map_or_else(Vec::new, |scene| taken(scene, self.entered_group.as_deref(), None));
+        let mut taken = self.scene.as_ref().map_or_else(Vec::new, |scene| taken(scene, self.entered_group.as_deref(), None));
+        taken.extend(self.edits.awaited());
         free_slot(size, Near::Tile(tile), &taken, Some(self.board_view(window)))
     }
 

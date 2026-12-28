@@ -2958,7 +2958,7 @@ impl Live {
         if let Some(tab) = self.tab() {
             // The board keeps the last page that there was: the address of one that did not load may hold a sign-in
             // code that nobody took.
-            let url = { let state = lock(&self.state); state.failed.is_none().then(|| state.url.clone()).unwrap_or_default() };
+            let url = { let state = lock(&self.state); if state.failed.is_none() { state.url.clone() } else { String::new() } };
             let known = lock(&tab.tile).url == url;
             let mut report = lock(&tab.report);
             if !url.is_empty() && !(known && report.url.is_none()) {
