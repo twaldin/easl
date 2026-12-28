@@ -1009,7 +1009,7 @@ impl Clipboard {
     async fn open(profile: &Arc<Profile>, shared: &Arc<Shared>) -> Result<Arc<Self>, Fault> {
         let lease = profile.lease(shared).await?;
         lease.post("Browser.grantPermissions", json!({"origin": CLIPBOARD, "permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"]}));
-        let page = Page::browse(lease, vec![
+        let page = Page::browse(lease, [640., 480.], vec![
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
             ("Fetch.enable", json!({"patterns": [{"urlPattern": format!("{CLIPBOARD}/*")}]})),
@@ -1336,9 +1336,9 @@ impl Tab {
             return Ok(live);
         }
         loop {
-            let name = lock(&self.tile).profile.clone();
+            let (name, size) = { let tile = lock(&self.tile); (tile.profile.clone(), tile.size) };
             let profile = shared.profile(name.as_deref())?;
-            let page = async { Page::browse(profile.lease(&shared).await?, setup()).await }.await.map_err(refusal)?;
+            let page = async { Page::browse(profile.lease(&shared).await?, size, setup()).await }.await.map_err(refusal)?;
             let live = Live::start(&shared, &profile, page, None, false);
             if self.hold(&live, true) {
                 return Ok(live);

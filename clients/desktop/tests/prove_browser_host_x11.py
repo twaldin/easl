@@ -287,6 +287,16 @@ def denied(proof, tile, site):
     proof.passed("denied", states=states, tried=got)
 
 
+def looks_out(proof, tile):
+    """A page finds the user's mouse, and a display and a window that have room for it."""
+    hovers, *sides = proof.eval(tile, "[matchMedia('(hover: hover) and (pointer: fine)').matches, innerWidth, innerHeight, "
+                                      "outerWidth, outerHeight, screen.width, screen.height]")
+    require(hovers, "the page finds no mouse")
+    page, window, display = sides[:2], sides[2:4], sides[4:]
+    require(all(a <= b <= c for a, b, c in zip(page, window, display)), f"a page of {page} in a window of {window} on {display}")
+    proof.passed("surroundings", page=page, window=window, display=display)
+
+
 def looked_at(proof, site):
     """An agent that only looks is not taken for the user; one that presses is."""
     tile = proof.easl("browser", "open", f"{site}user")["surface_id"]
@@ -864,6 +874,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
             proof.as_agent()
 
             tile = drives(proof, site, first["identity"])
+            looks_out(proof, tile)
             denied(proof, tile, site)
             looked_at(proof, site)
             proof.key("ctrl+9")
