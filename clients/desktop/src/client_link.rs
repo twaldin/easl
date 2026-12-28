@@ -13,7 +13,7 @@
 use super::{Link, READ_LIMIT, Reply as HostReply, TransportError, WireString, check_line, encode_rpc, io_error};
 #[cfg(unix)]
 use super::live::{RPC_TIMEOUT, open_socket};
-use super::live::{RELAY_SUBSCRIBE_TIMEOUT, before_deadline};
+use super::live::{ANSWER_TIMEOUT, RELAY_SUBSCRIBE_TIMEOUT, before_deadline};
 use crate::model::parse_object;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -43,6 +43,8 @@ const MAX_LINE: usize = 64 << 20;
 const MAX_RETRY: Duration = Duration::from_secs(60);
 /// A connection that lasted this long was a good one: the next failure starts the delays over.
 const SETTLED: Duration = Duration::from_secs(30);
+/// How long after the host heard where the user is it hears that they still are.
+const AGAIN: Duration = Duration::from_secs(60);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -413,8 +415,12 @@ pub fn machine_name() -> String {
 struct State {
     /// The user looks at the board now.
     focused: bool,
-    /// The user has come to the board since the last attach that said so.
-    refocused: bool,
+    /// How often the user has come to the board, or still did something there after a while.
+    came: u64,
+    /// `came` as the host last heard of it.
+    heard: u64,
+    /// When the user last came. None: the host may have forgotten that they did.
+    told: Option<Instant>,
     /// The host has the board open again since the last attach.
     reopened: bool,
 }
@@ -447,11 +453,25 @@ impl ClientLink {
         let mut state = lock(&self.state);
         if state.focused != focused {
             state.focused = focused;
-            state.refocused = focused;
             if focused {
-                self.wake();
+                self.came(&mut state);
             }
         }
+    }
+
+    /// The user did something in the window. They may come back to it from another machine without its
+    /// focus changing, so the host hears of them again, at most once in [`AGAIN`].
+    pub fn acted(&self) {
+        let mut state = lock(&self.state);
+        if state.focused && state.told.is_none_or(|told| told.elapsed() >= AGAIN) {
+            self.came(&mut state);
+        }
+    }
+
+    fn came(&self, state: &mut State) {
+        state.came += 1;
+        state.told = Some(Instant::now());
+        self.wake();
     }
 
     /// Attaches again if the services' methods changed.
@@ -563,12 +583,11 @@ impl Worker {
             serves.sort_unstable();
             serves.dedup();
             let first = told.is_none();
-            let (focused, reopened) = {
+            let (came, reopened) = {
                 let mut state = lock(&self.state);
-                let reopened = std::mem::take(&mut state.reopened);
-                (std::mem::take(&mut state.refocused) || (first || reopened) && state.focused, reopened)
+                (Some(state.came).filter(|came| *came != state.heard), std::mem::take(&mut state.reopened))
             };
-            if focused || reopened || told.as_ref() != Some(&serves) {
+            if came.is_some() || reopened || told.as_ref() != Some(&serves) {
                 let attached = link.request(
                     "client.attach",
                     Attach {
@@ -580,10 +599,20 @@ impl Worker {
                         identity: self.identity.id(),
                         serves: &serves,
                         boards: [&*self.board],
-                        focused: focused.then_some(&*self.board),
+                        focused: came.map(|_| &*self.board),
                     },
                 );
-                before_deadline(Instant::now() + timeout, "client.attach", attached).await?;
+                let limit = if first { timeout } else { ANSWER_TIMEOUT };
+                before_deadline(Instant::now() + limit, "client.attach", attached).await?;
+                // Not before: the user's coming would go with a connection that ends.
+                let mut state = lock(&self.state);
+                if let Some(came) = came {
+                    state.heard = came;
+                } else if first || reopened {
+                    // They may be elsewhere by now, so the host hears of them with the next thing they do.
+                    state.told = None;
+                }
+                drop(state);
                 told = Some(serves);
                 if first {
                     for service in &self.services {
@@ -835,6 +864,58 @@ mod tests {
         drop(link);
         smol::block_on(worker);
         assert_eq!(wire.0.read(&mut [0]).unwrap(), 0, "dropping the link detaches");
+    }
+
+    #[test]
+    fn the_host_hears_once_of_each_time_that_the_user_comes_back() {
+        let host = Host::new();
+        let echo = Arc::new(Echo::default());
+        let (link, worker) = host.link(echo.clone());
+        link.set_focused(true);
+        let mut wire = host.accept();
+        assert_eq!(wire.attach()["focused"], "brd_one");
+        // Its answer shows that the attach has been heard.
+        wire.call("easld-1", "agent.prompt", json!({}));
+
+        // Keys and clicks one after the other are one coming.
+        link.acted();
+        assert_eq!(lock(&link.state).came, 1);
+        // Back at a window that kept the focus all along.
+        lock(&link.state).told = Instant::now().checked_sub(AGAIN);
+        link.acted();
+        assert_eq!(wire.read()["params"]["focused"], "brd_one");
+        // The connection ends before the host has heard it, and the user goes elsewhere.
+        link.set_focused(false);
+        drop(wire);
+        link.reopened();
+        let mut wire = host.accept();
+        let request = wire.read();
+        assert_eq!(request["params"]["focused"], "brd_one");
+        // They are back before the host has answered that.
+        link.set_focused(true);
+        wire.write(&json!({"id": request["id"], "ok": true, "result": {}}));
+        assert_eq!(wire.attach()["focused"], "brd_one", "the later coming went with the answer to the earlier one");
+        wire.call("easld-1", "agent.prompt", json!({}));
+
+        // The next connection is not the user, who may be elsewhere by now.
+        drop(wire);
+        link.reopened();
+        let mut wire = host.accept();
+        assert!(wire.attach().get("focused").is_none(), "a window that nobody is at claimed the user");
+        wire.call("easld-1", "agent.prompt", json!({}));
+        // A host that started again has forgotten them, and hears of the first thing that they do.
+        link.acted();
+        assert_eq!(wire.attach()["focused"], "brd_one");
+        wire.call("easld-1", "agent.prompt", json!({}));
+
+        link.set_focused(false);
+        lock(&link.state).told = None;
+        link.acted();
+        echo.reads.store(true, Ordering::Relaxed);
+        link.refresh();
+        assert!(wire.attach().get("focused").is_none(), "a window that the user is not in reported them");
+        drop(link);
+        smol::block_on(worker);
     }
 
     #[test]

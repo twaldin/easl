@@ -1035,9 +1035,9 @@ class BrowserApi:
     def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
         self._call = call
 
-    def call(self, *, id: "Id", method: Literal["browser.navigate", "browser.back", "browser.forward", "browser.reload", "browser.url.get", "browser.eval", "browser.snapshot", "browser.screenshot", "browser.click", "browser.dblclick", "browser.hover", "browser.focus", "browser.check", "browser.uncheck", "browser.scroll_into_view", "browser.type", "browser.fill", "browser.press", "browser.scroll", "browser.wait"], params: dict[str, Any], caller: "Id" | None = None) -> dict[str, Any]:
+    def call(self, *, id: "Id", method: Literal["browser.navigate", "browser.back", "browser.forward", "browser.reload", "browser.url.get", "browser.eval", "browser.snapshot", "browser.screenshot", "browser.click", "browser.dblclick", "browser.hover", "browser.focus", "browser.check", "browser.uncheck", "browser.scroll_into_view", "browser.type", "browser.fill", "browser.press", "browser.scroll", "browser.wait"], params: dict[str, Any], board: "Id" | None = None, opening: str | None = None, caller: "Id" | None = None) -> dict[str, Any]:
         """Run a page-scoped cmux browser command on this browser tile's persisted drawingMachine. Easld forwards only to that attached identity, never to the most recently focused viewer. The drawing Mac uses its own page and profile. Results and errors pass through in memory, an error's message cut, where it must be, to the line easld can send; no page body, image, cookie or profile is stored by easld. Offline returns unavailable naming the drawing machine. Structural cmux open, list and close stay on easld. The Mac app's host API answers unsupported; its own agents use the cmux socket."""
-        params = {"id": id, "method": method, "params": params, "caller": caller}
+        params = {"id": id, "board": board, "opening": opening, "method": method, "params": params, "caller": caller}
         return self._call("browser.call", params, ["caller"])
 
     def report(self, *, id: "Id", url: str | None = None, page_title: str | None | _Unset = _UNSET, caller: "Id" | None = None, actor: Literal["user", "system"] | None = None) -> dict[str, Any]:

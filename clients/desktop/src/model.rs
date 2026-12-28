@@ -279,6 +279,15 @@ struct Waiting {
     outcome: Option<Box<Outcome>>,
 }
 
+#[cfg(feature = "viewer")]
+impl BoardObject {
+    /// Whether nobody has sent the page of this tile elsewhere since `was`, or to another machine.
+    pub fn same_page(&self, was: &Self) -> bool {
+        let intent = |object: &Self| object.page.as_ref().and_then(|page| page.intent.clone());
+        self.drawing_machine == was.drawing_machine && intent(self) == intent(was)
+    }
+}
+
 impl BoardObject {
     #[cfg(feature = "viewer")]
     pub fn author_name<'a>(&self, scene: &'a Scene) -> Option<&'a str> {

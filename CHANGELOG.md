@@ -2,6 +2,30 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.5
+
+The board answers your hand, whatever the host and the agents on it are doing.
+
+**Fixed**
+- **A drag always takes the tile.** While an agent worked in a terminal or wrote to a note, dragging that tile did nothing, and with the Move tool a second quick drag could pan the whole board instead. A tile now follows the pointer and stays where you let go, also when agents write to it, the host is slow or the connection drops for a moment.
+- **A click no longer gets lost while the host is busy.** Closing a tile, new terminals, browsers and notes, zoom, colors, stacking, grouping, pasting and opened files wait their turn. They used to do nothing, or say that another edit was still being saved.
+- **A host that stands still for a while no longer ends the connection.** The footer says "Waiting for the host…", you keep your tools and terminals, and everything goes on when it answers. Meanwhile you can switch to a tab of another machine.
+- **A page that an agent opens is drawn on the machine where you used the board last**, not on the one that connected first.
+- **Menus that open under the pointer work in web pages on Linux.** Pages were told that there is no mouse. They also see a screen and a window that fit them now, and pages that you draw on feel the mouse button.
+- **The buttons in a title bar act when you let go.** Press one and drag, and the tile moves. Before, a drag that began on × closed the tile.
+- Zoomed out until a note is too small to read, you move it by its text too, like every other tile.
+- A quick click on the × of the open board's tab closes it.
+
+**New**
+- **Draws On** in a browser tile's menu moves its page to another machine, at the address where it is. Easl asks first if a filled-in form or a sign-in would be lost, and Undo moves it back. The title bar names the machine if it is another one.
+- A browser tile says when the other machine does not answer, and **Draw Here** moves the page to this one.
+- **Maps, 3D and other WebGL pages work in browser and HTML tiles on Linux.**
+
+**Better**
+- **A terminal you come back to is there at once**: about 0.05 s instead of 1 on a healthy host, and instead of 5 on one that stands still for moments. It stays attached for five minutes out of view, and after that shows its last screen while it attaches again. So do the terminals of a board tab you return to.
+- Web pages in tiles on Linux take about a third less processor time while a heavy one scrolls.
+- What you type in a terminal shows about 10 ms sooner.
+
 ## desktop-v0.3.4
 
 Browser tiles answer at once, and never sit there looking frozen.

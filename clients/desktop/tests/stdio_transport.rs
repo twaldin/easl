@@ -1015,13 +1015,14 @@ fn frame_edit(epoch: u64) -> Edit {
         1,
         EditAction::Frame {
             id: "obj_a".into(),
-            rev: 2,
+            rev: Some(2),
             frame: Frame {
                 x: 80.0,
                 y: 12.0,
                 w: 600.0,
                 h: 320.0,
             },
+            from: Frame { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
         },
     )
 }

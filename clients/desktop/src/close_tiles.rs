@@ -2,10 +2,10 @@
 //! that a terminal ends what runs in it, so it asks first and names that. So does an undo that
 //! takes a terminal away.
 
-use super::{Viewer, canvas_edit::Replay, icons, nav_history, shortcuts_config::Action, tile_frame, walkthrough};
+use super::{Viewer, canvas_edit::{Drag, Pointer, Replay, TitleControl}, icons, nav_history, shortcuts_config::Action, tile_frame, walkthrough};
 use crate::sessions::{self, Session};
 use easl_desktop::{BoardObject, Frame, Kind};
-use gpui::{Context, Div, MouseButton, MouseDownEvent, Stateful, Window, prelude::*};
+use gpui::{App, Context, Div, MouseButton, MouseDownEvent, Stateful, Window, prelude::*};
 
 /// What a close leaves behind, for what comes next.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,19 +29,36 @@ impl Viewer {
             Some(keys) => format!("Close   {keys}"),
             None => "Close".to_owned(),
         };
-        let id = id.to_owned();
         tile_frame::control(format!("close:{id}").into(), icons::CLOSE, tip.into(), scale, self.chrome_text().px(11.))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                if viewer.chrome_press(&id, event) {
-                    cx.stop_propagation();
-                    if event.click_count == 1 {
-                        viewer.leave_tile(window, cx);
-                        viewer.selection.select(&id);
-                        viewer.close_tiles(false, window, cx);
-                    }
-                    cx.notify();
-                }
-            }))
+            .on_mouse_down(MouseButton::Left, self.title_press(id, TitleControl::Close, cx))
+    }
+
+    /// Takes a press on `control` in the title bar of `id`, which acts once it is let go there.
+    pub(super) fn title_press(
+        &self, id: &str, control: TitleControl, cx: &Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        let id = id.to_owned();
+        cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
+            if viewer.chrome_press(&id, event) {
+                cx.stop_propagation();
+                // The second press of a double click can be on the cross of the tile that was under the first.
+                let again = matches!(control, TitleControl::Close) && event.click_count > 1;
+                viewer.drag = (!again).then(|| Drag::Control(Pointer::new(super::xy(event.position)), id.clone(), control));
+            }
+        })
+    }
+
+    pub(super) fn title_control(&mut self, id: String, control: TitleControl, window: &mut Window, cx: &mut Context<Self>) {
+        match control {
+            TitleControl::Close => {
+                self.leave_tile(window, cx);
+                self.selection.select(&id);
+                self.close_tiles(false, window, cx);
+            }
+            TitleControl::Restart => self.restart_terminal(id, window, cx),
+            TitleControl::Zoom(zoom) => self.zoom_tile(&id, zoom),
+        }
+        cx.notify();
     }
 
     /// Closes the selected tiles. With `next`, the nearest tile left is selected, so that the same
@@ -51,9 +68,6 @@ impl Viewer {
         self.leave_text();
         if self.edits.texts.saving() {
             self.edits.texts.closing = Some(next);
-            return;
-        }
-        if self.edits.busy() {
             return;
         }
         let Some(scene) = self.edit_scene() else {
@@ -139,13 +153,8 @@ impl Viewer {
     }
 
     fn send_close(&mut self, ids: Vec<String>, after: Closed) {
-        if self.edits.busy() {
-            self.edits.notice = Some("Another edit is still saving.".into());
-        } else if let Some(scene) = &self.scene
-            && let Some(edit) = self.edits.close(scene, ids, after)
-        {
-            self.send_edit(edit);
-        }
+        self.edits.queue_close(ids, after);
+        self.drain_edits();
     }
 
     /// The tiles are gone: unless the user selected something else meanwhile, the nearest one left

@@ -1078,9 +1078,9 @@ impl Page {
         Ok(page)
     }
 
-    /// Opens a blank page in a lasting profile, in a window of its own, so that it is not hidden
-    /// behind another one, and has `setup` run before it does.
-    pub(super) async fn browse(lease: Lease, setup: Vec<(&'static str, Value)>) -> Result<Self> {
+    /// Opens a blank page in a lasting profile, in a window of its own that is as large as it, so that it is not
+    /// hidden behind another one, and has `setup` run before it does.
+    pub(super) async fn browse(lease: Lease, size: [f64; 2], setup: Vec<(&'static str, Value)>) -> Result<Self> {
         owned(async move {
             #[derive(Deserialize)]
             struct Made {
@@ -1102,7 +1102,10 @@ impl Page {
                 let client = &lease.client;
                 client.tabs.lock().unwrap().making += 1;
                 let _making = Making(client);
-                let made = client.call(None, "Target.createTarget", json!({"url": "about:blank", "newWindow": true})).await?;
+                let [width, height] = size.map(|side| side.round() as u32);
+                let made = client.call(None, "Target.createTarget", json!({
+                    "url": "about:blank", "newWindow": true, "width": width, "height": height,
+                })).await?;
                 let Made { id } = serde_json::from_str(made.get()).map_err(|_| Fault::Gone)?;
                 let mut tabs = client.tabs.lock().unwrap();
                 let at = tabs.attached.iter().position(|page| page.target.id == id).ok_or(Fault::Gone)?;
@@ -1455,6 +1458,8 @@ pub(super) fn input(event: &Value) -> Option<(&'static str, Value)> {
                 "type": kind, "x": number("x"), "y": number("y"), "button": button, "buttons": held,
                 "clickCount": if kind == "mouseMoved" { 0 } else { event["clicks"].as_u64().unwrap_or(1) },
                 "modifiers": modifiers(event),
+                // Any mouse presses this much. With less, a page to draw on takes it for a pen in the air.
+                "force": if held == 0 { 0. } else { 0.5 },
             })))
         }
         "scroll" => {
@@ -1597,7 +1602,16 @@ done"#;
         "--disable-default-apps",
         "--disable-extensions",
         "--disable-sync",
+        // Without it a headless browser on Linux draws on the processor and has no WebGL. Where this one does
+        // not work it does that by itself.
+        #[cfg(target_os = "linux")]
+        "--use-angle=gl-egl",
     ];
+
+    /// A headless browser on Linux finds no mouse, and tells pages so: they leave out all that shows under
+    /// the pointer. These say that it hovers and is a fine one.
+    #[cfg(target_os = "linux")]
+    const POINTER: &str = "primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
 
     const PRIVATE_FLAGS: &[&str] = &[
         // Pages reach `http:` and local hosts only where the tile allows them, which the proxy
@@ -1615,6 +1629,8 @@ done"#;
         "--disable-blink-features=AutomationControlled,GetDisplayMedia,GetAllScreensMedia",
         "--disable-features=MediaRouter,OptimizationHints,Translate,\
          WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,WebUIOmniboxPopup",
+        // Otherwise the display is 800 by 600, and smaller than many a page.
+        "--screen-info={2560x1440}",
     ];
 
     /// What the browser finds in place of the desktop's own tools. It hands the links of other apps
@@ -1730,7 +1746,7 @@ done"#;
                 use std::io::Write;
                 use std::os::unix::fs::OpenOptionsExt;
                 // Middle clicks paste from the desktop, not from this browser's private selection.
-                command.arg("--blink-settings=middleClickPasteAllowed=false,selectionClipboardBufferAvailable=false");
+                command.arg(format!("--blink-settings={POINTER},middleClickPasteAllowed=false,selectionClipboardBufferAvailable=false"));
                 let tools = dir.join("tools");
                 fs::create_dir(&tools)?;
                 for (name, script) in TOOLS {
@@ -1754,6 +1770,8 @@ done"#;
                 std::os::unix::fs::symlink(fonts, dir.join("data/fonts"))?;
             }
             command.args(PRIVATE_FLAGS).env("XDG_DATA_HOME", dir.join("data")).stderr(Stdio::null());
+            #[cfg(target_os = "linux")]
+            command.arg(format!("--blink-settings={POINTER}"));
             CLOSE
         };
         command.arg(files);
@@ -2441,5 +2459,11 @@ mod tests {
         assert!(input(&json!({"kind":"scroll", "dx":0., "dy":0.})).is_none());
         let (_, wheel) = input(&json!({"kind":"scroll", "dx":0., "dy":-3., "precise":false, "mods":0})).unwrap();
         assert_eq!(wheel["deltaY"], 100.);
+    }
+
+    #[test]
+    fn a_mouse_presses_on_the_page_while_its_button_is_down() {
+        let force = |action: &str| input(&json!({"kind":"mouse", "action":action, "button":"left", "x":1., "y":2., "mods":0})).unwrap().1["force"].clone();
+        assert_eq!(["down", "drag", "up", "move"].map(force), [0.5, 0.5, 0., 0.]);
     }
 }

@@ -9,6 +9,7 @@
 use super::{
     board_tabs::BoardKey,
     browser_verbs::{self as verbs, Command, Until, is_served_here},
+    draws_on::{Machine, Own},
     surface_host::{Stream, Streams},
     web_engine::{self, Answer, Engine, Event, Fault, Lease, Page, Popup, REDRAWN, RESIZED, Told, within},
     web_page::Wheels,
@@ -19,7 +20,7 @@ use easl_desktop::browser_surface::{
     SurfaceNotice, Take,
 };
 use easl_desktop::{
-    BoardObject, CodeHost, Frame, Kind, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
+    BoardObject, CodeHost, Frame, Kind, PageLook, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
     host_ports::{Hold, HostPorts, local_port},
 };
 use image::ImageFormat;
@@ -313,16 +314,34 @@ impl BrowserHost {
         machine.is_some() && self.0.identity.get().map(|identity| identity.id()) == machine
     }
 
-    /// What names this app on a tile that it is to draw, if it can.
-    pub(super) fn machine(&self) -> Option<Value> {
-        let identity = self.0.identity.get().filter(|identity| *INSTALLED && identity.lasting())?;
-        Some(json!({"id": identity.id(), "host": machine_name()}))
+    /// Whether another app draws the pages of the tiles that name `machine`, once this one knows its own name.
+    pub(super) fn leaves(&self, machine: &str) -> bool {
+        self.0.identity.get().is_some_and(|identity| identity.id() != machine)
     }
 
-    /// Has this app draw a tile from now on.
-    pub(super) async fn take(self, board: BoardKey, tile: String) -> Result<(), Failure> {
-        let machine = self.machine().ok_or_else(|| Failure::unavailable("this app draws no pages"))?;
-        self.0.request(&board, "object.update", json!({"id": tile, "props": {"drawingMachine": machine}})).await.map(drop)
+    /// This app as the tiles name it, once that is known.
+    pub(super) fn own(&self) -> Option<Own> {
+        let identity = self.0.identity.get()?;
+        let machine = Machine { id: identity.id().to_owned(), host: machine_name() };
+        Some(Own { machine, draws: *INSTALLED && identity.lasting() })
+    }
+
+    /// What names this app on a tile that it is to draw, if it can.
+    pub(super) fn machine(&self) -> Option<Value> {
+        let Own { machine, .. } = self.own().filter(|own| own.draws)?;
+        Some(json!({"id": machine.id, "host": machine.host}))
+    }
+
+    /// Where the page of `tile` is, and what `script` finds in it. Nothing of one that is not open.
+    pub(super) async fn look(&self, board: &BoardKey, tile: &str, script: &str) -> Option<PageLook> {
+        let live = self.live_page(board, tile)?;
+        let soon = Instant::now() + Duration::from_secs(1);
+        let left = live.eval(World::Ours, None, script, Run::Copy { awaits: false }, soon).await.ok();
+        Some(PageLook {
+            url: live.loaded_url(),
+            left: left.and_then(|left| left.as_str().map(str::to_owned)),
+            opened: Some(!live.opened().is_empty()),
+        })
     }
 
     /// Shows the page of a tile until `input` closes.
@@ -467,19 +486,36 @@ impl Shared {
         {
             return Ok(tab.clone());
         }
-        let got = within(HOST, link.request("object.get", json!({"id": id}))).await
+        let (got, its) = Self::read(link, id).await
             .and_then(Result::ok)
             .ok_or_else(|| Failure::unavailable(format!("browser tile {id} could not be read from its board")))?;
+        // Another board's tile may name another profile, which would close the page of this one.
+        if !its && let Some(tab) = lock(&self.tabs).get(&key) {
+            return Ok(tab.clone());
+        }
         let tile = Tile::read(got.get("object").unwrap_or(&got))
             .ok_or_else(|| Failure::new("not_found", format!("{id} is not a browser tile")))?;
         Ok(self.put(&key.0, id, tile))
     }
 
+    /// The tile `id` as its host has it, and whether it is surely the one on the board of `link`: a host from before
+    /// `object.get` took a board reads the first of that id on any.
+    async fn read(link: &Pusher, id: &str) -> Option<Result<(Value, bool), TransportError>> {
+        within(HOST, async {
+            match link.request("object.get", json!({"id": id, "board": link.board()})).await {
+                Err(TransportError::Server { code, .. }) if code == "invalid_params" => {
+                    Ok((link.request("object.get", json!({"id": id})).await?, false))
+                }
+                got => Ok((got?, true)),
+            }
+        }).await
+    }
+
     /// Closes a tile that no board of the app has had, unless its host still has it for this app.
     async fn confirm(self: Arc<Self>, tab: Arc<Tab>) {
         let Some(link) = self.link(&tab.key.0) else { return };
-        let object = match within(HOST, link.request("object.get", json!({"id": tab.key.1}))).await {
-            Some(Ok(got)) => got,
+        let object = match Self::read(&link, &tab.key.1).await {
+            Some(Ok((got, _))) => got,
             Some(Err(TransportError::Server { code, .. })) if code == "not_found" => Value::Null,
             _ => return,
         };
@@ -988,7 +1024,7 @@ impl Clipboard {
     async fn open(profile: &Arc<Profile>, shared: &Arc<Shared>) -> Result<Arc<Self>, Fault> {
         let lease = profile.lease(shared).await?;
         lease.post("Browser.grantPermissions", json!({"origin": CLIPBOARD, "permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"]}));
-        let page = Page::browse(lease, vec![
+        let page = Page::browse(lease, [640., 480.], vec![
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
             ("Fetch.enable", json!({"patterns": [{"urlPattern": format!("{CLIPBOARD}/*")}]})),
@@ -1315,9 +1351,9 @@ impl Tab {
             return Ok(live);
         }
         loop {
-            let name = lock(&self.tile).profile.clone();
+            let (name, size) = { let tile = lock(&self.tile); (tile.profile.clone(), tile.size) };
             let profile = shared.profile(name.as_deref())?;
-            let page = async { Page::browse(profile.lease(&shared).await?, setup()).await }.await.map_err(refusal)?;
+            let page = async { Page::browse(profile.lease(&shared).await?, size, setup()).await }.await.map_err(refusal)?;
             let live = Live::start(&shared, &profile, page, None, false);
             if self.hold(&live, true) {
                 return Ok(live);
@@ -1410,7 +1446,11 @@ impl Tab {
                 let title = live.eval(World::Ours, None, "document.title", Run::Copy { awaits: false }, soon).await.ok()
                     .and_then(|title| title.as_str().map(str::to_owned))
                     .or_else(|| lock(&live.state).title.clone());
-                json!({"url": live.url(), "title": title.unwrap_or_default()})
+                // Who asks may write it to the board, as the Mac app does.
+                let there = live.loaded_url();
+                let loaded = there.is_some();
+                let url = there.unwrap_or_else(|| lock(&self.tile).url.clone());
+                json!({"url": url, "title": title.unwrap_or_default(), "loaded": loaded, "popups": !live.opened().is_empty()})
             }
             Command::Eval(script) => json!({"value": live.script(&script, document, deadline).await?}),
             Command::Act(call) | Command::Look(call) => live.agent(&call, document, deadline).await?,
@@ -2629,6 +2669,12 @@ impl Live {
         state.url.clone()
     }
 
+    /// Its address, if there is a page at it: the board keeps no other either ([`Self::moved`]).
+    fn loaded_url(&self) -> Option<String> {
+        let state = lock(&self.state);
+        (state.commits > 0 && state.failed.is_none()).then(|| state.url.clone())
+    }
+
     pub(super) fn size(&self) -> ([f64; 2], f64) {
         let state = lock(&self.state);
         (state.size, state.density)
@@ -2958,7 +3004,7 @@ impl Live {
         if let Some(tab) = self.tab() {
             // The board keeps the last page that there was: the address of one that did not load may hold a sign-in
             // code that nobody took.
-            let url = { let state = lock(&self.state); state.failed.is_none().then(|| state.url.clone()).unwrap_or_default() };
+            let url = { let state = lock(&self.state); if state.failed.is_none() { state.url.clone() } else { String::new() } };
             let known = lock(&tab.tile).url == url;
             let mut report = lock(&tab.report);
             if !url.is_empty() && !(known && report.url.is_none()) {

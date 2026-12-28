@@ -1136,7 +1136,7 @@ impl Viewer {
     fn moving_tile(&self) -> bool {
         self.selects_words() || match &self.drag {
             Some(super::Drag::Object(gesture)) => gesture.preview().is_some(),
-            Some(super::Drag::Click(..)) | None => false,
+            Some(super::Drag::Click(..) | super::Drag::Control(..)) | None => false,
             Some(_) => true,
         }
     }

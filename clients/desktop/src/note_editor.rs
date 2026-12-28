@@ -1669,9 +1669,10 @@ impl Viewer {
         }
     }
 
-    /// The press on the text of a note became a drag, now at `at`: it selects text there.
+    /// The press on the text of a note became a drag, now at `at`: it selects text there, or takes the note
+    /// along where that is too small to read.
     pub(super) fn text_select(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(spot) = self.edits.texts.pressed.take() else { return };
+        let Some(spot) = self.edits.texts.pressed.take().filter(|_| self.camera.zoom() >= super::BODY_ZOOM) else { return };
         let Some(object) = self.edit_scene().and_then(|scene| scene.object(&spot.id)).cloned() else { return };
         self.drag = None;
         let from = spot.at;
@@ -1712,10 +1713,7 @@ impl Viewer {
     /// Lays out what is typed, and what was typed and has no tile yet, where the board shows it now.
     pub(super) fn lay_out_texts(&mut self, window: &Window) {
         let (chrome, camera) = (self.chrome_text(), self.camera);
-        let preview = match &self.drag {
-            Some(Drag::Object(gesture)) => gesture.preview(),
-            _ => self.edits.preview(),
-        };
+        let preview = self.edits.preview_with(self.drag.as_ref());
         let texts = &self.edits.texts;
         let find = |editor: &NoteEditor| self.scene.as_ref()?.object(editor.id()?);
         let frames: Vec<_> = texts.open.iter().chain(&texts.left).map(|editor| {

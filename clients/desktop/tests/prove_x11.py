@@ -9028,11 +9028,15 @@ class CanvasEdits:
         req = self.sent("object.update")
         params = req["params"]
         row = next(row for row in before["objects"] if row["id"] == id)
-        require({key: params.get(key) for key in ("board", "opening", "id", "rev")} ==
-                dict(board=self.board, opening=before["opening"], id=id, rev=row["rev"]),
+        require({key: params.get(key) for key in ("board", "opening", "id")} ==
+                dict(board=self.board, opening=before["opening"], id=id),
                 f"edit was not scoped to the gesture's starting object: {req}")
-        require(set(params) == {"board", "opening", "id", "rev", "frame", "overlap", "viewer", "step"}
-                and params["overlap"] == "allow" and near_frame(params["frame"], rect),
+        # What others write to a tile meanwhile does not end its drag. A group's size is the host's to change.
+        rev = {"rev"} if row["type"] == "group" else set()
+        require(params.get("rev") == (row["rev"] if rev else None) and
+                set(params) == {"board", "opening", "id", "frame", "overlap", "viewer", "step"} | rev
+                and params["overlap"] == "allow" and near_frame({**row["frame"], **params["frame"]}, rect)
+                and all(value != row["frame"][key] for key, value in params["frame"].items()),
                 f"edit did not request the gesture's frame: {req}")
         require(isinstance(params.get("viewer"), str) and params["viewer"] and
                 type(params.get("step")) is int and params["step"] > 0, f"edit did not name a viewer step: {req}")
@@ -9309,9 +9313,11 @@ def prove_edit_socket(run, wire, root):
     rpc(run.endpoint, "object.update", board=run.board, id=EDIT_TILE, frame=dict(zip("xywh", authoritative)),
         viewer=SETUP_VIEWER, step=next(SETUP_STEPS))
     current = run.changed("external move", current, {EDIT_TILE: authoritative})
-    run.look("24-host-edit-cancels-drag", authoritative)
+    authoritative = translated(authoritative, (-74, 54))
+    run.look("24-drag-goes-on-from-the-host-edit", authoritative)
     run.act("mouseup", 1)
-    run.unchanged("conflict observed during drag", current)
+    run.update(current, EDIT_TILE, authoritative)
+    current = run.changed("a drag over an external move", current, {EDIT_TILE: authoritative})
 
     candidate = translated(authoritative, (-80, 50))
     run.mouse(run.point(authoritative, 16, 12), "mousedown", 1)
@@ -9418,22 +9424,24 @@ def prove_edit(box, viewer, easld, receipt, save):
             calls_before_retry = [json.loads(line) for line in calls.read_text().splitlines()]
             require(len(calls_before_retry) == 1, "expected a single relay before retry")
             os.kill(calls_before_retry[0]["pid"], signal.SIGKILL)
-            run.look("06-lost-link-rolls-back", moved, stale=True, knobs=False)
+            run.look("06-the-drag-outlives-the-link", candidate, stale=True, knobs=False)
             run.act("mouseup", 1, "key", "ctrl+z")
             run.unchanged("disconnected drag and undo", current)
             run.act("key", "r")
-            run.look("07-reconnect-keeps-host-geometry", moved, stale=False, knobs=False)
+            step = run.update(current, EDIT_TILE, candidate)["params"]
+            current = run.changed("the drag lands after a reconnect", current, {EDIT_TILE: candidate})
+            run.look("07-reconnect-lands-the-drag", candidate, stale=False)
             run.act("key", "ctrl+z")
             run.replay("undo", step)
-            current = run.changed("undo after a reconnect", current, {EDIT_TILE: original})
+            current = run.changed("undo after a reconnect", current, {EDIT_TILE: moved})
             run.window.quit()
             run.detail["writes"] = run.writes()
         relays = [json.loads(line) for line in calls.read_text().splitlines()]
         require([call["args"] for call in relays] == [SSH_ARGS + [SSH_SOCKET_WORDS[None]]] * 2, f"relay calls: {relays}")
-        # Of what was pressed without a link nothing is sent later: only the undo after it.
+        # The drag is sent once there is a link again, and of the undos only the one after that.
         later = [row["request"]["method"] for row in relay_traffic()
                  if row["pid"] != relays[0]["pid"] and row["request"]["method"] not in (*READS, "board.list")]
-        require(later == ["board.undo"], f"a retry sent edits or started an extra relay: {later}")
+        require(later == ["object.update", "board.undo"], f"a retry sent other edits or started an extra relay: {later}")
         require(all(not Path(f"/proc/{relay['pid']}").exists() for relay in relays), "a relay outlived its viewer")
         run.detail["relay"] = dict(args=relays[0]["args"], writes=run.count, reaped=True, reconnects=1)
 
@@ -11225,41 +11233,35 @@ def prove_draw_tools_socket(run, wire, log):
         run.unchanged(f"move cancelled with {key}", current)
 
     x, y, w, h = DRAW_RIGHT_FRAME
-    delta = (44, 40)
-    refused_frame = translated(DRAW_RIGHT_FRAME, delta)
-    agent_frame = (x, y + 8, w, h)
+    delta = (14, -12)
+    landed = translated(DRAW_RIGHT_FRAME, delta)
     wire.mute_events(True)
     try:
-        rpc(run.endpoint, "object.update", board=run.board, id=DRAW_RIGHT, frame=dict(zip("xywh", agent_frame)))
-        agent_snapshot = run.snapshot()
+        # An agent moves the tile, and the viewer does not hear of it.
+        rpc(run.endpoint, "object.update", board=run.board, id=DRAW_RIGHT, frame=dict(zip("xywh", (x, y + 8, w, h))))
         run.act("key", "m")
         gesture((x + 30, y + 50), (x + 30 + delta[0], y + 50 + delta[1]))
-        rejected_spot = run.point(refused_frame, w - 10, h - 12)
-        pixels("refused-move-preview", (rejected_spot, "body"))
-        trace_start = len(wire.records())
+        spot = run.point(landed, w - 10, h - 12)
+        pixels("move-of-an-older-revision-preview", (spot, "body"))
         run.act("mouseup", 1)
-        refused = run.update(current, DRAW_RIGHT, refused_frame)
+        run.update(current, DRAW_RIGHT, landed)
 
-        def conflict():
-            replies = [p for _, kind, p in wire.records()[trace_start:] if kind == "reply" and p["id"] == refused["id"]]
-            require(replies and replies[0].get("ok") is False and replies[0]["error"]["code"] == "conflict",
-                    f"expected a stale Move refusal, got {replies}")
-            return dict(replies[0]["error"])
+        def where_let_go():
+            after = run.snapshot()
+            require(near_frame(next(row["frame"] for row in after["objects"] if row["id"] == DRAW_RIGHT), landed),
+                    "the tile is not where it was let go")
+            return after
 
-        run.detail["refused_move"] = until("stale Move refused", run.proc, conflict)
-        current = advanced("refused move refreshed the agent's edit")
-        run.unchanged("host kept the agent's position after refusing Move", agent_snapshot)
+        current = until("move of an older revision", run.proc, where_let_go)
     finally:
         wire.mute_events(False)
-    run.mouse(run.point(agent_frame, 60, 10), "click", 1)
-    run.look("draw-refused-move-still-armed", DRAW_LEFT_FRAME)
-    pixels("refused-move-refreshed", (rejected_spot, "background"),
-           (run.point(agent_frame, w - 10, h - 12), "body"))
-    move_notice("refused-move", "v")
-    run.mouse(run.point(agent_frame, 60, 10), "click", 1)
-    run.look("draw-refused-move-disarmed", agent_frame, knobs=True)
-    run.detail["refused_move"]["notice_visible_while_armed"] = True
-    run.unchanged("refusal notice survives disarming Move", current)
+    run.mouse(run.point(landed, 60, 10), "click", 1)
+    run.look("draw-move-of-an-older-revision-still-armed", DRAW_LEFT_FRAME)
+    pixels("move-of-an-older-revision-committed", (spot, "body"))
+    move_notice("move-of-an-older-revision", "v")
+    run.mouse(run.point(landed, 60, 10), "click", 1)
+    run.look("draw-move-of-an-older-revision-disarmed", landed, knobs=True)
+    run.unchanged("the move stays after disarming Move", current)
 
     drawer = Answering(run.receipt, "draw-ask", window, run.proc, run.endpoint, run.board, run.requests)
     drawer.keys("h")
@@ -11917,14 +11919,19 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
                               lambda: terminal_children(proc, zmx, session))
             detail.update(auto_local_attached=True, custom_relay_detached=True, local_switch_same_shell=True)
 
-            def out_of_view():
-                attached(0)
-                no_children(zoom_pids)
-
             window.xdo("key", *(["Left"] * 18))
-            until("terminal outside viewport detaches", proc, out_of_view)
+
+            def out_of_view(image):
+                require(match(image.getpixel((window.width // 2 + 7, window.canvas_height // 2 + 7)), "background"),
+                        "the terminal is still in view")
+                require(attached(1) == pid and all(Path(f"/proc/{pid}").exists() for pid in zoom_pids),
+                        "a terminal that just went out of view was detached")
+                return dict(zmx_clients=1)
+
+            frame(window, receipt, "terminal-out-of-view", out_of_view, time.monotonic())
             window.quit()
-            detail.update(viewport_detached=True)
+            until("the viewer takes its client along", daemon, lambda: attached(0))
+            detail.update(attached_out_of_view=True)
             save()
 
         saved = box.scratch / "terminal-reply.ndjson"
@@ -12191,20 +12198,26 @@ os.execv(argv[0], argv)
 
                 return until(f"viewer zmx get #{index + 1}", proc, observed, timeout=timeout)
 
-            def failed(name, first, *, selected=False):
+            def failed(name, first, *, selected=False, lost=False):
+                """Its attach fails, and once more by itself, unless that already was for one that was `lost`."""
                 initial = get(first, message)
-                automatic = get(first + 1, message)
-                require(automatic - initial >= 1.5, "visible host failure retried without backoff")
+                automatic = initial if lost else get(first + 1, message)
+                require(lost or automatic - initial >= 1.5, "visible host failure retried without backoff")
                 require(clients(0) == pid, "failed attach replaced the session")
                 time.sleep(SETTLE_S)
                 if selected:
                     window.xdo("mousemove", "--window", window.id, x + w // 2, y + TILE_HEADER // 2, "click", 1)
 
                 def check(image):
-                    require(bright_pixels(image, (x + w // 2 - 40, y + h // 2, x + w // 2 + 40, y + h // 2 + 50)) >= 10,
-                            "no Retry at the middle of the terminal")
-                    require(bright_pixels(image, (x + 3, y + h // 2 - 50, x + w - 3, y + h // 2)) >= 80,
-                            "no reason above Retry")
+                    # Over its last screen, or in the middle of a tile without one.
+                    top, reason, button = (
+                        (y + TILE_HEADER, (x + 3, x + w - 70), (x + w - 70, x + w - 3)) if lost else
+                        (y + h // 2, (x + 3, x + w - 3), (x + w // 2 - 40, x + w // 2 + 40)))
+                    above = top if lost else top - 50
+                    require(bright_pixels(image, (button[0], top, button[1], top + (24 if lost else 50))) >= 10,
+                            "no Retry on the terminal")
+                    require(bright_pixels(image, (reason[0], above, reason[1], above + (24 if lost else 50))) >= 80,
+                            "no reason beside Retry")
                     if selected:
                         bounds = canvas_outline(image, window.width, window.canvas_height)
                         require(bounds and max(abs(a - b) for a, b in zip(bounds, (x, y, x + w, y + h))) <= 3,
@@ -12216,20 +12229,26 @@ os.execv(argv[0], argv)
                 card_crop = image.crop((x, y, x + w, y + TILE_HEADER + 75))
                 card_crop.resize((card_crop.width * 2, card_crop.height * 2), Image.Resampling.NEAREST).save(
                     box.out / f"{name}-card.png")
-                require(len(trace_rows()) == first + 2, "failure kept polling after its one visible retry")
+                require(len(trace_rows()) == first + 2 - lost, "failure kept polling after its one visible retry")
                 save()
 
             def look_away(name=None):
-                """Move the board until the terminal is out of view, where it has no client."""
+                """Move the board until the terminal is out of view, and end its client if it has one."""
+                left = int(sessions()[session]["clients"])
                 window.xdo("key", "--delay", 30, "Escape", *["Right"] * 14)
 
                 def gone(image):
                     require(match(image.getpixel((x + w // 2, y + TILE_HEADER // 2)), "background"),
                             "the terminal is still in view")
-                    require(clients(0) == pid, "leaving the view replaced the session")
-                    return dict(zmx_clients=0)
+                    require(clients(left) == pid, "leaving the view replaced the session")
+                    return dict(zmx_clients=left)
 
                 frame(window, receipt, name or f"retry-out-of-view-{len(trace_rows())}", gone, time.monotonic())
+                if left:
+                    # It keeps that for minutes, and makes another when it is back.
+                    for child in terminal_children(proc, zmx, session):
+                        os.kill(child, signal.SIGKILL)
+                    until("the terminal has no client", proc, lambda: clients(0))
 
             def look_back():
                 window.xdo("key", "--delay", 30, *["Left"] * 14)
@@ -12268,20 +12287,20 @@ os.execv(argv[0], argv)
             look_away()
             gate.touch()
             look_back()
-            failed("transient-before-selected-r", 3, selected=True)
+            failed("transient-before-selected-r", 3, selected=True, lost=True)
             gate.unlink()
             window.xdo("key", "r")
             resumed = "P14_OWNER_R_RESUMED_SAME_SHELL"
-            after_r = live_output("split-namespace-after-selected-r", "P14_R_RESUMED_SAME_SESSION", 5, prior=after_look,
+            after_r = live_output("split-namespace-after-selected-r", "P14_R_RESUMED_SAME_SESSION", 4, prior=after_look,
                                   command=f"proof_resume={resumed}; echo P14_R_RESUMED_SAME_SESSION")
-            require(len(trace_rows()) == 6, "extra zmx get calls after the successful retry")
+            require(len(trace_rows()) == 5, "extra zmx get calls after the successful retry")
 
             window.xdo("key", "ctrl+shift+Escape")
             look_away()
             owner_gate.touch()
             look_back()
-            get(6, "owner-mismatch")
-            refused_gets = 7
+            get(5, "owner-mismatch")
+            refused_gets = 6
             refusal = detail["ownership_refusal"] = dict(rewritten_label="canvas.home", first_get_call=refused_gets,
                                                         session_pid=pid)
             diagnostic = "Terminal session belongs to another Easl board, instance, or tile"
@@ -12289,7 +12308,8 @@ os.execv(argv[0], argv)
             from prove_m11_x11 import reading
 
             def refusal_frame(name, *, selected=False):
-                body = (x + 4, y + h // 2 - 50, x + w - 4, y + h // 2)
+                # Over its last screen.
+                body = (x + 4, y + TILE_HEADER, x + w - 70, y + TILE_HEADER + 26)
 
                 def check(image):
                     # The words between them can come out of OCR with a letter wrong.
@@ -14020,8 +14040,8 @@ def browser_drawer(endpoint, board, ids, *, handoff_tile=None):
                                 f"missing private browser subscriptions: {req}")
                         stream = f"str_{len(streams) + 1}"
                         state = streams[stream] = SimpleNamespace(
-                            sent=0, ack=-1, input=0, scrolls=0, wheels=0, first_gesture=None, declined=None,
-                            handoff=params["id"] == handoff_tile, stopped=False)
+                            sent=0, ack=-1, asked_for_two=False, input=0, scrolls=0, wheels=0, first_gesture=None,
+                            declined=None, handoff=params["id"] == handoff_tile, stopped=False)
                         result = dict(stream=stream, size=size, scale=1)
                         if handoff_tile is not None:
                             result["scrollGestures"] = True
@@ -14031,9 +14051,13 @@ def browser_drawer(endpoint, board, ids, *, handoff_tile=None):
                         require(not state.stopped, f"request after stop: {req}")
                         if method == "surface.ack":
                             ack = params["frame"]
-                            require(ack == state.sent == state.ack + 1, f"{stream}: unexpected frame credit {ack}")
-                            state.ack = ack
-                            repaint = ack == 0 or state.scrolls > 0
+                            if ack == state.ack == 0 and not state.asked_for_two:
+                                # The app would take two frames at once. This is an older host, which draws one.
+                                state.asked_for_two = True
+                            else:
+                                require(ack == state.sent == state.ack + 1, f"{stream}: unexpected frame credit {ack}")
+                                state.ack = ack
+                                repaint = ack == 0 or state.scrolls > 0
                         elif method == "surface.input":
                             for event in params["events"]:
                                 seq = event["seq"]
@@ -14266,7 +14290,7 @@ def prove_browser_tiles(box, viewer, easld, receipt, save):
                 def ack(stream, last):
                     def credited():
                         frames = [params["frame"] for params, _ in seen("surface.ack", stream)]
-                        require(frames == list(range(last + 1)), f"{stream} frame credits: {frames}")
+                        require(frames == [0, *range(last + 1)], f"{stream} frame credits: {frames}")
                         return frames
 
                     return until(f"ack through {last}", proc, credited, interval=.002)

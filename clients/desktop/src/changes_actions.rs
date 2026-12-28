@@ -608,7 +608,7 @@ impl Viewer {
             let object = Self::object_at(scene, self.camera, CanvasHit::Select { shapes: false }, self.edits.preview(), at, members)
                 .filter(|object| object.kind == Kind::Changes && self.content_hit(&object.id, event.position, window))?;
             let frame = self.camera.screen_frame(object.frame);
-            if self.selection.single() == Some(object.id.as_str()) && self.edit_scene().is_some() && !self.edits.busy()
+            if self.selection.single() == Some(object.id.as_str()) && self.edit_scene().is_some()
                 && super::Handle::at(frame, at).is_some()
             {
                 return None;

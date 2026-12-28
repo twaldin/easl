@@ -465,7 +465,7 @@ impl Viewer {
             Art::Preview(image, _) => image.id.0.hash(&mut hasher),
             Art::Local(image, label) => (image.as_ref().map(|image| image.id.0), label).hash(&mut hasher),
         }
-        (self.browsers.still(object).map(|image| image.id.0), self.browsers.comes(object)).hash(&mut hasher);
+        (self.browsers.still(object).map(|image| image.id.0), self.browsers.comes(object), self.browsers.elsewhere(object)).hash(&mut hasher);
         hasher.finish()
     }
 

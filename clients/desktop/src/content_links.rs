@@ -816,14 +816,13 @@ impl Viewer {
         } else {
             None
         };
-        let epoch = scene.epoch;
         if let Some((id, frame)) = existing {
             self.release_composer();
             self.show_link_target(&id, frame, window);
             self.acknowledge_selection(false, cx);
             self.code.jump(&id, line);
             self.keyboard.focus(window, cx);
-        } else if !self.edits.busy() {
+        } else {
             let path = destination.into_owned();
             let reference = reference.cloned();
             let from = match origin {
@@ -835,10 +834,7 @@ impl Viewer {
                 None => self.new_tile_frame(CODE, window),
             };
             self.leave_tile(window, cx);
-            let edit = self
-                .edits
-                .author(epoch, EditAction::CreateCode { frame, path, range: Some(line..=line), reference, require_location: false });
-            self.send_edit(edit);
+            self.author(EditAction::CreateCode { frame, path, range: Some(line..=line), reference, require_location: false });
         }
         cx.notify();
     }

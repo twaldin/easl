@@ -2779,11 +2779,14 @@
     },
     "browser.call": {
       "description": "Run a page-scoped cmux browser command on this browser tile's persisted drawingMachine. Easld forwards only to that attached identity, never to the most recently focused viewer. The drawing Mac uses its own page and profile. Results and errors pass through in memory, an error's message cut, where it must be, to the line easld can send; no page body, image, cookie or profile is stored by easld. Offline returns unavailable naming the drawing machine. Structural cmux open, list and close stay on easld. The Mac app's host API answers unsupported; its own agents use the cmux socket.",
+      "unfilled": ["board"],
       "params": {
         "type": "object",
         "required": ["id", "method", "params"],
         "properties": {
           "id": { "$ref": "#/definitions/Id" },
+          "board": { "$ref": "#/definitions/Id", "description": "the open board the tile is on (`not_found` if it isn't, never another board's tile at the same id); never filled from this terminal's board. Without it, an open board that holds `id`" },
+          "opening": { "type": "string", "minLength": 1, "description": "with `board`: the board.get `opening` the call is for. Once easld has closed the board and opened it again since, the call is `conflict`" },
           "method": { "type": "string", "enum": ["browser.navigate", "browser.back", "browser.forward", "browser.reload", "browser.url.get", "browser.eval", "browser.snapshot", "browser.screenshot", "browser.click", "browser.dblclick", "browser.hover", "browser.focus", "browser.check", "browser.uncheck", "browser.scroll_into_view", "browser.type", "browser.fill", "browser.press", "browser.scroll", "browser.wait"] },
           "params": { "type": "object", "description": "the cmux command's params, without surface selection; checked by the drawing Mac's existing browser command parser" },
           "caller": { "$ref": "#/definitions/Id", "description": "the terminal driving the page, credited for its actions" }

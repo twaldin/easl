@@ -49,6 +49,10 @@ const MAX_SCROLLBACK: usize = 100_000;
 const MAX_ROWS: u16 = 160;
 const MAX_COLS: u16 = 256;
 const FRAME: Duration = Duration::from_millis(16);
+/// How soon the answer to a key shows. A terminal hands over 4 KB at a time, so more than `ECHO` is a
+/// screen that comes in parts, which gets a whole frame to come.
+const GATHER: Duration = Duration::from_millis(2);
+const ECHO: usize = 4000;
 /// A screen is whole once nothing more of it has come for this long, or after the longer time if its
 /// program never rests.
 const PAUSE: Duration = Duration::from_millis(100);
@@ -182,6 +186,7 @@ mod scroll_tests {
                 pending: Mutex::new(Pending::default()),
                 controls: dummy.clone(),
                 dirty: dummy.clone(),
+                unseen: AtomicUsize::new(0),
                 wake: dummy,
                 finished: AtomicBool::new(false),
                 preview: AtomicBool::new(true),
@@ -263,6 +268,8 @@ struct Shared {
     pending: Mutex<Pending>,
     controls: Sender<()>,
     dirty: Sender<()>,
+    /// How many bytes have come since the last frame.
+    unseen: AtomicUsize,
     wake: Sender<()>,
     finished: AtomicBool,
     preview: AtomicBool,
@@ -322,6 +329,7 @@ impl Worker<'_> {
             self.shared.wake();
         }
         if became_ready || self.shared.preview.load(Ordering::Relaxed) {
+            self.shared.unseen.fetch_add(bytes.len(), Ordering::Relaxed);
             let _ = self.shared.dirty.try_send(());
         }
     }
@@ -424,6 +432,7 @@ impl Worker<'_> {
     async fn publish(&self, dirty: Receiver<()>) -> Result<(), AttachFailure> {
         // When a synchronized update has held the screen back for too long.
         let mut overdue = None;
+        let mut last = Instant::now();
         while future::or(async { dirty.recv().await.is_ok() }, async {
             match overdue {
                 Some(at) => Timer::at(at).await,
@@ -431,8 +440,13 @@ impl Worker<'_> {
             };
             true
         }).await {
-            Timer::after(FRAME).await;
+            let heard = Instant::now();
+            Timer::at((heard + GATHER).max(last + FRAME)).await;
+            if self.shared.unseen.load(Ordering::Relaxed) > ECHO {
+                Timer::at(heard + FRAME).await;
+            }
             let _ = dirty.try_recv();
+            self.shared.unseen.store(0, Ordering::Relaxed);
             let snapshot = {
                 let mut state = self.state.lock().unwrap();
                 if !state.ready {
@@ -463,6 +477,7 @@ impl Worker<'_> {
             // Never clone or free a screen while the UI is trying to fetch the latest frame.
             let previous = std::mem::replace(&mut *self.shared.shown.lock().unwrap(), snapshot);
             drop(previous);
+            last = Instant::now();
             self.shared.wake();
         }
         Ok(())
@@ -961,6 +976,7 @@ impl TerminalSession {
             pending: Mutex::new(Pending::default()),
             controls,
             dirty,
+            unseen: AtomicUsize::new(0),
             wake,
             finished: AtomicBool::new(false),
             preview: AtomicBool::new(role != Role::Hidden),
@@ -2082,6 +2098,7 @@ mod tests {
             pending: Mutex::new(Pending::default()),
             controls: channel::bounded(1).0,
             dirty: channel::bounded(1).0,
+            unseen: AtomicUsize::new(0),
             wake: channel::bounded(1).0,
             finished: AtomicBool::new(false),
             preview: AtomicBool::new(true),
@@ -2170,6 +2187,29 @@ mod tests {
             assert_eq!(size(), ((5, 40), true));
             assert!(shared.misdrawn.load(Ordering::Relaxed));
         }
+    }
+
+    #[test]
+    fn a_short_answer_shows_before_a_frame_is_over_and_a_screen_in_parts_after_it() {
+        let shows = |bytes: &[u8]| {
+            let (shared, input, _writes) = output_fixture();
+            let (dirty, frames) = channel::bounded(1);
+            let (wake, woken) = channel::bounded(1);
+            let shared = Shared { dirty, wake, ..shared };
+            let worker = output_worker(&shared, input);
+            smol::block_on(future::or(async { worker.publish(frames).await.unwrap(); unreachable!() }, async {
+                worker.output(b"ready", true);
+                woken.recv().await.unwrap();
+                Timer::after(FRAME).await;
+                let started = Instant::now();
+                worker.output(bytes, false);
+                woken.recv().await.unwrap();
+                started.elapsed()
+            }))
+        };
+        // A busy machine can hold back any one of them.
+        assert!((0..50).map(|_| shows(b"k")).min().unwrap() < FRAME);
+        assert!((0..5).map(|_| shows(&[b'k'; ECHO + 1])).min().unwrap() >= FRAME);
     }
 
     /// Keeps each write apart.

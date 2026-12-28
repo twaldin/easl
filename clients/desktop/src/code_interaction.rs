@@ -248,7 +248,6 @@ impl Viewer {
             let frame = self.camera.screen_frame(object.frame);
             if self.selection.single() == Some(object.id.as_str())
                 && self.edit_scene().is_some()
-                && !self.edits.busy()
                 && crate::viewer::Handle::at(frame, at).is_some()
             {
                 return None;

@@ -111,9 +111,9 @@ tell_sizes() {
             $1 == name { print substr($2, 5), substr($3, 9); exit }')
     rm -rf "$one"
     viewers=${2:-0}
-    # The process is the first of the session's programs.
-    set -- $(ps -o tty= -p "${1:-0}")
-    tty=/dev/${1:-null/}
+    # The process is the first of the session's programs. `ps` looks at every process of the host.
+    tty=$(readlink "/proc/${1:-0}/fd/0")
+    case $tty in /dev/pts/*) ;; *) set -- $(ps -o tty= -p "${1:-0}") && tty=/dev/${1:-null/} ;; esac
     [ -c "$tty" ] || return
     pause=3
     # Without viewers it gets the size of this one.

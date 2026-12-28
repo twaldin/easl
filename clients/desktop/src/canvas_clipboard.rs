@@ -1040,17 +1040,16 @@ impl Viewer {
     fn canvas_paste_context(
         &mut self, copy_sequence: Option<u64>, window: &Window, cx: &mut Context<Self>,
     ) -> Option<PasteContext> {
-        if self.edits.busy() {
-            return None;
-        }
         let Some(scene) = self.edit_scene() else {
             self.edits.notice = Some(UNAVAILABLE.into());
             cx.notify();
             return None;
         };
         let (epoch, board) = (scene.epoch, scene.board.clone());
-        let taken = taken(scene, self.entered_group.as_deref(), None);
-        let drawn = scene.on_board().filter(|object| object.kind != Kind::Group).filter_map(BoardObject::drawable_frame).collect();
+        let mut taken = taken(scene, self.entered_group.as_deref(), None);
+        taken.extend(self.edits.awaited());
+        let drawn = scene.on_board().filter(|object| object.kind != Kind::Group).filter_map(BoardObject::drawable_frame)
+            .chain(self.edits.awaited()).collect();
         self.canvas_paste.request += 1;
         Some(PasteContext {
             request: self.canvas_paste.request,
@@ -1070,7 +1069,7 @@ impl Viewer {
     fn canvas_paste_scope_current(&self, context: &PasteContext) -> bool {
         self.link == context.scope.0
             && self.board_tabs.active_key() == context.board_key.as_ref()
-            && self.entered_group == context.group && !self.edits.busy()
+            && self.entered_group == context.group
             && self.edit_scene().is_some_and(|scene| scene.epoch == context.scope.1 && scene.board == context.board)
     }
 
@@ -1179,13 +1178,9 @@ impl Viewer {
         if !self.canvas_paste_scope_current(&context) {
             return;
         }
-        let epoch = context.scope.1;
         let revision = self.scene.as_ref().unwrap().revision;
         match self.canvas_paste.complete(context, prepared, revision, latest) {
-            Some(PasteCompletion::Edit(action)) => {
-                let edit = self.edits.author(epoch, action);
-                self.send_edit(edit);
-            }
+            Some(PasteCompletion::Edit(action)) => self.author(action),
             Some(PasteCompletion::Notice(notice)) => self.edits.notice = Some(notice),
             Some(PasteCompletion::Superseded(sequence)) => {
                 self.report_superseded_paste(sequence, cx);
@@ -1198,7 +1193,7 @@ impl Viewer {
 
     pub(super) fn reveal_canvas_paste(&mut self, finished: &super::canvas_edit::Finished, window: &Window) {
         if let super::canvas_edit::Finished::Pasted { group, bounds, first, ids } = finished
-            && self.entered_group == *group
+            && self.entered_group == *group && !self.drag.as_ref().is_some_and(super::canvas_edit::Drag::canvas)
         {
             let viewport = self.navigation_viewport(window);
             let mut after = super::nav_history::reveal(self.camera, *bounds, viewport);

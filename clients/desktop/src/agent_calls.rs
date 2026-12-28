@@ -231,6 +231,11 @@ impl AgentCalls {
         self.window_active = active;
     }
 
+    /// The user did something in the window.
+    pub(super) fn acted(&self) {
+        self.boards.values().for_each(|board| board.link.acted());
+    }
+
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
         self.calls = None;
         self.sweep = None;
@@ -357,7 +362,8 @@ impl Viewer {
             let (identity, browser) = smol::unblock(move || (Identity::claim(dir.as_deref()), find_browser().is_ok())).await;
             let _ = pages.set(browser);
             let _ = slot.set(Arc::new(identity));
-            let _ = this.update(cx, Self::sync_agent_calls);
+            // The tiles say who draws them, and the links start.
+            let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
     }
@@ -399,7 +405,11 @@ impl Viewer {
                 board.link.reopened();
             }
             board.live = live;
-            board.link.set_focused(calls.window_active && tab.shown && live);
+            // A link that comes back is not the user who comes back.
+            let there = calls.window_active && tab.shown;
+            if live || !there {
+                board.link.set_focused(there);
+            }
         }
         if kept != calls.boards.len() {
             let open: Vec<_> = self.board_tabs.open_tabs().map(|tab| tab.key).collect();

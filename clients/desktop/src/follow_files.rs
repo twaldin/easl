@@ -178,16 +178,10 @@ impl Viewer {
     }
 
     pub(in crate::viewer) fn toggle_follow_files(&mut self) {
-        if self.edits.busy() { return; }
-        let Some(scene) = self.edit_scene() else { return };
-        let Some(terminal) = self.follow_terminal_in(scene) else { return };
-        let enabled = !terminal.terminal_follows;
-        // easld closes the terminal's follow mode in the same undo step when its tile is deleted.
-        let action = if enabled { None } else { follow_deletion(scene, &terminal.id) }
-            .unwrap_or_else(|| EditAction::FollowFiles { id: terminal.id.clone(), rev: terminal.rev, enabled });
-        let (epoch, id) = (scene.epoch, terminal.id.clone());
-        let edit = self.edits.follow_files(epoch, id, enabled, action);
-        self.send_edit(edit);
+        let Some(terminal) = self.edit_scene().and_then(|scene| self.follow_terminal_in(scene)) else { return };
+        let (id, enabled) = (terminal.id.clone(), !terminal.terminal_follows);
+        self.edits.queue_follow(id, enabled);
+        self.drain_edits();
     }
 
     fn pick_follow_place(&mut self, id: &str, place: &FollowPlace, cx: &mut Context<Self>) {

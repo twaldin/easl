@@ -425,7 +425,9 @@ func TestViewRenderRoutesNamedBrowserToItsDrawingClient(t *testing.T) {
 	attachDrawing(f, home, "mch_home", "home", false, "browser.call", "view.render")
 	attachDrawing(f, viewer, "mch_viewer", "viewer", true, "browser.call", "view.render")
 	page := idOf(f.result("object.create", map[string]any{
-		"type": "browser", "props": map[string]any{"url": "https://example.com/"}, "frame": browserFrame(),
+		"type": "browser", "props": map[string]any{
+			"url": "https://example.com/", "drawingMachine": map[string]any{"id": "mch_home", "host": "home"},
+		}, "frame": browserFrame(),
 	}))
 	other := idOf(f.result("object.create", map[string]any{
 		"type": "browser", "props": map[string]any{

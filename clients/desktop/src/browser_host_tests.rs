@@ -502,6 +502,32 @@ fn a_page_that_is_only_looked_at_does_not_take_it_for_the_user() {
     }
 }
 
+/// The address of a page that did not load may hold a sign-in code, and who moves the page writes it to the board.
+#[test]
+fn a_page_that_did_not_load_tells_the_address_that_its_board_has() {
+    let (_host, tab, live, queued) = open();
+    let tells = || {
+        let answers = async {
+            let call = script(&queued).await;
+            live.page.reply(&call, json!({"result": {"type": "string", "value": "Orders"}}));
+        };
+        let (told, ()) = smol::block_on(future::zip(tab.run(command("browser.url.get", json!({})), None), answers));
+        let told = told.unwrap_or_else(|_| panic!("it did not answer"));
+        (told["url"].as_str().unwrap().to_owned(), told["loaded"].clone(), told["popups"].clone())
+    };
+    let ready = || {
+        context(&live, "U");
+        hear(&live, "Page.domContentEventFired", json!({}));
+    };
+    go_to(&live, "https://example.com/approve");
+    ready();
+    assert_eq!(tells(), ("https://example.com/approve".into(), json!(true), json!(false)));
+    let saved = lock(&tab.tile).url.clone();
+    fails(&live, "http://localhost:54545/callback?code=secret");
+    ready();
+    assert_eq!(tells(), (saved, json!(false), json!(false)));
+}
+
 /// The browser would open these itself, without a question.
 #[cfg(target_os = "linux")]
 #[test]

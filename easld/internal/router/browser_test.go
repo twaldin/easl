@@ -3,6 +3,7 @@ package router
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -76,20 +77,32 @@ func TestCreatorStampsItsDrawingMachineAndALaterGetKeepsIt(t *testing.T) {
 	}
 }
 
-func TestHeadlessCreateUsesTheEarliestEligibleMac(t *testing.T) {
+func TestHeadlessCreateGoesWhereTheUserIsAndStaysThere(t *testing.T) {
 	f := newFixture(t)
 	first := &scriptedClient{router: f.router}
 	later := &scriptedClient{router: f.router, replies: []map[string]any{{"ok": true, "result": map[string]any{"loaded": true}}}}
-	attachDrawing(f, first, "mch_first", "studio", false, "browser.call")
-	attachDrawing(f, later, "mch_later", "laptop", true, "browser.call", "object.reload")
-	created := f.result("object.create", map[string]any{
-		"type": "browser", "props": map[string]any{"url": "https://example.com/"}, "frame": browserFrame(),
-	})
-	id, host := drawingOfResult(t, created["object"].(map[string]any))
-	if id != "mch_first" || host != "studio" {
-		t.Fatalf("headless create drew on %s %s, want the earliest", id, host)
+	create := func() string {
+		t.Helper()
+		return f.result("object.create", map[string]any{
+			"type": "browser", "props": map[string]any{"url": "https://example.com/"}, "frame": browserFrame(),
+		})["object"].(map[string]any)["id"].(string)
 	}
-	page := created["object"].(map[string]any)["id"].(string)
+	expect := func(page, want string) {
+		t.Helper()
+		if id, host, _ := drawingOf(f.board.Objects()[page]); id != "mch_"+want || host != want {
+			t.Fatalf("%s is drawn on %s %s, want %s", page, id, host, want)
+		}
+	}
+	unattended := create()
+	attachDrawing(f, first, "mch_studio", "studio", false, "browser.call")
+	attachDrawing(f, later, "mch_laptop", "laptop", false, "browser.call", "object.reload")
+	page := create()
+	expect(unattended, "studio")
+	expect(page, "studio")
+	attachDrawing(f, later, "mch_laptop", "laptop", true, "browser.call", "object.reload")
+	expect(create(), "laptop")
+	expect(unattended, "studio")
+	expect(page, "studio")
 	code, message := errorOf(f.call("object.reload", map[string]any{"id": page}))
 	if code != "unavailable" || message != "draws on studio, which does not serve object.reload" {
 		t.Fatalf("reload followed focus or the wrong Mac: %s %q", code, message)
@@ -109,10 +122,11 @@ func TestReloadAndBrowserCallStayOnTheDrawingIdentity(t *testing.T) {
 		{"ok": true, "result": map[string]any{"url": "https://wrong.example/"}},
 	}}
 	attachDrawing(f, home, "mch_home", "home", false, "browser.call", "object.reload")
-	attachDrawing(f, other, "mch_other", "work", true, "browser.call", "object.reload")
+	attachDrawing(f, other, "mch_other", "work", false, "browser.call", "object.reload")
 	page := f.result("object.create", map[string]any{
 		"type": "browser", "props": map[string]any{"url": "https://example.com/"}, "frame": browserFrame(),
 	})["object"].(map[string]any)["id"].(string)
+	attachDrawing(f, other, "mch_other", "work", true, "browser.call", "object.reload")
 	called := f.result("browser.call", map[string]any{
 		"id": page, "method": "browser.navigate", "params": map[string]any{"url": "https://example.com/now"},
 	})
@@ -142,10 +156,11 @@ func TestOfflineDrawingMachineIsNotRetriedOnAnotherClient(t *testing.T) {
 	if attached["ok"] != true {
 		t.Fatalf("attach: %v", attached)
 	}
-	attachDrawing(f, other, "mch_other", "work", true, "browser.call", "object.reload", "view.render")
+	attachDrawing(f, other, "mch_other", "work", false, "browser.call", "object.reload", "view.render")
 	page := f.result("object.create", map[string]any{
 		"type": "browser", "props": map[string]any{"url": "https://example.com/"}, "frame": browserFrame(),
 	})["object"].(map[string]any)["id"].(string)
+	attachDrawing(f, other, "mch_other", "work", true, "browser.call", "object.reload", "view.render")
 	home.close()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && f.router.clients.HasIdentity("mch_home", f.board.ID()) {
@@ -396,5 +411,47 @@ func TestInvalidPageReportDoesNotCommitItsURL(t *testing.T) {
 	object := f.result("object.get", map[string]any{"id": page})["object"].(map[string]any)
 	if object["props"].(map[string]any)["url"] != "https://example.com/" || object["rev"] != 1.0 {
 		t.Fatalf("invalid report changed the page: %v", object)
+	}
+}
+
+// A board restored from another's file holds its tiles at the same ids. What the page of one is asked must
+// not be answered by the page of the other, whichever board sorts first.
+func TestABrowserCallGoesToTheTileOnTheBoardItNames(t *testing.T) {
+	f := newFixture(t)
+	own := f.board.ID()
+	machine := map[string]any{"id": "mch_home", "host": "home"}
+	id := f.result("object.create", map[string]any{
+		"type": "browser", "props": map[string]any{"url": "https://example.com/", "drawingMachine": machine}, "frame": browserFrame(),
+	})["object"].(map[string]any)["id"].(string)
+	root := filepath.Join(t.TempDir(), "restored")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	copied := f.restored(root, f.questionOn(own, id), "")
+	f.result("board.open", map[string]any{"root": root})
+	apps := map[string]*scriptedClient{}
+	for _, board := range []string{own, copied} {
+		app := &scriptedClient{router: f.router, replies: []map[string]any{{"ok": true, "result": map[string]any{"url": "https://" + board}}}}
+		if reply := f.as(app, "client.attach", map[string]any{
+			"version": float64(api.SchemaVersion), "schema": api.SchemaHash, "identity": "mch_home", "host": "home",
+			"serves": []any{"browser.call"}, "boards": []any{board},
+		}); reply["ok"] != true {
+			t.Fatalf("client.attach: %v", reply)
+		}
+		apps[board] = app
+	}
+	ask := func(board, opening string) map[string]any {
+		return map[string]any{"id": id, "board": board, "opening": opening, "method": "browser.url.get", "params": map[string]any{}}
+	}
+	for _, board := range []string{own, copied} {
+		if got := f.result("browser.call", ask(board, f.openOn(board))); got["url"] != "https://"+board {
+			t.Fatalf("the page on %s answered %v", board, got)
+		}
+		if _, named := apps[board].asked[0]["params"].(map[string]any)["board"]; named {
+			t.Fatalf("an older app was sent a param that it does not know: %v", apps[board].asked)
+		}
+	}
+	if code, message := errorOf(f.call("browser.call", ask(own, "opn_before"))); code != "conflict" {
+		t.Fatalf("a call for an earlier opening: %s: %s", code, message)
 	}
 }

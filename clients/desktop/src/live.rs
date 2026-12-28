@@ -21,6 +21,7 @@ use std::{
     future::Future,
     io,
     ops::RangeInclusive,
+    pin::pin,
     time::{Duration, Instant},
 };
 
@@ -34,6 +35,12 @@ pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 // ssh gives up on an unreachable host after 10 s; the rest is for its login and the host's first
 // reply.
 pub(super) const RELAY_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(20);
+// How long a link that stands waits for an answer. A host with too much to do can stand still for
+// seconds, and a new link would only stand in the same line, and start every terminal again. A host
+// that is gone ends its link itself: the socket closes, or ssh gives up after 30 s.
+pub(super) const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an answer can take before the viewer says that it waits for one.
+const LATE: Duration = Duration::from_secs(3);
 const COALESCE: Duration = Duration::from_millis(40);
 // easld answers every request under one lock, and a large board with arrows can take tens of
 // milliseconds to read. Resting three times as long as the last read, up to a second, keeps the
@@ -1018,7 +1025,7 @@ async fn follow_stream(
                 if epoch == follow.epoch || params.get("watch").is_some_and(serde_json::Value::is_null) {
                     const ID: &str = "easl-viewer-terminal-signals";
                     let request = rpc_request(ID, "terminal.signals", params)?;
-                    match follow.rpc(&mut wire, &request, "terminal.signals", RPC_TIMEOUT, |got, _| got.rpc_result(ID).map(drop)).await {
+                    match follow.rpc(&mut wire, &request, "terminal.signals", ANSWER_TIMEOUT, |got, _| got.rpc_result(ID).map(drop)).await {
                         Ok(()) => {}
                         Err(TransportError::Server { message, .. }) => supported = !message.starts_with("unknown method "),
                         Err(error) => return Err(error),
@@ -1040,6 +1047,9 @@ pub enum BrowserCommand {
 
 #[cfg(feature = "viewer")]
 const BROWSER_ID: &str = "easl-viewer-browser";
+/// How long a page's scripts have to answer once the app that draws it has said where the page is.
+#[cfg(feature = "viewer")]
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A page command can wait for its drawing Mac, so it must not stop the board follower
 /// from reading lifecycle events. Dropping the cancel sender closes this request's link.
@@ -1064,7 +1074,7 @@ pub async fn browser_call(
             },
             async {
                 let stream = open_socket(socket, RPC_TIMEOUT).await?;
-                browser_rpc(stream, &line).await?
+                browser_rpc(&mut Wire::new(stream), &line).await?.and_then(located).map(drop)
             },
         ).await,
         Link::Relay(relay) => {
@@ -1075,12 +1085,80 @@ pub async fn browser_call(
                     Ok(())
                 },
                 async {
-                    result = browser_rpc(pipe, &line).await?;
+                    result = browser_rpc(&mut Wire::new(pipe), &line).await?.and_then(located).map(drop);
                     Ok(())
                 },
             )).await?;
             result
         }
+    }
+}
+
+/// What the app that draws a page says of it. None: it does not say.
+#[cfg(feature = "viewer")]
+#[derive(Debug, Default)]
+pub struct PageLook {
+    /// Its address, if that is known to have loaded: any other may hold a sign-in code that nobody took.
+    pub url: Option<String>,
+    /// What the script that was asked for found, if the page's scripts answer.
+    pub left: Option<String>,
+    /// Whether a window that it opened is still there.
+    pub opened: Option<bool>,
+}
+
+/// Asks the app that draws the page of `tile` about it, and runs `script` in it. Over a connection of its own, which
+/// closes when this is dropped: an app that does not answer would hold back every other request.
+#[cfg(feature = "viewer")]
+pub async fn browser_look(
+    link: &Link, board: &str, opening: Option<&str>, tile: &str, script: &str,
+) -> Result<PageLook, TransportError> {
+    use serde_json::json;
+    async fn look(
+        stream: impl AsyncRead + AsyncWrite + Unpin, tile: &str, scope: &[(&str, &str)], script: &str,
+    ) -> Result<PageLook, TransportError> {
+        let mut wire = Wire::new(stream);
+        let ask = |method, params| page_request(tile, scope, method, params);
+        let page = match browser_rpc(&mut wire, &ask("browser.url.get", json!({}))?).await? {
+            // An older host takes no board, and would ask the page of the first tile of that id on any.
+            Err(TransportError::Server { code, .. }) if code == "invalid_params" => return Ok(PageLook::default()),
+            page => page?,
+        };
+        let find = ask("browser.eval", json!({"script": script}))?;
+        let found = future::or(
+            async { browser_rpc(&mut wire, &find).await.ok()?.ok() },
+            async {
+                Timer::after(SCRIPT_TIMEOUT).await;
+                None
+            },
+        ).await;
+        Ok(PageLook {
+            url: page["url"].as_str().filter(|_| page["loaded"] == true).map(str::to_owned),
+            left: found.and_then(|found| found["value"].as_str().map(str::to_owned)),
+            opened: page["popups"].as_bool(),
+        })
+    }
+    let mut scope = vec![("board", board)];
+    scope.extend(opening.map(|opening| ("opening", opening)));
+    match link {
+        #[cfg(unix)]
+        Link::Socket(socket) => look(open_socket(socket, RPC_TIMEOUT).await?, tile, &scope, script).await,
+        Link::Relay(relay) => {
+            let mut seen = Err(TransportError::Unconfirmed);
+            relay.run(async |pipe| {
+                seen = look(pipe, tile, &scope, script).await;
+                Ok(())
+            }).await?;
+            seen
+        }
+    }
+}
+
+/// The address in the answer to a page command.
+#[cfg(feature = "viewer")]
+fn located(mut result: serde_json::Value) -> Result<String, TransportError> {
+    match result["url"].take() {
+        serde_json::Value::String(url) => Ok(url),
+        _ => Err(TransportError::InvalidReply("the page has no address")),
     }
 }
 
@@ -1093,20 +1171,25 @@ fn browser_request(tile: &str, command: BrowserCommand) -> Result<Vec<u8>, Trans
         BrowserCommand::Forward => ("browser.forward", json!({})),
         BrowserCommand::Reload => ("browser.reload", json!({})),
     };
-    let mut line = serde_json::to_vec(&json!({
-        "id": BROWSER_ID, "method": "browser.call",
-        "params": {"id": tile, "method": method, "params": params}
-    })).map_err(TransportError::Json)?;
-    line.push(b'\n');
-    Ok(line)
+    page_request(tile, &[], method, params)
+}
+
+#[cfg(feature = "viewer")]
+fn page_request(
+    tile: &str, scope: &[(&str, &str)], method: &str, params: serde_json::Value,
+) -> Result<Vec<u8>, TransportError> {
+    let mut call = serde_json::json!({"id": tile, "method": method, "params": params});
+    for &(key, value) in scope {
+        call[key] = value.into();
+    }
+    rpc_request(BROWSER_ID, "browser.call", call)
 }
 
 #[cfg(feature = "viewer")]
 async fn browser_rpc(
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+    wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
     request: &[u8],
-) -> Result<Result<(), TransportError>, TransportError> {
-    let mut wire = Wire { stream: BufReader::new(stream), line: Vec::new(), batch: 0 };
+) -> Result<Result<serde_json::Value, TransportError>, TransportError> {
     // easld allows 30 seconds for delegation, plus its grace period.
     wire.preview_rpc("", request, "browser.call", Duration::from_secs(40), |reply| {
         let result = match reply.rpc_result(BROWSER_ID) {
@@ -1114,13 +1197,7 @@ async fn browser_rpc(
             Err(refusal @ TransportError::Server { .. }) => return Ok(Err(refusal)),
             Err(error) => return Err(error),
         };
-        #[derive(Deserialize)]
-        struct Location<'a> {
-            #[serde(borrow, rename = "url")]
-            _url: WireString<'a>,
-        }
-        parse_object::<Location<'_>>(result.get().as_bytes()).map_err(TransportError::Json)?;
-        Ok(Ok(()))
+        serde_json::from_str(result.get()).map(Ok).map_err(TransportError::Json)
     }).await
 }
 
@@ -1277,6 +1354,11 @@ struct Wire<S> {
 }
 
 impl<S: AsyncRead + Unpin> Wire<S> {
+    #[cfg(feature = "viewer")]
+    fn new(stream: S) -> Self {
+        Self { stream: BufReader::new(stream), line: Vec::new(), batch: 0 }
+    }
+
     /// The next message; an event of a board other than `board` as [`Event::Ignore`], but for its
     /// opening, [`Event::OpenedElsewhere`].
     async fn message(&mut self, board: Option<&str>) -> Result<Message<'_>, TransportError> {
@@ -1441,14 +1523,14 @@ enum Event {
     Opened,
     OpenedElsewhere,
     #[cfg(feature = "viewer")]
-    BrowserDrawers(String, Vec<(String, String)>),
+    BrowserDrawers(String, Vec<super::Drawer>),
     #[cfg(feature = "viewer")]
     Composer(super::ComposerReceipt),
     Ignore,
 }
 
 #[cfg(feature = "viewer")]
-fn browser_drawers(data: Option<&RawValue>) -> Vec<(String, String)> {
+fn browser_drawers(data: Option<&RawValue>) -> Vec<super::Drawer> {
     #[derive(Deserialize)]
     struct Clients {
         clients: Vec<Client>,
@@ -1457,6 +1539,8 @@ fn browser_drawers(data: Option<&RawValue>) -> Vec<(String, String)> {
     struct Client {
         id: String,
         identity: Option<String>,
+        #[serde(default)]
+        host: String,
         serves: Vec<String>,
     }
     let Some(clients) = data.and_then(|raw| parse_object::<Clients>(raw.get().as_bytes()).ok()) else {
@@ -1465,7 +1549,7 @@ fn browser_drawers(data: Option<&RawValue>) -> Vec<(String, String)> {
     let mut drawers: Vec<_> = clients.clients.into_iter().filter_map(|client| {
         let identity = client.identity?;
         client.serves.iter().any(|method| method == "surface.stream")
-            .then_some((identity, client.id))
+            .then_some(super::Drawer { identity, client: client.id, host: client.host })
     }).collect();
     drawers.sort_unstable();
     drawers
@@ -1566,7 +1650,8 @@ impl Follow<'_> {
         decode: impl FnOnce(Reply<'_>, &str) -> Result<T, TransportError>,
     ) -> Result<T, TransportError> {
         let deadline = Instant::now() + timeout;
-        before_deadline(deadline, action, async {
+        let updates = self.updates;
+        let mut answer = pin!(before_deadline(deadline, action, async {
             let mut rest = request;
             while !rest.is_empty() {
                 let sent = wire
@@ -1592,8 +1677,18 @@ impl Follow<'_> {
                     Message::Event(event) => self.event(event).await,
                 }
             }
-        })
-        .await
+        }));
+        let in_time = future::or(async { Some(answer.as_mut().await) }, async {
+            Timer::after(LATE).await;
+            None
+        });
+        if let Some(answer) = in_time.await {
+            return answer;
+        }
+        let _ = updates.send(BoardUpdate::Late(true)).await;
+        let answer = answer.await;
+        let _ = updates.send(BoardUpdate::Late(false)).await;
+        answer
     }
 
     async fn board_write<T>(
@@ -1609,7 +1704,7 @@ impl Follow<'_> {
                 wire,
                 request,
                 action,
-                RPC_TIMEOUT,
+                ANSWER_TIMEOUT,
                 &mut pending.written,
                 decode,
             )
@@ -1659,7 +1754,7 @@ impl Follow<'_> {
                 wire,
                 &request,
                 "object.update",
-                RPC_TIMEOUT,
+                ANSWER_TIMEOUT,
                 &mut submission.reply.written,
                 |reply, _| decode_answered(reply, &submission.write),
             )
@@ -1724,7 +1819,7 @@ impl Follow<'_> {
         let request = seen_request(&seen, scope)?;
         let scoped = scope.is_some();
         let outcome = self
-            .exchange(wire, &request, "view.seen", RPC_TIMEOUT, &mut pending.written, |reply, _| {
+            .exchange(wire, &request, "view.seen", ANSWER_TIMEOUT, &mut pending.written, |reply, _| {
                 #[derive(Deserialize)]
                 struct Acknowledged {
                     cleared: bool,
@@ -1804,7 +1899,7 @@ impl Follow<'_> {
                 wire,
                 &request,
                 method,
-                RPC_TIMEOUT,
+                ANSWER_TIMEOUT,
                 &mut written,
                 |reply, _| decode_edit(reply, &edit),
             )
@@ -1838,7 +1933,9 @@ impl Follow<'_> {
             }
         };
         let read = self.refresh_edit(wire, epoch, refresh, next_read).await;
-        report_edit(self.updates, epoch, outcome).await;
+        // Without the newer board, the refusal of an older one says nothing: the link is gone with it.
+        let stale = read.is_err() && matches!(&outcome, Err(TransportError::Server { code, .. }) if code == "conflict");
+        report_edit(self.updates, epoch, if stale { Err(TransportError::Unsent) } else { outcome }).await;
         read
     }
 
@@ -1865,7 +1962,7 @@ impl Follow<'_> {
                 written = false;
                 let request = stack_request(edit, board, opening, layer)?;
                 self.exchange(
-                    wire, &request, "object.update", RPC_TIMEOUT, &mut written,
+                    wire, &request, "object.update", ANSWER_TIMEOUT, &mut written,
                     |reply, _| decode_stack(reply, layer),
                 ).await?;
                 applied = true;
@@ -1952,7 +2049,7 @@ impl Follow<'_> {
         // A switch waits its turn, so the listing can be lent out to the exchange.
         let mut listing = self.listing.take();
         let mut snapshot = self
-            .rpc(wire, &get, "board.get", RPC_TIMEOUT, |reply, board| {
+            .rpc(wire, &get, "board.get", ANSWER_TIMEOUT, |reply, board| {
                 decode_changes(reply, board, &mut listing)
             })
             .await;
@@ -2089,7 +2186,7 @@ impl Follow<'_> {
         discover: bool,
     ) -> Result<BoardListing, TransportError> {
         let list = request(LIST_ID, "board.list", None, None)?;
-        self.rpc(wire, &list, "board.list", RPC_TIMEOUT, |reply, _| {
+        self.rpc(wire, &list, "board.list", ANSWER_TIMEOUT, |reply, _| {
             decode_boards(reply, discover)
         })
         .await
@@ -2128,7 +2225,7 @@ impl Follow<'_> {
         let end_line = range.filter(|range| range.start() != range.end()).map(|range| *range.end());
         let request = rpc_request(CODE_LOCATION_ID, method, Params { board, opening, path: &path, line, end_line })?;
         match self
-            .rpc(wire, &request, method, RPC_TIMEOUT, |reply, _| {
+            .rpc(wire, &request, method, ANSWER_TIMEOUT, |reply, _| {
                 #[derive(Deserialize)]
                 struct Location {
                     path: Option<String>,
@@ -2169,7 +2266,7 @@ impl Follow<'_> {
             return Ok(Err(TransportError::Unsent));
         }
         let request = note_request(NOTE_ID, id, Some(board))?;
-        let read = self.rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
+        let read = self.rpc(wire, &request, "object.get", ANSWER_TIMEOUT, |got, _| {
             decode_clipboard_object(got, id, rev)
         }).await?;
         Ok(if epoch == self.epoch { read } else { Err(TransportError::Unsent) })
@@ -2191,7 +2288,7 @@ impl Follow<'_> {
         }
         let request = note_request(NOTE_ID, id, Some(board))?;
         let read = match self
-            .rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
+            .rpc(wire, &request, "object.get", ANSWER_TIMEOUT, |got, _| {
                 decode_note(got, NOTE_ID, id)
             })
             .await?
@@ -2235,7 +2332,7 @@ impl Follow<'_> {
         let method = "tray.render";
         let request = rpc_request(MENTIONS_ID, method, Params { board, staged, caller })?;
         let read = match self
-            .rpc(wire, &request, method, RPC_TIMEOUT, |reply, _| {
+            .rpc(wire, &request, method, ANSWER_TIMEOUT, |reply, _| {
                 #[derive(Deserialize)]
                 struct Rendered {
                     context: String,
@@ -2274,7 +2371,7 @@ impl Follow<'_> {
         }
         let request = note_request(NOTE_ID, id, None)?;
         let note = match self
-            .rpc(wire, &request, "object.get", RPC_TIMEOUT, |got, _| {
+            .rpc(wire, &request, "object.get", ANSWER_TIMEOUT, |got, _| {
                 decode_note(got, NOTE_ID, id)
             })
             .await?
@@ -2298,7 +2395,7 @@ impl Follow<'_> {
     ) -> Result<Result<(), TransportError>, TransportError> {
         let list = request(LIST_ID, "board.list", None, None)?;
         match self
-            .rpc(wire, &list, "board.list", RPC_TIMEOUT, decode_alone)
+            .rpc(wire, &list, "board.list", ANSWER_TIMEOUT, decode_alone)
             .await
         {
             Ok(true) => Ok(Ok(())),
@@ -2679,7 +2776,7 @@ mod tests {
             let mut peer = BufReader::new(Async::new(peer).unwrap());
             let bytes = browser_request("obj_page", command).unwrap();
             smol::block_on(future::or(async move {
-                let call = smol::spawn(async move { browser_rpc(Async::new(client).unwrap(), &bytes).await });
+                let call = smol::spawn(async move { browser_rpc(&mut Wire::new(Async::new(client).unwrap()), &bytes).await });
                 let mut line = String::new();
                 peer.read_line(&mut line).await.unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
@@ -2696,12 +2793,62 @@ mod tests {
                 if refusing {
                     assert!(matches!(result, Err(TransportError::Server { code, message }) if code == "unavailable" && message == "The drawing Mac is offline"));
                 } else {
-                    result.unwrap();
+                    assert_eq!(located(result.unwrap()).unwrap(), url);
                 }
             }, async {
                 Timer::after(Duration::from_secs(1)).await;
                 panic!("browser.call stalled");
             }));
+        }
+    }
+
+    #[cfg(all(feature = "viewer", unix))]
+    #[test]
+    fn a_look_at_a_page_names_its_board_and_tells_only_an_address_that_loaded() {
+        use std::{io::{BufRead as _, Write as _}, os::unix::{fs::PermissionsExt as _, net::UnixListener}};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("easl.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let refusal = |code: &str| json!({"ok":false,"error":{"code":code,"message":"no"}});
+        let found = json!({"ok":true,"result":{"value":"changed"}});
+        const URL: &str = "https://example.com/now?code=1";
+        let at = |loaded: bool| json!({"ok":true,"result":{"url":URL,"loaded":loaded,"popups":loaded}});
+        // What the host answers, and what is made of it.
+        for (answers, want) in [
+            (vec![at(true), found.clone()], Ok((Some(URL), Some("changed"), Some(true)))),
+            (vec![at(false), found.clone()], Ok((None, Some("changed"), Some(false)))),
+            // An app from before this one says neither.
+            (vec![json!({"ok":true,"result":{"url":URL}}), found], Ok((None, Some("changed"), None))),
+            (vec![at(true), Value::Null], Ok((Some(URL), None, Some(true)))),
+            // A host from before this one knows no boards here, and is asked nothing that another's tile could answer.
+            (vec![refusal("invalid_params")], Ok((None, None, None))),
+            (vec![refusal("unavailable")], Err("unavailable")),
+            (vec![refusal("conflict")], Err("conflict")),
+        ] {
+            let listener = listener.try_clone().unwrap();
+            let host = std::thread::spawn(move || {
+                let mut peer = std::io::BufReader::new(listener.accept().unwrap().0);
+                peer.get_ref().set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                for mut answer in answers {
+                    let mut line = String::new();
+                    peer.read_line(&mut line).unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!((&request["params"]["board"], &request["params"]["opening"]), (&json!("brd_live"), &json!("opn_1")));
+                    if !answer.is_null() {
+                        answer["id"] = request["id"].clone();
+                        peer.get_mut().write_all(format!("{answer}\n").as_bytes()).unwrap();
+                    }
+                }
+                assert_eq!(peer.read_line(&mut String::new()).unwrap(), 0, "the connection outlives the look");
+            });
+            let link = Link::Socket(socket.clone());
+            match (smol::block_on(browser_look(&link, "brd_live", Some("opn_1"), "obj_page", "left()")), want) {
+                (Ok(seen), Ok(want)) => assert_eq!((seen.url.as_deref(), seen.left.as_deref(), seen.opened), want),
+                (Err(TransportError::Server { code, .. }), Err(want)) => assert_eq!(code, want),
+                (got, _) => panic!("{got:?}"),
+            }
+            host.join().unwrap();
         }
     }
 

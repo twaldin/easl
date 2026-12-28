@@ -1,4 +1,4 @@
-use super::canvas_edit::Gesture;
+use super::canvas_edit::Moves;
 use super::captions::{self, Captions};
 use super::following::Following;
 use super::{CAPTION_CLEARANCE, arrow_reach, chip_size};
@@ -165,15 +165,15 @@ impl BoardView {
     }
 
     pub(super) fn candidates(
-        &self, objects: &[BoardObject], view: Bounds, preview: Option<&Gesture>, following: Option<&Following<'_>>,
+        &self, objects: &[BoardObject], view: Bounds, preview: Option<Moves<'_>>, following: Option<&Following<'_>>,
     ) -> Vec<usize> {
         let mut found = self.query(|bounds| view.overlaps(bounds));
-        if let Some(gesture) = preview {
-            found.extend(gesture.affected().filter_map(|id| {
+        if let Some(moves) = preview {
+            found.extend(moves.affected().filter_map(|id| {
                 let index = index_of(objects, &self.by_id, id)?;
                 let object = &objects[index];
                 let frame = object.drawable_frame()?;
-                let shown = gesture.shown(object, frame);
+                let shown = moves.shown(object, frame);
                 (shown != frame && view.overlaps(shown.into())).then_some(index)
             }));
         }

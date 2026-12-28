@@ -185,7 +185,7 @@ func TestAttachRefusesAFocusOutsideItsBoards(t *testing.T) {
 	expectFailure(t, failure, api.CodeInvalidParams, "focused names brd_b, which isn't one of boards")
 }
 
-func TestExactLookupTakesTheNewestEligibleLinkAndEarliestIgnoresFocus(t *testing.T) {
+func TestExactLookupTakesTheNewestEligibleLinkWhateverTheFocus(t *testing.T) {
 	r := New()
 	olderConn := newConn()
 	older := current("0.2.0", "home", []string{"browser.call", "object.reload"}, []string{board}, board)
@@ -209,14 +209,64 @@ func TestExactLookupTakesTheNewestEligibleLinkAndEarliestIgnoresFocus(t *testing
 	if r.Choose("object.reload", board) == nil {
 		t.Fatal("focus routing still has to work for non-browser calls")
 	}
-	owner, ok := r.Earliest(board)
-	if !ok || owner.Identity != "mch_home" || owner.Host != "home" {
-		t.Fatalf("earliest %+v %v, want home", owner, ok)
-	}
 	listed := r.List()
 	if len(listed) != 3 || listed[0].Identity == "" {
 		t.Fatalf("list omitted identity: %+v", listed)
 	}
+}
+
+func TestANewPageGoesWhereTheBoardWasFocusedLastAlsoAfterAReconnect(t *testing.T) {
+	r := New()
+	conns := map[string]*fakeConn{}
+	attachAs := func(host string, again bool, focused string) {
+		t.Helper()
+		if !again {
+			conns[host] = newConn()
+		}
+		a := current("0.3.5", host, []string{"browser.call"}, []string{"brd_a", "brd_b"}, focused)
+		a.Identity = "mch_" + host
+		attach(t, r, conns[host], a)
+	}
+	expect := func(board, host string) {
+		t.Helper()
+		if owner, ok := r.Drawer(board); !ok || owner != (Owner{Identity: "mch_" + host, Host: host}) {
+			t.Fatalf("a new page on %s goes to %+v %v, want %s", board, owner, ok, host)
+		}
+	}
+	drop := func(host string) {
+		t.Helper()
+		conns[host].hangUp()
+		for deadline := time.Now().Add(5 * time.Second); r.HasIdentity("mch_"+host, "brd_a"); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s stayed attached after it hung up", host)
+			}
+		}
+	}
+	attachAs("mac", false, "")
+	attachAs("pc", false, "")
+	expect("brd_a", "mac")
+	attachAs("pc", true, "brd_a")
+	expect("brd_a", "pc")
+	attachAs("mac", true, "brd_b")
+	expect("brd_a", "pc")
+	expect("brd_b", "mac")
+
+	// In the background, an app that connects again names no focus.
+	drop("pc")
+	expect("brd_a", "mac")
+	attachAs("pc", false, "")
+	expect("brd_a", "pc")
+	expect("brd_b", "mac")
+	attachAs("mac", true, "brd_a")
+	drop("mac")
+	attachAs("mac", false, "")
+	expect("brd_a", "mac")
+
+	r.RemoveBoard("brd_a")
+	drop("mac")
+	attachAs("mac", false, "")
+	attachAs("pc", true, "")
+	expect("brd_a", "mac")
 }
 
 func TestDetachHookRunsAfterTheRegistryLockIsReleased(t *testing.T) {

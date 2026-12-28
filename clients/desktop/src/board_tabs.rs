@@ -10,10 +10,11 @@ use super::menu::{Anchor, Menu, Rows};
 use super::shortcuts_config::Action;
 use super::style::{control, icon_button};
 use super::notifications;
+use super::terminal_view::Screens;
 use crate::answering::{Answering, Draft, PasteTarget, Pasted};
 use crate::clipboard;
 use crate::palette::{HIGHLIGHT, INK, MUTED, RAISED, rgb};
-use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Follower, Frame, Host, Link, OpenBoard, Opened, Scene, TransportError, WorkItem, Worktree, follow_board_attention};
+use easl_desktop::{Answers, AttentionLifecycle, BoardTarget, BoardUpdate, Camera, Edit, Follower, Frame, Host, Link, OpenBoard, Opened, Scene, TransportError, WorkItem, Worktree, follow_board_attention};
 use gpui::{
     Bounds, Context, Div, Keystroke, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Size, Task, Window, div,
     prelude::*, px,
@@ -314,6 +315,7 @@ struct Parked {
     fitted: Option<Fitted>,
     drafts: HashMap<String, Draft>,
     texts: Texts,
+    screens: Screens,
 }
 
 struct DrainingBoard {
@@ -338,6 +340,9 @@ impl DrainingBoard {
             BoardUpdate::Unavailable(_) => "Board unavailable",
             BoardUpdate::Ended(_) => "Disconnected",
             BoardUpdate::Edited { epoch, result } if epoch == self.scene.epoch => {
+                if let Some(edit) = self.edits.goes_on(&result, &self.scene) {
+                    return self.send(edit);
+                }
                 let disconnected = matches!(result, Err(TransportError::Unconfirmed | TransportError::Unsent));
                 self.edits.finish(result);
                 if !disconnected {
@@ -353,7 +358,10 @@ impl DrainingBoard {
 
     /// Sends the next edit that waits. Returns whether there was one.
     fn send_next(&mut self) -> bool {
-        let Some(edit) = self.edits.next_queued_edit(&self.scene) else { return false };
+        self.edits.next_queued_edit(&self.scene).is_some_and(|edit| self.send(edit))
+    }
+
+    fn send(&mut self, edit: Edit) -> bool {
         if let Err(error) = self.host.edit(edit) {
             self.edits.finish(Err(error));
             self.edits.reset("Disconnected");
@@ -912,7 +920,13 @@ impl Viewer {
                         }))
                         // Over the end of the title, so that no tab changes its width under the pointer.
                         .child(div().absolute().right_0().h_full().w(chrome.px(24.)).flex().items_center().justify_center()
-                            .rounded(control()).bg(rgb(HIGHLIGHT)).invisible().group_hover("board-tab", |close| close.visible())
+                            .rounded(control()).bg(rgb(HIGHLIGHT))
+                            // A quick click can come before the frame that shows it. On another tab that one is to switch.
+                            .map(|close| if active {
+                                close.opacity(0.).group_hover("board-tab", |close| close.opacity(1.))
+                            } else {
+                                close.invisible().group_hover("board-tab", |close| close.visible())
+                            })
                             .child(icons::CLOSE.draw(chrome.px(14.), INK))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
@@ -1000,6 +1014,13 @@ impl Viewer {
     fn can_change_tab(&self) -> bool {
         !matches!(self.availability, Availability::Switching)
             && (!matches!(self.availability, Availability::Connecting) || self.board_tabs.reconnecting())
+    }
+
+    /// Whether a tab of `link`'s can show now. A board on its way holds back the tabs of its own host
+    /// alone, which can take a minute to answer, unless edits of the board that shows still wait.
+    fn can_go_to(&self, link: &Link) -> bool {
+        self.can_change_tab()
+            || !self.edits.waiting() && self.live.as_ref().is_some_and(|live| live.link() != link)
     }
 
     pub(super) fn land_on_tab(&mut self, key: BoardKey, landing: Landing, window: &mut Window, cx: &mut Context<Self>) {
@@ -1140,6 +1161,7 @@ impl Viewer {
             live.retire(old);
         }
         self.live = Some(live);
+        self.late = false;
         self.link += 1;
         self.host = Some(host);
         self.answers = Some(answers);
@@ -1247,7 +1269,7 @@ impl Viewer {
             return true;
         }
         self.connection.sheet = None;
-        let ready = self.can_change_tab();
+        let ready = self.can_go_to(link);
         self.activate_tab(index, window, cx);
         ready
     }
@@ -1282,7 +1304,7 @@ impl Viewer {
 
     fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.board_tabs.tabs.get(index) else { return };
-        if !self.can_change_tab() {
+        if !self.can_go_to(&tab.key.link) {
             self.board_tabs.asked = Some(tab.key.clone());
             return;
         }
@@ -1371,7 +1393,7 @@ impl Viewer {
     pub(super) fn park_stroke_queue(&mut self) -> bool {
         self.leave_text();
         self.edits.texts.park();
-        if self.edits.ink_previews().next().is_none() && !self.edits.texts.saving()
+        if self.edits.ink_previews().next().is_none() && !self.edits.waiting() && !self.edits.texts.saving()
             || super::editable(&self.availability, &self.scene).is_none()
         {
             return false;
@@ -1423,7 +1445,7 @@ impl Viewer {
         } else if let Some(parked) = self.board_tabs.parked.get_mut(&board.key) {
             parked.texts.left.extend(left);
         }
-        if let Some(notice) = board.edits.unknown_outcome() {
+        if let Some(notice) = board.edits.lost_work() {
             self.edits.notice = Some(notice.clone());
         }
         if let Some(notice) = board.edits.stroke_notice {
@@ -1459,11 +1481,12 @@ impl Viewer {
         if self.scene.is_some() {
             self.edits.stroke_notice = None;
         }
+        let screens = self.terminals.park(&self.browsers);
         self.reset_edits("Board switched");
         self.board_tabs.landing = None;
         self.attention.reset();
         self.navigation = super::nav_history::History::default();
-        if self.edits.unknown_outcome().is_none() {
+        if self.edits.lost_work().is_none() {
             self.edits.notice = None;
         }
         let scene = self.scene.take();
@@ -1473,6 +1496,7 @@ impl Viewer {
                 fitted: self.board_tabs.fitted.filter(|_| scene.is_some()),
                 drafts: self.answering.take_drafts(),
                 texts,
+                screens,
             });
         } else {
             for session in self.answering.leave_board() {
@@ -1514,6 +1538,7 @@ impl Viewer {
                 (cached, fitted) = (parked.camera, parked.fitted);
                 self.answering.restore_drafts(parked.drafts);
                 self.edits.texts = parked.texts;
+                self.terminals.arrive(parked.screens);
             }
             if let (Some(visit), Some(index)) = (&visit, self.board_tabs.active) {
                 self.board_tabs.tabs[index].worktree = visit.worktree.clone();
@@ -1693,6 +1718,12 @@ mod tests {
     /// A host on a socket that has every board but the `closed` ones, until the test ends.
     #[cfg(target_os = "linux")]
     fn serve_boards(socket: &Path, closed: &'static [&'static str]) {
+        serve_boards_that_answer(socket, closed, |_, _| true);
+    }
+
+    /// The same, but silent on each request whose method and board `answers` refuses.
+    #[cfg(target_os = "linux")]
+    fn serve_boards_that_answer(socket: &Path, closed: &'static [&'static str], answers: fn(&str, &str) -> bool) {
         use serde_json::json;
         use std::{io::{BufRead, BufReader, Write as _}, os::unix::{fs::PermissionsExt, net::UnixListener}, thread};
 
@@ -1707,7 +1738,9 @@ mod tests {
                 let Ok(line) = line else { return };
                 let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let board = request["params"]["board"].as_str().unwrap_or_default();
-                let mut reply = match request["method"].as_str().unwrap() {
+                let method = request["method"].as_str().unwrap();
+                if !answers(method, board) { continue }
+                let mut reply = match method {
                     "events.subscribe" => json!({"ok": true, "result": {}}),
                     "board.get" if !closed.contains(&board) => {
                         let key = BoardKey { link: Link::Socket(PathBuf::new()), board: board.into() };
@@ -1915,6 +1948,45 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_tab_of_another_host_opens_while_a_switch_waits_for_a_host_that_stands_still() {
+        for queued in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (still, well) = (dir.path().join("still"), dir.path().join("well"));
+            serve_boards_that_answer(&still, &[], |method, board| method == "events.subscribe" || (method, board) == ("board.get", "brd_a"));
+            serve_boards(&well, &[]);
+            let keys = [(&still, "brd_a"), (&still, "brd_b"), (&well, "brd_c")]
+                .map(|(socket, board)| BoardKey { link: Link::Socket(socket.clone()), board: board.into() });
+            let mut left = false;
+            with_tabs_of(dir.path(), move |viewer, window, cx| {
+                viewer.target = BoardTarget::Listed(OpenBoard { id: "brd_a".into(), title: "A".into(), objects: None });
+                let link = keys[0].link.clone();
+                viewer.board_tabs.tabs = keys.map(|key| Tab::new(key, None, String::new(), false)).into();
+                viewer.connect_link(link, window, cx);
+            }, move |viewer, window, cx| {
+                if viewer.scene.is_some() && !left {
+                    left = true;
+                    // The link waits for this answer, and what comes after waits for the link.
+                    let host = viewer.host.clone().unwrap();
+                    assert!(smol::block_on(smol::future::poll_once(host.list())).is_none());
+                    if queued {
+                        let frame = Frame { x: 0., y: 0., w: 640., h: 400. };
+                        viewer.edits.queue_author(easl_desktop::EditAction::CreateTerminal { frame, cwd: None });
+                    }
+                    viewer.activate_tab(1, window, cx);
+                    assert!(viewer.scene.is_none() && !viewer.can_change_tab());
+                    viewer.activate_tab(2, window, cx);
+                }
+                viewer.scene.as_ref().is_some_and(|scene| scene.board == "brd_c")
+            }, move |viewer| {
+                assert_eq!(viewer.board_tabs.active, Some(2));
+                let sending: Vec<_> = viewer.board_tabs.draining.values().map(|board| (&*board.key.board, board.edits.busy())).collect();
+                assert_eq!(sending, if queued { vec![("brd_a", true)] } else { vec![] }, "the edit still waits for its host");
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_launch_leaves_out_the_boards_that_were_closed_meanwhile() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("s");
@@ -1979,7 +2051,7 @@ mod tests {
         }
         let mut saved = Camera::default();
         saved.pan([120., 140.]);
-        tabs.parked.insert(a.clone(), Parked { camera: Some(saved), fitted: None, drafts: HashMap::new(), texts: Texts::default() });
+        tabs.parked.insert(a.clone(), Parked { camera: Some(saved), fitted: None, drafts: HashMap::new(), texts: Texts::default(), screens: Screens::default() });
         assert_eq!(tabs.remove(0), None);
         assert_eq!(tabs.active_key(), Some(&b));
         assert_eq!(tabs.remove(0), Some(0));
@@ -2373,7 +2445,7 @@ mod tests {
         let mut camera = Camera::default();
         camera.pan([-521., 12.]);
         camera.zoom_to(0.25, [40., 50.]);
-        tabs.parked.insert(a.clone(), Parked { camera: Some(camera), fitted: None, drafts: HashMap::new(), texts: Texts::default() });
+        tabs.parked.insert(a.clone(), Parked { camera: Some(camera), fitted: None, drafts: HashMap::new(), texts: Texts::default(), screens: Screens::default() });
         assert!(tabs.activate(b, None, "Different host".into(), false).is_none());
         let restored = tabs.activate(a, None, "Same host".into(), false).unwrap().camera.unwrap();
         assert_eq!(SavedViewport::of(restored), SavedViewport::of(camera));
@@ -2425,6 +2497,7 @@ mod tests {
                 fitted: None,
                 drafts: answering.take_drafts(),
                 texts: Texts::default(),
+                screens: Screens::default(),
             });
             tabs.activate(b.clone(), None, "B".into(), false);
             answering.install(std::slice::from_ref(&other), (2, 0));

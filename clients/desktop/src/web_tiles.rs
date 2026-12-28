@@ -1435,15 +1435,12 @@ impl Viewer {
             }
             Act::Open { path, root, line, reference, reply } => {
                 let _ = reply.try_send(match self.edit_scene() {
-                    Some(_) if self.edits.busy() => Err("another edit is still saving".into()),
-                    Some(scene) => {
-                        let epoch = scene.epoch;
+                    Some(_) => {
                         if reference.is_some() {
                             let frame = self.new_tile_frame(CODE, window);
-                            let edit = self.edits.author(epoch, EditAction::CreateCode {
+                            self.author(EditAction::CreateCode {
                                 frame, path, range: Some(line..=line), reference, require_location: false,
                             });
-                            self.send_edit(edit);
                         } else {
                             self.open_code_at(&path, line, Some(&root), window, cx);
                         }
@@ -1468,12 +1465,8 @@ impl Viewer {
     /// Swift's New HTML Tile: an empty page in view, selected.
     pub(super) fn new_html_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scene) = self.edit_scene().filter(|scene| !scene.closed) else { return };
-        if self.edits.busy() {
-            self.edits.notice = Some("Another edit is still saving.".into());
-            return cx.notify();
-        }
+        let rev = scene.revision;
         let frame = self.new_tile_frame([640., 506.], window);
-        let (epoch, rev) = (scene.epoch, scene.revision);
         let group = self.entered_group.clone();
         let tile = PasteObject {
             source: String::new(),
@@ -1486,8 +1479,7 @@ impl Viewer {
         };
         self.leave_tile(window, cx);
         let edit = BatchEdit::Paste { objects: vec![tile], notice: "Added HTML tile.".into(), group };
-        let edit = self.edits.author(epoch, EditAction::Batch { rev, edit });
-        self.send_edit(edit);
+        self.author(EditAction::Batch { rev, edit });
         cx.notify();
     }
 }

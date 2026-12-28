@@ -337,6 +337,26 @@ fn refreshes_once_for_changes_before_the_initial_snapshot_reply() {
     });
 }
 
+/// A new link would wait for the same host, and longer.
+#[test]
+fn a_host_that_stands_still_keeps_its_link_and_the_viewer_hears_that_it_waits() {
+    with_peer(|mut peer, updates, worker| async move {
+        peer.subscribe().await;
+        peer.expect_get().await;
+        peer.snapshot(BOARD, 1, false).await;
+        next_scene(&updates).await;
+        peer.event("object.updated", BOARD).await;
+        peer.expect_get().await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Late(true)));
+        Timer::after(Duration::from_secs(3)).await;
+        peer.snapshot(BOARD, 2, false).await;
+        assert!(matches!(updates.recv().await.unwrap(), BoardUpdate::Late(false)));
+        assert_eq!(next_scene(&updates).await.revision, 2);
+        drop(updates);
+        worker.await.unwrap();
+    });
+}
+
 /// A host that answers `boardCursor` lists what changed since the link's last read, and the scene
 /// still holds the whole board. A whole listing replaces what the link holds.
 #[test]

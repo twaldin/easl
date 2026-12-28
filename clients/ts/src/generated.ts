@@ -2605,6 +2605,10 @@ export type ClientListResult = {
 
 export type BrowserCallParams = {
   id: Id;
+  /** the open board the tile is on (`not_found` if it isn't, never another board's tile at the same id); never filled from this terminal's board. Without it, an open board that holds `id` */
+  board?: Id;
+  /** with `board`: the board.get `opening` the call is for. Once easld has closed the board and opened it again since, the call is `conflict` */
+  opening?: string;
   method: "browser.navigate" | "browser.back" | "browser.forward" | "browser.reload" | "browser.url.get" | "browser.eval" | "browser.snapshot" | "browser.screenshot" | "browser.click" | "browser.dblclick" | "browser.hover" | "browser.focus" | "browser.check" | "browser.uncheck" | "browser.scroll_into_view" | "browser.type" | "browser.fill" | "browser.press" | "browser.scroll" | "browser.wait";
   /** the cmux command's params, without surface selection; checked by the drawing Mac's existing browser command parser */
   params: Record<string, unknown>;

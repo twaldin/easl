@@ -53,6 +53,11 @@ const FAR_INTERVAL: Duration = Duration::from_millis(400);
 const SETTLE: Duration = Duration::from_millis(800);
 const SCROLL_GAP: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How long a terminal out of view keeps its attachment. Another takes a login on its host, and all of
+/// its history, which is seconds where the host has too much to do.
+const LINGER: Duration = Duration::from_secs(300);
+/// The rank of one of those, after all that show.
+const OUT_OF_VIEW: u8 = 7;
 /// How long a key can take to its program.
 const LANDS: Duration = Duration::from_secs(1);
 /// A new terminal's size, as Swift has it.
@@ -98,6 +103,10 @@ pub(super) struct Terminals {
     /// What this viewer shows of terminals that it does not attach to, or why it shows nothing.
     pictured: HashMap<String, Result<Arc<Picture>, String>>,
 }
+
+/// The last screens of a board's terminals, for when its tab shows again.
+#[derive(Default)]
+pub(super) struct Screens(HashMap<String, Arc<Picture>>);
 
 /// What a terminal shows, for a picture of its board, and the cells that it has on its tile.
 #[derive(Clone)]
@@ -177,11 +186,13 @@ struct Attached {
     bell: Option<Instant>,
     /// When the user last typed into it.
     typed: Option<Instant>,
+    /// When it went out of view.
+    left: Option<Instant>,
 }
 
 impl Attached {
     fn new(session: TerminalSession, size: PtySize) -> Self {
-        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, ready: false, bell: None, typed: None }
+        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, ready: false, bell: None, typed: None, left: None }
     }
     fn write(&mut self, bytes: Vec<u8>) {
         self.typed = Some(Instant::now());
@@ -895,7 +906,10 @@ impl Terminals {
     pub(super) fn focus(&mut self, id: String) {
         if self.typing() != Some(&id) {
             self.blur();
-            if !self.is_early(&id) && !self.attached.get(&id).is_some_and(|entry| entry.session.ready()) {
+            if self.attached.get(&id).is_some_and(|entry| entry.session.ready()) {
+                // What is typed now is for this one, not for one that the host still makes.
+                self.early.take_if(|(early, _)| early.is_none());
+            } else if !self.is_early(&id) {
                 self.early = Some((Some(id.clone()), Vec::new()));
             }
             self.typing = Some((id, self.stamp()));
@@ -930,8 +944,18 @@ impl Terminals {
     }
 
     pub(super) fn reset(&mut self, browsers: &Browsers) {
-        self.suspended.clear();
         self.detach(browsers, false);
+        self.suspended.clear();
+    }
+
+    /// Detaches the terminals of a board that the window leaves.
+    pub(super) fn park(&mut self, browsers: &Browsers) -> Screens {
+        self.detach(browsers, true);
+        Screens(std::mem::take(&mut self.suspended))
+    }
+
+    pub(super) fn arrive(&mut self, screens: Screens) {
+        self.suspended = screens.0;
     }
 
     pub(super) fn suspend(&mut self, browsers: &Browsers) {
@@ -1130,14 +1154,7 @@ impl Viewer {
             return;
         };
         if terms.link.as_ref().and_then(|link| link.host.as_ref()).is_none() { return; }
-        let preview = self
-            .drag
-            .as_ref()
-            .and_then(|drag| match drag {
-                super::Drag::Object(gesture) => gesture.preview(),
-                _ => None,
-            })
-            .or_else(|| self.edits.preview());
+        let preview = self.edits.preview_with(self.drag.as_ref());
         let now = Instant::now();
         terms.validate_mention_paste(board, self.link, now);
         for (id, entry) in terms.attached.extract_if(|_, entry| entry.session.is_finished()) {
@@ -1194,12 +1211,21 @@ impl Viewer {
             {
                 continue;
             }
-            let Some(size) = visible(object) else {
+            let size = visible(object);
+            let lingers = || {
+                let entry = terms.attached.get(&object.id).filter(|entry| entry.ready)?;
+                let until = entry.left.unwrap_or(now) + LINGER;
+                (now < until).then_some((entry.size, until))
+            };
+            let Some((size, until)) = size.map(|size| (size, None)).or_else(|| lingers().map(|(size, until)| (size, Some(until)))) else {
                 continue;
             };
-            in_view += 1;
+            in_view += usize::from(until.is_none());
             let attached = terms.attached.contains_key(&object.id);
-            let rank = if terms.typing() == Some(&object.id) {
+            let rank = if let Some(until) = until {
+                retry_at = Some(retry_at.map_or(until, |earliest: Instant| earliest.min(until)));
+                OUT_OF_VIEW
+            } else if terms.typing() == Some(&object.id) {
                 0
             } else if self.selection.contains(&object.id) {
                 1
@@ -1236,7 +1262,9 @@ impl Viewer {
         }
         let (pointer, typing) = (&mut terms.pointer, &mut terms.typing);
         for (id, entry) in terms.attached.extract_if(|id, entry| {
-            if candidates[..count].iter().flatten().any(|(object, _, _)| object.id == *id) {
+            let rank = candidates[..count].iter().flatten().find_map(|(object, _, rank)| (object.id == *id).then_some(*rank));
+            if rank.is_some_and(|rank| rank != OUT_OF_VIEW) {
+                entry.left = None;
                 return false;
             }
             if pointer.as_ref().is_some_and(|active| active.id == *id) {
@@ -1246,6 +1274,12 @@ impl Viewer {
                 && let Some((_, stamp)) = typing.take()
             {
                 clipboard::abandon(stamp);
+            }
+            if rank.is_some() {
+                entry.left.get_or_insert(now);
+                entry.session.set_preview(false);
+                entry.selection = None;
+                return false;
             }
             if board.terminal(id).is_some() {
                 // Until its image's copy ends, a terminal holds what the user typed since.
@@ -1271,9 +1305,12 @@ impl Viewer {
             true
         }) {
             entry.session.stop();
+            if let Some((_, picture)) = entry.picture {
+                terms.suspended.insert(id.clone(), picture);
+            }
             terms.retiring.push((id, entry.session));
         }
-        terms.renewals.retire(&mut terms.retiring, |id| !terms.attached.contains_key(id));
+        terms.renewals.retire(&mut terms.retiring, |id| terms.attached.get(id).is_none_or(|entry| entry.left.is_some()));
         terms.drive_mention_paste(board, paste_size);
         if let Some(paste) = &terms.mention_paste {
             retry_at = Some(retry_at.map_or(paste.deadline, |earliest: Instant| earliest.min(paste.deadline)));
@@ -1281,7 +1318,10 @@ impl Viewer {
         let Some(link) = &terms.link else { return };
         let Some(host) = &link.host else { return };
         // A stopping worker still counts against the limit until it has reaped its child.
-        for (object, size, _) in candidates[..count].iter().flatten().copied() {
+        for (object, size, rank) in candidates[..count].iter().flatten().copied() {
+            if rank == OUT_OF_VIEW {
+                continue;
+            }
             if let Some(entry) = terms.attached.get_mut(&object.id) {
                 if entry.size != size {
                     entry.session.resize(size);
@@ -1403,34 +1443,30 @@ impl Viewer {
 
     /// Makes a terminal, which has the keys from here on.
     pub(super) fn create_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edits.busy() {
+        if self.edits.making_terminal() || self.edit_scene().is_none() {
             return;
         }
-        let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else {
-            return;
-        };
         let frame = self.new_tile_frame(NEW_TERMINAL, window);
         self.tool = super::Tool::Select;
         self.leave_tile(window, cx);
         self.terminals.early = Some((None, Vec::new()));
         let cwd = self.board_tabs.worktree().map(|worktree| worktree.path.clone());
-        let edit = self
-            .edits
-            .author(epoch, EditAction::CreateTerminal { frame, cwd });
-        self.send_edit(edit);
+        self.author(EditAction::CreateTerminal { frame, cwd });
     }
 
     /// The host made the terminal: it shows, with the keys unless the user went on to something
     /// else that takes them.
     pub(super) fn terminal_opened(&mut self, id: &str, window: &Window) {
+        // The user went on to another terminal.
+        if !matches!(self.terminals.early, Some((None, _))) {
+            return;
+        }
         self.show_new(id, window);
         if self.navigation_takes_text() || self.browser_typing(window).is_some() {
             self.terminals.early = None;
             return;
         }
-        if let Some((early, _)) = &mut self.terminals.early {
-            *early = Some(id.to_owned());
-        }
+        self.terminals.early.as_mut().unwrap().0 = Some(id.to_owned());
         self.terminals.focus(id.to_owned());
     }
 
@@ -1498,7 +1534,7 @@ impl Viewer {
     /// Whether a press at `position` resizes the selected terminal `id`, which is at `frame` on screen.
     fn resizes_terminal(&self, id: &str, frame: Frame, position: [f64; 2]) -> bool {
         self.selection.single() == Some(id) && self.terminals.typing().is_none() && self.edit_scene().is_some()
-            && !self.edits.busy() && super::Handle::at(frame, position).is_some()
+            && super::Handle::at(frame, position).is_some()
     }
 
     pub(super) fn terminal_press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
@@ -1696,17 +1732,11 @@ impl Viewer {
 
     /// The control in a terminal's title bar that starts it afresh.
     pub(super) fn restart(&self, id: &str, scale: f32, cx: &Context<Self>) -> Stateful<Div> {
-        let id = id.to_owned();
         super::tile_frame::control(format!("restart:{id}").into(), icons::RESTART, "Restart".into(), scale, self.chrome_text().px(11.))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                if viewer.chrome_press(&id, event) {
-                    cx.stop_propagation();
-                    viewer.restart_terminal(id.clone(), window, cx);
-                }
-            }))
+            .on_mouse_down(MouseButton::Left, self.title_press(id, super::canvas_edit::TitleControl::Restart, cx))
     }
 
-    fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.terminals.restarting.contains_key(&id) || self.confirmation.is_some() {
             return;
         }
@@ -3017,6 +3047,49 @@ pub(super) mod tests {
                     position: cell(viewer, 9.), modifiers: Modifiers::default(), pressed_button: Some(MouseButton::Left),
                 }, cx);
                 assert_eq!(viewer.terminal_selected_text("obj_term").as_deref(), Some("alpha beta"));
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_out_of_view_keeps_its_attachment_for_a_while_and_then_its_last_screen() {
+        use super::super::tests::with_keyboard_board;
+
+        with_keyboard_board(two_terminals(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.terminals.set_link(&Link::Socket("/fixture/host.sock".into()), cx);
+                let (_keys, stopped) = record_terminal_with_modes(viewer, "obj_term", b"alpha");
+                let view = viewer.viewport(window);
+                viewer.sync_terminals(view, window, cx);
+                viewer.terminals.focus("obj_term".into());
+                let shown = |viewer: &Viewer| match viewer.terminals.card("obj_term").unwrap().phase {
+                    CardPhase::Live { picture, .. } | CardPhase::Cached(picture) => Arc::clone(picture),
+                    _ => panic!("nothing to show"),
+                };
+                let picture = shown(viewer);
+
+                viewer.camera.pan([9000., 0.]);
+                viewer.sync_terminals(view, window, cx);
+                assert_eq!(viewer.terminals.typing(), None);
+                assert!(!stopped.is_closed() && !viewer.terminals.attached["obj_term"].session.preview());
+                viewer.camera.pan([-9000., 0.]);
+                viewer.sync_terminals(view, window, cx);
+                assert!(viewer.terminals.attached["obj_term"].session.preview());
+                assert!(Arc::ptr_eq(&shown(viewer), &picture));
+
+                viewer.camera.pan([9000., 0.]);
+                viewer.sync_terminals(view, window, cx);
+                viewer.terminals.attached.get_mut("obj_term").unwrap().left = Instant::now().checked_sub(LINGER);
+                viewer.sync_terminals(view, window, cx);
+                assert!(stopped.is_closed() && viewer.terminals.attached.is_empty());
+                assert!(Arc::ptr_eq(&shown(viewer), &picture));
+
+                // Also after a visit to another board.
+                let screens = viewer.terminals.park(&viewer.browsers);
+                assert!(viewer.terminals.card("obj_term").is_none());
+                viewer.terminals.arrive(screens);
+                assert!(Arc::ptr_eq(&shown(viewer), &picture));
             }).unwrap();
         });
     }

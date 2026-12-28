@@ -122,16 +122,12 @@ impl Viewer {
     /// were found.
     fn create_files(&mut self, scope: (u64, u64), tiles: Vec<PasteObject>, group: Option<String>, cx: &mut Context<Self>) {
         let Some(scene) = self.edit_scene().filter(|scene| (self.link, scene.epoch) == scope) else { return };
-        if self.edits.busy() {
-            return self.say("Another edit is still saving.", cx);
-        }
         let notice = if tiles.len() == 1 { "Opened file.".into() } else { format!("Opened {} files.", tiles.len()) };
         let action = EditAction::Batch {
             rev: scene.revision,
             edit: BatchEdit::Paste { objects: tiles, notice, group },
         };
-        let edit = self.edits.author(scope.1, action);
-        self.send_edit(edit);
+        self.author(action);
         cx.notify();
     }
 
@@ -335,16 +331,11 @@ impl Viewer {
             self.attention.focus_tile = Some(id);
             return cx.notify();
         }
-        if self.edits.busy() {
-            return self.say("Another edit is still saving.", cx);
-        }
-        let epoch = scene.epoch;
         let action = EditAction::CreateBrowser {
             frame: self.tile_frame(NEW_BROWSER, beside, window), url: url.into(), drawer: self.browsers.machine(),
         };
         self.leave_tile(window, cx);
-        let edit = self.edits.author(epoch, action);
-        self.send_edit(edit);
+        self.author(action);
         cx.notify();
     }
 }

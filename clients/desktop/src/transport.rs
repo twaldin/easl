@@ -66,7 +66,7 @@ pub use live::{CodeLocation, Follower, Host, PromptLink, SeenReport, follow_boar
 #[cfg(feature = "viewer")]
 pub use live::{AttentionLifecycle, follow_board_attention};
 #[cfg(feature = "viewer")]
-pub use live::{BrowserCommand, browser_call};
+pub use live::{BrowserCommand, PageLook, browser_call, browser_look};
 pub use relay::Relay;
 #[cfg(feature = "viewer")]
 pub use relay::HostFile;
@@ -158,7 +158,7 @@ pub struct ClipboardObject {
     pub wire_bytes: usize,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PasteObject {
     #[serde(skip)]
     pub source: String,
@@ -200,6 +200,18 @@ pub struct CodeRef {
     pub sha: Option<String>,
 }
 
+/// An app attached to a board that draws browser tiles, also for the others.
+#[cfg(feature = "viewer")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Drawer {
+    /// What a tile's `drawingMachine` names.
+    pub identity: String,
+    /// The app's connection, which is another one once it was away.
+    pub client: String,
+    /// Its machine's name.
+    pub host: String,
+}
+
 /// What a user sets of a changes tile, of a call graph, or of a browser tile.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReviewChange {
@@ -213,14 +225,19 @@ pub enum ReviewChange {
     Profile(Option<String>),
     /// Whether a page is loaded again when the files behind it change.
     Reload(bool),
+    /// The `drawingMachine` that draws a page from now on, and where the page goes on there.
+    Draws { machine: serde_json::Value, url: String },
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum EditAction {
     Frame {
         id: String,
-        rev: u64,
+        /// The one that the object has to have still, if it matters.
+        rev: Option<u64>,
         frame: Frame,
+        /// Where it was. Only what differs from that is written: someone else can have changed the rest meanwhile.
+        from: Frame,
     },
     CreateTerminal {
         frame: Frame,
@@ -348,7 +365,7 @@ pub enum ArrowEndpoint {
 }
 
 /// A gesture at one board revision, including any group members the host moves or refits.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BatchEdit {
     Move { ids: Vec<String>, dx: f64, dy: f64 },
     Arrange { moves: Vec<(String, [f64; 2])> },
@@ -423,7 +440,7 @@ pub enum BoardUpdate {
     #[cfg(feature = "viewer")]
     BrowserDrawers {
         board: String,
-        drawers: Vec<(String, String)>,
+        drawers: Vec<Drawer>,
     },
     /// A code location verdict, after the board sample from any requested refresh.
     CodeLocation {
@@ -436,6 +453,8 @@ pub enum BoardUpdate {
         epoch: u64,
         result: Result<EditOutcome, TransportError>,
     },
+    /// The host has not answered the link for a while, or now has.
+    Late(bool),
     /// The link failed. A [`Follower`] link's last update.
     Ended(TransportError),
     /// IDs-only composer outcomes for this viewer. Applied even while the board is closed.
@@ -1210,9 +1229,22 @@ fn edit_request(
         replay: Replay<'a>,
         id: &'a str,
         opening: &'a str,
-        rev: u64,
-        frame: &'a Frame,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rev: Option<u64>,
+        frame: Place,
         overlap: &'static str,
+    }
+
+    #[derive(Serialize)]
+    struct Place {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        w: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        h: Option<f64>,
     }
 
     #[derive(Serialize)]
@@ -1387,14 +1419,19 @@ fn edit_request(
         EditAction::Redo | EditAction::Latest(LatestChange { redo: true, .. }) => "board.redo",
     };
     let mut line = match &edit.action {
-        EditAction::Frame { id, rev, frame } => encode(
+        EditAction::Frame { id, rev, frame, from } => encode(
             method,
             Move {
                 replay: params,
                 id,
                 opening,
                 rev: *rev,
-                frame,
+                frame: Place {
+                    x: (frame.x != from.x).then_some(frame.x),
+                    y: (frame.y != from.y).then_some(frame.y),
+                    w: (frame.w != from.w).then_some(frame.w),
+                    h: (frame.h != from.h).then_some(frame.h),
+                },
                 overlap: "allow",
             },
         ),
@@ -1601,6 +1638,7 @@ fn edit_request(
                     ReviewChange::Expanded(nodes) => serde_json::json!({"expanded": nodes}),
                     ReviewChange::Profile(name) => serde_json::json!({"profile": name}),
                     ReviewChange::Reload(on) => serde_json::json!({"reloadOnChange": on.then_some(true)}),
+                    ReviewChange::Draws { machine, url } => serde_json::json!({"drawingMachine": machine, "url": url}),
                 },
             },
         ),
@@ -1792,14 +1830,20 @@ fn decode_edit(reply: Reply<'_>, edit: &Edit) -> Result<EditOutcome, TransportEr
 
     let result = reply.rpc_result(EDIT_ID).map_err(|error| paste_error(error, edit))?.get().as_bytes();
     match &edit.action {
-        EditAction::Frame { id, rev, .. }
-        | EditAction::Note { id, rev, .. }
-        | EditAction::Label { id, rev, .. }
-        | EditAction::Aim { id, rev, .. }
-        | EditAction::FollowFiles { id, rev, .. }
-        | EditAction::Review { id, rev, .. } => {
+        EditAction::Frame { id, .. }
+        | EditAction::Note { id, .. }
+        | EditAction::Label { id, .. }
+        | EditAction::Aim { id, .. }
+        | EditAction::FollowFiles { id, .. }
+        | EditAction::Review { id, .. } => {
+            let rev = match &edit.action {
+                EditAction::Frame { rev, .. } => rev.unwrap_or_default(),
+                EditAction::Note { rev, .. } | EditAction::Label { rev, .. } | EditAction::Aim { rev, .. }
+                | EditAction::FollowFiles { rev, .. } | EditAction::Review { rev, .. } => *rev,
+                _ => unreachable!("matched above"),
+            };
             let object = written(result)?;
-            if object.id.0 != id.as_str() || object.rev.get() < *rev {
+            if object.id.0 != id.as_str() || object.rev.get() < rev {
                 return Err(TransportError::InvalidReply(
                     "object.update acknowledged the wrong object or revision",
                 ));

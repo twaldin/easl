@@ -191,6 +191,22 @@ class Site(http.server.BaseHTTPRequestHandler):
 
 
 class Browsing(Proof):
+    def agent_shell(self):
+        """A terminal tile that keeps what the host tells an agent in it."""
+        # The board's own shell ignores the command that a tile runs.
+        (self.box.home / "proof-shell").write_text('#!/bin/sh\nexec /bin/sh "$@"\n')
+        self.shell = shell = self.box.scratch / "agent-env"
+        self.call("object.create", board=self.board, type="terminal", frame=dict(x=0, y=0, w=300, h=200), props=dict(
+            title="Agent", cwd=str(self.box.cwd),
+            command=["/bin/sh", "-c", f"env -0 > {shell}.part && mv {shell}.part {shell}; exec sleep 100000"]))
+
+    def as_agent(self):
+        """Has the `easl` commands run as in that terminal."""
+        told = self.wait("the agent's shell", lambda: (require(self.shell.exists(), "no shell"), self.shell.read_bytes())[1], 20)
+        told = dict(line.split("=", 1) for line in told.decode().split("\0") if "=" in line)
+        self.env.update({key: value for key, value in told.items() if key.startswith(("CMUX_", "EASL_"))},
+                        EASL_SOCKET=str(self.endpoint))
+
     def browse(self, verb, tile, *args, fails=None):
         return self.easl("browser", verb, tile, *args, fails=fails)
 
@@ -269,6 +285,16 @@ def denied(proof, tile, site):
             and got["place"] == "denied" and got["screen"] == "undefined", f"a page got {got}")
     proof.browse("back", tile)
     proof.passed("denied", states=states, tried=got)
+
+
+def looks_out(proof, tile):
+    """A page finds the user's mouse, and a display and a window that have room for it."""
+    hovers, *sides = proof.eval(tile, "[matchMedia('(hover: hover) and (pointer: fine)').matches, innerWidth, innerHeight, "
+                                      "outerWidth, outerHeight, screen.width, screen.height]")
+    require(hovers, "the page finds no mouse")
+    page, window, display = sides[:2], sides[2:4], sides[4:]
+    require(all(a <= b <= c for a, b, c in zip(page, window, display)), f"a page of {page} in a window of {window} on {display}")
+    proof.passed("surroundings", page=page, window=window, display=display)
 
 
 def looked_at(proof, site):
@@ -836,26 +862,19 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
                                                   upload, ready, env=env))
         until("private file picker", picker, lambda: require(ready.exists(), "file picker not ready"))
 
-        # The board's own shell ignores the command that a tile runs.
-        (box.home / "proof-shell").write_text('#!/bin/sh\nexec /bin/sh "$@"\n')
         proof = Browsing(box, endpoint, board, bun, receipt, save)
         proof.daemon = daemon.pid
-        shell = box.scratch / "agent-env"
-        proof.call("object.create", board=board, type="terminal", frame=dict(x=0, y=0, w=300, h=200), props=dict(
-            title="Agent", cwd=str(box.cwd),
-            command=["/bin/sh", "-c", f"env -0 > {shell}.part && mv {shell}.part {shell}; exec sleep 100000"]))
+        proof.agent_shell()
         link = ("--socket", endpoint, "--board", board, "--no-recent")
         with box.child("viewer", viewer, *link, env=env) as (proc, log):
             proof.window = Window(box, display, proc)
             until("live board ready", proc, lambda: require("board.get loaded " in log.read_text(), "board not loaded"))
             first, = proof.attached("the viewer is the host's one client", [board])
             require("browser.call" in first["serves"], f"attached as {first}")
-            told = proof.wait("the agent's shell", lambda: (require(shell.exists(), "no shell"), shell.read_bytes())[1], 20)
-            told = dict(line.split("=", 1) for line in told.decode().split("\0") if "=" in line)
-            proof.env.update({key: value for key, value in told.items() if key.startswith(("CMUX_", "EASL_"))},
-                             EASL_SOCKET=str(endpoint))
+            proof.as_agent()
 
             tile = drives(proof, site, first["identity"])
+            looks_out(proof, tile)
             denied(proof, tile, site)
             looked_at(proof, site)
             proof.key("ctrl+9")

@@ -1,7 +1,7 @@
 //! Where a new tile goes: in the free slot nearest what the user works on, by the host's rule
 //! (`Board.place`). The host knows no window, so what opens here is placed here.
 
-use super::{Viewer, nav_history};
+use super::{Viewer, canvas_edit::Drag, nav_history};
 use easl_desktop::{Frame, Kind, Scene};
 use gpui::Window;
 
@@ -170,18 +170,25 @@ impl Viewer {
                 (selected.takes_room() && selected.frame.intersects(view)).then_some(Near::Tile(selected.frame))
             })
             .unwrap_or(Near::Corner([view.x + (view.w - size[0]) / 2., view.y + (view.h - size[1]) / 2.]));
-        free_slot(size, near, &taken(scene, self.entered_group.as_deref(), here), Some(view))
+        let mut taken = taken(scene, self.entered_group.as_deref(), here);
+        taken.extend(self.edits.awaited());
+        free_slot(size, near, &taken, Some(view))
     }
 
     /// Where a new tile of `size` goes that belongs beside `tile`.
     pub(super) fn frame_beside(&self, tile: Frame, size: [f64; 2], window: &Window) -> Frame {
-        let taken = self.scene.as_ref().map_or_else(Vec::new, |scene| taken(scene, self.entered_group.as_deref(), None));
+        let mut taken = self.scene.as_ref().map_or_else(Vec::new, |scene| taken(scene, self.entered_group.as_deref(), None));
+        taken.extend(self.edits.awaited());
         free_slot(size, Near::Tile(tile), &taken, Some(self.board_view(window)))
     }
 
     /// Selects the new tile `id` and moves no further than it takes to show it, as a step that Back
     /// undoes. From where no tile can be read, it goes up to it.
     pub(super) fn show_new(&mut self, id: &str, window: &Window) {
+        // The board stays under a hand that drags something on it.
+        if self.drag.as_ref().is_some_and(Drag::canvas) {
+            return;
+        }
         let frame = self.scene.as_ref().and_then(|scene| scene.object(id)?.drawable_frame());
         let Some(frame) = frame else { return self.selection.select(id) };
         let view = self.clear_of_chrome(self.viewport(window));

@@ -409,9 +409,6 @@ impl Viewer {
             cx.notify();
             return;
         };
-        if self.edits.busy() {
-            return;
-        }
         let frame = self.new_tile_frame(NEW_BROWSER, window);
         self.open_browser_field(Destination::New(frame, epoch), String::new(), window, cx);
     }
@@ -574,14 +571,11 @@ impl Viewer {
         window.notify_text_input_changed(&self.keyboard);
         match field.target {
             Destination::New(frame, epoch) => {
-                if self.edits.busy() || self.edit_scene().is_none_or(|scene| scene.epoch != epoch) {
+                if self.edit_scene().is_none_or(|scene| scene.epoch != epoch) {
                     return;
                 }
                 self.tool = Tool::Select;
-                let edit = self
-                    .edits
-                    .author(epoch, EditAction::CreateBrowser { frame, url: value, drawer: self.browsers.machine() });
-                self.send_edit(edit);
+                self.author(EditAction::CreateBrowser { frame, url: value, drawer: self.browsers.machine() });
             }
             Destination::Tile { id, .. } => {
                 self.run_browser_command(id, BrowserCommand::Navigate(value), cx)
