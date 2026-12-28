@@ -1458,6 +1458,8 @@ pub(super) fn input(event: &Value) -> Option<(&'static str, Value)> {
                 "type": kind, "x": number("x"), "y": number("y"), "button": button, "buttons": held,
                 "clickCount": if kind == "mouseMoved" { 0 } else { event["clicks"].as_u64().unwrap_or(1) },
                 "modifiers": modifiers(event),
+                // Any mouse presses this much. With less, a page to draw on takes it for a pen in the air.
+                "force": if held == 0 { 0. } else { 0.5 },
             })))
         }
         "scroll" => {
@@ -2457,5 +2459,11 @@ mod tests {
         assert!(input(&json!({"kind":"scroll", "dx":0., "dy":0.})).is_none());
         let (_, wheel) = input(&json!({"kind":"scroll", "dx":0., "dy":-3., "precise":false, "mods":0})).unwrap();
         assert_eq!(wheel["deltaY"], 100.);
+    }
+
+    #[test]
+    fn a_mouse_presses_on_the_page_while_its_button_is_down() {
+        let force = |action: &str| input(&json!({"kind":"mouse", "action":action, "button":"left", "x":1., "y":2., "mods":0})).unwrap().1["force"].clone();
+        assert_eq!(["down", "drag", "up", "move"].map(force), [0.5, 0.5, 0., 0.]);
     }
 }
