@@ -35,7 +35,9 @@ BLUE = (10, 132, 255)
 BOARD, DOT = THEME["board"], THEME["gridDot"]
 GRID_WIDTHS = (1920, 2560)
 LONG_AUTHOR = "Extraordinarily long reviewer agent name that keeps going past the available title space"
-DROP = "Pending edit outcome unknown. · Queued strokes not saved."
+DROP = {"object.delete": "Pending edit outcome unknown. · Queued strokes not saved.",
+        # The board tells what came of a move, which is made again if nothing did.
+        "object.update": "Queued strokes not saved."}
 
 
 def footer(win):
@@ -715,7 +717,7 @@ def prove_drop(proof, wire, note, method):
                 "host did not commit the pending edit or received the queued stroke")
         require(identical(im.crop((118, 540, 215, 581)), blank.crop((118, 540, 215, 581))),
                 "the lost queued stroke still paints on the canvas")
-        return dict(held_rpc_id=pending_id, method=method, footer=m11.reading(im, footer(win), DROP))
+        return dict(held_rpc_id=pending_id, method=method, footer=m11.reading(im, footer(win), DROP[method]))
 
     proof.shot(f"drop-{method}-both-notices", notices)
 

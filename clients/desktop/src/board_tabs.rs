@@ -914,7 +914,13 @@ impl Viewer {
                         }))
                         // Over the end of the title, so that no tab changes its width under the pointer.
                         .child(div().absolute().right_0().h_full().w(chrome.px(24.)).flex().items_center().justify_center()
-                            .rounded(control()).bg(rgb(HIGHLIGHT)).invisible().group_hover("board-tab", |close| close.visible())
+                            .rounded(control()).bg(rgb(HIGHLIGHT))
+                            // A quick click can come before the frame that shows it. On another tab that one is to switch.
+                            .map(|close| if active {
+                                close.opacity(0.).group_hover("board-tab", |close| close.opacity(1.))
+                            } else {
+                                close.invisible().group_hover("board-tab", |close| close.visible())
+                            })
                             .child(icons::CLOSE.draw(chrome.px(14.), INK))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
