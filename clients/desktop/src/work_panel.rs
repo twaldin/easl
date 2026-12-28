@@ -55,8 +55,12 @@ const READS: usize = 2;
 const MARK: f32 = 16.;
 /// How much further in the rows inside a row start.
 const INDENT: f32 = 16.;
+/// The most rows that the settings keep as open, or as folded. Rows come and go for ever.
+const KEPT: usize = 200;
 /// How many rows of a list inside an open row show at first.
 const FEW: usize = 5;
+/// Ends the key of the rest of a list. No ID of a feed's is taken for it.
+const REST: &str = "\u{1f}rest";
 /// The longest title that shares its line, inside an open row.
 const LONG: usize = 32;
 /// The most buttons for a row's own actions.
@@ -147,6 +151,7 @@ struct Part {
     key: SharedString,
     title: SharedString,
     total: usize,
+    error: Option<(SharedString, SharedString)>,
     folded: bool,
     depth: u8,
 }
@@ -487,11 +492,13 @@ impl Shown<'_> {
                 let key = SharedString::from(format!("{key}/{}", section.id));
                 let folded = self.prefs.folded.iter().any(|folded| *folded == key);
                 let (title, total) = (section.title.clone(), section.total);
-                self.lines.push(Line::Part(Part { key: key.clone(), title, total, folded, depth: depth + 1 }));
+                let since = section.as_of.map_or_else(SharedString::default, |since| age(since, self.now));
+                let error = section.error.clone().map(|error| (error, since));
+                self.lines.push(Line::Part(Part { key: key.clone(), title, total, error, folded, depth: depth + 1 }));
                 if folded {
                     continue;
                 }
-                let more = SharedString::from(format!("{key}/more"));
+                let more = SharedString::from(format!("{key}{REST}"));
                 let long = section.items.len() > FEW + 1;
                 let whole = !long || self.prefs.unfolded.iter().any(|open| *open == more);
                 if whole {
@@ -500,7 +507,7 @@ impl Shown<'_> {
                     self.arrange(&key, Some(&item.title), rows(&section.items[..FEW]), depth + 1);
                 }
                 if long {
-                    let count = (!whole).then(|| total - leaves(&section.items[..FEW]));
+                    let count = (!whole).then(|| leaves(&section.items[FEW..]));
                     self.lines.push(Line::Rest { key: more, count, depth: depth + 1 });
                 }
             }
@@ -591,12 +598,6 @@ impl Work {
 
     fn line(&self, key: &str) -> Option<usize> {
         self.lines.iter().position(|line| line.key().is_some_and(|known| known.as_ref() == key))
-    }
-
-    /// Which list of the settings has the line `key`, if that is no row.
-    fn listed(&self, key: &str) -> Listed {
-        let rest = self.line(key).is_some_and(|line| matches!(self.lines[line], Line::Rest { .. }));
-        if rest { Listed::Unfolded } else { Listed::Folded }
     }
 
     fn row(&self, key: &str) -> Option<&Row> {
@@ -768,7 +769,8 @@ fn buttons(row: &Row) -> impl Iterator<Item = Button> {
         label: action.label.clone(), command: action.command.clone(), feed: feed.clone(),
     }));
     let copy = item.copy.clone().map(Button::Copy);
-    let open = item.url.clone().filter(|_| item.object.is_some()).map(Button::Open);
+    // A press on any other row opens its page.
+    let open = item.url.clone().filter(|_| item.object.is_some() || item.folds()).map(Button::Open);
     actions.chain(copy).chain(open)
 }
 
@@ -820,6 +822,7 @@ impl Viewer {
             Some(index) => drop(ids.remove(index)),
             None => ids.push(id.to_owned()),
         }
+        ids.drain(..ids.len().saturating_sub(KEPT));
         let value = json!(ids);
         self.keep_work(path, value, cx);
     }
@@ -953,7 +956,7 @@ impl Viewer {
             return;
         }
         // A row that leaves hands the highlight to the one that takes its place, if any does.
-        let next = work.lines.get(work.at).and_then(Line::key).cloned();
+        let next = work.lines.iter().skip(work.at).find(|line| !matches!(line, Line::Part(_))).and_then(Line::key).cloned();
         self.highlight_work(next.filter(|_| self.drawer));
     }
 
@@ -998,12 +1001,24 @@ impl Viewer {
         self.work.button = next.and_then(|at| Some((at, buttons(row).nth(at)?)));
     }
 
+    /// Shows what is behind the highlighted line `key`, which is no row, and highlights the first of it.
+    fn show_behind(&mut self, key: &str, cx: &mut Context<Self>) {
+        let at = self.work.line(key);
+        let rest = at.and_then(|at| if let Line::Rest { count, .. } = &self.work.lines[at] { Some(count.is_some()) } else { None });
+        self.toggle_in(if rest.is_some() { Listed::Unfolded } else { Listed::Folded }, key, cx);
+        self.refresh_work();
+        if let Some(at) = at.filter(|_| rest != Some(false)) {
+            let first = self.work.lines[at..].iter().find_map(Line::key).cloned();
+            self.highlight_work(first);
+        }
+    }
+
     /// Folds the highlighted group, or the section that the highlight is in, or unfolds what it is on.
     pub(super) fn fold_work(&mut self, fold: bool, cx: &mut Context<Self>) {
         self.refresh_work();
         let Some(key) = self.work.cursor.clone() else { return };
         match self.work.row(&key) {
-            None if !fold => self.toggle_in(self.work.listed(&key), &key, cx),
+            None if !fold => self.show_behind(&key, cx),
             Some(row) if row.item.folds() && row.open == fold => self.toggle_in(Listed::Unfolded, &key, cx),
             // First the open row that it is in, then the section.
             Some(Row { depth: 1.., .. }) if fold => {
@@ -1043,7 +1058,7 @@ impl Viewer {
             return cx.notify();
         }
         let Some(row) = self.work.row(&key) else {
-            return self.toggle_in(self.work.listed(&key), &key, cx);
+            return self.show_behind(&key, cx);
         };
         let item = row.item.clone();
         let object = item.object.as_deref();
@@ -1365,19 +1380,7 @@ impl Viewer {
                 small(div(), chrome).flex_none().child(format!("{working} working"))
             }))
             .children(head.folded.then(|| icons::RIGHT.draw(chrome.px(14.), MUTED)))
-            .children(head.error.as_ref().map(|(error, since)| {
-                let error = error.clone();
-                small(div(), chrome)
-                    .id(("work-error", line))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_color(rgb(ERROR))
-                    .child(icons::FAILED.draw(chrome.px(12.), ERROR))
-                    .child(since.clone())
-                    .tooltip(move |_, cx| cx.new(|_| Tip(error.clone(), chrome.px(12.))).into())
-            }))
+            .children(head.error.as_ref().map(|error| failed(line, error, chrome)))
             .child(
                 over(HIGHLIGHT)
                     .right_0()
@@ -1412,6 +1415,7 @@ impl Viewer {
             .when(self.work.cursor.as_ref() == Some(&part.key), |row| row.bg(rgb(HIGHLIGHT)))
             .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(part.title.clone()))
             .child(div().flex_none().child(part.total.to_string()))
+            .children(part.error.as_ref().map(|error| failed(line, error, chrome)))
             .children(part.folded.then(|| icons::RIGHT.draw(chrome.px(14.), MUTED)))
             .hover(|row| row.bg(rgb(HIGHLIGHT)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event, window, cx| {
@@ -1455,8 +1459,15 @@ impl Viewer {
         let go = key.clone();
         rows.call(label, move |viewer, window, cx| {
             viewer.highlight_work(Some(go.clone()));
+            viewer.work.button = None;
             viewer.activate_work(window, cx);
         }).icon(icon).only(label != "Open in Browser" || item.url.as_deref().is_some_and(web));
+        if item.folds() && row.spot != Spot::Feed {
+            let (key, open) = (key.clone(), row.open);
+            rows.call(if open { "Hide What Is in It" } else { "Show What Is in It" }, move |viewer, _, cx| {
+                viewer.toggle_in(Listed::Unfolded, &key, cx);
+            }).icon(if open { icons::DOWN } else { icons::RIGHT });
+        }
         rows.rule();
         for button in buttons(row) {
             let key = key.clone();
@@ -1791,6 +1802,21 @@ impl Viewer {
     }
 }
 
+/// Why the rows of the section at `line` are old, and how old they are.
+fn failed(line: usize, (error, since): &(SharedString, SharedString), chrome: ChromeTextSize) -> Stateful<Div> {
+    let error = error.clone();
+    small(div(), chrome)
+        .id(("work-error", line))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .text_color(rgb(ERROR))
+        .child(icons::FAILED.draw(chrome.px(12.), ERROR))
+        .child(since.clone())
+        .tooltip(move |_, cx| cx.new(|_| Tip(error.clone(), chrome.px(12.))).into())
+}
+
 fn image_of(picture: Option<&Picture>, fit: gpui::ObjectFit) -> Option<AnyElement> {
     let image = picture?.image.as_ref()?.clone()?;
     Some(gpui::img(gpui::ImageSource::Render(image)).size_full().object_fit(fit).into_any_element())
@@ -1976,7 +2002,7 @@ mod tests {
         // One row alone is not worth a line that says so.
         assert_eq!(lines(6, &[]), ["  tasks 6", "  0", "  1", "  2", "  3", "  4", "  5", "hidden 1"]);
         assert_eq!(lines(9, &[]), ["  tasks 9", "  0", "  1", "  2", "  3", "  4", "  more Some(4)", "hidden 1"]);
-        assert_eq!(lines(9, &["agents/a/tasks/more"])[9..], ["  8", "  more None", "hidden 1"]);
+        assert_eq!(lines(9, &["agents/a/tasks\u{1f}rest"])[9..], ["  8", "  more None", "hidden 1"]);
     }
 
     fn offers(id: &str, label: &str) -> WorkItem {

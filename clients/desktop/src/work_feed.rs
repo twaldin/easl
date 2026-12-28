@@ -329,8 +329,8 @@ impl Folders<'_> {
 }
 
 /// Keeps `items` to what a row can show and to `left` rows in all, and returns how many leaves they
-/// held before.
-fn tidy(items: &mut Vec<Arc<WorkItem>>, left: &mut usize, depth: usize, folders: Folders) -> usize {
+/// held before. `inside` tells that they are in a section of an item: such items have no sections.
+fn tidy(items: &mut Vec<Arc<WorkItem>>, left: &mut usize, depth: usize, inside: bool, folders: Folders) -> usize {
     let mut leaves = 0;
     items.retain_mut(|item| {
         let item = Arc::get_mut(item).expect("a new item has one owner");
@@ -360,23 +360,22 @@ fn tidy(items: &mut Vec<Arc<WorkItem>>, left: &mut usize, depth: usize, folders:
             leaves += item.items.len();
             item.items.clear();
         } else {
-            leaves += tidy(&mut item.items, left, depth - 1, folders);
+            leaves += tidy(&mut item.items, left, depth - 1, inside, folders);
         }
-        // What is in a section of an item has none of its own.
-        if depth < DEPTH {
+        if inside {
             item.sections.clear();
         }
         item.sections.retain_mut(|section| {
-            tidy_section(section, PART, DEPTH - 1, folders);
-            !section.items.is_empty()
+            tidy_section(section, PART, true, folders);
+            section.total > 0 || section.error.is_some()
         });
         kept
     });
     leaves
 }
 
-fn tidy_section(section: &mut WorkSection, rows: usize, depth: usize, folders: Folders) {
-    let leaves = tidy(&mut section.items, &mut { rows }, depth, folders);
+fn tidy_section(section: &mut WorkSection, rows: usize, inside: bool, folders: Folders) {
+    let leaves = tidy(&mut section.items, &mut { rows }, DEPTH, inside, folders);
     section.total = section.total.max(leaves);
     one_line(&mut section.title);
     if section.title.is_empty() {
@@ -438,7 +437,7 @@ fn read_sections(bytes: &[u8], home: Option<&str>) -> Result<Vec<WorkSection>, S
     let folders = Folders { root: output.root.as_deref().filter(|root| whole(root)), home };
     let mut sections = output.sections;
     for section in &mut sections {
-        tidy_section(section, ROWS, DEPTH, folders);
+        tidy_section(section, ROWS, false, folders);
     }
     Ok(sections)
 }
@@ -521,7 +520,7 @@ fn read_pulls(bytes: &[u8]) -> Result<Vec<WorkSection>, String> {
         group.items.push(item);
     }
     let mut items = groups.into_iter().map(Arc::new).collect();
-    tidy(&mut items, &mut { ROWS }, DEPTH, Folders::default());
+    tidy(&mut items, &mut { ROWS }, DEPTH, false, Folders::default());
     Ok(vec![WorkSection {
         id: "prs".into(), title: "Pull requests".into(), total: pulls.total_count, as_of: None, error: None, items,
     }])
@@ -1045,8 +1044,10 @@ mod tests {
                  "facts":["2 subagents",""],"sections":[
                     {"id":"tasks","total":4,"asOf":"2026-01-02T03:04:05Z","items":[
                         {"id":"t","title":"T","state":"working","sections":[{"id":"deeper","items":[{"id":"d","title":"D"}]}]}]},
-                    {"id":"commits","title":"Commits","items":[]}]},
-                {"id":"b","title":"B","detail":"Same.","said":"Same."}]}]}"#,
+                    {"id":"commits","title":"Commits","items":[]},
+                    {"id":"builds","total":3,"error":"offline","asOf":"2026-01-02T03:04:05Z","items":[]}]},
+                {"id":"b","title":"B","detail":"Same.","said":"Same.","items":[
+                    {"id":"c","title":"C","sections":[{"id":"tasks","items":[{"id":"t","title":"T"}]}]}]}]}]}"#,
             None,
         )
         .unwrap();
@@ -1054,9 +1055,10 @@ mod tests {
         let [a, b] = &sections[0].items[..] else { panic!("{sections:?}") };
         assert_eq!((a.since, a.says().map(|said| said.as_ref())), (Some(1767323045), Some("One.\nTwo.")));
         assert_eq!(a.facts, ["2 subagents"]);
-        let [tasks] = &a.sections[..] else { panic!("{:?}", a.sections) };
+        let [tasks, builds] = &a.sections[..] else { panic!("{:?}", a.sections) };
         assert_eq!((tasks.title.as_ref(), tasks.total, tasks.as_of, tasks.items[0].sections.len()), ("tasks", 4, None, 0));
-        assert!(a.folds() && !b.folds());
+        assert_eq!((builds.total, builds.as_of), (3, Some(1767323045)));
+        assert_eq!((b.says(), b.items[0].sections.len()), (None, 1));
     }
 
     /// The panel reads these files, and hands them to the desktop's own viewer.
