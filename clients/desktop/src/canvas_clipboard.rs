@@ -1046,8 +1046,10 @@ impl Viewer {
             return None;
         };
         let (epoch, board) = (scene.epoch, scene.board.clone());
-        let taken = taken(scene, self.entered_group.as_deref(), None);
-        let drawn = scene.on_board().filter(|object| object.kind != Kind::Group).filter_map(BoardObject::drawable_frame).collect();
+        let mut taken = taken(scene, self.entered_group.as_deref(), None);
+        taken.extend(self.edits.awaited());
+        let drawn = scene.on_board().filter(|object| object.kind != Kind::Group).filter_map(BoardObject::drawable_frame)
+            .chain(self.edits.awaited()).collect();
         self.canvas_paste.request += 1;
         Some(PasteContext {
             request: self.canvas_paste.request,

@@ -1001,11 +1001,6 @@ impl Drag {
         !matches!(self, Self::Pan(_))
     }
 
-    /// Whether it moves the object `id`.
-    pub fn moves(&self, id: &str) -> bool {
-        matches!(self, Self::Object(gesture) if gesture.moves(id))
-    }
-
     pub fn cancel_canvas(drag: &mut Option<Self>) -> Option<[f64; 2]> {
         if drag.as_ref().is_some_and(Self::canvas) {
             match drag.take().unwrap() {
@@ -1245,7 +1240,7 @@ impl Gesture {
         if std::mem::take(&mut self.unsure) {
             if self.landed(scene) {
                 self.pointer = Pointer::new(self.pointer.at);
-            } else if object.frame != self.frame {
+            } else if (object.frame.x, object.frame.y) != (self.frame.x, self.frame.y) || self.handle.is_some() && object.frame != self.frame {
                 // Someone else moved it too, before or after.
                 return Err(UNKNOWN_EDIT);
             }
@@ -1354,6 +1349,26 @@ impl Gesture {
     }
 }
 
+/// Takes the undo out of `after` that was for the edit before all of that, which is gone.
+fn drop_its_undo(after: &mut VecDeque<(QueuedEdit, u64)>) {
+    let mut others = 0;
+    let at = after.iter().position(|(edit, _)| match edit {
+        QueuedEdit::Change(_) => false,
+        QueuedEdit::Replay(_) if others == 0 => true,
+        QueuedEdit::Replay(_) => {
+            others -= 1;
+            false
+        }
+        _ => {
+            others += 1;
+            false
+        }
+    });
+    if let Some(at) = at {
+        after.remove(at);
+    }
+}
+
 /// Where `action` makes tiles.
 fn tiles_of(action: &EditAction) -> Vec<Frame> {
     match action {
@@ -1438,6 +1453,7 @@ pub(super) struct Edits {
 }
 
 const UNKNOWN_EDIT: &str = "Pending edit outcome unknown.";
+const UNSENT_EDITS: &str = "Queued edits not saved.";
 /// What a move says whose object somebody else has deleted.
 pub(super) const GONE: &str = "It is no longer on the board.";
 
@@ -1635,6 +1651,11 @@ impl Edits {
         self.notice.as_ref().filter(|notice| notice.ends_with(UNKNOWN_EDIT))
     }
 
+    /// What the user has to hear also of a board that no longer shows.
+    pub fn lost_work(&self) -> Option<&SharedString> {
+        self.notice.as_ref().filter(|notice| notice.ends_with(UNKNOWN_EDIT) || notice.ends_with(UNSENT_EDITS))
+    }
+
     pub fn footer_notice(&self) -> Option<SharedString> {
         let stroke = self.stroke_notice.as_ref()?;
         Some(match self.unknown_outcome() {
@@ -1670,7 +1691,7 @@ impl Edits {
         if pending.is_some_and(|pending| !matches!(pending.action, PendingAction::Ink(_) | PendingAction::Text)) {
             self.notice = Some(format!("{reason}. {UNKNOWN_EDIT}").into());
         } else if self.queued.iter().any(|(edit, _)| !matches!(edit, QueuedEdit::Change(_) | QueuedEdit::Ink(_) | QueuedEdit::Replay(_))) {
-            self.notice = Some(format!("{reason}. Queued edits not saved.").into());
+            self.notice = Some(format!("{reason}. {UNSENT_EDITS}").into());
         }
         self.queued.retain(|(edit, _)| matches!(edit, QueuedEdit::Change(_)));
         self.changed.clear();
@@ -1893,19 +1914,16 @@ impl Edits {
         if !self.queued.iter().any(|(edit, _)| matches!(edit, QueuedEdit::Move(_))) {
             return;
         }
-        let mut lost = false;
-        for (mut edit, failure) in std::mem::take(&mut self.queued) {
+        let mut rest = std::mem::take(&mut self.queued);
+        while let Some((mut edit, failure)) = rest.pop_front() {
             if let QueuedEdit::Move(gesture) = &mut edit
                 && let Err(notice) = gesture.rebase(scene, self.preview())
             {
                 self.notice = Some(notice.into());
-                lost = true;
+                drop_its_undo(&mut rest);
                 continue;
             }
-            // An undo behind it was for it, not for what came before.
-            if !(lost && matches!(edit, QueuedEdit::Replay(_))) {
-                self.queued.push_back((edit, failure));
-            }
+            self.queued.push_back((edit, failure));
         }
     }
 
@@ -2039,7 +2057,7 @@ impl Edits {
                 id: gesture.id.clone(),
                 rev: gesture.whole.then_some(gesture.rev),
                 frame,
-                sized: gesture.handle.is_some(),
+                from: gesture.frame,
             },
             Preview::Translate([dx, dy]) => {
                 let (rev, ids) = gesture.batch.as_ref().unwrap();
@@ -2260,7 +2278,7 @@ impl Edits {
                 QueuedEdit::Move(mut gesture) => match gesture.rebase(scene, None) {
                     Ok(()) => self.frame(scene.epoch, gesture),
                     Err(notice) => {
-                        self.queued.retain(|(edit, _)| !matches!(edit, QueuedEdit::Replay(_)));
+                        drop_its_undo(&mut self.queued);
                         self.refuse(notice)
                     }
                 },
@@ -2310,7 +2328,9 @@ impl Edits {
                     let action = EditAction::Review { id: tile.clone(), rev: object.rev, change: change.clone() };
                     self.request(scene.epoch, self.next, action, PendingAction::Review { tile, change })
                 }),
-                QueuedEdit::Draws { was, change } => match scene.object(&was.id).filter(|object| object.same_page(&was)) {
+                QueuedEdit::Draws { was, change } => match scene.object(&was.id).filter(|object| {
+                    object.same_page(&was) && object.page.as_ref().map(|page| &page.url) == was.page.as_ref().map(|page| &page.url)
+                }) {
                     Some(object) => {
                         self.next += 1;
                         let action = EditAction::Review { id: was.id.clone(), rev: object.rev, change: change.clone() };
@@ -3862,6 +3882,28 @@ mod tests {
         assert!(edits.preview().is_none(), "the board has it");
         edits.finish(Ok(EditOutcome::Updated));
         assert!(edits.next_queued_edit(&many(20)).is_none());
+    }
+
+    #[test]
+    fn an_undo_goes_with_the_move_that_it_was_for() {
+        let (scene, mut selection) = (many(17), Selection::default());
+        selection.select("obj_term");
+        let mut gone = many(18);
+        gone.objects.retain(|object| object.id != "obj_note");
+        for (more, undone) in [(false, 0), (true, 1)] {
+            let mut edits = Edits::default();
+            let _ = edits.author(1, EditAction::Delete { id: "obj_arrow".into() });
+            let mut gesture = Gesture::new(&scene, scene.object("obj_note").unwrap(), [0., 0.], 1., None);
+            gesture.motion([20., 0.]);
+            edits.queue_move(gesture);
+            if more {
+                edits.queue_zoom(&selection, ContentZoom::In);
+            }
+            edits.queue_replay(Replay::Undo);
+            edits.install(&gone);
+            assert_eq!(edits.queued.iter().filter(|(edit, _)| matches!(edit, QueuedEdit::Replay(_))).count(), undone);
+            assert!(edits.notice.is_some());
+        }
     }
 
     #[test]

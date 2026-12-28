@@ -1936,7 +1936,9 @@ impl Follow<'_> {
             }
         };
         let read = self.refresh_edit(wire, epoch, refresh, next_read).await;
-        report_edit(self.updates, epoch, outcome).await;
+        // Without the newer board, the refusal of an older one says nothing: the link is gone with it.
+        let stale = read.is_err() && matches!(&outcome, Err(TransportError::Server { code, .. }) if code == "conflict");
+        report_edit(self.updates, epoch, if stale { Err(TransportError::Unsent) } else { outcome }).await;
         read
     }
 

@@ -236,8 +236,8 @@ pub enum EditAction {
         /// The one that the object has to have still, if it matters.
         rev: Option<u64>,
         frame: Frame,
-        /// Its size is new too.
-        sized: bool,
+        /// Where it was. Only what differs from that is written: someone else can have changed the rest meanwhile.
+        from: Frame,
     },
     CreateTerminal {
         frame: Frame,
@@ -1235,19 +1235,16 @@ fn edit_request(
         overlap: &'static str,
     }
 
-    /// Where a tile goes, and its size only if that is what the user changed: someone else can have changed it meanwhile.
     #[derive(Serialize)]
     struct Place {
-        x: f64,
-        y: f64,
-        #[serde(flatten)]
-        size: Option<Size>,
-    }
-
-    #[derive(Serialize)]
-    struct Size {
-        w: f64,
-        h: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        w: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        h: Option<f64>,
     }
 
     #[derive(Serialize)]
@@ -1422,14 +1419,19 @@ fn edit_request(
         EditAction::Redo | EditAction::Latest(LatestChange { redo: true, .. }) => "board.redo",
     };
     let mut line = match &edit.action {
-        EditAction::Frame { id, rev, frame, sized } => encode(
+        EditAction::Frame { id, rev, frame, from } => encode(
             method,
             Move {
                 replay: params,
                 id,
                 opening,
                 rev: *rev,
-                frame: Place { x: frame.x, y: frame.y, size: sized.then_some(Size { w: frame.w, h: frame.h }) },
+                frame: Place {
+                    x: (frame.x != from.x).then_some(frame.x),
+                    y: (frame.y != from.y).then_some(frame.y),
+                    w: (frame.w != from.w).then_some(frame.w),
+                    h: (frame.h != from.h).then_some(frame.h),
+                },
                 overlap: "allow",
             },
         ),

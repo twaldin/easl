@@ -1445,7 +1445,7 @@ impl Viewer {
         } else if let Some(parked) = self.board_tabs.parked.get_mut(&board.key) {
             parked.texts.left.extend(left);
         }
-        if let Some(notice) = board.edits.unknown_outcome() {
+        if let Some(notice) = board.edits.lost_work() {
             self.edits.notice = Some(notice.clone());
         }
         if let Some(notice) = board.edits.stroke_notice {
@@ -1486,7 +1486,7 @@ impl Viewer {
         self.board_tabs.landing = None;
         self.attention.reset();
         self.navigation = super::nav_history::History::default();
-        if self.edits.unknown_outcome().is_none() {
+        if self.edits.lost_work().is_none() {
             self.edits.notice = None;
         }
         let scene = self.scene.take();

@@ -5110,7 +5110,12 @@ impl Viewer {
             let (start, id) = (pointer.start(), std::mem::take(id));
             self.leave_tile(window, cx);
             // Not another tile, if someone moved this one away just now.
-            self.drag = self.pick_drag(start, 1, false).filter(|drag| drag.moves(&id));
+            let there = self.scene.as_ref().and_then(|scene| {
+                let members = self.active_group(scene).map(BoardObject::members);
+                Self::object_at(scene, self.camera, CanvasHit::Select { shapes: true }, self.edits.preview(), start, members)
+            });
+            let same = there.is_some_and(|object| object.id == id);
+            self.drag = if same { self.pick_drag(start, 1, false) } else { None };
         }
         let freehand_viewport = matches!(self.drag, Some(Drag::Ink(_) | Drag::Lasso(_)))
             .then(|| self.viewport(window));

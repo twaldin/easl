@@ -1457,16 +1457,17 @@ impl Viewer {
     /// The host made the terminal: it shows, with the keys unless the user went on to something
     /// else that takes them.
     pub(super) fn terminal_opened(&mut self, id: &str, window: &Window) {
+        // The user went on to another terminal.
+        if !matches!(self.terminals.early, Some((None, _))) {
+            return;
+        }
         self.show_new(id, window);
         if self.navigation_takes_text() || self.browser_typing(window).is_some() {
             self.terminals.early = None;
             return;
         }
-        // Without it, the user went on to another terminal.
-        if let Some((early @ None, _)) = &mut self.terminals.early {
-            *early = Some(id.to_owned());
-            self.terminals.focus(id.to_owned());
-        }
+        self.terminals.early.as_mut().unwrap().0 = Some(id.to_owned());
+        self.terminals.focus(id.to_owned());
     }
 
     /// Keeps a key for the terminal that the host still makes.
