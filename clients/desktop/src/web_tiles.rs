@@ -310,6 +310,7 @@ impl WebTiles {
             self.left.push((from, entries));
         }
         (self.drawn_ahead, self.since) = (None, Some(Instant::now()));
+        (self.view, self.resting) = (Default::default(), None);
         let Some(place) = &self.place else { return };
         if let Some(at) = self.left.iter().position(|(left, _)| left.link == place.link && left.board == place.board) {
             let (left, entries) = self.left.remove(at);
@@ -1014,11 +1015,19 @@ impl Viewer {
             }
         }
         self.start_pages();
+        if self.web.place.is_none() {
+            return;
+        }
         let camera = self.glide.map_or(self.camera, |glide| glide.to);
         let view = (camera.world([0.; 2]), camera.zoom());
         if self.web.view != view {
+            let first_overview = self.web.view.1 == 0. && camera.zoom() < BODY_ZOOM;
             (self.web.view, self.web.moved) = (view, Some(Instant::now()));
             self.web.live.iter_mut().for_each(|live| live.pointed = false);
+            if first_overview {
+                self.warm_pages(viewport, window, cx);
+                return;
+            }
             self.web.resting = Some(cx.spawn_in(window, async move |viewer, cx| {
                 cx.background_executor().timer(REST).await;
                 let _ = viewer.update_in(cx, |viewer, window, cx| {
@@ -1041,7 +1050,9 @@ impl Viewer {
         });
         let object = self.scene.as_ref().filter(|_| here).and_then(|scene| scene.object(&live.id));
         let Some(object) = object.filter(|object| object.problem().is_none() && self.browsers.uses_local(ticket)) else { return false };
-        let shown = self.page_body(object).is_some_and(|body| body.intersects(viewport));
+        let shown = self.page_body(object).is_some_and(|body| body.intersects(viewport))
+            || self.camera.zoom() < BODY_ZOOM && !live.video && self.browsers.still(object).is_none()
+                && object.drawable_frame().is_some_and(|frame| self.camera.screen_frame(frame).intersects(viewport));
         let (rev, size, zoom) = (object.rev, body_size(object), object.content_zoom);
         // A film's frames would take too long.
         let density = if live.video { display } else { tier(size, self.web.view.1 * display).max(display) };
@@ -1098,22 +1109,31 @@ impl Viewer {
             Some((_, None)) => self.run_hovered(viewport, window, cx),
             None => {}
         }
-        // Those that show where the view is going to.
-        let camera = self.camera;
-        self.camera = self.glide.map_or(camera, |glide| glide.to);
-        let cold = |object: &&BoardObject| {
-            object.kind == Kind::Html && self.web.ready(object) && !self.web.live.iter().any(|live| live.id == object.id)
-        };
-        let mut near: Vec<_> = self.scene.iter().filter(|scene| !scene.closed).flat_map(|scene| scene.objects.iter().filter(cold))
-            .filter_map(|object| {
-                let body = self.page_body(object).filter(|body| body.intersects(viewport))?;
-                Some((away(body, viewport), object.id.clone()))
-            }).collect();
-        self.camera = camera;
-        near.sort_unstable_by(|one, other| one.0.total_cmp(&other.0));
+        let camera = self.glide.map_or(self.camera, |glide| glide.to);
+        let far = camera.zoom() < BODY_ZOOM;
         let coming = || self.web.live.iter().filter(|live| live.comes());
         let wanted = |live: &Live| live.used || self.web.hovers(&live.id);
-        let room = if coming().any(wanted) { 0 } else { COMING.saturating_sub(coming().count()) };
+        let room = if coming().any(wanted) { 0 } else { COMING.saturating_sub(if far { self.web.live.len() } else { coming().count() }) };
+        if room == 0 {
+            return;
+        }
+        let old = std::mem::replace(&mut self.camera, camera);
+        let cold = |object: &&BoardObject| {
+            object.kind == Kind::Html && object.problem().is_none() && !self.web.live.iter().any(|live| live.id == object.id)
+                && if far {
+                    self.web.entries.get(&object.id).is_none_or(|entry| entry.rev == 0 && entry.still.is_none()
+                        && entry.label.is_none() && entry.tries == 0)
+                } else {
+                    self.web.ready(object)
+                }
+        };
+        let mut near: Vec<_> = self.scene.iter().filter(|scene| !scene.closed).flat_map(|scene| scene.on_board().filter(cold))
+            .filter_map(|object| {
+                let body = if far { self.camera.screen_frame(object.drawable_frame()?) } else { self.page_body(object)? };
+                body.intersects(viewport).then(|| (away(body, viewport), object.id.clone()))
+            }).collect();
+        self.camera = old;
+        near.sort_unstable_by(|one, other| one.0.total_cmp(&other.0));
         for (away, id) in near.into_iter().take(room) {
             if !self.room_for(Some(away), viewport) || !self.open_page(&id, window, cx) {
                 break;
@@ -1318,15 +1338,16 @@ impl Viewer {
             job.cancel = None;
         }
         let entry = self.web.entries.entry(id.clone()).or_default();
-        let (image, laid) = match (self.browsers.retire(&id), &entry.still) {
-            (Some(last), _) => (last.image, last.size),
-            (None, Some(still)) => (still.image.clone(), still.size),
-            (None, None) => (self.images.snapshot(&id).cloned().unwrap_or_else(|| blank(size)), size.map(|side| side / zoom)),
-        };
         let bare = entry.still.is_none();
+        let prior = self.browsers.retire(&id).map(|last| (last.image, last.size))
+            .or_else(|| entry.still.as_ref().map(|still| (still.image.clone(), still.size)))
+            .or_else(|| self.images.snapshot(&id).cloned().map(|image| (image, size.map(|side| side / zoom))));
         let source = source(scene, &id, link, size);
         let Opening { ticket, input, sender, output, shown, finish } = self.browsers.occupy(slot, object);
-        self.browsers.show_early(slot, Picture { image, size: laid, painted: channel::bounded(1).0 });
+        // An overview wants a picture of the page, not of the loading placeholder.
+        if let Some((image, laid)) = prior.or_else(|| (self.camera.zoom() >= BODY_ZOOM).then(|| (blank(size), size.map(|side| side / zoom)))) {
+            self.browsers.show_early(slot, Picture { image, size: laid, painted: channel::bounded(1).0 });
+        }
         let (control, controls) = channel::unbounded();
         let (acts, asked) = channel::unbounded();
         let (start, starts) = channel::bounded(1);

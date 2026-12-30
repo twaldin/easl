@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.9
+
+**Fixed**
+- Browser and HTML tiles start preparing in the overview, so their pages are ready sooner when you zoom in.
+
 ## desktop-v0.3.8
 
 The prompt bar is the one of the Mac app now.
