@@ -5374,7 +5374,7 @@ impl Viewer {
     fn draw_board(&mut self, viewport: Frame, ink: InkLayers, window: &mut Window, cx: &mut Context<Self>) -> (Div, String) {
         let chrome = self.chrome_text();
         self.point_again(window);
-        let notice_width = chrome.px(560.).min((window.viewport_size().width - px(48.)).max(px(0.)));
+        let notice_width = chrome.px(560.).min(pixels(viewport.w - 48.).max(px(0.)));
         let message = |title: &'static str, detail: &str, failed| message(title, detail, failed, notice_width, chrome);
         let scene = div().relative().flex_1().overflow_hidden();
         let Some(board) = &self.scene else {
@@ -5409,7 +5409,8 @@ impl Viewer {
                 }
                 _ => message("Opening board…", "", false),
             };
-            return (scene.bg(rgb(BOARD)).child(div().absolute().inset_0().flex().items_center().justify_center().child(notice)), String::new());
+            let place = div().absolute().top_0().bottom_0().left(pixels(viewport.x)).w(pixels(viewport.w));
+            return (scene.bg(rgb(BOARD)).child(place.flex().items_center().justify_center().child(notice)), String::new());
         };
         let plain = self.picture.as_ref().is_some_and(|picture| picture.plain);
         let scene = if plain { scene.bg(rgb(BOARD)) } else { scene.child(scene_chrome::dot_grid(self.camera)) };

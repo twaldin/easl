@@ -2,6 +2,15 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.7
+
+Fixes for macOS.
+
+**Fixed**
+- **Text from dictation and text expanders arrives as it is.** An app that sends its text as keystrokes, instead of pasting it, got a row of the letter "a" into terminals.
+- **Caps Lock** gives capital letters in a terminal.
+- With no board open, the menu for opening one is in the middle of the free space, not half behind the work panel. This was so on every system.
+
 ## desktop-v0.3.6
 
 Agents that run outside a terminal tile can now show in the work panel what they are doing, not only that they run.
