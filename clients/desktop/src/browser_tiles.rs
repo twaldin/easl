@@ -1571,8 +1571,9 @@ impl Viewer {
         let Some((picture, since)) = &mut job.early else { return };
         let last = browsers.last.iter().position(|(board, id, _)| job.picture.is_none() && *board == job.board && *id == job.id);
         if last.is_none() && job.picture.is_none() && job.page.blank && job.page.loading {
-            // The tile won't paint the initial blank page. Let capture continue without it.
+            // Let capture continue, but never promote a frame we hid before the document committed.
             let _ = picture.painted.try_send(true);
+            job.early = None;
             return;
         }
         if last.is_some() {
@@ -2751,16 +2752,20 @@ pub(crate) mod tests {
                 let mut job = viewer.browsers.jobs[0].take().unwrap();
                 let mut picture = job.picture.take().unwrap();
                 let (painted, done) = channel::bounded(1);
-                picture.painted = painted;
+                let hidden = Picture { image: picture.image.clone(), size: picture.size, painted };
                 viewer.browsers.jobs[OWN] = Some(job);
 
                 viewer.browser_output(OWN, Output::Page(PageState { blank: true, loading: true, ..Default::default() }), window, cx);
-                viewer.browser_output(OWN, Output::Picture(picture), window, cx);
+                viewer.browser_output(OWN, Output::Picture(hidden), window, cx);
                 assert_eq!(done.try_recv(), Ok(true), "capture would stop at the invisible frame");
                 assert!(viewer.browser_at([100., 100.], true).is_none(), "the invisible frame can receive input");
 
                 viewer.browser_output(OWN, Output::Page(PageState { loading: true, ..Default::default() }), window, cx);
-                assert!(viewer.browser_at([100., 100.], true).is_some(), "a committed page cannot receive input without another frame");
+                assert!(viewer.browser_at([100., 100.], true).is_none(), "the commit made an invisible frame clickable");
+                let (painted, _seen) = channel::bounded(1);
+                picture.painted = painted;
+                viewer.browser_output(OWN, Output::Picture(picture), window, cx);
+                assert!(viewer.browser_at([100., 100.], true).is_some(), "the visible page cannot receive input");
             }).unwrap();
         });
     }
