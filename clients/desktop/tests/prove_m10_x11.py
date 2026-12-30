@@ -105,34 +105,6 @@ class Replay(m9.Replay):
         self.camera = PerfBoard(self.initial.values()).after(self.window, self.camera, "3")
         quiet(self.window.process)
 
-    def collapse_wheel(self, notes):
-        self.mention(*notes, header=True)
-        self.shot("n1-nine-mentions", lambda im: self.more(im, 6))
-        self.click(*self.receipt["frames"]["n1-nine-mentions"]["click"])
-
-        def button(image):
-            dock = self.view(image)
-            words = self.dock_words(image)
-            hits = [(round(x + w / 2), round(y + h / 2)) for word, x, y, w, h in words if word == "Collapse"]
-            require(len(hits) == 1, f"expected the Collapse button, saw {words}")
-            return dict(button=hits[0], region=(0, 32, image.width, dock))
-
-        self.shot("n1-collapse-button", button)
-        fields = self.receipt["frames"]["n1-collapse-button"]
-        self.window.xdo("mousemove", "--window", self.window.id, *fields["button"])
-        quiet(self.window.process)
-        before = self.window.capture().crop(fields["region"])
-        for notch in (5, 4):
-            self.window.xdo("click", notch)
-            quiet(self.window.process)
-
-            def check(image):
-                require(identical(before, image.crop(fields["region"])), "wheel over Collapse moved the canvas")
-                return dict(button=fields["button"], canvas_identical=True)
-
-            self.shot(f"n1-collapse-wheel-{notch}", check)
-        self.evidence("N1", region=fields["region"], wheel_buttons=[5, 4])
-
     def paste_block(self, path, offset, note):
         data = path.read_bytes()[offset:] if path.exists() else b""
         require(data.startswith(m8.OPEN) and data.endswith(m8.CLOSE)
@@ -588,13 +560,6 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             root = box.scratch / name
             root.mkdir()
             replay.board = rpc(endpoint, "board.open", root=str(root))["board"]
-
-        specs = m9.NOTES + tuple((title, "Overflow fixture", (52 + i % 3 * 208, 345 + i // 3 * 80, 164, 70))
-                                 for i, title in enumerate(("Foxtrot", "Golf", "Hotel", "India")))
-        notes = [replay.create("note", rect, title=title, markdown=body) for title, body, rect in specs]
-        launch("m10-collapse")
-        replay.collapse_wheel(notes)
-        replay.window.quit()
 
         new_board("budget-board")
         note = replay.create("note", (1120, 0, 200, 120), title="Alpha", markdown="Ledger entry 101")

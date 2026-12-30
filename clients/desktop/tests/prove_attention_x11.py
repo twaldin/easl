@@ -413,13 +413,14 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         click(window.width // 2, 300)
         image = window.capture()
         top = prompt_dock_top(image, window.canvas_height)
-        row = one([box for box in dots(image, (100, top, window.width // 2, top + 34), BADGE_COLORS["blocked"])
+        # Under the line of 32 px that says whom the prompt goes to.
+        row = one([box for box in dots(image, (100, top + 34, window.width // 2, top + 68), BADGE_COLORS["blocked"])
                    if box[2] - box[0] >= 6 and box[3] - box[1] >= 6][:1], "mark of the agent that waits in the Prompt")
         window.xdo(*away)
         quiet(proc)
         middle = (row[0][1] + row[0][3]) // 2
         # Go to is the last of its buttons.
-        *_, (start, end) = runs([image.getpixel((x, middle - 7)) for x in range(row[0][2], window.width // 2 + 318)],
+        *_, (start, end) = runs([image.getpixel((x, middle - 7)) for x in range(row[0][2], window.width // 2 + 378)],
                               lambda rgb: match(rgb, "raised"), 24)
         click(row[0][2] + (start + end) / 2, middle)
         # It is in view already, so that the board stays where it is.

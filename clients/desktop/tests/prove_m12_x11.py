@@ -868,24 +868,11 @@ def prove_chrome(proof, launch, config):
             proof.press("ctrl+i")
 
             def prompt_line(im):
-                lines = list(m10.text_lines(im, proof.in_dock(im)))
-                # The narrowest one has room for a part of the target's name.
-                text, bounds = lines[-1] if lines else ("", None)
-                require(m11.normalized(text).startswith("no tar" if width == 360 else "no target"),
-                        f"Prompt target label clipped: {lines!r}")
-                return dict(lines=[text for text, _ in lines],
-                            target=(round(bounds[0] + 20), round((bounds[1] + bounds[3]) / 2)))
+                lines = [text for text, _ in m10.text_lines(im, proof.in_dock(im))]
+                require(lines and m11.normalized(lines[0]).startswith("no terminal yet"), f"Prompt target line clipped: {lines!r}")
+                return dict(lines=lines)
 
-            def no_targets(im):
-                found = prompt_line(im)
-                require([m11.normalized(text).strip(". ") for text in found["lines"][:-1]] == ["no terminals"],
-                        f"expected one line that says there are no terminals: {found}")
-                return found
-
-            closed_label = f"n8-n9-{width}-150-prompt"
-            proof.shot(closed_label, prompt_line)
-            proof.click(*proof.receipt["frames"][closed_label]["target"])
-            proof.shot(f"n9-{width}-150-selector-single-empty-line", no_targets)
+            proof.shot(f"n8-n9-{width}-150-prompt", prompt_line)
             proof.press("Escape", "Escape")
             proof.quiet()
 
@@ -912,7 +899,7 @@ def footer_status_pixels(im, scale, state):
     require(text.startswith(prefix) and len(re.findall(rf"\b{prefix}", text)) == 1,
             f"missing or duplicate {state} label: {text!r}")
     if state == "never-loaded":
-        notice = surface_box(im, (0, 0, im.width, 250), "error")
+        notice = surface_box(im, (0, 0, im.width, im.height // 2), "error")
         require(notice is not None, "the never-loaded board has no red notice")
         if im.width == 480:
             require(text == "board unavailable r retry", f"expected one complete label, saw {text!r}")

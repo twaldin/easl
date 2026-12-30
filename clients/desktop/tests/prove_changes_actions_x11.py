@@ -590,7 +590,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
     (bin_dir / "zmx").symlink_to(zmx)
     with owned_terminal_board(box, easld, receipt["private_terminal"], save, zmx=zmx) as host, ExitStack() as stack:
         _, endpoint, board, namespace, _ = host
-        display, env = software_display(box, stack, screen=(1280, 880))
+        display, env = software_display(box, stack, screen=(1280, 910))
         # Only a look at whether files changed lists the refs, and only a Stage or Unstage updates the index.
         shims = box.scratch / "shims"
         shims.mkdir()
@@ -612,6 +612,8 @@ exec {shlex.quote(shutil.which("git", path=env["PATH"]))} "$@"
                 proof.window = Window(box, display, proc)
                 until("live board ready", proc, lambda: require("board.get loaded " in proof.log.read_text(), "board not loaded"))
                 proof.resize_for_drawing()
+                # Room for the tiles above the Prompt at 100%, where OCR reads their small text.
+                proof.taller(30)
                 proof.home()
                 yield
                 proof.window.quit()

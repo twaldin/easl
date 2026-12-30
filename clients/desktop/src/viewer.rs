@@ -6437,7 +6437,7 @@ impl Render for Viewer {
                 .then(|| input_handler(cx)))
             .children(self.terminal_input(cx))
             .children(self.browser_input(window, cx))
-            .children(self.composer_visible().then(|| self.composer.render(footer_height, beside, pixels(viewport.h), chrome, cx)))
+            .children(self.composer_visible().then(|| self.composer.render(self, footer_height, beside, pixels(viewport.h), chrome, cx)))
             .children(self.lit_bar(cx))
             .children(self.drawing_overlay(viewport, cx))
             .children(self.way_back(viewport, footer_height, cx))

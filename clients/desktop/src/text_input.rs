@@ -9,12 +9,12 @@
 
 use crate::answering::byte_size;
 use crate::palette::{FOCUS_RING, INK, MUTED, SELECTED_TEXT, rgb};
-use crate::viewer::zoom_text::ZoomText;
+use crate::viewer::zoom_text::{Shown, ZoomText};
 use easl_desktop::browser_surface::Secret;
 use gpui::{
     App, Bounds, ContentMask, Div, ElementId, GlobalElementId, HighlightStyle, Hsla,
-    InspectorElementId, Keystroke, LayoutId, Pixels, SharedString, Style, TextAlign,
-    UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, relative, size,
+    InspectorElementId, Keystroke, LayoutId, Pixels, Point, SharedString, Style, TextAlign,
+    UnderlineStyle, Window, canvas, combine_highlights, div, fill, point, prelude::*, px, relative, size,
 };
 use std::{
     borrow::Cow,
@@ -458,6 +458,16 @@ impl TextInput {
             breaks += usize::from(c == '\n');
         }
         self.top..self.text.len()
+    }
+}
+
+impl TextInput {
+    /// The end of its last line with text, as much as a field shows, and where that starts.
+    pub(crate) fn last_line(&self) -> (usize, Self) {
+        let text = self.text.trim_end();
+        let line = text.rfind('\n').map_or(0, |at| at + 1);
+        let start = line.max(back(text, text.len(), self.shape.chars));
+        (start, Self::new(text[start..].to_owned(), self.shape))
     }
 }
 
@@ -2504,20 +2514,86 @@ pub(crate) fn bullets(count: usize) -> String {
     "•".repeat(count)
 }
 
-fn render_field(
-    input: &TextInput,
-    composing: Option<Composing>,
-    focused: bool,
-    placeholder: &str,
-    masked: bool,
-    (zoom, room): (f32, Option<f32>),
-) -> Div {
+/// What a field shows: its text, what is lit in it, and where the caret is.
+struct Displayed {
+    text: String,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    caret: usize,
+    placeholding: bool,
+}
+
+/// Where the chips of a field are on screen, once it has been drawn.
+pub(crate) struct Chips {
+    shown: Shown,
+    /// Which chip of the whole text each one is, and its bytes in the text that shows.
+    places: Vec<(usize, Range<usize>)>,
+}
+
+impl Chips {
+    /// The chip under `at`.
+    pub(crate) fn at(&self, at: Point<Pixels>) -> Option<usize> {
+        let index = self.shown.index(at)?;
+        self.places.iter().find(|(_, place)| place.contains(&index)).map(|(chip, _)| *chip)
+    }
+}
+
+/// A field of several lines whose text has a `mark` for each of `labels`, which shows in its place.
+pub(crate) fn render_chips(
+    input: &TextInput, composing: Option<Composing>, focused: bool, placeholder: &str, (mark, labels): (char, &[String]),
+) -> (Div, Chips) {
+    let shown = input.shown();
+    let first = input.text[..shown.start].matches(mark).count();
+    let replaced = composing.as_ref().map_or(0..0, |composing| composing.at.clone());
+    let chips: Vec<usize> = input.text[shown.clone()].match_indices(mark).enumerate()
+        .filter(|(_, (at, _))| !replaced.contains(&(shown.start + at)))
+        .map(|(index, _)| first + index)
+        .filter(|index| *index < labels.len())
+        .collect();
+    let (field, places) = with_chips(
+        displayed(input, composing, placeholder, false), mark, chips.iter().map(|index| labels[*index].as_str()),
+    );
+    // A chip's number is fainter than its name.
+    let muted = HighlightStyle { color: Some(rgb(MUTED).into()), ..Default::default() };
+    let numbers: Vec<_> = places.iter()
+        .filter_map(|place| Some((place.start..place.start + field.text[place.clone()].find(']')? + 1, muted)))
+        .collect();
+    let highlights = combine_highlights(field.highlights, numbers).collect();
+    let text = ZoomText::new(field.text, 1.).highlights(highlights).chips(places.clone()).links(places.clone());
+    let chips = Chips { shown: text.shown(), places: chips.into_iter().zip(places).collect() };
+    let text = caret(text, focused.then_some(field.caret)).text_color(rgb(if field.placeholding { MUTED } else { INK }));
+    (around(input, text, 1.), chips)
+}
+
+/// `field` with the next of `labels` in place of each `mark`, and where they are.
+fn with_chips<'a>(field: Displayed, mark: char, mut labels: impl Iterator<Item = &'a str>) -> (Displayed, Vec<Range<usize>>) {
+    let mut text = String::with_capacity(field.text.len());
+    let (mut marks, mut places) = (Vec::new(), Vec::new());
+    for (at, ch) in field.text.char_indices() {
+        let label = if ch == mark && !field.placeholding { labels.next() } else { None };
+        let Some(label) = label else {
+            text.push(ch);
+            continue;
+        };
+        let start = text.len();
+        text.push_str(label);
+        marks.push(at);
+        places.push(start..text.len());
+    }
+    let moved = |at: usize| {
+        let before = marks.partition_point(|mark| *mark < at);
+        at - before * mark.len_utf8() + places[..before].iter().map(|place| place.len()).sum::<usize>()
+    };
+    let highlights = field.highlights.into_iter().map(|(at, style)| (moved(at.start)..moved(at.end), style)).collect();
+    let caret = moved(field.caret);
+    (Displayed { text, highlights, caret, placeholding: field.placeholding }, places)
+}
+
+fn displayed(input: &TextInput, composing: Option<Composing>, placeholder: &str, masked: bool) -> Displayed {
     let display_len = |text: &str| if masked { text.chars().count() * '•'.len_utf8() } else { text.len() };
     let shown = input.shown();
-    let (before, after) = (shown.start > 0, shown.end < input.len());
     let placeholding = input.text.is_empty() && composing.is_none();
     let mut highlights = Vec::new();
-    let (display, caret_at) = if placeholding {
+    let (text, caret) = if placeholding {
         (placeholder.to_owned(), 0)
     } else {
         let text = &input.text[shown.clone()];
@@ -2577,30 +2653,48 @@ fn render_field(
             }
         }
     };
-    let color = rgb(if placeholding { MUTED } else { INK });
+    Displayed { text, highlights, caret, placeholding }
+}
+
+fn render_field(
+    input: &TextInput,
+    composing: Option<Composing>,
+    focused: bool,
+    placeholder: &str,
+    masked: bool,
+    (zoom, room): (f32, Option<f32>),
+) -> Div {
+    let field = displayed(input, composing, placeholder, masked);
+    let color = rgb(if field.placeholding { MUTED } else { INK });
     if input.shape.lines == 1 {
+        let shown = input.shown();
         return div().w_full().min_w_0().child(Line {
-            text: display.into(),
-            highlights,
+            text: field.text.into(),
+            highlights: field.highlights,
             color: color.into(),
-            caret: caret_at,
+            caret: field.caret,
             focused,
-            cut: (!placeholding).then_some([before, after]),
+            cut: (!field.placeholding).then_some([shown.start > 0, shown.end < input.len()]),
         });
     }
-    let cut = |text: String| div().flex_none().text_color(rgb(MUTED)).child(ZoomText::new(text, zoom));
-    let text = ZoomText::new(display, zoom).highlights(highlights);
+    let text = ZoomText::new(field.text, zoom).highlights(field.highlights);
     let text = match room {
         Some(room) => text.room(room),
         None => text,
     };
-    let text = caret(text, focused.then_some(caret_at)).text_color(color);
+    around(input, caret(text, focused.then_some(field.caret)).text_color(color), zoom)
+}
+
+/// `text`, which `input` shows, between what says that there is more of it.
+fn around(input: &TextInput, text: Div, zoom: f32) -> Div {
+    let shown = input.shown();
+    let cut = |text: String| div().flex_none().text_color(rgb(MUTED)).child(ZoomText::new(text, zoom));
     div()
         .flex()
         .flex_col()
-        .children(before.then(|| cut(format!("… ({})", byte_size(input.len())))))
+        .children((shown.start > 0).then(|| cut(format!("… ({})", byte_size(input.len())))))
         .child(text.whitespace_normal())
-        .children(after.then(|| cut("…".into())))
+        .children((shown.end < input.len()).then(|| cut("…".into())))
 }
 
 /// How a field of one line shows a line of its text `width` wide in its `room`, with the caret
@@ -2790,6 +2884,33 @@ pub(crate) mod test_chords {
 mod tests {
     use super::test_chords::{SELECT_TO_END, SELECT_TO_START, TEXT_END, TEXT_START};
     use super::*;
+
+    #[test]
+    fn a_chip_moves_the_caret_and_the_selection_after_it() {
+        let field = |text: &str, caret, lit: Range<usize>| Displayed {
+            text: text.into(), highlights: vec![(lit, HighlightStyle::default())], caret, placeholding: false,
+        };
+        // Each mark is 3 bytes, and so is "é#".
+        let (shown, places) = with_chips(field("a\u{fffc}b\u{fffc}c", 5, 1..8), '\u{fffc}', ["[1] x", "é#"].into_iter());
+        assert_eq!((shown.text.as_str(), shown.caret), ("a[1] xbé#c", 7));
+        assert_eq!(places, [1..6, 7..10]);
+        assert_eq!(shown.highlights[0].0, 1..10);
+        let (shown, places) = with_chips(field("\u{fffc}", 0, 0..3), '\u{fffc}', [].into_iter());
+        assert_eq!((shown.text.as_str(), places.len()), ("\u{fffc}", 0), "a mark without a label stays");
+    }
+
+    #[test]
+    fn the_end_of_a_field_shows_wherever_its_caret_is() {
+        let long = "é".repeat(LINES.chars + 5);
+        for (text, start, shows) in [
+            ("", 0, ""), ("one", 0, "one"), ("one\ntwo", 4, "two"), ("one\n\n", 0, "one"), ("\n", 0, ""), (long.as_str(), 10, &long[10..]),
+        ] {
+            let mut input = TextInput::new(text.to_owned(), LINES);
+            input.place([0, 0]);
+            let (at, last) = input.last_line();
+            assert_eq!((at, last.text(), last.shown()), (start, shows, 0..shows.len()));
+        }
+    }
 
     /// A key as the platform reports it, with the word chords of this platform: `word-` is Ctrl,
     /// or Option on macOS.

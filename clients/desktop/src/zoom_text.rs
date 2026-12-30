@@ -1,7 +1,7 @@
 //! Text of a tile at the zoom that the tile is drawn at. It is shaped at the size that it has at
 //! 100%, so it breaks at the same places at every zoom, and a zoom gesture shapes nothing anew.
 
-use crate::palette::{SELECTED_TEXT, rgb};
+use crate::palette::{REVEAL, SELECTED_TEXT, rgb, tint};
 use gpui::{
     App, Bounds, CursorStyle, DecorationRun, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox,
     HitboxBehavior, InspectorElementId, LayoutId, LineLayout, Pixels, Point, ShapedGlyph, ShapedRun,
@@ -75,13 +75,17 @@ pub(crate) struct ZoomText {
     room: Option<Pixels>,
     most: usize,
     links: Vec<Range<usize>>,
+    chips: Vec<Range<usize>>,
     selected: Option<Range<usize>>,
     shown: Shown,
 }
 
 impl ZoomText {
     pub(crate) fn new(text: impl Into<SharedString>, zoom: f32) -> Self {
-        Self { text: text.into(), highlights: Vec::new(), zoom, room: None, most: usize::MAX, links: Vec::new(), selected: None, shown: Shown::default() }
+        Self {
+            text: text.into(), highlights: Vec::new(), zoom, room: None, most: usize::MAX, links: Vec::new(), chips: Vec::new(),
+            selected: None, shown: Shown::default(),
+        }
     }
 
     pub(crate) fn highlights(mut self, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Self {
@@ -105,6 +109,12 @@ impl ZoomText {
     /// The pointer shows that `links` can be clicked.
     pub(crate) fn links(mut self, links: Vec<Range<usize>>) -> Self {
         self.links = links;
+        self
+    }
+
+    /// Each of `chips` is drawn as a mention of something.
+    pub(crate) fn chips(mut self, chips: Vec<Range<usize>>) -> Self {
+        self.chips = chips;
         self
     }
 
@@ -428,6 +438,11 @@ impl Element for ZoomText {
         }
         let Lines { lines, runs, .. } = spec.lines(Some(at_100(bounds.size.width, spec.zoom)), window, cx);
         let laid = Laid { lines, origin: bounds.origin, line: spec.line, zoom: spec.zoom };
+        for row in self.chips.iter().flat_map(|chip| laid.boxes(chip)) {
+            let edge = px(1.);
+            let row = Bounds::new(row.origin + point(edge, edge), size(row.size.width - edge * 2., row.size.height - edge * 2.));
+            window.paint_quad(fill(row, tint(REVEAL, 0x38)).corner_radii(px(6.)));
+        }
         for row in self.selected.iter().flat_map(|selected| laid.boxes(selected)) {
             window.paint_quad(fill(row, rgb(SELECTED_TEXT)));
         }

@@ -2,7 +2,6 @@
 """Replay M9 on private Xvfb, easld and zmx with the M8 proof dependencies."""
 
 import argparse
-import csv
 from contextlib import ExitStack
 from io import BytesIO
 import json
@@ -22,7 +21,7 @@ import prove_m8_x11 as m8
 from prove_attention_x11 import AttentionWire
 from prove_x11 import (config_dir, MenuBar,
     LiveWire, SIGNALS, TERMINAL_PROMPT, TILE_HEADER, Window, active_tab, identical, interrupts, isolate,
-    match, owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, sha256,
+    owned_terminal_board, owned_terminal_pid, quiet, record, require, rpc, sha256,
     software_display, switcher_state, tab_chips, terminal_glyphs, until,
 )
 
@@ -147,70 +146,12 @@ class Replay(m8.Replay):
         self.shot("n2-rapid-replay-restores-board", self.deselected)
         self.evidence("N2", requests=methods, steps=steps, held_board_get_id=held["id"], duplicate=copy)
 
-    def dock_words(self, image):
-        x, y, *_ = box = self.in_dock(image)
-        text = read_ink(image.crop(box), page=11, tsv=True)
-        return [(row["text"], x + (int(row["left"]) - 16) / 4, y + (int(row["top"]) - 16) / 4,
-                 int(row["width"]) / 4, int(row["height"]) / 4)
-                for row in csv.DictReader(text.splitlines(), delimiter="\t") if row["text"]]
-
-    def more(self, image, count):
-        words = self.dock_words(image)
-        for (number, x, y, _, h), (text, right, same_y, w, _) in zip(words, words[1:]):
-            if number in (f"+{count}", str(count)) and text == "more" and abs(y - same_y) < 5:
-                return dict(hidden=count, click=[round((x + right + w) / 2), round(y + h / 2)])
-        for word, x, y, w, h in words:
-            if word == f"+{count}more":
-                return dict(hidden=count, click=[round(x + w / 2), round(y + h / 2)])
-        raise AssertionError(f"did not see +{count} more on the dock: {words}")
-
-    def hidden_rows(self, image, names, known=("Delta", "Echo")):
-        words = self.dock_words(image)
-        first = {name: min(((x, y, h) for word, x, y, _, h in words if word == name), default=None)
-                 for name in known}
-        require({name for name, location in first.items() if location} == set(names), f"wrong hidden chips: {words}")
-        xs, ys = zip(*((first[name][0], round(first[name][1] + first[name][2] / 2)) for name in names))
-        require(list(ys) == sorted(ys), f"overflow chips are out of order: {first}")
-        clicks = []
-        for x, y in zip(map(round, xs), ys):
-            right = next((at for at in range(x, self.dock(image)[2] - 4)
-                          if all(match(image.getpixel((at + d, y)), "floating") for d in range(4))), None)
-            require(right is not None, f"no right edge on the hidden chip at {y}")
-            clicks.append([right - 17, y])
-        return dict(titles=list(names), remove=clicks)
-
-    def scroll_mentions(self, notes):
-        titles = ("Foxtrot", "Golf", "Hotel", "India")
-        extra = [self.create("note", (52 + (i % 3) * 208, 345 + (i // 3) * 80, 164, 70),
-                             title=title, markdown="Overflow fixture") for i, title in enumerate(titles)]
-        self.home()
-        self.mention(*notes, *extra, header=True)
-        self.shot("m1-nine-chips-collapsed", lambda im: self.more(im, 6))
-        self.click(*self.receipt["frames"]["m1-nine-chips-collapsed"]["click"])
-        hidden = ("Delta", "Echo", *titles)
-        top, bottom = hidden[:3], hidden[-3:]
-        before = self.shot("m1-overflow-top", lambda im: self.hidden_rows(im, top, hidden))
-        area = (0, 32, before.width, self.view(before))
-        y = self.receipt["frames"]["m1-overflow-top"]["remove"][1][1]
-        self.window.xdo("mousemove", "--window", self.window.id, 190, y)
-
-        def check(names):
-            def read(image):
-                require(identical(before.crop(area), image.crop(area)), "wheel moved the canvas under the overflow list")
-                return self.hidden_rows(image, names, hidden) | dict(identical_canvas_region=area)
-            return read
-
-        self.window.xdo("click", 4)
-        self.shot("m1-wheel-at-top-edge", check(top))
-        self.window.xdo("click", "--repeat", 2, 5)
-        self.shot("m1-wheel-to-bottom", check(bottom))
-        self.window.xdo("click", 5)
-        self.shot("m1-wheel-at-bottom-edge", check(bottom))
-        self.window.xdo("click", "--repeat", 2, 4)
-        self.shot("m1-wheel-back-to-top", check(top))
-        self.menu("Edit", "Clear Mentions")
-        self.shot("m1-overflow-cleared", lambda im: self.chips(im, 0))
-        self.evidence("M1/N3", chips=9, first_page=top, last_page=bottom, identical_canvas_region=area)
+    def mentioned(self, image, count):
+        """The count at the right of the Prompt's first line."""
+        _, top, right, _ = self.in_dock(image)
+        text = read_ink(image.crop((right - 110, top + 4, right - 6, top + 29)).getchannel("R"))
+        require(re.search(rf"\b{count} ?mentions?\b", text), f"expected {count} mentions on the Prompt, read {text!r}")
+        return dict(mentions=count)
 
     def mentions(self, notes, terminal, sessions, received):
         self.home()
@@ -222,14 +163,9 @@ class Replay(m8.Replay):
                   terminal_glyphs(im, crop, TERMINAL_PROMPT).histogram()[255]))
         start = len(self.wire.records())
         self.mention(*notes, header=True)
-        self.shot("n6-collapsed-shows-two-hidden-chips", lambda im: self.more(im, 2))
-        self.click(*self.receipt["frames"]["n6-collapsed-shows-two-hidden-chips"]["click"])
-        self.shot("n6-overflow-shows-fourth-and-fifth", lambda im: self.hidden_rows(im, ("Delta", "Echo")))
-        self.click(*self.receipt["frames"]["n6-overflow-shows-fourth-and-fifth"]["remove"][0])
-        self.shot("n6-fourth-removed-fifth-retained", lambda im: self.hidden_rows(im, ("Echo",)))
-        row = self.receipt["frames"]["n6-fourth-removed-fifth-retained"]["remove"][0][1]
-        self.click(self.dock(self.window.capture())[2] - 36, row)
-        self.shot("n6-collapsed-shows-one-hidden-chip", lambda im: self.more(im, 1))
+        self.shot("n6-five-mentions", lambda im: self.mentioned(im, 5))
+        self.mention(notes[3], header=True)
+        self.shot("n6-fourth-removed", lambda im: self.mentioned(im, 4))
 
         self.pick(terminal, header=True)
         self.press("1")
@@ -542,7 +478,6 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         replay.mentions(notes, terminal, sessions, received)
         replay.evidence("R1-N3", edit=dict(label=m8.PASTE, chord=PASTE_CHORD),
                         view=dict(label=m8.ZOOM_LABEL, chord=ZOOM_CHORD))
-        replay.scroll_mentions(notes)
         replay.paste_back()
         replay.window.quit()
 

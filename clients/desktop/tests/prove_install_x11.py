@@ -339,7 +339,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
         proof.launch(stack, "first", *command)
         proof.shot("00-terminal-back", prompt)
         proof.click(*proof.footer(20, "This", "Computer"))
-        menu_box = (372, 342, 654, 608)
+        menu_box = (372, 372, 654, 638)
         image = proof.shot("00-machine", says("This Computer", "Connected", "Boards", project.name, "Open Board", "New Board",
                                               "Machines", "Add Machine", box=menu_box))
         proof.click(*next(at for text, at in words(image, menu_box) if text == "Add"))

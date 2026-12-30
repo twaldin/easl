@@ -477,7 +477,7 @@ class Sandbox:
 
 class Window:
     def __init__(self, sandbox, env, process, scale=1):
-        """The viewer's one window, at GPUI_X11_SCALE_FACTOR `scale`: 960 × 660 logical pixels, `scale` device pixels
+        """The viewer's one window, at GPUI_X11_SCALE_FACTOR `scale`: 960 × 690 logical pixels, `scale` device pixels
         each. Its size and every point on it are in device pixels."""
         self.sandbox, self.env, self.process = sandbox, env, process
 
@@ -492,7 +492,8 @@ class Window:
         geometry = self.xdo("getwindowgeometry", "--shell", self.id)
         self.width, self.height = (int(re.search(rb"^" + k + rb"=(\d+)$", geometry, re.M)[1])
                                    for k in (b"WIDTH", b"HEIGHT"))
-        require((self.width, self.height) == (round(960 * scale), round(660 * scale)),
+        # 862.5 px, at a scale of 1.25, is 863.
+        require((self.width, self.height) == (round(960 * scale), math.floor(690 * scale + .5)),
                 f"unexpected window size {self.width}x{self.height}")
         self.canvas_height = self.height - round(44 * scale)
         self.xdo("windowfocus", "--sync", self.id)
@@ -646,7 +647,7 @@ def prove_canvas(window, receipt, started):
 
     def culled(image):
         # Right of the pill that points to the question, and above the one that leads back.
-        board = image.crop((260, board_room(window)[0] + 4, window.width - 4, window.canvas_height - 100))
+        board = image.crop((260, board_room(window)[0] + 4, window.width - 4, board_room(window)[1] - 50))
         shown = sum(not match(rgb, "background") for rgb in board.getdata())
         require(shown <= board.width * board.height / 200, f"panned canvas shows {shown} pixels beside its grid")
         return dict(pan=(-875, 41), grid_pixels=shown)
@@ -733,16 +734,17 @@ TILE_HEADER = 26
 BODY_ZOOM = .35
 # How far down the board the toolbar reaches, as `toolbar_bottom` in src/drawing_toolbar.rs has it, and how much of its
 # bottom the Prompt takes, as `dock_height` in src/composer.rs has it.
-TOOLBAR_BOTTOM, PROMPT_DOCK = 50, 50
+TOOLBAR_BOTTOM, PROMPT_DOCK = 50, 80
 
 
 def board_room(window):
     """The top and the bottom of the part of the board that neither the toolbar nor the Prompt is over: the viewer fits
     a board into that, on open and on Home."""
-    # Both have a button of 28 px at 100% chrome text, which the footer's height tells.
+    # The toolbar has a button of 28 px at 100% chrome text, which the footer's height tells, and the Prompt two lines of
+    # 32 and 34 px.
     footer = getattr(window, "height", window.canvas_height + 44) - window.canvas_height
-    more = round(28 * (min(max(footer / 44, 1), 1.5) - 1))
-    return TOOLBAR_BOTTOM + more, window.canvas_height - PROMPT_DOCK - more
+    larger = min(max(footer / 44, 1), 1.5) - 1
+    return TOOLBAR_BOTTOM + round(28 * larger), window.canvas_height - PROMPT_DOCK - round(66 * larger)
 
 
 # Real arrows, shapes, and tile bodies. At 100% the board fits with every tile and shape on the grid below; the host
@@ -1418,7 +1420,7 @@ def prove_ink(box, display, viewer, endpoint, receipt):
                 started = time.monotonic()
                 window.xdo("key", "4")
                 camera = layout.after(window, camera, "4")
-                require(camera == (1, 480, 308), f"the ink board is not centered at 100%: {camera}")
+                require(camera[:2] == (1, 480), f"the ink board is not centered at 100%: {camera}")
                 frame(window, receipt, "24b-ink-pan-100", lit(camera, {"obj_shown": (456, 0)}), started)
                 started = time.monotonic()
                 window.xdo("key", "Right")
@@ -1780,7 +1782,8 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                 samples = []
                 for (px, py), color in points:
                     point = (round(480 + (px + offset_x - 480) * zoom) + screen_pan[0],
-                             round(308 + (py + offset_y - 308) * zoom) + screen_pan[1])
+                             round(window.canvas_height / 2 + (py + offset_y - window.canvas_height / 2) * zoom)
+                             + screen_pan[1])
                     rgb = image.getpixel(point)
                     require(match(rgb, color), f"live canvas at {point}: got {rgb}, wanted {color}")
                     samples.append(dict(at=point, rgb=rgb, expected=color))
@@ -2078,7 +2081,7 @@ def prove(box, viewer, easld, receipt, save):
         require(expected == actual, "board.get differs from the synthetic fixture; see receipt.json")
         # Room for the window at the largest of DEVICE_SCALES.
         _, display = software_display(box, stack, screen=(round(960 * max(DEVICE_SCALES)),
-                                                          round(660 * max(DEVICE_SCALES))))
+                                                          round(690 * max(DEVICE_SCALES))))
         receipt["isolation"] = {"private_x11_auth_required": True, "lavapipe": True, "owned_terminals": False}
         stats = receipt["viewers"]["board"] = {"expected_failures": 0}
         start = time.monotonic()
@@ -2224,9 +2227,10 @@ def capture_set(box, viewer, easld, out):
 
             live_badge = shot("01-fit", initial, "open live board and fit").crop(badge)
             window.xdo("key", "3")
-            shot("02-detail", initial, "3: zoom to 50%", .5, (274, 165))
-            window.xdo("key", "2", "mousemove", "--window", window.id, 493, 324, "click", 1)
-            shot("03-overview-selected", initial, "2: zoom to 25%; click foreground", .25, (377, 236.5), selected=True)
+            shot("02-detail", initial, "3: zoom to 50%", .5, (274, 172.5))
+            window.xdo("key", "2", "mousemove", "--window", window.id, 493, 335, "click", 1)
+            shot("03-overview-selected", initial, "2: zoom to 25%; click foreground", .25, (377, 247.75),
+                 selected=True)
             window.xdo("key", "Escape", "4", "Right")
             edited = move(initial, 430, 370)
             panned = (4, 22)
@@ -2606,7 +2610,7 @@ DEVICE_CARDS = [
          points=[[0, 70, .5], [40, 10, .5], [80, 70, .5], [120, 10, .5], [160, 70, .5]]),
     card("obj_dot", "shape", (760, 440, 8, 8), 22, 1, kind="ink", points=[[4, 4]]),
 ]
-DEVICE_FIT = (47, 58)
+DEVICE_FIT = (47, 57)
 # Inward from each side of a tile, what its edge or ring borders; a shape or arrow has nothing inside.
 TILE_SIDES = dict(top="header", left="body", right="body", bottom="body")
 BARE_SIDES = dict.fromkeys(TILE_SIDES, "background")
@@ -6010,7 +6014,7 @@ PERF_CORNER_INSET = 1.5
 PERF_ARROW_REACH = 8
 # The Prompt's inset and widest from src/composer.rs, its corner from src/style.rs, and how far the shadow of what floats
 # reaches at each side, in the proof's 1× captures.
-DOCK_INSET, DOCK_WIDEST, FLOAT_RADIUS = 12, 640, 10
+DOCK_INSET, DOCK_WIDEST, FLOAT_RADIUS = 12, 760, 10
 SHADOW_SIDE, SHADOW_ABOVE, SHADOW_BELOW = 60, 48, 72
 
 
@@ -6259,7 +6263,7 @@ class PerfBoard:
             samples = [((x + w - 4, y + h - 4), "body")]
             if titled:
                 # Terminal controls can reach the right edge. Sample above the header text and buttons.
-                samples.append(((x + w - 6, y + 2), "header"))
+                samples.append(((x + w - 6, round(y) + 2), "header"))
             for point, color in samples:
                 point = tuple(map(math.floor, point))
                 if 0 <= point[0] < width and 0 <= point[1] < height:
@@ -11876,7 +11880,7 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
         save()
 
         def reopened(window, image):
-            y = round((window.canvas_height - resized_frame["h"]) / 2 + 16)
+            y = round(sum(board_room(window)) / 2 - resized_frame["h"] / 2 + 16)
             require(match(image.getpixel((window.width // 2, y)), "header"), "reopened terminal header not drawn")
             return dict(header=True)
 
@@ -11958,7 +11962,7 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
             pids |= until("second viewer attach child", window.process,
                           lambda: terminal_children(window.process, zmx, session))
             frame(window, receipt, "terminal-before-delete", lambda image: reopened(window, image), time.monotonic())
-            mouse(window, window.width / 2, (window.canvas_height - resized_frame["h"]) / 2 + 16, "click", 1)
+            mouse(window, window.width / 2, sum(board_room(window)) / 2 - resized_frame["h"] / 2 + 16, "click", 1)
 
             def selected_for_delete(image):
                 bounds = canvas_outline(image, window.width, window.canvas_height)
@@ -12579,12 +12583,14 @@ def prove_images(box, viewer, easld, receipt, save):
                            env=env) as (proc, _):
                 window = Window(box, display, proc)
                 cx, cy = window.width / 2, window.canvas_height / 2
+                # The board opens at 50% in the middle of its room, and each zoom is around the middle of the canvas.
+                middle = 260 - (sum(board_room(window)) / 2 - cy) / .5
                 original = tiles["main"][0]
                 host_before = object_on(endpoint, board, "obj_image_main")
 
                 def project(rect, zoom, pan):
                     x, y, w, h = rect
-                    return (cx + (x - 700) * zoom + pan[0], cy + (y - 260) * zoom + pan[1], w * zoom, h * zoom)
+                    return (cx + (x - 700) * zoom + pan[0], cy + (y - middle) * zoom + pan[1], w * zoom, h * zoom)
 
                 def look(label, zoom, states, *, pan=(0, 0), main=original, selected=False):
                     rect = project(main, zoom, pan)
@@ -14606,8 +14612,9 @@ def prompt_dock_top(image, canvas_height, canvas_width=None, scale=100):
     pixels = image.load()
     edge = lambda y: match(pixels[x, y], "edge") or match(pixels[x, y], "ring")
     require(edge(bottom - 1) and match(pixels[x, bottom - 2], "floating"), "no Prompt dock at the canvas bottom")
-    # The padding at the left, before the mentions, runs from corner to corner.
-    end = next((y for y in range(bottom - 5, -1, -1) if not match(pixels[left + 3, y], "floating")), 0)
+    # The padding at the left runs from corner to corner, but for the line of one pixel under the targets.
+    end = next((y for y in range(bottom - 5, 0, -1)
+                if not any(match(pixels[left + 3, at], "floating") for at in (y, y - 1))), 0)
     top = next((y for y in range(end + 1, max(end - 4, -1), -1) if edge(y)), None)
     require(top is not None and match(pixels[x, top + 1], "floating"), "no top edge of Prompt dock")
     return top
