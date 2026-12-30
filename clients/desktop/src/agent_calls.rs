@@ -991,7 +991,19 @@ async fn read_block(
     let asked = this.update(cx, |viewer, _| {
         viewer.terminal_for_call(key, id).map(|session| session.ok().map(|session| session.block(back - 1)))
     }).map_err(|_| window_closed())??;
-    let (command, output) = asked.ok_or_else(unattached)?.recv().await.map_err(|_| unattached())?.map_err(|why| match why {
+    let mut block = asked.ok_or_else(unattached)?.recv().await.map_err(|_| unattached())?;
+    if matches!(block, Err(NoBlock::Unknown(_))) {
+        // One attached for calls was there before the tile had its own, so it saw more commands end.
+        let older = this.update(cx, |viewer, _| {
+            let hidden = viewer.agent_calls.hidden.get_mut(&(key.clone(), id.to_owned()))?;
+            hidden.used = Instant::now();
+            Some(hidden.session.block(back - 1))
+        }).map_err(|_| window_closed())?;
+        if let Some(older) = older && let Ok(Ok(older)) = older.recv().await {
+            block = Ok(older);
+        }
+    }
+    let (command, output) = block.map_err(|why| match why {
         NoBlock::Unknown(0) => Failure::unavailable(format!(
             "no command has finished in terminal {id} since this app attached to it (its shell needs Ghostty's shell \
              integration): read with lines instead"
