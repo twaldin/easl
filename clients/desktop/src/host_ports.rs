@@ -495,7 +495,16 @@ exec cat
     fn free_port() -> u16 {
         static NEXT: LazyLock<AtomicU16> = LazyLock::new(|| AtomicU16::new(20_000 + (std::process::id() % 10_000) as u16));
         std::iter::repeat_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
-            .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok()).unwrap()
+            .find(|port| TcpListener::bind(("127.0.0.1", *port)).map(close).is_ok()).unwrap()
+    }
+
+    /// Until nothing answers there: a process that another test starts now has the socket too, until its program runs.
+    fn close(listener: TcpListener) {
+        let at = listener.local_addr().unwrap();
+        drop(listener);
+        while std::net::TcpStream::connect(at).is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Opens `port` as `ssh` would, once that runs for the `run`th time.
@@ -506,8 +515,7 @@ exec cat
             fs::write(ssh.file(&format!("open.{}", ssh.runs()[run - 1].0)), "").unwrap();
             listener
         };
-        let (hold, listener) = future::zip(ports.open(link, "brd_a", port), listens).await;
-        (hold.unwrap().unwrap(), listener)
+        future::zip(async { ports.open(link, "brd_a", port).await.unwrap().unwrap() }, listens).await
     }
 
     #[test]
@@ -532,7 +540,8 @@ exec cat
             assert_eq!(ssh.alive().len(), 1);
 
             // The board's connection is lost, and comes back.
-            drop((connected, listener));
+            close(listener);
+            drop(connected);
             until("ssh outlives the board's connection", || ssh.alive().is_empty()).await;
             let (board, _connected) = Pusher::fake(link.clone(), "brd_a");
             ports.attached(&board);
@@ -559,7 +568,8 @@ exec cat
                 assert!(ports.open(link, "brd_a", port).await.is_err_and(|why| why.contains("another board's host")));
             }
             // The next board gets it as soon as no page needs it.
-            drop((hold, listener));
+            close(listener);
+            drop(hold);
             let (_hold, _listener) = led(&ssh, &ports, &other, port, 2).await;
             assert!(ssh.runs()[1].1.contains(" -- other "));
             assert_eq!(ssh.alive(), [ssh.runs()[1].0]);

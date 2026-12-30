@@ -2,6 +2,19 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.8
+
+The prompt bar is the one of the Mac app now.
+
+**New**
+- **The bar names each terminal that gets the prompt,** with the color of its agent's state. Click a name to send to another terminal in its place, **+ Add** for one more, and × to drop one. Point at a name to see its screen.
+- **The list of terminals shows their screens.** It has every terminal on the board, and the screen, folder and state of the highlighted one. Up, Down, Return and Escape work in it.
+- **Mentions are in the text,** each with its number and name. Click one to see its tile. You stay in the prompt.
+- A **Send** button. The closed bar shows the last line of a draft.
+
+**Fixed**
+- `easl agent.read --block last` right after an agent made a terminal and ran a command there could say that no command had finished.
+
 ## desktop-v0.3.7
 
 Fixes for macOS.

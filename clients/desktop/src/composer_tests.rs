@@ -345,6 +345,18 @@ fn a_target_is_replaced_in_its_place_and_never_twice() {
 }
 
 #[test]
+fn the_list_highlights_another_terminal_when_the_highlighted_one_goes() {
+    let mut c = sending_to(&["obj_omp"]);
+    c.list_targets(None);
+    assert_eq!(c.previewed(), Some("obj_shell"));
+    c.sync_items("brd_desk", "/repo", vec![item("obj_omp", "terminal", "omp", 30.), item("obj_new", "terminal", "new", 40.)], None);
+    assert_eq!(c.previewed(), Some("obj_omp"));
+    c.press(&key("down"));
+    c.press(&key("enter"));
+    assert_eq!(c.targets(), ["obj_omp", "obj_new"]);
+}
+
+#[test]
 fn the_list_closes_on_escape_or_another_key_and_the_bar_keeps_the_keys() {
     let mut c = sending_to(&["obj_omp"]);
     c.list_targets(None);
@@ -1389,6 +1401,9 @@ fn standard_send_retries_only_refused_targets_until_the_restored_draft_is_edited
         if edit {
             composer.commit_text(None, " again");
         }
+        // The same target again is no edit.
+        composer.list_targets(Some("obj_shell"));
+        composer.pick_target("obj_shell");
         let (ticket, calls) = send_ready(&mut composer);
         let actual: Vec<_> = calls.iter().map(|call| (
             call.params["target"].as_str().unwrap(),

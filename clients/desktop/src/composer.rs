@@ -1514,11 +1514,15 @@ impl Composer {
                 self.notice = None;
             }
         }
-        let menu = self.menu();
-        if self.target_list.as_ref().is_some_and(|list| {
-            menu.is_empty() || list.replacing.as_ref().is_some_and(|old| !self.targets.contains(old))
-        }) {
-            self.target_list = None;
+        if let Some(list) = &self.target_list {
+            let menu = self.menu();
+            let first = menu.first().map(|item| item.id.clone());
+            let gone = menu.iter().all(|item| item.id != list.at);
+            if first.is_none() || list.replacing.as_ref().is_some_and(|old| !self.targets.contains(old)) {
+                self.target_list = None;
+            } else if gone && let Some((list, first)) = self.target_list.as_mut().zip(first) {
+                list.at = first;
+            }
         }
         self.refilter();
     }
@@ -1556,9 +1560,12 @@ impl Composer {
             return;
         };
         self.target_list = None;
+        // It stays as it is, also for a prompt that some of them already got.
+        if old == id {
+            return;
+        }
         self.edit_targets();
         match self.targets.iter().position(|target| *target == old) {
-            Some(_) if old == id => {}
             Some(index) if self.targets.iter().any(|target| target == id) => drop(self.targets.remove(index)),
             Some(index) => id.clone_into(&mut self.targets[index]),
             None => self.targets = vec![id.to_owned()],
@@ -2279,8 +2286,9 @@ impl Composer {
                     .text_color(rgb(MUTED))
                     .hover(|add| add.text_color(rgb(INK)))
                     .child(if targets.is_empty() { "Choose a terminal" } else { "+ Add" })
-                    .on_mouse_down(MouseButton::Left, cx.listener(|viewer, event, window, cx| {
-                        viewer.list_prompt_targets(None, event, window, cx);
+                    .on_mouse_down(MouseButton::Left, cx.listener({
+                        let choose = targets.is_empty();
+                        move |viewer, event, window, cx| viewer.list_prompt_targets(None, choose, event, window, cx)
                     }))
             }))
             .children(typing.and_then(|id| pill(id, true)))
@@ -2358,7 +2366,7 @@ impl Composer {
                     viewer.composer.only_target(&clicked);
                     cx.notify();
                 } else {
-                    viewer.list_prompt_targets(Some(&clicked), event, window, cx);
+                    viewer.list_prompt_targets(Some(&clicked), false, event, window, cx);
                 }
             }))
             .children((self.target_list.is_none() && self.hovered.as_ref() == Some(&object.id)).then(|| {
@@ -2388,7 +2396,7 @@ impl Composer {
         let picked = |id: &String| list.replacing.as_ref().map_or_else(|| self.targets.contains(id), |old| old == id);
         let names = div()
             .id("composer-target-list")
-            .flex_none()
+            .min_w_0()
             .w(px(LIST_NAMES))
             .h_full()
             .overflow_y_scroll()
@@ -2412,10 +2420,12 @@ impl Composer {
                             cx.notify();
                         }
                     }))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &gpui::MouseDownEvent, _, cx| {
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        viewer.composer.pick_target(&clicked);
-                        cx.notify();
+                        if event.click_count == 1 {
+                            viewer.composer.pick_target(&clicked);
+                            cx.notify();
+                        }
                     }))
             }));
         let shown = menu.iter().find(|(item, ..)| item.id == list.at).or(menu.first()).map(|(_, object, choice)| {
@@ -2489,8 +2499,12 @@ impl Composer {
             .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &gpui::MouseDownEvent, window, cx| {
                 let tile = chips.at(event.position).and_then(|chip| viewer.composer.tokens.get(before + chip))
                     .map(|token| token.mention.tile().to_owned());
-                if let Some(tile) = tile && viewer.press_panel(event, window, cx) {
-                    viewer.go_to_tile(None, &tile, window, cx);
+                if let Some(tile) = tile {
+                    cx.stop_propagation();
+                    viewer.composer.target_list = None;
+                    if event.click_count == 1 {
+                        viewer.reveal_mention(&tile, window, cx);
+                    }
                 }
             }));
         div()
@@ -3826,16 +3840,34 @@ impl super::Viewer {
         cx.notify();
     }
 
-    /// Opens the list of terminals from the "To" line. The bar takes the keys, which step through it.
+    /// Opens the list of terminals from the "To" line: to `choose` the first target, for one that takes the place of
+    /// `replacing`, or for one more. The bar takes the keys, which step through it.
     fn list_prompt_targets(
-        &mut self, replacing: Option<&str>, event: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>,
+        &mut self, replacing: Option<&str>, choose: bool, event: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
         if event.click_count == 1 {
             self.focus_composer(window, cx);
-            self.composer.list_targets(replacing);
+            // A bar that opens takes a terminal by itself, which the user did not choose.
+            let default = self.composer.targets.first().filter(|_| choose).cloned();
+            self.composer.list_targets(replacing.or(default.as_deref()));
             cx.notify();
         }
+    }
+
+    /// Shows tile `id`, which the prompt mentions. The keys stay where they are, and the prompt goes where the bar says.
+    fn reveal_mention(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) {
+        if !self.availability.records_navigation() || self.drag.is_some() {
+            return;
+        }
+        let Some(after) = self.scene.as_ref().and_then(|scene| self.tile_destination(scene, id, self.camera, window)) else { return };
+        self.clear_walk();
+        self.terminals.cancel_scroll_for_go_to(&self.browsers);
+        self.navigation.jump(&mut self.camera, &mut self.selection, after, id, true);
+        self.reconcile_group_selection();
+        self.reveal_selected();
+        self.composer.selected = Some(id.to_owned());
+        cx.notify();
     }
 
     /// Gives terminal `id` the keys.

@@ -753,10 +753,11 @@ mod tests {
             dir.path().join("easl.sock")
         }
 
-        fn link(&self, service: Arc<dyn Service>) -> (ClientLink, smol::Task<()>) {
+        fn link(&self, service: Arc<dyn Service>, focused: bool) -> (ClientLink, smol::Task<()>) {
             let identity = Arc::new(Identity::claim(Some(self.dir.path())));
             let (link, worker) =
                 ClientLink::new(Link::Socket(Self::socket(&self.dir)), "brd_one", identity, vec![service]);
+            link.set_focused(focused);
             (link, smol::spawn(worker))
         }
 
@@ -828,8 +829,7 @@ mod tests {
     fn attaches_answers_calls_and_attaches_again_when_something_changed() {
         let host = Host::new();
         let echo = Arc::new(Echo::default());
-        let (link, worker) = host.link(echo.clone());
-        link.set_focused(true);
+        let (link, worker) = host.link(echo.clone(), true);
         let mut wire = host.accept();
         let first = wire.attach();
         assert_eq!(first["version"], SCHEMA_VERSION);
@@ -870,8 +870,7 @@ mod tests {
     fn the_host_hears_once_of_each_time_that_the_user_comes_back() {
         let host = Host::new();
         let echo = Arc::new(Echo::default());
-        let (link, worker) = host.link(echo.clone());
-        link.set_focused(true);
+        let (link, worker) = host.link(echo.clone(), true);
         let mut wire = host.accept();
         assert_eq!(wire.attach()["focused"], "brd_one");
         // Its answer shows that the attach has been heard.
@@ -922,7 +921,7 @@ mod tests {
     fn connects_again_as_the_same_app_and_fails_what_the_lost_connection_owed() {
         let host = Host::new();
         let echo = Arc::new(Echo::default());
-        let (link, worker) = host.link(echo.clone());
+        let (link, worker) = host.link(echo.clone(), false);
         let mut wire = host.accept();
         let first = wire.attach();
         // Its answer shows that the attach has been heard.
