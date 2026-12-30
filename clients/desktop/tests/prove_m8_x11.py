@@ -671,9 +671,9 @@ class Replay(m7.Replay):
 
         def bounded(image):
             top = self.view(image)
-            require(8 < baseline - top <= 120 and self.outline(image) is not None,
-                    f"staging {len(ids)} tiles must grow the dock without covering the canvas: {baseline} -> {top}")
-            return dict(dock_top=top, baseline=baseline, selected=len(ids))
+            require(abs(top - baseline) <= 2 and self.outline(image) is not None,
+                    f"staging {len(ids)} tiles must leave the dock as high as it was: {baseline} -> {top}")
+            return self.chips(image, 1) | dict(dock_top=top, baseline=baseline, selected=len(ids))
 
         self.shot("s02-large-selection-keeps-canvas-visible", bounded)
         self.menu("Edit", "Clear Mentions")

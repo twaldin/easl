@@ -82,6 +82,13 @@ class Replay(m10.Replay):
         win.canvas_height = win.height - (96 if width <= 660 else 66)
         quiet(win.process)
 
+    def taller(self, by):
+        win = self.window
+        win.xdo("windowsize", "--sync", win.id, win.width, win.height + by)
+        win.height += by
+        win.canvas_height += by
+        quiet(win.process)
+
     def menu_command(self, menu, title, scale, *, label=None, click=True, checked=None):
         menus = MenuBar(self.window, scale)
         _, sub = menus.go(menu, title)
@@ -142,6 +149,8 @@ class Replay(m10.Replay):
             if scale == 150:
                 for old, new in zip(m10.LEVELS, m10.LEVELS[1:]):
                     self.change_chrome(config, m10.INCREASE, old, new, key=m10.BIGGER)
+                # The Prompt is an odd number of pixels high here, which would center the board on half a pixel.
+                self.taller(1)
             self.home()
             self.move((6, 140))
             local = {}
@@ -165,6 +174,9 @@ class Replay(m10.Replay):
             image = self.shot(f"chrome-{scale}-tile-bodies", body_pixels)
             if not bodies:
                 bodies = {name: image.crop(crop) for name, crop in local.items()}
+            else:
+                self.taller(-1)
+                self.home()
             modal = (48, 40, win.width - 48, 420)
             self.press("ctrl+j")
             drawer = (win.width - 390, 8, win.width - 6, 460)
@@ -206,29 +218,18 @@ class Replay(m10.Replay):
         self.evidence(label, ink_heights=observations)
 
     def empty_dock(self, config):
-        win = self.window
         sizes = {}
-
-        def target_center():
-            image = win.capture()
-            left, top, _, bottom = words(image, self.in_dock(image), "No target")
-            return round(left + 20), round((top + bottom) / 2)
 
         for scale in (100, 150):
             if scale == 150:
                 for old, new in zip(m10.LEVELS, m10.LEVELS[1:]):
                     self.change_chrome(config, m10.INCREASE, old, new, key=m10.BIGGER)
             self.press("ctrl+i")
-            inline = self.surface(f"chrome-{scale}-prompt-no-terminal", self.in_dock, "No target")
-            self.click(*self.wait("Prompt target control", target_center))
-
-            frame = f"chrome-{scale}-prompt-no-targets"
-            targets = self.surface(frame, self.in_dock, "No terminals")
-            self.click(*self.wait("still-open target control", target_center))
+            inline = self.surface(f"chrome-{scale}-prompt-no-terminal", self.in_dock, "No terminal yet")
             self.type("@unfindable")
             missing = self.surface(f"chrome-{scale}-prompt-no-match", self.in_dock, "No matching tile")
             self.press("ctrl+a", "BackSpace", "Escape", "Escape")
-            sizes[scale] = dict(no_terminal=inline, no_targets=targets, no_match=missing)
+            sizes[scale] = dict(no_terminal=inline, no_match=missing)
         self.scaled("prompt-empty-states", sizes)
 
     def narrow(self, second):

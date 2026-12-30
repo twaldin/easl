@@ -311,13 +311,17 @@ class Replay:
         return dict(dock_top=self.view(image))
 
     def chips(self, image, count):
-        # Above the Prompt's own line, each row of them starts without text.
-        bounds, top = [], self.view(image)
-        for y in range(top + 1, self.window.canvas_height - 53):
-            row = runs((image.getpixel((x, y)) for x in range(165, 795)), lambda rgb: match(rgb, "raised"), 45)
-            # The text in a row breaks it, but the next one is lower by more than its height.
-            if row and (not bounds or y - top - bounds[-1][2] >= 20):
-                bounds += [(165 + left, 165 + right, y - top) for left, right in row]
+        """The mentions in the last line of the Prompt's text."""
+        # As `ZoomText::chips` in src/zoom_text.rs paints them.
+        color = [base + (reveal - base) * 0x38 / 255 for base, reveal in zip(COLORS["floating"], COLORS["reveal"])]
+        left, top, right, bottom = self.in_dock(image)
+
+        def tinted(rgb):
+            return max(abs(a - b) for a, b in zip(rgb, color)) <= 4
+
+        # Over its text, a chip is of one color.
+        bounds = next((found for y in range(bottom - 1, top + 34, -1)
+                       if (found := runs((image.getpixel((x, y)) for x in range(left, right)), tinted, 45))), [])
         require(len(bounds) == count, f"expected {count} staged chips, got {bounds}")
         return dict(chips=bounds)
 

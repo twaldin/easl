@@ -1155,6 +1155,7 @@ impl Viewer {
         };
         if terms.link.as_ref().and_then(|link| link.host.as_ref()).is_none() { return; }
         let preview = self.edits.preview_with(self.drag.as_ref());
+        let previewed = self.composer.previewed();
         let now = Instant::now();
         terms.validate_mention_paste(board, self.link, now);
         for (id, entry) in terms.attached.extract_if(|_, entry| entry.session.is_finished()) {
@@ -1211,7 +1212,11 @@ impl Viewer {
             {
                 continue;
             }
-            let size = visible(object);
+            // The prompt bar shows the screen of one that may be out of view.
+            let previewed = previewed == Some(object.id.as_str());
+            let size = visible(object).or_else(|| {
+                drawn(object).filter(|_| previewed).and_then(|frame| pty_size(frame, Look::cells(&look, object.content_zoom)))
+            });
             let lingers = || {
                 let entry = terms.attached.get(&object.id).filter(|entry| entry.ready)?;
                 let until = entry.left.unwrap_or(now) + LINGER;
@@ -1229,7 +1234,7 @@ impl Viewer {
                 0
             } else if self.selection.contains(&object.id) {
                 1
-            } else if terms.mention_paste.as_ref().is_some_and(|paste| paste.id == object.id) {
+            } else if previewed || terms.mention_paste.as_ref().is_some_and(|paste| paste.id == object.id) {
                 2
             } else if far && terms.caught.get(&object.id) != Some(&object.rev) {
                 // From afar more of them are in view than can be attached, and each has its turn.
@@ -2414,6 +2419,19 @@ impl Screen {
     pub(super) fn draw(&self, paper: &mut Paper<'_>) {
         let ([w, h], top) = (self.size, 1. + TILE_HEADER as f32);
         self.picture.draw_small(paper, [0., top, w, h], [1. + SIDE as f32, top + TOP as f32]);
+    }
+
+    /// The screen as large as its box has room for, from the left top.
+    pub(super) fn fitted(self) -> Canvas<()> {
+        gpui::canvas(|_, _, _| (), move |bounds, (), window, cx| {
+            let [w, h] = [self.size[0], self.size[1] - TILE_HEADER as f32];
+            let zoom = (f32::from(bounds.size.width) / w).min(f32::from(bounds.size.height) / h);
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                window.paint_quad(gpui::fill(bounds, rgb(self.picture.paper())).corner_radii(px(6.)));
+                let at = bounds.origin + point(px(SIDE as f32 * zoom), px(TOP as f32 * zoom));
+                self.picture.paint((at, zoom), false, None, None, window, cx);
+            });
+        })
     }
 }
 

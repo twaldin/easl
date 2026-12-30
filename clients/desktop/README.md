@@ -394,7 +394,7 @@ When you copy and paste in the same window on the same board, **Paste** keeps th
 
 Use the **Object ▸ Align** commands with two or more movable objects. **Distribute Horizontally** and **Distribute Vertically** make gaps equal between three or more movable objects. Each command takes one undo step.
 
-**Edit ▸ Mention** adds what you are on to the Prompt dock, as [Point at things](#point-at-things) says. Click the overflow count to see, scroll, and remove chips beyond the first three. **Remove Last Mention** removes the newest chip. **Clear Mentions** removes all chips. **Paste Mentions into Terminal** pastes into the terminal you're typing in or the first Prompt target, at any board zoom and without submitting the input. If you haven't chosen a target and the dock has none, Paste Mentions falls back to a selected or available terminal.
+**Edit ▸ Mention** adds what you are on to the Prompt dock, as [Point at things](#point-at-things) says. Each is a numbered chip in the text, where you can write around it; click one to go to what it shows, or delete it like a letter. **Remove Last Mention** removes the newest chip. **Clear Mentions** removes all chips. **Paste Mentions into Terminal** pastes into the terminal you're typing in or the first Prompt target, at any board zoom and without submitting the input. If you haven't chosen a target and the dock has none, Paste Mentions falls back to a selected or available terminal.
 
 If another viewer saves first, restart this viewer before retrying your edit. If the shortcut file cannot be read, the viewer uses default bindings without replacing the file. Choose **Restore Defaults** to explicitly replace it.
 
@@ -465,7 +465,7 @@ Agents reach the app that shows their board through `easl`. This works for every
 
 If a Mac app shows the board too, the app that you used last on that board answers.
 
-The Prompt (Primary+I) is one line at the bottom of the board, and grows with what you type. It names where a prompt goes: to the agent you typed to or selected last, or to the terminals you pick there. Until you use one, that is the first agent on the board. If you mention something from another worktree of the repository, the prompt goes to the agent that works there, if there is exactly one and you didn't pick a target yourself. An agent without easl's hooks gets the mentioned tiles as text before the prompt. The empty line says who that is, such as **Write to docs**. If that agent waits for you, the dock shows what it asks. **Go to** takes you to its terminal. What you send to it is its answer, and carries no mentions.
+The Prompt (Primary+I) is at the bottom of the board, and grows with what you type. Its **To** line names where a prompt goes: to the agent you typed to or selected last, or to the terminals you pick there. Until you use one, that is the first agent on the board. Point at a name to see that terminal's screen. Click a name to send to another terminal in its place, **+ Add** to send to more, and × to take one off. The list shows the screen of the one that is highlighted; Up, Down, and Return pick there too. **Send** does what Primary+Return does. If you mention something from another worktree of the repository, the prompt goes to the agent that works there, if there is exactly one and you didn't pick a target yourself. An agent without easl's hooks gets the mentioned tiles as text before the prompt. If that agent waits for you, the dock shows what it asks. **Go to** takes you to its terminal. What you send to it is its answer, and carries no mentions.
 
 Your unsent Prompt and sent history are kept separately for each board, including mentions, when you quit. Press Up in an empty Prompt to recall what you sent to its target. If you leave different drafts in two windows, the last window to close keeps its draft and Up recalls the other one first. These drafts and prompts stay on this computer in the `prompts` folder beside `settings.json`, readable by you alone.
 
@@ -850,7 +850,7 @@ Add `--changes-only` to check live changes tiles over a local socket and a relay
 
 The replay also runs the viewer with `GPUI_X11_SCALE_FACTOR` set to 1, 1.25, 1.5, and 2. At each scale, every side of a titled tile must have an edge as many device pixels wide as GPUI's own 1 px border. A selected tile must have one ring as wide as GPUI's 2 px border on every side, and a selected shape a thin one around it. Selecting a tile must not move anything inside its ring. The arrow's own line, run from corner to corner, must end in a head. A five-point ink stroke must show its line at both ends and not along its bounds, and a one-point stroke must show a dot.
 
-To replay the Needs you drawer instead, add `--drawer`. The replay checks the highlighted ask's options, recommendation, note placeholder, and context at 960×660 and at 560 px wide. It clicks context chips to check that one for a tile that is gone does nothing and one for a tile centers it. It also checks keyboard navigation, ignored modifier chords, and host cancellations while the drawer is open. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`: browsing the drawer never writes. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
+To replay the Needs you drawer instead, add `--drawer`. The replay checks the highlighted ask's options, recommendation, note placeholder, and context at 960×690 and at 560 px wide. It clicks context chips to check that one for a tile that is gone does nothing and one for a tile centers it. It also checks keyboard navigation, ignored modifier chords, and host cancellations while the drawer is open. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`: browsing the drawer never writes. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
 
 Add `--switcher` to replay live board discovery and switching on a private `easld`, including camera restoration and a check that the viewer sends no writes. With beta shown, the filter `beta`, Ctrl+A, Ctrl+V of `alpha` while `xclip` is stopped, and Enter must leave the switcher open, its emptied filter listing every board, until the paste lands, then switch to alpha.
 
@@ -946,7 +946,7 @@ python3 tests/prove_x11.py --capture-set \
 
 If the viewer needs a shared library outside the system search path, set `EASL_CAPTURE_VIEWER_LIB_DIR` to the absolute directory that contains it. The command sets the loader path for the viewer only. Pass the viewer binary itself, not a launcher script, so the manifest hashes the executable under test.
 
-The command captures the 960×660 viewer window in authenticated Xvfb at 96 DPI, with software rendering. It saves these PNGs in order:
+The command captures the 960×690 viewer window in authenticated Xvfb at 96 DPI, with software rendering. It saves these PNGs in order:
 
 1. `01-fit.png`: The synthetic board fits the window.
 2. `02-detail.png`: The viewer zooms to 50% with tile text visible.

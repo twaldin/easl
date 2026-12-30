@@ -297,39 +297,65 @@ fn a_mention_goes_in_at_the_caret_and_out_again_and_leaves_the_draft_as_it_was()
     assert_eq!(c.text(), "Keep this text  ");
 }
 
-#[test]
-fn overflow_exposes_individual_mentions_and_removes_the_clicked_identity() {
+/// A bar with the keys, whose prompts go to `targets`.
+fn sending_to(targets: &[&str]) -> Composer {
     let mut c = board();
     c.open();
-    c.commit_text(None, "Keep my draft");
-    stage(&mut c, &["obj_note", "obj_left", "obj_right", "obj_extra"]);
-    fn shown(c: &Composer) -> Vec<&str> {
-        c.shown_chips().iter().map(|chip| chip.mention.tile()).collect()
-    }
-    assert_eq!(shown(&c), ["obj_note", "obj_left", "obj_right"]);
-    c.toggle_chip_overflow();
-    assert_eq!(shown(&c), ["obj_extra"]);
-
-    let clicked = c.shown_chips()[0].order;
-    c.remove_mention(0);
-    assert_eq!(shown(&c), ["obj_left", "obj_right", "obj_extra"]);
-    c.remove_shown_chip(clicked);
-    assert_eq!(shown(&c), ["obj_left", "obj_right"]);
-    assert!(c.text().starts_with("Keep my draft"));
+    c.set_targets(targets);
+    c
 }
 
 #[test]
-fn switching_boards_closes_the_open_chip_overflow_without_losing_mentions() {
-    let mut c = board();
-    stage(&mut c, &["obj_note", "obj_left", "obj_right", "obj_extra"]);
-    c.toggle_chip_overflow();
-    assert_eq!(c.shown_chips()[0].mention.tile(), "obj_extra");
+fn the_list_steps_to_its_ends_and_adds_a_terminal_without_closing() {
+    let mut c = sending_to(&["obj_omp"]);
+    c.list_targets(None);
+    assert_eq!(c.previewed(), Some("obj_shell"), "the first one that is no target yet");
+    c.press(&key("down"));
+    assert_eq!(c.previewed(), Some("obj_shell"));
+    c.press(&key("enter"));
+    assert_eq!(c.targets(), ["obj_omp", "obj_shell"]);
+    c.press(&key("up"));
+    c.press(&key("up"));
+    assert_eq!(c.previewed(), Some("obj_omp"));
+    c.press(&key("enter"));
+    assert_eq!(c.targets(), ["obj_shell"]);
+}
 
-    c.switch_scope("brd_other", "/repo", None);
-    c.switch_scope("brd_desk", "/repo", None);
-    assert_eq!(c.shown_chips()[0].mention.tile(), "obj_note");
-    c.toggle_chip_overflow();
-    assert_eq!(c.shown_chips()[0].mention.tile(), "obj_extra");
+#[test]
+fn the_last_target_stays() {
+    let mut c = sending_to(&["obj_omp"]);
+    c.list_targets(None);
+    c.pick_target("obj_omp");
+    assert_eq!(c.targets(), ["obj_omp"]);
+}
+
+#[test]
+fn a_target_is_replaced_in_its_place_and_never_twice() {
+    let mut c = sending_to(&["obj_omp"]);
+    c.list_targets(Some("obj_omp"));
+    c.press(&key("down"));
+    c.press(&key("enter"));
+    assert_eq!(c.targets(), ["obj_shell"]);
+    assert_eq!(c.previewed(), None, "the list closes");
+
+    let mut c = sending_to(&["obj_omp", "obj_shell"]);
+    c.list_targets(Some("obj_omp"));
+    c.pick_target("obj_shell");
+    assert_eq!(c.targets(), ["obj_shell"]);
+}
+
+#[test]
+fn the_list_closes_on_escape_or_another_key_and_the_bar_keeps_the_keys() {
+    let mut c = sending_to(&["obj_omp"]);
+    c.list_targets(None);
+    assert!(matches!(c.press(&key("escape")), Pressed::Handled));
+    assert!(c.focused() && c.previewed().is_none());
+    c.list_targets(None);
+    c.press(&key("left"));
+    assert!(c.focused() && c.previewed().is_none());
+    c.list_targets(None);
+    c.list_targets(None);
+    assert_eq!(c.previewed(), None, "the same click again closes it");
 }
 
 #[test]
@@ -663,11 +689,11 @@ fn a_closed_bar_names_where_a_mention_goes_also_after_a_look_at_another_board() 
     composer.sync_scene(&desk, None, None);
     assert_eq!(composer.toggle_mention(super::whole(desk.object("obj_note").unwrap())), Ok(true));
     composer.name_targets(&desk, Some("obj_note"));
-    assert_eq!(composer.target_label(), "omp");
+    assert_eq!(composer.targets(), ["obj_omp"]);
     composer.terminal_focused("obj_docs", true);
     composer.sync_scene(&scene("brd_other"), None, None);
     composer.sync_scene(&desk, None, None);
-    assert_eq!(composer.target_label(), "Terminal");
+    assert_eq!(composer.targets(), ["obj_docs"]);
 }
 
 #[test]

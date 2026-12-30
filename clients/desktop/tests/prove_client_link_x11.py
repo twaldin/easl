@@ -20,7 +20,7 @@ from PIL import Image
 
 from prove_m14_x11 import FAKE_SSH, TARGET
 from prove_x11 import (
-    SIGNALS, THEME, Window, dock_span, interrupts, isolate, load_factor, owned_terminal_board, quiet, record, require, rpc, sha256,
+    SIGNALS, THEME, Window, dock_span, interrupts, isolate, load_factor, owned_terminal_board, prompt_dock_top, quiet, record, require, rpc, sha256,
     software_display, until,
 )
 
@@ -356,11 +356,12 @@ def dock(proof, note, claude, toy):
             quiet(proof.window.process)
             image = proof.window.capture()
             footer = next(y for y in range(image.height - 2, 0, -1) if image.getpixel((2, y)) != image.getpixel((2, image.height - 2)))
-            # The target is at the left of the Prompt's last line.
-            proof.window.xdo("mousemove", "--window", proof.window.id, dock_span(image.width)[0] + 40, footer - 31, "click", 1)
+            # The target is at the left of the Prompt's first line. The next terminal takes its place.
+            top = prompt_dock_top(image, footer)
+            proof.window.xdo("mousemove", "--window", proof.window.id, dock_span(image.width)[0] + 60, top + 17, "click", 1)
             quiet(proof.window.process)
             proof.shot("dock-targets")
-            proof.key("space", "Down", "space", "Return")
+            proof.key("Down", "Return")
             proof.view(promptTarget=id)
         proof.type(f"Read this, {name}")
         proof.shot(f"dock-{name}-ready")

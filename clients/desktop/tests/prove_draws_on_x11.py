@@ -60,6 +60,10 @@ class Moving(Browsing):
         bounds = tuple(map(round, (x + 2, y + 1, x + at["w"] * zoom - 2, y + TILE_HEADER * zoom)))
         return center(bounds), bounds
 
+    def canvas(self):
+        """The window without its footer, beside which OCR can miss a tile's notice."""
+        return 0, 0, self.window.width, self.window.canvas_height
+
     def reads(self, what, *wanted, crop=None):
         """Waits until the window, or its part `crop`, says all of `wanted`; returns where each line is."""
         def check():
@@ -105,7 +109,7 @@ class Moving(Browsing):
 
     def press_help(self, label):
         """Presses the button of a tile's notice."""
-        lines = self.reads(f"the button {label}", label)
+        lines = self.reads(f"the button {label}", label, crop=self.canvas())
         left, top, right, bottom = next(bounds for line, bounds in lines.items() if label in line)
         # Buttons beside each other read as one line.
         line = next(line for line in lines if label in line)
@@ -254,7 +258,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
         proof.leave()
         proof.key("ctrl+z")
         proof.drawn_by(tile, studio, "/")
-        proof.reads("the machine is away", f"{FAR} offline", "Retry", "Draw Here")
+        proof.reads("the machine is away", f"{FAR} offline", "Retry", "Draw Here", crop=proof.canvas())
         proof.shot("offline")
         proof.press_help("Draw Here")
         proof.drawn_by(tile, here, "/")
@@ -269,7 +273,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
         try:
             proof.menu(tile, FAR)
             proof.drawn_by(tile, studio, "/")
-            proof.reads("no answer", f"{FAR} does not answer", "Retry", "Draw Here")
+            proof.reads("no answer", f"{FAR} does not answer", "Retry", "Draw Here", crop=proof.canvas())
             proof.shot("no-answer")
             proof.press_help("Draw Here")
             proof.drawn_by(tile, here, "/")
