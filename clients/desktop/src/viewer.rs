@@ -5478,6 +5478,7 @@ impl Viewer {
         let mut children: Vec<AnyElement> = Vec::with_capacity(candidates.len() + ink.len());
         let mut choices = Vec::new();
         let far = zoom < BODY_ZOOM && self.picture.is_none();
+        let mut browser_pixels = viewport.w * viewport.h;
         self.miniatures.begin((self.link, board.epoch), zoom, |id| index.object(&board.objects, id).is_some(), |image| {
             drop(window.drop_image(image));
         });
@@ -5598,15 +5599,23 @@ impl Viewer {
                 } else {
                     (true, self.miniatures.shows_itself(object))
                 };
-                // One that never came has no picture to go by either.
-                let comes = || stale || version.is_some() || self.browsers.last(object).is_none();
-                if !itself && object.kind == Kind::Browser && comes()
-                    // The first picture is mostly of an empty page.
+                // A browser makes its first picture even if its tile can already draw its own chrome.
+                if far && object.kind == Kind::Browser
+                    && (stale || version.is_some() || self.browsers.last(object).is_none())
                     && self.miniatures.visits(object, version.is_some() && !self.browsers.page(object).is_some_and(|page| page.loading))
                 {
-                    let whole = Frame { w: object.frame.w * BODY_ZOOM, h: object.frame.h * BODY_ZOOM, ..frame };
-                    let body = browser_tiles::local_body(whole, BODY_ZOOM);
-                    browsers.push((object, browser_tiles::Look::of(object, [whole, body], BODY_ZOOM, scale)));
+                    // Prepare a readable frame without restarting the capture on zoom. Spend at most
+                    // one screen of extra pixels, only for pages this viewer draws.
+                    let area = object.frame.w * object.frame.h;
+                    let at = if area <= browser_pixels && self.browsers.draws(object) {
+                        browser_pixels -= area;
+                        1.
+                    } else {
+                        BODY_ZOOM
+                    };
+                    let whole = Frame { w: object.frame.w * at, h: object.frame.h * at, ..frame };
+                    let body = browser_tiles::local_body(whole, at);
+                    browsers.push((object, browser_tiles::Look::of(object, [whole, body], at, scale)));
                     self.browsers.draw_on(object);
                 }
                 // A page that is not open has nothing newer to show than the picture there is.
@@ -5721,7 +5730,7 @@ impl Viewer {
                 } else if let Some(instead) = instead {
                     files_in_view |= object.kind == Kind::Image || object.live_code_source || self.notes.files(&object.id).next().is_some();
                     match object.kind {
-                        Kind::Browser => if let Some(body) = browser_tiles::body(frame, zoom) {
+                        Kind::Browser if !far => if let Some(body) = browser_tiles::body(frame, zoom) {
                             browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
                         },
                         Kind::Changes => {
@@ -5753,7 +5762,9 @@ impl Viewer {
                 && let Some(body) = browser_tiles::body(frame, zoom)
                 && viewport.intersects(body)
             {
-                browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
+                if !far {
+                    browsers.push((object, browser_tiles::Look::of(object, [frame, body], zoom, scale)));
+                }
                 let body = browser_tiles::local_body(frame, zoom);
                 if (!self.browsers.comes(object) || self.browsers.last(object).is_some())
                     && let Some(painted) = self.browsers.paint(object, body, strip, body_corner(zoom))

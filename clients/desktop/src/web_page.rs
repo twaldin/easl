@@ -1723,8 +1723,9 @@ async fn run(
             Step::Laid => None,
             Step::Settled => Some(Told::Ready { failed: false }),
         };
-        // Someone who waits for the page gets it as soon as it is there, though it may not have settled.
-        let told = told.or_else(|| (!ready && laid && video.is_none() && early.waits(left)).then_some(Told::Ready { failed: false }));
+        // With no still to show, draw as soon as the page has laid out. Input still waits for a painted page.
+        let waits = before.is_none() && left <= 0. || early.waits(left);
+        let told = told.or_else(|| (!ready && laid && video.is_none() && waits).then_some(Told::Ready { failed: false }));
         match told {
             Some(Told::Ready { failed: true }) => return Err(Fault::Refused(NO_VIDEO.into())),
             Some(Told::Ready { .. }) if !ready => {
