@@ -402,6 +402,8 @@ mod tests {
         for modes in [LEGACY, KeyModes { kitty: 7, ..LEGACY }] {
             assert_eq!(encode(&key("c", "с"), false, Press::Down, modes).unwrap(), "с".as_bytes());
             assert_eq!(encode(&key("eacute", "é"), false, Press::Down, modes).unwrap(), "é".as_bytes());
+            // Dictation and text expanders send words at once.
+            assert_eq!(encode(&key("hi, zoë", "Hi, Zoë"), false, Press::Down, modes).unwrap(), "Hi, Zoë".as_bytes());
         }
         let release = encode(&key("c", "с"), false, Press::Up, KeyModes { kitty: 7, ..LEGACY });
         assert_eq!(release.unwrap(), b"\x1b[1089::99;1:3u");
