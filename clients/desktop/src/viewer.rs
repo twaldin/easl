@@ -5409,7 +5409,7 @@ impl Viewer {
                 }
                 _ => message("Opening board…", "", false),
             };
-            let place = div().absolute().inset_y_0().left(pixels(viewport.x)).w(pixels(viewport.w));
+            let place = div().absolute().top_0().bottom_0().left(pixels(viewport.x)).w(pixels(viewport.w));
             return (scene.bg(rgb(BOARD)).child(place.flex().items_center().justify_center().child(notice)), String::new());
         };
         let plain = self.picture.as_ref().is_some_and(|picture| picture.plain);
