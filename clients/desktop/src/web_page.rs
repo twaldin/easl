@@ -1923,15 +1923,25 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
             break;
         }
         let first = !std::mem::replace(&mut drawn, true);
-        if first {
+        let primed = if first {
             let moves = session.object.lock().unwrap().moves();
             session.act(Act::Drawn { moves });
+            !moves && session.video.is_none()
+        } else {
+            false
+        };
+        if primed {
+            // A static page can have its first frame ready long before its tile paints it.
+            // Release Chrome's initial frame without counting it as seen by the user.
+            acknowledge(id);
         }
         if done.recv().await == Ok(true) {
             session.seen.store(true, Ordering::SeqCst);
         }
         session.alone(PACE).await;
-        acknowledge(id);
+        if !primed {
+            acknowledge(id);
+        }
         if first {
             session.page.prepare();
         }
