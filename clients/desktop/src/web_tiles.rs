@@ -1054,9 +1054,10 @@ impl Viewer {
         let Some(object) = object.filter(|object| object.problem().is_none() && self.browsers.uses_local(ticket)) else { return false };
         let overview = self.camera.zoom() < BODY_ZOOM && !live.video
             && object.drawable_frame().is_some_and(|frame| self.camera.screen_frame(frame).intersects(viewport));
-        let shown = self.page_body(object).is_some_and(|body| body.intersects(viewport)) || overview && live.moves.is_none();
-        // Let changing pages expire so their overview pictures can be renewed.
-        let stays = shown || overview && live.moves == Some(false);
+        let reading = self.page_body(object).is_some_and(|body| body.intersects(viewport));
+        let shown = reading || overview && live.moves.is_none();
+        // Only a finished, static page stays in the overview. Other pages expire as usual.
+        let stays = reading || overview && live.moves == Some(false);
         let (rev, size, zoom) = (object.rev, body_size(object), object.content_zoom);
         // A film's frames would take too long.
         let density = if live.video { display } else { tier(size, self.web.view.1 * display).max(display) };
@@ -1152,6 +1153,7 @@ impl Viewer {
                 break;
             }
             if !self.room_for(Some(away), viewport) || !self.open_page(&id, window, cx) {
+                self.web.overview = None;
                 break;
             }
             started += 1;
@@ -1908,12 +1910,25 @@ mod tests {
                 viewer.camera.zoom_to(0.25, [0.; 2]);
                 let viewport = Frame { x: -400., y: -300., w: 800., h: 600. };
                 let place = viewer.web.place.clone().unwrap();
-                for (ticket, id) in [(100, "obj_old_a"), (101, "obj_old_b")] {
-                    viewer.web.live.push(Live { id: id.into(), shown: false, ..live(ticket, place.clone(), [400., 300.]) });
+                for slot in 0..PAGES {
+                    let id = match slot {
+                        0 => "obj_old_a".into(),
+                        1 => "obj_old_b".into(),
+                        _ => format!("obj_old_{slot}"),
+                    };
+                    viewer.web.live.push(Live {
+                        id, used: true, shown: false, ..live(100 + slot as u64, place.clone(), [400., 300.])
+                    });
                 }
 
                 let object = viewer.scene.as_ref().unwrap().object("obj_first").unwrap();
-                viewer.web.keep("obj_first", body_size(object), Some(1.), drawn(8, 1), |_| ());
+                let size = body_size(object);
+                viewer.web.entries.entry("obj_first".into()).or_default();
+                viewer.web.keep("obj_first", size, Some(1.), drawn(8, 1), |_| ());
+                assert!(viewer.web.entries["obj_first"].still.is_some());
+                viewer.warm_pages(viewport, window, cx);
+                assert!(viewer.running("obj_first").is_none(), "warming evicted a page the user is using");
+                viewer.web.live.truncate(2);
                 viewer.warm_pages(viewport, window, cx);
                 let page = viewer.running("obj_first").expect("a still kept the nearest page from starting");
                 let ticket = page.ticket;
@@ -1923,6 +1938,8 @@ mod tests {
                 let display = window.scale_factor().into();
                 assert!(viewer.follow_page(ticket, viewport, display, cx));
                 assert!(viewer.running("obj_first").unwrap().shown, "the saved still hid the live page before it could paint");
+                viewer.running("obj_first").unwrap().last = Instant::now() - LOOKED - Duration::from_secs(1);
+                assert!(!viewer.follow_page(ticket, viewport, display, cx), "a stalled page never freed its preparation slot");
                 viewer.web_act(ticket, Act::Drawn { moves: false }, window, cx);
                 viewer.running("obj_first").unwrap().last = Instant::now() - LOOKED - Duration::from_secs(1);
                 assert!(viewer.follow_page(ticket, viewport, display, cx), "a visible static page expired in the overview");
