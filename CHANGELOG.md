@@ -2,6 +2,16 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.13
+
+Tiles are easier to tell apart, and what you can do with them shows without hunting for it.
+
+**Better**
+- Title bars stand out from their tiles, and tiles from the board, in every theme.
+- The × of a tile is always in its title bar, not only while the pointer is there.
+- The head of a table in a note has a band of its own.
+- Settings shows a scrollbar where there is more to see, and every shortcut has its **Record** button in view.
+
 ## desktop-v0.3.12
 
 **Fixed**

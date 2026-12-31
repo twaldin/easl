@@ -1968,8 +1968,8 @@ pub(super) fn last_top(rows: &[Row], visible: usize) -> usize {
     if total > visible { total + note_style::TOP as usize - visible } else { 0 }
 }
 
-/// What is drawn behind `rows`, or beside them, over more than one: the band of a block of code, and the
-/// bars of a quotation. Each with its color and corners.
+/// What is drawn behind `rows`, or beside them, over more than one: the band of a block of code or of the
+/// head of a table, and the bars of a quotation. Each with its color and corners.
 fn bands(rows: &[Row]) -> Vec<(Frame, u32, f32)> {
     let mut bands: Vec<(Frame, u32, f32)> = Vec::new();
     for level in 0..3 {
@@ -1977,6 +1977,14 @@ fn bands(rows: &[Row]) -> Vec<(Frame, u32, f32)> {
             let (top, end) = (run[0].slots.start as f64, run[run.len() - 1].slots.end as f64);
             let x = f64::from(note_style::QUOTE * level) + 2.;
             bands.push((Frame { x, y: top, w: 3., h: end - top }, OUTLINE, 1.5));
+        }
+    }
+    for row in rows {
+        if let Art::Table { cells, header: true } = &row.art
+            && let Some(cell) = cells.last()
+        {
+            let (x, w) = (f64::from(row.inset.quote + row.inset.list), f64::from(cell.left + cell.width + note_style::TABLE_INSET));
+            bands.push((Frame { x, y: row.slots.start as f64, w, h: row.slots.len() as f64 }, RAISED, 3.));
         }
     }
     let code = |row: &Row| row.kind == NoteKind::Code && matches!(row.art, Art::Text | Art::Caption { .. } | Art::Line(_));

@@ -54,7 +54,7 @@ class Menus(Replay):
         """The menu whose first or last corner is at the pointer, from its right border inward."""
         x, y = at
         for dx, dy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
-            corner = (x + dx * 6, y + dy * 5)
+            corner = (x + dx * 7, y + dy * 6)
             if not (0 <= corner[0] < image.width and 0 <= corner[1] < image.height):
                 continue
             ends = []

@@ -11,7 +11,7 @@ use super::kept_tiles::Kept;
 use super::miniature::{Pen, Shot, Sketch, Small, TitleBar, Type, whole};
 use super::note_tiles::NoteTiles;
 use super::terminal_view::Terminals;
-use super::tile_frame::{GAP, LEFT, RIGHT};
+use super::tile_frame::{GAP, LEFT, end};
 use super::web_tiles::{self, WebTiles};
 use super::{
     BODY_ZOOM, CardText, ChromeTextSize, DETAIL, IMAGE_CAPTION, PREVIEW_GAP, PREVIEW_LINE, TILE_HEADER, TILE_TITLE,
@@ -107,6 +107,7 @@ pub(super) struct Bar<'a> {
     pub(super) place: Option<&'a str>,
     /// The content zoom, unless that is 100%.
     pub(super) percent: Option<u32>,
+    pub(super) cross: bool,
 }
 
 /// What a title bar says of a page that the machine `host` draws.
@@ -135,7 +136,7 @@ impl Bar<'_> {
         if let Some((says, color)) = self.says.clone().filter(|(says, _)| !says.is_empty()) {
             words.push((says, Type { color, ..detail }, None));
         } else {
-            let sides = f64::from(LEFT + RIGHT + 14. + GAP) + 2. + kept + snapshot.as_ref().map_or(0., |label| 8. + pen.width(label, detail));
+            let sides = f64::from(LEFT + end(self.cross) + 14. + GAP) + 2. + kept + snapshot.as_ref().map_or(0., |label| 8. + pen.width(label, detail));
             let space = object.frame.w - sides;
             words.extend(snapshot.map(|label| (label, detail, None)));
             if let Some(author) = self.author.filter(|_| space >= 160.) {
@@ -145,7 +146,7 @@ impl Bar<'_> {
             }
         }
         let natural = [TILE_TITLE, DETAIL].map(|size| f64::from(f32::from(chrome.px(size))));
-        pen.bar(TitleBar { mark: self.mark, title, level, natural, words });
+        pen.bar(TitleBar { mark: self.mark, title, level, natural, words, cross: self.cross });
     }
 }
 
