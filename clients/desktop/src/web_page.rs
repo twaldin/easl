@@ -280,8 +280,8 @@ pub(super) enum Act {
     /// A file under `root`, at a line, or as it was at `reference`.
     Open { path: String, root: String, line: usize, reference: Option<CodeRef>, reply: Sender<Reply> },
     Label(Option<SharedString>),
-    /// The tile shows the page itself now.
-    Drawn,
+    /// The first live frame, and whether the page can change without input.
+    Drawn { moves: bool },
 }
 
 pub(super) enum Control {
@@ -1909,11 +1909,12 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
         if output.send(Output::Picture(picture)).await.is_err() {
             break;
         }
+        if !std::mem::replace(&mut drawn, true) {
+            let moves = session.object.lock().unwrap().moves();
+            session.act(Act::Drawn { moves });
+        }
         if done.recv().await == Ok(true) {
             session.seen.store(true, Ordering::SeqCst);
-        }
-        if !std::mem::replace(&mut drawn, true) {
-            session.act(Act::Drawn);
         }
         session.alone(PACE).await;
         acknowledge(id);
