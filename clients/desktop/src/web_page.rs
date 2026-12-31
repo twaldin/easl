@@ -1745,7 +1745,6 @@ async fn run(
             Some(Told::Ready { .. }) if !ready => {
                 ready = true;
                 session.act(Act::Label(None));
-                page.prepare();
                 if video.is_none() && !session.seen.load(Ordering::SeqCst)
                     && let Some((before, at)) = before.as_ref().zip(early.press())
                 {
@@ -1923,7 +1922,8 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
         if output.send(Output::Picture(picture)).await.is_err() {
             break;
         }
-        if !std::mem::replace(&mut drawn, true) {
+        let first = !std::mem::replace(&mut drawn, true);
+        if first {
             let moves = session.object.lock().unwrap().moves();
             session.act(Act::Drawn { moves });
         }
@@ -1932,6 +1932,9 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
         }
         session.alone(PACE).await;
         acknowledge(id);
+        if first {
+            session.page.prepare();
+        }
         if !session.is_alone() {
             hurried = 0;
             continue;

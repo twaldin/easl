@@ -444,17 +444,19 @@ impl WebTiles {
         Some(Art::Local(image, label))
     }
 
-    /// Refresh a cached HTML preview even after its overview miniature is ready.
+    /// Queue missing or stale HTML previews without waiting for the overview's miniature painter.
     pub(super) fn passes(&mut self, object: &BoardObject, overview: Option<f32>) {
-        let draws = self.draws();
-        let Some(entry) = self.entries.get_mut(&object.id) else { return };
-        entry.passed = self.frame;
         if let Some(display) = overview
-            && draws && object.kind == Kind::Html && entry.seen != self.frame
-            && entry.still.as_ref().is_some_and(|still| entry.again || entry.rev < object.rev
-                || still.scale.is_some_and(|scale| scale < still_scale(object, body_size(object), 0., display) - 0.01))
+            && self.draws() && object.kind == Kind::Html
+            && self.entries.get(&object.id).is_none_or(|entry| entry.seen != self.frame
+                && (entry.still.is_none() || entry.again || entry.rev < object.rev
+                    || entry.still.as_ref().and_then(|still| still.scale)
+                        .is_some_and(|scale| scale < still_scale(object, body_size(object), 0., display) - 0.01)))
         {
             self.observe(object, BODY_ZOOM * f64::from(display), display, true);
+        }
+        if let Some(entry) = self.entries.get_mut(&object.id) {
+            entry.passed = self.frame;
         }
     }
 
@@ -763,7 +765,9 @@ impl WebTiles {
     fn keep(&mut self, id: &str, size: [f64; 2], scale: Option<f64>, drawn: Drawn, mut gone: impl FnMut(Arc<RenderImage>)) {
         let room = self.room(id);
         let Some(entry) = self.entries.get_mut(id) else { return };
-        if drawn.whole && (entry.still.is_none() || entry.again || entry.half || entry.failed || entry.tries > 0) {
+        if drawn.whole && (entry.rev != drawn.rev || entry.size != size || entry.still.is_none() || entry.again
+            || entry.half || entry.failed || entry.tries > 0 || entry.label.is_some() && drawn.label.is_none())
+        {
             self.overview = None;
         }
         (entry.size, entry.memory, entry.label, entry.again) = (size, drawn.memory, drawn.label, false);
@@ -1085,7 +1089,12 @@ impl Viewer {
         let overview = self.camera.zoom() < BODY_ZOOM && !live.video
             && object.drawable_frame().is_some_and(|frame| self.camera.screen_frame(frame).intersects(viewport));
         let reading = self.page_body(object).is_some_and(|body| body.intersects(viewport));
-        let shown = reading || overview && live.moves.is_none();
+        // Don't hide the static page under the pointer between its first frame and the zoom that uses it.
+        let shown = reading || overview && match live.moves {
+            None => true,
+            Some(false) => live.pointed || self.web.hovers(&live.id),
+            Some(true) => false,
+        };
         // Only a finished, static page stays in the overview. Other pages expire as usual.
         let stays = reading || overview && live.moves == Some(false);
         let (rev, size, zoom) = (object.rev, body_size(object), object.content_zoom);
@@ -2038,9 +2047,12 @@ mod tests {
                 assert!(viewer.follow_page(ticket, viewport, display, cx), "a visible static page expired in the overview");
                 assert!(!viewer.running("obj_first").unwrap().shown, "the overview kept rendering after the first live frame");
 
+                viewer.web.hover = Some(("obj_first".into(), None));
+                assert!(viewer.follow_page(ticket, viewport, display, cx));
+                assert!(viewer.running("obj_first").unwrap().shown, "the zoom target was hidden before the user could zoom to it");
+
                 viewer.running("obj_first").unwrap().last = Instant::now() - LOOKED - Duration::from_secs(1);
                 viewer.web_act(ticket, Act::Drawn { moves: true }, window, cx);
-                viewer.web.hover = Some(("obj_first".into(), None));
                 assert!(!viewer.follow_page(ticket, viewport, display, cx), "a changing page never gets a new overview picture");
                 viewer.end_page(ticket);
                 viewer.warm_pages(viewport, window, cx);
