@@ -1644,10 +1644,10 @@ mod tests {
     fn an_overview_html_picture_is_already_sharp_at_reading_size() {
         let mut tiles = WebTiles::default();
         visit(&mut tiles, "a", "one");
-        let object: BoardObject = serde_json::from_value(json!({
+        let object: BoardObject = serde_json::from_str(r#"{
             "id":"obj_page", "type":"html", "rev":1, "z":0,
-            "frame":{"x":0, "y":0, "w":400, "h":300}, "props":{"html":"Hi"},
-        })).unwrap();
+            "frame":{"x":0, "y":0, "w":400, "h":300}, "props":{"html":"Hi"}
+        }"#).unwrap();
         tiles.keep(&object.id, body_size(&object), Some(0.5), drawn(32, 1), |_| ());
         tiles.entries.get_mut(&object.id).unwrap().again = true;
         for _ in 0..2 {
