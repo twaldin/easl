@@ -5601,7 +5601,7 @@ impl Viewer {
                 };
                 // A browser makes its first picture even if its tile can already draw its own chrome.
                 if far && object.kind == Kind::Browser
-                    && (stale || version.is_some() || self.browsers.last(object).is_none())
+                    && (stale || version.is_some() || self.browsers.last(object).is_none() || self.browsers.visiting(object))
                     && self.miniatures.visits(object, version.is_some() && !self.browsers.page(object).is_some_and(|page| page.loading))
                 {
                     // Prepare a readable frame without restarting the capture on zoom. Spend at most

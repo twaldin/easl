@@ -374,6 +374,24 @@ pub(super) fn page_size(frame: Frame, content: f64) -> [f64; 2] {
     [body.w, body.h].map(|side| (side / content).round().max(1.))
 }
 
+/// Chrome can pad a uniform blank frame with transparent pixels while sizing the page.
+fn undrawn(image: &RenderImage) -> bool {
+    let Some(bytes) = image.as_bytes(0) else { return true };
+    let pixels = bytes.as_chunks::<4>().0;
+    let (Some(blank), Some(beside)) = (pixels.first(), pixels.last()) else { return true };
+    if beside != &[0; 4] || blank == beside {
+        return pixels.iter().all(|pixel| pixel == blank);
+    }
+    let width = image.size(0).width.0 as usize;
+    let rows = pixels.chunks_exact(width);
+    let across = pixels.iter().take(width).take_while(|pixel| *pixel == blank).count();
+    let down = rows.clone().take_while(|row| row[0] == *blank).count();
+    rows.enumerate().all(|(y, row)| {
+        let (page, rest) = row.split_at(if y < down { across } else { 0 });
+        page.iter().all(|pixel| pixel == blank) && rest.iter().all(|pixel| pixel == beside)
+    })
+}
+
 fn stretch(object: &BoardObject, picture: &Picture) -> f32 {
     let now = if object.kind == Kind::Browser {
         page_size(object.frame, object.content_zoom)
@@ -509,6 +527,11 @@ impl Browsers {
     /// machine drew it says nothing of it now: a tile that said so would have its page start over and over.
     fn gave_up(&self, object: &BoardObject) -> bool {
         self.failed.get(&object.id).is_some_and(|(drawer, _)| *drawer == object.drawing_machine)
+    }
+
+    /// Whether an overview visit has opened a page but its live picture hasn't arrived yet.
+    pub(super) fn visiting(&self, object: &BoardObject) -> bool {
+        self.jobs.iter().flatten().any(|job| job.shows(object) && job.active() && job.picture.is_none())
     }
 
     /// Whether the page of `object` is on its way and has shown nothing before.
@@ -1577,7 +1600,7 @@ impl Viewer {
             return;
         }
         if last.is_some() {
-            let empty = super::web_page::empty(&picture.image);
+            let empty = undrawn(&picture.image);
             // The page draws on meanwhile.
             let _ = picture.painted.try_send(true);
             // Nothing more comes of one that did not load.
@@ -2779,12 +2802,11 @@ pub(crate) mod tests {
                 let shown = |viewer: &Viewer| {
                     viewer.browsers.still(&object).or_else(|| Some(&viewer.browsers.last(&object)?.image)).expect("the tile is empty").clone()
                 };
-                let mut draws = |viewer: &mut Viewer, words: bool| {
-                    let pixels = image::RgbaImage::from_fn(8, 8, |x, _| image::Rgba([if words && x == 1 { 0 } else { 255 }; 4]));
+                let drawn = |dark: fn(u32, u32) -> bool, color: [u8; 4]| {
+                    let pixels = image::RgbaImage::from_fn(8, 8, |x, y| image::Rgba(if dark(x, y) { color } else { [255; 4] }));
                     let image = Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]));
                     let (painted, seen) = channel::bounded(1);
-                    viewer.browser_output(0, Output::Picture(Picture { image: image.clone(), size: [8.; 2], painted }), window, cx);
-                    (image, seen)
+                    (image.clone(), Output::Picture(Picture { image, size: [8.; 2], painted }), seen)
                 };
                 let last = shown(viewer);
                 // The tile was out of view.
@@ -2792,10 +2814,22 @@ pub(crate) mod tests {
                 let job = jobs[0].as_mut().unwrap();
                 aside.push((job.board, job.id.clone(), job.picture.take().unwrap()));
                 job.page.loading = true;
-                let (_, seen) = draws(viewer, false);
+                let (_, picture, seen) = drawn(|_, _| false, [0; 4]);
+                viewer.browser_output(0, picture, window, cx);
                 assert!(Arc::ptr_eq(&shown(viewer), &last), "an empty page is a flash");
                 assert_eq!(seen.try_recv(), Ok(true), "the page would draw no more");
-                let (page, _) = draws(viewer, true);
+                // Chrome can draw the blank page of a smaller window after the page has loaded.
+                viewer.browser_output(0, Output::Page(PageState::default()), window, cx);
+                let smaller: [fn(u32, u32) -> bool; 2] = [|_, y| y > 5, |x, y| x > 3 || y > 5];
+                for beside in smaller {
+                    let (_, picture, seen) = drawn(beside, [0; 4]);
+                    viewer.browser_output(0, picture, window, cx);
+                    assert!(Arc::ptr_eq(&shown(viewer), &last), "a loaded page that has drawn nothing is a flash");
+                    assert_eq!(seen.try_recv(), Ok(true), "the page would draw no more");
+                }
+                viewer.browser_output(0, Output::Page(PageState { loading: true, ..Default::default() }), window, cx);
+                let (page, picture, _seen) = drawn(|_, y| y > 5, [0, 0, 0, 255]);
+                viewer.browser_output(0, picture, window, cx);
                 assert!(Arc::ptr_eq(&shown(viewer), &last));
                 viewer.browser_output(0, Output::Page(PageState::default()), window, cx);
                 assert!(Arc::ptr_eq(&shown(viewer), &page) && viewer.browsers.last.is_empty());

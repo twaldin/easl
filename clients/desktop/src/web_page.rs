@@ -1745,7 +1745,6 @@ async fn run(
             Some(Told::Ready { .. }) if !ready => {
                 ready = true;
                 session.act(Act::Label(None));
-                page.prepare();
                 if video.is_none() && !session.seen.load(Ordering::SeqCst)
                     && let Some((before, at)) = before.as_ref().zip(early.press())
                 {
@@ -1757,6 +1756,7 @@ async fn run(
                 }
                 session.casting.store(true, Ordering::SeqCst);
                 session.reshape(&session.object.lock().unwrap());
+                page.prepare();
                 if let Some(autoplay) = video {
                     // The click that opened a video plays it, and is not one on its controls.
                     let mouse = |input: &Input| matches!(input, Input::Event(event) if event["kind"] == "mouse");
