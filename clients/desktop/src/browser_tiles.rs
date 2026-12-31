@@ -571,9 +571,6 @@ impl Browsers {
                 job.set_aside(&mut self.last, window);
             }
         }
-        if reshaped {
-            self.reshape(cx);
-        }
         let dialog = self.prune_dialogs();
         self.let_go();
         for &(object, look) in visible.iter().rev() {
@@ -590,9 +587,13 @@ impl Browsers {
             }
             if own {
                 self.draw(slot, object, look.shape, window, cx);
+                reshaped |= self.jobs[slot].as_ref().is_some_and(|job| job.told != job.shape);
             } else if self.make_room(object, selected, window) {
                 self.start(slot, board, object, look.scale, window, cx);
             }
+        }
+        if reshaped {
+            self.reshape(cx);
         }
         for (object, _) in visible.iter().filter(|(object, _)| self.still(object).is_none() && self.last(object).is_none()) {
             let Some(reading) = self.store.recall(self.board, &object.id) else { continue };
@@ -694,14 +695,16 @@ impl Browsers {
         let (Some(host), Some(board), Some(tile)) = (self.host.clone(), self.place.clone(), Tile::of(object)) else { return };
         let id = object.id.clone();
         let Opening { input, sender, output, shown, finish, .. } = self.occupy(slot, object);
+        // In the midst of a zoom in it is sharp for where that ends, and for where it is once the zoom rests.
+        let first = Shape { density: shape.density.max(object.content_zoom * f64::from(window.scale_factor())), ..shape };
         let job = self.jobs[slot].as_mut().unwrap();
-        (job.shape, job.told) = (Some(shape), Some(shape));
+        (job.shape, job.told) = (Some(shape), Some(first));
         job.page.url = Some(tile.url.clone()).filter(|url| !url.is_empty());
         let (trouble, troubles) = channel::bounded(1);
         cx.background_executor().spawn({
             let id = id.clone();
             async move {
-                if let Err(failure) = host.show((board, id), tile, shape, input, sender, output.clone()).await {
+                if let Err(failure) = host.show((board, id), tile, first, input, sender, output.clone()).await {
                     let _ = trouble.try_send(failure.message);
                 }
                 output.close();
