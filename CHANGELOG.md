@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.12
+
+**Fixed**
+- On reopened boards, drawing old HTML previews no longer takes priority over the page you're about to use.
+
 ## desktop-v0.3.11
 
 **Fixed**
