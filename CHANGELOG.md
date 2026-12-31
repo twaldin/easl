@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.11
+
+**Fixed**
+- Zooming into an HTML tile away from the middle prepares that page for the first click. Nearby HTML tiles keep clear previews as the board zooms in.
+
 ## desktop-v0.3.10
 
 **Fixed**

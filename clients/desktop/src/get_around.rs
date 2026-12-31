@@ -50,6 +50,9 @@ impl Viewer {
             Kind::Note if text => self.edit_selected(window, cx),
             _ => {
                 let (id, frame) = (object.id.clone(), object.frame);
+                if zoom < BODY_ZOOM && object.kind == Kind::Html {
+                    self.prepare_web(&id, self.viewport(window), window, cx);
+                }
                 self.close_up_or_back(id, frame, window);
             }
         }

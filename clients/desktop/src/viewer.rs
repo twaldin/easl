@@ -5328,7 +5328,7 @@ impl Viewer {
         self.redraw(cx);
     }
 
-    fn zoom_by(&mut self, factor: f64, anchor: [f64; 2], cx: &mut Context<Self>) {
+    fn zoom_by(&mut self, factor: f64, anchor: [f64; 2], window: &mut Window, cx: &mut Context<Self>) {
         if self.zoom_clamp.is_some() {
             return;
         }
@@ -5337,6 +5337,9 @@ impl Viewer {
         let next = zoom * factor;
         // As far out as in again is 100%, whatever the products round to.
         let next = if (next - 1.).abs() < 1e-6 { 1. } else { next };
+        if zoom < BODY_ZOOM && next > zoom {
+            self.prepare_web_at(anchor, window, cx);
+        }
         self.camera.zoom_to(next.max(min), anchor);
         if self.camera.zoom() != zoom {
             self.redraw(cx);
@@ -5687,7 +5690,7 @@ impl Viewer {
                     }
                     if rendered {
                         let undrawn = self.web.draws() || self.images.undrawn(&object.id);
-                        if let Some(local) = self.web.observe(object, zoom * f64::from(scale), undrawn) {
+                        if let Some(local) = self.web.observe(object, zoom * f64::from(scale), scale, undrawn) {
                             art = local;
                         } else if matches!(art, ImageArt::Static) && self.images.asking() {
                             art = ImageArt::Local(None, Some("Loading…".into()));
@@ -6348,7 +6351,7 @@ impl Render for Viewer {
                     && !viewer.drag.as_ref().is_some_and(Drag::canvas)
                 {
                     viewer.attention.focus_tile = None;
-                    viewer.zoom_by(1. + f64::from(event.delta), anchor, cx);
+                    viewer.zoom_by(1. + f64::from(event.delta), anchor, window, cx);
                 }
             }))
             .on_scroll(
@@ -6382,7 +6385,7 @@ impl Render for Viewer {
                     let [dx, dy] = xy(event.delta.pixel_delta(px(16. * terminal_view::NOTCH_LINES)));
                     // A turn that is mostly sideways pans with the zoom key held too.
                     if zooming && dy.abs() >= dx.abs() {
-                        viewer.zoom_by(f64::exp2(dy / ZOOM_DOUBLED), xy(event.position), cx);
+                        viewer.zoom_by(f64::exp2(dy / ZOOM_DOUBLED), xy(event.position), window, cx);
                     } else {
                         viewer.pan_board_scroll([dx, dy], cx);
                     }
