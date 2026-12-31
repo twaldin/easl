@@ -13565,7 +13565,8 @@ CHANGES_ROW = {"file": 28, "hunk": 24}
 CHANGES_LINES = 400
 # Each tenth line is replaced by the line 512 later, so a row's number says whether it was removed or added.
 CHANGES_EDITED = 512
-CHANGES_BG = {"file": "header", "hunk": "header", "added": "diff_added", "removed": "diff_removed", "context": "body"}
+# A hunk's row is its tile's color under a little ink, which is what floats over the board, too.
+CHANGES_BG = {"file": "header", "hunk": "floating", "added": "diff_added", "removed": "diff_removed", "context": "body"}
 
 
 def changes_source(edited=(), first=False):
@@ -14637,7 +14638,8 @@ def walkthrough_stop_pixels(image, rect, dock_top, color="selected"):
         require(any(match(pixels[px, mid], color)
                     for px in range(max(0, edge - 2), min(edge + 3, image.width))),
                 f"missing {color} stop edge at {(edge, mid)}")
-    require(match(pixels[right - 8, top + 10], "header")
+    # The bar shows between the cross and the edge.
+    require(match(pixels[right - 4, top + 10], "header")
             and bright_pixels(image, (left + 8, top + 4, min(left + 88, right - 8), top + 20)) >= 3,
             f"no stop title at {rect}")
     return dict(dock_top=dock_top, stop_rect=rect)
