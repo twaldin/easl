@@ -1,7 +1,8 @@
 //! The frame that every tile has: its title bar, and the ring round a selected one.
 //!
 //! A title bar says what the tile is and how it does at the left, and more about it, quietly, at the
-//! right. Its controls lie over the right end while the pointer is there, so that nothing moves.
+//! right. The cross is always at its end. The other controls lie over the words while the pointer is
+//! there, so that nothing moves.
 use super::{
     CardText, DETAIL, Handle, Viewer, ZoomText, drawing_toolbar::Tip, icons::{self, Icon}, pixels, terminal_view,
 };
@@ -19,6 +20,16 @@ pub(super) const GAP: f32 = 6.;
 pub(super) const CONTROL: f32 = 20.;
 pub(super) const INSET: f32 = 3.;
 
+/// Whether the bar of a tile `wide` at 100% has the cross at all times: not where it takes from a short title.
+pub(super) fn crossed(wide: f64) -> bool {
+    wide >= 200.
+}
+
+/// How far the words at the right are from the tile's edge, at 100%.
+pub(super) fn end(crossed: bool) -> f32 {
+    if crossed { INSET + CONTROL + INSET } else { RIGHT }
+}
+
 /// How much of the title, at 100%, the words at the right leave it, or else they are not there, and the most of
 /// the bar that they take.
 pub(super) const TITLE: f32 = 48.;
@@ -29,8 +40,9 @@ pub(super) const SAYS: f32 = 0.6;
 pub(super) struct Controls {
     /// What the contents are zoomed to, after the title. It keeps its place while the pointer is in the bar.
     pub(super) level: Option<Div>,
-    /// What lies over the right end while the pointer is in the bar.
+    /// What lies over the words while the pointer is in the bar.
     over: Option<Div>,
+    pub(super) cross: Option<Stateful<Div>>,
 }
 
 /// What stands before the title of `object`: how its agent does, or what kind of tile it is.
@@ -72,11 +84,12 @@ pub(super) fn bar(
 ) -> Div {
     let zoomed = |length: f32| px(length * text.zoom);
     let line = height - px(1.);
+    let over = INSET + if controls.cross.is_some() { CONTROL } else { 0. };
     div()
         .relative()
         .h(height)
         .pl(zoomed(LEFT))
-        .pr(zoomed(RIGHT))
+        .pr(zoomed(end(controls.cross.is_some())))
         .flex()
         .items_center()
         // Words with too little room beside the title go to the next line, which does not show.
@@ -92,7 +105,8 @@ pub(super) fn bar(
                 .child(title.min_w_0()).children(controls.level),
         )
         .children(words.map(|words| div().flex_none().h(line).flex().items_center().pl(zoomed(GAP)).max_w(relative(SAYS)).child(words)))
-        .children(controls.over.map(|over| over.absolute().top_0().right(zoomed(INSET)).h(line).pl(zoomed(GAP)).bg(rgb(HEADER))))
+        .children(controls.over.map(|controls| controls.absolute().top_0().right(zoomed(over)).h(line).pl(zoomed(GAP)).bg(rgb(HEADER))))
+        .children(controls.cross.map(|cross| div().absolute().top_0().right(zoomed(INSET)).h(line).flex().items_center().child(cross)))
 }
 
 /// A square control of a title bar.
@@ -146,15 +160,17 @@ impl Viewer {
             div().flex_none().text_size(self.chrome_text().px(DETAIL) * scale).text_color(rgb(MUTED)).when(hovered, |level| level.invisible())
                 .child(ZoomText::new(format!("{percent}%"), scale))
         });
+        let wide = frame.w / zoom;
+        let cross = || self.cross(&object.id, scale, cx);
+        let crossed = !self.hide_board_chrome && crossed(wide);
         let over = hovered.then(|| {
             let restarts = object.kind == Kind::Terminal && !terminal.is_some_and(|card| card.restarting);
-            // Not over the whole of a small tile's title.
-            let cross = frame.w / zoom >= 110.;
             div().flex().items_center()
                 .children(self.zoom_control(object, frame, zoom, cx))
                 .children(restarts.then(|| self.restart(&object.id, scale, cx)))
-                .children(cross.then(|| self.cross(&object.id, scale, cx)))
+                // Not over the whole of a small tile's title.
+                .children((!crossed && wide >= 110.).then(cross))
         });
-        Controls { level, over }
+        Controls { level, over, cross: crossed.then(cross) }
     }
 }

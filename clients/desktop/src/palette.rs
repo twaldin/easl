@@ -45,8 +45,8 @@ slots! {
     /// Tiles, rows that wait for the user, notices on the canvas, a solid shape's interior, and an
     /// arrow's caption chip.
     TILE = "tile", 0x171717, 0x111111, 0xffffff;
-    /// The title bar of a tile, one quiet step from its body.
-    HEADER = "header", 0x1d1d1d, 0x181818, 0xf7f7f7;
+    /// The title bar of a tile, plainly a step from its body.
+    HEADER = "header", 0x252525, 0x202020, 0xeeeeee;
     /// What floats over the board: menus, dialogs, the toolbar, the Prompt.
     FLOATING = "floating", 0x1e1e1e, 0x191919, 0xffffff;
     /// Controls at rest on a tile or a floating surface: buttons, an ask's options, and chips.
@@ -56,8 +56,8 @@ slots! {
 
     // Lines.
     /// The 1 px edge of a group, a titled tile, a notice, the work panel, the footer, or what floats. It only sharpens an
-    /// edge that a surface step or text already marks, so it stays as quiet as a macOS separator.
-    HAIRLINE = "hairline", 0x323232, 0x2d2d2d, 0xd4d4d4;
+    /// edge that a surface step or text already marks.
+    HAIRLINE = "hairline", 0x3d3d3d, 0x383838, 0xc8c8c8;
     /// Default drawing outlines, and the edge of an untitled tile.
     OUTLINE = "outline", 0x737373, 0x737373, 0x767676;
     /// The ring around the highlighted drawer row and the field that has the keys, and its caret.
@@ -323,8 +323,10 @@ pub(crate) mod tests {
     #[test]
     fn dark_surfaces_step_up_from_the_board() {
         for (theme, colors) in &OWN[..2] {
-            let stack = [BOARD, PANEL, TILE, HEADER, FLOATING, RAISED, HIGHLIGHT, HAIRLINE].map(|slot| luminance(colors[index(slot)]));
-            assert!(stack.windows(2).all(|pair| pair[0] < pair[1]), "{theme}");
+            for stack in [&[BOARD, PANEL, TILE, FLOATING, RAISED, HIGHLIGHT, HAIRLINE][..], &[TILE, HEADER, HIGHLIGHT]] {
+                let stack: Vec<f64> = stack.iter().map(|&slot| luminance(colors[index(slot)])).collect();
+                assert!(stack.windows(2).all(|pair| pair[0] < pair[1]), "{theme}");
+            }
         }
     }
 

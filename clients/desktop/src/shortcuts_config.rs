@@ -1,4 +1,4 @@
-use super::app_menu::commands;
+use super::app_menu::{commands, scroll_cue};
 use super::settings_window::{Tab, dialog};
 use super::{RETRY_KEY, Viewer, chrome_heading, connect::button, list_row, modal};
 use crate::palette::{ERROR, HAIRLINE, MUTED, rgb};
@@ -1018,11 +1018,13 @@ impl Shortcuts {
             _ => None,
         };
         let mut shown = "";
+        let small = |label, command| control(label, false, command, cx).h(chrome.px(24.)).px_2().text_size(chrome.px(12.));
         let list = div()
             .id("shortcut-rows")
             .flex()
             .flex_col()
-            .min_h_0()
+            .size_full()
+            .pr_2()
             .gap_1()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
@@ -1051,16 +1053,13 @@ impl Shortcuts {
                             .flex()
                             .gap_1()
                             .when(!selected, |changes| changes.invisible().group_hover("shortcut", |changes| changes.visible()))
-                            .children([
-                                (if selected { "Cancel" } else { "Record" }, Command::Record(action)),
-                                ("Clear", Command::Clear(action)),
-                                ("Reset", Command::Reset(action)),
-                            ].map(|(label, command)| control(label, false, command, cx).h(chrome.px(24.)).px_2().text_size(chrome.px(12.))))
+                            .children([("Clear", Command::Clear(action)), ("Reset", Command::Reset(action))].map(|(label, command)| small(label, command)))
                     }))
                     .child(match self.display(action) {
                         Some(keys) => super::style::key(keys, chrome).h(chrome.px(22.)).text_size(chrome.px(12.)),
                         None => hint("None", chrome),
                     })
+                    .children(changes.then(|| small(if selected { "Cancel" } else { "Record" }, Command::Record(action))))
                     .when(action == Action::Address, |row| row.child(hint("Fixed", chrome)));
                 title.into_iter().chain(std::iter::once(row))
             }));
@@ -1107,9 +1106,10 @@ impl Shortcuts {
             .gap_2()
             .children(status.map(|status| status.px_2()))
             .children([&self.load_error, &self.error].into_iter().flatten().map(|error| hint(error.clone(), chrome).px_2().text_color(rgb(ERROR))))
-            .child(list.flex_1())
+            .child(div().relative().flex_1().min_h_0().child(list).child(scroll_cue(self.scroll.clone())))
             .when(conflict.is_none(), |body| {
-                body.child(div().flex().flex_none().px_2().child(control("Restore Defaults", false, Command::RestoreDefaults, cx)))
+                body.child(div().flex().flex_none().px_2().pt_2().border_t_1().border_color(rgb(HAIRLINE))
+                    .child(control("Restore Defaults", false, Command::RestoreDefaults, cx)))
             });
         dialog(Tab::Shortcuts, body, chrome, cx, |_| {}, |viewer| viewer.shortcuts.close())
     }

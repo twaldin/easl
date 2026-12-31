@@ -1559,7 +1559,7 @@ fn card(
             let (sides, title_size, weight) = if group {
                 (28., text.group_title.0, gpui::FontWeight::SEMIBOLD)
             } else {
-                (f64::from(tile_frame::LEFT + tile_frame::RIGHT + 14. + tile_frame::GAP), text.title.0, gpui::FontWeight::MEDIUM)
+                (f64::from(tile_frame::LEFT + tile_frame::end(controls.cross.is_some()) + 14. + tile_frame::GAP), text.title.0, gpui::FontWeight::MEDIUM)
             };
             let detail = text.chrome.px(DETAIL);
             let mut style = window.text_style();
@@ -5580,6 +5580,7 @@ impl Viewer {
                     author: object.author_name(board).filter(|_| !self.hide_board_chrome),
                     place: self.browsers.elsewhere(object).filter(|_| !self.hide_board_chrome),
                     percent: self.shown_zoom(object, object.frame.w),
+                    cross: !self.hide_board_chrome && tile_frame::crossed(object.frame.w),
                 };
                 let mut contents = Contents {
                     notes: &mut self.notes, code: &mut self.code, changes: &mut self.changes, images: &mut self.images,

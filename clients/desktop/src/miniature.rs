@@ -3,9 +3,9 @@
 //! the glyphs and on the pixels that the tile itself would have there. Every frame after that only
 //! paints it, scaled while the zoom moves.
 
-use super::{TILE_HEADER, Viewer, device_pixel, icons::Icon, image_tiles::rendered, terminal_view::Screen, zoom_text::step};
-use super::tile_frame::{GAP, LEFT, RIGHT, SAYS, TITLE};
-use crate::{palette::{self, HAIRLINE, HEADER, OUTLINE, TILE, resolve}, settings};
+use super::{TILE_HEADER, Viewer, device_pixel, icons::{self, Icon}, image_tiles::rendered, terminal_view::Screen, zoom_text::step};
+use super::tile_frame::{CONTROL, GAP, INSET, LEFT, SAYS, TITLE, end as words_end};
+use crate::{palette::{self, HAIRLINE, HEADER, MUTED, OUTLINE, TILE, resolve}, settings};
 use easl_desktop::{BoardObject, Frame, Kind};
 use gpui::{
     Context, FontId, FontRun, FontStyle, FontWeight, GlyphId, LineLayout, PlatformTextSystem, RenderGlyphParams, RenderImage,
@@ -88,6 +88,7 @@ pub(super) struct TitleBar {
     pub(super) natural: [f64; 2],
     /// At its right, and how wide they are if that is not as wide as they need.
     pub(super) words: Vec<(SharedString, Type, Option<f64>)>,
+    pub(super) cross: bool,
 }
 
 /// What a picture is made of, in the lengths of its tile at 100%, from the tile's left top.
@@ -524,7 +525,11 @@ impl Paper<'_> {
             line: (TILE_HEADER as f32 * scale - edge) / scale, at: [0.; 2], room: 0., lines: 1, lead: 0.,
         };
         let middle = |side: f32| device_pixel(edge + (height - edge - side) / 2., 1.);
-        let right = end - self.length(RIGHT);
+        let right = end - self.length(words_end(bar.cross));
+        if bar.cross {
+            let side = self.length(CONTROL * 0.7);
+            self.icon(icons::CLOSE, [end - self.length(INSET + CONTROL * 0.85), middle(side)], side, MUTED, svg);
+        }
         let (side, left) = (self.length(bar.title.1.size as f32 * (14. / 13.)), edge + self.length(LEFT));
         self.icon(bar.mark.0, [left, middle(side)], side, bar.mark.1, svg);
         let start = left + side + self.length(GAP);

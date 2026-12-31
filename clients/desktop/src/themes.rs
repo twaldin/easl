@@ -278,7 +278,7 @@ impl Seeds {
         for state in [STALE, ERROR, DONE, ASK, MARKED] {
             colors[index(state)] = Oklch::of(model[index(state)]).read(&surfaces, 4.5, end);
         }
-        let bodies = on(&colors, &[TILE, HEADER]);
+        let bodies = on(&colors, &[TILE]);
         for text in [COMMENT, STRING, NUMBER, KEYWORD, NAME].iter().chain(&ANSI[1..]) {
             colors[index(*text)] = Oklch::of(model[index(*text)]).read(&bodies, 4.5, end);
         }

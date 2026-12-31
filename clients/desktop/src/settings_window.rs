@@ -9,7 +9,7 @@ use crate::settings::{self, Accent, Change, Cursor, Footer, PromptBar, Settings,
 use crate::themes::{DARKS, LIGHTS, Oklch, ROUNDEST, Seeds, TINT, VIVID, gray, lightness};
 use gpui::{
     Bounds, Canvas, Context, Corners, Div, FontWeight, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::*,
+    ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::*,
     px, quad, size, transparent_black, uniform_list,
 };
 use serde_json::{Value, json};
@@ -177,6 +177,7 @@ pub(super) struct SettingsWindow {
     /// The digits typed so far for a color.
     typed: Option<(Seed, String)>,
     error: Option<SharedString>,
+    scroll: ScrollHandle,
 }
 
 fn at<T: PartialEq>(all: &[T], one: &T) -> usize {
@@ -418,7 +419,9 @@ impl SettingsWindow {
             })).px_2(),
         };
         let body = div().flex().flex_col().gap_2()
-            .child(div().id("settings-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(div().relative().flex_1().min_h_0()
+                .child(div().id("settings-body").size_full().pr_2().overflow_y_scroll().track_scroll(&self.scroll).child(body))
+                .child(scroll_cue(self.scroll.clone())))
             .children(self.error.clone().map(|error| {
                 div().flex_none().px_2().text_size(chrome.px(12.)).text_color(rgb(crate::palette::ERROR)).child(error)
             }));
