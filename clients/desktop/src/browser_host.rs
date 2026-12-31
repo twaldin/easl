@@ -83,6 +83,8 @@ const STILL: Duration = Duration::from_millis(120);
 /// for hours.
 const USED: Duration = Duration::from_secs(10);
 const CALM: Duration = Duration::from_secs(2);
+/// How long a page whose window comes back may take to draw at its own size again.
+const RETURNS: Duration = Duration::from_millis(300);
 /// How many frames that nobody took the browser draws past. It says nothing of the page at one more.
 const AHEAD: usize = 2;
 /// How much of an image in base64 says its size, with room for a color profile.
@@ -612,9 +614,15 @@ impl Shared {
             turned |= std::mem::replace(&mut state.told_shown, shown) != shown;
         }
         if turned && let Some(live) = pages.first() {
-            live.page.browser().post("Browser.setWindowBounds", json!({
+            let turns = live.page.browser().send("Browser.setWindowBounds", json!({
                 "windowId": window, "bounds": {"windowState": if shown { "normal" } else { "minimized" }},
             }));
+            for live in &pages {
+                lock(&live.state).returning = shown.then(|| turns.clone());
+                if shown {
+                    smol::spawn(live.clone().returned(turns.clone())).detach();
+                }
+            }
         }
         drop(open);
     }
@@ -1781,7 +1789,9 @@ impl Tab {
         let size = lock(&self.tile).size;
         let show = lock(&self.show);
         let pixels = size[0] * size[1];
-        let (mut size, mut density, light) = (size, 1., crate::palette::light());
+        // Out of view it stays as sharp as it was, and need not be made anew for the next look at it.
+        let last = Some(live.size().1).filter(|density| *density > 0.).unwrap_or(1.);
+        let (mut size, mut density, light) = (size, last.min((PIXELS / pixels).sqrt()), crate::palette::light());
         if let Some(local) = &show.local {
             size = local.shape.size;
             density = local.shape.density.min((PIXELS / pixels).sqrt());
@@ -2187,6 +2197,8 @@ struct State {
     density: f64,
     pixels: [u32; 2],
     laid: Option<Instant>,
+    /// Its window comes back, and it is not drawn as it is yet: the browser's answer to that.
+    returning: Option<Receiver<Answer>>,
     /// What the window that it opens next is for.
     opens: Option<Opens>,
     /// The text that an input method composes.
@@ -3537,12 +3549,41 @@ impl Live {
             (state.size, state.density, state.laid) = (size, density, Some(Instant::now()));
             state.pixels = pixels.map(|side| side as u32);
         }
+        self.measure();
+        let mut cast = lock(&self.cast);
+        if cast.now.is_some() {
+            self.start_cast(&mut cast);
+        }
+    }
+
+    /// Tells the browser how large the page is.
+    fn measure(&self) {
+        let (size, density, pixels) = { let state = lock(&self.state); (state.size, state.density, state.pixels) };
         // The frames of a live page are as large as its view, whatever density it is told.
         self.page.post("Emulation.setVisibleSize", json!({"width": pixels[0], "height": pixels[1]}));
         self.page.post("Emulation.setDeviceMetricsOverride", json!({
             "width": size[0], "height": size[1], "deviceScaleFactor": density, "scale": density, "mobile": false,
             "dontSetVisibleSize": true,
         }));
+    }
+
+    /// Shows the page again once its window is back. On a Mac the page has the size of that window at first, and
+    /// Chrome draws it at a wrong scale, up to twice as large, until it was told its own size anew.
+    async fn returned(self: Arc<Self>, turns: Receiver<Answer>) {
+        let soon = Instant::now() + RETURNS;
+        let _ = within(RETURNS, turns.recv()).await;
+        let density = lock(&self.state).density;
+        if density > 0. {
+            self.measure();
+            let _ = self.eval(World::Ours, None, &drawn_at(density), Run::Copy { awaits: true }, soon).await;
+        }
+        {
+            let mut state = lock(&self.state);
+            if !state.returning.as_ref().is_some_and(|last| last.same_channel(&turns)) {
+                return;
+            }
+            state.returning = None;
+        }
         let mut cast = lock(&self.cast);
         if cast.now.is_some() {
             self.start_cast(&mut cast);
@@ -3594,10 +3635,13 @@ impl Live {
             height: f64,
         }
         let Some(Said { id, metadata }) = event.params::<Said>() else { return };
-        let (size, density, pixels) = { let state = lock(&self.state); (state.size, state.density, state.pixels) };
+        let (size, density, pixels, returning) = {
+            let state = lock(&self.state);
+            (state.size, state.density, state.pixels, state.returning.is_some())
+        };
         let mut cast = lock(&self.cast);
         // One from before the page was sized anew.
-        let old = (metadata.width - f64::from(pixels[0])).abs() > 1. || (metadata.height - f64::from(pixels[1])).abs() > 1.;
+        let old = returning || (metadata.width - f64::from(pixels[0])).abs() > 1. || (metadata.height - f64::from(pixels[1])).abs() > 1.;
         if cast.now.is_none() || old {
             self.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
             return;
@@ -4048,6 +4092,15 @@ impl Live {
         };
         Ok(json!({"png_base64": data, "width": width, "height": height}))
     }
+}
+
+/// A script that ends once the page has drawn at `density`.
+fn drawn_at(density: f64) -> String {
+    format!("new Promise((done) => {{
+  let left = 2;
+  const look = () => Math.abs(devicePixelRatio - {density}) < 0.001 && !left-- ? done() : requestAnimationFrame(look);
+  look();
+}})")
 }
 
 /// A copy of a script's result that keeps its dates, as milliseconds.

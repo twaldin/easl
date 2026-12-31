@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.15
+
+**Fixed**
+- On a Mac, the page in a browser tile no longer flashes at twice its size, or half of it, a moment after you zoom in from the overview.
+
 ## desktop-v0.3.14
 
 **Fixed**
