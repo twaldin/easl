@@ -679,6 +679,69 @@ fn a_page_is_hidden_after_its_agent_and_gone_a_while_later_but_not_under_a_viewe
     assert_eq!(turned(), [] as [Value; 0], "an agent still uses it");
 }
 
+/// On a Mac a page whose window came back was drawn twice as large for a moment, right after a zoom.
+#[test]
+fn a_page_that_comes_back_into_view_is_shown_once_it_is_drawn_at_its_own_size() {
+    let (_host, tab, live, queued) = open();
+    lock(&live.state).window = Some(7);
+    lock(&tab.shared.upgrade().unwrap().pages).insert("T".into(), Arc::downgrade(&live));
+    go_to(&live, "https://example.com/");
+    context(&live, "U");
+    let _output = local(&tab);
+    tab.settle();
+    let seen = live.drawn();
+    lock(&tab.show).local = None;
+    tab.settle();
+    let away = calls(&queued);
+    assert!(away.iter().any(|(_, params)| params["bounds"]["windowState"] == "minimized"));
+    let _back = local(&tab);
+    tab.settle();
+
+    let (turns, size) = (std::cell::RefCell::new(None), std::cell::Cell::new(false));
+    let look = smol::block_on(async {
+        loop {
+            let call = sent(&queued.recv().await.unwrap());
+            match call["method"].as_str().unwrap() {
+                "Browser.setWindowBounds" => {
+                    assert_eq!(call["params"]["bounds"]["windowState"], "normal");
+                    draws(&live, 1, "of its window's size");
+                    live.page.reply(&call, json!({}));
+                    *turns.borrow_mut() = Some(call);
+                }
+                "Emulation.setVisibleSize" if turns.borrow().is_some() => {
+                    assert_eq!(call["params"], json!({"width": 1436, "height": 808}));
+                    size.set(true);
+                }
+                "Runtime.evaluate" => return call,
+                _ => {}
+            }
+        }
+    });
+    assert!(size.get(), "the page keeps the size of its window");
+    draws(&live, 2, "twice as large");
+    assert!(live.frame(seen).is_none(), "a page is shown at a wrong size");
+    live.page.reply(&look, json!({"result": {"type": "undefined"}}));
+    assert!(asked_again(&queued, SOON), "nobody looked at the page once it was right");
+    draws(&live, 3, "as it is");
+    assert!(live.frame(seen).is_some());
+}
+
+/// Out of view its scale went back to 1, and the next look at it waited until it was made anew.
+#[test]
+fn a_page_out_of_view_stays_as_sharp_as_it_was() {
+    let (_host, tab, live, queued) = open();
+    let _output = local(&tab);
+    tab.settle();
+    assert_eq!(live.size(), ([718., 404.], 2.));
+    lock(&tab.show).local = None;
+    tab.settle();
+    let _back = local(&tab);
+    calls(&queued);
+    tab.settle();
+    assert_eq!(live.size(), ([718., 404.], 2.));
+    assert!(calls(&queued).iter().all(|(method, _)| method != "Emulation.setDeviceMetricsOverride"));
+}
+
 /// Whether the page of `tab` is still there when it is looked after `long` out of view.
 fn stays(tab: &Arc<Tab>, long: Duration) -> bool {
     let then = Instant::now().checked_sub(long).unwrap();

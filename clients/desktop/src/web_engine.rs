@@ -275,6 +275,10 @@ impl Lease {
         self.client.post(None, method, params);
     }
 
+    pub(super) fn send(&self, method: &str, params: Value) -> Receiver<Answer> {
+        self.client.send(None, method, params)
+    }
+
     pub(super) fn is_over(&self) -> bool {
         self.client.dead()
     }

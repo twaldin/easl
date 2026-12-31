@@ -2,7 +2,7 @@
 
 [package]
 name = "easl-desktop"
-version = "0.3.14"
+version = "0.3.15"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT"
