@@ -237,8 +237,8 @@ pub(super) struct WebTiles {
     ending: Vec<Live>,
     /// Where the view is, and what waits for it to rest there. None: it does. And when it last moved.
     view: ([f64; 2], f64),
-    /// The revision and viewport already considered for this overview.
-    overview: Option<(u64, Frame)>,
+    /// The board, viewport, and selection already considered for this overview.
+    overview: Option<(u64, Frame, Option<String>)>,
     resting: Option<Task<()>>,
     moved: Option<Instant>,
     /// The page whose tile the pointer is over, and what waits for it to rest there. None: it does, so that the
@@ -444,10 +444,17 @@ impl WebTiles {
         Some(Art::Local(image, label))
     }
 
-    /// The tile `id` is in view.
-    pub(super) fn passes(&mut self, id: &str) {
-        if let Some(entry) = self.entries.get_mut(id) {
-            entry.passed = self.frame;
+    /// Refresh a cached HTML preview even after its overview miniature is ready.
+    pub(super) fn passes(&mut self, object: &BoardObject, overview: Option<f32>) {
+        let draws = self.draws();
+        let Some(entry) = self.entries.get_mut(&object.id) else { return };
+        entry.passed = self.frame;
+        if let Some(display) = overview
+            && draws && object.kind == Kind::Html && entry.seen != self.frame
+            && entry.still.as_ref().is_some_and(|still| entry.again || entry.rev < object.rev
+                || still.scale.is_some_and(|scale| scale < still_scale(object, body_size(object), 0., display) - 0.01))
+        {
+            self.observe(object, BODY_ZOOM * f64::from(display), display, true);
         }
     }
 
@@ -1033,12 +1040,10 @@ impl Viewer {
         let camera = self.glide.map_or(self.camera, |glide| glide.to);
         let view = (camera.world([0.; 2]), camera.zoom());
         if self.web.view != view {
-            let before = self.web.view.1;
-            let first_overview = before == 0. && camera.zoom() < BODY_ZOOM;
-            let reading = before < BODY_ZOOM && camera.zoom() >= BODY_ZOOM;
+            let first_overview = self.web.view.1 == 0. && camera.zoom() < BODY_ZOOM;
             (self.web.view, self.web.overview, self.web.moved) = (view, None, Some(Instant::now()));
             self.web.live.iter_mut().for_each(|live| live.pointed = false);
-            if first_overview || reading {
+            if first_overview {
                 self.web.resting = None;
                 self.warm_pages(viewport, window, cx);
                 return;
@@ -1131,14 +1136,17 @@ impl Viewer {
         let far = camera.zoom() < BODY_ZOOM;
         let coming = || self.web.live.iter().filter(|live| live.comes());
         let wanted = |live: &Live| live.used || self.web.hovers(&live.id);
-        let room = if coming().any(wanted) { 0 } else { COMING.saturating_sub(coming().count()) };
+        // At reading size, nearby stills are already sharp. Start one live page at a time.
+        let limit = if far { COMING } else { 1 };
+        let room = if coming().any(wanted) { 0 } else { limit.saturating_sub(coming().count()) };
         let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else { return };
-        let overview = (scene.revision, viewport);
-        if room == 0 || far && self.web.overview == Some(overview) {
+        let selected = if far { self.selection.single() } else { None };
+        let overview = (scene.revision, viewport, selected);
+        if room == 0 || far && self.web.overview.as_ref().is_some_and(|(rev, view, id)| (*rev, *view, id.as_deref()) == overview) {
             return;
         }
         if far {
-            self.web.overview = Some(overview);
+            self.web.overview = Some((scene.revision, viewport, selected.map(str::to_owned)));
         }
         let old = std::mem::replace(&mut self.camera, camera);
         let candidate = |object: &&BoardObject| {
@@ -1148,7 +1156,10 @@ impl Viewer {
         let mut near: Vec<_> = scene.on_board().filter(candidate)
             .filter_map(|object| {
                 let body = if far { self.camera.screen_frame(object.drawable_frame()?) } else { self.page_body(object)? };
-                body.intersects(viewport).then(|| (away(body, viewport), object.id.clone()))
+                body.intersects(viewport).then(|| {
+                    let distance = if selected == Some(object.id.as_str()) { -1. } else { away(body, viewport) };
+                    (distance, object.id.clone())
+                })
             }).collect();
         self.camera = old;
         near.sort_unstable_by(|one, other| one.0.total_cmp(&other.0));
@@ -1637,8 +1648,13 @@ mod tests {
             "id":"obj_page", "type":"html", "rev":1, "z":0,
             "frame":{"x":0, "y":0, "w":400, "h":300}, "props":{"html":"Hi"},
         })).unwrap();
-        tiles.begin([0.; 2]);
-        tiles.observe(&object, 0.7, 2., true);
+        tiles.keep(&object.id, body_size(&object), Some(0.5), drawn(32, 1), |_| ());
+        tiles.entries.get_mut(&object.id).unwrap().again = true;
+        for _ in 0..2 {
+            tiles.begin([0.; 2]);
+            tiles.passes(&object, Some(2.));
+            assert!(tiles.waits(&object.id), "the cached miniature stopped the preview from refreshing");
+        }
         let next = tiles.choose(|_| false).unwrap();
         tiles.keep(&object.id, next.size, Some(next.scale), drawn(64, 1), |_| ());
         tiles.begin([0.; 2]);
@@ -1780,8 +1796,7 @@ mod tests {
         let size = [398., 272.];
         let mut tiles = WebTiles::default();
         for id in ["obj_still", "obj_moves", "obj_left"] {
-            tiles.entries.entry(id.into()).or_default();
-            tiles.passes(id);
+            tiles.entries.entry(id.into()).or_default().passed = tiles.frame;
             let scale = (id != "obj_left").then_some(1.);
             tiles.keep(id, size, scale, Drawn { moves: id != "obj_still", ..drawn(64, 1) }, |_| ());
         }

@@ -5586,9 +5586,6 @@ impl Viewer {
                     web: &mut self.web, browsers: &self.browsers, graphs: &self.graphs, terminals: &self.terminals, chrome,
                     zoom: at, density: scale, live: can_read_notes,
                 };
-                if page {
-                    contents.web.passes(&object.id);
-                }
                 let version = contents.version(object);
                 let key = bar.version();
                 let spot = Spot::new(object, at, scale);
@@ -5647,6 +5644,9 @@ impl Viewer {
                             }
                         }
                     }
+                }
+                if page {
+                    contents.web.passes(object, far.then_some(scale));
                 }
                 if !itself {
                     let corner = radius(frame, false, zoom);
