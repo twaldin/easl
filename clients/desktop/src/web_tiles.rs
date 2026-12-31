@@ -175,8 +175,8 @@ struct Live {
     video: bool,
     /// It is not there yet, so that it cannot take a key.
     loading: bool,
-    /// Whether the tile shows it, and not a picture of before.
-    drawn: bool,
+    /// Whether the page can change without input. None until its first live frame.
+    moves: Option<bool>,
     /// Has it start, once the last page of its tile is gone.
     start: Option<Sender<Start>>,
     /// Whether the user has clicked or typed in it.
@@ -192,7 +192,7 @@ struct Live {
 impl Live {
     /// Whether the browser still has work to do before the tile shows it.
     fn comes(&self) -> bool {
-        self.shown && !self.drawn
+        self.shown && self.moves.is_none()
     }
 }
 
@@ -237,6 +237,8 @@ pub(super) struct WebTiles {
     ending: Vec<Live>,
     /// Where the view is, and what waits for it to rest there. None: it does. And when it last moved.
     view: ([f64; 2], f64),
+    /// The revision and viewport already considered for this overview.
+    overview: Option<(u64, Frame)>,
     resting: Option<Task<()>>,
     moved: Option<Instant>,
     /// The page whose tile the pointer is over, and what waits for it to rest there. None: it does, so that the
@@ -310,7 +312,7 @@ impl WebTiles {
             self.left.push((from, entries));
         }
         (self.drawn_ahead, self.since) = (None, Some(Instant::now()));
-        (self.view, self.resting) = (Default::default(), None);
+        (self.view, self.overview, self.resting) = (Default::default(), None, None);
         let Some(place) = &self.place else { return };
         if let Some(at) = self.left.iter().position(|(left, _)| left.link == place.link && left.board == place.board) {
             let (left, entries) = self.left.remove(at);
@@ -1022,7 +1024,7 @@ impl Viewer {
         let view = (camera.world([0.; 2]), camera.zoom());
         if self.web.view != view {
             let first_overview = self.web.view.1 == 0. && camera.zoom() < BODY_ZOOM;
-            (self.web.view, self.web.moved) = (view, Some(Instant::now()));
+            (self.web.view, self.web.overview, self.web.moved) = (view, None, Some(Instant::now()));
             self.web.live.iter_mut().for_each(|live| live.pointed = false);
             if first_overview {
                 self.warm_pages(viewport, window, cx);
@@ -1050,16 +1052,18 @@ impl Viewer {
         });
         let object = self.scene.as_ref().filter(|_| here).and_then(|scene| scene.object(&live.id));
         let Some(object) = object.filter(|object| object.problem().is_none() && self.browsers.uses_local(ticket)) else { return false };
-        let shown = self.page_body(object).is_some_and(|body| body.intersects(viewport))
-            || self.camera.zoom() < BODY_ZOOM && !live.video && self.browsers.still(object).is_none()
-                && object.drawable_frame().is_some_and(|frame| self.camera.screen_frame(frame).intersects(viewport));
+        let overview = self.camera.zoom() < BODY_ZOOM && !live.video
+            && object.drawable_frame().is_some_and(|frame| self.camera.screen_frame(frame).intersects(viewport));
+        let shown = self.page_body(object).is_some_and(|body| body.intersects(viewport)) || overview && live.moves.is_none();
+        // Let changing pages expire so their overview pictures can be renewed.
+        let stays = shown || overview && live.moves == Some(false);
         let (rev, size, zoom) = (object.rev, body_size(object), object.content_zoom);
         // A film's frames would take too long.
         let density = if live.video { display } else { tier(size, self.web.view.1 * display).max(display) };
         let selected = self.selection.single() == Some(live.id.as_str());
         let holds = self.browsers.holds_keys(ticket);
         let left = (live.last + if live.used { USED } else { LOOKED }).saturating_duration_since(Instant::now());
-        if if live.video { !(selected && shown) } else { !shown && left.is_zero() } {
+        if if live.video { !(selected && shown) } else { !stays && left.is_zero() } {
             return false;
         }
         if holds && !selected {
@@ -1082,7 +1086,7 @@ impl Viewer {
             live.shown = shown;
             let _ = live.control.try_send(Control::Shown(shown));
         }
-        if shown {
+        if stays {
             (live.last, live.rest) = (Instant::now(), None);
         } else if live.rest.is_none() {
             live.rest = Some(cx.spawn(async move |viewer, cx| {
@@ -1113,31 +1117,44 @@ impl Viewer {
         let far = camera.zoom() < BODY_ZOOM;
         let coming = || self.web.live.iter().filter(|live| live.comes());
         let wanted = |live: &Live| live.used || self.web.hovers(&live.id);
-        let room = if coming().any(wanted) { 0 } else { COMING.saturating_sub(if far { self.web.live.len() } else { coming().count() }) };
-        if room == 0 {
+        let room = if coming().any(wanted) { 0 } else { COMING.saturating_sub(coming().count()) };
+        let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else { return };
+        let overview = (scene.revision, viewport);
+        if room == 0 || far && self.web.overview == Some(overview) {
             return;
         }
+        if far {
+            self.web.overview = Some(overview);
+        }
         let old = std::mem::replace(&mut self.camera, camera);
-        let cold = |object: &&BoardObject| {
-            object.kind == Kind::Html && object.problem().is_none() && !self.web.live.iter().any(|live| live.id == object.id)
+        let candidate = |object: &&BoardObject| {
+            object.kind == Kind::Html && object.problem().is_none()
                 && if far {
-                    self.web.entries.get(&object.id).is_none_or(|entry| entry.rev == 0 && entry.still.is_none()
-                        && entry.label.is_none() && entry.tries == 0)
+                    self.web.entries.get(&object.id).is_none_or(|entry| entry.label.is_none() && !entry.half && entry.tries == 0)
                 } else {
-                    self.web.ready(object)
+                    self.web.ready(object) && !self.web.live.iter().any(|live| live.id == object.id)
                 }
         };
-        let mut near: Vec<_> = self.scene.iter().filter(|scene| !scene.closed).flat_map(|scene| scene.on_board().filter(cold))
+        let mut near: Vec<_> = scene.on_board().filter(candidate)
             .filter_map(|object| {
                 let body = if far { self.camera.screen_frame(object.drawable_frame()?) } else { self.page_body(object)? };
                 body.intersects(viewport).then(|| (away(body, viewport), object.id.clone()))
             }).collect();
         self.camera = old;
         near.sort_unstable_by(|one, other| one.0.total_cmp(&other.0));
-        for (away, id) in near.into_iter().take(room) {
+        let mut started = 0;
+        for (away, id) in near.into_iter().take(if far { COMING } else { room }) {
+            if self.running(&id).is_some() {
+                continue;
+            }
+            if started == room {
+                self.web.overview = None;
+                break;
+            }
             if !self.room_for(Some(away), viewport) || !self.open_page(&id, window, cx) {
                 break;
             }
+            started += 1;
         }
     }
 
@@ -1148,14 +1165,24 @@ impl Viewer {
         if pages.clone().count() < PAGES {
             return true;
         }
-        let from_middle = |live: &Live| self.scene.as_ref().and_then(|scene| self.page_body(scene.object(&live.id)?))
-            .map_or(f64::INFINITY, |body| self::away(body, viewport));
+        let camera = self.glide.map_or(self.camera, |glide| glide.to);
+        let far = camera.zoom() < BODY_ZOOM;
+        let from_middle = |live: &Live| {
+            self.scene.as_ref().and_then(|scene| {
+                let object = scene.object(&live.id)?;
+                if far { Some(camera.screen_frame(object.drawable_frame()?)) } else { self.page_body(object) }
+            }).filter(|body| !far || body.intersects(viewport)).map_or(f64::INFINITY, |body| self::away(body, viewport))
+        };
         // First those that are out of view, and those that the user did something in last.
         let there = |live: &Live| {
             self.browsers.holds_keys(live.ticket) || self.browsers.is_over(live.ticket) || self.web.hovers(&live.id)
         };
         let least = pages.filter(|live| !there(live))
-            .map(|live| ((live.used, live.shown, live.pointed), from_middle(live), live))
+            .map(|live| {
+                let away = from_middle(live);
+                let shown = if far { away.is_finite() } else { live.shown };
+                ((live.used, shown, live.pointed), away, live)
+            })
             .min_by(|one, other| one.0.cmp(&other.0).then(other.1.total_cmp(&one.1)).then(one.2.last.cmp(&other.2.last)));
         let Some((kept, from_middle, live)) = least else { return false };
         let (used, shown, pointed) = kept;
@@ -1354,7 +1381,7 @@ impl Viewer {
         self.web.absent = None;
         self.web.live.push(Live {
             id: id.clone(), ticket, place, rev, size, zoom, density: window.scale_factor().into(), control, label: bare.then(|| "Loading…".into()),
-            video, loading: true, drawn: false, start: Some(start), used: false, pointed: false, shown: true, last: Instant::now(), rest: None,
+            video, loading: true, moves: None, start: Some(start), used: false, pointed: false, shown: true, last: Instant::now(), rest: None,
         });
         let (engine, display) = (self.web.engine.clone(), window.scale_factor());
         let (leave, left) = channel::bounded(1);
@@ -1377,6 +1404,7 @@ impl Viewer {
                 Ok(Ok(Left::Changed(memory))) => {
                     let entry = viewer.web.entries.entry(id.clone()).or_default();
                     (entry.seen, entry.memory) = (viewer.web.frame, memory);
+                    viewer.web.overview = None;
                     viewer.edits.notice = Some("Page changed.".into());
                 }
                 Ok(Err(fault)) => viewer.web.fail(&id, live.rev, live.size, &fault),
@@ -1417,7 +1445,7 @@ impl Viewer {
         // What the page asked for before the user left it is dropped, and answered as cancelled.
         let here = |live: &&mut Live| {
             live.ticket == ticket && self.browsers.uses_local(ticket)
-                && (matches!(act, Act::Label(_) | Act::Drawn) || self.selection.single() == Some(&live.id))
+                && (matches!(act, Act::Label(_) | Act::Drawn { .. }) || self.selection.single() == Some(&live.id))
                 && self.web.link.as_ref().zip(self.scene.as_ref()).is_some_and(|(link, scene)| live.place.is(link, scene))
         };
         let Some(live) = self.web.live.iter_mut().find(here) else { return };
@@ -1434,8 +1462,8 @@ impl Viewer {
                 live.label = label;
                 cx.notify();
             }
-            Act::Drawn => {
-                live.drawn = true;
+            Act::Drawn { moves } => {
+                live.moves = Some(moves);
                 cx.notify();
             }
             Act::Link { url, elsewhere } => {
@@ -1526,7 +1554,7 @@ mod tests {
     fn live(ticket: u64, place: Place, size: [f64; 2]) -> Live {
         Live {
             id: "obj_page".into(), ticket, place, rev: 1, size, zoom: 1., density: 1., control: channel::bounded(1).0, label: Some("Loading…".into()),
-            video: false, loading: true, drawn: false, start: None, used: true, pointed: false, shown: true, last: Instant::now(), rest: None,
+            video: false, loading: true, moves: None, start: None, used: true, pointed: false, shown: true, last: Instant::now(), rest: None,
         }
     }
 
@@ -1859,6 +1887,50 @@ mod tests {
                 viewer.find = None;
                 viewer.leave_tile(window, cx);
                 assert!(viewer.web.live.is_empty(), "a page that never came goes on without its user");
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_overview_prepares_the_nearest_html_with_a_still() {
+        use super::super::tests::with_keyboard_board;
+        let tiles: Vec<_> = [("first", -200), ("second", 300), ("third", 900), ("old_a", -4000), ("old_b", 4000)]
+            .into_iter().map(|(name, x)| json!({
+                "id": format!("obj_{name}"), "type": "html", "rev": 1, "z": 0, "props": {"html": "Hi"},
+                "frame": {"x": x, "y": -150, "w": 400, "h": 300},
+            })).collect();
+        with_keyboard_board(json!(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.web.link = Some(Link::Socket("/nonexistent/easl.sock".into()));
+                viewer.sync_web(window);
+                viewer.camera = Default::default();
+                viewer.camera.zoom_to(0.25, [0.; 2]);
+                let viewport = Frame { x: -400., y: -300., w: 800., h: 600. };
+                let place = viewer.web.place.clone().unwrap();
+                for (ticket, id) in [(100, "obj_old_a"), (101, "obj_old_b")] {
+                    viewer.web.live.push(Live { id: id.into(), shown: false, ..live(ticket, place.clone(), [400., 300.]) });
+                }
+
+                let object = viewer.scene.as_ref().unwrap().object("obj_first").unwrap();
+                viewer.web.keep("obj_first", body_size(object), Some(1.), drawn(8, 1), |_| ());
+                viewer.warm_pages(viewport, window, cx);
+                let page = viewer.running("obj_first").expect("a still kept the nearest page from starting");
+                let ticket = page.ticket;
+                assert!(viewer.running("obj_second").is_some(), "retained pages took the overview's slots");
+                assert!(viewer.running("obj_third").is_none(), "the overview started more background pages than it can prepare");
+
+                let display = window.scale_factor().into();
+                assert!(viewer.follow_page(ticket, viewport, display, cx));
+                assert!(viewer.running("obj_first").unwrap().shown, "the saved still hid the live page before it could paint");
+                viewer.web_act(ticket, Act::Drawn { moves: false }, window, cx);
+                viewer.running("obj_first").unwrap().last = Instant::now() - LOOKED - Duration::from_secs(1);
+                assert!(viewer.follow_page(ticket, viewport, display, cx), "a visible static page expired in the overview");
+                assert!(!viewer.running("obj_first").unwrap().shown, "the overview kept rendering after the first live frame");
+
+                viewer.running("obj_first").unwrap().last = Instant::now() - LOOKED - Duration::from_secs(1);
+                viewer.web_act(ticket, Act::Drawn { moves: true }, window, cx);
+                assert!(!viewer.follow_page(ticket, viewport, display, cx), "a changing page never gets a new overview picture");
             }).unwrap();
         });
     }

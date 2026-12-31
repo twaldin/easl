@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.10
+
+**Fixed**
+- An HTML tile that shows a saved picture in the overview prepares its live page too, so the first click after zooming in doesn't wait for the page to open.
+
 ## desktop-v0.3.9
 
 **Fixed**
