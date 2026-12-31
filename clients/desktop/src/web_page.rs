@@ -596,6 +596,7 @@ struct Session {
     memory: Mutex<Memory>,
     /// The script world of the page's main frame, which alone may call.
     world: Mutex<Option<u64>>,
+    at_page: AtomicBool,
     /// Whether the user sees this page. Until then their input is for what they do see.
     seen: AtomicBool,
     /// Whether the user clicked or typed in it, so that it may not be what opens again.
@@ -678,6 +679,7 @@ impl Session {
             permit: Mutex::default(),
             memory: Mutex::new(memory),
             world: Mutex::new(None),
+            at_page: AtomicBool::new(false),
             seen: AtomicBool::new(false),
             touched: AtomicBool::new(false),
             casting: AtomicBool::new(false),
@@ -1199,13 +1201,22 @@ impl Session {
                 let params: Value = event.params()?;
                 self.page.post("Page.handleJavaScriptDialog", json!({"accept": params["type"] == "beforeunload"}));
             }
-            "Page.loadEventFired" => {
+            "Page.frameNavigated" => {
+                let params: Value = event.params()?;
+                let frame = &params["frame"];
+                if frame["id"] == self.page.frame.as_str() {
+                    let path = frame["url"].as_str().and_then(|url| url.strip_prefix(ORIGIN)).and_then(|path| path.strip_prefix('/'));
+                    self.at_page.store(path == Some(self.source.id.as_str()), Ordering::SeqCst);
+                }
+            }
+            "Page.loadEventFired" if self.at_page.load(Ordering::SeqCst) => {
                 let laid = self.clone();
                 tasks.spawn(async move { laid.laid_out().await }).detach();
                 let scroll = self.memory.lock().unwrap().scroll;
                 if scroll > 0. && self.video.is_none() {
                     self.page.post("Runtime.evaluate", json!({"expression": format!("window.canvasKit?.restoreScroll({scroll})")}));
                 }
+                return Some(Told::Loaded);
             }
             "Inspector.targetCrashed" => return Some(Told::Crashed),
             "Page.screencastFrame" => return Some(Told::Frame(event)),
@@ -1216,6 +1227,7 @@ impl Session {
 }
 
 enum Told {
+    Loaded,
     Ready { failed: bool },
     /// Whether the page used the last wheel event, or the Esc, itself.
     Wheel { used: bool },
@@ -1315,7 +1327,7 @@ pub(super) async fn still(
         }
     };
     let settle = if shown || !html { PATIENT_SETTLE } else { SETTLE };
-    let Some(((image, scrollers, all), ready)) = shot(&session, settle, looks, take).await? else { return Ok(None) };
+    let Some(((image, scrollers, all), ready)) = shot(&session, (settle, html && !moves), looks, take).await? else { return Ok(None) };
     if ready.is_some_and(|ready| ready.failed) {
         return Err(Fault::Refused(NO_VIDEO.into()));
     }
@@ -1373,7 +1385,7 @@ pub(super) async fn render(
     // It is drawn as it is now, whatever becomes of its tile meanwhile.
     let (_look, looks) = channel::bounded(1);
     let settle = until.saturating_duration_since(Instant::now());
-    let Some(((image, content), ready)) = shot(&session, settle, looks, take).await? else { return Err(Fault::Gone) };
+    let Some(((image, content), ready)) = shot(&session, (settle, false), looks, take).await? else { return Err(Fault::Gone) };
     Ok(Rendered {
         image,
         content: content.map(|side| side * zoom),
@@ -1401,7 +1413,7 @@ pub(super) async fn extent(engine: &Engine, source: Source, props: &Value) -> Re
     let opened = open(engine.lease(1.).await?, source, object, view, Memory::default(), None, |_| {}).await?;
     // Nothing changes a page that is on no board.
     let (_look, looks) = channel::bounded(1);
-    let Some((size, _)) = shot(&opened.session, SETTLE, looks, extent_of).await? else { return Err(Fault::Gone) };
+    let Some((size, _)) = shot(&opened.session, (SETTLE, false), looks, extent_of).await? else { return Err(Fault::Gone) };
     Ok(size.map(|side| side * zoom))
 }
 
@@ -1413,9 +1425,9 @@ struct Ready {
 }
 
 /// What `take` reads off the page once it has drawn, and what it said then, or nothing if it did not
-/// within `limit`.
+/// within `limit`. A static still waits for fonts and images in `take` instead of waiting twice.
 async fn shot<T>(
-    session: &Arc<Session>, limit: Duration, looks: Receiver<()>, take: impl AsyncFnOnce(&Page) -> Result<T, Fault>,
+    session: &Arc<Session>, (limit, on_load): (Duration, bool), looks: Receiver<()>, take: impl AsyncFnOnce(&Page) -> Result<T, Fault>,
 ) -> Result<Option<(T, Option<Ready>)>, Fault> {
     let tasks = Executor::new();
     tasks.spawn(session.clone().follow_tile(looks)).detach();
@@ -1430,6 +1442,7 @@ async fn shot<T>(
                     None => return Err(Fault::Gone),
                     Some(event) => match session.event(event, &tasks) {
                         Some(Told::Ready { failed }) => return Ok(Ready { failed }),
+                        Some(Told::Loaded) if on_load => return Ok(Ready { failed: false }),
                         Some(Told::Crashed) => return Err(Fault::Gone),
                         _ => {}
                     },
@@ -1674,6 +1687,7 @@ async fn run(
     // Until the page has drawn, the tile's still stays up and the user's input waits.
     let (mut ready, mut laid) = (false, false);
     let left = session.memory.lock().unwrap().scroll;
+    let static_layout = video.is_none() && !session.object.lock().unwrap().moves() && left == 0.;
     let mut wheel = Wheels::default();
     let settle = Instant::now() + LIVE_SETTLE;
     loop {
@@ -1723,8 +1737,8 @@ async fn run(
             Step::Laid => None,
             Step::Settled => Some(Told::Ready { failed: false }),
         };
-        // With no still to show, draw as soon as the page has laid out. Input still waits for a painted page.
-        let waits = before.is_none() && left <= 0. || early.waits(left);
+        // A static page can show its first layout without waiting for the kit's settling timer.
+        let waits = static_layout || before.is_none() && left <= 0. || early.waits(left);
         let told = told.or_else(|| (!ready && laid && video.is_none() && waits).then_some(Told::Ready { failed: false }));
         match told {
             Some(Told::Ready { failed: true }) => return Err(Fault::Refused(NO_VIDEO.into())),
@@ -2093,6 +2107,21 @@ mod session_tests {
     }
 
     #[test]
+    fn a_static_still_waits_for_its_own_document_to_load() {
+        let Rig { session, .. } = rig(local());
+        session.page.feed("Page.frameNavigated", json!({"frame": {"id": "T", "url": "about:blank"}}));
+        session.page.feed("Page.loadEventFired", json!({}));
+        session.page.feed("Page.frameNavigated", json!({"frame": {"id": "T", "url": format!("{ORIGIN}{}", session.path())}}));
+        session.page.feed("Page.loadEventFired", json!({}));
+        let (_look, looks) = channel::bounded(1);
+        let result = smol::block_on(shot(&session, (SETTLE, true), looks, async |_: &Page| {
+            assert!(session.at_page.load(Ordering::SeqCst), "captured the browser's initial blank frame");
+            Ok(())
+        })).unwrap();
+        assert!(matches!(result, Some(((), Some(Ready { failed: false })))));
+    }
+
+    #[test]
     fn a_still_of_a_page_that_its_tile_shows_no_more_ends_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("s");
@@ -2106,7 +2135,7 @@ mod session_tests {
         let (look, looks) = channel::bounded(1);
         smol::block_on(async {
             let page = session.clone();
-            let mut still = smol::spawn(async move { shot(&page, SETTLE, looks, Page::capture).await.map(|shot| shot.is_some()) });
+            let mut still = smol::spawn(async move { shot(&page, (SETTLE, false), looks, Page::capture).await.map(|shot| shot.is_some()) });
             look.send(()).await.unwrap();
             look.send(()).await.unwrap();
             let ended = within(Duration::from_secs(5), &mut still).await.expect("it goes on until it has settled");

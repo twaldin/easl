@@ -268,7 +268,7 @@ impl Contents<'_> {
         let (mut art, wanted) = self.images.observe(object, tier);
         if rendered {
             let undrawn = self.web.draws() || self.images.undrawn(&object.id);
-            if let Some(local) = self.web.observe(object, BODY_ZOOM * f64::from(self.density), undrawn) {
+            if let Some(local) = self.web.observe(object, BODY_ZOOM * f64::from(self.density), self.density, undrawn) {
                 art = local;
             } else if matches!(art, Art::Static) {
                 return Some(None);
