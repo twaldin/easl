@@ -5646,7 +5646,7 @@ impl Viewer {
                     }
                 }
                 if page {
-                    contents.web.passes(object, far.then_some(scale));
+                    self.web.passes(object, far.then_some(scale));
                 }
                 if !itself {
                     let corner = radius(frame, false, zoom);
