@@ -1756,6 +1756,7 @@ async fn run(
                 }
                 session.casting.store(true, Ordering::SeqCst);
                 session.reshape(&session.object.lock().unwrap());
+                page.prepare();
                 if let Some(autoplay) = video {
                     // The click that opened a video plays it, and is not one on its controls.
                     let mouse = |input: &Input| matches!(input, Input::Event(event) if event["kind"] == "mouse");
@@ -1922,29 +1923,15 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
         if output.send(Output::Picture(picture)).await.is_err() {
             break;
         }
-        let first = !std::mem::replace(&mut drawn, true);
-        let primed = if first {
+        if !std::mem::replace(&mut drawn, true) {
             let moves = session.object.lock().unwrap().moves();
             session.act(Act::Drawn { moves });
-            !moves && session.video.is_none()
-        } else {
-            false
-        };
-        if primed {
-            // A static page can have its first frame ready long before its tile paints it.
-            // Release Chrome's initial frame without counting it as seen by the user.
-            acknowledge(id);
         }
         if done.recv().await == Ok(true) {
             session.seen.store(true, Ordering::SeqCst);
         }
         session.alone(PACE).await;
-        if !primed {
-            acknowledge(id);
-        }
-        if first {
-            session.page.prepare();
-        }
+        acknowledge(id);
         if !session.is_alone() {
             hurried = 0;
             continue;

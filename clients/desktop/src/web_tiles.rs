@@ -586,7 +586,8 @@ impl WebTiles {
             let ends = match job.renews {
                 Some(_) => busy,
                 None => (!job.ahead && entry.is_none_or(|entry| entry.seen != self.frame))
-                    || priority && (job.ahead || entry.is_some_and(|entry| entry.still.is_some())),
+                    || priority && (job.ahead || entry.is_some_and(|entry| entry.still.as_ref()
+                        .is_some_and(|still| still.scale.is_none_or(|scale| scale >= entry.scale - 0.01)))),
             };
             if ends {
                 job.cancel = None;
@@ -1050,6 +1051,14 @@ impl Viewer {
             }
         }
         self.start_pages();
+        if self.camera.zoom() >= BODY_ZOOM
+            && let Some((id, _)) = &self.web.hover
+            && let Some(live) = self.web.live.iter().find(|live| live.id == *id)
+            && !self.browsers.is_over(live.ticket)
+        {
+            // The camera can move under a stationary pointer. Wake the page before the first click.
+            self.browser_point(live.ticket, window);
+        }
         if self.web.place.is_none() {
             return;
         }

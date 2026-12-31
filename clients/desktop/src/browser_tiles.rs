@@ -529,6 +529,11 @@ impl Browsers {
         self.failed.get(&object.id).is_some_and(|(drawer, _)| *drawer == object.drawing_machine)
     }
 
+    /// Whether an overview visit has opened a page but its live picture hasn't arrived yet.
+    pub(super) fn visiting(&self, object: &BoardObject) -> bool {
+        self.jobs.iter().flatten().any(|job| job.shows(object) && job.active() && job.picture.is_none())
+    }
+
     /// Whether the page of `object` is on its way and has shown nothing before.
     pub(super) fn comes(&self, object: &BoardObject) -> bool {
         self.page(object).is_some_and(|page| page.blank && page.loading)
