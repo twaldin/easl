@@ -575,7 +575,7 @@ impl WebTiles {
 
     /// Draws the tiles that need it, a few at a time.
     pub(super) fn draw(&mut self, scene: &Scene, window: &mut Window, cx: &mut Context<Viewer>) {
-        let busy = self.busy(window);
+        let busy = self.busy(window.is_visible());
         for job in &mut self.jobs {
             let ends = match job.renews {
                 Some(_) => busy,
@@ -627,7 +627,7 @@ impl WebTiles {
         let display = window.scale_factor();
         let next = next.or_else(|| self.ahead(scene, display));
         let (ahead, renews) = (ahead && next.is_some(), next.is_none());
-        let next = next.or_else(|| (self.jobs.is_empty() && !self.busy(window)).then(|| self.renewal()).flatten());
+        let next = next.or_else(|| (self.jobs.is_empty() && !self.busy(window.is_visible())).then(|| self.renewal()).flatten());
         let Some(Wanted { id, size, scale, .. }) = next else { return false };
         let Some(rev) = scene.object(&id).map(|object| object.rev) else { return false };
         let entry = &self.entries[&id];
@@ -717,8 +717,9 @@ impl WebTiles {
     }
 
     /// Whether something else than to renew a still is to do, or nobody sees it.
-    fn busy(&self, window: &Window) -> bool {
-        self.resting.is_some() || !self.wanted.is_empty() || !window.is_visible() || self.live.iter().any(Live::comes)
+    fn busy(&self, visible: bool) -> bool {
+        self.resting.is_some() || !visible || self.live.iter().any(Live::comes)
+            || self.wanted.iter().any(|wanted| !wanted.sharper)
     }
 
     /// The tiles in view whose page can change by itself and does not run, and when each is drawn again.
@@ -1315,6 +1316,9 @@ impl Viewer {
             return;
         }
         if self.running(id).is_none() {
+            if self.web.still(id).is_none() && self.web.draws_now(id) {
+                return;
+            }
             let ready = self.scene.as_ref().and_then(|scene| scene.object(id)).is_some_and(|object| self.web.can_prepare(object));
             if !ready || !self.room_for(None, viewport) || !self.open_page(id, window, cx) {
                 return;
@@ -1864,6 +1868,7 @@ mod tests {
         // It stays wanted at its full scale, for which there is still no room.
         tiles.wanted = vec![Wanted { sharper: true, ..blank.clone() }];
         assert_eq!(tiles.choose(|_| false), None, "it is drawn over and over");
+        assert!(!tiles.busy(true), "the low-resolution preview stopped other previews from updating");
 
         // The user zooms out: four pictures are sharper than they show, and there is no room for a fifth.
         tiles.keep("new", [1024.; 2], None, drawn(2300, 2), |_| ());
