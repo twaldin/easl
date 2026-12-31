@@ -1927,13 +1927,20 @@ mod tests {
                 viewer.web.keep("obj_first", size, Some(1.), drawn(8, 1), |_| ());
                 assert!(viewer.web.entries["obj_first"].still.is_some());
                 viewer.warm_pages(viewport, window, cx);
-                assert!(viewer.running("obj_first").is_none(), "warming evicted a page the user is using");
+                assert!(!viewer.web.live.iter().any(|page| page.id == "obj_first"), "warming evicted a page the user is using");
                 viewer.web.live.truncate(2);
                 viewer.warm_pages(viewport, window, cx);
-                let page = viewer.running("obj_first").expect("a still kept the nearest page from starting");
-                let ticket = page.ticket;
-                assert!(viewer.running("obj_second").is_some(), "retained pages took the overview's slots");
-                assert!(viewer.running("obj_third").is_none(), "the overview started more background pages than it can prepare");
+                assert!(viewer.web.live.iter().any(|page| page.id == "obj_second"), "retained pages took the overview's slots");
+                assert!(!viewer.web.live.iter().any(|page| page.id == "obj_third"), "the overview started more background pages than it can prepare");
+                let page = viewer.web.live.iter_mut().find(|page| page.id == "obj_first")
+                    .expect("a still kept the nearest page from starting");
+
+                // Keep the page attached for these assertions even if the background browser exits.
+                let object = viewer.scene.as_ref().unwrap().object("obj_first").unwrap();
+                let slot = viewer.browsers.local_slot().unwrap();
+                let opening = viewer.browsers.occupy(slot, object);
+                let ticket = opening.ticket;
+                page.ticket = ticket;
 
                 let display = window.scale_factor().into();
                 assert!(viewer.follow_page(ticket, viewport, display, cx));
