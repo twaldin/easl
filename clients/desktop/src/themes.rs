@@ -278,9 +278,12 @@ impl Seeds {
         for state in [STALE, ERROR, DONE, ASK, MARKED] {
             colors[index(state)] = Oklch::of(model[index(state)]).read(&surfaces, 4.5, end);
         }
-        let bodies = on(&colors, &[TILE]);
-        for text in [COMMENT, STRING, NUMBER, KEYWORD, NAME].iter().chain(&ANSI[1..]) {
-            colors[index(*text)] = Oklch::of(model[index(*text)]).read(&bodies, 4.5, end);
+        // Code is on its tile, in a note's block, and in a diff; a program's text only on its tile.
+        for (texts, under) in [(&[COMMENT, STRING, NUMBER, KEYWORD, NAME][..], &[TILE, PANEL, ADDED_SURFACE, REMOVED_SURFACE][..]), (&ANSI[1..], &[TILE])] {
+            let under = on(&colors, under);
+            for &text in texts {
+                colors[index(text)] = Oklch::of(model[index(text)]).read(&under, 4.5, end);
+            }
         }
         for (mark, surface) in [(ADDED_MARK, ADDED_SURFACE), (REMOVED_MARK, REMOVED_SURFACE)] {
             colors[index(mark)] = Oklch::of(model[index(mark)]).read(&on(&colors, &[surface, TILE]), 4.5, end);

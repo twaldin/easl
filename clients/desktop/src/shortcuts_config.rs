@@ -1,7 +1,7 @@
 use super::app_menu::{commands, scroll_cue};
 use super::settings_window::{Tab, dialog};
 use super::{RETRY_KEY, Viewer, chrome_heading, connect::button, list_row, modal};
-use crate::palette::{ERROR, HAIRLINE, MUTED, rgb};
+use crate::palette::{ERROR, HAIRLINE, HIGHLIGHT, MUTED, rgb};
 use gpui::{
     Context, Div, Keystroke, Modifiers, MouseButton, MouseDownEvent, ScrollHandle, div, prelude::*,
     px, };
@@ -1043,22 +1043,33 @@ impl Shortcuts {
                 let changes = action != Action::Address && conflict.is_none() && self.load_error.is_none();
                 let row = list_row(selected)
                     .group("shortcut")
-                    .h(chrome.px(36.))
-                    .when(chrome != super::ChromeTextSize::default(), |row| {
-                        row.h_auto().min_h(chrome.px(36.)).py_1().flex_wrap()
-                    })
+                    .h_auto()
+                    .min_h(chrome.px(36.))
+                    .py_1()
+                    .flex_wrap()
                     .child(div().min_w_0().flex_1().text_size(chrome.px(13.)).child(action.label()))
-                    .children(changes.then(|| {
-                        div()
-                            .flex()
-                            .gap_1()
-                            .when(!selected, |changes| changes.invisible().group_hover("shortcut", |changes| changes.visible()))
-                            .children([("Clear", Command::Clear(action)), ("Reset", Command::Reset(action))].map(|(label, command)| small(label, command)))
-                    }))
-                    .child(match self.display(action) {
-                        Some(keys) => super::style::key(keys, chrome).h(chrome.px(22.)).text_size(chrome.px(12.)),
-                        None => hint("None", chrome),
-                    })
+                    .child(div()
+                        .relative()
+                        .flex_none()
+                        // Over the end of a long name, so that they take no room from it.
+                        .children(changes.then(|| {
+                            div()
+                                .absolute()
+                                .right(gpui::relative(1.))
+                                .top_0()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_1()
+                                .bg(rgb(HIGHLIGHT))
+                                .when(!selected, |changes| changes.invisible().group_hover("shortcut", |changes| changes.visible()))
+                                .children([("Clear", Command::Clear(action)), ("Reset", Command::Reset(action))].map(|(label, command)| small(label, command)))
+                        }))
+                        .child(match self.display(action) {
+                            Some(keys) => super::style::key(keys, chrome).h(chrome.px(22.)).text_size(chrome.px(12.)),
+                            None => hint("None", chrome),
+                        }))
                     .children(changes.then(|| small(if selected { "Cancel" } else { "Record" }, Command::Record(action))))
                     .when(action == Action::Address, |row| row.child(hint("Fixed", chrome)));
                 title.into_iter().chain(std::iter::once(row))
