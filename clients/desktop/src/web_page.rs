@@ -2114,7 +2114,7 @@ mod session_tests {
         session.page.feed("Page.frameNavigated", json!({"frame": {"id": "T", "url": format!("{ORIGIN}{}", session.path())}}));
         session.page.feed("Page.loadEventFired", json!({}));
         let (_look, looks) = channel::bounded(1);
-        let result = smol::block_on(shot(&session, (SETTLE, true), looks, |_| async {
+        let result = smol::block_on(shot(&session, (SETTLE, true), looks, async |_: &Page| {
             assert!(session.at_page.load(Ordering::SeqCst), "captured the browser's initial blank frame");
             Ok(())
         })).unwrap();

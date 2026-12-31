@@ -1219,7 +1219,11 @@ impl Viewer {
     fn end_page(&mut self, ticket: u64) {
         self.browsers.end_local(ticket);
         if let Some(at) = self.web.live.iter().position(|live| live.ticket == ticket) {
-            self.web.ending.push(self.web.live.swap_remove(at));
+            let page = self.web.live.swap_remove(at);
+            if self.camera.zoom() < BODY_ZOOM && self.web.hovers(&page.id) {
+                self.web.hover = None;
+            }
+            self.web.ending.push(page);
         }
     }
 
@@ -2020,7 +2024,11 @@ mod tests {
 
                 viewer.running("obj_first").unwrap().last = Instant::now() - LOOKED - Duration::from_secs(1);
                 viewer.web_act(ticket, Act::Drawn { moves: true }, window, cx);
+                viewer.web.hover = Some(("obj_first".into(), None));
                 assert!(!viewer.follow_page(ticket, viewport, display, cx), "a changing page never gets a new overview picture");
+                viewer.end_page(ticket);
+                viewer.warm_pages(viewport, window, cx);
+                assert!(!viewer.web.live.iter().any(|page| page.id == "obj_first"), "an idle pointer reopened the page");
             }).unwrap();
         });
     }
