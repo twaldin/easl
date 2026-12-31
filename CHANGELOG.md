@@ -2,6 +2,12 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.14
+
+**Fixed**
+- After you zoom in from the overview, every HTML tile in view takes your first click at once, not only the one you pointed at. The pages with something to click start while you look at the overview, those nearest to where you would zoom first.
+- A browser tile stays sharp through the first zoom. It could be blurred for a moment after a while in the overview.
+
 ## desktop-v0.3.13
 
 Tiles are easier to tell apart, and what you can do with them shows without hunting for it.

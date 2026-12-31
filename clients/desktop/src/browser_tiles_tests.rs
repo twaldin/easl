@@ -526,6 +526,37 @@ fn an_app_that_the_host_does_not_reach_takes_over_no_page() {
     });
 }
 
+/// A page that starts while the board zooms in would else be blurred until the zoom has rested.
+#[test]
+fn a_page_that_starts_in_the_midst_of_a_zoom_is_sharp_where_that_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Arc::new(easl_desktop::client_link::Identity::claim(Some(dir.path())));
+    with_page(move |cx, handle, _events| {
+        handle.update(cx, |viewer, window, cx| {
+            let slot = Arc::<std::sync::OnceLock<_>>::default();
+            slot.set(identity.clone()).unwrap_or_else(|_| panic!("it is new"));
+            let (host, _asks) = super::super::browser_host::BrowserHost::new(slot, Some("/dev/null".into()));
+            viewer.browsers.host = Some(host);
+            viewer.browsers.jobs[0] = None;
+            viewer.browsers.place = Some(BoardKey::new(Link::Socket("/nonexistent/easl.sock".into()), "brd_page".into()));
+            let object = viewer.scene.as_mut().unwrap().objects.iter_mut().find(|object| object.id == "obj_page").unwrap();
+            object.drawing_machine = Some(identity.id().into());
+            let object = object.clone();
+            let full = object.content_zoom * f64::from(window.scale_factor());
+            let mut show = |viewer: &mut Viewer, zoom: f64| {
+                let frame = Frame { w: object.frame.w * zoom, h: object.frame.h * zoom, ..object.frame };
+                let look = Look::of(&object, [frame, local_body(frame, zoom)], zoom, window.scale_factor());
+                viewer.browsers.visible("brd", &[(&object, look)], None, window, cx);
+                let job = viewer.browsers.jobs[OWN..].iter().flatten().next().expect("the page did not start");
+                (job.shape.unwrap().density, job.told.unwrap().density, viewer.browsers.reshaping.is_some())
+            };
+            assert_eq!(show(viewer, 0.5), (full / 2., full, true), "it is not told what it shows at once the zoom rests");
+            assert_eq!(show(viewer, 1.), (full, full, true));
+        }).unwrap();
+        drop(dir);
+    });
+}
+
 #[test]
 fn a_machine_that_does_not_open_its_page_for_a_while_is_named_until_it_does() {
     with_page(|cx, handle, _events| {

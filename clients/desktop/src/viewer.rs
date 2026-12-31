@@ -5648,6 +5648,10 @@ impl Viewer {
                 }
                 if page {
                     self.web.passes(object, far.then_some(scale));
+                    if far && object.kind == Kind::Html {
+                        // A page's first frame may not have all of it.
+                        self.browsers.draw_on(object);
+                    }
                 }
                 if !itself {
                     let corner = radius(frame, false, zoom);

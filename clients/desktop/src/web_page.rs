@@ -106,6 +106,16 @@ static FACES: LazyLock<String> = LazyLock::new(|| {
     )).collect()
 });
 
+/// What a page has whose script goes on after it is there, or that loads anew.
+const SCRIPTS: [&str; 8] =
+    ["setInterval", "setTimeout", "requestAnimationFrame", "fetch(", "XMLHttpRequest", "EventSource", "WebSocket", "http-equiv"];
+
+/// What a user can act on in a page.
+const USES: [&str; 20] = [
+    "<script", "<button", "<a ", "<input", "<select", "<textarea", "<summary", "<label", "<canvas-", "<video", "<audio", "<iframe",
+    "contenteditable", "tabindex", "onclick", "onmouse", "onpointer", "onkey", ":hover", "hover:",
+];
+
 /// Swift's `HtmlKit.document`, in the app's own colors and fonts where a page has none.
 fn document(html: &str) -> String {
     let faces = &*FACES;
@@ -280,8 +290,8 @@ pub(super) enum Act {
     /// A file under `root`, at a line, or as it was at `reference`.
     Open { path: String, root: String, line: usize, reference: Option<CodeRef>, reply: Sender<Reply> },
     Label(Option<SharedString>),
-    /// The first live frame, and whether the page can change without input.
-    Drawn { moves: bool },
+    /// The first live frame, and whether the page goes on by itself after it.
+    Drawn { runs: bool },
 }
 
 pub(super) enum Control {
@@ -355,6 +365,8 @@ pub(super) struct Drawn {
     pub(super) scrollers: Vec<Scroller>,
     /// Whether the page can look otherwise later though its tile stays as it is.
     pub(super) moves: bool,
+    /// Whether there is nothing in it to act on.
+    pub(super) plain: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -474,11 +486,22 @@ impl Object {
 
     /// Whether something in the page can change it later: a script that goes on, or a file that it reads.
     fn moves(&self) -> bool {
-        const LATER: [&str; 11] = [
-            "setInterval", "setTimeout", "requestAnimationFrame", "fetch(", "XMLHttpRequest", "EventSource", "WebSocket",
-            "canvasKit.excerpt", "http-equiv", "src=", "<link",
-        ];
-        matches!(&self.body, Body::Html(page) if LATER.iter().any(|later| page.html.contains(later)))
+        self.has(&SCRIPTS) || self.has(&["canvasKit.excerpt", "src=", "<link"])
+    }
+
+    /// Whether the page goes on by itself once it is there: a script does, or an animation of its styles, the kit's
+    /// or an SVG without end.
+    fn runs(&self) -> bool {
+        self.has(&SCRIPTS) || self.has(&["infinite", "indefinite", "animate-"])
+    }
+
+    /// Whether there is nothing in the page to act on.
+    fn plain(&self) -> bool {
+        !self.has(&USES) && matches!(self.body, Body::Html(_))
+    }
+
+    fn has(&self, any: &[&str]) -> bool {
+        matches!(&self.body, Body::Html(page) if any.iter().any(|one| page.html.contains(one)))
     }
 
     fn allow(&self) -> &[String] {
@@ -601,6 +624,8 @@ struct Session {
     seen: AtomicBool,
     /// Whether the user clicked or typed in it, so that it may not be what opens again.
     touched: AtomicBool,
+    /// The user was in the page, if only with the pointer.
+    visited: AtomicBool,
     /// Whether the browser sends the page's pictures.
     casting: AtomicBool,
     /// How near the user is, and what tells that they came to the page.
@@ -682,6 +707,7 @@ impl Session {
             at_page: AtomicBool::new(false),
             seen: AtomicBool::new(false),
             touched: AtomicBool::new(false),
+            visited: AtomicBool::new(false),
             casting: AtomicBool::new(false),
             near: Mutex::new(Near { shown: true, ..Near::default() }),
             came: channel::bounded(1),
@@ -1300,11 +1326,11 @@ pub(super) async fn still(
     looks: Receiver<()>, label: impl Fn(SharedString),
 ) -> Result<Option<Drawn>, Fault> {
     let object = Object::load(&source).await?;
-    let (rev, key, moves) = (object.rev, object.key(source.size), object.moves());
+    let (rev, key, moves, plain) = (object.rev, object.key(source.size), object.moves(), object.plain());
     let view = object.view(source.size, Some(scale));
     let size = view.size;
     if known == Some(key) {
-        return Ok(Some(Drawn { rev, key, image: None, whole: true, size, label: None, memory, scrollers: Vec::new(), moves }));
+        return Ok(Some(Drawn { rev, key, image: None, whole: true, size, label: None, memory, scrollers: Vec::new(), moves, plain }));
     }
     let html = matches!(object.body, Body::Html(_));
     let opened = open(engine.lease(display).await?, source, object, view, memory, None, label).await?;
@@ -1339,7 +1365,7 @@ pub(super) async fn still(
     if html && !whole && empty(&image) {
         return Err(Fault::Slow);
     }
-    Ok(Some(Drawn { rev, key, image: Some(image), whole, size, label, memory, scrollers, moves }))
+    Ok(Some(Drawn { rev, key, image: Some(image), whole, size, label, memory, scrollers, moves, plain }))
 }
 
 /// A tile's page, for a picture of its board.
@@ -1392,6 +1418,11 @@ pub(super) async fn render(
         unsettled: ready.is_none(),
         problem: label.or(ready.is_some_and(|ready| ready.failed).then(|| NO_VIDEO.into())),
     })
+}
+
+/// Whether there is nothing in the page of `source` to act on, by its text alone.
+pub(super) async fn plain(source: &Source) -> bool {
+    Object::load(source).await.is_ok_and(|object| object.plain())
 }
 
 /// How large all of the page is, in its own pixels.
@@ -1658,6 +1689,7 @@ async fn leave(session: &Session) -> Result<(Drawn, bool), Fault> {
         memory,
         scrollers: scrolled.parts,
         moves: object.moves(),
+        plain: object.plain(),
     };
     Ok((drawn, scrolled.only && !session.touched.load(Ordering::SeqCst)))
 }
@@ -1687,7 +1719,11 @@ async fn run(
     // Until the page has drawn, the tile's still stays up and the user's input waits.
     let (mut ready, mut laid) = (false, false);
     let left = session.memory.lock().unwrap().scroll;
-    let static_layout = video.is_none() && !session.object.lock().unwrap().moves() && left == 0.;
+    let (moves, runs) = {
+        let object = session.object.lock().unwrap();
+        (object.moves(), object.runs())
+    };
+    let static_layout = video.is_none() && !moves && left == 0.;
     let mut wheel = Wheels::default();
     let settle = Instant::now() + LIVE_SETTLE;
     loop {
@@ -1707,7 +1743,11 @@ async fn run(
         ).await;
         laid |= matches!(step, Step::Laid);
         let told = match step {
-            Step::Input(None) | Step::Control(None) => return Ok(if ready { End::Left } else { End::Unseen }),
+            // One that nobody was in and that does not go on by itself still looks as the picture of its tile does.
+            Step::Input(None) | Step::Control(None) => {
+                let new = before.is_none() || video.is_some() || runs || session.visited.load(Ordering::SeqCst);
+                return Ok(if ready && new { End::Left } else { End::Unseen });
+            }
             Step::Input(Some(input)) if !ready => {
                 early.hold(input);
                 None
@@ -1809,6 +1849,7 @@ impl Wheels {
 }
 
 async fn send(session: &Session, event: Input, wheel: &mut Wheels) {
+    session.visited.store(true, Ordering::SeqCst);
     if let Input::Event(event) = &event {
         session.approach(|near| near.follow(event));
     }
@@ -1924,8 +1965,8 @@ async fn present(session: &Session, frames: Receiver<Event>, output: Sender<Outp
             break;
         }
         if !std::mem::replace(&mut drawn, true) {
-            let moves = session.object.lock().unwrap().moves();
-            session.act(Act::Drawn { moves });
+            let runs = session.object.lock().unwrap().runs();
+            session.act(Act::Drawn { runs });
         }
         if done.recv().await == Ok(true) {
             session.seen.store(true, Ordering::SeqCst);
@@ -2053,6 +2094,40 @@ mod session_tests {
         rig.session.follow("https://example.com/a", false);
         rig.session.act(Act::Leave);
         assert!(rig.acts.is_empty());
+    }
+
+    /// Its last picture keeps the browser busy, which the page that the user goes to waits for.
+    #[test]
+    fn a_page_that_nobody_was_in_ends_without_another_picture() {
+        let picture = || Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(1, 1))]));
+        for (html_of, had_picture, visited, takes) in [
+            ("<p>", true, false, false), ("<img src=a.png>", true, false, false), ("<p>", true, true, true), ("<p>", false, false, true),
+            // It may look otherwise by now.
+            ("<script>setInterval(tick, 1000)</script>", true, false, true),
+        ] {
+            let Rig { session, queues: _queues, calls: _calls, acts, input, inputs } = rig(local());
+            *session.object.lock().unwrap() = html(5, json!({"html": html_of}));
+            *session.world.lock().unwrap() = Some(2);
+            session.page.feed("Runtime.bindingCalled", json!({
+                "name": "easlPost", "executionContextId": 2, "payload": r#"[1, {"type": "view.rendered"}]"#,
+            }));
+            let ((output, _shown), (_control, controls), (frames, _frames)) = (channel::unbounded(), channel::unbounded(), channel::unbounded());
+            let tasks = Executor::new();
+            let end = smol::block_on(async {
+                let mut page = std::pin::pin!(run(
+                    &session, &tasks, (inputs, Early::default()), output, controls, frames, (None, had_picture.then(picture)),
+                ));
+                assert!(future::poll_once(&mut page).await.is_none());
+                assert!(matches!(acts.try_recv(), Ok(Act::Label(None))), "it is not there yet");
+                if visited {
+                    input.try_send(Input::Event(json!({"kind": "mouse", "action": "move", "x": 1, "y": 1}))).unwrap();
+                    assert!(future::poll_once(&mut page).await.is_none());
+                }
+                input.close();
+                page.await
+            });
+            assert_eq!(matches!(end, Ok(End::Left)), takes, "{html_of}, with a picture: {had_picture}, visited: {visited}");
+        }
     }
 
     #[test]
