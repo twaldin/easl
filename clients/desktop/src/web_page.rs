@@ -596,6 +596,7 @@ struct Session {
     memory: Mutex<Memory>,
     /// The script world of the page's main frame, which alone may call.
     world: Mutex<Option<u64>>,
+    at_page: AtomicBool,
     /// Whether the user sees this page. Until then their input is for what they do see.
     seen: AtomicBool,
     /// Whether the user clicked or typed in it, so that it may not be what opens again.
@@ -678,6 +679,7 @@ impl Session {
             permit: Mutex::default(),
             memory: Mutex::new(memory),
             world: Mutex::new(None),
+            at_page: AtomicBool::new(false),
             seen: AtomicBool::new(false),
             touched: AtomicBool::new(false),
             casting: AtomicBool::new(false),
@@ -1199,7 +1201,15 @@ impl Session {
                 let params: Value = event.params()?;
                 self.page.post("Page.handleJavaScriptDialog", json!({"accept": params["type"] == "beforeunload"}));
             }
-            "Page.loadEventFired" => {
+            "Page.frameNavigated" => {
+                let params: Value = event.params()?;
+                let frame = &params["frame"];
+                if frame["id"] == self.page.frame.as_str() {
+                    let path = frame["url"].as_str().and_then(|url| url.strip_prefix(ORIGIN)).and_then(|path| path.strip_prefix('/'));
+                    self.at_page.store(path == Some(self.source.id.as_str()), Ordering::SeqCst);
+                }
+            }
+            "Page.loadEventFired" if self.at_page.load(Ordering::SeqCst) => {
                 let laid = self.clone();
                 tasks.spawn(async move { laid.laid_out().await }).detach();
                 let scroll = self.memory.lock().unwrap().scroll;
@@ -2094,6 +2104,21 @@ mod session_tests {
             stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
         });
         asked
+    }
+
+    #[test]
+    fn a_static_still_waits_for_its_own_document_to_load() {
+        let Rig { session, .. } = rig(local());
+        session.page.feed("Page.frameNavigated", json!({"frame": {"id": "T", "url": "about:blank"}}));
+        session.page.feed("Page.loadEventFired", json!({}));
+        session.page.feed("Page.frameNavigated", json!({"frame": {"id": "T", "url": format!("{ORIGIN}{}", session.path())}}));
+        session.page.feed("Page.loadEventFired", json!({}));
+        let (_look, looks) = channel::bounded(1);
+        let result = smol::block_on(shot(&session, (SETTLE, true), looks, |_| async {
+            assert!(session.at_page.load(Ordering::SeqCst), "captured the browser's initial blank frame");
+            Ok(())
+        })).unwrap();
+        assert!(matches!(result, Some(((), Some(Ready { failed: false })))));
     }
 
     #[test]
