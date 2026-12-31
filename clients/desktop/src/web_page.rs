@@ -110,9 +110,9 @@ static FACES: LazyLock<String> = LazyLock::new(|| {
 const SCRIPTS: [&str; 8] =
     ["setInterval", "setTimeout", "requestAnimationFrame", "fetch(", "XMLHttpRequest", "EventSource", "WebSocket", "http-equiv"];
 
-/// What a user can act on in a page.
+/// What a user can act on in a page, in small letters.
 const USES: [&str; 20] = [
-    "<script", "<button", "<a ", "<input", "<select", "<textarea", "<summary", "<label", "<canvas-", "<video", "<audio", "<iframe",
+    "<script", "<button", "href=", "<input", "<select", "<textarea", "<summary", "<label", "<canvas-", "<video", "<audio", "<iframe",
     "contenteditable", "tabindex", "onclick", "onmouse", "onpointer", "onkey", ":hover", "hover:",
 ];
 
@@ -497,7 +497,9 @@ impl Object {
 
     /// Whether there is nothing in the page to act on.
     fn plain(&self) -> bool {
-        !self.has(&USES) && matches!(self.body, Body::Html(_))
+        let Body::Html(page) = &self.body else { return false };
+        let html = page.html.to_ascii_lowercase();
+        !USES.iter().any(|one| html.contains(one))
     }
 
     fn has(&self, any: &[&str]) -> bool {
@@ -2094,6 +2096,16 @@ mod session_tests {
         rig.session.follow("https://example.com/a", false);
         rig.session.act(Act::Leave);
         assert!(rig.acts.is_empty());
+    }
+
+    #[test]
+    fn a_page_with_something_to_act_on_is_not_plain() {
+        for (text, plain) in [
+            ("<h1>Build</h1><p>passed</p>", true), ("<a\n  href='/log'>Log</a>", false), ("<BUTTON>Retry</BUTTON>", false),
+            ("<details><summary>More</summary></details>", false), ("<canvas-decisions></canvas-decisions>", false),
+        ] {
+            assert_eq!(html(1, json!({"html": text})).plain(), plain, "{text}");
+        }
     }
 
     /// Its last picture keeps the browser busy, which the page that the user goes to waits for.
