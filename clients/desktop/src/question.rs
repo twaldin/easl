@@ -728,11 +728,7 @@ impl Card<'_, '_> {
 
     /// Who asks, and what the title bar of the question's tile says at the right.
     fn asker(sizes: Sizes, asked: &Asked<'_>, right: Option<AnyElement>) -> (SharedString, Option<AnyElement>) {
-        let model = asked.model.map(|model| div().min_w_0().truncate().child(sizes.words(short_line(model))));
-        let words = (model.is_some() || right.is_some()).then(|| {
-            sizes.text(div(), 11., 16., MUTED).flex().items_center().gap(px(8. * sizes.zoom))
-                .children(model).children(right.map(|right| div().flex_none().child(right))).into_any_element()
-        });
+        let words = right.map(|right| sizes.text(div(), 11., 16., MUTED).flex_none().child(right).into_any_element());
         (asks(asked).into(), words)
     }
 
@@ -755,7 +751,6 @@ impl Card<'_, '_> {
                     .font_weight(FontWeight::MEDIUM)
                     .child(ZoomText::new(asks(asked), title / natural)),
             )
-            .children(asked.model.map(|model| div().min_w_0().truncate().child(sizes.words(short_line(model)))))
             .child(div().flex_1())
             .children(right.map(|right| div().flex_none().child(right)))
     }
@@ -1007,7 +1002,7 @@ impl Viewer {
         let scrolled = self.questions.scrolls.borrow().get(&object.id).map_or(0., |scroll| f32::from(scroll.handle.offset().y));
         let notice = self.link_notice.as_ref().filter(|(id, _)| id == &object.id).map(|(_, message)| message);
         let mut hasher = DefaultHasher::new();
-        (asks(&asked), asked.model.map(short_line), by.map(|by| short_line(by.title())), object.author_name(scene)).hash(&mut hasher);
+        (asks(&asked), by.map(|by| short_line(by.title())), object.author_name(scene)).hash(&mut hasher);
         (until, scrolled.to_bits(), self.can_answer(), self.questions.archiving.get(&object.id), notice).hash(&mut hasher);
         self.picked_on(&object.id, object.rev).map(Picked::key).hash(&mut hasher);
         Some(hasher.finish())
