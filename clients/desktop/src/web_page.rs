@@ -284,7 +284,7 @@ enum Write {
 pub(super) enum Act {
     /// The page left Esc to the board.
     Leave,
-    /// A web page, in the user's own browser if it is to open `elsewhere`.
+    /// A web page, in the user's own browser if it is to open `elsewhere`, or an object of this board.
     Link { url: String, elsewhere: bool },
     GoTo(Target, Sender<Reply>),
     /// A file under `root`, at a line, or as it was at `reference`.
@@ -902,11 +902,11 @@ impl Session {
         })).await;
     }
 
-    /// Opens the web link that the user just activated where the notes' links open. As in Swift, a
-    /// page of another host opens none.
+    /// Opens the link that the user just activated where the notes' links open: a web page, or an
+    /// object of this board.
     fn follow(&self, url: &str, elsewhere: bool) {
         let web = ["http://", "https://"].iter().any(|scheme| url.starts_with(scheme)) && !url.starts_with(ORIGIN);
-        if web && !matches!(self.source.link, Link::Relay(_)) && self.permitted(true) {
+        if (web || url.starts_with("easl:")) && self.permitted(true) {
             self.act(Act::Link { url: url.to_owned(), elsewhere });
         }
     }
@@ -2094,7 +2094,7 @@ mod session_tests {
     }
 
     #[test]
-    fn a_web_link_opens_once_and_only_for_the_users_own_click_on_it() {
+    fn a_link_opens_once_and_only_for_the_users_own_click_on_it() {
         let link = |url: &str| json!({"name": "easlWatch", "executionContextId": 2, "payload": json!(["link", url]).to_string()});
         let remote = Link::Relay(easl_desktop::Relay::ssh("ssh", "host", None).unwrap());
         for (host, clicked, url, opens) in [
@@ -2102,7 +2102,11 @@ mod session_tests {
             (local(), false, "https://example.com/a", false),
             (local(), true, "file:///etc/passwd", false),
             (local(), true, "https://canvas-kit.easl.invalid/other", false),
-            (remote, true, "https://example.com/a", false),
+            (local(), true, "easl:key/team%2Fplan", true),
+            (local(), false, "easl:key/team%2Fplan", false),
+            (remote.clone(), true, "https://example.com/a", true),
+            (remote.clone(), false, "https://example.com/a", false),
+            (remote, true, "file:///etc/passwd", false),
         ] {
             let (rig, tasks) = (rig(host), Executor::new());
             if clicked {

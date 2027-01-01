@@ -2,6 +2,12 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.20
+
+**Fixed**
+- Links you click in HTML tiles open on boards connected over SSH. Links to board objects jump to the object instead of stalling the page.
+- On Linux, hold Hyper (Ctrl+Alt+Super), with or without Shift, to point at and mention board content. Use Ctrl+Alt-click if your window manager reserves Super-click.
+
 ## desktop-v0.3.19
 
 **Fixed**

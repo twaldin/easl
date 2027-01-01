@@ -1706,7 +1706,11 @@ impl Viewer {
             }
             Act::Link { url, elsewhere } => {
                 let tile = live.id.clone();
-                self.open_link(&url, &tile, elsewhere, window, cx);
+                if url.starts_with("easl:") {
+                    self.open_note_link(&tile, &url, window, cx);
+                } else {
+                    self.open_link(&url, &tile, elsewhere, window, cx);
+                }
             }
             Act::GoTo(target, reply) => {
                 let _ = reply.try_send(match self.page_target(&target) {
@@ -2397,6 +2401,36 @@ mod tests {
                     viewer.web_act(opening.ticket, Act::Label(None), window, cx);
                     assert_eq!(!viewer.web.live[0].loading, ["nothing", "another tile is selected"].contains(&change), "{change}");
                     viewer.web.link = Some(link.clone());
+                }
+            }).unwrap();
+        });
+    }
+
+    /// A page's link to an object goes where a note's does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_in_a_page_goes_to_an_object_or_says_why_not() {
+        use super::super::browser_tiles::LOCAL;
+        use super::super::tests::with_keyboard_board;
+        let tiles = json!([
+            {"id": "obj_page", "type": "html", "rev": 1, "z": 0, "props": {"html": "Hi"}, "frame": {"x": 0, "y": 0, "w": 300, "h": 200}},
+            {"id": "obj_plan", "type": "note", "rev": 1, "z": 1, "props": {"key": "team/plan"}, "frame": {"x": 400, "y": 0, "w": 300, "h": 200}},
+        ]);
+        with_keyboard_board(tiles, |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.web.link = Some(Link::Socket("/nonexistent/easl.sock".into()));
+                viewer.sync_web(window);
+                let opening = viewer.browsers.occupy(LOCAL, viewer.scene.as_ref().unwrap().object("obj_page").unwrap());
+                viewer.web.live = vec![live(opening.ticket, viewer.web.place.clone().unwrap(), [1.; 2])];
+                for (url, selected, says) in [
+                    ("easl:key/gone", "obj_page", Some("Object not found on this board.")),
+                    ("easl:settings", "obj_page", Some("Invalid object link.")),
+                    ("easl:key/team%2Fplan", "obj_plan", None),
+                ] {
+                    viewer.selection.select("obj_page");
+                    viewer.web_act(opening.ticket, Act::Link { url: url.into(), elsewhere: false }, window, cx);
+                    assert_eq!(viewer.selection.single(), Some(selected), "{url}");
+                    assert_eq!(viewer.link_notice.as_ref().map(|(_, message)| *message), says, "{url}");
                 }
             }).unwrap();
         });

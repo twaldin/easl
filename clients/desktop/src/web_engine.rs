@@ -957,7 +957,7 @@ const CHANNEL: &str = r#"(() => {
 })()"#;
 
 /// Runs in a world the page cannot reach: whether the page itself used a wheel or an Esc, and
-/// which web link the user activated, with Alt for their own browser. A script's own clicks are not trusted, and do not count.
+/// which link the user activated, with Alt for their own browser. A script's own clicks are not trusted, and do not count.
 const WATCH: &str = r#"(() => {
   if (window !== top) return;
   const say = (kind, used) => easlWatch(JSON.stringify([kind, used]));
@@ -1754,25 +1754,26 @@ done"#;
             .env("BREAKPAD_DUMP_LOCATION", dir.join("crashes"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let tools = dir.join("tools");
+            fs::create_dir(&tools)?;
+            for (name, script) in TOOLS {
+                fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(tools.join(name))?.write_all(script.as_bytes())?;
+            }
+            let path = env::var_os("PATH").unwrap_or_default();
+            let path = env::join_paths(std::iter::once(tools).chain(env::split_paths(&path))).map_err(io::Error::other)?;
+            command.env("PATH", path);
+        }
         let mut files = OsString::from("--user-data-dir=");
         let close = if let Some(profile) = profile {
             files.push(profile.dir);
             command.args(PROFILE_FLAGS).stderr(profile.lock);
+            // Middle clicks paste from the desktop, not from this browser's private selection.
             #[cfg(target_os = "linux")]
-            {
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                // Middle clicks paste from the desktop, not from this browser's private selection.
-                command.arg(format!("--blink-settings={POINTER},middleClickPasteAllowed=false,selectionClipboardBufferAvailable=false"));
-                let tools = dir.join("tools");
-                fs::create_dir(&tools)?;
-                for (name, script) in TOOLS {
-                    fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(tools.join(name))?.write_all(script.as_bytes())?;
-                }
-                let path = env::var_os("PATH").unwrap_or_default();
-                let path = env::join_paths(std::iter::once(tools).chain(env::split_paths(&path))).map_err(io::Error::other)?;
-                command.env("PATH", path);
-            }
+            command.arg(format!("--blink-settings={POINTER},middleClickPasteAllowed=false,selectionClipboardBufferAvailable=false"));
             if let Some(agent) = profile.agent {
                 command.arg(format!("--user-agent={agent}"));
             }
@@ -2192,6 +2193,24 @@ mod tests {
         });
     }
 
+    /// It would ask in a window that nobody sees, under which its page takes no more input.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_browser_asks_about_a_link_of_another_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let links = dir.path().join("links");
+        let asks = format!("xdg-settings check default-url-scheme-handler slack > '{}'", links.display());
+        let browser = fake_browser(dir.path(), &asks, "cat <&3 >/dev/null");
+        smol::block_on(async {
+            for engine in [Engine::default(), Engine::profile(dir.path().join("profile"))] {
+                let browser = browser.clone();
+                let _lease = engine.lease_from(move || Ok(browser), 1.).await.unwrap();
+                assert_eq!(std::fs::read_to_string(&links).unwrap(), "yes\n");
+                std::fs::remove_file(&links).unwrap();
+            }
+        });
+    }
+
     /// The sign-ins of a profile are in its own directory, which nobody else can read and which
     /// outlives the browser. No second browser may open it meanwhile.
     #[cfg(unix)]
@@ -2200,16 +2219,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("profiles/work");
-        let links = dir.path().join("links");
-        let asks = format!("xdg-settings check default-url-scheme-handler slack > '{}'", links.display());
-        let browser = fake_browser(dir.path(), &asks, "cat <&3 >/dev/null");
+        let browser = fake_browser(dir.path(), "", "cat <&3 >/dev/null");
         smol::block_on(async {
             let engine = Engine::profile(profile.clone());
             let lease = engine.lease_from(move || Ok(browser), 1.).await.unwrap();
             let private = lease.dir().to_owned();
-            if cfg!(target_os = "linux") {
-                assert_eq!(std::fs::read_to_string(links).unwrap(), "yes\n", "the browser asks about links in a window that nobody sees");
-            }
             assert_eq!(started(dir.path()).await.1, profile.parent().unwrap(), "the browser has another profile");
             for made in [profile.as_path(), profile.parent().unwrap()] {
                 assert_eq!(std::fs::metadata(made).unwrap().permissions().mode() & 0o777, 0o700);
