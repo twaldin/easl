@@ -281,15 +281,13 @@ mod tests {
             "canvas.board=brd_1 canvas.home=win-1 canvas.tile=obj_2\n"
         );
 
-        // `version` outputs `log_dir\t<dir>/logs` readable by `easld`'s `strings.Cut(line, "\t")`.
-        let ver = format_version(Path::new("C:/Users/tim/AppData/Local/easl/sessions"));
+        // Preserve the native path; `easld` cuts on the tab and uses the value as a path.
+        let dir = Path::new("C:/Users/tim/AppData/Local/easl/sessions");
+        let ver = format_version(dir);
         let log_dir = ver
             .split('\n')
             .find_map(|l| l.split_once('\t').filter(|(k, _)| *k == "log_dir").map(|(_, v)| v.trim()));
-        assert_eq!(
-            log_dir,
-            Some("C:/Users/tim/AppData/Local/easl/sessions/logs")
-        );
+        assert_eq!(log_dir.map(Path::new), Some(dir.join("logs").as_path()));
     }
 
     #[test]
@@ -537,15 +535,22 @@ mod tests {
             None,
             true,
         );
+        let LaunchPlan::Wrapped {
+            program,
+            args,
+            after_shell,
+            display_cmd,
+        } = batch_plan
+        else {
+            panic!("expected a wrapped batch command, got {batch_plan:?}");
+        };
         assert_eq!(
-            batch_plan,
-            LaunchPlan::Wrapped {
-                program: claude_cmd,
-                args: os_args(&["--msg", "a & b %TEMP% \"q\""]),
-                after_shell: Some(pwsh),
-                display_cmd: "claude --msg a & b %TEMP% \"q\"".into(),
-            }
+            fs::canonicalize(program).unwrap(),
+            fs::canonicalize(claude_cmd).unwrap(),
         );
+        assert_eq!(args, os_args(&["--msg", "a & b %TEMP% \"q\""]));
+        assert_eq!(after_shell, Some(pwsh));
+        assert_eq!(display_cmd, "claude --msg a & b %TEMP% \"q\"");
 
         // Filenames with dots must append `.cmd` instead of replacing the dot segment.
         let dotted_plan = resolve_launch_plan(
@@ -557,14 +562,21 @@ mod tests {
             None,
             false,
         );
+        let LaunchPlan::Wrapped {
+            program,
+            args,
+            after_shell,
+            display_cmd,
+        } = dotted_plan
+        else {
+            panic!("expected a wrapped batch command, got {dotted_plan:?}");
+        };
         assert_eq!(
-            dotted_plan,
-            LaunchPlan::Wrapped {
-                program: dotted_cmd,
-                args: vec![],
-                after_shell: None,
-                display_cmd: "my.tool".into(),
-            }
+            fs::canonicalize(program).unwrap(),
+            fs::canonicalize(dotted_cmd).unwrap(),
         );
+        assert!(args.is_empty());
+        assert_eq!(after_shell, None);
+        assert_eq!(display_cmd, "my.tool");
     }
 }

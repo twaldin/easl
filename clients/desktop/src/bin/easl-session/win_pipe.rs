@@ -33,7 +33,7 @@ use windows_sys::Win32::{
             PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
             WaitNamedPipeW,
         },
-        Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
+        Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject},
     },
 };
 
@@ -68,6 +68,11 @@ impl WinEvent {
 
     pub fn raw(&self) -> HANDLE {
         self.handle.as_raw_handle()
+    }
+
+    pub fn is_signaled(&self) -> bool {
+        // SAFETY: the manual-reset event stays valid and is not consumed by waiting.
+        unsafe { WaitForSingleObject(self.raw(), 0) == WAIT_OBJECT_0 }
     }
 }
 

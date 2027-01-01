@@ -50,19 +50,21 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE,
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-        OPEN_ALWAYS, OPEN_EXISTING, SetEndOfFile, UnlockFileEx,
+        FILE_SHARE_WRITE, FILE_TYPE_PIPE, GetFileType, LOCKFILE_EXCLUSIVE_LOCK,
+        LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_ALWAYS, OPEN_EXISTING, SetEndOfFile, UnlockFileEx,
     },
     System::{
         Console::{
-            CONSOLE_SCREEN_BUFFER_INFO, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_PROCESSED_OUTPUT,
-            ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleCP,
-            GetConsoleMode, GetConsoleOutputCP, GetConsoleScreenBufferInfo, GetStdHandle,
-            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
+            CONSOLE_SCREEN_BUFFER_INFO, CTRL_C_EVENT, DISABLE_NEWLINE_AUTO_RETURN,
+            ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleOutputCP,
+            GetConsoleScreenBufferInfo, GetStdHandle, ReadConsoleW, STD_ERROR_HANDLE,
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+            SetConsoleOutputCP,
         },
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -76,9 +78,8 @@ use windows_sys::Win32::{
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         Threading::{
-            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-            DETACHED_PROCESS, GetCurrentProcessId, OpenProcess, PROCESS_SET_QUOTA,
-            PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+            CREATE_BREAKAWAY_FROM_JOB, DETACHED_PROCESS, GetCurrentProcessId, OpenProcess,
+            PROCESS_SET_QUOTA, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -445,6 +446,19 @@ fn run_guarded_attach(
 }
 
 pub fn run_wrapped(program: OsString, args: Vec<OsString>, after_shell: Option<OsString>) -> i32 {
+    // Handle Ctrl+C only in the wrapper; ignoring it with a null handler would also affect children.
+    unsafe extern "system" fn keep_wrapper_alive(event: u32) -> i32 {
+        i32::from(event == CTRL_C_EVENT)
+    }
+    // SAFETY: the handler has static lifetime and does not access process state.
+    if unsafe { SetConsoleCtrlHandler(Some(keep_wrapper_alive), 1) } == 0 {
+        eprintln!(
+            "error: could not register console handler: {}",
+            io::Error::last_os_error()
+        );
+        return 1;
+    }
+
     // Rust stdlib's `Command` on Windows applies hardened `.cmd`/`.bat` argument escaping
     // and inherits the ConPTY console directly.
     let status = match Command::new(&program).args(&args).status() {
@@ -477,8 +491,14 @@ fn attach_loop(
     expect: Option<ExpectedOwner>,
     allow_detach_key: bool,
 ) -> i32 {
-    let console_guard = ConsoleModeGuard::enter();
-    let is_console = console_guard.is_some();
+    let console_guard = match ConsoleModeGuard::enter() {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("error: could not set console input mode: {err}");
+            return 1;
+        }
+    };
+    let console_input = console_guard.as_ref().map(|guard| guard.in_handle as usize);
     let initial_size = match (rows_override, cols_override) {
         (Some(r), Some(c)) => Some((r, c)),
         _ => query_console_size(),
@@ -536,7 +556,7 @@ fn attach_loop(
     let write_lock = Arc::new(Mutex::new(()));
 
     // Resize watcher thread when running inside a real console or ConPTY.
-    if is_console && rows_override.is_none() && cols_override.is_none() {
+    if console_input.is_some() && rows_override.is_none() && cols_override.is_none() {
         let resize_stream = stream.clone();
         let resize_stop = stop.clone();
         let resize_done = done.clone();
@@ -572,13 +592,49 @@ fn attach_loop(
         let in_stop = stop.clone();
         let in_done = done.clone();
         let in_lock = write_lock.clone();
-        let detach_on_ctrl_backslash = allow_detach_key && is_console;
+        let detach_on_ctrl_backslash = allow_detach_key && console_input.is_some();
         thread::spawn(move || {
             let mut stdin = io::stdin();
             let mut buf = [0u8; 4096];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) => {
+            let mut wide = [0u16; 1024];
+            let mut carry = 0;
+            while !in_done.load(Ordering::Relaxed) {
+                let input = match console_input {
+                    Some(handle) => {
+                        // Rust's console stdin drops a trailing Ctrl+Z (DOS EOF).
+                        let mut len = 0;
+                        // SAFETY: the standard handle stays open and the buffer holds the requested UTF-16 units.
+                        let ok = unsafe {
+                            ReadConsoleW(
+                                handle as HANDLE,
+                                wide[carry..].as_mut_ptr().cast(),
+                                (wide.len() - carry) as u32,
+                                &mut len,
+                                null_mut(),
+                            )
+                        };
+                        if ok == 0 {
+                            Err(io::Error::last_os_error())
+                        } else if len == 0 {
+                            continue;
+                        } else {
+                            let len = carry + len as usize;
+                            carry = usize::from(matches!(wide[len - 1], 0xD800..=0xDBFF));
+                            let end = len - carry;
+                            let bytes = String::from_utf16_lossy(&wide[..end]).into_bytes();
+                            if carry != 0 {
+                                wide[0] = wide[end];
+                            }
+                            if bytes.is_empty() {
+                                continue;
+                            }
+                            Ok(bytes)
+                        }
+                    }
+                    None => stdin.read(&mut buf).map(|n| buf[..n].to_vec()),
+                };
+                match input {
+                    Ok(chunk) if chunk.is_empty() || (detach_on_ctrl_backslash && chunk.contains(&0x1c)) => {
                         if !in_done.load(Ordering::Relaxed) {
                             let _guard = in_lock.lock().unwrap();
                             let _ = in_stream.write_frame(
@@ -591,23 +647,11 @@ fn attach_loop(
                         }
                         break;
                     }
-                    Ok(n) => {
+                    Ok(chunk) => {
                         if in_done.load(Ordering::Relaxed) {
                             break;
                         }
-                        let chunk = &buf[..n];
-                        if detach_on_ctrl_backslash && chunk.contains(&0x1c) {
-                            let _guard = in_lock.lock().unwrap();
-                            let _ = in_stream.write_frame(
-                                &Frame::empty(TAG_DETACH),
-                                Some(&in_stop),
-                                Some(Duration::from_secs(1)),
-                            );
-                            in_done.store(true, Ordering::Relaxed);
-                            in_stop.signal();
-                            break;
-                        }
-                        let frame = Frame::raw(TAG_INPUT, chunk.to_vec());
+                        let frame = Frame::raw(TAG_INPUT, chunk);
                         let _guard = in_lock.lock().unwrap();
                         if in_stream
                             .write_frame(&frame, Some(&in_stop), Some(Duration::from_secs(5)))
@@ -663,77 +707,66 @@ fn attach_loop(
 
     done.store(true, Ordering::Relaxed);
     stop.signal();
-    // Restore console modes and code pages explicitly BEFORE exiting (stdin thread may still
-    // be blocked in ReadFile on a console handle).
+    // Restore console modes explicitly before exiting; the stdin thread may still be blocked.
     drop(console_guard);
     std::process::exit(exit_code);
 }
 
 struct ConsoleModeGuard {
     in_handle: HANDLE,
-    out_handle: HANDLE,
     orig_in_mode: u32,
-    orig_out_mode: u32,
-    orig_in_cp: u32,
-    orig_out_cp: u32,
+    output: Option<(HANDLE, u32, u32)>,
 }
 
 impl ConsoleModeGuard {
-    fn enter() -> Option<Self> {
-        // SAFETY: querying standard handles and console modes.
+    fn enter() -> io::Result<Option<Self>> {
+        // SAFETY: these APIs check whether the standard handles refer to a console.
         unsafe {
             let in_handle = GetStdHandle(STD_INPUT_HANDLE);
+            let mut orig_in_mode = 0;
+            if GetConsoleMode(in_handle, &mut orig_in_mode) == 0 {
+                return Ok(None);
+            }
+            if SetConsoleMode(in_handle, ENABLE_VIRTUAL_TERMINAL_INPUT) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
             let out_handle = GetStdHandle(STD_OUTPUT_HANDLE);
-            if in_handle.is_null()
-                || in_handle == INVALID_HANDLE_VALUE
-                || out_handle.is_null()
-                || out_handle == INVALID_HANDLE_VALUE
-            {
-                return None;
-            }
-            let mut orig_in_mode: u32 = 0;
-            let mut orig_out_mode: u32 = 0;
-            if GetConsoleMode(in_handle, &mut orig_in_mode) == 0
-                || GetConsoleMode(out_handle, &mut orig_out_mode) == 0
-            {
-                return None;
-            }
-            let orig_in_cp = GetConsoleCP();
-            let orig_out_cp = GetConsoleOutputCP();
+            let mut orig_out_mode = 0;
+            let output = if GetConsoleMode(out_handle, &mut orig_out_mode) != 0 {
+                let orig_out_cp = GetConsoleOutputCP();
+                let _ = SetConsoleMode(
+                    out_handle,
+                    orig_out_mode
+                        | ENABLE_PROCESSED_OUTPUT
+                        | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                        | DISABLE_NEWLINE_AUTO_RETURN,
+                );
+                let _ = SetConsoleOutputCP(CP_UTF8);
+                Some((out_handle, orig_out_mode, orig_out_cp))
+            } else {
+                None
+            };
 
-            let raw_in = ENABLE_VIRTUAL_TERMINAL_INPUT;
-            let raw_out = orig_out_mode
-                | ENABLE_PROCESSED_OUTPUT
-                | ENABLE_VIRTUAL_TERMINAL_PROCESSING
-                | DISABLE_NEWLINE_AUTO_RETURN;
-            let _ = SetConsoleMode(in_handle, raw_in);
-            let _ = SetConsoleMode(out_handle, raw_out);
-            let _ = SetConsoleCP(CP_UTF8);
-            let _ = SetConsoleOutputCP(CP_UTF8);
-
-            Some(Self {
+            Ok(Some(Self {
                 in_handle,
-                out_handle,
                 orig_in_mode,
-                orig_out_mode,
-                orig_in_cp,
-                orig_out_cp,
-            })
+                output,
+            }))
         }
     }
 }
 
 impl Drop for ConsoleModeGuard {
     fn drop(&mut self) {
-        // SAFETY: restoring previously saved console modes and code pages.
+        // SAFETY: restoring previously saved console modes and code page.
         unsafe {
             let _ = SetConsoleMode(self.in_handle, self.orig_in_mode);
-            let _ = SetConsoleMode(self.out_handle, self.orig_out_mode);
-            if self.orig_in_cp != 0 {
-                let _ = SetConsoleCP(self.orig_in_cp);
-            }
-            if self.orig_out_cp != 0 {
-                let _ = SetConsoleOutputCP(self.orig_out_cp);
+            if let Some((handle, mode, cp)) = self.output {
+                let _ = SetConsoleMode(handle, mode);
+                if cp != 0 {
+                    let _ = SetConsoleOutputCP(cp);
+                }
             }
         }
     }
@@ -789,6 +822,20 @@ fn spawn_detached_daemon(
         label_str.push_str(v);
     }
 
+    // Null stdio doesn't stop Rust's CreateProcessW from inheriting other inheritable handles,
+    // including the original stdio pipes. Clear their flags in this short-lived create process.
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: stdio handles are borrowed; only valid pipe handles have their flags changed.
+        unsafe {
+            let handle = GetStdHandle(id);
+            if GetFileType(handle) == FILE_TYPE_PIPE
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+
     let build_cmd = |flags: u32| {
         let mut cmd = Command::new(&exe);
         cmd.arg("__daemon")
@@ -814,7 +861,7 @@ fn spawn_detached_daemon(
             cmd.arg("--labels").arg(&label_str);
         }
         cmd.arg("--").args(command);
-        // Never inherit caller's stdio pipes so `easld` gets immediate EOF when `create` exits.
+        // The detached daemon does not use the create process's stdio.
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -824,11 +871,11 @@ fn spawn_detached_daemon(
 
     // Prefer breaking away from caller's Job Object so the session outlives `easld` and desktop.
     // Fall back without `CREATE_BREAKAWAY_FROM_JOB` only if caller's job forbids breakaway.
-    let base_flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW;
-    let mut child = match build_cmd(base_flags | CREATE_BREAKAWAY_FROM_JOB).spawn() {
+    // CREATE_NEW_PROCESS_GROUP would also disable Ctrl+C in descendant ConPTY processes.
+    let mut child = match build_cmd(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB).spawn() {
         Ok(child) => child,
         Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-            build_cmd(base_flags).spawn()?
+            build_cmd(DETACHED_PROCESS).spawn()?
         }
         Err(err) => return Err(err),
     };
@@ -875,16 +922,32 @@ fn spawn_detached_daemon(
 // ---------------------------------------------------------------------------
 
 struct ClientSink {
-    tx: mpsc::SyncSender<Frame>,
+    tx: mpsc::SyncSender<Arc<Frame>>,
+    stop: WinEvent,
 }
 
 struct DaemonCore {
     terminal: TerminalState,
     viewers: ViewerTracker,
     clients: HashMap<u64, ClientSink>,
-    pty_master: Option<Box<dyn MasterPty + Send>>,
-    pty_writer: Option<Box<dyn Write + Send>>,
     exited: Option<Option<u32>>,
+}
+
+impl DaemonCore {
+    fn process_output(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        let replies = self.terminal.process(chunk);
+        if !self.clients.is_empty() {
+            broadcast_locked(self, Frame::raw(TAG_OUTPUT, chunk.to_vec()));
+        }
+        replies
+    }
+
+    fn apply_size(&mut self, (rows, cols): (u16, u16)) {
+        self.terminal.set_size(rows, cols);
+        if !self.clients.is_empty() {
+            broadcast_locked(self, Frame::raw(TAG_SESSION_SIZE, encode_size_payload(rows, cols)));
+        }
+    }
 }
 
 struct DaemonContext {
@@ -896,6 +959,8 @@ struct DaemonContext {
     display_cmd: String,
     labels: BTreeMap<String, String>,
     core: Mutex<DaemonCore>,
+    pty_master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    pty_writer: Mutex<Box<dyn Write + Send>>,
     job: Mutex<JobObject>,
     shutdown: WinEvent,
     next_client_id: AtomicU64,
@@ -925,8 +990,17 @@ impl DaemonContext {
         }
     }
 
-    fn apply_resize_locked(core: &mut DaemonCore, (rows, cols): (u16, u16)) {
-        if let Some(master) = core.pty_master.as_ref() {
+    fn update_viewers<T>(&self, update: impl FnOnce(&mut DaemonCore) -> T) -> T {
+        // Serialize size changes, but never hold the output reader's lock in a ConPTY call.
+        let master = self.pty_master.lock().unwrap();
+        let mut core = self.core.lock().unwrap();
+        let old_size = core.viewers.current_size();
+        let result = update(&mut core);
+        let (rows, cols) = core.viewers.current_size();
+        drop(core);
+        if (rows, cols) != old_size
+            && let Some(master) = master.as_ref()
+        {
             let _ = master.resize(PtySize {
                 rows,
                 cols,
@@ -934,17 +1008,17 @@ impl DaemonContext {
                 pixel_height: 0,
             });
         }
-        core.terminal.set_size(rows, cols);
-        let size_frame = Frame::raw(TAG_SESSION_SIZE, encode_size_payload(rows, cols));
-        broadcast_locked(core, size_frame);
+        result
+    }
+
+    fn close_pty(&self) {
+        let master = self.pty_master.lock().unwrap().take();
+        // ClosePseudoConsole can block until its final output is drained.
+        drop(master);
     }
 
     fn terminate_session(&self) {
-        {
-            let mut core = self.core.lock().unwrap();
-            core.pty_writer.take();
-            core.pty_master.take();
-        }
+        self.close_pty();
         let job = self.job.lock().unwrap();
         let _ = job.terminate_and_drain(JOB_DRAIN_TIMEOUT);
         self.shutdown.signal();
@@ -952,12 +1026,15 @@ impl DaemonContext {
 }
 
 fn broadcast_locked(core: &mut DaemonCore, frame: Frame) {
-    core.clients
-        .retain(|_, sink| match sink.tx.try_send(frame.clone()) {
-            Ok(()) => true,
-            Err(mpsc::TrySendError::Full(_)) => true,
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
-        });
+    let frame = Arc::new(frame);
+    core.clients.retain(|_, sink| {
+        if sink.tx.try_send(frame.clone()).is_ok() {
+            return true;
+        }
+        // Losing bytes can corrupt the viewer's VT state. Disconnect it so reattach restores it.
+        sink.stop.signal();
+        false
+    });
 }
 
 pub fn run_daemon(args: DaemonArgs) -> i32 {
@@ -1137,16 +1214,30 @@ fn start_and_serve_daemon(args: &DaemonArgs) -> io::Result<()> {
             terminal: TerminalState::new(initial_size.0, initial_size.1),
             viewers: ViewerTracker::new(initial_size),
             clients: HashMap::new(),
-            pty_master: Some(pair.master),
-            pty_writer: Some(writer),
             exited: None,
         }),
+        pty_master: Mutex::new(Some(pair.master)),
+        pty_writer: Mutex::new(writer),
         job: Mutex::new(job),
         shutdown: shutdown.clone(),
         next_client_id: AtomicU64::new(1),
     });
 
-    // PTY reader thread: updates vt100 state, answers headless DSR/DA queries, broadcasts output.
+    // ConPTY input can block; even terminal query replies must not block the output reader.
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(32);
+    {
+        let reply_ctx = ctx.clone();
+        thread::spawn(move || {
+            while let Ok(batch) = reply_rx.recv() {
+                let mut writer = reply_ctx.pty_writer.lock().unwrap();
+                if batch.iter().try_for_each(|reply| writer.write_all(reply)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    // PTY reader thread: updates vt100 state, queues headless query replies and broadcasts output.
     {
         let pty_ctx = ctx.clone();
         thread::spawn(move || {
@@ -1155,19 +1246,10 @@ fn start_and_serve_daemon(args: &DaemonArgs) -> io::Result<()> {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let chunk = &buf[..n];
-                        let mut core = pty_ctx.core.lock().unwrap();
-                        let replies = core.terminal.process(chunk);
-                        if !replies.is_empty()
-                            && let Some(writer) = core.pty_writer.as_mut()
-                        {
-                            for reply in replies {
-                                let _ = writer.write_all(&reply);
-                            }
-                            let _ = writer.flush();
-                        }
-                        if !core.clients.is_empty() {
-                            broadcast_locked(&mut core, Frame::raw(TAG_OUTPUT, chunk.to_vec()));
+                        let replies = pty_ctx.core.lock().unwrap().process_output(&buf[..n]);
+                        if !replies.is_empty() {
+                            // Bound replies even if the application floods queries without reading input.
+                            let _ = reply_tx.try_send(replies);
                         }
                     }
                 }
@@ -1186,9 +1268,8 @@ fn start_and_serve_daemon(args: &DaemonArgs) -> io::Result<()> {
                 if let Ok(frame) = Frame::json(TAG_EXITED, &ExitedNotice { exit_code: code }) {
                     broadcast_locked(&mut core, frame);
                 }
-                core.pty_writer.take();
-                core.pty_master.take();
             }
+            exit_ctx.close_pty();
             // Give clients a brief moment to read the Exited frame before terminating remaining job children.
             thread::sleep(Duration::from_millis(50));
             let job = exit_ctx.job.lock().unwrap();
@@ -1320,19 +1401,24 @@ fn handle_attach_session(ctx: &Arc<DaemonContext>, stream: &PipeStream, req_fram
         return;
     }
 
+    let Ok(client_stop) = WinEvent::new_manual() else {
+        return;
+    };
     let client_id = ctx.next_client_id.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::sync_channel::<Frame>(CLIENT_CHANNEL_CAP);
+    let (tx, rx) = mpsc::sync_channel(CLIENT_CHANNEL_CAP);
 
-    let (ready, restore, already_exited) = {
-        let mut core = ctx.core.lock().unwrap();
+    let (ready, restore, already_exited) = ctx.update_viewers(|core| {
         let client_size = clamp_size(req.rows, req.cols);
         if let Some(new_size) = core.viewers.attach(client_id, client_size) {
-            DaemonContext::apply_resize_locked(&mut core, new_size);
+            core.apply_size(new_size);
         }
         let restore = core.terminal.restore_sequence();
         let (rows, cols) = core.viewers.current_size();
         let exited = core.exited;
-        core.clients.insert(client_id, ClientSink { tx });
+        core.clients.insert(
+            client_id,
+            ClientSink { tx, stop: client_stop.clone() },
+        );
         (
             AttachReady {
                 protocol_version: PROTOCOL_VERSION,
@@ -1342,21 +1428,21 @@ fn handle_attach_session(ctx: &Arc<DaemonContext>, stream: &PipeStream, req_fram
             restore,
             exited,
         )
-    };
+    });
 
     let Ok(ready_frame) = Frame::json(TAG_ATTACH_READY, &ready) else {
         detach_client(ctx, client_id);
         return;
     };
     if stream
-        .write_frame(&ready_frame, Some(&ctx.shutdown), Some(RPC_TIMEOUT))
+        .write_frame(&ready_frame, Some(&client_stop), Some(RPC_TIMEOUT))
         .is_err()
     {
         detach_client(ctx, client_id);
         return;
     }
     if stream
-        .write_frame(&Frame::raw(TAG_OUTPUT, restore), Some(&ctx.shutdown), Some(RPC_TIMEOUT))
+        .write_frame(&Frame::raw(TAG_OUTPUT, restore), Some(&client_stop), Some(RPC_TIMEOUT))
         .is_err()
     {
         detach_client(ctx, client_id);
@@ -1370,58 +1456,61 @@ fn handle_attach_session(ctx: &Arc<DaemonContext>, stream: &PipeStream, req_fram
         return;
     }
 
-    let client_stop = match WinEvent::new_manual() {
-        Ok(ev) => ev,
-        Err(_) => {
-            detach_client(ctx, client_id);
-            return;
-        }
-    };
-
     // Outbound writer thread: drains per-client output channel onto the overlapped pipe.
+    let writer_ctx = ctx.clone();
     let writer_stream = stream.clone();
     let writer_stop = client_stop.clone();
     let writer_handle = thread::spawn(move || {
         while let Ok(frame) = rx.recv() {
-            if writer_stream
-                .write_frame(&frame, Some(&writer_stop), Some(Duration::from_secs(10)))
-                .is_err()
+            if writer_stop.is_signaled()
+                || writer_stream
+                    .write_frame(&frame, Some(&writer_stop), Some(Duration::from_secs(10)))
+                    .is_err()
             {
-                writer_stream.disconnect_server();
                 break;
             }
         }
         writer_stop.signal();
+        drop(rx);
+        // Disconnect even if the inbound thread is currently blocked in ConPTY input.
+        writer_stream.disconnect_server();
+        detach_client(&writer_ctx, client_id);
     });
 
     // Inbound reader loop: handles client Input, Resize, ClaimSize, and Detach frames.
-    loop {
-        match stream.read_frame(Some(&ctx.shutdown), None) {
+    while !client_stop.is_signaled() {
+        match stream.read_frame(Some(&client_stop), None) {
             Ok(frame) => match frame.tag {
                 TAG_INPUT => {
-                    let mut core = ctx.core.lock().unwrap();
-                    if let Some(new_size) = core.viewers.input(client_id, &frame.payload) {
-                        DaemonContext::apply_resize_locked(&mut core, new_size);
+                    let mut writer = ctx.pty_writer.lock().unwrap();
+                    if client_stop.is_signaled() {
+                        break;
                     }
-                    if let Some(writer) = core.pty_writer.as_mut() {
-                        let _ = writer.write_all(&frame.payload);
-                        let _ = writer.flush();
+                    ctx.update_viewers(|core| {
+                        if let Some(new_size) = core.viewers.input(client_id, &frame.payload) {
+                            core.apply_size(new_size);
+                        }
+                    });
+                    if writer.write_all(&frame.payload).is_err() {
+                        break;
                     }
                 }
                 TAG_RESIZE => {
                     if let Some(size) = decode_size_payload(&frame.payload) {
-                        let mut core = ctx.core.lock().unwrap();
-                        if let Some(new_size) = core.viewers.resize(client_id, size) {
-                            DaemonContext::apply_resize_locked(&mut core, new_size);
-                        }
+                        ctx.update_viewers(|core| {
+                            if let Some(new_size) = core.viewers.resize(client_id, size) {
+                                core.apply_size(new_size);
+                            }
+                        });
                     }
                 }
                 TAG_CLAIM_SIZE => {
                     let size = decode_size_payload(&frame.payload);
-                    let mut core = ctx.core.lock().unwrap();
-                    if let Some(new_size) = core.viewers.claim(client_id, size) {
-                        DaemonContext::apply_resize_locked(&mut core, new_size);
-                    }
+                    ctx.update_viewers(|core| {
+                        if let Some(new_size) = core.viewers.claim(client_id, size) {
+                            core.apply_size(new_size);
+                        }
+                    });
                 }
                 TAG_DETACH => break,
                 _ => {}
@@ -1430,16 +1519,50 @@ fn handle_attach_session(ctx: &Arc<DaemonContext>, stream: &PipeStream, req_fram
         }
     }
 
-    detach_client(ctx, client_id);
     client_stop.signal();
+    detach_client(ctx, client_id);
     let _ = writer_handle.join();
 }
 
 fn detach_client(ctx: &DaemonContext, client_id: u64) {
-    let mut core = ctx.core.lock().unwrap();
-    core.clients.remove(&client_id);
-    if let Some(new_size) = core.viewers.detach(client_id) {
-        DaemonContext::apply_resize_locked(&mut core, new_size);
+    ctx.update_viewers(|core| {
+        core.clients.remove(&client_id);
+        if let Some(new_size) = core.viewers.detach(client_id) {
+            core.apply_size(new_size);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lagged_viewer_disconnects_without_losing_the_latest_screen() {
+        let mut core = DaemonCore {
+            terminal: TerminalState::new(24, 80),
+            viewers: ViewerTracker::new((24, 80)),
+            clients: HashMap::new(),
+            exited: None,
+        };
+        let (slow_tx, slow_rx) = mpsc::sync_channel(1);
+        let (fast_tx, fast_rx) = mpsc::sync_channel(1);
+        let slow_stop = WinEvent::new_manual().unwrap();
+        let fast_stop = WinEvent::new_manual().unwrap();
+        core.clients.insert(1, ClientSink { tx: slow_tx, stop: slow_stop.clone() });
+        core.clients.insert(2, ClientSink { tx: fast_tx, stop: fast_stop.clone() });
+
+        core.process_output(b"first");
+        assert_eq!(fast_rx.try_recv().unwrap().payload, b"first");
+        core.process_output(b"\r\nlatest");
+
+        assert_eq!(slow_rx.try_recv().unwrap().payload, b"first");
+        assert!(slow_stop.is_signaled(), "the lagged pipe must stop instead of dropping bytes");
+        assert!(!fast_stop.is_signaled(), "other viewers should stay attached");
+        assert_eq!(fast_rx.try_recv().unwrap().payload, b"\r\nlatest");
+        let restore = core.terminal.restore_sequence();
+        assert!(restore.starts_with(crate::screen::ATTACH_CLEAR));
+        assert!(restore.windows(b"latest".len()).any(|bytes| bytes == b"latest"));
     }
 }
 
