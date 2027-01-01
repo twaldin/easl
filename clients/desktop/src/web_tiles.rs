@@ -171,7 +171,9 @@ impl Place {
     /// Whether the board has not been opened again since `before`, so that its revisions still count.
     fn continues(&self, before: &Place) -> bool {
         self == before
-            || self.opening.is_some() && self.opening == before.opening && self.board == before.board && self.link == before.link
+            || self.board == before.board && self.link == before.link
+                && (self.epoch == before.epoch && self.opening == before.opening
+                    || self.opening.is_some() && self.opening == before.opening)
     }
 }
 
@@ -331,6 +333,9 @@ impl WebTiles {
 
     /// Keeps the stills of the board that the user leaves, and shows again those of the one they come to.
     fn travel(&mut self, to: Option<Place>) {
+        let same_board = self.place.as_ref().zip(to.as_ref()).is_some_and(|(from, to)| {
+            from.epoch == to.epoch && from.board == to.board && from.opening == to.opening && from.link == to.link
+        });
         let entries = std::mem::take(&mut self.entries);
         if let Some(from) = std::mem::replace(&mut self.place, to)
             && !entries.is_empty()
@@ -338,7 +343,11 @@ impl WebTiles {
             self.left.push((from, entries));
         }
         (self.drawn_ahead, self.since) = (None, Some(Instant::now()));
-        (self.view, self.overview, self.resting, self.reading) = (Default::default(), None, None, None);
+        if same_board {
+            (self.overview, self.resting, self.reading) = (None, None, None);
+        } else {
+            (self.view, self.overview, self.resting, self.reading) = (Default::default(), None, None, None);
+        }
         let Some(place) = &self.place else { return };
         if let Some(at) = self.left.iter().position(|(left, _)| left.link == place.link && left.board == place.board) {
             let (left, entries) = self.left.remove(at);
@@ -1146,9 +1155,7 @@ impl Viewer {
     fn follow_page(&mut self, ticket: u64, viewport: Frame, display: f64, cx: &mut Context<Self>) -> bool {
         let Some(at) = self.web.live.iter().position(|live| live.ticket == ticket) else { return false };
         let live = &self.web.live[at];
-        let here = self.web.place.as_ref().is_some_and(|place| {
-            place.continues(&live.place) && (live.used || place.look == live.place.look)
-        });
+        let here = self.web.place.as_ref().is_some_and(|place| place.continues(&live.place));
         let object = self.scene.as_ref().filter(|_| here).and_then(|scene| scene.object(&live.id));
         let Some(object) = object.filter(|object| object.problem().is_none() && self.browsers.uses_local(ticket)) else { return false };
         let overview = self.camera.zoom() < BODY_ZOOM && !live.video
@@ -1173,7 +1180,11 @@ impl Viewer {
         let WebTiles { live, place, .. } = &mut self.web;
         let live = &mut live[at];
         if let Some(place) = place.as_ref().filter(|place| **place != live.place) {
+            let look_changed = place.look != live.place.look;
             live.place = place.clone();
+            if look_changed && !live.video {
+                let _ = live.control.try_send(Control::Look);
+            }
         }
         if rev != live.rev {
             live.rev = rev;
@@ -2386,6 +2397,67 @@ mod tests {
                     viewer.web_act(opening.ticket, Act::Label(None), window, cx);
                     assert_eq!(!viewer.web.live[0].loading, ["nothing", "another tile is selected"].contains(&change), "{change}");
                     viewer.web.link = Some(link.clone());
+                }
+            }).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_theme_change_reaches_open_html_tiles_without_dropping_them() {
+        use super::super::browser_tiles::LOCAL;
+        use super::super::tests::with_keyboard_board;
+        let tiles = json!([
+            {"id": "obj_used", "type": "html", "rev": 1, "z": 0, "props": {"html": "<p>Used</p>"},
+             "frame": {"x": 0, "y": 0, "w": 380, "h": 220}},
+            {"id": "obj_warm", "type": "html", "rev": 1, "z": 1, "props": {"html": "<p>Warm</p>"},
+             "frame": {"x": 400, "y": 0, "w": 380, "h": 220}},
+            {"id": "obj_still", "type": "html", "rev": 1, "z": 2, "props": {"html": "<p>Still</p>"},
+             "frame": {"x": 800, "y": 0, "w": 380, "h": 220}},
+        ]);
+        with_keyboard_board(tiles, |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.web.link = Some(Link::Socket("/nonexistent/easl.sock".into()));
+                viewer.camera = Default::default();
+                viewer.sync_web(window);
+                let viewport = Frame { x: -100., y: -100., w: 1400., h: 900. };
+                let camera_view = (viewer.camera.world([0.; 2]), viewer.camera.zoom());
+                viewer.web.view = camera_view;
+                viewer.web.entries.insert("obj_still".into(), Entry { rev: 1, key: Some(42), ..Entry::default() });
+
+                let place = viewer.web.place.clone().unwrap();
+                let mut receivers = Vec::new();
+                let mut _openings = Vec::new();
+                for (slot_offset, (id, used)) in [("obj_used", true), ("obj_warm", false)].into_iter().enumerate() {
+                    let object = viewer.scene.as_ref().unwrap().object(id).unwrap();
+                    let opening = viewer.browsers.occupy(LOCAL + slot_offset, object);
+                    let ticket = opening.ticket;
+                    let (control, controls) = channel::unbounded();
+                    viewer.web.live.push(Live {
+                        id: id.into(), control, used, ..live(ticket, place.clone(), body_size(object))
+                    });
+                    receivers.push((id, ticket, controls));
+                    _openings.push(opening);
+                }
+
+                crate::palette::new_look();
+                viewer.sync_web(window);
+                assert_eq!(viewer.web.view, camera_view, "theme change should not look like a camera move");
+                assert!(viewer.web.entries["obj_still"].again, "untouched still must redraw for the new theme");
+                assert_eq!(viewer.web.entries["obj_still"].key, None);
+
+                let display = window.scale_factor().into();
+                for (id, ticket, controls) in receivers {
+                    assert!(viewer.follow_page(ticket, viewport, display, cx), "{id} should stay open");
+                    let mut saw_look = false;
+                    while let Ok(msg) = controls.try_recv() {
+                        if matches!(msg, Control::Look) {
+                            saw_look = true;
+                        }
+                    }
+                    assert!(saw_look, "{id} did not receive Control::Look on theme change");
+                    let page = viewer.web.live.iter().find(|live| live.ticket == ticket).unwrap();
+                    assert_eq!(page.place.look, crate::palette::look());
                 }
             }).unwrap();
         });

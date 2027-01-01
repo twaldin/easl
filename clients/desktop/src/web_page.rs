@@ -31,7 +31,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -126,7 +126,7 @@ fn document(html: &str) -> String {
          <meta name=\"color-scheme\" content=\"light dark\">\n\
          <link rel=\"stylesheet\" href=\"/kit/canvas-kit.css\">\n\
          <script src=\"/kit/canvas-kit.js\"></script>\n\
-         <script src=\"/kit/vendor/tailwindcss-browser.js\"></script>\n<style>{faces}{theme}</style>\n{SCROLLBARS}{html}"
+         <script src=\"/kit/vendor/tailwindcss-browser.js\"></script>\n<style>{faces}</style><style id=\"easl-theme\">{theme}</style>\n{SCROLLBARS}{html}"
     )
 }
 
@@ -297,6 +297,8 @@ pub(super) enum Act {
 pub(super) enum Control {
     /// The board has the tile at another revision.
     Changed,
+    /// The app's theme or fonts changed.
+    Look,
     /// Whether the tile is in view.
     Shown(bool),
     /// How large the tile's body is at 100%, what it holds, and how many pixels a point of it covers.
@@ -630,6 +632,8 @@ struct Session {
     visited: AtomicBool,
     /// Whether the browser sends the page's pictures.
     casting: AtomicBool,
+    /// The app's theme/font revision last applied to this page.
+    theme_look: AtomicU64,
     /// How near the user is, and what tells that they came to the page.
     near: Mutex<Near>,
     came: (Sender<()>, Receiver<()>),
@@ -711,6 +715,7 @@ impl Session {
             touched: AtomicBool::new(false),
             visited: AtomicBool::new(false),
             casting: AtomicBool::new(false),
+            theme_look: AtomicU64::new(crate::palette::look()),
             near: Mutex::new(Near { shown: true, ..Near::default() }),
             came: channel::bounded(1),
             laid_out: channel::bounded(1),
@@ -796,6 +801,7 @@ impl Session {
     }
 
     fn document(&self) -> String {
+        self.theme_look.store(crate::palette::look(), Ordering::SeqCst);
         match &self.object.lock().unwrap().body {
             Body::Html(html) => document(&html.html),
             Body::Video(video) => {
@@ -1126,6 +1132,30 @@ impl Session {
         *object = next;
     }
 
+    /// Applies the app's current colors and fonts to a live HTML page without losing its state.
+    fn apply_look(&self) {
+        self.theme_look.store(crate::palette::look(), Ordering::SeqCst);
+        self.page.paint_look();
+        if self.video.is_some() {
+            return;
+        }
+        let theme = serde_json::to_string(&crate::palette::kit(&crate::settings::ui_font(), &crate::settings::mono()))
+            .unwrap_or_default();
+        let expression = format!(
+            "(() => {{ \
+                let el = document.getElementById('easl-theme'); \
+                if (!el && document.head) {{ el = document.createElement('style'); el.id = 'easl-theme'; document.head.appendChild(el); }} \
+                if (el) el.textContent = {theme}; \
+                document.documentElement?.getBoundingClientRect(); \
+            }})()"
+        );
+        self.page.post("Runtime.evaluate", json!({"expression": expression, "silent": true}));
+        if self.casting.load(Ordering::SeqCst) {
+            self.reshape(&self.object.lock().unwrap());
+        }
+        let _ = self.came.0.try_send(());
+    }
+
     /// Lays the page out for its tile's size and zoom, and has its pictures follow.
     fn reshape(&self, object: &Object) {
         let view = object.view(*self.size.lock().unwrap(), Some(*self.density.lock().unwrap()));
@@ -1238,6 +1268,9 @@ impl Session {
                 }
             }
             "Page.loadEventFired" if self.at_page.load(Ordering::SeqCst) => {
+                if self.is_live() && self.theme_look.load(Ordering::SeqCst) != crate::palette::look() {
+                    self.apply_look();
+                }
                 let laid = self.clone();
                 tasks.spawn(async move { laid.laid_out().await }).detach();
                 let scroll = self.memory.lock().unwrap().scroll;
@@ -1772,6 +1805,10 @@ async fn run(
             }
             Step::Control(Some(Control::Changed)) => {
                 let _ = session.look.try_send(());
+                None
+            }
+            Step::Control(Some(Control::Look)) => {
+                session.apply_look();
                 None
             }
             Step::Event(None) => return Err(Fault::Gone),
@@ -2428,6 +2465,27 @@ mod session_tests {
         assert_eq!(read("fits"), Ok(EXCERPT_BYTES));
         assert_eq!((read("over"), read("far")), (Err(Missing::TooLarge), Err(Missing::TooLarge)));
         assert_eq!(read("none"), Err(Missing::NotFound));
+    }
+
+    #[test]
+    fn a_live_theme_change_updates_media_backdrop_and_theme_style() {
+        let rig = rig(local());
+        assert!(rig.session.document().contains("<style id=\"easl-theme\">"));
+        rig.session.apply_look();
+        let mut methods = Vec::new();
+        let mut eval_expr = None;
+        while let Ok(queued) = rig.calls.try_recv() {
+            let msg = sent(&queued);
+            let method = msg["method"].as_str().unwrap_or_default().to_owned();
+            if method == "Runtime.evaluate" {
+                eval_expr = msg["params"]["expression"].as_str().map(str::to_owned);
+            }
+            methods.push(method);
+        }
+        assert!(methods.iter().any(|m| m == "Emulation.setEmulatedMedia"), "missing setEmulatedMedia: {methods:?}");
+        assert!(methods.iter().any(|m| m == "Emulation.setDefaultBackgroundColorOverride"), "missing backdrop override: {methods:?}");
+        let expr = eval_expr.expect("missing Runtime.evaluate to update #easl-theme");
+        assert!(expr.contains("easl-theme") && expr.contains("--canvas-background:"), "unexpected expr: {expr}");
     }
 }
 
