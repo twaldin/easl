@@ -71,7 +71,7 @@ func realPath(path string) string {
 	dir, rest := path, ""
 	for {
 		parent := filepath.ToSlash(filepath.Dir(dir))
-		rest := filepath.Join(filepath.Base(dir), rest)
+		rest = filepath.Join(filepath.Base(dir), rest)
 		if parent == dir {
 			return path
 		}
@@ -256,7 +256,7 @@ func commonDirOf(gitDir string) string {
 	if target == "" {
 		return gitDir
 	}
-	if strings.HasPrefix(target, "/") {
+	if filepath.IsAbs(target) {
 		return Standardized(target)
 	}
 	return Standardized(filepath.Join(gitDir, target))

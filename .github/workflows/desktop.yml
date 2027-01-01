@@ -145,8 +145,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "easld cmd Windows tests failed (exit $LASTEXITCODE)" }
           go test -C ../../easld -p 4 ./internal/winlocal
           if ($LASTEXITCODE -ne 0) { throw "easld winlocal tests failed (exit $LASTEXITCODE)" }
-          go test -C ../../easld -p 4 ./internal/store -run '^TestWindowsStore'
+          go test -C ../../easld -p 4 ./internal/store -run '^Test(WindowsStore|RealPathKeepsMissingComponents$|CommonDirOfAcceptsAbsolutePath$)'
           if ($LASTEXITCODE -ne 0) { throw "easld store Windows tests failed (exit $LASTEXITCODE)" }
+          go test -C ../../easld -p 4 ./internal/session -run '^Test.*Windows'
+          if ($LASTEXITCODE -ne 0) { throw "easld session Windows tests failed (exit $LASTEXITCODE)" }
           go test -C ../../easld -p 4 ./internal/router -run '^TestWindowsHostRoots$'
           if ($LASTEXITCODE -ne 0) { throw "easld router Windows tests failed (exit $LASTEXITCODE)" }
           go test -C ../../easld -p 4 ./internal/measure -run '^(TestWindowsProtectedReadsRefuseJunctionComponents|TestWindowsProtectedNoteReadsDrivePathsButNotStreamsOrDevices|TestWindowsImageStampTracksFileChangesAndReplacement|TestWindowsGitDoesNotLeaveDescendants|TestWindowsGitOutputLimit)$'

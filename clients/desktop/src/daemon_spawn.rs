@@ -236,16 +236,18 @@ impl Daemon {
             .env_remove("EASL_TILE_ID")
             .env_remove("EASL_BOARD_ID")
             .env_remove("EASL_BOARD_ROOT")
-            .env_remove("EASL_AGENT")
-            .stdout(Stdio::null());
+            .env_remove("EASL_AGENT");
         #[cfg(unix)]
-        command.stdin(Stdio::null()).process_group(0);
+        command.process_group(0);
         #[cfg(windows)]
-        command.arg("--socket").arg(socket).stdin(Stdio::piped());
+        command.arg("--socket").arg(socket);
         #[cfg(target_os = "macos")]
         bundle::prepare(&mut command);
         self.check_running()?;
+        let stdin = if cfg!(windows) { Stdio::piped() } else { Stdio::null() };
         let mut child = smol::process::Command::from(command)
+            .stdin(stdin)
+            .stdout(Stdio::null())
             .kill_on_drop(cfg!(unix))
             .spawn()
             .map_err(|err| format!("Can't start easld: {err}. Check EASL_DAEMON_BIN."))?;
