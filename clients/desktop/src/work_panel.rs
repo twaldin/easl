@@ -23,7 +23,7 @@ use easl_desktop::{
     Ending, Frame, Kind, Link, Scene, WorkAct, WorkFeed, WorkItem, WorkSection, WorkState, WorkUpdate, follow_work, image_original,
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, ListAlignment, ListState, MouseButton, MouseDownEvent, RenderImage,
+    AnyElement, Context, Div, FontWeight, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, RenderImage,
     SharedString, Stateful, Task, Window, canvas, div, list, prelude::*, px,
 };
 use serde_json::{Value, json};
@@ -550,6 +550,9 @@ pub(super) struct Work {
     /// For how many more frames to bring the highlighted row into view: its height is only known once
     /// it was drawn.
     reveal: Cell<u8>,
+    /// Whether the next reveal should anchor the highlighted row's section header at the top of the
+    /// list (used when handing off from the last answered ask to finished work).
+    reveal_top: Cell<bool>,
     list: ListState,
     /// The tiles of the shown board that had a row in view when the list was last drawn.
     in_view: Vec<SharedString>,
@@ -579,6 +582,7 @@ impl Default for Work {
             answer_engaged: Cell::new(false),
             answered_ask: None,
             reveal: Cell::new(0),
+            reveal_top: Cell::new(false),
             list: ListState::new(0, ListAlignment::Top, px(120.)),
             in_view: Vec::new(),
             hosts: HashMap::new(),
@@ -669,6 +673,49 @@ impl Work {
             self.at = at;
         }
         self.reveal.set(2);
+        self.reveal_top.set(false);
+    }
+
+    /// Where to anchor the top of the list when jumping directly to `line`: include an immediately
+    /// preceding section header so the user sees which section the highlighted row belongs to.
+    fn top_anchor(&self, line: usize) -> usize {
+        if line > 0 && matches!(self.lines.get(line - 1), Some(Line::Head(_))) {
+            line - 1
+        } else {
+            line
+        }
+    }
+
+    /// Scrolls the list so `line` is visible, even across items that GPUI has not measured yet.
+    /// `ListState::scroll_to_reveal_item` treats unmeasured items as zero-height, so jumping across
+    /// many unmeasured rows (such as from `Needs you` past `Agents` and corrections to `To look at`)
+    /// only inches forward by the overdraw margin; anchor directly with `scroll_to` instead.
+    fn reveal_line(&self, line: usize) {
+        if self.reveal_top.replace(false) {
+            self.list.scroll_to(ListOffset { item_ix: self.top_anchor(line), offset_in_item: px(0.) });
+            return;
+        }
+        let scroll_top = self.list.logical_scroll_top();
+        if line < scroll_top.item_ix {
+            self.list.scroll_to_reveal_item(line);
+            return;
+        }
+        let measured = (scroll_top.item_ix..=line).all(|ix| self.list.bounds_for_item(ix).is_some());
+        if !measured {
+            self.list.scroll_to(ListOffset { item_ix: self.top_anchor(line), offset_in_item: px(0.) });
+            return;
+        }
+        let viewport = self.list.viewport_bounds();
+        if let Some(bounds) = self.list.bounds_for_item(line) {
+            if bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom() {
+                return;
+            }
+            if viewport.size.height > px(0.) && bounds.size.height >= viewport.size.height {
+                self.list.scroll_to(ListOffset { item_ix: line, offset_in_item: px(0.) });
+                return;
+            }
+        }
+        self.list.scroll_to_reveal_item(line);
     }
 
     /// Shows `lines` in place of the ones shown, which keep their scroll position.
@@ -1070,6 +1117,7 @@ impl Viewer {
                     });
                     if let Some(target) = target {
                         self.highlight_work(Some(target));
+                        self.work.reveal_top.set(true);
                     }
                 }
             }
@@ -1355,7 +1403,7 @@ impl Viewer {
         if self.work.reveal.get() > 0 {
             self.work.reveal.set(self.work.reveal.get() - 1);
             if let Some(line) = self.work.cursor.as_deref().and_then(|key| self.work.line(key)) {
-                self.work.list.scroll_to_reveal_item(line);
+                self.work.reveal_line(line);
             }
             if self.work.reveal.get() > 0 {
                 window.request_animation_frame();
@@ -2454,5 +2502,76 @@ mod tests {
             ("ticket:INFRA-3647", false),
             ("due:review", false),
         ]);
+    }
+
+    #[test]
+    fn reveal_line_jumps_across_unmeasured_rows_to_section_header() {
+        let agents: Vec<_> = (0..10).map(|i| item(&format!("agent-{i}"), WorkState::Working)).collect();
+        let corrections: Vec<_> = (0..13).map(|i| item(&format!("fix-{i}"), WorkState::Failed)).collect();
+        let results = vec![
+            WorkItem { image: Some("shot-1.png".into()), ..item("card-1", WorkState::Ready) },
+            WorkItem { image: Some("shot-2.png".into()), ..item("card-2", WorkState::Ready) },
+        ];
+        let built = build(
+            &[],
+            &host(vec![
+                section(AGENTS, agents),
+                section("corrections", corrections),
+                section(REVIEW, results),
+            ]),
+            &WorkPanel::default(),
+            0,
+            |_| false,
+        );
+        let mut work = Work::default();
+        work.install(built.lines);
+
+        let review_head = work.lines.iter().position(|line| matches!(line, Line::Head(head) if head.id == REVIEW)).unwrap();
+        let first_result = work.line("review/card-1").unwrap();
+        let second_result = work.line("review/card-2").unwrap();
+        assert_eq!(first_result, review_head + 1);
+        assert!(first_result > 20, "expected review row well below agents and corrections");
+
+        // GPUI's scroll_to_reveal_item stalls at 0 when intervening rows are unmeasured.
+        work.list.scroll_to_reveal_item(first_result);
+        assert_eq!(work.list.logical_scroll_top().item_ix, 0);
+
+        // reveal_line jumps directly to the "To look at" header above the first result.
+        work.reveal_line(first_result);
+        assert_eq!(work.list.logical_scroll_top(), ListOffset { item_ix: review_head, offset_in_item: px(0.) });
+
+        // Jumping to a non-first unmeasured row anchors directly on that row.
+        work.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        work.reveal_line(second_result);
+        assert_eq!(work.list.logical_scroll_top(), ListOffset { item_ix: second_result, offset_in_item: px(0.) });
+    }
+
+    #[test]
+    fn reveal_top_handoff_anchors_section_header_and_clears_on_highlight() {
+        let built = build(
+            &[],
+            &host(vec![
+                section(AGENTS, vec![item("agent-1", WorkState::Working)]),
+                section(REVIEW, vec![WorkItem { image: Some("shot-1.png".into()), ..item("card-1", WorkState::Ready) }]),
+            ]),
+            &WorkPanel::default(),
+            0,
+            |_| false,
+        );
+        let mut work = Work::default();
+        work.install(built.lines);
+        let review_head = work.lines.iter().position(|line| matches!(line, Line::Head(head) if head.id == REVIEW)).unwrap();
+        let first_result = work.line("review/card-1").unwrap();
+
+        work.highlight(Some("review/card-1".into()));
+        work.reveal_top.set(true);
+        work.reveal_line(first_result);
+        assert!(!work.reveal_top.get(), "reveal_top must clear after jumping");
+        assert_eq!(work.list.logical_scroll_top(), ListOffset { item_ix: review_head, offset_in_item: px(0.) });
+
+        // Subsequent cursor highlight clears any pending reveal_top.
+        work.reveal_top.set(true);
+        work.highlight(Some("agents/agent-1".into()));
+        assert!(!work.reveal_top.get());
     }
 }
