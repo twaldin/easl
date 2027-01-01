@@ -606,11 +606,7 @@ fn bounds_reply_framing_and_reports_a_stalled_read() {
 
 #[test]
 fn reads_a_captured_ndjson_reply() {
-    let path = Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/board-reply.ndjson"
-    ));
-    let snapshot = read_reply(path, BOARD).unwrap();
+    let snapshot = read_reply(Path::new("tests/board-reply.ndjson"), BOARD).unwrap();
     assert_eq!(snapshot.revision, 21);
     assert_eq!(snapshot.objects[0].preview(), Some("offline preview"));
 }
