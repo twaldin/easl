@@ -17,7 +17,7 @@ Use these exact key patterns:
 - `region/<work>-round-<n>/context` is the context note.
 - `region/<work>-round-<n>/question/<decision>` is one native question per decision.
 
-The manifest lists member keys, actual sources, refresh trigger, lifetimes, and layout owner. Questions, context, group and manifest are task evidence created with `expiresIn: "1d"`. With `easl ask`, provide the question's region key using `--json '{"key":"region/<work>-round-<n>/question/<decision>"}'`, an answer timeout using `--expires`, and a later deletion deadline using `--expiresIn 1d`. The same flags work with `--wait`. Unkeyed questions are moved onto tstack's shelves.
+The manifest lists member keys, actual sources, refresh trigger, lifetimes, and layout owner. Questions, context, group and manifest are task evidence created with `expiresIn: "1d"`. With `easl ask`, provide the question's region key using `--json '{"key":"region/<work>-round-<n>/question/<decision>"}'`, an answer timeout using `--expires`, and a later deletion deadline using `--expiresIn 1d`. The same flags work with `--wait`.
 
 ## Refresh and close the round
 

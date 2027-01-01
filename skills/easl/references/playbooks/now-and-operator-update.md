@@ -1,6 +1,6 @@
 # Replace the operator's now note in place
 
-Use this guide for a short authored update: what changed, decisions, and what happens next. Do not use the note as a live task database or substitute it for derived lane, CI, or deployment facts. Use [Orchestration](orchestration.md) for those facts and [Ship log](ship-log.md) for dated completed work.
+Use this guide for a short authored update: what changed, decisions, and what happens next. Read live task, CI, and deployment facts from their owners rather than copying them into the note. Use [Ship log](ship-log.md) for dated completed work.
 
 ## Write the next useful update
 
