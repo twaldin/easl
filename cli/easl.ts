@@ -364,7 +364,7 @@ if (helpCommand) argv.shift();
 if (argv.length === 0 || argv[0] === "--help" || argv[0] === "-h") usage(true);
 
 if (argv[0] === "messages") {
-  if (helpCommand || argv[1] === "--help" || argv[1] === "-h") console.log(MESSAGES_HELP);
+  if (helpCommand || argv.slice(1).some((arg) => arg === "--help" || arg === "-h")) console.log(MESSAGES_HELP);
   else {
     try {
       console.log(JSON.stringify(await messages(argv.slice(1)), null, 2));
