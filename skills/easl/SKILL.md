@@ -103,7 +103,7 @@ A manifest is a plain note, not a new object type or a lock. Use group key `regi
 For a branch region discovered by `board.get --branch`, use the shipped group key `branch:<name>` instead, with the same manifest pattern and ownership rules.
 Read an existing manifest before claiming its key. Never replace another owner's claim or move their region.
 Never add your tiles to a group whose manifest names another agent, a `tstack/*` group, or a group you didn't create. A group's frame follows its members, so one far-away member stretches it across the board.
-Put your tiles in your own keyed group instead, or use `show/<project>/…` keys that tstack shelves for you.
+Put your tiles in your own keyed group instead.
 Include these fields in the note, with real values:
 
 ```text
@@ -123,8 +123,7 @@ If the result is not clean, move or delete only the new tile and hand the issue 
 If a refresh needs more space, inspect overlaps and hand the layout issue back instead of moving somebody else's region.
 Hand back by naming the user or a successor as refresher in the manifest, or by deleting your own task tiles, group and manifest. Once `Layout owner: user` is set it stays `user` unless the user asks.
 Keep sources and member keys current until the region is deleted or handed to a successor. A standing region must name who refreshes it and when it retires.
-`tstack/*` regions are `renderer:tstack` owned. Read them, but never claim, re-layout, overwrite or clean up their objects.
-The [orchestration playbook](references/playbooks/orchestration.md) explains the shipped engine, including its standing lifetimes and reserved keys.
+`tstack/*` regions belong to the T-Stack renderer. Read them, but never claim, re-layout, overwrite or clean up their objects. Change project progress at its source and let the owning renderer refresh it.
 
 ## Show work that helps, answer the rest in the terminal
 
@@ -163,7 +162,6 @@ Read [representations](references/playbooks/representations.md) when choosing a 
 
 | Work | Playbook |
 | --- | --- |
-| Run seats, lanes, tickets and PRs | [Orchestration](references/playbooks/orchestration.md): use the tstack engine's derived board. |
 | Ask a person to decide or grill a design | [Grill or decision](references/playbooks/grill-or-decision.md): questions with context, one group per round. |
 | Track changing measurements | [Live stats](references/playbooks/live-stats.md): sourced stat cards and trends with freshness. |
 | Explain a stall or test a hypothesis | [Investigation](references/playbooks/investigation.md): findings beside code and evidence. |

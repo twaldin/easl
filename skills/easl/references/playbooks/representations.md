@@ -6,9 +6,9 @@ A representation answers one reading task. A kanban answers "where is work in it
 
 | Representation | Fits | Does not fit | Existing implementation and evidence |
 |---|---|---|---|
-| Stat card | One value, delta, and target, with unit and sample time. | A number that needs a paragraph to interpret. | A tstack configured stat card, or a short native note. Source is the producer's measured data. There is no native `stat` object type. See [Live stats](live-stats.md). |
-| Trend chart | Change over time and comparison with a threshold. | Fewer than three observations, or unrelated categories. | An `image` tile backed by a saved chart, or the tstack stat sparkline. A scalar series is observation order unless sample times are available. |
-| Kanban | Work items moving through named stages. Spatial position carries state. | An unordered list or a scalar measurement. | tstack's area HTML cards, derived from task, lane, and PR sources. There is no native `kanban` type. See [Orchestration](orchestration.md). |
+| Stat card | One value, delta, and target, with unit and sample time. | A number that needs a paragraph to interpret. | A short native note based on the producer's measured data. There is no native `stat` object type. See [Live stats](live-stats.md). |
+| Trend chart | Change over time and comparison with a threshold. | Fewer than three observations, or unrelated categories. | An `image` tile backed by a saved chart. A scalar series is observation order unless sample times are available. |
+| Kanban | Work items moving through named stages. Spatial position carries state. | An unordered list or a scalar measurement. | Use the project's board renderer if it already shows these tasks; otherwise use a column per stage in a keyed `layout.grid`. There is no native `kanban` type. |
 | Card grid | Parallel peers such as lanes or PRs, with short status labels. | Long prose or a sequence that depends on order. | Native tiles arranged with `layout.grid`, or cards inside an `html` tile. Status comes from peer source records, not hand-picked colors. |
 | Question tile | A decision or human action, with context, options, and a recommendation. | Information only, or a fact the agent can obtain itself. | Native `question` objects or `easl ask`. The question's answer is authoritative for the choice. See [Grill or decision](grill-or-decision.md). |
 | Timeline or log | Dated changes, reduced to important events. | Current state or an endless transcript. | A rolling note or HTML log with dates and artifact links. See [Ship log](ship-log.md). |
