@@ -1,4 +1,4 @@
-use super::{Block, InlineLink, MathRun, content_links, destination, file_open, note_math};
+use super::{Block, InlineLink, InlineRun, Target, content_links, destination, file_open, note_math};
 use std::{collections::HashMap, ops::Range};
 
 pub(in crate::viewer) const ITALIC: u8 = 1;
@@ -101,7 +101,7 @@ fn code_ends(text: &str) -> HashMap<usize, usize> {
 }
 
 /// The marks of `text` around what they style, in their order.
-fn edits(text: &str, links: &[InlineLink], math: &[MathRun]) -> Vec<Edit> {
+fn edits(text: &str, links: &[InlineLink], math: &[InlineRun]) -> Vec<Edit> {
     let mut edits = Vec::new();
     if !text.contains(['*', '_', '~', '`', '\\']) {
         return edits;
@@ -121,7 +121,7 @@ fn edits(text: &str, links: &[InlineLink], math: &[MathRun]) -> Vec<Edit> {
         }
         let label = links.get(link).filter(|link| link.label.start <= at);
         if let Some(end) = math.get(formula).filter(|math| math.at.start <= at).map(|math| math.at.end)
-            .or_else(|| label.filter(|link| link.url.is_none()).map(|link| link.label.end))
+            .or_else(|| label.filter(|link| matches!(link.target, Target::Literal)).map(|link| link.label.end))
         {
             at = end;
             continue;
@@ -221,7 +221,7 @@ pub(in crate::viewer) fn written(line: &str, table: bool) -> Vec<(Range<usize>, 
     }
     // What is not read for marks: a formula, and where a link goes.
     let mut kept: Vec<InlineLink> = note_math::spans(line).into_iter()
-        .map(|span| InlineLink { label: span.range, url: None }).collect();
+        .map(|span| InlineLink { label: span.range, target: Target::Literal }).collect();
     let mut names = Vec::new();
     for (at, _) in line.match_indices("](") {
         let Some(open) = line[..at].rfind('[').filter(|&open| names.last().is_none_or(|name: &Range<usize>| name.end < open)) else {
@@ -229,7 +229,7 @@ pub(in crate::viewer) fn written(line: &str, table: bool) -> Vec<(Range<usize>, 
         };
         if let Some((_, len)) = destination(&line[at + 1..]) {
             names.push(open..at);
-            kept.push(InlineLink { label: at..at + 1 + len, url: None });
+            kept.push(InlineLink { label: at..at + 1 + len, target: Target::Literal });
         }
     }
     kept.sort_unstable_by_key(|link| link.label.start);
@@ -339,7 +339,7 @@ pub(super) fn bare_links(block: &mut Block, partial: bool) {
                 continue;
             }
             if !overlaps(&mut explicit, &label) && !overlaps(&mut math, &label) {
-                additions.push(InlineLink { label, url: Some(target.into()) });
+                additions.push(InlineLink { label, target: Target::Link(target.into()) });
             }
         }
     };

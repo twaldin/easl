@@ -10,7 +10,7 @@ use easl_desktop::{FenceLine, Frame, MERMAID, NoteExcerpt, NoteKind, NoteLines, 
 use gpui::{
     ClickEvent, Context, Div, FontFeatures, FontWeight, HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
     Point, Role, SharedString, Window, div, prelude::*, px, };
-use std::{borrow::Cow, fmt::Write as _, iter::Peekable, ops::{Range, RangeInclusive}, sync::{Arc, LazyLock}};
+use std::{borrow::Cow, collections::HashMap, fmt::Write as _, iter::Peekable, ops::{Range, RangeInclusive}, sync::{Arc, LazyLock}};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[path = "note_rich.rs"]
@@ -43,11 +43,53 @@ pub(super) enum DiagramState {
 }
 
 #[derive(Clone, Debug)]
-struct MathRun {
+struct InlineRun {
     at: Range<usize>,
     display: bool,
-    formula: Option<Arc<Formula>>,
+    art: InlineArt,
 }
+
+#[derive(Clone, Debug)]
+enum InlineArt {
+    Math(Option<Arc<Formula>>),
+    Image(Arc<Picture>),
+}
+
+impl InlineArt {
+    fn size(&self, room: u16) -> Option<[f32; 2]> {
+        match self {
+            Self::Math(Some(formula)) => {
+                let scale = formula.scale_to(room);
+                Some([formula.width() * scale, formula.line() * scale])
+            }
+            Self::Image(picture) => Some(picture.fitted(room)),
+            Self::Math(None) => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Picture {
+    pub(super) image: Arc<gpui::RenderImage>,
+    pub(super) natural: [f32; 2],
+    pub(super) released: smol::channel::Sender<Arc<gpui::RenderImage>>,
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        let _ = self.released.try_send(self.image.clone());
+    }
+}
+
+impl Picture {
+    fn fitted(&self, room: u16) -> [f32; 2] {
+        let [w, h] = self.natural;
+        let w_fit = w.min(f32::from(room.max(1)));
+        [w_fit, (h * (w_fit / w)).round().max(1.)]
+    }
+}
+
+pub(super) type Pictures = HashMap<SharedString, Arc<Picture>>;
 
 #[derive(Clone, Debug)]
 enum Fence {
@@ -73,7 +115,7 @@ struct Block {
     quotes: u8,
     list_columns: u8,
     marker: Marker,
-    math: Vec<MathRun>,
+    math: Vec<InlineRun>,
     fence: Option<Fence>,
     table: Option<Box<TableRow>>,
     continues: bool,
@@ -82,7 +124,28 @@ struct Block {
 #[derive(Clone, Debug)]
 struct InlineLink {
     label: Range<usize>,
-    url: Option<SharedString>,
+    target: Target,
+}
+
+#[derive(Clone, Debug)]
+enum Target {
+    Link(SharedString),
+    Image(SharedString),
+    Literal,
+}
+
+impl InlineLink {
+    fn picture<'a>(&self, pictures: &'a Pictures) -> Option<&'a Arc<Picture>> {
+        if let Target::Image(path) = &self.target { pictures.get(path) } else { None }
+    }
+
+    fn url(&self) -> Option<&SharedString> {
+        match &self.target {
+            Target::Link(url) => Some(url),
+            Target::Image(path) if file_open::media_link(path) => Some(path),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -382,12 +445,21 @@ impl Document {
         })
     }
 
-    pub(super) fn wrap(&self, width: u16) -> Vec<Row> {
-        self.wrap_diagrams(width, &[])
+    pub(super) fn images(&self) -> impl Iterator<Item = &SharedString> {
+        self.blocks.iter().flat_map(|block| {
+            block.links.iter().chain(block.table.iter().flat_map(|table| table.cells.iter().flat_map(|cell| &cell.links)))
+        }).filter_map(|link| match &link.target {
+            Target::Image(path) => Some(path),
+            _ => None,
+        })
     }
 
-    pub(super) fn wrap_diagrams(&self, width: u16, diagrams: &[DiagramState]) -> Vec<Row> {
-        let mut flow = Flow::new(self, width, diagrams);
+    pub(super) fn wrap(&self, width: u16) -> Vec<Row> {
+        self.wrap_art(width, &[], &Pictures::new())
+    }
+
+    pub(super) fn wrap_art(&self, width: u16, diagrams: &[DiagramState], pictures: &Pictures) -> Vec<Row> {
+        let mut flow = Flow::new(self, width, diagrams, pictures);
         let complete = (0..self.blocks.len()).all(|index| flow.lay(index));
         let mut rows = flow.rows;
         let truncated = self.truncated || !complete;
@@ -414,9 +486,10 @@ pub(super) enum Hit {
 impl Document {
     /// What of `markdown`, which this is the document of, is `x` from the left and `y` from the top of its text.
     pub(super) fn hit(
-        &self, markdown: &str, width: u16, diagrams: &[DiagramState], [x, y]: [f32; 2], window: &Window,
+        &self, markdown: &str, width: u16, (diagrams, pictures): (&[DiagramState], &Pictures),
+        [x, y]: [f32; 2], window: &Window,
     ) -> Hit {
-        let mut flow = Flow::new(self, width, diagrams);
+        let mut flow = Flow::new(self, width, diagrams, pictures);
         for (index, block) in self.blocks.iter().enumerate() {
             let first = flow.rows.items.len();
             if !flow.lay(index) {
@@ -476,8 +549,8 @@ impl Document {
     }
 
     /// The first row of what the byte `at` of the Markdown is in.
-    pub(super) fn row_of(&self, at: usize, width: u16, diagrams: &[DiagramState]) -> usize {
-        let mut flow = Flow::new(self, width, diagrams);
+    pub(super) fn row_of(&self, at: usize, width: u16, diagrams: &[DiagramState], pictures: &Pictures) -> usize {
+        let mut flow = Flow::new(self, width, diagrams, pictures);
         let mut row = 0;
         for index in 0..self.blocks.partition_point(|block| block.at <= at) {
             let laid = flow.rows.items.len();
@@ -593,6 +666,7 @@ struct Flow<'a> {
     document: &'a Document,
     width: u16,
     diagrams: &'a [DiagramState],
+    pictures: &'a Pictures,
     lists: Lists,
     /// The columns of the table that is laid out.
     columns: Vec<Column>,
@@ -600,9 +674,9 @@ struct Flow<'a> {
 }
 
 impl<'a> Flow<'a> {
-    fn new(document: &'a Document, width: u16, diagrams: &'a [DiagramState]) -> Self {
+    fn new(document: &'a Document, width: u16, diagrams: &'a [DiagramState], pictures: &'a Pictures) -> Self {
         let rows = Rows { items: Vec::new(), block: 0, budget: document.row_limit, gap: 0, widths: note_style::widths() };
-        Self { document, width, diagrams, lists: Lists::default(), columns: Vec::new(), rows }
+        Self { document, width, diagrams, pictures, lists: Lists::default(), columns: Vec::new(), rows }
     }
 
     /// The space above the block `index`.
@@ -637,16 +711,16 @@ impl<'a> Flow<'a> {
         if let Some(table) = &block.table {
             if table.header {
                 let body = blocks[index + 1..].iter().map_while(|block| block.table.as_deref().filter(|row| !row.header));
-                self.columns = columns(&std::iter::once(&**table).chain(body).collect::<Vec<_>>(), inset.room, &self.rows.widths);
+                self.columns = columns(&std::iter::once(&**table).chain(body).collect::<Vec<_>>(), inset.room, &self.rows.widths, self.pictures);
             }
-            return wrap_table(&mut self.rows, inset, table, &self.columns);
+            return wrap_table(&mut self.rows, inset, table, &self.columns, self.pictures);
         }
-        wrap_block(&mut self.rows, block, inset, self.diagrams)
+        wrap_block(&mut self.rows, block, inset, self.diagrams, self.pictures)
     }
 }
 
 /// Adds the rows of `block`, which is no row of a table. Returns whether all of them had room.
-fn wrap_block(rows: &mut Rows, block: &Block, inset: Inset, diagrams: &[DiagramState]) -> bool {
+fn wrap_block(rows: &mut Rows, block: &Block, inset: Inset, diagrams: &[DiagramState], pictures: &Pictures) -> bool {
     let mut marker = block.marker;
     if let Some(Fence::Quote(quote)) = &block.fence {
         return quote.lay(rows, inset, marker);
@@ -667,18 +741,18 @@ fn wrap_block(rows: &mut Rows, block: &Block, inset: Inset, diagrams: &[DiagramS
             marker = Marker::default();
         }
         let source = source.strip_suffix('\n').unwrap_or(source);
-        return wrap_text(rows, block.kind, inset, &mut marker, source, (&[], &[], &[]));
+        return wrap_text(rows, block.kind, inset, &mut marker, source, (&[], &[], &[]), pictures);
     }
     if let [run] = block.math.as_slice()
         && run.display
         && block.kind == NoteKind::Prose
         && block.links.is_empty()
         && block.text.trim().len() == run.at.len()
-        && let Some(formula) = &run.formula
+        && let InlineArt::Math(Some(formula)) = &run.art
     {
         rows.push(block.kind, inset, marker, "".into(), Art::Display(formula.clone()))
     } else {
-        wrap_text(rows, block.kind, inset, &mut marker, &block.text, (&block.math, &block.links, &block.styles))
+        wrap_text(rows, block.kind, inset, &mut marker, &block.text, (&block.math, &block.links, &block.styles), pictures)
     }
 }
 
@@ -700,7 +774,7 @@ fn table_row(cells: Vec<&str>, aligns: Arc<[Align]>, header: bool, remaining: &m
             links: Vec::new(), styles: Vec::new(), math: Vec::new(), fence: None, table: None,
             continues: false,
         };
-        if raw.text.contains('[') && raw.text.contains(':') {
+        if raw.text.contains("](") {
             inline_links(&mut cell, raw, &[], &mut (0, 0));
         }
         parse_math(&mut cell);
@@ -780,20 +854,23 @@ fn inline_links(line: &mut Block, raw: SourceLine<'_>, following: &[SourceLine<'
                 if images > 0 {
                     continue;
                 }
-                // An image shows as a link to its tile, unless it is itself the label of a link.
-                let raw = image && !(brackets.is_empty() && file_open::media_link(url));
-                if raw || label.trim().is_empty() || !link_destination(url) {
+                let target = if image && brackets.is_empty() {
+                    Target::Image(url.into())
+                } else if !image && !label.trim().is_empty() && link_destination(url) {
+                    Target::Link(url.into())
+                } else {
                     let start = shown.len() + dest - copied;
-                    links.push(InlineLink { label: start..start + len, url: None });
+                    links.push(InlineLink { label: start..start + len, target: Target::Literal });
                     continue;
-                }
+                };
                 // Markdown links cannot contain another link.
                 brackets.clear();
                 shown.push_str(&text[copied..open]);
                 let start = shown.len();
                 links.retain(|link| link.label.end <= start);
-                shown.push_str(label);
-                links.push(InlineLink { label: start..shown.len(), url: Some(url.into()) });
+                let label = if image { label.trim() } else { label };
+                shown.push_str(if label.is_empty() { "[image]" } else { label });
+                links.push(InlineLink { label: start..shown.len(), target });
                 copied = at;
             }
             _ => {}
@@ -927,7 +1004,7 @@ fn parse_math(block: &mut Block) {
             links.next();
         }
         links.peek().is_none_or(|link| span.range.end <= link.label.start
-            || (link.url.is_some() && link.label.start <= span.range.start && span.range.end <= link.label.end))
+            || (matches!(link.target, Target::Link(_)) && link.label.start <= span.range.start && span.range.end <= link.label.end))
     });
     let mut edges = block.links.iter_mut()
         .flat_map(|link| [&mut link.label.start, &mut link.label.end]).peekable();
@@ -949,10 +1026,10 @@ fn parse_math(block: &mut Block) {
             text.push_str(&decode(end, span.range.start));
             let start = text.len();
             text.push_str(&block.text[span.range.clone()]);
-            block.math.push(MathRun {
+            block.math.push(InlineRun {
                 at: start..text.len(),
                 display: span.display,
-                formula: Formula::parse(span.latex, span.display).map(Arc::new),
+                art: InlineArt::Math(Formula::parse(span.latex, span.display).map(Arc::new)),
             });
             end = span.range.end;
         }
@@ -966,18 +1043,28 @@ fn parse_math(block: &mut Block) {
 
 fn wrap_text(
     rows: &mut Rows, kind: NoteKind, inset: Inset, marker: &mut Marker,
-    text: &str, (runs, links, styles): (&[MathRun], &[InlineLink], &[StyleRun]),
+    text: &str, (math, links, styles): (&[InlineRun], &[InlineLink], &[StyleRun]), pictures: &Pictures,
 ) -> bool {
     let prose = kind != NoteKind::Code;
     let (look, widths) = (inset.style(kind), Arc::clone(&rows.widths));
-    let mut links = links.iter().peekable();
+    let mut images = links.iter().filter_map(|link| Some(InlineRun {
+        at: link.label.clone(), display: false, art: InlineArt::Image(link.picture(pictures)?.clone()),
+    })).peekable();
+    let runs = if images.peek().is_some() {
+        let mut runs: Vec<_> = math.iter().cloned().chain(images).collect();
+        runs.sort_unstable_by_key(|run| run.at.start);
+        Cow::Owned(runs)
+    } else {
+        Cow::Borrowed(math)
+    };
+    let mut links = links.iter().filter(|link| link.picture(pictures).is_none()).peekable();
     let mut runs_at_breaks = runs.iter().peekable();
     // A physical newline inside a typeset formula is not a row break.
     let breaks = text.match_indices('\n').map(|(at, _)| at).filter(|&at| {
         while runs_at_breaks.peek().is_some_and(|run| run.at.end <= at) {
             runs_at_breaks.next();
         }
-        !runs_at_breaks.peek().is_some_and(|run| run.at.start < at && run.formula.is_some())
+        !runs_at_breaks.peek().is_some_and(|run| run.at.start < at && run.art.size(inset.room).is_some())
     });
     let mut base = 0;
     for line_end in breaks.chain(std::iter::once(text.len())) {
@@ -1010,12 +1097,12 @@ fn wrap_text(
                 let run = next_run.filter(|run| run.at.start <= position);
                 let unit = if let Some(run) = run
                     && run.at.start == position
-                    && let Some(formula) = &run.formula
+                    && let Some([width, _]) = run.art.size(inset.room)
                 {
                     Unit {
                         source_bytes: run.at.len(),
                         painted_bytes: 0,
-                        width: formula.width().min(f32::from(inset.room.max(1))),
+                        width,
                         space: false,
                     }
                 } else {
@@ -1051,7 +1138,7 @@ fn wrap_text(
                     .map(|run| {
                         let start = run.at.start.max(start_at);
                         let end = run.at.end.min(finish);
-                        (start - start_at..end - start_at, run.formula.clone())
+                        (start - start_at..end - start_at, run.art.clone())
                     })
                     .collect();
                 let art = if inline.is_empty() { Art::Text } else { Art::Inline(inline.into_boxed_slice()) };
@@ -1093,18 +1180,30 @@ struct Column {
 }
 
 /// How wide `cell` is in one row, and how wide its longest word, link or code is.
-fn cell_width(cell: &Block, header: bool, widths: &Widths) -> [f32; 2] {
+fn cell_width(cell: &Block, header: bool, widths: &Widths, pictures: &Pictures) -> [f32; 2] {
     let look = Inset { header, ..Inset::default() }.style(cell.kind);
     let (mut all, mut word, mut longest) = (0., 0., 0_f32);
     let mut math = cell.math.iter().peekable();
+    let mut images = cell.links.iter().filter_map(|link| Some((&link.label, link.picture(pictures)?))).peekable();
     for (at, cluster) in cell.text.grapheme_indices(true) {
+        while images.peek().is_some_and(|(range, _)| range.end <= at) {
+            images.next();
+        }
+        if let Some((range, picture)) = images.peek().filter(|(range, _)| range.start <= at) {
+            if at == range.start {
+                all += picture.natural[0];
+                word += picture.natural[0].min(note_style::LEAST_COLUMN);
+                longest = longest.max(word);
+            }
+            continue;
+        }
         while math.peek().is_some_and(|run| run.at.end <= at) {
             math.next();
         }
         let run = math.peek().filter(|run| run.at.start <= at);
         let marks = inline_style(&cell.styles, at) | if run.is_some() { rich::CODE } else { 0 };
-        let width = match run.and_then(|run| Some((run.at.start == at, run.formula.as_ref()?))) {
-            Some((first, formula)) => if first { formula.width() } else { 0. },
+        let width = match run.and_then(|run| Some((run.at.start == at, run.art.size(u16::MAX)?))) {
+            Some((first, [width, _])) => if first { width } else { 0. },
             None => widths.of(cluster, &look, false, marks, true),
         };
         all += width;
@@ -1129,12 +1228,12 @@ fn number(text: &str) -> bool {
 /// The columns of the table of `rows` in `room`, as a browser has them: each as wide as its widest cell if
 /// all of them fit, or else as its longest word, and more where there is more to wrap. Where not even
 /// that fits, the longest words break.
-fn columns(rows: &[&TableRow], room: u16, widths: &Widths) -> Vec<Column> {
+fn columns(rows: &[&TableRow], room: u16, widths: &Widths, pictures: &Pictures) -> Vec<Column> {
     let count = rows[0].aligns.len();
     let (mut natural, mut words) = (vec![0_f32; count], vec![0_f32; count]);
     for row in rows {
         for (column, cell) in row.cells.iter().enumerate() {
-            let [all, word] = cell_width(cell, row.header, widths);
+            let [all, word] = cell_width(cell, row.header, widths, pictures);
             natural[column] = natural[column].max(all);
             words[column] = words[column].max(word);
         }
@@ -1178,13 +1277,13 @@ fn columns(rows: &[&TableRow], room: u16, widths: &Widths) -> Vec<Column> {
     }).collect()
 }
 
-fn wrap_table(rows: &mut Rows, inset: Inset, table: &TableRow, columns: &[Column]) -> bool {
+fn wrap_table(rows: &mut Rows, inset: Inset, table: &TableRow, columns: &[Column], pictures: &Pictures) -> bool {
     let mut cells = Vec::with_capacity(columns.len());
     for (index, column) in columns.iter().enumerate() {
         let inset = Inset { room: column.width, align: column.align, table: true, header: table.header, ..Inset::default() };
         let mut wrapped = Rows { items: Vec::new(), block: 0, budget: rows.budget, gap: 0, widths: Arc::clone(&rows.widths) };
         if let Some(cell) = table.cells.get(index)
-            && !wrap_text(&mut wrapped, cell.kind, inset, &mut Marker::default(), &cell.text, (&cell.math, &cell.links, &cell.styles))
+            && !wrap_text(&mut wrapped, cell.kind, inset, &mut Marker::default(), &cell.text, (&cell.math, &cell.links, &cell.styles), pictures)
         {
             return false;
         }
@@ -1329,7 +1428,7 @@ impl Inset {
     }
 }
 
-type InlinePart = (Range<usize>, Option<Arc<Formula>>);
+type InlinePart = (Range<usize>, InlineArt);
 
 #[derive(Debug)]
 struct RowLink {
@@ -1349,7 +1448,7 @@ fn row_links<'a>(
         if link.label.start >= end {
             break;
         }
-        if start < link.label.end && let Some(url) = &link.url {
+        if start < link.label.end && let Some(url) = link.url() {
             visible.push(RowLink {
                 label: link.label.start.saturating_sub(start)..(link.label.end.min(end) - start),
                 url: url.clone(),
@@ -1411,8 +1510,8 @@ impl Rows {
         self.budget -= 1;
         let line = f32::from(Style::of(kind).line);
         let height = match &art {
-            Art::Inline(parts) => parts.iter().filter_map(|(_, formula)| formula.as_ref())
-                .map(|formula| formula.line() * formula.scale_to(inset.room))
+            Art::Inline(parts) => parts.iter().filter_map(|(_, part)| part.size(inset.room))
+                .map(|[_, height]| height)
                 .fold(line, f32::max),
             Art::Display(formula) => formula.height() * formula.scale_to(inset.room) + 4.,
             Art::Diagram(diagram) => diagram.height() + 4.,
@@ -1501,8 +1600,8 @@ impl Row {
             let next = |range: Option<&Range<usize>>| range.map_or(self.text.len(), |range| if range.start > at { range.start } else { range.end });
             let end = next(part.map(|(range, _)| range)).min(next(marked.map(|run| &run.at))).min(self.text.len());
             let part = part.filter(|(range, _)| range.start <= at);
-            let layout = if let Some((range, Some(formula))) = part {
-                left += formula.width() * formula.scale_to(self.inset.room);
+            let layout = if let Some((range, art)) = part && let Some([width, _]) = art.size(self.inset.room) {
+                left += width;
                 stretches.push((at, range.end, left, None));
                 at = range.end;
                 continue;
@@ -1767,9 +1866,10 @@ impl Row {
         let mut at = 0;
         while at < self.text.len() {
             let part = formulas.iter().find(|(range, _)| range.end > at);
-            if let Some((range, Some(formula))) = part.filter(|(range, _)| range.start <= at) {
-                let part = f64::from(formula.scale_to(self.inset.room)) * scale;
-                stretches.push((f64::from(formula.width()) * part, Err((formula, part))));
+            if let Some((range, art)) = part.filter(|(range, _)| range.start <= at)
+                && let Some([width, _]) = art.size(self.inset.room)
+            {
+                stretches.push((f64::from(width) * scale, Err(art)));
                 at = range.end;
                 continue;
             }
@@ -1810,10 +1910,16 @@ impl Row {
                     let run = (text.len(), look.font, look.color);
                     pen.runs(text, vec![run], look, [left, top], width + 1., 1, 0.);
                 }
-                Err((formula, part)) => {
+                Err(InlineArt::Math(Some(formula))) => {
+                    let part = f64::from(formula.scale_to(self.inset.room)) * scale;
                     let down = (height - f64::from(formula.height()) * part) / 2. + f64::from(formula.baseline()) * part;
                     formula.draw_small([left, y + down], part, pen);
                 }
+                Err(InlineArt::Image(picture)) => {
+                    let h = f64::from(picture.fitted(self.inset.room)[1]) * scale;
+                    pen.image(picture.image.clone(), Frame { x: left, y: y + (height - h) / 2., w: width, h }, f32::INFINITY);
+                }
+                Err(InlineArt::Math(None)) => unreachable!(),
             }
             left += width;
         });
@@ -1822,16 +1928,25 @@ impl Row {
     fn paint_inline(&self, range: Range<usize>, parts: &mut &[InlinePart], zoom: f32) -> Div {
         let mut end = range.start;
         let mut content = div().flex_none().flex().items_center();
-        while let Some(((part, formula), rest)) = parts.split_first().filter(|((part, _), _)| part.start < range.end) {
+        while let Some(((part, art), rest)) = parts.split_first().filter(|((part, _), _)| part.start < range.end) {
             if end < part.start {
                 content = self.paint_styled(content, end..part.start, zoom);
             }
-            content = content.child(if let Some(formula) = formula {
-                let scale = formula.scale_to(self.inset.room) * zoom;
-                formula.paint(scale).relative().top(px(formula.baseline() * scale))
-            } else {
-                div().flex_none().font_family(settings::mono()).text_size(px(self.inset.style(self.kind).code() * zoom)).font_weight(FontWeight::NORMAL)
-                    .child(ZoomText::new(&self.text[part.clone()], zoom))
+            content = content.child(match art {
+                InlineArt::Math(Some(formula)) => {
+                    let scale = formula.scale_to(self.inset.room) * zoom;
+                    formula.paint(scale).relative().top(px(formula.baseline() * scale))
+                }
+                InlineArt::Math(None) => {
+                    div().flex_none().font_family(settings::mono()).text_size(px(self.inset.style(self.kind).code() * zoom)).font_weight(FontWeight::NORMAL)
+                        .child(ZoomText::new(&self.text[part.clone()], zoom))
+                }
+                InlineArt::Image(picture) => {
+                    let [width, height] = picture.fitted(self.inset.room).map(|length| px(length * zoom));
+                    div().flex_none().w(width).h(height)
+                        .child(gpui::img(picture.image.clone()).size_full().role(Role::Image)
+                            .aria_label(SharedString::from(&self.text[part.clone()])))
+                }
             });
             end = part.end;
             *parts = rest;
@@ -2093,7 +2208,7 @@ mod tests {
         );
         let rows = Document::new(markdown).wrap(640);
         assert!(matches!(&rows[0].art, Art::Inline(parts) if parts.len() == 2
-            && parts.iter().all(|(_, formula)| formula.is_some())
+            && parts.iter().all(|(_, art)| matches!(art, InlineArt::Math(Some(_))))
             && &rows[0].text[parts[1].0.clone()] == r"$a\$b$"));
         let display = rows.iter().find(|row| matches!(row.art, Art::Display(_))).unwrap();
         assert!(display.slots.len() > 1);
@@ -2102,7 +2217,7 @@ mod tests {
         let broken = rows.last().unwrap();
         assert_eq!(broken.text.as_ref(), r"Broken $\notarealcommand{x\$y}$ and escaped $x$ stay prose.");
         assert!(matches!(&broken.art, Art::Inline(parts) if parts.len() == 1
-            && parts[0].1.is_none()
+            && matches!(parts[0].1, InlineArt::Math(None))
             && &broken.text[parts[0].0.clone()] == r"$\notarealcommand{x\$y}$"));
     }
 
@@ -2111,7 +2226,7 @@ mod tests {
         let rows = Document::new(r"The buyer pays $T=(1-d)\sum_i p_i q_i$ with").wrap(640);
         let [row] = rows.as_slice() else { panic!("{rows:?}") };
         let Art::Inline(parts) = &row.art else { panic!("{row:?}") };
-        let formula = parts[0].1.as_ref().unwrap();
+        let InlineArt::Math(Some(formula)) = &parts[0].1 else { panic!("not a formula") };
         let (height, tall) = (row.slots.len() as f32, formula.height());
         let top = (height - tall) / 2. + formula.baseline();
         assert!(top >= 0. && top + tall <= height, "{tall} at {top} in {height}");
@@ -2126,7 +2241,7 @@ mod tests {
             assert!(matches!(last.art, Art::Display(_)));
             assert!(mixed.iter().all(|row| !matches!(row.art, Art::Display(_))));
             assert!(mixed.iter().any(|row| matches!(&row.art, Art::Inline(parts)
-                if parts.len() == 1 && parts[0].1.is_some() && &row.text[parts[0].0.clone()] == "$$E=mc^2$$")));
+                if parts.len() == 1 && matches!(parts[0].1, InlineArt::Math(Some(_))) && &row.text[parts[0].0.clone()] == "$$E=mc^2$$")));
             if width == 640 {
                 assert_eq!(mixed[0].text.as_ref(), "See $$E=mc^2$$ today.");
             }
@@ -2139,7 +2254,7 @@ mod tests {
         let rows = Document::new(raw).wrap(640);
         let [row] = rows.as_slice() else { panic!("{rows:?}") };
         assert_eq!(row.text.as_ref(), raw);
-        assert!(matches!(&row.art, Art::Inline(parts) if parts.len() == 1 && parts[0].1.is_some()
+        assert!(matches!(&row.art, Art::Inline(parts) if parts.len() == 1 && matches!(parts[0].1, InlineArt::Math(Some(_)))
             && &row.text[parts[0].0.clone()] == "$$x +\ny$$"));
     }
 
@@ -2152,7 +2267,7 @@ mod tests {
             let [row] = rows.as_slice() else { panic!("mixed display math wrapped: {rows:?}") };
             assert_eq!(row.text.as_ref(), raw);
             assert!(matches!(&row.art, Art::Inline(parts)
-                if matches!(parts.as_ref(), [(range, Some(_))] if row.text[range.clone()] == span)));
+                if matches!(parts.as_ref(), [(range, InlineArt::Math(Some(_)))] if row.text[range.clone()] == span)));
         }
 
         let span = format!("$$x{}y$$", " ".repeat(2047));
@@ -2165,7 +2280,7 @@ mod tests {
                 match &row.art {
                     Art::Text => {}
                     Art::Inline(parts) => {
-                        let [(range, None)] = parts.as_ref() else { panic!("not literal math: {row:?}") };
+                        let [(range, InlineArt::Math(None))] = parts.as_ref() else { panic!("not literal math: {row:?}") };
                         source.push_str(&row.text[range.clone()]);
                     }
                     art => panic!("not literal math: {art:?}"),
@@ -2184,7 +2299,7 @@ mod tests {
         let [first, second] = rows.as_slice() else { panic!("{rows:?}") };
         assert_eq!(first.text.as_ref(), format!("{a}{span}{}", &b[..424]));
         assert!(matches!(&first.art, Art::Inline(parts)
-            if matches!(parts.as_ref(), [(range, Some(_))] if first.text[range.clone()] == span)));
+            if matches!(parts.as_ref(), [(range, InlineArt::Math(Some(_)))] if first.text[range.clone()] == span)));
         assert_eq!(second.text.as_ref(), &b[424..]);
     }
 
@@ -2201,7 +2316,7 @@ mod tests {
         assert_eq!(linked_text(&rows), [("Before", "easl:key/before"), ("Open $z$ for $2", "easl:key/after")]);
         let row = rows.last().unwrap();
         assert!(matches!(&row.art, Art::Inline(parts)
-            if matches!(parts.as_ref(), [(range, Some(_))] if &row.text[range.clone()] == "$z$")));
+            if matches!(parts.as_ref(), [(range, InlineArt::Math(Some(_)))] if &row.text[range.clone()] == "$z$")));
     }
 
     #[test]
@@ -2211,7 +2326,7 @@ mod tests {
         let mut source = String::new();
         for row in &rows {
             let Art::Inline(parts) = &row.art else { panic!("not code source: {row:?}") };
-            let [(range, None)] = parts.as_ref() else { panic!("not code source: {row:?}") };
+            let [(range, InlineArt::Math(None))] = parts.as_ref() else { panic!("not code source: {row:?}") };
             source.push_str(&row.text[range.clone()]);
         }
         assert_eq!(source, raw);
@@ -2243,7 +2358,7 @@ mod tests {
         let renderer = note_mermaid::Renderer::default();
         let result = renderer.render(source, width, note_mermaid::Theme::Dark);
         assert!(result.is_ok(), "{result:?}");
-        let rendered = doc.wrap_diagrams(480, &[DiagramState::Shown(result)]);
+        let rendered = doc.wrap_art(480, &[DiagramState::Shown(result)], &Pictures::new());
         assert!(rendered.iter().any(|row| matches!(row.art, Art::Diagram(_))));
         assert!(!rendered.iter().any(|row| row.text == "First --> Second"));
         assert!(rendered.iter().any(|row| row.text == "Still code."));
@@ -2439,6 +2554,57 @@ mod tests {
             ("out/a.png", "out/a.png"), ("shots/b.webp", "shots/b.webp"), ("the run", "clips/c.mov"),
             ("Weekly revenue", "e.png"), ("![CI](badge.svg)", "https://ci.test/"),
         ]);
+    }
+
+    #[test]
+    fn note_images_wrap_with_prose_and_in_tables_but_not_code() {
+        let document = Document::new(concat!(
+            "Before ![small](chart.png) after [link](https://example.org).\n\n",
+            "> ![wide](wide.png)\n\n",
+            "| Chart | Link |\n| --- | --- |\n| ![also small](chart.png) | [next](https://example.org) |\n\n",
+            "`![literal](inline-code.png)`\n\n```text\n![literal](fenced.png)\n```\n\n",
+            "![missing](missing.png)",
+        ));
+        assert_eq!(document.images().map(AsRef::as_ref).collect::<Vec<&str>>(), [
+            "chart.png", "wide.png", "chart.png", "missing.png",
+        ]);
+        let fallback = document.wrap(480);
+        assert!(linked_text(&fallback).contains(&("small", "chart.png")));
+        let released = smol::channel::unbounded().0;
+        let picture = |w, h| {
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(w, h, image::Rgba([242, 77, 35, 255]))
+                .write_to(&mut buffer, image::ImageFormat::Png).unwrap();
+            let (image, natural) = easl_desktop::note_bitmap(buffer.get_ref()).unwrap();
+            Arc::new(Picture { image, natural, released: released.clone() })
+        };
+        let pictures = Pictures::from([("chart.png".into(), picture(8, 20)), ("wide.png".into(), picture(400, 160))]);
+        let rows = document.wrap_art(480, &[], &pictures);
+        let attachments = |row: &Row| -> Vec<(Range<usize>, [f32; 2])> {
+            match &row.art {
+                Art::Inline(parts) => parts.iter().filter_map(|(range, art)| match art {
+                    InlineArt::Image(picture) => Some((range.clone(), picture.fitted(row.inset.room))),
+                    _ => None,
+                }).collect(),
+                _ => Vec::new(),
+            }
+        };
+        assert_eq!(rows[0].text.as_ref(), "Before small after link.");
+        assert_eq!(attachments(&rows[0]), [(7..12, [8., 20.])]);
+        assert_eq!(linked_text(&rows[..1]), [("link", "https://example.org")]);
+        let narrow = document.wrap_art(80, &[], &pictures);
+        let quote = narrow.iter().find(|row| row.text.as_ref() == "wide").unwrap();
+        let [width, height] = attachments(quote)[0].1;
+        assert_eq!(width, f32::from(quote.inset.room));
+        assert_eq!(height, (width * 0.4).round());
+        assert!(quote.inset.quote > 0);
+        let cells = rows.iter().find_map(|row| match &row.art {
+            Art::Table { cells, header: false } => Some(cells),
+            _ => None,
+        }).unwrap();
+        assert_eq!(attachments(&cells[0].rows[0]), [(0..10, [8., 20.])]);
+        assert_eq!(linked_text(&cells[1].rows), [("next", "https://example.org")]);
+        assert!(linked_text(&rows).contains(&("missing", "missing.png")));
     }
 
     #[test]

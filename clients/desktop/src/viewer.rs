@@ -5435,6 +5435,7 @@ impl Viewer {
         let mut diffs = Vec::new();
         let mut notes = Vec::new();
         let mut diagrams = Vec::new();
+        let mut pictures = Vec::new();
         let mut quotes = Vec::new();
         let can_read_notes = matches!(self.availability, Availability::Live) && !board.closed;
         let changes_keys = self.changes_keys().map(str::to_owned);
@@ -5640,6 +5641,9 @@ impl Viewer {
                             if !itself && object.kind == Kind::Note && self.notes.wants_diagram(object, can_read_notes) {
                                 diagrams.push(object);
                             }
+                            if !itself && object.kind == Kind::Note && can_read_notes && self.notes.wants_pictures(object) {
+                                pictures.push(object);
+                            }
                             if !itself && object.kind == Kind::Note && can_read_notes && self.notes.wants_quotes(object) {
                                 quotes.push(object);
                             }
@@ -5827,6 +5831,9 @@ impl Viewer {
                 if self.notes.wants_diagram(object, can_read_notes) {
                     diagrams.push(object);
                 }
+                if can_read_notes && self.notes.wants_pictures(object) {
+                    pictures.push(object);
+                }
                 if can_read_notes && self.notes.wants_quotes(object) {
                     quotes.push(object);
                 }
@@ -5964,6 +5971,7 @@ impl Viewer {
             self.changes.watch(window, cx);
         }
         self.notes.cancel_hidden();
+        self.notes.release_pictures(window);
         for object in notes.into_iter().rev() {
             if !self.notes.start(board, object, window, cx) {
                 break;
@@ -5971,6 +5979,11 @@ impl Viewer {
         }
         for object in diagrams.into_iter().rev() {
             if !self.notes.start_diagram(object, window, cx) {
+                break;
+            }
+        }
+        for object in pictures.into_iter().rev() {
+            if !self.notes.start_pictures(board, object, window, cx) {
                 break;
             }
         }

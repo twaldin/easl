@@ -42,7 +42,8 @@ const MAX_DIFF_LINES: usize = 1024 * 1024;
 // The targets carry unshortened paths, from headers within the same 1 MiB scan.
 const MAX_CHANGES_REPLY: usize = MAX_CODE_REPLY + 6 * MAX_DIFF_LINES;
 // The daemon only sends a PNG smaller than its 4 MiB source limit.
-const MAX_PNG: usize = 4 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PNG: usize = MAX_IMAGE_BYTES;
 const MAX_BASE64: usize = MAX_PNG.div_ceil(3) * 4;
 // swiftjson escapes each base64 slash as `\/`; reserve the worst case plus the envelope.
 const MAX_WIRE_LINE: usize = 2 * MAX_BASE64 + 16 * 1024;
@@ -359,7 +360,7 @@ fn decode_original(
 ) -> Result<ImagePreview, PreviewError> {
     let unreadable = || file_error("unreadable");
     let tier = tier.min(MAX_SIDE);
-    let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|_| unreadable())?;
+    let reader = ImageReader::new(Cursor::new(bytes.as_slice())).with_guessed_format().map_err(|_| unreadable())?;
     if reader.format().is_none() {
         let start = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
         if !start.contains("<svg") || svg_reads_files(&bytes) {
@@ -378,6 +379,21 @@ fn decode_original(
         // A drawing has no pixels of its own to stop at.
         return Ok(ImagePreview { image, span: f32::INFINITY, whole: false });
     }
+    decode_bitmap(reader, tier).map(|(image, _)| image)
+}
+
+pub fn note_bitmap(bytes: &[u8]) -> Result<(Arc<RenderImage>, [f32; 2]), PreviewError> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(file_error("too_large"));
+    }
+    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| file_error("unreadable"))?;
+    decode_bitmap(reader, 512).map(|(decoded, natural)| (decoded.image, natural))
+}
+
+fn decode_bitmap(
+    mut reader: ImageReader<Cursor<&[u8]>>, tier: u32,
+) -> Result<(ImagePreview, [f32; 2]), PreviewError> {
+    let unreadable = || file_error("unreadable");
     let mut limits = Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
@@ -387,13 +403,13 @@ fn decode_original(
     let orientation = decoder.orientation().map_err(|_| unreadable())?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(|_| unreadable())?;
     image.apply_orientation(orientation);
-    let natural = image.width();
-    let whole = natural.max(image.height()) <= tier;
+    let natural = [image.width() as f32, image.height() as f32];
+    let whole = natural[0].max(natural[1]) <= tier as f32;
     if !whole {
         image = image.resize(tier, tier, FilterType::CatmullRom);
     }
-    let span = natural as f32 / image.width().max(1) as f32;
-    Ok(ImagePreview { image: render_image(image.into_rgba8()), span, whole })
+    let span = natural[0] / image.width().max(1) as f32;
+    Ok((ImagePreview { image: render_image(image.into_rgba8()), span, whole }, natural))
 }
 
 /// Reads one bounded HTML or video snapshot. A stale request skips decode, but keeps its
