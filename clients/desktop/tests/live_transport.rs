@@ -3159,11 +3159,10 @@ mod previews {
             let binary = match env::var_os("EASL_TEST_EASLD") {
                 Some(path) => fs::canonicalize(path).expect("locate EASL_TEST_EASLD"),
                 None => {
-                    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../easld");
                     let binary = dir.0.join("easld");
                     let build = Command::new("go")
                         .arg("-C")
-                        .arg(source)
+                        .arg("../../easld")
                         .args(["build", "-p", "4", "-o"])
                         .arg(&binary)
                         .arg("./cmd/easld")
