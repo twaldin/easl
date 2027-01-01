@@ -1,12 +1,12 @@
 # Windows host
 
-Status: partial implementation in progress. Native Windows `easld.exe` / `easl-session.exe` archive packaging and OpenSSH `Subsystem` board relay are wired in this branch; local desktop host startup (**This Computer**), live local terminals, Windows `easl`/agent wrappers, and installer/service packaging remain pending integration. Historical design notes below were recorded at `16d07bd` (0.3.6).
+The Windows ZIP includes native board hosting through **This Computer**, local ConPTY terminals, and a board-only OpenSSH subsystem. The design notes from `16d07bd` (0.3.6) start at [Result](#result).
 
 ## Supported Windows host and OpenSSH subsystem setup
 
 Use binaries from a tested `easl-desktop-windows-x64.zip` archive extracted into a space-free directory such as `C:\Easl`, keeping `easl-desktop.exe`, `easl-desktop-launcher.exe`, `easld.exe`, and `easl-session.exe` side by side.
 
-1. Run `easld.exe` under your own Windows user account. By default it listens on `%LOCALAPPDATA%\easl\easl.sock` inside a private user-owned directory. Never expose the raw board socket publicly or bridge it over unauthenticated TCP.
+1. Run `easld.exe --own-terminals` under your own Windows user account. By default it listens on `%LOCALAPPDATA%\easl\easl.sock` inside a private user-owned directory. Never expose the raw board socket publicly or bridge it over unauthenticated TCP.
 2. In your existing private Windows OpenSSH server (`C:\ProgramData\ssh\sshd_config`), register the subsystem with a space-free executable path (Win32-OpenSSH splits `Subsystem` entries on whitespace) and restart `sshd`:
 
    ```text
@@ -20,7 +20,7 @@ Current limitations and pending integration:
 
 - Remote connections over **SSH Subsystem** serve boards only; Windows-native remote terminals over SSH are not supported.
 - No Windows installer (MSI/NSIS), Authenticode signing, or Windows service integration is included.
-- Desktop **This Computer** local-host startup, local ConPTY terminal attachment, Windows `easl` CLI and agent hook wrappers, and live Windows browser/HTML tiles are pending integration.
+- Windows `easl` CLI and agent hooks, and live browser and HTML tiles, are not included.
 
 ## Result
 

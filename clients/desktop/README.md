@@ -208,7 +208,7 @@ In PowerShell, run `easl-desktop.exe` directly. PowerShell waits for the command
 
 To open Windows-local boards from another machine without exposing a raw board socket:
 
-1. Start `easld.exe` under your Windows user account (by default it serves `%LOCALAPPDATA%\easl\easl.sock` inside a private user-owned directory; never expose the raw board socket publicly or over unauthenticated TCP).
+1. Start `easld.exe --own-terminals` under your Windows user account (by default it serves `%LOCALAPPDATA%\easl\easl.sock` inside a private user-owned directory; never expose the raw board socket publicly or over unauthenticated TCP).
 2. In your existing private Windows OpenSSH server (`C:\ProgramData\ssh\sshd_config`), add a subsystem line using a space-free path and restart `sshd`:
 
    ```text
@@ -222,7 +222,7 @@ Limitations:
 
 - **SSH Subsystem** on a Windows host currently supports boards only; Windows-native remote terminals over SSH are not supported.
 - No Windows installer, service registration, or Authenticode signature is provided.
-- Full Windows local-host wiring in the desktop app (**This Computer**), live local terminals, and Windows `easl`/agent hook wrappers remain pending integration.
+- Local terminal tiles use ConPTY. Windows `easl` CLI and agent hooks, and live browser and HTML tiles, are not included.
 
 ### Updates
 
@@ -250,11 +250,13 @@ On Linux and macOS there is one window per desktop. If you start the app again, 
 
 The first time, and whenever `$EASL_SOCKET` is set, the app opens the local host instead. On Linux and macOS it tries `$EASL_SOCKET`, then the local `easl.sock`. The default home is `$EASL_HOME` if absolute, otherwise `~/Library/Application Support/Easl` on macOS or `${XDG_STATE_HOME:-$HOME/.local/state}/easl` on Linux.
 
-If neither socket answers, the desktop starts `easld --home <default home> --own-terminals` and waits up to 15 seconds for the socket. It stops only the child it started when you quit. It never manages a system service. It uses the `easld` that came with it, next to `easl-desktop`. An app without one, such as a build from source, looks in the absolute directories on `PATH` and in `~/.local/bin`. To use another, set `EASL_DAEMON_BIN` to the absolute path of the executable. From a source checkout you can build it with `cd easld && go build -o "$HOME/.local/bin/easld" ./cmd/easld`.
+On Linux and macOS, if neither socket answers, the desktop starts `easld --home <default home> --own-terminals` and waits up to 15 seconds for the socket. It stops only the child it started when you quit. It never manages a system service. It uses the `easld` that came with it, next to `easl-desktop`. An app without one, such as a build from source, looks in the absolute directories on `PATH` and in `~/.local/bin`. To use another, set `EASL_DAEMON_BIN` to the absolute path of the executable. From a source checkout you can build it with `cd easld && go build -o "$HOME/.local/bin/easld" ./cmd/easld`.
 
-Without `easld`, the app starts at **Over SSH**, and **This Computer** says what is missing. If startup fails, **Choose a Machine** shows the reason. Use **Start** to retry or choose another host. On Windows use SSH or a relay. `--connect` opens the launcher without starting a daemon.
+On Windows, **This Computer** opens the local host using `easld.exe` and `easl-session.exe` next to the desktop executable. It uses an absolute `$EASL_HOME` if set, or `%LOCALAPPDATA%\easl`. The app only stops a host that it started; to keep serving boards after closing the desktop, start `easld.exe --own-terminals` separately first.
 
-Choose the detected local socket on Unix, enter an SSH target and optional host socket path, choose **SSH Subsystem** with a target and optional subsystem name (default `easl`), or enter a custom relay command. Pass `--connect` to show the launcher at startup even if a local host is ready.
+Without `easld`, **This Computer** says what is missing. If startup fails, **Choose a Machine** shows the reason. Use **Start** to retry or choose another host.
+
+Choose the detected local host, enter an SSH target and optional host socket path, choose **SSH Subsystem** with a target and optional subsystem name (default `easl`), or enter a custom relay command. Pass `--connect` to show the launcher without starting a daemon.
 
 Use Tab and Shift+Tab to move between controls, ↑/↓ to move through recent hosts, and Enter to activate or connect. Esc dismisses the sheet, or quits an app that is on no host yet.
 
