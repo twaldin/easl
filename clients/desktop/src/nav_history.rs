@@ -168,6 +168,24 @@ impl History {
         selection.select(target);
     }
 
+    /// Takes the last jump on to `target`, so that one Back undoes both: only while it is the last
+    /// one and it went to `from`.
+    pub(super) fn extend(
+        &mut self, camera: &mut Camera, selection: &mut Selection, after: Camera, target: &str, from: &str,
+    ) -> bool {
+        if self.cursor != self.jumps.len() {
+            return false;
+        }
+        let Some(jump) = self.jumps.back_mut().filter(|jump| matches!(&jump.target, LandingSelection::Target(id) if id == from))
+        else { return false };
+        jump.after = after;
+        jump.target = LandingSelection::Target(target.to_owned());
+        self.code = None;
+        *camera = after;
+        selection.select(target);
+        true
+    }
+
     pub(super) fn paste_reveal(&mut self, before: Camera, selected: &Selection, after: Camera, ids: &[String]) {
         if before.offset == after.offset && before.zoom() == after.zoom() {
             return;

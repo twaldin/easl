@@ -48,6 +48,8 @@ pub(crate) struct Settings {
     pub(crate) mono_font: Option<SharedString>,
     pub(crate) terminal: Terminal,
     pub(crate) prompt_bar: PromptBar,
+    /// One tick per tile above the prompt bar, which steps through the board like slides.
+    pub(crate) tile_bar: bool,
     pub(crate) work_panel: WorkPanel,
     pub(crate) footer: Footer,
     /// Puts new versions in this one's place by itself, unless `false`.

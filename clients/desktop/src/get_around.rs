@@ -16,6 +16,11 @@ pub(super) struct CloseUp {
     after: Camera,
 }
 
+/// Whether `object` is a tile that steps go through.
+pub(super) fn is_tile(object: &BoardObject) -> bool {
+    !drawing(&object.kind) && object.kind != Kind::Group && !object.archived() && object.drawable_frame().is_some()
+}
+
 /// A press of the middle button, which is a click for what is under it unless it moves the board.
 pub(super) struct MiddlePress {
     press: MouseDownEvent,
@@ -101,7 +106,7 @@ impl Viewer {
         let Some(scene) = &self.scene else { return };
         let members = self.active_group(scene).map(BoardObject::members);
         let mut tiles: Vec<_> = scene.on_board().filter(|object| {
-            !drawing(&object.kind) && object.kind != Kind::Group && !object.archived() && in_group_scope(members, &object.id) && object.drawable_frame().is_some()
+            is_tile(object) && in_group_scope(members, &object.id)
         }).collect();
         tiles.sort_by(|a, b| {
             a.frame.y.total_cmp(&b.frame.y).then(a.frame.x.total_cmp(&b.frame.x)).then_with(|| a.id.cmp(&b.id))

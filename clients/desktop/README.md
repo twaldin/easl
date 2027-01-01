@@ -350,12 +350,13 @@ Settings are in `settings.json`: `~/.config/easl-desktop` on Linux, `~/Library/A
     "colors": ["#1b1b1b", "#cd3131"]
   },
   "promptBar": "auto",
+  "tileBar": false,
   "footer": "slim",
   "updates": true
 }
 ```
 
-`theme` is `graphite`, `black`, `paper`, `hardcore`, `ink`, `ember`, `custom`, or the name of a theme file, as under [Themes](#themes). `accent` is `blue`, `teal`, `green`, `orange`, `red`, `violet`, or `gray`; without it, the theme has its own. `colors` replaces single colors of any theme; the names are in `src/palette.rs`. `terminal.colors` replaces the 16 ANSI colors in order; `foreground`, `background`, `cursorColor`, and `selectionBackground` replace the others. What `terminal` leaves out comes from your Ghostty config, with its theme and included files: fonts, colors, cursor style, copy on select, clipboard access, and keys bound to `text:`. The font size does not, because it sets how much a tile shows. Set `"ghostty": false` in `terminal` to turn this off. `promptBar` is `auto`, which shows the Prompt while it has text or the keys, or `always`. `footer` is `slim`, or `full`, which shows the menus and every control. `updates` is the daily look for a new version. On Linux the app brings Inter and JetBrains Mono, its default fonts. HTML tiles get the theme and the fonts too, as the HTML kit's `--canvas-*` variables.
+`theme` is `graphite`, `black`, `paper`, `hardcore`, `ink`, `ember`, `custom`, or the name of a theme file, as under [Themes](#themes). `accent` is `blue`, `teal`, `green`, `orange`, `red`, `violet`, or `gray`; without it, the theme has its own. `colors` replaces single colors of any theme; the names are in `src/palette.rs`. `terminal.colors` replaces the 16 ANSI colors in order; `foreground`, `background`, `cursorColor`, and `selectionBackground` replace the others. What `terminal` leaves out comes from your Ghostty config, with its theme and included files: fonts, colors, cursor style, copy on select, clipboard access, and keys bound to `text:`. The font size does not, because it sets how much a tile shows. Set `"ghostty": false` in `terminal` to turn this off. `promptBar` is `auto`, which shows the Prompt while it has text or the keys, or `always`. `tileBar`, `false` unless set, shows the tile bar. `footer` is `slim`, or `full`, which shows the menus and every control. `updates` is the daily look for a new version. On Linux the app brings Inter and JetBrains Mono, its default fonts. HTML tiles get the theme and the fonts too, as the HTML kit's `--canvas-*` variables.
 
 ### Navigate
 
@@ -364,6 +365,8 @@ A board you have not seen before opens where the work is, at a size to read: at 
 Zoom is capped at 100% by default. Click **Zoom >100%** in the footer or choose **View ▸ Allow Board Zoom Past 100%** to raise the limit to 400%. The choice carries across launches. `+` and `-` step through the zooms of the Mac app, such as 100%, 90%, 75%, 67%, 50% and 33%, and keep what you selected in view. Click the percentage in the footer to choose one. Pinch, or hold Ctrl (Cmd on macOS) and turn the wheel: the board zooms smoothly around the pointer, three notches for half or double. A trackpad zooms by as much as your fingers move. Turning the option off returns the board to at most 100% without moving the point at the center of the viewport.
 
 Tab goes to the next tile in reading order, and Shift+Tab to the one before it, or only through the tiles of the group you entered. The tile comes into view and gets the keys, so you can type at once: a terminal, a note, or a page. Esc gives the keys back, and Ctrl+Esc does in a terminal or a page. On a question, a digit picks an option. In a note with links, Tab goes through them first.
+
+**Tile bar** in Settings, on the Board page, puts a bar above the Prompt with one tick for each tile, group by group and then the rest, each in rows from the top. Click a tick or the arrows beside them, or scroll over the bar, to go to a tile as a slide: the arrows go round at both ends, and one Back undoes a run of scrolling. A tick has the color of what its tile needs from you, or of a working agent, and a card over it shows the tile when you hover it. In a group you entered, the bar lists only its tiles, after the group's name, which leaves the group.
 
 **View ▸ Allow Diagonal Board Scrolling** is off by default. Board scrolling follows the dominant axis unless you turn it on. Scrollable tiles get the gesture first and keep its momentum. Space-drag always pans freely in both directions. This choice carries across launches.
 

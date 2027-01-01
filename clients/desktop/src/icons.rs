@@ -34,6 +34,7 @@ icons! {
     UP = r#"<path d="M4.5 9.75L8 6.25l3.5 3.5"/>"#;
     DOWN = r#"<path d="M4.5 6.25L8 9.75l3.5-3.5"/>"#;
     RIGHT = r#"<path d="M6.25 4.5L9.75 8l-3.5 3.5"/>"#;
+    LEFT = r#"<path d="M9.75 4.5L6.25 8l3.5 3.5"/>"#;
     PANEL_RIGHT = r#"<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M9.5 3.5v9"/>"#;
     PANEL_LEFT = r#"<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M6.5 3.5v9"/>"#;
     HOST = r#"<rect x="2.5" y="3.5" width="11" height="7" rx="1.5"/><path d="M5.5 13.5h5"/>"#;

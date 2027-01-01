@@ -1,0 +1,695 @@
+//! The tile bar: one tick per tile in reading order, which steps through the board like slides.
+use super::shortcuts_config::Action;
+use super::style::{floating, floating_bar, icon_button};
+use super::{Viewer, app_menu, attention, get_around::is_tile, icons, nav_history, pixels, terminal_view};
+use crate::palette::{ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, rgb};
+use crate::settings;
+use easl_desktop::{BoardObject, Kind, Scene};
+use gpui::{
+    Bounds, Canvas, Context, Corners, Div, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    ScrollDelta, ScrollEvent, SharedString, TouchPhase, Window, canvas, div, fill, point, prelude::*, px, size,
+};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+/// Of the bar, and between it and what is below it: the prompt bar, or else the footer. At chrome text 100%.
+const HEIGHT: f32 = 34.;
+const OVER_PROMPT: f32 = 8.;
+const OVER_FOOTER: f32 = 12.;
+const STRIP: f32 = 24.;
+/// The card over a hovered tick: its picture, and the space around what is in it.
+const PICTURE: [f32; 2] = [240., 150.];
+const PADDING: f32 = 8.;
+/// What a trackpad scrolls for one step.
+const STEP_PIXELS: f32 = 30.;
+/// Steps by scrolling that are this close together are one Back.
+const RUN: Duration = Duration::from_secs(1);
+
+/// What the tile bar remembers of the pointer. The tiles and their order are the scene's.
+#[derive(Default)]
+pub(super) struct TileBar {
+    hover: Option<Hover>,
+    /// A click or a scroll step hid the preview until another tick is hovered.
+    quiet: bool,
+    /// Of a step, what was scrolled so far.
+    scrolled: f32,
+    /// A trackpad's fingers have lifted, so what it still scrolls is momentum.
+    lifted: bool,
+    /// When scrolling last stepped, and to which tile.
+    run: Option<(Instant, String)>,
+}
+
+/// The tick under the pointer.
+struct Hover {
+    id: String,
+    index: usize,
+    /// The tick's center and the bar's top, in the window.
+    at: Point<Pixels>,
+}
+
+impl TileBar {
+    /// How many tiles a scroll of `delta` steps on: a wheel's notch or a trackpad's 30 px are one,
+    /// down or right forward.
+    fn steps(&mut self, delta: ScrollDelta, phase: Option<TouchPhase>) -> i64 {
+        match phase {
+            Some(TouchPhase::Started) => (self.scrolled, self.lifted) = (0., false),
+            Some(TouchPhase::Cancelled) => {
+                self.scrolled = 0.;
+                return 0;
+            }
+            _ => {}
+        }
+        let (moved, unit) = match delta {
+            ScrollDelta::Lines(delta) => (delta, 3. / terminal_view::NOTCH_LINES),
+            ScrollDelta::Pixels(delta) => {
+                if self.lifted && phase.is_some() {
+                    return 0;
+                }
+                self.lifted |= phase == Some(TouchPhase::Ended);
+                (delta.map(f32::from), STEP_PIXELS)
+            }
+        };
+        let along = -if moved.x.abs() > moved.y.abs() { moved.x } else { moved.y };
+        if along == 0. {
+            return 0;
+        }
+        // AppKit speeds a wheel up, so there any turn of it is one step.
+        if cfg!(target_os = "macos") && matches!(delta, ScrollDelta::Lines(_)) {
+            self.scrolled = 0.;
+            return along.signum() as i64;
+        }
+        if along * self.scrolled < 0. {
+            self.scrolled = 0.;
+        }
+        self.scrolled += along / unit;
+        // Thirds of a step add up to a little less than one.
+        let steps = (self.scrolled + 1e-4_f32.copysign(self.scrolled)).trunc();
+        self.scrolled -= steps;
+        steps as i64
+    }
+}
+
+/// The tile `steps` on from `current` of `count`, going round past either end. With none current,
+/// forward starts at the first and back at the last.
+fn after(current: Option<usize>, steps: i64, count: usize) -> Option<usize> {
+    let count = i64::try_from(count).ok().filter(|&count| count > 0)?;
+    let from = current.map_or(if steps > 0 { -1 } else { count }, |current| current as i64);
+    Some((from + steps).rem_euclid(count) as usize)
+}
+
+struct Tick<'a> {
+    id: &'a str,
+    /// What the tile has to say, or none.
+    color: Option<u32>,
+    /// The first tile of another section than the one before it.
+    breaks: bool,
+}
+
+/// The tiles of the board, or of the entered `group`, in the bar's order: on the whole board each
+/// group's, then the rest. A tile of several groups is in the first that lists it.
+fn ticks<'a>(scene: &'a Scene, group: Option<&BoardObject>) -> Vec<Tick<'a>> {
+    let mut sections: HashMap<&str, usize> = HashMap::new();
+    if let Some(group) = group {
+        sections.extend(group.members().iter().map(|id| (id.as_str(), 0)));
+    } else {
+        let mut groups: Vec<_> = scene.on_board().filter(|object| object.kind == Kind::Group && !object.archived()).collect();
+        groups.sort_by(|a, b| by_place([a.frame.y, a.frame.x], &a.id, [b.frame.y, b.frame.x], &b.id));
+        for (section, group) in groups.into_iter().enumerate() {
+            for id in group.members() {
+                sections.entry(id).or_insert(section);
+            }
+        }
+    }
+    let mut tiles: Vec<(usize, &BoardObject)> = scene.on_board().filter(|object| is_tile(object)).filter_map(|object| {
+        let section = sections.get(object.id.as_str()).copied();
+        Some((section.or_else(|| group.is_none().then_some(usize::MAX))?, object))
+    }).collect();
+    rows(&mut tiles);
+    let mut before = tiles.first().map(|&(section, _)| section);
+    tiles.into_iter().map(|(section, object)| Tick {
+        id: &object.id,
+        color: attention::reason(scene, object).map(attention::Reason::color)
+            .or_else(|| (object.terminal_lifecycle() == Some("working")).then_some(ACCENT)),
+        breaks: before.replace(section) != Some(section),
+    }).collect()
+}
+
+fn by_place(a: [f64; 2], a_id: &str, b: [f64; 2], b_id: &str) -> std::cmp::Ordering {
+    a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then_with(|| a_id.cmp(b_id))
+}
+
+/// Sorts into sections, and each into rows from the top, each from the left. A tile is in a row while
+/// its top is within half a tile's height of the row's first one.
+fn rows(tiles: &mut [(usize, &BoardObject)]) {
+    tiles.sort_by(|(a_in, a), (b_in, b)| {
+        a_in.cmp(b_in).then_with(|| by_place([a.frame.y, a.frame.x], &a.id, [b.frame.y, b.frame.x], &b.id))
+    });
+    let mut start = 0;
+    for end in 1..=tiles.len() {
+        let (section, first) = tiles[start];
+        let ends = tiles.get(end).is_none_or(|&(next_in, next)| {
+            next_in != section || next.frame.y - first.frame.y >= first.frame.h.min(next.frame.h) / 2.
+        });
+        if ends {
+            tiles[start..end].sort_by(|(_, a), (_, b)| by_place([a.frame.x, a.frame.y], &a.id, [b.frame.x, b.frame.y], &b.id));
+            start = end;
+        }
+    }
+}
+
+/// How far apart the ticks stand when there is room, and what a divider adds.
+const PITCH: f64 = 10.;
+const DIVIDER: f64 = 8.;
+
+/// Where the ticks and the dividers stand along a strip. Painting and the pointer share it.
+struct Layout {
+    centers: Vec<f64>,
+    dividers: Vec<f64>,
+    /// From one tick to the next in a section.
+    pitch: f64,
+}
+
+/// The width of a strip with room to spare, at chrome text size `scale`.
+fn strip_width(breaks: impl Iterator<Item = bool>, scale: f64) -> f64 {
+    breaks.map(|breaks| if breaks { PITCH + DIVIDER } else { PITCH }).sum::<f64>() * scale
+}
+
+/// `ticks` along `width`, closer together than [`strip_width`] when it is less than that.
+fn layout(breaks: impl ExactSizeIterator<Item = bool> + Clone, width: f64, scale: f64) -> Layout {
+    let dividers = breaks.clone().filter(|&breaks| breaks).count();
+    let close = (width / strip_width(breaks.clone(), scale)).min(1.) * scale;
+    let gap = DIVIDER * close;
+    let pitch = if breaks.len() == 0 { 0. } else { PITCH * close };
+    let mut layout = Layout { centers: Vec::with_capacity(breaks.len()), dividers: Vec::with_capacity(dividers), pitch };
+    let mut x = 0.;
+    for breaks in breaks {
+        if breaks {
+            layout.dividers.push(x + gap / 2.);
+            x += gap;
+        }
+        layout.centers.push(x + pitch / 2.);
+        x += pitch;
+    }
+    layout
+}
+
+impl Layout {
+    /// The tick nearest `x`.
+    fn nearest(&self, x: f64) -> Option<usize> {
+        let after = self.centers.partition_point(|&center| center < x);
+        [after.checked_sub(1), Some(after).filter(|&index| index < self.centers.len())]
+            .into_iter()
+            .flatten()
+            .min_by(|&a, &b| (self.centers[a] - x).abs().total_cmp(&(self.centers[b] - x).abs()))
+    }
+}
+
+impl Viewer {
+    /// Whether `scene`, or else the board that is shown, has the bar over it.
+    fn tile_bar_over(&self, scene: Option<&Scene>) -> bool {
+        settings::get().tile_bar && !self.hide_board_chrome && self.picture.is_none()
+            && scene.or(self.scene.as_ref()).is_some_and(|scene| {
+                self.active_group(scene).is_some() || scene.on_board().any(is_tile)
+            })
+    }
+
+    /// What the tile bar and the space under it take of the board, also of one that is about to open.
+    pub(super) fn tile_bar_height(&self, scene: Option<&Scene>) -> f64 {
+        if !self.tile_bar_over(scene) {
+            return 0.;
+        }
+        let below = if self.composer_wanted() { OVER_PROMPT } else { OVER_FOOTER };
+        f64::from(self.chrome_text().px(HEIGHT + below))
+    }
+
+    /// The prompt bar and the tile bar above it, or whichever of them is shown.
+    pub(super) fn prompt_and_tile_bars(
+        &mut self, footer: f64, beside: [f32; 2], canvas_height: Pixels, cx: &Context<Self>,
+    ) -> Option<Div> {
+        let chrome = self.chrome_text();
+        let prompt = self.composer_visible();
+        let bar = self.tile_bar(cx).map(|bar| {
+            let below = chrome.px(if prompt { OVER_PROMPT } else { OVER_FOOTER });
+            div().px_3().pb(below).flex().justify_center().child(bar)
+        });
+        if bar.is_none() {
+            self.tile_bar.hover = None;
+        }
+        if prompt {
+            return Some(self.composer.render(self, footer, beside, canvas_height, bar, cx));
+        }
+        let [left, right] = beside;
+        bar.map(|bar| div().absolute().bottom(pixels(footer)).left(px(left)).right(px(right)).child(bar))
+    }
+
+    fn tile_bar(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.tile_bar_over(None) {
+            return None;
+        }
+        let scene = self.scene.as_ref()?;
+        let chrome = self.chrome_text();
+        let group = self.active_group(scene);
+        let tiles = ticks(scene, group);
+        let current = self.current_tick(&tiles);
+        let hovered = self.tile_bar.hover.as_ref().and_then(|hover| tiles.iter().position(|tick| tick.id == hover.id));
+        let total = if tiles.len() == 1 { "1 tile".to_owned() } else { format!("{} tiles", tiles.len()) };
+        // The count keeps the width of its longest text, so stepping does not move the ticks.
+        let digits = "0".repeat(tiles.len().to_string().len());
+        let held = [total.clone(), format!("{digits}/{digits}")];
+        let shown = current.map_or(total, |current| format!("{}/{}", current + 1, tiles.len()));
+        let scale = f32::from(chrome.px(1.));
+        let width = strip_width(tiles.iter().map(|tick| tick.breaks), f64::from(scale));
+        let strip = strip(tiles.iter().map(|tick| (tick.color, tick.breaks)).collect(), [current, hovered], scale, cx)
+            .h(chrome.px(STRIP)).w(pixels(width)).min_w_0();
+        let button = |id, icon, does: &'static str, steps| {
+            self.bar_tip(icon_button(id, icon, false, 24., chrome), does, None)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    viewer.step_tile_bar(steps, false, window, cx);
+                }))
+        };
+        let leave = group.map(|group| {
+            let title = Some(group.title()).filter(|title| !title.is_empty()).unwrap_or("Group");
+            let key = self.shortcuts.display(Action::ExitGroup).map(SharedString::from);
+            let leave = div().id("tile-bar-group").flex_none().max_w(chrome.px(180.)).h(chrome.px(24.)).px_1()
+                .flex().items_center().gap_1().rounded(super::style::control()).cursor_pointer()
+                .hover(|leave| leave.bg(rgb(HIGHLIGHT))).mr(chrome.px(-2.))
+                .child(div().min_w_0().truncate().child(SharedString::from(title.to_owned())))
+                .child(icons::CLOSE.draw(chrome.px(12.), MUTED));
+            self.bar_tip(leave, "Leave group", key)
+                .on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    viewer.menu_invoke(&app_menu::Invoke(Action::ExitGroup), window, cx);
+                }))
+        });
+        let count = div().flex_none().flex().flex_col().items_end().text_color(rgb(MUTED))
+            .children(held.map(|held| div().h_0().overflow_hidden().child(held)))
+            .child(shown);
+        Some(floating_bar(div()).h(chrome.px(HEIGHT)).max_w(chrome.px(760.)).min_w_0().px(chrome.px(8.))
+            .flex().items_center().gap(chrome.px(6.)).text_size(chrome.px(12.))
+            .block_mouse_except_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            // The board never scrolls under the bar.
+            .on_scroll(cx.listener(|viewer, event: &ScrollEvent, window, cx| {
+                cx.stop_propagation();
+                if !viewer.dialogs().into_iter().any(|open| open) {
+                    let steps = viewer.tile_bar.steps(event.delta, terminal_view::scroll_phase(event));
+                    if steps != 0 {
+                        viewer.step_tile_bar(steps, true, window, cx);
+                    }
+                }
+            }))
+            .children(leave)
+            .child(button("tile-bar-previous", icons::LEFT, "Previous tile", -1))
+            .child(strip)
+            .child(button("tile-bar-next", icons::RIGHT, "Next tile", 1))
+            .child(count))
+    }
+
+    fn current_tick(&self, ticks: &[Tick]) -> Option<usize> {
+        let selected = self.selection.single()?;
+        ticks.iter().position(|tick| tick.id == selected)
+    }
+
+    /// The id of the tile at `pick` of the bar's ticks and which one is current.
+    fn picked_tile(&self, pick: impl FnOnce(Option<usize>, usize) -> Option<usize>) -> Option<(String, bool)> {
+        let scene = self.scene.as_ref()?;
+        let tiles = ticks(scene, self.active_group(scene));
+        let current = self.current_tick(&tiles);
+        let picked = pick(current, tiles.len())?;
+        Some((tiles.get(picked)?.id.to_owned(), current == Some(picked)))
+    }
+
+    /// Goes `steps` tiles on. By `scrolling`, steps close together are one Back, and one that comes
+    /// round to the current tile does nothing.
+    fn step_tile_bar(&mut self, steps: i64, scrolling: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, stays)) = self.picked_tile(|current, count| after(current, steps, count)) else { return };
+        if !(scrolling && stays) {
+            self.go_to_tick(id, scrolling, window, cx);
+        }
+    }
+
+    /// Lands on the tile `id` as a walkthrough's step does, and leaves the keys to the board.
+    fn go_to_tick(&mut self, id: String, scrolling: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.is_some() || self.edits.preview().is_some() || self.terminals.pointer_active()
+            || self.browsers.dragging() || self.zoom_clamp.is_some()
+        {
+            return;
+        }
+        // A step before the last slide ended starts where that one goes.
+        if let Some(glide) = self.glide.take() {
+            glide.finish(&mut self.camera);
+        }
+        let viewport = self.viewport(window);
+        let clear = self.clear_of_chrome(viewport);
+        let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else { return };
+        let Some(destination) = scene.object(&id)
+            .and_then(|object| nav_history::present(self.camera, scene, object, clear, false))
+        else { return };
+        self.terminals.cancel_scroll(&self.browsers);
+        self.glide = nav_history::Glide::new(self.camera, destination, clear);
+        let joined = scrolling && self.tile_bar.run.as_ref().is_some_and(|(at, from)| {
+            at.elapsed() < RUN && self.navigation.extend(&mut self.camera, &mut self.selection, destination, &id, from)
+        });
+        if !joined {
+            self.navigation.jump(&mut self.camera, &mut self.selection, destination, &id, true);
+        }
+        self.tile_bar.run = scrolling.then(|| (Instant::now(), id));
+        // It would cover the tile gone to.
+        self.tile_bar.quiet = true;
+        self.reconcile_group_selection();
+        self.leave_tile(window, cx);
+        self.link_notice = None;
+        self.acknowledge_selection(false, cx);
+        cx.notify();
+    }
+
+    /// The pointer is on the tick at `index`, `at` its center and the bar's top, or on none.
+    fn hover_tick(&mut self, over: Option<(usize, Point<Pixels>)>, cx: &mut Context<Self>) {
+        if self.tile_bar.hover.as_ref().map(|hover| hover.index) == over.map(|(index, _)| index) {
+            return;
+        }
+        self.tile_bar.hover = over.and_then(|(index, at)| {
+            let (id, _) = self.picked_tile(|_, _| Some(index))?;
+            Some(Hover { id, index, at })
+        });
+        self.tile_bar.quiet = false;
+        cx.notify();
+    }
+
+    /// The card above the bar that says what the hovered tick is. It takes no clicks.
+    pub(super) fn tile_preview(&mut self, window: &Window) -> Option<Div> {
+        let hover = self.tile_bar.hover.as_ref().filter(|_| !self.tile_bar.quiet)?;
+        if !window.is_window_hovered() || self.dialogs().into_iter().any(|open| open) {
+            return None;
+        }
+        let scene = self.scene.as_ref()?;
+        let object = scene.object(&hover.id)?;
+        let title = self.file_titles.title(&self.code, object).or_else(|| self.terminals.name(object))
+            .unwrap_or_else(|| object.title());
+        let kind = object.kind.name();
+        let state = match attention::reason(scene, object) {
+            Some(attention::Reason::Blocked) => Some("Needs you"),
+            Some(attention::Reason::Ask) => Some("Open ask"),
+            Some(attention::Reason::Marked) => Some("Marked"),
+            Some(attention::Reason::Done) => Some("Done"),
+            None => object.terminal_lifecycle(),
+        };
+        let detail = match state {
+            Some(state) => {
+                let mut state = state.to_owned();
+                // A host can send any text as a state.
+                if let Some(first) = state.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                format!("{kind} · {state}")
+            }
+            None if title == kind => String::new(),
+            None => kind.to_owned(),
+        };
+        let chrome = self.chrome_text();
+        let title = SharedString::from(title.lines().next().unwrap_or_default().to_owned());
+        let frame = object.frame;
+        let (top, x) = (hover.at.y, hover.at.x);
+        let picture = self.miniatures.stand_in(object).map(|shot| {
+            let [w, h] = PICTURE.map(|side| chrome.px(side));
+            canvas(|_, _, _| {}, move |bounds, (), window, _| {
+                // The whole tile, as large as it fits.
+                let fit = (f64::from(bounds.size.width) / frame.w).min(f64::from(bounds.size.height) / frame.h);
+                let shown = size(pixels(frame.w * fit), pixels(frame.h * fit));
+                let whole = Bounds::centered_at(bounds.center(), shown);
+                // A picture can be a pixel or two larger than its tile, blank past it: the board's tile edge hides
+                // that, and here the tile's part alone is shown.
+                let image = shot.image.size(shot.level).map(|side| f64::from(side.0));
+                let scale = (image.width / frame.w).min(image.height / frame.h);
+                let [across, down] = [(image.width, frame.w), (image.height, frame.h)]
+                    .map(|(all, side)| (all / (side * scale).floor().max(1.)) as f32);
+                let all = size(whole.size.width * across, whole.size.height * down);
+                let _ = window.paint_image(whole, Bounds::new(whole.origin, all), Corners::default(), shot.image, shot.level, false);
+            }).w(w).h(h)
+        });
+        let margin = chrome.px(PADDING);
+        let width = chrome.px(PICTURE[0] + 2. * PADDING) + px(2.);
+        let window_size = window.viewport_size();
+        let left = (x - width / 2.).min(window_size.width - width - margin).max(margin);
+        let line = |text: SharedString| div().h(chrome.px(16.)).line_height(chrome.px(16.)).truncate().child(text);
+        Some(floating(div()).absolute().left(left).bottom(window_size.height - top + margin)
+            .w(width).p(margin).flex().flex_col().border_color(rgb(HAIRLINE))
+            .children(picture.map(|picture| div().pb(margin).child(picture)))
+            .child(line(title).text_size(chrome.px(12.)))
+            .child(line(detail.into()).text_size(chrome.px(11.)).text_color(rgb(MUTED))))
+    }
+}
+
+/// The ticks, one canvas for all of them: each its color and whether it starts a section.
+fn strip(marks: Vec<(Option<u32>, bool)>, raised: [Option<usize>; 2], scale: f32, cx: &Context<Viewer>) -> Canvas<gpui::Hitbox> {
+    let viewer = cx.entity().downgrade();
+    canvas(|bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal), move |bounds, hitbox, window, _| {
+        let strip = std::rc::Rc::new(layout(marks.iter().map(|&(_, breaks)| breaks), f64::from(bounds.size.width), f64::from(scale)));
+        let device = window.scale_factor();
+        let snap = move |x: Pixels| px((f32::from(x) * device).round() / device);
+        let middle = bounds.center().y;
+        let centered = |x: f64, width: Pixels, height: Pixels| {
+            let left = snap(bounds.left() + pixels(x) - width / 2.);
+            Bounds::new(point(left, middle - height / 2.), size(width, height))
+        };
+        for &x in &strip.dividers {
+            window.paint_quad(fill(centered(x, px(1.), px(14. * scale)), rgb(HAIRLINE)));
+        }
+        let width = snap(px((strip.pitch as f32 * 0.4).clamp(scale, 3. * scale))).max(px(1. / device));
+        for (index, (&(color, _), &x)) in marks.iter().zip(&strip.centers).enumerate() {
+            let up = raised.contains(&Some(index));
+            let height = px(if up { 18. } else { 10. } * scale);
+            let shade = if up { INK } else { color.unwrap_or(MUTED) };
+            window.paint_quad(fill(centered(x, width, height), rgb(shade)).corner_radii(width / 2.));
+            // A raised tick is ink, so a dot under it keeps its color.
+            if let Some(color) = color.filter(|_| up) {
+                let dot = px(3. * scale);
+                let left = snap(bounds.left() + pixels(x) - dot / 2.);
+                let place = Bounds::new(point(left, bounds.bottom() - dot), size(dot, dot));
+                window.paint_quad(fill(place, rgb(color)).corner_radii(dot / 2.));
+            }
+        }
+        // The bar's top is this far above the strip.
+        let above = px((HEIGHT - STRIP) / 2. * scale);
+        let tick_at = {
+            let strip = strip.clone();
+            move |x: Pixels| {
+                let index = strip.nearest(f64::from(x - bounds.left()))?;
+                Some((index, point(bounds.left() + pixels(strip.centers[index]), bounds.top() - above)))
+            }
+        };
+        let (moved, over, at) = (viewer.clone(), hitbox.clone(), tick_at.clone());
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase.bubble() {
+                let tick = over.is_hovered(window).then(|| at(event.position.x)).flatten();
+                let _ = moved.update(cx, |viewer, cx| viewer.hover_tick(tick, cx));
+            }
+        });
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase.bubble() && event.button == MouseButton::Left && hitbox.is_hovered(window)
+                && let Some((index, _)) = tick_at(event.position.x)
+            {
+                cx.stop_propagation();
+                let _ = viewer.update(cx, |viewer, cx| {
+                    if let Some((id, _)) = viewer.picked_tile(|_, _| Some(index)) {
+                        viewer.go_to_tick(id, false, window, cx);
+                    }
+                });
+            }
+        });
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(target_os = "linux")]
+    use super::super::{nav_history::Step, tests::with_keyboard_board};
+    use serde_json::{Value, json};
+
+    fn scene(objects: Value) -> Scene {
+        Scene::from_snapshot(serde_json::from_str(&json!({
+            "board": "brd_bar", "root": "/fixture", "revision": 1, "objects": objects,
+        }).to_string()).unwrap())
+    }
+
+    fn tile(id: &str, x: f64, y: f64, h: f64) -> Value {
+        json!({"id": id, "type": "note", "rev": 1, "z": 0, "frame": {"x": x, "y": y, "w": 300, "h": h}, "props": {}})
+    }
+
+    fn ids<'a>(ticks: &[Tick<'a>]) -> Vec<&'a str> {
+        ticks.iter().map(|tick| tick.id).collect()
+    }
+
+    fn order(tiles: Vec<Value>) -> Vec<String> {
+        let scene = scene(Value::Array(tiles));
+        ids(&ticks(&scene, None)).into_iter().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn uneven_tops_still_read_as_rows() {
+        // The right tile of the first row sits a little higher than the left one.
+        assert_eq!(
+            order(vec![tile("right", 400., 0., 200.), tile("below", 0., 300., 200.),
+                tile("left", 0., 30., 200.), tile("belowRight", 400., 280., 200.)]),
+            ["left", "right", "below", "belowRight"]
+        );
+    }
+
+    #[test]
+    fn short_tiles_beside_a_tall_one_keep_their_own_rows() {
+        assert_eq!(
+            order(vec![tile("tall", 400., 0., 1000.), tile("second", 0., 250., 200.),
+                tile("first", 0., 0., 200.), tile("third", 0., 500., 200.)]),
+            ["first", "tall", "second", "third"]
+        );
+    }
+
+    #[test]
+    fn a_staircase_is_not_one_row() {
+        // Each step is within half a tile of the one before, but not of the row's first.
+        assert_eq!(
+            order(vec![tile("a", 800., 0., 200.), tile("b", 400., 80., 200.), tile("c", 0., 160., 200.)]),
+            ["b", "a", "c"]
+        );
+    }
+
+    fn group(id: &str, y: f64, members: &[&str]) -> Value {
+        json!({"id": id, "type": "group", "rev": 1, "z": 0,
+            "frame": {"x": 0, "y": y, "w": 900, "h": 300}, "props": {"members": members}})
+    }
+
+    fn sections(ticks: &[Tick]) -> Vec<String> {
+        ticks.iter().map(|tick| format!("{}{}", if tick.breaks { "|" } else { "" }, tick.id)).collect()
+    }
+
+    #[test]
+    fn groups_lead_from_the_top_and_a_tile_of_two_is_in_the_first() {
+        let scene = scene(json!([
+            tile("loose", 0., 0., 200.), tile("low", 0., 900., 200.), tile("shared", 400., 900., 200.),
+            tile("high", 0., 1500., 200.),
+            group("later", 800., &["low", "shared"]), group("earlier", 400., &["shared", "high"]),
+        ]));
+        assert_eq!(sections(&ticks(&scene, None)), ["shared", "high", "|low", "|loose"]);
+        let later = scene.object("later").unwrap();
+        assert_eq!(sections(&ticks(&scene, Some(later))), ["low", "shared"]);
+    }
+
+    #[test]
+    fn a_tile_without_height_has_no_tick_and_a_flat_one_ends_its_row() {
+        assert_eq!(order(vec![tile("none", 0., 0., 0.), tile("b", 400., 0., 200.), tile("a", 0., 10., 200.)]), ["a", "b"]);
+        assert_eq!(order(vec![tile("b", 400., 0., 1e-300), tile("a", 0., 0., 1e-300)]), ["a", "b"]);
+    }
+
+    #[test]
+    fn ticks_stand_apart_with_room_and_close_up_without() {
+        let lay = |width| layout([false, false, true].into_iter(), width, 1.);
+        let roomy = lay(38.);
+        assert_eq!((roomy.centers.as_slice(), roomy.dividers.as_slice()), (&[5., 15., 33.][..], &[24.][..]));
+        assert_eq!(lay(100.).centers, roomy.centers);
+        let tight = lay(19.);
+        assert_eq!((tight.centers.as_slice(), tight.dividers.as_slice(), tight.pitch), (&[2.5, 7.5, 16.5][..], &[12.][..], 5.));
+    }
+
+    #[test]
+    fn the_pointer_takes_the_nearest_tick() {
+        let strip = layout([false, false, true].into_iter(), 38., 1.);
+        let near = |x| strip.nearest(x);
+        assert_eq!([near(-4.), near(9.), near(11.), near(23.), near(25.), near(90.)], [Some(0), Some(0), Some(1), Some(1), Some(2), Some(2)]);
+        assert_eq!(layout([].into_iter(), 38., 1.).nearest(1.), None);
+    }
+
+    #[test]
+    fn steps_wrap_from_either_end() {
+        assert_eq!([after(None, 1, 5), after(None, -1, 5), after(None, 3, 5)], [Some(0), Some(4), Some(2)]);
+        assert_eq!([after(Some(4), 1, 5), after(Some(0), -1, 5), after(Some(1), 11, 5), after(Some(1), -7, 5)], [Some(0), Some(4), Some(2), Some(4)]);
+        assert_eq!(after(None, 1, 0), None);
+    }
+
+    /// A notch of a wheel, down.
+    fn notch() -> ScrollDelta {
+        ScrollDelta::Lines(point(0., -3. / terminal_view::NOTCH_LINES))
+    }
+
+    fn dragged(x: f32, y: f32) -> ScrollDelta {
+        ScrollDelta::Pixels(point(px(x), px(y)))
+    }
+
+    #[test]
+    fn a_notch_of_the_wheel_is_a_step_down_or_right_forward() {
+        let mut bar = TileBar::default();
+        assert_eq!([bar.steps(notch(), None), bar.steps(notch(), None)], [1, 1]);
+        assert_eq!(bar.steps(ScrollDelta::Lines(point(0., 3. / terminal_view::NOTCH_LINES)), None), -1);
+        assert_eq!(bar.steps(ScrollDelta::Lines(point(-3. / terminal_view::NOTCH_LINES, 0.5)), None), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_fine_wheel_steps_once_for_a_whole_notch() {
+        let mut bar = TileBar::default();
+        let third = ScrollDelta::Lines(point(0., -1.));
+        assert_eq!([0; 4].map(|_| bar.steps(third, None)), [0, 0, 1, 0]);
+        // Several notches in one event.
+        assert_eq!(bar.steps(ScrollDelta::Lines(point(0., -9.)), None), 3);
+    }
+
+    #[test]
+    fn a_trackpad_steps_each_thirty_pixels_and_turning_back_starts_over() {
+        let mut bar = TileBar::default();
+        assert_eq!([bar.steps(dragged(0., -20.), None), bar.steps(dragged(0., -20.), None), bar.steps(dragged(0., -20.), None)], [0, 1, 1]);
+        assert_eq!([bar.steps(dragged(0., -29.), None), bar.steps(dragged(0., 20.), None), bar.steps(dragged(0., 10.), None)], [0, 0, -1]);
+        assert_eq!(bar.steps(dragged(-70., 5.), None), 2);
+    }
+
+    #[test]
+    fn momentum_after_the_fingers_lift_does_not_step() {
+        let mut bar = TileBar::default();
+        let moved = Some(TouchPhase::Moved);
+        assert_eq!(bar.steps(dragged(0., -20.), Some(TouchPhase::Started)), 0);
+        assert_eq!(bar.steps(dragged(0., -10.), Some(TouchPhase::Ended)), 1);
+        assert_eq!([bar.steps(dragged(0., -90.), moved), bar.steps(dragged(0., -90.), moved)], [0, 0]);
+        // A wheel, or pixels of a device that has no phases, still steps.
+        assert_eq!(bar.steps(notch(), None), 1);
+        assert_eq!(bar.steps(dragged(0., -30.), None), 1);
+        assert_eq!(bar.steps(dragged(0., -30.), Some(TouchPhase::Started)), 1);
+        assert_eq!(bar.steps(dragged(0., -30.), moved), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_of_scroll_steps_is_one_back_while_two_clicks_are_two() {
+        let tiles: Vec<Value> = (0..5).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let selected = |viewer: &Viewer| viewer.selection.single().map(str::to_owned);
+                for _ in 0..3 {
+                    viewer.step_tile_bar(1, true, window, cx);
+                }
+                assert_eq!(selected(viewer).as_deref(), Some("obj_2"));
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(selected(viewer), None);
+                assert!(!viewer.navigation.can_step(Step::Back));
+
+                for id in ["obj_1", "obj_3"] {
+                    viewer.go_to_tick(id.into(), false, window, cx);
+                }
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(selected(viewer).as_deref(), Some("obj_1"));
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(selected(viewer), None);
+
+                // A scroll after a click starts a Back of its own.
+                viewer.go_to_tick("obj_1".into(), false, window, cx);
+                viewer.step_tile_bar(1, true, window, cx);
+                viewer.step_tile_bar(1, true, window, cx);
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(selected(viewer).as_deref(), Some("obj_1"));
+            }).unwrap();
+        });
+    }
+}
