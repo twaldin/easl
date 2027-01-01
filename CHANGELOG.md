@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.18
+
+**Fixed**
+- On Linux, changing the theme or fonts in `settings.json` now updates already-open HTML tiles immediately without a restart or losing page state.
+
 ## desktop-v0.3.17
 
 **Better**

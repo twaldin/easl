@@ -1173,16 +1173,29 @@ impl Page {
         Ok(())
     }
 
-    /// Its size, and the colors that the app has now.
-    fn dress(&self, view: View) -> impl Iterator<Item = (&'static str, Value)> + use<> {
+    /// The colors and color scheme that the app has now.
+    fn look_calls() -> [(&'static str, Value); 2] {
         let color = crate::palette::resolve(crate::palette::TILE);
         let scheme = if crate::palette::light() { "light" } else { "dark" };
         let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift) & 0xff);
         [
-            ("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display)),
             ("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": scheme}]})),
             ("Emulation.setDefaultBackgroundColorOverride", json!({"color": {"r": r, "g": g, "b": b, "a": 1}})),
-        ].into_iter()
+        ]
+    }
+
+    /// Its size, and the colors that the app has now.
+    fn dress(&self, view: View) -> impl Iterator<Item = (&'static str, Value)> + use<> {
+        [("Emulation.setDeviceMetricsOverride", view.metrics(self.lease.client.display))]
+            .into_iter()
+            .chain(Self::look_calls())
+    }
+
+    /// Tells a live page the colors and color scheme that the app has now.
+    pub(super) fn paint_look(&self) {
+        for (method, params) in Self::look_calls() {
+            self.post(method, params);
+        }
     }
 
     /// Loads `path` of the page's origin.
