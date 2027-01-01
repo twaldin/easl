@@ -12,7 +12,7 @@ use super::{
     Availability, ChromeTextSize, Viewer, ask_index, content_links::{resolved, web}, image_tiles, nav_history, pixels,
     short_line, xy,
 };
-use crate::answering::Place;
+use crate::answering::{Phase, Place};
 use crate::clipboard;
 use crate::palette::{
     ACCENT, ASK, DONE, ERROR, FLOATING, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MARKED, MUTED, OUTLINE, PANEL, RAISED, STALE, TILE,
@@ -20,7 +20,7 @@ use crate::palette::{
 };
 use crate::settings::{self, Settings, Side, WorkPanel};
 use easl_desktop::{
-    Frame, Kind, Link, WorkAct, WorkFeed, WorkItem, WorkSection, WorkState, WorkUpdate, follow_work, image_original,
+    Ending, Frame, Kind, Link, Scene, WorkAct, WorkFeed, WorkItem, WorkSection, WorkState, WorkUpdate, follow_work, image_original,
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, ListAlignment, ListState, MouseButton, MouseDownEvent, RenderImage,
@@ -38,6 +38,7 @@ use std::{
 
 const NEEDS: &str = "needs_you";
 const AGENTS: &str = "agents";
+const REVIEW: &str = "review";
 const MIN_WIDTH: f32 = 280.;
 const MAX_WIDTH: f32 = 800.;
 /// How long the settings file has to follow a change made in the panel.
@@ -533,6 +534,12 @@ pub(super) struct Work {
     at: usize,
     /// The button that has the keys on the highlighted row, and which of the row's it is.
     button: Option<(usize, Button)>,
+    /// Set by [`Self::reveal`] when the user interacts with or submits an answer on the highlighted
+    /// ask in the work panel, never by ordinary cursor movement or external board updates.
+    answer_engaged: Cell<bool>,
+    /// The open ask that just left when [`Self::follow_ask`] cleared the highlight after panel
+    /// answer activity, until [`Viewer::refresh_work`] inspects the new scene.
+    answered_ask: Option<String>,
     /// For how many more frames to bring the highlighted row into view: its height is only known once
     /// it was drawn.
     reveal: Cell<u8>,
@@ -562,6 +569,8 @@ impl Default for Work {
             cursor: None,
             at: 0,
             button: None,
+            answer_engaged: Cell::new(false),
+            answered_ask: None,
             reveal: Cell::new(0),
             list: ListState::new(0, ListAlignment::Top, px(120.)),
             in_view: Vec::new(),
@@ -594,6 +603,9 @@ impl Work {
 
     pub(super) fn reveal(&self) {
         self.reveal.set(2);
+        if self.cursor.as_deref().is_some_and(|key| key.strip_prefix(NEEDS).is_some_and(|rest| rest.starts_with('/'))) {
+            self.answer_engaged.set(true);
+        }
     }
 
     fn line(&self, key: &str) -> Option<usize> {
@@ -625,18 +637,31 @@ impl Work {
 
     /// The highlight of the shown board's asks moved to `id`.
     pub(super) fn follow_ask(&mut self, id: Option<&str>) {
+        let left = id.is_none().then(|| {
+            self.cursor.as_deref().and_then(|key| key.strip_prefix(NEEDS)?.strip_prefix('/')).map(str::to_owned)
+        }).flatten();
+        let engaged = self.answer_engaged.get();
         self.highlight(id.map(|id| format!("{NEEDS}/{id}").into()));
+        if engaged {
+            self.answered_ask = left;
+        }
+    }
+
+    fn clear_panel_answer(&mut self) {
+        self.answer_engaged.set(false);
+        self.answered_ask = None;
     }
 
     fn highlight(&mut self, key: Option<SharedString>) {
         if self.cursor != key {
             self.cursor = key;
             self.button = None;
+            self.clear_panel_answer();
         }
         if let Some(at) = self.cursor.as_ref().and_then(|key| self.line(key)) {
             self.at = at;
         }
-        self.reveal();
+        self.reveal.set(2);
     }
 
     /// Shows `lines` in place of the ones shown, which keep their scroll position.
@@ -737,6 +762,64 @@ impl Work {
     }
 }
 
+fn is_review_head(head: &Head) -> bool {
+    head.id.as_ref() == REVIEW || head.title.eq_ignore_ascii_case("To look at")
+}
+
+/// Whether a work-panel row can be acted on or inspected in place when highlighted.
+fn actionable(row: &Row, tile_open: impl Fn(&str) -> bool) -> bool {
+    row.spot != Spot::Feed
+        || row.item.folds()
+        || unfolds(&row.item)
+        || buttons(row).next().is_some()
+        || row.item.url.as_deref().is_some_and(web)
+        || row.item.object.as_deref().is_some_and(tile_open)
+}
+
+/// Where the work panel should focus after a question is answered from it and no open ask
+/// remains on the shown board: another open ask first, then the first actionable "To look at"
+/// row, then the first actionable finished-work row, and finally a folded "To look at" section.
+fn post_answer_target(lines: &[Line], tile_open: impl Fn(&str) -> bool) -> Option<SharedString> {
+    let mut other_ask = None;
+    let mut review_row = None;
+    let mut finished_row = None;
+    let mut folded_review = None;
+    let mut section: Option<(&str, bool)> = None;
+    for line in lines {
+        match line {
+            Line::Head(head) => {
+                let review = is_review_head(head);
+                section = Some((head.id.as_ref(), review));
+                if review && head.folded && head.total > 0 && folded_review.is_none() {
+                    folded_review = Some(head.id.clone());
+                }
+            }
+            Line::Row(row) => {
+                if matches!(row.spot, Spot::Ask(_)) && other_ask.is_none() {
+                    other_ask = Some(row.key.clone());
+                    continue;
+                }
+                if !actionable(row, &tile_open) {
+                    continue;
+                }
+                let (section_id, in_review) = section.unwrap_or(("", false));
+                if in_review {
+                    if review_row.is_none() {
+                        review_row = Some(row.key.clone());
+                    }
+                } else if section_id != NEEDS
+                    && matches!(row.item.state, WorkState::Done | WorkState::Ready)
+                    && finished_row.is_none()
+                {
+                    finished_row = Some(row.key.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    other_ask.or(review_row).or(finished_row).or(folded_review)
+}
+
 #[derive(Clone, Copy)]
 enum Listed {
     Hidden,
@@ -796,6 +879,7 @@ impl Viewer {
     pub(super) fn toggle_work(&mut self, cx: &mut Context<Self>) {
         let open = !self.work.open;
         self.work.open = open;
+        self.work.clear_panel_answer();
         self.set_drawer(open);
         self.work.prefs.open = open;
         self.keep_work(&["workPanel", "open"], json!(open), cx);
@@ -902,8 +986,29 @@ impl Viewer {
         work.settings = settings;
     }
 
+    /// Keeps panel-answer tracking aligned with the active panel draft so only an answer submitted
+    /// from the work panel — never a discarded, dismissed, failed, or tile-side answer — hands
+    /// focus to finished work when the final open ask leaves.
+    fn sync_panel_answer(&mut self) {
+        if !self.work.open || !self.drawer || self.answering.place != Place::Panel {
+            self.work.clear_panel_answer();
+            return;
+        }
+        if let Some(id) = self.drawer_cursor.as_deref() {
+            match self.answering.draft(id) {
+                Some(draft) if draft.busy() && !draft.dismissed() => self.work.answer_engaged.set(true),
+                Some(draft) if draft.dismissed() || matches!(draft.phase, Phase::Failed(_)) => {
+                    self.work.answer_engaged.set(false);
+                }
+                None => self.work.answer_engaged.set(false),
+                Some(_) => {}
+            }
+        }
+    }
+
     /// Brings the panel's lines up to date with the boards, the feeds and the clock.
     pub(super) fn refresh_work(&mut self) {
+        self.sync_panel_answer();
         let now = now();
         let mut stamp = DefaultHasher::new();
         (self.generation, self.work.changes, self.work.open).hash(&mut stamp);
@@ -914,7 +1019,7 @@ impl Viewer {
             (tab.shown, tab.title, Arc::as_ptr(tab.items).addr(), tab.items.len(), Arc::as_ptr(tab.agents).addr()).hash(&mut stamp);
         }
         let stamp = stamp.finish();
-        if stamp == self.work.stamp {
+        if stamp == self.work.stamp && self.work.answered_ask.is_none() {
             return;
         }
         self.work.stamp = stamp;
@@ -943,7 +1048,26 @@ impl Viewer {
         if let Some(host) = self.live.as_ref().and_then(|live| work.hosts.get_mut(live.link())) {
             host.refused.retain(|key, _| work.lines.iter().any(|line| line.key() == Some(key)));
         }
-        let Some(cursor) = work.cursor.clone() else { return };
+        let Some(cursor) = work.cursor.clone() else {
+            if let Some(left) = work.answered_ask.take() {
+                let answered = self.work.open
+                    && self.drawer
+                    && self.answering.place == Place::Panel
+                    && self.scene.as_ref().is_some_and(|scene| {
+                        !scene.asks.iter().any(|ask| ask.id == left) && Self::ask_answered(scene, &left)
+                    });
+                if answered {
+                    let target = post_answer_target(&self.work.lines, |id| {
+                        self.scene.as_ref().is_some_and(|scene| scene.object(id).is_some())
+                            || self.board_tabs.work().any(|tab| tab.items.iter().any(|item| item.id() == id))
+                    });
+                    if let Some(target) = target {
+                        self.highlight_work(Some(target));
+                    }
+                }
+            }
+            return;
+        };
         if let Some(at) = work.line(&cursor) {
             work.at = at;
             return;
@@ -958,6 +1082,14 @@ impl Viewer {
         // A row that leaves hands the highlight to the one that takes its place, if any does.
         let next = work.lines.iter().skip(work.at).find(|line| !matches!(line, Line::Part(_))).and_then(Line::key).cloned();
         self.highlight_work(next.filter(|_| self.drawer));
+    }
+
+    fn ask_answered(scene: &Scene, id: &str) -> bool {
+        scene
+            .object(id)
+            .and_then(|object| scene.asked(object))
+            .and_then(|asked| asked.outcome)
+            .is_some_and(|outcome| outcome.ending == Ending::Answered)
     }
 
     fn highlight_work(&mut self, key: Option<SharedString>) {
@@ -2136,5 +2268,130 @@ mod tests {
         work.list.scroll_to(gpui::ListOffset { item_ix: 5, offset_in_item: px(3.) });
         work.install(lines(&["new", "a", "b", "c", "d"]));
         assert_eq!((work.list.item_count(), work.list.logical_scroll_top().item_ix), (8, 6));
+    }
+
+    fn question_scene(objects: serde_json::Value) -> Scene {
+        let snapshot = json!({
+            "board": "brd_work", "root": "/work", "revision": 1, "objects": objects,
+        });
+        Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    }
+
+    #[test]
+    fn post_answer_prefers_remaining_ask_then_actionable_review_then_finished_work() {
+        let other_scene = question_scene(json!([{
+            "id": "obj_other_ask", "type": "question", "z": 1, "rev": 1,
+            "frame": {"x": 0, "y": 0, "w": 300, "h": 200},
+            "props": {"question": "Next ask?", "status": "open", "options": [{"id": "yes", "label": "Yes"}]},
+        }]));
+        let other_items = super::super::attention::items(&other_scene);
+        let other_key = BoardKey::new(Link::Relay(easl_desktop::Relay::command("other").unwrap()), "brd_other".into());
+        let done_agent = Arc::new(on("obj_done", item("done_agent", WorkState::Done)));
+        let working_agent = Arc::new(on("obj_work", item("working_agent", WorkState::Working)));
+        let idle_agent = Arc::new(on("obj_idle", item("idle_agent", WorkState::Idle)));
+        let agents = [working_agent, done_agent, idle_agent];
+        let mut review = section("review", vec![
+            // Passive rows without any action, media, link, or live tile are skipped.
+            item("passive", WorkState::Ready),
+            WorkItem { url: Some("javascript:alert(1)".into()), ..item("bad_url", WorkState::Ready) },
+            on("obj_missing", item("missing_tile", WorkState::Ready)),
+            WorkItem { image: Some("shots/chart.png".into()), ..item("card:chart", WorkState::Ready) },
+            offers("card:seen", "Seen"),
+        ]);
+        review.title = "To look at".into();
+        let work = host(vec![
+            section(NEEDS, vec![offers("todo:key", "Done")]),
+            review,
+        ]);
+
+        // An open ask on another open board still comes before To look at or finished work.
+        let with_other_ask = [
+            Board { key: None, title: "", items: &[], agents: &agents },
+            Board { key: Some(&other_key), title: "Other", items: &other_items, agents: &[] },
+        ];
+        let built = build(&with_other_ask, &work, &WorkPanel::default(), 0, |_| false);
+        assert_eq!(post_answer_target(&built.lines, |_| false).as_deref(), Some("needs_you/obj_other_ask"));
+
+        // Once the final ask is gone, focus the first actionable To look at row (beating agents above it).
+        let built = build(&shown(&agents), &work, &WorkPanel::default(), 0, |_| false);
+        assert_eq!(post_answer_target(&built.lines, |_| false).as_deref(), Some("review/card:chart"));
+
+        // If a review row points at an open board tile, that row is actionable too.
+        assert_eq!(post_answer_target(&built.lines, |id| id == "obj_missing").as_deref(), Some("review/missing_tile"));
+
+        // Without To look at rows, focus the first actionable finished agent (skipping Working/Idle and Needs you).
+        let no_review = host(vec![section(NEEDS, vec![offers("todo:key", "Done")])]);
+        let built = build(&shown(&agents), &no_review, &WorkPanel::default(), 0, |_| false);
+        assert_eq!(post_answer_target(&built.lines, |_| false).as_deref(), Some("agents/done_agent"));
+
+        // A folded To look at section is focused only when no visible actionable finished work exists.
+        let only_working = [Arc::new(on("obj_work", item("working_agent", WorkState::Working)))];
+        let folded = WorkPanel { folded: vec![REVIEW.to_owned()], ..WorkPanel::default() };
+        let built = build(&shown(&only_working), &work, &folded, 0, |_| false);
+        assert_eq!(post_answer_target(&built.lines, |_| false).as_deref(), Some("review"));
+
+        // A hidden To look at section with no finished work leaves no jump target.
+        let hidden = WorkPanel { hidden: vec![REVIEW.to_owned()], ..WorkPanel::default() };
+        let built = build(&shown(&only_working), &work, &hidden, 0, |_| false);
+        assert_eq!(post_answer_target(&built.lines, |_| false), None);
+    }
+
+    #[test]
+    fn follow_ask_records_left_ask_only_after_panel_answer_engagement() {
+        let mut work = Work::default();
+
+        // Ordinary focus without answering never arms post-answer handoff.
+        work.follow_ask(Some("obj_ask"));
+        assert!(!work.answer_engaged.get());
+        work.follow_ask(None);
+        assert_eq!(work.answered_ask, None);
+
+        // Interacting/submitting on the ask arms handoff when the final ask leaves.
+        work.follow_ask(Some("obj_ask"));
+        work.reveal();
+        assert!(work.answer_engaged.get());
+        work.follow_ask(None);
+        assert_eq!(work.answered_ask.as_deref(), Some("obj_ask"));
+        assert!(!work.answer_engaged.get());
+
+        // Advancing directly to another open ask on the shown board clears handoff state.
+        work.follow_ask(Some("obj_first"));
+        work.reveal();
+        work.follow_ask(Some("obj_second"));
+        assert_eq!(work.cursor.as_deref(), Some("needs_you/obj_second"));
+        assert_eq!(work.answered_ask, None);
+        assert!(!work.answer_engaged.get());
+
+        // Moving focus to another row cancels panel-answer engagement.
+        work.follow_ask(Some("obj_ask"));
+        work.reveal();
+        work.highlight(Some("agents/obj_done".into()));
+        assert!(!work.answer_engaged.get());
+        assert_eq!(work.answered_ask, None);
+    }
+
+    #[test]
+    fn ask_answered_distinguishes_answered_from_cancelled_and_open() {
+        let scene = question_scene(json!([
+            {
+                "id": "obj_answered", "type": "question", "z": 1, "rev": 2,
+                "frame": {"x": 0, "y": 0, "w": 300, "h": 200},
+                "props": {"question": "Done?", "status": "answered", "answer": {"note": "yes"}},
+            },
+            {
+                "id": "obj_cancelled", "type": "question", "z": 2, "rev": 2,
+                "frame": {"x": 0, "y": 240, "w": 300, "h": 200},
+                "props": {"question": "Cancelled?", "status": "cancelled"},
+            },
+            {
+                "id": "obj_open", "type": "question", "z": 3, "rev": 1,
+                "frame": {"x": 0, "y": 480, "w": 300, "h": 200},
+                "props": {"question": "Open?", "status": "open"},
+            },
+        ]));
+        assert!(Viewer::ask_answered(&scene, "obj_answered"));
+        assert!(!Viewer::ask_answered(&scene, "obj_cancelled"));
+        assert!(!Viewer::ask_answered(&scene, "obj_open"));
+        assert!(!Viewer::ask_answered(&scene, "obj_missing"));
     }
 }
