@@ -17,8 +17,7 @@ Use these exact key patterns:
 - `region/<work>-round-<n>/context` is the context note.
 - `region/<work>-round-<n>/question/<decision>` is one native question per decision.
 
-The manifest lists member keys, actual sources, refresh trigger, lifetimes, and layout owner. Questions, context, group and manifest are task evidence created with `expiresIn: "1d"`. Question `props.expiresAt` separately sets the answer timeout; deletion must leave time to read and record the answer. If using convenience `easl ask`, supply the question's region key with `--json '{"key":"region/<work>-round-<n>/question/<decision>"}'` and an actual answer timeout, then immediately set the chosen deletion deadline. Unkeyed questions are moved onto tstack's shelves.
-For blocking waits, create the question with `object.create` and a one-day lifetime, then call `easl ask wait <id>`. The convenience `ask --wait` does not print its id until the answer, so do not use it before the deletion lifetime is set.
+The manifest lists member keys, actual sources, refresh trigger, lifetimes, and layout owner. Questions, context, group and manifest are task evidence created with `expiresIn: "1d"`. With `easl ask`, provide the question's region key using `--json '{"key":"region/<work>-round-<n>/question/<decision>"}'`, an answer timeout using `--expires`, and a later deletion deadline using `--expiresIn 1d`. The same flags work with `--wait`. Unkeyed questions are moved onto tstack's shelves.
 
 ## Refresh and close the round
 
