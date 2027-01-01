@@ -175,6 +175,8 @@ mod terminal_view;
 mod text_measure;
 #[path = "text_page.rs"]
 mod text_page;
+#[path = "tile_bar.rs"]
+mod tile_bar;
 #[path = "tile_frame.rs"]
 mod tile_frame;
 #[path = "tile_notice.rs"]
