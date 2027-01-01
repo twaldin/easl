@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.21
+
+**Fixed**
+- A question's tile and its card in the Work panel name who asks, without the model that agent runs on.
+
 ## desktop-v0.3.20
 
 **Fixed**
