@@ -73,6 +73,7 @@ function fakeEasl(batchLimit = Number.POSITIVE_INFINITY) {
     rules: undefined as string | undefined,
     /** How long agent.prompt takes to answer: the app reads a terminal on another machine over ssh before it queues. */
     promptMs: 0,
+    promptDelivery: "message" as "message" | "typed",
     /** agent.prompt's refusal of a call with `message`, after promptMs, queueing nothing (a server from before message ids refuses the param). */
     refusesMessage: undefined as { code: string; message: string } | undefined,
     ignoresInboxFilter: false,
@@ -169,7 +170,7 @@ function fakeEasl(batchLimit = Number.POSITIVE_INFINITY) {
       setTimeout(resolve, easl.promptMs);
       await promise;
       if (easl.refusesMessage && params.message !== undefined) return void socket.write(`${JSON.stringify({ id, ok: false, error: easl.refusesMessage })}\n`);
-      return void answer(socket, id, { agent: { address: params.target }, delivery: "message", message: params.message });
+      return void answer(socket, id, { agent: { address: params.target }, delivery: easl.promptDelivery, message: params.message });
     }
     if (method !== "agent.inbox") return void answer(socket, id, {});
     const unknown = Object.keys(params).filter((key) => !["tile", "ack", "started", "waitMs"].includes(key)).sort();
@@ -524,7 +525,7 @@ function unknownAgent(target: string, details?: Params): Params {
   };
 }
 
-test("a write to an agent easl takes 8 s to queue for is delivered, not failed for another handler to send again", async () => {
+test("a write easl takes 8 s to queue is reported queued, not failed for another handler to send again", async () => {
   // twaldin/easl: meta's and shepherd's writes to hone@hone (a terminal on deckbox) came twice.
   // easl read hone's terminal over ssh for 2.6 to 10 s before it queued; at 1.5 s this handler
   // said "No easl delivery" and omp-inbox sent the text again, with a new message id.
@@ -532,11 +533,31 @@ test("a write to an agent easl takes 8 s to queue for is delivered, not failed f
   const omp = fakeOmp(easl);
   easl.promptMs = 8_000;
   let result: Params | undefined;
-  void omp.toolResult(unknownAgent("hone@hone")).then((done) => (result = done));
+  const receipts = [{ to: "hone@hone", outcome: "failed", error: "Unknown agent" }];
+  void omp.toolResult(unknownAgent("hone@hone", { message: { receipts } })).then((done) => (result = done));
   await until(() => result !== undefined, 15_000);
-  expect(result).toMatchObject({ isError: false, content: [{ text: expect.stringContaining("Delivered to hone@hone") }] });
+  expect(result).toMatchObject({
+    isError: false,
+    content: [{ text: expect.stringContaining("Queued for hone@hone") }],
+    details: { message: { receipts: [{ to: "hone@hone", outcome: "queued" }] } },
+  });
   const prompts = easl.calls.filter((call) => call.method === "agent.prompt");
   expect(prompts.map((call) => call.params)).toEqual([{ target: "hone@hone", text: "Your deckbox run is done.", caller: TILE, message: expect.stringMatching(MESSAGE_ID) }]);
+});
+
+test("a write to a terminal with no peer integration reports typing, not queueing", async () => {
+  const easl = fakeEasl();
+  const omp = fakeOmp(easl);
+  easl.promptDelivery = "typed";
+  const receipts = [{ to: "shell@board", outcome: "failed", error: "Unknown agent" }];
+  let sent: Params | undefined;
+  void omp.toolResult(unknownAgent("shell@board", { message: { receipts } })).then((done) => (sent = done));
+  await until(() => sent !== undefined);
+  expect(sent).toMatchObject({
+    isError: false,
+    content: [{ text: expect.stringContaining("Typed into shell@board's terminal") }],
+    details: { message: { receipts: [{ to: "shell@board", outcome: "injected" }] } },
+  });
 });
 
 test("every attempt at one write sends one message id: a failure leaves it for the next handler, and an id left before is sent", async () => {
@@ -568,7 +589,7 @@ test("a server older than message ids gets the write without one; no other refus
   let sent: Params | undefined;
   void omp.toolResult(unknownAgent("hone@hone")).then((done) => (sent = done));
   await until(() => sent !== undefined);
-  expect(sent).toMatchObject({ isError: false, content: [{ text: expect.stringContaining("Delivered to hone@hone") }] });
+  expect(sent).toMatchObject({ isError: false, content: [{ text: expect.stringContaining("Queued for hone@hone") }] });
   const write = { target: "hone@hone", text: "Your deckbox run is done.", caller: TILE };
   expect(easl.calls.filter((call) => call.method === "agent.prompt").map((call) => call.params)).toEqual([{ ...write, message: expect.stringMatching(MESSAGE_ID) }, write]);
 
