@@ -88,6 +88,8 @@ test("help never connects even when a socket is listening", async () => {
       [["help", "tell", "bob"], "agent.prompt"],
       [["help", "agent", "spawn", "--name", "x", "--command", "sh", "--prompt"], "usage: easl"],
       [["help", "metrics"], "usage: easl"],
+      [["help", "messages"], "easl messages reply <note-id> <text>"],
+      [["messages", "--help"], "Posts and replies are canvas notes, not prompts"],
       [["help", "CodeProps"], "fields:"],
       [["help", "--help"], "usage: easl"],
       [["browser", "snapshot", "--interactive", "-h"], "browser.snapshot"],
