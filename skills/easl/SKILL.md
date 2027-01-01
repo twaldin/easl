@@ -72,9 +72,9 @@ Choose the lifetime at creation, including groups, manifests, shapes and arrows.
 | Task evidence | `expiresIn: "1d"` or the task's real deadline | Delete at task end unless the user retains it. |
 | Standing state | `expires: null` | Name its owner, producer and refresh trigger in the manifest. Remove at retirement. |
 
-State that changes by itself (running, done, waiting, versions, counts) is wrong within minutes in a tile you write by hand, whatever its lifetime.
-Show it only in a tile that a program keeps up to date, or link to the one that already does.
-In a hand-written tile, a synthesis or a start-here note too, put what stays true: what was decided or asked, with its time, and links.
+Show what is running, done or waiting, and current versions and counts, only in tiles a program keeps up to date.
+In hand-written tiles, including syntheses and start-here notes, link to those tiles instead of copying their values, however short the expiry.
+Record decisions, questions and observations there with their time, as facts about that time.
 
 Treat a grill/decision round or an explainer map as task evidence. Give its tiles, group and manifest `expiresIn: "1d"` or shorter at creation, or delete them as soon as the round or map is complete and its decisions or answers are recorded.
 
