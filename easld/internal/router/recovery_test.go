@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -102,8 +101,8 @@ func TestRecoveryCopyDoesNotFollowOrReplaceAFile(t *testing.T) {
 					t.Fatal(err)
 				}
 			default:
-				if err := syscall.Mkfifo(occupied, 0o600); err != nil {
-					t.Fatal(err)
+				if !createTestFIFO(t, occupied) {
+					t.Skip("requires a Unix FIFO")
 				}
 			}
 			before, err := os.Lstat(occupied)

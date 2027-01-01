@@ -18,14 +18,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/route"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
-	"golang.org/x/sys/unix"
 )
 
 // A folder's board (path-keyed: PathID of its root) made before the folder was in git is taken
@@ -246,7 +244,7 @@ type pendingRun struct {
 // backupMove is the move of the file of a board a run took in or backs up to BackupFolder: Source,
 // the name in the store of the file the scan found the board in (`<board>.json`, or any name: the
 // app keeps the file it found, BoardStore.storedPathBoards), the regular file the run read there
-// (through no symbolic link), inode Ino of device Dev, last changed at Ctime (fileStamp), its
+// (through no symbolic link), with identity Dev and Ino and change time Ctime (fileStamp), its
 // bytes' SHA-256 (hex) SHA256, to Target, a name in BackupFolder (backupName) that no file had when
 // it was chosen. Source and Target are names, not paths: the store they are in is the one that
 // opens, however its folder is spelled. The stamp tells the file read from another made at Source
@@ -1974,8 +1972,8 @@ type rerooter struct {
 
 // absolute is `path` as written on the old board, absolute.
 func (r *rerooter) absolute(path string) string {
-	if strings.HasPrefix(path, "/") {
-		return path
+	if filepath.IsAbs(path) {
+		return filepath.ToSlash(path)
 	}
 	return Standardized(r.oldRoot + "/" + path)
 }
@@ -1992,8 +1990,8 @@ func (r *rerooter) repoRelative(path string) (string, bool) {
 // tilePath is Rerooter.tilePath without a branch: relative to the repository from the main
 // checkout, else absolute in the worktree.
 func (r *rerooter) tilePath(path, what string) string {
-	if strings.HasPrefix(path, "/") {
-		return path
+	if filepath.IsAbs(path) {
+		return filepath.ToSlash(path)
 	}
 	if r.anchor == anchorMain {
 		if rel, ok := r.repoRelative(path); ok {
@@ -2070,8 +2068,8 @@ func (r *rerooter) reroot(o model.Object) model.Object {
 		place := r.place()
 		moved := func(path string) string {
 			switch {
-			case strings.HasPrefix(path, "/"):
-				return path
+			case filepath.IsAbs(path):
+				return filepath.ToSlash(path)
 			case r.anchor == anchorAbsolute:
 				return r.absolute(path)
 			case place == "":
@@ -2117,7 +2115,7 @@ func (r *rerooter) reroot(o model.Object) model.Object {
 		// finds them again: nothing anchors a diagram by branch.
 		if path, ok := props["path"].(string); ok {
 			rebased := r.moved(path)
-			if strings.HasPrefix(rebased, "/") && !strings.HasPrefix(path, "/") {
+			if filepath.IsAbs(rebased) && !filepath.IsAbs(path) {
 				rebased = r.pinned(rebased, what)
 			}
 			props["path"] = rebased
@@ -2471,9 +2469,9 @@ func (m *backupMove) renumbered(source, target string) (fs.FileInfo, error) {
 	if sum, err := sha256Hex(f); err != nil || sum != m.SHA256 {
 		return nil, err
 	}
-	backup, err := os.Lstat(target)
+	backup, err := regularInfoAt(target)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, errNotRegular):
 		return nil, nil
 	case err != nil:
 		return nil, err
@@ -2482,8 +2480,8 @@ func (m *backupMove) renumbered(source, target string) (fs.FileInfo, error) {
 	case os.SameFile(info, backup):
 		return info, nil
 	}
-	if st, ok := backup.Sys().(*syscall.Stat_t); ok && uint64(st.Dev) == m.Dev && uint64(st.Ino) == m.Ino {
-		return nil, nil
+	if same, err := matchesMoveIdentity(target, backup, m); err != nil || same {
+		return nil, err
 	}
 	if copied, err := holds(target, m.SHA256); err != nil || !copied {
 		return nil, err
@@ -2494,8 +2492,8 @@ func (m *backupMove) renumbered(source, target string) (fs.FileInfo, error) {
 // isSameRegular is whether the file at path, not followed if it is a symbolic link, is a regular
 // file and the one file describes; false when there is none.
 func isSameRegular(path string, file fs.FileInfo) (bool, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	info, err := regularInfoAt(path)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotRegular) {
 		return false, nil
 	}
 	return err == nil && info.Mode().IsRegular() && os.SameFile(file, info), err
@@ -2525,8 +2523,8 @@ func sha256Hex(r io.Reader) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// fileStamp tells a file from every other: its device and inode, and when it last changed (its
-// ctime, in nanoseconds since 1970, negative before), which a file made at the name of one
+// fileStamp identifies a file by its device and inode (or volume and file ID on Windows)
+// and its change time in nanoseconds since 1970, which a file made at the name of one
 // removed doesn't share, though it may take its inode. Each is the file system's, whatever its
 // value: only compared, never taken as unset at any.
 type fileStamp struct {
@@ -2535,60 +2533,10 @@ type fileStamp struct {
 }
 
 // stampOf is the stamp of the file f is open on (Fstat).
-func stampOf(f *os.File) (fileStamp, error) {
-	conn, err := f.SyscallConn()
-	if err != nil {
-		return fileStamp{}, err
-	}
-	var st unix.Stat_t
-	if controlErr := conn.Control(func(fd uintptr) { err = unix.Fstat(int(fd), &st) }); controlErr != nil {
-		return fileStamp{}, controlErr
-	}
-	return fileStamp{dev: uint64(st.Dev), ino: uint64(st.Ino), ctime: st.Ctim.Nano()}, err
-}
-
-func stampAt(path string, follow bool) (fileStamp, error) {
-	stat := unix.Lstat
-	if follow {
-		stat = unix.Stat
-	}
-	var st unix.Stat_t
-	err := stat(path, &st)
-	return fileStamp{dev: uint64(st.Dev), ino: uint64(st.Ino), ctime: st.Ctim.Nano()}, err
-}
 
 // errNotRegular is a file that isn't a regular file: a symbolic link (whatever it points at, if
 // anything), a folder, a FIFO or a device, or a file put there in place of another as it opened.
 var errNotRegular = errors.New("not a regular file")
-
-// openRegular opens the regular file at path, never through a symbolic link, and its file info:
-// fs.ErrNotExist when nothing is there, errNotRegular when something else is, which it doesn't
-// open (os.Lstat), or once another file took its place as it opened (O_NOFOLLOW, then Fstat).
-func openRegular(path string) (*os.File, fs.FileInfo, error) {
-	before, err := os.Lstat(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !before.Mode().IsRegular() {
-		return nil, nil, errNotRegular
-	}
-	f, err := openFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, syscall.ELOOP) {
-		return nil, nil, errNotRegular
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	info, err := f.Stat()
-	if err == nil && (!info.Mode().IsRegular() || !os.SameFile(before, info)) {
-		err = errNotRegular
-	}
-	if err != nil {
-		f.Close()
-		return nil, nil, err
-	}
-	return f, info, nil
-}
 
 // readRegular is the bytes of the regular file at path, read through no symbolic link, its file
 // info (openRegular) and its stamp.

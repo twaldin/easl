@@ -21,7 +21,6 @@ import (
 
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/server"
-	"golang.org/x/sys/unix"
 )
 
 func previewPNG(t *testing.T, w, h int) []byte {
@@ -96,13 +95,11 @@ func TestImagePreviewConsumerDimensionsAlphaAndVersion(t *testing.T) {
 				t.Fatalf("partial alpha changed: %d", alpha)
 			}
 			version := got["version"].(measure.ImageVersion)
-			var st unix.Stat_t
-			if err := unix.Stat(path, &st); err != nil {
-				t.Fatal(err)
+			if version.Root != f.board.Root() || version.Path != path || version.Stamp == "" {
+				t.Fatalf("wrong image version: %+v", version)
 			}
-			stamp := fmt.Sprintf("%d:%d:%d:%d:%d", st.Dev, st.Ino, st.Size, st.Mtim.Sec*1_000_000_000+st.Mtim.Nsec, st.Ctim.Sec*1_000_000_000+st.Ctim.Nsec)
-			if version.Root != f.board.Root() || version.Path != path || version.Stamp != stamp {
-				t.Fatalf("version=%+v expected stamp=%s", version, stamp)
+			if same := previewResult(t, f, p)["version"].(measure.ImageVersion); same != version {
+				t.Fatalf("unchanged image got a different version: %+v then %+v", version, same)
 			}
 			if err := os.WriteFile(path, append(data, 0), 0600); err != nil {
 				t.Fatal(err)

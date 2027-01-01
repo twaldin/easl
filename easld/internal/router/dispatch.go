@@ -643,7 +643,7 @@ func (r *Router) boardOpen(p map[string]any) (any, error) {
 		return nil, invalid("root is required")
 	}
 	expanded := expandTilde(path)
-	if !strings.HasPrefix(expanded, "/") {
+	if !absoluteHostPath(expanded) {
 		return nil, invalid("root must be an absolute path (or start with ~)")
 	}
 	root := store.Standardized(expanded)

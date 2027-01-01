@@ -218,8 +218,10 @@ func (b *Board) CheckLinkRoot(value string) error {
 		return nil
 	}
 	base := store.Standardized(b.root)
-	if path != base && !strings.HasPrefix(path, base+"/") {
-		return InvalidParams("root %s is outside the board root", value)
+	if path != base {
+		if _, within := subpath(base, path); !within {
+			return InvalidParams("root %s is outside the board root", value)
+		}
 	}
 	return nil
 }

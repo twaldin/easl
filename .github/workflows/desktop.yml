@@ -76,7 +76,6 @@ jobs:
         with:
           workspaces: clients/desktop
       - uses: actions/setup-go@v6
-        if: runner.os != 'Windows'
         with:
           go-version-file: easld/go.mod
           cache-dependency-path: easld/go.sum
@@ -137,11 +136,32 @@ jobs:
           desktop-file-validate "$HOME/.local/share/applications/easl-desktop.desktop"
           package/install-linux.sh --uninstall
           test -z "$(find "$HOME" ! -type d)"
+      - name: Test Windows easld host
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = '0'
+          go test -C ../../easld -p 4 ./cmd/easld -run 'TestWindowsHostPersistsAnEditFromASecondConnection|TestRelayRoundTripOverStdio'
+          if ($LASTEXITCODE -ne 0) { throw "easld cmd Windows tests failed (exit $LASTEXITCODE)" }
+          go test -C ../../easld -p 4 ./internal/winlocal
+          if ($LASTEXITCODE -ne 0) { throw "easld winlocal tests failed (exit $LASTEXITCODE)" }
+          go test -C ../../easld -p 4 ./internal/store -run '^Test(WindowsStore|RealPathKeepsMissingComponents$|CommonDirOfAcceptsAbsolutePath$)'
+          if ($LASTEXITCODE -ne 0) { throw "easld store Windows tests failed (exit $LASTEXITCODE)" }
+          go test -C ../../easld -p 4 ./internal/session -run '^Test.*Windows'
+          if ($LASTEXITCODE -ne 0) { throw "easld session Windows tests failed (exit $LASTEXITCODE)" }
+          go test -C ../../easld -p 4 ./internal/router -run '^TestWindowsHostRoots$'
+          if ($LASTEXITCODE -ne 0) { throw "easld router Windows tests failed (exit $LASTEXITCODE)" }
+          go test -C ../../easld -p 4 ./internal/measure -run '^(TestWindowsProtectedReadsRefuseJunctionComponents|TestWindowsProtectedNoteReadsDrivePathsButNotStreamsOrDevices|TestWindowsImageStampTracksFileChangesAndReplacement|TestWindowsGitDoesNotLeaveDescendants|TestWindowsGitOutputLimit)$'
+          if ($LASTEXITCODE -ne 0) { throw "easld measure Windows tests failed (exit $LASTEXITCODE)" }
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          ./packaging/package-windows.ps1 -Binary target/release/easl-desktop.exe -OutputDirectory dist
+          $env:CGO_ENABLED = '0'
+          $easld = Join-Path $env:RUNNER_TEMP 'easld.exe'
+          go build -C ../../easld -trimpath -ldflags '-s -w' -o $easld ./cmd/easld
+          if ($LASTEXITCODE -ne 0) { throw "Building easld.exe failed (go build exit $LASTEXITCODE)" }
+          ./packaging/package-windows.ps1 -Binary target/release/easl-desktop.exe -Easld $easld -Session target/release/easl-session.exe -OutputDirectory dist
           Expand-Archive -LiteralPath "dist/$env:ARCHIVE" -DestinationPath package
       - name: Smoke test the packaged Windows CLI
         if: runner.os == 'Windows'
@@ -150,6 +170,8 @@ jobs:
           $subsystems = @{
               'easl-desktop.exe' = 'CUI'
               'easl-desktop-launcher.exe' = 'GUI'
+              'easld.exe' = 'CUI'
+              'easl-session.exe' = 'CUI'
           }
           foreach ($file in $subsystems.Keys) {
               $headers = llvm-readobj --file-header ".\package\$file" | Out-String
@@ -160,6 +182,12 @@ jobs:
           }
           if ((Get-FileHash README.md).Hash -ne (Get-FileHash package/README.md).Hash) {
               throw 'Packaged README.md differs from the source'
+          }
+          if ((Get-FileHash ../../LICENSE).Hash -ne (Get-FileHash package/LICENSE).Hash) {
+              throw 'Packaged LICENSE differs from the source'
+          }
+          if ((Get-FileHash ../../THIRD_PARTY_NOTICES.md).Hash -ne (Get-FileHash package/THIRD_PARTY_NOTICES.md).Hash) {
+              throw 'Packaged THIRD_PARTY_NOTICES.md differs from the source'
           }
 
           $PSNativeCommandUseErrorActionPreference = $false
@@ -192,6 +220,28 @@ jobs:
               if ($stdout -cnotmatch $case.Out -or $stderr -cnotmatch $case.Err) {
                   throw "Unexpected streams from easl-desktop $flags`nstdout: $stdout`nstderr: $stderr"
               }
+          }
+
+          $global:LASTEXITCODE = 17
+          & .\package\easld.exe -h > smoke.stdout 2> smoke.stderr
+          if ($LASTEXITCODE -ne 2) {
+              throw "Packaged easld.exe -h set LASTEXITCODE to $LASTEXITCODE, expected 2"
+          }
+          $stdout = [string](Get-Content -LiteralPath smoke.stdout -Raw)
+          $stderr = [string](Get-Content -LiteralPath smoke.stderr -Raw)
+          if ($stdout -cnotmatch $empty -or $stderr -notmatch '(?m)-relay\b' -or $stderr -notmatch '(?m)-stop-on-eof\b') {
+              throw "Unexpected streams from easld.exe -h`nstdout: $stdout`nstderr: $stderr"
+          }
+
+          $global:LASTEXITCODE = 17
+          & .\package\easl-session.exe version > smoke.stdout 2> smoke.stderr
+          if ($LASTEXITCODE -ne 0) {
+              throw "Packaged easl-session.exe version set LASTEXITCODE to $LASTEXITCODE, expected 0"
+          }
+          $stdout = [string](Get-Content -LiteralPath smoke.stdout -Raw)
+          $stderr = [string](Get-Content -LiteralPath smoke.stderr -Raw)
+          if ($stdout -notmatch '(?m)^easl-session\t' -or $stdout -notmatch '(?m)^log_dir\t' -or $stderr -cnotmatch $empty) {
+              throw "Unexpected streams from easl-session.exe version`nstdout: $stdout`nstderr: $stderr"
           }
       - name: Smoke test the packaged Unix CLI
         if: runner.os != 'Windows'

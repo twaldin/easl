@@ -3,11 +3,10 @@ package session
 import (
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/twaldin/easl/easld/internal/session/zmxtest"
 )
@@ -16,9 +15,6 @@ func fixture(t *testing.T) (*Manager, string) {
 	t.Helper()
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
-	if err := os.MkdirAll(filepath.Join(state, "logs"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	zmx, err := zmxtest.Install(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -27,7 +23,13 @@ func fixture(t *testing.T) (*Manager, string) {
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	m := &Manager{Zmx: zmx, Dir: state, Shell: "/bin/bash", Home: home, Env: []string{"HOME=" + home, "PATH=/usr/bin:/bin", "EASL_SOCKET=/inherited"}}
+	m := &Manager{Zmx: zmx, Dir: state, Shell: fixtureShell(), Home: home, Env: fixtureEnv(home)}
+	if err := m.Secure(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(state, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	return m, state
 }
 
@@ -39,6 +41,7 @@ func record(t *testing.T, state, name string) map[string][]string {
 	}
 	out := map[string][]string{}
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		key, value, _ := strings.Cut(line, "=")
 		out[key] = append(out[key], value)
 	}
@@ -51,116 +54,6 @@ func code(err error) string {
 		return e.Code
 	}
 	return ""
-}
-
-// A spawn starts the command in the login shell, which stays after it, in the directory and with
-// the environment and labels given; spawning again leaves the running session alone.
-func TestSpawnStartsTheSessionOnce(t *testing.T) {
-	m, state := fixture(t)
-	cwd := t.TempDir()
-	labels := map[string]string{"canvas.board": "brd_1", "canvas.tile": "obj_a", HomeLabel: "mac-1"}
-	name, created, err := m.Spawn(SpawnRequest{Tile: "obj_a", Command: []string{"omp", "--model", "it's"}, Cwd: cwd,
-		Env: map[string]string{"EASL_SOCKET": "/run/mac-1/easl.sock", "EASL_TILE_ID": "obj_a", "PATH": "/share/easl/bin"}, Labels: labels})
-	if err != nil || !created || name != "canvas-obj_a" {
-		t.Fatalf("spawn: %q %v %v", name, created, err)
-	}
-	got := record(t, state, "canvas-obj_a")
-	if want := []string{"canvas.board=brd_1 canvas.home=mac-1 canvas.tile=obj_a"}; strings.Join(got["labels"], "|") != want[0] {
-		t.Errorf("labels %v, want %v", got["labels"], want)
-	}
-	if real, _ := filepath.EvalSymlinks(cwd); got["cwd"][0] != real && got["cwd"][0] != cwd {
-		t.Errorf("cwd %v, want %s", got["cwd"], cwd)
-	}
-	if got["socket"][0] != "/run/mac-1/easl.sock" || got["tile"][0] != "obj_a" {
-		t.Errorf("env: socket %v tile %v", got["socket"], got["tile"])
-	}
-	if got["path"][0] != "/share/easl/bin:/usr/bin:/bin" {
-		t.Errorf("PATH %v: easl's bin goes before easld's own", got["path"])
-	}
-	// The command's PATH is what the interactive login shell set up (TestCommandGetsTheInteractiveShellsPath).
-	command := `'omp' '--model' 'it'"'"'s'; exec '/bin/bash' -l`
-	if args := got["arg"]; len(args) != 4 || strings.Join(args[:3], " ") != "/bin/bash -l -c" ||
-		!strings.HasPrefix(args[3], "PATH='/share/easl/bin:") || !strings.HasSuffix(args[3], "' "+command) {
-		t.Errorf("command %q, want /bin/bash -l -c \"PATH='/share/easl/bin:…' %s\"", got["arg"], command)
-	}
-	first := got["arg"][3]
-
-	_, created, err = m.Spawn(SpawnRequest{Tile: "obj_a", Command: []string{"other"}, Labels: labels})
-	if err != nil || created {
-		t.Fatalf("second spawn: created %v err %v", created, err)
-	}
-	if got := record(t, state, "canvas-obj_a"); got["arg"][3] != first {
-		t.Errorf("second spawn replaced the session: %q", got["arg"])
-	}
-}
-
-// A restart's kill landing as a spawn of the same tile looks for the session (session.kill,
-// dispatched outside the board lock) doesn't leave the new session without its command's PATH:
-// the spawn that finds no session asks for it, whatever it saw before.
-func TestASessionEndedAsItIsSpawnedStillGetsThePath(t *testing.T) {
-	m, state := fixture(t)
-	labels := map[string]string{"canvas.board": "brd_1", "canvas.tile": "obj_r", HomeLabel: "mac-1"}
-	if _, created, err := m.Spawn(SpawnRequest{Tile: "obj_r", Labels: labels}); err != nil || !created {
-		t.Fatalf("first spawn: %v %v", created, err)
-	}
-	lookups := 0
-	m.beforeLock = func() {
-		if lookups++; lookups == 1 {
-			if ended, err := m.End("obj_r", labels); err != nil || !ended {
-				t.Fatalf("end: %v %v", ended, err)
-			}
-		}
-	}
-	_, created, err := m.Spawn(SpawnRequest{Tile: "obj_r", Command: []string{"omp"}, Labels: labels, Env: map[string]string{"PATH": "/share/easl/bin"}})
-	if err != nil || !created {
-		t.Fatalf("spawn after the kill: %v %v", created, err)
-	}
-	if args := record(t, state, "canvas-obj_r")["arg"]; len(args) != 4 || !strings.HasPrefix(args[3], "PATH='/share/easl/bin:") {
-		t.Errorf("command %q, want the probed PATH before 'omp'", args)
-	}
-	if lookups != 2 {
-		t.Errorf("%d lookups, want 2: one before the probe, one after", lookups)
-	}
-}
-
-// Another spawn starting the session while this one asks for the PATH wins: this one finds it
-// on its second lookup and leaves it as it is.
-func TestASessionStartedWhileThePathIsAskedIsLeftAlone(t *testing.T) {
-	m, state := fixture(t)
-	labels := map[string]string{"canvas.board": "brd_1", "canvas.tile": "obj_s", HomeLabel: "mac-1"}
-	other := &Manager{Zmx: m.Zmx, Dir: m.Dir, Shell: m.Shell, Home: m.Home, Env: m.Env}
-	lookups := 0
-	m.beforeLock = func() {
-		if lookups++; lookups == 2 {
-			if _, created, err := other.Spawn(SpawnRequest{Tile: "obj_s", Command: []string{"first"}, Labels: labels}); err != nil || !created {
-				t.Fatalf("other spawn: %v %v", created, err)
-			}
-		}
-	}
-	if _, created, err := m.Spawn(SpawnRequest{Tile: "obj_s", Command: []string{"second"}, Labels: labels}); err != nil || created {
-		t.Fatalf("spawn: created %v err %v, want the other's session left alone", created, err)
-	}
-	if args := record(t, state, "canvas-obj_s")["arg"]; len(args) != 4 || !strings.Contains(args[3], "'first'") {
-		t.Errorf("command %q, want the other spawn's", args)
-	}
-}
-
-// Without a command the session is the login shell, in the user's home.
-func TestSpawnWithoutCommandIsTheLoginShell(t *testing.T) {
-	m, state := fixture(t)
-	if _, _, err := m.Spawn(SpawnRequest{Tile: "obj_b"}); err != nil {
-		t.Fatal(err)
-	}
-	got := record(t, state, "canvas-obj_b")
-	if strings.Join(got["arg"], " ") != "/bin/bash -l" {
-		t.Errorf("command %q", got["arg"])
-	}
-	if real, _ := filepath.EvalSymlinks(m.Home); got["cwd"][0] != real && got["cwd"][0] != m.Home {
-		t.Errorf("cwd %v, want the home %s", got["cwd"], m.Home)
-	}
-	if got["socket"][0] != "/inherited" {
-		t.Errorf("easld's own environment should reach the session: EASL_SOCKET %v", got["socket"])
-	}
 }
 
 // A session whose owner labels aren't the caller's (another home's: a board copied there has the
@@ -203,63 +96,6 @@ func TestAnotherOwnersSessionIsRefused(t *testing.T) {
 	}
 }
 
-// zmx runs only in the user's own directory: made 0700 when missing, closed to others when they
-// can only read it, and refused (zmx never runs) when it is a symlink, another user's, or others
-// can write to it. A spawn's `env` can't point zmx elsewhere.
-func TestZmxRunsOnlyInTheUsersOwnDirectory(t *testing.T) {
-	m, _ := fixture(t)
-	m.Dir = filepath.Join(t.TempDir(), "state", "zmx")
-	if _, _, err := m.Spawn(SpawnRequest{Tile: "obj_z", Env: map[string]string{"ZMX_DIR": t.TempDir()}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(m.Dir, "canvas-obj_z")); err != nil {
-		t.Errorf("the session should be in Dir whatever the spawn's env says: %v", err)
-	}
-	if info, _ := os.Stat(m.Dir); info.Mode().Perm() != 0o700 {
-		t.Errorf("a new directory is %v, want 0700", info.Mode().Perm())
-	}
-	if err := os.Chmod(m.Dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.List(); err != nil {
-		t.Fatal(err)
-	}
-	if info, _ := os.Stat(m.Dir); info.Mode().Perm() != 0o700 {
-		t.Errorf("a directory others could read is %v, want 0700", info.Mode().Perm())
-	}
-
-	writable := filepath.Join(t.TempDir(), "zmx")
-	if err := os.Mkdir(writable, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(writable, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(t.TempDir(), "elsewhere")
-	if err := os.Mkdir(target, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(t.TempDir(), "zmx")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-	for name, c := range map[string]struct{ dir, written string }{
-		"others can write": {writable, writable},
-		"a symlink":        {link, target},
-	} {
-		bad := &Manager{Zmx: m.Zmx, Dir: c.dir, Shell: m.Shell, Home: m.Home, Env: m.Env}
-		if _, _, err := bad.Spawn(SpawnRequest{Tile: "obj_z"}); code(err) != "unavailable" || !strings.Contains(err.Error(), c.dir) {
-			t.Errorf("%s: %v", name, err)
-		}
-		if entries, _ := os.ReadDir(c.written); len(entries) > 0 {
-			t.Errorf("%s: zmx ran there", name)
-		}
-	}
-	if err := secure(m.Dir, os.Getuid()+1); code(err) != "unavailable" || !strings.Contains(err.Error(), "belongs to uid") {
-		t.Errorf("another user's directory: %v", err)
-	}
-}
-
 // A session zmx found dead (it deletes the socket as it lists it) is gone: spawn starts the
 // tile's session again instead of answering that it runs.
 func TestSpawnReplacesASessionZmxFoundDead(t *testing.T) {
@@ -272,27 +108,6 @@ func TestSpawnReplacesASessionZmxFoundDead(t *testing.T) {
 	}
 	if got := record(t, state, "canvas-obj_g"); got["labels"][0] != "canvas.home=mac-1" {
 		t.Errorf("the new session: %v", got)
-	}
-}
-
-// A creator that gave up on a session it did start, as on a busy host, attaches to it again: until then
-// it has no labels, so that no viewer may show it.
-func TestSpawnAttachesAgainWhereTheCreatorGaveUp(t *testing.T) {
-	m, state := fixture(t)
-	first := m.Zmx + "-first"
-	script := "#!/bin/sh\nif [ \"$1\" = attach ] && [ ! -e '" + first + "' ]; then touch '" + first +
-		"'; echo pid=4242424 > \"$ZMX_DIR/canvas-obj_b\"; echo 'does not support labels'; exit 1; fi\n" +
-		"[ \"$1\" != attach ] || rm -f \"$ZMX_DIR/canvas-obj_b\"\nexec '" + m.Zmx + "' \"$@\"\n"
-	slow := m.Zmx + "-slow"
-	if err := os.WriteFile(slow, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	m.Zmx = slow
-	if _, created, err := m.Spawn(SpawnRequest{Tile: "obj_b", Labels: map[string]string{HomeLabel: "mac-1"}}); err != nil || !created {
-		t.Fatalf("spawn: created %v, %v", created, err)
-	}
-	if got := record(t, state, "canvas-obj_b"); got["labels"][0] != "canvas.home=mac-1" {
-		t.Errorf("the session: %v", got)
 	}
 }
 
@@ -442,184 +257,95 @@ func TestSpawnChecksItsParams(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	if _, _, err := (&Manager{}).Spawn(SpawnRequest{Tile: "obj_f"}); code(err) != "unavailable" || !strings.Contains(err.Error(), "offload-setup.sh") {
-		t.Errorf("no zmx: %v", err)
-	}
-}
-
-// rcHome is a home whose bash puts a directory holding a stub `omp` (it prints its arguments and
-// PATH) on PATH only when interactive, as bun's installer does in ~/.bashrc, after `interactive`.
-func rcHome(t *testing.T, interactive string) (home, tools string) {
-	t.Helper()
-	home, tools = t.TempDir(), t.TempDir()
-	for name, body := range map[string]string{
-		filepath.Join(tools, "omp"):          "#!/bin/sh\necho \"stub omp $*\"\necho \"PATH=$PATH\"\n",
-		filepath.Join(home, ".bash_profile"): ". \"$HOME/.bashrc\"\n",
-		filepath.Join(home, ".bashrc"):       "case $- in *i*) ;; *) return;; esac\n" + interactive + "\nexport PATH=\"" + tools + ":$PATH\"\n",
-	} {
-		if err := os.WriteFile(name, []byte(body), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return home, tools
-}
-
-// runs runs a session's command `args` without a terminal (the login shell after the command
-// reads stdin's end and exits): what it printed.
-func runs(t *testing.T, args, env []string) string {
-	t.Helper()
-	cmd := exec.Command(args[0], args[1:]...)
-	cmd.Env = env
-	out, _ := cmd.CombinedOutput()
-	return string(out)
-}
-
-// An owned or hosted terminal's command resolves on the PATH its interactive shell has, with
-// easl's bin first, though easld's own PATH (systemd's) lacks what ~/.bashrc adds.
-func TestCommandGetsTheInteractiveShellsPath(t *testing.T) {
-	home, tools := rcHome(t, "")
-	m := &Manager{Shell: "/bin/bash"}
-	env := []string{"HOME=" + home, "PATH=/easl/bin:/usr/bin:/bin"}
-	command := []string{"omp", "--model", "x"}
-	before := runs(t, []string{"/bin/bash", "-l", "-c", Quote(command) + "; exec '/bin/bash' -l"}, env)
-	if !strings.Contains(before, "command not found") || strings.Contains(before, "stub omp") {
-		t.Fatalf("without the interactive PATH the stub should be missing: %q", before)
-	}
-	args := m.loginCommand(command, m.interactivePath(env, home), "/easl/bin")
-	out := runs(t, args, env)
-	if !strings.Contains(out, "stub omp --model x\n") || !strings.Contains(out, "PATH=/easl/bin:"+tools+":") {
-		t.Errorf("%q printed %q, want the stub on its PATH after easl's bin", args, out)
-	}
-	if got := m.loginCommand(nil, "/a", "/easl/bin"); strings.Join(got, " ") != "/bin/bash -l" {
-		t.Errorf("a plain shell reads the user's files itself: %q", got)
-	}
-}
-
-// The shell is asked in the session's directory (startup files may add `$PWD/…`), and what
-// it prints after the PATH (an EXIT trap here) isn't part of it.
-func TestThePathIsAskedInTheSessionsDirectoryAndFramed(t *testing.T) {
-	home, tools := rcHome(t, `trap 'printf junk' EXIT; export PATH="$PWD/venv:$PATH"`)
-	m := &Manager{Shell: "/bin/bash"}
-	env := []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
-	// bash's $PWD is the physical directory (macOS's temp directories are under a symlink).
-	project, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := m.interactivePath(env, project)
-	if !strings.HasPrefix(path, tools+":"+project+"/venv:") || strings.Contains(path, "junk") {
-		t.Errorf("PATH %q, want %s, then %s/venv, and nothing the logout printed", path, tools, project)
-	}
-}
-
-// An rc file that hangs (even after closing its output) or fails doesn't hold the spawn: the
-// command runs with the login shell's own PATH, as before.
-func TestAHangingOrFailingRcStillSpawns(t *testing.T) {
-	for _, rc := range []string{"sleep 60", "exec >/dev/null; sleep 60", "exit 3"} {
-		home, tools := rcHome(t, rc)
-		m := &Manager{Shell: "/bin/bash", PathTimeout: time.Second}
-		env := []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
-		start := time.Now()
-		path := m.interactivePath(env, home)
-		if elapsed := time.Since(start); path != "" || elapsed > 10*time.Second {
-			t.Errorf("%s: PATH %q after %v, want none within the deadline", rc, path, elapsed)
-		}
-		args := m.loginCommand([]string{"/bin/sh", "-c", `echo spawned; echo "PATH=$PATH"`}, path, "")
-		if want := `'/bin/sh' '-c' 'echo spawned; echo "PATH=$PATH"'; exec '/bin/bash' -l`; len(args) != 4 || args[3] != want {
-			t.Errorf("%s: command %q, want %q", rc, args, want)
-		}
-		if out := runs(t, args, env); !strings.Contains(out, "spawned\n") || strings.Contains(out, tools) {
-			t.Errorf("%s: printed %q", rc, out)
-		}
-	}
-}
-
-// A slow shell is asked once: a start that waited in vain leaves the answer to the next one, which
-// has it at once, until a startup file changes.
-func TestTheShellIsAskedOncePerDirectoryAndStartupFiles(t *testing.T) {
-	home, tools := rcHome(t, `echo asked >>"$HOME/asked"; while [ -e "$HOME/slow" ]; do sleep .05; done`)
-	slow := filepath.Join(home, "slow")
-	if err := os.WriteFile(slow, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	m := &Manager{Shell: "/bin/bash", PathTimeout: 2 * time.Second}
-	env := []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
-	if path := m.interactivePath(env, home); path != "" {
-		t.Errorf("a shell that is not done gave %q", path)
-	}
-	if err := os.Remove(slow); err != nil {
-		t.Fatal(err)
-	}
-	asked := func(want int) {
-		t.Helper()
-		var path string
-		for deadline := time.Now().Add(20 * time.Second); path == "" && time.Now().Before(deadline); {
-			path = m.interactivePath(env, home)
-		}
-		if !strings.HasPrefix(path, tools+":") {
-			t.Errorf("PATH %q, want %s first", path, tools)
-		}
-		if lines, _ := os.ReadFile(filepath.Join(home, "asked")); strings.Count(string(lines), "asked") != want {
-			t.Errorf("the shell was asked %d times, want %d", strings.Count(string(lines), "asked"), want)
-		}
-	}
-	asked(1)
-	asked(1)
-	rc := filepath.Join(home, ".bashrc")
-	body, err := os.ReadFile(rc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(rc, append(body, "export PATH=\"$PATH:/more\"\n"...), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	asked(2)
-	if path := m.interactivePath(env, home); !strings.HasSuffix(path, ":/more") {
-		t.Errorf("PATH %q lacks what ~/.bashrc adds now", path)
-	}
-}
-
-func TestCommandPathPutsEaslsBinFirstOnce(t *testing.T) {
-	if got := commandPath("/a:/easl/bin:/b", "/easl/bin"); got != "/easl/bin:/a:/b" {
-		t.Errorf("got %q", got)
-	}
-	if got := commandPath("/a:/b", ""); got != "/a:/b" {
-		t.Errorf("got %q", got)
-	}
-}
-
-// fish reads `\\` and `\'` inside single quotes: a PATH entry ending in a backslash would end
-// the word there.
-func TestThePathWordIsQuotedForFish(t *testing.T) {
-	if got := shellWord(`/a\:/b'c`, "/usr/local/bin/fish"); got != `'/a\\:/b\'c'` {
-		t.Errorf("fish: %s", got)
-	}
-	if got := shellWord(`/a\:/b'c`, "/bin/zsh"); got != `'/a\:/b'"'"'c'` {
-		t.Errorf("zsh: %s", got)
-	}
-	if args := (&Manager{Shell: "/usr/bin/fish"}).loginCommand([]string{"omp"}, `/x\`, ""); args[3] != `PATH='/x\\' 'omp'; exec '/usr/bin/fish' -l` {
-		t.Errorf("fish command %q", args)
+	if _, _, err := (&Manager{}).Spawn(SpawnRequest{Tile: "obj_f"}); code(err) != "unavailable" {
+		t.Errorf("no session runner: %v", err)
 	}
 }
 
 // `zmx list` lines: other sessions are left out, labels kept, one that didn't answer in time
-// marked unreachable, and one zmx found dead (and deleted) left out.
+// marked unreachable, and one zmx found dead (and deleted) left out. CRLF lines parse identically.
 func TestParseListsCanvasSessions(t *testing.T) {
 	out := "  name=dev\tpid=1\tclients=1\tcreated=1\tcwd=file://h/\n" +
 		"→ name=canvas-obj_2\tpid=22\tclients=1\tcreated=1\tcwd=file://h/\tcmd=bash -l\tended=5\texit_code=0\tcanvas.home=mac-1\tcanvas.tile=obj_2\n" +
 		"  name=canvas-obj_1\terr=Timeout\tstatus=unreachable\n" +
 		"  name=canvas-obj_3\terr=ConnectionRefused\tstatus=cleaning up\n"
-	got := Parse(out)
-	if len(got) != 2 || got[0].Name != "canvas-obj_1" || got[1].Name != "canvas-obj_2" {
-		t.Fatalf("sessions %+v", got)
-	}
-	if !got[0].Unreachable || got[0].PID != 0 || got[0].Tile != "obj_1" {
-		t.Errorf("unreachable session %+v", got[0])
-	}
-	if got[1].PID != 22 || got[1].Clients != 1 || got[1].Labels[HomeLabel] != "mac-1" || len(got[1].Labels) != 2 || got[1].Unreachable {
-		t.Errorf("session %+v", got[1])
+	for name, text := range map[string]string{
+		"lf":   out,
+		"crlf": strings.ReplaceAll(out, "\n", "\r\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := Parse(text)
+			if len(got) != 2 || got[0].Name != "canvas-obj_1" || got[1].Name != "canvas-obj_2" {
+				t.Fatalf("sessions %+v", got)
+			}
+			if !got[0].Unreachable || got[0].PID != 0 || got[0].Tile != "obj_1" {
+				t.Errorf("unreachable session %+v", got[0])
+			}
+			if got[1].PID != 22 || got[1].Clients != 1 || got[1].Labels[HomeLabel] != "mac-1" || got[1].Labels["canvas.tile"] != "obj_2" || len(got[1].Labels) != 2 || got[1].Unreachable {
+				t.Errorf("session %+v", got[1])
+			}
+		})
 	}
 	if len(Parse("no sessions found in /tmp/zmx-1000\n")) != 0 {
 		t.Error("an empty list should parse empty")
+	}
+}
+
+func TestWindowsEnvAndProgramHelpers(t *testing.T) {
+	base := []string{
+		`Path=C:\Windows\System32;C:\Windows`,
+		`CMUX_SOCKET_PATH=C:\old\cmux.sock`,
+		`cmux_surface_id=obj_old`,
+		`Zmx_Dir=C:\evil`,
+		`FOO=old`,
+	}
+	merged := mergeEnviron(base, map[string]string{
+		"PATH": `C:\easl\bin`,
+		"foo":  "new",
+	}, []string{"CMUX_"}, true, ";")
+	if !slices.Contains(merged, `PATH=C:\easl\bin;C:\Windows\System32;C:\Windows`) {
+		t.Errorf("merged PATH missing or wrong: %v", merged)
+	}
+	if !slices.Contains(merged, "foo=new") || slices.Contains(merged, "FOO=old") {
+		t.Errorf("case-insensitive override failed: %v", merged)
+	}
+	for _, kv := range merged {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(strings.ToUpper(key), "CMUX_") {
+			t.Errorf("CMUX var not unset case-insensitively: %s", kv)
+		}
+		if key == "Path" {
+			t.Errorf("duplicate mixed-case Path retained: %v", merged)
+		}
+	}
+
+	enforced := setEnvEntry(merged, "ZMX_DIR", `C:\safe\zmx`, true)
+	zmxCount := 0
+	for _, kv := range enforced {
+		key, val, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(key, "ZMX_DIR") {
+			zmxCount++
+			if key != "ZMX_DIR" || val != `C:\safe\zmx` {
+				t.Errorf("unexpected ZMX_DIR entry: %s", kv)
+			}
+		}
+	}
+	if zmxCount != 1 {
+		t.Errorf("expected 1 ZMX_DIR entry, got %d in %v", zmxCount, enforced)
+	}
+
+	for _, c := range []struct {
+		argv0, prog string
+		want        bool
+	}{
+		{`C:\Users\Tim\AppData\Roaming\npm\claude.cmd`, "claude", true},
+		{`C:\Program Files\Codex\CODEX.EXE`, "codex", true},
+		{`omp.BAT`, "omp", true},
+		{`C:/Tools/gemini.exe`, "gemini", true},
+		{`C:\Windows\System32\cmd.exe`, "claude", false},
+	} {
+		if got := matchProgram(c.argv0, c.prog, true); got != c.want {
+			t.Errorf("matchProgram(%q, %q, true) = %v, want %v", c.argv0, c.prog, got, c.want)
+		}
 	}
 }

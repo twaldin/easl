@@ -9,9 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -51,7 +51,7 @@ func RunGit(args []string, dir string, allowed []int, maxOutput int, timeout tim
 }
 
 // RunGitContext is RunGit until parent ends: a cancelled run starts no git, waiting for a git
-// slot stops, and git and every process it started (its process group) are killed
+// slot stops, and git and every process it started are killed
 // ("cancelled"). On outputTooLarge it returns the capped stdout prefix with the error.
 func RunGitContext(parent context.Context, args []string, dir string, allowed []int, maxOutput int, timeout time.Duration) ([]byte, error) {
 	if parent.Err() != nil {
@@ -76,7 +76,6 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.Command("git", append([]string{"-c", "core.quotepath=off", "--no-pager"}, args...)...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
 	outR, outW, err := os.Pipe()
@@ -90,8 +89,7 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 		return nil, &GitError{Kind: "launch", Stderr: err.Error()}
 	}
 	defer errR.Close()
-	cmd.Stdout, cmd.Stderr = outW, errW
-	err = cmd.Start()
+	git, err := startGit(cmd, outW, errW)
 	outW.Close()
 	errW.Close()
 	if err != nil {
@@ -116,18 +114,15 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 		}
 		<-stderrDone
 	}()
-	exited := make(chan bool, 1)
-	go func() { exited <- awaitExit(cmd.Process.Pid) }()
 	// Until its output ends (git, and every helper holding it, done), ctx ends, or it outgrows
-	// maxOutput; then until git exits, or ctx ends. git's process group is killed on overflow,
-	// on ctx's end, or when its output is still open, always while git is not yet reaped
-	// (awaitExit leaves it to Wait, last), so the group id is still git's; a helper that left
-	// the group and keeps the output open is let go of after a second.
+	// maxOutput; then until git exits, or ctx ends. Kill the tree on overflow, or when the
+	// context ends before exit. On Unix the child is not reaped until the last group signal.
+	// A helper outside the tree cannot keep us reading indefinitely.
 	killed := false
 	kill := func() {
 		if !killed {
 			killed = true
-			signalGroup(cmd.Process.Pid)
+			git.kill()
 		}
 	}
 	select {
@@ -152,18 +147,7 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 			<-drained
 		}
 	}
-	select {
-	case observed := <-exited:
-		if !observed {
-			pollExit(ctx, cmd.Process.Pid, killed, kill)
-		}
-	case <-ctx.Done():
-		kill()
-		if !<-exited {
-			pollExit(ctx, cmd.Process.Pid, killed, kill)
-		}
-	}
-	err = cmd.Wait()
+	status, err := git.wait(ctx, killed, kill)
 	if stdout.over {
 		return stdout.buf.Bytes(), &GitError{Kind: "outputTooLarge"}
 	}
@@ -173,13 +157,8 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 	if parent.Err() != nil {
 		return nil, &GitError{Kind: "cancelled"}
 	}
-	status := 0
 	if err != nil {
-		var exit *exec.ExitError
-		if !errors.As(err, &exit) {
-			return nil, &GitError{Kind: "launch", Stderr: err.Error()}
-		}
-		status = exit.ExitCode()
+		return nil, &GitError{Kind: "launch", Stderr: err.Error()}
 	}
 	if allowed == nil {
 		allowed = []int{0}
@@ -191,13 +170,6 @@ func RunGitContext(parent context.Context, args []string, dir string, allowed []
 	}
 	return nil, &GitError{Kind: "failed", Status: status, Stderr: strings.TrimSpace(stderr.buf.String())}
 }
-
-// signalGroup kills the process group of git, pid, which must not be reaped yet: until it is,
-// the group id cannot name another group.
-var signalGroup = func(pid int) { syscall.Kill(-pid, syscall.SIGKILL) }
-
-// awaitExit is observeExit: git, pid, exited, still unreaped (false: not observable).
-var awaitExit = observeExit
 
 type limitedBuffer struct {
 	buf   bytes.Buffer
@@ -220,7 +192,11 @@ func StandardPath(path string) string {
 	if path == "" {
 		return path
 	}
-	return filepath.Clean(path)
+	path = filepath.Clean(path)
+	if filepath.Separator == '\\' && len(path) >= 2 && path[1] == ':' && path[0] >= 'a' && path[0] <= 'z' {
+		return strings.ToUpper(path[:1]) + path[1:]
+	}
+	return path
 }
 
 // ResolvedPath is URL.resolvingSymlinksInPath().path: symlinks resolved (as far as the path
@@ -244,17 +220,22 @@ func RealPath(path string) string {
 	existing := StandardPath(path)
 	var missing []string
 	for {
-		if _, err := os.Lstat(existing); err == nil || existing == "/" {
+		if _, err := os.Lstat(existing); err == nil {
 			break
 		}
-		missing = append([]string{filepath.Base(existing)}, missing...)
-		existing = filepath.Dir(existing)
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			break
+		}
+		missing = append(missing, filepath.Base(existing))
+		existing = parent
 	}
 	real, err := filepath.EvalSymlinks(existing)
 	if err != nil {
 		return StandardPath(path)
 	}
-	return filepath.Join(append([]string{real}, missing...)...)
+	slices.Reverse(missing)
+	return filepath.Join(real, filepath.Join(missing...))
 }
 
 // Worktree is GitWorktree: the git working tree a path lies in, from the filesystem alone.
@@ -290,11 +271,7 @@ func WorktreeContaining(path string) *Worktree {
 
 // RelativePath is path relative to the top level; ok false outside this worktree.
 func (w *Worktree) RelativePath(path string) (string, bool) {
-	absolute := StandardPath(path)
-	if strings.HasPrefix(absolute, w.Toplevel+"/") {
-		return absolute[len(w.Toplevel)+1:], true
-	}
-	return "", false
+	return relativeWithin(StandardPath(w.Toplevel), StandardPath(path))
 }
 
 // Name is the worktree's directory name.
@@ -389,7 +366,7 @@ func linkedGitDir(file string) (string, bool) {
 	if target == "" {
 		return "", false
 	}
-	if strings.HasPrefix(target, "/") {
+	if filepath.IsAbs(target) {
 		return target, true
 	}
 	return filepath.Join(filepath.Dir(file), target), true
@@ -404,7 +381,7 @@ func commonDirOf(gitDir string) string {
 	if target == "" {
 		return gitDir
 	}
-	if strings.HasPrefix(target, "/") {
+	if filepath.IsAbs(target) {
 		return target
 	}
 	return filepath.Join(gitDir, target)
@@ -421,7 +398,7 @@ func splitNewlines(s string) []string {
 // PathLabel is PathLabel.short: a path outside the board root (absolute) as
 // `<worktree>/<repo-relative path>`; anything else as it is.
 func PathLabel(path string) string {
-	if !strings.HasPrefix(path, "/") {
+	if !filepath.IsAbs(path) {
 		return path
 	}
 	worktree := WorktreeContaining(path)
@@ -438,18 +415,39 @@ func PathLabel(path string) string {
 // RelativeToRoot is Board.relativePath(_:root:): path relative to root when under it, else absolute.
 func RelativeToRoot(path, root string) string {
 	var absolute string
-	if strings.HasPrefix(path, "/") {
+	if filepath.IsAbs(path) {
 		absolute = StandardPath(path)
 	} else {
 		absolute = StandardPath(filepath.Join(root, path))
 	}
 	rootPath := StandardPath(root)
-	if strings.HasPrefix(absolute, rootPath+"/") {
-		return absolute[len(rootPath)+1:]
+	if rel, ok := relativeWithin(rootPath, absolute); ok {
+		return rel
 	}
-	real, realRoot := RealPath(absolute), RealPath(rootPath)
-	if strings.HasPrefix(real, realRoot+"/") {
-		return real[len(realRoot)+1:]
+	if rel, ok := relativeWithin(RealPath(rootPath), RealPath(absolute)); ok {
+		return rel
 	}
 	return absolute
+}
+
+// Compare canonical path spellings, not folded names: Windows directories can be case-sensitive.
+func relativeWithin(dir, path string) (string, bool) {
+	if dir == "" {
+		return "", false
+	}
+	if dir[len(dir)-1] != filepath.Separator {
+		dir += string(filepath.Separator)
+	}
+	rel, ok := strings.CutPrefix(path, dir)
+	if !ok || rel == "" {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+func fileURLPath(path string) string {
+	if filepath.Separator == '\\' && strings.HasPrefix(path, "/") && filepath.IsAbs(path[1:]) {
+		return path[1:]
+	}
+	return path
 }

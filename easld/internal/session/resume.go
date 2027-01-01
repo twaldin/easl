@@ -2,7 +2,6 @@ package session
 
 import (
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -217,7 +216,7 @@ func RelaunchOf(kind string, command []string, session, model, thinking string, 
 // the agent's name) and the options of it the agent keeps (AgentResume.options): Grammar.dropped
 // and `dropping` left out with their values, and positional words unless keepsPositionals.
 func (g grammar) options(command []string, dropping set) (string, []string) {
-	if len(command) == 0 || filepath.Base(command[0]) != g.program {
+	if len(command) == 0 || !sameProgram(command[0], g.program) {
 		return g.program, nil
 	}
 	kept := []string{}

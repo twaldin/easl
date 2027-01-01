@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
 // instanceLock is InstanceLock.swift: an exclusive flock on `<home>/instance.lock`, held for
@@ -16,6 +15,8 @@ import (
 // so easld and the app, or two easlds, never run on one home: the second would take over the
 // first's socket, and both would write the same board files.
 type instanceLock struct{ file *os.File }
+
+const lockPIDBytes = 64
 
 // lockHeld is the error when another process holds the lock.
 type lockHeld struct {
@@ -38,9 +39,9 @@ func acquireInstanceLock(path string) (*instanceLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockInstanceFile(file); err != nil {
 		file.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+		if errors.Is(err, errInstanceBusy) {
 			return nil, &lockHeld{path: path, pid: lockHolder(path)}
 		}
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -53,12 +54,17 @@ func acquireInstanceLock(path string) (*instanceLock, error) {
 
 // lockHolder is the pid the holder recorded (InstanceLock.holder), 0 if none yet.
 func lockHolder(path string) int {
-	data, _ := os.ReadFile(path)
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+	file, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer file.Close()
+	var data [lockPIDBytes]byte
+	n, _ := file.ReadAt(data[:], 0)
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(data[:n])))
 	return pid
 }
 
 func (l *instanceLock) release() {
-	syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
 	l.file.Close()
 }

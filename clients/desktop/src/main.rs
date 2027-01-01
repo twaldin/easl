@@ -1,6 +1,5 @@
 mod answering;
 mod clipboard;
-#[cfg(unix)]
 mod daemon_spawn;
 mod ghostty;
 mod ink;
@@ -150,9 +149,9 @@ fn socket(path: OsString) -> Result<Source, String> {
     Ok(Source::Live(Link::Socket(path.into())))
 }
 
-#[cfg(not(unix))]
-fn socket(_: OsString) -> Result<Source, String> {
-    Err("--socket needs a Unix socket, which this platform lacks: use --ssh or --relay".into())
+#[cfg(windows)]
+fn socket(path: OsString) -> Result<Source, String> {
+    daemon_spawn::link(&PathBuf::from(path)).map(Source::Live)
 }
 
 fn main() -> ExitCode {
@@ -551,12 +550,5 @@ mod tests {
             live(&["--socket", "/run/easl.sock", "--board", "brd_x"]),
             Link::Socket("/run/easl.sock".into())
         );
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn socket_is_refused_without_unix_sockets() {
-        let error = parse(&["--socket", "/run/easl.sock", "--board", "brd_x"]).unwrap_err();
-        assert!(error.contains("use --ssh or --relay"), "{error}");
     }
 }

@@ -59,9 +59,7 @@ func TestBoardImagePreviewRetainsLexicalRootAndResolvedPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	alias := filepath.Join(dir, "alias")
-	if err := os.Symlink(root, alias); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, root, alias)
 	im := image.NewNRGBA(image.Rect(0, 0, 512, 256))
 	for y := range 256 {
 		for x := range 512 {

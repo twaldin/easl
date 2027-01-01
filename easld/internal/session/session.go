@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -86,51 +85,8 @@ type Manager struct {
 // sessions in `dir` (easld's `<home>/zmx`, which the tiles' ssh commands name too:
 // HostedTerminal.zmxDir).
 func New(zmx, dir string) *Manager {
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/sh"
-	}
 	home, _ := os.UserHomeDir()
-	return &Manager{Zmx: zmx, Dir: dir, Shell: shell, Home: home, Env: os.Environ(), Timeout: 15 * time.Second}
-}
-
-// Secure makes Dir ready for zmx: created for the user only when it is missing. A symlink, a
-// directory another user owns, or one others can write to is refused (`unavailable`): what
-// they could have put in it (a `logs/zmx.log` symlink to one of the user's files) zmx would
-// follow. One that others can only read is closed to them (0700).
-func (m *Manager) Secure() error {
-	if err := os.MkdirAll(m.Dir, 0o700); err != nil {
-		return failure("unavailable", "can't make zmx's directory %s: %v", m.Dir, err)
-	}
-	return secure(m.Dir, os.Getuid())
-}
-
-// secure checks that `dir` is a directory of user `uid`'s that nobody else can write to, and
-// closes it to them.
-func secure(dir string, uid int) error {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return failure("unavailable", "zmx's directory %s: %v", dir, err)
-	}
-	if !info.IsDir() {
-		return failure("unavailable", "zmx's directory %s is not a directory (%v): easld runs no session there", dir, info.Mode().Type())
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(stat.Uid) != uid {
-		owner := "unknown"
-		if ok {
-			owner = strconv.Itoa(int(stat.Uid))
-		}
-		return failure("unavailable", "zmx's directory %s belongs to uid %s, not this user (%d): easld runs no session there", dir, owner, uid)
-	}
-	if perm := info.Mode().Perm(); perm&0o022 != 0 {
-		return failure("unavailable", "others can write to zmx's directory %s (%04o): easld runs no session there; check what is in it, then chmod 700 it", dir, perm)
-	} else if perm&0o077 != 0 {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return failure("unavailable", "can't close zmx's directory %s to others: %v", dir, err)
-		}
-	}
-	return nil
+	return &Manager{Zmx: zmx, Dir: dir, Shell: defaultShell(), Home: home, Env: os.Environ(), Timeout: 15 * time.Second}
 }
 
 // Locate finds the zmx for the sessions in `dir`: `explicit` when given, else the first of
@@ -150,28 +106,6 @@ func Locate(explicit, dir string) string {
 		}
 	}
 	return best
-}
-
-// installed are this machine's zmx programs: the user's own, on PATH or where Homebrew puts it
-// (an app opened in Finder has a PATH without it, and the Mac app looks there too), then
-// ~/.local/bin/zmx (scripts/offload-setup.sh, install-linux.sh), then the one that came with this
-// easld.
-func installed() []string {
-	var places []string
-	if path, err := exec.LookPath("zmx"); err == nil {
-		places = append(places, path)
-	}
-	places = append(places, "/opt/homebrew/bin/zmx", "/usr/local/bin/zmx")
-	if home, err := os.UserHomeDir(); err == nil {
-		places = append(places, filepath.Join(home, ".local", "bin", "zmx"))
-	}
-	if self, err := os.Executable(); err == nil {
-		places = append(places, filepath.Join(filepath.Dir(self), "zmx"))
-	}
-	return slices.DeleteFunc(places, func(path string) bool {
-		info, err := os.Stat(path)
-		return err != nil || info.IsDir() || info.Mode()&0o111 == 0
-	})
 }
 
 // unanswered is how many of the sessions in `dir` don't answer `zmx`. It takes a second for each,
@@ -200,10 +134,10 @@ var (
 	envPattern   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
-// ready says why zmx can't run: it isn't installed, or its directory isn't safe.
+// ready says why the session runner can't run: it isn't installed, or its directory isn't safe.
 func (m *Manager) ready() error {
 	if m == nil || m.Zmx == "" {
-		return failure("unavailable", "zmx isn't installed on this machine (scripts/offload-setup.sh installs it in ~/.local/bin; or start easld with --zmx <path>)")
+		return missingBinaryError()
 	}
 	return m.Secure()
 }
@@ -264,7 +198,7 @@ func (m *Manager) Spawn(req SpawnRequest) (session string, created bool, err err
 	// the lock), once the locked lookup found no session to create it over; the lookup then
 	// runs again, since another spawn may have started it meanwhile. A session is never created
 	// unasked: one ended (session.kill) between a lookup and the create is asked for here.
-	path, probed := "", len(req.Command) == 0
+	path, probed := "", !needsInteractivePath(req.Command)
 	for {
 		if m.beforeLock != nil {
 			m.beforeLock()
@@ -291,99 +225,10 @@ func (m *Manager) Spawn(req SpawnRequest) (session string, created bool, err err
 		path, probed = m.interactivePath(env, cwd), true
 	}
 	defer m.mu.Unlock()
-	// zmx 8bab1f0 can drop Init at stdin EOF. Preload Detach and set tracking
-	// empty, not unset, to keep both in one socket read. The creator needs no
-	// controlling TTY so its Init uses the daemon's headless size.
-	input, held, err := os.Pipe()
-	if err != nil {
-		return "", false, failure("unavailable", "can't open zmx creator input: %v", err)
+	if err := m.createSession(name, labels, cwd, env, req.Command, path, req.Env["PATH"]); err != nil {
+		return "", false, err
 	}
-	defer input.Close()
-	defer held.Close()
-	command := []string{"/usr/bin/env", "-u", "ZMX_TRACK_ENV"}
-	creatorEnv := env[:0]
-	for _, entry := range env {
-		key, _, _ := strings.Cut(entry, "=")
-		if key == "ZMX_NO_DETACH_KEY" || key == "ZMX_TRACK_ENV" {
-			command = append(command, entry)
-		} else {
-			creatorEnv = append(creatorEnv, entry)
-		}
-	}
-	env = append(creatorEnv, "ZMX_TRACK_ENV=")
-	command = append(command, m.loginCommand(req.Command, path, req.Env["PATH"])...)
-	args := []string{"attach"}
-	if labels != "" {
-		args = append(args, "--labels", labels)
-	}
-	args = append(append(args, name), command...)
-	for try := 1; ; try++ {
-		if _, err := held.Write([]byte{0x1c}); err != nil {
-			return "", false, failure("unavailable", "can't prepare zmx creator input: %v", err)
-		}
-		out, err := m.runInput(m.timeout(), cwd, env, input, args...)
-		if err == nil {
-			break
-		}
-		// On a busy host the creator can give up on the daemon that it started. The session then has no
-		// labels, or had no first client, and zmx shows the next one nothing of what it printed before.
-		if found, unlisted := m.find(name); try == 3 || unlisted != nil || found == nil {
-			return "", false, failure("unavailable", "zmx couldn't start %s: %s", name, describe(err, out))
-		}
-	}
-	// The daemon lists the session once its socket is up.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if found, err := m.find(name); err == nil && found != nil {
-			return name, true, nil
-		}
-		if time.Now().After(deadline) {
-			return "", false, failure("unavailable", "zmx started %s but doesn't list it", name)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
-// loginCommand is what the session runs: `command` in the login shell, then the login shell,
-// as a terminal tile on the Mac does (LoginSession.tileStart). The command gets `path`, what an
-// interactive login shell sets up in the session (interactivePath), with `first` (easl's bin)
-// before it: `-l -c` reads neither ~/.zshrc nor a ~/.bashrc past its interactive guard, where
-// PATH is often set (bun's and nvm's installers write there). Without one ("": that shell
-// didn't answer) the command has the login shell's own PATH.
-func (m *Manager) loginCommand(command []string, path, first string) []string {
-	if len(command) == 0 {
-		return []string{m.Shell, "-l"}
-	}
-	run := Quote(command)
-	if path != "" {
-		run = "PATH=" + shellWord(commandPath(path, first), m.Shell) + " " + run
-	}
-	return []string{m.Shell, "-l", "-c", run + "; exec " + Quote([]string{m.Shell}) + " -l"}
-}
-
-// shellWord is `value` as one single-quoted word of `shell` (LoginSession.word): fish reads `\\`
-// and `\'` as escapes inside single quotes, POSIX shells read nothing.
-func shellWord(value, shell string) string {
-	if filepath.Base(shell) != "fish" {
-		return Quote([]string{value})
-	}
-	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value) + "'"
-}
-
-// commandPath is `path` with `first`'s entries before it, each once: easl's bin first, where
-// the shell integration puts it after the user's startup files.
-func commandPath(path, first string) string {
-	if first == "" {
-		return path
-	}
-	leading := strings.Split(first, ":")
-	entries := slices.Clone(leading)
-	for _, entry := range strings.Split(path, ":") {
-		if !slices.Contains(leading, entry) {
-			entries = append(entries, entry)
-		}
-	}
-	return strings.Join(entries, ":")
+	return name, true, nil
 }
 
 // List is every `canvas-…` session zmx has.
@@ -397,7 +242,7 @@ func (m *Manager) ListWithin(timeout time.Duration) ([]Session, error) {
 	}
 	out, err := m.runWithin(timeout, "", m.Env, "list")
 	if err != nil {
-		return nil, failure("unavailable", "zmx list failed: %s", describe(err, out))
+		return nil, failure("unavailable", "%s list failed: %s", sessionTool, describe(err, out))
 	}
 	return Parse(string(out)), nil
 }
@@ -467,7 +312,7 @@ func (m *Manager) kill(tile string, want map[string]string, merged []string, gon
 		}
 	}
 	if out, err := m.run("", m.Env, "kill", name); err != nil {
-		return false, failure("unavailable", "zmx couldn't end %s: %s", name, describe(err, out))
+		return false, failure("unavailable", "%s couldn't end %s: %s", sessionTool, name, describe(err, out))
 	}
 	m.removeLog(name)
 	return true, nil
@@ -556,20 +401,16 @@ func (m *Manager) runInput(timeout time.Duration, dir string, env []string, inpu
 	defer cancel()
 	cmd := exec.CommandContext(ctx, m.Zmx, args...)
 	cmd.Dir = dir
-	if input != nil {
-		cmd.Stdin = input
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	}
-	// The last of a duplicated variable wins (exec.Cmd.Env).
-	cmd.Env = append(env[:len(env):len(env)], "ZMX_DIR="+m.Dir)
+	configureCmd(cmd, input)
+	cmd.Env = setEnvEntry(env, "ZMX_DIR", m.Dir, envCaseInsensitive)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	// The session's daemon inherits zmx's stdout and stderr: waiting for EOF on them would wait
+	// The session's daemon inherits stdout and stderr: waiting for EOF on them would wait
 	// for the session to end.
 	cmd.WaitDelay = time.Second
 	err := cmd.Run()
-	if errors.Is(err, exec.ErrWaitDelay) {
+	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil {
 		err = nil
 	}
 	return out.Bytes(), err
@@ -592,6 +433,7 @@ var builtin = map[string]bool{"name": true, "pid": true, "clients": true, "creat
 func Parse(output string) []Session {
 	var sessions []Session
 	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		fields := strings.Split(strings.TrimLeft(line, " *→"), "\t")
 		name, ok := strings.CutPrefix(fields[0], "name=")
 		if !ok || !strings.HasPrefix(name, Prefix) {
@@ -643,14 +485,33 @@ func labelArg(labels map[string]string) (string, error) {
 // except that `extra`'s PATH goes before base's: a hosted tile puts easl's bin first, as the
 // Mac's tiles do before the app's PATH.
 func environ(base []string, extra map[string]string, unset []string) []string {
+	return mergeEnviron(base, extra, unset, envCaseInsensitive, string(os.PathListSeparator))
+}
+
+func mergeEnviron(base []string, extra map[string]string, unset []string, caseInsensitive bool, pathSep string) []string {
+	norm := func(k string) string {
+		if caseInsensitive {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	replaced := make(map[string]bool, len(extra))
+	for key := range extra {
+		replaced[norm(key)] = true
+	}
+	unsetNorm := make([]string, len(unset))
+	for i, prefix := range unset {
+		unsetNorm[i] = norm(prefix)
+	}
 	out := make([]string, 0, len(base)+len(extra))
 	basePath := ""
 	for _, kv := range base {
 		key, value, _ := strings.Cut(kv, "=")
-		if key == "PATH" {
+		nk := norm(key)
+		if nk == "PATH" {
 			basePath = value
 		}
-		if _, replaced := extra[key]; !replaced && !slices.ContainsFunc(unset, func(prefix string) bool { return strings.HasPrefix(key, prefix) }) {
+		if !replaced[nk] && !slices.ContainsFunc(unsetNorm, func(prefix string) bool { return strings.HasPrefix(nk, prefix) }) {
 			out = append(out, kv)
 		}
 	}
@@ -661,12 +522,45 @@ func environ(base []string, extra map[string]string, unset []string) []string {
 	sort.Strings(keys)
 	for _, key := range keys {
 		value := extra[key]
-		if key == "PATH" && basePath != "" && value != "" {
-			value += ":" + basePath
+		if norm(key) == "PATH" && basePath != "" && value != "" {
+			value += pathSep + basePath
 		}
 		out = append(out, key+"="+value)
 	}
 	return out
+}
+
+func setEnvEntry(env []string, name, value string, caseInsensitive bool) []string {
+	if !caseInsensitive {
+		return append(env[:len(env):len(env)], name+"="+value)
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(key, name) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, name+"="+value)
+}
+
+func matchProgram(argv0, program string, windows bool) bool {
+	if !windows {
+		return filepath.Base(argv0) == program
+	}
+	base := argv0
+	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+		base = base[i+1:]
+	}
+	lower := strings.ToLower(base)
+	for _, ext := range []string{".exe", ".cmd", ".bat", ".com"} {
+		if strings.HasSuffix(lower, ext) {
+			lower = strings.TrimSuffix(lower, ext)
+			break
+		}
+	}
+	return lower == strings.ToLower(program)
 }
 
 // Quote is argv as one POSIX shell word list (ShellWords.quote).

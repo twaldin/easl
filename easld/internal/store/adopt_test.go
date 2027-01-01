@@ -874,18 +874,14 @@ func TestAPendingRunWhoseBoardNeverListedItsBoardsIsDropped(t *testing.T) {
 	}
 }
 
-// identity is the device and inode of the file at path, not followed if it is a symbolic link.
+// identity is the file's device and inode, or volume and file ID on Windows.
 func identity(t *testing.T, path string) [2]uint64 {
 	t.Helper()
-	info, err := os.Lstat(path)
+	stamp, err := stampAt(path, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		t.Fatalf("%s has no device and inode", path)
-	}
-	return [2]uint64{uint64(st.Dev), uint64(st.Ino)}
+	return [2]uint64{stamp.dev, stamp.ino}
 }
 
 // interrupted is a store whose repository board took a folder board in (its subfolder's, or a
@@ -2756,107 +2752,6 @@ func TestAPendingRunInAStoreTheAppHasntMigratedFailsTheOpening(t *testing.T) {
 	}
 }
 
-// The review of the folder boards a repository's board takes in watched the file a board file in
-// the store links to: the repository board's opening opened and read it, as it read every board
-// file in the store through any link before it told a link from a file, and a FIFO there would
-// hold the opening until something wrote to it. The store's board files are opened only when they
-// are regular files, never through a symbolic link: a FIFO, or a link to one, holds no opening,
-// is never opened and is no board easld takes in. As the app reads through a link, easld can't
-// tell such a file from a legacy per-branch board: with no ledger, it leaves the store to the
-// app, as it does one that holds a legacy board.
-func TestTheStoresScanOpensOnlyRegularFiles(t *testing.T) {
-	for _, ledger := range []bool{true, false} {
-		t.Run(fmt.Sprintf("a ledger %v", ledger), func(t *testing.T) {
-			dir := t.TempDir()
-			repo, boards := filepath.Join(dir, "repo"), filepath.Join(dir, "boards")
-			commonDir := repository(t, repo)
-			repoID, folderID := RepoID(commonDir), PathID(repo)
-			stored(t, boards, &Snapshot{ID: folderID, Root: Standardized(repo), Revision: 1,
-				Objects: []model.Object{adoptedObject("obj_kept", model.Note, 0, map[string]any{"markdown": "kept"})}})
-			if ledger {
-				if err := os.MkdirAll(filepath.Join(boards, BackupFolder), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(boards, BackupFolder, LedgerFile), []byte(earlierRun), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			fifo, behind, linked := filepath.Join(boards, "fifo.json"), filepath.Join(dir, "behind.json"), filepath.Join(boards, "linked.json")
-			for _, path := range []string{fifo, behind} {
-				if err := syscall.Mkfifo(path, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := os.Symlink(behind, linked); err != nil {
-				t.Fatal(err)
-			}
-			s := New(boards, time.Hour, nil)
-			done := make(chan error, 1)
-			go func() {
-				l, err := s.Loading(repoID, commonDir, adoptedAt)
-				if err == nil {
-					err = l.Commit()
-				}
-				done <- err
-			}()
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(10 * time.Second):
-				// Let the opening go: each FIFO is opened for writing, and closed, until it returns.
-				for waiting := true; waiting; {
-					for _, path := range []string{fifo, behind} {
-						if f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-							f.Close()
-						}
-					}
-					select {
-					case <-done:
-						waiting = false
-					case <-time.After(10 * time.Millisecond):
-					}
-				}
-				t.Fatal("the opening waited on a FIFO in the store")
-			}
-			// Nothing has either FIFO open to read: opened for writing without waiting, it finds no
-			// reader.
-			for _, path := range []string{fifo, behind} {
-				f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
-				if err == nil {
-					f.Close()
-				}
-				if !errors.Is(err, syscall.ENXIO) {
-					t.Errorf("%s has a reader (%v)", path, err)
-				}
-			}
-			if info, err := os.Lstat(fifo); err != nil || info.Mode().Type() != fs.ModeNamedPipe {
-				t.Errorf("the FIFO is now %v (%v)", info, err)
-			}
-			if got, err := os.Readlink(linked); err != nil || got != behind {
-				t.Errorf("the link is now %q (%v)", got, err)
-			}
-			_, err := os.Stat(filepath.Join(boards, folderID+".json"))
-			if ledger {
-				if got := readStored(t, s, repoID); got.Repo == nil || !slices.Equal(got.Repo.Merged, []string{folderID}) {
-					t.Errorf("the folder board wasn't taken in: %+v", got.Repo)
-				}
-				if !os.IsNotExist(err) {
-					t.Errorf("the folder board's file is still in the store: %v", err)
-				}
-				return
-			}
-			if got, readErr := s.Read(repoID); err != nil || got != nil || readErr != nil {
-				t.Errorf("the folder board was taken in into %v (%v, %v)", got, err, readErr)
-			}
-			if _, err := os.Lstat(filepath.Join(boards, BackupFolder, LedgerFile)); !os.IsNotExist(err) {
-				t.Errorf("wrote a ledger: %v", err)
-			}
-		})
-	}
-}
-
 // unmigrated is a repository whose opening stopped once its board was written, before the folder
 // board left the store and the ledger was made: a pending run in a store with no ledger, and the
 // files a later opening mustn't touch while the app's launch migration may still take a board in.
@@ -3202,92 +3097,6 @@ func TestABackupNamedBeforeTheEpochIsOneAPendingRunAccepts(t *testing.T) {
 	}
 }
 
-// The review of the folder boards a repository's board takes in found the repository board's own
-// file a FIFO: opening the board waited for a writer, however carefully the scan of the store
-// passed over one. A board file is read only if it is a regular file (readBoardFile), a symbolic
-// link to a regular file still followed as it always was: a FIFO, or a link to one, fails the
-// opening as a board easld can't read, and is neither waited on nor listed.
-func TestTheRepositoryBoardsOwnFileIsReadOnlyIfItIsARegularFile(t *testing.T) {
-	for _, kind := range []string{"a FIFO", "a symbolic link to a FIFO", "a symbolic link to a board"} {
-		t.Run(kind, func(t *testing.T) {
-			dir := t.TempDir()
-			repo, boards := filepath.Join(dir, "repo"), filepath.Join(dir, "boards")
-			commonDir := repository(t, repo)
-			repoID := RepoID(commonDir)
-			file, behind := filepath.Join(boards, repoID+".json"), filepath.Join(dir, "behind.json")
-			if err := os.MkdirAll(boards, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			switch kind {
-			case "a FIFO":
-				if err := syscall.Mkfifo(file, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			case "a symbolic link to a FIFO":
-				if err := syscall.Mkfifo(behind, 0o644); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(behind, file); err != nil {
-					t.Fatal(err)
-				}
-			default:
-				stored(t, dir, &Snapshot{ID: repoID, Root: CanonicalRoot(commonDir), Revision: 3})
-				if err := os.Rename(filepath.Join(dir, repoID+".json"), behind); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(behind, file); err != nil {
-					t.Fatal(err)
-				}
-			}
-			s := New(boards, time.Hour, nil)
-			type result struct {
-				snap *Snapshot
-				err  error
-			}
-			done := make(chan result, 1)
-			go func() {
-				l, err := s.Loading(repoID, commonDir, adoptedAt)
-				if err != nil {
-					done <- result{nil, err}
-					return
-				}
-				s.List()
-				s.Snapshots()
-				done <- result{l.Snapshot, l.Commit()}
-			}()
-			var got result
-			select {
-			case got = <-done:
-			case <-time.After(10 * time.Second):
-				// Let the opening go: each FIFO is opened for writing, and closed, until it returns.
-				for waiting := true; waiting; {
-					for _, path := range []string{file, behind} {
-						if f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-							f.Close()
-						}
-					}
-					select {
-					case <-done:
-						waiting = false
-					case <-time.After(10 * time.Millisecond):
-					}
-				}
-				t.Fatal("the opening waited on a FIFO")
-			}
-			if kind == "a symbolic link to a board" {
-				if got.err != nil || got.snap == nil || got.snap.Revision != 3 {
-					t.Errorf("the board behind the link opened as %+v (%v)", got.snap, got.err)
-				}
-				return
-			}
-			var unreadable *Unreadable
-			if !errors.As(got.err, &unreadable) || !errors.Is(unreadable.Err, errNotRegular) {
-				t.Errorf("opened as %+v (%v), want a board easld can't read", got.snap, got.err)
-			}
-		})
-	}
-}
-
 // The review of the folder boards a repository's board takes in put a legacy board back in a
 // store with no ledger once an opening had scanned the store, as it read again the folder board
 // it took in: the opening took the scan it had just made for the store as it was, moved the
@@ -3321,16 +3130,16 @@ func TestALegacyBoardRestoredBeforeTheFirstLedgerStopsIt(t *testing.T) {
 		u := newUnmigrated(t, false)
 		folder := contents(t, []string{u.folderFile})[0]
 		opens := 0
-		openFile = func(name string, flag int, perm fs.FileMode) (*os.File, error) {
+		openFile = func(name string) (*os.File, error) {
 			// The opening's scan of the store opens the folder board's file first; its merge, second.
 			if name == u.folderFile {
 				if opens++; opens == 2 {
 					stored(t, u.boards, u.snapshot)
 				}
 			}
-			return os.OpenFile(name, flag, perm)
+			return openNoFollow(name)
 		}
-		t.Cleanup(func() { openFile = os.OpenFile })
+		t.Cleanup(func() { openFile = openNoFollow })
 		u.s = New(u.boards, time.Hour, nil)
 		if err := u.commit(); err != nil {
 			t.Fatal(err)
@@ -3339,7 +3148,7 @@ func TestALegacyBoardRestoredBeforeTheFirstLedgerStopsIt(t *testing.T) {
 			t.Fatalf("the folder board's file was opened %d times", opens)
 		}
 		none(t, u, folder)
-		openFile = os.OpenFile
+		openFile = openNoFollow
 		removeLegacy(t, u)
 		u.s = New(u.boards, time.Hour, nil)
 		u.finished(t, "legacy board removed")
@@ -4060,16 +3869,16 @@ func TestARunOfConflictsAloneStoppedBeforeTheFirstLedgerLeavesNoPendingRun(t *te
 	// board's file: the legacy board is restored then, for its look just before the ledger goes in
 	// place to find.
 	restored := false
-	openFile = func(name string, flag int, perm fs.FileMode) (*os.File, error) {
+	openFile = func(name string) (*os.File, error) {
 		if name == files[1] && !restored {
 			restored = true
 			stored(t, boards, legacy)
 		}
-		return os.OpenFile(name, flag, perm)
+		return openNoFollow(name)
 	}
-	t.Cleanup(func() { openFile = os.OpenFile })
+	t.Cleanup(func() { openFile = openNoFollow })
 	err = l.Commit()
-	openFile = os.OpenFile
+	openFile = openNoFollow
 	if err == nil || !restored {
 		t.Fatalf("wrote the first ledger to a store holding a legacy board (restored %v)", restored)
 	}

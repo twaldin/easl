@@ -28,12 +28,8 @@ func TestNoteAndCodeRangeReadsRefuseOutsidePaths(t *testing.T) {
 	}
 	write(t, board, "inside.rs", "visible line")
 	write(t, board, "nested/file.rs", "inside target")
-	if err := os.Symlink("nested/file.rs", filepath.Join(board, "alias.rs")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(board, "escape.rs")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, "nested/file.rs", filepath.Join(board, "alias.rs"))
+	testSymlink(t, outside, filepath.Join(board, "escape.rs"))
 	reading := LinkReading{Root: board, Board: board}
 	unbound := LinkReading{Root: board}.NoteExcerpt(ParseFenceInfo("rs file=inside.rs#L1"), nil)
 	if unbound.Status.Reason != pathRefused || len(unbound.Lines) != 0 || unbound.Range != nil {
@@ -97,9 +93,7 @@ func TestSwappedDirectoryCannotRedirectANoteRead(t *testing.T) {
 	if err := os.RemoveAll(pkg); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, pkg); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, outside, pkg)
 	data, err = readRegular(file, 0)
 	var se *SourceError
 	if err == nil || !errors.As(err, &se) || se.Kind != "refused" || strings.Contains(string(data), outsideMarker) {
@@ -123,16 +117,12 @@ func TestNotePolicyKeepsWorktreesPinsAndOverrides(t *testing.T) {
 	if err := os.Remove(filepath.Join(board, "inside.rs")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(secret, filepath.Join(board, "inside.rs")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, secret, filepath.Join(board, "inside.rs"))
 	pinned := LinkReading{Root: board, Board: board}.NoteExcerpt(ParseFenceInfo("rs file=inside.rs@"+sha+"#L1"), nil)
 	if !reflect.DeepEqual(pinned.Lines, []string{"board line"}) || pinned.Status.Kind != "exact" || strings.Contains(strings.Join(pinned.Lines, "\n"), outsideMarker) {
 		t.Fatalf("pinned blob %+v", pinned)
 	}
-	if err := os.Symlink(secret, filepath.Join(board, "escape.rs")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, secret, filepath.Join(board, "escape.rs"))
 	git(t, repo, "add", "board/escape.rs")
 	git(t, repo, "commit", "-q", "-m", "link")
 	linkSHA := git(t, repo, "rev-parse", "HEAD")
@@ -173,9 +163,7 @@ func TestNotePolicyKeepsWorktreesPinsAndOverrides(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(leaked, "inside.rs"), []byte(outsideMarker+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(leaked, filepath.Join(wt, "board")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, leaked, filepath.Join(wt, "board"))
 	escaped := LinkReading{Root: filepath.Join(wt, "board"), Board: board}.NoteExcerpt(ParseFenceInfo("rs file=inside.rs#L1"), nil)
 	if escaped.Status.Reason != pathRefused || strings.Contains(strings.Join(escaped.Lines, "\n"), outsideMarker) {
 		t.Fatalf("worktree symlink area %+v", escaped)

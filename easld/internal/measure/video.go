@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"net/url"
-	"os"
 	"strings"
 )
 
@@ -49,7 +48,7 @@ func BoardAssets(root string) func(path string) (string, bool) {
 			if err != nil || value.Opaque != "" || (value.Host != "" && value.Host != "localhost") {
 				return "", false
 			}
-			path = value.Path
+			path = fileURLPath(value.Path)
 		}
 		source, err := authorizeNoteFile(context.Background(), path, nil, root, areas, true)
 		return source.path, err == nil
@@ -61,11 +60,10 @@ func VideoNaturalSize(path, root string) (float64, float64, error) {
 	if !ok {
 		return 0, 0, &Failure{"invalid_params", "video path refused"}
 	}
-	fd, err := openNoFollow(source)
+	file, err := openNoFollow(source)
 	if err != nil {
 		return 0, 0, &Failure{"not_found", "no readable video at " + path}
 	}
-	file := os.NewFile(uintptr(fd), source)
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {

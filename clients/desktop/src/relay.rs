@@ -48,6 +48,18 @@ const SSH_OPTIONS: [&str; 8] = [
     "-o",
     "ServerAliveCountMax=3",
 ];
+/// Extra options for an explicit SSH subsystem relay: never inherit port/agent/X11 forwardings or
+/// fail against a host entry in ssh_config that sets an interactive `RemoteCommand`.
+const SUBSYSTEM_SSH_OPTIONS: [&str; 8] = [
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "ForwardX11=no",
+    "-o",
+    "RemoteCommand=none",
+];
 /// Finds the regular file `$2`, resolved against the root `$1` that it must be inside, as `$file`.
 #[cfg(feature = "viewer")]
 const CONFINED_FILE: &str = r#"root=$(cd -P -- "$1" && pwd -P) || exit 3
@@ -119,10 +131,23 @@ const STDERR_TAIL: usize = 4096;
 pub struct Relay {
     program: String,
     args: Vec<String>,
-    ssh_endpoint: Option<(String, String)>,
+    endpoint: Endpoint,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Endpoint {
+    Custom,
+    Ssh { target: String, socket: String },
+    SshSubsystem { target: String, name: String },
+    #[cfg(windows)]
+    Local,
 }
 
 impl Relay {
+    /// Default OpenSSH subsystem name for an `easld --relay` host (for example a native Windows
+    /// OpenSSH server registering `Subsystem easl <path-to-easld.exe> --relay`).
+    pub const SSH_SUBSYSTEM: &str = "easl";
+
     /// `program` (normally `ssh`, found on `PATH`) relaying `target`'s socket over its stdio.
     /// Without `host_socket`, the socket is the host's `~/.local/state/easl/easl.sock`; a `~/`
     /// prefix is the remote `$HOME`.
@@ -136,16 +161,73 @@ impl Relay {
         Ok(Self {
             program: program.to_owned(),
             args,
-            ssh_endpoint: Some((target.to_owned(), host_socket.to_owned())),
+            endpoint: Endpoint::Ssh { target: target.into(), socket: host_socket.into() },
         })
     }
 
-    /// Only an explicit `--ssh` link carries a trusted board endpoint. An arbitrary relay's
-    /// command line cannot tell the desktop where to look for that board's terminals.
+    /// `program` (normally `ssh`, found on `PATH`) invoking an explicit OpenSSH `subsystem`
+    /// (default [`Self::SSH_SUBSYSTEM`], `"easl"`) on `target` over stdio.
+    ///
+    /// This sends no remote shell command, so it works on Windows OpenSSH servers regardless of
+    /// whether the host shell is `cmd.exe` or PowerShell. [`Self::ssh_endpoint`] stays `None` so
+    /// POSIX `/bin/sh` helpers are never run against it.
+    pub fn ssh_subsystem(
+        program: &str,
+        target: &str,
+        subsystem: Option<&str>,
+    ) -> Result<Self, String> {
+        check_target(target, false)?;
+        let subsystem = subsystem.unwrap_or(Self::SSH_SUBSYSTEM);
+        check_subsystem(subsystem)?;
+        let mut args = vec!["-T".to_owned(), "-s".to_owned()];
+        args.extend(SSH_OPTIONS.map(str::to_owned));
+        args.extend(SUBSYSTEM_SSH_OPTIONS.map(str::to_owned));
+        args.extend(["--", target, subsystem].map(str::to_owned));
+        Ok(Self {
+            program: program.to_owned(),
+            args,
+            endpoint: Endpoint::SshSubsystem { target: target.into(), name: subsystem.into() },
+        })
+    }
+
+    /// Access this computer's socket through the native easld permission checks.
+    #[cfg(windows)]
+    pub fn local(program: &std::path::Path, socket: &std::path::Path) -> Result<Self, String> {
+        if !program.is_absolute() || !socket.is_absolute() {
+            return Err("Local easld and its socket must have absolute paths.".into());
+        }
+        let program = program.to_str().ok_or("The path to easld is not valid Unicode.")?;
+        let socket = socket.to_str().ok_or("The local socket path is not valid Unicode.")?;
+        Ok(Self {
+            program: program.into(),
+            args: vec!["--relay".into(), "--socket".into(), socket.into()],
+            endpoint: Endpoint::Local,
+        })
+    }
+
+    /// An arbitrary relay's command line never authorizes local terminal access.
+    #[cfg(windows)]
+    pub fn local_socket(&self) -> Option<&std::path::Path> {
+        match self.endpoint {
+            Endpoint::Local => self.args.last().map(std::path::Path::new),
+            _ => None,
+        }
+    }
+
+    /// Only an explicit `--ssh` link carries a POSIX SSH endpoint.
     pub fn ssh_endpoint(&self) -> Option<(&str, &str)> {
-        self.ssh_endpoint
-            .as_ref()
-            .map(|(target, socket)| (target.as_str(), socket.as_str()))
+        match &self.endpoint {
+            Endpoint::Ssh { target, socket } => Some((target, socket)),
+            _ => None,
+        }
+    }
+
+    /// Target and subsystem name for a relay created by [`Self::ssh_subsystem`].
+    pub fn ssh_subsystem_endpoint(&self) -> Option<(&str, &str)> {
+        match &self.endpoint {
+            Endpoint::SshSubsystem { target, name } => Some((target, name)),
+            _ => None,
+        }
     }
 
     /// The same SSH link running a script that writes out the image `path` under the board's
@@ -162,7 +244,7 @@ impl Relay {
         let target = self.args.iter().position(|arg| arg == "--")? + 1;
         let mut args = self.args[..=target].to_vec();
         args.push(command);
-        Some(Self { program: self.program.clone(), args, ssh_endpoint: None })
+        Some(Self { program: self.program.clone(), args, endpoint: Endpoint::Custom })
     }
 
     /// The same SSH link leading `port` of this machine's loopback to the host's. Its command says on which
@@ -196,7 +278,7 @@ impl Relay {
     #[cfg(all(unix, feature = "viewer"))]
     pub(super) fn local_script(script: &str, args: &[&str]) -> Self {
         let args = ["-c", script, "easl"].iter().chain(args).map(|arg| (*arg).to_owned()).collect();
-        Self { program: "/bin/sh".into(), args, ssh_endpoint: None }
+        Self { program: "/bin/sh".into(), args, endpoint: Endpoint::Custom }
     }
 
     /// `word` as one word of a POSIX shell command.
@@ -254,7 +336,7 @@ impl Relay {
         Ok(Self {
             program,
             args: words.collect(),
-            ssh_endpoint: None,
+            endpoint: Endpoint::Custom,
         })
     }
 
@@ -288,9 +370,15 @@ impl Relay {
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args);
         let (child, scope) = Scope::spawn(command).map_err(io_error("start relay"))?;
+        #[cfg(windows)]
+        let local = self.local_socket().is_some();
+        #[cfg(not(windows))]
+        let local = false;
         let mut running = RunningRelay {
             process: Some((child, scope)),
             terminated: None,
+            #[cfg(windows)]
+            local,
         };
         let child = &mut running.process.as_mut().unwrap().0;
         let pipe = Pipe {
@@ -302,15 +390,11 @@ impl Relay {
         let stop = async {
             // Its stdin closes with the pipe when `follow` returns.
             let result = follow(pipe).await;
-            // A failed link gives a relay that ended it the time to exit and say why; one the
-            // viewer left ends now.
-            let exited = if result.is_err() {
+            // A failed link gives the relay time to say why. Local easld relays also get time
+            // to exit on stdin EOF after a successful call or a window close.
+            let exited = if local || result.is_err() {
                 let (child, scope) = running.process.as_mut().unwrap();
-                future::or(async { scope.exited(child).await.is_ok() }, async {
-                    Timer::after(GRACE).await;
-                    false
-                })
-                .await
+                wait_for_exit(child, scope).await
             } else {
                 false
             };
@@ -366,6 +450,16 @@ fn spawn_with_output(command: std::process::Command, stdin: Stdio) -> io::Result
 pub struct RunningRelay {
     process: Option<(Child, Scope)>,
     terminated: Option<io::Result<()>>,
+    #[cfg(windows)]
+    local: bool,
+}
+
+async fn wait_for_exit(child: &mut Child, scope: &Scope) -> bool {
+    future::or(async { scope.exited(child).await.is_ok() }, async {
+        Timer::after(GRACE).await;
+        false
+    })
+    .await
 }
 
 impl RunningRelay {
@@ -404,7 +498,13 @@ impl Drop for RunningRelay {
     fn drop(&mut self) {
         if let Some((mut child, mut scope)) = self.process.take() {
             let mut terminated = self.terminated.take();
+            #[cfg(windows)]
+            let local = self.local;
             smol::spawn(async move {
+                #[cfg(windows)]
+                if local {
+                    wait_for_exit(&mut child, &scope).await;
+                }
                 let _ = reap(&mut child, &mut scope, &mut terminated).await;
             })
             .detach();
@@ -574,6 +674,32 @@ fn check_target(target: &str, allow_scope: bool) -> Result<(), String> {
     if host.starts_with('-') {
         return Err(format!(
             "ssh target {target} has a host part starting with -"
+        ));
+    }
+    Ok(())
+}
+
+/// An OpenSSH subsystem name is a single token (RFC 4254 §6.5), never an option or shell command.
+fn check_subsystem(subsystem: &str) -> Result<(), String> {
+    if subsystem.is_empty() {
+        return Err("ssh subsystem is empty".into());
+    }
+    if subsystem.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "ssh subsystem {subsystem:?} isn't one name: a subsystem name has no spaces"
+        ));
+    }
+    if subsystem.starts_with('-') {
+        return Err(format!(
+            "ssh subsystem {subsystem} starts with -, which ssh could take for an option"
+        ));
+    }
+    if !subsystem
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._@-".contains(&b))
+    {
+        return Err(format!(
+            "ssh subsystem {subsystem:?} contains unsupported characters: use letters, digits, ., _, - or @"
         ));
     }
     Ok(())
@@ -1032,6 +1158,97 @@ mod tests {
         ] {
             let error = Relay::command(line).unwrap_err();
             assert!(error.contains(problem), "{line:?}: {error}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_native_constructor_authorizes_a_local_socket() {
+        use std::path::Path;
+
+        let program = Path::new(r"C:\Program Files\Easl\easld.exe");
+        let socket = Path::new(r"C:\Board Home\easl.sock");
+        let relay = Relay::local(program, socket).unwrap();
+        let custom = Relay::command(r"'C:\Program Files\Easl\easld.exe' --relay --socket 'C:\Board Home\easl.sock'").unwrap();
+        assert_eq!(relay.program(), custom.program());
+        assert_eq!(relay.args(), custom.args());
+        assert_eq!(relay.local_socket(), Some(socket));
+        assert_eq!(custom.local_socket(), None);
+        assert_eq!(relay.ssh_endpoint(), None);
+        assert!(Relay::local(program, Path::new(r"C:easl.sock")).is_err());
+    }
+
+    #[test]
+    fn ssh_subsystem_uses_the_default_easl_subsystem_and_leaves_posix_endpoint_none() {
+        let relay = Relay::ssh_subsystem("ssh", "tim@winbox", None).unwrap();
+        assert_eq!(relay.program(), "ssh");
+        assert_eq!(
+            relay.args(),
+            [
+                "-T",
+                "-s",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ServerAliveInterval=10",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "ForwardAgent=no",
+                "-o",
+                "ForwardX11=no",
+                "-o",
+                "RemoteCommand=none",
+                "--",
+                "tim@winbox",
+                "easl",
+            ]
+        );
+        assert_eq!(relay.ssh_endpoint(), None);
+        assert_eq!(relay.ssh_subsystem_endpoint(), Some(("tim@winbox", "easl")));
+        #[cfg(feature = "viewer")]
+        {
+            assert_eq!(relay.running("uname -n".into()), None);
+            assert_eq!(relay.image_file("C:/repo", "a.png"), None);
+            assert_eq!(relay.forwarding(3000), None);
+        }
+
+        for name in ["easl-dev", "easl_v2.1", "easl@local"] {
+            let custom = Relay::ssh_subsystem("ssh", "winbox", Some(name)).unwrap();
+            assert_eq!(custom.args().last().map(String::as_str), Some(name));
+            assert_eq!(custom.ssh_subsystem_endpoint(), Some(("winbox", name)));
+            assert_eq!(custom.ssh_endpoint(), None);
+        }
+    }
+
+    #[test]
+    fn ssh_subsystem_refuses_invalid_targets_and_subsystem_names() {
+        for (target, problem) in [
+            ("", "empty"),
+            ("-oProxyCommand=id", "starts with -"),
+            ("winbox;id", "metacharacters"),
+            ("ssh://winbox", "URI"),
+        ] {
+            let error = Relay::ssh_subsystem("ssh", target, None).unwrap_err();
+            assert!(error.contains(problem), "{target:?}: {error}");
+        }
+        for (subsystem, problem) in [
+            ("", "empty"),
+            ("-s", "starts with -"),
+            ("easl --home C:/x", "no spaces"),
+            ("easl\nid", "no spaces"),
+            ("easl\0", "no spaces"),
+            ("easl;id", "unsupported characters"),
+            ("easl/sub", "unsupported characters"),
+            (r"C:\easl.exe", "unsupported characters"),
+            ("easl:1", "unsupported characters"),
+        ] {
+            let error = Relay::ssh_subsystem("ssh", "winbox", Some(subsystem)).unwrap_err();
+            assert!(error.contains(problem), "{subsystem:?}: {error}");
         }
     }
 

@@ -1457,8 +1457,8 @@ func fifo(t *testing.T, path string) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(path, 0o600); err != nil {
-		t.Fatal(err)
+	if !createTestFIFO(t, path) {
+		t.Skip("requires a Unix FIFO")
 	}
 }
 

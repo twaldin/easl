@@ -1,6 +1,26 @@
 # Windows host
 
-Status: proposed, not started. This is a plan for running `easld` natively on Windows, so that **This Computer** works there without WSL or another machine. Line-level facts are from `16d07bd` (0.3.6).
+The Windows ZIP includes native board hosting through **This Computer**, local ConPTY terminals, and a board-only OpenSSH subsystem. The design notes from `16d07bd` (0.3.6) start at [Result](#result).
+
+## Supported Windows host and OpenSSH subsystem setup
+
+Use binaries from a tested `easl-desktop-windows-x64.zip` archive extracted into a space-free directory such as `C:\Easl`, keeping `easl-desktop.exe`, `easl-desktop-launcher.exe`, `easld.exe`, and `easl-session.exe` side by side.
+
+1. Run `easld.exe --own-terminals` under your own Windows user account. By default it listens on `%LOCALAPPDATA%\easl\easl.sock` inside a private user-owned directory. Never expose the raw board socket publicly or bridge it over unauthenticated TCP.
+2. In your existing private Windows OpenSSH server (`C:\ProgramData\ssh\sshd_config`), register the subsystem with a space-free executable path (Win32-OpenSSH splits `Subsystem` entries on whitespace) and restart `sshd`:
+
+   ```text
+   Subsystem easl C:/Easl/easld.exe --relay
+   ```
+
+   Use key-based authentication for the same Windows account that runs `easld.exe`. `easld.exe --relay` enforces same-user ownership and a private DACL on the socket directory before connecting.
+3. In Easl Desktop, connect via **Choose a Machine ▸ SSH Subsystem** with `user@host` and subsystem `easl` (the default when left blank).
+
+Current limitations and pending integration:
+
+- Remote connections over **SSH Subsystem** serve boards only; Windows-native remote terminals over SSH are not supported.
+- No Windows installer (MSI/NSIS), Authenticode signing, or Windows service integration is included.
+- Windows `easl` CLI and agent hooks, and live browser and HTML tiles, are not included.
 
 ## Result
 

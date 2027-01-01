@@ -15,12 +15,8 @@ func TestAnchorRefusalUsesPolicyNotSourceAvailability(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "directory.rs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("../outside.rs", filepath.Join(root, "escape.rs")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("inside.rs", filepath.Join(root, "alias.rs")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, "../outside.rs", filepath.Join(root, "escape.rs"))
+	testSymlink(t, "inside.rs", filepath.Join(root, "alias.rs"))
 	reading := LinkReading{Root: root, Board: root}
 	for _, test := range []struct {
 		info string
@@ -47,9 +43,7 @@ func TestAnchorRefusalKeepsPinsWorktreesAndOverrides(t *testing.T) {
 	parent, repo, board := gitBoard(t)
 	write(t, board, "inside.rs", "board anchor")
 	write(t, repo, "outside.rs", "outside anchor")
-	if err := os.Symlink("../outside.rs", filepath.Join(board, "blob-link.rs")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, "../outside.rs", filepath.Join(board, "blob-link.rs"))
 	git(t, repo, "add", ".")
 	git(t, repo, "commit", "-q", "-m", "sources")
 	git(t, repo, "branch", "objects")
@@ -74,9 +68,7 @@ func TestAnchorRefusalKeepsPinsWorktreesAndOverrides(t *testing.T) {
 	if err := os.Remove(filepath.Join(board, "inside.rs")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("../outside.rs", filepath.Join(board, "inside.rs")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, "../outside.rs", filepath.Join(board, "inside.rs"))
 	reading := LinkReading{Root: board, Board: board}
 	if reading.RefusesFence(ParseFenceInfo("rs file=inside.rs@HEAD#L1 anchor=allowed")) {
 		t.Fatal("a live symlink overrode an allowed pinned regular blob")
@@ -94,9 +86,7 @@ func TestAnchorRefusalKeepsPinsWorktreesAndOverrides(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(wt, "board")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(escape, filepath.Join(wt, "board")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, escape, filepath.Join(wt, "board"))
 	if !ReadingFor(t.Context(), map[string]any{"ref": "feature"}, board).RefusesFence(ParseFenceInfo("rs file=inside.rs#L1 anchor=legacy")) {
 		t.Fatal("an escaped worktree source root was authorized")
 	}

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"syscall"
 )
 
 // MaxReadBytes is the most of a file ReadRegular reads.
@@ -17,10 +16,9 @@ var ErrNotRegular = errors.New("not a regular file")
 // ErrTooLarge: the file holds more than MaxReadBytes.
 var ErrTooLarge = errors.New("file too large")
 
-// OpenRegular opens file to read when it is a regular file. The open never blocks (O_NONBLOCK, so
-// a FIFO without a writer opens at once and is refused) and never takes a controlling terminal.
+// OpenRegular opens a regular file for reading without blocking on a FIFO or opening a terminal.
 func OpenRegular(file string) (*os.File, error) {
-	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+	f, err := openLocalFile(file)
 	if err != nil {
 		return nil, err
 	}

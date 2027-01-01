@@ -314,7 +314,7 @@ func changesPathspec(top, absolute string) (string, error) {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", &ChangesPreviewError{api.CodeRefused, fmt.Sprintf("%q is outside the repository", absolute)}
 	}
-	return rel, nil
+	return filepath.ToSlash(rel), nil
 }
 
 func changesPathspecs(raw any, dir, top string) ([]string, error) {
@@ -423,7 +423,7 @@ func changesHeaderPath(raw []byte, prefix string) string {
 	if !ok || !utf8.ValidString(name) || refusedInput(name) || !filepath.IsLocal(name) {
 		return ""
 	}
-	return filepath.Clean(name)
+	return filepath.ToSlash(filepath.Clean(name))
 }
 
 func (p *changesPatch) path() string {

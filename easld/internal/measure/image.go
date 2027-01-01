@@ -42,10 +42,10 @@ func (e *NeedsApp) Error() string { return e.What + " is measured by the app" }
 // absolute, `~/…`, or a file:// URL).
 func ImageFile(path, root string) string {
 	if u, err := url.Parse(path); err == nil && u.Scheme == "file" && !strings.ContainsAny(path, " \t\n") {
-		return StandardPath(u.Path)
+		return StandardPath(fileURLPath(u.Path))
 	}
 	expanded := ExpandTilde(path)
-	if strings.HasPrefix(expanded, "/") {
+	if filepath.IsAbs(expanded) {
 		return StandardPath(expanded)
 	}
 	return StandardPath(filepath.Join(root, path))

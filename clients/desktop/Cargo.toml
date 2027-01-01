@@ -2,7 +2,7 @@
 
 [package]
 name = "easl-desktop"
-version = "0.3.15"
+version = "0.3.16"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT"
@@ -10,11 +10,17 @@ publish = false
 
 [features]
 default = ["viewer"]
-viewer = ["dep:base64", "dep:gpui", "dep:gpui_platform", "dep:gpui_wgpu", "dep:futures-channel", "dep:image", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:regex", "dep:rustix", "dep:semver", "dep:wayland-backend", "dep:wayland-client", "dep:wayland-protocols", "dep:zbus", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:portable-pty", "dep:vt100", "dep:windows", "dep:windows-registry"]
+session = ["dep:portable-pty", "dep:vt100"]
+viewer = ["session", "dep:base64", "dep:gpui", "dep:gpui_platform", "dep:gpui_wgpu", "dep:futures-channel", "dep:image", "dep:oxideav-h264", "dep:sha2", "dep:unicode-segmentation", "dep:x11rb", "dep:xkbcommon", "dep:raw-window-handle", "dep:regex", "dep:rustix", "dep:semver", "dep:wayland-backend", "dep:wayland-client", "dep:wayland-protocols", "dep:zbus", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:windows", "dep:windows-registry"]
 
 [[bin]]
 name = "easl-desktop"
 required-features = ["viewer"]
+
+[[bin]]
+name = "easl-session"
+path = "src/bin/easl-session/main.rs"
+required-features = ["session"]
 
 # Its own harness: the test binary is also the relay process its tests spawn, with clean stdio.
 [[test]]
@@ -49,8 +55,10 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
-    "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects",
-    "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects",
+    "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse",
 ] }
 windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_System_WinRT"], optional = true }
 windows-registry = { version = "0.6", optional = true }

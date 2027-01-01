@@ -17,9 +17,7 @@ func TestCodePreviewReadsLiveWorktreesAndPinnedBlobs(t *testing.T) {
 	write(t, repo, "outside.go", "outside")
 	long := strings.Repeat("x", codePreviewByteLimit+1)
 	write(t, board, "long.txt", long)
-	if err := os.Symlink("../outside.go", filepath.Join(board, "link.go")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, "../outside.go", filepath.Join(board, "link.go"))
 	git(t, repo, "add", ".")
 	git(t, repo, "commit", "-qm", "sources")
 	sha := git(t, repo, "rev-parse", "HEAD")
@@ -75,9 +73,7 @@ func TestCodePreviewPinnedRegularBlobDoesNotReadLiveSymlink(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("../outside.go", path); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, "../outside.go", path)
 	got, err := ReadCodePreview(t.Context(), map[string]any{"path": "a.go", "pinnedCommit": "HEAD"}, board, 0, 1)
 	if err != nil || !reflect.DeepEqual(got.Lines, []string{"safe"}) {
 		t.Fatalf("pin followed live symlink: %q, %v", got.Lines, err)

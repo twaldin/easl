@@ -5,20 +5,17 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"image"
 	"image/jpeg"
 	"image/png"
 	"io"
 	"math"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 
 	"golang.org/x/image/draw"
-	"golang.org/x/sys/unix"
 )
 
 const ImageFileLimit = 4 * 1024 * 1024
@@ -53,23 +50,22 @@ func BoardImagePreview(ctx context.Context, root, input string, maxPixels int) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	fd, err := openNoFollow(path)
+	f, err := openNoFollow(path)
 	if err != nil {
 		return nil, classifyOpenErr(err)
 	}
-	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var before, after unix.Stat_t
-	if unix.Fstat(fd, &before) != nil {
+	before, err := imageFileState(f)
+	if err != nil {
 		return nil, &SourceError{Kind: "unreadable"}
 	}
-	if before.Mode&unix.S_IFMT != unix.S_IFREG {
+	if !before.regular {
 		return nil, &SourceError{Kind: "noSuchFile"}
 	}
-	if before.Size > ImageFileLimit {
+	if before.size > ImageFileLimit {
 		return nil, &SourceError{Kind: "too_large"}
 	}
 	data, err := io.ReadAll(io.LimitReader(previewReader{ctx, f}, ImageFileLimit+1))
@@ -79,7 +75,8 @@ func BoardImagePreview(ctx context.Context, root, input string, maxPixels int) (
 	if err != nil {
 		return nil, &SourceError{Kind: "unreadable"}
 	}
-	if unix.Fstat(fd, &after) != nil || imageStamp(before) != imageStamp(after) {
+	after, err := imageFileState(f)
+	if err != nil || before != after {
 		return nil, &SourceError{Kind: "unreadable"}
 	}
 	if len(data) > ImageFileLimit {
@@ -87,7 +84,7 @@ func BoardImagePreview(ctx context.Context, root, input string, maxPixels int) (
 	}
 	preview, err := rasterPreview(ctx, data, maxPixels)
 	if preview != nil {
-		preview.Version = ImageVersion{Root: cleanAbs(root), Path: path, Stamp: imageStamp(after)}
+		preview.Version = ImageVersion{Root: cleanAbs(root), Path: path, Stamp: after.stamp()}
 	}
 	return preview, err
 }
@@ -104,8 +101,10 @@ func (r previewReader) Read(p []byte) (int, error) {
 	return r.src.Read(p)
 }
 
-func imageStamp(st unix.Stat_t) string {
-	return fmt.Sprintf("%d:%d:%d:%d:%d", st.Dev, st.Ino, st.Size, st.Mtim.Sec*1_000_000_000+st.Mtim.Nsec, st.Ctim.Sec*1_000_000_000+st.Ctim.Nsec)
+type imageState struct {
+	volume, idLow, idHigh   uint64
+	size, modified, changed int64
+	regular                 bool
 }
 
 func BoardImagePathRefused(root, input string) bool {
@@ -113,11 +112,11 @@ func BoardImagePathRefused(root, input string) bool {
 	if err == nil {
 		// Same no-follow open as BoardImagePreview, without reading the file: a dangling
 		// link or a loop is ELOOP (refused); a missing file is ENOENT (not refused).
-		fd, openErr := openNoFollow(path)
+		f, openErr := openNoFollow(path)
 		if openErr != nil {
 			err = classifyOpenErr(openErr)
 		} else {
-			unix.Close(fd)
+			f.Close()
 		}
 	}
 	var source *SourceError
@@ -131,14 +130,17 @@ func boardImagePath(ctx context.Context, root, input string) (string, error) {
 	}
 	if strings.HasPrefix(strings.ToLower(input), "file:") {
 		u, err := url.Parse(input)
-		if err != nil || !strings.EqualFold(u.Scheme, "file") || (u.Host != "" && u.Host != "localhost") || u.User != nil || !filepath.IsAbs(u.Path) {
+		if err != nil || !strings.EqualFold(u.Scheme, "file") || (u.Host != "" && u.Host != "localhost") || u.User != nil {
 			return refused()
 		}
-		input = u.Path
+		input = fileURLPath(u.Path)
+		if !filepath.IsAbs(input) {
+			return refused()
+		}
 	} else if boardImageRemoteURL.MatchString(input) {
 		return refused()
 	}
-	if strings.ContainsRune(input, 0) {
+	if strings.ContainsRune(input, 0) || !validFilePath(input) || !validFilePath(root) {
 		return refused()
 	}
 	root = cleanAbs(root)
@@ -146,11 +148,14 @@ func boardImagePath(ctx context.Context, root, input string) (string, error) {
 	if !filepath.IsAbs(requested) {
 		requested = filepath.Join(root, requested)
 	}
-	requested = filepath.Clean(requested)
+	requested = StandardPath(requested)
 	if requested == root || !pathInside(root, requested) {
 		return refused()
 	}
 	base := RealPath(root)
+	if !validFilePath(base) {
+		return refused()
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

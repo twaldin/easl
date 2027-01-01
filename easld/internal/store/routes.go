@@ -65,9 +65,3 @@ func writeRoutes(path string, data []byte) {
 		_ = replaceStaged(tmp, path)
 	}
 }
-
-// isFolder: path is a folder, not a symbolic link to one.
-func isFolder(path string) bool {
-	info, err := os.Lstat(path)
-	return err == nil && info.IsDir()
-}

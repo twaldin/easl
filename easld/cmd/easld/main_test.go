@@ -58,7 +58,11 @@ func start(t *testing.T, args ...string) (<-chan int, *syncBuffer) {
 // stop signals easld (this process) and waits for it to exit.
 func stop(t *testing.T, done <-chan int, sig syscall.Signal) int {
 	t.Helper()
-	if err := syscall.Kill(os.Getpid(), sig); err != nil {
+	process, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := process.Signal(sig); err != nil {
 		t.Fatal(err)
 	}
 	select {

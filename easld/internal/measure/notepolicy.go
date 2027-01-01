@@ -73,11 +73,11 @@ func (r LinkReading) RefusesFence(fence Fence) bool {
 		var file noteFileSource
 		file, err = authorizeNoteFile(context.Background(), path, fence.Commit, r.Root, areas, true)
 		if err == nil && file.blob == "" {
-			fd, openErr := openNoFollow(file.path)
+			f, openErr := openNoFollow(file.path)
 			if openErr != nil {
 				err = classifyOpenErr(openErr)
 			} else {
-				syscall.Close(fd)
+				f.Close()
 			}
 		}
 	}
@@ -229,7 +229,7 @@ func authorizeNoteFile(ctx context.Context, path string, commit *string, root st
 }
 
 func refusedInput(path string) bool {
-	return path == "" || strings.ContainsRune(path, 0) || strings.ContainsAny(path, "\n\r") || strings.HasPrefix(path, "~")
+	return path == "" || strings.ContainsAny(path, "\x00\n\r") || strings.HasPrefix(path, "~") || !validFilePath(path)
 }
 
 func authorizePinned(ctx context.Context, requested, commit string, area *boardArea) (noteFileSource, error) {
@@ -238,7 +238,7 @@ func authorizePinned(ctx context.Context, requested, commit string, area *boardA
 		return noteFileSource{}, &SourceError{Kind: "unknownCommit", Commit: commit}
 	}
 	rel := area.relative(requested)
-	if rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) || strings.ContainsAny(rel, "\n\r") {
+	if !filepath.IsLocal(rel) || strings.ContainsAny(rel, "\n\r") {
 		return noteFileSource{}, &SourceError{Kind: "refused"}
 	}
 	if rel == "." {
@@ -281,17 +281,21 @@ func (a boardArea) relative(path string) string {
 // boardAreas is HostFiles.boardAreas: the board root, plus that same subdirectory in each
 // registered worktree, and only when the counterpart resolves to that place.
 func boardAreas(boardRoot string) []boardArea {
-	lex := cleanAbs(boardRoot)
-	if lex == "" {
+	if boardRoot == "" || !validFilePath(boardRoot) {
 		return nil
 	}
-	areas := []boardArea{{Lex: lex, Real: RealPath(lex)}}
+	lex := cleanAbs(boardRoot)
+	real := RealPath(lex)
+	if !validFilePath(real) {
+		return nil
+	}
+	areas := []boardArea{{Lex: lex, Real: real}}
 	here := WorktreeContaining(areas[0].Real)
 	if here == nil {
 		return areas
 	}
 	place, err := filepath.Rel(RealPath(here.Toplevel), areas[0].Real)
-	if err != nil || place == ".." || strings.HasPrefix(place, "../") || filepath.IsAbs(place) {
+	if err != nil || !filepath.IsLocal(place) {
 		return areas
 	}
 	if place == "." {
@@ -299,7 +303,7 @@ func boardAreas(boardRoot string) []boardArea {
 	}
 	for _, w := range here.Siblings() {
 		entryReal := RealPath(w.Toplevel)
-		if entryReal == "" {
+		if entryReal == "" || !validFilePath(entryReal) {
 			continue
 		}
 		canonical := filepath.Join(entryReal, place)
@@ -378,27 +382,24 @@ func pathInside(dir, path string) bool {
 	if dir == "" || path == "" {
 		return false
 	}
-	if dir == "/" {
-		return strings.HasPrefix(path, "/")
-	}
-	return path == dir || strings.HasPrefix(path, dir+"/")
+	_, inside := relativeWithin(dir, path)
+	return path == dir || inside
 }
 
 // readRegular reads a regular file by opening each component from the filesystem root
 // without following symlinks. A directory replaced by a symlink after a realpath check
 // cannot redirect the read.
 func readRegular(path string, limit int64) ([]byte, error) {
-	fd, err := openNoFollow(path)
+	f, err := openNoFollow(path)
 	if err != nil {
 		return nil, classifyOpenErr(err)
 	}
-	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
-	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
+	info, err := f.Stat()
+	if err != nil {
 		return nil, &SourceError{Kind: "unreadable"}
 	}
-	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+	if !info.Mode().IsRegular() {
 		return nil, &SourceError{Kind: "noSuchFile"}
 	}
 	var reader io.Reader = f
@@ -413,7 +414,7 @@ func readRegular(path string, limit int64) ([]byte, error) {
 }
 
 func classifyOpenErr(err error) error {
-	if errors.Is(err, syscall.ENOENT) {
+	if errors.Is(err, os.ErrNotExist) {
 		return &SourceError{Kind: "noSuchFile"}
 	}
 	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {

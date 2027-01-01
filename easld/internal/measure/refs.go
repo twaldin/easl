@@ -163,7 +163,7 @@ func LiveRoot(ref, boardRoot string) (string, bool) {
 // URLFor is RefSource.url(for:): a relative path under Root, an absolute one in any worktree of
 // the repository at the same place under Toplevel.
 func (s *RefSource) URLFor(path string) string {
-	if !strings.HasPrefix(path, "/") {
+	if !filepath.IsAbs(path) {
 		return filepath.Join(s.Root, path)
 	}
 	abs := StandardPath(path)
@@ -181,7 +181,7 @@ func (s *RefSource) URLFor(path string) string {
 
 // Fence is RefSource.fence: fence read under this ref.
 func (s *RefSource) Fence(f Fence) Fence {
-	if f.Path != nil && strings.HasPrefix(*f.Path, "/") {
+	if f.Path != nil && filepath.IsAbs(*f.Path) {
 		f.Path = new(s.URLFor(*f.Path))
 	}
 	if f.Commit == nil || *f.Commit == "" {
@@ -271,7 +271,7 @@ func linkRoot(value, boardRoot string) string {
 	if value == "" {
 		return boardRoot
 	}
-	if strings.HasPrefix(value, "/") {
+	if filepath.IsAbs(value) {
 		return StandardPath(value)
 	}
 	return StandardPath(filepath.Join(boardRoot, value))

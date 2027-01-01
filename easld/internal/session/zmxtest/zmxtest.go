@@ -56,12 +56,6 @@ version)
 esac
 `
 
-// Install writes Script as `dir/zmx` and returns its path.
-func Install(dir string) (string, error) {
-	path := filepath.Join(dir, "zmx")
-	return path, os.WriteFile(path, []byte(Script), 0o755)
-}
-
 // Session is what the fake recorded of a session it started.
 type Session struct {
 	// Labels is `--labels` as given (`k=v` pairs, space-separated).
@@ -80,6 +74,7 @@ func Read(dir, name string) (Session, error) {
 	}
 	s := Session{Env: map[string]string{}}
 	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		key, value, _ := strings.Cut(line, "=")
 		switch key {
 		case "labels":
