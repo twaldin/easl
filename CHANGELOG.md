@@ -2,6 +2,12 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.17
+
+**Better**
+- Failed rows with explanations in the Work panel (such as "We told you, and it is not so") now wrap their title and detail at the default width so both can be read without opening the row.
+- Expanded Work panel rows keep their full title unwrapped even when focus moves to another row.
+
 ## desktop-v0.3.16
 
 **New**

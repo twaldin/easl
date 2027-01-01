@@ -228,6 +228,13 @@ fn color(state: WorkState) -> u32 {
     }
 }
 
+/// Whether a failed row carries a longer explanation that needs room for both its title and detail.
+fn explains_failure(row: &Row) -> bool {
+    row.item.state == WorkState::Failed
+        && row.item.detail.as_deref().is_some_and(|detail| !detail.trim().is_empty())
+        && (row.item.title.chars().count() > LONG || row.about.chars().count() > LONG)
+}
+
 /// Whether a row's mark says its `status` already.
 fn shown(state: WorkState, status: &str) -> bool {
     let words: &[&str] = match state {
@@ -1660,15 +1667,16 @@ impl Viewer {
         let needs = item.state == WorkState::NeedsYou;
         let quiet = matches!(item.state, WorkState::Done | WorkState::Idle) || pending.is_some();
         let picture = item.image.is_some() || item.video.is_some();
-        // What waits for its user, is there to be looked at, or tells of its work has room for it. Any other row is
-        // one line, unless that would cut a title inside an open row short.
+        // What waits for its user, is there to be looked at, explains a failure, or tells of its work has room for
+        // it. Any other row is one line, unless that would cut a title inside an open row short.
         let works = item.since.is_some() && matches!(item.state, WorkState::Working | WorkState::Waiting);
         let told = row.open || row.depth == 0 && (works || !item.facts.is_empty());
+        let explained = explains_failure(row);
         let long = row.depth > 0 && item.title.chars().count() > LONG;
-        let roomy = needs || picture || focused || told || long || refused.is_some();
+        let roomy = needs || picture || focused || told || explained || long || refused.is_some();
         let two = roomy && (!row.about.is_empty() || refused.is_some());
-        // The time is at the end of the last line, but beside the progress of a row that tells more.
-        let below = two && !told;
+        // The time is at the end of the last line, but beside the title of a row that tells more below.
+        let below = two && !told && !explained;
         // A press on a button moves no row: what its row waits for shows in the place of the time.
         let end = pending.map_or_else(|| row.time.clone(), |(_, label)| format!("{label}…").into());
         let end = || (!end.is_empty()).then(|| small(div(), chrome).flex_none().child(end.clone()));
@@ -1732,7 +1740,10 @@ impl Viewer {
                         .child(match refused {
                             Some(refused) => div().flex_1().min_w_0().truncate().text_color(rgb(ERROR)).child(refused.clone()),
                             None => div().flex_1().min_w_0()
-                                .when(!focused && !row.open, |about| about.truncate())
+                                .when(!focused && !row.open, |about| match explained {
+                                    true => about.line_clamp(4).text_ellipsis(),
+                                    false => about.truncate(),
+                                })
                                 .when(told && !quiet, |about| about.text_color(rgb(INK)))
                                 .child(row.about.clone()),
                         })
@@ -2393,5 +2404,55 @@ mod tests {
         assert!(!Viewer::ask_answered(&scene, "obj_cancelled"));
         assert!(!Viewer::ask_answered(&scene, "obj_open"));
         assert!(!Viewer::ask_answered(&scene, "obj_missing"));
+    }
+
+    #[test]
+    fn explains_failure_gives_room_to_corrections_without_widening_compact_tickets() {
+        let correction = WorkItem {
+            status: Some("not so".into()),
+            detail: Some("The linked page showed the Dec 30 baseline instead of the live profile.".into()),
+            project: Some("patron".into()),
+            ..item("told:patron/live-state", WorkState::Failed)
+        };
+        let short_title_correction = WorkItem {
+            title: "verified by a second model".into(),
+            status: Some("not so".into()),
+            detail: Some("Gemini built it and answered every judge turn while Grok returned errors.".into()),
+            project: Some("tstack".into()),
+            ..item("told:tstack/second-model", WorkState::Failed)
+        };
+        let compact_ticket = WorkItem {
+            title: "INFRA-3647".into(),
+            status: Some("conflicts".into()),
+            detail: Some("lindy#43807".into()),
+            ..item("ticket:INFRA-3647", WorkState::Failed)
+        };
+        let failed_without_detail = WorkItem {
+            title: "Quarterly access review that is well past thirty-two characters".into(),
+            status: Some("overdue".into()),
+            ..item("due:review", WorkState::Failed)
+        };
+        let built = build(
+            &[],
+            &host(vec![section("corrections", vec![
+                correction,
+                short_title_correction,
+                compact_ticket,
+                failed_without_detail,
+            ])]),
+            &WorkPanel::default(),
+            0,
+            |_| false,
+        );
+        let flags: Vec<_> = built.lines.iter().filter_map(|line| match line {
+            Line::Row(row) => Some((row.item.id.as_ref(), explains_failure(row))),
+            _ => None,
+        }).collect();
+        assert_eq!(flags, [
+            ("told:patron/live-state", true),
+            ("told:tstack/second-model", true),
+            ("ticket:INFRA-3647", false),
+            ("due:review", false),
+        ]);
     }
 }
