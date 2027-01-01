@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.19
+
+**Fixed**
+- After answering the last open question in the Work panel, the panel now scrolls directly to the **To look at** section and its selected result even across unmeasured rows below the viewport, so finished work is immediately visible and ready to open without manual scrolling.
+
 ## desktop-v0.3.18
 
 **Fixed**
