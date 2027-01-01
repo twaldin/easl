@@ -822,8 +822,8 @@ export default function canvas(pi: ExtensionAPI): void {
   }
 
   // omp's own `write agent://<name>` reaches only agents in this process. One it doesn't know is
-  // resolved through easl (a terminal's name, `name@board`, or tile id) and sent as a message;
-  // the result then says delivered, receipts included, so omp's card doesn't show a failure.
+  // resolved through easl (a terminal's name, `name@board`, or tile id); the result distinguishes
+  // queue acceptance from typing so omp's card doesn't imply the recipient read the message.
   // Every attempt at one write sends the same message id (`writeMessageId`), and easl queues an
   // id once: a prompt that timed out may still have been queued. A failure leaves the id in the
   // result's `details.easl.message` for a handler after this one that sends it another way. A
@@ -845,15 +845,15 @@ export default function canvas(pi: ExtensionAPI): void {
         throw error;
       });
       const address = sent.agent.address;
+      const queued = sent.delivery === "message";
       const message = (event.details as Details | undefined)?.message;
       const details = Array.isArray(message?.receipts)
-        ? { ...(event.details as Details), message: { ...message, receipts: message.receipts.map((receipt: Details) => ({ to: receipt.to, outcome: "injected" })) } }
+        ? { ...(event.details as Details), message: { ...message, receipts: message.receipts.map((receipt: Details) => ({ to: receipt.to, outcome: queued ? "queued" : "injected" })) } }
         : event.details;
-      const how =
-        sent.delivery === "message"
-          ? `It arrives as a message from you; replies come back as messages from ${address}.`
-          : `Its agent takes no messages, so the text was typed into its terminal.`;
-      return { isError: false, details, content: [{ type: "text", text: `Delivered to ${address}, an agent on an easl board. ${how}` }] };
+      const status = queued
+        ? `Queued for ${address} on Easl. Replies come back as messages from that address.`
+        : `Typed into ${address}'s terminal. Its agent does not accept peer messages.`;
+      return { isError: false, details, content: [{ type: "text", text: status }] };
     } catch (error) {
       const reason = error instanceof CanvasError ? `${error.code}: ${error.message}` : String(error);
       const details = { ...(event.details as Details | undefined), easl: { ...(event.details as Details | undefined)?.easl, message: id } };
