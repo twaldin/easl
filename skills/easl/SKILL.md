@@ -82,11 +82,8 @@ Treat a grill/decision round or an explainer map as task evidence. Give its tile
 Both are top-level create, update or upsert params. Never send both. Omission on update preserves the deadline.
 An upsert that creates (`created: true`) has no deadline unless you pass one. Use update-by-id for refreshes that must not recreate expired tiles.
 CLI `--expires 2h` means deletion after two hours on object calls. Repeated relative expiry writes renew the deadline, so renew only with useful content.
-`easl ask --expires 2h` is different: it closes an unanswered question, not deletes its tile.
-Questions are task evidence, including their answers. Set deletion later than the answer timeout and the expected time to read and record the answer.
-Post without `--wait` and extract the question ID with `jq -er '.object.id'`. Use it in `object.update --id "$question_id" --expires <deadline>`. Other IDs in the reply can refer to the asking terminal.
-Prefer `object.create` with a lifetime for task questions and browsers, then `easl ask wait <id>` or attach the browser tool by id.
-Convenience creators such as `easl ask`, the browser tool and `easl browser open` can omit deletion lifetimes. Set your own new tile's deadline as soon as its id is available. Never start `ask --wait` before setting that deadline.
+`easl ask --expires 2h --expiresIn 1d` closes an unanswered question after two hours and deletes the tile after one day. Set deletion later than the answer timeout and the expected time to read and record the answer, also when you use `--wait`.
+Create browser tiles with a lifetime using `object.create` and attach the browser tool by id. If you use the browser tool or `easl browser open` to create one, set its deletion deadline as soon as its id is available.
 Never pass CLI `--keep` or API `keep` unless the user asked to keep that question. Answered or cancelled questions archive themselves.
 Cancel a question the moment it becomes moot.
 

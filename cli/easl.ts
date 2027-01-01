@@ -67,7 +67,7 @@ const SPAWN_TIMEOUT_MS = 120_000;
 const SPAWN_RETRY_MS = 1000;
 
 const ASK_FORMS = [
-  'easl ask "question" --option id=label[:why] ... [--recommend id] [--correct id] [--confidence] [--context obj_…|url|path[:a[-b]]] ... [--asker name[@host]] [--expires 30m|2h|1d|45s|ISO] [--keep] [--board brd_…] [--wait]',
+  'easl ask "question" --option id=label[:why] ... [--recommend id] [--correct id] [--confidence] [--context obj_…|url|path[:a[-b]]] ... [--asker name[@host]] [--expires 30m|2h|1d|45s|ISO] [--expiresIn 1d] [--keep] [--board brd_…] [--wait]',
   "easl ask --json '{...}' | --json @file | --json @-   (question, options, recommended, correct, askConfidence, … as props; the flags add to them)",
   "easl ask list [--open] [--board brd_…]",
   "easl ask get <id> | cancel <id> | wait <id>",
@@ -78,6 +78,7 @@ const ASK_HELP = [
   "--correct names the right option: the closed tile shows ✓ or ✗ and the right option's why, and the answer says whether the pick was right. --confidence adds a confidence slider to the tile; the answer then carries 0–1 (or none, when the user skips it).",
   "--context points at what the question is about: an object id, a URL (https://…, mailto:…), or a path with :line or :start-end.",
   "--asker defaults to the asking terminal tile; outside a tile, to <user>@<short hostname>. --expires closes an unanswered question after 45s, 30m, 2h, 1d or at an ISO 8601 date-time.",
+  "--expiresIn sets when the tile is deleted, using a duration like 1d. It does not set the answer timeout.",
   "Without --wait, read the question ID with jq -er '.object.id'. Other IDs in the response can refer to the asking terminal.",
   "--wait blocks until the user answers: the answer {id, option, label, note, confidence, correct, at, by} prints as JSON, exit 0. Cancelled, expired or deleted: why on stderr, exit 2.",
   "`ask wait <id>` does the same for a question already posted; `ask cancel <id>` withdraws one; `ask list --open` lists the open ones.",
@@ -578,7 +579,7 @@ if (argv[0] === "metrics") {
 
 /** The flags of each `easl ask` form: [those that take a value (repeating one adds), bare ones]. */
 const ASK_FLAGS = {
-  create: [["json", "option", "recommend", "correct", "context", "asker", "expires", "board", "x", "y", "frame", "overlap"], ["wait", "keep", "confidence"]],
+  create: [["json", "option", "recommend", "correct", "context", "asker", "expires", "expiresIn", "board", "x", "y", "frame", "overlap"], ["wait", "keep", "confidence"]],
   list: [["board"], ["open"]],
   get: [[], []],
   cancel: [[], []],
@@ -867,6 +868,8 @@ async function ask(args: string[]): Promise<number> {
     } else {
       const params: Record<string, unknown> = { type: "question", props };
       if (last("board")) params.board = last("board");
+      const expiresIn = last("expiresIn");
+      if (expiresIn !== undefined) params.expiresIn = expiresIn;
       const frame = last("frame"), x = last("x"), y = last("y"), overlap = last("overlap");
       if (x !== undefined || y !== undefined) {
         if (frame !== undefined || !x?.trim() || !y?.trim() || !Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) {

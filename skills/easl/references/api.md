@@ -328,8 +328,8 @@ When a decision is the user's to make and blocks you or another agent, post a qu
 It carries discrete options and your recommendation, shows up in the user's ⌘J needs-you list and the board's open-asks count, and the answer comes back to you as a mention with your next prompt, or from `--wait`.
 
 ```sh
-easl ask "Ship the migration before the freeze?" --option now="Ship now:needs the 9am deploy window" --option later="After the freeze" --recommend now --context src/migrate.ts:40-72 --expires 4h
-easl ask "Which cache is right?" --option a=L1 --option b=L2 --correct a --confidence --expires 4h   # graded: the closed tile shows ✓ or ✗
+easl ask "Ship the migration before the freeze?" --option now="Ship now:needs the 9am deploy window" --option later="After the freeze" --recommend now --context src/migrate.ts:40-72 --expires 4h --expiresIn 1d
+easl ask "Which cache is right?" --option a=L1 --option b=L2 --correct a --confidence --expires 4h --expiresIn 1d   # graded: the closed tile shows ✓ or ✗
 easl ask wait obj_returned_id                                  # blocks; answer JSON, exit 0; cancel/expiry/deletion exits 2
 easl ask cancel obj_…                                              # the question is moot
 ```
@@ -347,7 +347,7 @@ question = canvas.object.create(type="question", props={
 print(question)
 ```
 
-For each convenience `easl ask` above, immediately set the returned tile's deletion deadline with `object.update --id <id> --expires <RFC3339-deadline>`, later than its actual answer timeout plus the reading window. For a blocking wait, use the two-step create/wait form so the deadline is set before waiting. The answer includes `id`, `option`, `label`, `note`, `confidence`, `correct`, `at` and `by` when applicable.
+`--expiresIn` sets deletion when posting, including with `--wait`; choose a duration later than the answer timeout plus the reading window. The answer includes `id`, `option`, `label`, `note`, `confidence`, `correct`, `at` and `by` when applicable.
 
 - `--option id=label[:why]` repeats; `--recommend <id>` names your pick; `--context` points at what it is about (an `obj_…`, a URL, or `path:10-20`). Without options the answer is a note.
 - `--correct <id>` makes the question graded: while it is open nothing marks the right option; once answered the tile shows ✓ or ✗, a wrong pick highlights the right option and its `why`, and the answer line tells you whether the pick was right. `--confidence` asks how sure the user is: the tile gets a slider (optional; skipping it leaves `confidence` out), and the answer line says e.g. `confidence: 80%`. `--json` takes both as `correct` and `askConfidence`.
@@ -443,8 +443,8 @@ Frame, z, parent, expiry, no-op prop writes and group membership changes do not 
 An exited shell is different from a completed `zmx run` task. Inspect reasons, keys and creators before deleting.
 Use a region's member keys to remove its own young task tiles too. Staleness is not permission to delete foreign content.
 
-Question `props.expiresAt` is an answer timeout. `easl ask --expires` writes that timeout, not the object's deletion deadline.
-When you post without `--wait`, extract the question ID with `jq -er '.object.id'`. Do not use the first `obj_` token: it can be the asking terminal. Set the question's deletion deadline with `object.update --id "$question_id" --expires <deadline>`.
+Question `props.expiresAt` is the answer timeout (`easl ask --expires`). The separate tile deletion deadline can be set at creation with `easl ask --expiresIn`.
+When you post without `--wait`, extract the question ID with `jq -er '.object.id'`. Do not use the first `obj_` token: it can be the asking terminal.
 Question archival hides a closed tile but keeps its answer queryable with `easl ask get`.
 
 ## Operational guardrails
