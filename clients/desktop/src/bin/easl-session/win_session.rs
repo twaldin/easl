@@ -21,8 +21,8 @@ use crate::{
         PipeStream, WinEvent, accept_pipe_client, connect_pipe_client, create_pipe_instance,
     },
     win_security::{
-        SecurityDescriptor, ensure_private_dir, hold_private_dir, process_creation_time,
-        random_hex_128, to_wide_nul, verify_pid_same_user, verify_private_file_handle,
+        SecurityDescriptor, ensure_private_dir, hold_private_dir, open_session_process,
+        process_creation_time, random_hex_128, to_wide_nul, verify_private_file_handle,
     },
 };
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -50,7 +50,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -269,25 +270,10 @@ pub fn run_kill(dir: &Path, name: &str, force: bool) -> i32 {
         }
     };
 
-    let mut killed = false;
-    if let Ok(stream) = connect_pipe_client(&meta.pipe_name, RPC_TIMEOUT) {
-        if let Ok(()) = rpc_kill(&stream, force, RPC_TIMEOUT) {
-            killed = true;
-        }
+    if let Err(err) = stop_session(&meta, force) {
+        eprintln!("error: failed to kill session={name}: {err}");
+        return 1;
     }
-
-    if !killed {
-        // Fallback: terminate the exact daemon process verified by PID + creation time + same user.
-        // Because the daemon owns the child Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        // terminating the daemon tears down the entire shell process tree.
-        if let Err(err) = force_terminate_daemon(&meta) {
-            eprintln!("error: failed to kill session={name}: {err}");
-            return 1;
-        }
-    }
-
-    // Best-effort cleanup of metadata file if daemon didn't finish removing it before exit.
-    let _ = fs::remove_file(dir.join(name));
     println!("killed session {name}");
     0
 }
@@ -1176,7 +1162,7 @@ fn start_and_serve_daemon(args: &DaemonArgs) -> io::Result<()> {
     drop(pair.slave);
 
     let daemon_pid = unsafe { GetCurrentProcessId() };
-    let daemon_creation_time = process_creation_time(daemon_pid).unwrap_or(0);
+    let daemon_creation_time = process_creation_time(daemon_pid)?;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1344,9 +1330,10 @@ fn handle_client(ctx: Arc<DaemonContext>, stream: PipeStream) {
                 let _req: Result<KillRequest, _> = frame.decode_json();
                 ctx.terminate_session();
                 if let Ok(reply) = Frame::json(TAG_KILLED_RESP, &KilledReply { ok: true }) {
-                    let _ = stream.write_frame(&reply, None, Some(Duration::from_secs(2)));
+                    let _ = stream.write_frame(&reply, None, Some(RPC_TIMEOUT));
                 }
-                break;
+                // Don't discard an unread reply with DisconnectNamedPipe.
+                return;
             }
             TAG_ATTACH_REQ => {
                 handle_attach_session(&ctx, &stream, frame);
@@ -1825,31 +1812,38 @@ fn rpc_kill(stream: &PipeStream, force: bool, timeout: Duration) -> io::Result<(
     }
 }
 
-fn force_terminate_daemon(meta: &SessionMeta) -> io::Result<()> {
-    if meta.daemon_pid == 0 {
-        return Err(io::Error::other("missing daemon PID in metadata"));
-    }
-    verify_pid_same_user(meta.daemon_pid)?;
-    if meta.daemon_creation_time != 0 {
-        let actual_created = process_creation_time(meta.daemon_pid)?;
-        if actual_created != meta.daemon_creation_time {
-            return Err(io::Error::other(
-                "daemon PID was reused by another process; refusing to terminate",
-            ));
+fn stop_session(meta: &SessionMeta, force: bool) -> io::Result<()> {
+    let Some(process) = open_session_process(meta.daemon_pid, meta.daemon_creation_time)? else {
+        return Ok(());
+    };
+    if let Ok(stream) = connect_pipe_client(&meta.pipe_name, RPC_TIMEOUT) {
+        // The daemon can exit before its response reaches us. The process, not the pipe, settles
+        // the result; waiting also keeps Restart from racing the old daemon's metadata lock.
+        let _ = rpc_kill(&stream, force, RPC_TIMEOUT);
+        drop(stream);
+        if process_exited(&process, RPC_TIMEOUT)? {
+            return Ok(());
         }
     }
-    // SAFETY: verified same user and matching creation timestamp.
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, meta.daemon_pid) };
-    if handle.is_null() {
-        return Err(io::Error::last_os_error());
+    // SAFETY: this is the verified daemon handle. Its exit closes the shell's kill-on-close job.
+    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
+        let err = io::Error::last_os_error();
+        return if process_exited(&process, RPC_TIMEOUT)? { Ok(()) } else { Err(err) };
     }
-    // SAFETY: `handle` is owned.
-    let proc = unsafe { OwnedHandle::from_raw_handle(handle) };
-    // SAFETY: terminating verified daemon process closes its KILL_ON_JOB_CLOSE job.
-    if unsafe { TerminateProcess(proc.as_raw_handle(), 1) } == 0 {
-        return Err(io::Error::last_os_error());
+    if process_exited(&process, RPC_TIMEOUT)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::TimedOut, "session daemon did not exit"))
     }
-    Ok(())
+}
+
+fn process_exited(process: &OwnedHandle, timeout: Duration) -> io::Result<bool> {
+    // SAFETY: the owned process handle stays open and has SYNCHRONIZE access.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), timeout.as_millis() as u32) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 // ---------------------------------------------------------------------------

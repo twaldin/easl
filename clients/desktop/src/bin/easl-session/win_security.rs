@@ -15,8 +15,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
-        LocalFree,
+        ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACL, Authorization::{
@@ -38,7 +38,7 @@ use windows_sys::Win32::{
         Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
         Threading::{
             GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
-            PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
     },
 };
@@ -438,6 +438,46 @@ pub fn process_creation_time(pid: u32) -> io::Result<u64> {
     }
     // SAFETY: `handle` is owned.
     let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    creation_time(&process)
+}
+
+/// Keep the same process pinned from identity verification through wait and termination.
+pub fn open_session_process(pid: u32, created: u64) -> io::Result<Option<OwnedHandle>> {
+    if pid == 0 || created == 0 {
+        return Err(io::Error::other("missing daemon process identity"));
+    }
+    // SAFETY: these rights query, wait on, and terminate this single process.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        let err = io::Error::last_os_error();
+        return if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Ok(None)
+        } else {
+            Err(err)
+        };
+    }
+    // SAFETY: OpenProcess succeeded and transferred ownership.
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if creation_time(&process)? != created {
+        return Ok(None);
+    }
+    let peer = UserSid::for_process(process.as_raw_handle())?;
+    if !UserSid::current_process()?.equals_psid(peer.as_psid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "session runs under a different user",
+        ));
+    }
+    Ok(Some(process))
+}
+
+fn creation_time(process: &OwnedHandle) -> io::Result<u64> {
     let mut created: FILETIME = unsafe { zeroed() };
     let mut exit: FILETIME = unsafe { zeroed() };
     let mut kernel: FILETIME = unsafe { zeroed() };

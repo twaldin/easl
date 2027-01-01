@@ -2,6 +2,14 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.16
+
+**New**
+- Windows can host boards through **This Computer** and run local terminal tiles. To open or edit those boards from another machine, connect with **SSH Subsystem**. Remote terminal input to a Windows host isn't supported yet.
+
+**Better**
+- After you answer in the Work panel, the next open question is selected. After the last answer, the panel opens the first result ready to review.
+
 ## desktop-v0.3.15
 
 **Fixed**
