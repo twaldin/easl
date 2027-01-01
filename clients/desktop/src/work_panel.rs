@@ -1686,7 +1686,7 @@ impl Viewer {
                         div()
                             .min_w_0()
                             .when(needs, |title| title.font_weight(FontWeight::MEDIUM))
-                            .map(|title| match (focused, roomy) {
+                            .map(|title| match (focused || row.open, roomy) {
                                 (true, _) => title.flex_1(),
                                 (false, true) => title.flex_1().line_clamp(2).text_ellipsis(),
                                 (false, false) => title.truncate(),
