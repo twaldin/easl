@@ -6465,6 +6465,7 @@ impl Render for Viewer {
             .children(self.lit_bar(cx))
             .children(self.drawing_overlay(viewport, cx))
             .children(self.way_back(viewport, footer_height, cx))
+            .children(self.tile_preview(window))
             .children(self.inspector.as_ref().map(|inspector| inspector.render(self.selection.len(), self.can_answer(), f32::from(window.viewport_size().width), chrome, cx)))
             .children(self.find.as_ref().zip(self.scene.as_ref()).map(|(find, scene)| find.render(scene, chrome, cx)))
             .children(self.switcher.as_ref().map(|switcher| switcher.render(self, cx)))

@@ -1,12 +1,12 @@
 //! The tile bar: one tick per tile in reading order, which steps through the board like slides.
 use super::shortcuts_config::Action;
-use super::style::{floating_bar, icon_button};
+use super::style::{floating, floating_bar, icon_button};
 use super::{Viewer, app_menu, attention, get_around::is_tile, icons, nav_history, pixels, terminal_view};
 use crate::palette::{ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, rgb};
 use crate::settings;
 use easl_desktop::{BoardObject, Kind, Scene};
 use gpui::{
-    Bounds, Canvas, Context, Div, HitboxBehavior, MouseButton, MouseDownEvent, Pixels,
+    Bounds, Canvas, Context, Corners, Div, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
     ScrollDelta, ScrollEvent, SharedString, TouchPhase, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use std::{
@@ -19,6 +19,9 @@ const HEIGHT: f32 = 34.;
 const OVER_PROMPT: f32 = 8.;
 const OVER_FOOTER: f32 = 12.;
 const STRIP: f32 = 24.;
+/// The card over a hovered tick: its picture, and the space around what is in it.
+const PICTURE: [f32; 2] = [240., 150.];
+const PADDING: f32 = 8.;
 /// What a trackpad scrolls for one step.
 const STEP_PIXELS: f32 = 30.;
 /// Steps by scrolling that are this close together are one Back.
@@ -27,12 +30,23 @@ const RUN: Duration = Duration::from_secs(1);
 /// What the tile bar remembers of the pointer. The tiles and their order are the scene's.
 #[derive(Default)]
 pub(super) struct TileBar {
+    hover: Option<Hover>,
+    /// A click or a scroll step hid the preview until another tick is hovered.
+    quiet: bool,
     /// Of a step, what was scrolled so far.
     scrolled: f32,
     /// A trackpad's fingers have lifted, so what it still scrolls is momentum.
     lifted: bool,
     /// When scrolling last stepped, and to which tile.
     run: Option<(Instant, String)>,
+}
+
+/// The tick under the pointer.
+struct Hover {
+    id: String,
+    index: usize,
+    /// The tick's center and the bar's top, in the window.
+    at: Point<Pixels>,
 }
 
 impl TileBar {
@@ -212,7 +226,7 @@ impl Viewer {
 
     /// The prompt bar and the tile bar above it, or whichever of them is shown.
     pub(super) fn prompt_and_tile_bars(
-        &self, footer: f64, beside: [f32; 2], canvas_height: Pixels, cx: &Context<Self>,
+        &mut self, footer: f64, beside: [f32; 2], canvas_height: Pixels, cx: &Context<Self>,
     ) -> Option<Div> {
         let chrome = self.chrome_text();
         let prompt = self.composer_visible();
@@ -220,6 +234,9 @@ impl Viewer {
             let below = chrome.px(if prompt { OVER_PROMPT } else { OVER_FOOTER });
             div().px_3().pb(below).flex().justify_center().child(bar)
         });
+        if bar.is_none() {
+            self.tile_bar.hover = None;
+        }
         if prompt {
             return Some(self.composer.render(self, footer, beside, canvas_height, bar, cx));
         }
@@ -236,6 +253,7 @@ impl Viewer {
         let group = self.active_group(scene);
         let tiles = ticks(scene, group);
         let current = self.current_tick(&tiles);
+        let hovered = self.tile_bar.hover.as_ref().and_then(|hover| tiles.iter().position(|tick| tick.id == hover.id));
         let total = if tiles.len() == 1 { "1 tile".to_owned() } else { format!("{} tiles", tiles.len()) };
         // The count keeps the width of its longest text, so stepping does not move the ticks.
         let digits = "0".repeat(tiles.len().to_string().len());
@@ -243,7 +261,7 @@ impl Viewer {
         let shown = current.map_or(total, |current| format!("{}/{}", current + 1, tiles.len()));
         let scale = f32::from(chrome.px(1.));
         let width = strip_width(tiles.iter().map(|tick| tick.breaks), f64::from(scale));
-        let strip = strip(tiles.iter().map(|tick| (tick.color, tick.breaks)).collect(), current, scale, cx)
+        let strip = strip(tiles.iter().map(|tick| (tick.color, tick.breaks)).collect(), [current, hovered], scale, cx)
             .h(chrome.px(STRIP)).w(pixels(width)).min_w_0();
         let button = |id, icon, does: &'static str, steps| {
             self.bar_tip(icon_button(id, icon, false, 24., chrome), does, None)
@@ -341,19 +359,97 @@ impl Viewer {
             self.navigation.jump(&mut self.camera, &mut self.selection, destination, &id, true);
         }
         self.tile_bar.run = scrolling.then(|| (Instant::now(), id));
+        // It would cover the tile gone to.
+        self.tile_bar.quiet = true;
         self.reconcile_group_selection();
         self.leave_tile(window, cx);
         self.link_notice = None;
         self.acknowledge_selection(false, cx);
         cx.notify();
     }
+
+    /// The pointer is on the tick at `index`, `at` its center and the bar's top, or on none.
+    fn hover_tick(&mut self, over: Option<(usize, Point<Pixels>)>, cx: &mut Context<Self>) {
+        if self.tile_bar.hover.as_ref().map(|hover| hover.index) == over.map(|(index, _)| index) {
+            return;
+        }
+        self.tile_bar.hover = over.and_then(|(index, at)| {
+            let (id, _) = self.picked_tile(|_, _| Some(index))?;
+            Some(Hover { id, index, at })
+        });
+        self.tile_bar.quiet = false;
+        cx.notify();
+    }
+
+    /// The card above the bar that says what the hovered tick is. It takes no clicks.
+    pub(super) fn tile_preview(&mut self, window: &Window) -> Option<Div> {
+        let hover = self.tile_bar.hover.as_ref().filter(|_| !self.tile_bar.quiet)?;
+        if !window.is_window_hovered() || self.dialogs().into_iter().any(|open| open) {
+            return None;
+        }
+        let scene = self.scene.as_ref()?;
+        let object = scene.object(&hover.id)?;
+        let title = self.file_titles.title(&self.code, object).or_else(|| self.terminals.name(object))
+            .unwrap_or_else(|| object.title());
+        let kind = object.kind.name();
+        let state = match attention::reason(scene, object) {
+            Some(attention::Reason::Blocked) => Some("Needs you"),
+            Some(attention::Reason::Ask) => Some("Open ask"),
+            Some(attention::Reason::Marked) => Some("Marked"),
+            Some(attention::Reason::Done) => Some("Done"),
+            None => object.terminal_lifecycle(),
+        };
+        let detail = match state {
+            Some(state) => {
+                let mut state = state.to_owned();
+                // A host can send any text as a state.
+                if let Some(first) = state.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                format!("{kind} · {state}")
+            }
+            None if title == kind => String::new(),
+            None => kind.to_owned(),
+        };
+        let chrome = self.chrome_text();
+        let title = SharedString::from(title.lines().next().unwrap_or_default().to_owned());
+        let frame = object.frame;
+        let (top, x) = (hover.at.y, hover.at.x);
+        let picture = self.miniatures.stand_in(object).map(|shot| {
+            let [w, h] = PICTURE.map(|side| chrome.px(side));
+            canvas(|_, _, _| {}, move |bounds, (), window, _| {
+                // The whole tile, as large as it fits.
+                let fit = (f64::from(bounds.size.width) / frame.w).min(f64::from(bounds.size.height) / frame.h);
+                let shown = size(pixels(frame.w * fit), pixels(frame.h * fit));
+                let whole = Bounds::centered_at(bounds.center(), shown);
+                // A picture can be a pixel or two larger than its tile, blank past it: the board's tile edge hides
+                // that, and here the tile's part alone is shown.
+                let image = shot.image.size(shot.level).map(|side| f64::from(side.0));
+                let scale = (image.width / frame.w).min(image.height / frame.h);
+                let [across, down] = [(image.width, frame.w), (image.height, frame.h)]
+                    .map(|(all, side)| (all / (side * scale).floor().max(1.)) as f32);
+                let all = size(whole.size.width * across, whole.size.height * down);
+                let _ = window.paint_image(whole, Bounds::new(whole.origin, all), Corners::default(), shot.image, shot.level, false);
+            }).w(w).h(h)
+        });
+        let margin = chrome.px(PADDING);
+        let width = chrome.px(PICTURE[0] + 2. * PADDING) + px(2.);
+        let window_size = window.viewport_size();
+        let left = (x - width / 2.).min(window_size.width - width - margin).max(margin);
+        let line = |text: SharedString| div().h(chrome.px(16.)).line_height(chrome.px(16.)).truncate().child(text);
+        Some(floating(div()).absolute().left(left).bottom(window_size.height - top + margin)
+            .w(width).p(margin).flex().flex_col().border_color(rgb(HAIRLINE))
+            .children(picture.map(|picture| div().pb(margin).child(picture)))
+            .child(line(title).text_size(chrome.px(12.)))
+            .child(line(detail.into()).text_size(chrome.px(11.)).text_color(rgb(MUTED))))
+    }
 }
 
 /// The ticks, one canvas for all of them: each its color and whether it starts a section.
-fn strip(marks: Vec<(Option<u32>, bool)>, current: Option<usize>, scale: f32, cx: &Context<Viewer>) -> Canvas<gpui::Hitbox> {
+fn strip(marks: Vec<(Option<u32>, bool)>, raised: [Option<usize>; 2], scale: f32, cx: &Context<Viewer>) -> Canvas<gpui::Hitbox> {
     let viewer = cx.entity().downgrade();
     canvas(|bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal), move |bounds, hitbox, window, _| {
-        let strip = layout(marks.iter().map(|&(_, breaks)| breaks), f64::from(bounds.size.width), f64::from(scale));
+        let strip = std::rc::Rc::new(layout(marks.iter().map(|&(_, breaks)| breaks), f64::from(bounds.size.width), f64::from(scale)));
         let device = window.scale_factor();
         let snap = move |x: Pixels| px((f32::from(x) * device).round() / device);
         let middle = bounds.center().y;
@@ -366,7 +462,7 @@ fn strip(marks: Vec<(Option<u32>, bool)>, current: Option<usize>, scale: f32, cx
         }
         let width = snap(px((strip.pitch as f32 * 0.4).clamp(scale, 3. * scale))).max(px(1. / device));
         for (index, (&(color, _), &x)) in marks.iter().zip(&strip.centers).enumerate() {
-            let up = current == Some(index);
+            let up = raised.contains(&Some(index));
             let height = px(if up { 18. } else { 10. } * scale);
             let shade = if up { INK } else { color.unwrap_or(MUTED) };
             window.paint_quad(fill(centered(x, width, height), rgb(shade)).corner_radii(width / 2.));
@@ -378,10 +474,25 @@ fn strip(marks: Vec<(Option<u32>, bool)>, current: Option<usize>, scale: f32, cx
                 window.paint_quad(fill(place, rgb(color)).corner_radii(dot / 2.));
             }
         }
-        let viewer = viewer.clone();
+        // The bar's top is this far above the strip.
+        let above = px((HEIGHT - STRIP) / 2. * scale);
+        let tick_at = {
+            let strip = strip.clone();
+            move |x: Pixels| {
+                let index = strip.nearest(f64::from(x - bounds.left()))?;
+                Some((index, point(bounds.left() + pixels(strip.centers[index]), bounds.top() - above)))
+            }
+        };
+        let (moved, over, at) = (viewer.clone(), hitbox.clone(), tick_at.clone());
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase.bubble() {
+                let tick = over.is_hovered(window).then(|| at(event.position.x)).flatten();
+                let _ = moved.update(cx, |viewer, cx| viewer.hover_tick(tick, cx));
+            }
+        });
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase.bubble() && event.button == MouseButton::Left && hitbox.is_hovered(window)
-                && let Some(index) = strip.nearest(f64::from(event.position.x - bounds.left()))
+                && let Some((index, _)) = tick_at(event.position.x)
             {
                 cx.stop_propagation();
                 let _ = viewer.update(cx, |viewer, cx| {
