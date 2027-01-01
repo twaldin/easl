@@ -20,6 +20,10 @@ func TestPrivateDirectoryRejectsPublicAccess(t *testing.T) {
 	if err := PrivateFile(path); err != nil {
 		t.Fatal(err)
 	}
+	// Changing the parent DACL can strip inherited entries from its children.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		t.Fatal(err)
