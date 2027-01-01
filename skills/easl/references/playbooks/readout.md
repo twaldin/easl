@@ -4,7 +4,7 @@ Use this for one completed measurement round. Show the question, a one-line answ
 
 ## Freeze one round
 
-If the project already publishes measurement results, use that path instead of creating a duplicate region.
+If the project already publishes this readout on the board, use that path instead of creating a duplicate region.
 
 1. Choose `<work>` with the measurement date and a unique round suffix, such as `latency-2026-11-07-r1`. Inspect the board and `region/<work>/manifest` before claiming space. Never claim another owner's region or `tstack/*`.
 2. Put `region/<work>/manifest` above the content. Put `region/<work>/answer` at the upper left with the question, one-line answer, measured interval, revision, environment, and limitations.
