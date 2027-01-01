@@ -91,7 +91,7 @@ PRESSES = """<title>Presses</title>
 """
 
 # A page to type into, whose Go tries to open what the user did not ask for, and the one that takes its place.
-GO, SITE = (328, 72), (404, 72)
+GO, SITE, PLAN = (328, 72), (404, 72), (366, 120)
 FORM = """<title>Form</title>
 <style>
   body { margin: 0; padding: 0; position: relative; font: 13px sans-serif; }
@@ -101,7 +101,8 @@ FORM = """<title>Form</title>
 <div id="status" style="left: 16px; top: 12px; width: 426px; height: 24px; border-radius: 6px; background: rgb(220,40,40)"></div>
 <input id="name" style="left: 16px; width: 260px; padding: 0 8px" placeholder="Release notes">
 <button id="go" style="left: 298px; width: 60px">Go</button>
-<a id="site" href="https://release.example/notes" style="left: 374px; width: 60px; padding: 6px 14px">Site</a>
+<a id="site" href="https://release.example/notes" target="_blank" rel="noreferrer" style="left: 374px; width: 60px; padding: 6px 14px">Site</a>
+<a id="plan" href="easl:key/team%2Fplan" style="left: 298px; top: 104px; width: 136px; padding: 6px 14px">Plan</a>
 <script>
   const at = (id) => document.getElementById(id);
   at('name').onfocus = () => { at('status').style.background = 'rgb(40,180,90)'; };
@@ -109,6 +110,7 @@ FORM = """<title>Form</title>
   at('go').onclick = () => {
     const opened = window.open('https://evil.example/window');
     at('site').click();
+    at('plan').click();
     location.href = 'https://evil.example/page';
     if (!opened) at('status').style.background = 'rgb(230,170,40)';
   };
@@ -566,6 +568,41 @@ def prove_replaced(proof, opened):
     return dict(opened=links, typed_before=len(state["typed"]), typed_in_all=len(text))
 
 
+def prove_remote_links(proof):
+    """In a page over SSH, a script opens nothing. The user's first click after a zoom opens a web page, and one on a link
+    to a tile goes there."""
+    for id in proof.objects():
+        proof.call("object.delete", id=id)
+    form = proof.create("html", (0, 0, 460, 330), title="Form", html=FORM)
+    plan = proof.create("note", (480, 0, 420, 330), title="Plan", key="team/plan", markdown="Ship it")
+    before = proof.objects()
+    proof.home()
+    shows(proof, form, STATUS, RED, "the form over SSH")
+    proof.quiet()
+    click_in(proof, form, GO)
+    shows(proof, form, STATUS, GOLD, "the page's own button works")
+    time.sleep(1)
+    require(proof.objects().keys() == before.keys(), "a script opened a tile")
+    win, (x, y, w, _) = proof.window, map(round, proof.rect(plan))
+    edge = x + w // 4, y
+    require(not near(win.capture().getpixel(edge), THEME["accent"], 40), "a script went to another tile")
+    proof.press("Escape")
+    win.xdo("mousemove", "--window", win.id, *page_point(proof, form, SITE), "keydown", "ctrl",
+            "click", "--repeat", 3, "--delay", 60, 5, "click", "--repeat", 3, "--delay", 60, 4, "keyup", "ctrl", "click", 1)
+    beside, = m14.new_objects(proof, before, 1)
+    require((beside["type"], beside["props"]["url"]) == ("browser", "https://release.example/notes"), f"opened {beside}")
+    proof.quiet()
+    proof.shot("ssh-link-opened")
+    proof.call("object.delete", id=beside["id"])
+    proof.home()
+    click_in(proof, form, PLAN)
+    proof.wait("the link went to the note", lambda: require(
+        near(win.capture().getpixel(edge), THEME["accent"], 40), "the note is not selected"))
+    require(proof.objects().keys() == before.keys(), "a link to a tile opened another")
+    proof.shot("ssh-link-to-a-tile")
+    return dict(opened=beside["props"]["url"], went_to="team/plan")
+
+
 def journey(box, viewer, easld, receipt, save, *, zmx):
     receipt["executables"] = {key: sha256(path) for key, path in (("viewer", viewer), ("easld", easld), ("zmx", zmx))}
     for key in ("PATH", "LD_LIBRARY_PATH", "TESSDATA_PREFIX", "EASL_CAPTURE_VIEWER_LIB_DIR"):
@@ -711,6 +748,7 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
             proof.shot("ssh-video-playing")
             proof.press("Escape")
             proof.evidence("answer", **prove_answer(proof))
+            proof.evidence("remote_links", **prove_remote_links(proof))
             quit_with(lambda: close_window(proof.window))
         latency = receipt["cases"]["latency_while_playing"]
         require(latency["main_thread_ran_max_ms"] < STALL_MS, f"the main thread was busy for {STALL_MS} ms or more: {latency}")

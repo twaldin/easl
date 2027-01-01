@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Prove on private X11, easld and a page that Ctrl+Alt points at a thing in a tile: the outline is on it, a click takes it
-into the prompt and the next one out, nothing under the pointer hears of that, and an agent gets just those things."""
+"""Prove on private X11, easld and a page that Hyper (with or without Shift) points at a thing in a tile:
+a click takes it into the prompt and the next one out, and nothing under the pointer hears of that."""
 
 import argparse
 from contextlib import ExitStack
@@ -26,12 +26,12 @@ PAGE = """<title>Shop</title><style>body { margin: 0 }</style>
 <button id="buy" style="position: absolute; left: 20px; top: 20px; width: 200px; height: 60px"
   onclick="canvasKit.setState('clicked', true)">Buy now</button>"""
 LINE, ITEM, BUTTON = (120, 120), (100, 114), (120, 50)
-CHORD = ("Control_L", "Alt_L")
+HYPER = ("Control_L", "Alt_L", "Super_L")
 
 
 class Pointing(Replay):
-    def hold(self, down):
-        for key in CHORD if down else CHORD[::-1]:
+    def hold(self, down, chord):
+        for key in chord if down else reversed(chord):
             self.window.xdo("keydown" if down else "keyup", key)
 
     def outline(self, image, tile, wide):
@@ -117,20 +117,20 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
 
             line = r"\[1\] code plan\.rs:(\d+)-\1 .*"
             button = r'\[{}\] dom canvas-kit://html/\S+ · #buy "Buy now" · html tile \S+'
-            for zoom in (100, 50):
+            for zoom, chord in ((100, HYPER), (50, HYPER + ("Shift_L",))):
                 proof.home() if zoom == 100 else proof.half()
-                proof.hold(True)
+                proof.hold(True, chord)
                 proof.point(f"{zoom}-line", code, inside(code, LINE), (340, 20))
                 proof.tap()
                 proof.point(f"{zoom}-item", note, inside(note, ITEM), (240, 26))
                 proof.tap()
                 proof.point(f"{zoom}-button", page, page_point(proof, page, BUTTON), (200, 60))
                 proof.tap()
-                proof.hold(False)
+                proof.hold(False, chord)
                 proof.dark(f"{zoom}-released", code, note, page)
                 all_three = proof.paste(terminal, received, line, r"\[2\] note \S+ .*list item, markdown line \d+.*", button.format(3))
 
-                proof.hold(True)
+                proof.hold(True, chord)
                 proof.point(f"{zoom}-button-again", page, page_point(proof, page, BUTTON), (200, 60))
                 proof.tap()
                 proof.point(f"{zoom}-line-again", code, inside(code, LINE), (340, 20))
@@ -138,9 +138,9 @@ def journey(box, viewer, easld, receipt, save, *, zmx):
                 proof.tap()
                 proof.press("Escape")
                 proof.dark(f"{zoom}-escape", code, note, page)
-                proof.hold(False)
+                proof.hold(False, chord)
                 left = proof.paste(terminal, received, button.format(1))
-                proof.evidence(f"{zoom}%", pasted=all_three, after_taking_the_line_out=left)
+                proof.evidence(f"{zoom}%", chord=chord, pasted=all_three, after_taking_the_line_out=left)
             state = proof.call("object.get", id=page)["object"]["props"].get("state")
             require(not state, f"the page heard of the clicks: {state}")
             proof.window.quit()

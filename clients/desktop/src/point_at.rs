@@ -34,10 +34,14 @@ const SLACK: f64 = 5.;
 /// Finds what of a page an agent is told of.
 const ELEMENT: &str = include_str!("point_at.js");
 
-/// The keys that point: Ctrl+Alt, and on macOS, where shortcuts have those, Command with them.
+/// Hyper is Ctrl+Alt+Super (Command on macOS), with or without Shift.
+/// Ctrl+Alt alone still points off macOS.
 fn chord(modifiers: Modifiers) -> bool {
-    let mac = cfg!(target_os = "macos");
-    modifiers.control && modifiers.alt && modifiers.platform == mac && (mac || !modifiers.shift) && !types()
+    modifiers.control && modifiers.alt && !types() && if modifiers.platform {
+        cfg!(any(target_os = "linux", target_os = "macos"))
+    } else {
+        !cfg!(target_os = "macos") && !modifiers.shift
+    }
 }
 
 /// Whether Ctrl and Alt are down only as AltGr is, which types a character: Windows reports it as both.
@@ -698,7 +702,9 @@ mod tests {
     use gpui::point;
     use serde_json::json;
 
-    const CHORD: Modifiers = Modifiers { control: true, alt: true, shift: false, platform: false, function: false };
+    const CTRL_ALT: Modifiers = Modifiers { control: true, alt: true, shift: false, platform: false, function: false };
+    const HYPER: Modifiers = Modifiers { platform: true, ..CTRL_ALT };
+    const HYPER_SHIFT: Modifiers = Modifiers { shift: true, ..HYPER };
 
     fn note(id: &str, x: f64, y: f64) -> Value {
         json!({
@@ -724,15 +730,31 @@ mod tests {
                 let at = (100..300).map(|y| [200., f64::from(y)])
                     .find(|&at| viewer.thing_at(at).is_some_and(|thing| thing.mention.target["block"] == "paragraph")).unwrap();
                 assert!(!tap(viewer, Modifiers::default(), at, window, cx), "a plain click points at nothing");
-                assert!(tap(viewer, CHORD, at, window, cx));
-                assert_eq!(viewer.point.thing.as_ref().unwrap().mention.target["lines"], json!({"start": 3, "end": 3}));
-                assert!(viewer.has_mentions() && viewer.selection.single().is_none() && viewer.edits.texts.typing("obj_a").is_none());
-                assert!(viewer.point_key("escape", cx) && viewer.point.thing.is_none(), "Escape ends the outline");
-                assert!(!viewer.point_key("escape", cx), "and the next one is for the board");
-                assert!(tap(viewer, CHORD, at, window, cx));
-                assert!(!viewer.has_mentions());
+                assert!(!tap(viewer, Modifiers { platform: true, ..Modifiers::default() }, at, window, cx));
+                assert!(!tap(viewer, Modifiers { shift: true, ..CTRL_ALT }, at, window, cx));
+                for modifiers in [CTRL_ALT, HYPER, HYPER_SHIFT] {
+                    assert!(tap(viewer, modifiers, at, window, cx));
+                    assert_eq!(viewer.point.thing.as_ref().unwrap().mention.target["lines"], json!({"start": 3, "end": 3}));
+                    assert!(viewer.has_mentions() && viewer.selection.single().is_none() && viewer.edits.texts.typing("obj_a").is_none());
+                    assert!(viewer.point_key("escape", cx) && viewer.point.thing.is_none(), "Escape ends the outline");
+                    assert!(!viewer.point_key("escape", cx), "and the next one is for the board");
+                    assert!(tap(viewer, modifiers, at, window, cx));
+                    assert!(!viewer.has_mentions());
+                    viewer.point_keys(Modifiers::default(), cx);
+                    assert!(viewer.point.thing.is_none());
+                }
+
+                let position = point(pixels(at[0]), pixels(at[1]));
+                viewer.focus_composer(window, cx);
+                assert!(viewer.point_move(&MouseMoveEvent { position, pressed_button: None, modifiers: HYPER }, window, cx));
+                viewer.point_keys(HYPER_SHIFT, cx);
+                assert!(viewer.point.thing.is_some(), "adding Shift keeps the same outline");
+                assert!(viewer.point_press(&MouseDownEvent {
+                    button: MouseButton::Left, position, modifiers: HYPER_SHIFT, click_count: 1, first_mouse: false,
+                }, window, cx));
                 viewer.point_keys(Modifiers::default(), cx);
-                assert!(viewer.point.thing.is_none());
+                assert!(viewer.point_release(at, window, cx), "releasing Hyper does not cancel the pick");
+                assert!(viewer.has_mentions() && viewer.point.thing.is_none() && viewer.composer.focused());
             }).unwrap();
         });
     }
