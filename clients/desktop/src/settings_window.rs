@@ -60,7 +60,7 @@ impl Tab {
             Self::Theme => &[Row::Theme, Row::Accent],
             Self::Text => &[Row::UiFont, Row::CodeFont, Row::TextSize],
             Self::Terminal => &[Row::TerminalFont, Row::TerminalSize, Row::Cursor, Row::CopyOnSelect, Row::ClipboardWrite],
-            Self::Board => &[Row::ExpandedZoom, Row::Diagonal, Row::Lasso, Row::PanelSide, Row::PromptBar, Row::Footer, Row::Updates],
+            Self::Board => &[Row::ExpandedZoom, Row::Diagonal, Row::Lasso, Row::PanelSide, Row::PromptBar, Row::TileBar, Row::Footer, Row::Updates],
             Self::Shortcuts => &[],
         }
     }
@@ -99,6 +99,7 @@ enum Row {
     ClipboardWrite,
     PanelSide,
     PromptBar,
+    TileBar,
     Footer,
     ExpandedZoom,
     Diagonal,
@@ -127,6 +128,7 @@ impl Row {
             Self::ClipboardWrite => "Programs can copy",
             Self::PanelSide => "Work panel",
             Self::PromptBar => "Prompt",
+            Self::TileBar => "Tile bar",
             Self::Footer => "Bottom bar",
             Self::ExpandedZoom => "Zoom past 100%",
             Self::Diagonal => "Diagonal scrolling",
@@ -150,7 +152,7 @@ impl Row {
     }
 
     const fn toggle(self) -> bool {
-        matches!(self, Self::CopyOnSelect | Self::ClipboardWrite | Self::ExpandedZoom | Self::Diagonal | Self::Lasso | Self::Updates)
+        matches!(self, Self::CopyOnSelect | Self::ClipboardWrite | Self::ExpandedZoom | Self::Diagonal | Self::Lasso | Self::Updates | Self::TileBar)
     }
 }
 
@@ -574,6 +576,7 @@ impl Viewer {
                     Row::Diagonal => self.diagonal_scrolling(),
                     Row::Lasso => self.lasso_selection(),
                     Row::Updates => now.updates != Some(false),
+                    Row::TileBar => now.tile_bar,
                     _ => false,
                 };
                 named(vec!["Off", "On"], usize::from(on))
@@ -676,6 +679,7 @@ impl Viewer {
             Row::PanelSide => self.set(&["workPanel", "side"], Some(json!(SIDES[at].0)), cx),
             Row::Footer => self.set(&["footer"], Some(json!(FOOTERS[at].0)), cx),
             Row::PromptBar => self.set(&["promptBar"], Some(json!(BARS[at].0)), cx),
+            Row::TileBar => self.set(&["tileBar"], Some(json!(at == 1)), cx),
             Row::CopyOnSelect => self.set(&["terminal", "copyOnSelect"], Some(json!(at == 1)), cx),
             Row::ClipboardWrite => self.set(&["terminal", "clipboardWrite"], Some(json!(at == 1)), cx),
             Row::TerminalSize => {

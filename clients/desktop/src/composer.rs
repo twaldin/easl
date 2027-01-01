@@ -2185,9 +2185,10 @@ impl Composer {
     }
 
     pub(super) fn render(
-        &self, viewer: &super::Viewer, footer: f64, [left, right]: [f32; 2], canvas_height: Pixels, chrome: ChromeTextSize,
+        &self, viewer: &super::Viewer, footer: f64, [left, right]: [f32; 2], canvas_height: Pixels, above: Option<Div>,
         cx: &Context<super::Viewer>,
     ) -> Div {
+        let chrome = viewer.chrome_text();
         let mut panel = floating(div())
             .w_full()
             .max_w(chrome.px(760.))
@@ -2238,6 +2239,8 @@ impl Composer {
             .child(gpui::canvas(move |bounds, window, cx| measure(&bounds, window, cx), |_, (), _, _| {})
                 .absolute()
                 .inset_0())
+            // Under the list of terminals, which covers it.
+            .children(above.map(|bar| div().absolute().left_0().right_0().bottom(relative(1.)).child(bar)))
             .children(self.target_list.as_ref().map(|list| {
                 div().absolute().left_0().right_0().bottom(relative(1.)).px_3().pb(px(8.)).flex().justify_center()
                     .child(self.terminal_list(list, viewer, room, chrome, cx))

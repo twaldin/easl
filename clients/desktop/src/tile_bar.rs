@@ -1,20 +1,40 @@
 //! The tile bar: one tick per tile in reading order, which steps through the board like slides.
-use super::{attention, get_around::is_tile};
-use crate::palette::ACCENT;
+use super::shortcuts_config::Action;
+use super::style::{floating_bar, icon_button};
+use super::{Viewer, app_menu, attention, get_around::is_tile, icons, nav_history, pixels};
+use crate::palette::{ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, rgb};
+use crate::settings;
 use easl_desktop::{BoardObject, Kind, Scene};
+use gpui::{
+    Bounds, Canvas, Context, Div, HitboxBehavior, MouseButton, MouseDownEvent, Pixels,
+    SharedString, Window, canvas, div, fill, point, prelude::*, px, size,
+};
 use std::collections::HashMap;
 
-pub(super) struct Tick<'a> {
-    pub(super) id: &'a str,
+/// Of the bar, and between it and what is below it: the prompt bar, or else the footer. At chrome text 100%.
+const HEIGHT: f32 = 34.;
+const OVER_PROMPT: f32 = 8.;
+const OVER_FOOTER: f32 = 12.;
+const STRIP: f32 = 24.;
+/// The tile `steps` on from `current` of `count`, going round past either end. With none current,
+/// forward starts at the first and back at the last.
+fn after(current: Option<usize>, steps: i64, count: usize) -> Option<usize> {
+    let count = i64::try_from(count).ok().filter(|&count| count > 0)?;
+    let from = current.map_or(if steps > 0 { -1 } else { count }, |current| current as i64);
+    Some((from + steps).rem_euclid(count) as usize)
+}
+
+struct Tick<'a> {
+    id: &'a str,
     /// What the tile has to say, or none.
-    pub(super) color: Option<u32>,
+    color: Option<u32>,
     /// The first tile of another section than the one before it.
-    pub(super) breaks: bool,
+    breaks: bool,
 }
 
 /// The tiles of the board, or of the entered `group`, in the bar's order: on the whole board each
 /// group's, then the rest. A tile of several groups is in the first that lists it.
-pub(super) fn ticks<'a>(scene: &'a Scene, group: Option<&BoardObject>) -> Vec<Tick<'a>> {
+fn ticks<'a>(scene: &'a Scene, group: Option<&BoardObject>) -> Vec<Tick<'a>> {
     let mut sections: HashMap<&str, usize> = HashMap::new();
     if let Some(group) = group {
         sections.extend(group.members().iter().map(|id| (id.as_str(), 0)));
@@ -69,28 +89,28 @@ const PITCH: f64 = 10.;
 const DIVIDER: f64 = 8.;
 
 /// Where the ticks and the dividers stand along a strip. Painting and the pointer share it.
-pub(super) struct Layout {
-    pub(super) centers: Vec<f64>,
-    pub(super) dividers: Vec<f64>,
+struct Layout {
+    centers: Vec<f64>,
+    dividers: Vec<f64>,
     /// From one tick to the next in a section.
-    pub(super) pitch: f64,
+    pitch: f64,
 }
 
 /// The width of a strip with room to spare, at chrome text size `scale`.
-pub(super) fn strip_width(breaks: impl Iterator<Item = bool>, scale: f64) -> f64 {
+fn strip_width(breaks: impl Iterator<Item = bool>, scale: f64) -> f64 {
     breaks.map(|breaks| if breaks { PITCH + DIVIDER } else { PITCH }).sum::<f64>() * scale
 }
 
 /// `ticks` along `width`, closer together than [`strip_width`] when it is less than that.
-pub(super) fn layout(ticks: &[Tick], width: f64, scale: f64) -> Layout {
-    let dividers = ticks.iter().filter(|tick| tick.breaks).count();
-    let close = (width / strip_width(ticks.iter().map(|tick| tick.breaks), scale)).min(1.) * scale;
+fn layout(breaks: impl ExactSizeIterator<Item = bool> + Clone, width: f64, scale: f64) -> Layout {
+    let dividers = breaks.clone().filter(|&breaks| breaks).count();
+    let close = (width / strip_width(breaks.clone(), scale)).min(1.) * scale;
     let gap = DIVIDER * close;
-    let pitch = if ticks.is_empty() { 0. } else { (PITCH * close).max(0.) };
-    let mut layout = Layout { centers: Vec::with_capacity(ticks.len()), dividers: Vec::with_capacity(dividers), pitch };
+    let pitch = if breaks.len() == 0 { 0. } else { PITCH * close };
+    let mut layout = Layout { centers: Vec::with_capacity(breaks.len()), dividers: Vec::with_capacity(dividers), pitch };
     let mut x = 0.;
-    for tick in ticks {
-        if tick.breaks {
+    for breaks in breaks {
+        if breaks {
             layout.dividers.push(x + gap / 2.);
             x += gap;
         }
@@ -102,13 +122,196 @@ pub(super) fn layout(ticks: &[Tick], width: f64, scale: f64) -> Layout {
 
 impl Layout {
     /// The tick nearest `x`.
-    pub(super) fn nearest(&self, x: f64) -> Option<usize> {
+    fn nearest(&self, x: f64) -> Option<usize> {
         let after = self.centers.partition_point(|&center| center < x);
         [after.checked_sub(1), Some(after).filter(|&index| index < self.centers.len())]
             .into_iter()
             .flatten()
             .min_by(|&a, &b| (self.centers[a] - x).abs().total_cmp(&(self.centers[b] - x).abs()))
     }
+}
+
+impl Viewer {
+    /// Whether `scene`, or else the board that is shown, has the bar over it.
+    fn tile_bar_over(&self, scene: Option<&Scene>) -> bool {
+        settings::get().tile_bar && !self.hide_board_chrome && self.picture.is_none()
+            && scene.or(self.scene.as_ref()).is_some_and(|scene| {
+                self.active_group(scene).is_some() || scene.on_board().any(is_tile)
+            })
+    }
+
+    /// What the tile bar and the space under it take of the board, also of one that is about to open.
+    pub(super) fn tile_bar_height(&self, scene: Option<&Scene>) -> f64 {
+        if !self.tile_bar_over(scene) {
+            return 0.;
+        }
+        let below = if self.composer_wanted() { OVER_PROMPT } else { OVER_FOOTER };
+        f64::from(self.chrome_text().px(HEIGHT + below))
+    }
+
+    /// The prompt bar and the tile bar above it, or whichever of them is shown.
+    pub(super) fn prompt_and_tile_bars(
+        &self, footer: f64, beside: [f32; 2], canvas_height: Pixels, cx: &Context<Self>,
+    ) -> Option<Div> {
+        let chrome = self.chrome_text();
+        let prompt = self.composer_visible();
+        let bar = self.tile_bar(cx).map(|bar| {
+            let below = chrome.px(if prompt { OVER_PROMPT } else { OVER_FOOTER });
+            div().px_3().pb(below).flex().justify_center().child(bar)
+        });
+        if prompt {
+            return Some(self.composer.render(self, footer, beside, canvas_height, bar, cx));
+        }
+        let [left, right] = beside;
+        bar.map(|bar| div().absolute().bottom(pixels(footer)).left(px(left)).right(px(right)).child(bar))
+    }
+
+    fn tile_bar(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.tile_bar_over(None) {
+            return None;
+        }
+        let scene = self.scene.as_ref()?;
+        let chrome = self.chrome_text();
+        let group = self.active_group(scene);
+        let tiles = ticks(scene, group);
+        let current = self.current_tick(&tiles);
+        let total = if tiles.len() == 1 { "1 tile".to_owned() } else { format!("{} tiles", tiles.len()) };
+        // The count keeps the width of its longest text, so stepping does not move the ticks.
+        let digits = "0".repeat(tiles.len().to_string().len());
+        let held = [total.clone(), format!("{digits}/{digits}")];
+        let shown = current.map_or(total, |current| format!("{}/{}", current + 1, tiles.len()));
+        let scale = f32::from(chrome.px(1.));
+        let width = strip_width(tiles.iter().map(|tick| tick.breaks), f64::from(scale));
+        let strip = strip(tiles.iter().map(|tick| (tick.color, tick.breaks)).collect(), current, scale, cx)
+            .h(chrome.px(STRIP)).w(pixels(width)).min_w_0();
+        let button = |id, icon, does: &'static str, steps| {
+            self.bar_tip(icon_button(id, icon, false, 24., chrome), does, None)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    viewer.step_tile_bar(steps, window, cx);
+                }))
+        };
+        let leave = group.map(|group| {
+            let title = Some(group.title()).filter(|title| !title.is_empty()).unwrap_or("Group");
+            let key = self.shortcuts.display(Action::ExitGroup).map(SharedString::from);
+            let leave = div().id("tile-bar-group").flex_none().max_w(chrome.px(180.)).h(chrome.px(24.)).px_1()
+                .flex().items_center().gap_1().rounded(super::style::control()).cursor_pointer()
+                .hover(|leave| leave.bg(rgb(HIGHLIGHT))).mr(chrome.px(-2.))
+                .child(div().min_w_0().truncate().child(SharedString::from(title.to_owned())))
+                .child(icons::CLOSE.draw(chrome.px(12.), MUTED));
+            self.bar_tip(leave, "Leave group", key)
+                .on_mouse_down(MouseButton::Left, cx.listener(|viewer, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    viewer.menu_invoke(&app_menu::Invoke(Action::ExitGroup), window, cx);
+                }))
+        });
+        let count = div().flex_none().flex().flex_col().items_end().text_color(rgb(MUTED))
+            .children(held.map(|held| div().h_0().overflow_hidden().child(held)))
+            .child(shown);
+        Some(floating_bar(div()).h(chrome.px(HEIGHT)).max_w(chrome.px(760.)).min_w_0().px(chrome.px(8.))
+            .flex().items_center().gap(chrome.px(6.)).text_size(chrome.px(12.))
+            .block_mouse_except_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .children(leave)
+            .child(button("tile-bar-previous", icons::LEFT, "Previous tile", -1))
+            .child(strip)
+            .child(button("tile-bar-next", icons::RIGHT, "Next tile", 1))
+            .child(count))
+    }
+
+    fn current_tick(&self, ticks: &[Tick]) -> Option<usize> {
+        let selected = self.selection.single()?;
+        ticks.iter().position(|tick| tick.id == selected)
+    }
+
+    /// The id of the tile at `pick` of the bar's ticks and which one is current.
+    fn picked_tile(&self, pick: impl FnOnce(Option<usize>, usize) -> Option<usize>) -> Option<(String, bool)> {
+        let scene = self.scene.as_ref()?;
+        let tiles = ticks(scene, self.active_group(scene));
+        let current = self.current_tick(&tiles);
+        let picked = pick(current, tiles.len())?;
+        Some((tiles.get(picked)?.id.to_owned(), current == Some(picked)))
+    }
+
+    /// Goes `steps` tiles on.
+    fn step_tile_bar(&mut self, steps: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, _)) = self.picked_tile(|current, count| after(current, steps, count)) else { return };
+        self.go_to_tick(id, window, cx);
+    }
+
+    /// Lands on the tile `id` as a walkthrough's step does, and leaves the keys to the board.
+    fn go_to_tick(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.is_some() || self.edits.preview().is_some() || self.terminals.pointer_active()
+            || self.browsers.dragging() || self.zoom_clamp.is_some()
+        {
+            return;
+        }
+        // A step before the last slide ended starts where that one goes.
+        if let Some(glide) = self.glide.take() {
+            glide.finish(&mut self.camera);
+        }
+        let viewport = self.viewport(window);
+        let clear = self.clear_of_chrome(viewport);
+        let Some(scene) = self.scene.as_ref().filter(|scene| !scene.closed) else { return };
+        let Some(destination) = scene.object(&id)
+            .and_then(|object| nav_history::present(self.camera, scene, object, clear, false))
+        else { return };
+        self.terminals.cancel_scroll(&self.browsers);
+        self.glide = nav_history::Glide::new(self.camera, destination, clear);
+        self.navigation.jump(&mut self.camera, &mut self.selection, destination, &id, true);
+        self.reconcile_group_selection();
+        self.leave_tile(window, cx);
+        self.link_notice = None;
+        self.acknowledge_selection(false, cx);
+        cx.notify();
+    }
+}
+
+/// The ticks, one canvas for all of them: each its color and whether it starts a section.
+fn strip(marks: Vec<(Option<u32>, bool)>, current: Option<usize>, scale: f32, cx: &Context<Viewer>) -> Canvas<gpui::Hitbox> {
+    let viewer = cx.entity().downgrade();
+    canvas(|bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal), move |bounds, hitbox, window, _| {
+        let strip = layout(marks.iter().map(|&(_, breaks)| breaks), f64::from(bounds.size.width), f64::from(scale));
+        let device = window.scale_factor();
+        let snap = move |x: Pixels| px((f32::from(x) * device).round() / device);
+        let middle = bounds.center().y;
+        let centered = |x: f64, width: Pixels, height: Pixels| {
+            let left = snap(bounds.left() + pixels(x) - width / 2.);
+            Bounds::new(point(left, middle - height / 2.), size(width, height))
+        };
+        for &x in &strip.dividers {
+            window.paint_quad(fill(centered(x, px(1.), px(14. * scale)), rgb(HAIRLINE)));
+        }
+        let width = snap(px((strip.pitch as f32 * 0.4).clamp(scale, 3. * scale))).max(px(1. / device));
+        for (index, (&(color, _), &x)) in marks.iter().zip(&strip.centers).enumerate() {
+            let up = current == Some(index);
+            let height = px(if up { 18. } else { 10. } * scale);
+            let shade = if up { INK } else { color.unwrap_or(MUTED) };
+            window.paint_quad(fill(centered(x, width, height), rgb(shade)).corner_radii(width / 2.));
+            // A raised tick is ink, so a dot under it keeps its color.
+            if let Some(color) = color.filter(|_| up) {
+                let dot = px(3. * scale);
+                let left = snap(bounds.left() + pixels(x) - dot / 2.);
+                let place = Bounds::new(point(left, bounds.bottom() - dot), size(dot, dot));
+                window.paint_quad(fill(place, rgb(color)).corner_radii(dot / 2.));
+            }
+        }
+        let viewer = viewer.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase.bubble() && event.button == MouseButton::Left && hitbox.is_hovered(window)
+                && let Some(index) = strip.nearest(f64::from(event.position.x - bounds.left()))
+            {
+                cx.stop_propagation();
+                let _ = viewer.update(cx, |viewer, cx| {
+                    if let Some((id, _)) = viewer.picked_tile(|_, _| Some(index)) {
+                        viewer.go_to_tick(id, window, cx);
+                    }
+                });
+            }
+        });
+    })
 }
 
 #[cfg(test)]
@@ -190,25 +393,28 @@ mod tests {
         assert_eq!(order(vec![tile("b", 400., 0., 1e-300), tile("a", 0., 0., 1e-300)]), ["a", "b"]);
     }
 
-    fn marks(breaks: &[bool]) -> Vec<Tick<'static>> {
-        breaks.iter().map(|&breaks| Tick { id: "", color: None, breaks }).collect()
-    }
-
     #[test]
     fn ticks_stand_apart_with_room_and_close_up_without() {
-        let ticks = marks(&[false, false, true]);
-        let roomy = layout(&ticks, 38., 1.);
+        let lay = |width| layout([false, false, true].into_iter(), width, 1.);
+        let roomy = lay(38.);
         assert_eq!((roomy.centers.as_slice(), roomy.dividers.as_slice()), (&[5., 15., 33.][..], &[24.][..]));
-        assert_eq!(layout(&ticks, 100., 1.).centers, roomy.centers);
-        let tight = layout(&ticks, 19., 1.);
+        assert_eq!(lay(100.).centers, roomy.centers);
+        let tight = lay(19.);
         assert_eq!((tight.centers.as_slice(), tight.dividers.as_slice(), tight.pitch), (&[2.5, 7.5, 16.5][..], &[12.][..], 5.));
     }
 
     #[test]
     fn the_pointer_takes_the_nearest_tick() {
-        let strip = layout(&marks(&[false, false, true]), 38., 1.);
+        let strip = layout([false, false, true].into_iter(), 38., 1.);
         let near = |x| strip.nearest(x);
         assert_eq!([near(-4.), near(9.), near(11.), near(23.), near(25.), near(90.)], [Some(0), Some(0), Some(1), Some(1), Some(2), Some(2)]);
-        assert_eq!(layout(&[], 38., 1.).nearest(1.), None);
+        assert_eq!(layout([].into_iter(), 38., 1.).nearest(1.), None);
+    }
+
+    #[test]
+    fn steps_wrap_from_either_end() {
+        assert_eq!([after(None, 1, 5), after(None, -1, 5), after(None, 3, 5)], [Some(0), Some(4), Some(2)]);
+        assert_eq!([after(Some(4), 1, 5), after(Some(0), -1, 5), after(Some(1), 11, 5), after(Some(1), -7, 5)], [Some(0), Some(4), Some(2), Some(4)]);
+        assert_eq!(after(None, 1, 0), None);
     }
 }

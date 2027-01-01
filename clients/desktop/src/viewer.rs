@@ -2790,7 +2790,7 @@ impl Viewer {
         canvas(width, size.height.into(), panel, self.work.side(), self.footer_height(size.width))
     }
 
-    /// What the prompt bar takes of the board, also of the one that is about to open.
+    /// What the prompt bar and the tile bar take of the board, also of the one that is about to open.
     fn composer_dock_height(&self) -> f64 {
         self.composer_dock_height_on(None)
     }
@@ -2798,7 +2798,8 @@ impl Viewer {
     /// The same over `scene`, a board that is about to be shown.
     fn composer_dock_height_on(&self, scene: Option<&Scene>) -> f64 {
         let board = scene.is_some() || self.scene.is_some();
-        if board && self.composer_wanted() { self.composer.height(scene, self.chrome_text()) } else { 0. }
+        let prompt = if board && self.composer_wanted() { self.composer.height(scene, self.chrome_text()) } else { 0. };
+        prompt + self.tile_bar_height(scene)
     }
 
     fn composer_visible(&self) -> bool {
@@ -6458,7 +6459,7 @@ impl Render for Viewer {
                 .then(|| input_handler(cx)))
             .children(self.terminal_input(cx))
             .children(self.browser_input(window, cx))
-            .children(self.composer_visible().then(|| self.composer.render(self, footer_height, beside, pixels(viewport.h), chrome, cx)))
+            .children(self.prompt_and_tile_bars(footer_height, beside, pixels(viewport.h), cx))
             .children(self.lit_bar(cx))
             .children(self.drawing_overlay(viewport, cx))
             .children(self.way_back(viewport, footer_height, cx))
