@@ -24,7 +24,7 @@ type Worktree struct {
 
 // IsRelativeFileReference preserves absolute paths, file URIs and empty/tilde refusals during rebasing.
 func IsRelativeFileReference(path string) bool {
-	return path != "" && !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "~") &&
+	return path != "" && filepath.VolumeName(path) == "" && !os.IsPathSeparator(path[0]) && !strings.HasPrefix(path, "~") &&
 		!(len(path) >= 5 && strings.EqualFold(path[:5], "file:"))
 }
 
@@ -34,12 +34,14 @@ func Standardized(path string) string {
 	if path == "" {
 		return path
 	}
-	if !strings.HasPrefix(path, "/") {
-		if wd, err := os.Getwd(); err == nil {
-			path = filepath.Join(wd, path)
-		}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
 	}
-	return filepath.Clean(path)
+	path = filepath.ToSlash(filepath.Clean(path))
+	if volume := filepath.VolumeName(path); len(volume) == 2 {
+		path = strings.ToUpper(volume) + path[2:]
+	}
+	return path
 }
 
 // Normalized is the form CommonDir is kept in (symlinks resolved), so a worktree reached as
@@ -64,18 +66,18 @@ func resolved(path string) string {
 func realPath(path string) string {
 	out, err := filepath.EvalSymlinks(path)
 	if err == nil {
-		return out
+		return filepath.ToSlash(out)
 	}
 	dir, rest := path, ""
 	for {
-		parent := filepath.Dir(dir)
-		rest = filepath.Join(filepath.Base(dir), rest)
+		parent := filepath.ToSlash(filepath.Dir(dir))
+		rest := filepath.Join(filepath.Base(dir), rest)
 		if parent == dir {
 			return path
 		}
 		dir = parent
 		if r, err := filepath.EvalSymlinks(dir); err == nil {
-			return filepath.Join(r, rest)
+			return filepath.ToSlash(filepath.Join(r, rest))
 		}
 	}
 }
@@ -108,7 +110,7 @@ func Containing(path string) *Worktree {
 			}
 			return &Worktree{Toplevel: dir, CommonDir: resolved(commonDirOf(gitDir)), GitDir: resolved(gitDir)}
 		}
-		parent := filepath.Dir(dir)
+		parent := filepath.ToSlash(filepath.Dir(dir))
 		if parent == dir {
 			return nil
 		}
@@ -177,7 +179,7 @@ func (w Worktree) CanonicalRoot() string {
 // CanonicalRoot is the main checkout of the repository at commonDir, else (a bare repository)
 // the common directory's parent.
 func CanonicalRoot(commonDir string) string {
-	parent := filepath.Dir(commonDir)
+	parent := filepath.ToSlash(filepath.Dir(commonDir))
 	if filepath.Base(commonDir) == ".git" {
 		if main := Containing(parent); main != nil && main.CommonDir == commonDir {
 			return main.Toplevel
@@ -239,7 +241,7 @@ func linkedGitDir(file string) (string, bool) {
 	if target == "" {
 		return "", false
 	}
-	if strings.HasPrefix(target, "/") {
+	if filepath.IsAbs(target) {
 		return Standardized(target), true
 	}
 	return Standardized(filepath.Join(filepath.Dir(file), target)), true

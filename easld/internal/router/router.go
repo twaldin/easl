@@ -252,7 +252,7 @@ func New(reg *board.Registry) *Router {
 	reg.TerminalHome = func() string {
 		if r.Owns != nil {
 			home := r.Owns.Home
-			if strings.HasPrefix(home, "/") && utf8.ValidString(home) && strings.IndexFunc(home, unicode.IsControl) == -1 {
+			if absoluteHostPath(home) && utf8.ValidString(home) && strings.IndexFunc(home, unicode.IsControl) == -1 {
 				return home
 			}
 		}

@@ -5,7 +5,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
@@ -128,10 +127,14 @@ func TestAnUnreadableRoutingIsMadeAfresh(t *testing.T) {
 		"as saved":  {holding(saved), kept},
 		"cut short": {holding(saved[:len(saved)/2]), afresh},
 		"empty":     {holding(nil), afresh},
-		"a FIFO":    {func() error { return syscall.Mkfifo(file, 0o600) }, afresh},
+		"a FIFO":    {nil, afresh},
 	} {
 		os.Remove(file)
-		if err := c.put(); err != nil {
+		if c.put == nil {
+			if !createTestFIFO(t, file) {
+				continue
+			}
+		} else if err := c.put(); err != nil {
 			t.Fatal(err)
 		}
 		if got := read(restarted(t, r, b)); !model.Equal(got, c.want) {

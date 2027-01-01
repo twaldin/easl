@@ -191,7 +191,7 @@ func orEmpty(lines []string) []string {
 // ReadSource is NoteSource.read: the file's text, at commit through `git show` when given.
 func ReadSource(path string, commit *string, root string) (string, error) {
 	file := path
-	if !strings.HasPrefix(path, "/") {
+	if !filepath.IsAbs(path) {
 		file = filepath.Join(root, path)
 	}
 	if commit == nil {
@@ -233,13 +233,13 @@ func showCommand(path, commit, root string) ([]string, string, error) {
 		return nil, "", &SourceError{Kind: "invalidRevision", Commit: commit}
 	}
 	file := path
-	if !strings.HasPrefix(path, "/") {
+	if !filepath.IsAbs(path) {
 		file = filepath.Join(root, path)
 	}
 	rootPath := StandardPath(root)
 	absolute := StandardPath(file)
-	if strings.HasPrefix(absolute, rootPath+"/") {
-		return []string{"show", "--end-of-options", commit + ":./" + absolute[len(rootPath)+1:]}, root, nil
+	if relative, ok := relativeWithin(rootPath, absolute); ok {
+		return []string{"show", "--end-of-options", commit + ":./" + relative}, root, nil
 	}
 	worktree := WorktreeContaining(absolute)
 	if worktree == nil {

@@ -9,10 +9,8 @@ package metrics
 
 import (
 	"math"
-	"runtime"
 	"sort"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -251,9 +249,7 @@ type cpuSample struct {
 }
 
 func (p *sampler) sample() cpuSample {
-	var ru syscall.Rusage
-	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
-	cpu := time.Duration(ru.Utime.Nano() + ru.Stime.Nano()).Seconds()
+	cpu := processCPU()
 	return cpuSample{at: p.now(), cpu: cpu}
 }
 
@@ -338,18 +334,10 @@ func (p *sampler) snapshot() map[string]any {
 		}
 		windows[w.name] = map[string]any{"cpuPercent": tenths((current.cpu - w.from.cpu) / (current.at - w.from.at) * 100)}
 	}
-	var mem runtime.MemStats
-	runtime.ReadMemStats(&mem)
-	var ru syscall.Rusage
-	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
-	peak := float64(ru.Maxrss) // bytes on macOS, KiB on Linux
-	if runtime.GOOS != "darwin" {
-		peak *= 1024
-	}
+	currentBytes, peakBytes := processMemory()
 	return map[string]any{
-		// What the Go runtime holds from the OS and hasn't returned (easld allocates nothing else).
-		"footprintMB":     math.Round(float64(mem.Sys-mem.HeapReleased) / (1 << 20)),
-		"peakFootprintMB": math.Round(peak / (1 << 20)),
+		"footprintMB":     math.Round(float64(currentBytes) / (1 << 20)),
+		"peakFootprintMB": math.Round(float64(peakBytes) / (1 << 20)),
 		"windows":         windows,
 	}
 }

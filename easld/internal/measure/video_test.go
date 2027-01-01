@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -60,12 +61,16 @@ func TestVideoFileURLsUseTheSameBoardPolicy(t *testing.T) {
 	if err := os.WriteFile(path, videoMetadata(false), 0600); err != nil {
 		t.Fatal(err)
 	}
-	value := (&url.URL{Scheme: "file", Path: path}).String()
+	urlPath := filepath.ToSlash(path)
+	if !strings.HasPrefix(urlPath, "/") {
+		urlPath = "/" + urlPath
+	}
+	value := (&url.URL{Scheme: "file", Path: urlPath}).String()
 	w, h, err := VideoNaturalSize(value, root)
 	if err != nil || w != 1920 || h != 1080 {
 		t.Fatalf("%v x %v: %v", w, h, err)
 	}
-	foreign := (&url.URL{Scheme: "file", Host: "other-host", Path: path}).String()
+	foreign := (&url.URL{Scheme: "file", Host: "other-host", Path: urlPath}).String()
 	if _, _, err := VideoNaturalSize(foreign, root); err == nil {
 		t.Fatal("foreign file URL must be refused")
 	}
@@ -77,9 +82,7 @@ func TestVideoMeasureRefusesOutsideAndDoesNotInventDimensions(t *testing.T) {
 	if err := os.WriteFile(path, videoMetadata(false), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(path, filepath.Join(root, "escape.mp4")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, path, filepath.Join(root, "escape.mp4"))
 	for _, name := range []string{path, "escape.mp4"} {
 		_, _, err := VideoNaturalSize(name, root)
 		if failure, ok := err.(*Failure); !ok || failure.Code != "invalid_params" {

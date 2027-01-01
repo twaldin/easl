@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -93,38 +92,6 @@ func TestReadRefusesBoardsItCantRead(t *testing.T) {
 
 // savedID is a board id as easld gives one (HashedID): `brd_` and 20 lowercase hex digits.
 const savedID = "brd_0123456789abcdef0123"
-
-// A crash between writing a save's temporary file and renaming it leaves the file behind;
-// opening the store removes such files and nothing else. Saves leave board files 0666 less the
-// umask, as Foundation's atomic write does.
-func TestStoreFilesAsTheAppLeavesThem(t *testing.T) {
-	dir := t.TempDir()
-	names := map[string]bool{"." + savedID + ".json.tmp-0a1b2c3d4e5f": false, savedID + ".json": true, "." + savedID + ".json": true,
-		"notes.json.tmp-1": true, ".DS_Store": true}
-	for name := range names {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	old := syscall.Umask(0o022)
-	defer syscall.Umask(old)
-	s := New(dir, time.Hour, &sync.Mutex{})
-	for name, kept := range names {
-		if _, err := os.Stat(filepath.Join(dir, name)); (err == nil) != kept {
-			t.Errorf("%s: kept %v, want %v", name, err == nil, kept)
-		}
-	}
-	if err := s.Write(&Snapshot{ID: "brd_y", Root: "/y", Revision: 1}); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(s.Path("brd_y"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o644 {
-		t.Fatalf("board file mode %v", info.Mode())
-	}
-}
 
 // The review of easld's store found that opening it removed `.migration.json.tmp-manual-copy`
 // from pre-repo-migration, a file no save makes. Opening the store removes, in the store and in

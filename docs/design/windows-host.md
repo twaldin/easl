@@ -1,6 +1,26 @@
 # Windows host
 
-Status: proposed, not started. This is a plan for running `easld` natively on Windows, so that **This Computer** works there without WSL or another machine. Line-level facts are from `16d07bd` (0.3.6).
+Status: partial implementation in progress. Native Windows `easld.exe` / `easl-session.exe` archive packaging and OpenSSH `Subsystem` board relay are wired in this branch; local desktop host startup (**This Computer**), live local terminals, Windows `easl`/agent wrappers, and installer/service packaging remain pending integration. Historical design notes below were recorded at `16d07bd` (0.3.6).
+
+## Supported Windows host and OpenSSH subsystem setup
+
+Use binaries from a tested `easl-desktop-windows-x64.zip` archive extracted into a space-free directory such as `C:\Easl`, keeping `easl-desktop.exe`, `easl-desktop-launcher.exe`, `easld.exe`, and `easl-session.exe` side by side.
+
+1. Run `easld.exe` under your own Windows user account. By default it listens on `%LOCALAPPDATA%\easl\easl.sock` inside a private user-owned directory. Never expose the raw board socket publicly or bridge it over unauthenticated TCP.
+2. In your existing private Windows OpenSSH server (`C:\ProgramData\ssh\sshd_config`), register the subsystem with a space-free executable path (Win32-OpenSSH splits `Subsystem` entries on whitespace) and restart `sshd`:
+
+   ```text
+   Subsystem easl C:/Easl/easld.exe --relay
+   ```
+
+   Use key-based authentication for the same Windows account that runs `easld.exe`. `easld.exe --relay` enforces same-user ownership and a private DACL on the socket directory before connecting.
+3. In Easl Desktop, connect via **Choose a Machine ▸ SSH Subsystem** with `user@host` and subsystem `easl` (the default when left blank).
+
+Current limitations and pending integration:
+
+- Remote connections over **SSH Subsystem** serve boards only; Windows-native remote terminals over SSH are not supported.
+- No Windows installer (MSI/NSIS), Authenticode signing, or Windows service integration is included.
+- Desktop **This Computer** local-host startup, local ConPTY terminal attachment, Windows `easl` CLI and agent hook wrappers, and live Windows browser/HTML tiles are pending integration.
 
 ## Result
 

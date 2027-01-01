@@ -179,9 +179,7 @@ func TestChangesPreviewHeadUsesRoot(t *testing.T) {
 func TestChangesPreviewSourceErrors(t *testing.T) {
 	root, other := changesRepo(t), changesRepo(t)
 	outside := filepath.Join(other, "top")
-	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, outside, filepath.Join(root, "escape"))
 	unborn := t.TempDir()
 	git(t, unborn, "init", "-q", "-b", "main")
 	for _, tc := range []struct {

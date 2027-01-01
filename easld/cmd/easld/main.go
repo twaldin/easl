@@ -32,14 +32,7 @@ func defaultHome() string {
 	if home := os.Getenv("EASL_HOME"); home != "" {
 		return home
 	}
-	if runtime.GOOS == "darwin" {
-		return macAppHome()
-	}
-	user, _ := os.UserHomeDir()
-	if state := os.Getenv("XDG_STATE_HOME"); state != "" {
-		return filepath.Join(state, "easl")
-	}
-	return filepath.Join(user, ".local", "state", "easl")
+	return platformHome()
 }
 
 // macAppHome is where the Mac app keeps its boards.
@@ -64,16 +57,22 @@ func main() {
 // run is easld: it serves until SIGINT, SIGTERM or SIGHUP, then saves the boards and returns
 // the exit status.
 func run(args []string, stderr io.Writer) int {
+	return runIO(args, os.Stdin, os.Stdout, stderr)
+}
+
+func runIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("easld", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	home := flags.String("home", defaultHome(), "state directory; boards live in <home>/boards")
 	// Not $EASL_SOCKET: every terminal tile of the app exports it, pointing at the app's socket.
-	socket := flags.String("socket", "", "unix socket to serve (default <home>/easl.sock)")
-	zmx := flags.String("zmx", "", "zmx binary for hosted terminals' sessions (default: zmx on PATH, in Homebrew's directory, in ~/.local/bin, or beside easld)")
+	socket := flags.String("socket", "", "unix socket (default <home>/easl.sock)")
+	stdio := flags.Bool("relay", false, "relay stdin and stdout to an already running easld on that socket")
+	zmx := flags.String("zmx", "", "session program for hosted terminals (by default, zmx or easl-session.exe)")
 	// Off by default: on a Mac the app runs its terminals, and an easld there must not compete.
 	own := flags.Bool("own-terminals", false, "start and end the sessions of the terminals on its boards that have no props.host (a machine whose boards run wholly here)")
 	// The process that started easld may crash, and nobody else would end what holds the home.
 	follow := flags.Bool("with-parent", false, "stop once the process that started easld has ended")
+	pipe := flags.Bool("stop-on-eof", false, "save and stop when the process that owns easld closes its stdin")
 	archiveAfter := question.DefaultArchiveAfter
 	flags.Func("question-archive-after", "seconds a new question with no archiveAfter waits after closing before it archives (default 10; finite, 0...86400)", func(s string) error {
 		n, err := parseQuestionArchiveAfter(s)
@@ -94,20 +93,24 @@ func run(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "easld:", err)
 		return 1
 	}
-	// Taken before anything else: a signal from here on stops easld cleanly.
+	if *stdio {
+		if err := relayStdio(path, stdin, stdout); err != nil {
+			return fail(err)
+		}
+		return 0
+	}
 	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(signals)
-	if parent := os.Getppid(); *follow {
-		go func() {
-			for os.Getppid() == parent && parent != 1 {
-				time.Sleep(time.Second)
-			}
-			signals <- syscall.SIGTERM
-		}()
+	if *follow {
+		stop, err := watchParent(signals)
+		if err != nil {
+			return fail(err)
+		}
+		defer stop()
 	}
 
-	if err := os.MkdirAll(*home, 0o700); err != nil {
+	if err := makeHome(*home); err != nil {
 		return fail(err)
 	}
 	lock, err := acquireInstanceLock(filepath.Join(*home, "instance.lock"))
@@ -206,7 +209,19 @@ func run(args []string, stderr io.Writer) int {
 		}()
 	}
 	fmt.Fprintf(stderr, "easld: serving %s (boards in %s%s)\n", path, filepath.Join(*home, "boards"), owns)
-	<-signals
+	var ownerGone <-chan struct{}
+	if *pipe {
+		done := make(chan struct{})
+		ownerGone = done
+		go func() {
+			_, _ = io.Copy(io.Discard, stdin)
+			close(done)
+		}()
+	}
+	select {
+	case <-signals:
+	case <-ownerGone:
+	}
 	// Shutdown stops prompts still reading or waiting for the lock from queueing; Close stops
 	// accepting, lets the requests already read finish and unlinks the socket (only if it is
 	// still ours); the boards are saved after that, with nothing left changing them.

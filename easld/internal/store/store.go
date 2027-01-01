@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/metrics"
@@ -123,41 +122,6 @@ func (v boardFileVersion) matches(path string) bool {
 	}
 	target, err := stampAt(path, true)
 	return err == nil && target == v.target
-}
-
-// openBoardFile follows symlinks to regular files without waiting on a FIFO.
-func openBoardFile(path string, version *boardFileVersion) (*os.File, fs.FileInfo, error) {
-	if version != nil {
-		entry, err := stampAt(path, false)
-		if err != nil {
-			return nil, nil, err
-		}
-		version.entry = entry
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			// Open also reports ENOENT when the name is a dangling symlink.
-			if _, lerr := os.Lstat(path); lerr == nil {
-				return nil, nil, errNotRegular
-			} else {
-				return nil, nil, lerr
-			}
-		}
-		return nil, nil, err
-	}
-	info, err := f.Stat()
-	if err == nil && !info.Mode().IsRegular() {
-		err = errNotRegular
-	}
-	if err == nil && version != nil {
-		version.target, err = stampOf(f)
-	}
-	if err != nil {
-		f.Close()
-		return nil, nil, err
-	}
-	return f, info, nil
 }
 
 func readBoardFile(path string, version *boardFileVersion) ([]byte, error) {
@@ -437,34 +401,19 @@ func replaceStaged(tmp, path string) error {
 	return err
 }
 
-// syncDir makes what was renamed, linked or unlinked in dir durable: a rename that must land
-// before a file moves (a pending run's) is on disk when the move starts, and a file's link into
-// BackupFolder before the file leaves the store.
-func syncDir(dir string) error {
-	f, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	err = fsync(f)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	return err
-}
-
 // rename is os.Rename, for every file the store puts in place (replaceStaged), link os.Link, for
 // every file it moves or puts in place without replacing another (Store.move, Store.create),
 // remove os.Remove, for the file a board's own file was staged in once it is linked into place
 // (Store.create), stale pending runs and startup cleanup, and fsync (*os.File).Sync, for files
 // and directories: a test fails one as a file system can (EBUSY on a mount point, EIO
-// from a disk, EACCES). openFile is os.OpenFile, for every file the store reads through no
+// from a disk, EACCES). openFile is openNoFollow, for every file the store reads through no
 // symbolic link (openRegular): a test changes the store as one opens, as another process can.
 var (
 	rename   = os.Rename
 	link     = os.Link
 	remove   = os.Remove
 	fsync    = (*os.File).Sync
-	openFile = os.OpenFile
+	openFile = openNoFollow
 )
 
 // tempDigits is how many lowercase hex digits (random) end the name of a save's temporary file.
@@ -660,7 +609,7 @@ func isBoardID(id string) bool {
 func RepoID(commonDir string) string { return HashedID(commonDir) }
 
 // PathID is the board id of a directory outside git: its path.
-func PathID(root string) string { return HashedID(Standardized(root)) }
+func PathID(root string) string { return HashedID(pathIdentity(root)) }
 
 // Identify is the board a directory opens: its repository's (RepoID), with the worktree it is
 // in, when it is in git; else its own (PathID), with no worktree.

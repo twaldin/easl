@@ -14,7 +14,6 @@ import (
 
 	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/measure"
-	"golang.org/x/sys/unix"
 )
 
 func codeTile(f *fixture, props map[string]any) string {
@@ -724,10 +723,11 @@ func TestCodePreviewRefusesUnauthorizedPathsAndMalformedRequests(t *testing.T) {
 			t.Errorf("path %q: %s", path, code)
 		}
 	}
-	if err := unix.Mkfifo(filepath.Join(f.board.Root(), "fifo.go"), 0o600); err != nil {
-		t.Fatal(err)
+	missing := []string{"missing.go"}
+	if createTestFIFO(t, filepath.Join(f.board.Root(), "fifo.go")) {
+		missing = append(missing, "fifo.go")
 	}
-	for _, path := range []string{"fifo.go", "missing.go"} {
+	for _, path := range missing {
 		id := codeTile(f, map[string]any{"path": path})
 		if code, _ := errorOf(f.call("code.preview", map[string]any{"id": id})); code != "not_found" {
 			t.Errorf("path %q: %s", path, code)
@@ -766,9 +766,7 @@ func TestCreateRangedCodeRefusesUnscopedNonRegularAndOversizeSources(t *testing.
 	if err := os.Symlink("inside.go", filepath.Join(root, "alias.go")); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Mkfifo(filepath.Join(root, "fifo.go"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	hasFIFO := createTestFIFO(t, filepath.Join(root, "fifo.go"))
 	if err := os.Mkdir(filepath.Join(root, "directory"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -779,6 +777,9 @@ func TestCreateRangedCodeRefusesUnscopedNonRegularAndOversizeSources(t *testing.
 		{"alias.go", "refused"}, {"fifo.go", "refused"}, {"directory", "refused"},
 		{"large.go", "unreadable"},
 	} {
+		if tc.path == "fifo.go" && !hasFIFO {
+			continue
+		}
 		t.Run(tc.path, func(t *testing.T) {
 			props := map[string]any{"path": tc.path, "range": map[string]any{"start": 1.0, "end": 1.0}}
 			p := map[string]any{"type": "code", "props": props}

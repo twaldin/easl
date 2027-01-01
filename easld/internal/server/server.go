@@ -17,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"runtime/debug"
 	"sync"
 	"syscall"
@@ -580,6 +579,7 @@ func readLine(r *bufio.Reader, max int) ([]byte, error) {
 type Server struct {
 	path     string
 	listener *net.UnixListener
+	dir      *os.File // On Windows the socket's private directory is held open until Close.
 	handler  Handler
 	answers  Answers
 	pushes   Pushes
@@ -595,14 +595,6 @@ type Server struct {
 	wg     sync.WaitGroup // the accept loop
 	// serving counts the connections' request-handling goroutines (Close waits for them).
 	serving sync.WaitGroup
-}
-
-// sunPathMax is how long a socket path may be (sockaddr_un.sun_path, with its NUL).
-func sunPathMax() int {
-	if runtime.GOOS == "linux" {
-		return 108
-	}
-	return 104
 }
 
 // Listen binds path (mode 0600, creating its directory 0700) and serves h on every connection
@@ -623,24 +615,32 @@ func listen(path string, h Handler, answers Answers, pushes Pushes, text TextLin
 	if len(path) >= sunPathMax() {
 		return nil, &net.OpError{Op: "listen", Net: "unix", Addr: &net.UnixAddr{Name: path, Net: "unix"}, Err: syscall.ENAMETOOLONG}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	if err := removeStale(path); err != nil {
-		return nil, err
-	}
-	listener, err := listenPrivate(path)
+	dir, err := socketDirectory(filepath.Dir(path))
 	if err != nil {
 		return nil, err
 	}
+	listener, err := bindSocket(path)
+	if err != nil {
+		if dir != nil {
+			dir.Close()
+		}
+		return nil, err
+	}
 	listener.SetUnlinkOnClose(false)
-	s := &Server{path: path, listener: listener, handler: h, answers: answers, pushes: pushes, text: text, limits: l, conns: map[*Conn]struct{}{}}
+	s := &Server{path: path, listener: listener, dir: dir, handler: h, answers: answers, pushes: pushes, text: text, limits: l, conns: map[*Conn]struct{}{}}
 	if info, err := os.Lstat(path); err == nil {
 		s.bound = info
 	}
 	s.wg.Add(1)
 	go s.acceptLoop()
 	return s, nil
+}
+
+func bindSocket(path string) (*net.UnixListener, error) {
+	if err := removeStale(path); err != nil {
+		return nil, err
+	}
+	return listenPrivate(path)
 }
 
 // removeStale clears path for binding. Nothing there is fine, and a socket that refuses
@@ -663,26 +663,13 @@ func removeStale(path string) error {
 		nc.Close()
 		return fmt.Errorf("%s is already served by another process (an easl app or easld)", path)
 	}
-	if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, fs.ErrNotExist) {
+	if !errors.Is(err, socketRefused) && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%s may be in use, not replacing it: %w", path, err)
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
-}
-
-// umaskMu serialises listenPrivate's umask change (the umask is the process's).
-var umaskMu sync.Mutex
-
-// listenPrivate binds path with a umask that leaves the socket 0600 from the start: a chmod
-// after bind would leave it open to others (0775 under a 002 umask) in between.
-func listenPrivate(path string) (*net.UnixListener, error) {
-	umaskMu.Lock()
-	defer umaskMu.Unlock()
-	old := syscall.Umask(0o177)
-	defer syscall.Umask(old)
-	return net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 }
 
 // Path is the socket path.
@@ -765,5 +752,8 @@ func (s *Server) Close() {
 		if info, err := os.Lstat(s.path); err == nil && os.SameFile(info, s.bound) {
 			os.Remove(s.path)
 		}
+	}
+	if s.dir != nil {
+		s.dir.Close()
 	}
 }

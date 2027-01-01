@@ -3,6 +3,7 @@ use super::style::{self, control};
 use super::{ChromeTextSize, LIST_ROW, Viewer, chrome_heading, input_handler, list_row, modal, short_line};
 use crate::answering::Pasted;
 use crate::clipboard;
+use crate::daemon_spawn::{self, Daemon, Installed, PROBE_TIMEOUT};
 use crate::palette::{BOARD, DONE, ERROR, FOCUS_RING, HAIRLINE, HIGHLIGHT, INK, MUTED, PANEL, RAISED, rgb, tint};
 use super::board_tabs::Last;
 use crate::text_input::{self, Commit, Composition, Key, LINE, LINE_BYTES, TextInput, Waiting};
@@ -38,6 +39,11 @@ pub(super) enum HostKey {
         #[serde(skip_serializing_if = "Option::is_none")]
         socket: Option<String>,
     },
+    SshSubsystem {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subsystem: Option<String>,
+    },
     // Arbitrary command arguments can be credentials. Re-enter the command to reuse this row.
     Relay,
 }
@@ -47,7 +53,18 @@ impl HostKey {
         match link {
             #[cfg(unix)]
             Link::Socket(socket) => Some(Self::Local { socket: socket.clone() }),
-            Link::Relay(relay) => relay.ssh_endpoint().map(|(target, socket)| Self::ssh(target, socket)),
+            Link::Relay(relay) => {
+                #[cfg(windows)]
+                if let Some(socket) = relay.local_socket() {
+                    return Some(Self::Local { socket: socket.to_owned() });
+                }
+                relay.ssh_endpoint()
+                    .map(|(target, socket)| Self::ssh(target, socket))
+                    .or_else(|| {
+                        relay.ssh_subsystem_endpoint()
+                            .map(|(target, subsystem)| Self::ssh_subsystem(target, subsystem))
+                    })
+            }
         }
     }
 
@@ -58,11 +75,19 @@ impl HostKey {
         }
     }
 
+    fn ssh_subsystem(target: &str, subsystem: &str) -> Self {
+        Self::SshSubsystem {
+            target: target.into(),
+            subsystem: (!subsystem.is_empty() && subsystem != Relay::SSH_SUBSYSTEM)
+                .then(|| subsystem.into()),
+        }
+    }
+
     /// What to call this machine, if nothing better is known: neither who signs in there nor its port.
     fn title(&self) -> &str {
         match self {
             Self::Local { .. } => Method::Local.label(),
-            Self::Ssh { target, .. } => machine(target),
+            Self::Ssh { target, .. } | Self::SshSubsystem { target, .. } => machine(target),
             Self::Relay => "Custom Connection",
         }
     }
@@ -70,7 +95,7 @@ impl HostKey {
     /// Where it is, if that is more than its name says.
     pub(super) fn address(&self) -> Option<&str> {
         match self {
-            Self::Ssh { target, .. } => Some(target),
+            Self::Ssh { target, .. } | Self::SshSubsystem { target, .. } => Some(target),
             _ => None,
         }
     }
@@ -80,10 +105,13 @@ impl HostKey {
         match self {
             #[cfg(unix)]
             Self::Local { socket } => Ok(Link::Socket(socket.clone())),
-            #[cfg(not(unix))]
-            Self::Local { .. } => Err("Boards on this computer need Linux or macOS.".into()),
+            #[cfg(windows)]
+            Self::Local { socket } => daemon_spawn::link(socket),
             Self::Ssh { target, socket } => {
                 Relay::ssh("ssh", target, socket.as_deref()).map(Link::Relay)
+            }
+            Self::SshSubsystem { target, subsystem } => {
+                Relay::ssh_subsystem("ssh", target, subsystem.as_deref()).map(Link::Relay)
             }
             Self::Relay => Relay::command(command).map(Link::Relay),
         }
@@ -382,45 +410,54 @@ impl Recents {
 }
 
 #[derive(Default)]
-#[cfg_attr(windows, allow(dead_code))]
 struct Local {
     path: Option<PathBuf>,
     ready: bool,
     /// What a local host that does not run yet would need.
-    #[cfg(unix)]
-    installed: crate::daemon_spawn::Installed,
+    installed: Installed,
+}
+
+enum LocalRequest {
+    Probe,
+    Connect,
+    #[cfg(windows)]
+    Recent { socket: PathBuf, board: Option<String> },
 }
 
 impl Local {
-    #[cfg(unix)]
     fn detect() -> Self {
-        let hint = absolute("EASL_SOCKET");
-        let default = absolute("EASL_HOME")
+        Self::probe(absolute("EASL_SOCKET"), Self::default_path())
+    }
+
+    fn default_path() -> Option<PathBuf> {
+        absolute("EASL_HOME")
             .map(|home| home.join("easl.sock"))
             .or_else(|| {
                 #[cfg(target_os = "macos")]
                 let default = absolute("HOME")
                     .map(|home| home.join(MAC_APP_HOME).join("easl.sock"));
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(all(unix, not(target_os = "macos")))]
                 let default = absolute("XDG_STATE_HOME")
                     .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
                     .map(|state| state.join("easl/easl.sock"));
+                #[cfg(windows)]
+                let default = absolute("LOCALAPPDATA")
+                    .or_else(|| {
+                        env::home_dir()
+                            .filter(|home| home.is_absolute())
+                            .map(|home| home.join("AppData").join("Local"))
+                    })
+                    .map(|state| state.join("easl").join("easl.sock"));
                 default
-            });
-        Self::probe(hint, default)
+            })
     }
 
-    #[cfg(unix)]
     fn probe(hint: Option<PathBuf>, default: Option<PathBuf>) -> Self {
-        use std::time::Duration;
         for path in hint
             .iter()
             .chain(default.iter().filter(|p| Some(*p) != hint.as_ref()))
         {
-            if smol::block_on(easl_desktop::probe_local_socket(
-                path,
-                Duration::from_millis(150),
-            )) {
+            if daemon_spawn::ready(path, PROBE_TIMEOUT) {
                 return Self {
                     path: Some(path.clone()),
                     ready: true,
@@ -431,7 +468,7 @@ impl Local {
         Self {
             path: default,
             ready: false,
-            installed: crate::daemon_spawn::Installed::here(),
+            installed: Installed::here(),
         }
     }
 }
@@ -442,12 +479,15 @@ fn reason(error: &str) -> &str {
 }
 
 /// Finds the easld at `socket`, and starts the default one if that is the one it is.
-#[cfg(unix)]
-fn reach_local(socket: &Path, daemon: &crate::daemon_spawn::Daemon) -> Result<(), String> {
-    let probe = easl_desktop::probe_local_socket(socket, std::time::Duration::from_millis(150));
-    if smol::block_on(probe) {
+fn reach_local(socket: &Path, daemon: &Daemon) -> Result<(), String> {
+    #[cfg(windows)]
+    if Local::default_path().as_deref() == Some(socket) {
+        return daemon.start(socket);
+    }
+    if daemon_spawn::ready(socket, PROBE_TIMEOUT) {
         return Ok(());
     }
+    #[cfg(unix)]
     if Local::detect().path.as_deref() == Some(socket) {
         return daemon.start(socket);
     }
@@ -458,16 +498,18 @@ fn reach_local(socket: &Path, daemon: &crate::daemon_spawn::Daemon) -> Result<()
 enum Method {
     Local,
     Ssh,
+    SshSubsystem,
     Relay,
 }
 
 impl Method {
-    const ALL: [Self; 3] = [Self::Local, Self::Ssh, Self::Relay];
+    const ALL: [Self; 4] = [Self::Local, Self::Ssh, Self::SshSubsystem, Self::Relay];
 
     fn label(self) -> &'static str {
         match self {
             Self::Local => "This Computer",
             Self::Ssh => "Over SSH",
+            Self::SshSubsystem => "SSH Subsystem",
             Self::Relay => "Command",
         }
     }
@@ -476,6 +518,7 @@ impl Method {
         match self {
             Self::Local => &[],
             Self::Ssh => &[FieldName::Target, FieldName::Socket],
+            Self::SshSubsystem => &[FieldName::Target, FieldName::Subsystem],
             Self::Relay => &[FieldName::Command],
         }
     }
@@ -485,6 +528,7 @@ impl Method {
 enum FieldName {
     Target,
     Socket,
+    Subsystem,
     Command,
 }
 
@@ -493,6 +537,7 @@ impl FieldName {
         match self {
             Self::Target => "Machine",
             Self::Socket => "Socket (optional)",
+            Self::Subsystem => "Subsystem (optional)",
             Self::Command => "Command",
         }
     }
@@ -501,6 +546,7 @@ impl FieldName {
         match self {
             Self::Target => "user@host",
             Self::Socket => DEFAULT_SSH_SOCKET,
+            Self::Subsystem => Relay::SSH_SUBSYSTEM,
             Self::Command => "wsl.exe -e nc -U -N /path/to/easl.sock",
         }
     }
@@ -560,7 +606,7 @@ pub(super) struct Connect {
     method: Method,
     switching: bool,
     focus: Focus,
-    fields: [Field; 3],
+    fields: [Field; 4],
     session: u64,
     pending: bool,
     /// It stands in for the last host, which did not answer, and nobody has touched it: it goes
@@ -612,6 +658,13 @@ impl Connect {
             HostKey::Ssh { target, socket } => {
                 self.select(Method::Ssh);
                 for (name, text) in [(FieldName::Target, Some(target)), (FieldName::Socket, socket.as_ref())] {
+                    self.fields[name as usize].input =
+                        TextInput::limited(text.cloned().unwrap_or_default(), LINE, LINE_BYTES);
+                }
+            }
+            HostKey::SshSubsystem { target, subsystem } => {
+                self.select(Method::SshSubsystem);
+                for (name, text) in [(FieldName::Target, Some(target)), (FieldName::Subsystem, subsystem.as_ref())] {
                     self.fields[name as usize].input =
                         TextInput::limited(text.cloned().unwrap_or_default(), LINE, LINE_BYTES);
                 }
@@ -750,8 +803,11 @@ impl Connect {
             }
             let text = |name: FieldName| self.fields[name as usize].input.text();
             let host = match self.method {
-                Method::Local => return Err("Boards on this computer need Linux or macOS.".into()),
+                Method::Local => return Ok(None),
                 Method::Ssh => HostKey::ssh(text(FieldName::Target), text(FieldName::Socket)),
+                Method::SshSubsystem => {
+                    HostKey::ssh_subsystem(text(FieldName::Target), text(FieldName::Subsystem))
+                }
                 Method::Relay => HostKey::Relay,
             };
             Recent {
@@ -842,15 +898,12 @@ impl Connect {
             )
         });
         let local = self.method == Method::Local;
-        #[cfg(unix)]
         let (ready, state) = (self.local.ready, if self.local.ready {
             "Ready"
         } else {
             self.local.installed.needs().unwrap_or("Not running")
         });
-        #[cfg(not(unix))]
-        let (ready, state) = (false, "Unavailable on Windows");
-        let label = if cfg!(unix) && local && !ready { "Start" } else { "Connect" };
+        let label = if local && !ready { "Start" } else { "Connect" };
         let says = if let Some(error) = &self.error {
             Some(div().text_color(rgb(ERROR)).child(error.clone()))
         } else if self.pending {
@@ -902,6 +955,10 @@ impl Connect {
                                 HostKey::Local { socket } => socket.display().to_string(),
                                 HostKey::Ssh { target, socket: None } => target.clone(),
                                 HostKey::Ssh { target, socket: Some(socket) } => format!("{target} · {socket}"),
+                                HostKey::SshSubsystem { target, subsystem } => format!(
+                                    "{target} · subsystem {}",
+                                    subsystem.as_deref().unwrap_or(Relay::SSH_SUBSYSTEM)
+                                ),
                                 HostKey::Relay => "Asks for its command".into(),
                             };
                             let icon = if matches!(entry.host, HostKey::Local { .. }) { icons::HOST } else { icons::LINK };
@@ -1005,8 +1062,7 @@ pub(super) struct Connection {
     recents: Option<Recents>,
     requested_board: Option<String>,
     pub(super) host: Option<HostKey>,
-    #[cfg(unix)]
-    pub(super) daemon: crate::daemon_spawn::Daemon,
+    pub(super) daemon: Daemon,
 }
 
 impl Connection {
@@ -1018,7 +1074,6 @@ impl Connection {
             sheet: None,
             requested_board: None,
             host: None,
-            #[cfg(unix)]
             daemon: Default::default(),
         }
     }
@@ -1130,16 +1185,12 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.connection.requested_board = board;
-        #[cfg(unix)]
         if !force {
-            self.find_local(true, window, cx);
+            self.find_local(LocalRequest::Connect, window, cx);
             return;
         }
-        #[cfg(not(unix))]
-        let _ = force;
         self.show_connect(Local::default(), window, cx);
-        #[cfg(unix)]
-        self.find_local(false, window, cx);
+        self.find_local(LocalRequest::Probe, window, cx);
     }
 
     /// Goes back to the host and the board tabs that were open last. Without any, or with
@@ -1151,12 +1202,10 @@ impl Viewer {
         let Some(dir) = dir else {
             return self.open_default_host(false, None, window, cx);
         };
-        #[cfg(unix)]
         let daemon = self.connection.daemon.clone();
         let read = smol::unblock(move || {
             let last = Last::read(&dir)?;
             let reached = match last.host() {
-                #[cfg(unix)]
                 HostKey::Local { socket } => reach_local(socket, &daemon),
                 _ => Ok(()),
             };
@@ -1185,7 +1234,6 @@ impl Viewer {
     /// Starts the default easld if the host is on it and does not answer: its tab may have come back
     /// behind another host's. The link tries again until it is there.
     pub(super) fn wake_host(&self, cx: &mut Context<Self>) -> Task<()> {
-        #[cfg(unix)]
         if let Some(HostKey::Local { socket }) = self.connection.host.clone() {
             let daemon = self.connection.daemon.clone();
             let reached = smol::unblock(move || reach_local(&socket, &daemon));
@@ -1198,8 +1246,6 @@ impl Viewer {
                 }
             });
         }
-        #[cfg(not(unix))]
-        let _ = cx;
         Task::ready(())
     }
 
@@ -1223,8 +1269,7 @@ impl Viewer {
     /// Offers the launcher in place of a last host that did not answer, filled in with it.
     pub(super) fn show_unreached(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
         self.show_connect(Local::default(), window, cx);
-        #[cfg(unix)]
-        self.find_local(false, window, cx);
+        self.find_local(LocalRequest::Probe, window, cx);
         if let (Some(sheet), Some(host)) = (&mut self.connection.sheet, &self.connection.host) {
             sheet.fill(host);
             sheet.error = (*host != HostKey::Relay).then(|| reason(&error).into());
@@ -1260,8 +1305,8 @@ impl Viewer {
         self.start_host(HostKey::of(&link), link, board, window, cx);
     }
 
-    #[cfg(unix)]
-    fn find_local(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn find_local(&mut self, request: LocalRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let connect = !matches!(request, LocalRequest::Probe);
         let session = self.connection.sheet.as_mut().map(|sheet| {
             if connect {
                 sheet.pending = true;
@@ -1272,52 +1317,58 @@ impl Viewer {
         let link = self.link;
         let daemon = self.connection.daemon.clone();
         let probe = smol::unblock(move || {
-            let mut local = Local::detect();
-            let mut error = None;
-            if connect && !local.ready {
-                match local.path.as_deref() {
-                    Some(socket) => match daemon.start(socket) {
-                        Ok(()) => local.ready = true,
-                        Err(reason) => error = Some(reason),
-                    },
-                    None => error = Some("Set an absolute EASL_HOME to start easld.".into()),
-                }
+            #[cfg(windows)]
+            if let LocalRequest::Recent { socket, board } = request {
+                let reached = reach_local(&socket, &daemon).and_then(|()| {
+                    let host = HostKey::Local { socket };
+                    let link = host.build("")?;
+                    Ok(Some((host, link, board)))
+                });
+                return (None, reached);
             }
-            (local, error)
+            let local = Local::detect();
+            let reached = (|| {
+                if !connect {
+                    return Ok(None);
+                }
+                let socket = local.path.as_ref()
+                    .ok_or("Set an absolute EASL_HOME to start easld.")?;
+                if !local.ready {
+                    daemon.start(socket)?;
+                }
+                let host = HostKey::Local { socket: socket.clone() };
+                let link = host.build("")?;
+                Ok(Some((host, link, None)))
+            })();
+            (Some(local), reached)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (local, error) = probe.await;
+            let (local, reached) = probe.await;
             let _ = this.update_in(cx, |viewer, window, cx| {
                 // Another launch may have named a host meanwhile.
                 if viewer.connection.sheet.as_ref().map(|sheet| sheet.session) != session || viewer.link != link {
                     return;
                 }
-                if connect && local.ready {
-                    let socket = local.path.expect("a ready socket has a path");
-                    viewer.start_host(
-                        Some(HostKey::Local {
-                            socket: socket.clone(),
-                        }),
-                        Link::Socket(socket),
-                        None,
-                        window,
-                        cx,
-                    );
-                } else {
-                    let (easld, asked) = (local.installed.easld, viewer.connection.sheet.is_some());
-                    if let Some(sheet) = &mut viewer.connection.sheet {
-                        sheet.local = local;
-                    } else {
-                        viewer.show_connect(local, window, cx);
-                    }
-                    // Nobody asked for a local host, and there is none to start: the boards are
-                    // elsewhere.
-                    if !asked && !easld {
-                        viewer.connection.sheet.as_mut().unwrap().select(Method::Ssh);
-                    } else if let Some(error) = error {
-                        let sheet = viewer.connection.sheet.as_mut().unwrap();
-                        sheet.pending = false;
-                        sheet.error = Some(error);
+                match reached {
+                    Ok(Some((host, link, board))) => viewer.start_host(Some(host), link, board, window, cx),
+                    result => {
+                        if let Some(local) = local {
+                            if let Some(sheet) = &mut viewer.connection.sheet {
+                                sheet.local = local;
+                            } else {
+                                let installed = local.installed.easld;
+                                viewer.show_connect(local, window, cx);
+                                // Without local easld, start by asking where the boards are.
+                                if !installed {
+                                    viewer.connection.sheet.as_mut().unwrap().select(Method::Ssh);
+                                    return cx.notify();
+                                }
+                            }
+                        }
+                        if let Err(error) = result && let Some(sheet) = &mut viewer.connection.sheet {
+                            sheet.pending = false;
+                            sheet.error = Some(error);
+                        }
                     }
                 }
                 cx.notify();
@@ -1373,8 +1424,7 @@ impl Viewer {
             && matches!(self.answering.keys(), super::Keys::Browse)
         {
             self.show_connect(Local::default(), window, cx);
-            #[cfg(unix)]
-            self.find_local(false, window, cx);
+            self.find_local(LocalRequest::Probe, window, cx);
         }
     }
 
@@ -1394,7 +1444,10 @@ impl Viewer {
         let Some(sheet) = &mut self.connection.sheet else { return };
         sheet.recents.clone_from(&self.connection.machines);
         // One on this computer that does not run yet is started.
+        #[cfg(unix)]
         let runs = !matches!(host, HostKey::Local { socket } if !socket.exists());
+        #[cfg(windows)]
+        let runs = true;
         let row = sheet.recents.iter().position(|row| runs && row.host == *host);
         self.submit_host(row, window, cx);
     }
@@ -1416,9 +1469,17 @@ impl Viewer {
         else {
             return;
         };
-        #[cfg(unix)]
         if row.is_none() && sheet.method == Method::Local {
-            self.find_local(true, window, cx);
+            self.find_local(LocalRequest::Connect, window, cx);
+            cx.notify();
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(row) = row
+            && let Recent { host: HostKey::Local { socket }, board, .. } = &sheet.recents[row]
+        {
+            let request = LocalRequest::Recent { socket: socket.clone(), board: board.clone() };
+            self.find_local(request, window, cx);
             cx.notify();
             return;
         }
@@ -1821,6 +1882,49 @@ mod tests {
         let mut sheet = Connect::new(Local::default(), 0, true);
         sheet.fill(&HostKey::Relay);
         assert!(sheet.focused() == Some(FieldName::Command));
+    }
+
+    #[test]
+    fn ssh_subsystem_host_round_trips_through_recents_sheet_and_build() {
+        let default = HostKey::ssh_subsystem("tim@winbox", "");
+        assert_eq!(default, HostKey::ssh_subsystem("tim@winbox", Relay::SSH_SUBSYSTEM));
+        assert_eq!(default.title(), "winbox");
+        assert_eq!(default.address(), Some("tim@winbox"));
+        assert_ne!(default, HostKey::ssh("tim@winbox", ""));
+        assert_eq!(
+            serde_json::to_value(&default).unwrap(),
+            serde_json::json!({"kind": "ssh_subsystem", "target": "tim@winbox"})
+        );
+
+        let custom = HostKey::ssh_subsystem("tim@winbox", "easl-dev");
+        assert_eq!(
+            serde_json::to_value(&custom).unwrap(),
+            serde_json::json!({"kind": "ssh_subsystem", "target": "tim@winbox", "subsystem": "easl-dev"})
+        );
+
+        for host in [default, custom] {
+            let link = host.build("").unwrap();
+            assert_eq!(HostKey::of(&link), Some(host.clone()));
+            let Link::Relay(relay) = &link else {
+                panic!("expected relay link");
+            };
+            assert_eq!(relay.ssh_endpoint(), None);
+            assert!(relay.ssh_subsystem_endpoint().is_some());
+
+            let mut sheet = Connect::new(Local::default(), 0, true);
+            sheet.fill(&host);
+            assert!(sheet.focus == Focus::Submit);
+            let (recent, built) = sheet.link(None).unwrap().unwrap();
+            assert_eq!(recent.host, host);
+            assert_eq!(built, link);
+        }
+
+        let mut sheet = Connect::new(Local::default(), 0, false);
+        sheet.select(Method::SshSubsystem);
+        assert!(sheet.type_text(None, "tim@winbox"));
+        sheet.focus(Focus::Field(FieldName::Subsystem));
+        assert!(sheet.type_text(None, "easl;id"));
+        assert!(sheet.link(None).unwrap_err().contains("unsupported characters"));
     }
 
     #[test]

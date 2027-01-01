@@ -17,12 +17,8 @@ func TestCodeRangesRefuseOutsideSourcesAndSymlinks(t *testing.T) {
 	write(t, parent, "outside.rs", outsideMarker)
 	write(t, board, "inside.rs", "", "  inside anchor", "body")
 	outside := filepath.Join(parent, "outside.rs")
-	if err := os.Symlink(outside, filepath.Join(board, "escape.rs")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("inside.rs", filepath.Join(board, "alias.rs")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, outside, filepath.Join(board, "escape.rs"))
+	testSymlink(t, "inside.rs", filepath.Join(board, "alias.rs"))
 	for _, path := range []string{outside, "../outside.rs", "escape.rs", "alias.rs"} {
 		for _, authored := range []string{"", outsideMarker} {
 			props := map[string]any{"path": path, "range": model.LineRange{Start: 1, End: 1}.JSON()}
@@ -59,9 +55,7 @@ func TestReanchorKeepsCanonicalBoardAreasAcrossRefs(t *testing.T) {
 	parent, repo, board := gitBoard(t)
 	write(t, board, "inside.rs", "board anchor")
 	write(t, repo, "outside.rs", outsideMarker)
-	if err := os.Symlink(outsideMarker, filepath.Join(board, "blob-link.rs")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, outsideMarker, filepath.Join(board, "blob-link.rs"))
 	git(t, repo, "add", ".")
 	git(t, repo, "commit", "-q", "-m", "sources")
 	sha := git(t, repo, "rev-parse", "HEAD")
@@ -95,9 +89,7 @@ func TestReanchorKeepsCanonicalBoardAreasAcrossRefs(t *testing.T) {
 	}
 	escape := filepath.Join(parent, "escape")
 	write(t, escape, "inside.rs", outsideMarker)
-	if err := os.Symlink(escape, filepath.Join(wt, "board")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, escape, filepath.Join(wt, "board"))
 	props := map[string]any{"path": "inside.rs", "ref": "feature", "range": model.LineRange{Start: 1, End: 1}.JSON()}
 	if r, anchor, changed := Reanchor(props, board); changed || anchor != nil || r != (model.LineRange{}) {
 		t.Fatalf("escaped ref root produced %v %v %v", r, anchor, changed)

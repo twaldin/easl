@@ -1043,33 +1043,41 @@ func (b *Board) FollowTiles(terminal string) []model.Object {
 func (b *Board) RelativePath(path string) string { return RelativePath(path, b.root) }
 
 func RelativePath(path, root string) string {
-	var abs string
-	if strings.HasPrefix(path, "/") {
-		abs = store.Standardized(path)
-	} else {
-		abs = store.Standardized(filepath.Join(root, path))
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
 	}
-	rootPath := store.Standardized(root)
-	if strings.HasPrefix(abs, rootPath+"/") {
-		return abs[len(rootPath)+1:]
+	abs := store.Standardized(path)
+	if rel, ok := subpath(store.Standardized(root), abs); ok && rel != "." {
+		return rel
 	}
-	real, realRoot := RealPath(abs), RealPath(root)
-	if strings.HasPrefix(real, realRoot+"/") {
-		return real[len(realRoot)+1:]
+	if rel, ok := subpath(RealPath(root), RealPath(abs)); ok && rel != "." {
+		return rel
 	}
 	return abs
+}
+
+func subpath(root, path string) (string, bool) {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
 }
 
 // RealPath is GitDiffEngine.realPath: realpath(3) of the existing part, the rest appended.
 func RealPath(path string) string {
 	std := store.Standardized(path)
 	existing, missing := std, []string{}
-	for existing != "/" {
+	for {
 		if _, err := os.Lstat(existing); err == nil {
 			break
 		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			return std
+		}
 		missing = append([]string{filepath.Base(existing)}, missing...)
-		existing = filepath.Dir(existing)
+		existing = parent
 	}
 	real, err := filepath.EvalSymlinks(existing)
 	if err != nil {
@@ -1080,7 +1088,7 @@ func RealPath(path string) string {
 
 // AbsolutePath is path resolved against the board root.
 func (b *Board) AbsolutePath(path string) string {
-	if strings.HasPrefix(path, "/") {
+	if filepath.IsAbs(path) {
 		return path
 	}
 	return filepath.Join(b.root, path)

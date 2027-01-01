@@ -1,4 +1,5 @@
 use smol::process::Child;
+#[cfg(unix)]
 use std::{
     env,
     ffi::OsStr,
@@ -7,7 +8,10 @@ use std::{
         fs::{FileTypeExt, MetadataExt},
         process::CommandExt,
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
+};
+use std::{
+    path::Path,
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -17,12 +21,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+#[path = "daemon_spawn_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{Installed, link, ready, session_binary};
+#[cfg(windows)]
+use windows::{command, terminate};
+
 /// macOS checks a program the first time it runs, and every open board is read first.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+#[cfg(unix)]
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+#[cfg(windows)]
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(25);
 /// Where easl's programs are, below the home directory. A desktop session need not have it on its
 /// PATH.
+#[cfg(unix)]
 const LOCAL_BIN: &str = ".local/bin";
 
 #[derive(Default, Clone)]
@@ -35,6 +51,7 @@ struct Owner {
     stopped: AtomicBool,
 }
 
+#[cfg(unix)]
 fn executable(
     override_bin: Option<PathBuf>,
     viewer: Option<PathBuf>,
@@ -61,6 +78,7 @@ fn executable(
 }
 
 /// What this machine has for local boards. Boards on another host need neither.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Installed {
     pub(crate) easld: bool,
@@ -68,6 +86,7 @@ pub(crate) struct Installed {
     zmx: bool,
 }
 
+#[cfg(unix)]
 impl Installed {
     pub(crate) fn here() -> Self {
         let path = env::var_os("PATH").unwrap_or_default();
@@ -90,6 +109,7 @@ impl Installed {
     }
 }
 
+#[cfg(unix)]
 fn command() -> Result<Command, String> {
     let path = env::var_os("PATH").unwrap_or_default();
     let bin = executable(
@@ -160,7 +180,8 @@ mod bundle {
     }
 }
 
-fn ready(socket: &Path, timeout: Duration) -> bool {
+#[cfg(unix)]
+pub(crate) fn ready(socket: &Path, timeout: Duration) -> bool {
     smol::block_on(easl_desktop::probe_local_socket(socket, timeout))
 }
 
@@ -187,6 +208,7 @@ impl Daemon {
             *owned = None;
         }
         // Only easld, under its instance lock, can decide a private socket is stale.
+        #[cfg(unix)]
         match fs::symlink_metadata(socket) {
             Ok(info) => {
                 // SAFETY: geteuid has no memory preconditions.
@@ -215,14 +237,16 @@ impl Daemon {
             .env_remove("EASL_BOARD_ID")
             .env_remove("EASL_BOARD_ROOT")
             .env_remove("EASL_AGENT")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .process_group(0);
+            .stdout(Stdio::null());
+        #[cfg(unix)]
+        command.stdin(Stdio::null()).process_group(0);
+        #[cfg(windows)]
+        command.arg("--socket").arg(socket).stdin(Stdio::piped());
         #[cfg(target_os = "macos")]
         bundle::prepare(&mut command);
         self.check_running()?;
         let mut child = smol::process::Command::from(command)
-            .kill_on_drop(true)
+            .kill_on_drop(cfg!(unix))
             .spawn()
             .map_err(|err| format!("Can't start easld: {err}. Check EASL_DAEMON_BIN."))?;
         match self.wait_ready(&mut child, socket, timeout) {
@@ -282,6 +306,7 @@ impl Daemon {
     }
 }
 
+#[cfg(unix)]
 fn terminate(mut child: Child) {
     // easld drains requests for up to two seconds before flushing the boards.
     for (signal, grace) in [
@@ -303,7 +328,7 @@ fn terminate(mut child: Child) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{

@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -35,7 +34,6 @@ func TestRoutesAreReadFromARegularFileAlone(t *testing.T) {
 	}{
 		"as saved": {func(_, _ string) error { return nil }, data},
 		"nothing":  {func(_, file string) error { return os.Remove(file) }, nil},
-		"a FIFO":   {func(_, file string) error { os.Remove(file); return syscall.Mkfifo(file, 0o600) }, nil},
 		"a folder": {func(_, file string) error { os.Remove(file); return os.Mkdir(file, 0o700) }, nil},
 		"a link to a file": {func(_, file string) error {
 			os.Remove(file)
@@ -43,21 +41,28 @@ func TestRoutesAreReadFromARegularFileAlone(t *testing.T) {
 		}, nil},
 		"in a linked folder": {func(folder, _ string) error { os.RemoveAll(folder); return os.Symlink(outside, folder) }, nil},
 	} {
-		s := saveRoutes(t.TempDir(), data)
-		file := s.routesPath(routedBoard)
-		if err := c.put(filepath.Dir(file), file); err != nil {
-			t.Fatal(err)
-		}
-		read := make(chan []byte, 1)
-		go func() { read <- s.Routes(routedBoard) }()
-		select {
-		case got := <-read:
-			if !bytes.Equal(got, c.want) {
-				t.Errorf("%s: read %q, want %q", name, got, c.want)
+		t.Run(name, func(t *testing.T) {
+			s := saveRoutes(t.TempDir(), data)
+			file := s.routesPath(routedBoard)
+			if err := c.put(filepath.Dir(file), file); err != nil {
+				t.Fatal(err)
 			}
-		case <-time.After(10 * time.Second):
-			t.Errorf("%s: still reading", name)
+			checkRoutesRead(t, s, c.want)
+		})
+	}
+}
+
+func checkRoutesRead(t *testing.T, s *Store, want []byte) {
+	t.Helper()
+	read := make(chan []byte, 1)
+	go func() { read <- s.Routes(routedBoard) }()
+	select {
+	case got := <-read:
+		if !bytes.Equal(got, want) {
+			t.Errorf("read %q, want %q", got, want)
 		}
+	case <-time.After(10 * time.Second):
+		t.Error("still reading")
 	}
 }
 

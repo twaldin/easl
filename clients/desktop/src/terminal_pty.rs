@@ -204,6 +204,8 @@ pub(crate) struct TerminalHost {
 enum BoardHost {
     #[cfg(unix)]
     Local,
+    #[cfg(windows)]
+    WindowsLocal,
     Ssh {
         program: String,
         target: String,
@@ -575,9 +577,14 @@ pub(crate) struct ImageStage {
     session: String,
 }
 
+enum AttachTarget {
+    Posix { destination: Destination, home: Home },
+    #[cfg(windows)]
+    Windows(String),
+}
+
 pub(crate) struct Attach {
-    destination: Destination,
-    home: Home,
+    target: AttachTarget,
     tile: String,
     owners: Vec<String>,
 }
@@ -587,6 +594,8 @@ impl TerminalHost {
         let board = match link {
             #[cfg(unix)]
             Link::Socket(_) => BoardHost::Local,
+            #[cfg(windows)]
+            Link::Relay(relay) if relay.local_socket().is_some() => BoardHost::WindowsLocal,
             Link::Relay(relay) => {
                 let (target, _) = relay.ssh_endpoint()?;
                 BoardHost::Ssh {
@@ -609,11 +618,27 @@ impl TerminalHost {
         merged: &[String],
         terminal_home: Option<&str>,
     ) -> Result<Attach, String> {
-        let destination = self.destination(board, tile, hosted, true)?;
-        let home = self.home(terminal_home)?;
+        check_ids(board, tile)?;
+        #[cfg(windows)]
+        if matches!(self.board, BoardHost::WindowsLocal) && hosted.is_some() {
+            return Err("Hosted terminals are not supported on Windows board hosts.".into());
+        }
+        let target = match self.board {
+            #[cfg(windows)]
+            BoardHost::WindowsLocal => {
+                let home = terminal_home.ok_or("Terminal namespace: board host did not report terminalHome")?;
+                if !Path::new(home).is_absolute() || home.chars().any(char::is_control) {
+                    return Err("Terminal namespace: board.get terminalHome is not a valid absolute Windows path".into());
+                }
+                AttachTarget::Windows(home.to_owned())
+            }
+            _ => AttachTarget::Posix {
+                destination: self.destination(hosted, true)?,
+                home: self.home(terminal_home)?,
+            },
+        };
         Ok(Attach {
-            destination,
-            home,
+            target,
             tile: tile.to_owned(),
             owners: std::iter::once(board.to_owned())
                 .chain(merged.iter().filter(|id| is_id(id)).cloned())
@@ -628,18 +653,18 @@ impl TerminalHost {
         hosted: Option<&str>,
         terminal_home: Option<&str>,
     ) -> Result<ImageStage, String> {
+        check_ids(board, tile)?;
         Ok(ImageStage {
-            destination: self.destination(board, tile, hosted, false)?,
+            destination: self.destination(hosted, false)?,
             home: self.home(terminal_home)?,
             session: format!("{board}-canvas-{tile}"),
         })
     }
 
-    fn destination(&self, board: &str, tile: &str, hosted: Option<&str>, tty: bool) -> Result<Destination, String> {
-        if !is_id(board) || !is_id(tile) {
-            return Err("Terminal board or tile ID is invalid".into());
-        }
+    fn destination(&self, hosted: Option<&str>, tty: bool) -> Result<Destination, String> {
         Ok(match (&self.board, hosted) {
+            #[cfg(windows)]
+            (BoardHost::WindowsLocal, _) => return Err("Image paste is not supported on Windows board hosts.".into()),
             #[cfg(unix)]
             (BoardHost::Local, None) => Destination::Local,
             #[cfg(unix)]
@@ -788,14 +813,32 @@ async fn feed(command: std::process::Command, input: &[u8]) -> Result<Vec<u8>, S
 
 impl Attach {
     pub(super) async fn command(self, stop: &Receiver<()>) -> Result<CommandBuilder, AttachFailure> {
-        let home = match self.home {
+        let session = format!("canvas-{}", self.tile);
+        let (destination, home) = match self.target {
+            AttachTarget::Posix { destination, home } => (destination, home),
+            #[cfg(windows)]
+            AttachTarget::Windows(home) => {
+                let binary = crate::daemon_spawn::session_binary().map_err(AttachFailure::Permanent)?;
+                let mut command = CommandBuilder::new(binary);
+                command.args(["attach", "--guard", "--dir"]);
+                command.arg(Path::new(&home).join("zmx"));
+                command.arg("--expect-home");
+                command.arg(home_label(home.as_bytes()));
+                command.args(["--expect-tile", &self.tile]);
+                for owner in &self.owners {
+                    command.args(["--expect-board", owner]);
+                }
+                command.arg(session);
+                return Ok(command);
+            }
+        };
+        let home = match home {
             Home::Absolute(path) => path,
             Home::Probe(ssh, relative) => probe_home(ssh, &relative, stop).await?,
         };
         let label = home_label(home.as_bytes());
-        let session = format!("canvas-{}", self.tile);
         let board = ["board", &home, &session, &self.tile, &label];
-        let command = match self.destination {
+        let command = match destination {
             #[cfg(unix)]
             Destination::Local => {
                 let mut command = CommandBuilder::new("/bin/sh");
@@ -829,6 +872,13 @@ fn home_label(path: &[u8]) -> String {
     path.iter().map(|&b| {
         if b.is_ascii_alphanumeric() || b"._-".contains(&b) { b as char } else { '_' }
     }).collect()
+}
+
+fn check_ids(board: &str, tile: &str) -> Result<(), String> {
+    if !is_id(board) || !is_id(tile) {
+        return Err("Terminal board or tile ID is invalid".into());
+    }
+    Ok(())
 }
 
 fn is_id(id: &str) -> bool {
@@ -1009,6 +1059,33 @@ pub(super) fn diagnostic(bytes: &[u8]) -> Option<String> {
         }
         Some(line.chars().filter(|c| !c.is_control()).take(240).collect())
     })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn native_attach_guards_the_advertised_home_tile_and_board_owners() {
+    let link = Link::Relay(Relay::local(
+        Path::new(r"C:\Program Files\Easl\easld.exe"),
+        Path::new(r"C:\Sockets\easl.sock"),
+    ).unwrap());
+    let host = TerminalHost::from_link(&link).unwrap();
+    let home = Some(r"C:\Board Home\än");
+    let attach = host.attach("brd_live", "obj_tile", None, &["brd_merged".into()], home).unwrap();
+    let (_running, stop) = smol::channel::bounded(1);
+    let command = smol::block_on(attach.command(&stop)).unwrap();
+    let args = command.get_argv();
+    assert!(Path::new(&args[0]).ends_with("easl-session.exe"));
+    let expected = [
+        "attach", "--guard", "--dir", r"C:\Board Home\än\zmx",
+        "--expect-home", "C__Board_Home___n", "--expect-tile", "obj_tile",
+        "--expect-board", "brd_live", "--expect-board", "brd_merged", "canvas-obj_tile",
+    ].map(std::ffi::OsStr::new);
+    assert!(args[1..].iter().map(OsString::as_os_str).eq(expected), "{args:?}");
+    assert!(host.attach("brd_live", "obj_tile", Some("other"), &[], home).is_err());
+    assert!(host.attach("brd_live", "obj_tile", None, &[], Some(r"C:relative")).is_err());
+    assert!(host.image_stage("brd_live", "obj_tile", None, home).is_err());
+    let subsystem = Link::Relay(Relay::ssh_subsystem("ssh", "winbox", None).unwrap());
+    assert!(TerminalHost::from_link(&subsystem).is_none());
 }
 
 #[cfg(all(test, unix))]
@@ -1752,7 +1829,7 @@ Host *\n\
         };
         let probe_command = || {
             let attach = host.attach(BOARD, TILE, None, &[], None).unwrap();
-            let Home::Probe(ssh, relative) = attach.home else { panic!("expected an SSH board home probe") };
+            let AttachTarget::Posix { home: Home::Probe(ssh, relative), .. } = attach.target else { panic!("expected an SSH board home probe") };
             smol::block_on(home_probe_command(ssh, &relative, &receive))
         };
         let hardened = |effective: &str, hostname: &str, user: &str, tty: &str| {

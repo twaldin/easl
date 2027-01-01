@@ -669,7 +669,7 @@ fn open_with_config(
                 viewer.keep_pictures(dir);
             }
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let daemon = viewer.connection.daemon.clone();
             cx.on_app_quit(move |_, _| {
@@ -2721,7 +2721,7 @@ impl Viewer {
         let notes = self.notes.stop();
         let stopped = self.live.take().map(|live| live.stopped());
         let clipboard = clipboard::stop(cx);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let daemon = self.connection.daemon.clone();
         async move {
             if let Some(texts) = texts {
@@ -2753,7 +2753,7 @@ impl Viewer {
             if let Some(write) = setting {
                 write.await;
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             smol::unblock(move || daemon.stop()).await;
         }
     }

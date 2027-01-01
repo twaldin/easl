@@ -2,15 +2,12 @@ package router
 
 import (
 	"context"
-	"errors"
 	"maps"
-	"math"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/api"
@@ -253,15 +250,6 @@ func addAgentControl(entry, agent map[string]any, hosted bool) {
 	if pid, ok := board.TruncInt(agent["pid"]); ok && !hosted && processLives(pid) {
 		entry["pid"] = float64(pid)
 	}
-}
-
-// processLives: a process with this pid runs (signal 0 reaches it, or it runs as another user).
-func processLives(pid int) bool {
-	if pid < 1 || pid > math.MaxInt32 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // agentList is agent.list: every terminal of the open boards, by board id then tile id, then of

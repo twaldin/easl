@@ -195,7 +195,7 @@ Ubuntu 22.04, Debian 12, Fedora 36, Arch, and anything newer have that glibc.
 
 ### Windows (x64)
 
-Extract `easl-desktop-windows-x64.zip` and keep both `.exe` files in the same folder. Double-click `easl-desktop-launcher.exe` in Explorer to open the viewer without a console window. The executables are not Authenticode-signed, so SmartScreen may ask you to confirm the launch.
+Extract a tested `easl-desktop-windows-x64.zip` build into a space-free folder such as `C:\Easl` and keep all four `.exe` files (`easl-desktop.exe`, `easl-desktop-launcher.exe`, `easld.exe`, and `easl-session.exe`) together. Double-click `easl-desktop-launcher.exe` in Explorer to open the viewer without a console window. There is no Windows installer or service setup, and the executables are not Authenticode-signed, so SmartScreen may ask you to confirm the launch.
 
 In PowerShell, run `easl-desktop.exe` directly. PowerShell waits for the command and sets `$LASTEXITCODE`. No pipeline is needed.
 
@@ -203,6 +203,26 @@ In PowerShell, run `easl-desktop.exe` directly. PowerShell waits for the command
 .\easl-desktop.exe --help
 .\easl-desktop.exe --version
 ```
+
+#### Serve a Windows host over OpenSSH
+
+To open Windows-local boards from another machine without exposing a raw board socket:
+
+1. Start `easld.exe` under your Windows user account (by default it serves `%LOCALAPPDATA%\easl\easl.sock` inside a private user-owned directory; never expose the raw board socket publicly or over unauthenticated TCP).
+2. In your existing private Windows OpenSSH server (`C:\ProgramData\ssh\sshd_config`), add a subsystem line using a space-free path and restart `sshd`:
+
+   ```text
+   Subsystem easl C:/Easl/easld.exe --relay
+   ```
+
+   Configure key-based SSH login for the same Windows user account that runs `easld.exe`; `easld.exe --relay` verifies that the socket directory is private to the current user.
+3. In Easl Desktop, open **Choose a Machine ▸ SSH Subsystem**, enter `user@host`, and leave **Subsystem** blank for `easl` (or enter your custom subsystem name).
+
+Limitations:
+
+- **SSH Subsystem** on a Windows host currently supports boards only; Windows-native remote terminals over SSH are not supported.
+- No Windows installer, service registration, or Authenticode signature is provided.
+- Full Windows local-host wiring in the desktop app (**This Computer**), live local terminals, and Windows `easl`/agent hook wrappers remain pending integration.
 
 ### Updates
 
@@ -234,7 +254,7 @@ If neither socket answers, the desktop starts `easld --home <default home> --own
 
 Without `easld`, the app starts at **Over SSH**, and **This Computer** says what is missing. If startup fails, **Choose a Machine** shows the reason. Use **Start** to retry or choose another host. On Windows use SSH or a relay. `--connect` opens the launcher without starting a daemon.
 
-Choose the detected local socket on Unix, enter an SSH target and optional host socket path, or enter a custom relay command. Pass `--connect` to show the launcher at startup even if a local host is ready.
+Choose the detected local socket on Unix, enter an SSH target and optional host socket path, choose **SSH Subsystem** with a target and optional subsystem name (default `easl`), or enter a custom relay command. Pass `--connect` to show the launcher at startup even if a local host is ready.
 
 Use Tab and Shift+Tab to move between controls, ↑/↓ to move through recent hosts, and Enter to activate or connect. Esc dismisses the sheet, or quits an app that is on no host yet.
 
@@ -786,7 +806,15 @@ packaging/package-linux.sh "${CARGO_TARGET_DIR:-$PWD/target}/release/easl-deskto
   target/easld "$(../../scripts/fetch-zmx.sh target)" target/dist
 ```
 
-On Apple silicon, pass `packaging/package-macos.sh` the same four. The script needs Python 3.11 or newer to read the version from `Cargo.toml`. On Windows, run `.\packaging\package-windows.ps1 -Binary .\target\release\easl-desktop.exe -OutputDirectory .\target\dist` in PowerShell. The script uses `rustc` to build the Explorer launcher.
+On Apple silicon, pass `packaging/package-macos.sh` the same four. The script needs Python 3.11 or newer to read the version from `Cargo.toml`. On Windows, `cargo build --locked --release -j 4` builds both `easl-desktop.exe` and `easl-session.exe`; build `easld.exe` with Go 1.26 and package all three in PowerShell:
+
+```powershell
+$env:CGO_ENABLED = '0'
+go build -C ..\..\easld -trimpath -ldflags '-s -w' -o .\target\easld.exe .\cmd\easld
+.\packaging\package-windows.ps1 -Binary .\target\release\easl-desktop.exe -Easld .\target\easld.exe -Session .\target\release\easl-session.exe -OutputDirectory .\target\dist
+```
+
+The script verifies the PE binaries and uses `rustc` to build the Explorer launcher.
 
 The `desktop` workflow builds, tests, and packages the app on all three platforms. The `Desktop release` workflow uses the same builds. It publishes on a `desktop-v*` tag push when the tag matches the version in `clients/desktop/Cargo.toml`. To stage a draft manually, leave the tag input blank. The workflow builds the selected ref and derives `desktop-v<VERSION>` from its Cargo version. To build an existing desktop tag instead, enter that tag. Manual runs leave the release as a draft unless you set `draft` to false.
 
