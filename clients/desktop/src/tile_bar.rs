@@ -1,21 +1,82 @@
 //! The tile bar: one tick per tile in reading order, which steps through the board like slides.
 use super::shortcuts_config::Action;
 use super::style::{floating_bar, icon_button};
-use super::{Viewer, app_menu, attention, get_around::is_tile, icons, nav_history, pixels};
+use super::{Viewer, app_menu, attention, get_around::is_tile, icons, nav_history, pixels, terminal_view};
 use crate::palette::{ACCENT, HAIRLINE, HIGHLIGHT, INK, MUTED, rgb};
 use crate::settings;
 use easl_desktop::{BoardObject, Kind, Scene};
 use gpui::{
     Bounds, Canvas, Context, Div, HitboxBehavior, MouseButton, MouseDownEvent, Pixels,
-    SharedString, Window, canvas, div, fill, point, prelude::*, px, size,
+    ScrollDelta, ScrollEvent, SharedString, TouchPhase, Window, canvas, div, fill, point, prelude::*, px, size,
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 /// Of the bar, and between it and what is below it: the prompt bar, or else the footer. At chrome text 100%.
 const HEIGHT: f32 = 34.;
 const OVER_PROMPT: f32 = 8.;
 const OVER_FOOTER: f32 = 12.;
 const STRIP: f32 = 24.;
+/// What a trackpad scrolls for one step.
+const STEP_PIXELS: f32 = 30.;
+/// Steps by scrolling that are this close together are one Back.
+const RUN: Duration = Duration::from_secs(1);
+
+/// What the tile bar remembers of the pointer. The tiles and their order are the scene's.
+#[derive(Default)]
+pub(super) struct TileBar {
+    /// Of a step, what was scrolled so far.
+    scrolled: f32,
+    /// A trackpad's fingers have lifted, so what it still scrolls is momentum.
+    lifted: bool,
+    /// When scrolling last stepped, and to which tile.
+    run: Option<(Instant, String)>,
+}
+
+impl TileBar {
+    /// How many tiles a scroll of `delta` steps on: a wheel's notch or a trackpad's 30 px are one,
+    /// down or right forward.
+    fn steps(&mut self, delta: ScrollDelta, phase: Option<TouchPhase>) -> i64 {
+        match phase {
+            Some(TouchPhase::Started) => (self.scrolled, self.lifted) = (0., false),
+            Some(TouchPhase::Cancelled) => {
+                self.scrolled = 0.;
+                return 0;
+            }
+            _ => {}
+        }
+        let (moved, unit) = match delta {
+            ScrollDelta::Lines(delta) => (delta, 3. / terminal_view::NOTCH_LINES),
+            ScrollDelta::Pixels(delta) => {
+                if self.lifted && phase.is_some() {
+                    return 0;
+                }
+                self.lifted |= phase == Some(TouchPhase::Ended);
+                (delta.map(f32::from), STEP_PIXELS)
+            }
+        };
+        let along = -if moved.x.abs() > moved.y.abs() { moved.x } else { moved.y };
+        if along == 0. {
+            return 0;
+        }
+        // AppKit speeds a wheel up, so there any turn of it is one step.
+        if cfg!(target_os = "macos") && matches!(delta, ScrollDelta::Lines(_)) {
+            self.scrolled = 0.;
+            return along.signum() as i64;
+        }
+        if along * self.scrolled < 0. {
+            self.scrolled = 0.;
+        }
+        self.scrolled += along / unit;
+        // Thirds of a step add up to a little less than one.
+        let steps = (self.scrolled + 1e-4_f32.copysign(self.scrolled)).trunc();
+        self.scrolled -= steps;
+        steps as i64
+    }
+}
+
 /// The tile `steps` on from `current` of `count`, going round past either end. With none current,
 /// forward starts at the first and back at the last.
 fn after(current: Option<usize>, steps: i64, count: usize) -> Option<usize> {
@@ -188,7 +249,7 @@ impl Viewer {
             self.bar_tip(icon_button(id, icon, false, 24., chrome), does, None)
                 .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    viewer.step_tile_bar(steps, window, cx);
+                    viewer.step_tile_bar(steps, false, window, cx);
                 }))
         };
         let leave = group.map(|group| {
@@ -214,6 +275,16 @@ impl Viewer {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            // The board never scrolls under the bar.
+            .on_scroll(cx.listener(|viewer, event: &ScrollEvent, window, cx| {
+                cx.stop_propagation();
+                if !viewer.dialogs().into_iter().any(|open| open) {
+                    let steps = viewer.tile_bar.steps(event.delta, terminal_view::scroll_phase(event));
+                    if steps != 0 {
+                        viewer.step_tile_bar(steps, true, window, cx);
+                    }
+                }
+            }))
             .children(leave)
             .child(button("tile-bar-previous", icons::LEFT, "Previous tile", -1))
             .child(strip)
@@ -235,14 +306,17 @@ impl Viewer {
         Some((tiles.get(picked)?.id.to_owned(), current == Some(picked)))
     }
 
-    /// Goes `steps` tiles on.
-    fn step_tile_bar(&mut self, steps: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, _)) = self.picked_tile(|current, count| after(current, steps, count)) else { return };
-        self.go_to_tick(id, window, cx);
+    /// Goes `steps` tiles on. By `scrolling`, steps close together are one Back, and one that comes
+    /// round to the current tile does nothing.
+    fn step_tile_bar(&mut self, steps: i64, scrolling: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, stays)) = self.picked_tile(|current, count| after(current, steps, count)) else { return };
+        if !(scrolling && stays) {
+            self.go_to_tick(id, scrolling, window, cx);
+        }
     }
 
     /// Lands on the tile `id` as a walkthrough's step does, and leaves the keys to the board.
-    fn go_to_tick(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn go_to_tick(&mut self, id: String, scrolling: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.drag.is_some() || self.edits.preview().is_some() || self.terminals.pointer_active()
             || self.browsers.dragging() || self.zoom_clamp.is_some()
         {
@@ -260,7 +334,13 @@ impl Viewer {
         else { return };
         self.terminals.cancel_scroll(&self.browsers);
         self.glide = nav_history::Glide::new(self.camera, destination, clear);
-        self.navigation.jump(&mut self.camera, &mut self.selection, destination, &id, true);
+        let joined = scrolling && self.tile_bar.run.as_ref().is_some_and(|(at, from)| {
+            at.elapsed() < RUN && self.navigation.extend(&mut self.camera, &mut self.selection, destination, &id, from)
+        });
+        if !joined {
+            self.navigation.jump(&mut self.camera, &mut self.selection, destination, &id, true);
+        }
+        self.tile_bar.run = scrolling.then(|| (Instant::now(), id));
         self.reconcile_group_selection();
         self.leave_tile(window, cx);
         self.link_notice = None;
@@ -306,7 +386,7 @@ fn strip(marks: Vec<(Option<u32>, bool)>, current: Option<usize>, scale: f32, cx
                 cx.stop_propagation();
                 let _ = viewer.update(cx, |viewer, cx| {
                     if let Some((id, _)) = viewer.picked_tile(|_, _| Some(index)) {
-                        viewer.go_to_tick(id, window, cx);
+                        viewer.go_to_tick(id, false, window, cx);
                     }
                 });
             }
@@ -317,6 +397,8 @@ fn strip(marks: Vec<(Option<u32>, bool)>, current: Option<usize>, scale: f32, cx
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use super::super::{nav_history::Step, tests::with_keyboard_board};
     use serde_json::{Value, json};
 
     fn scene(objects: Value) -> Scene {
@@ -416,5 +498,87 @@ mod tests {
         assert_eq!([after(None, 1, 5), after(None, -1, 5), after(None, 3, 5)], [Some(0), Some(4), Some(2)]);
         assert_eq!([after(Some(4), 1, 5), after(Some(0), -1, 5), after(Some(1), 11, 5), after(Some(1), -7, 5)], [Some(0), Some(4), Some(2), Some(4)]);
         assert_eq!(after(None, 1, 0), None);
+    }
+
+    /// A notch of a wheel, down.
+    fn notch() -> ScrollDelta {
+        ScrollDelta::Lines(point(0., -3. / terminal_view::NOTCH_LINES))
+    }
+
+    fn dragged(x: f32, y: f32) -> ScrollDelta {
+        ScrollDelta::Pixels(point(px(x), px(y)))
+    }
+
+    #[test]
+    fn a_notch_of_the_wheel_is_a_step_down_or_right_forward() {
+        let mut bar = TileBar::default();
+        assert_eq!([bar.steps(notch(), None), bar.steps(notch(), None)], [1, 1]);
+        assert_eq!(bar.steps(ScrollDelta::Lines(point(0., 3. / terminal_view::NOTCH_LINES)), None), -1);
+        assert_eq!(bar.steps(ScrollDelta::Lines(point(-3. / terminal_view::NOTCH_LINES, 0.5)), None), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_fine_wheel_steps_once_for_a_whole_notch() {
+        let mut bar = TileBar::default();
+        let third = ScrollDelta::Lines(point(0., -1.));
+        assert_eq!([0; 4].map(|_| bar.steps(third, None)), [0, 0, 1, 0]);
+        // Several notches in one event.
+        assert_eq!(bar.steps(ScrollDelta::Lines(point(0., -9.)), None), 3);
+    }
+
+    #[test]
+    fn a_trackpad_steps_each_thirty_pixels_and_turning_back_starts_over() {
+        let mut bar = TileBar::default();
+        assert_eq!([bar.steps(dragged(0., -20.), None), bar.steps(dragged(0., -20.), None), bar.steps(dragged(0., -20.), None)], [0, 1, 1]);
+        assert_eq!([bar.steps(dragged(0., -29.), None), bar.steps(dragged(0., 20.), None), bar.steps(dragged(0., 10.), None)], [0, 0, -1]);
+        assert_eq!(bar.steps(dragged(-70., 5.), None), 2);
+    }
+
+    #[test]
+    fn momentum_after_the_fingers_lift_does_not_step() {
+        let mut bar = TileBar::default();
+        let moved = Some(TouchPhase::Moved);
+        assert_eq!(bar.steps(dragged(0., -20.), Some(TouchPhase::Started)), 0);
+        assert_eq!(bar.steps(dragged(0., -10.), Some(TouchPhase::Ended)), 1);
+        assert_eq!([bar.steps(dragged(0., -90.), moved), bar.steps(dragged(0., -90.), moved)], [0, 0]);
+        // A wheel, or pixels of a device that has no phases, still steps.
+        assert_eq!(bar.steps(notch(), None), 1);
+        assert_eq!(bar.steps(dragged(0., -30.), None), 1);
+        assert_eq!(bar.steps(dragged(0., -30.), Some(TouchPhase::Started)), 1);
+        assert_eq!(bar.steps(dragged(0., -30.), moved), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_of_scroll_steps_is_one_back_while_two_clicks_are_two() {
+        let tiles: Vec<Value> = (0..5).map(|at| tile(&format!("obj_{at}"), f64::from(at) * 700., 0., 400.)).collect();
+        with_keyboard_board(Value::Array(tiles), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                let selected = |viewer: &Viewer| viewer.selection.single().map(str::to_owned);
+                for _ in 0..3 {
+                    viewer.step_tile_bar(1, true, window, cx);
+                }
+                assert_eq!(selected(viewer).as_deref(), Some("obj_2"));
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(selected(viewer), None);
+                assert!(!viewer.navigation.can_step(Step::Back));
+
+                for id in ["obj_1", "obj_3"] {
+                    viewer.go_to_tick(id.into(), false, window, cx);
+                }
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(selected(viewer).as_deref(), Some("obj_1"));
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(selected(viewer), None);
+
+                // A scroll after a click starts a Back of its own.
+                viewer.go_to_tick("obj_1".into(), false, window, cx);
+                viewer.step_tile_bar(1, true, window, cx);
+                viewer.step_tile_bar(1, true, window, cx);
+                viewer.navigate(Step::Back, window, cx);
+                assert_eq!(selected(viewer).as_deref(), Some("obj_1"));
+            }).unwrap();
+        });
     }
 }

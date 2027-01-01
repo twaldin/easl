@@ -439,7 +439,7 @@ impl Retry {
 type ScrollDevice = (ScrollSource, bool);
 
 // None means the device did not report a gesture phase.
-fn scroll_phase(event: &ScrollEvent) -> Option<TouchPhase> {
+pub(super) fn scroll_phase(event: &ScrollEvent) -> Option<TouchPhase> {
     if event.source == ScrollSource::Touch || event.touch_phase != TouchPhase::Moved {
         return Some(event.touch_phase);
     }
