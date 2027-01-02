@@ -132,13 +132,8 @@ impl Viewer {
             return None;
         }
         let chrome = self.chrome_text();
-        let bar = Layout::new(viewport, chrome, true, self.styles_apply());
-        let pills = f64::from(chrome.px(26.));
-        let top = if !self.hide_board_chrome && bar.fits(viewport) {
-            bar.bottom() + f64::from(GAP) + pills
-        } else {
-            viewport.y + 12. + pills
-        };
+        let bar = self.drawing_toolbar_layout(viewport).filter(|bar| bar.fits(viewport));
+        let top = top_prompt_row(viewport, bar, f64::from(chrome.px(26.)));
         let mod_row = self.mod_prompt_height(viewport).map_or(0., f64::from);
         let room = viewport.y + viewport.h - top - self.tile_bar_height(scene, false) - mod_row;
         (room >= f64::from(chrome.px(180.))).then_some(top)
@@ -216,6 +211,10 @@ impl Viewer {
             }
         }).absolute().inset_0())
     }
+}
+
+fn top_prompt_row(viewport: Frame, bar: Option<Layout>, pill_height: f64) -> f64 {
+    bar.map_or(viewport.y + 12., |bar| (bar.bottom() + f64::from(GAP)).ceil()) + pill_height
 }
 
 fn beside_toolbar_layout(
@@ -420,12 +419,16 @@ mod tests {
             handle.update(cx, |viewer, _, _| {
                 let viewport = Frame { x: 0., y: 0., w: 200., h: 552. };
                 viewer.scene.as_mut().unwrap().opening = None;
+                viewer.set_chrome_text(ChromeTextSize::from_percent(150).unwrap());
+                let chrome = viewer.chrome_text();
                 let actual = viewer.drawing_toolbar_layout(viewport).unwrap();
                 assert!(actual.fits(viewport) && !actual.writable);
-                let (y, free) = viewer.beside_toolbar(viewport, 12., 26., f64::from(CALLOUT_SIDE_MIN));
+                let height = f64::from(chrome.px(26.));
+                let (y, free) = viewer.beside_toolbar(viewport, 12., height, f64::from(chrome.px(CALLOUT_SIDE_MIN)));
                 assert_eq!(free, [[12., 188.]]);
                 assert!(y > actual.bottom());
                 assert_eq!(viewer.toolbar_with_styles_bottom(viewport), actual.bottom());
+                assert!(top_prompt_row(viewport, Some(actual), height) >= y + height);
             }).unwrap();
         });
     }
