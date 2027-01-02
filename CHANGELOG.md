@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## desktop-v0.3.29
+
+**Fixed**
+- Top status and ask pills move cleanly below the drawing toolbar (and its styles bar) when the canvas is too narrow for them beside it, and keep clear spacing from the toolbar and each other at every window width.
+
 ## desktop-v0.3.28
 
 **Added**
